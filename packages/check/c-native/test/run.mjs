@@ -3699,3 +3699,169 @@ test('recursive array mappings replay through an imported generic interface', t 
   project(t, src+'box.values.push(1);', {'src/lib.ts':lib})('check', 2)
   project(t, src, {'src/lib.ts':lib.replace('T[K]', 'T[X]')})('check', 2)
 })
+
+test('nullish checks against type arguments do not distribute over the bound', t => {
+  const alias = 'type Select<T> = undefined extends T ? number : string; type Nullable<T> = null extends T ? number : string; '
+  const src = alias + 'const a:Select<string|undefined> = 1; const b:Select<null> = "s"; const c:Nullable<undefined> = "s"; const d:Nullable<null> = 2;'
+  project(t, src)('check', 0)
+  const bad = project(t, alias + 'const x:Select<undefined|string> = "bad";')('check', 1, '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+  project(t, alias.replace(': string', ': Missing'))('check', 2)
+})
+
+test('predicate calls check the trailing arguments and the subject', t => {
+  const guard = 'function text(x:string|number,i:number):x is string {return typeof x==="string";} '
+  const use = 'function read(v:string|number):number {if(text(v,0)){const s:string=v;return 0;}return v;}'
+  project(t, guard + use)('check', 0)
+  project(t, guard + use.replace('v,0', 'v,"0"'))('check', 2)
+  project(t, guard.replace('x is string', 'i is string'))('check', 2)
+  project(t, guard.replace('x is string', 'x is boolean'))('check', 2)
+  project(t, guard + use.replace('s:string', 's:number'))('check', 1)
+})
+
+test('PropertyKey records retain their value for symbol and text keys', t => {
+  const src = 'declare const dict:Record<PropertyKey,number>; declare const key:symbol; const n:number=dict[key]; const x:number=dict["x"];'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('key:symbol', 'key:boolean'))('check', 2)
+  project(t, 'type PropertyKey="x"; '+src)('check', 2)
+})
+
+test('optional field copies with explicit undefined retain the indexed type', t => {
+  const src = 'type Copy<T> = {[K in keyof T]?:T[K]|undefined}; declare const a:Copy<{readonly x:number}>; const x:number|undefined=a.x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('T[K]', 'T[J]'))('check', 2)
+  project(t, src+'a.x=1;')('check', 2)
+})
+
+test('imported const records keep their readonly fields', t => {
+  const files = {'src/lib.ts':'export const info={enabled:true, count:4 as number} as const;'}
+  const src = 'import {info} from "./lib"; const count:number=info.count;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('count:number', 'count:string'), files)('check', 1)
+  project(t, src+'info.count=1;', files)('check', 2)
+})
+
+test('array methods check each named callback parameter and preserve map results', t => {
+  const src = 'declare const xs:readonly number[]; declare function pred(x:number,i:number,a:readonly number[]):boolean; const ys:boolean[]=xs.map(pred); xs.some(pred); xs.every(pred); xs.filter(pred);'
+  project(t, src)('check', 0)
+  for (const bad of ['i:string', 'a:number[]', 'a:readonly number[],extra:string', 'x:string'])
+    project(t, src.replace(bad.startsWith('i') ? 'i:number' : bad.startsWith('x') ? 'x:number' : 'a:readonly number[]', bad))('check', 2)
+  project(t, src.replace('ys:boolean[]', 'ys:number[]'))('check', 2)
+})
+
+test('nullish parameter initialization requires a definite assignment of the right type', t => {
+  const src = 'function span(start:number,end?:number):number {if(end==null){end=start;start=0;}return end-start;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('end=start;', 'if(start){end=start;}'))('check', 2)
+  project(t, src.replace('end=start;', 'end="bad";'))('check', 2)
+  project(t, src.replace('end=start;', 'end=end;'))('check', 2)
+})
+
+test('library names respect shadowing and method argument types', t => {
+  const src = 'function normalize(s:string,form?:"NFC"|"NFD"):string{return s.normalize(form);} function pass(x:Intl.LocalesArgument):Intl.LocalesArgument{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('normalize(form)', 'normalize(1)'))('check', 2)
+  const proto = 'function proto(x:unknown):typeof Object.prototype|null{return Object.getPrototypeOf(x) as typeof Object.prototype|null;}'
+  project(t, proto)('check', 0)
+  project(t, 'const Object=1;'+proto)('check', 2)
+})
+
+test('nested callable inference checks the alias slots and the guarded utility', t => {
+  const src = 'type Choice<A extends string,B extends number> = A|B|(()=>A); type Resolve<T> = T extends Choice<infer A extends string,infer B> ? T extends (x:B)=>A ? Awaited<ReturnType<T>> : T : never;'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('x:B', 'x:Missing'), src.replace('infer A extends string','infer A extends number'), src.replace('ReturnType<T>', 'ReturnType<B>'), src+'type Result=Resolve<string>;', src.replace(': never;', ': A;')])
+    project(t, bad)('check', 2)
+})
+
+test('projected inherited fields must satisfy the parent field', t => {
+  const src = 'interface Base {readonly text:string} interface Child<T extends Base> extends Base {readonly text:T["text"]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('T extends Base', 'T extends {text:number}'))('check', 2)
+})
+
+test('typed length construction and array assertions preserve the element', t => {
+  const src = 'function copy<T>(xs:readonly T[]):T[]{const ys=new Array<T>(xs.length); ys[0]=xs[0]; return ys;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('xs.length','"a"'))('check', 2)
+  project(t, src.replace('xs[0]','"a"'))('check', 2)
+  project(t, 'function writable<T>(xs:readonly T[]):T[]{return xs as T[];}')('check', 0)
+  project(t, 'function writable(xs:readonly string[]):number[]{return xs as number[];}')('check', 2)
+})
+
+test('quoted record calls preserve arguments and results', t => {
+  const src = 'interface Handler {readonly "~run":(x:number)=>string} function run(h:Handler):string{return h["~run"](1);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('](1)', ']("bad")'))('check', 2)
+  project(t, src.replace('["~run"]','["missing"]'))('check', 2)
+  project(t, src.replace('):string{return', '):number{return'))('check', 1)
+})
+
+test('array callback blocks check nested returns without eliding statements', t => {
+  const src = 'function f(a:number[],b:string[],eq:(x:number,y:string)=>boolean):number[]{return a.filter(x=>{return b.some(y=>{return eq(x,y);});});}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('eq(x,y)','eq(y,x)'),src.replace('eq(x,y);','eq(x,y);missing();'),src.replace('return eq','return\neq')])
+    project(t, bad)('check', 2)
+})
+
+test('rest tuple overload checks each item and array mutability', t => {
+  const src = 'function head<T>(xs:readonly [T,...T[]]):T; function head<T>(xs:readonly T[]):T|undefined; function head<T>(xs:readonly T[]):T|undefined{return xs[0];}'
+  project(t, src)('check', 0)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+  project(t, src.replaceAll('readonly T[]','T[]'))('check', 2)
+})
+
+test('readonly literal lists preserve a finite element union through typeof', t => {
+  const lib = 'export const modes=["read","write"] as const; type Item<T> = T extends ReadonlyArray<infer I> ? I : never; export type Mode=Item<typeof modes>;'
+  const src = 'import type {Mode} from "./lib"; const mode:Mode="read";'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('"read"', '"other"'), {'src/lib.ts':lib})('check', 2)
+  project(t, lib+'modes[0]="write";')('check', 2)
+  project(t, lib.replace('"write"', 'missing'))('check', 2)
+})
+
+test('a deferred extraction cannot be treated as never', t => {
+  const src = 'type Select<T> = undefined extends T ? number : string; type PickNumber<T> = Extract<Select<T>,number>;'
+  project(t, src+'const n:PickNumber<undefined> = 1;')('check', 0)
+  project(t, src+'function unsafe<const T>(x:PickNumber<T>):never{return x;}')('check', 2)
+})
+
+test('each member of a factory union must return the inherited base', t => {
+  const base = 'export interface Base {readonly ref:(...args:any[])=>Base; readonly kind:string} '
+  const lib = base+'export interface Box<T> extends Base {readonly ref:typeof make; value:T} export function make<T>(value:T):Box<T>{return {ref:make,kind:"ok",value};}'
+  const src = 'import type {Base,make} from "./lib"; interface Pair<T> extends Base {readonly ref:typeof make|typeof pair; value:T} function pair<T>(value:T):Pair<T>{return {ref:pair,kind:"pair",value};}'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('typeof make','typeof missing'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':base+'export function make<T>(x:T):number{return 1;}'})('check', 2)
+})
+
+test('non-generic callback implementations must accept the public upper bound', t => {
+  const src = 'interface Use<T>{fn:(x:T)=>boolean} function use<T>(fn:(x:T)=>boolean):Use<T>; function use(fn:(x:unknown)=>boolean):Use<unknown>{return {fn};}'
+  project(t, src)('check', 0)
+  project(t, src.replaceAll('unknown','number'))('check', 2)
+})
+
+test('nullish initialization must not borrow a shadowed outer value', t => {
+  project(t, 'function f(x?:number):number{const a=1;if(x==null){x=a;const a="bad";}return x;}')('check', 2)
+})
+
+test('a plain boolean result cannot replace a required type predicate', t => {
+  project(t, 'function f(x:number):boolean{return true;} const guard:(x:number)=>x is 1=f;')('check', 2)
+})
+
+test('type-only factory imports do not expose a callable binding or type alias', t => {
+  const files = {'src/lib.ts':'export function make<T>(x:T):T{return x;}'}
+  for (const use of ['make(1);', 'type T=make;'])
+    project(t, 'import type {make} from "./lib";'+use, files)('check', 2)
+})
+
+test('mutable mapped arrays replay the member transform for each tuple index', t => {
+  const lib = 'type ReadValue<X extends {value:unknown}> = X["value"]; export type Values<T extends readonly {value:unknown}[]> = {-readonly [K in keyof T]:ReadValue<T[K]>};'
+  const files = {'src/lib.ts':lib}
+  const src = 'import type {Values} from "./lib"; declare const a:Values<readonly {value:number}[]>; a.push(1); type Pair=Values<readonly [{value:number},{value:string}]>; const n:Pair[0]=1; const s:Pair[1]="x";'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('a.push(1)', 'a.push("bad")'), files)('check', 2)
+  project(t, src.replace('Pair[1]', 'Pair[0]'), files)('check', 1)
+  project(t, src, {'src/lib.ts':lib.replace('T[K]', 'T[J]')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('value:unknown','value:number')})('check', 2)
+})

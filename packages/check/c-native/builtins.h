@@ -72,7 +72,17 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
   if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY &&
       (is(key, "map") || is(key, "some") || is(key, "every")) && is(args->child->next, "=>")) {
     Token *param = args->child, *body = param->next->next;
-    if (param->kind != WORD || is(param, "this") || is(body, "{") || more(find(body, NULL, ","), NULL))
+    Token *stop = NULL;
+    if (is(body, "{")) {
+      Token *ret = body->child;
+      if (more(body->next, NULL) || !is(ret, "return") || ret->next->line != ret->line)
+        return decline(c);
+      stop = statement_end(ret, NULL);
+      if (!is(stop, ";") || more(stop->next, NULL))
+        return decline(c);
+      body = ret->next;
+    }
+    if (param->kind != WORD || is(param, "this") || more(find(body, stop, ","), stop))
       return decline(c);
     Context callback = *c;
     callback.scope = c->env;
@@ -83,15 +93,63 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     if (!arg)
       return decline(c);
     track_usage(&callback, arg, param, true);
-    Type result = expression(&callback, body, NULL);
+    Type result = expression(&callback, body, stop);
     if (!result)
       return decline(c);
     return is(key, "map") ? container(c, 0, result) : BOOLEAN;
   }
+  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && !is(args->child->next, "=>") &&
+      (is(key, "map") || is(key, "filter") || is(key, "some") || is(key, "every") || is(key, "find") ||
+       is(key, "findIndex") || is(key, "forEach"))) {
+    IR *ir = c->ir;
+    Type fn = expression(c, args->child, NULL);
+    if (!returns(ir, fn) || ir->constructor[fn] || ir->generic[fn] || ir->slots[fn] || ir->overload[fn] ||
+        ir->rest[fn] || ir->optional[fn] || ir->narrowed[fn] || ir->b[fn] > 3)
+      return decline(c);
+    Type slots[] = {ir->a[self], NUMBER_TYPE, self};
+    for (unsigned i = 0; i < ir->b[fn]; i++) {
+      Type expected = ir->elements[ir->a[fn] + i];
+      if ((i == 2 && !(ir->flags[expected] & PULSEC_FLAG_READONLY) && (ir->flags[self] & PULSEC_FLAG_READONLY)) ||
+          !assignable(ir, slots[i], expected))
+        return decline(c);
+    }
+    if (is(key, "findIndex"))
+      return NUMBER_TYPE;
+    if (is(key, "forEach"))
+      return VOID;
+    if (is(key, "map"))
+      return container(c, 0, returns(ir, fn));
+    if (is(key, "filter"))
+      return container(c, 0, slots[0]);
+    if (is(key, "find"))
+      return pair(c, slots[0], UNDEFINED, false);
+    return BOOLEAN;
+  }
   if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && is(key, "filter")) {
     Token *param = args->child, *body = param->next->next;
-    if (param->kind != WORD || !is(param->next, "=>") || is(body, "{") || more(find(body, NULL, ","), NULL))
+    if (param->kind != WORD || !is(param->next, "=>") || more(find(body, NULL, ","), NULL))
       return decline(c);
+    if (is(body, "{")) {
+      Token *ret = body->child, *stop = statement_end(ret, NULL);
+      if (more(body->next, NULL) || !is(ret, "return") || ret->next->line != ret->line ||
+          !is(stop, ";") || more(stop->next, NULL))
+        return decline(c);
+      Token *value = ret->next, *receiver = is(value, "!") ? value->next : value;
+      Token *method = receiver->next->next;
+      if (receiver->kind != WORD || !is(receiver->next, ".") || !is(method->next, "(") ||
+          method->next->next != stop || (!is(method, "every") && !is(method, "some") && !is(method, "has")))
+        return decline(c);
+      Context callback = *c;
+      callback.scope = c->env;
+      callback.in_function = true;
+      callback.async = callback.generator = false;
+      callback.context_object = callback.return_call = NULL;
+      Binding *arg = bind(&callback, param, c->ir->a[self], false, false);
+      track_usage(&callback, arg, param, true);
+      if (!arg || expression(&callback, value, stop) != BOOLEAN)
+        return decline(c);
+      return container(c, 0, c->ir->a[self]);
+    }
     /* General filter callbacks can infer a type predicate. Membership
        tests on a Set always yield a plain boolean. */
     Token *receiver = is(body, "!") ? body->next : body;
@@ -196,6 +254,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
   }
   if (self == STR || c->ir->literals[self]) {
     if (!c->project->lint) {
+      if (self == STR && is(key, "normalize") && (!n || (n == 1 && assignable(c->ir, v[0], pair(c, STR, UNDEFINED, false)))))
+        return STR;
       if (is(key, "substring") && (n == 1 || (n == 2 && v[1] == NUMBER_TYPE)) && v[0] == NUMBER_TYPE)
         return STR;
       if (is(key, "charAt") && n == 1 && v[0] == NUMBER_TYPE)
@@ -236,7 +296,7 @@ static Type object_builtin(Context *c, Token *name, Token **rest, Token *end) {
   Token *dot = member->next;
   *rest = dot;
   if (!more(dot, end) || !is(dot, "."))
-    return OBJECT;
+    return c->project->lint ? OBJECT : make(c, PULSEC_TK_NOMINAL, "Object.prototype", OBJECT_PROTOTYPE, PULSEC_INVALID_ID, 0);
   Token *fn = dot->next, *call = fn->next->next;
   if (!is(fn, "toString") || !is(fn->next, ".") || !is(call, "call") || !is(call->next, "("))
     return unmodeled(c);

@@ -421,6 +421,75 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   return decline(c);
 }
 
+static bool array_constraint(IR *ir, Type type, unsigned depth) {
+  if (!type || type >= ir->count || depth >= 32 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[type] == PULSEC_TK_UNION)
+    return array_constraint(ir, ir->elements[ir->a[type]], depth + 1) &&
+           array_constraint(ir, ir->elements[ir->a[type] + 1], depth + 1);
+  return array_type(ir, type);
+}
+
+/* Homomorphic -readonly mappings preserve tuple positions. Instantiate
+   the member alias in its own module, with just the indexed item as
+   the argument. Never widen an open tuple to its constraint array. */
+static Type map_elements(Context *c, Token *transform, Token *key, Type base, unsigned depth) {
+  IR *ir = c->ir;
+  if (!base || depth >= 32 || ++ir->visits > ir->visit_limit)
+    return decline(c);
+  if (ir->kinds[base] == PULSEC_TK_UNION) {
+    Type a = map_elements(c, transform, key, ir->elements[ir->a[base]], depth + 1);
+    Type b = map_elements(c, transform, key, ir->elements[ir->a[base] + 1], depth + 1);
+    return pair(c, a, b, false);
+  }
+  bool open = ir->kinds[base] == PULSEC_TK_TYPE_PARAM;
+  bool tuple = ir->kinds[base] == PULSEC_TK_TUPLE;
+  if (!(open ? array_constraint(ir, ir->b[base], 0) : array_type(ir, base)) || ir->rest[base])
+    return decline(c);
+  unsigned count = tuple ? ir->b[base] : 1;
+  Type items[64];
+  if (!count || count > 64)
+    return decline(c);
+  for (unsigned i = 0; i < count; i++) {
+    Type item = tuple ? ir->elements[ir->a[base] + i] : indexed_value(c, base, NUMBER_TYPE, 0);
+    Context arg = *c;
+    arg.scope = c->env;
+    if (!item || !bind(&arg, key, item, true, false))
+      return decline(c);
+    items[i] = named_type(&arg, c->origin, transform, key, key->next);
+    if (!items[i])
+      return decline(c);
+  }
+  if (open)
+    return make(c, PULSEC_TK_NOMINAL, "mapped array", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+  if (!tuple)
+    return container(c, 0, items[0]);
+  if (count > LIMIT - ir->ne)
+    return decline(c);
+  unsigned start = ir->ne;
+  memcpy(ir->elements + start, items, count * sizeof(Type));
+  ir->ne += count;
+  return make(c, PULSEC_TK_TUPLE, "tuple", start, count, count);
+}
+
+static Type mutable_projection(Context *c, Token *index) {
+  Token *key = index->child, *base = key->next->next->next;
+  Token *transform = index->next->next, *item = transform->next->next, *slot = item->next;
+  if (!local_parameter(c, key) || !is(key->next, "in") || !is(key->next->next, "keyof") ||
+      base->kind != WORD || more(base->next, NULL) || is(key, base->text) || !is(index->next, ":") ||
+      transform->kind != WORD || is(transform, key->text) || is(transform, base->text) ||
+      !is(transform->next, "<") || !is(item, base->text) || !is(slot, "[") ||
+      !is(slot->child, key->text) || more(slot->child->next, NULL) || !is(slot->next, ">"))
+    return decline(c);
+  Token *tail = slot->next->next;
+  if (more(tail, NULL) && (!is(tail, ";") || more(tail->next, NULL)))
+    return decline(c);
+  Binding *source = lookup(c, base->text, true);
+  if (!source || !source->type_param)
+    return decline(c);
+  return map_elements(c, transform, key, source->type, 0);
+}
+
 /* Projection identities are local to the fully bound pair of operand IDs. */
 static Type indexed_value(Context *c, Type base, Type key, unsigned depth) {
   IndexMemo **bucket = &c->ir->indices[(base * 31 + key) % 256];
@@ -436,6 +505,13 @@ static Type indexed_value(Context *c, Type base, Type key, unsigned depth) {
   return result;
 }
 
+static Type deferred_conditional(Context *c) {
+  Type id = make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
+  if (id)
+    c->ir->deferred[id] = true;
+  return id;
+}
+
 static Type filter_members(Context *c, Type base, Type filter, bool keep, unsigned depth) {
   IR *ir = c->ir;
   if (!base || !filter || depth >= 64 || ++ir->visits > ir->visit_limit)
@@ -445,6 +521,8 @@ static Type filter_members(Context *c, Type base, Type filter, bool keep, unsign
     Type b = filter_members(c, ir->elements[ir->a[base] + 1], filter, keep, depth + 1);
     return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
   }
+  if (ir->deferred[base] || ir->deferred[filter])
+    return deferred_conditional(c);
   if (base == ANY || base == UNKNOWN || ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->kinds[filter] == PULSEC_TK_TYPE_PARAM)
     return decline(c);
   return assignable(ir, base, filter) == keep ? base : NEVER;
@@ -792,6 +870,93 @@ static bool object_guard(IR *ir, Type type, unsigned depth) {
   return ir->kinds[type] == PULSEC_TK_RECORD || ir->kinds[type] == PULSEC_TK_ARRAY;
 }
 
+/* A constant left operand tests the entire right side. An open slot
+   must be replayed after substitution, even if its constraint is known. */
+static Type nullish_conditional(Context *c, Token *name, Token *end) {
+  Token *bound = name->next->next;
+  Token *question = type_delimiter(bound, end, "?");
+  Binding *slot = lookup(c, bound->text, true);
+  if (!slot || !slot->type_param || !more(question, end) || question != bound->next)
+    return decline(c);
+  Token *colon = type_delimiter(question->next, end, ":");
+  if (!more(colon, end) || more(type_delimiter(question->next, colon, "?"), colon))
+    return decline(c);
+  Type test = annotation(c, bound, question);
+  IR *ir = c->ir;
+  if (!test)
+    return decline(c);
+  if (ir->kinds[test] == PULSEC_TK_TYPE_PARAM || ir->projected_bound[test] || ir->deferred[test]) {
+    if (!annotation(c, question->next, colon) || !annotation(c, colon->next, end))
+      return decline(c);
+    return deferred_conditional(c);
+  }
+  Type subject = is(name, "undefined") ? UNDEFINED : NULL_TYPE;
+  if (test == UNKNOWN || test == ANY || assignable(ir, subject, test))
+    return annotation(c, question->next, colon);
+  if (primitive_set(ir, test, 0) || ir->kinds[test] == PULSEC_TK_LITERAL ||
+      ir->kinds[test] == PULSEC_TK_FUNCTION || ir->kinds[test] == PULSEC_TK_RECORD ||
+      ir->kinds[test] == PULSEC_TK_ARRAY || ir->kinds[test] == PULSEC_TK_TUPLE)
+    return annotation(c, colon->next, end);
+  return decline(c);
+}
+
+/* Validate a local alias pattern with fresh formal slots. The inner
+   callable guard makes ReturnType legal only in its true arm. No
+   concrete match is inferred from the alias's structural expansion. */
+static Type inferred_callable(Context *c, Token *name, Token *pattern, Token *question, Token *end) {
+  IR *ir = c->ir;
+  Token *decl = type_declaration(c->origin, pattern);
+  if (!is(decl, "type") || !is(decl->next->next, "<") || !more(question, end) || is(pattern, name->text))
+    return decline(c);
+  Token *start = decl->next->next->next, *stop = type_delimiter(start, NULL, ">");
+  unsigned count = param_count(start, stop);
+  if (!count || count > 32 || !is(stop, ">") || !is(stop->next, "="))
+    return decline(c);
+  Type ids[32] = {0};
+  Context formal = *c, local = *c;
+  formal.scope = formal.env = NULL;
+  local.scope = local.env;
+  if (!bind_types(&formal, start, stop, (TypeParamEnv){ids, count}, true, 0))
+    return decline(c);
+  Token *arg = pattern->next->next, *close = type_delimiter(arg, question, ">");
+  if (!is(close, ">") || close->next != question)
+    return decline(c);
+  for (unsigned i = 0; i < count; i++) {
+    Token *comma = type_delimiter(arg, close, ","), *key = arg->next;
+    if (!is(arg, "infer") || !local_parameter(c, key) || is(key, name->text) || is(key, pattern->text))
+      return decline(c);
+    if (key->next != comma) {
+      if (!is(key->next, "extends"))
+        return decline(c);
+      Type bound = annotation(c, key->next->next, comma);
+      if (!bound || !satisfies_bound(ir, bound, ir->b[ids[i]]))
+        return decline(c);
+      ir->b[ids[i]] = bound;
+    }
+    Binding *slot = bind(&local, key, ids[i], true, false);
+    if (!slot)
+      return decline(c);
+    slot->type_param = true;
+    arg = comma == close ? close : comma->next;
+  }
+  if (arg != close || !annotation(&formal, stop->next->next, statement_end(decl, NULL)))
+    return decline(c);
+  Token *inner = question->next;
+  if (!is(inner, name->text) || !is(inner->next, "extends") || !is(inner->next->next, "("))
+    return decline(c);
+  Token *params = inner->next->next, *split = type_delimiter(params, end, "?");
+  if (!is(params->next, "=>") || !more(split, end) || !returns(ir, annotation(&local, params, split)))
+    return decline(c);
+  Token *at = split->next;
+  if (!builtin_name(&local, at, "Awaited") || !take_token(&at, "Awaited") || !take_token(&at, "<") ||
+      !builtin_name(&local, at, "ReturnType") || !take_token(&at, "ReturnType") || !take_token(&at, "<") ||
+      !take_token(&at, name->text) || !take_token(&at, ">") || !take_token(&at, ">") ||
+      !take_token(&at, ":") || !take_token(&at, name->text) || !take_token(&at, ":") ||
+      !take_token(&at, "never") || more(at, end))
+    return decline(c);
+  return deferred_conditional(c);
+}
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
@@ -812,6 +977,9 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
     return decline(c);
   slot->type_param = true;
   Token *bound = name->next->next, *question = type_delimiter(bound, end, "?");
+  if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM && is(bound->next, "<") &&
+      is(bound->next->next, "infer") && !is(bound, "ReadonlyArray"))
+    return inferred_callable(&local, name, bound, question, end);
   Token *colon = type_delimiter(question->next, end, ":");
   if (!more(question, end) || !more(colon, end) || more(type_delimiter(question->next, colon, "?"), colon))
     return decline(c);
@@ -838,7 +1006,7 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
     Type no = annotation(&local, colon->next, end);
     if (!yes || !no)
       return decline(c);
-    return make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+    return deferred_conditional(c);
   }
   if ((input == UNKNOWN || input == UNDEFINED || input == NULL_TYPE) && object_guard(ir, test, 0))
     return annotation(&local, colon->next, end);
@@ -1139,7 +1307,7 @@ static Type mapped_record(Context *c, Token *name, Type base, Type keys, unsigne
     Mapping *m = NEW(c->scratch, Mapping);
     *m = (Mapping){name->text, base, keys, value, *bucket};
     *bucket = m;
-    if (is(name, "Record") && ir->kinds[keys] == PULSEC_TK_TYPE_PARAM)
+    if (is(name, "Record") && (ir->kinds[keys] == PULSEC_TK_TYPE_PARAM || ir->kinds[keys] == PULSEC_TK_UNION))
       ir->open_records[value] = m;
   }
   return value;

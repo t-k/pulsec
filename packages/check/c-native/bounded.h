@@ -536,7 +536,8 @@ typedef struct FactoryBound {
 
 static bool field_override(Context *c, Type value, Type target) {
   IR *ir = c->ir;
-  if (assignable(ir, value, target))
+  Type upper = ir->projected_bound[value];
+  if (assignable(ir, value, target) || (upper && upper != ANY && assignable(ir, upper, target)))
     return true;
   if (!returns(ir, target) || !ir->rest[target] || ir->b[target] != 1 || ir->constructor[target] ||
       ir->generic[target] || ir->narrowed[target])
@@ -544,6 +545,12 @@ static bool field_override(Context *c, Type value, Type target) {
   Type args = ir->elements[ir->a[target]];
   if (ir->kinds[args] != PULSEC_TK_ARRAY || ir->a[args] != ANY || !value)
     return false;
+  if (ir->kinds[value] == PULSEC_TK_UNION) {
+    Type a = ir->elements[ir->a[value]], b = ir->elements[ir->a[value] + 1];
+    if (ir->kinds[a] == PULSEC_TK_UNION || ir->kinds[b] == PULSEC_TK_UNION)
+      return false;
+    return field_override(c, a, target) && field_override(c, b, target);
+  }
   FactoryBound *edge = NEW(c->scratch, FactoryBound);
   *edge = (FactoryBound){value, returns(ir, target), ir->factory_bounds};
   ir->factory_bounds = edge;

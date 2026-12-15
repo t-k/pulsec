@@ -576,3 +576,27 @@ Extend the existing nested record test to arrays of arrays, mutable and readonly
 
 ## Nested foreign instantiation
 Re-evaluate a mapped alias referenced through a foreign interface, preserving the owner's alias grammar and substituting the caller's type. A projected or open argument has no known members until instantiated. Verify that a nested bad index is rejected.
+
+## Nullish conditionals, mapped fields and library signatures
+The unary predicate cases do not cover a required second argument. Check all arguments and the first subject, reject an incompatible predicate and a boolean substitute. Distinguish null from undefined, open from closed bounds, and union membership from distribution. Check both branches at declaration time, reject missing types and compare wrong selected results against TS2322. For PropertyKey dictionaries check symbol and string reads, shadowing and invalid keys. For optional indexed copies preserve readonly fields and reject unrelated indices. Check imported const fields against wrong reads and writes. Validate each fixture in both modes with and without a probe and compare release and sanitizer builds.
+
+## Callback slots, library names and branch initialization
+For named array callbacks verify item, index, array mutability, arity and result independently. Check optional numeric parameters after an unconditional first assignment in the nullish arm. Reject a conditional assignment, wrong type and a shadowed builtin. Check Intl locale parameters, Object.prototype queries and string normalization with wrong arguments.
+
+## Open inference and projected bounds
+Validate an alias pattern in the declaring module, including the infer constraint, nested function test, utilities and both negative branches. Reject missing bounds, unknown parameters, shadowed helpers and unsupported concrete inference. Check that inherited projections use their upper bound only in the covariant direction. Exercise array construction by length, callback result types and a mutable assertion on a readonly array with the same element.
+
+## Quoted member calls, overloads and callback blocks
+Check arguments and return types on quoted member calls, including missing fields. Allow only a single same-line return statement in a block callback, reject unreachable extra statements and invalid nested arguments. Compare every rest tuple item against the implementation array element and retain readonly restrictions.
+
+## Closed nullish branches and literal tuples
+Validate inactive branches on the open declaration and evaluate the selected arm on closed substitutions. A deferred conditional cannot serve as evidence of disjointness for Extract. Check readonly string tuples across module boundaries and reject invalid members, mutations and missing names.
+
+## Factory references and generic overload implementations
+Check both sides of a union of readonly factory references against the recursive parent contract. Test a type-only import, a bad return in the foreign factory and a missing export. For implementation signatures test an unconstrained callback slot with unknown and a concrete incompatible input. Keep public call inference independent from the implementation check.
+
+## Shadowing in nullish initialization
+The reference rejects a first write from a name shadowed by a later block declaration. Keep that block unsupported. Compare a plain boolean function against the predicate target and verify that type-only imports cannot be invoked or used as aliases.
+
+## Mutable homomorphic array projections
+For a mapped array applying a unary alias to each indexed member, validate the bound in the declaration and replay the original projection with concrete indices. Cover readonly arrays, heterogeneous tuples and both correct and incorrect keys. Reject wrong item constraints and wrong writes.

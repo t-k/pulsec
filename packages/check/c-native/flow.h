@@ -101,13 +101,15 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
   Context local = *c;
   local.origin = slots->owner;
   local.scope = local.env = slots->env;
+  bool unconstrained = false;
   for (Token *p = slots->start; more(p, slots->stop);) {
     Token *comma = type_delimiter(p, slots->stop, ",");
     if (is(p, "const"))
       p = p->next;
-    if (!is(p->next, "extends") || more(type_delimiter(p, comma, "="), comma))
+    if ((p->next != comma && !is(p->next, "extends")) || more(type_delimiter(p, comma, "="), comma))
       return false;
-    Type upper = annotation(&local, p->next->next, comma);
+    unconstrained |= p->next == comma;
+    Type upper = p->next == comma ? UNKNOWN : annotation(&local, p->next->next, comma);
     if (!upper || upper == ANY || upper == NEVER || !bind(&local, p, upper, true, false))
       return false;
     local.env->type_param = true;
@@ -115,7 +117,18 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
   }
   Token *params = slots->stop->next;
   Type concrete = function(&local, params, params->next->next, slots->result_end, false, true);
-  return concrete && compatible_signature(ir, concrete, impl);
+  if (!concrete || !compatible_signature(ir, concrete, impl))
+    return false;
+  /* A callback accepting unknown can be passed to a narrower callback
+     slot. Require the reverse check too before exposing this overload. */
+  if (unconstrained) {
+    for (unsigned i = 0; i < ir->b[concrete]; i++) {
+      Type arg = ir->elements[ir->a[concrete] + i];
+      if (returns(ir, arg) && !assignable(ir, ir->elements[ir->a[impl] + i], arg))
+        return false;
+    }
+  }
+  return true;
 }
 
 /* Restrict inheritance to previously checked, local instance records with
