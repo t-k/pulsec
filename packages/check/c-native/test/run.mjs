@@ -4302,6 +4302,7 @@ test('lint review F1: regex and JSX after prefix keywords and if/while headers',
   project(t, "void /'/; Promise.reject(1); const ok = /'/;")('lint', 1, '--rule', 'no-floating-promises')
   project(t, "void /'/; debugger; const ok = /'/;")('lint', 1, '--rule', 'no-debugger')
   project(t, "if (true) /'/; debugger; const ok = /'/;")('lint', 1, '--rule', 'no-debugger')
+  project(t, 'const of = 8; const half = of / 2; debugger;')('lint', 1, '--rule', 'no-debugger')
   project(t, '', {'src/a.tsx': 'async function f() { await <div>x</div>; debugger; const b = 1 / 2; return b; }'}, {compilerOptions: {strict: true, target: 'ES2022', types: [], jsx: 'react'}, include: ['src/**/*.tsx']})('lint', 1, '--rule', 'no-debugger')
 })
 
@@ -4316,9 +4317,9 @@ test('lint review F3: switch case ternary colon does not swallow the arm stateme
   project(t, 'declare const c: boolean; switch (0) { case c ? 1 : void 0: debugger; }')('lint', 1, '--rule', 'no-debugger')
 })
 
-test('lint review F4: structural thenable with nullable or any callback is flagged', t => {
+test('lint review F4: structural thenable with nullable callback matches reference', t => {
   project(t, 'function getLike(): { then(cb: ((v: number) => void) | null): void } { return { then: () => {} }; } getLike();')('lint', 1, '--rule', 'no-floating-promises')
-  project(t, 'function getAnyLike(): { then(cb: any): void } { return { then: () => {} }; } getAnyLike();')('lint', 1, '--rule', 'no-floating-promises')
+  project(t, 'function getAnyLike(): { then(cb: any): void } { return { then: () => {} }; } getAnyLike();')('lint', 0, '--rule', 'no-floating-promises')
 })
 
 test('lint review F5: optional-chained .catch/.then handles floating promises', t => {
@@ -4327,14 +4328,15 @@ test('lint review F5: optional-chained .catch/.then handles floating promises', 
   project(t, 'declare const p: Promise<void> | undefined;\np?.then(() => {});')('lint', 1, '--rule', 'no-floating-promises')
 })
 
-test('lint review F6: union-typed and any rejection handlers satisfy .catch/.then', t => {
+test('lint review F6: union-typed rejection handlers satisfy .catch/.then while any matches reference', t => {
   project(t, 'const onErr: (() => void) | ((e: unknown) => void) = () => {};\nPromise.reject(1).catch(onErr);')('lint', 0, '--rule', 'no-floating-promises')
-  project(t, 'declare const onErr: any;\nPromise.reject(1).catch(onErr);')('lint', 0, '--rule', 'no-floating-promises')
+  project(t, 'declare const onErr: any;\nPromise.reject(1).catch(onErr);')('lint', 1, '--rule', 'no-floating-promises')
   project(t, 'const maybeErr: (() => void) | undefined = undefined;\nPromise.reject(1).catch(maybeErr);')('lint', 1, '--rule', 'no-floating-promises')
 })
 
 test('lint review F7: shadowed Promise and fetch declared later in file do not false-positive', t => {
   project(t, 'function syncWrap(): Promise<number> { return { value: 1 }; } syncWrap(); interface Promise<T> { value: T }')('lint', 0, '--rule', 'no-floating-promises')
+  project(t, 'export {}; type Promise<T> = { value: T }; new Promise(() => {});')('lint', 1, '--rule', 'no-floating-promises')
   project(t, 'function run() { return fetch(); } const fetch = () => 1; run();')('lint', 2, '--rule', 'no-floating-promises')
 })
 
@@ -4346,6 +4348,9 @@ test('lint review F8: function parameter defaults and destructured defaults are 
 
 test('lint review F9: comma expression after assignment still flags trailing floating promise', t => {
   project(t, 'let x = 0; x = 1, Promise.reject(1);')('lint', 1, '--rule', 'no-floating-promises')
+  const { reports } = project(t, 'let x: boolean = false; x = 1 < 2, Promise.reject(1);')('lint', 2, '--rule', 'no-floating-promises', '--json')
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].ruleId, 'no-floating-promises')
 })
 
 test('lint review F10: labeled do and while loops are walked under no-debugger', t => {

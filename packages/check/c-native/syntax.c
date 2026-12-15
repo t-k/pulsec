@@ -111,7 +111,7 @@ static bool regex_position(Token *prev, Token *prev2) {
     return true;
   const char *s = prev->text;
   if (eq(s, "return") || eq(s, "throw") || eq(s, "case") || eq(s, "void") || eq(s, "typeof") ||
-      eq(s, "delete") || eq(s, "await") || eq(s, "yield") || eq(s, "in") || eq(s, "of") ||
+      eq(s, "delete") || eq(s, "await") || eq(s, "yield") || eq(s, "in") ||
       eq(s, "instanceof") || eq(s, "new") || eq(s, "else") || eq(s, "do") || eq(s, "export") ||
       eq(s, "default"))
     return true;

@@ -308,7 +308,7 @@ enum { COMPUTED = 1, THENABLE = 2, COLLECTION = 4, UNKNOWN_THEN = 8, UNKNOWN_ITE
 static bool maybe_callable_param(IR *ir, Type id, unsigned depth) {
   if (!id || depth > 16)
     return false;
-  if (id == ANY || returns(ir, id))
+  if (returns(ir, id))
     return true;
   if (ir->kinds[id] != PULSEC_TK_UNION || !ir->b[id])
     return false;
@@ -327,7 +327,7 @@ static bool maybe_callable_param(IR *ir, Type id, unsigned depth) {
 static bool all_callable_handler(IR *ir, Type id, unsigned depth) {
   if (!id || depth > 16)
     return false;
-  if (id == ANY || returns(ir, id))
+  if (returns(ir, id))
     return true;
   if (ir->kinds[id] != PULSEC_TK_UNION || !ir->b[id])
     return false;
@@ -3008,7 +3008,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return container(c, 0, annotation(c, args->next, close));
     }
     if (is(args, "<") && (is(name, "Map") || is(name, "Set") ||
-        (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name) && !type_owner(c->origin, name)) ||
+        (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name)) ||
         (c->project->lint && (is(name, "WeakMap") || is(name, "WeakSet"))))) {
       args = find(args, end, "(");
       if (!is(args, "("))
@@ -3024,7 +3024,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     if (!is(args, "("))
       return unmodeled(c);
     *rest = args->next;
-    if (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name) && !type_owner(c->origin, name)) {
+    if (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name)) {
       unmodeled(c);
       return container(c, PROMISE, UNKNOWN);
     }
@@ -4747,9 +4747,17 @@ static bool floating(Context *c, Token *t, Token *end) {
   inner.depth++;
   if (is(t, "(") && !more(t->next, end))
     return floating(&inner, t->child, NULL);
-  Token *comma = type_delimiter(t, end, ",");
-  if (more(comma, end) && is(comma, ","))
-    return floating(&inner, t, comma) || floating(&inner, comma->next, end);
+  for (Token *op = t; more(op, end); op = op->next) {
+    if (is(op, "<")) {
+      Token *close = type_delimiter(op->next, end, ">");
+      if (more(close, end) && is(close, ">") && is(close->next, "(")) {
+        op = close;
+        continue;
+      }
+    }
+    if (is(op, ","))
+      return floating(&inner, t, op) || floating(&inner, op->next, end);
+  }
   for (Token *op = t; more(op, end); op = op->next) {
     if (assignment_operator(op))
       return false;

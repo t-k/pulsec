@@ -90,10 +90,13 @@ static void report(FILE *out, bool json, const char *file, const Report *r) {
     fprintf(out, "%s %s\n", r->rule ? r->rule : "", r->message);
   }
 }
+#ifndef PULSEC_CACHE_VERSION
+#define PULSEC_CACHE_VERSION "pulsec-c-cache-2"
+#endif
 static void compute_cache_key(const Project *p, uint8_t key[32]) {
   PulsecSha256 ctx;
   pulsec_sha256_init(&ctx);
-  pulsec_sha256_str(&ctx, "pulsec-c-cache-1");
+  pulsec_sha256_str(&ctx, PULSEC_CACHE_VERSION);
   uint64_t flags =
       ((uint64_t)p->lint << 0) | ((uint64_t)p->debugger << 1) | ((uint64_t)p->floating << 2) |
       ((uint64_t)p->json << 3) | ((uint64_t)p->unsupported_config << 4) | ((uint64_t)p->skip_lib_check << 5) |
