@@ -182,6 +182,27 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     }
     return substitute(g, t.base, args[0], pending, depth + 1);
   }
+  if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "mapped projection") && t.aliasCount == 2) {
+    TypeId owner = substitute(g, t.default_type, mapper, pending, depth + 1);
+    V2Type tuple = g->types[owner], ref = g->types[t.aliasTypeArguments[1]];
+    V2Type alias = g->types[ref.parameter], body = g->types[alias.base];
+    if (tuple.kind != TYPE_TUPLE || tuple.optional_count || !body.conditional ||
+        body.aliasTypeArguments[0] != alias.parameter || body.aliasTypeArguments[3] != TYPE_NEVER)
+      return TYPE_POISON;
+    V2Type pattern = g->types[body.aliasTypeArguments[1]];
+    if (pattern.kind != TYPE_COLLECTION || pattern.count != 2 || pattern.members[1] != TYPE_ANY ||
+        !g->types[pattern.members[0]].inferred || body.aliasTypeArguments[2] != pattern.members[0])
+      return TYPE_POISON;
+    TypeId *items = alloc_zero(g->arena, tuple.count * sizeof *items);
+    for (uint32_t k = 0; k < tuple.count; k++) {
+      V2Type input = g->types[tuple.members[k]];
+      if (input.kind != TYPE_COLLECTION || input.count != 2 || !eq(pattern.literal, input.literal))
+        return TYPE_POISON;
+      items[k] = input.members[0];
+    }
+    tuple.members = items;
+    return v2_type(g, tuple);
+  }
   if (t.kind == TYPE_DEFERRED && t.conditional) {
     TypeId *args = t.aliasTypeArguments;
     /* Distribute a naked type parameter over records and infer the value
@@ -290,6 +311,14 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
         return fn->predicate ? fn->predicate : TYPE_NEVER;
     }
   }
+  if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "variadic tuple") && t.aliasCount == 1) {
+    TypeId arg = substitute(g, t.aliasTypeArguments[0], mapper, pending, depth + 1);
+    if (g->types[arg].kind != TYPE_PARAMETER || g->types[arg].base != g->types[t.aliasTypeArguments[0]].base)
+      return TYPE_POISON;
+    t.aliasTypeArguments = NEW(g->arena, TypeId);
+    t.aliasTypeArguments[0] = arg;
+    return v2_type(g, t);
+  }
   if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "InstanceType") && t.aliasCount == 1) {
     TypeId arg = substitute(g, t.aliasTypeArguments[0], mapper, pending, depth + 1);
     if (g->types[arg].kind == TYPE_CLASS && g->types[arg].signature)
@@ -301,7 +330,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     return v2_type(g, t);
   }
   if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
-      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
+      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "FlatArray") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
@@ -309,6 +338,16 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
         return TYPE_POISON;
       if (t.intersection && args[j] == TYPE_ANY)
         return TYPE_ANY;
+    }
+    if (t.literal && eq(t.literal, "FlatArray") && t.aliasCount == 2 && g->types[args[0]].kind == TYPE_ARRAY) {
+      TypeId element = g->types[args[0]].base;
+      V2Type levels = g->types[args[1]];
+      if (levels.kind == TYPE_LITERAL && levels.base == TYPE_NUMBER && levels.literal) {
+        if (eq(levels.literal, "0"))
+          return element;
+        if (eq(levels.literal, "1") && g->types[element].kind == TYPE_ARRAY)
+          return g->types[element].base;
+      }
     }
     if (t.aliasCount && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
       return source;

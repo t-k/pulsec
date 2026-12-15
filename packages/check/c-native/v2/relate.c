@@ -16,6 +16,28 @@ static Relation incomplete(bool *unknown) {
   return REL_MAYBE;
 }
 
+static bool same_literal_set(TypeGraph *g, TypeId left, TypeId right) {
+  if (left == right)
+    return true;
+  V2Type x = g->types[left], y = g->types[right];
+  if (x.kind != TYPE_UNION || y.kind != TYPE_UNION || x.count != y.count)
+    return false;
+  for (uint32_t k = 0; k < x.count; k++) {
+    if (x.display[k] == y.display[k])
+      continue;
+    V2Type a = g->types[x.display[k]], b = g->types[y.display[k]];
+    if (a.kind != TYPE_LITERAL || b.kind != TYPE_LITERAL || a.base != b.base ||
+        !a.literal || !b.literal || !eq(a.literal, b.literal))
+      return false;
+  }
+  return true;
+}
+
+static bool same_projection(const V2Type *source, const V2Type *target) {
+  return target->kind == TYPE_INDEXED && source->base == target->base && source->parameter == target->parameter &&
+      (!target->excluded || source->excluded == target->excluded);
+}
+
 static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
   if (depth >= 128 || from == TYPE_POISON || to == TYPE_POISON || from >= g->count || to >= g->count)
     return incomplete(unknown);
@@ -38,8 +60,36 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     g->comparison_overflow = true;
     return incomplete(unknown);
   }
-  /* A parameter satisfies its whole constraint even when it satisfies
-     no individual arm of that constraint for all substitutions. */
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "mapped projection") && eq(b->literal, "mapped projection") &&
+      a->default_type == b->default_type && a->aliasCount == 2 && b->aliasCount == 2 &&
+      g->types[a->aliasTypeArguments[1]].parameter == g->types[b->aliasTypeArguments[1]].parameter)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter && b->parameter &&
+      a->aliasCount == 1 && b->aliasCount == 1 && a->aliasTypeArguments[0] == b->aliasTypeArguments[0] &&
+      a->parameter != b->parameter) {
+    V2Type x = g->types[a->parameter], y = g->types[b->parameter];
+    V2Type left = g->types[x.base], right = g->types[y.base];
+    if (x.kind == TYPE_ALIAS && y.kind == TYPE_ALIAS && left.kind == TYPE_DEFERRED && right.kind == TYPE_DEFERRED &&
+        left.literal && right.literal && eq(left.literal, "Exclude") && eq(right.literal, "Exclude") &&
+        left.aliasCount == 2 && right.aliasCount == 2 && left.aliasTypeArguments[0] == x.parameter &&
+        right.aliasTypeArguments[0] == y.parameter && same_literal_set(g, left.aliasTypeArguments[1], right.aliasTypeArguments[1]))
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "FlatArray") && eq(b->literal, "FlatArray") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      a->aliasTypeArguments[1] == b->aliasTypeArguments[1]) {
+    V2Type x = g->types[a->aliasTypeArguments[0]], y = g->types[b->aliasTypeArguments[0]];
+    if (x.kind == TYPE_ARRAY && y.kind == TYPE_ARRAY && x.base == y.base)
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_DEFERRED && a->base == TYPE_STRING && to == TYPE_STRING)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      (eq(a->literal, "Pick") || eq(a->literal, "Partial") || eq(a->literal, "Required")) &&
+      eq(a->literal, b->literal) && a->aliasCount && a->aliasCount == b->aliasCount &&
+      !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+    return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->base == TYPE_STRING &&
       b->base == TYPE_STRING && a->literal && b->literal && eq(a->literal, b->literal) &&
       a->aliasCount == b->aliasCount && !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
@@ -86,11 +136,20 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return incomplete(unknown);
     return REL_TRUE;
   }
+  /* A parameter satisfies its whole constraint even when it satisfies
+     no individual arm of that constraint for all substitutions. */
   if (a->kind == TYPE_PARAMETER && a->base == to)
     return REL_TRUE;
-  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base &&
-      a->parameter == b->parameter && (!b->excluded || a->excluded == b->excluded))
+  if (a->kind == TYPE_INDEXED && same_projection(a, b))
     return REL_TRUE;
+  /* Preserve the exact projection before falling back to its constraint. */
+  if (a->kind == TYPE_INDEXED && a->default_type && b->kind == TYPE_UNION) {
+    for (uint32_t k = 0; k < b->count; k++) {
+      const V2Type *arm = &g->types[b->members[k]];
+      if (same_projection(a, arm))
+        return REL_TRUE;
+    }
+  }
   if (a->kind == TYPE_INDEXED && a->default_type)
     return relate(g, a->default_type, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_UNION || b->kind == TYPE_UNION) {
@@ -124,6 +183,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return to == TYPE_STRING ? REL_TRUE : REL_FALSE;
   if (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY && a->readonly && !b->readonly)
     return REL_FALSE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->aliasCount == 1 && b->aliasCount == 1 &&
+      a->aliasTypeArguments[0] == b->aliasTypeArguments[0]) {
+    if (a->literal && b->literal && eq(a->literal, "variadic tuple") && eq(b->literal, "variadic tuple") &&
+        (!a->readonly || b->readonly))
+      return REL_TRUE;
+    V2Type left = g->types[g->types[a->parameter].base], right = g->types[g->types[b->parameter].base];
+    if (left.literal && right.literal && eq(left.literal, "mapped array") && eq(right.literal, "mapped array"))
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter &&
       a->parameter == b->parameter && a->aliasCount == b->aliasCount &&
       a->aliasCount) {
@@ -173,8 +241,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return relate(g, a->base, b->members[0], &current, depth + 1, unknown);
   if (a->kind == TYPE_RECORD && g->types[a->base].kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION)
     return relate(g, a->base, to, &current, depth + 1, unknown);
+  if (a->array_interface && b->kind == TYPE_ARRAY)
+    return relate(g, a->number_index, b->base, &current, depth + 1, unknown);
+  if (a->kind == TYPE_ARRAY && b->array_interface && !a->readonly)
+    return relate(g, a->base, b->number_index, &current, depth + 1, unknown);
+  if (a->kind == TYPE_ARRAY && b->kind == TYPE_RECORD && b->number_index && !b->base &&
+      !b->signature && !b->construct && b->readonly && b->properties && !b->properties->next &&
+      !b->properties->owner && eq(b->properties->name, "length") && b->properties->type == TYPE_NUMBER)
+    return relate(g, a->base, b->number_index, &current, depth + 1, unknown) == REL_TRUE ? REL_TRUE : incomplete(unknown);
   if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
-    if (a->count != b->count || (a->readonly && !b->readonly) || !eq(a->literal, b->literal))
+    bool iterable = eq(b->literal, "Iterable") && (eq(a->literal, "IterableIterator") || eq(a->literal, "IteratorObject"));
+    if (a->count != b->count || (a->readonly && !b->readonly) || (!iterable && !eq(a->literal, b->literal)))
       return incomplete(unknown);
     for (uint32_t i = 0; i < a->count; i++)
       if (relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE)
@@ -250,12 +327,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     Signature *x = a->signature, *y = b->signature;
     if (x == y)
       return REL_TRUE;
-    if (x->generic || y->generic || x->rest != y->rest || (x->rest && x->count != y->count) || x->parameter || y->parameter || x->overload || y->overload ||
-        x->required > y->required || !x->result || !y->result)
+    /* A rest parameter accepts any number of fixed arguments of its element type. */
+    bool variadic_source = x->rest && !y->rest && x->count == 1 && g->types[x->parameters[0]].kind == TYPE_ARRAY;
+    bool variable = !x->rest && y->rest && y->count && g->types[y->parameters[y->count - 1]].kind == TYPE_ARRAY;
+    if (x->generic || y->generic || (!variable && !variadic_source && x->rest != y->rest) || (x->rest && y->rest && x->count != y->count) || x->parameter || y->parameter || x->overload || y->overload ||
+        (!variable && x->required > y->required) || !x->result || !y->result)
       return incomplete(unknown);
     Relation result = REL_TRUE;
-    for (uint32_t i = 0; i < x->count && i < y->count; i++) {
-      Relation r = relate(g, y->parameters[i], x->parameters[i], &current, depth + 1, unknown);
+    for (uint32_t i = 0; (variadic_source || i < x->count) && (variable || i < y->count); i++) {
+      TypeId argument = variable && i >= y->count - 1 ? g->types[y->parameters[y->count - 1]].base : y->parameters[i];
+      TypeId parameter = variadic_source ? g->types[x->parameters[0]].base : x->parameters[i];
+      Relation r = relate(g, argument, parameter, &current, depth + 1, unknown);
       if (r == REL_FALSE)
         return r;
       if (r == REL_MAYBE)

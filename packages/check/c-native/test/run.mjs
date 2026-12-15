@@ -6604,8 +6604,9 @@ test('v2 narrows both arms of a typeof guard', t => {
 })
 
 test('v2 refuses an unhandled operator in a nested initializer', t => {
-  const run = project(t, 'export const x = 1 + (2 ^ 3);')
-  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  const source = 'export const x = 1 + (2 ^ 3);'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('2 ^', '2n ^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
 
 test('v2 checks finite numeric template suffixes and overloads', t => {
@@ -6697,7 +6698,8 @@ test('v2 keeps poison inside async and contextual initializers', t => {
   for (const source of ['async function f(): Promise<number> { return await (1 ** 2); }',
     'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];']) {
     assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
-    assert.equal(project(t, source.replace('**', '^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+    assert.equal(project(t, source.replace('**', '^'))('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    assert.equal(project(t, source.replace('1 **', '1n ^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
   }
 })
 
@@ -7596,4 +7598,277 @@ test('v2 checks array length writes and iterates arrays mixed with iterables', t
   for (const item of items) output.push(item);
 }`)
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+test('v2 keeps bigint arithmetic separate from number arithmetic', t => {
+  const source = 'function step(x: bigint): bigint { let y = 0n; y += x * BigInt(2); return y > 0n ? y / 2n : -1n; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('2n', '2'))('check', 2, '--v2')
+  project(t, source, {}, { compilerOptions: { strict: true, target: 'ES2019', types: [] } })('check', 2, '--v2')
+})
+test('v2 checks typed array construction and ambient values', t => {
+  const source = 'export {}; declare let size: number; function make<T>(x: T): T[] { const a = new Array<T>(size); a[0] = x; return a; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('size: number', 'size: boolean'))('check', 2, '--v2')
+})
+test('v2 checks array callbacks and bigint defaults in the function body', t => {
+  const source = 'function sort(xs: readonly bigint[], step = 1n): bigint[] { return xs.slice().sort((a,b) => a < b * step ? -1 : 1); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('b * step', 'b * 1'))('check', 2, '--v2')
+})
+test('v2 supports ambient global queries and binary object guards', t => {
+  const source = 'export {}; declare let root: typeof globalThis; const alias: typeof globalThis = root || globalThis; function view(x: unknown) { return ArrayBuffer.isView(x) && !(x instanceof DataView); }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 checks array callbacks through generic wrappers', t => {
+  const src = 'function map<T>(xs: readonly T[], f: (v: T) => unknown): T[] { return xs.slice(); } function wrap<U>(xs: U[], f: (v: U) => unknown): U[] { return map(xs, f); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('(v: U)', '(v: string)'))('check', 2, '--v2')
+})
+test('v2 supports ambient DOM constructor aliases and typeof switch arms', t => {
+  const src = 'const C: typeof globalThis.DOMException = globalThis.DOMException; class E extends C { constructor() { super("error"); } } function size(x: unknown): number { switch (typeof x) { case "string": return x.length; case "number": return x; default: return 0; } }'
+  project(t, src)('check', 0, '--v2')
+})
+test('v2 checks nested empty arrays and map entries', t => {
+  const source = 'function rows(xs: string[], end = xs.length): string[][] { const m = new Map<string, number>([["n", end]]); return [[]]; }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 checks string and numeric library methods', t => {
+  const source = 'function format(x: string): string { return Array.from(x.trimStart()).reverse().join("").padStart(Math.pow(2, 3), "0"); }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 distinguishes endless loops from reachable breaks', t => {
+  const source = 'function f(x: boolean): number { while (true) { if (x) return 1; } }'
+  project(t, source)('check', 0, '--v2')
+  assert.deepEqual(project(t, source.replace('return 1', 'break'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2355])
+})
+test('v2 checks Iterator.from helpers against the active library', t => {
+  const source = 'function f<T>(it: Iterator<T>, cb: (x: T, i: number) => boolean): boolean { return Iterator.from(it).some(cb); }'
+  const config = { compilerOptions: { strict: true, target: 'ESNext', lib: ['ESNext'], types: [] } }
+  project(t, source, {}, config)('check', 0, '--v2')
+  project(t, source.replace('i: number', 'i: string'), {}, config)('check', 2, '--v2')
+  project(t, source)('check', 2, '--v2')
+})
+test('v2 checks DataView offsets and numeric array buffers', t => {
+  const source = 'function read(): number { const a = new Int32Array([1,2]); const v = new DataView(a.buffer); v.setInt32(0, 2); return ~v.getUint32(0) ^ 1; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('getUint32(0)', 'getUint32(false)'))('check', 2, '--v2')
+})
+
+test('v2 compares callback aliases inside parameter and result types', t => {
+  const src = 'type Sink<T> = (x: T) => boolean; type Op = (emit: Sink<number>) => Sink<number>; function use<T>(x:T, op:Op):T {return x;} function f(op:(emit: Sink<number>) => Sink<number>):number {return use(1,op);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('emit: Sink<number>) => Sink<number>):number', 'emit: Sink<string>) => Sink<number>):number'))('check', 2, '--v2')
+})
+
+test('v2 preserves generic projections and casing assertions', t => {
+  project(t, 'function f<T extends Record<string,any>, K extends keyof T>(x:T):Pick<T,K> {const r = {} as Pick<T,K>; return r;}')('check', 0, '--v2')
+  project(t, 'function f<T extends string>(x:T):Capitalize<T> {return x.toUpperCase() as Capitalize<T>;}')('check', 0, '--v2')
+})
+
+test('v2 checks each delayed closure after binding captured constants', t => {
+  const src = 'function f(signal?:AbortSignal):void { const a=()=>{ clearTimeout(id); }; const b=()=>{ clearTimeout(id); }; if(signal?.aborted) return; const id=1; a(); b(); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('id=1', 'id=false'))('check', 2, '--v2')
+})
+
+test('v2 checks recursive string alias constraints after completing the alias', t => {
+  const source = 'type Join<S extends string> = S extends `${infer H}_${infer T}` ? `${Lowercase<H>}${Capitalize<Join<T>>}` : Lowercase<S>;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Lowercase<S>', '{x:number}'))('check', 2, '--v2')
+})
+
+test('v2 checks optional abort event listener options', t => {
+  const src = 'function f(signal?:AbortSignal):void {const off=()=>{signal?.removeEventListener("abort",off);}; signal?.addEventListener("abort",off,{once:true});}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('once:true', 'once:1'))('check', 2, '--v2')
+})
+
+test('v2 checks key ownership across generic wrappers', t => {
+  const src = 'function pick<T extends Record<string,any>, K extends keyof T>(x:T, keys:readonly K[]):Pick<T,K> {return {} as Pick<T,K>;} function f<T extends Record<string,any>, K extends keyof T>(x:T, keys:readonly K[]):Pick<T,K> {return pick(x,keys);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('keys:readonly K[]', 'keys:K[]'))('check', 2, '--v2')
+})
+
+test('v2 checks rest elements forwarded with a generic array', t => {
+  const src = 'function append<T>(xs:readonly T[], ...items:T[]):T[] {return items;} function wrap<T>(xs:readonly T[], ys:T[]):T[] {return append(xs,...ys);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ys:T[]', 'ys:number[]'))('check', 2, '--v2')
+})
+
+test('v2 checks partial writes through keyof', t => {
+  const src = 'function f<T extends Record<string,number>>(obj:T, key:keyof T):Partial<T> {const out:Partial<T>={}; out[key]=obj[key]; return out;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=obj[key]', '="bad"'))('check', 2, '--v2')
+})
+
+test('v2 narrows the common predicate of overloaded guards', t => {
+  const src = 'function list(x?:any):x is any[]; function list<T>(x?:any):x is any[]; function list(x?:any):x is any[] {return Array.isArray(x);} function f<T>(x:T):number {if (list(x)) return x.length; return 0;}'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 checks FlatArray assertions and numeric depth defaults', t => {
+  const src = 'function f<T,D extends number=1>(x:T, depth=1 as D):FlatArray<T[],D> {Math.floor(depth); return x as FlatArray<T[],D>;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('1 as D', 'false as D'))('check', 2, '--v2')
+  project(t, src, {}, {compilerOptions:{target:"ES2018",lib:["ES2018"],strict:true,types:[]}})('check', 2, '--v2')
+})
+
+test('v2 validates properties attached to returned functions', t => {
+  const src = 'interface F { (x:number):number; clear:()=>void; } function make():F {const f=function (x:number) {return x;}; const clear=()=>{}; f.clear=clear; return f;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f.clear=clear;', ''))('check', 2, '--v2')
+  project(t, src.replace('return x;', 'return false;'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit map parameters and one level of FlatArray substitution', t => {
+  const src = 'function flat<T,D extends number=1>(xs:readonly T[], depth=1 as D):Array<FlatArray<T[],D>> {return [];} function f<T>(xs:T[][]):T[] {return flat(xs.map((x:T[], i:number)=>x));}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('i:number', 'i:string'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit type arguments before forwarding a spread', t => {
+  const src = 'function first<T,K>(x:T,k:K,...rest:number[]):T {return x;} function f<U>(x:U,ns:number[]):U {return first<U,string>(x,"key",...ns);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ns:number[]', 'ns:string[]'))('check', 2, '--v2')
+})
+
+test('v2 tracks unique symbols on function declarations', t => {
+  const src = 'export function f():number {return 1;} const tag:unique symbol=Symbol("tag"); f.tag=tag; const x:typeof tag=f.tag;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f.tag=tag;', ''))('check', 2, '--v2')
+})
+
+test('v2 validates the signal used to remove an event listener', t => {
+  const src = 'function f(s?:AbortSignal):void {const c=new AbortController(); s?.addEventListener("abort",()=>c.abort(),{once:true,signal:c.signal});}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('signal:c.signal', 'signal:c'))('check', 2, '--v2')
+})
+
+test('v2 relates arrays to ArrayLike and map entries to Iterable', t => {
+  const src = 'function f(xs:readonly string[], m:Map<number,string>):void {const x:ArrayLike<string>=xs; const y:Iterable<[number,string]>=m.entries();}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ArrayLike<string>', 'ArrayLike<boolean>'))('check', 2, '--v2')
+  project(t, src.replace('[number,string]', '[string,string]'))('check', 2, '--v2')
+})
+
+test('v2 resolves later module constants only in function bodies', t => {
+  const src = 'export function rank(x:number):boolean {return x === rankValue;} const rankValue=1;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src, {}, { compilerOptions: { strict: true, noUnusedLocals: true, target: 'ES2022', types: [] } })('check', 0, '--v2')
+  project(t, 'const x=rankValue; const rankValue=1;')('check', 2, '--v2')
+})
+
+test('v2 checks typed array union members and mixed numeric ordering', t => {
+  const src = 'function render(xs:Uint8Array|BigInt64Array):string {return xs.length ? xs.join(",") : "";} function lt(a:number|bigint,b:number|bigint):boolean {return a<b;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('BigInt64Array', 'ArrayBuffer'))('check', 2, '--v2')
+})
+
+test('v2 compares mapped projections independently of the bound key name', t => {
+  const src = 'type Value<X> = X extends Iterator<infer V> ? V : never; function f<T extends Iterator<unknown>[]>(x:{[I in keyof T]:Value<T[I]>}):{[K in keyof T]:Value<T[K]>} {return x;}'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 compares separate aliases of the same exclusion', t => {
+  const src = 'type A<T> = Exclude<T, false | 0>; type B<T> = Exclude<T, false | 0>; function f<T>(xs:A<T>[]):B<T>[] {return xs;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('false | 0', 'false | 1'))('check', 2, '--v2')
+})
+
+test('v2 substitutes iterator element types in rest tuples', t => {
+  const src = 'type Elem<X>=X extends Iterator<infer V>?V:never; declare function zip<T extends Iterator<unknown>[]>(...xs:T):{[K in keyof T]:Elem<T[K]>}; function f<T,U>(a:Iterator<T>,b:Iterator<U>):[T,U] {return zip(a,b);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace(':[T,U]', ':[U,T]'))('check', 2, '--v2')
+})
+
+test('v2 checks fixed arguments against a target rest element', t => {
+  const src = 'function f(x: string, y: string): number {return x.length+y.length;} const g: (...args: string[]) => number = f;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('args: string', 'args: number'))('check', 2, '--v2')
+})
+
+test('v2 handles direct recursive returns and callable length', t => {
+  project(t, 'function f(x: boolean) {if (x) return true; return f(true);} const n: number = f.length;')('check', 0, '--v2')
+})
+
+test('v2 checks declared map callback results', t => {
+  const src = 'function f(xs: string[]): number[] {return xs.map((x): number => x.length);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x.length', 'x'))('check', 2, '--v2')
+})
+
+test('v2 forwards variadic tuples between equivalent mapped array aliases', t => {
+  const src = 'type A<T extends unknown[]> = {[K in keyof T]: Array<T[K]>}; type B<T extends unknown[]> = {[I in keyof T]: Array<T[I]>}; declare function unzip<T extends unknown[]>(x: ReadonlyArray<[...T]>): A<T>; function f<T extends unknown[]>(x: ReadonlyArray<[...T]>): B<T> {const n: number = x[0].length; const r = unzip(x); r[0][0] = x[0][0]; return r;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Array<T[I]>', 'Array<number>'))('check', 2, '--v2')
+})
+
+test('v2 preserves the key domain of record constraints in intersections', t => {
+  const src = 'function f<T extends Record<PropertyKey, any>, S extends Record<PropertyKey, any>>(x: T): T & S {return x;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replaceAll('PropertyKey', 'string'))('check', 2, '--v2')
+  project(t, src.replaceAll('any', 'unknown'))('check', 2, '--v2')
+})
+
+test('v2 narrows void callback results after an undefined check', t => {
+  project(t, 'function check(fn: () => boolean | void): boolean {const x = fn(); if (x !== undefined) return x; return false;}')('check', 0, '--v2')
+})
+
+test('v2 checks rest callbacks passed through array destructuring', t => {
+  const src = 'function run(...fs: Array<(...args: any[]) => any>) {const [first, ...tail] = fs; return first.apply(null, tail);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Array<(...args: any[]) => any>', 'Array<number>'))('check', 2, '--v2')
+})
+
+test('v2 checks numeric date construction and mutable regexp state', t => {
+  const src = 'function copy(d: Date, r: RegExp) {const re = new RegExp(r.source, r.flags); re.lastIndex = r.lastIndex; return new Date(d.getTime());}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('new Date(d.getTime())', 'new Date(true)'))('check', 2, '--v2')
+})
+
+test('v2 checks inherited array methods and optional properties', t => {
+  const src = 'interface Group extends Array<number> {active?: boolean;} function add(group: Group, value: number) {group.active = true; group.push(value); return group.length;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value: number', 'value: string'))('check', 1, '--v2')
+})
+
+test('v2 checks iterator factories on iterables', t => {
+  project(t, 'function next(xs: Iterable<unknown>) {const iterator = xs[Symbol.iterator](); const step = iterator.next(); return step.done;}')('check', 0, '--v2')
+})
+
+test('v2 checks code point conversions and their optional results', t => {
+  const src = 'function encode(s: string): string {const cp = s.codePointAt(0); return cp === undefined ? String.fromCharCode(0) : String.fromCodePoint(cp);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('fromCodePoint(cp)', 'fromCodePoint(s)'))('check', 2, '--v2')
+})
+
+test('v2 checks XOR assignments inside loops without an update clause', t => {
+  const src = 'function sum(xs: number[]) {let x = 0; for (let i = 0; i < xs.length;) {x ^= xs[i]; i++;} return x;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('number[]', 'bigint[]'))('check', 2, '--v2')
+  project(t, src.replace('let x', 'const x'))('check', 2, '--v2')
+})
+
+test('v2 checks segmenter availability and granularity', t => {
+  const src = "function words(s: string) {const it = new Intl.Segmenter('en', {granularity: 'word'}); return it.segment(s);}"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace("'word'", "'invalid'"))('check', 2, '--v2')
+  project(t, src.replace('segment(s)', 'segment(1)'))('check', 2, '--v2')
+  project(t, src, {}, {compilerOptions: {strict: true, target: 'ES2020', types: []}})('check', 2, '--v2')
+})
+
+test('v2 preserves earlier exclusions on the false branch of a disjunction', t => {
+  const src = "function keys(v: unknown) {if (v === null || typeof v !== 'object' || Array.isArray(v)) return 0; return Reflect.ownKeys(v).length;}"
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 limits output parameters to covariant interface members', t => {
+  project(t, 'export interface View<out T> {readonly data: T;}')('check', 0, '--v2')
+  project(t, 'export interface View<out T> {readonly put: (item: T) => void;}')('check', 2, '--v2')
+  project(t, 'function read<out T>(item: T): T {return item;}')('check', 2, '--v2')
+})
+
+test('v2 preserves an optional generic callback across recursive calls', t => {
+  const src = 'type Fn = <A, B extends keyof A>(a: A, b: B, value: A[B]) => any; function pass<T>(v: T, done: boolean, fn?: Fn): T {if (!done) return pass(v, true, fn); return v;}'
+  project(t, src)('check', 0, '--v2')
 })

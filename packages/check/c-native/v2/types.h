@@ -19,7 +19,7 @@ struct Signature {
   struct V2Diag *origin;
   struct V2Diag *parameters_at;
   const char *first_name;
-  bool implementation, ambient, generic, rest, async, generator;
+  bool implementation, ambient, generic, rest, async, generator, recursive_boolean;
   TypeId *type_params;
   uint32_t type_count;
 };
@@ -43,7 +43,7 @@ typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
