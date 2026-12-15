@@ -1,4 +1,5 @@
 #include "check.h"
+#include "cache.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -43,60 +44,106 @@ void run(Project *p) {
     script_conflicts(p);
   run_phase(p, CHECK);
 }
-static void quoted(const char *s) {
-  putchar('"');
+static void quoted(FILE *out, const char *s) {
+  fputc('"', out);
   for (; *s; s++) {
     unsigned char c = *s;
     if (c == '"' || c == '\\') {
-      putchar('\\');
-      putchar(c);
+      fputc('\\', out);
+      fputc(c, out);
     } else if (c == '\n')
-      fputs("\\n", stdout);
+      fputs("\\n", out);
     else if (c == '\r')
-      fputs("\\r", stdout);
+      fputs("\\r", out);
     else if (c == '\t')
-      fputs("\\t", stdout);
+      fputs("\\t", out);
     else if (c < 32 || c == '<' || c == '>' || c == '&')
-      printf("\\u%04x", c);
+      fprintf(out, "\\u%04x", c);
     else if (c == 0xe2 && (unsigned char)s[1] == 0x80 && ((unsigned char)s[2] == 0xa8 || (unsigned char)s[2] == 0xa9)) {
-      printf("\\u202%d", s[2] & 15);
+      fprintf(out, "\\u202%d", s[2] & 15);
       s += 2;
     } else
-      putchar(c);
+      fputc(c, out);
   }
-  putchar('"');
+  fputc('"', out);
 }
-static void report(bool json, const char *file, const Report *r) {
+static void report(FILE *out, bool json, const char *file, const Report *r) {
   if (json) {
-    putchar('{');
+    fputc('{', out);
     if (file) {
-      fputs("\"fileName\":", stdout);
-      quoted(file);
-      printf(",\"line\":%u,\"column\":%u,", r->at->line, r->at->column);
+      fputs("\"fileName\":", out);
+      quoted(out, file);
+      fprintf(out, ",\"line\":%u,\"column\":%u,", r->at->line, r->at->column);
     }
     if (r->rule)
-      printf("\"ruleId\":\"%s\",", r->rule);
+      fprintf(out, "\"ruleId\":\"%s\",", r->rule);
     if (r->code)
-      printf("\"code\":%d,\"category\":\"error\",", r->code);
-    fputs("\"message\":", stdout);
-    quoted(r->message);
-    putchar('}');
+      fprintf(out, "\"code\":%d,\"category\":\"error\",", r->code);
+    fputs("\"message\":", out);
+    quoted(out, r->message);
+    fputc('}', out);
   } else {
     if (file)
-      printf("%s:%u:%u ", file, r->at->line, r->at->column);
+      fprintf(out, "%s:%u:%u ", file, r->at->line, r->at->column);
     if (r->code)
-      printf("TS%d ", r->code);
-    printf("%s %s\n", r->rule ? r->rule : "", r->message);
+      fprintf(out, "TS%d ", r->code);
+    fprintf(out, "%s %s\n", r->rule ? r->rule : "", r->message);
   }
 }
-int emit(const Project *p) {
+static void compute_cache_key(const Project *p, uint8_t key[32]) {
+  PulsecSha256 ctx;
+  pulsec_sha256_init(&ctx);
+  pulsec_sha256_str(&ctx, "pulsec-c-cache-1");
+  uint64_t flags =
+      ((uint64_t)p->lint << 0) | ((uint64_t)p->debugger << 1) | ((uint64_t)p->floating << 2) |
+      ((uint64_t)p->json << 3) | ((uint64_t)p->unsupported_config << 4) | ((uint64_t)p->skip_lib_check << 5) |
+      ((uint64_t)p->no_dom << 6) | ((uint64_t)p->disposable << 7) | ((uint64_t)p->catch_any << 8) |
+      ((uint64_t)p->unused_locals << 9) | ((uint64_t)p->unused_parameters << 10) | ((uint64_t)p->verbatim << 11) |
+      ((uint64_t)p->isolated << 12) | ((uint64_t)p->implicit_returns << 13) | ((uint64_t)p->implicit_override << 14) |
+      ((uint64_t)p->consistent_case << 15) | ((uint64_t)p->object_has_own << 16) | ((uint64_t)p->bigint_literals << 17) |
+      ((uint64_t)p->iterator_helpers << 18) | ((uint64_t)p->erasable << 19) | ((uint64_t)p->reject_unreachable << 20) |
+      ((uint64_t)p->reject_labels << 21);
+  pulsec_sha256_u64(&ctx, flags);
+  pulsec_sha256_str(&ctx, p->root_dir);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->count);
+  for (size_t i = 0; i < p->count; i++) {
+    const Module *m = p->files[i];
+    pulsec_sha256_str(&ctx, m->path);
+    uint64_t mf = ((uint64_t)m->root << 0) | ((uint64_t)m->tsx << 1) | ((uint64_t)m->declaration << 2) |
+                  ((uint64_t)m->unsupported << 3);
+    pulsec_sha256_u64(&ctx, mf);
+    pulsec_sha256_u64(&ctx, (uint64_t)m->size);
+    if (m->source && m->size > 0)
+      pulsec_sha256_update(&ctx, m->source, m->size);
+    for (const Edge *e = m->edges; e; e = e->next) {
+      pulsec_sha256_str(&ctx, e->spec);
+      pulsec_sha256_u64(&ctx, (uint64_t)e->reexport);
+      pulsec_sha256_str(&ctx, e->target ? e->target->path : NULL);
+      pulsec_sha256_str(&ctx, e->case_path);
+    }
+    pulsec_sha256_u64(&ctx, UINT64_MAX);
+  }
+  pulsec_sha256_final(&ctx, key);
+}
+static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cache_key) {
   size_t unsupported = 0, independent = 0, count = 0;
   const char *stats = getenv("PULSEC_NATIVE_STATS");
   bool statistics = stats && eq(stats, "1");
+  char *buf = NULL;
+  size_t buf_len = 0;
+  FILE *out = stdout;
+  bool capture = cache_dir && *cache_dir && cache_key && !p->error && !p->unsupported_config;
+  if (capture) {
+    out = open_memstream(&buf, &buf_len);
+    if (!out) {
+      out = stdout;
+      capture = false;
+    }
+  }
   if (p->json)
-    putchar('[');
+    fputc('[', out);
   if (p->error) {
-    report(p->json, NULL, &(Report){.code = p->error, .message = p->message});
+    report(out, p->json, NULL, &(Report){.code = p->error, .message = p->message});
     count++;
   }
   for (size_t i = 0; i < p->count; i++) {
@@ -111,20 +158,34 @@ int emit(const Project *p) {
       independent++;
     for (Report *r = m->reports; r; r = r->next) {
       if (count && p->json)
-        putchar(',');
-      report(p->json, m->path, r);
+        fputc(',', out);
+      report(out, p->json, m->path, r);
       count++;
     }
   }
   if (p->json)
-    puts("]");
+    fputs("]\n", out);
+  int status = unsupported ? 2 : count ? 1 : 0;
+  if (capture) {
+    fclose(out);
+    if (buf) {
+      if (buf_len > 0)
+        (void)fwrite(buf, 1, buf_len, stdout);
+      if (unsupported == 0 && status <= 1)
+        (void)pulsec_cache_write(cache_dir, cache_key, status, (uint64_t)independent, (uint64_t)count, buf, buf_len);
+      free(buf);
+    }
+  }
   if (statistics)
     fprintf(stderr,
             "{\"Reused\":0,\"Independent\":%zu,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
             "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":%zu,\"SyntaxOnly\":%zu,"
             "\"Unsupported\":%zu,\"Diagnostics\":%zu}\n",
             independent, p->floating ? independent : 0, p->lint && !p->floating ? independent : 0, unsupported, count);
-  return unsupported ? 2 : count ? 1 : 0;
+  return status;
+}
+int emit(const Project *p) {
+  return emit_impl(p, NULL, NULL);
 }
 static int usage(int code) {
   fputs("pulsec-native check|lint [-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir "
@@ -138,7 +199,7 @@ int main(int argc, char **argv) {
   if (argc < 2 || (!eq(argv[1], "check") && !eq(argv[1], "lint")))
     return usage(2);
   Project p = {.lint = eq(argv[1], "lint")};
-  const char *project = "tsconfig.json", *rule = "";
+  const char *project = "tsconfig.json", *rule = "", *cache_dir = NULL;
   for (int i = 2; i < argc; i++) {
     char *flag = argv[i];
     if (*flag++ != '-')
@@ -162,7 +223,9 @@ int main(int argc, char **argv) {
       project = arg;
     else if (eq(flag, "rule"))
       rule = arg;
-    else if (!eq(flag, "cache-dir"))
+    else if (eq(flag, "cache-dir"))
+      cache_dir = arg;
+    else
       return usage(2);
   }
   p.debugger = p.lint && (!*rule || eq(rule, "no-debugger"));
@@ -171,8 +234,32 @@ int main(int argc, char **argv) {
     return usage(2);
   int status;
   if (load_project(&p, project)) {
-    run(&p);
-    status = emit(&p);
+    uint8_t cache_key[32];
+    bool use_cache = cache_dir && *cache_dir && !p.unsupported_config;
+    bool hit = false;
+    if (use_cache) {
+      compute_cache_key(&p, cache_key);
+      uint64_t indep = 0, diags = 0;
+      char *payload = NULL;
+      size_t plen = 0;
+      if (pulsec_cache_read(cache_dir, cache_key, &status, &indep, &diags, &payload, &plen)) {
+        if (plen > 0)
+          (void)fwrite(payload, 1, plen, stdout);
+        free(payload);
+        const char *stats = getenv("PULSEC_NATIVE_STATS");
+        if (stats && eq(stats, "1"))
+          fprintf(stderr,
+                  "{\"Reused\":%llu,\"Independent\":0,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
+                  "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":0,\"SyntaxOnly\":0,"
+                  "\"Unsupported\":0,\"Diagnostics\":%llu}\n",
+                  (unsigned long long)indep, (unsigned long long)diags);
+        hit = true;
+      }
+    }
+    if (!hit) {
+      run(&p);
+      status = emit_impl(&p, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL);
+    }
   } else if (p.error)
     status = emit(&p);
   else {

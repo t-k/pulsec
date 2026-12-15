@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -4043,4 +4043,45 @@ test('generic method overload declarations retain every signature', t => {
   project(t, src.replace('a:number','a:Missing'))('check', 2)
   project(t, src.replace('as<A extends string>(a:number):A','as:number'))('check', 2)
   project(t, src+' declare const s:Select<string>; s.as(false);')('check', 2)
+})
+
+test('persistent cache-dir reuses verified results, invalidates edits, ignores tampering, and never caches unsupported', t => {
+  const cacheDir = mkdtempSync(join(root, 'cache-'))
+  t.after(() => rmSync(cacheDir, { recursive: true, force: true }))
+  const run = project(t, 'export const n: number = 42;')
+  const cold = run('check', 0, '--json', '--cache-dir', cacheDir)
+  assert.equal(cold.stats.Reused, 0)
+  assert.equal(cold.stats.Independent, 1)
+  const warm = run('check', 0, '--json', '--cache-dir', cacheDir)
+  assert.equal(warm.stats.Reused, 1)
+  assert.equal(warm.stats.Independent, 0)
+  assert.equal(warm.output, cold.output)
+
+  // Tampering with the cache file must safely fall back to a fresh miss.
+  const entries = readdirSync(cacheDir).filter(f => f.endsWith('.cache'))
+  assert.equal(entries.length, 1)
+  const cpath = join(cacheDir, entries[0])
+  const bytes = Buffer.from(readFileSync(cpath))
+  bytes[bytes.length - 1] ^= 0xff
+  writeFileSync(cpath, bytes)
+  const afterTamper = run('check', 0, '--json', '--cache-dir', cacheDir)
+  assert.equal(afterTamper.stats.Reused, 0)
+  assert.equal(afterTamper.stats.Independent, 1)
+
+  // Editing the source file must invalidate the cache and report the new diagnostic, then cache it.
+  writeFileSync(cold.file, 'export const n: number = "bad";')
+  const errCold = run('check', 1, '--json', '--cache-dir', cacheDir)
+  assert.equal(errCold.stats.Reused, 0)
+  assert.equal(errCold.reports.length, 1)
+  assert.equal(errCold.reports[0].code, 2322)
+  const errWarm = run('check', 1, '--json', '--cache-dir', cacheDir)
+  assert.equal(errWarm.stats.Reused, 1)
+  assert.equal(errWarm.output, errCold.output)
+
+  // Unsupported results must never be cached.
+  const unsup = project(t, 'const x: Missing = 1;')
+  const u1 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
+  assert.equal(u1.stats.Reused, 0)
+  const u2 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
+  assert.equal(u2.stats.Reused, 0)
 })
