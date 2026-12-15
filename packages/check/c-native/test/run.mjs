@@ -7921,3 +7921,95 @@ test('v2 substitutes earlier arguments in recursive constraints', t => {
   project(t, pair.replace('Pair<T, U>', 'Pair<U, T>'))('check', 2, '--v2')
   project(t, pair.replace('Pair<T, U>', 'Pair<string, U>'))('check', 2, '--v2')
 })
+
+test('v2 checks contextual quoted methods on returned generic objects', t => {
+  for (const async of [false, true]) {
+    const result = async ? 'Promise<number>' : 'number'
+    const src = `interface Box<T> { value: T; '~run': (n: T) => ${result} }
+      function make(): Box<number> { return { value: 1, ${async ? 'async ' : ''}'~run'(n) { return this.value + n; } }; }`
+    project(t, src)('check', 0, '--v2')
+    const { reports } = project(t, src.replace('this.value + n', "'bad'"))('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+})
+
+test('v2 preserves exported generic functions referenced inside a generic interface', t => {
+  const src = 'interface Item<T> { create: typeof create; value: T } export function create<T>(value: T): Item<T> { return { create, value }; }'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 checks callback constraints with nested generic aliases', t => {
+  const src = 'interface Box<out T> { value: T } type Fn<T> = string | ((x: T) => string); interface C<T extends Fn<Box<number>>> { fn: T } type A = C<Fn<Box<unknown>>>;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Box<unknown>', 'Box<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks each interpolated value and both static template fragments', t => {
+  const src = 'interface Label<T extends number> { text: `n=${T}!` } function make(n: number): Label<number> { return { text: `n=${n}!` }; }'
+  project(t, src)('check', 0, '--v2')
+  for (const bad of ['x=${n}!', 'n=${n}?', 'n=${false}!'])
+    project(t, src.replace('n=${n}!', bad))('check', 2, '--v2')
+})
+
+test('v2 contextually checks a generic factory with an omitted receiver property', t => {
+  const src = "interface Model { x: number; read: (n: number) => number } function fill<T extends Model>(obj: Omit<T,'x'> & ThisType<T>): T { return obj as T; } function make(): Model { return fill({ read(n) { return this.x + n; } }); }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('this.x + n', "'bad'"))('check', 1, '--v2')
+})
+
+test('v2 distinguishes projected record keys from a concrete index signature', t => {
+  const src = "function build<T extends readonly string[], V>(keys: T, value: V) {\n  const result: Record<T[number], V> = {};\n  return result;\n}"
+  const { reports } = project(t, src)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.column, r.code, r.message]), [
+    [2, 9, 2322, "Type '{}' is not assignable to type 'Record<T[number], V>'."]
+  ])
+  project(t, src.replace('  const', '  // @ts-expect-error\n  const'))('check', 0, '--v2')
+  project(t, src.replace('T[number]', 'string[][number]'))('check', 0, '--v2')
+})
+
+test('v2 maps a rest tuple of keys into a regular expression', t => {
+  const src = "const lengths = { a: 1, b: 2 } as const; type Key = keyof typeof lengths; function pattern(keys: [Key, ...Key[]]): RegExp { return RegExp(keys.map(k => `x{${lengths[k]}}`).join('|'), 'u'); }"
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 projects numeric access and map callbacks over mutable and readonly arrays', t => {
+  const src = 'type List<T> = T[] | Readonly<T[]>; function read(xs: List<number>): number { return xs[0]; } function map(xs: List<number>): number[] { return xs.map(x => x + 1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number {', '): string {'))('check', 1, '--v2')
+  project(t, src.replace('x + 1', 'x.missing()'))('check', 2, '--v2')
+})
+
+test('v2 infers a generic argument through an optional application', t => {
+  const src = 'interface Box<out T> { value: T } declare function read<T>(x?: Box<T>): T; function get(x?: Box<number>): number { return read(x); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number {', '): string {'))('check', 1, '--v2')
+})
+
+test('v2 narrows a truthy unknown before checking object membership', t => {
+  const src = "function has(x: unknown) { if (x && typeof x === 'object') return 'key' in x; return false; }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x && ', ''))('check', 2, '--v2')
+})
+
+test('v2 distinguishes a required tuple from an optional undefined property', t => {
+  const src = 'interface A { items?: undefined; value: number } interface B { items: [string, ...string[]]; value: string } function f(x: A | B): number { if (x.items) return x.value.length; return x.value; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value.length', 'value'))('check', 1, '--v2')
+})
+
+test('v2 recognizes undefined even under an error directive', t => {
+  const { reports } = project(t, '// @ts-expect-error\nconst value = undefined;')('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2578])
+})
+
+test('v2 enumerates keys of a narrowed object without assuming an index signature', t => {
+  const src = "function keys(x: unknown): string[] { const names: string[] = []; if (x && typeof x === 'object') { for (const k in x) names.push(k); } return names; }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('names.push(k)', 'names.push(x[k])'))('check', 2, '--v2')
+})
+
+test('v2 follows a numeric projection inside a generic return type', t => {
+  const src = 'interface Item<out T> { value: T } type List<T> = T[] | Readonly<T[]>; type ElementOf<A extends List<unknown>> = A[number]; function read(xs: List<number>): Item<ElementOf<List<number>>> { return { value: xs[0] }; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value: xs[0]', 'value: false'))('check', 2, '--v2')
+})

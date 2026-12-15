@@ -155,8 +155,18 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     return source;
   if (t.incomplete)
     return TYPE_POISON;
+  /* A top-level function cannot capture the enclosing interface's parameters. */
+  if (t.kind == TYPE_FUNCTION && t.module_function) {
+    bool own = false;
+    for (const TypeMapper *m = &mapper; m; m = m->next)
+      for (Signature *sig = t.signature; sig; sig = sig->overload)
+        for (uint32_t k = 0; k < sig->type_count; k++)
+          own |= sig->type_params[k] == m->parameter;
+    if (!own)
+      return source;
+  }
   /* Preserve the identity of named interfaces without type parameters. */
-  if (t.kind == TYPE_RECORD && t.literal && !t.parameter && !t.parameter_count)
+  if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)
     return source;
   if (t.kind == TYPE_INDEXED) {
     TypeId object = substitute(g, t.base, mapper, pending, depth + 1);
@@ -300,7 +310,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
           }
       }
     }
-    if (args[0] == TYPE_UNKNOWN && g->types[args[1]].kind == TYPE_PARAMETER) {
+    if ((args[0] == TYPE_UNKNOWN || args[0] == TYPE_UNDEFINED) && g->types[args[1]].kind == TYPE_PARAMETER) {
       TypeId target = substitute(g, args[1], mapper, pending, depth + 1);
       if (target == TYPE_UNKNOWN || target == TYPE_ANY)
         return substitute(g, args[2], mapper, pending, depth + 1);
@@ -350,7 +360,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       return TYPE_POISON;
   }
   if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
-      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
+      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") ||
+      eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
@@ -372,6 +383,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (t.aliasCount && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
       return source;
     t.aliasTypeArguments = args;
+    if (t.literal && eq(t.literal, "Extract") && t.aliasCount == 2)
+      t.base = args[1];
     return v2_type(g, t);
   }
   if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
