@@ -232,9 +232,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_TRUE;
   }
   if (a->kind == TYPE_APPLICATION && b->kind == TYPE_APPLICATION && a->base == b->base && a->count == b->count) {
-    for (uint32_t i = 0; i < a->count; i++)
-      if (relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE)
+    V2Type owner = g->types[a->base];
+    for (uint32_t i = 0; i < a->count; i++) {
+      unsigned variance = i < owner.parameter_count ? g->types[owner.parameters[i]].variance : VAR_DEFAULT;
+      if ((variance != VAR_IN && relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE) ||
+          ((variance & VAR_IN) && relate(g, b->members[i], a->members[i], &current, depth + 1, unknown) != REL_TRUE))
         return incomplete(unknown);
+    }
     return REL_TRUE;
   }
   if (a->kind == TYPE_PROMISE && b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))

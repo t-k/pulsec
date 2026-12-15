@@ -43,8 +43,10 @@ typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest;
+  enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
+  TypeId heritage;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
   uint32_t aliasCount;

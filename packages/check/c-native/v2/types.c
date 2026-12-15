@@ -158,6 +158,21 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   /* Preserve the identity of named interfaces without type parameters. */
   if (t.kind == TYPE_RECORD && t.literal && !t.parameter && !t.parameter_count)
     return source;
+  if (t.kind == TYPE_INDEXED) {
+    TypeId object = substitute(g, t.base, mapper, pending, depth + 1);
+    TypeId key = substitute(g, t.parameter, mapper, pending, depth + 1);
+    if (object == TYPE_POISON || key == TYPE_POISON)
+      return TYPE_POISON;
+    if (key == TYPE_NUMBER && g->types[object].kind == TYPE_ARRAY)
+      return g->types[object].base;
+    if (object == t.base && key == t.parameter)
+      return source;
+    t.base = object;
+    t.parameter = key;
+    if (t.default_type)
+      t.default_type = substitute(g, t.default_type, mapper, pending, depth + 1);
+    return t.default_type == TYPE_POISON ? TYPE_POISON : v2_type(g, t);
+  }
   if (t.kind == TYPE_APPLICATION) {
     V2Type target = g->types[t.base];
     if (!t.count || t.count != target.parameter_count || !target.parameters)
@@ -329,8 +344,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     t.aliasTypeArguments[0] = arg;
     return v2_type(g, t);
   }
+  if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "rest tuple")) {
+    t.base = substitute(g, t.base, mapper, pending, depth + 1);
+    if (t.base == TYPE_POISON)
+      return TYPE_POISON;
+  }
   if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
-      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "FlatArray") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
+      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);

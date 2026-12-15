@@ -7872,3 +7872,52 @@ test('v2 preserves an optional generic callback across recursive calls', t => {
   const src = 'type Fn = <A, B extends keyof A>(a: A, b: B, value: A[B]) => any; function pass<T>(v: T, done: boolean, fn?: Fn): T {if (!done) return pass(v, true, fn); return v;}'
   project(t, src)('check', 0, '--v2')
 })
+
+test('v2 validates variance through recursive interface imports', t => {
+  for (const [variance, bound, cyclic] of [
+    ['out', false, false], ['in', true, true], ['in out', true, true],
+    ['in', false, false], ['out', true, true], ['in out', false, true], ['in out', true, false]
+  ]) {
+    const item = 'export interface Item { n: number; }'
+    const prefix = cyclic ? 'import type { Item } from "./item";' : item
+    const files = cyclic ? {'src/item.ts': 'import type { View } from "./main"; export interface Item { n: number; view?: View<Item>; }'} : {}
+    const fields = (variance === 'out' ? '' : 'put: (x: T) => void;') + (variance === 'in' ? '' : 'value: T;')
+    project(t, prefix + `export interface View<${variance} T${bound ? ' extends Item' : ''}> { ${fields} }`, files)('check', 0, '--v2')
+  }
+  project(t, 'export interface Bad<in T> { value: T; }')('check', 2, '--v2')
+  project(t, 'export interface Bad<in T> { get: () => T; }')('check', 2, '--v2')
+})
+
+test('v2 resolves a forward function query and checks quoted object methods', t => {
+  project(t, 'export interface Source { read: typeof read; } export function read(): number { return 1; }')('check', 0, '--v2')
+  project(t, "export const obj = { '~run'(n: number): number {return n;} };")('check', 0, '--v2')
+  const { reports } = project(t, "export const obj = { '~run'(): number {return 'bad';} };")('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks a projected property under a named conditional constraint', t => {
+  const src = "interface Shape { value: string } type Values<T extends Record<string, unknown>> = { [K in keyof T]: T[K] extends Shape ? T[K]['value'] : never };"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace("'value'", "'missing'"))('check', 2, '--v2')
+})
+
+test('v2 checks both parts of an overload against a tuple rest parameter', t => {
+  const src = "function collect(x: string, y: number): void; function collect(...args: [string, ...number[]]): void {}"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x: string', 'x: boolean'))('check', 2, '--v2')
+  project(t, src.replace('y: number', 'y: string'))('check', 2, '--v2')
+})
+
+test('v2 compares input and invariant parameters in the declared directions', t => {
+  const sink = 'interface Sink<in T> { put: (x: T) => void } '
+  project(t, sink + 'function f(x: Sink<unknown>): Sink<number> { return x; }')('check', 0, '--v2')
+  project(t, sink + 'function f(x: Sink<number>): Sink<unknown> { return x; }')('check', 2, '--v2')
+  project(t, sink.replace('in T', 'in out T') + 'function f(x: Sink<unknown>): Sink<number> { return x; }')('check', 2, '--v2')
+})
+
+test('v2 substitutes earlier arguments in recursive constraints', t => {
+  const pair = 'interface Pair<T, U extends T> { next: Pair<T, U> }'
+  project(t, pair)('check', 0, '--v2')
+  project(t, pair.replace('Pair<T, U>', 'Pair<U, T>'))('check', 2, '--v2')
+  project(t, pair.replace('Pair<T, U>', 'Pair<string, U>'))('check', 2, '--v2')
+})
