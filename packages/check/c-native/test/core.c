@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "../v2/diag.h"
+#include "../v2/ast.h"
 #include <stdlib.h>
 
 static void diagnostic_bytes(void) {
@@ -34,7 +35,32 @@ static void diagnostic_bytes(void) {
   free(buf);
 }
 
+static void ast_invariants(void) {
+  const char source[] = "a < b > c; (a + b); const x = f<A<B>>(v);";
+  V2Ast tree;
+  assert(v2_parse(&tree, source, sizeof(source) - 1, false, false));
+  assert(tree.nodes_len == tree.children_len + 1);
+  assert(tree.root == tree.nodes_len - 1);
+  assert(tree.nodes[tree.root].parent == UINT32_MAX);
+  uint32_t edges = 0;
+  for (uint32_t i = 0; i < tree.nodes_len; i++) {
+    V2AstNode node = tree.nodes[i];
+    assert(node.first_child == edges);
+    assert(node.kind != KParameter);
+    assert(node.pos <= node.end && node.end < sizeof(source));
+    assert(tree.atoms[i].start + tree.atoms[i].length <= node.end);
+    for (uint32_t j = 0; j < node.child_count; j++) {
+      uint32_t child = tree.children[edges++];
+      assert(child < i && tree.nodes[child].parent == i);
+    }
+  }
+  assert(edges == tree.children_len);
+  v2_free_ast(&tree);
+  assert(v2_utf16("aπ😀", 7) == 4);
+}
+
 int main(void) {
+  ast_invariants();
   diagnostic_bytes();
   Module m = {.source = "/* 😀 */ const foo = [foo];"};
   m.size = strlen(m.source);

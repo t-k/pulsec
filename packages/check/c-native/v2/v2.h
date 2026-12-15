@@ -5,3 +5,4 @@
 typedef enum { TYPE_ERROR, TYPE_POISON } V2TypeKind;
 
 void v2_run_project(Project *p);
+int v2_dump_ast(Project *p);

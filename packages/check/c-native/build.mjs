@@ -29,7 +29,7 @@ const sanitize = process.argv.includes('--sanitize')
 mkdirSync(dirname(output), { recursive: true })
 const sources = [unit ? 'test/core.c' : 'main.c', 'project.c', 'syntax.c', 'legacy_engine.c']
 if (lintOnly) flags.push('-DPULSEC_LINT_ONLY')
-else sources.push('v2/v2.c', 'v2/diag.c')
+else sources.push('v2/v2.c', 'v2/diag.c', 'v2/lexer.c', 'v2/parser.c')
 // Module discovery and tokenization require the shared analyzer and extracted parser.
 sources.push(native + '/compiler/analyzer.c', native + '/compiler/generated/Custard.c')
 const cc = process.env.CC || (process.platform === 'darwin' ? '/usr/bin/clang' : 'clang')

@@ -6502,3 +6502,90 @@ test('shadow compares incomplete project loads without producing stdout', t => {
   assert.equal(Shadow.V1Status, 2)
   assert.equal(Shadow.V2Status, 2)
 })
+
+function ast(t, source, file = 'main.ts', status = 0) {
+  const dir = projectDirectory(t, '', { ['src/' + file]: source }, { files: ['src/' + file], include: undefined })
+  const result = spawnSync(bin, ['check', '--v2-dump-ast', '-p', dir], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  assert.equal(result.status, status, result.stderr)
+  assert.doesNotMatch(result.stderr, /Sanitizer|runtime error:/)
+  const files = JSON.parse(result.stdout)
+  assert.equal(files.length, 1)
+  const nodes = files[0].nodes
+  if (!status) {
+    assert.equal(nodes[0].k, 'KindSourceFile')
+    assert.equal(nodes[0].end, Buffer.byteLength(source.replace(/^\uFEFF/, '')))
+    assert.equal(nodes.at(-1).k, 'KindEndOfFile')
+    for (const [index, node] of nodes.entries()) {
+      assert.equal(node.i, index)
+      assert.ok(index ? node.p >= 0 && node.p < index : node.p === -1)
+      assert.ok(node.pos <= node.end)
+      if (index) assert.ok(nodes[node.p].pos <= node.pos && nodes[node.p].end >= node.end)
+    }
+  }
+  return nodes
+}
+
+test('AST rolls back failed generic calls and arrow parameters', t => {
+  const nodes = ast(t, 'a < b > c; (a + b) / c; fn<A<B<C>>, D>(x); new C<T>(); a >>> b;')
+  const kinds = nodes.map(n => n.k.slice(4))
+  assert.deepEqual(kinds.slice(1, 9), ['ExpressionStatement', 'BinaryExpression', 'BinaryExpression', 'Identifier', 'LessThanToken', 'Identifier', 'GreaterThanToken', 'Identifier'])
+  assert.equal(kinds.filter(k => k === 'TypeReference').length, 5)
+  for (const k of ['SlashToken', 'NewExpression', 'CallExpression', 'GreaterThanGreaterThanGreaterThanToken']) assert.ok(kinds.includes(k))
+  assert.ok(!kinds.includes('Parameter'))
+})
+
+test('AST switches between TSX attributes, text, expressions and generic arrows', t => {
+  const nodes = ast(t, 'const view = <T,>(v: T) => <><x-a a=">">hi {v}<B /></x-a></>', 'main.tsx')
+  for (const kind of ['ArrowFunction', 'JsxFragment', 'JsxText', 'JsxSelfClosingElement', 'JsxExpression', 'JsxAttribute'])
+    assert.ok(nodes.some(n => n.k === 'Kind' + kind), kind)
+})
+
+test('AST preserves byte offsets after BOM and handles Unicode ASI', t => {
+  const source = '\uFEFFfunction 日本語(){return\u2028π\u2029++x}'
+  const nodes = ast(t, source)
+  const ret = nodes.find(n => n.k === 'KindReturnStatement')
+  assert.equal(ret.end, Buffer.byteLength('function 日本語(){return'))
+  assert.equal(nodes[ret.i + 1].k, 'KindExpressionStatement')
+  assert.ok(nodes.some(n => n.k === 'KindPrefixUnaryExpression'))
+})
+
+test('AST rescans regex and nested templates without consuming division', t => {
+  const nodes = ast(t, 'const s = `a ${`b ${/[/]/g.test(x)}`} c ${a / b}`;')
+  assert.equal(nodes.filter(n => n.k === 'KindTemplateSpan').length, 3)
+  for (const k of ['RegularExpressionLiteral', 'SlashToken', 'TemplateMiddle']) assert.ok(nodes.some(n => n.k === 'Kind' + k))
+})
+
+test('AST retains ambient flags and mapped conditional tuple types', t => {
+  const nodes = ast(t, 'declare module "m" { type F<T> = { [K in keyof T]?: T[K] extends infer U ? [...U[]] : never }; }', 'lib.d.ts')
+  for (const k of ['ModuleDeclaration', 'MappedType', 'InferType', 'RestType', 'ConditionalType'])
+    assert.ok(nodes.find(n => n.k === 'Kind' + k).f & (1 << 23))
+})
+
+test('AST rejects malformed declarations and unfinished lexical modes', t => {
+  for (const input of ['const x = ;', 'type T = A<B;', 'const r = /unterminated', 'const x = `a ${1}'])
+    assert.deepEqual(ast(t, input, 'main.ts', 2), [])
+})
+
+test('AST grows past one MiB and 32K nodes', t => {
+  const nodes = ast(t, '/*' + 'x'.repeat(1024 * 1024) + '*/\n' + 'declare const x: number;\n'.repeat(7000), 'large.d.ts')
+  assert.ok(nodes.length > 32768)
+})
+
+test('AST splits angle tokens only inside type arguments', t => {
+  const nodes = ast(t, 'const r = a < b >= c; const t = f<<T>(v:T)=>T>(id); const y = a << b;')
+  for (const kind of ['GreaterThanEqualsToken', 'FunctionType', 'CallExpression', 'LessThanLessThanToken'])
+    assert.equal(nodes.filter(n => n.k === 'Kind' + kind).length, 1)
+})
+
+test('AST preserves decorators, private members and optional chains', t => {
+  const nodes = ast(t, '@sealed() export class Box<T> { #value!: T; read() { return this.#value?.toString()! } }')
+  for (const kind of ['Decorator', 'PrivateIdentifier', 'NonNullExpression', 'QuestionDotToken'])
+    assert.ok(nodes.some(n => n.k === 'Kind' + kind))
+  assert.ok(nodes.some(n => n.k === 'KindCallExpression' && n.f === 32))
+})
+
+test('AST validates identifier starts and JSX closing names', t => {
+  ast(t, 'const 𐐀π = 1; const \\u{10400}x = 2;')
+  ast(t, 'const 😀 = 1;', 'main.ts', 2)
+  ast(t, 'const view = <div><br/></span>', 'main.tsx', 2)
+})
