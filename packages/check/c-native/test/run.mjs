@@ -2258,3 +2258,77 @@ test('quoted names and multiple bases cannot hide a thenable', t => {
   project(t, src)('lint', 0)
   project(t, src.replace('"label": string', '"then"(cb: () => void): void'))('lint', 2)
 })
+
+test('bounded aliases validate both branches and keep unresolved applications incomplete', t => {
+  const defs = 'type Row = Record<string | number | symbol, any>; type Join<A extends Row,B extends Row> = A extends B ? A : { -readonly [K in keyof A & keyof B]: A[K] extends null ? B[K] : A[K] }; '
+  project(t, defs)('check', 0)
+  for (const bad of ['B[X]', 'Missing', 'Join<number,B>']) {
+    const {reports} = project(t, defs.replace('B[K]', bad) + 'const bad: number = "x";')('check', 2, '--json')
+    assert.equal(reports[0].code, 2322)
+  }
+  project(t, defs + 'declare const v: Join<{},{}>;')('check', 2)
+})
+test('dependent callable type checks the key and the index domain', t => {
+  const src = 'type Row = Record<string | number | symbol, any>; type Visit = <T extends Row, K extends keyof T>(obj:T, key:keyof T, value:T[K], tag:string) => any;'
+  project(t, src)('check', 0)
+  project(t, src.replace('T[K]', 'T[Bad]'))('check', 2)
+  project(t, src.replace('keyof T>', 'keyof Row>'))('check', 2)
+})
+
+test('contextual dependent writes require the right key and a callable guard', t => {
+  const src = `type Row = Record<string | number | symbol, any>;
+    type Visit = <T extends Row, K extends keyof T>(obj:T,key:keyof T,v:T[K],tag:string) => any;
+    function use(fn?: Visit): void {}
+    use((obj,key,v) => { if (obj[key] !== undefined && typeof v === "function") { obj[key] = v(obj[key]); return true; } });`
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('obj[key] =', 'obj[missing] ='), src.replace('typeof v', 'typeof key'), src.replace('v(obj[key])', 'missing()')])
+    project(t, bad)('check', 2)
+})
+test('recursive generic calls retain argument and return checks', t => {
+  const src = 'function f<T>(a:T, label = ""):T { return f(a,label); }'
+  project(t, src)('check', 0)
+  project(t, src.replace('f(a,label)', 'f(a,42)'))('check', 2)
+  project(t, src.replace('f(a,label)', 'f("bad",label)'))('check', 2)
+})
+
+test('tuple recursion requires a scoped tail and a valid accumulator', t => {
+  const src = `type Row = Record<string | number | symbol, any>;
+    type Skip = null | undefined | Record<never, any>;
+    type Step<A extends Row,B extends Row> = A extends B ? A : Omit<A,keyof A & keyof B> & { -readonly [K in keyof A & keyof B]: B[K] };
+    type Fold<A extends Row,D extends Array<Row | Skip>> = D extends [infer H, ...infer R] ? H extends Row ? R extends Array<Row | Skip> ? Fold<Step<A,H>,R> : A : A : A;
+    type Fn = <A extends Row,D extends Array<Row | Skip>>(a:A,...d:D) => Fold<A,D>;
+    function first<T>(a:T, b:any):T { return a; }
+    function make():Fn { return (...xs) => xs.reduce((acc, item) => first(acc,item), {} as any); }`
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('Step<A,H>,R', 'Step<A,H>,D'), src.replace('H extends Row', 'H extends Skip'),
+    src.replace('A extends B ? A', 'A extends B ? Skip'), src.replace('first(acc,item)', 'first(acc,unknownName)'),
+    src.replace('Fold<A,D>;', 'Fold<D,A>;'), src.replace(' : A;', ' : H;')])
+    project(t, bad)('check', 2)
+})
+test('an else-if cannot prove a return on a falling-through first branch', t => {
+  project(t, 'function f(x:boolean,y:boolean):number { if (x) {} else if (y) {return 1;} else {return 2;} }')('check', 2)
+})
+test('default value exports resolve once in module scope', t => {
+  project(t, 'const a = 1; export default a;')('check', 0)
+  project(t, 'export default missing;')('check', 2)
+  project(t, 'const a = 1; export default a; export default a;')('check', 2)
+})
+
+test('typed default parameters verify the initializer and keep the body type', t => {
+  const src = 'interface Options { trace: boolean } const defaults: Options = {trace:false}; function trace(opts: Options = defaults):boolean { return opts.trace; } trace();'
+  project(t, src)('check', 0)
+  project(t, src.replace('= defaults', '= 1'))('check', 2)
+  project(t, src.replace('= defaults', '= opts'))('check', 2)
+  project(t, src.replace('trace();', 'trace(42);'))('check', 2)
+  project(t, 'declare function trace(x: string = "x"): string;')('check', 2)
+})
+test('unary type predicates narrow both members and check their own body', t => {
+  const guard = 'function text(x:string|number):x is string { return typeof x === "string"; } '
+  const use = 'function read(v:string|number):number { if (text(v)) { const s:string = v; return 0; } return v; }'
+  project(t, guard + use)('check', 0)
+  const {reports} = project(t, guard + use.replace('s:string', 's:number'))('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  project(t, guard.replace('x is string', 'y is string'))('check', 2)
+  project(t, guard.replace('x is string', 'x is boolean'))('check', 2)
+  project(t, guard.replace('typeof x === "string"', '42'))('check', 1)
+})

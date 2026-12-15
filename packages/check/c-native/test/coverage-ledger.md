@@ -396,3 +396,8 @@ Both builds produced identical counts and comparisons on clean and injected inpu
 | trpc | 62/0 | 6/57 | 6.396 / 19.100 / 23.837 | — |
 
 Check gained one independent file each in immer, ts-pattern and kysely. Remove `src/internal.ts` and `src/errors.ts` from the Wave 6 outstanding lists for immer and ts-pattern respectively. The defu merge still requires recursive mapped types, dependent keys and callable generics. The neverthrow overloads, preact JSX settings and jose compiler options remain unresolved.
+
+## Wave 8 check
+- Extend existing binary alias and shared-key coverage to constrained declarations, recursive tuple tails, intersections and indexed access. Check both conditional branches, scope, type argument bounds and unsupported instantiation.
+- Check dependent callback signatures, contextual rest arguments, recursive calls and indexed writes. Reject wrong keys, wrong arguments and unresolved callback operations. Preserve subsequent TS2322 reports and compare both fixture probes.
+- Exercise annotated defaults with a named configuration, omissions, incompatible values and ambient declarations. For unary predicates, validate the parameter, target subtype, boolean body, both branches and early returns. Existing catch-option tests cover inherited and explicit overrides.

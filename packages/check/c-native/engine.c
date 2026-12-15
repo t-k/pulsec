@@ -32,7 +32,8 @@ enum {
   READ_STREAM, WRITE_STREAM, STREAM_READER, STREAM_WRITER, WEB_CACHE, CACHE_STORAGE,
   TRUE_TYPE, FIRST_LOCAL
 };
-enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT };
+enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
+       INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
   uint64_t masks[LIMIT];
@@ -445,7 +446,10 @@ static Type recursive_methods(Context *c, Token *object) {
   return fields_record(c, fields, "recursive object");
 }
 
+static Type callable_interface(Context *, Token *);
 static Type record(Context *c, Token *token, bool literal) {
+  if (!literal && !c->project->lint && is(token->child, "<"))
+    return callable_interface(c, token);
   Field *fields = NULL;
   for (Token *t = token->child; more(t, NULL);) {
     Token *name = t;
@@ -549,10 +553,15 @@ static Type transform(Context *c, Type id, const char *op, unsigned depth) {
 
 #include "templates.h"
 #include "generics.h"
+#include "bounded.h"
 
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
+  if (!c->project->lint && is(t, "<")) {
+    Type sig = open_signature(c, t, end, false);
+    return sig ? sig : decline(c);
+  }
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && t->next->next == end) {
     Binding *value = lookup(c, t->next->text, false);
     if (!value || value->mutable)
@@ -787,7 +796,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     Binding *shadow = lookup(c, t->text, true);
     if (shadow && c->usage)
       shadow->read = true;
-    if (shadow && c->ir->aliases[shadow->type])
+    if (shadow && (c->ir->aliases[shadow->type] || tagged(c->ir, shadow->type, DECL_ONLY)))
       return unmodeled(c);
     if (shadow && (shadow->type || !c->project->lint))
       return shadow->type;
@@ -1094,7 +1103,7 @@ static bool open_table_parameter(Context *c, Token *name, Token *end) {
          marker->next->next->next->next == statement_end(alias, NULL);
 }
 
-static bool parameters(Context *inner, Token *params, Type *args, unsigned *count, unsigned *optional) {
+static bool read_parameters(Context *inner, Token *params, Type *args, unsigned *count, unsigned *optional, bool defaults) {
   if (!is(params, "("))
     return false;
   for (Token *p = params->child; more(p, NULL);) {
@@ -1132,6 +1141,15 @@ static bool parameters(Context *inner, Token *params, Type *args, unsigned *coun
           return false;
         (*optional)++;
       }
+    } else if (!inner->project->lint && defaults && type && is(init, "=") && !rest && !opt) {
+      Token *value = init->next;
+      if (value->next != comma || is(value, p->text) || mentions(comma->next, NULL, value) ||
+          (value->kind != WORD && value->kind != STRING && value->kind != NUMBER))
+        return false;
+      Type initial = expression(inner, value, comma);
+      if (!initial || (initial != type && !(type >= BOOLEAN && type <= STR && assignable(inner->ir, initial, type))))
+        return false;
+      (*optional)++;
     } else if (!inner->project->lint && (!type || init != comma))
       return false;
     if (!inner->project->lint && rest) {
@@ -1168,6 +1186,10 @@ static bool parameters(Context *inner, Token *params, Type *args, unsigned *coun
   return true;
 }
 
+static bool parameters(Context *inner, Token *params, Type *args, unsigned *count, unsigned *optional) {
+  return read_parameters(inner, params, args, count, optional, false);
+}
+
 static Type function(Context *c, Token *params, Token *result, Token *end, bool async, bool signature) {
   Context inner = *c;
   inner.scope = c->env;
@@ -1181,9 +1203,18 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
   inner.in_function = true;
   Type args[32];
   unsigned count = 0, optional = 0;
-  if (!parameters(&inner, params, args, &count, &optional))
+  if (!read_parameters(&inner, params, args, &count, &optional, !signature))
     return unmodeled(c);
-  Type ret = more(result, end) ? signature_result(c, result, end) : VOID;
+  Type predicate = BAD, ret;
+  if (!c->project->lint && more(result, end) && is(result->next, "is")) {
+    if (async || count != 1 || optional || !is(result, params->child->text))
+      return decline(c);
+    predicate = annotation(c, result->next->next, end);
+    if (predicate < BOOLEAN || predicate > STR || !assignable(c->ir, predicate, args[0]))
+      return decline(c);
+    ret = BOOLEAN;
+  } else
+    ret = more(result, end) ? signature_result(c, result, end) : VOID;
   if (signature && c->project->lint && !ret && !async && more(result, end))
     ret = make(c, PULSEC_TK_NOMINAL, "unresolved return", OPAQUE, PULSEC_INVALID_ID, 0);
   if (!signature) {
@@ -1217,6 +1248,8 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
     ret = container(c, PROMISE, ret);
   Type fn = callable(c, ret, args, count);
   if (fn) {
+    if (predicate)
+      c->ir->narrowed[fn] = predicate;
     if (c->project->lint && result && !async)
       remember_predicate(c, fn, params, result, end);
     c->ir->optional[fn] = (uint8_t)optional;
@@ -1225,7 +1258,14 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
   return fn;
 }
 
+static Type without_undefined(IR *, Type);
 static Type call(Context *c, Type fn, Token *args) {
+  if (!c->project->lint && tagged(c->ir, fn, INDEX_CALLBACK))
+    return indexed_call(c, args);
+  if (!c->project->lint && tagged(c->ir, fn, GUARDED_CALL)) {
+    Token *arg = args->child;
+    return expression(c, arg, NULL) ? ANY : decline(c);
+  }
   IR *ir = c->ir;
   if (c->project->lint && ir->kinds[fn] == PULSEC_TK_NOMINAL && ir->a[fn] == RESOURCE_FACTORY) {
     Token *object = args->child;
@@ -1359,6 +1399,14 @@ static Type call(Context *c, Type fn, Token *args) {
   unsigned i = 0;
   for (Token *t = args->child; more(t, NULL);) {
     Token *comma = find(t, NULL, ",");
+    if (i < ir->b[fn] && is(t, "(") && is(t->next, "=>") &&
+        tagged(ir, without_undefined(ir, ir->elements[ir->a[fn] + i]), INDEX_CALLBACK)) {
+      if (!indexed_arrow(c, t, comma))
+        return decline(c);
+      i++;
+      t = comma->next;
+      continue;
+    }
     Type arg = expression(c, t, comma);
     if (ir->rest[fn] && i + 1 >= ir->b[fn]) {
       Type array = ir->elements[ir->a[fn] + ir->b[fn] - 1];
@@ -2390,6 +2438,10 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (c->project->lint)
       return target;
     Type source = expression(c, t, assertion);
+    if (source && target == ANY && is(t, "{") && !more(t->child, NULL) && t->next == assertion)
+      return ANY;
+    if (tagged(ir, source, OPEN_REST) && tagged(ir, target, OPEN_METHOD) && ir->generic[source] == ir->generic[target])
+      return target;
     if (source == PARAM && t->kind == WORD && t->next == assertion &&
         ir->kinds[target] == PULSEC_TK_RECORD && ir->b[target] == 1 &&
         ir->keys[ir->a[target]] == PULSEC_KEY_INDEX_STRING && ir->props[ir->a[target]] == ANY) {
@@ -2594,6 +2646,17 @@ static Type expr(Context *c, Token *t, Token *end) {
         is(at->next->next, ".") && at->next->next->next->kind == WORD &&
         is(at->next->next->next->next, "(") && !more(at->next->next->next->next->next, end))
       return NEVER;
+    if (!c->project->lint && tagged(ir, v, REST_PARAM) && is(at, ".") && is(at->next, "reduce") &&
+        is(at->next->next, "(") && !more(at->next->next->next, end))
+      return rest_reduction(c, at->next->next);
+    if (!c->project->lint && tagged(ir, v, ROW_PARAM) && is(at, "[")) {
+      Type key = expression(c, at->child, NULL);
+      if (!tagged(ir, key, KEY_TYPE) || ir->b[key] != v)
+        return decline(c);
+      v = make(c, PULSEC_TK_NOMINAL, "T[keyof T]", FIELD_PARAM, v, 0);
+      at = at->next;
+      continue;
+    }
     if (!c->project->lint && v == ANY && is(at, "[")) {
       Type index = expression(c, at->child, NULL);
       if (index != STR && index != NUMBER_TYPE && index != SYMBOL_TYPE)
@@ -3141,8 +3204,10 @@ static Type class_constructor(Context *c, Type instance) {
 }
 static Type alias_type(Context *c, Token *name, Token *end) {
   GenericAlias *alias = generic_alias(c, name, end);
-  if (!alias)
-    return decline(c);
+  if (!alias) {
+    Bound result = bounded_alias(c, name, end);
+    return result ? make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, result, 0) : decline(c);
+  }
   Type id = make(c, PULSEC_TK_NOMINAL, name->text, OPAQUE, PULSEC_INVALID_ID, 0);
   if (id)
     c->ir->aliases[id] = alias;
@@ -3459,6 +3524,26 @@ static void imports(Context *c, Token *keyword, Token *end) {
   }
 }
 static void narrow(Context *c, Token *test, bool yes) {
+  /* Only split a closed two-member primitive union. A general predicate
+     needs intersection and exclusion, not replacement of the argument. */
+  if (is(test->next, "(") && !more(test->next->next, NULL)) {
+    Binding *fn = lookup(c, test->text, false);
+    Token *arg = test->next->child;
+    Binding *input = lookup(c, arg->text, false);
+    IR *ir = c->ir;
+    if (fn && ir->narrowed[fn->type] && !ir->overload[fn->type] && !fn->mutable && input &&
+        !input->mutable && arg->kind == WORD && !more(arg->next, NULL) && ir->kinds[input->type] == PULSEC_TK_UNION) {
+      Type a = ir->elements[ir->a[input->type]], b = ir->elements[ir->a[input->type] + 1];
+      Type target = ir->narrowed[fn->type];
+      if (a >= BOOLEAN && a <= STR && b >= BOOLEAN && b <= STR && (target == a || target == b)) {
+        if (yes && expression(c, test, NULL) != BOOLEAN)
+          decline(c);
+        c->scope = c->env;
+        bind(c, arg, yes ? target : target == a ? b : a, false, false);
+        return;
+      }
+    }
+  }
   Token *name = test->next, *op = name->next, *literal = op->next;
   Binding *b = lookup(c, name->text, false);
   Token *join = op->next, *subject = join->next->next, *kind = subject->next->next;
@@ -3488,6 +3573,18 @@ static void narrow(Context *c, Token *test, bool yes) {
       more(literal->next, NULL)) {
     if (yes && !expression(c, test, NULL))
       decline(c);
+    Token *and = find(test, NULL, "&&");
+    Token *guard = and->next;
+    if (yes && is(and, "&&") && !more(find(test, and, "||"), and) &&
+        is(guard, "typeof") && is(guard->next->next, "===") &&
+        (is(guard->next->next->next, "\"function\"") || is(guard->next->next->next, "'function'")) &&
+        !more(guard->next->next->next->next, NULL)) {
+      Binding *field = lookup(c, guard->next->text, false);
+      if (field && tagged(c->ir, field->type, FIELD_PARAM)) {
+        c->scope = c->env;
+        bind(c, guard->next, make(c, PULSEC_TK_NOMINAL, "function", GUARDED_CALL, PULSEC_INVALID_ID, 0), false, false);
+      }
+    }
     refine(c, test, NULL, yes);
     return;
   }
@@ -3897,6 +3994,14 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
   if (signature && !ambient && c->project->lint && c->pending_overload &&
       !returns(c->ir, c->pending_overload))
     return next;
+  /* Publish a recursive signature only inside its own implementation.
+     The ordinary declaration below still checks the complete body. */
+  if (!c->project->lint && !signature && !async && !constraint && !c->pending_overload &&
+      is(name->next, "<") && is(ret, ":") && is(ret->next, name->next->next->text) && ret->next->next == body) {
+    Type self = function(&local, params, ret->next, body, false, true);
+    if (self && !c->ir->rest[self] && c->ir->b[self] && c->ir->elements[c->ir->a[self]] == PARAM)
+      bind(&local, name, self, false, false);
+  }
   Type type = function(&local, params, is(ret, ":") ? ret->next : NULL, body, async, signature);
   if (generator && c->project->lint && !is(ret, ":"))
     type = BAD;
@@ -3989,6 +4094,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     bool exported_decl = is(t, "export");
     if (exported_decl)
       t = t->next;
+    if (!p->lint && exported_decl && is(t, "default") && !outer->depth &&
+        t->next->kind == WORD && is(t->next->next, ";") && expression(c, t->next, t->next->next)) {
+      Context exports = *c;
+      exports.env = published;
+      exports.scope = NULL;
+      published = bind(&exports, t, BAD, false, false);
+      t = t->next->next->next;
+      continue;
+    }
     if (is(t, "default") && exported_decl) {
       unmodeled(c);
       t = t->next;
@@ -4097,7 +4211,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       if (!p->lint && is(name->next, "<")) {
         bind(c, name, alias_type(c, name, stop), true, false);
       } else if (is(name->next, "=")) {
-        Binding *decl = bind(c, name, annotation(c, name->next->next, stop), true, false);
+        Type type;
+        if (!p->lint && c->depth == 1 && (row_name(c, name) || plain_union(c, name)) &&
+            more(find(name->next->next, stop, "Record"), stop))
+          type = make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, UNBOUND, 0);
+        else
+          type = annotation(c, name->next->next, stop);
+        Binding *decl = bind(c, name, type, true, false);
         if (!exported_decl)
           track_usage(c, decl, name, false);
       } else
@@ -4236,6 +4356,22 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           t = body->next->next->next;
           branch(&no, body, t, &right);
           join_assignments(c, left, right);
+          continue;
+        }
+        if (!p->lint && !done && is(body, "if") && is(body->next, "(") && is(body->next->next, "{")) {
+          /* The first arm falls through, so a returning else-if chain
+             cannot establish a return or narrow the following scope. */
+          stop = body->next->next->next;
+          while (is(stop, "else") && is(stop->next, "if") && is(stop->next->next, "(") &&
+                 is(stop->next->next->next, "{"))
+            stop = stop->next->next->next->next;
+          if (is(stop, "else")) {
+            if (!is(stop->next, "{"))
+              decline(c);
+            stop = body_end(stop->next, end);
+          }
+          branch(&no, body, stop, &right);
+          t = stop;
           continue;
         }
         if (is(body, "if")) {
@@ -4607,8 +4743,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
         nested(&hint, name, stop);
       }
       if (!p->lint || c->inferred) {
-        Type value = more(name, stop) ? expression(c, name, stop)
-                                     : c->result && c->result != VOID && !c->inferred ? UNDEFINED : VOID;
+        Type value;
+        if (!p->lint && tagged(c->ir, c->result, OPEN_REST) && is(name, "(") && is(name->child, "...") &&
+            is(name->next, "=>"))
+          value = variadic_arrow(c, name, stop);
+        else
+          value = more(name, stop) ? expression(c, name, stop)
+                                   : c->result && c->result != VOID && !c->inferred ? UNDEFINED : VOID;
         if (c->async && thenable(c->ir, value, 0))
           value = c->ir->kinds[value] == PULSEC_TK_NOMINAL ? awaited(c, value, 0) : unmodeled(c);
         if (c->inferred) {
@@ -4666,7 +4807,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       } else if (base && (base->type == ANY || (c->ir->kinds[base->type] == PULSEC_TK_RECORD &&
                  c->ir->b[base->type] && c->ir->keys[c->ir->a[base->type]] == PULSEC_KEY_INDEX_STRING)))
         target = expression(c, t, op);
-      check(c, t, expression(c, op->next, stop), target);
+      Type value = expression(c, op->next, stop);
+      if (base && is(name, "[") && tagged(c->ir, base->type, ROW_PARAM)) {
+        target = expression(c, t, op);
+        if (value != ANY)
+          decline(c);
+      }
+      check(c, t, value, target);
     } else if (is(name, "+=")) {
       Binding *b = lookup(c, t->text, false);
       Type rhs = expression(c, name->next, stop);
