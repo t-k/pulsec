@@ -441,6 +441,14 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->async_iteration = false;
     p->segmenter = false;
     c->explicit_lib = true;
+    size_t count = 0;
+    for (Json *j = lib->child; j; j = j->next)
+      count++;
+    p->libs = alloc_zero(&p->arena, (count + 1) * sizeof *p->libs);
+    p->lib_count = 0;
+    for (Json *j = lib->child; j; j = j->next)
+      if (j->kind == '"')
+        p->libs[p->lib_count++] = j->value;
     p->error_cause = false;
     p->object_has_own = false;
     for (Json *j = lib->child; j; j = j->next) {
@@ -759,7 +767,7 @@ static void *worker(void *data) {
   return NULL;
 }
 void run_phase(Project *p, Phase phase) {
-  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  long cpus = p->count <= 8 ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
   size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
   if (n > p->count)
     n = p->count;
@@ -797,6 +805,7 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  p->target = c.target;
   if (!c.explicit_lib && c.target)
     p->error_cause = !strcasecmp(c.target, "esnext") ||
                      (!strncasecmp(c.target, "es202", 5) && c.target[5] >= '2' && c.target[5] <= '5');

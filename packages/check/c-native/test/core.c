@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 #include "../v2/diag.h"
-#include "../v2/ast.h"
+#include "../v2/types.h"
 #include <stdlib.h>
 
 static void diagnostic_bytes(void) {
@@ -59,7 +59,148 @@ static void ast_invariants(void) {
   assert(v2_utf16("aπ😀", 7) == 4);
 }
 
+typedef struct {
+  const V2Snapshot *image;
+  uint32_t file, count;
+} TextComparison;
+
+static bool match_declaration(void *data, V2Binding binding) {
+  TextComparison *ctx = data;
+  const V2Snapshot *s = ctx->image;
+  char *name = strndup(binding.name, binding.length);
+  assert(name);
+  const V2Symbol *symbol = v2_lookup(s, name);
+  free(name);
+  assert(symbol);
+  for (uint32_t j = symbol->first_decl; j != V2_NONE; j = s->decls[j].next) {
+    V2Declaration d = s->decls[j];
+    if (d.file == ctx->file && d.node == s->files[d.file].first + binding.node &&
+        d.flags == binding.flags && d.spaces == binding.spaces) {
+      ctx->count++;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void check_lib_diagnostic(const V2Snapshot *s) {
+  Module module = {.path = "library.ts", .source = "const n: string = 'text'.length;"};
+  Module *files[] = {&module};
+  Project project = {.strict = true, .files = files, .count = 1};
+  assert(v2_activate(s, "es2022", project.active_libs));
+  TypeGraph g;
+  v2_types_init(&g, &project.arena);
+  V2Ast tree;
+  V2Exports exports = {0};
+  module.size = strlen(module.source);
+  assert(v2_parse(&tree, module.source, module.size, false, false));
+  assert(v2_check_module(&project, 0, &exports, &g, &tree, s) != TYPE_POISON);
+  Report *r = module.reports;
+  assert(r && !r->next && r->code == 2322 && r->at->line == 1 && r->at->column == 7);
+  assert(eq(r->message, "Type 'number' is not assignable to type 'string'."));
+  v2_free_ast(&tree);
+  release(&project.arena);
+}
+
+static void compare_text(const V2Snapshot *s) {
+  TextComparison ctx = {.image = s};
+  V2Snapshot parsed = *s;
+  uint32_t count = s->header->section[NODES].count;
+  V2AstNode *nodes = calloc(count, sizeof *nodes);
+  V2Atom *atoms = calloc(count, sizeof *atoms);
+  uint16_t *flags = calloc(count, sizeof *flags);
+  uint32_t *children = calloc(count, sizeof *children);
+  assert(nodes && atoms && flags && children);
+  parsed.nodes = nodes;
+  parsed.atoms = atoms;
+  parsed.high_flags = flags;
+  parsed.children = children;
+  for (; ctx.file < s->header->section[FILES].count; ctx.file++) {
+    V2File f = s->files[ctx.file];
+    const char *source = s->strings + f.source;
+    V2Ast a;
+    assert(v2_parse(&a, source, strlen(source), false, true));
+    assert(a.nodes_len == f.count && v2_bind(&a, source, match_declaration, &ctx));
+    for (uint32_t j = 0; j < f.count; j++) {
+      V2AstNode n = a.nodes[j];
+      if (n.parent != V2_NONE)
+        n.parent += f.first;
+      n.first_child += f.first - ctx.file;
+      nodes[f.first + j] = n;
+      atoms[f.first + j] = a.atoms[j];
+      flags[f.first + j] = a.high_flags[j];
+      assert(!memcmp(&n, s->nodes + f.first + j, sizeof n));
+      assert(!memcmp(a.atoms + j, s->atoms + f.first + j, sizeof *a.atoms));
+      assert(a.high_flags[j] == s->high_flags[f.first + j]);
+    }
+    for (uint32_t j = 0; j < a.children_len; j++) {
+      children[f.first - ctx.file + j] = a.children[j] + f.first;
+      assert(a.children[j] + f.first == s->children[f.first - ctx.file + j]);
+    }
+    v2_free_ast(&a);
+  }
+  assert(ctx.count == s->header->section[DECLARATIONS].count);
+  check_lib_diagnostic(&parsed);
+  check_lib_diagnostic(s);
+  free(nodes);
+  free(atoms);
+  free(flags);
+  free(children);
+}
+
+static void snapshot_invariants(void) {
+  V2Snapshot s, rejected;
+  assert(v2_embedded(&s));
+  compare_text(&s);
+  uint64_t active[2] = {0};
+  assert(v2_activate(&s, "ES2022", active));
+  assert(v2_spaces(&s, v2_lookup(&s, "Array"), active) == (SYM_TYPE | SYM_VALUE));
+  assert(!v2_spaces(&s, v2_lookup(&s, "document"), active));
+  assert(v2_activate(&s, "DOM", active));
+  assert(v2_spaces(&s, v2_lookup(&s, "document"), active) == SYM_VALUE);
+  size_t size = s.header->size;
+  assert(!v2_snapshot_validate(&rejected, s.header, size - 1));
+  V2Header *copy = malloc(size);
+  assert(copy);
+  memcpy(copy, s.header, size);
+  ((unsigned char *)copy)[size - 1] ^= 1;
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  uint32_t *children = (void *)((char *)copy + copy->section[CHILDREN].offset);
+  children[0] = UINT32_MAX;
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  copy->section[FILES].offset += 1;
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  ((char *)copy)[copy->section[STRINGS].offset + copy->section[STRINGS].count - 1] = 'x';
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  free(copy);
+}
+
+static void graph_invariants(void) {
+  Arena arena = {0};
+  TypeGraph g;
+  v2_types_init(&g, &arena);
+  TypeId a = v2_union(&g, (TypeId[]){TYPE_STRING, TYPE_NUMBER, TYPE_STRING}, 3);
+  assert(a == v2_union(&g, (TypeId[]){TYPE_NUMBER, TYPE_STRING}, 2));
+  assert(g.types[a].display[0] == TYPE_STRING && g.types[a].members[0] == TYPE_NUMBER);
+  assert(v2_relate(&g, TYPE_NUMBER, a) == REL_TRUE);
+  assert(v2_relate(&g, a, TYPE_NUMBER) == REL_FALSE);
+  assert(v2_relate(&g, TYPE_POISON, TYPE_UNKNOWN) == REL_MAYBE);
+  assert(v2_union(&g, (TypeId[]){TYPE_UNKNOWN, TYPE_POISON}, 2) == TYPE_POISON);
+  TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
+  TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);
+  assert(v2_instantiate(&g, poly, (TypeMapper){param, TYPE_STRING}) == a);
+  release(&arena);
+}
+
 int main(void) {
+  graph_invariants();
+  snapshot_invariants();
   ast_invariants();
   diagnostic_bytes();
   Module m = {.source = "/* 😀 */ const foo = [foo];"};

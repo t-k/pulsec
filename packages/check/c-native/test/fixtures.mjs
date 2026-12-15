@@ -3,8 +3,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
-const [binary, oracle, fixtures, ...selected] = process.argv.slice(2)
-if (!fixtures) throw new Error('Usage: node test/fixtures.mjs <C executable> <pulsec-native> <fixtures> [projects...]')
+const v2 = process.argv.includes('--v2')
+const [binary, oracle, fixtures, ...selected] = process.argv.slice(2).filter(arg => arg !== '--v2')
+if (!fixtures) throw new Error('Usage: node test/fixtures.mjs <C executable> <pulsec-native> <fixtures> [projects...] [--v2]')
 const defaults = ['defu', 'ms', 'cookie', 'jose', 'neverthrow', 'immer', 'radashi', 'ts-pattern']
 const projects = selected.length ? selected : process.env.LEAN_BENCH === '1'
   ? [...defaults, 'es-toolkit', 'zod', 'kysely', 'hono', 'valibot', 'preact', 'trpc']
@@ -16,6 +17,7 @@ mkdirSync(build, { recursive: true })
 function invoke(engine, mode, path, stats = false) {
   const args = [mode, '-p', path, '--json']
   if (engine === 'reference') args.push('--reference')
+  if (v2 && mode === 'check' && (engine === 'c' || engine === 'compare')) args.push('--v2')
   const options = { env: { ...process.env, PULSEC_NATIVE_STATS: stats ? '1' : '0' }, maxBuffer: 16 * 1024 * 1024 }
   const exe = resolve(engine === 'c' ? binary : engine === 'compare' ? process.env.PULSEC_C_COMPARE : oracle)
   const start = performance.now()

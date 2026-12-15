@@ -215,7 +215,7 @@ static int usage(int code) {
 #ifdef PULSEC_LINT_ONLY
         "lint "
 #else
-        "check|lint [--v2|--v2-shadow|--v2-dump-ast] "
+        "check|lint [--v2|--v2-shadow|--v2-dump-ast|--v2-dump-symbols] "
 #endif
         "[-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir path]\n",
         code ? stderr : stdout);
@@ -229,7 +229,7 @@ int main(int argc, char **argv) {
   Project p = {.lint = eq(argv[1], "lint")};
   Mode mode = LEGACY;
 #ifndef PULSEC_LINT_ONLY
-  bool dump_ast = false;
+  bool dump_ast = false, dump_symbols = false;
 #endif
   const char *env = getenv("PULSEC_C_V2");
 #ifdef PULSEC_LINT_ONLY
@@ -247,6 +247,10 @@ int main(int argc, char **argv) {
     if (arg)
       *arg++ = 0;
 #ifndef PULSEC_LINT_ONLY
+    if (eq(flag, "v2-dump-symbols") && !arg) {
+      dump_symbols = true;
+      continue;
+    }
     if (eq(flag, "v2-dump-ast") && !arg) {
       dump_ast = true;
       continue;
@@ -285,10 +289,12 @@ int main(int argc, char **argv) {
   const Summary *shadow = NULL;
 #ifndef PULSEC_LINT_ONLY
   Summary comparison;
-  if (dump_ast) {
+  if (dump_ast || dump_symbols) {
+    if (dump_ast && dump_symbols)
+      return usage(2);
     if (p.lint || mode != LEGACY)
       return usage(2);
-    int result = load_project(&p, project) ? v2_dump_ast(&p) : 2;
+    int result = load_project(&p, project) ? (dump_ast ? v2_dump_ast(&p) : v2_dump_symbols(&p)) : 2;
     release_project(&p);
     return result;
   }

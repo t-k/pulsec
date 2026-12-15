@@ -1,0 +1,72 @@
+#pragma once
+#include "../check.h"
+#include "snapshot.h"
+
+typedef uint32_t TypeId;
+/* A diagnosed error can be complete. Poison always means incomplete. */
+typedef enum {
+  TYPE_ERROR, TYPE_POISON, TYPE_NEVER, TYPE_UNKNOWN, TYPE_VOID, TYPE_UNDEFINED, TYPE_NULL,
+  TYPE_BOOLEAN, TYPE_NUMBER, TYPE_STRING, TYPE_REGEXP, TYPE_MATCH, TYPE_MATCH_GROUPS, TYPE_GROUPS, TYPE_EXCEPTION,
+  TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL,
+  TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY
+} V2TypeKind;
+typedef struct Signature Signature;
+struct Signature {
+  TypeId *parameters, result, parameter, constraint;
+  uint32_t count, required;
+  Signature *overload;
+  bool implementation, generic, rest;
+};
+typedef struct Property Property;
+struct Property {
+  const char *name;
+  TypeId type;
+  Property *next;
+  bool optional;
+};
+typedef struct { TypeId parameter, argument; } TypeMapper;
+typedef struct Instantiated Instantiated;
+typedef struct {
+  V2TypeKind kind;
+  TypeId base;
+  const char *literal;
+  bool fresh;
+  uint32_t aliasSymbol;
+  TypeId *aliasTypeArguments;
+  uint32_t aliasCount;
+  TypeId *members, *display;
+  uint32_t count;
+  Signature *signature;
+  Property *properties;
+} V2Type;
+typedef struct {
+  Arena *arena;
+  V2Type *types;
+  uint32_t count, capacity;
+  Instantiated *instances;
+} TypeGraph;
+typedef enum { REL_FALSE, REL_TRUE, REL_MAYBE } Relation;
+typedef enum { FLOW_START, FLOW_ASSIGN, FLOW_TRUE, FLOW_FALSE, FLOW_RETURN, FLOW_THROW, FLOW_JOIN } FlowKind;
+typedef struct FlowNode FlowNode;
+struct FlowNode {
+  FlowKind kind;
+  uint32_t syntax;
+  FlowNode *before, *other;
+};
+
+void v2_types_init(TypeGraph *, Arena *);
+TypeId v2_type(TypeGraph *, V2Type);
+TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
+TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
+Relation v2_relate(const TypeGraph *, TypeId, TypeId);
+typedef struct V2Entry V2Entry;
+struct V2Entry {
+  const char *name;
+  TypeId value, type;
+  V2Entry *next;
+};
+typedef struct {
+  enum { V2_UNCHECKED, V2_CHECKING, V2_CHECKED } state;
+  V2Entry *entries;
+} V2Exports;
+TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);

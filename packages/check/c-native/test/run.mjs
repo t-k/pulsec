@@ -6452,20 +6452,21 @@ for (const row of modes) {
     if (cache === 'warm' && input !== 'unsupported')
       assert.equal(invoke('legacy', cacheArgs).stats.Reused, 2)
     const actual = invoke(mode, cacheArgs)
-    const poison = mode === 'v2' || mode === 'env'
-    assert.equal(actual.status, poison ? 2 : baseline.status)
-    assert.equal(actual.stdout, poison ? '[]\n' : baseline.stdout)
+    const unsupported = Number(input === 'unsupported')
+    assert.equal(actual.status, baseline.status)
+    assert.equal(actual.stdout, baseline.stdout)
     if (mode !== 'legacy') {
       assert.equal(actual.stats.Reused, 0)
       if (cache === 'cold') assert.ok(!existsSync(path))
     }
-    if (poison) {
-      assert.equal(actual.stats.Unsupported, 2)
-      assert.equal(actual.stats.Independent, 0)
+    if (mode === 'v2' || mode === 'env') {
+      assert.equal(actual.stats.Unsupported, unsupported)
+      assert.equal(actual.stats.Independent, 2 - unsupported)
+      assert.equal(actual.stats.Diagnostics, Number(input === 'error'))
     }
     if (mode === 'shadow') {
       assert.deepEqual(actual.stats, { ...baseline.stats, Shadow: {
-        V1Status: baseline.status, V2Status: 2, V2Independent: 0, V2Unsupported: 2, V2Diagnostics: 0
+        V1Status: baseline.status, V2Status: baseline.status, V2Independent: 2 - unsupported, V2Unsupported: unsupported, V2Diagnostics: Number(input === 'error')
       } })
       const quiet = invoke(mode, cacheArgs, false)
       assert.equal(quiet.stdout, baseline.stdout)
@@ -6588,4 +6589,96 @@ test('AST validates identifier starts and JSX closing names', t => {
   ast(t, 'const 𐐀π = 1; const \\u{10400}x = 2;')
   ast(t, 'const 😀 = 1;', 'main.ts', 2)
   ast(t, 'const view = <div><br/></span>', 'main.tsx', 2)
+})
+
+test('v2 infers a constrained identity and checks the result', t => {
+  const run = project(t, 'function id<T extends string>(x: T): T { return x; } const n: number = id("s");')
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 narrows both arms of a typeof guard', t => {
+  const run = project(t, 'function f(x: number | string): number { if (typeof x === "string") return x.length; return x; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 refuses an unhandled operator in a nested initializer', t => {
+  const run = project(t, 'export const x = 1 + (2 << 3);')
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks finite numeric template suffixes and overloads', t => {
+  const run = project(t, [
+    "type Unit = 's' | 'ms';",
+    'type Duration = `\${number}\${Unit}`;',
+    'function format(v: number): Duration;',
+    'function format(v: number): Duration { return `\${v}ms`; }',
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects a missing switch case at satisfies never', t => {
+  const run = project(t, "type U = 'a' | 'b'; function f(x: U): number { switch(x) { case 'a': return 1; default: x satisfies never; throw 0; } }")
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks indexed records, optional callbacks and loop exits', t => {
+  const run = project(t, [
+    'interface Options { encode?: (s: string) => string }',
+    'function fallback(s: string): string { return s; }',
+    'function join(map: Record<string, string | undefined>, options?: Options): string {',
+    '  const encode = options?.encode ?? fallback;',
+    '  const keys = Object.keys(map);',
+    '  let result = "";',
+    '  for (let i = 0; i < keys.length; i++) {',
+    '    const value = map[keys[i]];',
+    '    if (value === undefined) continue;',
+    '    result += encode(value);',
+    '  }',
+    '  return result;',
+    '}'
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves named values and type-only aliases across modules', t => {
+  const run = project(t, 'import type { N as Value } from "./lib"; import { f } from "./lib"; export const result: Value = f(3);',
+    { 'src/lib.ts': 'export type N = number; export function f(n: number): N { return n; }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 2)
+})
+
+test('v2 refuses value access through a type-only import', t => {
+  const run = project(t, 'import type { f } from "./lib"; f(1);', { 'src/lib.ts': 'export function f(n: number): number { return n; }' })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 refuses collisions in a shared script scope', t => {
+  const run = project(t, 'const x = 1;', { 'src/b.ts': 'const x = 2;' })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 2)
+})
+
+test('v2 preserves declarations across merged symbol spaces', t => {
+  const dir = projectDirectory(t, 'interface A { x: string } interface A { y: number } class A {} namespace A { export const k = 1 } const enum E { X }')
+  const result = spawnSync(bin, ['check', '--v2-dump-symbols', '-p', dir], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  const list = JSON.parse(result.stdout)
+  assert.deepEqual(list.map(s => [s.name, s.flags, s.decls.length]), [['A', 32 | 64 | 512, 4], ['E', 128, 1]])
+})
+
+test('v2 refuses an inactive library member', t => {
+  const run = project(t, 'const finite = Number.isFinite(2);', {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['ES5'], types: [] }
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks both sides of an interface merge', t => {
+  const run = project(t, 'interface A { first: string } interface A { second: number } function f(a: A): number { return a.first.length + a.second; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks callbacks even when the return type is explicit any', t => {
+  const run = project(t, 'type Callback = (x: string) => any; function use(f: Callback): void {} use(x => { return x << 3; });')
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })

@@ -89,6 +89,9 @@ typedef struct {
   bool verbatim, isolated, implicit_returns, implicit_override, consistent_case;
   bool error_cause, segmenter, object_has_own, bigint_literals, async_iteration, iterator_helpers, erasable, reject_unreachable, reject_labels;
   const char *root_dir;
+  const char *target, **libs;
+  size_t lib_count;
+  uint64_t active_libs[2];
   int error;
   const char *message;
 } Project;
