@@ -1,0 +1,128 @@
+/* Each application is memoized by resolve_declared_type. Keep the member
+   environment local so the next key cannot inherit the previous binding. */
+typedef struct {
+  Token *key, *source, *remap, *value, *end;
+  unsigned add, remove;
+} MemberMap;
+
+static bool mapped_modifier(Token **cursor, const char *word, unsigned flag, MemberMap *map) {
+  Token *t = *cursor;
+  bool sign = is(t, "+") || is(t, "-");
+  Token *modifier = sign ? t->next : t;
+  if (!is(modifier, word))
+    return !sign;
+  if (is(t, "-"))
+    map->remove |= flag;
+  else
+    map->add |= flag;
+  *cursor = modifier->next;
+  return true;
+}
+
+static bool emit_keys(Context *c, Field **fields, Type keys, Type value, unsigned flags, unsigned depth) {
+  IR *ir = c->ir;
+  if (!keys || !value || depth >= 64 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (keys == NEVER)
+    return true;
+  if (ir->kinds[keys] == PULSEC_TK_UNION)
+    return emit_keys(c, fields, ir->elements[ir->a[keys]], value, flags, depth + 1) &&
+           emit_keys(c, fields, ir->elements[ir->a[keys]+1], value, flags, depth + 1);
+  if (!ir->strings[keys] || ir->kinds[keys] != PULSEC_TK_LITERAL)
+    return false;
+  for (Field *f = *fields; f; f = f->next)
+    if (eq(f->key, ir->names[keys])) {
+      if (f->flags != flags)
+        return false;
+      f->value = pair(c, f->value, value, false);
+      return f->value != BAD;
+    }
+  Field *f = NEW(c->scratch, Field);
+  *f = (Field){ir->names[keys], value, flags, *fields};
+  *fields = f;
+  return true;
+}
+
+static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
+  IR *ir = c->ir;
+  if (!base || depth >= 48 || ++ir->visits > ir->visit_limit)
+    return decline(c);
+  if (ir->kinds[base] == PULSEC_TK_UNION) {
+    Type a = map_members(c, map, ir->elements[ir->a[base]], depth + 1);
+    Type b = map_members(c, map, ir->elements[ir->a[base]+1], depth + 1);
+    return pair(c, a, b, false);
+  }
+  bool open = ir->kinds[base] == PULSEC_TK_TYPE_PARAM;
+  if (!open && ir->kinds[base] != PULSEC_TK_RECORD)
+    return decline(c);
+  Field *fields = NULL;
+  unsigned count = open ? 1 : ir->b[base];
+  if (count > 64)
+    return decline(c);
+  for (unsigned i = 0; i < count; i++) {
+    unsigned j = ir->a[base] + i;
+    if (!open && ir->keys[j] == PULSEC_KEY_INDEX_STRING)
+      return decline(c);
+    Context local = *c;
+    local.scope = local.env;
+    Binding *source = bind(&local, map->source, base, true, false);
+    if (!source)
+      return decline(c);
+    source->type_param = true;
+    Type key;
+    if (open) {
+      Type domain = key_set(c, base);
+      key = make(c, PULSEC_TK_TYPE_PARAM, map->key->text, ir->count, domain, 0);
+    } else {
+      Token literal = {.text = format(c->scratch, "'%s'", ir->key_names[j])};
+      key = literal_type(c, &literal, NULL);
+    }
+    Binding *slot = bind(&local, map->key, key, true, false);
+    if (!key || !slot)
+      return decline(c);
+    slot->type_param = true;
+    Type keys = map->remap ? annotation(&local, map->remap, NULL) : key;
+    Token *v = map->value;
+    bool direct = is(v, map->source->text) && is(v->next, "[") && v->next->next == map->end &&
+                  is(v->next->child, map->key->text) && !more(v->next->child->next, NULL);
+    Type value = direct && !open ? ir->props[j] : annotation(&local, v, map->end);
+    if (!keys || !value)
+      return decline(c);
+    if (open) {
+      if (map->remap && !ir->strings[keys] && keys != key && keys != NEVER && !ir->deferred[keys])
+        return decline(c);
+      return deferred_conditional(c);
+    }
+    unsigned flags = (ir->prop_flags[j] | map->add) & ~map->remove;
+    if (!emit_keys(c, &fields, keys, value, flags, 0))
+      return decline(c);
+  }
+  return fields_record(c, fields, "mapped");
+}
+
+static Type member_mapping(Context *c, Token *first) {
+  MemberMap map = {0};
+  Token *index = first;
+  if (!mapped_modifier(&index, "readonly", PULSEC_FLAG_READONLY, &map) || !is(index, "["))
+    return decline(c);
+  Token *key = index->child, *source = key->next->next->next;
+  if (!local_parameter(c, key) || !is(key->next, "in") || !is(key->next->next, "keyof") ||
+      source->kind != WORD || is(source, key->text))
+    return decline(c);
+  if (more(source->next, NULL)) {
+    if (!is(source->next, "as") || !more(source->next->next, NULL))
+      return decline(c);
+    map.remap = source->next->next;
+  }
+  Token *colon = index->next;
+  if (!mapped_modifier(&colon, "?", PULSEC_FLAG_OPTIONAL, &map) || !is(colon, ":"))
+    return decline(c);
+  map.key = key;
+  map.source = source;
+  map.value = colon->next;
+  map.end = type_delimiter(map.value, NULL, ";");
+  Binding *slot = lookup(c, source->text, true);
+  if (!slot || !slot->type_param || map.value == map.end || more(map.end->next, NULL))
+    return decline(c);
+  return map_members(c, &map, slot->type, 0);
+}

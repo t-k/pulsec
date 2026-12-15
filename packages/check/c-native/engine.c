@@ -119,6 +119,7 @@ typedef struct Context Context;
 struct Context {
   const Context *parent;
   Expansion *expanding;
+  struct Captures *captures;
   struct Instance *receiver, *application;
   const Project *project;
   Module *m, *origin;
@@ -614,7 +615,19 @@ static Type receiver_method(Context *c, Token *params, Token *result, Token *end
   return callable(c, marker, NULL, 0);
 }
 
+static Type member_mapping(Context *, Token *);
+
 static Type record(Context *c, Token *token, bool literal) {
+  if (!literal && !c->project->lint) {
+    Token *first = token->child;
+    Token *prefix = is(first, "+") || is(first, "-") ? first->next : first;
+    Token *index = is(prefix, "readonly") ? prefix->next : prefix;
+    if (is(index, "[") && is(index->child->next, "in") && is(index->child->next->next, "keyof") &&
+        (is(first, "+") || is(first, "readonly") || is(index->next, "+") ||
+         is(index->child->next->next->next->next, "as") ||
+         (is(first, "-") && !is(index->next->next->next, "<"))))
+      return member_mapping(c, first);
+  }
   if (!literal && !c->project->lint && is(token->child, "-") && is(token->child->next, "readonly") &&
       is(token->child->next->next, "["))
     return mutable_projection(c, token->child->next->next);
@@ -664,7 +677,7 @@ static Type record(Context *c, Token *token, bool literal) {
       Token copy = {.text = operation};
       return mapped_record(c, &copy, annotation(c, base, NULL), BAD, 0);
     }
-    return decline(c);
+    return member_mapping(c, token->child);
   }
   if (!literal && !c->project->lint && (is(token->child, "<") || is(token->child, "("))) {
     Token *first = token->child, *semi = type_delimiter(first, NULL, ";");
@@ -933,6 +946,7 @@ static Type transform(Context *c, Type id, const char *op, unsigned depth) {
 static Token *after(Token *);
 #include "inst.h"
 #include "type_eval.h"
+#include "mapped.h"
 
 /* Lower the readonly constructor property, direct accessors, identity
    methods and receiver predicates. Keep constructors out of value calls. */
@@ -1124,6 +1138,8 @@ static bool promise_like_payload(IR *ir, Type id, unsigned depth, bool slots) {
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
+  if (c->captures && is(t, "infer") && more(t->next, end))
+    return capture_type(c, t->next, end);
   if (!c->project->lint && (is(t, "|") || is(t, "&"))) {
     t = t->next;
     if (!more(t, end) || is(t, "|") || is(t, "&"))
@@ -1335,8 +1351,15 @@ static Type read_type(Context *c, Token *t, Token *end) {
         (value->kind == TEMPLATE && tail == end))
       return mapped_row_keys(c, t->child, t->next);
   }
+  if (!c->project->lint && (is(t, "(") || is(t, "{") || (t->kind == WORD && is(t->next, "[")))) {
+    Token *ext = type_delimiter(t, end, "extends");
+    if (more(ext, end) && more(ext->next, end)) {
+      Token *question = type_delimiter(ext->next, end, "?");
+      return match_conditional(c, annotation(c, t, ext), ext->next, question, end);
+    }
+  }
   /* A singleton tuple suppresses distribution, even for never. */
-  if (!c->project->lint && is(t, "[") && is(t->next, "extends") && is(t->next->next, "[")) {
+  if (!c->project->lint && is(t, "[") && more(t->next, end) && is(t->next, "extends") && is(t->next->next, "[")) {
     Token *key = t->child, *test = t->next->next, *yes = test->next->next;
     Binding *slot = lookup(c, key->text, true);
     if (slot && slot->type_param && !more(key->next, NULL) && is(test->child, "unknown") &&
@@ -1346,6 +1369,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
           !more(type_delimiter(yes, colon, "?"), colon))
         return annotation(c, yes, colon);
     }
+    if (is(test->next, "?") && !is(test->child, "never"))
+      return match_conditional(c, annotation(c, t, t->next), test, test->next, end);
     if (!slot || !slot->type_param || more(key->next, NULL) || !is(test->child, "never") ||
         more(test->child->next, NULL) || !is(test->next, "?") || !is(yes, "true") ||
         !is(yes->next, ":") || !is(yes->next->next, "false") || yes->next->next->next != end)
@@ -1391,6 +1416,13 @@ static Type read_type(Context *c, Token *t, Token *end) {
     if (!depth && (is(n, "|") || is(n, "&"))) {
       Type left = annotation(c, t, n);
       Type right = annotation(c, n->next, end);
+      if (!c->project->lint && is(n, "&") && right == STR) {
+        if (c->ir->strings[left])
+          return left;
+        if (c->ir->kinds[left] == PULSEC_TK_TYPE_PARAM && c->ir->b[left] < c->ir->count &&
+            tagged(c->ir, c->ir->b[left], KEY_TYPE))
+          return project_bound(c, STR);
+      }
       if (!c->project->lint && left && right && is(n, "|")) {
         if (left == NEVER || right == NEVER)
           return left == NEVER ? right : left;
@@ -1425,6 +1457,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
     return key_set(c, annotation(c, t->next, end));
   if (!c->project->lint && is(t, "readonly") && is(t->next, "[") && t->next->next == end) {
     Type tuple = annotation(c, t->next, end);
+    if (c->ir->kinds[tuple] == PULSEC_TK_TYPE_PARAM)
+      return decline(c);
     if (tuple)
       c->ir->flags[tuple] |= PULSEC_FLAG_READONLY;
     return tuple;
@@ -1472,6 +1506,9 @@ static Type read_type(Context *c, Token *t, Token *end) {
             p = comma->next;
             continue;
           }
+          if (!count && !more(comma->next, NULL) && c->ir->kinds[spread] == PULSEC_TK_TYPE_PARAM &&
+              array_constraint(c->ir, c->ir->b[spread], 0))
+            return spread;
           if (rest || c->ir->kinds[spread] != PULSEC_TK_ARRAY)
             return decline(c);
           items[count++] = c->ir->a[spread];
@@ -2108,7 +2145,8 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
     if (!inner->project->lint && rest) {
       IR *ir = inner->ir;
       bool open_array = ir->kinds[type] == PULSEC_TK_TYPE_PARAM && array_constraint(ir, ir->b[type], 0);
-      if (opt || more(comma, NULL) || (ir->kinds[type] != PULSEC_TK_ARRAY && !open_array && type != ANY))
+      bool capture = inner->captures && is(colon->next, "infer") && ir->kinds[type] == PULSEC_TK_TYPE_PARAM;
+      if (opt || more(comma, NULL) || (!array_type(ir, type) && !open_array && !capture && type != ANY))
         return false;
       (*optional)++;
     }
@@ -2366,14 +2404,14 @@ static Type call(Context *c, Type fn, Token *args) {
     return unmodeled(c);
   if (!c->project->lint && ir->constructor[fn])
     return unmodeled(c);
-  if (!c->project->lint && ir->rest[fn] &&
+  if (!c->project->lint && !ir->slots[fn] && ir->rest[fn] &&
       (!ir->b[fn] || ir->kinds[ir->elements[ir->a[fn] + ir->b[fn] - 1]] != PULSEC_TK_ARRAY))
     return decline(c);
   if (!c->project->lint && ir->overload[fn]) {
     for (Type sig = ir->overload[fn]; sig; sig = ir->overload[sig]) {
       if (!ir->slots[sig])
         continue;
-      Type selected = arity_overload(c, fn, args);
+      Type selected = select_overload(c, fn, args, false);
       if (!selected)
         return decline(c);
       if (!ir->slots[selected])
@@ -3374,11 +3412,32 @@ static Type without_undefined(IR *ir, Type type) {
   return type;
 }
 
+/* Only project a unique owner. Overlapping members require a separate
+   intersection of their value types and optionality. */
+static bool member_owner(IR *ir, Type id, const char *key, Type *owner, unsigned depth) {
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[id] == PULSEC_TK_INTERSECTION)
+    return member_owner(ir, ir->elements[ir->a[id]], key, owner, depth + 1) &&
+           member_owner(ir, ir->elements[ir->a[id]+1], key, owner, depth + 1);
+  if (ir->kinds[id] != PULSEC_TK_RECORD)
+    return false;
+  if (property(ir, id, key)) {
+    if (*owner)
+      return false;
+    *owner = id;
+  }
+  return true;
+}
+
 static Type property_type(Context *c, Type record_id, const char *key, bool write) {
   IR *ir = c->ir;
   if (!c->project->lint && !write) {
     if (ir->kinds[record_id] == PULSEC_TK_INTERSECTION) {
       Type left = ir->elements[ir->a[record_id]], right = ir->elements[ir->a[record_id] + 1];
+      Type owner = BAD;
+      if (member_owner(ir, record_id, key, &owner, 0) && owner)
+        return property_type(c, owner, key, false);
       if (event_remainder(ir, left) && ir->kinds[right] == PULSEC_TK_RECORD) {
         if (eq(key, "currentTarget"))
           return property_type(c, right, key, false);
@@ -4194,8 +4253,13 @@ static Type expr(Context *c, Token *t, Token *end) {
       return BAD;
     if (is(at, "<")) {
       Token *close = type_delimiter(at->next, end, ">");
-      if (!c->project->lint && ir->slots[v] && ir->overload[v])
-        return decline(c);
+      if (!c->project->lint && ir->overload[v]) {
+        if (!is(close, ">") || !is(close->next, "("))
+          return decline(c);
+        v = select_overload(c, v, close->next, true);
+        if (!v)
+          return decline(c);
+      }
       if (!c->project->lint && ir->slots[v] && is(close, ">") && is(close->next, "(")) {
         v = infer_slots(c, v, close->next, ir->slots[v], at->next, close);
         at = close->next->next;
@@ -4432,7 +4496,7 @@ static Type expr(Context *c, Token *t, Token *end) {
       at = at->next;
       continue;
     }
-    if (c->project->lint && is(at, "[") && at->child->kind == NUMBER &&
+    if ((c->project->lint || ir->kinds[v] == PULSEC_TK_TUPLE) && is(at, "[") && at->child->kind == NUMBER &&
         !more(at->child->next, NULL) && (ir->kinds[v] == PULSEC_TK_TUPLE || ir->kinds[v] == PULSEC_TK_UNION)) {
       char *tail;
       unsigned long index = strtoul(at->child->text, &tail, 10);
@@ -6032,6 +6096,9 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
                     is(stop->next->child->next->next, "(");
     if (!c->project->lint && is(stop, ">") &&
         (is(param, "const") || (comma != stop && comma->next != stop) || more(type_delimiter(param, stop, "="), stop) ||
+         (!async && is(stop->next, "(") && is(stop->next->next, ":") &&
+          (more(find(stop->next->child, NULL, "..."), NULL) || more(find(stop->next->child, NULL, "{"), NULL) ||
+           (is(stop->next->child->next->next, "[") && is(stop->next->child->next->next->child, "...")))) ||
          ((callback || is(param->next, "extends")) && is(stop->next->next, ":") &&
           overload_boundary(signature_end(stop->next->next, end), name)) ||
          (!async && is(stop->next, "(") && is(stop->next->next, ":") &&
@@ -6450,7 +6517,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (is(t, "type")) {
       if (!p->lint && !outer->depth && !c->origin->is_module &&
-          (is(name, "Function") || is(name, "TemplateStringsArray")))
+          (is(name, "Function") || is(name, "TemplateStringsArray") || is(name, "Exclude") || is(name, "Extract")))
         decline(c);
       Token *stop = statement_end(t, end);
       if (!p->lint && is(name->next, "<")) {

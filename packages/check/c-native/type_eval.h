@@ -542,6 +542,13 @@ static Type project_bound(Context *c, Type upper) {
   return id;
 }
 
+static Type symbolic_index(Context *c) {
+  Type id = make(c, PULSEC_TK_NOMINAL, "indexed access", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
+  if (id)
+    c->ir->deferred[id] = true;
+  return id;
+}
+
 static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 64 || ++ir->visits > ir->visit_limit)
@@ -562,11 +569,11 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     return pair(c, a, b, false);
   }
   if (tagged(ir, key, KEY_TYPE) && ir->masks[key] == base && ir->kinds[base] == PULSEC_TK_TYPE_PARAM)
-    return make(c, PULSEC_TK_NOMINAL, "indexed access", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+    return symbolic_index(c);
   if (ir->kinds[key] == PULSEC_TK_TYPE_PARAM && ir->b[key] < ir->count) {
     Type bound = ir->b[key];
     if (tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == base)
-      return make(c, PULSEC_TK_NOMINAL, "indexed access", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+      return symbolic_index(c);
   }
   Type upper = ir->kinds[base] == PULSEC_TK_TYPE_PARAM ? ir->b[base] : ir->projected_bound[base];
   if (upper && upper < ir->count)
@@ -893,37 +900,27 @@ static Type generic_signature(Context *c, Token *start, Token *end, bool method,
   return fn;
 }
 
-static bool infer_value(IR *ir, const FunctionSlots *slots, TypeParamEnv actual, Type expected, Type value) {
-  if (!value)
-    return false;
-  /* Infer from the naked slot only. The instantiated intersection is
-     still checked against the argument below. */
-  if (ir->kinds[expected] == PULSEC_TK_INTERSECTION && ir->kinds[value] == PULSEC_TK_RECORD &&
-      ir->kinds[ir->elements[ir->a[expected]+1]] == PULSEC_TK_RECORD)
-    expected = ir->elements[ir->a[expected]];
-  if (ir->kinds[expected] == PULSEC_TK_ARRAY && ir->kinds[value] == PULSEC_TK_ARRAY) {
-    expected = ir->a[expected];
-    value = ir->a[value];
-  } else if ((tagged(ir, expected, ITERATOR_TYPE) || tagged(ir, expected, ITERATOR_OBJECT)) &&
-             tagged(ir, value, ir->a[expected])) {
-    expected = (Type)ir->masks[expected];
-    value = (Type)ir->masks[value];
-  }
-  /* The instantiated call below still checks the full callback signature. */
-  if (returns(ir, expected) && returns(ir, value) && !ir->generic[value] && !ir->overload[value] &&
-      !ir->constructor[value] && !ir->narrowed[value] && !ir->narrowed[expected]) {
-    expected = returns(ir, expected);
-    value = returns(ir, value);
-  }
+#include "inference.h"
+
+/* Re-evaluate a contextual function type in the declaration's scope.
+   Unsolved parameters may occur in the result, never in a consumed input. */
+static Type callback_context(Context *c, const FunctionSlots *slots, TypeParamEnv actual, Token *formal) {
+  Context local = *c;
+  local.origin = slots->owner;
+  local.env = local.scope = slots->env;
+  Token *p = slots->start;
   for (unsigned i = 0; i < actual.count; i++) {
-    if (slots->params.ids[i] != expected)
-      continue;
-    if (actual.ids[i] && actual.ids[i] != value)
-      return false;
-    actual.ids[i] = value;
-    break;
+    Token *name = is(p, "const") ? p->next : p;
+    Type id = actual.ids[i] ? actual.ids[i] : slots->params.ids[i];
+    Binding *b = bind(&local, name, id, true, false);
+    if (!b)
+      return decline(c);
+    b->type_param = true;
+    p = type_delimiter(p, slots->stop, ",")->next;
   }
-  return true;
+  if (!is(formal->next, ":"))
+    return decline(c);
+  return annotation(&local, formal->next->next, type_delimiter(formal, NULL, ","));
 }
 
 /* A callback can consume earlier inferences and supply a result slot.
@@ -943,10 +940,12 @@ static Type infer_callback(Context *c, const FunctionSlots *slots, TypeParamEnv 
     if (count >= ir->b[expected] || count == 32 || p->kind != WORD)
       return decline(c);
     Type type = ir->elements[ir->a[expected] + count];
+    /* A caller's own generic argument is a valid candidate. Reject
+       only unsolved slots of this signature or an opaque projection. */
     for (unsigned i = 0; i < actual.count; i++)
-      if (slots->params.ids[i] == type)
-        type = actual.ids[i];
-    if (!type || type >= FIRST_LOCAL || !bind(&local, p, type, false, false))
+      if (!actual.ids[i] && positions(ir, type, slots->params.ids[i], INPUT, alloc_zero(c->scratch, ir->count), 0))
+        return decline(c);
+    if (!type || ir->incomplete[type] || ir->deferred[type] || !bind(&local, p, type, false, false))
       return decline(c);
     args[count++] = type;
     if (!grouped || !more(p->next, NULL))
@@ -956,7 +955,7 @@ static Type infer_callback(Context *c, const FunctionSlots *slots, TypeParamEnv 
     p = p->next->next;
   }
   Type value = expression(&local, first->next->next, end);
-  if (!infer_value(ir, slots, actual, returns(ir, expected), value))
+  if (!infer_value(c, slots, actual, returns(ir, expected), value))
     return decline(c);
   return callable(c, value, args, count);
 }
@@ -1071,12 +1070,18 @@ static Type contextual_omit(Context *c, const FunctionSlots *slots, TypeParamEnv
 static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *slots, Token *explicit, Token *close) {
   IR *ir = c->ir;
   TypeParamEnv actual = {alloc_zero(c->scratch, slots->params.count * sizeof(Type)), slots->params.count};
-  Type values[32];
+  Type values[32] = {0};
   Token *sites[32];
   bool callbacks[32] = {0};
+  Token *contextual[32] = {0};
   unsigned count = 0;
   Token *params = slots->stop->next;
-  if (ir->rest[fn] || (!is(params->next, ":") && !is(params->next, "=>")) || (close && explicit == close))
+  if (ir->rest[fn] && !ir->b[fn])
+    return decline(c);
+  unsigned fixed = ir->b[fn] - (ir->rest[fn] ? 1 : 0);
+  Type tail = ir->rest[fn] ? ir->elements[ir->a[fn] + fixed] : BAD;
+  bool pack = tail && ir->kinds[tail] == PULSEC_TK_TYPE_PARAM;
+  if ((tail && !pack && ir->kinds[tail] != PULSEC_TK_ARRAY) || (!is(params->next, ":") && !is(params->next, "=>")) || (close && explicit == close))
     return decline(c);
   for (Token *p = explicit; more(p, close);) {
     Token *comma = type_delimiter(p, close, ",");
@@ -1094,21 +1099,30 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   count = 0;
   Token *formal = params->child;
   for (Token *p = args->child; more(p, NULL);) {
-    if (count >= ir->b[fn] || count == 32 || is(p, "..."))
+    if ((!tail && count >= fixed) || count == 32 || is(p, "..."))
       return decline(c);
     Token *comma = find(p, NULL, ",");
-    Type expected = ir->elements[ir->a[fn] + count];
+    Type expected = count < fixed ? ir->elements[ir->a[fn] + count] : pack ? tail : ir->a[tail];
     Token *next = type_delimiter(formal, NULL, ",");
     sites[count] = p;
     bool suppress = more(find(formal, next, "NoInfer"), next);
-    formal = next->next;
-    if (close && is(p, "(") && is(p->next, "=>") && is(p->next->next, "{") && p->next->next->next == comma)
+    Token *parameter = formal;
+    if (count < fixed)
+      formal = next->next;
+    Token *shape = parameter->next->next;
+    if (count < fixed && is(p, "[") && p->next == comma && is(shape, "[") && shape->next == next &&
+        is(shape->child, "...") && !more(shape->child->next->next, NULL) &&
+        ir->kinds[expected] == PULSEC_TK_TYPE_PARAM) {
+      values[count] = tuple_argument(c, p);
+      if (!close && !suppress && !infer_value(c, slots, actual, expected, values[count]))
+        return decline(c);
+    } else if (close && is(p, "(") && is(p->next, "=>") && is(p->next->next, "{") && p->next->next->next == comma)
       callbacks[count] = true;
     else if (close && is(p, "{") && p->next == comma && is(p->child->next, "(") &&
         actual.count == 1 && expected == slots->params.ids[0])
       values[count] = method_argument(c, p, actual.ids[0]);
-    else if (!close && !suppress && is(p->next, "=>"))
-      values[count] = infer_callback(c, slots, actual, expected, p, comma);
+    else if (!close && !suppress && count < fixed && is(p->next, "=>"))
+      contextual[count] = parameter;
     else {
       if (!close && ir->modifier[expected] == CONST_PARAM && p->kind == STRING && p->next == comma)
         values[count] = literal_type(c, p, NULL);
@@ -1125,7 +1139,7 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
           argument.context_object = p;
         values[count] = expression(&argument, p, comma);
       }
-      if (!close && !suppress && !infer_value(ir, slots, actual, expected, values[count]))
+      if (!close && !suppress && !(pack && count >= fixed) && !infer_value(c, slots, actual, expected, values[count]))
         return decline(c);
     }
     count++;
@@ -1134,13 +1148,37 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   Context local = *c;
   local.origin = slots->owner;
   local.env = slots->env;
+  if (pack && !close && (count < fixed ||
+      !infer_value(c, slots, actual, tail, argument_tuple(c, values + fixed, count - fixed))))
+    return decline(c);
+  for (unsigned i = 0; i < count; i++) {
+    if (!contextual[i])
+      continue;
+    Type expected = callback_context(c, slots, actual, contextual[i]);
+    values[i] = infer_callback(c, slots, actual, expected, sites[i], find(sites[i], NULL, ","));
+    if (!values[i])
+      return decline(c);
+  }
   if (count + ir->optional[fn] < ir->b[fn] || !bind_types(&local, slots->start, slots->stop, actual, false, CONST_PARAM))
     return decline(c);
   Type concrete = instantiate_method(&local, fn, slots->start, params, slots->result_end, actual);
   if (!concrete || ir->b[concrete] != ir->b[fn] || ir->narrowed[concrete])
     return decline(c);
+  if (tail && count <= fixed) {
+    Type rest = ir->elements[ir->a[concrete] + fixed];
+    if (ir->kinds[rest] != PULSEC_TK_ARRAY && (ir->kinds[rest] != PULSEC_TK_TUPLE || ir->b[rest]))
+      return decline(c);
+  }
   for (unsigned i = 0; i < count; i++) {
-    Type expected = ir->elements[ir->a[concrete] + i];
+    Type expected = ir->elements[ir->a[concrete] + (i < fixed ? i : fixed)];
+    if (i >= fixed) {
+      if (ir->kinds[expected] == PULSEC_TK_ARRAY)
+        expected = ir->a[expected];
+      else if (ir->kinds[expected] == PULSEC_TK_TUPLE && !ir->rest[expected] && ir->b[expected] == count - fixed)
+        expected = ir->elements[ir->a[expected] + i - fixed];
+      else
+        return decline(c);
+    }
     if (callbacks[i]) {
       if (!contextual_method(c, sites[i], expected))
         return decline(c);
@@ -1295,6 +1333,8 @@ static Type guarded_return(Context *c, Token *name, Type input, Token *question,
   return decline(c);
 }
 
+#include "conditional.h"
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
@@ -1315,28 +1355,20 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
     return decline(c);
   slot->type_param = true;
   Token *bound = name->next->next, *question = type_delimiter(bound, end, "?");
+  if (!more(question, end))
+    return decline(c);
+  bool projection = is(question->next, name->text) && is(question->next->next, "[");
   if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM && is(bound->next, "<") &&
-      is(bound->next->next, "infer") && !is(bound, "ReadonlyArray"))
+      is(bound->next->next, "infer") && more(find(bound, question, "extends"), question) &&
+      is(type_declaration(c->origin, bound), "type"))
     return inferred_callable(&local, name, bound, question, end);
-  if (more(question, end) && is(question->next, name->text) &&
-      is(question->next->next, "[") && is(question->next->next->next, "extends"))
+  if ((is(bound, "{") && !projection) || is(bound, "(") || has_capture(bound, question, 0))
+    return match_conditional(&local, input, bound, question, end);
+  if (projection && is(question->next->next->next, "extends"))
     return guarded_return(&local, name, input, question, end);
-  Token *colon = type_delimiter(question->next, end, ":");
-  if (!more(question, end) || !more(colon, end) || more(type_delimiter(question->next, colon, "?"), colon))
+  Token *colon = conditional_colon(question->next, end);
+  if (!more(question, end) || !more(colon, end))
     return decline(c);
-  if (is(bound, "ReadonlyArray") && !lookup(c, bound->text, true) && !type_owner(c->origin, bound) &&
-      is(bound->next, "<") && is(bound->next->next, "infer")) {
-    Token *slot = bound->next->next->next;
-    if (!local_parameter(c, slot) || is(slot, name->text) || !is(slot->next, ">") ||
-        slot->next->next != question || !is(question->next, slot->text) || question->next->next != colon ||
-        !is(colon->next, "never") || more(colon->next->next, end))
-      return decline(c);
-    if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM)
-      return make(c, PULSEC_TK_NOMINAL, "array element", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
-    if (ir->kinds[input] == PULSEC_TK_ARRAY || ir->kinds[input] == PULSEC_TK_TUPLE)
-      return indexed_value(c, input, NUMBER_TYPE, 0);
-    return decline(c);
-  }
   if ((is(bound, "any") || is(bound, "unknown")) && bound->next == question && is(colon->next, "never") && !more(colon->next->next, end))
     return annotation(&local, question->next, colon);
   Type test = annotation(&local, bound, question);
@@ -1399,23 +1431,60 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   return assignable(ir, input, test) ? annotation(&local, question->next, colon) : annotation(&local, colon->next, end);
 }
 
-/* Select an overload only if arity alone proves the choice. The
-   implementation signature is checked by the owner and is never public. */
-static Type arity_overload(Context *c, Type fn, Token *args) {
+static bool excludes_argument(Context *c, Type expected, Type value, unsigned depth) {
   IR *ir = c->ir;
+  if (!value || value == ANY || value == PARAM || expected == PARAM || depth >= 32 ||
+      ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[expected] == PULSEC_TK_TYPE_PARAM && ir->b[expected] < ir->count)
+    return excludes_argument(c, ir->b[expected], value, depth + 1);
+  if (ir->kinds[expected] == PULSEC_TK_UNION)
+    return excludes_argument(c, ir->elements[ir->a[expected]], value, depth + 1) &&
+           excludes_argument(c, ir->elements[ir->a[expected] + 1], value, depth + 1);
+  if ((expected == NUMBER_TYPE || expected == STR || expected == BOOLEAN) &&
+      (value == NUMBER_TYPE || value == STR || value == BOOLEAN))
+    return value != expected;
+  if (ir->kinds[expected] == PULSEC_TK_RECORD && ir->kinds[value] == PULSEC_TK_RECORD &&
+      !ir->base_record[value] && !open_graph(c, value)) {
+    for (unsigned j = ir->a[expected]; j < ir->a[expected] + ir->b[expected]; j++) {
+      if (ir->keys[j] == PULSEC_KEY_INDEX_STRING || (ir->prop_flags[j] & PULSEC_FLAG_OPTIONAL))
+        continue;
+      Type field = property(ir, value, ir->key_names[j]);
+      if (!field || excludes_argument(c, ir->props[j], field, depth + 1))
+        return true;
+    }
+  }
+  return false;
+}
+
+/* Eliminate a signature only on evidence available without evaluating
+   an argument speculatively. The selected call still checks every expression. */
+static Type select_overload(Context *c, Type fn, Token *args, bool explicit) {
+  IR *ir = c->ir;
+  Type known[32] = {0};
   unsigned count = 0;
-  for (Token *p = args->child; more(p, NULL); p = find(p, NULL, ",")->next) {
-    if (is(p, "..."))
+  for (Token *p = args->child; more(p, NULL);) {
+    Token *comma = find(p, NULL, ",");
+    if (is(p, "...") || count == 32)
       return BAD;
+    if (comma == p->next) {
+      Binding *b = p->kind == WORD ? lookup(c, p->text, false) : NULL;
+      known[count] = b ? b->type : p->kind == NUMBER ? NUMBER_TYPE : p->kind == STRING ? STR :
+                     is(p, "true") || is(p, "false") ? BOOLEAN : BAD;
+    }
     count++;
+    p = comma->next;
   }
   Type found = BAD;
   for (Type sig = ir->overload[fn]; sig; sig = ir->overload[sig]) {
-    if (count > ir->b[sig] || count + ir->optional[sig] < ir->b[sig])
+    if ((explicit && !ir->slots[sig]) || count > ir->b[sig] || count + ir->optional[sig] < ir->b[sig])
       continue;
-    if (found)
-      return BAD;
-    found = sig;
+    unsigned i = 0;
+    while (i < count && !excludes_argument(c, ir->elements[ir->a[sig] + i], known[i], 0))
+      i++;
+    /* The chain is stored in reverse declaration order. */
+    if (i == count)
+      found = sig;
   }
   return found;
 }

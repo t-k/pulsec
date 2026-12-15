@@ -117,35 +117,47 @@ static Type instantiate_method(Context *local, Type fn, Token *start, Token *par
 
 /* A failed structural comparison does not establish disjointness if a
    nested member is still an opaque application. Visit each graph node once. */
-static bool unresolved_member(IR *ir, Type id, bool *seen, unsigned depth) {
+static bool unresolved_graph(IR *ir, Type id, bool *seen, unsigned depth, bool include_slots) {
   if (!id || seen[id])
     return false;
   if (depth >= 64 || ++ir->visits > ir->visit_limit || ir->incomplete[id] || ir->deferred[id])
+    return true;
+  if (include_slots && (ir->kinds[id] == PULSEC_TK_TYPE_PARAM || ir->projected_bound[id] || ir->mapped_from[id]))
     return true;
   seen[id] = true;
   switch (ir->kinds[id]) {
   case PULSEC_TK_RECORD:
     for (unsigned i = ir->a[id]; i < ir->a[id] + ir->b[id]; i++)
-      if (unresolved_member(ir, ir->props[i], seen, depth + 1))
+      if (unresolved_graph(ir, ir->props[i], seen, depth + 1, include_slots))
         return true;
     break;
   case PULSEC_TK_ARRAY:
-    return unresolved_member(ir, ir->a[id], seen, depth + 1);
+    return unresolved_graph(ir, ir->a[id], seen, depth + 1, include_slots);
   case PULSEC_TK_FUNCTION:
-    if (unresolved_member(ir, returns(ir, id), seen, depth + 1))
+    if (unresolved_graph(ir, returns(ir, id), seen, depth + 1, include_slots))
       return true;
     /* fall through */
   case PULSEC_TK_TUPLE:
   case PULSEC_TK_UNION:
   case PULSEC_TK_INTERSECTION:
     for (unsigned i = ir->a[id]; i < ir->a[id] + ir->b[id]; i++)
-      if (unresolved_member(ir, ir->elements[i], seen, depth + 1))
+      if (unresolved_graph(ir, ir->elements[i], seen, depth + 1, include_slots))
         return true;
     break;
   case PULSEC_TK_NOMINAL:
-    if (tagged(ir, id, PROMISE) || tagged(ir, id, PROMISE_LIKE))
-      return unresolved_member(ir, (Type)ir->masks[id], seen, depth + 1);
+    if (tagged(ir, id, PROMISE) || tagged(ir, id, PROMISE_LIKE) ||
+        (include_slots && (tagged(ir, id, MAP) || tagged(ir, id, SET))))
+      return unresolved_graph(ir, (Type)ir->masks[id], seen, depth + 1, include_slots);
     break;
   }
   return false;
+}
+
+static bool unresolved_member(IR *ir, Type id, bool *seen, unsigned depth) {
+  return unresolved_graph(ir, id, seen, depth, false);
+}
+
+static bool open_graph(Context *c, Type id) {
+  bool *seen = alloc_zero(c->scratch, c->ir->count * sizeof(bool));
+  return unresolved_graph(c->ir, id, seen, 0, true);
 }

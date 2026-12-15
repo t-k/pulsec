@@ -4610,3 +4610,140 @@ test('PromiseLike forwarding checks private storage and both callback arguments'
   project(t, src.replace('then(ok,bad)', 'then(bad,ok)'))('check', 2)
   project(t, src.replace('then(ok,bad)', 'then(ok,missing)'))('check', 2)
 })
+
+test('nested parameter constraints and callback results specialize the same call', t => {
+  const src = 'declare function transform<T extends number,U,V=U>(box:{items:T[]}, f:(x:T)=>U):V; const s:string=transform({items:[1]}, x=>"ok");'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('[1]', '["bad"]'))('check', 2)
+  project(t, src.replace('x=>"ok"', 'x=>x.missing'))('check', 2)
+})
+test('generic rest tuples retain argument positions and enforce their bound', t => {
+  const src = 'declare function pack<T extends unknown[]>(...args:[...T]):T; const row=pack(1,"x"); const s:string=row[1];'
+  project(t, src)('check', 0)
+  project(t, src.replace('row[1]', 'row[0]'))('check', 1)
+  project(t, src.replace('unknown[]', 'number[]'))('check', 2)
+})
+test('same arity generic overloads check public inputs and implementation bodies', t => {
+  const src = 'function choose<T,U>(x:number,y:T,z:U):T; function choose<T,U>(x:string,y:T,z:U):U; function choose<T,U>(x:number|string,y:T,z:U):T|U{return y;} const n:number=choose("x","a",1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('choose("x"', 'choose(true'))('check', 2)
+  project(t, src.replace('return y', 'return missing'))('check', 2)
+})
+test('nested infer bindings distribute over records and stay in the true branch', t => {
+  const src = 'type Read<T> = T extends {data:infer A} ? A extends {item:infer B} ? B : never : never; const n:Read<{data:{item:number}}|{other:string}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace(': never : never', ': B : never'))('check', 2)
+})
+test('contravariant infer candidates require every union member', t => {
+  const src = 'type Both<T> = (T extends unknown ? (x:T)=>void : never) extends (x:infer R)=>void ? R : never; declare const row:Both<{a:number}|{b:string}>; const n:number=row.a; const s:string=row.b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+})
+test('mapped key templates preserve value types and remove optionality', t => {
+  const src = 'type Fields<T> = {+readonly [K in keyof T as `get_${K & string}`]-?:T[K]}; declare const row:Fields<{id?:number}>; const n:number=row.get_id;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('row.get_id', 'row.id'))('check', 2)
+})
+test('mapped key filtering preserves only the selected fields', t => {
+  const src = 'type Keep<T> = {-readonly [K in keyof T as K extends "drop" ? never : K]+?:T[K]}; const row:Keep<{readonly n:number;drop:string}> ={n:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('{n:1}', '{}'))('check', 0)
+  project(t, src.replace('{n:1}', '{drop:"bad"}'))('check', 2)
+})
+test('constrained captures validate every nested pattern and fallback', t => {
+  const src = 'type PickItem<T> = T extends {box:{item:infer I extends string}} ? I : number; const a:PickItem<{box:{item:string}}> ="ok"; const b:PickItem<{box:{item:boolean}}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('> =1;', '> ="bad";'))('check', 1)
+})
+test('generic overload constraints distinguish typed variables', t => {
+  const src = 'function get<T extends number,U>(x:T,y:U):T; function get<T extends string,U>(x:T,y:U):U; function get<T,U>(x:T,y:U):T|U{throw 0;} declare const key:string; const n:number=get(key,1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('key:string', 'key:boolean'))('check', 2)
+})
+test('contextual callbacks use later arguments and nested parameter types', t => {
+  const src = 'declare function apply<T,U>(f:(box:{item:T})=>U,x:T):U; const n:number=apply(box=>box.item,1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('box.item', 'box.missing'))('check', 2)
+})
+test('a single generic slot is inferred through record and array edges', t => {
+  const src = 'declare function read<T>(box:{items:T[]}):T; const s:string=read({items:["ok"]});'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+})
+test('overloaded record parameters select the public result with explicit or inferred slots', t => {
+  const src = 'function select<T,U>(box:{n:number},a:T,b:U):T; function select<T,U>(box:{s:string},a:T,b:U):U; function select<T,U>(box:unknown,a:T,b:U):T|U{throw 0;} declare const box:{s:string}; const n:number=select(box,"a",1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('select(box', 'select<string,number>(box'))('check', 0)
+  project(t, src.replace('n:number=select', 'n:string=select'))('check', 1)
+  project(t, src.replace('select(box', 'select<number,string>(box'))('check', 2)
+})
+test('nested promise and tuple captures bind distinct result slots', t => {
+  const src = 'type PickSecond<T> = T extends Promise<[infer A,infer B]> ? B : never; const s:PickSecond<Promise<[number,string]>> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('? B', '? Missing'))('check', 2)
+})
+test('tuple wrappers suppress distribution over a union', t => {
+  const src = 'type All<T> = [T] extends [string] ? string : number; const n:All<string|number> =1; const s:All<string> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('="ok";', '=1;'))('check', 1)
+})
+test('mapped conditional values use the concrete member in each application', t => {
+  const src = 'type Unwrap<T> = {readonly [K in keyof T]:T[K] extends {item:infer I} ? I : T[K]}; declare const a:Unwrap<{x:{item:number};y:string}>; declare const b:Unwrap<{x:{item:string}}> ; const n:number=a.x; const s:string=b.x; const y:string=a.y;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src+'a.x=1;')('check', 2)
+})
+test('intersections inferred from three function domains retain each member', t => {
+  const src = 'type Merge<T> = (T extends any ? (x:T)=>void : never) extends (x:infer R)=>void ? R : never; declare const m:Merge<{x:number}|{y:string}|{z:boolean}>; const x:number=m.x; const z:boolean=m.z;'
+  project(t, src)('check', 0)
+  project(t, src.replace('z:boolean=m.z', 'z:number=m.z'))('check', 1)
+  project(t, src.replace('m.x', 'm.missing'))('check', 2)
+})
+test('array literals in variadic tuple parameters keep their positions', t => {
+  const src = 'declare function tuple<T extends unknown[]>(xs:[...T]):T; const row=tuple(["a",1]); const n:number=row[1];'
+  project(t, src)('check', 0)
+  project(t, src.replace('row[1]', 'row[0]'))('check', 1)
+  project(t, src.replace('["a",1]', '["a",missing]'))('check', 2)
+  project(t, src.replace('unknown[]', 'string[]'))('check', 2)
+})
+test('map value inference retains independent key and value types', t => {
+  const src = 'type Value<T> = T extends Map<infer K,infer V> ? V : never; const s:Value<Map<number,string>> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('? V', '? K'))('check', 1)
+})
+test('explicit rest tuples enforce empty and nonempty arities', t => {
+  const src = 'declare function pack<T extends unknown[]>(...args:T):T; const row=pack<[number,string]>(1,"a"); const n:number=row[0];'
+  project(t, src)('check', 0)
+  project(t, src.replace('(1,"a")', '()'))('check', 2)
+  project(t, src.replace('(1,"a")', '(1)'))('check', 2)
+  project(t, src.replace('(1,"a")', '(1,2)'))('check', 2)
+})
+test('callback inputs may retain resolved type variables owned by the caller', t => {
+  const files = {'src/lib.ts':'export function visit<T>(items:readonly T[],fn:(x:T)=>number):number{throw 0;}'}
+  const src = 'import {visit} from "./lib"; function outer<T>(items:readonly T[],f:(x:T)=>number):number{return visit(items,item=>f(item));}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('f(item)', 'f(missing)'), files)('check', 2)
+  project(t, 'declare function use<T,U>(fn:(x:T)=>U):U; const result=use(x=>x);')('check', 2)
+})
+test('function rest inference captures the parameter tuple separately from the result', t => {
+  const src = 'type Parts<T> = T extends (...args:infer A)=>infer R ? [A,R] : never; type F=Parts<(a:string,b:number)=>boolean>; const s:F[0][0]="ok"; const b:F[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('F[0][0]', 'F[0][1]'))('check', 1)
+  project(t, src.replace('=true', '=1'))('check', 1)
+  project(t, src.replace('[A,R]', '[A,Missing]'))('check', 2)
+})
+test('mixed variance candidates cannot silently replace one another', t => {
+  const src = 'type Both<T> = T extends (x:infer R)=>infer R ? R : never; declare const value:Both<(x:number)=>string>;'
+  project(t, src)('check', 2)
+})
