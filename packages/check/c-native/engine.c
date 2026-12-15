@@ -4750,7 +4750,7 @@ static bool floating(Context *c, Token *t, Token *end) {
   for (Token *op = t; more(op, end); op = op->next) {
     if (is(op, "<")) {
       Token *close = type_delimiter(op->next, end, ">");
-      if (more(close, end) && is(close, ">") && is(close->next, "(")) {
+      if (more(close, end) && is(close, ">") && (!more(close->next, end) || close->next->kind == SYMBOL)) {
         op = close;
         continue;
       }
