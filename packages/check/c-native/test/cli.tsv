@@ -1,0 +1,8 @@
+mode	input	format
+check	clean	json
+check	error	json
+lint	error	json
+lint	clean	text
+check	unsupported	json
+check	error	text
+lint	unsupported	text

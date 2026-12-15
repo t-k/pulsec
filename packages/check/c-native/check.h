@@ -1,0 +1,62 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "pal.h"
+
+typedef struct Chunk Chunk;
+typedef struct {
+  Chunk *head;
+} Arena;
+void *alloc_zero(Arena *, size_t);
+void release(Arena *);
+char *format(Arena *, const char *, ...);
+#define NEW(a, T) ((T *)alloc_zero(a, sizeof(T)))
+#define eq(a, b) (strcmp((a), (b)) == 0)
+
+typedef struct Token Token;
+struct Token {
+  const char *text;
+  unsigned start, line, column;
+  enum { WORD, NUMBER, STRING, TEMPLATE, REGEX, SYMBOL, END } kind;
+  Token *next, *child;
+};
+typedef struct Module Module;
+typedef struct Edge Edge;
+struct Edge {
+  const char *spec;
+  Module *target;
+  Edge *next;
+};
+typedef struct Report Report;
+struct Report {
+  Token *at;
+  int code;
+  const char *rule, *message;
+  Report *next;
+};
+struct Module {
+  const char *path;
+  char *source;
+  size_t size;
+  bool root, tsx, is_module, syntax_error, unresolved, unsupported;
+  Token *tokens;
+  Edge *edges;
+  Report *reports;
+  Arena arena;
+};
+typedef struct {
+  Arena arena;
+  Module **files;
+  size_t count, capacity;
+  bool lint, debugger, floating, json, unsupported_config;
+  int error;
+  const char *message;
+} Project;
+
+bool load_project(Project *, const char *);
+void parse(Module *);
+void check_module(const Project *, Module *, Arena *);
+void run(Project *);
+int emit(const Project *);

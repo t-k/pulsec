@@ -1,0 +1,550 @@
+#include "check.h"
+#include "analyzer.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <fnmatch.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <strings.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct Chunk {
+  Chunk *prev;
+  size_t used, capacity;
+  max_align_t data[];
+};
+
+static void fatal(const char *msg) {
+  fprintf(stderr, "pulsec-check-c: %s\n", msg);
+  exit(2);
+}
+
+void *alloc_zero(Arena *a, size_t size) {
+  size_t unit = sizeof(max_align_t);
+  if (size > SIZE_MAX - unit - sizeof(Chunk))
+    fatal("allocation overflow");
+  size = (size + unit - 1) / unit * unit;
+  Chunk *c = a->head;
+  if (!c || size > c->capacity - c->used) {
+    size_t cap = size > 16384 ? size : 16384;
+    c = calloc(1, sizeof(Chunk) + cap);
+    if (!c)
+      fatal("out of memory");
+    c->prev = a->head;
+    a->head = c;
+    c->capacity = cap;
+  }
+  void *p = (char *)c->data + c->used;
+  c->used += size;
+  return p;
+}
+void release(Arena *a) {
+  while (a->head) {
+    Chunk *c = a->head;
+    a->head = c->prev;
+    free(c);
+  }
+}
+
+char *format(Arena *a, const char *fmt, ...) {
+  va_list args, copy;
+  va_start(args, fmt);
+  va_copy(copy, args);
+  int n = vsnprintf(NULL, 0, fmt, copy);
+  va_end(copy);
+  if (n < 0)
+    fatal("format error");
+  char *s = alloc_zero(a, (size_t)n + 1);
+  vsnprintf(s, (size_t)n + 1, fmt, args);
+  va_end(args);
+  return s;
+}
+
+static bool regular(const char *path) {
+  struct stat st;
+  return !stat(path, &st) && S_ISREG(st.st_mode);
+}
+static bool directory(const char *path) {
+  struct stat st;
+  return !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+static bool ends(const char *s, const char *suffix) {
+  size_t a = strlen(s), b = strlen(suffix);
+  return a >= b && eq(s + a - b, suffix);
+}
+static char *parent(Arena *a, const char *path) {
+  const char *slash = strrchr(path, '/');
+  return !slash || slash == path ? "/" : format(a, "%.*s", (int)(slash - path), path);
+}
+static char *join(Arena *a, const char *dir, const char *file) {
+  if (*file == '/')
+    return format(a, "%s", file);
+  while (!strncmp(file, "./", 2))
+    file += 2;
+  return format(a, "%s%s%s", dir, eq(dir, "/") ? "" : "/", file);
+}
+
+static char *read_all(Arena *a, const char *path, size_t *length) {
+  struct stat st;
+  if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 32 * 1024 * 1024)
+    return NULL;
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return NULL;
+  size_t n = (size_t)st.st_size;
+  char *s = alloc_zero(a, n + 1);
+  bool ok = fread(s, 1, n, f) == n && fgetc(f) == EOF && !ferror(f);
+  fclose(f);
+  if (!ok || memchr(s, 0, n))
+    return NULL;
+  if (length)
+    *length = n;
+  return s;
+}
+
+/* JSONC. Preserve the origin of each inherited path list. */
+typedef struct Json Json;
+struct Json {
+  char *key, *value;
+  char kind;
+  Json *child, *next;
+};
+typedef struct {
+  Arena *arena;
+  const char *s;
+  bool bad;
+} Reader;
+static char peek(Reader *r) {
+  for (;;) {
+    while (isspace((unsigned char)*r->s))
+      r->s++;
+    if (!strncmp(r->s, "//", 2))
+      r->s += strcspn(r->s, "\r\n");
+    else if (!strncmp(r->s, "/*", 2)) {
+      const char *end = strstr(r->s + 2, "*/");
+      if (!end) {
+        r->bad = true;
+        return 0;
+      }
+      r->s = end + 2;
+    } else
+      return *r->s;
+  }
+}
+static char *string(Reader *r) {
+  if (peek(r) != '"') {
+    r->bad = true;
+    return NULL;
+  }
+  const char *start = ++r->s;
+  while (*r->s && *r->s != '"') {
+    if (*r->s == '\\' && r->s[1])
+      r->s++;
+    if ((unsigned char)*r->s < 32)
+      r->bad = true;
+    r->s++;
+  }
+  if (!*r->s) {
+    r->bad = true;
+    return NULL;
+  }
+  char *s = alloc_zero(r->arena, r->s - start + 1), *out = s;
+  while (start < r->s) {
+    if (*start == '\\') {
+      start++;
+      if (!strchr("/\\\"", *start))
+        r->bad = true;
+    }
+    *out++ = *start++;
+  }
+  r->s++;
+  return s;
+}
+static Json *json(Reader *r, int depth) {
+  if (depth > 96 || r->bad) {
+    r->bad = true;
+    return NULL;
+  }
+  Json *j = NEW(r->arena, Json);
+  char c = j->kind = peek(r);
+  if (c == '"')
+    j->value = string(r);
+  else if (c == '[' || c == '{') {
+    r->s++;
+    char end = c == '[' ? ']' : '}';
+    Json **tail = &j->child;
+    while (!r->bad && peek(r) != end) {
+      char *key = NULL;
+      if (c == '{') {
+        key = string(r);
+        if (!key || peek(r) != ':') {
+          r->bad = true;
+          break;
+        }
+        r->s++;
+      }
+      Json *item = json(r, depth + 1);
+      if (!item || r->bad)
+        break;
+      item->key = key;
+      *tail = item;
+      tail = &item->next;
+      if (peek(r) != ',')
+        break;
+      r->s++;
+    }
+    if (peek(r) != end)
+      r->bad = true;
+    else
+      r->s++;
+  } else {
+    size_t n = strcspn(r->s, " \t\n\r,]}/");
+    j->value = format(r->arena, "%.*s", (int)n, r->s);
+    if (!n || (!eq(j->value, "true") && !eq(j->value, "false") && !eq(j->value, "null") && !isdigit((unsigned char)c)))
+      r->bad = true;
+    r->s += n;
+  }
+  return j;
+}
+static Json *read_json(Arena *a, const char *path) {
+  char *s = read_all(a, path, NULL);
+  if (!s)
+    return NULL;
+  if (!strncmp(s, "\xef\xbb\xbf", 3))
+    s += 3;
+  Reader r = {a, s, false};
+  Json *j = json(&r, 0);
+  return peek(&r) || r.bad || !j || j->kind != '{' ? NULL : j;
+}
+static Json *get(Json *obj, const char *key) {
+  Json *v = NULL;
+  for (Json *j = obj ? obj->child : NULL; j; j = j->next)
+    if (j->key && eq(j->key, key))
+      v = j;
+  return v;
+}
+static char *value(Json *obj, const char *key) {
+  Json *j = get(obj, key);
+  return j && j->kind == '"' ? j->value : NULL;
+}
+
+typedef struct {
+  Json *files, *include, *exclude, *paths;
+  const char *base, *out;
+} Config;
+static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
+  bool relative = spec[0] == '.' || spec[0] == '/';
+  for (;;) {
+    char *base = relative ? join(a, dir, spec) : join(a, join(a, dir, "node_modules"), spec);
+    if (config) {
+      if (regular(base))
+        return base;
+      char *path = format(a, "%s.json", base);
+      if (regular(path))
+        return path;
+    } else {
+      if (ends(base, ".js") || ends(base, ".mjs") || ends(base, ".cjs"))
+        *strrchr(base, '.') = 0;
+      if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
+        return base;
+      const char *extensions[] = {".ts", ".tsx", ".d.ts", ".mts", ".cts"};
+      for (size_t i = 0; i < 5; i++) {
+        char *path = format(a, "%s%s", base, extensions[i]);
+        if (regular(path))
+          return path;
+      }
+    }
+    if (directory(base)) {
+      Json *pkg = read_json(a, join(a, base, "package.json"));
+      const char *entry = value(pkg, config ? "tsconfig" : "types");
+      if (!entry && !config)
+        entry = value(pkg, "typings");
+      if (entry && regular(join(a, base, entry)))
+        return join(a, base, entry);
+      if (config) {
+        char *path = join(a, base, "tsconfig.json");
+        if (regular(path))
+          return path;
+      } else {
+        const char *index[] = {"index.ts", "index.tsx", "index.d.ts"};
+        for (int i = 0; i < 3; i++) {
+          char *path = join(a, base, index[i]);
+          if (regular(path))
+            return path;
+        }
+      }
+    }
+    if (relative || eq(dir, "/"))
+      return NULL;
+    dir = parent(a, dir);
+  }
+}
+static bool supported_option(Json *j) {
+  const char *targets[] = {"es2015", "es6",    "es2016", "es2017", "es2018", "es2019", "es2020",
+                           "es2021", "es2022", "es2023", "es2024", "es2025", "esnext", NULL};
+  const char *modules[] = {"es2015",   "es6",      "es2020", "es2022",   "esnext",
+                           "commonjs", "nodenext", "node16", "preserve", NULL};
+  const char *resolution[] = {"node", "node10", "node16", "nodenext", "bundler", NULL};
+  const char **choices = eq(j->key, "target")             ? targets
+                         : eq(j->key, "module")           ? modules
+                         : eq(j->key, "moduleResolution") ? resolution
+                                                          : NULL;
+  if (choices) {
+    if (j->kind != '"')
+      return false;
+    for (int i = 0; choices[i]; i++)
+      if (!strcasecmp(j->value, choices[i]))
+        return true;
+    return false;
+  }
+  if (eq(j->key, "types") || eq(j->key, "lib"))
+    return j->kind == '[';
+  if (eq(j->key, "outDir"))
+    return j->kind == '"';
+  if (eq(j->key, "paths"))
+    return j->kind == '{';
+  const char *bools[] = {
+      "strict", "skipLibCheck", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
+  for (int i = 0; bools[i]; i++)
+    if (eq(j->key, bools[i]))
+      return j->kind == 't' || j->kind == 'f';
+  return false;
+}
+static bool config(Project *p, Config *c, const char *path, int depth) {
+  Arena *a = &p->arena;
+  if (depth > 24)
+    return false;
+  Json *obj = read_json(a, path);
+  if (!obj)
+    return false;
+  const char *dir = parent(a, path);
+  Json *extends = get(obj, "extends");
+  for (Json *j = extends && extends->kind == '[' ? extends->child : extends; j;
+       j = extends->kind == '[' ? j->next : NULL) {
+    const char *base = j->kind == '"' ? locate(a, dir, j->value, true) : NULL;
+    if (!base || !config(p, c, base, depth + 1))
+      return false;
+  }
+  const char *names[] = {"files", "include", "exclude"};
+  Json **lists[] = {&c->files, &c->include, &c->exclude};
+  for (int i = 0; i < 3; i++) {
+    Json *list = get(obj, names[i]);
+    if (!list)
+      continue;
+    if (list->kind != '[')
+      return false;
+    *lists[i] = list;
+    for (Json *j = list->child; j; j = j->next) {
+      if (j->kind != '"')
+        return false;
+      const char *base = dir;
+      while (!strncmp(j->value, "../", 3)) {
+        base = parent(a, base);
+        j->value += 3;
+      }
+      j->value = join(a, base, j->value);
+      size_t n = strlen(j->value);
+      while (n > 1 && j->value[n - 1] == '/')
+        j->value[--n] = 0;
+    }
+  }
+  Json *opts = get(obj, "compilerOptions");
+  if (opts && opts->kind != '{')
+    return false;
+  if (value(opts, "outDir"))
+    c->out = join(a, dir, value(opts, "outDir"));
+  if (get(opts, "paths")) {
+    c->paths = get(opts, "paths");
+    c->base = dir;
+  }
+  for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
+    if (!p->lint &&
+        (!supported_option(j) || (eq(j->key, "types") && j->child) || (eq(j->key, "strict") && j->kind != 't')))
+      p->unsupported_config = true;
+    if (eq(j->key, "allowJs") && j->kind == 't')
+      p->unsupported_config = true;
+  }
+  if (get(obj, "references"))
+    p->unsupported_config = true;
+  return true;
+}
+static bool match(const char *pat, const char *path) {
+  size_t n = strlen(pat);
+  if (!strncmp(pat, path, n) && (path[n] == 0 || path[n] == '/'))
+    return true;
+  /* Match ** as zero or more whole directory components. */
+  const char *star = strstr(pat, "**/");
+  if (!star)
+    return !fnmatch(pat, path, FNM_PATHNAME);
+  if (strncmp(pat, path, star - pat))
+    return false;
+  path += star - pat;
+  do {
+    if (!fnmatch(star + 3, path, FNM_PATHNAME))
+      return true;
+    path = strchr(path, '/');
+    if (!path)
+      break;
+    path++;
+  } while (true);
+  return false;
+}
+static bool matches(Json *list, const char *path) {
+  for (Json *j = list ? list->child : NULL; j; j = j->next)
+    if (match(j->value, path))
+      return true;
+  return false;
+}
+static Module *add(Project *p, const char *path, bool root) {
+  char real[PATH_MAX];
+  if (!realpath(path, real))
+    return NULL;
+  for (size_t i = 0; i < p->count; i++)
+    if (eq(p->files[i]->path, real)) {
+      p->files[i]->root |= root;
+      return p->files[i];
+    }
+  if (p->count == p->capacity) {
+    p->capacity = p->capacity ? p->capacity * 2 : 32;
+    Module **files = alloc_zero(&p->arena, p->capacity * sizeof(Module *));
+    if (p->count)
+      memcpy(files, p->files, p->count * sizeof(Module *));
+    p->files = files;
+  }
+  Module *m = NEW(&p->arena, Module);
+  m->source = read_all(&m->arena, real, &m->size);
+  if (!m->source) {
+    release(&m->arena);
+    return NULL;
+  }
+  m->path = format(&p->arena, "%s", real);
+  m->root = root;
+  m->tsx = ends(real, ".tsx");
+  p->files[p->count++] = m;
+  return m;
+}
+static bool walk(Project *p, Config *c, const char *dir, int depth) {
+  if (depth > 80)
+    return false;
+  DIR *d = opendir(dir);
+  if (!d)
+    return false;
+  struct dirent *e;
+  bool ok = true;
+  while (ok && (e = readdir(d))) {
+    if (e->d_name[0] == '.' || eq(e->d_name, "node_modules") || eq(e->d_name, "bower_components") ||
+        eq(e->d_name, "jspm_packages"))
+      continue;
+    char *path = join(&p->arena, dir, e->d_name);
+    if (matches(c->exclude, path) || (c->out && eq(path, c->out)))
+      continue;
+    struct stat st;
+    if (lstat(path, &st)) {
+      ok = false;
+      break;
+    }
+    if (S_ISLNK(st.st_mode))
+      p->unsupported_config = true;
+    else if (S_ISDIR(st.st_mode))
+      ok = walk(p, c, path, depth + 1);
+    else if ((ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts")) &&
+             (!c->include || matches(c->include, path)))
+      ok = add(p, path, true) != NULL;
+  }
+  closedir(d);
+  return ok;
+}
+static int compare(const void *a, const void *b) {
+  return strcmp((*(Module *const *)a)->path, (*(Module *const *)b)->path);
+}
+/* TypeScript enumerates files before descending into child directories. */
+static int root_order(const void *a, const void *b) {
+  const char *x = (*(Module *const *)a)->path, *y = (*(Module *const *)b)->path;
+  while (*x && *x == *y) {
+    x++;
+    y++;
+  }
+  bool dx = strchr(x, '/') != NULL, dy = strchr(y, '/') != NULL;
+  return dx == dy ? strcmp(x, y) : dx ? 1 : -1;
+}
+bool load_project(Project *p, const char *path) {
+  Arena *a = &p->arena;
+  char real[PATH_MAX];
+  if (directory(path))
+    path = join(a, path, "tsconfig.json");
+  if (!realpath(path, real)) {
+    if (*path != '/' && getcwd(real, sizeof real))
+      path = join(a, real, path);
+    p->error = 5083;
+    p->message = format(a, "Cannot read file '%s'.", path);
+    return false;
+  }
+  Config c = {0};
+  if (!config(p, &c, real, 0))
+    return false;
+  for (Json *j = c.files ? c.files->child : NULL; j; j = j->next)
+    if (!add(p, j->value, true))
+      return false;
+  size_t explicit_count = p->count;
+  if (!c.include && !c.files && !walk(p, &c, parent(a, real), 0))
+    return false;
+  for (Json *j = c.include ? c.include->child : NULL; j; j = j->next) {
+    const char *pattern = j->value;
+    const char *wild = strpbrk(pattern, "*?");
+    if (!wild && regular(pattern)) {
+      if (!matches(c.exclude, pattern) && !add(p, pattern, true))
+        return false;
+      continue;
+    }
+    const char *root = wild ? parent(a, format(a, "%.*s", (int)(wild - pattern), pattern)) : pattern;
+    if (directory(root) && !walk(p, &c, root, 0))
+      return false;
+  }
+  if (!p->count)
+    return false;
+  qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
+  for (size_t i = 0; i < p->count; i++) {
+    Module *m = p->files[i];
+    const char *dir = parent(a, m->path);
+    tmt_an_result_t res;
+    tmt_an_result_init(&res);
+    if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
+      m->unresolved = true;
+    m->is_module = (res.module_flags & TMT_AN_MOD_HAS_ESM) != 0;
+    for (uint32_t k = 0; k < res.buf.count; k++) {
+      uint32_t *r = res.buf.data + k * TMT_AN_RECORD_WORDS;
+      unsigned kind = r[0] & 255;
+      if (kind != TMT_AN_REC_IMPORT && kind != TMT_AN_REC_REEXPORT && kind != TMT_AN_REC_DYNAMIC_IMPORT)
+        continue;
+      /* Lint visits roots only. A re-export creates no local binding, and
+         the debugger rule never needs dependency types. */
+      if (p->lint && (!p->floating || kind == TMT_AN_REC_REEXPORT))
+        continue;
+      if (r[3] >= r[4] || r[4] > m->size) {
+        m->unresolved = true;
+        continue;
+      }
+      Edge *edge = NEW(a, Edge);
+      edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
+      edge->next = m->edges;
+      m->edges = edge;
+      const char *target = NULL;
+      Json *mapping = get(c.paths, edge->spec);
+      for (Json *j = mapping ? mapping->child : NULL; j && !target; j = j->next)
+        if (j->kind == '"')
+          target = locate(a, c.base, join(a, c.base, j->value), false);
+      if (!target)
+        target = locate(a, dir, edge->spec, false);
+      if (!target || !(edge->target = add(p, target, false)))
+        m->unresolved = true;
+    }
+    tmt_an_result_free(&res);
+  }
+  if (!p->lint) {
+    qsort(p->files, p->count, sizeof(Module *), compare);
+  }
+  return true;
+}
