@@ -5416,3 +5416,196 @@ test('readonly collection queries preserve keys without enabling writes', t => {
   for (const bad of ['m.set("x",1);', 's.add(1);', 'has(1);', 'const other:ReadonlySet<string> =s;', 'type Bad=ReadonlyMap<number>;'])
     project(t, src+bad)('check', 2)
 })
+test('nested row projections require a key of the exact row', t => {
+  const src = 'type Cell<D,T extends keyof D,C> = D[T][C & keyof D[T]];'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof D[T]', 'keyof D'))('check', 2)
+})
+test('DOM key usages retain their finite literal domain', t => {
+  project(t, 'type Usage = KeyUsage; const usage:Usage="sign";')('check', 0)
+  project(t, 'type Usage = KeyUsage;', {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'type Usage = KeyUsage; const usage:Usage="bogus";')('check', 2)
+})
+test('optional CSS keys must agree with the inherited index signature', t => {
+  const src = "type Styles = {[K in keyof Omit<CSSStyleDeclaration,'item'|'setProperty'>]?:string|undefined}; interface All {[k:string]:string|undefined} interface Props extends All, Styles {cssText?:string}"
+  project(t, src)('check', 0)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'type CSSStyleDeclaration=number;'+src)('check', 2)
+  project(t, src.replace('?:string', '?:number'))('check', 2)
+  project(t, src.replace('?:string', '?:Missing'))('check', 2)
+})
+test('qualified type queries resolve later constant records', t => {
+  const src = "type Kind=typeof codes.ok; const codes={ok:'yes'} as const;"
+  project(t, src)('check', 0)
+  project(t, src.replace('codes.ok', 'codes.missing'))('check', 2)
+})
+test('forward arrow signatures keep their parameter and body checks', t => {
+  const src = 'function run():number{return later(1);} const later=(x:number):number=>x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('later(1)', 'later(true)'))('check', 2)
+  project(t, src.replace('=>x', '=>false'))('check', 2)
+})
+test('exported concrete classes check their implemented interface', t => {
+  const files = {'src/lib.ts':'interface Shape {read():number} export class Box implements Shape {read():number{return 1;}}'}
+  const src = "import {Box} from './lib'; const x:number=new Box().read();"
+  project(t, src, files)('check', 0)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('read():number', 'read():string')})('check', 2)
+})
+test('imported private callback results require matching producers', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} get():T{return this.v;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('{Box}', '{Box,Other}').replace('Box<unknown>', 'Other<unknown>'), {'src/lib.ts':lib+lib.replace('Box','Other')})('check', 2)
+  project(t, src.replace('Box<unknown>', 'Box<string>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('get():T', 'get(f: (x:T)=>T):T')})('check', 2)
+})
+test('iterator method checks each yield and the completion type', t => {
+  const src = 'class Items { *[Symbol.iterator]():Generator<number,string>{yield 1;return "done";} }'
+  project(t, src)('check', 0)
+  project(t, src.replace('yield 1', 'yield false'))('check', 2)
+  project(t, src.replace('"done"', '1'))('check', 2)
+  project(t, src.replace('return ', 'return\n'))('check', 2)
+  project(t, src.replace('yield ', 'yield\n'))('check', 2)
+  project(t, 'const Symbol=1;'+src)('check', 2)
+})
+test('namespace interface keys include inherited names in declarations', t => {
+  const files = {'src/api.d.ts':'export declare namespace Tags { export interface Base {a:number;} export interface All extends Base {b:string;} }'}
+  const src = "import type {Tags} from './api'; type Tag=keyof Tags.All; const k:Tag='a';"
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Tags.All', 'Tags.Missing'), files)('check', 2)
+  project(t, src.replace("'a'", "'c'"), files)('check', 2)
+})
+test('open template substitutions require string operands', t => {
+  const src = 'type Label<T extends string> = `${T} as ${string}`;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string', 'extends object'))('check', 2)
+})
+test('contextual async methods check the awaited result', t => {
+  const src = "interface API {run:(x:number)=>Promise<number>} function make():API{return {async 'run'(x){return x;}};}"
+  project(t, src)('check', 0)
+  project(t, src.replace('return x', 'return missing'))('check', 2)
+  project(t, src.replace('Promise<number>', 'number'))('check', 2)
+})
+test('record alias parameters shadow module aliases', t => {
+  const src = 'type Item<T> = T; type Row<Item,Other=Item> = {v:Item;w:Other}; const row:Row<number> = {v:1,w:2};'
+  project(t, src)('check', 0)
+  project(t, src.replace('w:2', 'w:false'))('check', 2)
+})
+test('nested constant conditionals keep each false arm', t => {
+  const src = 'type Test<X,Y> = null extends X ? null extends Y ? number : string : boolean; const v:Test<null,string> = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('number', 'Missing'))('check', 2)
+})
+test('constrained tuple overrides preserve the required and rest slots', t => {
+  const src = 'interface Base {items?:[string,...string[]]|undefined} interface Child<T extends string> extends Base {items?:[T,...T[]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string','extends number'))('check', 2)
+  project(t, src.replace('...T[]','...number[]'))('check', 2)
+})
+test('await distributes over known promises and primitive alternatives', t => {
+  const src = 'async function read(v:number|Promise<number>):Promise<number>{return await v;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:number','v:string'))('check', 2)
+})
+test('readonly intersections retain open arguments until instantiation', t => {
+  const src = 'type View<T> = Readonly<{name:string}&T>; const row:View<{v:number}> = {name:"ok",v:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:1','v:false'))('check', 2)
+  project(t, src.replace('&T','&Missing'))('check', 2)
+})
+test('mapped column names can appear in open templates', t => {
+  const src = 'type Keys<D,T extends keyof D> = {[K in T]:keyof D[K]}[T]&string; type Label<D,T extends keyof D> = `${Keys<D,T>} as ${string}`;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Keys<D,T>','Keys<D,boolean>'))('check', 2)
+})
+test('multiline conditional members retain both arms and the following field', t => {
+  const src = 'interface API<T> {run():null extends T\n ? string\n : number\n next:boolean}'
+  project(t, src)('check', 0)
+  project(t, src.replace('string', 'Missing'))('check', 2)
+  project(t, src.replace('boolean', 'Missing'))('check', 2)
+})
+test('array inference after excluding a nullable alternative', t => {
+  const src = 'type Item<T> = Exclude<T,null> extends ReadonlyArray<infer I> ? I : never; const n:Item<number[]|null> = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('= 1;', '= "bad";'))('check', 1)
+  project(t, src.replace('? I', '? Missing'))('check', 2)
+})
+test('global Boolean checks all arguments and respects shadowing', t => {
+  project(t, 'const v:boolean=Boolean(1);')('check', 0)
+  for (const src of ['Boolean(1,2);','Boolean(missing);','const Boolean=1; Boolean(true);'])
+    project(t, src)('check', 2)
+})
+test('static string conversions require numeric arguments', t => {
+  for (const method of ['fromCharCode', 'fromCodePoint']) {
+    const src = 'const text:string=String.'+method+'(65,66);'
+    project(t, src)('check', 0)
+    project(t, src.replace('66','false'))('check', 2)
+    project(t, 'const String=1;'+src)('check', 2)
+  }
+})
+test('discarded JSON parsing validates the input without exposing a result', t => {
+  project(t, 'function parse(s:string):void{JSON.parse(s);}')('check', 0)
+  project(t, 'JSON.parse(1);')('check', 2)
+  project(t, 'const JSON=0; JSON.parse("x");')('check', 2)
+  project(t, 'const n:number=JSON.parse("1");')('check', 2)
+})
+test('URL parsing validates the URL and optional base', t => {
+  const src = 'function parse(s:string):boolean{if(URL.canParse){return URL.canParse(s);} new URL(s,"https://example.com");return true;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('canParse(s)', 'canParse(1)'))('check', 2)
+  project(t, src.replace('"https://example.com"', 'true'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('ambient variable declarations require a checked type and no initializer', t => {
+  const src = 'declare var runtime:{env:Record<string,string|undefined>};'
+  project(t, src)('check', 0)
+  project(t, src.replace('Record', 'Missing'))('check', 2)
+  project(t, 'declare var runtime:number=1;')('check', 2)
+})
+test('assertion declarations validate the subject, predicate and body', t => {
+  const src = 'function ensure(x:unknown):asserts x is string {if(typeof x!=="string"){throw new Error("bad");}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('asserts x is string','asserts x'))('check', 0)
+  project(t, src.replace('ensure(', 'ensure<T>(')+' ensure<number>(1);')('check', 2)
+  project(t, src.replace('asserts x', 'asserts other'))('check', 2)
+  project(t, src.replace('x:unknown', 'x:number'))('check', 2)
+  project(t, src.replace('new Error("bad")','missing'))('check', 2)
+})
+test('tuple overrides check projected elements individually', t => {
+  const src = 'interface Base {items?:[string,...string[]]|undefined} interface Child<T extends {v:string}> extends Base {items?:[T["v"],...T["v"][]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:string','v:number'))('check', 2)
+  project(t, src.replace('...T["v"][]','...number[]'))('check', 2)
+})
+test('ambient generic rest overloads require a unique compatible signature', t => {
+  const lib = 'export function choose<T>(tag:number,value:T,...args:string[]):T; export function choose<T>(tag:string,value:T,...args:number[]):T;'
+  const src = "import {choose} from './lib'; const n:number=choose(1,2,'a','b');"
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, {compilerOptions:{strict:true,skipLibCheck:true,types:[]}})('check', status)
+  check(src, lib, 0)
+  check(src.replace("'b'", '3'), lib, 2)
+  check(src.replace("'b'", 'missing'), lib, 2)
+  check(src.replace(",'a','b'", ''), lib.replace('tag:string','tag:number'), 2)
+  check(src, lib.replace('args:number[]', 'args:Missing[]'), 2)
+})
+test('typeof distinguishes Error from a string message', t => {
+  const src = 'function fail(message:string|Error):never{if(typeof message==="string"){throw new Error(message);} throw message;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('===','!=='))('check', 2)
+  project(t, src.replace('throw message','throw new Error(message)'))('check', 2)
+})
+test('SVG elements share Element ancestry without inheriting from HTMLElement', t => {
+  const src = 'interface Target<T extends Element>{node:T} type Item=Target<SVGElement>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends Element','extends HTMLElement'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('ambient self projections resolve independent fields on the default instance', t => {
+  const src = "import type {Row} from './lib'; const row:Row<number> = {copy:'x',value:'x'};"
+  const lib = "export interface Row<T=string> {copy:Row['value'];value:string;}"
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, {compilerOptions:{strict:true,skipLibCheck:true,types:[]}})('check', status)
+  check(src, lib, 0)
+  check(src.replace("copy:'x'", 'copy:false'), lib, 2)
+  check(src, lib.replace("'value'", "'copy'"), 2)
+  check(src, lib.replace("'value'", "'missing'"), 2)
+})

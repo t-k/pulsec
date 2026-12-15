@@ -146,7 +146,9 @@ static bool bind_types(Context *local, Token *start, Token *end, TypeParamEnv ar
     }
     if ((modifier & ~allowed) || is(p, "const") || is(p, "in") || p == def)
       return false;
-    if (i >= args.count || !local_parameter(local, p) || (optional && def == comma) ||
+    bool shadows_alias = allowed == (INPUT | OUTPUT) && parameter_name(p) &&
+                         is(type_declaration(local->origin, p), "type");
+    if (i >= args.count || (!shadows_alias && !local_parameter(local, p)) || (optional && def == comma) ||
         (p->next != def && !is(p->next, "extends")))
       return false;
     optional = def != comma;
@@ -255,6 +257,26 @@ static Type private_constructor(Context *c, Token *name, Token *field, bool sign
     }
   }
   return id;
+}
+
+/* An imported private instance can expose variance evidence without
+   expanding recursive methods. Accept only direct projections of its
+   storage slot. Constructors and method bodies are checked by the owner. */
+static Type producer_storage(Context *c, Token *field) {
+  Token *slot = field->next->next;
+  if (slot->kind != WORD || slot->next != statement_end(field, NULL))
+    return BAD;
+  Binding *binding = lookup(c, slot->text, true);
+  Token *ctor = after(slot->next);
+  if (!binding || !binding->type_param || !is(ctor, "constructor") || !is(ctor->next, "(") ||
+      !is(ctor->next->next, "{"))
+    return BAD;
+  for (Token *p = ctor->next->next->next; more(p, NULL); p = p->next->next->next->next->next) {
+    if (p->kind != WORD || !is(p->next, "(") || more(p->next->child, NULL) || !is(p->next->next, ":") ||
+        !is(p->next->next->next, slot->text) || !is(p->next->next->next->next, "{"))
+      return BAD;
+  }
+  return binding->type;
 }
 
 static bool implements_then(IR *, Type, Type);
@@ -373,8 +395,14 @@ static Type lower_instance(Context *c, Instance *entry, bool open) {
     if (!open && owner != c->m && !owner->declaration && field && field->kind == WORD &&
         (private_field || field->text[0] == '#') && is(field->next, ":")) {
       result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
-      if (result)
+      if (result) {
         ir->deferred[result] = true;
+        Type storage = private_field && after == body ? producer_storage(&local, field) : BAD;
+        if (storage) {
+          ir->private_fields[result] = NEW(c->scratch, PrivateField);
+          *ir->private_fields[result] = (PrivateField){name, field, storage, BAD};
+        }
+      }
     } else if (is(body, "{") && (after == body || (is(after, "implements") && after->next != body))) {
       if (private_field && !owner->declaration)
         result = private_constructor(&local, name, field, !open);
@@ -535,6 +563,97 @@ static Module *ambient_types(Context *c, Module *owner, Token *name, Token *memb
   return &ns->scope;
 }
 
+/* A declaration file can provide the keys of a namespace interface
+   without instantiating its member types. Reject computed keys, index
+   signatures, merging and non-local bases. */
+static bool namespace_keys(Context *c, Module *owner, Token *space, Token *name, Type *keys,
+                           unsigned *count, unsigned depth) {
+  if (depth >= 16 || ++c->ir->visits > c->ir->visit_limit)
+    return false;
+  Token *decl = namespace_interface(owner, space, name);
+  if (!decl)
+    return false;
+  Token *body = decl->next->next;
+  if (is(body, "extends")) {
+    do {
+      Token *parent = body->next;
+      if (parent->kind != WORD || !namespace_keys(c, owner, space, parent, keys, count, depth + 1))
+        return false;
+      body = parent->next;
+    } while (is(body, ","));
+  }
+  if (!is(body, "{"))
+    return false;
+  for (Token *key = body->child; more(key, NULL);) {
+    if (*count == 256 || (key->kind != WORD && key->kind != STRING) || !is(key->next, ":"))
+      return false;
+    Token *value = key->next->next, *end = type_delimiter(value, NULL, ";");
+    if (value == end || !is(end, ";") || type_delimiter(value, end, ",") != end)
+      return false;
+    Token text = {.text = format(c->scratch, "'%s'", key->text)};
+    Type item = literal_type(c, key->kind == STRING ? key : &text, NULL);
+    if (!item)
+      return false;
+    keys[(*count)++] = item;
+    key = end->next;
+  }
+  return true;
+}
+
+static Type namespace_key_set(Context *c, Module *owner, Token *space, Token *name) {
+  unsigned count = 0;
+  Type keys[256];
+  if (!namespace_keys(c, owner, space, name, keys, &count, 0))
+    return decline(c);
+  while (count > 1) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < count; i += 2)
+      keys[n++] = i + 1 == count ? keys[i] : pair(c, keys[i], keys[i + 1], false);
+    count = n;
+  }
+  return count ? keys[0] : NEVER;
+}
+
+/* A reference to the same interface without arguments uses its defaults,
+   even when the surrounding instance has explicit arguments. Resolve only
+   the requested field, in the declaration scope, to break the expansion. */
+static Type default_member(Context *c, Token *name, Token *key) {
+  Token *head = name->next;
+  if (!is(head, "<") || merged_record(module_symbol(c->origin, name)))
+    return decline(c);
+  Token *stop = type_delimiter(head->next, NULL, ">");
+  unsigned count = param_count(head->next, stop);
+  Type args[32] = {0};
+  Context local = *c;
+  local.env = local.scope = NULL;
+  if (!count || count > 32 || !is(stop, ">") ||
+      !bind_types(&local, head->next, stop, (TypeParamEnv){args, count}, false, INPUT | OUTPUT))
+    return decline(c);
+  Type literal = literal_type(c, key, NULL);
+  Token *body = type_delimiter(stop->next, NULL, "{");
+  if (!literal || !is(body, "{"))
+    return decline(c);
+  for (Token *p = body->child; more(p, NULL);) {
+    if (++c->ir->visits > c->ir->visit_limit || (p->kind != WORD && p->kind != STRING))
+      return decline(c);
+    bool optional = is(p->next, "?");
+    Token *colon = optional ? p->next->next : p->next;
+    if (!is(colon, ":"))
+      return decline(c);
+    Token *end = type_delimiter(colon->next, NULL, ";");
+    if (!is(end, ";") || type_delimiter(colon->next, end, ",") != end)
+      return decline(c);
+    if (is(p, c->ir->names[literal])) {
+      if (mentions(colon->next, end, name))
+        return decline(c);
+      Type value = annotation(&local, colon->next, end);
+      return optional ? pair(c, value, UNDEFINED, false) : value;
+    }
+    p = end->next;
+  }
+  return decline(c);
+}
+
 static Type key_set(Context *c, Type base) {
   IR *ir = c->ir;
   if (base == ANY)
@@ -545,7 +664,7 @@ static Type key_set(Context *c, Type base) {
     return decline(c);
   Type keys = NEVER;
   for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++) {
-    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING || i - ir->a[base] >= 64)
+    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING || (unsigned char)ir->key_names[i][0] == 0xff || i - ir->a[base] >= 64)
       return decline(c);
     Token key = {.text = format(c->scratch, "'%s'", ir->key_names[i])};
     Type literal = literal_type(c, &key, NULL);
@@ -596,6 +715,14 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Type a = indexed_value(c, base, ir->elements[ir->a[key]], depth + 1);
     Type b = indexed_value(c, base, ir->elements[ir->a[key] + 1], depth + 1);
     return pair(c, a, b, false);
+  }
+  /* An intersection can only select keys of this exact projection.
+     Keep the result symbolic until both arguments are instantiated. */
+  if (ir->indexed_slot[base] && ir->kinds[key] == PULSEC_TK_INTERSECTION) {
+    Type left = ir->elements[ir->a[key]], right = ir->elements[ir->a[key] + 1];
+    if ((tagged(ir, left, KEY_TYPE) && ir->masks[left] == base && right != ANY) ||
+        (tagged(ir, right, KEY_TYPE) && ir->masks[right] == base && left != ANY))
+      return symbolic_index(c);
   }
   if (tagged(ir, key, KEY_TYPE) && ir->masks[key] == base && ir->kinds[base] == PULSEC_TK_TYPE_PARAM)
     return symbolic_index(c);
@@ -1045,7 +1172,7 @@ static Type infer_callback(Context *c, const FunctionSlots *slots, TypeParamEnv 
   return callable(c, value, args, count);
 }
 
-static Token *contextual_method(Context *c, Token *params, Type fn) {
+static Token *contextual_method(Context *c, Token *params, Type fn, bool async) {
   IR *ir = c->ir;
   if (c->usage || !returns(ir, fn) || ir->rest[fn] || ir->generic[fn] || ir->constructor[fn] || ir->overload[fn])
     return NULL;
@@ -1053,13 +1180,21 @@ static Token *contextual_method(Context *c, Token *params, Type fn) {
   inner.scope = c->env;
   inner.in_function = true;
   inner.globals = c->in_function ? c->globals : c->env;
-  inner.async = inner.generator = inner.loop = inner.in_switch = false;
+  inner.async = async;
+  inner.generator = inner.loop = inner.in_switch = false;
   inner.inferred = NULL;
   inner.failed_return = inner.saw_return = NULL;
   bool arrow = is(params->next, "=>");
   inner.self = arrow ? c->self : c->context_object ? c->result : BAD;
   inner.context_object = NULL;
   inner.result = returns(ir, fn);
+  if (async) {
+    if (!tagged(ir, inner.result, PROMISE) || ir->narrowed[fn])
+      return NULL;
+    inner.result = (Type)ir->masks[inner.result];
+    if (inner.result == VOID || thenable(ir, inner.result, 0))
+      return NULL;
+  }
   unsigned count = 0;
   for (Token *p = params->child; more(p, NULL);) {
     bool optional = is(p->next, "?");
@@ -1104,7 +1239,7 @@ static Type method_argument(Context *c, Token *object, Type target) {
     for (Field *f = fields; f; f = f->next)
       if (eq(f->key, key->text))
         return decline(c);
-    Token *body = contextual_method(c, params, fn);
+    Token *body = contextual_method(c, params, fn, false);
     if (!body)
       return decline(c);
     Field *field = NEW(c->scratch, Field);
@@ -1154,6 +1289,8 @@ static Type contextual_omit(Context *c, const FunctionSlots *slots, TypeParamEnv
 
 static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *slots, Token *explicit, Token *close) {
   IR *ir = c->ir;
+  if (ir->assertion[fn])
+    return decline(c);
   TypeParamEnv actual = {alloc_zero(c->scratch, slots->params.count * sizeof(Type)), slots->params.count};
   Type values[32] = {0};
   Token *sites[32];
@@ -1265,7 +1402,7 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
         return decline(c);
     }
     if (callbacks[i]) {
-      if (!contextual_method(c, sites[i], expected))
+      if (!contextual_method(c, sites[i], expected, false))
         return decline(c);
     } else if (!argument_fits(ir, sites[i], values[i], expected))
       return decline(c);
@@ -1283,6 +1420,8 @@ static bool object_guard(IR *ir, Type type, unsigned depth) {
   return ir->kinds[type] == PULSEC_TK_RECORD || ir->kinds[type] == PULSEC_TK_ARRAY;
 }
 
+static Token *conditional_colon(Token *, Token *);
+
 /* A constant left operand tests the entire right side. An open slot
    must be replayed after substitution, even if its constraint is known. */
 static Type constant_conditional(Context *c, Token *name, Token *end) {
@@ -1291,8 +1430,8 @@ static Type constant_conditional(Context *c, Token *name, Token *end) {
   Binding *slot = lookup(c, bound->text, true);
   if (!slot || !slot->type_param || !more(question, end) || question != bound->next)
     return decline(c);
-  Token *colon = type_delimiter(question->next, end, ":");
-  if (!more(colon, end) || more(type_delimiter(question->next, colon, "?"), colon))
+  Token *colon = conditional_colon(question->next, end);
+  if (!colon || question->next == colon || !more(colon->next, end))
     return decline(c);
   Type test = annotation(c, bound, question);
   IR *ir = c->ir;
@@ -1604,11 +1743,19 @@ static Type select_overload(Context *c, Type fn, Token *args, bool explicit) {
   }
   Type found = BAD;
   for (Type sig = ir->overload[fn]; sig; sig = ir->overload[sig]) {
-    if ((explicit && !ir->slots[sig]) || count > ir->b[sig] || count + ir->optional[sig] < ir->b[sig])
+    bool group = ir->kinds[fn] == PULSEC_TK_INTERSECTION;
+    bool rest = group && ir->rest[sig];
+    if ((explicit && !ir->slots[sig]) || (!rest && count > ir->b[sig]) || count + ir->optional[sig] < ir->b[sig])
       continue;
     unsigned i = 0;
-    while (i < count && !excludes_argument(c, ir->elements[ir->a[sig] + i], known[i], 0))
-      i++;
+    for (; i < count; i++) {
+      bool variadic = rest && i + 1 >= ir->b[sig];
+      Type input = ir->elements[ir->a[sig] + (variadic ? ir->b[sig] - 1 : i)];
+      if (excludes_argument(c, variadic ? ir->a[input] : input, known[i], 0))
+        break;
+    }
+    if (group && i == count && (found || !ir->slots[sig]))
+      return BAD;
     /* The chain is stored in reverse declaration order. */
     if (i == count)
       found = sig;
@@ -1622,7 +1769,7 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
   IR *ir = c->ir;
   Type prior = BAD;
   uint64_t arities = 0;
-  bool has_rest = false, has_slots = false;
+  bool has_rest = false, has_slots = false, overlap = false;
   for (Token *t = c->origin->tokens; more(t, NULL); t = t->next) {
     if (!is(t, "export"))
       continue;
@@ -1640,7 +1787,7 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
                              : generic_signature(c, head, end, true, true);
     has_rest |= ir->rest[fn];
     has_slots |= ir->slots[fn] != NULL;
-    if (!fn || ir->narrowed[fn] || ir->b[fn] > 32 || (has_slots && has_rest))
+    if (!fn || ir->narrowed[fn] || ir->assertion[fn] || ir->b[fn] > 32)
       return decline(c);
     if (ir->rest[fn] && (!ir->b[fn] || ir->kinds[ir->elements[ir->a[fn] + ir->b[fn] - 1]] != PULSEC_TK_ARRAY))
       return decline(c);
@@ -1648,8 +1795,7 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
     unsigned maximum = ir->rest[fn] ? 32 : ir->b[fn];
     for (unsigned n = ir->b[fn] - ir->optional[fn]; n <= maximum; n++) {
       uint64_t bit = UINT64_C(1) << n;
-      if (arities & bit)
-        return decline(c);
+      overlap |= (arities & bit) != 0;
       arities |= bit;
     }
     ir->overload[fn] = prior;
@@ -1657,6 +1803,19 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
     matches--;
   }
   if (matches || !prior)
+    return decline(c);
+  if (has_rest && has_slots) {
+    /* Preserve every signature. A rest group has no representative
+       fixed arity, so calls must first prove a unique candidate. */
+    Type group = prior;
+    for (Type sig = ir->overload[prior]; sig; sig = ir->overload[sig])
+      group = pair(c, sig, group, true);
+    if (!group || group == prior)
+      return decline(c);
+    ir->overload[group] = prior;
+    return group;
+  }
+  if (overlap)
     return decline(c);
   Type group = callable(c, returns(ir, prior), ir->elements + ir->a[prior], ir->b[prior]);
   if (group) {
@@ -1841,7 +2000,10 @@ static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigne
   bool select = is(name, "Pick") || is(name, "Omit");
   if (!base || depth >= 48 || ++ir->visits > ir->visit_limit || select != (keys != BAD))
     return decline(c);
-  if ((base == ANY && (is(name, "Readonly") || is(name, "Partial") || is(name, "Pick"))) || ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->mapped_from[base] ||
+  bool open_intersection = is(name, "Readonly") && ir->kinds[base] == PULSEC_TK_INTERSECTION &&
+                           (ir->kinds[ir->elements[ir->a[base]]] == PULSEC_TK_TYPE_PARAM ||
+                            ir->kinds[ir->elements[ir->a[base] + 1]] == PULSEC_TK_TYPE_PARAM);
+  if (open_intersection || (base == ANY && (is(name, "Readonly") || is(name, "Partial") || is(name, "Pick"))) || ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->mapped_from[base] ||
       ir->kinds[keys] == PULSEC_TK_TYPE_PARAM || tagged(ir, keys, KEY_TYPE)) {
     Type root = ir->mapped_from[base] ? ir->mapped_from[base] : base;
     if (select && !property_keys(ir, keys, 0))
@@ -2016,13 +2178,16 @@ static Type mapped_row_keys(Context *c, Token *map, Token *index) {
     /* A dotted template is a strict subset of string. */
     return string_template(c, STR, "", ".", 0);
   }
-  if (tagged(ir, keys->type, KEY_TYPE))
-    return ir->masks[keys->type] == rows->type ? deferred_conditional(c) : decline(c);
-  if (ir->kinds[keys->type] == PULSEC_TK_TYPE_PARAM) {
-    Type bound = ir->b[keys->type];
-    if (bound < ir->count && tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == rows->type)
-      return deferred_conditional(c);
-    return decline(c);
+  if (tagged(ir, keys->type, KEY_TYPE) || ir->kinds[keys->type] == PULSEC_TK_TYPE_PARAM) {
+    Type bound = tagged(ir, keys->type, KEY_TYPE) ? keys->type : ir->b[keys->type];
+    if (bound >= ir->count || !tagged(ir, bound, KEY_TYPE) || ir->masks[bound] != rows->type)
+      return decline(c);
+    /* Both the qualified template and the string intersection exclude
+       numeric and symbol keys, even before a row is selected. */
+    Type result = deferred_conditional(c);
+    if (result)
+      ir->strings[result] = true;
+    return result;
   }
   return row_keys(c, rows->type, keys->type, qualified, 0);
 }

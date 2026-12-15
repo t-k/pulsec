@@ -132,6 +132,22 @@ static Type member_mapping(Context *c, Token *first) {
     Token *value = index->next->next->next, *end = type_delimiter(value, NULL, ";");
     if (more(end->next, NULL) || mentions(value, end, key))
       return decline(c);
+    /* Keep the DOM key set opaque. Only an enclosing string dictionary
+       with the same optional value domain can absorb this mapping. */
+    Token *arg = source->next->next;
+    if (is(source, "Omit") && builtin_name(c, arg, "CSSStyleDeclaration") && is(arg->next, ",") &&
+        !c->project->no_dom && !map.add && !map.remove) {
+      Token *stop = type_delimiter(arg->next->next, NULL, ">");
+      if (!is(stop, ">") || more(stop->next, NULL) || !tagged(c->ir, annotation(c, arg, arg->next), CSS_STYLE))
+        return decline(c);
+      Type keys = annotation(c, arg->next->next, stop), item = annotation(c, value, end);
+      if (!keys || !property_keys(c->ir, keys, 0) || !primitive_set(c->ir, item, 0))
+        return decline(c);
+      Type id = deferred_conditional(c);
+      if (id)
+        c->ir->css_mapping[id] = item;
+      return id;
+    }
     Type base = annotation(c, source, NULL), item = annotation(c, value, end);
     IR *ir = c->ir;
     if (!item || ir->kinds[base] != PULSEC_TK_RECORD)

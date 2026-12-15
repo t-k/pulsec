@@ -57,12 +57,16 @@ static bool plain_union(Context *c, Token *name) {
   }
 }
 
-static bool local_parameter(Context *c, Token *name) {
-  return name->kind == WORD && !type_owner(c->origin, name) && !is(name, "Array") &&
+static bool parameter_name(Token *name) {
+  return name->kind == WORD && !is(name, "Array") &&
          !is(name, "Promise") && !is(name, "Function") && !is(name, "RegExp") && !is(name, "Omit") &&
          !is(name, "any") && !is(name, "string") && !is(name, "number") && !is(name, "never") &&
          !is(name, "unknown") && !is(name, "boolean") && !is(name, "symbol") && !is(name, "object") &&
          !is(name, "void") && !is(name, "undefined") && !is(name, "null") && !is(name, "bigint");
+}
+
+static bool local_parameter(Context *c, Token *name) {
+  return parameter_name(name) && !type_owner(c->origin, name);
 }
 
 static bool list_bound(Context *c, Token **cursor, Token **ignored) {
@@ -539,6 +543,19 @@ static bool field_override(Context *c, Type value, Type target) {
   Type upper = ir->projected_bound[value];
   if (assignable(ir, value, target) || (upper && upper != ANY && assignable(ir, upper, target)))
     return true;
+  if (ir->kinds[value] == PULSEC_TK_TUPLE && ir->rest[value]) {
+    Type tuple = without_undefined(ir, target);
+    if (ir->kinds[tuple] != PULSEC_TK_TUPLE || !ir->rest[tuple] || ir->b[tuple] != ir->b[value] ||
+        ir->optional[tuple] != ir->optional[value] ||
+        ((ir->flags[value] & PULSEC_FLAG_READONLY) && !(ir->flags[tuple] & PULSEC_FLAG_READONLY)))
+      return false;
+    for (unsigned i = 0; i < ir->b[value]; i++) {
+      Type item = ir->elements[ir->a[value] + i], bound = ir->projected_bound[item];
+      if (bound == ANY || ir->rest[item] || !assignable(ir, bound ? bound : item, ir->elements[ir->a[tuple] + i]))
+        return false;
+    }
+    return true;
+  }
   if (!returns(ir, target) || !ir->rest[target] || ir->b[target] != 1 || ir->constructor[target] ||
       ir->generic[target] || ir->narrowed[target])
     return false;
@@ -608,6 +625,14 @@ static Type interface_record(Context *c, Token *head, Token *body) {
         ir->deferred[id] = true;
       }
       return id;
+    }
+    if (ir->css_mapping[part]) {
+      Type item = ir->css_mapping[part], index = dictionary ? ir->props[ir->a[dictionary]] : BAD;
+      if (!index || !primitive_set(ir, index, 0) || !assignable(ir, UNDEFINED, item) ||
+          !assignable(ir, index, item) || !assignable(ir, item, index) || comma != body)
+        return decline(c);
+      base = body;
+      continue;
     }
     if (part == parent && callable_record(ir, part) && !ir->polymorphic[part]) {
       call = ir->elements[ir->a[part]];

@@ -88,15 +88,19 @@ static void destructure(Context *c, Token *pattern, Type source) {
    Compare the private storage only after proving identical brands and
    callback inputs. Opaque imported brands have no such evidence. */
 static bool private_callback(IR *ir, Type from, Type to) {
-  PrivateField *a = ir->private_fields[returns(ir, from)], *b = ir->private_fields[returns(ir, to)];
-  if (!a || !b || a->owner != b->owner || a->methods || b->methods ||
+  Type source = returns(ir, from), target = returns(ir, to);
+  if (!source || !target || ir->narrowed[to] || ir->assertion[to] ||
       ir->constructor[from] || ir->constructor[to] || ir->generic[from] || ir->generic[to] ||
       ir->rest[from] || ir->rest[to] || ir->optional[from] != ir->optional[to] || ir->b[from] != ir->b[to])
     return false;
   for (unsigned i = 0; i < ir->b[from]; i++)
     if (ir->elements[ir->a[from] + i] != ir->elements[ir->a[to] + i])
       return false;
-  return satisfies_bound(ir, a->type, b->type);
+  if (ir->kinds[source] == PULSEC_TK_TYPE_PARAM && ir->b[source] == target)
+    return true;
+  PrivateField *a = ir->private_fields[source], *b = ir->private_fields[target];
+  return a && b && a->owner == b->owner && !a->methods && !b->methods &&
+         satisfies_bound(ir, a->type, b->type);
 }
 
 static bool compatible_signature(IR *ir, Type sig, Type impl) {
@@ -160,7 +164,15 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
    implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
   Type own = class_members(c, name, signature, BAD, NULL);
-  return merge_interfaces(c, name, own);
+  Type result = merge_interfaces(c, name, own);
+  if (is(name->next, "implements")) {
+    Token *base = name->next->next;
+    Type contract = annotation(c, base, base->next);
+    if (!result || c->ir->kinds[contract] != PULSEC_TK_RECORD || c->ir->polymorphic[contract] ||
+        !assignable(c->ir, result, contract))
+      return decline(c);
+  }
+  return result;
 }
 
 static Type class_members(Context *c, Token *name, bool signature, Type receiver, Token *methods) {
@@ -168,6 +180,8 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   IR *ir = c->ir;
   Instance *application = !receiver && c->application && c->application->name == name ? c->application : NULL;
   Token *body = application ? type_delimiter(name->next, NULL, "{") : name->next;
+  if (!application && is(body, "implements") && body->next->kind == WORD && is(body->next->next, "{"))
+    body = body->next->next;
   Token *parent = NULL;
   Token *contract = is(name->next, "<") ? type_delimiter(name->next->next, NULL, ">")->next : NULL;
   bool promise_like = is(contract, "implements") && builtin_name(c, contract->next, "PromiseLike");
@@ -243,6 +257,7 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   Field *statics = NULL;
   Type overloads[32];
   unsigned signatures = 0;
+  bool iterator = false;
   bool optional_message = false;
   for (Token *key = first; more(key, NULL);) {
     if (base && is(parent, "Error") && !lookup(c, "Error", false) && is(key, "constructor") &&
@@ -328,6 +343,49 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       Field *field = NEW(c->scratch, Field);
       *field = (Field){member->text, type, 0, statics};
       statics = field;
+      key = block->next;
+      continue;
+    }
+    if (is(key, "*") && is(key->next, "[") && !receiver && !signatures && !iterator && !base) {
+      Token *symbol = key->next->child, *list = key->next->next;
+      if (!is(symbol, "Symbol") || !is(symbol->next, ".") || !is(symbol->next->next, "iterator") ||
+          more(symbol->next->next->next, NULL) || lookup(c, "Symbol", false) || lexical_declaration(c, symbol) ||
+          !is(list, "(") || more(list->child, NULL) || !is(list->next, ":"))
+        return decline(c);
+      Token *block = signature_end(list->next, NULL);
+      if (!is(block, "{"))
+        return decline(c);
+      Context method = *c;
+      method.guard++;
+      method.in_function = true;
+      method.self = application ? application->placeholder : BAD;
+      Type result = annotation(&method, list->next->next, block);
+      ProtocolArgs *protocol = ir->protocol[result];
+      if (!protocol || protocol->tag != GENERATOR_TYPE)
+        return decline(c);
+      if (!signature) {
+        Token *stmt = block->child;
+        while (is(stmt, "yield") || is(stmt, "return")) {
+          Token *stop = statement_end(stmt, NULL);
+          Type expected = is(stmt, "yield") ? protocol->item : protocol->completion;
+          if (stmt->next == stop || stmt->next->line != stmt->line ||
+              !argument_fits(ir, stmt->next, expression(&method, stmt->next, stop), expected))
+            return decline(c);
+          if (is(stmt, "return"))
+            break;
+          stmt = after(stop);
+        }
+        if (!is(stmt, "return") || more(after(statement_end(stmt, NULL)), NULL))
+          return decline(c);
+      }
+      /* Invalid UTF-8 keeps the symbol distinct from every text key. */
+      Type fn = callable(c, result, NULL, 0);
+      if (!fn)
+        return decline(c);
+      Field *field = NEW(c->scratch, Field);
+      *field = (Field){"\xff" "iterator", fn, 0, fields};
+      fields = field;
+      iterator = true;
       key = block->next;
       continue;
     }

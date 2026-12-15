@@ -84,8 +84,8 @@ static Type template_type(Context *c, Token *t, bool declaration, Type expected)
           (int)(second->start - t->start - start), t->text + start, ir->names[tail])};
       return literal_type(c, &text, NULL);
     }
-    if ((a || (ir->kinds[initial] == PULSEC_TK_TYPE_PARAM && ir->b[initial] == STR)) &&
-        (b || (ir->kinds[tail] == PULSEC_TK_TYPE_PARAM && ir->b[tail] == STR))) {
+    if ((ir->strings[initial] || initial == STR || (ir->kinds[initial] == PULSEC_TK_TYPE_PARAM && ir->b[initial] == STR)) &&
+        (ir->strings[tail] || tail == STR || (ir->kinds[tail] == PULSEC_TK_TYPE_PARAM && ir->b[tail] == STR))) {
       Type id = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
       if (id)
         ir->deferred[id] = ir->strings[id] = true;
