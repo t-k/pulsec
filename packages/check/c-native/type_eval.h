@@ -241,8 +241,15 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
   Token *after = stop ? stop->next : head;
   Type result = BAD;
   if (alias_end) {
-    if (is(after, "="))
-      result = annotation(&local, after->next, alias_end);
+    if (is(after, "=")) {
+      Token *rhs = after->next;
+      GenericAlias *mapping = n == 1 && is(rhs, head->next->text) && is(rhs->next, "extends") &&
+                              is(type_delimiter(rhs->next, alias_end, "?")->next, "{")
+                                ? generic_alias(&local, name, alias_end) : NULL;
+      result = mapping && mapping->pattern == MAPPED && mapping->recurse
+                 ? instantiate(&local, mapping, actual.ids[0], 0)
+                 : annotation(&local, rhs, alias_end);
+    }
   } else if (is(type_declaration(owner, name), "class")) {
     if (is(after, "{")) {
       Token instance = *name;
@@ -663,6 +670,36 @@ static Type method_argument(Context *c, Token *object, Type target) {
   return target;
 }
 
+/* Omit is not invertible. Only an explicit argument or the enclosing
+   return annotation supplies T. ThisType contributes no argument fields. */
+static Type contextual_omit(Context *c, const FunctionSlots *slots, TypeParamEnv actual, Token *object) {
+  Token *param = slots->stop->next->child;
+  Token *omit = param->next->next, *slot = omit->next->next;
+  Token *key = slot->next->next, *marker = key->next->next->next;
+  if (!is(param->next, ":") || !is(omit, "Omit") || !is(omit->next, "<") ||
+      !is(slot, slots->start->text) || !is(slot->next, ",") || key->kind != STRING ||
+      !is(key->next, ">") || !is(key->next->next, "&") || !is(marker, "ThisType") ||
+      !is(marker->next, "<") || !is(marker->next->next, slot->text) ||
+      !is(marker->next->next->next, ">") || more(marker->next->next->next->next, NULL) ||
+      type_owner(slots->owner, omit) || type_owner(slots->owner, marker))
+    return decline(c);
+  Context local = *c;
+  local.origin = slots->owner;
+  local.env = slots->env;
+  Type target = actual.ids[0];
+  if (c->ir->kinds[target] != PULSEC_TK_RECORD || lookup(&local, "Omit", true) ||
+      lookup(&local, "ThisType", true) || !bind_types(&local, slots->start, slots->stop, actual, false, CONST_PARAM))
+    return decline(c);
+  Type input = annotation(&local, omit, key->next->next);
+  if (c->ir->kinds[input] != PULSEC_TK_RECORD)
+    return decline(c);
+  Context argument = *c;
+  argument.result = target;
+  argument.context_object = object;
+  Type value = expression(&argument, object, object->next);
+  return argument_fits(c->ir, object, value, input) ? target : decline(c);
+}
+
 static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *slots, Token *explicit, Token *close) {
   IR *ir = c->ir;
   TypeParamEnv actual = {alloc_zero(c->scratch, slots->params.count * sizeof(Type)), slots->params.count};
@@ -678,6 +715,13 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
     if (count == actual.count || !(actual.ids[count++] = annotation(c, p, comma)))
       return decline(c);
     p = comma == close ? close : comma->next;
+  }
+  if (actual.count == 1 && ir->b[fn] == 1 && returns(ir, fn) == slots->params.ids[0] &&
+      is(params->child->next->next, "Omit") && is(args->child, "{") && !more(args->child->next, NULL) &&
+      (close || args == c->return_call)) {
+    if (!close)
+      actual.ids[0] = c->result;
+    return contextual_omit(c, slots, actual, args->child);
   }
   count = 0;
   Token *formal = params->child;
@@ -796,7 +840,9 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       return decline(c);
     return make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   }
-  if (input == UNKNOWN && object_guard(ir, test, 0))
+  if ((input == UNKNOWN || input == UNDEFINED || input == NULL_TYPE) && object_guard(ir, test, 0))
+    return annotation(&local, colon->next, end);
+  if (ir->kinds[test] == PULSEC_TK_ARRAY && (primitive_set(ir, input, 0) || ir->kinds[input] == PULSEC_TK_LITERAL))
     return annotation(&local, colon->next, end);
   /* Neither unknown nor structural values extend a strict nullish guard. */
   if ((input == UNKNOWN || ir->kinds[input] == PULSEC_TK_RECORD || ir->kinds[input] == PULSEC_TK_ARRAY ||
@@ -833,6 +879,53 @@ static Type arity_overload(Context *c, Type fn, Token *args) {
   return found;
 }
 
+/* Declaration files have no implementation signature. Keep the entire
+   public chain and use a copy of a real signature for the value type. */
+static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
+  IR *ir = c->ir;
+  Type prior = BAD;
+  uint64_t arities = 0;
+  for (Token *t = c->origin->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "export"))
+      continue;
+    Token *decl = is(t->next, "declare") ? t->next->next : t->next;
+    if (!is(decl, "function") || !is(decl->next, name->text))
+      continue;
+    Token *params = decl->next->next;
+    if (!matches || !is(params, "(") || !is(params->next, ":"))
+      return decline(c);
+    Token *end = signature_end(params->next, NULL);
+    if (!is(end, ";"))
+      return decline(c);
+    Type fn = function(c, params, params->next->next, end, false, true);
+    if (!fn || ir->rest[fn] || ir->narrowed[fn] || ir->b[fn] > 32)
+      return decline(c);
+    for (unsigned n = ir->b[fn] - ir->optional[fn]; n <= ir->b[fn]; n++) {
+      uint64_t bit = UINT64_C(1) << n;
+      if (arities & bit)
+        return decline(c);
+      arities |= bit;
+    }
+    ir->overload[fn] = prior;
+    prior = fn;
+    matches--;
+  }
+  if (matches || !prior)
+    return decline(c);
+  Type group = callable(c, returns(ir, prior), ir->elements + ir->a[prior], ir->b[prior]);
+  if (group) {
+    ir->optional[group] = ir->optional[prior];
+    ir->overload[group] = prior;
+  }
+  return group;
+}
+
+/* signature_end stops at a declaration keyword only after a newline. */
+static bool overload_boundary(Token *end, Token *name) {
+  Token *next = is(end, "export") ? end->next : end;
+  return is(end, ";") || (is(next, "function") && is(next->next, name->text));
+}
+
 static Type overload_signatures(Context *c, Token *name) {
   Type prior = BAD;
   unsigned seen = 0;
@@ -850,7 +943,7 @@ static Type overload_signatures(Context *c, Token *name) {
     bool body = is(end, "{");
     Context local = *c;
     FunctionSlots *slots = stop ? function_slots(&local, list->next, stop) : NULL;
-    if ((stop && !slots) || (body && !prior) || (!body && !is(end, ";")))
+    if ((stop && !slots) || (body && !prior) || (!body && !overload_boundary(end, name)))
       return decline(c);
     Type fn = function(&local, params, params->next->next, end, false, true);
     if (!fn || c->ir->rest[fn])

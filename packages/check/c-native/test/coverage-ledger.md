@@ -552,3 +552,27 @@ Check default-to-named and named-to-default paths against private names and unre
 
 ## Excess argument fields
 The reference reports TS2353 for an extra key on a fresh options argument. Require Unsupported for literals at ordinary, overloaded and generic calls. Non-fresh structural values may carry additional keys.
+
+## Contextual factory calls and public overloads
+The existing receiver test covers lint and the Readonly tests cover direct slots. Check the separate case of a single return slot inferred from a record return annotation or an explicit argument. Require the exact Omit and ThisType operands, constraint validation in the owner, required fields, excess field rejection, method argument and receiver types, and return checking. Reject mismatched receivers and missing or shadowed utilities. Compare clean and injected diagnostics independently. For overloads distinguish declarations from implementations, unique public arity from ambiguity, and generic from concrete candidates.
+
+## Literal writes and disjoint assertions
+Existing directive cases cover primitive assignments. Exercise optional literal writes with both boolean values, compare TS2322, and require a conflicting required property in every assertion arm before consuming a directive. Optional targets, compatible arms, missing names and unsuppressed complex messages stay conservative.
+
+## Recursive imports and collection predicates
+Extend the local recursive factory case to an imported type with an unrelated function of the same name in the caller. Verify the defining module's public result contract after instantiation, reject a wrong base and retain the field's value type. Cover WeakMap and WeakSet with distinct nominal identities, unsupported primitive keys and shadowed constructors. Exercise both arms of an arity-disjoint mixed overload and reject a wrong argument.
+
+## Ambient overloads and array callbacks
+For a declaration module distinguish direct function overloads with disjoint arities from duplicate values, merged declarations and ambiguous overlapping signatures. Check all signatures, argument and result types. For expression arrows validate lexical scope, array item types, method result types, extra arguments and unsupported blocks. Keep filter narrowing separate. For conditional aliases cover nullish and primitive inputs against array guards and preserve unsupported structural comparisons.
+
+## Consecutive default arguments
+Cover an earlier parameter referenced by a later default, a defaulted object with a boolean field fallback, and a required parameter after a default. Check that defaults cannot appear in declaration-only signatures, that the fallback matches the non-undefined field and that a missing field stays unsupported.
+
+## Library views and overload boundaries
+Exercise distinct typed array identities, ArrayBuffer.isView with missing and extra arguments, a shadowed constructor and the globalThis type query. Check imported overload declarations separated by newlines, mixed arity, a mismatched call and a missing implementation.
+
+## Recursive mapped arrays
+Extend the existing nested record test to arrays of arrays, mutable and readonly modifiers and the record-or-array guard. Check leaf types, reject writes through a readonly level and malformed recursive indices. Reject unsupported optional array mapping and ambiguous interface membership in Record<string, unknown>.
+
+## Nested foreign instantiation
+Re-evaluate a mapped alias referenced through a foreign interface, preserving the owner's alias grammar and substituting the caller's type. A projected or open argument has no known members until instantiated. Verify that a nested bad index is rejected.

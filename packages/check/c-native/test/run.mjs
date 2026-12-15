@@ -3584,3 +3584,118 @@ test('contextual numeric templates retain union alternatives', t => {
   project(t, src)('check', 0)
   project(t, src.replace('${n}ms','${n}s'))('check', 2)
 })
+
+test('Omit and ThisType use the full return slot only as the method receiver', t => {
+  const files = {'src/lib.ts':'export function wrap<T extends {id:number}>(arg:Omit<T,"id"> & ThisType<T>):T {throw 0;}'}
+  const src = 'import {wrap} from "./lib"; interface Api {id:number; label:string; run(x:number):number} function make():Api{return wrap({label:"ok",run(x){return this.id+x;}});}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('wrap({','wrap<Api>({'), files)('check', 0)
+  for (const bad of [src.replace('this.id','this.missing'), src.replace('this.id+x','this.label'), src.replace('label:"ok",',''), src.replace('label:"ok"', 'id:1,label:"ok"'), src.replace('id:number','id:string')])
+    project(t, bad, files)('check', 2)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('ThisType<T>', 'ThisType<{other:string}>')})('check', 2)
+})
+
+test('boolean field writes preserve literal values and prove incompatible assertion arms', t => {
+  const defs = 'interface A {typed?:false; issues?:undefined; value:unknown} interface B {typed:true; issues?:undefined; value:string} interface C {typed:false; issues:[string,...string[]]; value:unknown} '
+  const src = defs + 'function x(a:A):B|C {\n// @ts-expect-error\na.typed=true;\n// @ts-expect-error\nreturn a as B|C;}'
+  project(t, src)('check', 0)
+  const bad = project(t, src.replace('// @ts-expect-error\n',''))('check', 1, '--json')
+  assert.deepEqual(bad.reports.map(r => [r.code,r.message]), [[2322,"Type 'true' is not assignable to type 'false'."]])
+  assert.equal(project(t, src.replace('typed=true','typed=false'))('check', 1, '--json').reports[0].code, 2578)
+  for (const bad of [src.replace('issues:[','issues?:['), src.replace('B|C;}','B|Missing;}'), src.replace('// @ts-expect-error\nreturn','return')])
+    project(t, bad)('check', 2)
+})
+
+test('imported factory identity belongs to the declaring module', t => {
+  const lib = 'interface Base {readonly ref:(...args:any[])=>Base; readonly kind:string} export interface Action<T> extends Base {readonly ref:typeof make;readonly kind:"ok";value:T} export function make<T>(value:T):Action<T>{return {ref:make,kind:"ok",value};}'
+  const src = 'import type {Action} from "./lib"; function make():string{return "";} declare const a:Action<number>; const n:number=a.value;'
+  const files = {'src/lib.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {'src/lib.ts':lib.replace('=>Base','=>number')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('typeof make','typeof absent')})('check', 2)
+})
+
+test('mixed generic overloads retain the concrete public arity', t => {
+  const src = 'function pick():number; function pick<T,U>(x:T,y:U):T; function pick(x?:any,y?:any):any{throw 0;} const n:number=pick(); const s:string=pick("ok",1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('pick();','pick(1);'))('check', 2)
+})
+
+test('weak collections keep distinct key domains and constructors', t => {
+  const src = 'function isMap(x:unknown):x is WeakMap<WeakKey,any>{return x instanceof WeakMap;} function isSet(x:unknown):x is WeakSet<WeakKey>{return x instanceof WeakSet;}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('WeakKey','number'), 'const WeakMap=1; '+src, 'declare const a:WeakSet<WeakKey>; const b:WeakMap<WeakKey,any> =a;'])
+    project(t, bad)('check', 2)
+})
+
+test('ambient function groups require distinct public arities', t => {
+  const lib = 'export declare function choose():number; export declare function choose(s:string):string;'
+  const files = {'src/lib.d.ts':lib}
+  const src = 'import {choose} from "./lib"; const n:number=choose(); const s:string=choose("x");'
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  project(t, src, files, config)('check', 0)
+  project(t, src.replace('n:number','n:string'), files, config)('check', 1)
+  project(t, src.replace('"x"','42'), files, config)('check', 2)
+  for (const bad of [lib.replace('s:string','s?:string'), lib.replace('s:string','s:Missing'), lib+' export declare const choose:number;'])
+    project(t, src, {'src/lib.d.ts':bad}, config)('check', 2)
+})
+
+test('array expression callbacks check the item in a nested scope', t => {
+  const src = 'function f(xs:readonly string[],eq:(a:string,b:string)=>boolean):string{const word=1; const ok=xs.every(x=>!eq(x,"")); const found=xs.some(x=>eq(x,"a")); return xs.map(word=>word.toUpperCase()).join("-");}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('eq(x,"")','eq(1,"")'),src.replace('word.toUpperCase()', 'word.missing()'),src.replace('eq(x,"a")','eq(x,"a"),missing'),src.replace('word.toUpperCase()', '{return missing;}')])
+    project(t, bad)('check', 2)
+})
+
+test('array conditionals select the negative branch for primitive inputs', t => {
+  const src = 'type Keep<T> =T extends readonly unknown[] ? number : T; const s:Keep<string> ="ok"; const u:Keep<undefined> =undefined;'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"','=1'))('check', 1)
+  project(t, src.replace('unknown[]','Missing[]'))('check', 2)
+})
+
+test('consecutive defaults retain prior bindings and validate field fallbacks', t => {
+  const src = 'interface Opt {flag?:boolean} function f(xs:string[],start=0,end=xs.length,{flag=false}:Opt={}):number{return flag?start:end;}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('flag=false','flag=1'),src.replace('flag=false','missing=false'),src.replace('end=xs.length','end:number'),src.replace('xs.length','xs.missing'), 'declare function g(x=1):number;'])
+    project(t, bad)('check', 2)
+})
+
+test('typed array views and global type queries retain distinct identities', t => {
+  const src = 'type Builtin = WeakMap<any,any> | WeakSet<any> | typeof globalThis; function bytes(x:unknown):x is Int8Array|Uint8ClampedArray|BigUint64Array{return ArrayBuffer.isView(x) && !(x instanceof DataView);}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('isView(x)','isView(missing)'), src.replace('isView(x)','isView(x,x)'), 'const ArrayBuffer=1; '+src, 'declare const a:Int32Array; const b:Float32Array=a;'])
+    project(t, bad)('check', 2)
+})
+
+test('newline separated imported overloads preserve public arities', t => {
+  const lib = 'export function f(x:number):number\nexport function f(x:string,y:string):string\nexport function f(x:any,y?:any):any{throw 0;}'
+  const src = 'import {f} from "./lib"; const n:number=f(1); const s:string=f("a","b");'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('f(1)','f("x")'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.split('\n').slice(0,2).join('\n')})('check', 2)
+})
+
+test('recursive mappings propagate readonly through every array level', t => {
+  const lib = 'export type Freeze<T> = T extends | Record<string,unknown> | readonly unknown[] ? {readonly [K in keyof T]:Freeze<T[K]>} : T;'
+  const src = 'import type {Freeze} from "./lib"; declare const rows:Freeze<number[][]>; const n:number=rows[0][0];'
+  const files = {'src/lib.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src+'rows[0].push(1);', files)('check', 2)
+  project(t, src+'rows[0].push(1);', {'src/lib.ts':lib.replace('readonly [K','-readonly [K')})('check', 0)
+  project(t, src, {'src/lib.ts':lib.replace('T[K]', 'T[Missing]')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('T]:','T]?:')})('check', 2)
+  project(t, 'import type {Freeze} from "./lib"; interface A{x:string} declare const v:Freeze<A>;', files)('check', 2)
+})
+
+test('recursive array mappings replay through an imported generic interface', t => {
+  const lib = 'type Freeze<T> = T extends Record<string,unknown> | readonly unknown[] ? {readonly [K in keyof T]:Freeze<T[K]>} : T; export interface Box<T>{values:Freeze<T[]>}'
+  const src = 'import type {Box} from "./lib"; declare const box:Box<number>; const n:number=box.values[0];'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('n:number','n:string'), {'src/lib.ts':lib})('check', 1)
+  project(t, src+'box.values.push(1);', {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('T[K]', 'T[X]')})('check', 2)
+})

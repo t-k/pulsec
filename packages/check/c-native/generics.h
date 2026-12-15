@@ -236,7 +236,7 @@ typedef struct {
   Type head_bound, rest_bound;
   int readonly, optional;
   Token *remap;
-  bool recurse;
+  bool recurse, dictionary_guard;
 } GenericAlias;
 
 static bool alias_result(GenericAlias *alias, Token *value, bool positive) {
@@ -291,9 +291,26 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   alias->name = name;
   alias->parameter = param;
   Token *rhs = param->next->next->next;
-  if (is(rhs, param->text) && is(rhs->next, "extends") && is(rhs->next->next, "object") &&
-      is(rhs->next->next->next, "?") && is(rhs->next->next->next->next, "{")) {
-    rhs = rhs->next->next->next->next;
+  Token *guard = rhs->next->next;
+  if (is(guard, "|"))
+    guard = guard->next;
+  if (is(rhs, param->text) && is(rhs->next, "extends") && is(guard, "Record") &&
+      !is(param, "Record") && !lookup(c, "Record", true) && !type_owner(c->origin, guard)) {
+    const char *tokens[] = {"Record", "<", "string", ",", "unknown", ">", "|", "readonly", "unknown", "["};
+    for (unsigned i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+      if (!is(guard, tokens[i]))
+        return NULL;
+      if (is(guard, "[") && more(guard->child, NULL))
+        return NULL;
+      guard = guard->next;
+    }
+    alias->dictionary_guard = true;
+  } else if (is(guard, "object"))
+    guard = guard->next;
+  else
+    guard = NULL;
+  if (is(rhs, param->text) && is(rhs->next, "extends") && guard && is(guard, "?") && is(guard->next, "{")) {
+    rhs = guard->next;
     if (!is(rhs->next, ":") || !is(rhs->next->next, param->text) || rhs->next->next->next != end)
       return NULL;
     alias->recurse = true;
@@ -432,6 +449,20 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
   if (alias->pattern == MAPPED) {
     if (alias->recurse && ((input >= UNDEFINED && input <= BIGINT) || input == UNKNOWN || ir->literals[input]))
       return input;
+    /* Leave the result unconstrained while the mapped argument is open.
+       A later concrete instantiation replays the recursive mapping. */
+    if (alias->recurse && !alias->remap && (ir->kinds[input] == PULSEC_TK_TYPE_PARAM || ir->projected_bound[input]))
+      return make(c, PULSEC_TK_TYPE_PARAM, alias->name->text, ir->count, PULSEC_INVALID_ID, 0);
+    if (alias->recurse && !alias->optional && !alias->remap && ir->kinds[input] == PULSEC_TK_ARRAY) {
+      Type item = instantiate(c, alias, ir->a[input], depth + 1);
+      Type array = container(c, 0, item);
+      if (array)
+        ir->flags[array] = mapped_flags(alias, ir->flags[input]);
+      return array;
+    }
+    /* Structural interface records need not have a string index signature. */
+    if (alias->dictionary_guard)
+      return decline(c);
     if (ir->kinds[input] != PULSEC_TK_RECORD || count > LIMIT - ir->np)
       return decline(c);
     if (alias->remap) {

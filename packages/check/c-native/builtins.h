@@ -69,6 +69,25 @@ static bool collection_argument(IR *ir, Type arg, Type item) {
 }
 
 static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
+  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY &&
+      (is(key, "map") || is(key, "some") || is(key, "every")) && is(args->child->next, "=>")) {
+    Token *param = args->child, *body = param->next->next;
+    if (param->kind != WORD || is(param, "this") || is(body, "{") || more(find(body, NULL, ","), NULL))
+      return decline(c);
+    Context callback = *c;
+    callback.scope = c->env;
+    callback.in_function = true;
+    callback.async = callback.generator = false;
+    callback.context_object = callback.return_call = NULL;
+    Binding *arg = bind(&callback, param, c->ir->a[self], false, false);
+    if (!arg)
+      return decline(c);
+    track_usage(&callback, arg, param, true);
+    Type result = expression(&callback, body, NULL);
+    if (!result)
+      return decline(c);
+    return is(key, "map") ? container(c, 0, result) : BOOLEAN;
+  }
   if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && is(key, "filter")) {
     Token *param = args->child, *body = param->next->next;
     if (param->kind != WORD || !is(param->next, "=>") || is(body, "{") || more(find(body, NULL, ","), NULL))

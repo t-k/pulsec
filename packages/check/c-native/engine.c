@@ -35,7 +35,7 @@ enum {
 enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB };
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, TYPED_ARRAY_BASE };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
   uint64_t masks[LIMIT];
@@ -928,6 +928,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
   }
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && !more(t->next->next, end)) {
     Binding *value = lookup(c, t->next->text, false);
+    if (!value && is(t->next, "globalThis") && !lexical_declaration(c, t->next) && !type_owner(c->origin, t->next))
+      return make(c, PULSEC_TK_NOMINAL, "globalThis", GLOBAL_OBJECT, PULSEC_INVALID_ID, 0);
     if (!value || (!c->in_function && !value->mutable && !value->declared && c->ir->kinds[value->type] == PULSEC_TK_ARRAY)) {
       Token *decl = unique_declaration(c->origin->tokens, "const", t->next, false);
       if (decl && is(decl->next->next, "=") && is(decl->next->next->next, "[")) {
@@ -1292,6 +1294,13 @@ static Type read_type(Context *c, Token *t, Token *end) {
         return i;
       }
     if (!c->project->lint) {
+      static const char *const arrays[] = {
+        "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+        "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"
+      };
+      for (unsigned i = 0; i < sizeof(arrays) / sizeof(arrays[0]); i++)
+        if (is(t, arrays[i]) && !type_owner(c->origin, t))
+          return make(c, PULSEC_TK_NOMINAL, arrays[i], TYPED_ARRAY_BASE + i, PULSEC_INVALID_ID, 0);
       if ((is(t, "Error") || is(t, "TypeError") || is(t, "RangeError") || is(t, "SyntaxError")) &&
           !type_owner(c->origin, t))
         return make(c, PULSEC_TK_NOMINAL, t->text, ERROR_INSTANCE, PULSEC_INVALID_ID, 0);
@@ -1375,6 +1384,15 @@ static Type read_type(Context *c, Token *t, Token *end) {
       Type value = named_type(c, c->origin, t, arg, tail);
       if (value)
         return value;
+    }
+    if (!c->project->lint && (is(t, "WeakSet") || is(t, "WeakMap")) && !type_owner(c->origin, t)) {
+      bool map = is(t, "WeakMap");
+      if ((!is(arg, "WeakKey") && !is(arg, "any")) || type_owner(c->origin, arg) || lookup(c, arg->text, true) ||
+          (map ? !is(arg->next, ",") || !is(arg->next->next, "any") || arg->next->next->next != tail
+               : arg->next != tail))
+        return decline(c);
+      unsigned tag = is(arg, "any") ? (map ? WEAK_MAP_ANY : WEAK_SET_ANY) : (map ? WEAK_MAP : WEAK_SET);
+      return make(c, PULSEC_TK_NOMINAL, t->text, tag, PULSEC_INVALID_ID, 0);
     }
     if (!c->project->lint && (is(t, "Exclude") || is(t, "Extract") || is(t, "NonNullable") ||
         is(t, "Awaited") || is(t, "ReturnType") || is(t, "Parameters") || is(t, "NoInfer") ||
@@ -1686,9 +1704,10 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
     if (opt) {
       (*optional)++;
       colon = colon->next;
-    } else if (*optional && !rest)
-      unmodeled(inner);
+    }
     Token *init = type_delimiter(colon, comma, "=");
+    if (!inner->project->lint && !rest && !opt && *optional && init == comma)
+      return false;
     Type type = is(colon, ":") ? annotation(inner, colon->next, init) : BAD;
     bool open_table = false;
     if (!type && inner->project->lint && is(colon, ":")) {
@@ -1709,9 +1728,14 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
       for (unsigned i = inner->ir->a[type]; i < inner->ir->a[type] + inner->ir->b[type]; i++)
         if (!(inner->ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL))
           return false;
-      for (Token *key = p->child; more(key, NULL); key = key->next->next)
-        if (key->kind != WORD || (more(key->next, NULL) && !is(key->next, ",")))
+      for (Token *key = p->child; more(key, NULL);) {
+        Token *next = key->next;
+        if (is(next, "=") && (is(next->next, "true") || is(next->next, "false")))
+          next = next->next->next;
+        if (key->kind != WORD || (more(next, NULL) && !is(next, ",")))
           return false;
+        key = next->next;
+      }
       destructure(inner, p, type);
       args[(*count)++] = type;
       (*optional)++;
@@ -1719,6 +1743,8 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
       continue;
     }
     if (is(init, "=") && init == colon && !rest && !opt) {
+      if (!inner->project->lint && !defaults && !is(signature_end(params->next, NULL), "{"))
+        return false;
       type = expression(inner, init->next, comma);
       if (!inner->project->lint) {
         if (type != STR && type != BOOLEAN && type != NUMBER_TYPE)
@@ -1986,12 +2012,14 @@ static Type call(Context *c, Type fn, Token *args) {
       if (!ir->slots[sig])
         continue;
       Type selected = arity_overload(c, fn, args);
-      if (!selected || !ir->slots[selected])
+      if (!selected)
         return decline(c);
+      if (!ir->slots[selected])
+        break;
       return infer_slots(c, selected, args, ir->slots[selected], NULL, NULL);
     }
   }
-  if (!c->project->lint && ir->slots[fn])
+  if (!c->project->lint && ir->slots[fn] && !ir->overload[fn])
     return infer_slots(c, fn, args, ir->slots[fn], NULL, NULL);
   if (!c->project->lint && ir->overload[fn]) {
     Type values[32];
@@ -2101,26 +2129,35 @@ struct Forward {
   Token *name, *params, *body;
   bool async, busy;
   Type type, identity;
+  Module *owner;
   Forward *next;
 };
+
+static void index_functions(Context *, Token *);
 
 /* A readonly typeof field may refer to a polymorphic factory whose
    result contains that very field. Preserve declaration identity only.
    Calls still require a concrete signature and bodies are checked normally. */
 static Type factory_reference(Context *c, Token *name, bool create) {
-  if (c->origin != c->m || c->usage || lookup(c, name->text, false) || (create && !c->guard))
+  if (c->usage || lookup(c, name->text, false) || (create && !c->guard))
     return BAD;
   Forward *found = NULL;
   bool overloaded = false;
   for (Forward *f = c->ir->forwards[type_bucket(name->text)]; f; f = f->next) {
-    if (!is(f->name, name->text))
+    if (f->owner != c->origin || !is(f->name, name->text))
       continue;
     if (!found)
       found = f;
-    else if (!is(f->body, ";"))
+    else if (!overload_boundary(f->body, f->name))
       return BAD;
     else
       overloaded = true;
+  }
+  if (!found && create && c->origin != c->m) {
+    index_functions(c, name);
+    Forward *head = c->ir->forwards[type_bucket(name->text)];
+    if (head && head->owner == c->origin && is(head->name, name->text))
+      return factory_reference(c, name, true);
   }
   if (!found || !is(found->body, "{") || !is(found->params->next, ":"))
     return BAD;
@@ -2131,7 +2168,11 @@ static Type factory_reference(Context *c, Token *name, bool create) {
 
 static bool factory_contracts(Context *c) {
   IR *ir = c->ir;
-  for (FactoryBound *b = ir->factory_bounds; b; b = b->next) {
+  /* Expanding a foreign signature can discover more contracts. Drain
+     the work list before returning, including newly prepended entries. */
+  while (ir->factory_bounds) {
+    FactoryBound *b = ir->factory_bounds;
+    ir->factory_bounds = b->next;
     Type fn = b->value;
     if (!returns(ir, fn)) {
       if (!ir->names[fn])
@@ -2139,6 +2180,8 @@ static bool factory_contracts(Context *c) {
       Forward *f = ir->forwards[type_bucket(ir->names[fn])];
       while (f && f->identity != fn)
         f = f->next;
+      if (f && !f->type && f->owner != c->m)
+        f->type = exported(c, f->owner, f->name, false);
       if (!f || !f->type)
         return false;
       fn = f->type;
@@ -2154,10 +2197,10 @@ static bool factory_contracts(Context *c) {
   return true;
 }
 
-static void index_functions(Context *c) {
+static void index_functions(Context *c, Token *only) {
   Token *prev = NULL, *before = NULL;
   for (Token *t = c->origin->tokens; more(t, NULL); before = prev, prev = t, t = t->next) {
-    if (!is(t, "function") || t->next->kind != WORD)
+    if (!is(t, "function") || t->next->kind != WORD || (only && !is(t->next, only->text)))
       continue;
     bool async = is(prev, "async");
     Token *prefix = async ? before : prev;
@@ -2171,7 +2214,7 @@ static void index_functions(Context *c) {
     Token *body = signature_end(params->next, NULL);
     Forward **head = &c->ir->forwards[type_bucket(name->text)];
     Forward *entry = NEW(c->scratch, Forward);
-    *entry = (Forward){.name = name, .params = params, .body = body, .async = async, .next = *head};
+    *entry = (Forward){.owner = c->origin, .name = name, .params = params, .body = body, .async = async, .next = *head};
     *head = entry;
   }
 }
@@ -2195,11 +2238,11 @@ static Type module_signature(Context *c, Token *name) {
   Forward *found = NULL;
   bool overloaded = false;
   for (Forward *f = c->ir->forwards[type_bucket(name->text)]; f; f = f->next) {
-    if (!is(f->name, name->text))
+    if (f->owner != c->origin || !is(f->name, name->text))
       continue;
     if (!found)
       found = f;
-    else if (found->async || f->async || !is(f->body, ";"))
+    else if (found->async || f->async || !overload_boundary(f->body, f->name))
       return decline(c);
     else
       overloaded = true;
@@ -2694,6 +2737,12 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
         if (c->ir->kinds[src] == PULSEC_TK_ARRAY)
           return src;
         return BAD;
+      }
+      if (!c->project->lint && is(t, "ArrayBuffer") && is(method, "isView") &&
+          !lookup(c, t->text, false) && !lexical_declaration(c, t) && !type_owner(c->origin, t)) {
+        Type input[1];
+        unsigned count;
+        return arguments(c, args, input, &count, 1) && count == 1 ? BOOLEAN : decline(c);
       }
       if (is(t, "Math"))
         return math_call(c, method, args);
@@ -3209,6 +3258,33 @@ static Type checked_arrow(Context *c, Token *start, Token *end, bool signature) 
   return fn;
 }
 
+static bool boolean_literal(IR *ir, Type id) {
+  return ir->kinds[id] == PULSEC_TK_LITERAL && ir->masks[id] == ir->masks[BOOLEAN];
+}
+
+/* A missing optional field can overlap another optional field. Require
+   a contradictory required target field on every possible target arm. */
+static bool disjoint_records(IR *ir, Type source, Type target, unsigned depth) {
+  if (depth >= 48 || ++ir->visits > ir->visit_limit || ir->kinds[source] != PULSEC_TK_RECORD)
+    return false;
+  if (ir->b[source] && ir->keys[ir->a[source]] == PULSEC_KEY_INDEX_STRING)
+    return false;
+  if (ir->kinds[target] == PULSEC_TK_UNION)
+    return disjoint_records(ir, source, ir->elements[ir->a[target]], depth + 1) &&
+           disjoint_records(ir, source, ir->elements[ir->a[target] + 1], depth + 1);
+  if (ir->kinds[target] != PULSEC_TK_RECORD)
+    return false;
+  for (unsigned i = ir->a[target]; i < ir->a[target] + ir->b[target]; i++) {
+    if ((ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL) || ir->keys[i] == PULSEC_KEY_INDEX_STRING)
+      continue;
+    Type from = property(ir, source, ir->key_names[i]), to = ir->props[i];
+    if ((boolean_literal(ir, from) && boolean_literal(ir, to) && !assignable(ir, from, to)) ||
+        (from == UNDEFINED && ir->kinds[to] == PULSEC_TK_TUPLE))
+      return true;
+  }
+  return false;
+}
+
 static Type expr(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
@@ -3415,6 +3491,16 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (c->project->lint)
       return target;
     Type source = expression(c, t, assertion);
+    /* TS2352 includes source-level type names and related information.
+       Only consume a directive when the incompatibility is proven. */
+    if (c->origin == c->m && t->kind == WORD && t->next == assertion && c->m->directives &&
+        disjoint_records(ir, source, target, 0)) {
+      for (Directive *d = c->m->directives; d; d = d->next)
+        if (d->target == t->line) {
+          d->used = true;
+          return target;
+        }
+    }
     if (source && (target == ANY || ir->open_records[target]) && is(t, "{") && !more(t->child, NULL) && t->next == assertion)
       return target;
     if (tagged(ir, source, OPEN_REST) && tagged(ir, target, OPEN_METHOD) && ir->generic[source] == ir->generic[target])
@@ -3555,7 +3641,8 @@ static Type expr(Context *c, Token *t, Token *end) {
   }
   if (!c->project->lint && t->kind == WORD && more(t->next, end) && is(t->next, "instanceof") && !more(t->next->next->next, end)) {
     Token *ctor = t->next->next;
-    if (!(is(ctor, "Date") || is(ctor, "RegExp") || is(ctor, "ArrayBuffer") || is(ctor, "Error") ||
+    if (!(is(ctor, "DataView") || is(ctor, "WeakMap") || is(ctor, "WeakSet") ||
+          is(ctor, "Date") || is(ctor, "RegExp") || is(ctor, "ArrayBuffer") || is(ctor, "Error") ||
           is(ctor, "TypeError") || is(ctor, "RangeError") || is(ctor, "SyntaxError") || is(ctor, "Map") || is(ctor, "Set") || is(ctor, "Promise")) ||
         lookup(c, ctor->text, false) || lexical_declaration(c, ctor) || type_owner(c->origin, ctor))
       return decline(c);
@@ -4350,15 +4437,17 @@ static Type registry_symbol_type(Context *c, Token *declaration) {
 static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
   if (!m || m->syntax_error || !m->tokens)
     return unmodeled(c);
-  if (!c->project->lint && m->declaration) {
-    unsigned matches = 0;
-    for (Export *e = m->exports; e; e = e->next)
-      if (e->name && is(name, e->name) && ++matches > 1)
-        return decline(c);
-  }
   Context sub = *c;
   sub.env = NULL;
   sub.origin = m;
+  if (!c->project->lint && m->declaration) {
+    unsigned matches = 0;
+    for (Export *e = m->exports; e; e = e->next)
+      if (e->name && is(name, e->name))
+        matches++;
+    if (matches > 1)
+      return alias ? decline(c) : ambient_overloads(&sub, name, matches);
+  }
   for (Token *t = m->tokens; more(t, NULL); t = t->next) {
     bool local = !c->project->lint && !alias && t->next == name && (is(t, "const") || is(t, "function") || is(t, "class"));
     if (!local && !is(t, "export"))
@@ -5272,7 +5361,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
     Token *comma = type_delimiter(param, stop, ",");
     if (!c->project->lint && is(stop, ">") &&
         (is(param, "const") || (comma != stop && comma->next != stop) || more(type_delimiter(param, stop, "="), stop) ||
-         (is(param->next, "extends") && is(stop->next->next, ":") && is(signature_end(stop->next->next, end), ";")) ||
+         (is(param->next, "extends") && is(stop->next->next, ":") && overload_boundary(signature_end(stop->next->next, end), name)) ||
          (!async && is(stop->next, "(") && is(stop->next->next, ":") &&
           (more(find(stop->next->child, NULL, "Iterator"), NULL) || more(find(stop->next->child, NULL, "IteratorObject"), NULL))))) {
       slots = function_slots(&local, param, stop);
@@ -6353,7 +6442,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
         if (value != ANY)
           decline(c);
       }
-      check(c, t, value, target);
+      Type field = without_undefined(c->ir, target);
+      if (is(name, ".") && rhs->next == stop && (is(rhs, "true") || is(rhs, "false")) &&
+          boolean_literal(c->ir, field)) {
+        value = scalar_literal(c, rhs);
+        if (value && !assignable(c->ir, value, target))
+          diagnostic(c, t, 2322, NULL, format(&c->m->arena, "Type '%s' is not assignable to type '%s'.",
+                                             rhs->text, c->ir->names[field]));
+      } else
+        check(c, t, value, target);
     } else if (is(name, "+=") || is(name, "-=") || is(name, "*=") || is(name, "/=") || is(name, "%=")) {
       Binding *b = lookup(c, t->text, false);
       Type rhs = expression(c, name->next, stop);
@@ -6443,7 +6540,7 @@ void check_module(const Project *p, Module *m, Arena *scratch) {
   c.ir->count = library.count;
   c.ir->visit_limit = 32768;
   if (!p->lint)
-    index_functions(&c);
+    index_functions(&c, NULL);
   c.ir->strings[STR] = true;
 #define COPY_PREFIX(field) memcpy(c.ir->field, library.field, FIRST_LOCAL * sizeof(library.field[0]))
   COPY_PREFIX(kinds);
