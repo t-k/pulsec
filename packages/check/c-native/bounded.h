@@ -551,9 +551,17 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
       if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
         return decline(c);
-      for (Field *f = fields; f; f = f->next)
-        if (eq(f->key, ir->key_names[i]))
+      Field *prior = fields;
+      while (prior && !eq(prior->key, ir->key_names[i]))
+        prior = prior->next;
+      if (prior) {
+        if (base != body || (!(prior->flags & PULSEC_FLAG_OPTIONAL) && (ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL)) ||
+            !assignable(ir, ir->props[i], prior->value))
           return decline(c);
+        prior->value = ir->props[i];
+        prior->flags = ir->prop_flags[i];
+        continue;
+      }
       Field *f = NEW(c->scratch, Field);
       *f = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i], fields};
       fields = f;

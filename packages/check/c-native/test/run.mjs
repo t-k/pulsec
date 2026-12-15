@@ -2915,3 +2915,188 @@ test('projection and union edges cannot guard recursive declarations', t => {
   ]) project(t, src)('check', 2)
   project(t, 'type Valid<T extends U,U> = T; const n:Valid<number,number> = 1;')('check', 0)
 })
+
+test('variance checks parameter positions and modifier placement', t => {
+  const src = 'interface Channel<in A,out B,in out C>{ send:(a:A,c:C)=>B; current:C } function get(x:Channel<number,string,number>):number{return x.current;}'
+  project(t, src)('check', 0)
+  for (const bad of ['out A', 'out in A', 'const A', 'in in A'])
+    project(t, src.replace('in A', bad))('check', 2)
+  project(t, src.replace('out B', 'in B'))('check', 2)
+  project(t, 'function bad<out T>(x:T):T{return x;}')('check', 2)
+})
+test('const slots preserve inferred string literals and validate bounds', t => {
+  const src = 'function keep<const T extends string>(x:T):T{return x;} const s:"ok"=keep("ok");'
+  project(t, src)('check', 0)
+  project(t, src.replace('keep("ok")', 'keep(1)'))('check', 2)
+  project(t, src.replace(':"ok"', ':"other"'))('check', 2)
+})
+test('structurally guarded mutual constraints and transparent cycles', t => {
+  project(t, 'interface NodePair<A extends {b:B},B extends {a:A}>{left:A;right:B}')('check', 0)
+  project(t, 'interface Bad<A extends B,B extends A>{a:A}')('check', 2)
+})
+test('forward generic and async signatures keep the body check', t => {
+  const src = 'const n:number=pick(1,"x"); function pick<A,B>(a:A,b:B):A{return a;} const p:Promise<number> = later(); async function later():Promise<number>{return 1;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('return a', 'return b'))('check', 2)
+  project(t, 'const n=hidden(); const f=function hidden():number{return 1;}')('check', 2)
+})
+test('open utilities specialize in the declaring module', t => {
+  const files = {'src/lib.ts':'export type Row<T,K extends keyof T> = Readonly<Required<Pick<Partial<T>,K>>>; export type Dict<K extends PropertyKey,V> = Record<K,V>; export type Rest<T,K extends keyof T> = Omit<T,K>;'}
+  const src = 'import type {Row,Dict,Rest} from "./lib"; type D=Dict<"a"|"b",number>; function get(x:Row<D,"a">,y:Rest<D,"a">):number{const n:number=y.b;return x.a;}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number', 'n:string'), files)('check', 1)
+  project(t, src.replace('Row<D,"a">', 'Row<D,"z">'), files)('check', 2)
+  project(t, 'type Bad<T,K> = Pick<T,K>;')('check', 2)
+  project(t, 'type Bad<K> = Record<K,number>;')('check', 2)
+})
+test('indexed union reads require a key on every arm', t => {
+  const src = 'type U={x:number}|{x:number;y:string}; const n:U["x"]=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="a";'))('check', 1)
+  project(t, src.replace('["x"]', '["y"]'))('check', 2)
+})
+test('long literal unions preserve every arm and reject unknown names', t => {
+  const members = Array.from({length:160}, (_,i) => '"k'+i+'"').join('|')
+  const src = 'type Key=|'+members+'; const k:Key="k159";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="k159"', '="missing"'))('check', 2)
+  project(t, src.replace('"k81"', 'Missing'))('check', 2)
+})
+test('typed anonymous functions check the body against the declared return', t => {
+  const src = 'function make(): (a:number)=>number {return function(a:number):number{return a;};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('return a;', 'return "bad";'))('check', 1)
+})
+test('overriding fields must refine the inherited contract', t => {
+  const src = 'interface Base{readonly kind:"a"|"b";value:number} interface Item extends Base{readonly kind:"a"}'
+  project(t, src)('check', 0)
+  project(t, src.replace('kind:"a"}', 'kind:"c"}'))('check', 2)
+  project(t, src.replace('kind:"a"}', 'value?:number}'))('check', 2)
+})
+test('recursive interface bounds are checked after the record is complete', t => {
+  const src = 'interface Parent<T extends {value:string}>{next?:T} interface Child extends Parent<Child>{value:string}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Child>{value:string}', 'Child>{value:number}'))('check', 2)
+  project(t, 'interface A extends A {x:number}')('check', 2)
+})
+test('finite string templates preserve prefix, suffix and union members', t => {
+  const src = 'type Key<T extends string> = `get-${T}!`; const k:Key<"a"|"b"> = "get-b!";'
+  project(t, src)('check', 0)
+  project(t, src.replace('get-b!', 'get-c!'))('check', 2)
+  project(t, src.replace('extends string', 'extends symbol'))('check', 2)
+})
+test('typed value queries and forward signatures keep their precise results', t => {
+  const src = 'type R=ReturnType<typeof get>; function get():number{return 1;} const v:{a:R}={a:1}; const x:(typeof v)["a"]=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('["a"]=1', '["a"]="bad"'))('check', 1)
+})
+test('readonly mappings preserve array and intersection members', t => {
+  const src = 'type R=Readonly<{a:number}&{b:string}>; function read(x:R,v:Readonly<number[]>):number{const s:string=x.b;return v[0];}'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('return v[0]', 'v[0]=2;return v[0]'))('check', 2)
+})
+test('renamed re-exports retain both declaration spaces', t => {
+  const files = {'src/lib.ts':'export interface Item {x:number} export const Item:string="ok";', 'src/api.ts':'export {Item as Pair} from "./lib";'}
+  const src = 'import {Pair} from "./api"; const x:Pair={x:1}; const s:string=Pair;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string', 's:number'), files)('check', 1)
+})
+test('boolean and numeric literal types stay distinct from quoted keys', t => {
+  const src = 'interface Props {readonly "~version":1; enabled:true} const n:Props["~version"]=1; const b:Props["enabled"]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace(']=1;', ']=2;'))('check', 2)
+  project(t, src.replace(']=true;', ']=false;'))('check', 2)
+  project(t, src.replace(']=true;', ']="true";'))('check', 2)
+  project(t, 'type Bad = Record<true,string>;')('check', 2)
+})
+test('explicit generic object arguments check contextual method implementations', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; type API=Readonly<{read(n:number):string}>; const api:API=wrap<API>({read(n){const x:number=n;return "ok";}});'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('return "ok"', 'return missing'), files)('check', 2)
+  project(t, src.replace('return "ok"', 'return 1'), files)('check', 1)
+  project(t, src.replace('read(n){', 'read(n,b){'), files)('check', 2)
+  project(t, src.replace('read(n){', 'typo(n){'), files)('check', 2)
+})
+test('multiline arrow result is not a generic method', t => {
+  const src = 'interface Box<T>{v:T} interface Factory { readonly make: () =>\n Box<number>; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('Box<number>', 'Box<Missing>'))('check', 2)
+})
+test('contextual readonly results preserve discriminants through generic calls', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; interface Item{kind:"item"; value:number} type API={make(value:number):Readonly<Item>}; const api=wrap<API>({make(value){return wrap({kind:"item",value});}});'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('kind:"item",value', 'kind:"other",value'), files)('check', 2)
+  project(t, src.replace('kind:"item",value', 'kind:"item",value:"bad"'), files)('check', 2)
+})
+test('projections may consume an independently recursive declaration', t => {
+  const src = 'interface Link<T>{value:T;next?:Link<T>} type Field=Link<number>["value"]; const n:Field=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Field=1', 'Field="bad"'))('check', 1)
+  project(t, 'type Loop = ReturnType<F>; type F = () => Loop;')('check', 2)
+})
+test('generic overload compatibility uses public slots and rejects mismatched results', t => {
+  const src = 'function first<A,B>(a:A,b:B):A; function first<X,Y>(x:X,y:Y):X{return x;} const n:number=first(1,"a");'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('):X{return x;', '):Y{return y;'))('check', 2)
+  project(t, src.replace('X,Y>', 'X extends string,Y>'))('check', 2)
+})
+test('constrained indexed access re-evaluates the concrete property', t => {
+  const src = 'type ExtractValue<T extends {meta?:{value:unknown}}> = NonNullable<T["meta"]>["value"]; const s:ExtractValue<{meta:{value:string}}> = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('= "ok"', '= 42'))('check', 1)
+  project(t, src.replace('["value"]', '["missing"]'))('check', 2)
+})
+test('readonly record spreads validate each source and preserve field types', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; interface Item{kind:"item"; value:number} function copy(x:Item,y:{value:number}):Readonly<Item>{return wrap({...x,...y});}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('y:{value:number}', 'y:{value:string}'), files)('check', 2)
+  project(t, src.replace('...y', '...missing'), files)('check', 2)
+})
+test('constraints on indexed types use the projected upper bound', t => {
+  const src = 'interface Text<T extends string>{value:T} type View<T extends {x:string}> = Text<T["x"]>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:string', 'x:number'))('check', 2)
+})
+test('optional contextual method parameters retain undefined', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; type API={read(n?:number):number|undefined}; const api=wrap<API>({read(n?){return n;}});'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('number|undefined', 'number'), files)('check', 2)
+})
+test('readonly array inference resolves value queries across module boundaries', t => {
+  const files = {'src/lib.ts':'export type ElementOf<T> = T extends ReadonlyArray<infer I> ? I : never; const items=["a","b"]; export type Item=ElementOf<typeof items>;'}
+  const src = 'import type {Item} from "./lib"; const s:Item="ok";'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('="ok"', '=1'), files)('check', 1)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('typeof items', 'typeof missing')})('check', 2)
+})
+test('forward overloads expose public arities only', t => {
+  const src = 'const n:number=pick(1,"a"); function pick<A,B>(a:A,b:B):A; function pick(a:any,b?:any):any{return a;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('pick(1,"a")', 'pick(1)'))('check', 2)
+})
+test('generic implementation constraints are checked across imports', t => {
+  const files = {'src/lib.ts':'export function first<A,B>(a:A,b:B):A; export function first<X,Y>(x:X,y:Y):X{return x;}'}
+  const src = 'import {first} from "./lib"; const v:number=first(1,"s");'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('v:number', 'v:string'), files)('check', 1)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('X,Y>', 'X extends string,Y>')})('check', 2)
+})
+test('mapped types cache by operation and source slot', t => {
+  const src = 'function same<A,B>(x:Partial<A>,y:B):Partial<A>{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):Partial<A>', '):Partial<B>'))('check', 2)
+  project(t, src.replace('):Partial<A>', '):Required<A>'))('check', 2)
+})
+test('unary const slots keep numeric literal constraints', t => {
+  const src = 'function keep<const T>(n:T):T{return n;} const two:2=keep(2);'
+  project(t, src)('check', 0)
+  project(t, src.replace('keep(2)', 'keep(3)'))('check', 2)
+})
