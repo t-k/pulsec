@@ -106,19 +106,26 @@ static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
   return result;
 }
 
-static bool regex_position(Token *prev) {
+static bool regex_position(Token *prev, Token *prev2) {
   if (!prev)
     return true;
   const char *s = prev->text;
-  return eq(s, "return") || eq(s, "throw") || eq(s, "case") ||
-         (prev->kind == SYMBOL && !prev->child && !eq(s, "++") && !eq(s, "--"));
+  if (eq(s, "return") || eq(s, "throw") || eq(s, "case") || eq(s, "void") || eq(s, "typeof") ||
+      eq(s, "delete") || eq(s, "await") || eq(s, "yield") || eq(s, "in") || eq(s, "of") ||
+      eq(s, "instanceof") || eq(s, "new") || eq(s, "else") || eq(s, "do") || eq(s, "export") ||
+      eq(s, "default"))
+    return true;
+  if (prev->kind == SYMBOL && prev->child && eq(s, "(") && prev2 &&
+      (eq(prev2->text, "if") || eq(prev2->text, "while") || eq(prev2->text, "with")))
+    return true;
+  return prev->kind == SYMBOL && !prev->child && !eq(s, "++") && !eq(s, "--");
 }
 static Token *tree(Lexer *l, char close, unsigned depth);
 
 /* Keep JSX text out of the JS lexer. The compiler still validates the full
    source. Embedded expressions are ordinary token trees in source order. */
-static bool jsx_start(Lexer *l, Token *prev) {
-  if (!l->m->tsx || (!regex_position(prev) && !(prev && eq(prev->text, "yield"))))
+static bool jsx_start(Lexer *l, Token *prev, Token *prev2) {
+  if (!l->m->tsx || !regex_position(prev, prev2))
     return false;
   const char *s = l->m->source;
   unsigned at = l->pos + 1;
@@ -262,7 +269,7 @@ static void directive_trivia(Lexer *l, unsigned end) {
 
 static Token *tree(Lexer *l, char close, unsigned depth) {
   Module *m = l->m;
-  Token *head = NULL, **tail = &head, *prev = NULL;
+  Token *head = NULL, **tail = &head, *prev = NULL, *prev2 = NULL;
   const char *s = m->source;
   if (depth > 128)
     m->syntax_error = true;
@@ -294,7 +301,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     t->kind = SYMBOL;
     *tail = t;
     tail = &t->next;
-    if (c == '<' && jsx_start(l, prev)) {
+    if (c == '<' && jsx_start(l, prev, prev2)) {
       Token **parts = &t->parts;
       if (!jsx_element(l, &parts, depth + 1)) {
         m->syntax_error = true;
@@ -302,12 +309,15 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
       }
       t->kind = JSX;
       t->text = "<jsx>";
+      prev2 = prev;
       prev = t;
       continue;
     }
-    if (isalpha(c) || (c == '#' && (isalpha((unsigned char)s[at]) || s[at] == '_' || s[at] == '$')) || c == '_' || c == '$' || c >= 128) {
+    if (isalpha(c) || (c == '#' && (isalpha((unsigned char)s[at]) || s[at] == '_' || s[at] == '$')) || c == '_' || c == '$' ||
+        (c >= 128 && !TmtPulseScan_unicode_line_separator(l->tape.source, l->tape.size, start))) {
       t->kind = WORD;
-      while (isalnum((unsigned char)s[at]) || s[at] == '_' || s[at] == '$' || (unsigned char)s[at] >= 128)
+      while (at < m->size && (isalnum((unsigned char)s[at]) || s[at] == '_' || s[at] == '$' ||
+             ((unsigned char)s[at] >= 128 && !TmtPulseScan_unicode_line_separator(l->tape.source, l->tape.size, at))))
         at++;
     } else if (isdigit(c)) {
       t->kind = NUMBER;
@@ -337,7 +347,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
         m->syntax_error = true;
       else
         at++;
-    } else if (c == '/' && regex_position(prev)) {
+    } else if (c == '/' && regex_position(prev, prev2)) {
       TmtPulseParser_cursor end = TmtPulseParser_regex_end(l->tape, at);
       if (!end.ok)
         end = unicode_regex(l, at);
@@ -383,6 +393,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     advance(l, at);
     if (c == '(' || c == '[' || c == '{')
       t->child = tree(l, c == '(' ? ')' : c == '[' ? ']' : '}', depth + 1);
+    prev2 = prev;
     prev = t;
   }
   if (close)

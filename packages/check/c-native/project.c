@@ -102,6 +102,10 @@ static char *read_all(Arena *a, const char *path, size_t *length) {
   fclose(f);
   if (!ok || memchr(s, 0, n))
     return NULL;
+  if (n >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
+    memmove(s, s + 3, n - 2);
+    n -= 3;
+  }
   if (length)
     *length = n;
   return s;

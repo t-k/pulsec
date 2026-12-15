@@ -303,6 +303,38 @@ static Type property(IR *ir, Type id, const char *key) {
    thenable bit and the array-of-thenables bit for shared union DAGs. */
 enum { COMPUTED = 1, THENABLE = 2, COLLECTION = 4, UNKNOWN_THEN = 8, UNKNOWN_ITEMS = 16, INCOMPLETE = UNKNOWN_THEN | UNKNOWN_ITEMS };
 
+static bool maybe_callable_param(IR *ir, Type id, unsigned depth) {
+  if (!id || depth > 16)
+    return false;
+  if (id == ANY || returns(ir, id))
+    return true;
+  if (ir->kinds[id] != PULSEC_TK_UNION || !ir->b[id])
+    return false;
+  bool found = false;
+  for (unsigned i = 0; i < ir->b[id]; i++) {
+    Type arm = ir->elements[ir->a[id] + i];
+    if (arm == NULL_TYPE || arm == UNDEFINED)
+      continue;
+    if (!maybe_callable_param(ir, arm, depth + 1))
+      return false;
+    found = true;
+  }
+  return found;
+}
+
+static bool all_callable_handler(IR *ir, Type id, unsigned depth) {
+  if (!id || depth > 16)
+    return false;
+  if (id == ANY || returns(ir, id))
+    return true;
+  if (ir->kinds[id] != PULSEC_TK_UNION || !ir->b[id])
+    return false;
+  for (unsigned i = 0; i < ir->b[id]; i++)
+    if (!all_callable_handler(ir, ir->elements[ir->a[id] + i], depth + 1))
+      return false;
+  return true;
+}
+
 static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
   if (ir->promise_flags[id])
     return ir->promise_flags[id];
@@ -318,7 +350,7 @@ static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
     break;
   case PULSEC_TK_RECORD: {
     Type method = property(ir, id, "then");
-    if (returns(ir, method) && ir->b[method] && returns(ir, ir->elements[ir->a[method]])) {
+    if (returns(ir, method) && ir->b[method] && maybe_callable_param(ir, ir->elements[ir->a[method]], 0)) {
       flags |= THENABLE;
       for (unsigned i = ir->a[id]; i < ir->a[id] + ir->b[id]; i++)
         if (eq(ir->key_names[i], "then") && (ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL))
@@ -1813,7 +1845,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
         return decline(c);
       return container(c, PROMISE_LIKE, item);
     }
-    if (is(t, "Promise") || is(t, "PromiseLike")) {
+    if ((is(t, "Promise") || is(t, "PromiseLike")) && !type_owner(c->origin, t) && !lookup(c, t->text, true)) {
       Type item = annotation(c, arg, tail);
       return container(c, PROMISE, !item && c->project->lint ? UNKNOWN : item);
     }
@@ -1948,6 +1980,7 @@ static bool open_table_parameter(Context *c, Token *name, Token *end) {
 }
 
 static void destructure(Context *, Token *, Type);
+static void nested(Context *, Token *, Token *);
 
 static bool read_parameters(Context *inner, Token *params, Type *args, unsigned *count, unsigned *optional, bool defaults) {
   if (!is(params, "("))
@@ -2067,6 +2100,12 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
         arg->bound = param->bound;
         arg->free_parameter = param->free_parameter;
       }
+    }
+    if (inner->project->lint) {
+      if (is(init, "="))
+        nested(inner, init->next, comma);
+      if (is(p, "{") || is(p, "["))
+        nested(inner, p->child, NULL);
     }
     p = comma->next;
   }
@@ -2948,7 +2987,8 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       *rest = close->next->next;
       return container(c, 0, annotation(c, args->next, close));
     }
-    if (is(args, "<") && (is(name, "Map") || is(name, "Set") || is(name, "Promise") ||
+    if (is(args, "<") && (is(name, "Map") || is(name, "Set") ||
+        (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name) && !type_owner(c->origin, name)) ||
         (c->project->lint && (is(name, "WeakMap") || is(name, "WeakSet"))))) {
       args = find(args, end, "(");
       if (!is(args, "("))
@@ -2964,7 +3004,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     if (!is(args, "("))
       return unmodeled(c);
     *rest = args->next;
-    if (is(name, "Promise")) {
+    if (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name) && !type_owner(c->origin, name)) {
       unmodeled(c);
       return container(c, PROMISE, UNKNOWN);
     }
@@ -3055,7 +3095,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return unmodeled(c);
     return is(t, "parseFloat") ? NUMBER_TYPE : STR;
   }
-  if (is(t, "fetch") && is(t->next, "(")) {
+  if (is(t, "fetch") && is(t->next, "(") && !lookup(c, t->text, false) && !lexical_declaration(c, t)) {
     *rest = t->next->next;
     unmodeled(c);
     return container(c, PROMISE, RESPONSE);
@@ -3075,7 +3115,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return callable(c, BOOLEAN, (Type[]){UNKNOWN}, 1);
     }
     Type explicit_type = BAD;
-    if (is(t, "Promise") && is(args, "<")) {
+    if (is(t, "Promise") && is(args, "<") && !lookup(c, t->text, false) && !lexical_declaration(c, t)) {
       Token *close = type_delimiter(args->next, end, ">");
       if (!is(close, ">"))
         return unmodeled(c);
@@ -3222,7 +3262,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
         return ANY;
       if (is(t, "JSON") && is(method, "stringify") && v)
         return STR;
-      if (is(t, "Promise")) {
+      if (is(t, "Promise") && !lookup(c, t->text, false) && !lexical_declaration(c, t)) {
         if (is(method, "resolve") && explicit_type) {
           if (!assignable(c->ir, v, explicit_type))
             unmodeled(c);
@@ -4659,10 +4699,13 @@ static bool floating(Context *c, Token *t, Token *end) {
   inner.depth++;
   if (is(t, "(") && !more(t->next, end))
     return floating(&inner, t->child, NULL);
+  Token *comma = type_delimiter(t, end, ",");
+  if (more(comma, end) && is(comma, ","))
+    return floating(&inner, t, comma) || floating(&inner, comma->next, end);
   for (Token *op = t; more(op, end); op = op->next) {
     if (assignment_operator(op))
       return false;
-    if (is(op, ",") || is(op, "&&") || is(op, "||") || is(op, "??"))
+    if (is(op, "&&") || is(op, "||") || is(op, "??"))
       return floating(&inner, t, op) || floating(&inner, op->next, end);
     if (is(op, "?")) {
       Token *colon = find(op->next, end, ":");
@@ -4716,7 +4759,7 @@ static bool floating(Context *c, Token *t, Token *end) {
   if (is(tail, "(")) {
     Token *dot = NULL;
     for (Token *n = t; n != tail; n = n->next)
-      if (is(n, "."))
+      if (is(n, ".") || is(n, "?."))
         dot = n;
     if (dot && dot->next->next == tail) {
       Token *method = dot->next;
@@ -4733,7 +4776,7 @@ static bool floating(Context *c, Token *t, Token *end) {
         Type handler = expression(c, arg, find(arg, NULL, ","));
         if (!handler)
           decline(c);
-        return !returns(c->ir, handler);
+        return !all_callable_handler(c->ir, handler, 0);
       }
     }
   }
@@ -6433,7 +6476,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       }
       continue;
     }
-    if (p->lint && t->kind == WORD && is(name, ":") && is(name->next, "for")) {
+    if (p->lint && t->kind == WORD && is(name, ":") && (is(name->next, "for") || is(name->next, "while") || is(name->next, "do"))) {
       t = name->next;
       continue;
     }
@@ -6610,7 +6653,18 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (is(t, "case") || is(t, "default")) {
       unmodeled(c);
-      t = find(t, end, ":")->next;
+      unsigned q = 0;
+      Token *colon = t->next;
+      for (; more(colon, end); colon = colon->next) {
+        if (is(colon, "?"))
+          q++;
+        else if (is(colon, ":")) {
+          if (!q)
+            break;
+          q--;
+        }
+      }
+      t = is(colon, ":") ? colon->next : end;
       continue;
     }
     Token *stop = statement_end(t, end);
