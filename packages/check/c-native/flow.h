@@ -134,13 +134,18 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
 /* Restrict inheritance to previously checked, local instance records with
    implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
-  return class_members(c, name, signature, BAD, NULL);
+  Type own = class_members(c, name, signature, BAD, NULL);
+  return merge_interfaces(c, name, own);
 }
 
 static Type class_members(Context *c, Token *name, bool signature, Type receiver, Token *methods) {
   Field *fields = NULL;
   IR *ir = c->ir;
-  Token *body = name->next, *parent = NULL;
+  Instance *application = !receiver && c->application && c->application->name == name ? c->application : NULL;
+  Token *body = application ? type_delimiter(name->next, NULL, "{") : name->next;
+  Token *parent = NULL;
+  Token *contract = is(name->next, "<") ? type_delimiter(name->next->next, NULL, ">")->next : NULL;
+  bool promise_like = is(contract, "implements") && builtin_name(c, contract->next, "PromiseLike");
   Type base = BAD;
   if (is(body, "extends")) {
     parent = body->next;
@@ -169,9 +174,13 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     *fields = (Field){key->text, argument, PULSEC_FLAG_READONLY, NULL};
     first = block->next;
   }
+  if (application && application->placeholder)
+    ir->constructor_arg[application->placeholder] = argument;
   for (Token *key = first; more(key, NULL);) {
+    if (application)
+      application->known_fields = fields;
     /* 非公開状態を持つクラスでは、宣言時と具体化時に同じ公開シグネチャが必要。 */
-    if (receiver && (is(key, "then") || is(key, ir->private_fields[receiver]->field->text) ||
+    if (receiver && ((is(key, "then") && !promise_like) || is(key, ir->private_fields[receiver]->field->text) ||
                      (!is(key->next, "(") && !is(key->next, "<"))))
       return decline(c);
     bool override = is(key, "override") && key->next->kind == WORD;
@@ -193,8 +202,9 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         return decline(c);
       Context method = *c;
       method.function_name = key;
-      method.method_self = receiver;
+      method.method_self = application ? application->placeholder : receiver;
       method.guard++;
+      method.then_signature = is(key, "then") && promise_like;
       value = generic_signature(&method, params, block, true, signature);
       next = block->next;
     } else if (is(params, "(")) {
@@ -204,7 +214,7 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         return decline(c);
       Context method = *c;
       method.function_name = key;
-      method.method_self = receiver;
+      method.method_self = application ? application->placeholder : receiver;
       method.guard++;
       Token *result = params->next == block ? NULL : params->next->next;
       if (is(result, "this") && is(result->next, "is"))
@@ -304,7 +314,9 @@ static bool direct_export(Module *module, Token *name) {
       kind = kind->next;
     if (is(kind, "async") || is(kind, "abstract"))
       kind = kind->next;
-    if (is(kind->next, name->text) && (is(kind, "type") || is(kind, "interface") || is(kind, "class") ||
+    if (is(kind, "const") && is(kind->next, "enum"))
+      kind = kind->next;
+    if (is(kind->next, name->text) && (is(kind, "enum") || is(kind, "type") || is(kind, "interface") || is(kind, "class") ||
         is(kind, "const") || is(kind, "let") || is(kind, "function") || is(kind, "namespace")))
       return true;
   }
@@ -339,6 +351,8 @@ static bool collect_stars(Context *c, Export *stars, PublicName **names, unsigne
       if (is(kind, "declare"))
         kind = kind->next;
       if (is(kind, "async") || is(kind, "abstract"))
+        kind = kind->next;
+      if (is(kind, "const") && is(kind->next, "enum"))
         kind = kind->next;
       Token *name = kind->next;
       if (name->kind != WORD || !direct_export(m, name))

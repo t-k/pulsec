@@ -1,32 +1,3 @@
-/* One arena and one cache per checked file. Foreign tokens are immutable.
-   An application never captures the environment that supplied its arguments. */
-typedef struct {
-  Type *ids;
-  unsigned count;
-} TypeParamEnv;
-
-typedef struct Instance Instance;
-struct Instance {
-  Module *owner;
-  Token *name;
-  TypeParamEnv args;
-  Type result, placeholder;
-  unsigned guard, projections;
-  bool active;
-  Instance *next;
-};
-
-static Type recursive_reference(Context *c, Instance *it) {
-  IR *ir = c->ir;
-  if (c->projections != it->projections || c->guard <= it->guard)
-    return decline(c);
-  if (!it->placeholder)
-    it->placeholder = make(c, PULSEC_TK_NOMINAL, it->name->text, OPAQUE, PULSEC_INVALID_ID, 0);
-  if (it->placeholder)
-    ir->incomplete[it->placeholder] = true;
-  return it->placeholder;
-}
-
 static unsigned param_count(Token *start, Token *end) {
   unsigned n = 0;
   for (Token *p = start; more(p, end);) {
@@ -258,6 +229,8 @@ static Type private_constructor(Context *c, Token *name, Token *field, bool sign
   return id;
 }
 
+static bool implements_then(IR *, Type, Type);
+
 static Type resolve_declared_type(Context *c, Module *owner, Token *name, Binding *env,
                                   Token *alias_end, Token *args, Token *end, bool open) {
   IR *ir = c->ir;
@@ -275,7 +248,8 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
   TypeParamEnv actual = {n ? alloc_zero(c->scratch, n * sizeof(Type)) : NULL, n};
   unsigned i = 0;
   Context caller = *c;
-  if (is(type_declaration(owner, name), "interface"))
+  bool interface = is(type_declaration(owner, name), "interface");
+  if (interface)
     caller.guard++;
   for (Token *p = args; more(p, end);) {
     Token *comma = type_delimiter(p, end, ",");
@@ -284,35 +258,63 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
     p = comma == end ? end : comma->next;
   }
   bool complete = !open && i == n;
-  unsigned allowed = is(type_declaration(owner, name), "interface") ? INPUT | OUTPUT : 0;
+  unsigned allowed = interface ? INPUT | OUTPUT : 0;
   if (alias_end && stop && is(stop->next, "=") && is(stop->next->next, "{") && stop->next->next->next == alias_end)
     allowed = INPUT | OUTPUT;
   if (stop && !complete && !bind_types(&local, head->next, stop, actual, open, allowed))
     return decline(c);
 
-  uintptr_t hash = ((uintptr_t)owner >> 4) ^ ((uintptr_t)name >> 3);
-  for (i = 0; i < n; i++)
-    hash = hash * 31 + actual.ids[i];
-  Instance **bucket = &ir->instances[hash % 1024];
-  for (Instance *it = *bucket; it; it = it->next) {
-    if (it->owner != owner || it->name != name || it->args.count != n ||
-        (n && memcmp(it->args.ids, actual.ids, n * sizeof(Type))))
-      continue;
-    if (!it->active)
-      return it->result ? it->result : decline(c);
-    return recursive_reference(c, it);
+  Instance *entry = instance_key(c, owner, name, BAD, actual, false);
+  if (entry) {
+    if (entry->state == INST_ACTIVE)
+      return recursive_reference(c, entry);
+    if (entry->state == INST_LAZY)
+      return c->application ? entry->placeholder : force_instance(c, entry->placeholder);
+    return entry->state == INST_DONE ? entry->result : decline(c);
   }
   if (stop && complete && !bind_types(&local, head->next, stop, actual, false, allowed))
     return decline(c);
-  Instance *entry = NEW(c->scratch, Instance);
-  *entry = (Instance){.owner = owner, .name = name, .args = actual, .guard = c->guard, .projections = c->projections, .active = true, .next = *bucket};
-  *bucket = entry;
-  Token *after = stop ? stop->next : head;
+  entry = instance_key(c, owner, name, BAD, actual, true);
+  entry->env = local.env;
+  entry->alias_end = alias_end;
+  /* A changed argument on a guarded back edge denotes a new application.
+     Check its bounds now, but expand its members only on demand. */
+  for (Instance *outer = c->application; outer; outer = outer->parent)
+    if (outer->owner == owner && outer->name == name) {
+      if (c->guard <= outer->guard || c->projections != outer->projections) {
+        entry->state = INST_FAILED;
+        return decline(c);
+      }
+      bool fixed = true;
+      for (unsigned j = 0; j < actual.count; j++)
+        fixed &= actual.ids[j] < FIRST_LOCAL;
+      if (!fixed)
+        return reserve_instance(c, entry);
+      break;
+    }
+  return expand_instance(c, entry, open);
+}
+
+static Type lower_instance(Context *c, Instance *entry, bool open) {
+  IR *ir = c->ir;
+  Module *owner = entry->owner;
+  Token *name = entry->name, *alias_end = entry->alias_end, *head = name->next;
+  Token *after = is(head, "<") ? type_delimiter(head->next, NULL, ">")->next : head;
+  TypeParamEnv actual = entry->args;
+  Context local = *c;
+  local.depth++;
+  local.origin = owner;
+  local.env = local.scope = entry->env;
+  local.receiver = NULL;
+  local.application = entry;
+  entry->parent = c->application;
+  entry->guard = c->guard;
+  entry->projections = c->projections;
   Type result = BAD;
   if (alias_end) {
     if (is(after, "=")) {
       Token *rhs = after->next;
-      GenericAlias *mapping = n == 1 && is(rhs, head->next->text) && is(rhs->next, "extends") &&
+      GenericAlias *mapping = actual.count == 1 && is(rhs, head->next->text) && is(rhs->next, "extends") &&
                               is(type_delimiter(rhs->next, alias_end, "?")->next, "{")
                                 ? generic_alias(&local, name, alias_end) : NULL;
       result = mapping && mapping->pattern == MAPPED && mapping->recurse
@@ -321,11 +323,21 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
     }
   } else if (is(type_declaration(owner, name), "class")) {
     Token *body = type_delimiter(after, NULL, "{");
+    if (open) {
+      Binding *ctor = bind(&local, name, BAD, false, false);
+      if (!ctor)
+        return decline(c);
+      ctor->module = owner;
+      ctor->type_name = name;
+      ctor->type_env = entry->env;
+    }
     /* A private field brands the instance. The owner still checks the
        entire class. Importers can forward an identical instantiation,
        but cannot infer properties or disjointness from its identity. */
     Token *field = is(body, "{") ? body->child : NULL;
     bool private_field = is(field, "private");
+    if (private_field && merged_record(module_symbol(owner, name)))
+      return decline(c);
     if (private_field)
       field = field->next;
     if (is(field, "readonly"))
@@ -339,9 +351,9 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
       if (private_field && !owner->declaration)
         result = private_constructor(&local, name, field, !open);
       else {
-        Token instance = *name;
-        instance.next = body;
-        result = class_instance(&local, &instance, !open);
+        if (!reserve_instance(c, entry))
+          return BAD;
+        result = class_instance(&local, name, !open);
       }
       Type members = ir->private_fields[result] ? ir->private_fields[result]->methods : result;
       for (Token *base = after->next; result && after != body && base != body;) {
@@ -349,42 +361,30 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
         if (base->kind != WORD || (base->next != comma && !is(base->next, "<")))
           return decline(c);
         Type contract = annotation(&local, base, comma);
-        if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, members, contract))
+        if (tagged(ir, contract, PROMISE_LIKE)) {
+          Type payload = (Type)ir->masks[contract];
+          if (!implements_then(ir, property(ir, members, "then"), payload))
+            return decline(c);
+          ir->promise_contract[result] = payload;
+        } else if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, members, contract))
           return decline(c);
         base = comma == body ? body : comma->next;
       }
     }
   } else {
     Token *body = type_delimiter(after, NULL, "{");
+    if (actual.count && is(body, "{") && !is(body->child, "[") && !is(body->child, "<") &&
+        !is(body->child, "(") && after == body && !reserve_instance(c, entry))
+      return BAD;
     local.receiver = entry;
-    result = interface_record(&local, after, body);
+    result = merge_interfaces(&local, name, interface_record(&local, after, body));
   }
-  entry->active = false;
   if (!result)
     return decline(c);
-  if (entry->placeholder) {
-    Type id = entry->placeholder;
-    if (!ir->indexed_fields[result] && ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
-        ir->kinds[result] != PULSEC_TK_FUNCTION && ir->kinds[result] != PULSEC_TK_UNION)
-      return decline(c);
-    ir->indexed_fields[id] = ir->indexed_fields[result];
-    ir->constructor_arg[id] = ir->constructor_arg[result];
-    ir->base_record[id] = ir->base_record[result];
-    ir->kinds[id] = ir->kinds[result];
-    ir->a[id] = ir->a[result];
-    ir->b[id] = ir->b[result];
-    ir->masks[id] = ir->masks[result];
-    ir->flags[id] = ir->flags[result];
-    ir->optional[id] = ir->optional[result];
-    ir->rest[id] = ir->rest[result];
-    ir->constructor[id] = ir->constructor[result];
-    ir->slots[id] = ir->slots[result];
-    ir->generic[id] = ir->generic[result];
-    ir->narrowed[id] = ir->narrowed[result];
-    ir->incomplete[id] = false;
-    result = id;
-  }
-  for (i = 0; open && i < n; i++) {
+  result = publish_instance(c, entry, result);
+  if (!result)
+    return BAD;
+  for (unsigned i = 0; open && i < actual.count; i++) {
     unsigned variance = ir->modifier[actual.ids[i]];
     if (!variance)
       continue;
@@ -395,7 +395,7 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
   }
   if (local.receiver == entry && ir->kinds[result] == PULSEC_TK_RECORD)
     ir->interfaces[result] = entry;
-  return entry->result = result;
+  return result;
 }
 
 static Type open_instance(Context *c, Binding *decl, Token *args, Token *end) {
@@ -435,6 +435,8 @@ static Type named_type(Context *c, Module *owner, Token *key, Token *args, Token
     }
   }
 resolved:
+  if (is(decl, "enum") && !args && !end)
+    return enum_type(c, decl);
   if (!decl || (!is(decl, "type") && !is(decl, "interface") && !is(decl, "class")))
     return BAD;
   return resolve_declared_type(c, owner, decl->next, NULL, is(decl, "type") ? statement_end(decl, NULL) : NULL,
@@ -735,6 +737,8 @@ static Type flat_array(Context *c, Token *args, Token *end) {
 
 static Type filter_members(Context *c, Type base, Type filter, bool keep, unsigned depth) {
   IR *ir = c->ir;
+  base = force_instance(c, base);
+  filter = force_instance(c, filter);
   if (!base || !filter || depth >= 64 || ++ir->visits > ir->visit_limit)
     return decline(c);
   if (ir->kinds[base] == PULSEC_TK_UNION) {
@@ -753,7 +757,13 @@ static Type filter_members(Context *c, Type base, Type filter, bool keep, unsign
     return deferred_conditional(c);
   if (base == ANY || base == UNKNOWN)
     return decline(c);
-  return assignable(ir, base, filter) == keep ? base : NEVER;
+  bool matches = assignable(ir, base, filter);
+  if (!matches) {
+    bool *seen = alloc_zero(c->scratch, ir->count * sizeof(bool));
+    if (unresolved_member(ir, base, seen, 0) || unresolved_member(ir, filter, seen, 0))
+      return decline(c);
+  }
+  return matches == keep ? base : NEVER;
 }
 
 static Type utility_type(Context *c, Token *name, Token *arg, Token *tail) {
@@ -801,6 +811,58 @@ typedef struct FunctionSlots {
   Token *start, *stop, *result_end;
   TypeParamEnv params;
 } FunctionSlots;
+
+static Type then_callback_slot(IR *ir, Type arg, Type input) {
+  Type callback = without_undefined(ir, arg);
+  Type output = returns(ir, callback);
+  if (!output || ir->b[callback] != 1 || ir->rest[callback] || ir->optional[callback] ||
+      ir->elements[ir->a[callback]] != input || ir->kinds[output] != PULSEC_TK_UNION)
+    return BAD;
+  Type slot = ir->elements[ir->a[output]];
+  Type wrapped = ir->elements[ir->a[output] + 1];
+  return tagged(ir, wrapped, PROMISE_LIKE) && ir->masks[wrapped] == slot ? slot : BAD;
+}
+
+/* Preserve both independent method slots through a call to Promise.then.
+   The enclosing method still checks its declared return type. */
+static Type forward_then(Context *c, Type promise, Token *args) {
+  IR *ir = c->ir;
+  Type slots[2];
+  Token *arg = args->child;
+  for (unsigned i = 0; i < 2; i++) {
+    Token *comma = find(arg, NULL, ",");
+    if (arg->kind != WORD || arg->next != comma || !!more(comma, NULL) != (i == 0))
+      return decline(c);
+    Type value = expression(c, arg, comma);
+    slots[i] = then_callback_slot(ir, value, i ? UNKNOWN : (Type)ir->masks[promise]);
+    if (!slots[i] || ir->kinds[slots[i]] != PULSEC_TK_TYPE_PARAM)
+      return decline(c);
+    arg = comma->next;
+  }
+  return container(c, PROMISE, pair(c, slots[0], slots[1], false));
+}
+
+/* Match the two independent callback results of PromiseLike.then.
+   Compare the substituted payload, never just the method name or arity. */
+static bool implements_then(IR *ir, Type fn, Type payload) {
+  FunctionSlots *slots = ir->slots[fn];
+  if (!slots || slots->params.count != 2 || ir->b[fn] != 2 || ir->optional[fn] != 2 || ir->rest[fn])
+    return false;
+  Type ret = returns(ir, fn);
+  if (!tagged(ir, ret, PROMISE_LIKE))
+    return false;
+  Type union_id = (Type)ir->masks[ret];
+  if (ir->kinds[union_id] != PULSEC_TK_UNION)
+    return false;
+  for (unsigned i = 0; i < 2; i++) {
+    Type slot = slots->params.ids[i];
+    Type arg = ir->elements[ir->a[fn] + i];
+    if (ir->b[slot] != PULSEC_INVALID_ID || ir->elements[ir->a[union_id] + i] != slot ||
+        then_callback_slot(ir, arg, i ? UNKNOWN : payload) != slot)
+      return false;
+  }
+  return true;
+}
 
 static FunctionSlots *function_slots(Context *local, Token *start, Token *stop) {
   unsigned n = param_count(start, stop);
@@ -1074,7 +1136,7 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   local.env = slots->env;
   if (count + ir->optional[fn] < ir->b[fn] || !bind_types(&local, slots->start, slots->stop, actual, false, CONST_PARAM))
     return decline(c);
-  Type concrete = function(&local, params, params->next->next, slots->result_end, false, true);
+  Type concrete = instantiate_method(&local, fn, slots->start, params, slots->result_end, actual);
   if (!concrete || ir->b[concrete] != ir->b[fn] || ir->narrowed[concrete])
     return decline(c);
   for (unsigned i = 0; i < count; i++) {

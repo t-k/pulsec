@@ -501,7 +501,8 @@ static void index_exports(Module *m, bool lint) {
   for (Token *t = m->tokens; t->kind != END; t = t->next) {
     if (eq(t->text, "import"))
       imports = index_token(m, imports, t);
-    if (eq(t->text, "interface") || eq(t->text, "type") || eq(t->text, "class"))
+    if (eq(t->text, "interface") || eq(t->text, "type") || eq(t->text, "class") ||
+        (!lint && (eq(t->text, "enum") || eq(t->text, "namespace") || eq(t->text, "function"))))
       index_token(m, &m->types[type_bucket(t->next->text)], t);
     if (!eq(t->text, "export"))
       continue;
@@ -527,6 +528,8 @@ static void index_exports(Module *m, bool lint) {
       if (eq(n->text, "declare"))
         n = n->next;
       if (eq(n->text, "async") || eq(n->text, "abstract"))
+        n = n->next;
+      if (!lint && eq(n->text, "const") && eq(n->next->text, "enum"))
         n = n->next;
       entry->name = !lint && eq(n->text, "default") ? "default" : n->next->text;
       entry->next = m->exports;

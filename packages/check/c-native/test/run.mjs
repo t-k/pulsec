@@ -2543,7 +2543,9 @@ test('generic payload methods check the declared payload and self predicate', t 
   const source = 'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } unwrap():T { return this.value; } id<U>(v:U):U { return v; } } const ok = new Ok<number,string>(1); '
   project(t, source + 'const a:number = ok.unwrap(); const b:boolean = ok.isOk(); const c:string = ok.id("x");')('check', 0)
   assert.deepEqual(project(t, source + 'const a:string = ok.unwrap(); const b:string = ok.isOk();')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
-  for (const bad of [source.replace('this.value', 'this.error'), source.replace('true', '1'), source.replace('return v;', 'return 1;'), source.replace('this is Ok', 'this is Missing')])
+  const invalid = project(t, source.replace('true', '1'))('check', 1, '--json')
+  assert.deepEqual(invalid.reports, [{fileName:invalid.file, line:1, column:76, code:2322, category:'error', message:"Type 'number' is not assignable to type 'boolean'."}])
+  for (const bad of [source.replace('this.value', 'this.error'), source.replace('return v;', 'return 1;'), source.replace('this is Ok', 'this is Missing')])
     project(t, bad)('check', 2)
 })
 test('generic identity overload is inferred only when the concrete signature misses', t => {
@@ -4444,4 +4446,167 @@ test('merge review L1-L5: property division, forward class Promise, ternary pare
   const { reports: rFp } = project(t, 'outer: { Promise.reject(1); break outer; }')('lint', 2, '--rule', 'no-floating-promises', '--json')
   assert.equal(rFp.length, 1)
   assert.equal(rFp[0].ruleId, 'no-floating-promises')
+})
+
+test('merged interfaces share generic slots across renamed imports', t => {
+  const lib = 'export interface Pair<T>{left:T} export interface Pair<T>{right:string}'
+  const src = 'import type {Pair as P} from "./lib"; function get(p:P<number>):string {const n:number=p.left; return p.right;}'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('n:number', 'n:string'), {'src/lib.ts':lib})('check', 1)
+  project(t, lib.replace('right:string', 'left:string'))('check', 2)
+  project(t, lib.replace('Pair<T>{right', 'Pair<U>{right'))('check', 2)
+})
+
+test('class and interface contribute to one instance in either order', t => {
+  const a = 'interface Item<T>{label:string} '
+  const b = 'class Item<T>{get(x:T):T{return x;}} '
+  const use = 'const x=new Item<number>(); const n:number=x.get(1); const s:string=x.label;'
+  for (const src of [a+b, b+a]) {
+    project(t, src+use)('check', 0)
+    project(t, src+use.replace('s:string','s:number'))('check', 1)
+  }
+})
+
+test('namespace members preserve the callable or constructor', t => {
+  for (const [decl, use] of [['function Api(x:number):number{return x;}', 'const x:number=Api(1);'], ['class Api {x=1;}', 'const x=new Api();']]) {
+    const src = decl+' namespace Api {export function label():string{return "ok";}} '+use+' const s:string=Api.label();'
+    project(t, src)('check', 0)
+    project(t, src.replace('s:string','s:number'))('check', 1)
+    project(t, src.replace('return "ok"', 'return missing'))('check', 2)
+  }
+})
+
+test('enum members retain owner and value type across imports', t => {
+  for (const prefix of ['', 'const ']) {
+    const files = {'src/lib.ts':'export '+prefix+'enum Kind { A, B = 4, C }'}
+    const src = 'import {Kind as K} from "./lib"; const a:K.A=K.A; const b:K=K.C; const n:number=K.B;'
+    project(t, src, files)('check', 0)
+    project(t, src.replace('a:K.A','a:K.B'), files)('check', 1)
+    project(t, src.replace('K.C','K.Missing'), files)('check', 2)
+  }
+})
+
+test('changing recursive arguments are forced only along selected paths', t => {
+  const src = 'interface Tree<T>{value:T; next:Tree<T[]>} function read(x:Tree<number>):number[][] {return x.next.next.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number[][]','string[][]'))('check', 2)
+  project(t, 'type Bad<T> = Bad<T[]>;')('check', 2)
+})
+
+test('recursive method applications preserve both receiver and method slots', t => {
+  const src = 'class Box<T,E>{map<A>(f:(x:T)=>A):Box<A,E>{return new Box<A,E>();} error(e:E):E{return e;}} const b=new Box<number,string>(); function text(n:number):string{return "s";} const v:string=b.map<string>(text).error("x");'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:string','v:number'))('check', 1)
+  project(t, src.replace('error("x")','error(1)'))('check', 2)
+})
+
+test('PromiseLike implementation validates callback input and both result slots', t => {
+  const src = 'interface Result<T,E>{value:T;error:E} class Job<T,E> implements PromiseLike<Result<T,E>> { then<A,B>(ok?:(r:Result<T,E>)=>A|PromiseLike<A>, bad?:(e:unknown)=>B|PromiseLike<B>):PromiseLike<A|B>{throw 1;} } const job=new Job<number,string>(); async function read(){const r=await job; const n:number=r.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('r:Result<T,E>', 'r:Result<E,T>'))('check', 2)
+  project(t, src.replace('PromiseLike<A|B>', 'PromiseLike<B>'))('check', 2)
+  project(t, src.replace('throw 1', 'return 1'))('check', 2)
+})
+
+test('merged namespace and alias survive a renamed module edge', t => {
+  const files = {'src/lib.ts':'export namespace Result {export function wrap<T>(value:T):T{return value;}} export type Result<T,E> = T|E;'}
+  const src = 'import {Result as R} from "./lib"; const n:R<number,boolean> = R.wrap(1);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('number,boolean','string,boolean'), files)('check', 2)
+})
+
+test('polymorphic recursion checks the mapped constructor payload', t => {
+  const src = 'class Ok<T,E>{constructor(readonly value:T){} map<A>(f:(x:T)=>A):Ok<A,E>{return new Ok<A,E>(f(this.value));}} const first=new Ok<number,string>(1); const s:string=first.map(x=>"ok").value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('f(this.value)','this.value'))('check', 2)
+  project(t, src.replace('f(this.value)','f(true)'))('check', 2)
+})
+
+test('mutual recursive declarations keep the changed element type', t => {
+  const src = 'interface Left<T>{next:Right<T[]>;value:T} interface Right<T>{next:Left<T>;value:T} function f(l:Left<number>):number[]{return l.next.next.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):number[]', '):string[]'))('check', 2)
+})
+
+test('enum initializers and const enum access stay checked', t => {
+  const src = 'const enum Tag {Good="ok", Bad="bad"} const s:string=Tag.Good;'
+  project(t, src)('check', 0)
+  project(t, src+'const invalid=Tag;')('check', 2)
+  project(t, src.replace('"bad"', 'missing'))('check', 2)
+  project(t, 'enum A{X} enum B{X} const wrong:A=B.X;')('check', 2)
+})
+
+test('star exports expose the declared const enum name', t => {
+  const files = {'src/lib.ts':'export const enum Tag{A,B}', 'src/bar.ts':'export * from "./lib";export * from "./other";', 'src/other.ts':'export const count=1;'}
+  const src = 'import {Tag} from "./bar"; const x:Tag=Tag.B;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Tag.B','Tag.C'), files)('check', 2)
+})
+
+test('enum values include implicit successors and equal aliases', t => {
+  const src = 'enum Step {Start=3, Next, Alias=4} const a:Step.Next=Step.Alias; const n:Step=4;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Step=4', 'Step=5'))('check', 2)
+})
+
+test('generic class namespaces retain constructor arguments across imports', t => {
+  const files = {'src/lib.ts':'export class Cell<T>{get(v:T):T{return v;}} export namespace Cell {export function label():string{return "s";}}'}
+  const src = 'import {Cell} from "./lib"; const c=new Cell<number>(); const n:number=c.get(1); const s:string=Cell.label();'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string','s:number'), files)('check', 1)
+  project(t, src.replace('get(1)','get("s")'), files)('check', 2)
+})
+
+test('Extract cannot discard a deferred instance as a disjoint nominal type', t => {
+  const src = 'type W={n:number}; class C<T>{x:number=1; next():C<W>{throw 1;}} declare const v:Extract<C<W>,{x:number}>; '
+  project(t, src+'const n:number=v.x;')('check', 0)
+  project(t, src+'const n:number=v;')('check', 2)
+})
+
+test('recursive union aliases substitute method and class parameters together', t => {
+  const src = [
+    'type Result<T,E> = Ok<T,E> | Err<T,E>;',
+    'class Ok<T,E>{constructor(readonly value:T){} map<A>(f:(x:T)=>A):Result<A,E>{return new Ok<A,E>(f(this.value));}}',
+    'class Err<T,E>{constructor(readonly error:E){} map<A>(f:(x:T)=>A):Result<A,E>{return new Err<A,E>(this.error);}}',
+    'const first=new Ok<number,string>(1); const s:Result<string,string> = first.map(x=>"ok");'
+  ].join('\n')
+  project(t, src)('check', 0)
+  project(t, src.replace('s:Result<string,string>', 's:Result<string,number>'))('check', 2)
+  project(t, src.replace('f(this.value)', 'f(false)'))('check', 2)
+})
+
+test('declaration file merges reject conflicting exports and incompatible fields', t => {
+  const src = 'import type {Row} from "./lib"; function f(r:Row):number{return r.id;}'
+  const lib = 'export interface Row {id:number} export interface Row {name:string}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src, {'src/lib.d.ts':lib.replace('name:string','id:string')})('check', 2)
+  project(t, lib.replace('export interface Row {name', 'interface Row {name'))('check', 2)
+})
+
+test('nested deferred fields cannot prove disjointness in Extract', t => {
+  const src = 'interface Tree<T>{x:T;next:Tree<T[]>} type Q=Extract<Tree<number>,{next:{x:number[]}}>; declare const v:Q; const y:string=v;'
+  project(t, src)('check', 2)
+  project(t, src.replace('{next:{x:number[]}}', '{x:number}').replace('y:string=v','y:number=v.x'))('check', 0)
+})
+
+test('private class implementations cannot hide invalid interface declarations', t => {
+  const src = 'class C<T>{private v:T;constructor(x:T){this.v=x;}}'
+  project(t, src)('check', 0)
+  project(t, 'interface C<T>{bad:Missing} '+src)('check', 2)
+})
+
+test('PromiseLike forwarding checks private storage and both callback arguments', t => {
+  const src = [
+    'interface Pair<T,E>{value:T;error:E}',
+    'class AsyncPair<T,E> implements PromiseLike<Pair<T,E>> {',
+    'private promise:Promise<Pair<T,E>>; constructor(p:Promise<Pair<T,E>>){this.promise=p;}',
+    'then<A,B>(ok?:(r:Pair<T,E>)=>A|PromiseLike<A>,bad?:(e:unknown)=>B|PromiseLike<B>):PromiseLike<A|B>{return this.promise.then(ok,bad);}}',
+    'declare const p:AsyncPair<number,string>; async function f(){const r=await p; const n:number=r.value;}'
+  ].join('\n')
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('then(ok,bad)', 'then(bad,ok)'))('check', 2)
+  project(t, src.replace('then(ok,bad)', 'then(ok,missing)'))('check', 2)
 })

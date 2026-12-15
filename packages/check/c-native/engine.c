@@ -54,7 +54,7 @@ typedef struct {
   void *classes[LIMIT], *projections[LIMIT], *aliases[LIMIT], *omissions[LIMIT];
   uint8_t modifier[LIMIT], optional[LIMIT], promise_flags[LIMIT];
   struct NamespaceScope *namespaces;
-  struct Instance *instances[1024], *interfaces[LIMIT];
+  struct Instance *instances[1024], *interfaces[LIMIT], *pending[LIMIT];
   bool polymorphic[LIMIT];
   struct PrivateField *private_fields[LIMIT];
   struct PendingBound *bounds;
@@ -63,6 +63,11 @@ typedef struct {
   Type projected_bound[LIMIT], template_strings, variadic_items[LIMIT];
   bool incomplete[LIMIT];
   struct FactoryBound *factory_bounds;
+  bool enum_object[LIMIT];
+  Token *enum_decl[LIMIT];
+  const char *enum_value[LIMIT];
+  Type promise_contract[LIMIT];
+  Type enum_base[LIMIT], enum_owner[LIMIT], static_fields[LIMIT];
   Type base_record[LIMIT], event_fields[LIMIT];
   bool omitted_event[LIMIT];
   struct SourceEntry *sources[256];
@@ -114,7 +119,7 @@ typedef struct Context Context;
 struct Context {
   const Context *parent;
   Expansion *expanding;
-  struct Instance *receiver;
+  struct Instance *receiver, *application;
   const Project *project;
   Module *m, *origin;
   Arena *scratch;
@@ -124,7 +129,7 @@ struct Context {
   Token *block, *stream_object, *method_object, *function_body;
   Token *callee, *call_args, *contextual_member;
   Type call_context;
-  bool catch_scope;
+  bool catch_scope, then_signature;
   Type controller;
   Type self, callback, method_self;
   Refinement *refinements, *collections;
@@ -338,6 +343,8 @@ static bool all_callable_handler(IR *ir, Type id, unsigned depth) {
 }
 
 static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
+  if (ir->incomplete[id])
+    return INCOMPLETE;
   if (ir->promise_flags[id])
     return ir->promise_flags[id];
   if (depth > 64)
@@ -388,6 +395,10 @@ static bool thenable(IR *ir, Type id, unsigned depth) {
   return (promise_flags(ir, id, depth) & THENABLE) != 0;
 }
 static bool assignable(IR *ir, Type from, Type to) _requires(from < LIMIT && to < LIMIT) {
+  if (ir->promise_contract[from] && ir->kinds[to] == PULSEC_TK_NOMINAL && ir->a[to] == PROMISE_LIKE)
+    return assignable(ir, ir->promise_contract[from], (Type)ir->masks[to]);
+  if (to && ir->enum_base[from] && (to == ir->enum_base[from] || to == ir->enum_owner[from]))
+    from = to;
   /* The structural bridge is one-way. Delegate the payload comparison
      to the same subtype checker as a direct primitive assignment. */
   if (ir->kinds[to] == PULSEC_TK_NOMINAL && ir->a[to] == PROMISE_LIKE &&
@@ -474,7 +485,8 @@ static void check(Context *c, Token *at, Type from, Type to) {
     return;
   /* A contextually typed method reports a signature mismatch at the
      property with related information, not a primitive return error. */
-  if ((c->self && is(at, "return")) || from > UNKNOWN || to > OBJECT) {
+  bool members = ir->enum_owner[from] && ir->enum_owner[from] == ir->enum_owner[to];
+  if ((c->self && !ir->pending[c->self] && is(at, "return")) || (!members && (from > UNKNOWN || to > OBJECT))) {
     decline(c);
     return;
   }
@@ -493,7 +505,6 @@ static Type projected_member(Context *, Type, Token *, unsigned);
 static bool parameters(Context *, Token *, Type *, unsigned *, unsigned *);
 static Module *type_owner(Module *, Token *);
 #include "lint.h"
-#include "members.h"
 
 typedef struct Field Field;
 struct Field {
@@ -521,6 +532,9 @@ static Type fields_record(Context *c, Field *fields, const char *name) {
   }
   return make(c, PULSEC_TK_RECORD, name, start, ir->np - start, 0);
 }
+
+#include "symtab.h"
+#include "members.h"
 
 /* A closure can refer back to its containing const. Publish only methods
    whose result follows from the arrow syntax alone during initialization. */
@@ -917,6 +931,7 @@ static Type transform(Context *c, Type id, const char *op, unsigned depth) {
 #include "generics.h"
 #include "bounded.h"
 static Token *after(Token *);
+#include "inst.h"
 #include "type_eval.h"
 
 /* Lower the readonly constructor property, direct accessors, identity
@@ -1094,16 +1109,16 @@ static Type string_tuple(Context *c, Token *items) {
   return tuple;
 }
 
-/* thenを持つ構造型は独自の解決規則を必要とする。未解決の型引数もここでは展開しない。 */
-static bool promise_like_payload(IR *ir, Type id, unsigned depth) {
+/* Open callback slots are permitted only while checking a then signature. */
+static bool promise_like_payload(IR *ir, Type id, unsigned depth, bool slots) {
   if (!id || depth >= 48 || ++ir->visits > ir->visit_limit)
     return false;
   if (ir->kinds[id] == PULSEC_TK_UNION)
-    return promise_like_payload(ir, ir->elements[ir->a[id]], depth + 1) &&
-           promise_like_payload(ir, ir->elements[ir->a[id] + 1], depth + 1);
+    return promise_like_payload(ir, ir->elements[ir->a[id]], depth + 1, slots) &&
+           promise_like_payload(ir, ir->elements[ir->a[id] + 1], depth + 1, slots);
   if (ir->kinds[id] == PULSEC_TK_RECORD)
     return !property(ir, id, "then");
-  return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL;
+  return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL || (slots && ir->kinds[id] == PULSEC_TK_TYPE_PARAM);
 }
 
 static Type read_type(Context *c, Token *t, Token *end) {
@@ -1174,6 +1189,11 @@ static Type read_type(Context *c, Token *t, Token *end) {
       more(t->next->next, end) && (!more(t->next->next->next, end) ||
       (is(t->next->next->next, "<") && type_delimiter(t->next->next->next->next, end, ">")->next == end))) {
     Binding *ns = lookup(c, t->text, true);
+    if (ns && c->ir->enum_decl[ns->type] && !more(t->next->next->next, end)) {
+      ns->read = true;
+      Type member = property(c->ir, c->ir->static_fields[ns->type], t->next->next->text);
+      return member ? member : decline(c);
+    }
     Module *module = ns ? (ns->namespace_import ? ns->module : NULL) : namespace_module(c->origin, t, true);
     if (module) {
       if (ns)
@@ -1860,7 +1880,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     }
     if (is(t, "PromiseLike") && !c->project->lint) {
       Type item = annotation(c, arg, tail);
-      if (!promise_like_payload(c->ir, item, 0) || type_owner(c->origin, t) || lookup(c, t->text, true))
+      if (!promise_like_payload(c->ir, item, 0, c->then_signature) || type_owner(c->origin, t) || lookup(c, t->text, true))
         return decline(c);
       return container(c, PROMISE_LIKE, item);
     }
@@ -2184,6 +2204,7 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
   if (signature && c->project->lint && !ret && !async && more(result, end))
     ret = make(c, PULSEC_TK_NOMINAL, "unresolved return", OPAQUE, PULSEC_INVALID_ID, 0);
   if (!signature) {
+    inner.then_signature = false;
     track_parameters(&inner, params);
     if (!is(end, "{"))
       return unmodeled(c);
@@ -2581,8 +2602,10 @@ static bool factory_contracts(Context *c) {
     /* A variadic any[] target accepts the public parameters. Prove the
        covariant result through the validated, single extends edge. */
     for (Type sig = ir->overload[fn] ? ir->overload[fn] : fn; sig; sig = ir->overload[sig]) {
-      Type result = returns(ir, sig);
-      if (ir->constructor[sig] || !ir->base_record[result] || !factory_base(ir, ir->base_record[result], b->result))
+      Type result = force_instance(c, returns(ir, sig));
+      Type base = force_instance(c, ir->base_record[result]);
+      Type target = force_instance(c, b->result);
+      if (ir->constructor[sig] || !base || !target || !factory_base(ir, base, target))
         return false;
     }
   }
@@ -2831,6 +2854,8 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       Module *owner = check_source(c, b->module, &key, false);
       return exported(c, owner, key, false);
     }
+    if (b->type_name && !b->alias && (!is(t->next, ".") || !more(t->next, end)))
+      return decline(c);
     if (b->payload || b->namespace_import)
       return decline(c);
     if (c->project->lint && b->bound && is(t->next, ".") && more(t->next, end))
@@ -2905,9 +2930,14 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
         return decline(c);
       *rest = call->next;
       Type instance = open_instance(c, ctor, close ? args->next : NULL, close);
+      Instance *pending = c->ir->pending[instance];
+      if (pending && pending->state == INST_LAZY)
+        instance = force_instance(c, instance);
+      if (!instance)
+        return decline(c);
       Type expected = c->ir->constructor_arg[instance];
       Token *arg = call->child;
-      if (expected && c->ir->private_fields[instance] && close && more(arg, NULL) && !more(find(arg, NULL, ","), NULL)) {
+      if (expected && close && more(arg, NULL) && !more(find(arg, NULL, ","), NULL)) {
         Type actual = expression(c, arg, NULL);
         if (!argument_fits(c->ir, arg, actual, expected)) {
           if (actual < BOOLEAN || actual > STR || expected < BOOLEAN || expected > STR ||
@@ -2984,6 +3014,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     }
     if (ctor && !c->project->lint && is(args, "(") && c->ir->constructor[ctor->type]) {
       Type instance = returns(c->ir, ctor->type);
+      instance = force_instance(c, instance);
       Type expected = c->ir->constructor_arg[instance];
       if (expected) {
         Token *arg = args->child;
@@ -4126,6 +4157,8 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (is(t, "await")) {
       if (!c->async)
         unmodeled(c);
+      if (ir->promise_contract[v])
+        return awaited(c, ir->promise_contract[v], 0);
       if (c->project->lint || (ir->kinds[v] == PULSEC_TK_NOMINAL &&
           (ir->a[v] == PROMISE || ir->a[v] == PROMISE_LIKE)))
         return awaited(c, v, 0);
@@ -4144,7 +4177,21 @@ static Type expr(Context *c, Token *t, Token *end) {
   }
   Token *at = NULL;
   Type v = atom(c, t, &at, end);
+  if (ir->enum_object[v] && (!more(at, end) || !is(at, ".")))
+    return decline(c);
   while (more(at, end) && v) {
+    if (ir->pending[v] && v == c->self && is(t, "this") && at == t->next && is(at, ".")) {
+      Field *field = ir->pending[v]->known_fields;
+      while (field && !is(at->next, field->key))
+        field = field->next;
+      if (!field)
+        return decline(c);
+      v = field->value;
+      at = at->next->next;
+      continue;
+    }
+    if (ir->pending[v] && !(v = force_instance(c, v)))
+      return BAD;
     if (is(at, "<")) {
       Token *close = type_delimiter(at->next, end, ">");
       if (!c->project->lint && ir->slots[v] && ir->overload[v])
@@ -4665,6 +4712,11 @@ static Type expr(Context *c, Token *t, Token *end) {
         at = at->next;
         continue;
       }
+      if (!c->project->lint && tagged(ir, v, PROMISE) && is(key, "then") && tagged(ir, c->result, PROMISE_LIKE)) {
+        v = forward_then(c, v, at);
+        at = at->next;
+        continue;
+      }
       if (thenable(ir, v, 0) && (is(key, "catch") || is(key, "then") || is(key, "finally"))) {
         unmodeled(c);
         at = at->next;
@@ -4697,6 +4749,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         continue;
       }
     }
+    if (ir->static_fields[v] && returns(ir, v))
+      v = ir->static_fields[v];
     PrivateField *hidden = ir->private_fields[v];
     if (hidden && is(key, hidden->field->text)) {
       if (v == c->self && is(t, "this")) {
@@ -4944,6 +4998,49 @@ static Type registry_symbol_type(Context *c, Token *declaration) {
   return id;
 }
 
+static Token *declaration(Context *, Token *, Token *, bool);
+
+/* The owner checks each implementation. A consumer can only import an
+   explicit signature, evaluated in the source module's lexical scope. */
+static Type namespace_value(Context *c, Token *name, bool imported) {
+  if (!is(name->next, "{"))
+    return decline(c);
+  Context scope = *c;
+  scope.scope = c->env;
+  scope.depth++;
+  scope.block = name->next->child;
+  Field *members = NULL;
+  for (Token *part = scope.block; more(part, NULL);) {
+    if (!is(part, "export") || !is(part->next, "function") || part->next->next->kind != WORD)
+      return decline(c);
+    Token *key = part->next->next;
+    Type value;
+    if (imported) {
+      Token *head = key->next;
+      Token *params = is(head, "<") ? type_delimiter(head->next, NULL, ">")->next : head;
+      Token *body = signature_end(params->next, NULL);
+      if (!is(params, "(") || !is(params->next, ":") || !is(body, "{"))
+        return decline(c);
+      value = head == params ? function(&scope, params, params->next->next, body, false, true)
+                             : generic_signature(&scope, head, body, true, true);
+      bind(&scope, key, value, false, false);
+      part = body->next;
+    } else {
+      part = declaration(&scope, part->next, NULL, false);
+      if (scope.pending_overload)
+        continue;
+      Binding *member = lookup(&scope, key->text, false);
+      value = member ? member->type : BAD;
+    }
+    if (!value)
+      return decline(c);
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){key->text, value, PULSEC_FLAG_READONLY, members};
+    members = field;
+  }
+  return members && !scope.pending_overload ? fields_record(c, members, name->text) : decline(c);
+}
+
 static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
   if (!m || m->syntax_error || !m->tokens)
     return unmodeled(c);
@@ -4955,6 +5052,8 @@ static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
     for (Export *e = m->exports; e; e = e->next)
       if (e->name && is(name, e->name))
         matches++;
+    if (matches > 1 && alias && merged_record(module_symbol(m, name)))
+      return named_type(c, m, name, NULL, NULL);
     if (matches > 1)
       return alias ? decline(c) : ambient_overloads(&sub, name, matches);
   }
@@ -5213,7 +5312,17 @@ static Type exported(Context *c, Module *m, Token *name, bool alias) {
   *bucket = entry;
   Context owner = {.project = c->project, .m = c->m, .origin = m, .scratch = c->scratch,
                    .ir = c->ir, .depth = c->depth + 1, .usage = c->usage};
-  return entry->result = lower_export(&owner, m, name, false);
+  Symbol symbol = module_symbol(m, name);
+  if (symbol.enumeration)
+    return entry->result = c->ir->static_fields[enum_type(c, symbol.enumeration)];
+  if (symbol.space && !m->declaration && !public_declaration(m, symbol.space))
+    return decline(c);
+  if (symbol.space && !m->declaration && is(symbol.type, "type"))
+    return entry->result = namespace_value(&owner, symbol.space->next, true);
+  Type value = lower_export(&owner, m, name, false);
+  if (value && symbol.space && !m->declaration && (symbol.function || is(symbol.type, "class")))
+    c->ir->static_fields[value] = namespace_value(&owner, symbol.space->next, true);
+  return entry->result = value;
 }
 
 static bool direct_export(Module *, Token *);
@@ -5325,6 +5434,23 @@ static void imports(Context *c, Token *keyword, Token *end) {
       Token *decl = type_declaration(source_module, n);
       if (decl && direct_export(source_module, n)) {
         Token *params = decl->next->next, *a = params->next, *b = a->next->next;
+        if (is(decl, "enum")) {
+          Type id = enum_type(c, decl);
+          bind(c, local, id, true, false);
+          if (!type)
+            bind(c, local, c->ir->static_fields[id], false, false);
+          n = local->next;
+          if (is(n, ","))
+            n = n->next;
+          else if (more(n, NULL))
+            decline(c);
+          continue;
+        }
+        bool with_namespace = !type && is(decl, "type") && module_symbol(source_module, n).space;
+        if (with_namespace) {
+          bind(c, local, exported(c, source_module, n, false), false, false);
+          type = true;
+        }
         bool binary = !type && is(decl, "type") && is(params, "<") && a->kind == WORD &&
                       is(a->next, ",") && b->kind == WORD && is(b->next, ">") &&
                       is(b->next->next, "=") && !is(a, b->text);
@@ -5345,6 +5471,15 @@ static void imports(Context *c, Token *keyword, Token *end) {
               if (ctor) {
                 ctor->type_name = decl->next;
                 ctor->module = source_module;
+                Token *space = module_symbol(source_module, n).space;
+                if (space && !public_declaration(source_module, space))
+                  decline(c);
+                else if (space) {
+                  Context owner = *c;
+                  owner.origin = source_module;
+                  owner.env = owner.scope = NULL;
+                  ctor->type = namespace_value(&owner, space->next, true);
+                }
               }
             }
           }
@@ -6173,6 +6308,19 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       t = body->next;
       continue;
     }
+    if (!p->lint && (is(t, "enum") || (is(t, "const") && is(name, "enum")))) {
+      Token *decl = is(t, "enum") ? t : name;
+      name = decl->next;
+      Type id = enum_type(c, decl);
+      if (!id || ambient || c->usage || (is(t, "const") && p->isolated))
+        decline(c);
+      if (p->erasable)
+        diagnostic(c, name, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+      bind(c, name, id, true, false);
+      bind(c, name, c->ir->static_fields[id], false, false);
+      t = name->next->next;
+      continue;
+    }
     if (p->lint && is(t, "enum") && is(name->next, "{")) {
       nested(c, name->next->child, NULL);
       bind(c, name, BAD, false, false);
@@ -6190,39 +6338,20 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       continue;
     }
     if (!p->lint && !ambient && is(t, "namespace") && is(name->next, "{")) {
-      Context scope = *c;
-      scope.scope = c->env;
-      scope.depth++;
-      scope.block = name->next->child;
-      Field *members = NULL;
       if (c->depth != 1 || c->usage || ((p->verbatim || p->isolated) && !c->origin->is_module))
-        decline(c);
-      for (Token *part = scope.block; more(part, NULL);) {
-        if (!is(part, "export") || !is(part->next, "function") || part->next->next->kind != WORD) {
-          decline(c);
-          break;
-        }
-        Token *key = part->next->next;
-        part = declaration(&scope, part->next, NULL, false);
-        if (scope.pending_overload)
-          continue;
-        Binding *member = lookup(&scope, key->text, false);
-        if (!member || !member->type) {
-          decline(c);
-          break;
-        }
-        Field *field = NEW(c->scratch, Field);
-        *field = (Field){key->text, member->type, false, members};
-        members = field;
-      }
-      if (!members || scope.pending_overload)
         decline(c);
       if (p->erasable)
         diagnostic(c, name, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
-      Type ns = fields_record(c, members, name->text);
-      for (unsigned i = 0; i < c->ir->b[ns]; i++)
-        c->ir->prop_flags[c->ir->a[ns] + i] |= PULSEC_FLAG_READONLY;
-      bind(c, name, ns, false, false);
+      Type ns = namespace_value(c, name, false);
+      Symbol symbol = module_symbol(c->origin, name);
+      Binding *prior = lookup(c, name->text, false);
+      if (prior && prior->type_name && !prior->type && is(symbol.type, "class"))
+        prior->type = ns;
+      else if (prior && (symbol.function || is(symbol.type, "class")) && returns(c->ir, prior->type) &&
+          !c->ir->static_fields[prior->type])
+        c->ir->static_fields[prior->type] = ns;
+      else
+        bind(c, name, ns, false, false);
       t = name->next->next;
       continue;
     }
@@ -6234,7 +6363,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     if (!p->lint && !ambient && is(t, "class") && is(name->next, "extends") &&
         is(name->next->next, "Error") && is(name->next->next->next, "{")) {
       Token *body = name->next->next->next;
-      if (!error_constructor(c, name, body))
+      if (merged_record(module_symbol(c->origin, name)) || !error_constructor(c, name, body))
         decline(c);
       /* Instance construction and inherited member reads still require
          a complete instance type. Never publish a partial record. */
@@ -6245,7 +6374,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (!p->lint && !ambient && is(t, "class") && is(name->next, "<")) {
       Token *body = type_delimiter(name->next, end, "{");
-      if (!payload_class(c, name, body)) {
+      if (merged_record(module_symbol(c->origin, name)) || !payload_class(c, name, body)) {
         Binding *env = c->env;
         if (!is(body, "{") || !resolve_declared_type(c, c->origin, name, env, NULL, NULL, NULL, true))
           decline(c);
@@ -6274,6 +6403,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (is(t, "interface") || is(t, "class")) {
       Token *body = type_delimiter(name, end, "{");
+      Symbol symbol = module_symbol(c->origin, name);
+      bool merge = !p->lint && !outer->depth && is(t, "interface") && merged_record(symbol);
+      if (merge && (symbol.conflict || !is(body, "{")))
+        decline(c);
+      if (merge && t != symbol.type) {
+        /* The canonical declaration checks every interface body. */
+        t = body->next;
+        continue;
+      }
       if (!p->lint && is(t, "interface") && is(body, "{") && is(name->next, "<")) {
         Binding *env = c->env;
         Type id = make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, UNBOUND, 0);
@@ -6287,7 +6425,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
             decline(c);
         }
       } else if (!p->lint && is(t, "interface") && is(body, "{") &&
-                 (is(name->next, "extends") || (c->depth == 1 && name->next == body &&
+                 (merge || is(name->next, "extends") || (c->depth == 1 && name->next == body &&
                   (more(find(body->child, NULL, "typeof"), NULL) || more(find(body->child, NULL, "this"), NULL))))) {
         Type type = resolve_declared_type(c, c->origin, name, c->env, NULL, NULL, NULL, false);
         Binding *decl = bind(c, name, type, true, false);
@@ -6876,6 +7014,9 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           } else
             nested(&inside, init->next, stop);
         }
+        if (!p->lint && c->ir->enum_base[expected] == NUMBER_TYPE && actual == NUMBER_TYPE &&
+            value->kind == NUMBER && value->next == stop)
+          actual = enum_number(c->ir, expected, value);
         if (!p->lint && c->ir->kinds[expected] == PULSEC_TK_LITERAL && !c->ir->strings[expected] &&
             !more(init->next->next, stop) && (init->next->kind == NUMBER || is(init->next, "true") || is(init->next, "false")))
           actual = scalar_literal(c, init->next);
