@@ -184,6 +184,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       if (is(key, "replace") && n == 2 && (v[0] == STR || v[0] == REGEXP) && v[1] == STR)
         return STR;
     }
+    if (!c->project->lint && !n && (is(key, "trimStart") || is(key, "trimEnd")))
+      return STR;
     if (!n && (is(key, "toLowerCase") || is(key, "toUpperCase") || is(key, "trim") || is(key, "toString")))
       return STR;
     if (n <= 2 && (n < 2 || v[1] == NUMBER_TYPE)) {
@@ -370,4 +372,49 @@ static Type web_member(Context *c, Type self, Token *key, Token **rest) {
   if (lint && self == DATA_VIEW && (is(key, "setUint32") || is(key, "setInt32")))
     return VOID;
   return unmodeled(c);
+}
+
+/* Iterator.from(source) followed by one helper. The completion value of
+   a derived iterator is undefined, independently of the source. */
+static Type iterator_helper(Context *c, Token *from, Token *end) {
+  IR *ir = c->ir;
+  Token *method = from->next->next, *args = method->next;
+  if (!is(from, "(") || !is(from->next, ".") || !is(args, "(") || more(args->next, end) ||
+      !more(from->child, NULL) || more(find(from->child, NULL, ","), NULL))
+    return decline(c);
+  Type source = expression(c, from->child, NULL);
+  if (!tagged(ir, source, ITERATOR_TYPE) && !tagged(ir, source, ITERATOR_OBJECT))
+    return decline(c);
+  Type item = (Type)ir->masks[source];
+  if (!more(args->child, NULL))
+    return is(method, "toArray") ? container(c, 0, item) : decline(c);
+  Type values[2];
+  unsigned count;
+  if (!arguments(c, args, values, &count, 2) || count != (is(method, "reduce") ? 2u : 1u))
+    return decline(c);
+  Type arg = values[0];
+  if (is(method, "drop") || is(method, "take")) {
+    if (arg != NUMBER_TYPE)
+      return decline(c);
+  } else {
+    unsigned offset = count - 1;
+    if (!returns(ir, arg) || ir->constructor[arg] || ir->generic[arg] || ir->overload[arg] || ir->rest[arg] ||
+        ir->optional[arg] || ir->b[arg] != 2 + offset || !assignable(ir, item, ir->elements[ir->a[arg] + offset]) ||
+        !assignable(ir, NUMBER_TYPE, ir->elements[ir->a[arg] + offset + 1]))
+      return decline(c);
+    if (is(method, "reduce")) {
+      Type accumulator = ir->elements[ir->a[arg]];
+      return accumulator == values[1] && accumulator == returns(ir, arg) ? accumulator : decline(c);
+    }
+    if (is(method, "every") || is(method, "some"))
+      return BOOLEAN;
+    if (is(method, "forEach"))
+      return VOID;
+    if (is(method, "find") && !ir->narrowed[arg])
+      return pair(c, item, UNDEFINED, false);
+    if (!is(method, "map"))
+      return decline(c);
+    item = returns(ir, arg);
+  }
+  return make(c, PULSEC_TK_NOMINAL, "IteratorObject", ITERATOR_OBJECT, PULSEC_INVALID_ID, item);
 }

@@ -3251,3 +3251,190 @@ test('unknown dictionary entries narrow inside each typeof branch only', t => {
   project(t, 'function read(x:unknown):string { if(typeof x!=="string") return ""; return x; }')('check', 0)
   project(t, 'function outer(x:unknown) { if(typeof x==="string"){ const s:string=x; } const n:number=x; }')('check', 1)
 })
+
+test('deep aliases preserve owner bindings and public overloads', t => {
+  const files = {
+    'src/base.ts': 'export const n:number=1;',
+    'src/lib.ts': 'import {n as input} from "./base"; export const value=input; export function read():number; export function read(x:string):string; export function read(x?:string):any{return x;}'
+  }
+  for (let i = 0; i < 45; i++)
+    files['src/b' + i + '.ts'] = 'export {read,value} from "./' + (i ? 'b' + (i - 1) : 'lib') + '";'
+  const src = 'import {read,value} from "./b44"; const input="shadow"; const a:number=read(); const b:string=read("x"); const c:number=value;'
+  project(t, src, files)('check', 0)
+  assert.deepEqual(project(t, src.replace('c:number','c:string'), files)('check', 1, '--json').reports.map(r => r.code), [2322])
+  project(t, src + 'read(1);', files)('check', 2)
+  project(t, src, {...files, 'src/b1.ts':'export {read,value} from "./b41";'})('check', 2)
+})
+
+test('re-exported local imports keep their source identity', t => {
+  const files = {
+    'src/base.ts':'export const f=(n:number):number=>n;',
+    'src/api.ts':'import {f as local} from "./base"; export {local as first,local as second};'
+  }
+  const src = 'import {first,second} from "./api"; const x:number=first(second(1));'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('x:number','x:string'), files)('check', 1)
+  project(t, 'import {local} from "./api";', files)('check', 2)
+  project(t, src, {...files, 'src/base.ts':'import {first} from "./api"; export const f=first;'})('check', 2)
+})
+
+test('returned function expressions check captured inputs and results', t => {
+  const src = 'function make(n:number):(x:number)=>number {return function add(x:number):number{return x+n;};} const x:number=make(1)(2);'
+  project(t, src)('check', 0)
+  project(t, src.replace('x+n','"bad"'))('check', 1)
+  project(t, src.replace('x+n','missing'))('check', 2)
+})
+
+test('iterator helpers respect the library, callback and item types', t => {
+  const config = {compilerOptions:{strict:true,target:'ESNext',lib:['ESNext'],types:[]}}
+  const src = 'function take<T>(it:Iterator<T>,n:number):IteratorObject<T,undefined>{return Iterator.from(it).take(n);}'
+  const pred = 'function some(it:Iterator<string>,f:(v:string,i:number)=>boolean):boolean{return Iterator.from(it).some(f);}'
+  project(t, src + pred, {}, config)('check', 0)
+  project(t, src)('check', 2)
+  for (const bad of [src.replace('n:number','n:string'),src.replace('Object<T','Object<string'),pred.replace('v:string','v:number'),'const Iterator=1;'+src])
+    project(t, bad, {}, config)('check', 2)
+})
+
+test('null filters distribute over record unions', t => {
+  const src = 'type Present<T> = T extends null|undefined ? never : T; type Row={n:number}; const row:Present<Row|null|undefined> = {n:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:1','n:"bad"'))('check', 2)
+})
+
+test('returned record methods consume contextual arguments and check bodies', t => {
+  const src = 'interface A {kind:"ok"; "run"(n:number):number} function make():A{return {kind:"ok","run"(n){return n;}};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('return n;', 'return "bad";'))('check', 2)
+  project(t, src.replace('return n;', 'return missing;'))('check', 2)
+  project(t, src.replace('kind:"ok",','kind:"other",'))('check', 2)
+})
+
+test('recursive typeof crosses a record boundary only', t => {
+  const src = 'interface A {ref:typeof make; n:number} function make():A{return {ref:make,n:1};} const x:number=make().ref().n;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:number','x:string'))('check', 1)
+  project(t, src.replace('ref:make','ref:1'))('check', 2)
+  project(t, 'function make():typeof make {return make;}')('check', 2)
+})
+
+test('iterator inference preserves the element at generic calls', t => {
+  const src = 'declare const it:Iterator<string>; function copy<T>(x:Iterator<T>):Iterator<T>{return x;} const out:Iterator<string> = copy(it);'
+  project(t, src)('check', 0)
+  project(t, src.replace('out:Iterator<string>', 'out:Iterator<number>'))('check', 2)
+})
+
+test('generic factory identity checks the recursive base return contract', t => {
+  const src = 'interface Base {readonly ref:(...args:any[])=>Base; readonly kind:string} interface Action<T> extends Base {readonly ref:typeof make;readonly kind:"ok";value:T} function make<T>(value:T):Action<T>{return {ref:make,kind:"ok",value};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('=>Base','=>number'))('check', 2)
+  project(t, src.replace('ref:make','ref:1'))('check', 2)
+  project(t, src.replace('kind:"ok",','kind:"bad",'))('check', 2)
+})
+
+test('a contextual method can omit trailing parameters without losing its body', t => {
+  const src = 'interface Action {async:false;run:(n:number,flag:boolean)=>number} function make():Action{return {async:false,run(n){return n;}};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('async:false,','async:true,'))('check', 2)
+  project(t, src.replace('return n;', 'return "bad";'))('check', 2)
+})
+
+test('named expressions preserve type argument commas in their result', t => {
+  const src = 'type Pair<A,B> = {left:A;right:B}; function make():(x:number)=>Pair<number,string>{return function pair(x:number):Pair<number,string>{return {left:x,right:"s"};};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('right:"s"', 'right:1'))('check', 2)
+})
+
+test('boolean discriminants narrow record reads only within the guarded path', t => {
+  const src = 'type Data={typed:true;value:string}|{typed:false;value:number}; function run(d:Data){if(d.typed){const s:string=d.value;}else{const n:number=d.value;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('typed:true','typed:boolean'))('check', 2)
+  project(t, src.slice(0,-1)+'const s:string=d.value;}')('check', 2)
+  project(t, src.replace('if(d.typed)', 'if(d.missing)'))('check', 2)
+})
+
+test('returned methods check receiver properties and short circuit operands', t => {
+  const src = 'type D={typed:true;value:string}|{typed:false;value:unknown}; interface A {re:RegExp;run(d:D):boolean} function make():A{return {re:/a/,run(d){if(d.typed && this.re.test(d.value)){return true;}return false;}};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('this.re','this.other'))('check', 2)
+  project(t, src.replace('d.typed && ',''))('check', 2)
+})
+
+test('inferred intersections keep both the bound and extra fields', t => {
+  const fn = 'export function visit<const T extends {id:number}>(x:T & {name:string;active?:boolean}):void {}'
+  const src = 'import {visit} from "./lib"; function run(x:{id:number;name:string;active:boolean}){visit(x);}'
+  const files = {'src/lib.ts':fn}
+  project(t, src, files)('check', 0)
+  for (const bad of [src.replace('id:number','id:string'), src.replace('name:string;',''), src.replace('active:boolean','active:string')])
+    project(t, bad, files)('check', 2)
+})
+
+test('bounded overload implementation checks do not change the public calls', t => {
+  const src = 'interface Box<T>{get:(input:T)=>T} function build<T extends string>():Box<T>; function build():Box<string>{return {get(input){return input;}};}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Box<string>', 'Box<number>'))('check', 2)
+  project(t, src.replace('return input;', 'return 1;'))('check', 2)
+  project(t, src+'build(1);')('check', 2)
+})
+
+test('numeric predicate values and string trimming retain call signatures', t => {
+  const src = 'const f=Number.isFinite; const ok:boolean=f(1); const s:string=" x ".trimStart().trimEnd();'
+  project(t, src)('check', 0)
+  project(t, src.replace('f(1)', 'f(1,2)'))('check', 2)
+  project(t, src.replace('trimEnd()', 'trimEnd(1)'))('check', 2)
+  project(t, 'const Number={isFinite:1};'+src)('check', 2)
+})
+
+test('iterator reduce checks the initial accumulator and callback inputs', t => {
+  const config = {compilerOptions:{strict:true,target:'ESNext',lib:['ESNext'],types:[]}}
+  const src = 'function fold(it:Iterator<string>,f:(n:number,x:string,i:number)=>number):number{return Iterator.from(it).reduce(f,0);}'
+  project(t, src, {}, config)('check', 0)
+  project(t, src.replace('f,0','f,"0"'), {}, config)('check', 2)
+  project(t, src.replace('x:string','x:number'), {}, config)('check', 2)
+})
+
+test('an empty record default requires optional destructured fields', t => {
+  const lib = 'interface Options {enabled?:boolean} export function configure<T>(value:T,{enabled}:Options={}):T{const flag:boolean|undefined=enabled;return value;}'
+  const src = 'import {configure} from "./lib"; const n:number=configure(1); configure(1,{enabled:true});'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('enabled:true','enabled:"yes"'), {'src/lib.ts':lib})('check', 2)
+  for (const bad of [lib.replace('enabled?', 'enabled'),lib.replace('{enabled}', '{unknownKey}'),lib.replace('Options={}', 'Options={enabled:1}')])
+    project(t, src, {'src/lib.ts':bad})('check', 2)
+})
+
+test('explicit generic block callbacks use concrete parameter and result types', t => {
+  const files = {'src/lib.ts':'export function use<A,B>(f:(x:A,emit:(v:B)=>void)=>boolean|void):void {}'}
+  const src = 'import {use} from "./lib"; use<string,number>((x,emit)=>{if(x){emit(1);}});'
+  project(t, src, files)('check', 0)
+  for (const bad of [src.replace('emit(1)','emit(x)'),src.replace('x,emit','x,emit,extra'),src.replace('emit(1)','missing()')])
+    project(t, bad, files)('check', 2)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('boolean|void','boolean')})('check', 2)
+})
+
+test('deep star chains expose only the published class', t => {
+  const files = {'src/lib.ts':'class Box { value:number=1; } export {Box as Public};'}
+  for (let i = 0; i < 1025; i++)
+    files['src/b'+i+'.ts'] = 'export * from "./' + (i ? 'b'+(i-1) : 'lib') + '";'
+  const src = 'import {Public as Box} from "./b1024"; const box:Box=new Box(); const n:string=box.value;'
+  assert.deepEqual(project(t, src, files)('check', 1, '--json').reports.map(r=>r.code), [2322])
+  project(t, 'import {Box} from "./lib";', {'src/lib.ts':files['src/lib.ts']})('check', 2)
+})
+
+test('explicit default aliases can cross another named barrel', t => {
+  const files = {'src/lib.ts':'export default function make():number{return 1;}',
+    'src/a.ts':'export {default as create} from "./lib";', 'src/b.ts':'export {create as default} from "./a";'}
+  const src = 'import get from "./b"; const n:number=get();'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {...files, 'src/b.ts':'export * from "./a";'})('check', 2)
+  project(t, src, {...files, 'src/lib.ts':'export const make=():number=>1;', 'src/a.ts':'export {make as create} from "./lib";'})('check', 0)
+})
+
+test('fresh options reject unknown properties at every call boundary', t => {
+  for (const fn of ['function use({flag}:Opt={}){}','function use<T>(v:T,{flag}:Opt={}){}','function use(o:Opt):void; function use(o:Opt):void{}']) {
+    const prefix = 'interface Opt {flag?:boolean} '+fn
+    const call = fn.includes('<T>') ? 'use(1,' : 'use('
+    project(t, prefix+call+'{flag:true,extra:1});')('check', 2)
+    project(t, prefix+'const opts={flag:true,extra:1};'+call+'opts);')('check', 0)
+  }
+})

@@ -529,6 +529,27 @@ static bool open_interface_alias(Context *c, Token *name, Token *end) {
 
 /* Re-lower members in their lexical environment. Actual arguments are
    evaluated in the caller, before introducing any formal parameters. */
+typedef struct FactoryBound {
+  Type value, result;
+  struct FactoryBound *next;
+} FactoryBound;
+
+static bool field_override(Context *c, Type value, Type target) {
+  IR *ir = c->ir;
+  if (assignable(ir, value, target))
+    return true;
+  if (!returns(ir, target) || !ir->rest[target] || ir->b[target] != 1 || ir->constructor[target] ||
+      ir->generic[target] || ir->narrowed[target])
+    return false;
+  Type args = ir->elements[ir->a[target]];
+  if (ir->kinds[args] != PULSEC_TK_ARRAY || ir->a[args] != ANY || !value)
+    return false;
+  FactoryBound *edge = NEW(c->scratch, FactoryBound);
+  *edge = (FactoryBound){value, returns(ir, target), ir->factory_bounds};
+  ir->factory_bounds = edge;
+  return true;
+}
+
 static Type interface_record(Context *c, Token *head, Token *body) {
   if (!is(body, "{"))
     return decline(c);
@@ -541,11 +562,14 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     return decline(c);
   Field *fields = NULL;
   IR *ir = c->ir;
+  Type parent = BAD;
   for (Token *base = head->next;;) {
     Token *comma = type_delimiter(base, body, ",");
     if (base != body && (base->kind != WORD || (base->next != comma && !is(base->next, "<"))))
       return decline(c);
     Type part = base == body ? own : annotation(c, base, comma);
+    if (base == head->next && comma == body)
+      parent = part;
     if (ir->kinds[part] != PULSEC_TK_RECORD)
       return decline(c);
     for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
@@ -556,7 +580,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
         prior = prior->next;
       if (prior) {
         if (base != body || (!(prior->flags & PULSEC_FLAG_OPTIONAL) && (ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL)) ||
-            !assignable(ir, ir->props[i], prior->value))
+            !field_override(c, ir->props[i], prior->value))
           return decline(c);
         prior->value = ir->props[i];
         prior->flags = ir->prop_flags[i];
@@ -570,5 +594,8 @@ static Type interface_record(Context *c, Token *head, Token *body) {
       break;
     base = comma == body ? body : comma->next;
   }
-  return fields_record(c, fields, "interface");
+  Type result = fields_record(c, fields, "interface");
+  if (result)
+    ir->base_record[result] = parent;
+  return result;
 }

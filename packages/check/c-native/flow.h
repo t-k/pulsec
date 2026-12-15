@@ -89,6 +89,35 @@ static bool compatible_signature(IR *ir, Type sig, Type impl) {
   return true;
 }
 
+/* A non-generic implementation can expose the common upper bound of a
+   family of records. Re-evaluate dependent bounds from left to right,
+   without changing the public slots used by call inference. */
+static bool bounded_implementation(Context *c, Type sig, Type impl) {
+  IR *ir = c->ir;
+  FunctionSlots *slots = ir->slots[sig];
+  if (!slots || ir->generic[impl] || ir->kinds[returns(ir, sig)] != PULSEC_TK_RECORD ||
+      ir->kinds[returns(ir, impl)] != PULSEC_TK_RECORD)
+    return false;
+  Context local = *c;
+  local.origin = slots->owner;
+  local.scope = local.env = slots->env;
+  for (Token *p = slots->start; more(p, slots->stop);) {
+    Token *comma = type_delimiter(p, slots->stop, ",");
+    if (is(p, "const"))
+      p = p->next;
+    if (!is(p->next, "extends") || more(type_delimiter(p, comma, "="), comma))
+      return false;
+    Type upper = annotation(&local, p->next->next, comma);
+    if (!upper || upper == ANY || upper == NEVER || !bind(&local, p, upper, true, false))
+      return false;
+    local.env->type_param = true;
+    p = comma == slots->stop ? comma : comma->next;
+  }
+  Token *params = slots->stop->next;
+  Type concrete = function(&local, params, params->next->next, slots->result_end, false, true);
+  return concrete && compatible_signature(ir, concrete, impl);
+}
+
 /* Restrict inheritance to previously checked, local instance records with
    implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
@@ -128,11 +157,12 @@ static Type class_instance(Context *c, Token *name, bool signature) {
       next = block->next;
     } else {
       Token *stop = statement_end(key, NULL), *init = find(params, stop, "=");
-      if (signature || init == stop || (params != init && !is(params, ":")))
+      if (init == stop || (params != init && !is(params, ":")) || (signature && params == init))
         return decline(c);
-      Type actual = expression(c, init->next, stop);
+      /* Only the owner evaluates the field initializer. */
+      Type actual = signature ? BAD : expression(c, init->next, stop);
       value = params == init ? actual : annotation(c, params->next, init);
-      if (value < BOOLEAN || value > STR || !assignable(ir, actual, value))
+      if (value < BOOLEAN || value > STR || (!signature && !assignable(ir, actual, value)))
         return decline(c);
       next = after(stop);
     }
@@ -208,6 +238,8 @@ static bool direct_export(Module *module, Token *name) {
     if (!is(t, "export"))
       continue;
     Token *kind = t->next;
+    if (is(name, "default") && is(kind, "default"))
+      return true;
     if (is(kind, "declare"))
       kind = kind->next;
     if (is(kind, "async") || is(kind, "abstract"))
@@ -339,7 +371,7 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names, boo
       n = n->next;
     }
     Token *source = n;
-    Module *owner = check_source(e->target, &source, type_list || inline_type);
+    Module *owner = check_source(c, e->target, &source, type_list || inline_type);
     if (!owner)
       return false;
     if ((c->project->verbatim || c->project->isolated) && type_only_export(owner, source))
@@ -348,7 +380,7 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names, boo
     bool local = false;
     if (source != n && !type_list && !inline_type)
       for (Token *d = owner->tokens; more(d, NULL); d = d->next)
-        if ((is(d, "const") || is(d, "function")) && d->next == source)
+        if ((is(d, "const") || is(d, "function") || is(d, "class")) && d->next == source)
           local = true;
     if (n->kind != WORD || alias->kind != WORD || (!local && !direct_export(owner, source)) ||
         direct_export(c->origin, alias) || (more(alias->next, NULL) && !is(alias->next, ",")))

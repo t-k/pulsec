@@ -44,7 +44,10 @@ struct PendingBound {
 static bool satisfies_bound(IR *ir, Type value, Type bound) {
   if (value && ir->projected_bound[value] && value != bound)
     value = ir->projected_bound[value];
-  return value && (bound == PULSEC_INVALID_ID || (bound == NEVER ? value == NEVER : assignable(ir, value, bound)));
+  if (!value || bound == NEVER)
+    return value == NEVER;
+  return bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
+         (ir->base_record[value] && assignable(ir, ir->base_record[value], bound));
 }
 
 /* A union or intersection does not break a circular constraint.
@@ -258,6 +261,7 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
     if (ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
         ir->kinds[result] != PULSEC_TK_FUNCTION && ir->kinds[result] != PULSEC_TK_UNION)
       return decline(c);
+    ir->base_record[id] = ir->base_record[result];
     ir->kinds[id] = ir->kinds[result];
     ir->a[id] = ir->a[result];
     ir->b[id] = ir->b[result];
@@ -310,7 +314,7 @@ static Type named_type(Context *c, Module *owner, Token *key, Token *args, Token
           size_t len = strlen(e->spec);
           if (e->reexport || strlen(path->text) != len + 2 || strncmp(path->text + 1, e->spec, len))
             continue;
-          Module *target = check_source(e->target, &source, true);
+          Module *target = check_source(c, e->target, &source, true);
           if (!target)
             return decline(c);
           owner = target;
@@ -507,9 +511,18 @@ static Type generic_signature(Context *c, Token *start, Token *end, bool method)
 static bool infer_value(IR *ir, const FunctionSlots *slots, TypeParamEnv actual, Type expected, Type value) {
   if (!value)
     return false;
+  /* Infer from the naked slot only. The instantiated intersection is
+     still checked against the argument below. */
+  if (ir->kinds[expected] == PULSEC_TK_INTERSECTION && ir->kinds[value] == PULSEC_TK_RECORD &&
+      ir->kinds[ir->elements[ir->a[expected]+1]] == PULSEC_TK_RECORD)
+    expected = ir->elements[ir->a[expected]];
   if (ir->kinds[expected] == PULSEC_TK_ARRAY && ir->kinds[value] == PULSEC_TK_ARRAY) {
     expected = ir->a[expected];
     value = ir->a[value];
+  } else if ((tagged(ir, expected, ITERATOR_TYPE) || tagged(ir, expected, ITERATOR_OBJECT)) &&
+             tagged(ir, value, ir->a[expected])) {
+    expected = (Type)ir->masks[expected];
+    value = (Type)ir->masks[value];
   }
   for (unsigned i = 0; i < actual.count; i++) {
     if (slots->params.ids[i] != expected)
@@ -557,6 +570,50 @@ static Type infer_callback(Context *c, const FunctionSlots *slots, TypeParamEnv 
   return callable(c, value, args, count);
 }
 
+static Token *contextual_method(Context *c, Token *params, Type fn) {
+  IR *ir = c->ir;
+  if (c->usage || !returns(ir, fn) || ir->rest[fn] || ir->generic[fn] || ir->constructor[fn] || ir->overload[fn])
+    return NULL;
+  Context inner = *c;
+  inner.scope = c->env;
+  inner.in_function = true;
+  inner.globals = c->in_function ? c->globals : c->env;
+  inner.async = inner.generator = inner.loop = inner.in_switch = false;
+  inner.inferred = NULL;
+  inner.failed_return = inner.saw_return = NULL;
+  bool arrow = is(params->next, "=>");
+  inner.self = arrow ? c->self : c->context_object ? c->result : BAD;
+  inner.context_object = NULL;
+  inner.result = returns(ir, fn);
+  unsigned count = 0;
+  for (Token *p = params->child; more(p, NULL);) {
+    bool optional = is(p->next, "?");
+    Token *comma = optional ? p->next->next : p->next;
+    if (count >= ir->b[fn] || p->kind != WORD || is(p, "this") ||
+        optional != (count >= ir->b[fn] - ir->optional[fn]) ||
+        (more(comma, NULL) && !is(comma, ",")) ||
+        !bind(&inner, p, ir->elements[ir->a[fn] + count++], false, false))
+      return NULL;
+    p = comma->next;
+  }
+  Token *body = arrow ? params->next->next : signature_end(params->next, NULL);
+  if (!is(body, "{") || (ir->narrowed[fn] && count != ir->b[fn]) || (more(body->next, NULL) && !is(body->next, ",")))
+    return NULL;
+  if (ir->narrowed[fn]) {
+    Token *subject = params->next->next;
+    if (!is(params->next, ":") || !is(subject, params->child->text) || !is(subject->next, "is") ||
+        annotation(c, subject->next->next, body) != ir->narrowed[fn])
+      return NULL;
+  } else if (!arrow && params->next != body)
+    return NULL;
+  inner.function_body = body->child;
+  bool allows_void = inner.result == VOID || (arrow && ir->kinds[inner.result] == PULSEC_TK_UNION &&
+      (ir->elements[ir->a[inner.result]] == VOID || ir->elements[ir->a[inner.result] + 1] == VOID));
+  if (!statements(&inner, body->child, NULL) && !allows_void)
+    return NULL;
+  return body;
+}
+
 /* For a direct explicit slot, the context supplies every method parameter
    type. Check each body, including its return paths, before using the type. */
 static Type method_argument(Context *c, Token *object, Type target) {
@@ -567,43 +624,13 @@ static Type method_argument(Context *c, Token *object, Type target) {
   for (Token *key = object->child; more(key, NULL);) {
     Type fn = property(ir, target, key->text);
     Token *params = key->next;
-    if (key->kind != WORD || !is(params, "(") || !returns(ir, fn) ||
-        ir->rest[fn] || ir->generic[fn] || ir->constructor[fn] || ir->overload[fn])
+    if (key->kind != WORD || !is(params, "("))
       return decline(c);
     for (Field *f = fields; f; f = f->next)
       if (eq(f->key, key->text))
         return decline(c);
-    Context inner = *c;
-    inner.scope = c->env;
-    inner.in_function = true;
-    inner.globals = c->in_function ? c->globals : c->env;
-    inner.async = inner.generator = inner.loop = inner.in_switch = false;
-    inner.inferred = NULL;
-    inner.failed_return = inner.saw_return = NULL;
-    inner.result = returns(ir, fn);
-    unsigned count = 0;
-    for (Token *p = params->child; more(p, NULL);) {
-      bool optional = is(p->next, "?");
-      Token *comma = optional ? p->next->next : p->next;
-      if (count >= ir->b[fn] || p->kind != WORD || is(p, "this") ||
-          optional != (count >= ir->b[fn] - ir->optional[fn]) ||
-          (more(comma, NULL) && !is(comma, ",")) ||
-          !bind(&inner, p, ir->elements[ir->a[fn] + count++], false, false))
-        return decline(c);
-      p = comma->next;
-    }
-    Token *body = signature_end(params->next, NULL);
-    if (!is(body, "{") || count != ir->b[fn] || (more(body->next, NULL) && !is(body->next, ",")))
-      return decline(c);
-    if (ir->narrowed[fn]) {
-      Token *subject = params->next->next;
-      if (!is(params->next, ":") || !is(subject, params->child->text) || !is(subject->next, "is") ||
-          annotation(c, subject->next->next, body) != ir->narrowed[fn])
-        return decline(c);
-    } else if (params->next != body)
-      return decline(c);
-    inner.function_body = body->child;
-    if (!statements(&inner, body->child, NULL) && inner.result != VOID)
+    Token *body = contextual_method(c, params, fn);
+    if (!body)
       return decline(c);
     Field *field = NEW(c->scratch, Field);
     *field = (Field){key->text, fn, 0, fields};
@@ -624,6 +651,8 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   IR *ir = c->ir;
   TypeParamEnv actual = {alloc_zero(c->scratch, slots->params.count * sizeof(Type)), slots->params.count};
   Type values[32];
+  Token *sites[32];
+  bool callbacks[32] = {0};
   unsigned count = 0;
   Token *params = slots->stop->next;
   if (ir->rest[fn] || (!is(params->next, ":") && !is(params->next, "=>")) || (close && explicit == close))
@@ -642,9 +671,12 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
     Token *comma = find(p, NULL, ",");
     Type expected = ir->elements[ir->a[fn] + count];
     Token *next = type_delimiter(formal, NULL, ",");
+    sites[count] = p;
     bool suppress = more(find(formal, next, "NoInfer"), next);
     formal = next->next;
-    if (close && is(p, "{") && p->next == comma && is(p->child->next, "(") &&
+    if (close && is(p, "(") && is(p->next, "=>") && is(p->next->next, "{") && p->next->next->next == comma)
+      callbacks[count] = true;
+    else if (close && is(p, "{") && p->next == comma && is(p->child->next, "(") &&
         actual.count == 1 && expected == slots->params.ids[0])
       values[count] = method_argument(c, p, actual.ids[0]);
     else if (!close && !suppress && is(p->next, "=>"))
@@ -679,9 +711,14 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   Type concrete = function(&local, params, params->next->next, slots->result_end, false, true);
   if (!concrete || ir->b[concrete] != ir->b[fn] || ir->narrowed[concrete])
     return decline(c);
-  for (unsigned i = 0; i < count; i++)
-    if (!assignable(ir, values[i], ir->elements[ir->a[concrete] + i]))
+  for (unsigned i = 0; i < count; i++) {
+    Type expected = ir->elements[ir->a[concrete] + i];
+    if (callbacks[i]) {
+      if (!contextual_method(c, sites[i], expected))
+        return decline(c);
+    } else if (!argument_fits(ir, sites[i], values[i], expected))
       return decline(c);
+  }
   return returns(ir, concrete);
 }
 
@@ -733,6 +770,15 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       return decline(c);
     return make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   }
+  /* Structural values are disjoint from null and undefined under strict
+     checking. Other structural guards still require a complete relation. */
+  if ((ir->kinds[input] == PULSEC_TK_RECORD || ir->kinds[input] == PULSEC_TK_ARRAY ||
+       ir->kinds[input] == PULSEC_TK_TUPLE || ir->kinds[input] == PULSEC_TK_FUNCTION) &&
+      (test == NULL_TYPE || test == UNDEFINED ||
+       (ir->kinds[test] == PULSEC_TK_UNION &&
+        (ir->elements[ir->a[test]] == NULL_TYPE || ir->elements[ir->a[test]] == UNDEFINED) &&
+        (ir->elements[ir->a[test]+1] == NULL_TYPE || ir->elements[ir->a[test]+1] == UNDEFINED))))
+    return annotation(&local, colon->next, end);
   if ((!primitive_set(ir, input, 0) && !ir->literals[input]) ||
       (!primitive_set(ir, test, 0) && !ir->literals[test] && test != UNKNOWN))
     return decline(c);

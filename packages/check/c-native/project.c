@@ -417,7 +417,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (lib && lib->kind == '[') {
     p->no_dom = true;
     p->disposable = false;
+    p->iterator_helpers = false;
     for (Json *j = lib->child; j; j = j->next) {
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
+        p->iterator_helpers = true;
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
       if (j->kind == '"' && !strcasecmp(j->value, "esnext.disposable"))

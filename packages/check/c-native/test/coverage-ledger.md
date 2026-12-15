@@ -510,3 +510,45 @@ Release and ASan/UBSan both passed 566 tests and core-test. All 15 fixture summa
 - lint.h (check-mode resolver only), type_eval.h and engine.c — follow explicit local value aliases without exposing private declarations. Validate ThisType arguments, iterator payloads, mapping modifiers and distribution over unknown. Keep calls with unsupported iterator operations incomplete.
 - engine.c — the first fixture sweep exposed a spurious TS2322 in hono after Object.entries lowering. Verify both signs of typeof on unknown, else-if chains, a real wrong assignment in the selected arm, and no leaked refinement outside the branch.
 - Verification — 615/615 CLI tests plus the C core passed in release and ASan+UBSan builds. All 60 fixture invocations matched between builds. Check completed 533/1,909 files. Only defu, ms and cookie matched reference status and JSON on both check inputs. All 15 lint pairs passed.
+
+## Module value resolution
+Existing barrel tests exercise short paths and generic overloads. Cross depth, declaration kind and use site with long renamed chains, local export lists, imported constants, typed arrows and non-generic overloads. Require exact TS2322 for incompatible results. Reject missing, cyclic, ambiguous and private names, disallowed arities and invalid bodies. Verify that a repeated use or caller shadow cannot change an owner's inferred value.
+
+## Function expressions and conditional types
+Check annotated returned functions through the ordinary body checker, including incompatible returns and name shadowing. Existing iterator tests cover distinct protocol names. Add ESNext helper results, incompatible callback input, missing library and shadowed receiver. Distribute null filters over records and retain property errors.
+
+## Recursive record factories
+Existing tests cover explicit generic method arguments. Exercise direct returned records with mixed quoted methods and fields, guarded typeof recursion and invalid bodies. Verify inferred iterator elements through a generic call and reject a different element type.
+
+## Generic factory identity
+Require a guarded generic function reference to name the same declaration, validate the inherited variadic return contract after lowering, and reject an unrelated function or incompatible base result. Cover literal boolean fields and a shorter method parameter list.
+
+## Constrained overloads
+Check generic return annotations containing commas before parsing expression operators. Keep single constrained overload slots distinct, recheck bounds at calls, and require method callbacks to use their declared receiver.
+
+## Discriminated record unions
+Exercise common fields, missing keys, both boolean arms and contextually typed method receivers. Refuse a nonliteral discriminant, writes through a union and use of the narrowed value outside its branch.
+
+## Intersection inference
+Infer a naked slot on the left of a record intersection and instantiate both sides. Exercise a missing required field, a wrong argument bound and a conflicting optional field.
+
+## Overload implementation compatibility
+For a non-generic implementation check bounded public signatures at their upper limits, retaining the generic public slots for callers. Reject an unrelated return, a narrower implementation parameter or an incompatible invocation.
+
+## Standard method values and diagnostics
+The oracle attaches contextual return mismatches to the method with related information. Retain Unsupported until that diagnostic can be reproduced. Verify detached numeric predicates, string trimming, iterator reduction and incorrect argument counts or types.
+
+## Destructured record defaults
+Use the owner's ordinary function body and the importing call site to check a trailing options parameter. Verify required keys, invalid defaults, missing destructured members and wrong argument types.
+
+## Explicit callback slots and dual builds
+Check each block callback with the concrete slot parameters. Reject wrong calls inside callbacks, non-void fallthrough and ignored extra parameters. Compare release and sanitizer builds on identical fixture paths, requiring equal exit codes, stdout and stats.
+
+## Export graph
+Cover a chain longer than the old traversal budget, repeat aliases for a class and reject a private spelling. Cache lookup by module, requested spelling and declaration space. Retain ambiguity and cycle failures.
+
+## Default aliases
+Check default-to-named and named-to-default paths against private names and unrelated defaults. Keep a locally exported class available in both declaration spaces.
+
+## Excess argument fields
+The reference reports TS2353 for an extra key on a fresh options argument. Require Unsupported for literals at ordinary, overloaded and generic calls. Non-fresh structural values may carry additional keys.

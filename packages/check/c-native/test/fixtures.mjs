@@ -17,7 +17,7 @@ function invoke(engine, mode, path, stats = false) {
   const args = [mode, '-p', path, '--json']
   if (engine === 'reference') args.push('--reference')
   const options = { env: { ...process.env, PULSEC_NATIVE_STATS: stats ? '1' : '0' }, maxBuffer: 16 * 1024 * 1024 }
-  const exe = resolve(engine === 'c' ? binary : oracle)
+  const exe = resolve(engine === 'c' ? binary : engine === 'compare' ? process.env.PULSEC_C_COMPARE : oracle)
   const start = performance.now()
   const result = spawnSync(exe, args, options)
   const ms = performance.now() - start
@@ -59,6 +59,11 @@ for (const name of projects) {
         writeFileSync(entry, clean + (injected ? '\n' + injection + '\n' : ''))
         const ref = invoke('reference', mode, path)
         const actual = invoke('c', mode, path, true)
+        if (process.env.PULSEC_C_COMPARE) {
+          const other = invoke('compare', mode, path, true)
+          if (!same(actual, other) || !other.stats || JSON.stringify(actual.stats) !== JSON.stringify(other.stats))
+            throw new Error('C build mismatch ' + name + ' ' + mode + ' injected=' + injected)
+        }
         if (!injected) {
           baseline = ref
           cBaseline = actual

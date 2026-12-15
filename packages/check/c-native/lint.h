@@ -310,75 +310,66 @@ static Type lint_signature(Context *c, Token *params, bool async) {
   return fn;
 }
 
-/* Follow only actual star exports. Bound cycles and reject ambiguity
-   across the entire graph, including conflicts below intermediate barrels. */
+static Module *module_edge(Module *owner, Token *path, bool reexport) {
+  for (Edge *edge = owner->edges; edge; edge = edge->next) {
+    size_t n = strlen(edge->spec);
+    if (edge->reexport == reexport && strlen(path->text) == n + 2 && !strncmp(path->text + 1, edge->spec, n))
+      return edge->target;
+  }
+  return NULL;
+}
+
+static Module *value_import(Module *owner, Token **name) {
+  for (TokenRef *r = owner->imports; r; r = r->next) {
+    Token *list = r->token->next;
+    if (!is(list, "{") || !is(list->next, "from"))
+      continue;
+    for (Token *item = list->child; more(item, NULL); item = find(item, NULL, ",")->next) {
+      Token *local = is(item->next, "as") ? item->next->next : item;
+      if (!is(local, (*name)->text) || (more(local->next, NULL) && !is(local->next, ",")))
+        continue;
+      *name = item;
+      return module_edge(owner, list->next->next, false);
+    }
+  }
+  return NULL;
+}
+
+/* Lint projections only follow unchanged spellings. */
 static bool star_search(Module *module, Token *name, Module **stack, unsigned depth,
-                        unsigned *budget, Module **result, Token **resolved, bool allow_type) {
+                        unsigned *budget, Module **result) {
   if (!module || module->syntax_error || depth == 32 || !*budget)
     return false;
   for (unsigned i = 0; i < depth; i++)
     if (stack[i] == module)
-      return !resolved;
+      return true;
   (*budget)--;
   stack[depth] = module;
   for (Export *entry = module->exports; entry; entry = entry->next) {
     if (eq(entry->name, name->text)) {
       if (*result && *result != module)
         return false;
-      if (resolved && *result && !is(*resolved, name->text))
-        return false;
-      if (resolved)
-        *resolved = name;
       *result = module;
       return true;
     }
   }
   for (TokenRef *r = module->named_exports; r; r = r->next) {
-    Token *t = r->token;
-    bool type_list = is(t->next, "type");
-    Token *list = type_list ? t->next->next : t->next;
-    Token *path = list->next->next;
+    Token *list = r->token->next;
     for (Token *item = list->child; more(item, NULL); item = find(item, NULL, ",")->next) {
-      bool inline_type = resolved && is(item, "type") && item->next->kind == WORD && !is(item->next, "as");
-      Token *source = inline_type ? item->next : item;
-      bool renamed = is(source->next, "as");
-      Token *published = renamed ? source->next->next : source;
+      bool renamed = is(item->next, "as");
+      Token *published = renamed ? item->next->next : item;
       if (!is(published, name->text))
         continue;
-      /* For a local value export, return the actual declaration token.
-         Matching its identity later prevents a private spelling from
-         becoming a second public name. */
-      if (resolved && !allow_type && !type_list && !inline_type && !is(list->next, "from")) {
-        Token *decl = NULL;
-        for (Token *d = module->tokens; more(d, NULL); d = d->next) {
-          if (!(is(d, "const") || is(d, "function")) || !is(d->next, source->text))
-            continue;
-          if (decl)
-            return false;
-          decl = d->next;
-        }
-        if (!decl || (*result && (*result != module || *resolved != decl)))
-          return false;
-        *result = module;
-        *resolved = decl;
-        return true;
-      }
-      if (!is(list->next, "from") || (!resolved && renamed) || ((type_list || inline_type) && !allow_type))
+      if (!is(list->next, "from") || renamed)
         return false;
       if (more(published->next, NULL) && !is(published->next, ","))
         continue;
-      for (Edge *edge = module->edges; edge; edge = edge->next) {
-        size_t n = strlen(edge->spec);
-        if (edge->reexport && strlen(path->text) == n + 2 && !strncmp(path->text + 1, edge->spec, n))
-          return star_search(edge->target, source, stack, depth + 1, budget, result, resolved, allow_type);
-      }
-      return false;
+      Module *target = module_edge(module, list->next->next, true);
+      return star_search(target, item, stack, depth + 1, budget, result);
     }
   }
-  if (resolved && is(name, "default"))
-    return true;
   for (Export *star = module->stars; star; star = star->next)
-    if (!star_search(star->target, name, stack, depth + 1, budget, result, resolved, allow_type))
+    if (!star_search(star->target, name, stack, depth + 1, budget, result))
       return false;
   return true;
 }
@@ -386,14 +377,129 @@ static bool star_search(Module *module, Token *name, Module **stack, unsigned de
 static Module *star_source(Module *module, Token *name) {
   Module *stack[32], *result = NULL;
   unsigned budget = 512;
-  return star_search(module, name, stack, 0, &budget, &result, NULL, false) ? result : NULL;
+  return star_search(module, name, stack, 0, &budget, &result) ? result : NULL;
 }
 
-/* Keep the source spelling separate from the import-site diagnostic token. */
-static Module *check_source(Module *module, Token **name, bool allow_type) {
-  Module *stack[32], *result = NULL;
-  unsigned budget = 1024;
-  return star_search(module, *name, stack, 0, &budget, &result, name, allow_type) ? result : NULL;
+/* Each checked file owns its traversal stack and completed resolutions.
+   A null owner is a miss, which is distinct from an invalid path. */
+typedef struct SourceEntry {
+  Module *module, *owner;
+  Token *name, *source;
+  Export *remaining;
+  bool allow_type, done, invalid, required;
+  struct SourceEntry *parent, *next;
+} SourceEntry;
+
+static SourceEntry *source_entry(Context *c, Module *m, Token *name, bool allow_type, SourceEntry *parent) {
+  unsigned hash = ((uintptr_t)m >> 4 ^ type_bucket(name->text)) % 256;
+  SourceEntry **bucket = &c->ir->sources[hash];
+  for (SourceEntry *e = *bucket; e; e = e->next)
+    if (e->module == m && e->allow_type == allow_type && is(e->name, name->text))
+      return e->done ? e : NULL;
+  if (!m || m->syntax_error || ++c->ir->visits > c->ir->visit_limit)
+    return NULL;
+  SourceEntry *e = NEW(c->scratch, SourceEntry);
+  *e = (SourceEntry){.module = m, .name = name, .allow_type = allow_type, .parent = parent, .next = *bucket};
+  *bucket = e;
+  return e;
+}
+
+/* Explicit exports shadow stars. Only local export lists can expose a
+   private declaration, and then only by its actual declaration token. */
+static Module *explicit_source(SourceEntry *e, Token **source) {
+  Module *m = e->module;
+  for (Export *entry = m->exports; entry; entry = entry->next)
+    if (is(e->name, entry->name)) {
+      e->owner = m;
+      e->source = e->name;
+      return NULL;
+    }
+  for (TokenRef *r = m->named_exports; r; r = r->next) {
+    bool type_list = is(r->token->next, "type");
+    Token *list = type_list ? r->token->next->next : r->token->next;
+    for (Token *item = list->child; more(item, NULL); item = find(item, NULL, ",")->next) {
+      bool type = is(item, "type") && item->next->kind == WORD && !is(item->next, "as");
+      Token *key = type ? item->next : item;
+      Token *published = is(key->next, "as") ? key->next->next : key;
+      if (!is(published, e->name->text))
+        continue;
+      e->required = true;
+      if (((type_list || type) && !e->allow_type) || (more(published->next, NULL) && !is(published->next, ",")))
+        return NULL;
+      *source = key;
+      if (is(list->next, "from"))
+        return module_edge(m, list->next->next, true);
+      if (e->allow_type)
+        return NULL;
+      Module *imported = value_import(m, source);
+      if (imported)
+        return imported;
+      for (Token *d = m->tokens; more(d, NULL); d = d->next) {
+        if (!(is(d, "const") || is(d, "function") || is(d, "class")) || !is(d->next, key->text))
+          continue;
+        if (e->source)
+          return NULL;
+        e->source = d->next;
+      }
+      if (e->source) {
+        e->owner = m;
+        e->required = false;
+      }
+      return NULL;
+    }
+  }
+  if (!is(e->name, "default"))
+    e->remaining = m->stars;
+  return NULL;
+}
+
+static void merge_source(SourceEntry *e, SourceEntry *child) {
+  /* An explicit edge must resolve. A star may legitimately miss. */
+  if (!child || child->invalid || (!child->owner && e->required)) {
+    e->invalid = true;
+    return;
+  }
+  if (!child->owner)
+    return;
+  e->invalid = e->owner && (e->owner != child->owner || !is(e->source, child->source->text));
+  e->owner = child->owner;
+  e->source = child->source;
+}
+
+static Module *check_source(Context *c, Module *module, Token **name, bool allow_type) {
+  SourceEntry *e = source_entry(c, module, *name, allow_type, NULL);
+  bool entering = true;
+  while (e && !e->done) {
+    Token *key = e->name;
+    Module *next = entering ? explicit_source(e, &key) : NULL;
+    if (entering && !next && e->required)
+      e->invalid = true;
+    if (next || (!e->invalid && e->remaining)) {
+      if (!next) {
+        next = e->remaining->target;
+        e->remaining = e->remaining->next;
+      }
+      SourceEntry *child = source_entry(c, next, key, allow_type, e);
+      if (child && !child->done) {
+        e = child;
+        entering = true;
+        continue;
+      }
+      merge_source(e, child);
+    }
+    entering = false;
+    if (!e->invalid && e->remaining)
+      continue;
+    e->done = true;
+    if (!e->parent)
+      break;
+    merge_source(e->parent, e);
+    e = e->parent;
+  }
+  if (!e || e->invalid || !e->owner)
+    return NULL;
+  *name = e->source;
+  return e->owner;
 }
 
 static Type awaited(Context *c, Type value, unsigned depth) {
