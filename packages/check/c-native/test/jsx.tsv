@@ -1,0 +1,10 @@
+container	position	result
+element	attribute	promise
+fragment	child	discarded
+nested	child	unknown
+fragment	attribute	promise
+nested	child	promise
+nested	attribute	discarded
+element	child	discarded
+fragment	attribute	unknown
+element	child	unknown

@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 struct Chunk {
   Chunk *prev;
@@ -307,7 +309,7 @@ static bool supported_option(Json *j) {
   if (eq(j->key, "paths"))
     return j->kind == '{';
   const char *bools[] = {
-      "strict", "skipLibCheck", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
+      "strict", "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
@@ -354,6 +356,13 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *opts = get(obj, "compilerOptions");
   if (opts && opts->kind != '{')
     return false;
+  Json *lib = get(opts, "lib");
+  if (lib && lib->kind == '[') {
+    p->no_dom = true;
+    for (Json *j = lib->child; j; j = j->next)
+      if (j->kind == '"' && !strcasecmp(j->value, "dom"))
+        p->no_dom = false;
+  }
   if (value(opts, "outDir"))
     c->out = join(a, dir, value(opts, "outDir"));
   if (get(opts, "paths")) {
@@ -398,14 +407,19 @@ static bool matches(Json *list, const char *path) {
       return true;
   return false;
 }
-static Module *add(Project *p, const char *path, bool root) {
-  char real[PATH_MAX];
-  if (!realpath(path, real))
-    return NULL;
-  for (size_t i = 0; i < p->count; i++)
-    if (eq(p->files[i]->path, real)) {
-      p->files[i]->root |= root;
-      return p->files[i];
+static Module **path_slot(Project *p, const char *real) {
+  uint32_t hash = 2166136261u;
+  for (const unsigned char *s = (const unsigned char *)real; *s; s++)
+    hash = (hash ^ *s) * 16777619u;
+  return &p->by_path[hash % 512];
+}
+
+static Module *add_canonical(Project *p, const char *real, bool root) {
+  Module **slot = path_slot(p, real);
+  for (Module *file = *slot; file; file = file->hash_next)
+    if (eq(file->path, real)) {
+      file->root |= root;
+      return file;
     }
   if (p->count == p->capacity) {
     p->capacity = p->capacity ? p->capacity * 2 : 32;
@@ -415,19 +429,27 @@ static Module *add(Project *p, const char *path, bool root) {
     p->files = files;
   }
   Module *m = NEW(&p->arena, Module);
-  m->source = read_all(&m->arena, real, &m->size);
-  if (!m->source) {
+  if (!root && !(m->source = read_all(&m->arena, real, &m->size))) {
     release(&m->arena);
     return NULL;
   }
   m->path = format(&p->arena, "%s", real);
+  m->hash_next = *slot;
+  *slot = m;
   m->root = root;
   m->tsx = ends(real, ".tsx");
   p->files[p->count++] = m;
   return m;
 }
+static Module *add(Project *p, const char *path, bool root) {
+  char real[PATH_MAX];
+  return realpath(path, real) ? add_canonical(p, real, root) : NULL;
+}
 static bool walk(Project *p, Config *c, const char *dir, int depth) {
   if (depth > 80)
+    return false;
+  char canonical[PATH_MAX];
+  if (!realpath(dir, canonical))
     return false;
   DIR *d = opendir(dir);
   if (!d)
@@ -441,18 +463,28 @@ static bool walk(Project *p, Config *c, const char *dir, int depth) {
     char *path = join(&p->arena, dir, e->d_name);
     if (matches(c->exclude, path) || (c->out && eq(path, c->out)))
       continue;
-    struct stat st;
-    if (lstat(path, &st)) {
-      ok = false;
-      break;
+    bool subdir = false, link = false;
+#if defined(DT_REG) && defined(DT_DIR)
+    if (e->d_type == DT_DIR)
+      subdir = true;
+    else if (e->d_type != DT_REG)
+#endif
+    {
+      struct stat st;
+      if (lstat(path, &st)) {
+        ok = false;
+        break;
+      }
+      subdir = S_ISDIR(st.st_mode);
+      link = S_ISLNK(st.st_mode);
     }
-    if (S_ISLNK(st.st_mode))
+    if (link)
       p->unsupported_config = true;
-    else if (S_ISDIR(st.st_mode))
+    else if (subdir)
       ok = walk(p, c, path, depth + 1);
     else if ((ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts")) &&
              (!c->include || matches(c->include, path)))
-      ok = add(p, path, true) != NULL;
+      ok = add_canonical(p, eq(dir, canonical) ? path : join(&p->arena, canonical, e->d_name), true) != NULL;
   }
   closedir(d);
   return ok;
@@ -470,20 +502,139 @@ static int root_order(const void *a, const void *b) {
   bool dx = strchr(x, '/') != NULL, dy = strchr(y, '/') != NULL;
   return dx == dy ? strcmp(x, y) : dx ? 1 : -1;
 }
+/* The importer directory is canonical. Reuse a loaded module only for
+   the first candidate. Later extensions still require filesystem probes. */
+static Module *first_candidate(Project *p, const char *dir, const char *spec) {
+  Arena *a = &p->arena;
+  if (*spec != '.' && *spec != '/')
+    return NULL;
+  while (!strncmp(spec, "../", 3)) {
+    dir = parent(a, dir);
+    spec += 3;
+  }
+  char *path = join(a, dir, spec);
+  if (ends(path, ".js") || ends(path, ".mjs") || ends(path, ".cjs"))
+    *strrchr(path, '.') = 0;
+  if (!ends(path, ".ts") && !ends(path, ".tsx") && !ends(path, ".mts") && !ends(path, ".cts"))
+    path = format(a, "%s.ts", path);
+  for (Module *m = *path_slot(p, path); m; m = m->hash_next)
+    if (eq(m->path, path))
+      return m;
+  return NULL;
+}
 static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   Arena *a = &p->arena;
   const char *dir = parent(a, m->path);
-  const char *target = NULL;
   Json *mapping = get(config->paths, edge->spec);
-  for (Json *j = mapping ? mapping->child : NULL; j && !target; j = j->next)
-    if (j->kind == '"')
-      target = locate(a, config->base, join(a, config->base, j->value), false);
-  if (!target)
-    target = locate(a, dir, edge->spec, false);
-  if (!target || !(edge->target = add(p, target, false)))
+  const char *target = NULL;
+  for (Json *j = mapping ? mapping->child : NULL; j && !target && !edge->target; j = j->next) {
+    if (j->kind != '"')
+      continue;
+    const char *spec = join(a, config->base, j->value);
+    edge->target = first_candidate(p, config->base, spec);
+    if (!edge->target)
+      target = locate(a, config->base, spec, false);
+  }
+  if (!target && !edge->target) {
+    edge->target = first_candidate(p, dir, edge->spec);
+    if (!edge->target)
+      target = locate(a, dir, edge->spec, false);
+  }
+  if (target)
+    edge->target = add(p, target, false);
+  if (!edge->target)
     m->unresolved = true;
-  else if (p->floating)
+  else if (p->floating && !edge->target->imported) {
+    /* Queue each target once, including cycles and repeated imports. */
     edge->target->imported = true;
+    if (p->pending_tail)
+      p->pending_tail->pending_next = edge->target;
+    else
+      p->pending = edge->target;
+    p->pending_tail = edge->target;
+  }
+}
+
+/* Each discovery job owns its module and arena. The caller alone resolves
+   edges and extends the file list after the workers have joined. */
+static void discover(const Project *p, Module *m) {
+  Arena *a = &m->arena;
+  if (!m->source && !(m->source = read_all(a, m->path, &m->size)))
+    return;
+  Edge **tail = &m->edges;
+  tmt_an_result_t res;
+  tmt_an_result_init(&res);
+  if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
+    m->unresolved = true;
+  m->is_module = (res.module_flags & TMT_AN_MOD_HAS_ESM) != 0;
+  for (uint32_t k = 0; k < res.buf.count; k++) {
+    uint32_t *r = res.buf.data + k * TMT_AN_RECORD_WORDS;
+    unsigned kind = r[0] & 255;
+    if (kind != TMT_AN_REC_IMPORT && kind != TMT_AN_REC_REEXPORT && kind != TMT_AN_REC_DYNAMIC_IMPORT)
+      continue;
+    /* Lint visits roots only. A re-export creates no local binding, and
+       the debugger rule never needs dependency types. */
+    if (p->lint && !p->floating)
+      continue;
+    if (r[3] >= r[4] || r[4] > m->size) {
+      m->unresolved = true;
+      continue;
+    }
+    Edge *edge = NEW(a, Edge);
+    edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
+    *tail = edge;
+    tail = &edge->next;
+    edge->reexport = kind == TMT_AN_REC_REEXPORT;
+  }
+  tmt_an_result_free(&res);
+}
+
+typedef struct {
+  Project *project;
+  atomic_size_t next;
+  Phase phase;
+} Pool;
+static void *worker(void *data) {
+  Pool *pool = data;
+  Project *p = pool->project;
+  Arena scratch = {0};
+  for (;;) {
+    size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
+    if (i >= p->count)
+      break;
+    Module *m = p->files[i];
+    if (pool->phase == DISCOVER)
+      discover(p, m);
+    else if (pool->phase == PARSE)
+      parse(m, p->lint);
+    else if (!p->lint || m->root)
+      check_module(p, m, &scratch);
+    release(&scratch);
+  }
+  return NULL;
+}
+void run_phase(Project *p, Phase phase) {
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
+  if (n > p->count)
+    n = p->count;
+  Pool pool = {.project = p, .phase = phase};
+  atomic_init(&pool.next, 0);
+  pthread_t threads[8];
+  size_t count = 0;
+  /* The recursive parser can exceed Darwin's default worker stack on
+     nested type expressions, particularly under ASan. Fall back to the
+     caller if an equivalent stack cannot be reserved. */
+  pthread_attr_t attr;
+  if (n > 1 && !pthread_attr_init(&attr)) {
+    if (!pthread_attr_setstacksize(&attr, 8 * 1024 * 1024))
+      while (count + 1 < n && !pthread_create(&threads[count], &attr, worker, &pool))
+        count++;
+    pthread_attr_destroy(&attr);
+  }
+  worker(&pool);
+  while (count)
+    pthread_join(threads[--count], NULL);
 }
 
 bool load_project(Project *p, const char *path) {
@@ -522,52 +673,39 @@ bool load_project(Project *p, const char *path) {
   if (!p->count)
     return false;
   qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
+  run_phase(p, DISCOVER);
   size_t i = 0;
   for (;;) {
     if (i == p->count) {
       /* Only an imported barrel needs its forwarding edges for typed lint. */
-      Module *barrel = NULL;
-      for (size_t j = 0; p->floating && j < p->count; j++)
-        if (p->files[j]->imported && !p->files[j]->expanded) {
-          barrel = p->files[j];
-          break;
-        }
+      Module *barrel = p->pending;
       if (!barrel)
         break;
-      barrel->expanded = true;
+      p->pending = barrel->pending_next;
+      if (!p->pending)
+        p->pending_tail = NULL;
       for (Edge *edge = barrel->edges; edge; edge = edge->next)
         if (edge->reexport)
           resolve_edge(p, &c, barrel, edge);
       continue;
     }
     Module *m = p->files[i++];
-    tmt_an_result_t res;
-    tmt_an_result_init(&res);
-    if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
-      m->unresolved = true;
-    m->is_module = (res.module_flags & TMT_AN_MOD_HAS_ESM) != 0;
-    for (uint32_t k = 0; k < res.buf.count; k++) {
-      uint32_t *r = res.buf.data + k * TMT_AN_RECORD_WORDS;
-      unsigned kind = r[0] & 255;
-      if (kind != TMT_AN_REC_IMPORT && kind != TMT_AN_REC_REEXPORT && kind != TMT_AN_REC_DYNAMIC_IMPORT)
-        continue;
-      /* Lint visits roots only. A re-export creates no local binding, and
-         the debugger rule never needs dependency types. */
-      if (p->lint && !p->floating)
-        continue;
-      if (r[3] >= r[4] || r[4] > m->size) {
-        m->unresolved = true;
-        continue;
-      }
-      Edge *edge = NEW(a, Edge);
-      edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
-      edge->next = m->edges;
-      m->edges = edge;
-      edge->reexport = kind == TMT_AN_REC_REEXPORT;
+    if (!m->root)
+      discover(p, m);
+    if (!m->source)
+      return false;
+    /* Resolve direct dependencies in source order, then publish the
+       previous reverse order used by member and re-export lookups. */
+    Edge *edges = m->edges;
+    m->edges = NULL;
+    while (edges) {
+      Edge *edge = edges;
+      edges = edges->next;
       if (!p->lint || !edge->reexport)
         resolve_edge(p, &c, m, edge);
+      edge->next = m->edges;
+      m->edges = edge;
     }
-    tmt_an_result_free(&res);
   }
   if (!p->lint) {
     qsort(p->files, p->count, sizeof(Module *), compare);

@@ -30,5 +30,28 @@ int main(void) {
     release(&scratch);
     release(&file.arena);
   }
+  Module jsx = {.tsx = true, .source = "const ui = <><x a={first}>😀{second}</x></>;\nnext;"};
+  jsx.size = strlen(jsx.source);
+  parse(&jsx, true);
+  assert(!jsx.syntax_error && !jsx.unsupported);
+  Token *node = jsx.tokens->next->next->next;
+  assert(node->kind == JSX && node->parts && node->parts->next);
+  assert(eq(node->parts->child->text, "first"));
+  assert(eq(node->parts->next->child->text, "second"));
+  assert(node->parts->next->child->column == 30);
+  assert(!node->parts->next->next && node->next->next->line == 2);
+  release(&jsx.arena);
+  Module mismatch = {.tsx = true, .source = "const ui = <outer><x /></other>;"};
+  mismatch.size = strlen(mismatch.source);
+  parse(&mismatch, true);
+  assert(mismatch.syntax_error);
+  release(&mismatch.arena);
+  char *boundary[] = {"const ui = <tag></tag>", "const ui = <tag></tag", "const ui = <tag></ta"};
+  for (int i = 0; i < 3; i++) {
+    Module file = {.tsx = true, .source = boundary[i], .size = strlen(boundary[i])};
+    parse(&file, true);
+    assert(file.syntax_error == (i != 0));
+    release(&file.arena);
+  }
   puts("core ok");
 }

@@ -7,9 +7,33 @@ typedef struct {
 } Projection;
 
 static Token *type_declaration(Module *owner, Token *name) {
-  for (Token *t = owner->tokens; more(t, NULL); t = t->next)
-    if ((is(t, "interface") || is(t, "type") || is(t, "class")) && is(t->next, name->text))
+  Token *found = NULL;
+  for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+    if (!is(t->next, name->text))
+      continue;
+    if (is(t, "class"))
       return t;
+    if (is(t, "interface") || is(t, "type"))
+      found = t;
+  }
+  return found;
+}
+
+static Module *namespace_module(Module *owner, Token *name, bool type) {
+  for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "import"))
+      continue;
+    Token *star = type && is(t->next, "type") ? t->next->next : t->next;
+    if (!is(star, "*") || !is(star->next, "as") || !is(star->next->next, name->text))
+      continue;
+    Token *path = star->next->next->next->next;
+    for (Edge *e = owner->edges; e; e = e->next) {
+      size_t n = strlen(e->spec);
+      if (e->target && !e->target->syntax_error && path->kind == STRING &&
+          strlen(path->text) == n + 2 && !strncmp(path->text + 1, e->spec, n))
+        return e->target;
+    }
+  }
   return NULL;
 }
 
@@ -40,10 +64,103 @@ static Type projection(Context *c, Module *owner, Token *decl) {
     Projection *p = NEW(c->scratch, Projection);
     *p = (Projection){owner, decl, c->env};
     c->ir->projections[id] = p;
-    if (is(decl, "class") && class_body(owner, decl->next))
+    /* A closed interface cannot acquire a then signature from its type
+       arguments. Reject inherited, merged and computed declarations. */
+    bool plain = false;
+    if (is(decl, "interface")) {
+      Token *body = type_delimiter(decl->next, NULL, "{");
+      plain = is(body, "{") && type_delimiter(decl->next, body, "extends") == body;
+      for (Token *m = owner->tokens; plain && more(m, NULL); m = m->next)
+        if (m != decl && is(m, "interface") && is(m->next, decl->next->text))
+          plain = false;
+      for (Token *m = body->child; plain && more(m, NULL); m = m->next)
+        if (is(m, "then") || m->kind == STRING || (is(m, "[") && more(m->child, NULL)))
+          plain = false;
+    }
+    if (plain || (is(decl, "class") && class_body(owner, decl->next)))
       c->ir->promise_flags[id] = COMPUTED;
   }
   return id;
+}
+
+/* Lint needs the apparent receiver of a conditional. When every non-never
+   leaf constructs the same generic class, keep only invariant arguments.
+   Different or unresolved arguments remain opaque to member lookup. */
+static Type common_class(Context *c, Token *start, Token *end, unsigned depth) {
+  if (depth >= 16 || ++c->ir->visits > 8192)
+    return BAD;
+  Token *question = type_delimiter(start, end, "?");
+  if (!more(question, end)) {
+    if (is(start, "never") && !more(start->next, end))
+      return NEVER;
+    if (!is(start->next, "<") || !more(start->next, end))
+      return BAD;
+    Token *close = type_delimiter(start->next->next, end, ">");
+    if (!is(close, ">") || more(close->next, end))
+      return BAD;
+    Module *owner = type_owner(c->origin, start);
+    if (!owner || !is(type_declaration(owner, start), "class"))
+      return BAD;
+    return annotation(c, start, end);
+  }
+  Token *extends = type_delimiter(start, question, "extends");
+  if (!more(extends, question))
+    return BAD;
+  unsigned level = 0;
+  Token *colon = question->next;
+  for (; more(colon, end); colon = colon->next) {
+    if (is(colon, "<")) {
+      colon = type_delimiter(colon->next, end, ">");
+      if (!more(colon, end))
+        return BAD;
+    } else if (is(colon, "?"))
+      level++;
+    else if (is(colon, ":")) {
+      if (!level)
+        break;
+      level--;
+    }
+  }
+  if (!more(colon, end))
+    return BAD;
+  Type a = common_class(c, question->next, colon, depth + 1);
+  Type b = common_class(c, colon->next, end, depth + 1);
+  if (!a || !b)
+    return BAD;
+  if (a == NEVER || b == NEVER)
+    return a == NEVER ? b : a;
+  IR *ir = c->ir;
+  Projection *x = ir->projections[a], *y = ir->projections[b];
+  if (!x || !y || x->decl != y->decl)
+    return BAD;
+  Context local = *c;
+  local.env = local.scope = NULL;
+  local.origin = x->owner;
+  Token *params = x->decl->next->next;
+  if (!is(params, "<"))
+    return BAD;
+  Token *stop = type_delimiter(params->next, NULL, ">");
+  for (Token *p = params->next; more(p, stop);) {
+    while (is(p, "out") || is(p, "in"))
+      p = p->next;
+    Context left = local, right = local;
+    left.env = x->env;
+    right.env = y->env;
+    Binding *l = lookup(&left, p->text, true), *r = lookup(&right, p->text, true);
+    Type chosen = BAD;
+    if (l && r && l->type && r->type) {
+      Projection *lp = ir->projections[l->type], *rp = ir->projections[r->type];
+      if (l->type == r->type || (lp && rp && lp->decl == rp->decl && is(lp->decl, "class") &&
+                                !is(lp->decl->next->next, "<")))
+        chosen = l->type;
+    }
+    if (!chosen)
+      chosen = make(c, PULSEC_TK_NOMINAL, "unresolved argument", OPAQUE, PULSEC_INVALID_ID, 0);
+    bind(&local, p, chosen, true, false);
+    Token *comma = type_delimiter(p, stop, ",");
+    p = comma == stop ? stop : comma->next;
+  }
+  return projection(&local, local.origin, x->decl);
 }
 
 static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
@@ -53,7 +170,14 @@ static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
   Token *decl = owner ? type_declaration(owner, name) : NULL;
   if (!decl)
     return BAD;
+  Expansion expansion = {decl, c->expanding};
+  if (is(decl, "type")) {
+    for (Expansion *e = c->expanding; e; e = e->parent)
+      if (e->decl == decl)
+        return make(c, PULSEC_TK_NOMINAL, "recursive", OPAQUE, PULSEC_INVALID_ID, 0);
+  }
   Context local = *c;
+  local.expanding = &expansion;
   local.depth++;
   if (owner != c->origin)
     local.env = NULL;
@@ -68,6 +192,8 @@ static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
       Token *comma = type_delimiter(param, stop, ",");
       Token *arg_end = type_delimiter(arg, end, ",");
       Type value = more(arg, end) ? annotation(c, arg, arg_end) : BAD;
+      while (is(param, "in") || is(param, "out") || is(param, "const"))
+        param = param->next;
       bind(&local, param, value, true, false);
       arg = is(arg_end, ",") ? arg_end->next : end;
       param = is(comma, ",") ? comma->next : stop;
@@ -93,8 +219,29 @@ static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
           is(branch->next->next->next, ",") && is(type_delimiter(branch->next->next, stop, ">")->next, ":"))
         return OBJECT;
     }
-    if (is(rhs, name->text) || more(find(rhs, stop, "extends"), stop))
+    if (is(rhs, name->text))
       return BAD;
+    if (more(type_delimiter(rhs, stop, "extends"), stop)) {
+      /* A declared class is always assignable to itself. Match the
+         declaration, not the spelling of a potentially shadowed name. */
+      if (input && is(rhs->next, "extends") && c->ir->projections[input->type]) {
+        Projection *value = c->ir->projections[input->type];
+        Token *question = type_delimiter(rhs->next->next, stop, "?");
+        if (is(question, "?") && is(question->next, rhs->text) && is(question->next->next, ":") &&
+            is(value->decl, "class") && !is(value->decl->next->next, "<")) {
+          for (Token *arm = rhs->next->next; more(arm, question); arm = arm->next->next) {
+            if (arm->kind != WORD || !(arm->next == question || is(arm->next, "|")))
+              break;
+            Module *candidate = type_owner(owner, arm);
+            if (candidate == value->owner && type_declaration(candidate, arm) == value->decl)
+              return input->type;
+            if (arm->next == question)
+              break;
+          }
+        }
+      }
+      return common_class(&local, rhs, stop, 0);
+    }
     return annotation(&local, rhs, stop);
   }
   return projection(&local, owner, decl);
@@ -106,7 +253,8 @@ static Token *field_end(Token *type) {
     if (is(t, ";") || is(t, ","))
       return t;
     if (prev && t->line > prev->line && t->kind == WORD &&
-        (is(t->next, ":") || is(t->next, "(") || is(t->next, "?") || is(t->next, "<") || is(t, "readonly")))
+        (is(t->next, ":") || is(t->next, "(") || is(t->next, "?") || is(t->next, "<") || is(t, "readonly") ||
+         is(t, "get") || is(t, "async") || is(t, "protected") || is(t, "private")))
       return t;
     if (is(t, "<")) {
       t = type_delimiter(t->next, NULL, ">");
@@ -177,7 +325,7 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
   Token *body = is(decl, "{") ? decl : type_delimiter(decl->next->next, NULL, "{");
   if (!is(body, "{"))
     return BAD;
-  for (Token *t = body->child; more(t, NULL); t = t->next) {
+  for (Token *prev = NULL, *t = body->child; more(t, NULL); prev = t, t = t->next) {
     if (is(t, "constructor") && is(t->next, "(")) {
       for (Token *f = t->next->child; more(f, NULL); f = f->next) {
         if ((is(f, "readonly") || is(f, "public") || is(f, "protected")) &&
@@ -189,6 +337,8 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
     }
     if (!is(t, key->text))
       continue;
+    if (is(key, "[") && (p->owner != c->origin || !is(t->child, key->child->text) || more(t->child->next, NULL)))
+      continue;
     Token *type = is(t->next, "?") ? t->next->next : t->next;
     if (is(type, "(") || is(type, "<")) {
       Token *params = is(type, "<") ? type_delimiter(type->next, NULL, ">")->next : type;
@@ -196,18 +346,47 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
         Token *ret = params->next->next;
         Token *stop = field_end(ret);
         Token *code = find(ret, stop, "{");
-        return callable(c, annotation(&local, ret, code), NULL, 0);
+        Type result = annotation(&local, ret, code);
+        if (is(prev, "get"))
+          return result;
+        Type fn = callable(c, result, NULL, 0);
+        if (fn && is(type, "<") && ir->kinds[result] == PULSEC_TK_NOMINAL && (ir->a[result] == PROMISE || ir->a[result] == ASYNC_ITERATOR))
+          ir->owner[fn] = p->owner;
+        return fn;
       }
-      return lint_signature(&local, type, false);
+      return lint_signature(&local, type, is(prev, "async"));
+    }
+    if (is(type, "=") && is(decl, "class") && is(type->next, "(") && is(type->next->next, ":")) {
+      Token *result = type->next->next->next;
+      Token *arrow = type_delimiter(result, field_end(result), "=>");
+      if (is(arrow, "=>"))
+        return callable(c, annotation(&local, result, arrow), NULL, 0);
+    }
+    if (is(type, "=") && is(decl, "class") && is(type->next, "new")) {
+      Token *init = type->next, *args = init->next->next;
+      if (is(args, "<"))
+        args = type_delimiter(args->next, NULL, ">")->next;
+      if (is(args, "(") && (is(args->next, ";") || !more(args->next, NULL) || args->next->line > args->line))
+        return expression(&local, init, args->next);
     }
     if (is(type, ":")) {
       Token *start = type->next, *stop = field_end(start);
       return annotation(&local, start, type_delimiter(start, stop, "="));
     }
   }
+  if (is(decl, "class"))
+    body = type_delimiter(decl->next, body, "implements");
   Token *base = type_delimiter(decl->next, body, "extends");
-  if (more(base, body))
-    return projected_member(&local, resolve_type(&local, base->next, NULL, NULL), key, depth + 1);
+  while (more(base, body)) {
+    Token *comma = type_delimiter(base->next, body, ",");
+    Type parent = annotation(&local, base->next, comma);
+    if (ir->kinds[parent] == PULSEC_TK_ARRAY && (is(key, "push") || is(key, "unshift")))
+      return callable(c, NUMBER_TYPE, NULL, 0);
+    Type member = projected_member(&local, parent, key, depth + 1);
+    if (member)
+      return member;
+    base = comma;
+  }
   return BAD;
 }
 
@@ -269,8 +448,10 @@ static Type tuple_slot(Context *c, Type type, unsigned index, unsigned depth) {
     Type b = tuple_slot(c, ir->elements[ir->a[type] + 1], index, depth + 1);
     return pair(c, a, b, false);
   }
-  if (ir->kinds[type] != PULSEC_TK_TUPLE || index >= ir->b[type])
+  if (ir->kinds[type] != PULSEC_TK_TUPLE)
     return BAD;
+  if (index >= ir->b[type])
+    return UNDEFINED;
   return ir->elements[ir->a[type] + index];
 }
 

@@ -1,32 +1,7 @@
 #include "check.h"
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
-typedef struct {
-  Project *project;
-  atomic_size_t next;
-  bool parsing;
-} Pool;
-static void *worker(void *data) {
-  Pool *pool = data;
-  Project *p = pool->project;
-  Arena scratch = {0};
-  for (;;) {
-    size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
-    if (i >= p->count)
-      break;
-    Module *m = p->files[i];
-    if (pool->parsing)
-      parse(m, p->lint);
-    else if (!p->lint || m->root)
-      check_module(p, m, &scratch);
-    release(&scratch);
-  }
-  return NULL;
-}
 /* Global declarations in scripts share a scope across files. Detect
    overlaps before checking bodies, including type/value collisions. */
 static void script_conflicts(Project *p) {
@@ -62,32 +37,11 @@ static void script_conflicts(Project *p) {
   }
 }
 void run(Project *p) {
-  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-  size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
-  if (n > p->count)
-    n = p->count;
   /* Publish immutable token trees before following import edges. */
-  for (int phase = 0; phase < 2; phase++) {
-    Pool pool = {.project = p, .parsing = phase == 0};
-    atomic_init(&pool.next, 0);
-    pthread_t threads[8];
-    size_t count = 0;
-    /* The recursive parser can exceed Darwin's default worker stack on
-       nested type expressions, particularly under ASan. Fall back to the
-       caller if an equivalent stack cannot be reserved. */
-    pthread_attr_t attr;
-    if (n > 1 && !pthread_attr_init(&attr)) {
-      if (!pthread_attr_setstacksize(&attr, 8 * 1024 * 1024))
-        while (count + 1 < n && !pthread_create(&threads[count], &attr, worker, &pool))
-          count++;
-      pthread_attr_destroy(&attr);
-    }
-    worker(&pool);
-    while (count)
-      pthread_join(threads[--count], NULL);
-    if (phase == 0 && !p->lint)
-      script_conflicts(p);
-  }
+  run_phase(p, PARSE);
+  if (!p->lint)
+    script_conflicts(p);
+  run_phase(p, CHECK);
 }
 static void quoted(const char *s) {
   putchar('"');

@@ -170,6 +170,81 @@ static bool returns_argument(Token *t, Token *arg) {
   return true;
 }
 
+static bool mentions(Token *t, Token *end, Token *name) {
+  for (; more(t, end); t = t->next)
+    if (is(t, name->text) || (t->child && mentions(t->child, NULL, name)))
+      return true;
+  return false;
+}
+
+static Type identity_signature(Context *c, Token *params, Token *generic) {
+  Type args[32];
+  unsigned count = 0;
+  bool matched = false;
+  for (Token *p = params->child; more(p, NULL);) {
+    Token *comma = type_delimiter(p, NULL, ",");
+    if (count == 32 || is(p, "..."))
+      return BAD;
+    if (is(p->next, ":") && is(p->next->next, generic->text) && p->next->next->next == comma) {
+      if (matched || is(p, "this"))
+        return BAD;
+      matched = true;
+      args[count++] = PARAM;
+    } else if (mentions(p->next, comma, generic))
+      return BAD;
+    else if (!is(p, "this"))
+      args[count++] = UNKNOWN;
+    p = comma->next;
+  }
+  return matched ? callable(c, PARAM, args, count) : BAD;
+}
+
+static Type signature_result(Context *c, Token *first, Token *end) {
+  if (c->project->lint && first->kind == WORD && more(first->next, end)) {
+    if (is(first, "asserts") && first->next->kind == WORD &&
+        (first->next->next == end || is(first->next->next, "is")))
+      return VOID;
+    if (is(first->next, "is"))
+      return BOOLEAN;
+  }
+  return annotation(c, first, end);
+}
+
+/* Preserve a predicate independently of the ordinary call result. Only
+   refine a direct, single-variable argument in the corresponding scope. */
+static void remember_predicate(Context *c, Type fn, Token *params, Token *first, Token *end) {
+  bool assertion = is(first, "asserts");
+  Token *subject = assertion ? first->next : first;
+  if (!is(subject, params->child->text) || !is(subject->next, "is") || !more(subject->next->next, end))
+    return;
+  Type target = annotation(c, subject->next->next, end);
+  c->ir->narrowed[fn] = target ? target : make(c, PULSEC_TK_NOMINAL, "predicate", OPAQUE, PULSEC_INVALID_ID, 0);
+  c->ir->assertion[fn] = assertion;
+}
+
+static void apply_predicate(Context *c, Token *call, Token *end, bool assertion) {
+  if (!more(call, end) || !is(call->next, "(") || more(call->next->next, end))
+    return;
+  Binding *fn = lookup(c, call->text, false);
+  if (!fn || !c->ir->narrowed[fn->type] || c->ir->assertion[fn->type] != assertion)
+    return;
+  Token *arg = call->next->child;
+  if (arg->kind != WORD || more(arg->next, NULL))
+    return;
+  Binding *original = lookup(c, arg->text, false);
+  if (!original)
+    return;
+  Type target = c->ir->narrowed[fn->type];
+  if (target == UNKNOWN || target == ANY || (target == OBJECT && thenable(c->ir, original->type, 0)))
+    return;
+  Binding *local = NEW(c->scratch, Binding);
+  *local = *original;
+  local->type = target;
+  local->refinement = true;
+  local->next = c->env;
+  c->env = local;
+}
+
 static Type lint_signature(Context *c, Token *params, bool async) {
   Token *generic = is(params, "<") && is(params->next->next, ">") ? params->next : NULL;
   if (is(params, "<"))
@@ -179,7 +254,7 @@ static Type lint_signature(Context *c, Token *params, bool async) {
   Token *end = signature_end(params->next, NULL);
   Type ret = BAD;
   if (is(params->next, ":"))
-    ret = annotation(c, params->next->next, end);
+    ret = signature_result(c, params->next->next, end);
   else if (is(end, "{") && bare_returns(end->child))
     ret = VOID;
   else if (is(end, "{") && is(params->child->next, ":") && returns_argument(end->child, params->child)) {
@@ -188,12 +263,12 @@ static Type lint_signature(Context *c, Token *params, bool async) {
   }
   if (async && !thenable(c->ir, ret, 0))
     ret = container(c, PROMISE, ret ? ret : UNKNOWN);
-  if (generic && !ret && is(params->next, ":") && is(params->next->next, generic->text) &&
-      params->next->next->next == end && is(params->child->next, ":") && is(params->child->next->next, generic->text)) {
-    Type argument = PARAM;
-    return callable(c, PARAM, &argument, 1);
-  }
+  if (!async && generic && (!ret || ret == PARAM) && is(params->next, ":") &&
+      is(params->next->next, generic->text) && params->next->next->next == end)
+    return identity_signature(c, params, generic);
   Type fn = callable(c, ret, NULL, 0);
+  if (fn && !async && is(params->next, ":"))
+    remember_predicate(c, fn, params, params->next->next, end);
   if (generic && fn) {
     c->ir->generic[fn] = generic;
     c->ir->owner[fn] = c->origin;
@@ -201,39 +276,86 @@ static Type lint_signature(Context *c, Token *params, bool async) {
   return fn;
 }
 
-static bool direct_export(Module *m, Token *name) {
-  for (Token *t = m->tokens; more(t, NULL); t = t->next) {
-    if (!is(t, "export"))
-      continue;
-    Token *n = t->next;
-    if (is(n, "declare"))
-      n = n->next;
-    if (is(n, "async"))
-      n = n->next;
-    if (is(n->next, name->text))
+/* Follow only actual star exports. Bound cycles and reject ambiguity
+   across the entire graph, including conflicts below intermediate barrels. */
+static bool star_search(Module *module, Token *name, Module **stack, unsigned depth,
+                        unsigned *budget, Module **result) {
+  if (!module || module->syntax_error || depth == 32 || !*budget)
+    return false;
+  for (unsigned i = 0; i < depth; i++)
+    if (stack[i] == module)
       return true;
+  (*budget)--;
+  stack[depth] = module;
+  for (Export *entry = module->exports; entry; entry = entry->next) {
+    if (eq(entry->name, name->text)) {
+      if (*result && *result != module)
+        return false;
+      *result = module;
+      return true;
+    }
   }
-  return false;
+  for (Export *star = module->stars; star; star = star->next)
+    if (!star_search(star->target, name, stack, depth + 1, budget, result))
+      return false;
+  return true;
 }
 
 static Module *star_source(Module *module, Token *name) {
-  Module *result = NULL;
-  if (direct_export(module, name))
-    return module;
-  for (Edge *e = module->edges; e; e = e->next) {
-    if (!e->reexport || !e->target || e->target->syntax_error || !direct_export(e->target, name))
-      continue;
-    for (Token *t = module->tokens; more(t, NULL); t = t->next) {
-      if (!is(t, "export") || !is(t->next, "*") || !is(t->next->next, "from"))
-        continue;
-      Token *path = t->next->next->next;
-      size_t n = strlen(e->spec);
-      if (path->kind != STRING || strlen(path->text) != n + 2 || strncmp(path->text + 1, e->spec, n))
-        continue;
-      if (result && result != e->target)
-        return NULL;
-      result = e->target;
-    }
+  Module *stack[32], *result = NULL;
+  unsigned budget = 512;
+  return star_search(module, name, stack, 0, &budget, &result) ? result : NULL;
+}
+
+static Type awaited(Context *c, Type value, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 48 || ++ir->visits > 8192)
+    return BAD;
+  if (ir->kinds[value] == PULSEC_TK_UNION) {
+    Type left = awaited(c, ir->elements[ir->a[value]], depth + 1);
+    Type right = awaited(c, ir->elements[ir->a[value] + 1], depth + 1);
+    return pair(c, left, right, false);
   }
-  return result;
+  if (ir->kinds[value] == PULSEC_TK_NOMINAL && ir->a[value] == PROMISE)
+    return awaited(c, (Type)ir->masks[value], depth + 1);
+  return thenable(ir, value, 0) ? BAD : value;
+}
+
+/* Infer a callback's parameter types in the declaring module. A local
+   shadow or an overload without a unique declaration has no such hint. */
+static Type contextual_callback(Context *c, Token *start, Token *args) {
+  if (start->kind != WORD || !is(args->child, "(") || !is(args->child->next, "=>"))
+    return BAD;
+  Token *actual = start->next;
+  if (is(actual, "<"))
+    actual = type_delimiter(actual->next, args, ">")->next;
+  if (actual != args)
+    return BAD;
+  Binding *b = lookup(c, start->text, false);
+  if (!b || !b->declaration || !b->module)
+    return BAD;
+  Token *params = b->declaration->next;
+  if (is(params, "<"))
+    params = type_delimiter(params->next, NULL, ">")->next;
+  if (!is(params, "(") || !is(params->child->next, ":"))
+    return BAD;
+  Token *type = params->child->next->next;
+  if (!is(type, "(") || !is(type->next, "=>"))
+    return BAD;
+  Context local = *c;
+  local.env = local.scope = NULL;
+  local.origin = b->module;
+  return annotation(&local, type, type_delimiter(type, NULL, ","));
+}
+
+static void bind_contextual(Context *c, Token *params, Type callback) {
+  IR *ir = c->ir;
+  if (!returns(ir, callback))
+    return;
+  unsigned i = 0;
+  for (Token *arg = params->child; more(arg, NULL) && i < ir->b[callback]; arg = find(arg, NULL, ",")->next) {
+    if (arg->kind == WORD && (!more(arg->next, NULL) || is(arg->next, ",")))
+      bind(c, arg, ir->elements[ir->a[callback] + i], false, false);
+    i++;
+  }
 }

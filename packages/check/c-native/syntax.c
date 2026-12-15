@@ -11,6 +11,8 @@ struct Name {
 };
 typedef struct {
   Module *m;
+  Arena *scratch;
+  char *view;
   TmtPulseMemory_tape tape;
   unsigned pos, line, column;
   Name *names[512];
@@ -51,6 +53,57 @@ static void advance(Lexer *l, unsigned end) {
     l->pos += (unsigned)n;
   }
 }
+/* A property escape is a single regex atom. Validate the property name
+   before retrying the compiler recognizer on a same-length literal view. */
+static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
+  static const char *const properties[] = {
+    "L", "Lu", "Ll", "Emoji", "Emoji_Presentation", "Emoji_Modifier", "Emoji_Modifier_Base",
+    "Extended_Pictographic", NULL
+  };
+  const char *s = l->m->source;
+  TmtPulseParser_cursor failed = {0};
+  bool changed = false, in_class = false;
+  if (!l->view) {
+    l->view = alloc_zero(l->scratch, l->m->size + 1);
+    memcpy(l->view, s, l->m->size);
+  }
+  unsigned i = at;
+  for (; i < l->m->size && s[i] != '\n' && s[i] != '\r'; i++) {
+    if (s[i] == '/' && !in_class)
+      break;
+    if (s[i] == '[')
+      in_class = true;
+    if (s[i] == ']')
+      in_class = false;
+    if (s[i] != '\\')
+      continue;
+    unsigned start = i++;
+    if ((s[i] != 'p' && s[i] != 'P') || s[i + 1] != '{')
+      continue;
+    unsigned name = i + 2;
+    i = name;
+    while (isalnum((unsigned char)s[i]) || s[i] == '_')
+      i++;
+    if (s[i] != '}' || (in_class && (s[start - 1] == '-' || s[i + 1] == '-')))
+      return failed;
+    unsigned p = 0;
+    while (properties[p] && (strlen(properties[p]) != i - name || strncmp(properties[p], s + name, i - name)))
+      p++;
+    if (!properties[p])
+      return failed;
+    memset(l->view + start, 'x', i - start + 1);
+    changed = true;
+  }
+  if (!changed || i >= l->m->size || s[i] != '/')
+    return failed;
+  TmtPulseMemory_tape tape = l->tape;
+  tape.source = (uint8_t *)l->view;
+  TmtPulseParser_cursor result = TmtPulseParser_regex_end(tape, at);
+  if (!result.ok || result.at <= i || result.at > l->m->size || !memchr(s + i, 'u', result.at - i))
+    return failed;
+  return result;
+}
+
 static bool regex_position(Token *prev) {
   if (!prev)
     return true;
@@ -58,6 +111,86 @@ static bool regex_position(Token *prev) {
   return eq(s, "return") || eq(s, "throw") || eq(s, "case") ||
          (prev->kind == SYMBOL && !prev->child && !eq(s, "++") && !eq(s, "--"));
 }
+static Token *tree(Lexer *l, char close, unsigned depth);
+
+/* Keep JSX text out of the JS lexer. The compiler still validates the full
+   source. Embedded expressions are ordinary token trees in source order. */
+static bool jsx_start(Lexer *l, Token *prev) {
+  if (!l->m->tsx || (!regex_position(prev) && !(prev && eq(prev->text, "yield"))))
+    return false;
+  const char *s = l->m->source;
+  unsigned at = l->pos + 1;
+  if (s[at] == '>')
+    return true;
+  unsigned name = TmtPulseParser_jsx_name_end(l->tape, at, l->tape.size);
+  if (name <= at || name >= l->m->size)
+    return false;
+  while (isspace((unsigned char)s[name]))
+    name++;
+  /* In TSX, generic arrows require a comma, constraint or default. */
+  return s[name] != ',' && s[name] != '=' &&
+         (strncmp(s + name, "extends", 7) || !isspace((unsigned char)s[name + 7]));
+}
+
+static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
+  Module *m = l->m;
+  const char *s = m->source;
+  if (depth > 128)
+    return false;
+  unsigned name = l->pos + 1, at = name;
+  while (isalnum((unsigned char)s[at]) || (s[at] && strchr("_.:$-", s[at])))
+    at++;
+  unsigned len = at - name;
+  if (!len && s[at] != '>')
+    return false;
+  bool tag = true;
+  while (!m->syntax_error && at < m->size) {
+    char ch = s[at++];
+    if (ch == '{') {
+      Token *part = NEW(&m->arena, Token);
+      **parts = part;
+      *parts = &part->next;
+      part->start = at - 1;
+      advance(l, at);
+      part->child = tree(l, '}', depth + 1);
+      at = l->pos;
+    } else if (tag) {
+      if (ch == '"' || ch == '\'') {
+        while (at < m->size && s[at] != ch)
+          at++;
+        if (at == m->size)
+          return false;
+        at++;
+      } else if (ch == '>') {
+        if (s[at - 2] == '/') {
+          advance(l, at);
+          return true;
+        }
+        tag = false;
+      } else if (ch == '<')
+        return false;
+    } else if (ch == '<') {
+      if (s[at] == '/') {
+        at++;
+        if (at + len >= m->size || memcmp(s + name, s + at, len))
+          return false;
+        at += len;
+        while (isspace((unsigned char)s[at]))
+          at++;
+        if (s[at] != '>')
+          return false;
+        advance(l, at + 1);
+        return true;
+      }
+      advance(l, at - 1);
+      if (!jsx_element(l, parts, depth + 1))
+        return false;
+      at = l->pos;
+    }
+  }
+  return false;
+}
+
 static Token *tree(Lexer *l, char close, unsigned depth) {
   Module *m = l->m;
   Token *head = NULL, **tail = &head, *prev = NULL;
@@ -89,7 +222,18 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     t->kind = SYMBOL;
     *tail = t;
     tail = &t->next;
-    if (isalpha(c) || c == '_' || c == '$' || c >= 128) {
+    if (c == '<' && jsx_start(l, prev)) {
+      Token **parts = &t->parts;
+      if (!jsx_element(l, &parts, depth + 1)) {
+        m->syntax_error = true;
+        break;
+      }
+      t->kind = JSX;
+      t->text = "<jsx>";
+      prev = t;
+      continue;
+    }
+    if (isalpha(c) || (c == '#' && (isalpha((unsigned char)s[at]) || s[at] == '_' || s[at] == '$')) || c == '_' || c == '$' || c >= 128) {
       t->kind = WORD;
       while (isalnum((unsigned char)s[at]) || s[at] == '_' || s[at] == '$' || (unsigned char)s[at] >= 128)
         at++;
@@ -123,6 +267,8 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
         at++;
     } else if (c == '/' && regex_position(prev)) {
       TmtPulseParser_cursor end = TmtPulseParser_regex_end(l->tape, at);
+      if (!end.ok)
+        end = unicode_regex(l, at);
       if (!end.ok || end.at > m->size)
         m->syntax_error = true;
       else {
@@ -214,9 +360,41 @@ static bool lint_view(Token *head, char *view, bool top) {
   return changed;
 }
 
+/* Publish the export index with the token tree. Matching a star against
+   its dependency edge once avoids rescanning the barrel on every lookup.
+   A missing target is retained so the search can reject incomplete paths. */
+static void index_exports(Module *m) {
+  Export **star = &m->stars;
+  for (Token *t = m->tokens; t->kind != END; t = t->next) {
+    if (!eq(t->text, "export"))
+      continue;
+    Token *n = t->next;
+    Export *entry = NEW(&m->arena, Export);
+    if (eq(n->text, "*") && eq(n->next->text, "from")) {
+      const char *path = n->next->next->text;
+      size_t size = strlen(path);
+      for (Edge *edge = m->edges; edge; edge = edge->next)
+        if (edge->reexport && size == strlen(edge->spec) + 2 && !strncmp(path + 1, edge->spec, size - 2)) {
+          entry->target = edge->target;
+          break;
+        }
+      *star = entry;
+      star = &entry->next;
+    } else {
+      if (eq(n->text, "declare"))
+        n = n->next;
+      if (eq(n->text, "async") || eq(n->text, "abstract"))
+        n = n->next;
+      entry->name = n->next->text;
+      entry->next = m->exports;
+      m->exports = entry;
+    }
+  }
+}
+
 void parse(Module *m, bool lint) {
   Arena scratch = {0};
-  Lexer l = {.m = m,
+  Lexer l = {.m = m, .scratch = &scratch,
              .line = 1,
              .column = 1,
              .tape = {.source = (uint8_t *)m->source,
@@ -230,10 +408,13 @@ void parse(Module *m, bool lint) {
     l.pos = TmtPulseParser_source_start(l.tape);
     m->tokens = tree(&l, 0, 0);
     if (!m->syntax_error) {
+      index_exports(m);
+      if (l.view)
+        l.tape.source = (uint8_t *)l.view;
       TmtPulseParser_parser_state state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
       if (lint && state.status != 0) {
         char *view = alloc_zero(&scratch, m->size + 1);
-        memcpy(view, m->source, m->size);
+        memcpy(view, l.tape.source, m->size);
         if (lint_view(m->tokens, view, true)) {
           l.tape.source = (uint8_t *)view;
           l.tape.bindings = alloc_zero(&scratch, 6975 * sizeof(TmtPulseMemory_binding_name));
@@ -299,7 +480,7 @@ Token *signature_end(Token *t, Token *end) {
   Token *prev = t;
   for (t = t->next; t && t != end && t->kind != END && !token_is(t, ";"); prev = t, t = t->next) {
     if (token_is(t, "{") && !token_is(prev, ":") && !token_is(prev, "=>") && !token_is(prev, "&") &&
-        !token_is(prev, "|"))
+        !token_is(prev, "|") && !token_is(prev, "is"))
       return t;
     if (t->line > prev->line && (token_is(t, "export") || token_is(t, "function") || token_is(t, "declare")))
       return t;

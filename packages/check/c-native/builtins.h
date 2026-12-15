@@ -80,6 +80,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     if (!n && (is(key, "toLowerCase") || is(key, "toUpperCase") || is(key, "trim") || is(key, "toString")))
       return STR;
     if (n <= 2 && (n < 2 || v[1] == NUMBER_TYPE)) {
+      if (v[0] == STR && is(key, "split"))
+        return container(c, 0, STR);
       if (v[0] == STR && (is(key, "indexOf") || is(key, "lastIndexOf")))
         return NUMBER_TYPE;
       if (v[0] == STR && (is(key, "includes") || is(key, "startsWith") || is(key, "endsWith")))
@@ -113,4 +115,85 @@ static Type object_builtin(Context *c, Token *name, Token **rest, Token *end) {
   Token *args = call->next;
   *rest = args->next;
   return expression(c, args->child, NULL) ? STR : unmodeled(c);
+}
+
+/* The type of these library methods is independent of argument inference.
+   Check validates the supported overloads separately from typed lint. */
+static Type web_member(Context *c, Type self, Token *key, Token **rest) {
+  Token *args = *rest;
+  bool lint = c->project->lint;
+  if (self == CRYPTO && is(key, "subtle"))
+    return SUBTLE;
+  if (self == CRYPTO_KEY && is(key, "extractable"))
+    return BOOLEAN;
+  if (self == ABORT_CONTROLLER && is(key, "signal"))
+    return ABORT_SIGNAL;
+  if (self == ABORT_SIGNAL && is(key, "aborted"))
+    return BOOLEAN;
+  if (self == RESPONSE || self == REQUEST) {
+    if (is(key, "headers"))
+      return HEADERS;
+    if (is(key, "url"))
+      return STR;
+    if (self == RESPONSE && is(key, "status"))
+      return NUMBER_TYPE;
+    if (self == RESPONSE && is(key, "ok"))
+      return BOOLEAN;
+    if (self == REQUEST && is(key, "signal"))
+      return ABORT_SIGNAL;
+  }
+  if (!is(args, "("))
+    return unmodeled(c);
+  *rest = args->next;
+  Type v[4] = {0};
+  unsigned n = 0;
+  if (!lint && !arguments(c, args, v, &n, 4))
+    return decline(c);
+  if (self == TEXT_ENCODER && is(key, "encode") && (lint || !n || (n == 1 && v[0] == STR)))
+    return BYTES;
+  if (self == TEXT_DECODER && is(key, "decode") &&
+      (lint || !n || (n == 1 && (v[0] == BYTES || v[0] == BUFFER_TYPE))))
+    return STR;
+  if (self == ABORT_CONTROLLER && is(key, "abort") && (lint || n <= 1))
+    return VOID;
+  if (self == ABORT_SIGNAL && is(key, "throwIfAborted") && (lint || !n))
+    return VOID;
+  if (lint && self == ABORT_SIGNAL && (is(key, "addEventListener") || is(key, "removeEventListener")))
+    return VOID;
+  if (self == SUBTLE) {
+    if (is(key, "digest") && (lint || (n == 2 && v[0] == STR && (v[1] == BYTES || v[1] == BUFFER_TYPE))))
+      return container(c, PROMISE, BUFFER_TYPE);
+    if (lint && (is(key, "encrypt") || is(key, "decrypt") || is(key, "sign") || is(key, "deriveBits") ||
+                 is(key, "wrapKey")))
+      return container(c, PROMISE, BUFFER_TYPE);
+    if (lint && (is(key, "deriveKey") || is(key, "importKey") || is(key, "unwrapKey")))
+      return container(c, PROMISE, CRYPTO_KEY);
+    if (lint && is(key, "verify"))
+      return container(c, PROMISE, BOOLEAN);
+    if (lint && (is(key, "exportKey") || is(key, "generateKey")))
+      return container(c, PROMISE, UNKNOWN);
+  }
+  if ((self == RESPONSE || self == REQUEST) && (lint || !n)) {
+    if (is(key, "text") || is(key, "json") || is(key, "arrayBuffer") || is(key, "bytes"))
+      return container(c, PROMISE, is(key, "text") ? STR : is(key, "json") ? ANY :
+                       is(key, "bytes") ? BYTES : BUFFER_TYPE);
+    if (lint && (is(key, "blob") || is(key, "formData")))
+      return container(c, PROMISE, UNKNOWN);
+    if (is(key, "clone"))
+      return self;
+  }
+  if (self == HEADERS) {
+    if ((is(key, "set") || is(key, "append")) && (lint || (n == 2 && v[0] == STR && v[1] == STR)))
+      return VOID;
+    if (is(key, "delete") && (lint || (n == 1 && v[0] == STR)))
+      return VOID;
+    if (lint && is(key, "forEach"))
+      return VOID;
+  }
+  if (lint && (self == READ_CONTROLLER || self == TRANSFORM_CONTROLLER) &&
+      (is(key, "enqueue") || is(key, "error") || is(key, self == READ_CONTROLLER ? "close" : "terminate")))
+    return VOID;
+  if (lint && self == DATA_VIEW && (is(key, "setUint32") || is(key, "setInt32")))
+    return VOID;
+  return unmodeled(c);
 }

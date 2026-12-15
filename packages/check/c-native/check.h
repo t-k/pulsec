@@ -19,7 +19,7 @@ typedef struct Token Token;
 struct Token {
   const char *text;
   unsigned start, line, column;
-  enum { WORD, NUMBER, STRING, TEMPLATE, REGEX, SYMBOL, END } kind;
+  enum { WORD, NUMBER, STRING, TEMPLATE, REGEX, JSX, SYMBOL, END } kind;
   Token *next, *child, *parts;
 };
 typedef struct Module Module;
@@ -37,22 +37,30 @@ struct Report {
   const char *rule, *message;
   Report *next;
 };
+typedef struct Export Export;
+struct Export {
+  const char *name;
+  Module *target;
+  Export *next;
+};
 struct Module {
   const char *path;
   char *source;
   size_t size;
-  bool imported, expanded;
+  bool imported;
   bool root, tsx, is_module, syntax_error, unresolved, unsupported;
   Token *tokens;
   Edge *edges;
+  Export *exports, *stars;
+  Module *hash_next, *pending_next;
   Report *reports;
   Arena arena;
 };
 typedef struct {
   Arena arena;
-  Module **files;
+  Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
-  bool lint, debugger, floating, json, unsupported_config;
+  bool lint, debugger, floating, json, unsupported_config, no_dom;
   int error;
   const char *message;
 } Project;
@@ -60,6 +68,8 @@ typedef struct {
 bool load_project(Project *, const char *);
 void parse(Module *, bool lint);
 void check_module(const Project *, Module *, Arena *);
+typedef enum { DISCOVER, PARSE, CHECK } Phase;
+void run_phase(Project *, Phase);
 void run(Project *);
 int emit(const Project *);
 

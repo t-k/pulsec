@@ -79,11 +79,75 @@ static void destructure(Context *c, Token *pattern, Type source) {
 }
 
 static bool compatible_signature(IR *ir, Type sig, Type impl) {
-  if (!returns(ir, sig) || !returns(ir, impl) || ir->b[sig] != ir->b[impl] || ir->optional[sig] > ir->optional[impl] ||
+  if (ir->rest[impl] || !returns(ir, sig) || !returns(ir, impl) || ir->b[sig] != ir->b[impl] || ir->optional[sig] > ir->optional[impl] ||
       !assignable(ir, returns(ir, sig), returns(ir, impl)))
     return false;
   for (unsigned i = 0; i < ir->b[sig]; i++)
     if (!assignable(ir, ir->elements[ir->a[sig] + i], ir->elements[ir->a[impl] + i]))
       return false;
   return true;
+}
+
+/* Only explicit instance methods with an implicit zero-argument constructor
+   are representable here. Check the implementation before publishing it. */
+static Type class_instance(Context *c, Token *name, bool signature) {
+  Field *methods = NULL;
+  for (Token *key = name->next->child; more(key, NULL);) {
+    Token *params = key->next;
+    if (key->kind != WORD || is(key, "constructor") || key->text[0] == '#' ||
+        !is(params, "(") || !is(params->next, ":")) {
+      return decline(c);
+    }
+    Token *body = signature_end(params->next, NULL);
+    if (!is(body, "{")) {
+      return decline(c);
+    }
+    Type fn = function(c, params, params->next->next, body, false, signature);
+    if (!fn) {
+      return decline(c);
+    }
+    for (Field *prev = methods; prev; prev = prev->next)
+      if (eq(prev->key, key->text)) {
+        return decline(c);
+      }
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){key->text, fn, false, methods};
+    methods = field;
+    key = body->next;
+  }
+  return fields_record(c, methods, name->text);
+}
+
+/* A write points back to its original declaration. Merge only the newest
+   write per visible binding, never a same-named block-local declaration. */
+static Binding *latest_write(Binding *list, Binding *base, Binding *variable) {
+  for (; list && list != base; list = list->next)
+    if (!list->refinement && list->variable == variable)
+      return list;
+  return NULL;
+}
+
+static void join_assignments(Context *c, Binding *left, Binding *right) {
+  Binding *base = c->env;
+  for (unsigned side = 0; side < 2; side++) {
+    Binding *list = side ? right : left;
+    for (Binding *b = list; b && b != base; b = b->next) {
+      Binding *var = b->variable;
+      if (!var || var == b || !var->mutable || latest_write(list, base, var) != b)
+        continue;
+      Binding *previous = lookup(c, b->name, false);
+      if (!previous || previous->variable != var)
+        continue;
+      Binding *other = latest_write(side ? left : right, base, var);
+      if (side && other)
+        continue;
+      Type value = pair(c, b->type, other ? other->type : previous->type, false);
+      Binding *joined = NEW(c->scratch, Binding);
+      *joined = *previous;
+      joined->next = c->env;
+      joined->type = value;
+      joined->refinement = false;
+      c->env = joined;
+    }
+  }
 }
