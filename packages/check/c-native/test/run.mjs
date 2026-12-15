@@ -6284,3 +6284,142 @@ test('open FlatArray projections retain both slot identities', t => {
   project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<U[],D>'))('check', 2)
   project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<T[],E>'))('check', 2)
 })
+test('generic tuple spreads preserve fixed positions on both sides', t => {
+  const src = 'type Add<T extends readonly unknown[]> = [string,...T,boolean]; type Row=Add<readonly [number]>; const s:Row[0]="ok"; const n:Row[1]=1; const b:Row[2]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Row[1]=1', 'Row[1]="bad"'))('check', 1)
+  project(t, src.replace('readonly [number]', 'number'))('check', 2)
+  project(t, src.replace(' extends readonly unknown[]', ''))('check', 2)
+  project(t, src.replace('boolean]', 'Missing]'))('check', 2)
+  project(t, 'type A<T extends string[]> = [...T,number]; type B<T extends string[]> = [number,...T];')('check', 0)
+})
+test('conditional rest captures retain the exact slice of a fixed tuple', t => {
+  const src = 'type Mid<T> = T extends readonly [infer A,...infer R,infer Z] ? R : never; type M=Mid<readonly [string,number,boolean,string]>; const n:M[0]=1; const b:M[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('M[0]=1', 'M[0]="bad"'))('check', 1)
+  project(t, src.replace('? R', '? Missing'))('check', 2)
+  project(t, src.replace(': never', ': Missing'))('check', 2)
+  const tail = 'type Tail<T> = T extends [unknown,...infer R] ? R : string; '
+  project(t, tail+'const n:Tail<[number]>["length"]=0; const s:Tail<[]> ="empty";')('check', 0)
+  project(t, tail+'const s:Tail<[]> =1;')('check', 1)
+  project(t, 'type Init<T> = T extends [...infer R,unknown] ? R : never; const n:Init<[number,string]>[0]=1;')('check', 0)
+})
+test('an explicit dynamic index accepts intersections only with a proven key domain', t => {
+  project(t, 'type Read<K> = any[K & keyof any];')('check', 0)
+  project(t, 'type Read<K> = any[string & K];')('check', 0)
+  project(t, 'type Read<K> = any[K & boolean];')('check', 2)
+  project(t, 'type Read<K> = any[Missing & string];')('check', 2)
+  project(t, 'type Read<K> = unknown[K & string];')('check', 2)
+})
+test('keyof slots satisfy the complete property key constraint', t => {
+  const src = 'type Keys<K extends PropertyKey> = K; type Fields<T> = Keys<keyof T>; const k:Fields<{name:string}> ="name";'
+  project(t, src)('check', 0)
+  project(t, src.replace('PropertyKey', 'string | number'))('check', 2)
+  project(t, src.replace('"name"', '"bad"'))('check', 2)
+})
+test('nested type queries require a declared path through each record', t => {
+  const src = 'declare const config:{db:{port:number}}; const n:typeof config.db.port=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('port=1', 'port="bad"'))('check', 1)
+  project(t, src.replace('db.port', 'missing.port'))('check', 2)
+  project(t, src.replace('db.port', 'db.missing'))('check', 2)
+  project(t, src.replace('db:', 'db?:'))('check', 2)
+})
+test('forward generic arrow signatures retain constraints and body checking', t => {
+  const src = 'function run():number{return id(1);} const id=<T extends number>(x:T):T=>x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('id(1)', 'id("bad")'))('check', 2)
+  project(t, src.replace('=>x', '=>missing'))('check', 2)
+})
+test('array constrained parameters expose a read-only numeric length proof', t => {
+  const src = 'function size<T extends readonly unknown[]>(a:T):number{return a.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace(' extends readonly unknown[]', ''))('check', 2)
+  project(t, src.replace('return', 'a.length=0; return'))('check', 2)
+  project(t, src.replace('a.length', 'a.missing'))('check', 2)
+})
+test('a checked record predicate refines only its unknown argument on the true path', t => {
+  const guard = 'function row(x:unknown):x is {id:number}{return false;} '
+  const src = guard+'function ok(x:unknown,y:unknown):boolean{return row(x) && x.id>0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x.id', 'y.id'))('check', 2)
+  project(t, src.replace('x.id', 'x.bad'))('check', 2)
+  project(t, src.replace('&&', '||'))('check', 2)
+  project(t, src.replace('x is {id:number}', 'boolean'))('check', 2)
+  const choose = guard+'function read(x:unknown):number{return row(x)?x.id:0;}'
+  project(t, choose)('check', 0)
+  project(t, choose.replace('?x.id:0','?0:x.id'))('check', 2)
+})
+test('global object values require unshadowed bindings and known members', t => {
+  const src = 'const ctor:typeof globalThis.DOMException=globalThis.DOMException;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=globalThis.DOMException', '=globalThis.missing'))('check', 2)
+  project(t, src+'const globalThis={};')('check', 2)
+})
+test('segmenter reads check library selection, method arguments and iteration', t => {
+  const src = 'const s:Intl.Segmenter=new Intl.Segmenter(); const parts=s.segment("hi"); for(const part of parts){const text:string=part.segment; const i:number=part.index;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('part.index', 'part.missing'))('check', 2)
+  project(t, src.replace('part.index', 'part.segment'))('check', 1)
+  for (const arg of ['missing', '123', '"ok",missing', ''])
+    project(t, src.replace('"hi"', arg))('check', 2)
+  project(t, src.replace('Segmenter()', 'Segmenter(missing)'))('check', 2)
+  project(t, 'const Intl={};'+src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ESNext',lib:['ES2021'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',lib:['ES2022'],types:[]}})('check', 0)
+})
+test('module services require a checked initializer before use in every reader', t => {
+  const src = 'let s:Intl.Segmenter; export function size(x:string):number{if(!s){s=new Intl.Segmenter();} let n=0; for(const part of s.segment(x)){n++;} return n;}'
+  project(t, src)('check', 0)
+  for (const bad of ['s;', 'function read(){return s;}', 'const leaked=s;'])
+    project(t, src+bad)('check', 2)
+  for (const bad of ['if(s)', 'if(!x)', 'if(false)'])
+    project(t, src.replace('if(!s)',bad))('check', 2)
+  project(t, src.replace('s=new', 's.segment(x); s=new'))('check', 2)
+  project(t, src.replace('new Intl.Segmenter()', 's'))('check', 2)
+  project(t, src.replace('new Intl.Segmenter()', 'new Intl.Segmenter(missing)'))('check', 2)
+  const bytes = 'let enc:TextEncoder; export function size(x:string):number{if(!enc){enc=new TextEncoder();} return enc.encode(x).length;}'
+  project(t, bytes)('check', 0)
+  project(t, bytes.replace('encode(x)', 'encode(1)'))('check', 2)
+  project(t, bytes.replace('x:string', 'x:string,TextEncoder:number'))('check', 2)
+})
+test('deferred conditional arguments must satisfy the constraint in both branches', t => {
+  const src = 'type Check<X extends string> = X; type Cond<T> = T extends number ? "a" : "b"; type P<T> = Check<Cond<T>>; const a:P<number> ="a";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"b"', 'number'))('check', 2)
+  project(t, src.replace('"a" :', 'number :'))('check', 2)
+  project(t, src.replace('="a"', '="b"'))('check', 2)
+})
+test('mapped tuple spreads replay the element transform before appending', t => {
+  const src = 'type ReadValue<X extends {value:unknown}> = X["value"]; type Values<T extends readonly {value:unknown}[]> = {-readonly [K in keyof T]:ReadValue<T[K]>}; type Add<T extends readonly {value:unknown}[]> = [...Values<T>,boolean]; type A=Add<[{value:number}]>; const x:A[0]=1; const b:A[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:A[0]=1', 'x:A[0]="bad"'))('check', 1)
+  project(t, src.replace('ReadValue<T[K]>', 'Missing<T[K]>'))('check', 2)
+  project(t, src.replace('[{value:number}]', '[{other:number}]'))('check', 2)
+})
+test('intersected keys must belong to the exact receiver and survive substitution', t => {
+  const src = 'type Read<T,K> = T[K & keyof T]; type D={id:number;name:string}; const a:Read<D,"id"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('K & keyof T', 'keyof T & K'))('check', 0)
+  project(t, src.replace(' =1;', ' ="bad";'))('check', 1)
+  project(t, src.replace('"id"', '"other"'))('check', 2)
+  project(t, 'type Read<T,K,U> = T[K & keyof U];')('check', 2)
+})
+test('rest inference checks fixed elements, mutability and width limits', t => {
+  const head = 'type Tail<T> = T extends [number,...infer R] ? R : string; '
+  project(t, head+'const a:Tail<[string]> ="no"; const b:Tail<readonly [number]> ="no";')('check', 0)
+  project(t, head+'const a:Tail<[string]> =1;')('check', 1)
+  const add = 'type Add<T extends readonly unknown[]> = [...T,boolean]; '
+  project(t, add+'const b:Add<[]>[0]=true;')('check', 0)
+  const tuple = n => '['+Array(n).fill('number').join(',')+']'
+  project(t, add+'const b:Add<'+tuple(63)+'>[63]=true;')('check', 0)
+  project(t, add+'type TooWide=Add<'+tuple(64)+'>;')('check', 2)
+})
+test('constrained rest inference keeps failed bounds on the false branch', t => {
+  const src = 'type Tail<T> = T extends [number,...infer R extends string[]] ? R : false; const s:Tail<[number,string]>[0]="ok"; const b:Tail<[number,number]> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '123'))('check', 1)
+  for (const items of ['infer R,...infer R', '...infer R,infer R'])
+    project(t, 'type Mixed<T> = T extends ['+items+'] ? R : string;')('check', 2)
+})

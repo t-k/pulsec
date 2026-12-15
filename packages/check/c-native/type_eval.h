@@ -47,6 +47,18 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
       (ir->base_record[value] && assignable(ir, ir->base_record[value], bound)))
     return true;
+  /* Keep a conditional rigid outside this universal bound proof. */
+  if (ir->conditional_arms[value]) {
+    Type arms = ir->conditional_arms[value];
+    if (ir->kinds[arms] != PULSEC_TK_UNION)
+      return satisfies_bound_at(ir, arms, bound, depth + 1);
+    return satisfies_bound_at(ir, ir->elements[ir->a[arms]], bound, depth + 1) &&
+           satisfies_bound_at(ir, ir->elements[ir->a[arms] + 1], bound, depth + 1);
+  }
+  /* An unresolved keyof can contain any of the three property key kinds. */
+  if (tagged(ir, value, KEY_TYPE) && ir->kinds[bound] == PULSEC_TK_UNION &&
+      assignable(ir, STR, bound) && assignable(ir, NUMBER_TYPE, bound) && assignable(ir, SYMBOL_TYPE, bound))
+    return true;
   /* A source slot is a subtype of its upper bound. Keep the destination
      slot intact: two unrelated parameters may have identical constraints. */
   if (ir->kinds[value] == PULSEC_TK_TYPE_PARAM && ir->b[value] < ir->count &&
@@ -781,13 +793,20 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Type b = indexed_value(c, base, ir->elements[ir->a[key] + 1], depth + 1);
     return pair(c, a, b, false);
   }
-  /* An intersection can only select keys of this exact projection.
-     Keep the result symbolic until both arguments are instantiated. */
-  if (ir->indexed_slot[base] && ir->kinds[key] == PULSEC_TK_INTERSECTION) {
+  /* Preserve the owner of an open keyof. After substitution, reduce a
+     literal intersection only when the other operand contains that key. */
+  if (ir->kinds[key] == PULSEC_TK_INTERSECTION) {
     Type left = ir->elements[ir->a[key]], right = ir->elements[ir->a[key] + 1];
-    if ((tagged(ir, left, KEY_TYPE) && ir->masks[left] == base && right != ANY) ||
-        (tagged(ir, right, KEY_TYPE) && ir->masks[right] == base && left != ANY))
+    if ((ir->indexed_slot[base] || (base != PARAM && ir->kinds[base] == PULSEC_TK_TYPE_PARAM)) &&
+        ((tagged(ir, left, KEY_TYPE) && ir->masks[left] == base && right != ANY) ||
+         (tagged(ir, right, KEY_TYPE) && ir->masks[right] == base && left != ANY)))
       return symbolic_index(c);
+    if (ir->kinds[base] == PULSEC_TK_RECORD && ir->strings[left] && ir->strings[right]) {
+      if (ir->kinds[left] == PULSEC_TK_LITERAL && assignable(ir, left, right))
+        return indexed_value(c, base, left, depth + 1);
+      if (ir->kinds[right] == PULSEC_TK_LITERAL && assignable(ir, right, left))
+        return indexed_value(c, base, right, depth + 1);
+    }
   }
   if (tagged(ir, key, KEY_TYPE) && ir->masks[key] == base && ir->kinds[base] == PULSEC_TK_TYPE_PARAM)
     return symbolic_index(c);
@@ -950,8 +969,12 @@ static Type map_elements(Context *c, Token *transform, Token *key, Type base, un
     if (!items[i])
       return decline(c);
   }
-  if (open)
-    return make(c, PULSEC_TK_NOMINAL, "mapped array", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+  if (open) {
+    Type id = make(c, PULSEC_TK_NOMINAL, "mapped array", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+    if (id)
+      ir->mapped_array[id] = ir->deferred[id] = true;
+    return id;
+  }
   if (!tuple)
     return container(c, 0, items[0]);
   if (count > LIMIT - ir->ne)
@@ -1852,7 +1875,10 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
     Type no = annotation(&local, colon->next, end);
     if (!yes || !no)
       return decline(c);
-    return deferred_conditional(c);
+    Type result = deferred_conditional(c);
+    if (result && yes != ANY && no != ANY)
+      ir->conditional_arms[result] = pair(c, yes, no, false);
+    return result;
   }
   if (ir->kinds[test] == PULSEC_TK_ARRAY && (ir->flags[test] & PULSEC_FLAG_READONLY) &&
       (ir->a[test] == ANY || ir->a[test] == UNKNOWN)) {
@@ -2147,6 +2173,17 @@ static bool property_keys(IR *ir, Type key, unsigned depth) {
            property_keys(ir, ir->elements[ir->a[key] + 1], depth + 1);
   return key == STR || key == NUMBER_TYPE || key == SYMBOL_TYPE || key == NEVER ||
          (ir->kinds[key] == PULSEC_TK_LITERAL && ir->masks[key] != ir->masks[BOOLEAN]) || tagged(ir, key, KEY_TYPE);
+}
+
+/* For a read on explicit any, either side of an intersection can prove
+   that all possible keys are legal. Both sides have already been lowered. */
+static bool dynamic_index_key(IR *ir, Type key, unsigned depth) {
+  if (!key || depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[key] == PULSEC_TK_INTERSECTION)
+    return dynamic_index_key(ir, ir->elements[ir->a[key]], depth + 1) ||
+           dynamic_index_key(ir, ir->elements[ir->a[key] + 1], depth + 1);
+  return property_keys(ir, key, depth);
 }
 
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);

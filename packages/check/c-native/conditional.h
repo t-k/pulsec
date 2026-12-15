@@ -3,7 +3,8 @@
 typedef struct Captures {
   Token *names[32];
   Type ids[32], values[32];
-  unsigned count;
+  Token *tuple, *rest_name;
+  unsigned count, rest;
   bool substitute;
 } Captures;
 
@@ -22,7 +23,8 @@ static Type capture_type(Context *c, Token *name, Token *end) {
     return decline(c);
   for (unsigned i = 0; i < set->count; i++)
     if (is(name, set->names[i]->text)) {
-      if (set->names[i] != name && (more(name->next, end) || is(set->names[i]->next, "extends")))
+      if (set->names[i] != name && (set->names[i] == set->rest_name || more(name->next, end) ||
+                                    is(set->names[i]->next, "extends")))
         return decline(c);
       return set->substitute ? set->values[i] : set->ids[i];
     }
@@ -65,6 +67,9 @@ static Type match_conditional(Context *c, Type input, Token *bound, Token *quest
   yes.scope = yes.env;
   Captures *set = NEW(c->scratch, Captures);
   pattern.captures = set;
+  Token *tuple = is(bound, "readonly") ? bound->next : bound;
+  if (is(tuple, "[") && tuple->next == question)
+    set->tuple = tuple;
   Type test = annotation(&pattern, bound, question);
   if (!test)
     return decline(c);
@@ -79,7 +84,24 @@ static Type match_conditional(Context *c, Type input, Token *bound, Token *quest
       return annotation(c, colon->next, end);
     unsigned variance[32] = {0};
     Inference env = {{set->ids, set->count}, {set->values, set->count}, true, variance};
-    if (!collect_candidates(c, env, test, input, false, 0))
+    /* Pack only the captured slice. The second lowering expands it again
+       and compares the original input, including readonly and both ends. */
+    Type candidate = input;
+    if (set->rest) {
+      if (ir->kinds[input] != PULSEC_TK_TUPLE || ir->rest[input] || ir->optional[input] ||
+          ir->kinds[test] != PULSEC_TK_TUPLE || set->rest > ir->b[test] || ir->b[test] > 64)
+        return decline(c);
+      unsigned fixed = ir->b[test] - 1, prefix = set->rest - 1;
+      if (ir->b[input] < fixed)
+        return annotation(c, colon->next, end);
+      unsigned width = ir->b[input] - fixed;
+      Type *items = ir->elements + ir->a[input], packed[64];
+      for (unsigned i = 0; i <= fixed; i++)
+        packed[i] = i < prefix ? items[i] : i == prefix ? argument_tuple(c, items + prefix, width)
+                                                       : items[i - 1 + width];
+      candidate = argument_tuple(c, packed, fixed + 1);
+    }
+    if (!collect_candidates(c, env, test, candidate, false, 0))
       return decline(c);
     for (unsigned i = 0; i < set->count; i++) {
       if (!set->values[i]) {

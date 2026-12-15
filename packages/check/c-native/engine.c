@@ -38,7 +38,7 @@ enum {
 enum { LIMIT = 32768, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, WEAK_KEY, GLOBAL_OBJECT, DOM_EXCEPTION_CTOR, ERROR_CTOR, INTL_LOCALE, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, WEAK_KEY, GLOBAL_OBJECT, DOM_EXCEPTION_CTOR, ERROR_CTOR, INTL_LOCALE, INTL_SEGMENTER, INTL_SEGMENTS, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
        DOM_EVENT_TYPE, DOM_EVENT_REST = DOM_EVENT_TYPE + 32, TYPED_ARRAY_BASE = DOM_EVENT_REST + 32 };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
@@ -65,6 +65,8 @@ typedef struct {
   struct PendingBound *bounds;
   struct IndexMemo *indices[256], *flat_arrays[256];
   struct Mapping *mappings[256], *open_records[LIMIT];
+  Type conditional_arms[LIMIT];
+  bool mapped_array[LIMIT];
   Type projected_bound[LIMIT], template_strings, variadic_items[LIMIT];
   bool incomplete[LIMIT];
   struct FactoryBound *factory_bounds;
@@ -1457,6 +1459,12 @@ static Type builtin_constructor(Context *c, const char *name, unsigned tag) {
   return id;
 }
 
+static bool segmenter_name(Context *c, Token *t) {
+  return !c->project->lint && c->project->segmenter && is(t, "Intl") && is(t->next, ".") &&
+         is(t->next->next, "Segmenter") && !lookup(c, "Intl", false) && !lookup(c, "Intl", true) &&
+         !lexical_declaration(c, t) && !type_owner(c->origin, t);
+}
+
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
@@ -1887,12 +1895,29 @@ static Type read_type(Context *c, Token *t, Token *end) {
     Binding *array = lookup(c, t->child->next->text, false);
     return array && c->ir->kinds[array->type] == PULSEC_TK_ARRAY ? c->ir->a[array->type] : BAD;
   }
+  if (segmenter_name(c, t) && !more(t->next->next->next, end))
+    return make(c, PULSEC_TK_NOMINAL, "Intl.Segmenter", INTL_SEGMENTER, PULSEC_INVALID_ID, 0);
   if (!c->project->lint && is(t, "Intl") && is(t->next, ".") && is(t->next->next, "LocalesArgument") &&
       !more(t->next->next->next, end) && !lookup(c, "Intl", true) && !lookup(c, "Intl", false) &&
       !lexical_declaration(c, t) && !type_owner(c->origin, t)) {
     Type locale = make(c, PULSEC_TK_NOMINAL, "Intl.Locale", INTL_LOCALE, PULSEC_INVALID_ID, 0);
     Type item = pair(c, STR, locale, false);
     return pair(c, pair(c, item, container(c, 0, item), false), UNDEFINED, false);
+  }
+  if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && is(t->next->next, ".") &&
+      t->next->next->next->kind == WORD && is(t->next->next->next->next, ".")) {
+    Binding *base = lookup(c, t->next->text, false);
+    if (!base || base->mutable || base->refinement || base->type_only_value)
+      return decline(c);
+    Type path = base->type;
+    for (Token *dot = t->next->next; more(dot, end); dot = dot->next->next) {
+      if (!is(dot, ".") || !more(dot->next, end) || dot->next->kind != WORD ||
+          c->ir->kinds[path] != PULSEC_TK_RECORD || !property(c->ir, path, dot->next->text))
+        return decline(c);
+      path = property_type(c, path, dot->next->text, false);
+    }
+    base->read = true;
+    return path;
   }
   if (!c->project->lint && is(t, "typeof") && is(t->next, "Object") && is(t->next->next, ".") &&
       is(t->next->next->next, "prototype") && !more(t->next->next->next->next, end) &&
@@ -2009,7 +2034,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
       return literal_type(c, t, NULL);
     if (is(t, "[")) {
       Type items[64];
-      bool rest = false, middle = false;
+      bool rest = false, middle = false, capture = false;
       unsigned count = 0, optional = 0;
       for (Token *p = t->child; more(p, NULL);) {
         Token *comma = type_delimiter(p, NULL, ",");
@@ -2031,9 +2056,46 @@ static Type read_type(Context *c, Token *t, Token *end) {
             p = comma->next;
             continue;
           }
-          if (!count && !more(comma->next, NULL) && c->ir->kinds[spread] == PULSEC_TK_TYPE_PARAM &&
-              array_constraint(c->ir, c->ir->b[spread], 0))
-            return spread;
+          if (!rest && c->ir->mapped_array[spread]) {
+            /* The item transform was checked in map_elements. Its concrete
+               positions are only available when the alias is replayed. */
+            Type slot = symbolic_index(c);
+            if (!slot)
+              return decline(c);
+            items[count++] = slot;
+            rest = middle = true;
+            p = comma->next;
+            continue;
+          }
+          if (!rest && c->ir->kinds[spread] == PULSEC_TK_TYPE_PARAM) {
+            Type bound = c->ir->b[spread];
+            if (c->captures && c->captures->tuple == t && is(item, "infer") && !c->captures->substitute) {
+              Captures *set = c->captures;
+              if (!set->count || set->names[set->count - 1] != item->next)
+                return decline(c);
+              set->rest_name = item->next;
+              if (bound == PULSEC_INVALID_ID)
+                c->ir->b[spread] = bound = container(c, 0, UNKNOWN);
+              if (!array_constraint(c->ir, bound, 0))
+                return decline(c);
+              set->rest = count + 1;
+              capture = true;
+              items[count++] = spread;
+            } else {
+              if (!array_constraint(c->ir, bound, 0))
+                return decline(c);
+              if (!count && !more(comma->next, NULL))
+                return spread;
+              /* Keep an open spread opaque until the alias is instantiated. */
+              items[count++] = indexed_value(c, spread, NUMBER_TYPE, 0);
+              if (!items[count - 1])
+                return decline(c);
+              middle = true;
+            }
+            rest = true;
+            p = comma->next;
+            continue;
+          }
           if (rest || c->ir->kinds[spread] != PULSEC_TK_ARRAY)
             return decline(c);
           items[count++] = c->ir->a[spread];
@@ -2101,13 +2163,15 @@ static Type read_type(Context *c, Token *t, Token *end) {
         ir->elements[ir->ne++] = items[i];
       Type tuple = make(c, PULSEC_TK_TUPLE, "tuple", start, count, count);
       if (tuple)
-        ir->rest[tuple] = rest;
+        ir->rest[tuple] = rest && !capture;
       /* The core tuple has a fixed width. Keep middle spreads opaque
          except for the universal element check against an array. */
       if (middle && tuple) {
         Type id = make(c, PULSEC_TK_NOMINAL, "variadic tuple", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
-        if (id)
+        if (id) {
           ir->variadic_items[id] = tuple;
+          ir->deferred[id] = true;
+        }
         return id;
       }
       /* Each admissible length is a fixed tuple over the same prefix. */
@@ -2269,7 +2333,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     }
     Type index = annotation(&inner, key, NULL);
     /* Only a checked type-level key preserves an explicit any receiver. */
-    if (base == ANY && index != NEVER && (index == ANY || c->ir->strings[index] || property_keys(c->ir, index, 0)))
+    if (base == ANY && index != NEVER && (index == ANY || c->ir->strings[index] || dynamic_index_key(c->ir, index, 0)))
       return base;
     if (index && c->key_template && key->kind == TEMPLATE && !more(key->next, NULL) &&
         is(key, c->key_template->text) && lookup(c, c->key_left->name, true) == c->key_left &&
@@ -3429,7 +3493,8 @@ static Type module_signature(Context *c, Token *name) {
         if (start->next == stop && (start->kind == STRING || start->kind == NUMBER ||
                                     is(start, "true") || is(start, "false")))
           return start->kind == STRING ? literal_type(c, start, NULL) : scalar_literal(c, start);
-        if (!is(start, "(") || !is(start->next, ":") || type_delimiter(start->next->next, stop, "=>") == stop)
+        if (!is(start, "<") && (!is(start, "(") || !is(start->next, ":") ||
+                                type_delimiter(start->next->next, stop, "=>") == stop))
           return decline(c);
         return exported(c, c->origin, decl->next, false);
       }
@@ -3659,10 +3724,17 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return decline(c);
     if (b->payload || b->namespace_import)
       return decline(c);
+    if (!c->project->lint && b->type == PARAM && is(t->next, ".") && more(t->next, end) &&
+        is(t->next->next, "length") && more(t->next->next, end) && array_constraint(c->ir, b->bound, 0)) {
+      *rest = t->next->next->next;
+      return NUMBER_TYPE;
+    }
     if (c->project->lint && b->bound && is(t->next, ".") && more(t->next, end))
       return b->bound;
     return b->type;
   }
+  if (!c->project->lint && global_object_name(c, t))
+    return make(c, PULSEC_TK_NOMINAL, "globalThis", GLOBAL_OBJECT, PULSEC_INVALID_ID, 0);
   if (!c->project->lint && !c->project->no_dom && builtin_name(c, t, "performance") &&
       !lexical_declaration(c, t) && is(t->next, ".") && is(t->next->next, "now")) {
     *rest = t->next->next->next;
@@ -3762,6 +3834,10 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   }
   if (is(t, "new")) {
     Token *name = t->next, *args = name->next;
+    if (segmenter_name(c, name) && is(args->next->next, "(") && !more(args->next->next->child, NULL)) {
+      *rest = args->next->next->next;
+      return make(c, PULSEC_TK_NOMINAL, "Intl.Segmenter", INTL_SEGMENTER, PULSEC_INVALID_ID, 0);
+    }
     if (!c->project->lint && is(name, "Proxy") && is(args, "(") && !lookup(c, name->text, false) &&
         !lexical_declaration(c, name)) {
       *rest = args->next;
@@ -3972,8 +4048,11 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       if (c->project->lint && (is(name, "URL") || is(name, "URLSearchParams") || is(name, "FormData")) &&
           !type_owner(c->origin, name) && !lexical_declaration(c, name))
         return web_object(c, name);
-      if (is(name, "TextEncoder"))
+      if (is(name, "TextEncoder")) {
+        if (!c->project->lint && (ctor || lexical_declaration(c, name) || type_owner(c->origin, name)))
+          return decline(c);
         return TEXT_ENCODER;
+      }
       if (is(name, "TextDecoder"))
         return TEXT_DECODER;
       if (is(name, "AbortController"))
@@ -4365,8 +4444,15 @@ static bool readonly_event_field(IR *ir, Type id, const char *key) {
 static Type property_type(Context *c, Type record_id, const char *key, bool write) {
   IR *ir = c->ir;
   if (!c->project->lint && !write) {
+    if (tagged(ir, record_id, INTL_SEGMENTER) && eq(key, "segment")) {
+      Type parts = make(c, PULSEC_TK_NOMINAL, "Intl.Segments", INTL_SEGMENTS, PULSEC_INVALID_ID, 0);
+      return callable(c, parts, (Type[]){STR}, 1);
+    }
     if (tagged(ir, record_id, GLOBAL_OBJECT) && eq(key, "DOMException") && !c->project->no_dom)
       return builtin_constructor(c, "typeof DOMException", DOM_EXCEPTION_CTOR);
+    if (eq(key, "length") && ir->kinds[record_id] == PULSEC_TK_TYPE_PARAM &&
+        array_constraint(ir, ir->b[record_id], 0))
+      return NUMBER_TYPE;
     if (eq(key, "length") && (returns(ir, record_id) || tagged(ir, record_id, FUNCTION_VALUE)))
       return NUMBER_TYPE;
     if (callable_record(ir, record_id))
@@ -4713,6 +4799,19 @@ static void refine(Context *c, Token *test, Token *end, bool yes) {
     return;
   Token *op = name->next, *key = NULL;
   Type value = b->type;
+  /* The condition has already checked the call. Only an unknown input
+     can be replaced directly without computing an intersection. */
+  if (!c->project->lint && yes && !kind && !negated && !b->mutable && !ir->generic[value] &&
+      !ir->overload[value] && !ir->assertion[value] && ir->kinds[ir->narrowed[value]] == PULSEC_TK_RECORD &&
+      is(op, "(") && op->next == end && (is(end, "&&") || is(end, "?"))) {
+    Token *arg = op->child;
+    Binding *input = lookup(c, arg->text, false);
+    if (arg->kind == WORD && !more(arg->next, NULL) && input && !input->mutable && input->type == UNKNOWN) {
+      c->scope = c->env;
+      bind(c, arg, ir->narrowed[value], false, false);
+    }
+    return;
+  }
   if (more(op, end) && is(op, ".")) {
     key = op->next;
     if (!c->project->lint && yes && !kind && !negated && is(key->next, "===") &&
@@ -7538,6 +7637,39 @@ static void bind_tuple(Context *c, Token *name, Type tuple, Token *source, Token
     decline(c);
 }
 
+/* Prove initialization syntactically for module services. Every reader
+   must start with the guard. The ordinary statement pass checks the
+   condition, constructor, assignment and all subsequent expressions. */
+static bool guarded_service(Context *c, Token *name, Token *start, Token *end) {
+  bool guarded = false;
+  for (Token *p = start; more(p, end);) {
+    if (++c->ir->visits > c->ir->visit_limit)
+      return false;
+    if (is(p, "export") || is(p, ";")) {
+      p = p->next;
+      continue;
+    }
+    if (!is(p, "function") || p->next->kind != WORD || !is(p->next->next, "("))
+      return false;
+    Token *body = signature_end(p->next->next->next, end);
+    if (!is(body, "{") || mentions(p, body, name))
+      return false;
+    if (mentions(body->child, NULL, name)) {
+      Token *first = body->child, *test = first->next, *block = test->next;
+      if (!is(first, "if") || !is(test, "(") || !is(test->child, "!") ||
+          !is(test->child->next, name->text) || more(test->child->next->next, NULL) || !is(block, "{"))
+        return false;
+      Token *write = block->child;
+      if (!is(write, name->text) || !is(write->next, "=") || !is(write->next->next, "new") ||
+          mentions(write->next->next, NULL, name) || more(after(statement_end(write, NULL)), NULL))
+        return false;
+      guarded = true;
+    }
+    p = body->next;
+  }
+  return guarded;
+}
+
 static bool block_statements(Context *outer, Token *t, Token *end, Binding **out) {
   if (outer->depth >= 64 || ++outer->ir->visits > outer->ir->visit_limit) {
     decline(outer);
@@ -8179,7 +8311,12 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           element = STR;
       } else if (ir->kinds[list] == PULSEC_TK_ARRAY)
         element = ir->a[list];
-      else if (tagged(ir, list, SET) || tagged(ir, list, ITERABLE) || tagged(ir, list, MAP) ||
+      else if (tagged(ir, list, INTL_SEGMENTS)) {
+        Field word = {"isWordLike", BOOLEAN, PULSEC_FLAG_OPTIONAL, NULL};
+        Field input = {"input", STR, 0, &word};
+        Field index = {"index", NUMBER_TYPE, 0, &input};
+        element = fields_record(c, &(Field){"segment", STR, 0, &index}, "Intl.SegmentData");
+      } else if (tagged(ir, list, SET) || tagged(ir, list, ITERABLE) || tagged(ir, list, MAP) ||
                tagged(ir, list, ITERABLE_ITERATOR_TYPE) || tagged(ir, list, GENERATOR_TYPE))
         element = (Type)ir->masks[list];
       if (!element)
@@ -8443,8 +8580,12 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           diagnostic(c, name, 2322, NULL, format(&c->m->arena, "Type '%s' is not assignable to type 'never'.", init->next->text));
         else if (expected)
           check(c, name, actual, expected);
-      } else if (!ambient || !expected)
-        unmodeled(c);
+      } else if (!ambient || !expected) {
+        if (p->lint || outer->depth || exported_decl || !is(t, "let") ||
+            !(expected == TEXT_ENCODER || tagged(c->ir, expected, INTL_SEGMENTER)) ||
+            !guarded_service(c, name, stop, end))
+          unmodeled(c);
+      }
       Binding *var = bind(c, name, expected ? expected : actual, false, is(t, "let"));
       if (var) {
         var->declared = is(colon, ":");
