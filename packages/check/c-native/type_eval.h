@@ -52,13 +52,25 @@ struct PendingBound {
   PendingBound *next;
 };
 
-static bool satisfies_bound(IR *ir, Type value, Type bound) {
+static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
   if (value && ir->projected_bound[value] && value != bound)
     value = ir->projected_bound[value];
   if (!value || bound == NEVER)
     return value == NEVER;
-  return bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
-         (ir->base_record[value] && assignable(ir, ir->base_record[value], bound));
+  if (bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
+      (ir->base_record[value] && assignable(ir, ir->base_record[value], bound)))
+    return true;
+  /* Each source arm may carry a different projection or inherited base. */
+  if (ir->kinds[value] == PULSEC_TK_UNION)
+    return satisfies_bound_at(ir, ir->elements[ir->a[value]], bound, depth + 1) &&
+           satisfies_bound_at(ir, ir->elements[ir->a[value] + 1], bound, depth + 1);
+  return false;
+}
+
+static bool satisfies_bound(IR *ir, Type value, Type bound) {
+  return satisfies_bound_at(ir, value, bound, 0);
 }
 
 /* A union or intersection does not break a circular constraint.
@@ -262,10 +274,13 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
        entire class. Importers can forward an identical instantiation,
        but cannot infer properties or disjointness from its identity. */
     Token *field = is(body, "{") ? body->child : NULL;
+    bool private_field = is(field, "private");
+    if (private_field)
+      field = field->next;
     if (is(field, "readonly"))
       field = field->next;
     if (!open && owner != c->m && !owner->declaration && field && field->kind == WORD &&
-        field->text[0] == '#' && is(field->next, ":")) {
+        (private_field || field->text[0] == '#') && is(field->next, ":")) {
       result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
       if (result)
         ir->deferred[result] = true;
@@ -293,9 +308,11 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
     return decline(c);
   if (entry->placeholder) {
     Type id = entry->placeholder;
-    if (ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
+    if (!ir->indexed_fields[result] && ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
         ir->kinds[result] != PULSEC_TK_FUNCTION && ir->kinds[result] != PULSEC_TK_UNION)
       return decline(c);
+    ir->indexed_fields[id] = ir->indexed_fields[result];
+    ir->constructor_arg[id] = ir->constructor_arg[result];
     ir->base_record[id] = ir->base_record[result];
     ir->kinds[id] = ir->kinds[result];
     ir->a[id] = ir->a[result];
@@ -368,6 +385,70 @@ resolved:
                                args, end, false);
 }
 
+/* A namespace owns its sibling type declarations. Cache the scope per
+   checker so recursive applications reuse the same instance keys. */
+typedef struct NamespaceScope NamespaceScope;
+struct NamespaceScope {
+  Module *owner;
+  Module scope;
+  Token *body;
+  NamespaceScope *next;
+};
+
+static Module *ambient_types(Context *c, Module *owner, Token *name, Token *member) {
+  for (NamespaceScope *it = c->ir->namespaces; it; it = it->next)
+    if (&it->scope == owner) {
+      owner = it->owner;
+      break;
+    }
+  if (!owner || owner->syntax_error || !owner->is_module)
+    return NULL;
+  Token *body = NULL;
+  for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "export") || !is(t->next, "declare") || !is(t->next->next, "namespace"))
+      continue;
+    Token *key = t->next->next->next;
+    if (is(key, name->text)) {
+      if (body || !is(key->next, "{"))
+        return NULL;
+      body = key->next;
+    }
+  }
+  if (!body)
+    return NULL;
+  NamespaceScope *ns = c->ir->namespaces;
+  while (ns && ns->body != body)
+    ns = ns->next;
+  if (!ns) {
+    ns = NEW(c->scratch, NamespaceScope);
+    ns->body = body;
+    ns->owner = owner;
+    ns->scope = *owner;
+    for (Token *p = body->child; more(p, NULL);) {
+      Token *kind = p->next, *key = kind->next;
+      if (!is(p, "export") || (!is(kind, "interface") && !is(kind, "type")) ||
+          key->kind != WORD || type_owner(&ns->scope, key))
+        return NULL;
+      TokenRef **bucket = &ns->scope.types[type_bucket(key->text)];
+      TokenRef *ref = NEW(c->scratch, TokenRef);
+      *ref = (TokenRef){kind, *bucket};
+      *bucket = ref;
+      if (is(kind, "interface")) {
+        Token *fields = type_delimiter(key, NULL, "{");
+        if (!is(fields, "{"))
+          return NULL;
+        p = fields->next;
+      } else
+        p = after(statement_end(kind, NULL));
+    }
+    ns->next = c->ir->namespaces;
+    c->ir->namespaces = ns;
+  }
+  if (member && (type_declaration(ns->owner, member) || !type_declaration(&ns->scope, member)))
+    return NULL;
+  return &ns->scope;
+}
+
 static Type key_set(Context *c, Type base) {
   IR *ir = c->ir;
   if (base == ANY)
@@ -407,6 +488,11 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 64 || ++ir->visits > ir->visit_limit)
     return decline(c);
+  if (ir->indexed_fields[base] && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key]) {
+    base = ir->indexed_fields[base];
+    if (!property(ir, base, ir->names[key]))
+      return UNKNOWN;
+  }
   if (ir->kinds[base] == PULSEC_TK_UNION) {
     Type a = indexed_value(c, ir->elements[ir->a[base]], key, depth + 1);
     Type b = indexed_value(c, ir->elements[ir->a[base] + 1], key, depth + 1);
@@ -549,6 +635,46 @@ static Type deferred_conditional(Context *c) {
   return id;
 }
 
+/* FlatArray<A, 0> already selects one element. Distribute before
+   consuming depth, and never treat an unresolved slot as a scalar. */
+static Type flat_element(Context *c, Type array, unsigned levels) {
+  IR *ir = c->ir;
+  if (!array || ++ir->visits > ir->visit_limit || c->depth >= 64)
+    return decline(c);
+  if (!levels || array == NEVER)
+    return array;
+  Context inner = *c;
+  inner.depth++;
+  if (ir->kinds[array] == PULSEC_TK_UNION) {
+    Type left = flat_element(&inner, ir->elements[ir->a[array]], levels);
+    Type right = flat_element(&inner, ir->elements[ir->a[array] + 1], levels);
+    return left == NEVER ? right : right == NEVER ? left : pair(c, left, right, false);
+  }
+  if (ir->kinds[array] == PULSEC_TK_TYPE_PARAM)
+    return deferred_conditional(c);
+  if (ir->kinds[array] == PULSEC_TK_ARRAY || ir->kinds[array] == PULSEC_TK_TUPLE)
+    return flat_element(&inner, indexed_value(c, array, NUMBER_TYPE, 0), levels - 1);
+  return primitive_set(ir, array, 0) || ir->literals[array] ? array : decline(c);
+}
+
+static Type flat_array(Context *c, Token *args, Token *end) {
+  Token *comma = type_delimiter(args, end, ",");
+  if (comma == end || type_delimiter(comma->next, end, ",") != end)
+    return decline(c);
+  Type array = annotation(c, args, comma);
+  Type depth = annotation(c, comma->next, end);
+  IR *ir = c->ir;
+  if (!array || !depth)
+    return decline(c);
+  if (ir->kinds[depth] == PULSEC_TK_TYPE_PARAM && ir->b[depth] == NUMBER_TYPE)
+    return deferred_conditional(c);
+  if (ir->kinds[depth] != PULSEC_TK_LITERAL || ir->masks[depth] != ir->masks[NUMBER_TYPE] ||
+      ir->names[depth][0] == '-')
+    return decline(c);
+  unsigned levels = (unsigned)strtoul(ir->names[depth], NULL, 10);
+  return levels <= 20 ? flat_element(c, array, levels + 1) : decline(c);
+}
+
 static Type filter_members(Context *c, Type base, Type filter, bool keep, unsigned depth) {
   IR *ir = c->ir;
   if (!base || !filter || depth >= 64 || ++ir->visits > ir->visit_limit)
@@ -557,6 +683,12 @@ static Type filter_members(Context *c, Type base, Type filter, bool keep, unsign
     Type a = filter_members(c, ir->elements[ir->a[base]], filter, keep, depth + 1);
     Type b = filter_members(c, ir->elements[ir->a[base] + 1], filter, keep, depth + 1);
     return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
+  }
+  if (tagged(ir, base, KEY_TYPE) && keep && (filter == STR || filter == NUMBER_TYPE)) {
+    Type result = deferred_conditional(c);
+    if (result)
+      ir->projected_bound[result] = filter;
+    return result;
   }
   if (ir->deferred[base] || ir->deferred[filter])
     return deferred_conditional(c);
@@ -1089,9 +1221,31 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   Type test = annotation(&local, bound, question);
   if (!test)
     return decline(c);
+  /* Validate a guarded indexed read even before a recursive receiver
+     has its fields. Its eventual result is not known at this point. */
+  if ((ir->incomplete[input] || ir->kinds[input] == PULSEC_TK_TYPE_PARAM) &&
+      ir->kinds[test] == PULSEC_TK_RECORD && is(question->next, name->text) && is(question->next->next, "[")) {
+    Type path = test;
+    for (Token *p = question->next->next; p != colon; p = p->next) {
+      if (!is(p, "[") || p->child->kind != STRING || more(p->child->next, NULL))
+        return decline(c);
+      path = indexed_value(c, path, literal_type(c, p->child, NULL), 0);
+      if (!path)
+        return decline(c);
+    }
+    return annotation(&local, colon->next, end) ? deferred_conditional(c) : decline(c);
+  }
   if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM || ir->kinds[test] == PULSEC_TK_TYPE_PARAM ||
       ir->projected_bound[input] || ir->deferred[input]) {
+    /* Keep the original slot for the false branch and other applications. */
+    if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM &&
+        (test == STR || test == NUMBER_TYPE || test == BOOLEAN)) {
+      slot->type = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, test, 0);
+      if (!slot->type)
+        return decline(c);
+    }
     Type yes = annotation(&local, question->next, colon);
+    slot->type = input;
     Type no = annotation(&local, colon->next, end);
     if (!yes || !no)
       return decline(c);
@@ -1466,6 +1620,14 @@ static Type mapped_row_keys(Context *c, Token *map, Token *index) {
   if (!rows || !rows->type_param || !keys || !keys->type_param)
     return decline(c);
   IR *ir = c->ir;
+  if (rows->type == ANY && keys->type == ANY) {
+    if (!qualified)
+      return STR;
+    /* A dotted template is a strict subset of string. */
+    return string_template(c, STR, "", ".", 0);
+  }
+  if (tagged(ir, keys->type, KEY_TYPE))
+    return ir->masks[keys->type] == rows->type ? deferred_conditional(c) : decline(c);
   if (ir->kinds[keys->type] == PULSEC_TK_TYPE_PARAM) {
     Type bound = ir->b[keys->type];
     if (bound < ir->count && tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == rows->type)

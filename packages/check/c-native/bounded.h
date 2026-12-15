@@ -572,7 +572,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
   Type parent = BAD;
   for (Token *base = head->next;;) {
     Token *comma = type_delimiter(base, body, ",");
-    if (base != body && (base->kind != WORD || (base->next != comma && !is(base->next, "<"))))
+    if (base != body && (base->kind != WORD || (base->next != comma && !is(base->next, "<") && !is(base->next, "."))))
       return decline(c);
     Type part = base == body ? own : annotation(c, base, comma);
     if (base == head->next && comma == body)

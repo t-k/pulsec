@@ -633,3 +633,9 @@ A qualified template must pair each prefix with the keys of its own row. Check d
 
 ## Receiver scope and method sets
 Resolve this on plain interfaces using the same recursive cache. Reject nested literal receivers. For repeated method declarations keep all generic signatures as an intersection. Reject repeated data properties, missing types in later overloads, and calls requiring unsupported overload selection.
+
+## Imported declarations and generic projections
+Existing row tests cover finite keys. Add symbolic key sets, string extraction, template interpolation, invalid keys and branch-local constraints. Check that imported generic aliases are instantiated in their declaring scope and reject invalid arguments. Cover local and imported ambient namespaces, sibling references, inheritance, missing exports and concrete assignment errors. For class signatures, distinguish constructor parameters from fields, validate owner bodies and reject external private access. Compare all fixture modes with sanitizer builds and require both probes for completion.
+
+## Follow-up projections
+Validate explicit fields beside an unknown string index, numeric default assertions, and finite array depths. Compare wrong property types, unrelated bounds, wrong depths, and private constructor access against positive cases. Existing tests cover bare dictionaries and arrays separately.

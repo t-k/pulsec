@@ -57,7 +57,8 @@ static Type math_call(Context *c, Token *key, Token *args) {
       !(variadic || (unary && n == 1) || (binary && n == 2) || (is(key, "random") && !n)))
     return unmodeled(c);
   for (unsigned i = 0; i < n; i++)
-    if (v[i] != NUMBER_TYPE)
+    if (v[i] != NUMBER_TYPE && (c->project->lint || c->ir->kinds[v[i]] != PULSEC_TK_TYPE_PARAM ||
+                                !assignable(c->ir, v[i], NUMBER_TYPE)))
       return unmodeled(c);
   return NUMBER_TYPE;
 }

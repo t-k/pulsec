@@ -20,6 +20,14 @@ static Type string_template(Context *c, Type item, const char *prefix, const cha
   IR *ir = c->ir;
   if (depth >= 48 || ++ir->visits > ir->visit_limit)
     return decline(c);
+  if (item == NEVER)
+    return NEVER;
+  if (ir->projected_bound[item] == NUMBER_TYPE || ir->projected_bound[item] == STR) {
+    Type result = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
+    if (result)
+      ir->deferred[result] = ir->strings[result] = true;
+    return result;
+  }
   if (ir->kinds[item] == PULSEC_TK_UNION) {
     Type a = string_template(c, ir->elements[ir->a[item]], prefix, suffix, depth + 1);
     Type b = string_template(c, ir->elements[ir->a[item] + 1], prefix, suffix, depth + 1);

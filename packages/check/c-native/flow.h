@@ -145,10 +145,27 @@ static Type class_instance(Context *c, Token *name, bool signature) {
     if (!ctor || !ctor->local_class || !is(body, "{"))
       return decline(c);
     base = returns(ir, ctor->type);
-    if (ir->kinds[base] != PULSEC_TK_RECORD)
+    if (ir->kinds[base] != PULSEC_TK_RECORD || ir->constructor_arg[base])
       return decline(c);
   }
-  for (Token *key = body->child; more(key, NULL);) {
+  Token *first = body->child;
+  Type argument = BAD;
+  if (!base && is(first, "constructor") && is(first->next, "(") && is(first->next->next, "{")) {
+    Token *params = first->next, *block = params->next, *modifier = params->child;
+    Token *key = modifier->next;
+    if (!is(modifier, "readonly") || key->kind != WORD || is(key, "constructor") || is(key, "this") ||
+        key->text[0] == '#' || !is(key->next, ":") || more(block->child, NULL) || c->usage)
+      return decline(c);
+    argument = annotation(c, key->next->next, NULL);
+    if (!argument)
+      return decline(c);
+    if (!signature && c->project->erasable)
+      diagnostic(c, modifier, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+    fields = NEW(c->scratch, Field);
+    *fields = (Field){key->text, argument, PULSEC_FLAG_READONLY, NULL};
+    first = block->next;
+  }
+  for (Token *key = first; more(key, NULL);) {
     bool override = is(key, "override") && key->next->kind == WORD;
     if (override)
       key = key->next;
@@ -207,7 +224,10 @@ static Type class_instance(Context *c, Token *name, bool signature) {
       }
     }
   }
-  return fields_record(c, fields, name->text);
+  Type instance = fields_record(c, fields, name->text);
+  if (instance)
+    ir->constructor_arg[instance] = argument;
+  return instance;
 }
 
 /* A write points back to its original declaration. Merge only the newest

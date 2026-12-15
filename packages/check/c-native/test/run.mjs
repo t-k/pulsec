@@ -4085,3 +4085,93 @@ test('persistent cache-dir reuses verified results, invalidates edits, ignores t
   const u2 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
   assert.equal(u2.stats.Reused, 0)
 })
+
+test('key extraction preserves finite keys through a non-distributive conditional', t => {
+  const src = 'type Keys<T> = [T] extends [unknown] ? Extract<keyof T,string> | `${Extract<keyof T,number>}` : never; type K=Keys<{a:number;b:string}>; '
+  project(t, src+'const k:K="a";')('check', 0)
+  project(t, src+'const k:K="c";')('check', 2)
+})
+test('a conditional constraint only narrows the true arm', t => {
+  const src = 'type Text<S extends string> = {value:S}; type Maybe<T> = T extends string ? Text<T> : never; '
+  project(t, src+'declare const s:Maybe<"a">; const a:"a"=s.value;')('check', 0)
+  project(t, src.replace(': never', ': Text<T>'))('check', 2)
+})
+test('mapped columns accept the whole symbolic key set', t => {
+  const src = 'type Cols<D,K extends keyof D> = {[P in K]:keyof D[P]}[K] & string; type All<D> = Cols<D,keyof D>; '
+  project(t, src+'const x:All<{r:{id:number}}> = "id";')('check', 0)
+  project(t, src+'type Bad<D,E> = Cols<D,keyof E>;')('check', 2)
+})
+test('ambient namespace members resolve sibling declarations in their own scope', t => {
+  const files = {'src/lib.ts':'export interface API<T> { spec:API.Props<T> } export declare namespace API { export interface Props<T> { item:Item<T> } export type Item<T> = { value:T }; }'}
+  const src = 'import type {API} from "./lib"; type Item<T> =number; declare const p:API.Props<number>; '
+  project(t, src+'const n:number=p.item.value;', files)('check', 0)
+  assert.equal(project(t, src+'const n:string=p.item.value;', files)('check', 1, '--json').reports[0].code, 2322)
+  project(t, src+'type Bad = API.Missing;', files)('check', 2)
+})
+test('readonly constructor fields require one checked argument', t => {
+  const src = 'class Box { constructor(readonly item:number) {} } '
+  project(t, src+'const b=new Box(1); const n:number=b.item;')('check', 0)
+  for (const use of ['new Box();','new Box("bad");','new Box(1,2);','const b=new Box(1); b.item=2;'])
+    project(t, src+use)('check', 2)
+  project(t, src.replace('{}','{ const n:number="bad"; }'))('check', 2)
+})
+test('symbolic conditional projections validate the path against the guard', t => {
+  const src = 'type Read<T> = T extends {data:{id:any}} ? T["data"]["id"] : unknown; interface Ref { value:Read<this> }'
+  project(t, src)('check', 0)
+  project(t, src.replace('["id"]','["missing"]'))('check', 2)
+})
+test('dynamic mapped column names are strings', t => {
+  const src = 'type Cols<D,K extends keyof D> = {[P in K]:keyof D[P]}[K] & string; declare const s:Cols<any,any>; '
+  project(t, src+'const n:string=s;')('check', 0)
+  assert.equal(project(t, src+'const n:number=s;')('check', 1, '--json').reports[0].code, 2322)
+})
+test('default literal assertions respect the type parameter bound', t => {
+  const src = 'function depth<D extends number = 1>(d = 1 as D):D{return d;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('1 as D','"wrong" as D'))('check', 2)
+})
+test('ambient namespace inheritance distinguishes same-named interfaces', t => {
+  const src = 'export interface A<T>{a:A.Props<T>} export declare namespace A { export interface Props<T>{x:T} } export interface B<T>{b:B.Props<T>} export declare namespace B { export interface Props<T> extends A.Props<T>{y:string} } declare const b:B.Props<number>; '
+  project(t, src+'const n:number=b.x;')('check', 0)
+  project(t, src+'const n:string=b.x;')('check', 1)
+})
+test('foreign private fields preserve identity and do not expose construction or access', t => {
+  const files = {'src/lib.ts':'export class Box<T>{private value:T; constructor(v:T){this.value=v;} bad(){const n:number="bad";}}'}
+  const src = 'import {Box} from "./lib"; declare const x:Box<string>; '
+  const count = use => project(t, src+use, files)('check', 2).stats.Independent
+  assert.equal(count('const y:Box<string> = x;'), 1)
+  for (const use of ['const y:Box<number> = x;', 'const y=x.value;', 'new Box<string>();'])
+    assert.equal(count(use), 0)
+})
+test('projected template operands must have a stringifiable bound', t => {
+  const src = 'interface Label<T extends {name:string}> { text:`(${T["name"]})` }'
+  project(t, src)('check', 0)
+  project(t, src.replace('name:string','name:symbol'))('check', 2)
+})
+test('explicit members take precedence over an unknown string index', t => {
+  const src = 'type Entry = {[k:string]:unknown; id:number; next?:Entry}; declare const e:Entry; '
+  project(t, src+'const id:number=e.id;')('check', 0)
+  project(t, src+'const id:string=e.id;')('check', 1)
+  project(t, src+'const id:number=e.other;')('check', 1)
+  project(t, src.replace('unknown','string'))('check', 2)
+})
+test('FlatArray distributes over nested array elements up to the requested depth', t => {
+  const src = 'type At<D extends number> = FlatArray<number[][][],D>; declare const n:At<2>; '
+  project(t, src+'const x:number=n;')('check', 0)
+  project(t, src+'const x:string=n;')('check', 1)
+  project(t, src.replace('At<2>', 'At<"2">'))('check', 2)
+  project(t, src.replace('At<2>', 'At<1>')+'const x:number=n;')('check', 2)
+})
+test('conditional constraints refine existing unions only in the true branch', t => {
+  const src = 'type Text<S extends string> = {value:S}; type Maybe<T extends string|number> = T extends string ? Text<T> : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace(': never', ': Text<T>'))('check', 2)
+})
+test('a bound must hold for every union arm including projections', t => {
+  const src = 'interface Item {id:number} interface Box<T extends Item>{item:T} type Pair<T extends {item:Item}> = Box<Item|T["item"]>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('item:Item','item:string'))('check', 2)
+})
+test('unused namespace aliases are still checked in their declaring scope', t => {
+  project(t, 'export declare namespace N { export type A<T> = Missing<T>; }')('check', 2)
+})
