@@ -523,7 +523,7 @@ static Type key_set(Context *c, Type base) {
   IR *ir = c->ir;
   if (base == ANY)
     return pair(c, STR, pair(c, NUMBER_TYPE, SYMBOL_TYPE, false), false);
-  if (ir->kinds[base] == PULSEC_TK_TYPE_PARAM && base != PARAM)
+  if ((ir->kinds[base] == PULSEC_TK_TYPE_PARAM && base != PARAM) || ir->indexed_slot[base])
     return make(c, PULSEC_TK_NOMINAL, "keyof", KEY_TYPE, PULSEC_INVALID_ID, base);
   if (ir->kinds[base] != PULSEC_TK_RECORD)
     return decline(c);
@@ -557,7 +557,7 @@ static Type project_bound(Context *c, Type upper) {
 static Type symbolic_index(Context *c) {
   Type id = make(c, PULSEC_TK_NOMINAL, "indexed access", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
   if (id)
-    c->ir->deferred[id] = true;
+    c->ir->indexed_slot[id] = c->ir->deferred[id] = true;
   return id;
 }
 
@@ -593,6 +593,19 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "size") &&
       (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET)))
     return NUMBER_TYPE;
+  if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "includes") &&
+      (base == STR || ir->kinds[base] == PULSEC_TK_ARRAY)) {
+    Type args[] = {base == STR ? STR : ir->a[base], pair(c, NUMBER_TYPE, UNDEFINED, false)};
+    Type method = callable(c, BOOLEAN, args, 2);
+    if (method)
+      ir->optional[method] = 1;
+    return method;
+  }
+  if (tagged(ir, base, MAP) && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "has")) {
+    Type entries = (Type)ir->masks[base];
+    if (ir->kinds[entries] == PULSEC_TK_TUPLE && ir->b[entries] == 2)
+      return callable(c, BOOLEAN, ir->elements + ir->a[entries], 1);
+  }
   if (tagged(ir, base, DOM_PARSER) && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] &&
       eq(ir->names[key], "parseFromString")) {
     static const char *const media[] = {"application/xhtml+xml", "application/xml", "image/svg+xml", "text/html", "text/xml"};
@@ -621,6 +634,16 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     return NUMBER_TYPE;
   if (key == NUMBER_TYPE && ir->kinds[base] == PULSEC_TK_ARRAY)
     return ir->a[base];
+  if (ir->kinds[base] == PULSEC_TK_TUPLE && !ir->optional[base] &&
+      ir->kinds[key] == PULSEC_TK_LITERAL && (ir->strings[key] || ir->masks[key] == ir->masks[NUMBER_TYPE])) {
+    const char *digits = ir->names[key];
+    if (*digits && (*digits != '0' || !digits[1]) && !digits[strspn(digits, "0123456789")]) {
+      unsigned long index = strtoul(digits, NULL, 10);
+      if (index < LIMIT && index + (unsigned)ir->rest[base] < ir->b[base])
+        return ir->elements[ir->a[base] + index];
+    }
+    return decline(c);
+  }
   if (key == NUMBER_TYPE && ir->kinds[base] == PULSEC_TK_TUPLE) {
     Type result = NEVER;
     for (unsigned i = 0; i < ir->b[base]; i++) {
@@ -1462,6 +1485,12 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       if (!slot->type)
         return decline(c);
     }
+    Type keys = ir->kinds[test] == PULSEC_TK_TYPE_PARAM && ir->b[test] < ir->count ? ir->b[test] : test;
+    if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM && tagged(ir, keys, KEY_TYPE)) {
+      slot->type = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, keys, 0);
+      if (!slot->type)
+        return decline(c);
+    }
     Type yes = annotation(&local, question->next, colon);
     slot->type = input;
     Type no = annotation(&local, colon->next, end);
@@ -1568,22 +1597,31 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
   IR *ir = c->ir;
   Type prior = BAD;
   uint64_t arities = 0;
+  bool has_rest = false, has_slots = false;
   for (Token *t = c->origin->tokens; more(t, NULL); t = t->next) {
     if (!is(t, "export"))
       continue;
     Token *decl = is(t->next, "declare") ? t->next->next : t->next;
     if (!is(decl, "function") || !is(decl->next, name->text))
       continue;
-    Token *params = decl->next->next;
+    Token *head = decl->next->next;
+    Token *params = is(head, "<") ? type_delimiter(head->next, NULL, ">")->next : head;
     if (!matches || !is(params, "(") || !is(params->next, ":"))
       return decline(c);
     Token *end = signature_end(params->next, NULL);
     if (!is(end, ";"))
       return decline(c);
-    Type fn = function(c, params, params->next->next, end, false, true);
-    if (!fn || ir->rest[fn] || ir->narrowed[fn] || ir->b[fn] > 32)
+    Type fn = head == params ? function(c, params, params->next->next, end, false, true)
+                             : generic_signature(c, head, end, true, true);
+    has_rest |= ir->rest[fn];
+    has_slots |= ir->slots[fn] != NULL;
+    if (!fn || ir->narrowed[fn] || ir->b[fn] > 32 || (has_slots && has_rest))
       return decline(c);
-    for (unsigned n = ir->b[fn] - ir->optional[fn]; n <= ir->b[fn]; n++) {
+    if (ir->rest[fn] && (!ir->b[fn] || ir->kinds[ir->elements[ir->a[fn] + ir->b[fn] - 1]] != PULSEC_TK_ARRAY))
+      return decline(c);
+    /* The call checker materializes at most 32 arguments. */
+    unsigned maximum = ir->rest[fn] ? 32 : ir->b[fn];
+    for (unsigned n = ir->b[fn] - ir->optional[fn]; n <= maximum; n++) {
       uint64_t bit = UINT64_C(1) << n;
       if (arities & bit)
         return decline(c);

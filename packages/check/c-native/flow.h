@@ -14,7 +14,7 @@ static bool covered(IR *ir, Type type, Type *cases, unsigned count, unsigned dep
 static bool switch_arms(Context *c, Token *test, Token *body) {
   Type value = expression(c, test, NULL), cases[128];
   unsigned count = 0;
-  bool has_default = false, returns_all = true;
+  bool has_default = false, returns_all = true, direct = true;
   if (!value)
     decline(c);
   for (Token *arm = body->child; more(arm, NULL);) {
@@ -30,6 +30,9 @@ static bool switch_arms(Context *c, Token *test, Token *body) {
       Type literal = item->kind == STRING ? literal_type(c, item, NULL) : BOOLEAN;
       if (!assignable(c->ir, literal, value))
         decline(c);
+      if (direct && item->kind == STRING && test->kind == WORD && is(test->next, ".") &&
+          test->next->next->kind == WORD && !more(test->next->next->next, NULL))
+        narrow_tag(&branch, test, test->next->next, literal);
       cases[count++] = literal;
       colon = item->next;
     } else if (is(arm, "default") && !has_default) {
@@ -49,8 +52,11 @@ static bool switch_arms(Context *c, Token *test, Token *body) {
     arm = colon->next;
     while (more(arm, NULL) && !is(arm, "case") && !is(arm, "default"))
       arm = arm->next;
-    if (colon->next != arm || !more(arm, NULL))
-      returns_all &= statements(&branch, colon->next, arm);
+    direct = false;
+    if (colon->next != arm || !more(arm, NULL)) {
+      direct = statements(&branch, colon->next, arm);
+      returns_all &= direct;
+    }
   }
   return has_default && returns_all;
 }
@@ -81,7 +87,9 @@ static void destructure(Context *c, Token *pattern, Type source) {
 static bool compatible_signature(IR *ir, Type sig, Type impl) {
   if (ir->rest[impl] || !returns(ir, sig) || !returns(ir, impl) || ir->b[sig] > ir->b[impl] ||
       ir->b[sig] - ir->optional[sig] < ir->b[impl] - ir->optional[impl] ||
-      !assignable(ir, returns(ir, sig), returns(ir, impl)))
+      (!assignable(ir, returns(ir, sig), returns(ir, impl)) &&
+       !(primitive_set(ir, returns(ir, sig), 0) && primitive_set(ir, returns(ir, impl), 0) &&
+         assignable(ir, returns(ir, impl), returns(ir, sig)))))
     return false;
   for (unsigned i = 0; i < ir->b[sig]; i++)
     if (!assignable(ir, ir->elements[ir->a[sig] + i], ir->elements[ir->a[impl] + i]))
@@ -226,6 +234,40 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     if (application)
       application->known_fields = fields;
     /* 非公開状態を持つクラスでは、宣言時と具体化時に同じ公開シグネチャが必要。 */
+    if (receiver && is(key, "static") && key->next->kind == WORD && c->application &&
+        c->application->name == name && !signatures) {
+      Token *member = key->next, *head = member->next;
+      Token *params = is(head, "<") ? type_delimiter(head->next, NULL, ">")->next : head;
+      if (!is(params, "(") || !is(params->next, ":") || is(member, "prototype") || is(member, "constructor") ||
+          is(member, "name") || is(member, "length") || is(member, "caller") || is(member, "arguments"))
+        return decline(c);
+      for (Field *f = statics; f; f = f->next)
+        if (is(member, f->key))
+          return decline(c);
+      Token *block = signature_end(params->next, NULL);
+      if (!is(block, "{"))
+        return decline(c);
+      Context outer = *c;
+      outer.env = c->application->env;
+      for (unsigned i = 0; i < c->application->args.count; i++) {
+        if (!outer.env || !outer.env->type_param)
+          return decline(c);
+        outer.env = outer.env->next;
+      }
+      outer.scope = outer.env;
+      outer.application = NULL;
+      outer.method_self = outer.self = BAD;
+      outer.function_name = member;
+      Type type = head == params ? function(&outer, params, params->next->next, block, false, signature)
+                                 : generic_signature(&outer, head, block, true, signature);
+      if (!type)
+        return decline(c);
+      Field *field = NEW(c->scratch, Field);
+      *field = (Field){member->text, type, 0, statics};
+      statics = field;
+      key = block->next;
+      continue;
+    }
     if (receiver && ((is(key, "then") && !promise_like) || is(key, ir->private_fields[receiver]->field->text) ||
                      (!is(key->next, "(") && !is(key->next, "<"))))
       return decline(c);

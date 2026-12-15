@@ -83,6 +83,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
         return decline(c);
       body = ret->next;
     }
+    if (is(param, "(") && !more(param->child->next, NULL))
+      param = param->child;
     if (param->kind != WORD || is(param, "this") || more(find(body, stop, ","), stop))
       return decline(c);
     Context callback = *c;
@@ -230,6 +232,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     if ((is(key, "indexOf") || is(key, "lastIndexOf")) && (n == 1 || (n == 2 && v[1] == NUMBER_TYPE)) &&
         collection_argument(c->ir, v[0], item))
       return NUMBER_TYPE;
+    if (is(key, "includes") && n == 1 && collection_argument(c->ir, v[0], item))
+      return BOOLEAN;
     if (is(key, "join") && (!n || (n == 1 && v[0] == STR)))
       return STR;
     return decline(c);

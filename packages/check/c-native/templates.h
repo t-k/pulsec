@@ -53,7 +53,7 @@ static Type template_type(Context *c, Token *t, bool declaration, Type expected)
   Type initial = BAD, tail = BAD;
   for (Token *part = first; part; part = part->next) {
     Type value = declaration ? annotation(c, part->child, NULL) : expression(c, part->child, NULL);
-    if (!value || value == SYMBOL_TYPE || value == UNKNOWN)
+    if (!value || value == SYMBOL_TYPE || (value == UNKNOWN && (declaration || c->project->lint)))
       return unmodeled(c);
     if (part == first)
       initial = value;

@@ -5126,3 +5126,197 @@ test('imported arrow return errors belong only to the defining module', t => {
   assert.match(reports[0].fileName, /lib\.ts$/)
   assert.equal(reports[0].code, 2322)
 })
+
+test('check binds arrow inputs at the exact contextual expression', t => {
+  project(t, [
+    'type Convert = (s: string) => number;',
+    'const direct: Convert = s => s.length;',
+    'const block: () => Convert = () => { return (s) => s.length; };',
+    'function factory(): Convert { return (s) => s.length; }',
+    'const nested: () => Convert = () => (s) => s.length;',
+    'function use(n: number, f: Convert): number { return f("x"); }',
+    'const result: number = use(1, (v) => v.length);'
+  ].join('\n'))('check', 0, '--json')
+})
+for (const source of [
+  'const f: (x: string) => number = x => x;',
+  'const f: (x: string) => number = (x, y) => y;',
+  'const f: () => (x: string) => number = () => { return (x) => x.missing; };',
+  'const f: (x: string) => number = (x) => { const g = (y) => y.length; return x.length; };',
+  'function use(f: (x: number) => number) {} use((x) => x.length);',
+  'const f: (x: number) => number = (x) => { missing(); return x; };'
+]) test('check rejects unsafe callback context ' + source, t => project(t, source)('check', 2, '--json'))
+
+const taggedInput = 'type Input = {kind: "a"; size: number} | {kind: "b"; text: string};'
+test('check narrows tagged callback cases and equality guards', t => {
+  project(t, taggedInput + `
+    const f: (v: Input) => string = (v) => {
+      switch (v.kind) {
+        case "a": return v.size.toString();
+        default: return "";
+      }
+    };
+    function read(v: Input): string { if (v.kind === "b") return v.text; return ""; }
+  `)('check', 0, '--json')
+})
+for (const body of [
+  'switch (v.kind) { case "a": return v.text; default: return ""; }',
+  'switch (v.kind) { case "a": case "b": return v.text; default: return ""; }',
+  'if (v.kind === "a") return v.text; return "";',
+  'if (v.kind === "a") return v.size.toString(false); return "";'
+]) test('check preserves tag boundaries ' + body, t => {
+  project(t, taggedInput + 'function read(v: Input): string {' + body + '}')('check', 2, '--json')
+})
+
+test('indexed records allow compatible tagged assertions and string key unions', t => {
+  project(t, 'function read(v: {[k: string]: unknown; tag: "x"; key: string}, d: Record<string, string>) { const r = v as {tag: "x"; key: "a"} | {tag: "x"; key: "b"}; return d[r.key] ?? "fallback"; }')('check', 0, '--json')
+})
+for (const target of ['{tag: "x"; key: number}', '{tag: "y"; key: string}']) {
+  test('indexed assertions reject ' + target, t => {
+    project(t, 'function read(v: {[k: string]: unknown; tag: "x"; key: string}) { return v as ' + target + '; }')('check', 2, '--json')
+  })
+}
+
+test('guarded array fields retain unknown elements in parenthesized callbacks', t => {
+  const src = 'function show(x: {items: unknown}): string { if (x.items && Array.isArray(x.items) && x.items.length > 0) { return x.items.map((v) => `[${v}]`).join(","); } return ""; }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('v}', 'v.missing}'), src.replace('&& x.items.length', '|| x.items.length'), src.replace('isArray(x.items)', 'isArray(missing)'), src.replace('(v)', '(v, w)')])
+    project(t, bad)('check', 2)
+})
+test('array includes and nullable record reads validate their inputs', t => {
+  const src = 'function test(x: {key: string} | null, xs: string[]): boolean { if (x) return xs.includes(x.key ?? ""); return false; }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('if (x)', ''), src.replace('x.key ?? ""', '42'), src.replace('?? ""', '?? missing')])
+    project(t, bad)('check', 2)
+})
+test('literal indices select fixed tuple elements', t => {
+  const src = 'type Item = [number, string]["1"]; const x: Item = "ok";'
+  project(t, src)('check', 0)
+  for (const index of ['2', '01', '-1']) project(t, src.replace('"1"', '"' + index + '"'))('check', 2)
+})
+test('DOM constructor checks respect shadowing and library selection', t => {
+  const src = 'function test(x: unknown): x is File { if (typeof File === "undefined") return false; return x instanceof File; }'
+  project(t, src)('check', 0)
+  project(t, src.replaceAll('File', 'Blob'))('check', 0)
+  project(t, 'const File = 1; ' + src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['es2022'],types:[]}})('check', 2)
+})
+test('string const assertions preserve identity in type queries', t => {
+  const src = 'const key = "read" as const; const v: typeof key = "read";'
+  project(t, src)('check', 0)
+  project(t, src.replace('= "read";', '= "other";'))('check', 2)
+})
+test('qualified typeof reads declared record members', t => {
+  const src = 'declare const row: {name: string}; const value: typeof row.name = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('row.name', 'row.missing'))('check', 2)
+  project(t, src.replace('"ok"', '42'))('check', 1)
+})
+
+test('ambient overloads verify array rest arguments and reject overlapping arities', t => {
+  const lib = 'export function f(): string; export function f(head: number, ...rest: string[]): number;'
+  const src = 'import {f} from "./lib"; const s: string = f(); const n: number = f(1, "x", "y");'
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, config)('check', status)
+  check(src, lib, 0)
+  check(src.replace('"y"', '2'), lib, 2)
+  check(src, lib.replace('head: number, ', ''), 2)
+  check(src, lib.replace('string[]', 'Missing[]'), 2)
+})
+test('static methods of private generic classes are checked outside the instance scope', t => {
+  const src = 'class Cell<T> { private v:T; constructor(x:T){this.v=x;} static id<U>(v:U):U{return v;} read():T{return this.v;} } const n:number=new Cell<number>(1).read();'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('return v;', 'return missing;'), src.replace('id<U>(v:U):U', 'id<U>(v:T):T'), src.replace('.read()', '.id(1)')])
+    project(t, bad)('check', 2)
+})
+test('method overload callbacks may return a parameter bounded by the implementation result', t => {
+  const src = 'class C { run<R extends string>(f: () => R): string; run(f: () => string): string { return f(); } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string', 'extends number'))('check', 2)
+})
+test('optional boolean tags only compare against possible values', t => {
+  const src = 'function f(x: {flag?: true} | {flag: false}) { return x.flag === false; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('flag: false', 'flag: true'))('check', 2)
+})
+
+test('grouped cases return through the shared body', t => {
+  const src = 'function f(k:string): number { switch(k) {case "a": case "b": return 1; default: return 2;} }'
+  project(t, src)('check', 0)
+  project(t, src.replace('return 1;', 'return missing;'))('check', 2)
+})
+test('trailing unknown index signatures preserve named fields across newlines', t => {
+  const src = 'interface Row { id: number\n tags?: string[]\n [key: string]: unknown } function read(row: Row): number { return row.id; }'
+  project(t, src)('check', 0)
+  assert.equal(project(t, src.replace('row.id', 'row.absent'))('check', 1, '--json').reports[0].code, 2322)
+  project(t, src.replace(': unknown', ': string'))('check', 2)
+})
+test('finite mapped keys require all entries and bound indexed reads', t => {
+  const src = 'const d: {[K in "a" | "b"]: string} = {a:"x",b:"y"}; function read(k:"a"|"b"):string{return d[k];}'
+  project(t, src)('check', 0)
+  project(t, src.replace(',b:"y"', ''))('check', 2)
+  project(t, src.replace('k:"a"|"b"', 'k:"a"|"z"'))('check', 2)
+})
+test('ArrayBuffer-backed byte arrays keep their backing store identity', t => {
+  const src = 'type Bytes = Uint8Array<ArrayBuffer>; function size(b: Bytes): number { return b.length; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('ArrayBuffer', 'number'))('check', 2)
+  project(t, src + 'declare const plain: Uint8Array; size(plain);')('check', 2)
+})
+test('tuple prefix lookup through an array rest bound checks the key', t => {
+  const src = 'type First<T extends readonly [string, ...number[]]> = T[0];'
+  project(t, src)('check', 0)
+  project(t, src.replace('T[0]', 'T["other"]'))('check', 2)
+})
+
+test('template key evidence stays in the matching conditional arm', t => {
+  const src = 'type Read<D, K extends keyof D, A extends string, B extends string, C extends string> = `${A}.${B}` extends K ? C extends keyof D[`${A}.${B}`] ? D[`${A}.${B}`][C] : never : never;'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('D[`${A}.', 'D[`${B}.'), src.replace(': never;', ': D[`${A}.${B}`];'), src.replace('[C]', '[A]')])
+    project(t, bad)('check', 2)
+})
+test('literal call arguments must belong to their finite domain', t => {
+  const src = 'function choose(k: "a" | "b"): string { return k; } choose("a");'
+  project(t, src)('check', 0)
+  project(t, src.replace('choose("a")', 'choose("c")'))('check', 2)
+})
+
+test('ambient generic overloads select by verified disjoint arity', t => {
+  const lib = 'export function pick(): number; export function pick<T extends string>(value:T): T;'
+  const src = 'import {pick} from "./lib"; const n: number = pick(); const s: string = pick("ok");'
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files, config)('check', 0)
+  project(t, src.replace('"ok"', 'false'), files, config)('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('extends string', 'extends Missing')}, config)('check', 2)
+})
+test('closed implementation returns can be narrower than method overloads', t => {
+  const src = 'class C { run<T>(value:T): string | number; run(value:unknown): string { return "ok"; } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('string | number', 'number | boolean'))('check', 2)
+  project(t, src.replace('return "ok"', 'return missing'))('check', 2)
+})
+test('key constraints transfer through a conditional parameter only in the true arm', t => {
+  const src = 'type Read<D,K extends keyof D,T extends string> = T extends K ? D[T] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace(': never', ': D[T]'))('check', 2)
+})
+
+test('object keys use verified object bounds and reject unknown arguments', t => {
+  const src = 'function keys<T extends object>(v:T):string[]{ return Object.keys(v); }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('extends object', 'extends unknown'), src.replace('keys(v)', 'keys(v,1)'), 'const Object=1; ' + src])
+    project(t, bad)('check', 2)
+})
+test('Number parsers validate strings and optional radix', t => {
+  const src = 'const n:number = Number.parseInt("1",10) + Number.parseFloat("1");'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('10', 'false'), src.replace('parseFloat("1")', 'parseFloat(1)'), 'const Number=1; ' + src])
+    project(t, bad)('check', 2)
+})
+test('indexed search method signatures preserve element and map key types', t => {
+  const src = 'declare const a: string["includes"]; declare const b: Array<number>["includes"]; declare const c: Map<string,number>["has"]; a("x",1); b(2); c("key");'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('a("x",1)', 'a(1)'), src.replace('b(2)', 'b("x")'), src.replace('c("key")', 'c(1)')])
+    project(t, bad)('check', 2)
+})
