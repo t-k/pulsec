@@ -451,7 +451,6 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
       if (top && eq(t->text, "export") && eq(n->text, "namespace") && n->next->kind == WORD &&
           eq(n->next->next->text, "{"))
         memset(view + t->start, ' ', 6);
-      continue;
     }
     if (top && eq(t->text, "class") && n->kind == WORD) {
       Token *body = type_delimiter(n->next, NULL, "{");
@@ -468,7 +467,7 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
         }
       }
     }
-    if (top && eq(t->text, "export") && eq(n->text, "namespace"))
+    if (lint && top && eq(t->text, "export") && eq(n->text, "namespace"))
       memset(view + t->start, ' ', 6);
     if (eq(t->text, "type") && eq(n->text, "infer") && eq(n->next->text, "<")) {
       view[n->start] = 'I';
@@ -483,7 +482,7 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
       }
     }
     if (t->child)
-      changed |= syntax_view(t->child, view, false, tape, true);
+      changed |= syntax_view(t->child, view, false, tape, lint);
   }
   return changed;
 }

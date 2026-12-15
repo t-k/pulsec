@@ -327,7 +327,7 @@ static bool supported_option(Json *j) {
       "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
-      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
+      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
