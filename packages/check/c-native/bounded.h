@@ -577,7 +577,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     Type part = base == body ? own : annotation(c, base, comma);
     if (base == head->next && comma == body)
       parent = part;
-    if (ir->kinds[part] != PULSEC_TK_RECORD)
+    if (ir->kinds[part] != PULSEC_TK_RECORD || ir->polymorphic[part])
       return decline(c);
     for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
       if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)

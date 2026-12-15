@@ -236,7 +236,7 @@ typedef struct {
   Type head_bound, rest_bound;
   int readonly, optional;
   Token *remap;
-  bool recurse, dictionary_guard;
+  bool recurse, dictionary_guard, readonly_array;
 } GenericAlias;
 
 static bool alias_result(GenericAlias *alias, Token *value, bool positive) {
@@ -367,9 +367,11 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   if (!is(rhs, param->text) || !is(rhs->next, "extends"))
     return NULL;
   Token *pattern = rhs->next->next, *question;
-  if (is(pattern, "Array") && !is(name, "Array") && !type_owner(c->origin, pattern) && !lookup(c, "Array", true) && !is(param, "Array") &&
+  if ((is(pattern, "Array") || is(pattern, "ReadonlyArray")) && !is(name, pattern->text) &&
+      !type_owner(c->origin, pattern) && !lookup(c, pattern->text, true) && !is(param, pattern->text) &&
       is(pattern->next, "<") && is(pattern->next->next, "infer")) {
     alias->pattern = ELEMENT;
+    alias->readonly_array = is(pattern, "ReadonlyArray");
     alias->head = pattern->next->next->next;
     if (!is(alias->head->next, ">"))
       return NULL;
@@ -499,6 +501,8 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
     }
     return make(c, PULSEC_TK_RECORD, alias->name->text, first, count, 0);
   }
+  if (alias->readonly_array && alias->recurse && ir->kinds[input] == PULSEC_TK_TYPE_PARAM)
+    return make(c, PULSEC_TK_NOMINAL, "array element", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   Type head = BAD, rest = BAD;
   if (ir->kinds[input] == PULSEC_TK_TUPLE) {
     if (alias->pattern == ELEMENT) {
@@ -525,7 +529,7 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
         rest = make(c, PULSEC_TK_TUPLE, "tuple", start + 1, count - 1, count - 1);
     }
   } else if (ir->kinds[input] == PULSEC_TK_ARRAY) {
-    if (alias->pattern == ELEMENT && !(ir->flags[input] & PULSEC_FLAG_READONLY))
+    if (alias->pattern == ELEMENT && (alias->readonly_array || !(ir->flags[input] & PULSEC_FLAG_READONLY)))
       head = start;
   } else if (input > UNKNOWN && ir->kinds[input] != PULSEC_TK_LITERAL)
     return decline(c);

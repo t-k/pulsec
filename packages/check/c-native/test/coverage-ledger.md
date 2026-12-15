@@ -600,3 +600,36 @@ The reference rejects a first write from a name shadowed by a later block declar
 
 ## Mutable homomorphic array projections
 For a mapped array applying a unary alias to each indexed member, validate the bound in the declaration and replay the original projection with concrete indices. Cover readonly arrays, heterogeneous tuples and both correct and incorrect keys. Reject wrong item constraints and wrong writes.
+
+## Recursive receivers, structural contracts and tuple expansion
+Existing recursion cases cover named references. Check a generic interface receiver through a wrapper, a wrong payload, and an out-of-scope receiver. Check generic class methods against every implemented record and reject missing or incompatible methods and invalid bodies. Check readonly template strings, raw strings, and shadowing. Exercise fixed spreads between tuple members and reject unbounded spreads at unsupported positions. Check a callable guard on the same indexed key in all three positions, including a wrong key and shadowed ReturnType. Exercise consecutive getters without separators. Compare both modes and both probes across all fixtures.
+
+## Variadic inputs and conditional bounds
+For an unbounded middle spread require every possible item to fit the array target and reject a fixed positional interpretation. Check recursive ReadonlyArray inference and the mutable-only guard independently. A generic rest slot requires an array bound, and an unresolved tuple cannot be called as an empty list. Exercise a string destructuring default and reject a number in its place. Check the non-distributive never test on never, any and unions.
+
+## Optional unknown and projected nullish checks
+Compare required public unknown with optional implementation unknown and reject a narrower implementation. Keep nullish tests on open projected properties deferred and replay the actual property at concrete use. Reject substituting a different class slot and inheriting an unresolved polymorphic receiver.
+
+## Covariant factory results
+Compare inherited results only across instances of the same declaration with explicit output variance. A projected argument must have a proven upper bound. Reject an unrelated payload and a contravariant use, and keep receiver-sensitive inheritance unsupported.
+
+## Private class identity across modules
+A native private field requires declaration identity. Check that the importing signature can carry the exact same instance, that arguments and declarations stay distinct, and that member access, bad constraints, and constructor calls cannot bypass unavailable class structure. The owner must still reject the unsupported body.
+
+## Rest tuple refinements and Function predicates
+Verify each fixed and repeated slot in an optional union refinement. Reject wider items and incompatible prefix lengths. Keep the global Function type distinct from a local alias. A predicate taking any may narrow to a typed function, while concrete non-functions remain incompatible.
+
+## Closed guarded results
+Check a matched callable field, a non-callable primitive, an incompatible assigned result and an ambiguous union. Concrete guards require a single required unknown property before reducing. Keep mixed function and primitive projections unsupported.
+
+## Global library collisions
+The reference reports duplicate identifiers for global aliases of Function and TemplateStringsArray. Keep those scripts unsupported. Check local shadowing in modules, numeric reads and writes, and a concrete generic method invocation. Compare the status and diagnostic bytes of supported examples against the reference.
+
+## Mapped property keys
+Check keyof any, an identity guard on a singleton tuple, and required fields mapped from a constrained key. For the union of selected row keys, require that the iteration key, row lookup and final index refer to their respective bindings. Check concrete disjoint rows and reject a missing row, a mismatched index and an invalid field value.
+
+## Qualified row keys
+A qualified template must pair each prefix with the keys of its own row. Check disjoint rows and reject a cross-row pair or an unbound template substitution. Reject unknown template syntax before deferring the result.
+
+## Receiver scope and method sets
+Resolve this on plain interfaces using the same recursive cache. Reject nested literal receivers. For repeated method declarations keep all generic signatures as an intersection. Reject repeated data properties, missing types in later overloads, and calls requiring unsupported overload selection.

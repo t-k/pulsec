@@ -16,6 +16,17 @@ struct Instance {
   Instance *next;
 };
 
+static Type recursive_reference(Context *c, Instance *it) {
+  IR *ir = c->ir;
+  if (c->projections != it->projections || c->guard <= it->guard)
+    return decline(c);
+  if (!it->placeholder)
+    it->placeholder = make(c, PULSEC_TK_NOMINAL, it->name->text, OPAQUE, PULSEC_INVALID_ID, 0);
+  if (it->placeholder)
+    ir->incomplete[it->placeholder] = true;
+  return it->placeholder;
+}
+
 static unsigned param_count(Token *start, Token *end) {
   unsigned n = 0;
   for (Token *p = start; more(p, end);) {
@@ -196,6 +207,7 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
   Context local = *c;
   local.depth++;
   local.origin = owner;
+  local.receiver = NULL;
   local.env = local.scope = env;
   TypeParamEnv actual = {n ? alloc_zero(c->scratch, n * sizeof(Type)) : NULL, n};
   unsigned i = 0;
@@ -225,13 +237,7 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
       continue;
     if (!it->active)
       return it->result ? it->result : decline(c);
-    if (c->projections != it->projections || c->guard <= it->guard)
-      return decline(c);
-    if (!it->placeholder)
-      it->placeholder = make(c, PULSEC_TK_NOMINAL, name->text, OPAQUE, PULSEC_INVALID_ID, 0);
-    if (it->placeholder)
-      ir->incomplete[it->placeholder] = true;
-    return it->placeholder;
+    return recursive_reference(c, it);
   }
   if (stop && complete && !bind_types(&local, head->next, stop, actual, false, allowed))
     return decline(c);
@@ -251,13 +257,35 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
                  : annotation(&local, rhs, alias_end);
     }
   } else if (is(type_declaration(owner, name), "class")) {
-    if (is(after, "{")) {
+    Token *body = type_delimiter(after, NULL, "{");
+    /* A private field brands the instance. The owner still checks the
+       entire class. Importers can forward an identical instantiation,
+       but cannot infer properties or disjointness from its identity. */
+    Token *field = is(body, "{") ? body->child : NULL;
+    if (is(field, "readonly"))
+      field = field->next;
+    if (!open && owner != c->m && !owner->declaration && field && field->kind == WORD &&
+        field->text[0] == '#' && is(field->next, ":")) {
+      result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+      if (result)
+        ir->deferred[result] = true;
+    } else if (is(body, "{") && (after == body || (is(after, "implements") && after->next != body))) {
       Token instance = *name;
-      instance.next = after;
+      instance.next = body;
       result = class_instance(&local, &instance, !open);
+      for (Token *base = after->next; result && after != body && base != body;) {
+        Token *comma = type_delimiter(base, body, ",");
+        if (base->kind != WORD || (base->next != comma && !is(base->next, "<")))
+          return decline(c);
+        Type contract = annotation(&local, base, comma);
+        if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, result, contract))
+          return decline(c);
+        base = comma == body ? body : comma->next;
+      }
     }
   } else {
     Token *body = type_delimiter(after, NULL, "{");
+    local.receiver = entry;
     result = interface_record(&local, after, body);
   }
   entry->active = false;
@@ -292,6 +320,8 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
     if ((used & ~variance) || (variance == (INPUT | OUTPUT) && used != variance))
       return decline(c);
   }
+  if (local.receiver == entry && ir->kinds[result] == PULSEC_TK_RECORD)
+    ir->interfaces[result] = entry;
   return entry->result = result;
 }
 
@@ -340,6 +370,8 @@ resolved:
 
 static Type key_set(Context *c, Type base) {
   IR *ir = c->ir;
+  if (base == ANY)
+    return pair(c, STR, pair(c, NUMBER_TYPE, SYMBOL_TYPE, false), false);
   if (ir->kinds[base] == PULSEC_TK_TYPE_PARAM && base != PARAM)
     return make(c, PULSEC_TK_NOMINAL, "keyof", KEY_TYPE, PULSEC_INVALID_ID, base);
   if (ir->kinds[base] != PULSEC_TK_RECORD)
@@ -396,6 +428,11 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "size") &&
       (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET)))
     return NUMBER_TYPE;
+  if (base && base == ir->template_strings) {
+    if (key == NUMBER_TYPE)
+      return STR;
+    base = ir->elements[ir->a[base] + 1];
+  }
   if (key == NUMBER_TYPE && base == STR)
     return STR;
   if (key == NUMBER_TYPE && tagged(ir, base, ARRAY_LIKE))
@@ -957,6 +994,54 @@ static Type inferred_callable(Context *c, Token *name, Token *pattern, Token *qu
   return deferred_conditional(c);
 }
 
+/* The callable test narrows exactly one property. Validate the key on
+   every member of the outer guard before deferring an open result. */
+static Type guarded_return(Context *c, Token *name, Type input, Token *question, Token *end) {
+  Token *at = question->next;
+  Type guard = annotation(c, name->next->next, question);
+  if (!guard || !take_token(&at, name->text) || !is(at, "["))
+    return decline(c);
+  Token *key = at->child;
+  Type index = key->kind == STRING ? literal_type(c, key, NULL) : BAD;
+  if (!index || more(key->next, NULL) || !indexed_value(c, guard, index, 0))
+    return decline(c);
+  at = at->next;
+  if (!take_token(&at, "extends") || !is(at, "("))
+    return decline(c);
+  Token *args = at->child;
+  if (!take_token(&args, "...") || args->kind != WORD || is(args, "this"))
+    return decline(c);
+  args = args->next;
+  at = at->next;
+  if (!take_token(&args, ":") || !take_token(&args, "any") || more(args, NULL) ||
+      !take_token(&at, "=>") || !take_token(&at, "any") || !take_token(&at, "?") ||
+      !builtin_name(c, at, "ReturnType") || !take_token(&at, "ReturnType") || !take_token(&at, "<"))
+    return decline(c);
+  for (unsigned i = 0; i < 2; i++) {
+    if (!take_token(&at, name->text) || !is(at, "[") || !is(at->child, key->text) || more(at->child->next, NULL))
+      return decline(c);
+    at = at->next;
+    if ((!i && !take_token(&at, ">")) || !take_token(&at, ":"))
+      return decline(c);
+  }
+  if (!take_token(&at, "undefined") || more(at, end))
+    return decline(c);
+  IR *ir = c->ir;
+  if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM)
+    return deferred_conditional(c);
+  if (ir->kinds[guard] != PULSEC_TK_RECORD || ir->b[guard] != 1 ||
+      ir->props[ir->a[guard]] != UNKNOWN || (ir->prop_flags[ir->a[guard]] & PULSEC_FLAG_OPTIONAL) ||
+      ir->keys[ir->a[guard]] == PULSEC_KEY_INDEX_STRING || ir->kinds[input] != PULSEC_TK_RECORD ||
+      !assignable(ir, input, guard))
+    return decline(c);
+  Type field = indexed_value(c, input, index, 0);
+  if (returns(ir, field) && !ir->constructor[field] && !ir->generic[field] && !ir->overload[field])
+    return returns(ir, field);
+  if (primitive_set(ir, field, 0) || ir->kinds[field] == PULSEC_TK_LITERAL)
+    return field;
+  return decline(c);
+}
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
@@ -980,6 +1065,9 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM && is(bound->next, "<") &&
       is(bound->next->next, "infer") && !is(bound, "ReadonlyArray"))
     return inferred_callable(&local, name, bound, question, end);
+  if (more(question, end) && is(question->next, name->text) &&
+      is(question->next->next, "[") && is(question->next->next->next, "extends"))
+    return guarded_return(&local, name, input, question, end);
   Token *colon = type_delimiter(question->next, end, ":");
   if (!more(question, end) || !more(colon, end) || more(type_delimiter(question->next, colon, "?"), colon))
     return decline(c);
@@ -1001,7 +1089,8 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   Type test = annotation(&local, bound, question);
   if (!test)
     return decline(c);
-  if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM || ir->kinds[test] == PULSEC_TK_TYPE_PARAM) {
+  if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM || ir->kinds[test] == PULSEC_TK_TYPE_PARAM ||
+      ir->projected_bound[input] || ir->deferred[input]) {
     Type yes = annotation(&local, question->next, colon);
     Type no = annotation(&local, colon->next, end);
     if (!yes || !no)
@@ -1311,4 +1400,77 @@ static Type mapped_record(Context *c, Token *name, Type base, Type keys, unsigne
       ir->open_records[value] = m;
   }
   return value;
+}
+
+static Type uniform_mapping(Context *c, Token *param, Token *keys, Token *value) {
+  Binding *k = lookup(c, keys->text, true), *v = lookup(c, value->text, true);
+  if (!local_parameter(c, param) || is(param, keys->text) || is(param, value->text) ||
+      !k || !k->type_param || !v || !v->type_param || !property_keys(c->ir, k->type, 0))
+    return decline(c);
+  Token operation = {.text = "Record"};
+  if (c->ir->kinds[k->type] == PULSEC_TK_TYPE_PARAM)
+    return mapped_record(c, &operation, v->type, k->type, 0);
+  if (k->type == STR)
+    return string_dictionary(c, v->type);
+  return selected_record(c, &operation, BAD, k->type, v->type);
+}
+
+/* Index the mapped record before taking the union. Taking keyof of the
+   row union instead would lose keys present on only one selected row. */
+static Type row_keys(Context *c, Type rows, Type keys, bool qualified, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+    return decline(c);
+  if (ir->kinds[keys] == PULSEC_TK_UNION) {
+    Type a = row_keys(c, rows, ir->elements[ir->a[keys]], qualified, depth + 1);
+    Type b = row_keys(c, rows, ir->elements[ir->a[keys] + 1], qualified, depth + 1);
+    return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
+  }
+  if (ir->kinds[keys] != PULSEC_TK_LITERAL || !ir->strings[keys])
+    return decline(c);
+  Type row = indexed_value(c, rows, keys, 0);
+  if (ir->kinds[row] != PULSEC_TK_RECORD)
+    return decline(c);
+  Type columns = key_set(c, row);
+  if (!qualified || !columns || columns == NEVER)
+    return columns;
+  return string_template(c, columns, format(c->scratch, "%s.", ir->names[keys]), "", 0);
+}
+
+static Type mapped_row_keys(Context *c, Token *map, Token *index) {
+  Token *param = map->child, *key = param->next->next;
+  Token *value = map->next->next;
+  bool qualified = value->kind == TEMPLATE;
+  if (qualified) {
+    Token *left = value->parts, *right = left ? left->next : NULL;
+    if (!right || right->next || more(value->next, NULL) || left->start != value->start + 1 ||
+        !is(left->child, param->text) || !is(left->child->next, "&") || !is(left->child->next->next, "string") ||
+        more(left->child->next->next->next, NULL) || !is(right->child, "keyof"))
+      return decline(c);
+    unsigned separator = last(left->child, NULL)->next->start - value->start;
+    size_t length = strlen(value->text);
+    if (separator >= length || value->text[separator] != '.' || right->start != value->start + separator + 1 ||
+        last(right->child, NULL)->next->start != value->start + length - 1)
+      return decline(c);
+    value = right->child;
+  }
+  Token *base = value->next, *access = base->next, *tail = access->next;
+  if (qualified && (!take_token(&tail, "&") || !take_token(&tail, "string")))
+    return decline(c);
+  if (!local_parameter(c, param) || !is(param->next, "in") || more(key->next, NULL) ||
+      is(key, param->text) || is(base, param->text) || !is(access, "[") ||
+      !is(access->child, param->text) || more(access->child->next, NULL) ||
+      more(tail, NULL) || !is(index->child, key->text) || more(index->child->next, NULL))
+    return decline(c);
+  Binding *rows = lookup(c, base->text, true), *keys = lookup(c, key->text, true);
+  if (!rows || !rows->type_param || !keys || !keys->type_param)
+    return decline(c);
+  IR *ir = c->ir;
+  if (ir->kinds[keys->type] == PULSEC_TK_TYPE_PARAM) {
+    Type bound = ir->b[keys->type];
+    if (bound < ir->count && tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == rows->type)
+      return deferred_conditional(c);
+    return decline(c);
+  }
+  return row_keys(c, rows->type, keys->type, qualified, 0);
 }

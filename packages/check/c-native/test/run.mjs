@@ -3865,3 +3865,182 @@ test('mutable mapped arrays replay the member transform for each tuple index', t
   project(t, src, {'src/lib.ts':lib.replace('T[K]', 'T[J]')})('check', 2)
   project(t, src, {'src/lib.ts':lib.replace('value:unknown','value:number')})('check', 2)
 })
+
+test('generic interface this retains the instantiated payload through a wrapper', t => {
+  const src = 'type Box<X> = {item:X}; interface Link<T>{value:T; next:Box<this>} declare const a:Link<string>; const s:string=a.next.item.value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, 'type Outside=this;')('check', 2)
+})
+
+test('generic implements checks the full instance and the method body', t => {
+  const src = 'interface Id<T>{id(x:T):T} interface Flag{flag():boolean} class C<T> implements Id<T>, Flag { id(x:T):T{return x;} flag():boolean{return true;} }'
+  project(t, src)('check', 0)
+  project(t, src+' const c=new C<number>(); const x:string=c.id(1);')('check', 1)
+  project(t, 'interface Id<T>{id(x:T):T} class C<T,U> implements Id<T>{id(x:U):U{return x;}}')('check', 2)
+  for (const bad of [src.replace('flag():boolean{', 'missing():boolean{'), src.replace('flag():boolean}', 'flag():string}'), src.replace('return x;', 'return 1;')])
+    project(t, bad)('check', 2)
+})
+
+test('template string argument preserves raw strings and readonly access', t => {
+  const src = 'declare const parts:TemplateStringsArray; const raw:readonly string[]=parts.raw; const n:number=parts.length;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src + 'const str:string=parts[0];')('check', 0)
+  project(t, src + 'parts[0]="wrong";')('check', 2)
+  project(t, src + 'parts.raw=[];')('check', 2)
+  project(t, 'export type TemplateStringsArray={raw:number}; declare const a:TemplateStringsArray; const n:string=a.raw;')('check', 1)
+})
+
+test('closed tuple spreads preserve trailing positions', t => {
+  const src = 'type Pair=readonly [string,number]; type Row=[boolean,...Pair,string]; const a:Row[2]=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, 'type Row=[...number[],string]; const n:Row[0]=1;')('check', 2)
+})
+
+test('nested callable guard validates the projected key and ReturnType binding', t => {
+  const src = "type PickValue<T> = T extends {value:unknown} ? T['value'] extends (...args:any)=>any ? ReturnType<T['value']> : T['value'] : undefined;"
+  project(t, src)('check', 0)
+  project(t, src.replace("ReturnType<T['value']>", "ReturnType<T['bad']>"))('check', 2)
+  project(t, 'type ReturnType<X> = X; '+src)('check', 2)
+})
+
+test('adjacent interface getters without semicolons remain separate', t => {
+  const src = 'interface Props { get a(): string\n get b(): number } declare const p:Props; const x:number=p.b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:number','x:string'))('check', 1)
+})
+
+test('middle rest tuple checks every item against an array target', t => {
+  const src = 'declare const xs:readonly [...number[],string]; const ys:readonly (number|string)[]=xs;'
+  project(t, src)('check', 0)
+  project(t, src.replace('(number|string)', 'number'))('check', 2)
+  project(t, src.replace('ys:readonly', 'ys:'))('check', 2)
+  project(t, 'type Bad=[...string[],...number[]];')('check', 2)
+})
+
+test('recursive readonly array inference descends through nested arrays', t => {
+  const src = 'type Leaf<T> = T extends ReadonlyArray<infer U> ? Leaf<U> : T; const v:Leaf<readonly string[][]> ="x";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="x"', '=1'))('check', 1)
+  project(t, src.replace('Leaf<U>', 'Leaf<T>'))('check', 2)
+})
+
+test('generic rest signatures require an array bound and preserve arity uncertainty', t => {
+  const src = 'type Fn<A extends unknown[]> = (...args:A)=>string;'
+  project(t, src)('check', 0)
+  project(t, src.replace('unknown[]','number'))('check', 2)
+  project(t, 'function invoke<A extends unknown[]>(f:(...args:A)=>string):string{return f();}')('check', 2)
+})
+
+test('string defaults in optional object parameters retain their field type', t => {
+  const src = 'interface Options { text?:string } function f({text="x"}:Options={}):string{return text;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('text="x"', 'text=1'))('check', 2)
+})
+
+test('tuple wrapped never guard does not distribute', t => {
+  const src = 'type Empty<T> = [T] extends [never] ? true : false; const a:Empty<never> =true; const b:Empty<any> =false; const c:Empty<number|string> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=true;', '=false;'))('check', 2)
+  project(t, src.replace('[T]', '[Missing]'))('check', 2)
+})
+
+test('optional unknown accepts a required unknown overload argument', t => {
+  const src = 'function f(x:unknown):number; function f(x?:unknown):number{return 1;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x?:unknown', 'x?:number'))('check', 2)
+})
+
+test('projected nullish conditions replay against the concrete property', t => {
+  const src = 'type Present<X> = X extends undefined ? never : X; type Item<T extends {x:unknown}> = Present<T["x"]>; const n:Item<{x:number}> = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('= 1;', '= "bad";'))('check', 1)
+})
+
+test('projected factory results respect declared covariance', t => {
+  const src = 'interface Base<out X>{readonly ref:(...args:any[])=>Base<number>; value:X} interface Wrap<T extends {n:number}> extends Base<T["n"]>{readonly ref:typeof make} function make<const T extends {n:number}>(x:Wrap<T>):Wrap<T>{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replaceAll('n:number','n:string'))('check', 2)
+  project(t, src.replace('out X','in X'))('check', 2)
+})
+
+test('a derived interface cannot reuse the base receiver as polymorphic this', t => {
+  project(t, 'interface Base<T>{self:this} interface Derived extends Base<string>{n:number}')('check', 2)
+})
+
+test('foreign private classes carry identity without certifying their bodies', t => {
+  const files = {'src/lib.ts':'export class Resource<T extends string>{readonly #id:T; constructor(id:T){this.#id=id;}} export class Other<T>{readonly #id:T; constructor(id:T){this.#id=id;}}'}
+  const src = 'import type {Resource,Other} from "./lib"; declare const a:Resource<"a">; '
+  const check = suffix => project(t, src+suffix, files)('check', 2).stats.Independent
+  assert.equal(check('const b:Resource<"a"> = a;'), 1)
+  for (const bad of ['const b:Other<"a"> = a;', 'const b:Resource<"b"> = a;', 'type Bad=Resource<number>;', 'const b=a.missing;', 'new Resource("a");'])
+    assert.equal(check(bad), 0)
+})
+
+test('a nonempty rest tuple refines the defined arm of an optional parent', t => {
+  const src = 'interface Base{items?:[number,...number[]]|undefined} interface Sub<T extends number> extends Base{items?:[T,...T[]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+  project(t, src.replace('[T,...T[]]', '[...T[]]'))('check', 2)
+})
+
+test('function predicates accept any subjects without inventing callable signatures', t => {
+  const src = 'function isFn(x:any):x is Function{return typeof x==="function";}'
+  project(t, src)('check', 0)
+  project(t, src.replace('is Function','is (...args:any[])=>any'))('check', 0)
+  project(t, src.replace('x:any','x:number'))('check', 2)
+  project(t, 'export type Function=string; const f:Function=1;')('check', 1)
+})
+
+test('closed guarded ReturnType preserves callable and primitive results', t => {
+  const src = "type Resolve<T> = T extends {value:unknown} ? T['value'] extends (...args:any)=>any ? ReturnType<T['value']> : T['value'] : undefined; "
+  const body = 'const n:Resolve<{value:()=>number}> = 1; const s:Resolve<{value:string}> = "text";'
+  project(t, src+body)('check', 0)
+  project(t, src+body.replace('= 1;', '= "bad";'))('check', 1)
+  project(t, src+'const n:Resolve<{value:(()=>number)|string}> = 1;')('check', 2)
+})
+
+test('global aliases cannot overwrite library declarations', t => {
+  for (const name of ['Function', 'TemplateStringsArray'])
+    project(t, 'type '+name+'=number;')('check', 2)
+})
+
+test('mapped uniform fields preserve a finite key set through a tuple identity guard', t => {
+  const src = 'type Keep<T> = [T] extends [unknown] ? T : never; type Dict<K extends keyof any,V> = Keep<{[P in K]:V}>; declare const d:Dict<"a"|"b",number>; const a:number=d.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('a:number', 'a:string'))('check', 1)
+  project(t, src.replace('d.a', 'd.c'))('check', 2)
+  project(t, src.replace('keyof any', 'unknown'))('check', 2)
+})
+
+test('indexed keyof maps distribute across exactly the selected rows', t => {
+  const src = 'type Columns<D,K extends keyof D> = {[P in K]:keyof D[P]}[K] & string; type DB={one:{x:string};two:{y:number}}; const k:Columns<DB,"one"|"two"> = "y";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"one"|"two"', '"one"'))('check', 2)
+  project(t, src.replace('"one"|"two"', '"bad"'))('check', 2)
+  project(t, src.replace('D[P]', 'D[Q]'))('check', 2)
+})
+
+test('qualified row keys do not mix prefixes from other rows', t => {
+  const src = 'type Names<D,K extends keyof D> = {[P in K]:`${P & string}.${keyof D[P] & string}`}[K]; type DB={a:{x:number};b:{y:string}}; const s:Names<DB,"a"|"b"> = "a.x";'
+  project(t, src)('check', 0)
+  project(t, src.replace('a.x', 'a.y'))('check', 2)
+  project(t, src.replace('D[P]', 'D[Missing]'))('check', 2)
+})
+
+test('plain interfaces bind this only in the member scope', t => {
+  const src = 'interface NodeLike {value:number; next:this} declare const x:NodeLike; const n:number=x.next.value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, 'interface Invalid<T>{child:{owner:this}}')('check', 2)
+})
+
+test('generic method overload declarations retain every signature', t => {
+  const src = 'interface Select<T>{as<A extends string>(a:A):T; as<A extends string>(a:number):A}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a:number','a:Missing'))('check', 2)
+  project(t, src.replace('as<A extends string>(a:number):A','as:number'))('check', 2)
+  project(t, src+' declare const s:Select<string>; s.as(false);')('check', 2)
+})
