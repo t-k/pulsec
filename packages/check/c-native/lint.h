@@ -345,6 +345,24 @@ static bool star_search(Module *module, Token *name, Module **stack, unsigned de
       Token *published = renamed ? source->next->next : source;
       if (!is(published, name->text))
         continue;
+      /* For a local value export, return the actual declaration token.
+         Matching its identity later prevents a private spelling from
+         becoming a second public name. */
+      if (resolved && !allow_type && !type_list && !inline_type && !is(list->next, "from")) {
+        Token *decl = NULL;
+        for (Token *d = module->tokens; more(d, NULL); d = d->next) {
+          if (!(is(d, "const") || is(d, "function")) || !is(d->next, source->text))
+            continue;
+          if (decl)
+            return false;
+          decl = d->next;
+        }
+        if (!decl || (*result && (*result != module || *resolved != decl)))
+          return false;
+        *result = module;
+        *resolved = decl;
+        return true;
+      }
       if (!is(list->next, "from") || (!resolved && renamed) || ((type_list || inline_type) && !allow_type))
         return false;
       if (more(published->next, NULL) && !is(published->next, ","))

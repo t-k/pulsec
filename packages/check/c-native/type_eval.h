@@ -721,7 +721,7 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       return indexed_value(c, input, NUMBER_TYPE, 0);
     return decline(c);
   }
-  if (is(bound, "any") && bound->next == question && is(colon->next, "never") && !more(colon->next->next, end))
+  if ((is(bound, "any") || is(bound, "unknown")) && bound->next == question && is(colon->next, "never") && !more(colon->next->next, end))
     return annotation(&local, question->next, colon);
   Type test = annotation(&local, bound, question);
   if (!test)

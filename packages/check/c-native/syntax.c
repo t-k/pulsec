@@ -516,7 +516,7 @@ static void index_exports(Module *m, bool lint) {
         n = n->next;
       if (eq(n->text, "async") || eq(n->text, "abstract"))
         n = n->next;
-      entry->name = n->next->text;
+      entry->name = !lint && eq(n->text, "default") ? "default" : n->next->text;
       entry->next = m->exports;
       m->exports = entry;
     }

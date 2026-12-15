@@ -3100,3 +3100,154 @@ test('unary const slots keep numeric literal constraints', t => {
   project(t, src)('check', 0)
   project(t, src.replace('keep(2)', 'keep(3)'))('check', 2)
 })
+
+test('string dictionaries preserve element types and reject mixed signatures', t => {
+  const src = 'interface Dict { [key:string]: number } declare const d: Dict; for (const key in d) { const n:number = d[key]; }'
+  project(t, src)('check', 0)
+  assert.equal(project(t, src.replace('n:number', 'n:string'))('check', 1, '--json').reports[0].code, 2322)
+  for (const bad of ['interface D { [k:string]:number; s:string }', 'type D = { [k:string]:Missing }', src + 'd[false];'])
+    project(t, bad)('check', 2)
+})
+
+test('getter reads and mapped keys preserve readonly fields', t => {
+  const src = 'interface View { get size(): number; } type Copy<T> = { [P in keyof T]: T[P] }; declare const v:Copy<View>;'
+  project(t, src + 'const n:number=v.size;')('check', 0)
+  project(t, src + 'v.size=2;')('check', 2)
+  project(t, src.replace('T[P]', 'T[Missing]'))('check', 2)
+})
+
+test('finally visits each exit and tuple bindings retain their slots', t => {
+  const src = 'declare const pair: readonly [string, number]; const [s,n]=pair; function f():number { try { return n; } finally { const text:string=s; } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('text:string','text:number'))('check', 1)
+  project(t, src.replace('[s,n]', '[s,n,x]'))('check', 2)
+  project(t, src.replace('finally', 'catch { missing(); } finally'))('check', 2)
+})
+
+test('nullable coalescing checks fallback types', t => {
+  const src = 'declare const n:number|null; const v:number=n ?? 0;'
+  project(t, src)('check', 0)
+  project(t, src.replace('?? 0', '?? missing'))('check', 2)
+  project(t, src.replace('?? 0', '?? "bad"'))('check', 2)
+})
+
+test('local value exports and unique symbol factories', t => {
+  project(t, 'const n=1; export {n as value};')('check', 0)
+  project(t, 'const n=1; export {n as value, n as value};')('check', 2)
+  const src = 'export const a:unique symbol=Symbol(); export const b=Symbol("b");'
+  project(t, src)('check', 0)
+  project(t, src + 'const v:typeof a=b;')('check', 2)
+  project(t, src.replace('Symbol()', 'Symbol(42)'))('check', 2)
+})
+
+test('Array.from produces a mutable copy with checked elements', t => {
+  const src = 'declare const xs:readonly number[]; const copy:number[]=Array.from(xs).reverse(); const text:string=Array.from("abc").reverse().join("");'
+  project(t, src)('check', 0)
+  for (const bad of ['xs.reverse();','Array.from(1);','Array.from(xs).push("bad");','Array.from(xs).reverse(1);'])
+    project(t, src + bad)('check', 2)
+})
+
+test('iteration checks map keys and set values independently', t => {
+  const src = 'declare const m:Map<string,number>; const s=new Set<number>(); for(const [k,v] of m){ s.add(v); m.set(k,v); } for(const n of s){ const x:number=n; }'
+  project(t, src)('check', 0)
+  for (const bad of ['s.add(k)', 'm.set(v,k)', 'm.get(v)', 'missing()'])
+    project(t, src.replace('s.add(v)',bad))('check', 2)
+})
+
+test('primitive parameters accept checked writes', t => {
+  const src = 'function drop(n:number):number { n = Math.max(n,0); return n; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('Math.max(n,0)', '"bad"'))('check', 1)
+})
+
+test('default function signatures are checked at the use and declaration sites', t => {
+  const lib = 'export default function make(x:number):{value:number} { return {value:x}; }'
+  const src = 'import build from "./lib"; const n:number=build(1).value;'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('build(1)', 'build("bad")'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('value:x','value:missing')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('default ', '')})('check', 2)
+})
+
+test('iterable and array-like inputs expose different operations', t => {
+  const src = 'declare const a:ArrayLike<number>; declare const it:Iterable<number>; for(const n of it){ const x:number=n; } const n:number=a[0]+a.length;'
+  project(t, src)('check', 0)
+  for (const bad of ['a.push(1);','a[0]=1;', 'it[0];', 'for(const x of a){ void x; }'])
+    project(t, src + bad)('check', 2)
+})
+
+test('nullable error reads preserve the fallback', t => {
+  const src = 'declare const err:Error|null; const msg:string=err?.message ?? "fallback";'
+  project(t, src)('check', 0)
+  project(t, src.replace('message','unknownField'))('check', 2)
+  project(t, src.replace('string=', 'number='))('check', 1)
+})
+
+test('generic arrow slots retain bounds in local and imported calls', t => {
+  const lib = 'export const id = <T extends number>(n:T):T => n;'
+  const src = 'import {id} from "./lib"; const n:number=id(1);'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('id(1)', 'id("wrong")'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('=> n', '=> missing')})('check', 2)
+  project(t, lib + 'id<string>("a");')('check', 2)
+})
+
+test('signed integer types keep magnitude and sign', t => {
+  const src = 'type Code=-1; const x:Code=-1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:Code=-1','x:Code=1'))('check', 2)
+  project(t, 'const x:-0=0;')('check', 0)
+})
+
+test('dictionary entries and replacement callback values are checked', t => {
+  const src = 'const table:Record<string,string> = {"&":"amp"}; for(const [k,v] of Object.entries(table)){ const s:string=k+v; } const text:string="&".replace(/&/g, m=>table[m]);'
+  project(t, src)('check', 0)
+  for (const bad of ['m=>1','m=>missing','m=>table[false]'])
+    project(t, src.replace('m=>table[m]',bad))('check', 2)
+  project(t, src.replace('Object.entries(table)', 'Object.entries(null)'))('check', 2)
+})
+
+test('hoisted function after automatic semicolon insertion resolves its typed signature', t => {
+  const src = 'const n:number=read(1)\nfunction read(x:number):number { return x; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('read(1)', 'read("bad")'))('check', 2)
+})
+
+test('standard constructors reject shadowed and invalid operands', t => {
+  project(t, 'function guard(x:unknown):x is Error { return x instanceof Error; }')('check', 0)
+  project(t, 'const Error=1; function guard(x:unknown){ return x instanceof Error; }')('check', 2)
+  project(t, 'function guard(x:unknown):x is ArrayBuffer { return x instanceof ArrayBuffer; }')('check', 0)
+})
+
+test('local export lists resolve only published values through aliases', t => {
+  const lib = 'function read(x:number):number { return x; } const n=1; export {read as get,n as value};'
+  const files = {'src/lib.ts':lib, 'src/barrel.ts':'export {get as fn, value} from "./lib";'}
+  const src = 'import {fn,value} from "./barrel"; const x:number=fn(value);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('fn(value)', 'fn("bad")'), files)('check', 2)
+  project(t, 'import {read} from "./lib";', files)('check', 2)
+  project(t, src, {...files, 'src/lib.ts':lib.replace('read as get','missing as get')})('check', 2)
+})
+
+test('declaration markers validate arguments and iterator protocols stay separate', t => {
+  const src = 'type Spec<T> = { value:T } & ThisType<T>; declare const it: Iterator<string>; const same:Iterator<string> = it;'
+  project(t, src)('check', 0)
+  for (const bad of ['it.next();','const n:Iterator<number> = it;', 'const a:AsyncIterator<string> = it;', 'type X = ThisType<Missing>;'])
+    project(t, src + bad)('check', 2)
+})
+
+test('mapped modifiers and distribution retain required property checks', t => {
+  const src = 'type Soft<T> = T extends unknown ? { [K in keyof T]?: T[K] } : never; type Solid<T> = { [K in keyof T]-?: T[K] }; const a:Soft<{n:number}> = {}; const b:Solid<{n?:number}> = {n:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('{n:1}', '{}'))('check', 2)
+  project(t, src.replace('T[K]', 'T[missing]'))('check', 2)
+})
+
+test('unknown dictionary entries narrow inside each typeof branch only', t => {
+  const src = 'declare const d:Record<string,unknown>; for(const [k,v] of Object.entries(d)){ if(typeof v==="number"){ const n:number=v; } else if(typeof v==="string"){ const s:string=v; } }'
+  project(t, src)('check', 0)
+  const bad = project(t, src.replace('s:string', 's:number'))('check', 1, '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+  project(t, 'function read(x:unknown):string { if(typeof x!=="string") return ""; return x; }')('check', 0)
+  project(t, 'function outer(x:unknown) { if(typeof x==="string"){ const s:string=x; } const n:number=x; }')('check', 1)
+})

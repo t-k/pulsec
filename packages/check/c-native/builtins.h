@@ -91,15 +91,54 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       return decline(c);
     return container(c, 0, item);
   }
+  if (!c->project->lint && self == STR && is(key, "replace")) {
+    Token *comma = find(args->child, NULL, ","), *param = comma->next;
+    if (is(comma, ",") && param->kind == WORD && is(param->next, "=>")) {
+      Type pattern = expression(c, args->child, comma);
+      if ((pattern != STR && pattern != REGEXP) || is(param->next->next, "{") ||
+          more(find(param->next->next, NULL, ","), NULL))
+        return decline(c);
+      Context callback = *c;
+      callback.scope = c->env;
+      callback.async = false;
+      Binding *arg = bind(&callback, param, STR, false, false);
+      track_usage(&callback, arg, param, true);
+      return expression(&callback, param->next->next, NULL) == STR ? STR : decline(c);
+    }
+  }
   Type v[3] = {0};
   unsigned n;
   if (!arguments(c, args, v, &n, 3))
     return unmodeled(c);
-  if (tagged(c->ir, self, SET) && is(key, "has") && n == 1 &&
-      collection_argument(c->ir, v[0], (Type)c->ir->masks[self]))
-    return BOOLEAN;
+  if (tagged(c->ir, self, SET) || tagged(c->ir, self, MAP)) {
+    IR *ir = c->ir;
+    Type item = (Type)ir->masks[self], index = item;
+    bool map = tagged(ir, self, MAP);
+    if (map) {
+      if (ir->kinds[item] != PULSEC_TK_TUPLE || ir->b[item] != 2)
+        return decline(c);
+      index = ir->elements[ir->a[item]];
+      item = ir->elements[ir->a[item] + 1];
+    }
+    if (!n && (is(key, "values") || is(key, "keys")))
+      return make(c, PULSEC_TK_NOMINAL, "Iterable", ITERABLE, PULSEC_INVALID_ID, is(key, "keys") ? index : item);
+    if (!n && is(key, "clear"))
+      return VOID;
+    if (!n || !collection_argument(ir, v[0], index))
+      return decline(c);
+    if (n == 1 && (is(key, "has") || is(key, "delete")))
+      return BOOLEAN;
+    if (map && n == 1 && is(key, "get"))
+      return pair(c, item, UNDEFINED, false);
+    if ((!map && n == 1 && is(key, "add")) ||
+        (map && n == 2 && is(key, "set") && collection_argument(ir, v[1], item)))
+      return self;
+    return decline(c);
+  }
   if (c->ir->kinds[self] == PULSEC_TK_ARRAY) {
     Type item = c->ir->a[self];
+    if (!c->project->lint && is(key, "reverse") && !n && !(c->ir->flags[self] & PULSEC_FLAG_READONLY))
+      return self;
     if (is(key, "concat") && n == 1 && c->ir->kinds[v[0]] == PULSEC_TK_ARRAY && c->ir->a[v[0]] == item)
       return container(c, 0, item);
     if (is(key, "push") && !(c->ir->flags[self] & PULSEC_FLAG_READONLY)) {

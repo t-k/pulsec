@@ -500,3 +500,13 @@ Use the same substitution path for unary imports and defaulted functions. Check 
 The reference rejects recursive ReturnType elimination with TS2456 and TS2577 and direct or indirect union constraints with TS2313. Require incomplete status for each and permit acyclic forward constraints.
 
 Release and ASan/UBSan both passed 566 tests and core-test. All 15 fixture summaries matched across builds. Check completed defu, ms and cookie on clean and injected inputs. The other 12 returned incomplete status. Lint completed all 15.
+
+## Check lowering sweep
+- engine.c and type_eval.h — cover string index signatures and identity mappings, getter reads and rejected writes, nullish fallbacks, tuple bindings, loop keys and finally exits. Existing Record and catch tests do not cover these syntax forms. Reject mixed signatures, invalid key expressions and unbound values in every branch.
+- flow.h and engine.c — exercise renamed value exports and annotated signatures across files. Preserve missing and duplicate export failures and distinct symbol identities.
+- builtins.h and engine.c — check copied arrays, read-only mutation, shadowed globals, and invalid arguments. Compare both fixture probes and sanitizer results with the release build.
+- syntax.c and engine.c — resolve default functions and forward signatures with object results, checking the owner body and rejecting mismatched calls. Cover typed Map and Set iteration, parameter writes, nullable property access, Error, Iterable and ArrayLike reads. Reject swapped keys, non-iterable objects and invalid builtins.
+- Generic arrow bodies and imported signatures share the same type slots. Exercise constraints, missing identifiers and bad calls across modules. Check negative literal identity, forward declarations, iteration over dictionary entries, replacement callbacks and hidden names.
+- lint.h (check-mode resolver only), type_eval.h and engine.c — follow explicit local value aliases without exposing private declarations. Validate ThisType arguments, iterator payloads, mapping modifiers and distribution over unknown. Keep calls with unsupported iterator operations incomplete.
+- engine.c — the first fixture sweep exposed a spurious TS2322 in hono after Object.entries lowering. Verify both signs of typeof on unknown, else-if chains, a real wrong assignment in the selected arm, and no leaked refinement outside the branch.
+- Verification — 615/615 CLI tests plus the C core passed in release and ASan+UBSan builds. All 60 fixture invocations matched between builds. Check completed 533/1,909 files. Only defu, ms and cookie matched reference status and JSON on both check inputs. All 15 lint pairs passed.

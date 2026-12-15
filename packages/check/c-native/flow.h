@@ -309,7 +309,8 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names, boo
       if (!ns && type)
         check_reexport(c, n, type_list || inline_type);
       Token *alias = is(n->next, "as") ? n->next->next : n;
-      if ((ns ? !ns->namespace_import : !type) || alias->kind != WORD || direct_export(c->origin, alias) ||
+      bool available = ns ? ns->namespace_import || (ns->type && !ns->mutable && !type_list && !inline_type) : type != NULL;
+      if (!available || alias->kind != WORD || direct_export(c->origin, alias) ||
           (more(alias->next, NULL) && !is(alias->next, ",")))
         return false;
       bind(&published, alias, BAD, false, false);
@@ -344,7 +345,12 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names, boo
     if ((c->project->verbatim || c->project->isolated) && type_only_export(owner, source))
       check_reexport(c, n, type_list || inline_type);
     Token *alias = is(n->next, "as") ? n->next->next : n;
-    if (n->kind != WORD || alias->kind != WORD || !direct_export(owner, source) ||
+    bool local = false;
+    if (source != n && !type_list && !inline_type)
+      for (Token *d = owner->tokens; more(d, NULL); d = d->next)
+        if ((is(d, "const") || is(d, "function")) && d->next == source)
+          local = true;
+    if (n->kind != WORD || alias->kind != WORD || (!local && !direct_export(owner, source)) ||
         direct_export(c->origin, alias) || (more(alias->next, NULL) && !is(alias->next, ",")))
       return false;
     bind(&published, alias, BAD, false, false);
