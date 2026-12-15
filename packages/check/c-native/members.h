@@ -138,13 +138,60 @@ static bool recursive_data(Module *owner, Token *body) {
   return found;
 }
 
-static bool plain_fields(Token *body) {
+/* Resolve only one direct value import. An aliased import can have a
+   different local name from the declaration that supplies the proof. */
+static Module *direct_value_source(Module *owner, Token *key) {
+  Module *source = NULL;
+  for (TokenRef *r = owner->imports; r; r = r->next) {
+    Token *list = r->token->next;
+    if (!is(list, "{") || !is(list->next, "from"))
+      continue;
+    Token *path = list->next->next;
+    for (Token *p = list->child; more(p, NULL); p = find(p, NULL, ",")->next) {
+      if (!is(p, key->text) || (more(p->next, NULL) && !is(p->next, ",")))
+        continue;
+      for (Edge *e = owner->edges; e; e = e->next) {
+        size_t n = strlen(e->spec);
+        if (e->target && !e->target->syntax_error && strlen(path->text) == n + 2 &&
+            !strncmp(path->text + 1, e->spec, n)) {
+          if (source && source != e->target)
+            return NULL;
+          source = e->target;
+        }
+      }
+    }
+  }
+  return source;
+}
+
+/* A fresh symbol cannot introduce a string-valued "then" key. */
+static bool imported_symbol_key(Module *owner, Token *key) {
+  if (key->kind != WORD || more(key->next, NULL))
+    return false;
+  Module *source = direct_value_source(owner, key);
+  if (!source || source == owner)
+    return false;
+  for (Token *t = source->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "export") || !is(t->next, "const") || !is(t->next->next, key->text))
+      continue;
+    Token *assign = t->next->next->next, *ctor = assign->next;
+    Context scope = {.block = source->tokens};
+    return is(assign, "=") && is(ctor, "Symbol") && is(ctor->next, "(") &&
+           ctor->next->next == statement_end(t, NULL) && !lexical_declaration(&scope, ctor);
+  }
+  return false;
+}
+
+static bool plain_fields(Module *owner, Token *body) {
   if (body->child->kind != WORD)
     return false;
-  for (Token *t = body->child; more(t, NULL); t = t->next)
-    if (is(t, "then") || t->kind == STRING || t->kind == TEMPLATE ||
-        (is(t, "[") && more(t->child, NULL)))
+  for (Token *prev = NULL, *t = body->child; more(t, NULL); prev = t, t = t->next) {
+    if (is(t, "then") || t->kind == STRING || t->kind == TEMPLATE)
       return false;
+    if (is(t, "[") && more(t->child, NULL) && !is(prev, ":") && !is(prev, "|") &&
+        !(is(t->next, ":") && imported_symbol_key(owner, t->child)))
+      return false;
+  }
   return true;
 }
 
@@ -182,7 +229,7 @@ static Type projection(Context *c, Module *owner, Token *decl) {
     *p = (Projection){owner, decl, c->env};
     c->ir->projections[id] = p;
     if (plain_interface(owner, decl, 0) || (is(decl, "class") && class_body(owner, decl->next)) ||
-        (is(decl, "{") && (plain_fields(decl) || recursive_data(owner, decl))))
+        (is(decl, "{") && (plain_fields(owner, decl) || recursive_data(owner, decl))))
       c->ir->promise_flags[id] = COMPUTED;
     else if (promise_interface(owner, decl))
       c->ir->promise_flags[id] = COMPUTED | THENABLE;
@@ -887,6 +934,74 @@ static void narrow_present(Context *c, Token *test) {
     bind(c, name, selected, false, false);
 }
 
+/* A tuple of string literals passed to a key-preserving mapped factory
+   gives each property its own name as a literal type. Verify the signature
+   at the declaration site before using typeof Table.member as a tag. */
+static const char *mapped_tag(Projection *p, Token *key) {
+  if (!p || !is(p->decl, "interface"))
+    return NULL;
+  Token *body = type_delimiter(p->decl->next, NULL, "{");
+  if (!is(body, "{"))
+    return NULL;
+  Token *field = body->child;
+  while (more(field, NULL) && !is(field, key->text)) {
+    if (field->kind != WORD || !is(field->next, ":"))
+      return NULL;
+    field = field_end(field->next->next);
+    if (is(field, ";") || is(field, ","))
+      field = field->next;
+  }
+  if (!more(field, NULL))
+    return NULL;
+  Token *query = field->next->next;
+  if (!is(field->next, ":") || !is(query, "typeof"))
+    return NULL;
+  Token *table = query->next, *member = table->next->next;
+  if (!is(table->next, ".") || member->kind != WORD || more(member->next, field_end(query)))
+    return NULL;
+  Token *decl = unique_declaration(p->owner->tokens, "const", table, false);
+  if (!decl || !is(decl->next->next, "="))
+    return NULL;
+  Token *ns = decl->next->next->next, *method = ns->next->next, *args = method->next;
+  if (!is(ns->next, ".") || !is(args, "(") || !is(args->child, "[") ||
+      more(args->child->next, NULL) || args->next != statement_end(decl, NULL))
+    return NULL;
+  Module *source = direct_value_source(p->owner, ns);
+  Token *space = source ? unique_declaration(source->tokens, "namespace", ns, true) : NULL;
+  if (!space || !is(space->next->next, "{"))
+    return NULL;
+  Token *fn = unique_declaration(space->next->next->child, "const", method, true);
+  if (!fn || !is(fn->next->next, "=") || !is(fn->next->next->next, "<"))
+    return NULL;
+  Token *s = fn->next->next->next->next, *a = s->next->next->next->next;
+  if (s->kind != WORD || !is(s->next, "extends") || !is(s->next->next, "string") ||
+      !is(s->next->next->next, ",") || a->kind != WORD || !is(a->next, "extends") || !is(a->next->next, "["))
+    return NULL;
+  Token *head = a->next->next->child, *rest = head->next->next, *params = a->next->next->next->next;
+  if (!is(head, s->text) || !is(head->next, ",") || !is(rest, "...") || !is(rest->next, s->text) ||
+      !is(rest->next->next, "[") || more(rest->next->next->child, NULL) || more(rest->next->next->next, NULL) ||
+      !is(a->next->next->next, ">") || !is(params, "(") || !is(params->child->next, ":") ||
+      !is(params->child->next->next, a->text) || more(params->child->next->next->next, NULL) ||
+      !is(params->next, ":") || !is(params->next->next, "{") || !is(params->next->next->next, "=>"))
+    return NULL;
+  Token *index = params->next->next->child;
+  if (!is(index, "[") || !is(index->next, ":") || !is(index->next->next, index->child->text) ||
+      more(index->next->next->next, NULL) || !is(index->child->next, "in") || !is(index->child->next->next, a->text))
+    return NULL;
+  Token *slot = index->child->next->next->next;
+  if (!is(slot, "[") || !is(slot->child, "number") || more(slot->child->next, NULL) || more(slot->next, NULL))
+    return NULL;
+  bool present = false;
+  size_t n = strlen(member->text);
+  for (Token *item = args->child->child; more(item, NULL); item = item->next->next) {
+    if (item->kind != STRING || (more(item->next, NULL) && !is(item->next, ",")))
+      return NULL;
+    if (strlen(item->text) == n + 2 && !strncmp(item->text + 1, member->text, n))
+      present = true;
+  }
+  return present ? member->text : NULL;
+}
+
 /* Narrow a union only if every variant declares the same qualified tag. */
 static Type matching_variants(Context *c, Type type, Token *key, Token *tag, bool *known, unsigned depth) {
   IR *ir = c->ir;
@@ -896,8 +1011,11 @@ static Type matching_variants(Context *c, Type type, Token *key, Token *tag, boo
     return a && b ? pair(c, a, b, false) : a ? a : b;
   }
   if (tag->kind == STRING && type && depth < 24) {
-    Type value = projected_member(c, type, key, 0);
     size_t n = strlen(tag->text);
+    const char *mapped = mapped_tag(ir->projections[type], key);
+    if (mapped && n >= 2 && !strchr(tag->text, '\\'))
+      return strlen(mapped) == n - 2 && !strncmp(mapped, tag->text + 1, n - 2) ? type : BAD;
+    Type value = projected_member(c, type, key, 0);
     if (ir->kinds[value] == PULSEC_TK_LITERAL && n >= 2 && !strchr(tag->text, '\\'))
       return strlen(ir->names[value]) == n - 2 && !strncmp(ir->names[value], tag->text + 1, n - 2) ? type : BAD;
     *known = false;
@@ -920,7 +1038,18 @@ static Type matching_variants(Context *c, Type type, Token *key, Token *tag, boo
 
 static void discriminate(Context *c, Token *guard) {
   Binding *b = lookup(c, guard->text, false);
-  if (!b || c->ir->kinds[b->type] != PULSEC_TK_UNION)
+  if (!b)
+    return;
+  IR *ir = c->ir;
+  Type variants = b->type, metadata = BAD;
+  if (ir->kinds[variants] == PULSEC_TK_INTERSECTION) {
+    metadata = ir->elements[ir->a[variants] + 1];
+    variants = ir->elements[ir->a[variants]];
+    if (ir->kinds[metadata] != PULSEC_TK_RECORD ||
+        (ir->b[metadata] && ir->keys[ir->a[metadata]] == PULSEC_KEY_INDEX_STRING))
+      return;
+  }
+  if (ir->kinds[variants] != PULSEC_TK_UNION)
     return;
   Type result = BAD;
   for (Token *t = guard; more(t, NULL);) {
@@ -928,7 +1057,9 @@ static void discriminate(Context *c, Token *guard) {
     if (!is(t, guard->text) || !is(t->next, ".") || !is(key->next, "===") || (tag->kind != STRING && !is(tag->next, ".")))
       return;
     bool known = true;
-    Type selected = matching_variants(c, b->type, key, tag, &known, 0);
+    if (metadata && property(ir, metadata, key->text))
+      return;
+    Type selected = matching_variants(c, variants, key, tag, &known, 0);
     if (!known || !selected)
       return;
     result = result ? pair(c, result, selected, false) : selected;
@@ -941,7 +1072,7 @@ static void discriminate(Context *c, Token *guard) {
       return;
     t = t->next;
   }
-  bind(c, guard, result, false, false);
+  bind(c, guard, metadata ? pair(c, result, metadata, true) : result, false, false);
 }
 
 /* A spread prefix can be flattened slot by slot only when every
@@ -1102,6 +1233,43 @@ static Type tuple_callbacks(Context *c, Projection *p) {
   for (unsigned i = 0; i < count; i++)
     c->ir->elements[c->ir->ne++] = slots[i];
   return make(c, PULSEC_TK_TUPLE, "tuple", start, count, count);
+}
+
+/* In a rest-parameter implementation of two overloads, only the
+   callable result can supply context to a returned function expression. */
+static Type factory_handler(Context *c, Projection *p) {
+  if (!p || !is(p->decl, "interface") ||
+      unique_declaration(p->owner->tokens, "interface", p->decl->next, false) != p->decl)
+    return BAD;
+  Token *start = p->decl->next->next, *body = type_delimiter(start, NULL, "{");
+  if (!is(body, "{") || more(type_delimiter(start, body, "extends"), body))
+    return BAD;
+  Context scope = *c;
+  scope.origin = p->owner;
+  scope.env = p->env;
+  Type handler = BAD;
+  bool promise = false;
+  for (Token *sig = body->child; more(sig, NULL);) {
+    Token *name = sig->next->next;
+    if (!is(sig, "(") || !is(sig->next, ":") || name->kind != WORD || !is(name->next, "<"))
+      return BAD;
+    Token *close = type_delimiter(name->next->next, NULL, ">");
+    if (!is(close, ">"))
+      return BAD;
+    Type result = annotation(&scope, name, close->next);
+    if (!handler && returns(c->ir, result))
+      handler = result;
+    else if (!promise && c->ir->kinds[result] == PULSEC_TK_NOMINAL && c->ir->a[result] == PROMISE)
+      promise = true;
+    else
+      return BAD;
+    sig = close->next;
+    if (is(sig, ";") || is(sig, ","))
+      sig = sig->next;
+    else if (more(sig, NULL) && sig->line == close->line)
+      return BAD;
+  }
+  return promise ? handler : BAD;
 }
 
 /* A closed set of call signatures has a known result even when overload

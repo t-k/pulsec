@@ -1979,3 +1979,161 @@ test('a single unbraced loop call has a lexical element', t => {
   project(t, src.replace('() => void', '() => Missing'))('lint', 2)
   project(t, src.replace('async ', '').replace('() => void', '() => Promise<void>'))('lint', 1)
 })
+
+for (const row of readFileSync(join(import.meta.dirname, 'nesting.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  test('collection depth ' + row, t => {
+    const [slot, item, union] = row.split('\t')
+    const leaf = { number: 'number', promise: 'Promise<void>', missing: 'Missing' }[item]
+    const type = (slot === 'nested' ? leaf + '[]' : leaf) + (union === 'mixed' ? ' | boolean' : '')
+    const status = slot === 'nested' ? 0 : { number: 0, promise: 1, missing: 2 }[item]
+    project(t, 'declare const rows: [' + type + '][]; rows.pop();')('lint', status)
+  })
+}
+
+test('imported symbol fields cannot introduce a then method', t => {
+  const src = 'import { tag } from "./key"; type Node = { value: number; [tag]: [string] | [number] }; declare const stack: [Node][]; stack.pop();'
+  const files = { 'src/key.ts': 'export const tag = Symbol("tag");' }
+  project(t, src, files)('lint', 0)
+  project(t, src.replace('value: number', 'then(f: () => void): void'), files)('lint', 2)
+  project(t, src, { 'src/key.ts': 'export const tag = "then";' })('lint', 2)
+  project(t, src, { 'src/key.ts': 'declare function Symbol(x: string): "then"; ' + files['src/key.ts'] })('lint', 2)
+})
+
+test('typed array filter retains its element through optional mapping', t => {
+  const src = 'declare const xs: (() => Promise<string> | undefined)[] | undefined; xs?.map((f) => f()).filter<Promise<string>>(Boolean as any).forEach(() => {});'
+  project(t, src)('lint', 0)
+  project(t, src.replace('.forEach(() => {})', ''))('lint', 1)
+  project(t, src.replace('=> {}', '=> { Promise.resolve(); }'))('lint', 1)
+  project(t, src.replace('xs?.', 'missing?.'))('lint', 2)
+})
+
+test('identity-mapped string tags narrow an intersection in the guarded branch', t => {
+  const lib = 'export namespace tools { export const keys = <S extends string, A extends [S, ...S[]]>(items: A): { [K in A[number]]: K } => { throw 0; }; }'
+  const src = 'import { tools } from "./lib"; const tags = tools.keys(["yes", "no"]); interface Yes { kind: typeof tags.yes; items: number[] } interface No { kind: typeof tags.no; } type Row = (Yes | No) & { note: string }; function visit(row: Row) { const cb = (n: number) => {}; if (row.kind === "yes") { row.items.map(cb); } }'
+  const run = (source, status, api = lib) => project(t, source, { 'src/lib.ts': api })('lint', status)
+  run(src, 0)
+  run(src.replace('const cb = ', 'const cb = async '), 1)
+  run(src.replace('"no"', '"other"'), 2)
+  run(src, 2, lib.replace(']: K', ']: string'))
+  run(src.replace('note: string', 'kind: string'), 2)
+  run(src.replace('map(cb); }', 'map(cb); } row.items.map(cb);'), 2)
+})
+
+test('single any spread and primitive index assignments still check their operands', t => {
+  const src = 'function f(defaults: any, k: string) { const obj = { ...defaults }; obj[k] = 1; const n: number = obj[k]; }'
+  for (const key of ['string', 'number', 'symbol']) project(t, src.replace('string', key))('check', 0)
+  for (const change of ['defaults: unknown', 'k: boolean', 'k: unknown']) {
+    project(t, src.replace(change.startsWith('k') ? 'k: string' : 'defaults: any', change))('check', 2)
+  }
+  project(t, src.replace('= 1', '= missing'))('check', 2)
+  project(t, src.replace('...defaults', '...defaults, x: missing'))('check', 2)
+  project(t, src.replace('...defaults }', '...defaults } as const'))('check', 2)
+  const { reports } = project(t, src + ' const wrong: number = "bad";')('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('a rest arrow asserted as a factory supplies the unique callback return', t => {
+  const lib = 'export type Next = () => Promise<void>; export type Handler<T> = (x: T, next: Next) => Promise<void>;'
+  const src = 'import type {Handler} from "./lib"; interface Factory<T> { (s: string): Handler<T>; (n: number): Promise<T> } function make<T>() { return ((...args: [string] | [number]) => { if (typeof args[0] === "string") { return async function go(x, next) { await next(); }; } return Promise.resolve(args[0]); }) as Factory<T>; }'
+  const run = (source, status, api = lib) => project(t, source, { 'src/lib.ts': api })('lint', status)
+  run(src, 0)
+  run(src.replace('await next()', 'next()'), 1)
+  run(src, 1, lib.replace('Promise<void>', 'Promise<Promise<void>[]>'))
+  run(src.replace('x, next)', 'x, next: () => Promise<void>[])'), 1)
+  run(src.replace('Promise<T>', 'Handler<number>'), 2)
+  run(src.replace('Promise<T>', 'Missing<T>'), 2)
+})
+
+test('match length provides a numeric queue index after a string continue', t => {
+  const src = `type Pattern = readonly [string, string, RegExp | true] | '*'
+    function f(input: (Pattern | string)[], path: string, offsets: number[] | null, i: number) {
+      const queue: Promise<void>[][] = []
+      for (const pattern of input) {
+        if (typeof pattern === 'string') { if (pattern.length) { void pattern; } continue; }
+        const [, name, matcher] = pattern
+        if (matcher !== true) {
+          const m = matcher.exec(path.slice(offsets[i]))
+          if (m) {
+            const count = m[0].match(/a/g)?.length ?? 0
+            const row = (queue[count] ||= [])
+            row.pop()
+          }
+        }
+      }
+    }`
+  project(t, src)('lint', 1)
+  project(t, src.replace('Promise<void>', 'string'))('lint', 0)
+  project(t, src.replace('continue;', 'void pattern;'))('lint', 2)
+  project(t, src.replace('continue;', 'if (i) continue;'))('lint', 2)
+  project(t, src.replace('RegExp | true', 'RegExp | boolean'))('lint', 2)
+  project(t, src.replace('!== true', '!== false'))('lint', 2)
+  project(t, src.replace('?? 0', '?? "bad"'))('lint', 2)
+  project(t, src.replace('number[] | null', 'string[] | null'))('lint', 2)
+})
+
+test('descriptor operations retain target and constructor identity', t => {
+  const src = 'function lazy<T, K extends keyof T>(obj: T, key: K) { Object.defineProperty(obj, key, {}); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('obj: T', 'obj: Promise<void>'))('lint', 1)
+  project(t, src.replace('obj: T', 'obj: Missing'))('lint', 2)
+  const descriptors = 'function f(x: Record<string, any>) { const d = Object.getOwnPropertyDescriptors(x); Object.assign({}, d); }'
+  project(t, descriptors)('lint', 0)
+  project(t, descriptors.replace('{}, d', 'Promise.resolve(), d'))('lint', 1)
+  project(t, descriptors.replace('x);', 'missing);'))('lint', 2)
+  project(t, 'const F = Function; new F("");')('lint', 0)
+  project(t, 'export declare const Function: new () => Promise<void>; const F = Function; new F();')('lint', 1)
+  project(t, 'const F = Function; new F(""); function Function() {}')('lint', 2)
+})
+
+test('only an unconstrained mapped parameter has no known then key', t => {
+  const src = 'type Table<T> = { [K in keyof T]?: T[K] | undefined } & ThisType<T>; function own<V>(v: V): V { return v; } function f<T>(table: Table<T>, obj: T) { for (const key in obj) { Object.defineProperty(table, key, { set(this: T, value: T[typeof key]) { own(value); } }); } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('value: T[typeof key]', 'value: Promise<void>'))('lint', 1)
+  project(t, src.replace('T[typeof key]', 'T[typeof other]'))('lint', 2)
+  project(t, src.replace('keyof T]', 'keyof T as "then"]'))('lint', 2)
+  project(t, src.replace('function f<T>', 'function f<T extends Promise<void>>'))('lint', 2)
+  project(t, src.replace('function f<T>', 'function f<T extends Missing>'))('lint', 2)
+})
+
+test('array iteration and spreads validate each operand and keep the loop variable local', t => {
+  const src = 'function merge<T>(base: T, defaults: any) { const out = { ...defaults }; for (const k of Object.keys(base as Record<string, any>)) { const v = (base as Record<string, any>)[k]; out[k] = [...v, ...out[k]]; } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('...v', '...missing'))('check', 2)
+  project(t, src.replace('...out[k]', '...true'))('check', 2)
+  project(t, src.replace('merge<T>', 'merge<T extends number>'))('check', 2)
+  project(t, src.replace('} }', '} const key = k; }'))('check', 2)
+  project(t, src.replace('const v', 'const wrong: number = k; const v'))('check', 1)
+  project(t, 'const xs = [1, 2]; const ys: number[] = [...xs, 3]; for (const x of ys) { const n: number = x; }')('check', 0)
+  project(t, 'const xs = [1, 2]; const ys: number[] = [...xs, "bad"];')('check', 2)
+  project(t, 'for (const x of 42) { const n = x; }')('check', 2)
+  project(t, 'const xs = [1]; for (const xs of xs) {}')('check', 2)
+})
+
+test('mapped parameter evidence cannot escape its declaration context', t => {
+  const alias = 'type Table<T> = { [K in keyof T]?: T[K] | undefined } & ThisType<T>; '
+  project(t, alias + 'function id<T>(v: Table<T>) { return v; } id([Promise.resolve()]);')('lint', 2)
+  project(t, alias + 'function id<T>(v: Table<T>) { return Object.defineProperty(v,"x",{}); } id([Promise.resolve()]);')('lint', 2)
+  project(t, 'function f<T>(k: string, v: T[typeof k]) { v; }')('lint', 2)
+})
+
+test('a renamed namespace does not borrow an unrelated tag factory', t => {
+  const lib = 'export namespace tools { export const keys = <S extends string, A extends [S, ...S[]]>(items: A): { [K in A[number]]: K } => { throw 0; }; } export namespace other { export const keys = (s: string[]): { yes: "yes", no: "yes" } => { throw 0; }; }'
+  const src = 'import { other as tools } from "./lib"; const tags = tools.keys(["yes", "no"]); interface Yes { kind: typeof tags.yes; items: number[] } interface No { kind: typeof tags.no; items: Promise<void>[] } function visit(row: Yes | No) { if (row.kind === "yes") { row.items.pop(); } }'
+  project(t, src, { 'src/lib.ts': lib })('lint', 1)
+})
+
+test('registry symbols keep distinct declaration identities in type queries', t => {
+  const src = 'export const a: unique symbol = Symbol.for("a"); export const b = Symbol.for("a"); export type A = typeof a; export type B = typeof b; const x: A = a; const y: B = b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x: A = a', 'x: A = b'))('check', 2)
+  project(t, src.replace('typeof b', 'typeof missing'))('check', 2)
+  project(t, src.replace('const a', 'let a'))('check', 2)
+  project(t, src.replace('Symbol.for("a")', 'Symbol.for(1)'))('check', 2)
+  project(t, src.replace('Symbol.for("a")', 'Symbol.for("a", "b")'))('check', 2)
+  project(t, src.replace('Symbol.for("a")', 'b'))('check', 2)
+  project(t, src + ' const Symbol = { for: () => false };')('check', 2)
+  project(t, src + ' const wrong: number = "bad";')('check', 1)
+  const literal = 'export const name = "key"; export type Name = typeof name; const s: Name = "key";'
+  project(t, literal)('check', 0)
+  project(t, literal.replace('Name = "key"', 'Name = "other"'))('check', 2)
+})

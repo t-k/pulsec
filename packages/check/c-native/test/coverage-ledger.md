@@ -263,3 +263,90 @@ Remaining lint files relative to each source root
 Check still needs recursive conditional and mapped aliases, generic indexed writes and spread inference for defu, followed by generic class and overload resolution for neverthrow. Unsupported compiler settings remain a separate blocker on several projects.
 
 Both core builds passed. Release and ASan+UBSan each passed 460 CLI tests. The sanitizer run reproduced all 60 release fixture results without sanitizer reports. Both fixture commands exited 1 because of remaining unsupported files. The release executable links only libSystem.
+
+## Wave 6 obligations
+The Wave 5 tuple tests distinguish a directly unknown slot from a promise. Add a second nesting level to separate uncertainty about the slot itself from uncertainty about its contents. Test direct reads, discarded arrays and unions. For imported computed keys, require a proven symbol initializer with an unshadowed constructor. Reject string-valued keys, shadowing and explicit then members. Check a typed filter followed by forEach on an optional mapped array, including an unknown receiver and a promise-producing callback body.
+
+## 対象ファイル
+engine.c, members.h, test/run.mjs, test/nesting.pict, test/nesting.seed.tsv, test/nesting.tsv, test/Tag.tla, test/Tag.cfg
+
+## PICT
+必須の組み合わせ: nesting.seed.tsv
+
+## TLA+
+not_applicable: The nested collection rule is a pure type calculation without flow transitions.
+
+### Wave 6 guarded tags and indexed writes
+Extend the existing variants model to cover an intersection with unrelated metadata and string tags from a mapped identity factory. Require the exact tuple constraint, key membership and identity result. Reject arbitrary transforms, unknown tags, unsupported metadata and asymmetric callback effects. Check that the fact is local to the branch. In check, compare the single any spread with ir_expr.go and test all legal primitive keys, invalid keys, missing values and later TS2322.
+
+### Wave 6 callback context
+An asserted rest arrow can return a named async function under a callable interface with one function result and one promise result. Reject two functions, missing declarations or inherited signatures. Exercise awaited arrays and explicit parameter overrides.
+
+## TLA+
+test/Tag.tla checks guarded selection and scope exit with known, ambiguous and unresolved tag mappings. It does not model parsing, alias resolution or mutation of the receiver.
+
+### Wave 6 pattern routing
+Guard a union of strings and tuples with a terminating continue. Narrow true versus RegExp only on a direct inequality. Preserve promise element types through numeric match lengths and nullable offset reads. Test fallthrough, shadowing, invalid matcher alternatives and callback effects. Recheck Flow and Tag with TLC.
+
+### Wave 6 descriptor operations
+Test generic object targets in declarations with a dependent key, optional mapped keys on a free type, setter values indexed by a loop key, descriptor maps and aliases of the Function constructor. Keep concrete thenables, unresolved type arguments, shadowed globals and invalid key remaps visible.
+
+### Wave 6 check iteration
+Lower a const array iteration in an isolated body scope. Validate each spread operand before merging element types. Cover shadowing and invalid keys, noniterable sources, later errors and body errors. Reject an assertion from a constrained generic when the target may be incompatible. Test zero-argument constructor results for the shadowed Function case.
+
+### Wave 6 review
+Test a renamed namespace with a conflicting same-name factory and a mapped parameter escaping through identity inference. Treat the apparent mapped target as plain only at a discarded defineProperty call. Restrict indexed setter inference to loop keys.
+
+### Wave 6 symbol constants
+Check immutable Symbol.for declarations with inferred and explicit unique identity, and typeof aliases over these constants and string literals. Existing tests only cover unique symbols in lint. Exercise cross-assignment, a shadowed constructor, wrong arity, wrong key type, mutable and uninitialized unique declarations, an unrelated alias and later errors. Never collapse two declarations to a common unique identity even with identical registry keys.
+
+## Wave 6 verification log (2026-12-15)
+
+Release and ASan+UBSan each passed the C core and 478 CLI tests. The six nesting rows cover 16 pairs and five required cases. TLC with iterative deepening explored 48 distinct states for Tag and 21 for Flow. The final targeted mutation sample killed all six mutations at the spread, index and registry argument checks. This is not an engine-wide mutation score.
+
+Independent/unsupported counts were identical on clean and injected inputs and across builds. Every stdout matched the reference byte for byte, including incomplete runs. A nonzero unsupported count means C exited 2 on both inputs and neither passed parity. Every completed row matched both exit codes. The fixture runner exited 1 for both builds because some rows were incomplete. Each timing is a nine-run rotating median in milliseconds in C / Go+C / reference order. The harness skipped timing for incomplete rows.
+
+| Project | Lint | Check | Lint ms | Check ms |
+|---|---|---|---|---|
+| ms | 1/0 | 1/0 | 3.742 / 17.899 / 24.181 | 3.986 / 18.628 / 39.083 |
+| cookie | 1/0 | 1/0 | 4.648 / 19.321 / 26.477 | 4.450 / 19.651 / 25.391 |
+| defu | 3/0 | 1/2 | 3.842 / 17.736 / 23.861 | — |
+| neverthrow | 5/0 | 1/4 | 6.060 / 21.901 / 29.608 | — |
+| preact | 7/0 | 0/10 | 8.547 / 18.261 / 49.860 | — |
+| immer | 18/0 | 3/15 | 7.146 / 23.993 / 31.727 | — |
+| ts-pattern | 20/0 | 2/18 | 7.920 / 23.185 / 30.260 | — |
+| jose | 1/0 | 0/47 | 5.484 / 7.568 / 27.068 | — |
+| trpc | 62/0 | 6/57 | 8.230 / 26.612 / 33.468 | — |
+| zod | 122/3 | 3/122 | — | — |
+| hono | 145/12 | 0/157 | — | — |
+| radashi | 167/0 | 10/157 | 9.955 / 29.570 / 36.598 | — |
+| kysely | 280/0 | 1/304 | 28.663 / 37.994 / 46.518 | — |
+| es-toolkit | 404/0 | 0/410 | 17.802 / 37.232 / 46.035 | — |
+| valibot | 577/0 | 0/577 | 36.828 / 51.997 / 74.796 | — |
+
+### Remaining lint files
+
+- zod (3) `src/v3/types.ts`, `src/v4/classic/schemas.ts`, `src/v4/core/schemas.ts`
+- hono (12) `src/helper/dev/index.ts`, `src/hono-base.ts`, `src/jsx/base.ts`, `src/jsx/components.ts`, `src/jsx/context.ts`, `src/jsx/dom/intrinsic-element/components.ts`, `src/jsx/dom/render.ts`, `src/jsx/hooks/index.ts`, `src/jsx/intrinsic-element/components.ts`, `src/jsx/signal/index.ts`, `src/middleware/timing/timing.ts`, `src/router/reg-exp-router/prepared-router.ts`
+
+The remaining expressions include contextual refinements, registry callbacks, standard schema accessors and constructor projections in zod. Hono still needs JSX hook results, DOM and stash operations, timing context augmentation, and router and handler signatures. These are unresolved expressions, not proof that a method is synchronous.
+
+### Remaining check work
+
+Run `PULSEC_NATIVE_STATS=0 ../build/pulsec-check-c check -p "$config" --json >/dev/null` for the exact file list on stderr. Use the project configuration selected by test/fixtures.mjs. An unsupported compiler option marks every file in the project incomplete, even where the body also has an independent lowering gap.
+
+- defu needs recursive MergeObjects and Merge conditionals, tuple recursion with constrained infer, generic callable interfaces, merger callbacks, and recursive function inference.
+- neverthrow needs Result and ResultAsync generic classes, overloaded factories, mapped tuple inference, generators and narrowing through isOk.
+- preact needs JSX configuration, factory and fragment resolution, TSX and ambient declarations.
+- immer needs proxy and plugin types, generic draft mappings and class methods. The symbol constants in src/utils/env.ts are now independent.
+- ts-pattern needs symbol-keyed matcher access, recursive conditional types, type predicates and the parameter property on NonExhaustiveError. The declarations in src/internals/symbols.ts are now independent.
+- jose has project-wide configuration blockers including rootDir, forceConsistentCasingInFileNames, noImplicitOverride, noImplicitReturns, allowUnreachableCode, allowUnusedLabels, verbatimModuleSyntax and erasableSyntaxOnly. Its check graph includes 47 files and its lint configuration has one root.
+- hono also has project-wide configuration gaps including composite, rootDir and Node ambient types. es-toolkit inherits verbatimModuleSyntax and forceConsistentCasingInFileNames. valibot uses verbatimModuleSyntax. No additional projects are certified by these observations.
+
+Outstanding paths for the first five projects, relative to their fixture roots
+
+- defu (2) `src/defu.ts`, `src/types.ts`
+- neverthrow (4) `src/_internals/error.ts`, `src/_internals/utils.ts`, `src/result-async.ts`, `src/result.ts`
+- preact (10) `src/dom.d.ts`, `src/index.d.ts`, `src/jsx.d.ts`, `test/ts/custom-elements.tsx`, `test/ts/dom-attributes.test-d.tsx`, `test/ts/jsx-namespace.test-d.tsx`, `test/ts/preact-global.test-d.tsx`, `test/ts/preact.tsx`, `test/ts/refs.tsx`, `test/ts/toggle-event.test-d.tsx`
+- immer (15) `src/core/current.ts`, `src/core/finalize.ts`, `src/core/immerClass.ts`, `src/core/proxy.ts`, `src/core/scope.ts`, `src/immer.ts`, `src/internal.ts`, `src/plugins/arrayMethods.ts`, `src/plugins/mapset.ts`, `src/plugins/patches.ts`, `src/types/types-external.ts`, `src/types/types-internal.ts`, `src/utils/common.ts`, `src/utils/errors.ts`, `src/utils/plugins.ts`
+- ts-pattern (18) `src/errors.ts`, `src/index.ts`, `src/internals/helpers.ts`, `src/is-matching.ts`, `src/match.ts`, `src/patterns.ts`, `src/types/BuildMany.ts`, `src/types/DeepExclude.ts`, `src/types/DistributeUnions.ts`, `src/types/ExtractPreciseValue.ts`, `src/types/FindSelected.ts`, `src/types/InvertPattern.ts`, `src/types/IsMatching.ts`, `src/types/KnownPattern.ts`, `src/types/Match.ts`, `src/types/Pattern.ts`, `src/types/PrimitivePattern.ts`, `src/types/helpers.ts`

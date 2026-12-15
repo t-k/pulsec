@@ -1,0 +1,6 @@
+slot	item	union
+direct	number	single
+direct	missing	mixed
+nested	missing	single
+direct	promise	single
+nested	promise	mixed
