@@ -6,7 +6,7 @@
 int main(void) {
   Module m = {.source = "/* 😀 */ const foo = [foo];"};
   m.size = strlen(m.source);
-  parse(&m);
+  parse(&m, false);
   assert(!m.syntax_error);
   assert(m.tokens->column == 10);
   Token *id = m.tokens->next;
@@ -18,7 +18,7 @@ int main(void) {
     Module file = {.source = cases[i], .size = strlen(cases[i])};
     Project p = {.lint = i == 3, .floating = i == 3};
     Arena scratch = {0};
-    parse(&file);
+    parse(&file, p.lint);
     check_module(&p, &file, &scratch);
     assert(!file.syntax_error);
     assert(file.unsupported == (i == 2));

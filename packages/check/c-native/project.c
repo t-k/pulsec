@@ -470,6 +470,22 @@ static int root_order(const void *a, const void *b) {
   bool dx = strchr(x, '/') != NULL, dy = strchr(y, '/') != NULL;
   return dx == dy ? strcmp(x, y) : dx ? 1 : -1;
 }
+static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
+  Arena *a = &p->arena;
+  const char *dir = parent(a, m->path);
+  const char *target = NULL;
+  Json *mapping = get(config->paths, edge->spec);
+  for (Json *j = mapping ? mapping->child : NULL; j && !target; j = j->next)
+    if (j->kind == '"')
+      target = locate(a, config->base, join(a, config->base, j->value), false);
+  if (!target)
+    target = locate(a, dir, edge->spec, false);
+  if (!target || !(edge->target = add(p, target, false)))
+    m->unresolved = true;
+  else if (p->floating)
+    edge->target->imported = true;
+}
+
 bool load_project(Project *p, const char *path) {
   Arena *a = &p->arena;
   char real[PATH_MAX];
@@ -506,9 +522,25 @@ bool load_project(Project *p, const char *path) {
   if (!p->count)
     return false;
   qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
-  for (size_t i = 0; i < p->count; i++) {
-    Module *m = p->files[i];
-    const char *dir = parent(a, m->path);
+  size_t i = 0;
+  for (;;) {
+    if (i == p->count) {
+      /* Only an imported barrel needs its forwarding edges for typed lint. */
+      Module *barrel = NULL;
+      for (size_t j = 0; p->floating && j < p->count; j++)
+        if (p->files[j]->imported && !p->files[j]->expanded) {
+          barrel = p->files[j];
+          break;
+        }
+      if (!barrel)
+        break;
+      barrel->expanded = true;
+      for (Edge *edge = barrel->edges; edge; edge = edge->next)
+        if (edge->reexport)
+          resolve_edge(p, &c, barrel, edge);
+      continue;
+    }
+    Module *m = p->files[i++];
     tmt_an_result_t res;
     tmt_an_result_init(&res);
     if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
@@ -521,7 +553,7 @@ bool load_project(Project *p, const char *path) {
         continue;
       /* Lint visits roots only. A re-export creates no local binding, and
          the debugger rule never needs dependency types. */
-      if (p->lint && (!p->floating || kind == TMT_AN_REC_REEXPORT))
+      if (p->lint && !p->floating)
         continue;
       if (r[3] >= r[4] || r[4] > m->size) {
         m->unresolved = true;
@@ -531,15 +563,9 @@ bool load_project(Project *p, const char *path) {
       edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
       edge->next = m->edges;
       m->edges = edge;
-      const char *target = NULL;
-      Json *mapping = get(c.paths, edge->spec);
-      for (Json *j = mapping ? mapping->child : NULL; j && !target; j = j->next)
-        if (j->kind == '"')
-          target = locate(a, c.base, join(a, c.base, j->value), false);
-      if (!target)
-        target = locate(a, dir, edge->spec, false);
-      if (!target || !(edge->target = add(p, target, false)))
-        m->unresolved = true;
+      edge->reexport = kind == TMT_AN_REC_REEXPORT;
+      if (!p->lint || !edge->reexport)
+        resolve_edge(p, &c, m, edge);
     }
     tmt_an_result_free(&res);
   }

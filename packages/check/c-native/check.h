@@ -20,7 +20,7 @@ struct Token {
   const char *text;
   unsigned start, line, column;
   enum { WORD, NUMBER, STRING, TEMPLATE, REGEX, SYMBOL, END } kind;
-  Token *next, *child;
+  Token *next, *child, *parts;
 };
 typedef struct Module Module;
 typedef struct Edge Edge;
@@ -28,6 +28,7 @@ struct Edge {
   const char *spec;
   Module *target;
   Edge *next;
+  bool reexport;
 };
 typedef struct Report Report;
 struct Report {
@@ -40,6 +41,7 @@ struct Module {
   const char *path;
   char *source;
   size_t size;
+  bool imported, expanded;
   bool root, tsx, is_module, syntax_error, unresolved, unsupported;
   Token *tokens;
   Edge *edges;
@@ -56,7 +58,12 @@ typedef struct {
 } Project;
 
 bool load_project(Project *, const char *);
-void parse(Module *);
+void parse(Module *, bool lint);
 void check_module(const Project *, Module *, Arena *);
 void run(Project *);
 int emit(const Project *);
+
+/* Token ranges are half-open. END is a self-linked sentinel. */
+Token *type_delimiter(Token *, Token *, const char *);
+Token *statement_end(Token *, Token *);
+Token *signature_end(Token *, Token *);

@@ -27,54 +27,62 @@ function invoke(engine, mode, path, stats = false) {
 const same = (a, b) => a.status === b.status && a.stdout.equals(b.stdout)
 let failed = false
 for (const name of projects) {
-  const src = join(fixtures, name)
+  const subdir = { zod: 'packages/zod', trpc: 'packages/server', valibot: 'library' }[name] ?? ''
+  const src = join(fixtures, name, subdir)
   const dir = mkdtempSync(join(build, name + '-'))
   try {
-    cpSync(join(src, 'src'), join(dir, 'src'), { recursive: true })
+    const extra = {
+      preact: ['test/ts'],
+      hono: ['tsconfig.build.json', 'tsconfig.base.json', 'node_modules/@types/node', 'node_modules/undici-types'],
+      kysely: ['pulsec-buffer.d.ts']
+    }
+    for (const file of ['src', ...(extra[name] ?? [])]) {
+      cpSync(join(src, file), join(dir, file), { recursive: true })
+    }
     for (const file of ['package.json', 'tsconfig.json', 'tsconfig.pulsec.json', 'pulsec-env.d.ts']) {
       if (existsSync(join(src, file))) cpSync(join(src, file), join(dir, file))
     }
-    const config = existsSync(join(dir, 'tsconfig.pulsec.json')) ? 'tsconfig.pulsec.json' : 'tsconfig.json'
-    const path = join(dir, config)
-    const entry = join(dir, 'src', ({ defu: 'defu', immer: 'immer', radashi: 'mod' }[name] || 'index') + '.ts')
+    const config = ['test/ts/tsconfig.pulsec.json', 'tsconfig.pulsec.json', 'tsconfig.json'].find(file => existsSync(join(dir, file)))
+    const projectConfig = name === 'hono' ? 'tsconfig.build.json' : config
+    const path = join(dir, projectConfig)
+    const entry = name === 'preact' ? join(dir, 'test/ts/preact.tsx') : join(dir, 'src', ({ defu: 'defu', immer: 'immer', radashi: 'mod' }[name] || 'index') + '.ts')
     const clean = readFileSync(entry, 'utf8')
     const results = {}
     for (const mode of ['check', 'lint']) {
       const injection = mode === 'check' ? 'export const __pulsecProbe: number = "wrong";' : 'Promise.resolve(42);'
       const pair = []
+      let baseline
       for (const injected of [false, true]) {
         writeFileSync(entry, clean + (injected ? '\n' + injection + '\n' : ''))
         const ref = invoke('reference', mode, path)
         const actual = invoke('c', mode, path, true)
+        if (!injected) baseline = ref
         const expected = JSON.parse(ref.stdout)
         const found = JSON.parse(actual.stdout)
         const hasProbe = r => r.fileName === entry && r.line === clean.split('\n').length + 1 && (mode === 'check' ? r.code === 2322 : r.ruleId === 'no-floating-promises')
         if (injected && !expected.some(hasProbe)) throw new Error('Missing reference probe for ' + name + ' ' + mode)
-        const ok = same(ref, actual)
+        const ok = same(ref, actual) && ref.status === Number(expected.length > 0) && actual.stats?.Unsupported === 0
         if (!ok) failed = true
         pair.push({ ok, bytes: actual.stdout.equals(ref.stdout), status: [actual.status, ref.status], counts: [found.length, expected.length],
           independent: actual.stats?.Independent, unsupported: actual.stats?.Unsupported, probe: injected ? found.some(hasProbe) : undefined })
       }
       writeFileSync(entry, clean)
       results[mode] = pair
-      const verified = pair.every(r => r.ok) && pair[0].status[0] === 0
-      const measurePartial = process.env.BENCH_PARTIAL === '1' && pair[0].bytes && pair[0].status[1] === 0
-      if (samples && (verified || measurePartial)) {
+      if (samples && pair.every(r => r.ok)) {
         const engines = ['c', 'native', 'reference']
         const times = { c: [], native: [], reference: [] }
         for (let i = 0; i < samples; i++) {
           for (let j = 0; j < engines.length; j++) {
             const engine = engines[(i + j) % engines.length]
             const result = invoke(engine, mode, path)
-            const expectedStatus = engine === 'c' ? pair[0].status[0] : 0
-            if (result.status !== expectedStatus || !result.stdout.equals(Buffer.from('[]\n'))) throw new Error('Benchmark output mismatch ' + name + ' ' + engine)
+            if (!same(result, baseline)) throw new Error('Benchmark output mismatch ' + name + ' ' + engine)
             times[engine].push(+result.ms.toFixed(3))
           }
         }
-        results[mode + (verified ? 'Ms' : 'IncompleteMs')] = times
+        results[mode + 'Ms'] = times
       }
     }
-    console.log(JSON.stringify({ name, config, ...results }))
+    console.log(JSON.stringify({ name, config: projectConfig, ...results }))
   } finally {
     rmSync(dir, { recursive: true })
   }

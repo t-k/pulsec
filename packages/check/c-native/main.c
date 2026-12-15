@@ -20,7 +20,7 @@ static void *worker(void *data) {
       break;
     Module *m = p->files[i];
     if (pool->parsing)
-      parse(m);
+      parse(m, p->lint);
     else if (!p->lint || m->root)
       check_module(p, m, &scratch);
     release(&scratch);
@@ -72,8 +72,16 @@ void run(Project *p) {
     atomic_init(&pool.next, 0);
     pthread_t threads[8];
     size_t count = 0;
-    while (count + 1 < n && !pthread_create(&threads[count], NULL, worker, &pool))
-      count++;
+    /* The recursive parser can exceed Darwin's default worker stack on
+       nested type expressions, particularly under ASan. Fall back to the
+       caller if an equivalent stack cannot be reserved. */
+    pthread_attr_t attr;
+    if (n > 1 && !pthread_attr_init(&attr)) {
+      if (!pthread_attr_setstacksize(&attr, 8 * 1024 * 1024))
+        while (count + 1 < n && !pthread_create(&threads[count], &attr, worker, &pool))
+          count++;
+      pthread_attr_destroy(&attr);
+    }
     worker(&pool);
     while (count)
       pthread_join(threads[--count], NULL);

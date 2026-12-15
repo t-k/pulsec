@@ -1,0 +1,3 @@
+origin: local, imported, barrel
+invocation: direct, optional, discarded
+result: sync, async, mixed, unknown

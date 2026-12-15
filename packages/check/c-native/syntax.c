@@ -102,7 +102,17 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
         at = number.at;
     } else if (c == '"' || c == '\'' || c == '`') {
       t->kind = c == '`' ? TEMPLATE : STRING;
-      while (at < m->size && s[at] != c) {
+      Token **part = &t->parts;
+      while (at < m->size && s[at] != c && !m->syntax_error) {
+        if (c == '`' && s[at] == '$' && s[at + 1] == '{') {
+          *part = NEW(&m->arena, Token);
+          (*part)->start = at;
+          advance(l, at + 2);
+          (*part)->child = tree(l, '}', depth + 1);
+          part = &(*part)->next;
+          at = l->pos;
+          continue;
+        }
         if (s[at] == '\\' && at + 1 < m->size)
           at++;
         at++;
@@ -169,7 +179,42 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
   return head;
 }
 
-void parse(Module *m) {
+/* The recognizer treats contextual "infer" as a keyword and accepts ASCII
+   identifiers only. Retry lint syntax on a same-length view. The original
+   token tree remains authoritative for scopes, names and locations. */
+static bool lint_view(Token *head, char *view, bool top) {
+  bool changed = false;
+  for (Token *t = head; t->kind != END; t = t->next) {
+    Token *n = t->next;
+    if (top && eq(t->text, "namespace") && n->kind == WORD && eq(n->next->text, "{")) {
+      Token *body = n->next;
+      memset(view + t->start, ' ', body->start - t->start);
+      for (Token *member = body->child; member->kind != END; member = member->next)
+        if (eq(member->text, "export") && eq(member->next->text, "function"))
+          memset(view + member->start, ' ', 6);
+      changed = true;
+    }
+    if (top && eq(t->text, "export") && eq(n->text, "namespace"))
+      memset(view + t->start, ' ', 6);
+    if (eq(t->text, "type") && eq(n->text, "infer") && eq(n->next->text, "<")) {
+      view[n->start] = 'I';
+      changed = true;
+    }
+    if (t->kind == WORD && eq(n->text, ":") && (unsigned char)t->text[0] >= 128) {
+      /* Latin-1 and Latin Extended-A letters in object keys. */
+      const unsigned char *s = (const unsigned char *)t->text;
+      if (strlen(t->text) == 2 && ((s[0] == 0xc3 && s[1] != 0x97 && s[1] != 0xb7) || s[0] == 0xc4 || s[0] == 0xc5)) {
+        memset(view + t->start, '_', 2);
+        changed = true;
+      }
+    }
+    if (t->child)
+      changed |= lint_view(t->child, view, false);
+  }
+  return changed;
+}
+
+void parse(Module *m, bool lint) {
   Arena scratch = {0};
   Lexer l = {.m = m,
              .line = 1,
@@ -186,9 +231,83 @@ void parse(Module *m) {
     m->tokens = tree(&l, 0, 0);
     if (!m->syntax_error) {
       TmtPulseParser_parser_state state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
+      if (lint && state.status != 0) {
+        char *view = alloc_zero(&scratch, m->size + 1);
+        memcpy(view, m->source, m->size);
+        if (lint_view(m->tokens, view, true)) {
+          l.tape.source = (uint8_t *)view;
+          l.tape.bindings = alloc_zero(&scratch, 6975 * sizeof(TmtPulseMemory_binding_name));
+          state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
+        }
+      }
       if (state.status != 0)
         m->unsupported = true;
     }
   }
   release(&scratch);
+}
+
+static bool token_is(Token *t, const char *text) {
+  return t && eq(t->text, text);
+}
+
+Token *type_delimiter(Token *t, Token *end, const char *delimiter) {
+  unsigned depth = 0;
+  for (; t && t != end && t->kind != END; t = t->next) {
+    if (!depth && token_is(t, delimiter))
+      break;
+    if (token_is(t, "<"))
+      depth++;
+    if (token_is(t, ">") && depth)
+      depth--;
+  }
+  return t;
+}
+
+Token *statement_end(Token *t, Token *end) {
+  if ((token_is(t, "return") || token_is(t, "break") || token_is(t, "continue")) && t->next->line > t->line)
+    return t->next;
+  while (t && t != end && t->kind != END && !token_is(t, ";")) {
+    Token *next = t->next;
+    unsigned line = t->line;
+    if (t->child) {
+      Token *tail = t->child;
+      while (tail->kind != END)
+        tail = tail->next;
+      line = tail->line;
+    }
+    if (next->line > line && (token_is(next, "export") || token_is(next, "declare") || token_is(next, "import") ||
+                              (token_is(t, "!") && (token_is(next, "let") || token_is(next, "const"))) ||
+                              (token_is(t, "void") && token_is(next, "type") && next->next->kind == WORD)))
+      return next;
+    if (next->line > line && next->kind == WORD &&
+        (t->kind != SYMBOL || t->child || token_is(t, ">") || token_is(t, "++") || token_is(t, "--")) &&
+        !token_is(next, "as") && !token_is(next, "satisfies") && !token_is(next, "from") &&
+        !token_is(next, "extends") && !token_is(next, "in") && !token_is(next, "instanceof") &&
+        !token_is(t, "return") && !token_is(t, "throw") && !token_is(t, "const") && !token_is(t, "let") &&
+        !token_is(t, "new") && !token_is(t, "await") && !token_is(t, "void") && !token_is(t, "typeof") &&
+        !token_is(t, "keyof") && !token_is(t, "extends") && !token_is(t, "as"))
+      return next;
+    t = next;
+  }
+  return t;
+}
+
+Token *signature_end(Token *t, Token *end) {
+  if (!token_is(t, ":"))
+    return t;
+  Token *prev = t;
+  for (t = t->next; t && t != end && t->kind != END && !token_is(t, ";"); prev = t, t = t->next) {
+    if (token_is(t, "{") && !token_is(prev, ":") && !token_is(prev, "=>") && !token_is(prev, "&") &&
+        !token_is(prev, "|"))
+      return t;
+    if (t->line > prev->line && (token_is(t, "export") || token_is(t, "function") || token_is(t, "declare")))
+      return t;
+    if (token_is(t, "<")) {
+      t = type_delimiter(t->next, end, ">");
+      if (!token_is(t, ">"))
+        return t;
+    }
+  }
+  return t;
 }

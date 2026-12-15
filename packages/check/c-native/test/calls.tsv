@@ -1,0 +1,15 @@
+origin	invocation	result
+local	direct	sync
+local	direct	async
+imported	optional	mixed
+barrel	direct	async
+barrel	optional	unknown
+imported	discarded	async
+local	optional	sync
+barrel	discarded	sync
+imported	direct	unknown
+local	discarded	mixed
+local	discarded	unknown
+barrel	direct	mixed
+imported	optional	async
+imported	direct	sync
