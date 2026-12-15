@@ -4362,7 +4362,7 @@ test('lint review F11: leading UTF-8 BOM is stripped with accurate column number
   assert.equal(r2[0].column, 2)
 })
 
-test('DOMイベントの除外と再指定で読み取り型を保持する', t => {
+test('DOM event Omit and re-specification preserve readable member types', t => {
   const src = "type Replace<T extends EventTarget, E extends Event=Event> = Omit<E,'currentTarget'> & {readonly currentTarget:T}; declare const e:Replace<HTMLDivElement>; "
   project(t, src+'const d:HTMLDivElement=e.currentTarget; const s:string=e.type;')('check', 0)
   project(t, src+'const n:number=e.type;')('check', 1)
@@ -4372,14 +4372,14 @@ test('DOMイベントの除外と再指定で読み取り型を保持する', t 
   project(t, src, {}, waveOptions({lib:['ES2022']}))('check', 2)
 })
 
-test('DOMイベントの交差型は再指定した対象の制約を満たす必要がある', t => {
+test('DOM event intersection must satisfy re-specified target constraints', t => {
   const src = "type Ev<T extends EventTarget=EventTarget> = Omit<Event,'currentTarget'> & {readonly currentTarget:T}; type Handler<E extends Ev> = {handle(event:E):void}['handle']; declare const h:Handler<Ev<HTMLInputElement>>; declare const e:Ev<HTMLInputElement>; h(e);"
   project(t, src)('check', 0)
   project(t, src.replace('extends Ev>', 'extends Ev<HTMLDivElement>>'))('check', 2)
   project(t, src.replace('Handler<Ev<HTMLInputElement>>', 'Handler<{currentTarget:HTMLInputElement}>'))('check', 2)
 })
 
-test('DOMイベントの派生型は追加フィールドを維持する', t => {
+test('derived DOM event types preserve additional fields', t => {
   const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; declare const m:Ev<MouseEvent>; "
   project(t, src+'const a:boolean=e.active; const s:string=m.type;')('check', 0)
   project(t, src+'const a:string=e.active;')('check', 1)
@@ -4388,7 +4388,7 @@ test('DOMイベントの派生型は追加フィールドを維持する', t => 
   project(t, src.replace('active:boolean','type:number'))('check', 2)
 })
 
-test('非公開フィールドを複数のメソッドで参照しても公開しない', t => {
+test('private fields referenced by multiple methods remain private', t => {
   const src = 'class Cell<T>{private value:T; constructor(x:T){this.value=x;} read():T{return this.value;} other(x:T):T{return x;}} const c=new Cell<number>(1); '
   project(t, src+'const n:number=c.read(); const k:number=c.other(2);')('check', 0)
   project(t, src+'const s:string=c.read();')('check', 1)
@@ -4400,14 +4400,14 @@ test('非公開フィールドを複数のメソッドで参照しても公開�
   project(t, src.replace('return x;', 'return missing;'))('check', 2)
 })
 
-test('再帰クラスのメソッドは実引数と戻り値を保持する', t => {
+test('recursive class methods preserve parameter and return types', t => {
   const src = 'class Chain<T>{next(x:Chain<T>):Chain<T>{return x;} value(x:T):T{return x;}} const c=new Chain<number>(); '
   project(t, src+'const n:number=c.next(c).value(1);')('check', 0)
   project(t, src+'const s:string=c.next(c).value(1);')('check', 1)
   project(t, src.replace('return x;', 'return missing;'))('check', 2)
 })
 
-test('PromiseLikeのレコードと共用体をawait後も検査する', t => {
+test('PromiseLike records and unions are checked after await', t => {
   const src = 'type Item<T> = {value:T}; declare const p:PromiseLike<Item<number>>; async function read(){const x=await p; const n:number=x.value;}'
   project(t, src)('check', 0)
   project(t, src.replace('n:number', 'n:string'))('check', 1)
@@ -4419,7 +4419,7 @@ test('PromiseLikeのレコードと共用体をawait後も検査する', t => {
   project(t, 'declare const p:PromiseLike<{then():number}>; async function f(){const v=await p;}')('check', 2)
 })
 
-test('非公開フィールドを持つクラスのimplementsは公開メソッドと照合する', t => {
+test('class implements with private fields matches public methods', t => {
   const src = 'interface Reader<T>{read():T} class Box<T> implements Reader<T>{private v:T; constructor(x:T){this.v=x;} read():T{return this.v;}} const n:number=new Box<number>(1).read();'
   project(t, src)('check', 0)
   project(t, src.replace('Reader<T>{private', 'Reader<string>{private'))('check', 2)

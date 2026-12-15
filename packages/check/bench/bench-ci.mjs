@@ -29,6 +29,7 @@ function argValue(flag, fallback = null) {
 }
 
 const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-native')));
+const lintBinary = path.resolve(argValue('--lint-binary', binary));
 const competitorsDir = argValue('--competitors-dir');
 const fixturesDir = path.resolve(argValue('--fixtures-dir', path.join(os.tmpdir(), 'pulsec-check-bench-fixtures')));
 const rounds = Number.parseInt(argValue('--rounds', '5'), 10);
@@ -215,7 +216,7 @@ function runTimed(cmd, args, opts = {}) {
 }
 
 function ensureFixture(spec) {
-  const dir = path.join(fixturesDir, spec.name);
+  const dir = path.join(canonicalFixturesDir, spec.name);
   if (!fs.existsSync(path.join(dir, 'package.json'))) {
     fs.mkdirSync(dir, { recursive: true });
     const runGit = (args) => {
@@ -260,8 +261,12 @@ function pkgVersion(pkgName) {
 if (!fs.existsSync(binary)) {
   throw new Error(`pulsec-native binary not found at ${binary}`);
 }
+if (!fs.existsSync(lintBinary)) {
+  throw new Error(`pulsec lint binary not found at ${lintBinary}`);
+}
 
 fs.mkdirSync(fixturesDir, { recursive: true });
+const canonicalFixturesDir = fs.realpathSync(fixturesDir);
 
 // Write shared linter configs into a temp directory.
 const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-check-bench-cfg-'));
@@ -404,7 +409,9 @@ try {
 
     // 2. Lint parity verification + interleaved benchmark
     const refLintRun = runTimed(binary, ['lint', '--reference', '-p', tsconfigPath]);
-    const lintRun = runTimed(binary, ['lint', '-p', tsconfigPath]);
+    const lintRun = runTimed(lintBinary, ['lint', '-p', tsconfigPath], {
+      env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+    });
     const lintParity = lintRun.status === refLintRun.status && lintRun.stdout === refLintRun.stdout;
     if (!lintParity) {
       throw new Error(
@@ -425,7 +432,7 @@ try {
     const lintBiome = [];
     const lintOxlint = [];
     for (let i = 0; i < rounds; i++) {
-      lintPulsec.push(runTimed(binary, ['lint', '-p', tsconfigPath]).ms);
+      lintPulsec.push(runTimed(lintBinary, ['lint', '-p', tsconfigPath]).ms);
       lintTsgo.push(runTimed(binary, ['lint', '--reference', '-p', tsconfigPath]).ms);
       if (biomeBin) {
         lintBiome.push(runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir }).ms);
