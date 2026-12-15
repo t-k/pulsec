@@ -5935,3 +5935,206 @@ test('global constructor alternatives validate both branches', t => {
   project(t, src.replace('?host.DOMException', '?host.missing'))('check', 2)
   project(t, 'const Error=1;'+src)('check', 2)
 })
+
+test('Error subclasses expose checked required and zero argument constructors', t => {
+  for (const [params, message, args] of [['message:string','message','"ok"'],['','"failed"','']]) {
+    const src = `class Failure extends Error { constructor(${params}) { super(${message}); } } const s:string=new Failure(${args}).message;`
+    project(t, src)('check', 0)
+    project(t, src.replace('new Failure('+args+')','new Failure(1)'))('check', 2)
+    project(t, src.replace('super('+message+')','super(42)'))('check', 2)
+    project(t, src.replace('); }','); missing(); }'))('check', 2)
+  }
+})
+test('Error options preserve the optional message, cause and library boundary', t => {
+  const src = 'class Failure extends Error { constructor(message?:string, options?:ErrorOptions){super(message, options);} } new Failure(); new Failure("bad",{cause:42});'
+  project(t, src)('check', 0)
+  project(t, src.replace('cause:42','other:42'))('check', 2)
+  project(t, src.replace('message, options','options, message'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',types:[]}})('check', 2)
+})
+test('Error interfaces check inherited fields and optional stack', t => {
+  const src = 'interface Failure extends Error {code:number} declare const err:Failure; const s:string=err.message; const trace:string|undefined=err.stack;'
+  project(t, src)('check', 0)
+  project(t, src.replace('code:number','message:number'))('check', 2)
+  project(t, src.replace('code:number','name?:string'))('check', 2)
+})
+test('recursive record bounds apply to every tuple override slot', t => {
+  const src = 'interface Issue {id:number; children?:[Issue,...Issue[]]|undefined} interface Group<T extends Issue> extends Issue {children?:[T,...T[]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends Issue>', 'extends {id:string}>'))('check', 2)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+})
+test('dictionary numeric keys and disjoint intersection lookups preserve types', t => {
+  const src = 'type D = {[key:string]:number}; type R = {x:string}&{y:number}; const n:D[number]=1; const v:R["y"]=2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="x";'))('check', 1)
+  project(t, src.replace('["y"]','["missing"]'))('check', 2)
+  project(t, src.replace('x:string','y:string'))('check', 2)
+})
+test('forward property queries on declared constants preserve optionality', t => {
+  const src = 'type Value=typeof settings.count; declare const settings:{count:number}; const n:Value=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('count:number','other:number'))('check', 2)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+})
+test('literal returns retain signed and string union members', t => {
+  const src = 'function cmp():-1|0|1{return -1;} function label():"x"|"y"{return "x";}'
+  project(t, src)('check', 0)
+  project(t, src.replace('return -1','return -2'))('check', 2)
+  project(t, src.replace('return "x"','return "z"'))('check', 2)
+})
+test('tuple return expressions match one complete branch', t => {
+  const src = 'function read(n:number):[number,null]|[null,string]{return [n,null];}'
+  project(t, src)('check', 0)
+  for (const bad of ['n,"x"', 'null,null', 'n', 'n,missing', 'n,null,1'])
+    project(t, src.replace('[n,null]', '['+bad+']'))('check', 2)
+})
+test('Error name writes check the expression and remaining statements', t => {
+  const src = 'class Failure extends Error {constructor(a:string,b:string){super(a);this.name=b;}} new Failure("a","b");'
+  project(t, src)('check', 0)
+  for (const bad of ['42', 'missing', 'b;missing()'])
+    project(t, src.replace('name=b','name='+bad))('check', 2)
+  project(t, src.replace('name=b','other=b'))('check', 2)
+})
+test('typed catch assertions retain a rigid result tuple', t => {
+  const src = 'function attempt<T,E=unknown>(f:()=>T):[null,T]|[E,null]{try{return [null,f()];}catch(err){return [err as E,null];}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('err as E','missing as E'))('check', 2)
+  project(t, src.replace('err as E','err as T'))('check', 2)
+})
+test('string predicates narrow only successful branches', t => {
+  const src = 'declare function valid(s:unknown):s is "a"|"b"; function parse(s:string):"a"|"b"{if(valid(s)){return s;}throw new Error("bad");}'
+  project(t, src)('check', 0)
+  project(t, src.replace('if(valid(s))','if(!valid(s))'))('check', 2)
+  project(t, src.replace('is "a"','is "c"'))('check', 2)
+})
+test('ordinary function arguments length retains its numeric type', t => {
+  const src = 'function count():number{return arguments.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number','string'))('check', 1)
+  project(t, 'const n=arguments.length;')('check', 2)
+  project(t, src.replace('length','missing'))('check', 2)
+})
+test('comparisons of explicitly dynamic operands still check both expressions', t => {
+  const src = 'function compare(a:any,b:any):-1|0|1{if(a<b){return -1;}return 0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a<b','a<missing'))('check', 2)
+  project(t, src.replace('a:any,b:any','a:unknown,b:unknown'))('check', 2)
+})
+test('optional dynamic parameters allow explicit numeric assertions', t => {
+  const src = 'function positive(n?:any):boolean{return (n as number)>0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('any','string'))('check', 2)
+  project(t, src.replace('n as','missing as'))('check', 2)
+})
+test('async typed catch tuples validate both Promise branches', t => {
+  const src = 'async function attempt<T extends string,E=unknown>(f:()=>Promise<T>):Promise<[null,T]|[E,null]>{try{const x=await f();return [null,x];}catch(err){return [err as E,null];}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('T extends string', 'T'))('check', 2)
+  project(t, src.replace('await f()', 'f()'))('check', 2)
+  project(t, src.replace('err as E','missing as E'))('check', 2)
+})
+test('array guards in conditional expressions preserve the element type', t => {
+  const src = 'function format(v:string|string[]|RegExp):string{return `x${Array.isArray(v)?v.join(","):v}`;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('join(",")','join(1)'))('check', 2)
+  project(t, src.replace('join(",")','missing()'))('check', 2)
+})
+test('contextual empty sets retain the annotated element for writes', t => {
+  const src = 'const seen:Set<string> = new Set(); function log(s:string):void{seen.add(s);console.warn(s);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('add(s)','add(1)'))('check', 2)
+  project(t, src.replace('warn(s)','warn(missing)'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('fixed tuple length queries retain literal width', t => {
+  const src = 'type Size=[string,number]["length"]; const size:Size=2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=2;', '=3;'))('check', 2)
+})
+test('inherited intersections retain both disjoint record surfaces', t => {
+  const src = 'type Parent={x:string}&{y:number}; interface Child extends Parent {z:boolean} declare const v:Child; const n:number=v.y;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:string','y:string'))('check', 2)
+  project(t, src.replace('z:boolean','x:number'))('check', 2)
+})
+test('newline-delimited dictionary fields keep named obligations', t => {
+  const src = 'type Payload={[k:string]:unknown\nexp?:number\nname:string}; declare const p:Payload; const s:string=p.name;'
+  project(t, src)('check', 0)
+  project(t, src.replace('unknown', 'number'))('check', 2)
+  project(t, src.replace('p.name','p.exp'))('check', 2)
+})
+test('recursive inherited tuples require a verified bound for every element', t => {
+  const src = 'interface Base {id:number; children?:[Base,...Base[]]} interface Group<T extends Base> extends Base {children:[T,...T[]]} type NodeGroup = Group<NodeGroup>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+  project(t, src.replace('extends Base {children','extends Base {id:string; children'))('check', 2)
+})
+test('Error constructors validate defaults and every direct field assignment', t => {
+  const src = 'class Failure extends Error {readonly detail?:string;readonly status:400|500;constructor(status:400|500=500, opts?:{message?:string;cause?:unknown}){super(opts?.message,{cause:opts?.cause});this.detail=opts?.message;this.status=status;}} const n:number=new Failure().status;'
+  project(t, src)('check', 0)
+  for (const bad of ['this.status="bad";', '', 'this.status=status;this.status=400;', 'this.other=status;'])
+    project(t, src.replace('this.status=status;',bad))('check', 2)
+  project(t, src.replace('=500,','=403,'))('check', 2)
+  project(t, src.replace('cause:opts?.cause','cause:missing'))('check', 2)
+  project(t, src.replace('cause:opts?.cause','cause:1,other:2'))('check', 2)
+  project(t, src.replace('new Failure()', 'new Failure(403)'))('check', 2)
+  project(t, src.replace('new Failure()', 'new Failure(400)'))('check', 0)
+})
+test('DOM performance call signatures check arity and shadowing', t => {
+  const src = 'function current():number{if(typeof performance!=="undefined"){return performance.now();}return Date.now();}'
+  project(t, src)('check', 0)
+  project(t, src.replace('performance.now()', 'performance.now(1)'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'const performance={now:1};'+src)('check', 2)
+})
+test('forward computed keys preserve imported symbol identity', t => {
+  const files = {'src/keys.ts':'export const key:unique symbol=Symbol.for("k");export const other:unique symbol=Symbol.for("k");','src/barrel.ts':'export * from "./keys";'}
+  const src = 'type Box<T> = {[key]:T}; import {key,other} from "./barrel"; declare const b:Box<number>; const n:number=b[key];'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('b[key]', 'b[other]'), files)('check', 2)
+  project(t, src.replace('import {key','import {missing as key'), files)('check', 2)
+})
+test('tuple returns reject excess fields in fresh objects', t => {
+  project(t, 'function f():[{x:number}]{return [{x:1,y:2}];}')('check', 2)
+})
+test('conditional queries use the declared value type', t => {
+  const src = 'declare const settings:{count:number}; type Choice=typeof settings extends {count:number}?string:number; const x:Choice="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('count:number}?','count:string}?'))('check', 1)
+  project(t, src.replace('typeof settings','typeof missing'))('check', 2)
+})
+test('optional Error stack hooks require a compatible signature and complete arguments', t => {
+  const src = 'class Failure extends Error {constructor(message?:string, options?:{cause?:unknown}) {super(message,options);this.name=this.constructor.name;(Error as {captureStackTrace?:(target:object,ctor?:Function)=>void}).captureStackTrace?.(this,this.constructor);}} new Failure();'
+  project(t, src)('check', 0)
+  for (const bad of ['(missing,this.constructor)', '(this,42)', '(this,this.constructor);missing()'])
+    project(t, src.replace('(this,this.constructor)',bad))('check', 2)
+  project(t, src.replace('target:object','target:string'))('check', 2)
+  project(t, src.replace('constructor.name','constructor.missing'))('check', 2)
+  project(t, src.replace('Trace?.(', 'Trace('))('check', 2)
+})
+test('symbol keyed aliases retain their declaring module inside functions', t => {
+  const files = {'src/keys.ts':'export const key:unique symbol=Symbol.for("key");'}
+  const src = 'type Box<T> = {[key]:T}; import {key} from "./keys"; function get(v:Box<number>):number{return v[key];}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Box<number>', 'Box<string>'), files)('check', 1)
+})
+test('Error constructor arguments respect explicit libraries and unused parameters', t => {
+  const src = 'export class Failure extends Error {constructor(opts?:ErrorOptions){super("x",opts);}}'
+  project(t, src, {}, {compilerOptions:{target:'ES2022',strict:true,lib:['ES2021'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{target:'ES2021',strict:true,lib:['ES2022'],types:[]}})('check', 0)
+  const {reports} = project(t, src.replace('"x",opts','"x"'), {}, {compilerOptions:{strict:true,target:'ES2022',noUnusedParameters:true,types:[]}})('check', 1, '--json')
+  assert.equal(reports[0].code, 6133)
+})
+test('closed type query conditionals validate the unselected arm', t => {
+  const src = 'declare const settings:{count:number}; type Choice=typeof settings extends {count:number}?string:Missing;'
+  project(t, src)('check', 2)
+  project(t, src.replace('count:number}?string:Missing','count:string}?Missing:number'))('check', 2)
+})
+test('optional Error options require a common property on nonempty variables', t => {
+  const src = 'class Failure extends Error {constructor(opts?:ErrorOptions){super("x",opts);}} const o={cause:1}; new Failure(o);'
+  project(t, src)('check', 0)
+  project(t, src.replace('cause:1','other:1'))('check', 2)
+  project(t, src.replace('cause:1',''))('check', 0)
+  project(t, src.replace('Failure(o);','Failure(1);'))('check', 2)
+})

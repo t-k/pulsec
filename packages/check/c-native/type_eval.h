@@ -23,6 +23,20 @@ struct PendingBound {
   PendingBound *next;
 };
 
+/* A recursive argument can use the identical obligation already queued
+   by bind_types. Module completion rejects every undischarged edge. */
+static bool pending_bound(IR *ir, Type value, Type bound) {
+  if (!ir->incomplete[value] || !bound || bound == ANY)
+    return false;
+  for (PendingBound *edge = ir->bounds; edge; edge = edge->next) {
+    if (++ir->visits > ir->visit_limit)
+      return false;
+    if (edge->value == value && edge->bound == bound)
+      return true;
+  }
+  return false;
+}
+
 static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (depth >= 48 || ++ir->visits > ir->visit_limit)
     return false;
@@ -811,7 +825,15 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
       return STR;
     base = ir->elements[ir->a[base] + 1];
   }
-  if (key == STR && ir->kinds[base] == PULSEC_TK_RECORD && ir->b[base] == 1 &&
+  if (!c->project->lint && ir->kinds[base] == PULSEC_TK_INTERSECTION &&
+      ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key]) {
+    Type owner = BAD;
+    if (member_owner(ir, base, ir->names[key], &owner, 0) && owner)
+      return indexed_value(c, owner, key, depth + 1);
+  }
+  if ((key == STR || (!c->project->lint && (key == NUMBER_TYPE ||
+       (ir->kinds[key] == PULSEC_TK_LITERAL && ir->masks[key] == ir->masks[NUMBER_TYPE])))) &&
+      ir->kinds[base] == PULSEC_TK_RECORD && ir->b[base] == 1 &&
       ir->keys[ir->a[base]] == PULSEC_KEY_INDEX_STRING)
     return ir->props[ir->a[base]];
   if (ir->kinds[base] == PULSEC_TK_RECORD && ir->kinds[key] == PULSEC_TK_NOMINAL) {
@@ -820,6 +842,13 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
       for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++)
         if (eq(ir->key_names[i], field))
           return ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL ? pair(c, ir->props[i], UNDEFINED, false) : ir->props[i];
+  }
+  if (!c->project->lint && ir->kinds[base] == PULSEC_TK_TUPLE &&
+      ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "length")) {
+    if (ir->rest[base])
+      return NUMBER_TYPE;
+    Token width = {.kind = NUMBER, .text = format(c->scratch, "%u", ir->b[base])};
+    return scalar_literal(c, &width);
   }
   if (key == NUMBER_TYPE && base == STR)
     return STR;

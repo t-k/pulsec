@@ -538,6 +538,8 @@ typedef struct FactoryBound {
   struct FactoryBound *next;
 } FactoryBound;
 
+static bool pending_bound(IR *, Type, Type);
+
 static bool field_override(Context *c, Type value, Type target) {
   IR *ir = c->ir;
   Type upper = ir->projected_bound[value];
@@ -551,7 +553,9 @@ static bool field_override(Context *c, Type value, Type target) {
       return false;
     for (unsigned i = 0; i < ir->b[value]; i++) {
       Type item = ir->elements[ir->a[value] + i], bound = ir->projected_bound[item];
-      if (bound == ANY || ir->rest[item] || !assignable(ir, bound ? bound : item, ir->elements[ir->a[tuple] + i]))
+      Type expected = ir->elements[ir->a[tuple] + i];
+      if (bound == ANY || ir->rest[item] ||
+          (!assignable(ir, bound ? bound : item, expected) && !pending_bound(ir, item, expected)))
         return false;
     }
     return true;
@@ -586,6 +590,40 @@ static bool event_remainder(IR *ir, Type id) {
 static bool callable_record(IR *ir, Type id) {
   return ir->kinds[id] == PULSEC_TK_INTERSECTION && returns(ir, ir->elements[ir->a[id]]) &&
          ir->kinds[ir->elements[ir->a[id] + 1]] == PULSEC_TK_RECORD;
+}
+
+static Type error_record(Context *c, bool options) {
+  Field cause = {"cause", UNKNOWN, PULSEC_FLAG_OPTIONAL, NULL};
+  Field stack = {"stack", STR, PULSEC_FLAG_OPTIONAL, c->project->error_cause ? &cause : NULL};
+  Field message = {"message", STR, 0, &stack};
+  Field name = {"name", STR, 0, &message};
+  if (!options)
+    return fields_record(c, &name, "Error");
+  if (!c->ir->error_options)
+    c->ir->error_options = fields_record(c, &cause, "ErrorOptions");
+  return c->ir->error_options;
+}
+
+static bool collect_base_fields(Context *c, Type part, Field **fields, unsigned depth) {
+  IR *ir = c->ir;
+  if (!part || depth >= 32 || ++ir->visits > ir->visit_limit || ir->polymorphic[part] || ir->incomplete[part])
+    return false;
+  if (ir->kinds[part] == PULSEC_TK_INTERSECTION)
+    return collect_base_fields(c, ir->elements[ir->a[part]], fields, depth + 1) &&
+           collect_base_fields(c, ir->elements[ir->a[part]+1], fields, depth + 1);
+  if (ir->kinds[part] != PULSEC_TK_RECORD)
+    return false;
+  for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
+    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
+      return false;
+    for (Field *p = *fields; p; p = p->next)
+      if (eq(p->key, ir->key_names[i]) || ++ir->visits > ir->visit_limit)
+        return false;
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i], *fields};
+    *fields = field;
+  }
+  return true;
 }
 
 static Type interface_record(Context *c, Token *head, Token *body) {
@@ -626,6 +664,8 @@ static Type interface_record(Context *c, Token *head, Token *body) {
       }
       return id;
     }
+    if (tagged(ir, part, ERROR_INSTANCE))
+      part = error_record(c, false);
     if (ir->css_mapping[part]) {
       Type item = ir->css_mapping[part], index = dictionary ? ir->props[ir->a[dictionary]] : BAD;
       if (!index || !primitive_set(ir, index, 0) || !assignable(ir, UNDEFINED, item) ||
@@ -637,6 +677,12 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     if (part == parent && callable_record(ir, part) && !ir->polymorphic[part]) {
       call = ir->elements[ir->a[part]];
       part = ir->elements[ir->a[part] + 1];
+    }
+    if (part == parent && ir->kinds[part] == PULSEC_TK_INTERSECTION && !call) {
+      if (!collect_base_fields(c, part, &fields, 0))
+        return decline(c);
+      base = body;
+      continue;
     }
     if (ir->kinds[part] != PULSEC_TK_RECORD || ir->polymorphic[part])
       return decline(c);

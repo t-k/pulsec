@@ -182,6 +182,33 @@ static Type class_instance(Context *c, Token *name, bool signature) {
   return result;
 }
 
+/* Error has no standard stack capture method. A local assertion may
+   describe an optional hook. Check its signature and both arguments,
+   without exposing that assertion as a property of every Error. */
+static bool error_stack_hook(Context *c, Token *t) {
+  if (!is(t, "(") || !is(t->child, "Error") || !is(t->child->next, "as") ||
+      !is(t->child->next->next, "{") || more(t->child->next->next->next, NULL) ||
+      !is(t->next, ".") || !is(t->next->next, "captureStackTrace") || !is(t->next->next->next, "?."))
+    return false;
+  Token *args = t->next->next->next->next;
+  if (!is(args, "(") || more(after(args->next), NULL) || !is(args->child, "this") || !is(args->child->next, ","))
+    return false;
+  Token *ctor = args->child->next->next;
+  if (!is(ctor, "this") || !is(ctor->next, ".") || !is(ctor->next->next, "constructor") || more(ctor->next->next->next, NULL))
+    return false;
+  IR *ir = c->ir;
+  Type source = expression(c, t->child, t->child->next);
+  Type shape = annotation(c, t->child->next->next, NULL);
+  if (!tagged(ir, source, ERROR_CTOR) || ir->kinds[shape] != PULSEC_TK_RECORD ||
+      ir->b[shape] != 1 || !(ir->prop_flags[ir->a[shape]] & PULSEC_FLAG_OPTIONAL))
+    return false;
+  Type fn = property(ir, shape, "captureStackTrace");
+  if (returns(ir, fn) != VOID || ir->b[fn] != 2 || ir->constructor[fn] || ir->generic[fn] || ir->rest[fn] ||
+      ir->assertion[fn] || ir->optional[fn] != 1 || ir->elements[ir->a[fn]] != OBJECT)
+    return false;
+  return tagged(ir, without_undefined(ir, ir->elements[ir->a[fn]+1]), FUNCTION_VALUE);
+}
+
 static Type class_members(Context *c, Token *name, bool signature, Type receiver, Token *methods) {
   Field *fields = NULL;
   IR *ir = c->ir;
@@ -200,10 +227,7 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     if (!is(body, "{"))
       return decline(c);
     if (!ctor && builtin_name(c, parent, "Error") && !lexical_declaration(c, parent)) {
-      Field stack = {"stack", STR, PULSEC_FLAG_OPTIONAL, NULL};
-      Field message = {"message", STR, 0, &stack};
-      Field error = {"name", STR, 0, &message};
-      base = fields_record(c, &error, "Error");
+      base = error_record(c, false);
     } else if (ctor && ctor->local_class && !ir->b[ctor->type] && !ir->static_fields[ctor->type])
       base = returns(ir, ctor->type);
     else
@@ -265,25 +289,84 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   Type overloads[32];
   unsigned signatures = 0;
   bool iterator = false;
-  bool optional_message = false;
+  /* Only straight-line assignments to preceding uninitialized fields
+     can discharge constructor obligations. */
+  Field *uninitialized = NULL;
+  bool error_ctor = false;
+  unsigned optional_inputs = 0;
   for (Token *key = first; more(key, NULL);) {
     if (base && is(parent, "Error") && !lookup(c, "Error", false) && is(key, "constructor") &&
-        is(key->next, "(") && is(key->next->next, "{") && !optional_message && !signatures) {
-      Token *p = key->next->child, *call = key->next->next->child;
-      if (p->kind != WORD || is(p, "this") || !is(p->next, "?") || !is(p->next->next, ":") ||
-          !is(p->next->next->next, "string") || more(p->next->next->next->next, NULL) ||
-          !is(call, "super") || !is(call->next, "(") || more(after(call->next->next), NULL))
+        is(key->next, "(") && is(key->next->next, "{") && !error_ctor && !signatures) {
+      Token *params = key->next, *call = params->next->child;
+      if (!is(call, "super") || !is(call->next, "(") || more(find(params->child, NULL, "..."), NULL) ||
+          more(find(params->child, NULL, "this"), NULL) || mentions(call->next->child, NULL, &(Token){.text = "this"}))
         return decline(c);
       Context local = *c;
       local.scope = c->env;
-      unsigned optional = 0;
-      Token *arg = call->next->child;
-      if (!is(arg, p->text) || !is(arg->next, "??") || more(find(arg, NULL, ","), NULL) ||
-          !parameters(&local, key->next, inputs, &input_count, &optional) || input_count != 1 || optional != 1 ||
-          !assignable(ir, expression(&local, arg, NULL), STR))
+      local.block = call;
+      local.parent = c;
+      local.self = BAD;
+      for (Token *p = params->child; more(p, NULL);) {
+        Token *comma = type_delimiter(p, NULL, ",");
+        Token *init = type_delimiter(p, comma, "=");
+        if (p->kind != WORD || (!is(p->next, ":") && !is(p->next, "?")) ||
+            (init != comma && (init->next->kind != NUMBER || init->next->next != comma)))
+          return decline(c);
+        p = comma->next;
+      }
+      if (!read_parameters(&local, params, inputs, &input_count, &optional_inputs, true, BAD) || input_count > 2)
         return decline(c);
-      optional_message = true;
-      argument = inputs[0];
+      if (!signature)
+        track_parameters(&local, params);
+      Type args[2];
+      unsigned count;
+      if (!arguments(&local, call->next, args, &count, c->project->error_cause ? 2 : 1))
+        return decline(c);
+      if (count && (args[0] == ANY || !assignable(ir, args[0], pair(c, STR, UNDEFINED, false))))
+        return decline(c);
+      if (count == 2) {
+        Token *second = find(call->next->child, NULL, ",")->next;
+        Type options = error_record(c, true);
+        if (!options || !argument_fits(ir, second, args[1], pair(c, options, UNDEFINED, false)))
+          return decline(c);
+      }
+      bool named = false;
+      for (Token *tail = after(call->next->next); more(tail, NULL);) {
+        if (is(tail, "(") && !more(params->next->next, NULL) && error_stack_hook(&local, tail))
+          break;
+        if (!is(tail, "this") || !is(tail->next, ".") || !is(tail->next->next->next, "="))
+          return decline(c);
+        Token *member = tail->next->next, *stop = statement_end(tail, NULL);
+        Type target = BAD;
+        if (is(member, "name") && !named && !more(params->next->next, NULL)) {
+          for (Field *f = fields; f; f = f->next)
+            if (eq(f->key, "name"))
+              return decline(c);
+          named = true;
+          target = STR;
+        } else {
+          Field **slot = &uninitialized;
+          while (*slot && !eq((*slot)->key, member->text))
+            slot = &(*slot)->next;
+          if (!*slot)
+            return decline(c);
+          target = (*slot)->value;
+          *slot = (*slot)->next;
+        }
+        Token *rhs = member->next->next;
+        bool ctor_name = is(rhs, "this") && is(rhs->next, ".") && is(rhs->next->next, "constructor") &&
+                         is(rhs->next->next->next, ".") && is(rhs->next->next->next->next, "name") &&
+                         rhs->next->next->next->next->next == stop;
+        Type value = ctor_name ? STR : expression(&local, rhs, stop);
+        if (!value || value == ANY || !argument_fits(ir, rhs, value, target))
+          return decline(c);
+        tail = after(stop);
+      }
+      for (Field *f = uninitialized; f; f = f->next)
+        if (!(f->flags & PULSEC_FLAG_OPTIONAL))
+          return decline(c);
+      error_ctor = true;
+      argument = input_count ? inputs[0] : BAD;
       key = key->next->next->next;
       continue;
     }
@@ -618,6 +701,11 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
           next = ctor->next->next->next;
           ctor = NULL;
         }
+      } else if (base && is(parent, "Error") && !error_ctor && !initialized && !declared && !definite &&
+                 more(find(next, NULL, "constructor"), NULL)) {
+        Field *pending = NEW(c->scratch, Field);
+        *pending = (Field){key->text, optional ? pair(c, value, UNDEFINED, false) : value, flags, uninitialized};
+        uninitialized = pending;
       } else if (!initialized && !signature && !declared && !optional && !definite && !c->origin->declaration &&
           (c->project->property_init_set ? c->project->property_init : c->project->strict) &&
           !assignable(ir, UNDEFINED, value)) {
@@ -657,15 +745,15 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       }
     }
   }
-  if (ctor || signatures)
+  if (ctor || signatures || (uninitialized && !error_ctor))
     return decline(c);
   Type instance = fields_record(c, fields, name->text);
-  if (instance && (input_count > 1 || optional_message || (statics && !application))) {
+  if (instance && (input_count > 1 || error_ctor || (statics && !application))) {
     Type signature_id = argument && !input_count ? callable(c, instance, &argument, 1) : callable(c, instance, inputs, input_count);
     if (!signature_id)
       return decline(c);
     ir->constructor[signature_id] = true;
-    ir->optional[signature_id] = optional_message;
+    ir->optional[signature_id] = optional_inputs;
     if (statics && !application)
       ir->static_fields[signature_id] = fields_record(c, statics, "static fields");
     ir->constructor_signature[instance] = signature_id;
@@ -1034,6 +1122,11 @@ static bool dom_error_constructor(Context *c, Token *name) {
   ctor->read = true;
   return bind(&local, param, STR, false, false) && is(call->next->child, param->text) &&
          !more(call->next->child->next, NULL) && expression(&local, call->next->child, NULL) == STR;
+}
+
+static bool special_error_body(Token *first) {
+  return is(first, "constructor") && is(first->next, "(") &&
+         (is(first->next->child, "public") || (is(first->next->next, "{") && is(first->next->next->child, "let")));
 }
 
 static bool error_constructor(Context *c, Token *name, Token *body) {
