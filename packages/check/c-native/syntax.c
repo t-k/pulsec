@@ -110,13 +110,14 @@ static bool regex_position(Token *prev, Token *prev2) {
   if (!prev)
     return true;
   const char *s = prev->text;
-  if (eq(s, "return") || eq(s, "throw") || eq(s, "case") || eq(s, "void") || eq(s, "typeof") ||
-      eq(s, "delete") || eq(s, "await") || eq(s, "yield") || eq(s, "in") ||
-      eq(s, "instanceof") || eq(s, "new") || eq(s, "else") || eq(s, "do") || eq(s, "export") ||
-      eq(s, "default"))
+  if (!(prev2 && (eq(prev2->text, ".") || eq(prev2->text, "?."))) &&
+      (eq(s, "return") || eq(s, "throw") || eq(s, "case") || eq(s, "void") || eq(s, "typeof") ||
+       eq(s, "delete") || eq(s, "await") || eq(s, "yield") || eq(s, "in") ||
+       eq(s, "instanceof") || eq(s, "new") || eq(s, "else") || eq(s, "do") || eq(s, "export") ||
+       eq(s, "default")))
     return true;
   if (prev->kind == SYMBOL && prev->child && eq(s, "(") && prev2 &&
-      (eq(prev2->text, "if") || eq(prev2->text, "while") || eq(prev2->text, "with")))
+      (eq(prev2->text, "if") || eq(prev2->text, "while") || eq(prev2->text, "with") || eq(prev2->text, "for")))
     return true;
   return prev->kind == SYMBOL && !prev->child && !eq(s, "++") && !eq(s, "--");
 }

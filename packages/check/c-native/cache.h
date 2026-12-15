@@ -250,7 +250,7 @@ static bool pulsec_cache_write(const char *cache_dir, const uint8_t key[32],
     return false;
   }
   snprintf(final_path, base_len, "%s/pulsec-c-1-%s.cache", cache_dir, hex);
-  snprintf(tmp_path, base_len, "%s/pulsec-c-1-%s.tmp.%ld", cache_dir, hex, (long)getpid());
+  snprintf(tmp_path, base_len, "%s/pulsec-c-1-%s.tmp.XXXXXX", cache_dir, hex);
 
   uint8_t hdr[PULSEC_CACHE_HDR];
   memcpy(hdr, "PLSCCH01", 8);
@@ -266,20 +266,25 @@ static bool pulsec_cache_write(const char *cache_dir, const uint8_t key[32],
   pulsec_sha256_update(&ctx, payload, plen);
   pulsec_sha256_final(&ctx, hdr + 8);
 
-  FILE *fp = fopen(tmp_path, "wb");
+  int fd = mkstemp(tmp_path);
+  if (fd < 0) {
+    free(final_path);
+    free(tmp_path);
+    return false;
+  }
+  FILE *fp = fdopen(fd, "wb");
   if (!fp) {
+    close(fd);
+    (void)unlink(tmp_path);
     free(final_path);
     free(tmp_path);
     return false;
   }
   bool ok = fwrite(hdr, 1, PULSEC_CACHE_HDR, fp) == PULSEC_CACHE_HDR &&
             (plen == 0 || fwrite(payload, 1, plen, fp) == plen) &&
-            fflush(fp) == 0;
+            fflush(fp) == 0 && !ferror(fp);
   if (fclose(fp) != 0) ok = false;
-  if (ok) {
-    (void)chmod(tmp_path, 0600);
-    if (rename(tmp_path, final_path) != 0) ok = false;
-  }
+  if (ok && rename(tmp_path, final_path) != 0) ok = false;
   if (!ok) (void)unlink(tmp_path);
   free(final_path);
   free(tmp_path);

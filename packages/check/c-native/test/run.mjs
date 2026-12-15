@@ -4430,3 +4430,18 @@ test('class implements with private fields matches public methods', t => {
   project(t, src.replace('Reader<T>{private', 'Reader<string>{private'))('check', 2)
   project(t, src.replace('read():T}', 'v:T}'))('check', 2)
 })
+
+test('merge review L1-L5: property division, forward class Promise, ternary parens, comma comparisons, labeled blocks', t => {
+  project(t, 'declare const mod: { default: number }; const n = mod.default / 2; debugger;')('lint', 1, '--rule', 'no-debugger')
+  project(t, 'function f(x: unknown) { if (x instanceof Promise) { x; } } class Promise { x = 1; }')('lint', 0, '--rule', 'no-floating-promises')
+  project(t, 'declare const c: boolean; declare const flag: boolean; const r = c ? (flag ? (() => { debugger; })() : 0) : 1;')('lint', 1, '--rule', 'no-debugger')
+  const { reports } = project(t, 'declare const a: number; a < 1, Promise.reject(1), a > -1;')('lint', 2, '--rule', 'no-floating-promises', '--json')
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].ruleId, 'no-floating-promises')
+  const { reports: rDbg } = project(t, 'outer: { debugger; }')('lint', 2, '--rule', 'no-debugger', '--json')
+  assert.equal(rDbg.length, 1)
+  assert.equal(rDbg[0].ruleId, 'no-debugger')
+  const { reports: rFp } = project(t, 'outer: { Promise.reject(1); break outer; }')('lint', 2, '--rule', 'no-floating-promises', '--json')
+  assert.equal(rFp.length, 1)
+  assert.equal(rFp[0].ruleId, 'no-floating-promises')
+})

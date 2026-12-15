@@ -10,8 +10,10 @@ const native = '../../../native'
 const core = ['type-ir', 'type-ops', 'stmt-check', 'type-flow', 'generated/Custard',
   'generated/PulsecTypeIR', 'generated/PulsecTypeOps', 'generated/PulsecStmtCheck']
 const hash = createHash('sha256')
-for (const name of readdirSync(here).filter(f => /\.[ch]$/.test(f)).sort()) {
-  hash.update(name).update('\0').update(readFileSync(resolve(here, name)))
+for (const dir of [here, ...['check', 'check/generated', 'compiler', 'compiler/generated', 'runtime'].map(d => resolve(here, native, d))]) {
+  for (const name of readdirSync(dir).filter(f => /\.[ch]$/.test(f)).sort()) {
+    hash.update(dir.slice(resolve(here, native).length)).update('/').update(name).update('\0').update(readFileSync(resolve(dir, name)))
+  }
 }
 const cacheVersion = 'pulsec-c-cache-' + hash.digest('hex').slice(0, 16)
 const flags = ['-std=c11', '-D_XOPEN_SOURCE=700', ...(process.platform === 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []),

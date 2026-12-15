@@ -4747,10 +4747,14 @@ static bool floating(Context *c, Token *t, Token *end) {
   inner.depth++;
   if (is(t, "(") && !more(t->next, end))
     return floating(&inner, t->child, NULL);
-  for (Token *op = t; more(op, end); op = op->next) {
-    if (is(op, "<")) {
+  Token *prev_op = NULL;
+  for (Token *op = t; more(op, end); prev_op = op, op = op->next) {
+    if (is(op, "<") && prev_op && (prev_op->kind == WORD || is(prev_op, "]") || is(prev_op, ">"))) {
       Token *close = type_delimiter(op->next, end, ">");
-      if (more(close, end) && is(close, ">") && (!more(close->next, end) || close->next->kind == SYMBOL)) {
+      if (more(close, end) && is(close, ">") &&
+          (!more(close->next, end) ||
+           (close->next->kind == SYMBOL && !is(close->next, "-") && !is(close->next, "+") &&
+            !is(close->next, "!") && !is(close->next, "~")))) {
         op = close;
         continue;
       }
@@ -5660,7 +5664,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
         stream_args = type_delimiter(stream_args->next, end, ">")->next;
       controller = is(t, "ReadableStream") ? READ_CONTROLLER : TRANSFORM_CONTROLLER;
     }
-    if (is(t, "Promise") && is(prev, "new") && !lookup(c, "Promise", false)) {
+    if (is(t, "Promise") && is(prev, "new") && !lookup(c, "Promise", false) && !lexical_declaration(c, t)) {
       promise_args = t->next;
       if (is(promise_args, "<"))
         promise_args = type_delimiter(promise_args->next, end, ">")->next;
@@ -5771,7 +5775,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       body.function_body = t->child;
       statements(&body, t->child, NULL);
       params = NULL;
-    } else if (is(t, "(") && (is(t->next, "=>") || is(t->next, ":") || is(t->next, "{"))) {
+    } else if (is(t, "(") && (is(t->next, "=>") || (is(t->next, ":") && !is(prev, "?")) || is(t->next, "{"))) {
       /* A type literal after a callback arrow in a parameter annotation
          is not a block. Only initializers can contain executable code. */
       for (Token *p = t->child; more(p, NULL);) {
@@ -6412,7 +6416,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           }
         }
         if (test->kind == WORD && is(test->next, "instanceof") && is(test->next->next, "Promise") &&
-            !more(test->next->next->next, NULL) && !lookup(c, "Promise", false))
+            !more(test->next->next->next, NULL) && !lookup(c, "Promise", false) &&
+            !lexical_declaration(c, test->next->next) && !type_owner(c->origin, test->next->next))
           bind(negated ? &no : &yes, test, container(c, PROMISE, UNKNOWN), false, false);
         if (test->kind == WORD && is(test->next, "instanceof") &&
             (is(test->next->next, "Set") || is(test->next->next, "Map")) && !more(test->next->next->next, NULL) &&
@@ -6532,8 +6537,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       }
       continue;
     }
-    if (p->lint && t->kind == WORD && is(name, ":") && (is(name->next, "for") || is(name->next, "while") || is(name->next, "do"))) {
+    if (p->lint && t->kind == WORD && is(name, ":") && !is(t, "default")) {
       t = name->next;
+      continue;
+    }
+    if (p->lint && is(t, "{")) {
+      statements(c, t->child, NULL);
+      t = name;
       continue;
     }
     if (is(t, "for") && is(name, "(") && is(name->next, "{") && is(name->child, "let") &&

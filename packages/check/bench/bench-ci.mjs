@@ -329,7 +329,7 @@ export default [
     languageOptions: {
       parser: tseslint.parser,
       parserOptions: {
-        project: './tsconfig.json',
+        project: process.env.PULSEC_ESLINT_TSCONFIG || './tsconfig.json',
         tsconfigRootDir: process.cwd(),
       },
     },
@@ -445,13 +445,14 @@ try {
     // 3. Optional ESLint + typescript-eslint benchmark on representative projects
     let eslintMs = null;
     if (eslintBin && spec.eslint) {
-      const warm = runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir });
+      const eslintEnv = { ...process.env, PULSEC_ESLINT_TSCONFIG: './' + spec.tsconfig };
+      const warm = runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv });
       if (warm.status === 2) {
         throw new Error(`ESLint failed (rc=2) on ${spec.name}: ${warm.stderr || warm.stdout}`);
       }
       const esTimes = [];
       for (let i = 0; i < eslintRounds; i++) {
-        esTimes.push(runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir }).ms);
+        esTimes.push(runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv }).ms);
       }
       eslintMs = median(esTimes);
     }

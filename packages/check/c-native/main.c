@@ -170,11 +170,11 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     fputs("]\n", out);
   int status = unsupported ? 2 : count ? 1 : 0;
   if (capture) {
-    fclose(out);
+    bool stream_ok = !ferror(out) && fclose(out) == 0;
     if (buf) {
       if (buf_len > 0)
         (void)fwrite(buf, 1, buf_len, stdout);
-      if (unsupported == 0 && status <= 1)
+      if (stream_ok && unsupported == 0 && status <= 1)
         (void)pulsec_cache_write(cache_dir, cache_key, status, (uint64_t)independent, (uint64_t)count, buf, buf_len);
       free(buf);
     }
