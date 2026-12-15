@@ -35,6 +35,8 @@ PULSEC_C_OUT=build/check-san node build.mjs --sanitize && node test/run.mjs buil
 (cd test && pict calls.pict /e:calls.seed.tsv > calls.tsv && pict-check calls.pict calls.seed.tsv calls.tsv)
 (cd test && pict jsx.pict /e:jsx.seed.tsv > jsx.tsv && pict-check jsx.pict jsx.seed.tsv jsx.tsv)
 (cd test && pict streams.pict /e:streams.seed.tsv > streams.tsv && pict-check streams.pict streams.seed.tsv streams.tsv)
+(cd test && pict pick.pict /e:pick.seed.tsv > pick.tsv && pict-check pick.pict pick.seed.tsv pick.tsv)
+(cd test && tla2tools -dfid 6 -metadir ../build/guard Guard.tla)
 (cd test && tla2tools -dfid 10 -metadir ../build/fresh Fresh.tla)
 (cd test && tla2tools -dfid 12 -metadir ../build/jsx JSX.tla)
 (cd test && tla2tools -dfid 10 -metadir ../build/imports Imports.tla)
@@ -45,6 +47,6 @@ PULSEC_C_OUT=build/check-san node build.mjs --sanitize && node test/run.mjs buil
 LEAN_BENCH=1 BENCH_RUNS=9 node test/fixtures.mjs ../build/pulsec-check-c /path/to/pulsec-native /tmp/pulsec-fixtures-ro defu ms cookie jose neverthrow immer radashi ts-pattern es-toolkit zod kysely hono valibot preact trpc
 ```
 
-The fixture runner copies sources and configuration into temporary directories under build, appends a type mismatch and a floating promise in separate runs, and checks the reference actually reports each probe. It compares stdout bytes and process status, prints JSON lines, and exits 1 on any mismatch. Sanitizer reports or signals abort the run. Optional project names after the fixture root select a subset. Timings cover fresh processes with warm filesystem caches in rotating order. By default timings require zero unsupported files and identical status and stdout on both inputs. LEAN_BENCH=1 runs lint on every selected project and check only on ms and cookie. It also reports incomplete timings with a Partial flag. Those timings cannot establish a speedup. Each C run must reproduce its clean preflight, and both competitors must match the clean reference. Parity failures still exit 1.
+The fixture runner copies sources and configuration into temporary directories under build, appends a type mismatch and a floating promise in separate runs, and checks the reference actually reports each probe. It compares stdout bytes and process status, prints JSON lines, and exits 1 on any mismatch. Sanitizer reports or signals abort the run. Optional project names after the fixture root select a subset. Timings cover fresh processes with warm filesystem caches in rotating order. Both modes run on every selected project. Timings require zero unsupported files and identical status and stdout on both inputs. With no explicit project list, LEAN_BENCH=1 selects all fifteen projects. Each C run must reproduce its clean preflight, and both competitors must match the clean reference. Parity failures still exit 1.
 
 The default fixture list is `defu ms cookie jose neverthrow immer radashi ts-pattern`. To include the stretch projects, append the full list of fifteen names to the command, adding `es-toolkit zod kysely hono valibot preact trpc` after the first eight. The runner selects the fixture-specific configuration and entry point, including the TSX test project for Preact. Reported counts apply to those fixture snapshots.

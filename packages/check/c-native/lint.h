@@ -152,6 +152,9 @@ static Type lint_call_result(Context *c, Type id, unsigned depth) {
       return lint_call_result(c, a, depth + 1);
     Type left = lint_call_result(c, a, depth + 1);
     Type right = lint_call_result(c, b, depth + 1);
+    if (ir->kinds[left] == PULSEC_TK_NOMINAL && ir->kinds[right] == PULSEC_TK_NOMINAL &&
+        ir->a[left] == SEARCH_PARAMS && ir->a[right] == SEARCH_PARAMS)
+      return left;
     return pair(c, left, right, false);
   }
   return id == ANY ? ANY : returns(ir, id);
@@ -473,6 +476,10 @@ static Type iteration_element(Context *c, Type source, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 32 || ++ir->visits > ir->visit_limit)
     return BAD;
+  if (source == ANY)
+    return ANY;
+  if (ir->kinds[source] == PULSEC_TK_NOMINAL && ir->a[source] == ITERATOR)
+    return (Type)ir->masks[source];
   if (ir->kinds[source] == PULSEC_TK_ARRAY)
     return ir->a[source];
   if (ir->kinds[source] == PULSEC_TK_UNION) {
@@ -518,6 +525,33 @@ static bool lexical_declaration(Context *c, Token *name) {
           (is(t, "import") && mentions(t, statement_end(t, NULL), name)))
         return true;
   return false;
+}
+
+/* Infer the result without evaluating statements in the imported module.
+   Require a fresh, unshadowed constructor and a single final return. */
+static Type web_factory(Context *c, Token *params) {
+  Token *body = params->next->next->child;
+  if (c->project->no_dom || !is(body, "const") || body->next->kind != WORD || !is(body->next->next, "="))
+    return BAD;
+  Token *init = body->next->next->next, *ctor = init->next;
+  if (!is(init, "new") || !is(ctor, "URLSearchParams") || !is(ctor->next, "(") ||
+      more(ctor->next->child, NULL) || ctor->next->next != statement_end(body, NULL) ||
+      mentions(params->child, NULL, ctor) || type_owner(c->origin, ctor))
+    return BAD;
+  Context module = *c;
+  module.parent = NULL;
+  module.block = c->origin->tokens;
+  Token ret = {.text = "return"};
+  Token *last_return = find(body, NULL, "return");
+  if (!is(last_return, "return") || !is(last_return->next, body->next->text) ||
+      last_return->line != last_return->next->line || mentions(body, last_return, &ret) ||
+      lexical_declaration(&module, ctor))
+    return BAD;
+  Token *end = last_return->next->next;
+  if (more(end, NULL) && (!is(end, ";") || more(end->next, NULL)))
+    return BAD;
+  module.block = body;
+  return lexical_declaration(&module, ctor) ? BAD : callable(c, web_object(c, ctor), NULL, 0);
 }
 
 /* Tuple slots are evaluated before publication. A missing slot must not

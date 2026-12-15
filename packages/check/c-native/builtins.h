@@ -157,6 +157,16 @@ static Type platform_member(Context *c, Type self, Token *key, Token **rest) {
       ((self == WRITE_STREAM || self == STREAM_WRITER) && (is(key, "close") || is(key, "abort"))) ||
       (self == STREAM_WRITER && is(key, "write")))
     return container(c, PROMISE, VOID);
+  if (self == READ_STREAM && is(key, "pipeThrough") && is(args->child, "new")) {
+    Token *ctor = args->child->next, *call = ctor->next;
+    if (is(ctor, "TransformStream") && is(call, "<"))
+      call = type_delimiter(call->next, NULL, ">")->next;
+    if ((is(ctor, "TransformStream") || is(ctor, "TextDecoderStream") || is(ctor, "TextEncoderStream")) &&
+        !lookup(c, ctor->text, false) && !type_owner(c->origin, ctor) && !lexical_declaration(c, ctor) &&
+        is(call, "(") && (!more(call->next, NULL) || is(call->next, ",")))
+      return READ_STREAM;
+    return BAD;
+  }
   if (self == READ_STREAM && is(key, "getReader") && !more(args->child, NULL))
     return STREAM_READER;
   if (self == WRITE_STREAM && is(key, "getWriter"))

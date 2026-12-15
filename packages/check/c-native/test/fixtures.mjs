@@ -5,8 +5,10 @@ import { performance } from 'node:perf_hooks'
 
 const [binary, oracle, fixtures, ...selected] = process.argv.slice(2)
 if (!fixtures) throw new Error('Usage: node test/fixtures.mjs <C executable> <pulsec-native> <fixtures> [projects...]')
-const projects = selected.length ? selected : ['defu', 'ms', 'cookie', 'jose', 'neverthrow', 'immer', 'radashi', 'ts-pattern']
-const lean = process.env.LEAN_BENCH === '1'
+const defaults = ['defu', 'ms', 'cookie', 'jose', 'neverthrow', 'immer', 'radashi', 'ts-pattern']
+const projects = selected.length ? selected : process.env.LEAN_BENCH === '1'
+  ? [...defaults, 'es-toolkit', 'zod', 'kysely', 'hono', 'valibot', 'preact', 'trpc']
+  : defaults
 const samples = Number(process.env.BENCH_RUNS ?? 0)
 const build = join(import.meta.dirname, '../build')
 mkdirSync(build, { recursive: true })
@@ -50,7 +52,6 @@ for (const name of projects) {
     const clean = readFileSync(entry, 'utf8')
     const results = {}
     for (const mode of ['check', 'lint']) {
-      if (mode === 'check' && lean && !['ms', 'cookie'].includes(name)) continue
       const injection = mode === 'check' ? 'export const __pulsecProbe: number = "wrong";' : 'Promise.resolve(42);'
       const pair = []
       let baseline, cBaseline
@@ -74,8 +75,7 @@ for (const name of projects) {
       writeFileSync(entry, clean)
       results[mode] = pair
       const complete = pair.every(r => r.ok)
-      if (samples && (complete || lean)) {
-        if (!complete) results[mode + 'Partial'] = true
+      if (samples && complete) {
         const engines = ['c', 'native', 'reference']
         const times = { c: [], native: [], reference: [] }
         for (let i = 0; i < samples; i++) {

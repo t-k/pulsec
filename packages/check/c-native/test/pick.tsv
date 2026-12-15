@@ -1,0 +1,8 @@
+order	key	result
+first	included	sync
+last	included	promise
+first	included	unknown
+last	excluded	promise
+last	excluded	sync
+last	excluded	unknown
+first	excluded	promise

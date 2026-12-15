@@ -1,7 +1,7 @@
 # Native C coverage ledger
 
 ## 対象ファイル
-engine.c, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv, test/streams.pict, test/streams.seed.tsv, test/streams.tsv, test/Fresh.tla, test/Fresh.cfg
+engine.c, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv, test/streams.pict, test/streams.seed.tsv, test/streams.tsv, test/Fresh.tla, test/Fresh.cfg, test/pick.pict, test/pick.seed.tsv, test/pick.tsv, test/Guard.tla, test/Guard.cfg
 
 ## Obligations
 - Keep a failed lowering sticky and retain later diagnostics. The existing CLI and partial-check tests cover this. Compare clean and injected status and stdout bytes per fixture.
@@ -170,3 +170,96 @@ Paths below are relative to the source directory of each fixture. The remaining 
 - trpc (3) `unstable-core-do-not-import/http/resolveResponse.ts`, `unstable-core-do-not-import/stream/jsonl.ts`, `unstable-core-do-not-import/stream/sse.ts`.
 - zod (9) `v3/ZodError.ts`, `v3/types.ts`, `v4/classic/from-json-schema.ts`, `v4/classic/schemas.ts`, `v4/core/core.ts`, `v4/core/errors.ts`, `v4/core/schemas.ts`, `v4/core/to-json-schema.ts`, `v4/core/util.ts`.
 - hono (17) `hono-base.ts`, `client/client.ts`, `helper/dev/index.ts`, `helper/ssg/middleware.ts`, `helper/websocket/index.ts`, `jsx/base.ts`, `jsx/components.ts`, `jsx/context.ts`, `jsx/streaming.ts`, `jsx/dom/render.ts`, `jsx/dom/intrinsic-element/components.ts`, `jsx/hooks/index.ts`, `jsx/intrinsic-element/components.ts`, `jsx/signal/index.ts`, `middleware/timing/timing.ts`, `router/reg-exp-router/prepared-router.ts`, `router/trie-router/node.ts`.
+
+## Wave 5 obligations
+- Extend the single-key Pick tests to multiple keys on lazy interfaces. Compare selected and excluded methods, both key orders, opaque and promise-valued returns. Preserve shadow checks. Prefer lazy filtering over eager expansion of unrelated recursive fields.
+- Exercise chained ReadableStream.pipeThrough with an actual transform, shadowed constructors, cancellation and nested diagnostics. Check delegated async generators against explicit void and promise-collection completion types.
+- Run both fixture modes for all requested projects. Only time pairs with complete clean and injected parity. Keep partial status fatal.
+
+## PICT
+必須の組み合わせ: pick.seed.tsv
+
+## TLA+
+The Guard model below covers the flow change. Static type projection and fixture selection do not change worker transitions.
+
+### Wave 5 factory and collection coverage
+- Track a lexical factory declaration through ReturnType and Map.get/values only when its identity agrees at the read. Exercise an early read, shadowing and an async method. Do not mutate published IR. Bind only independently known recursive object methods while checking their siblings.
+- Exercise a local generic factory whose stream result is independent of the type argument, an imported generic zero-argument callback wrapper, spread and unknown results. Check the shape of the callback signature before using its actual return.
+
+### Wave 5 check coverage
+- Validate a single star re-export against the indexed, resolved module. Require a real external module, no export assignment, no self edge or second star. Keep source diagnostics and independently check subsequent root assignments. Compare with the existing named export collision tests.
+- Lower same-primitive assertions through the checked expression. For const assertions restrict object literals to primitive fields, retaining readonly flags for writes. Reject cross-primitive casts and unresolved properties.
+
+### Wave 5 tuple and callback coverage
+- For a leading tuple spread, preserve each slot across equal-width union arms. Reject varying widths, rest elements and opaque branches. Validate an annotated async array mapper, discarded promise, awaited slot and nested diagnostics.
+- Resolve curried callback contexts only for an unmerged call interface whose generic overloads return the same named callback with their own type parameter. Exercise mismatched results, unresolved callbacks and explicit overrides.
+
+### Wave 5 constructor and resource coverage
+- Resolve an indexed InstanceType from a generic constraint through an imported namespace constructor alias. Require a unique declaration and a fixed instance interface. Exercise async, sync, unknown, shadowed and ambiguous members.
+- Infer resource method calls from the identity component of an imported T & AsyncDisposable factory. Preserve async completion, nested calls and unknown returns, and require an enabled disposable library. Do not treat a using binding as an ordinary discarded call.
+
+### Wave 5 generic calls and maps
+- An explicit instantiation of a locally declared single-parameter generic with a naked return T must project the supplied type even if inference cannot recover it from an input. Reject multiple arguments and unrelated nongeneric functions.
+- For map over an array or an empty tuple, verify discarded results from synchronous and asynchronous callbacks, unknown results and non-array alternatives. Reuse the existing mapper and callback traversal.
+
+### Wave 5 constraints and guarded collections
+- Resolve explicit properties before a string index on a type literal. Retain the first generic bound across a following default parameter. Test promise overrides, missing properties, dynamic iteration and constructor-valued parameters. Check a const initialized by a logical conjunction only inside a direct truthy guard. Keep shadowing and other receivers conservative.
+
+### Wave 5 rest callback coverage
+- For an interface method with a rest array, recover a callback from a union with a non-callable data interface. Verify direct assignments and chaining through an imported factory. Reject two callable alternatives, overloaded declarations, unresolved payloads and explicit annotations overriding the context.
+
+### Wave 5 captured callback coverage
+- Retain annotated outer parameters in a generic arrow returning a call with a named function expression. An imported URLSearchParams factory must return its own unique const, with no shadowing or alternate returns. Coalesced callbacks must agree on the built-in result. Verify overrides, nested promise diagnostics and absent libraries.
+
+### Wave 5 review counterexamples
+- Keep a disjunction following a conjunction intact, including promise-returning left arms. Reject widened const object literals in mutable bindings. Preserve namespace-local aliases over module declarations, including names in constructor results. Capture outer parameters across a trailing type assertion on the call.
+- For keyof T extends never, evaluate the true arm only for T resolved to unknown. Require a real default and an exact conditional, test a concrete argument as well as both branch effects. Exercise a synthetic bracket key without an attached token subtree.
+
+## TLA+
+Guard.tla models binding a conjunction, possible reassignment and a truthy read. Narrow only a direct test of an immutable binding with no trailing alternative. Check that every possible truthy value remains represented. The model does not verify token parsing.
+
+### Mutation boundaries
+- Test zero and 63-slot prefixes, a full 64-slot tuple followed by another slot, and a missing spread whose suffix would otherwise shift left. A nontrivial guard must not select the constructor branch just because its first token mentions the binding.
+
+### Wave 5 conditional calls
+- A string-or-callback property can return a promise on the callable arm of a direct typeof conditional. Test unknown alternatives and incorrect guard members. For a single unbraced call in for-of, retain the iteration variable only in the loop body. Test shadowing on both sides of the boundary.
+
+### Const object aliases
+- Check reassignment through a mutable copy of a readonly literal. The reference reports TS2322 for a new literal value. Until exact property literals are represented, reject this target even through an alias.
+
+### Delegated iterator defaults
+- Compare omitted AsyncIterableIterator completion (the library default is any), explicit promise arrays and unresolved completion types. Verify nested discarded promises independently. This protects the existing delegation in kysely/src/kysely.ts against a regression when tracking explicit completion types.
+
+
+## Wave 5 verification log (2026-12-15)
+
+The CLI suite expanded from 424 to 460 tests. The Pick model exercised seven rows covering 16 pairs and four seeds. TLC explored 24 distinct Guard states. Targeted tmtc mutations at the conjunction guard and tuple prefix check were killed in 13 of 13 cases. This is a sample of two decisions.
+
+The table shows independent/unsupported counts. Every stdout matched the reference byte for byte on both clean and injected inputs. Every row with unsupported files returned status 2 on both inputs and failed parity. All other rows matched both statuses. Each timing cell is a nine-run median in milliseconds in C / Go+C / reference order, measured in rotating order with LEAN_BENCH=1 and BENCH_RUNS=9.
+
+| Project | Lint | Check | Lint ms | Check ms |
+|---|---|---|---|---|
+| ms | 1/0 | 1/0 | 4.362 / 20.104 / 27.459 | 4.536 / 19.905 / 43.064 |
+| cookie | 1/0 | 1/0 | 4.151 / 17.366 / 25.002 | 4.550 / 20.007 / 27.640 |
+| defu | 3/0 | 1/2 | 4.063 / 17.772 / 24.906 | — |
+| neverthrow | 5/0 | 1/4 | 5.187 / 20.363 / 26.790 | — |
+| preact | 7/0 | 0/10 | 10.562 / 20.454 / 54.391 | — |
+| immer | 18/0 | 2/16 | 5.799 / 21.047 / 28.209 | — |
+| ts-pattern | 20/0 | 1/19 | 7.453 / 21.427 / 29.259 | — |
+| jose | 1/0 | 0/47 | 4.059 / 6.284 / 25.669 | — |
+| trpc | 62/0 | 6/57 | 9.217 / 30.544 / 36.556 | — |
+| zod | 120/5 | 3/122 | — | — |
+| hono | 142/15 | 0/157 | — | — |
+| radashi | 167/0 | 10/157 | 9.800 / 29.015 / 37.698 | — |
+| kysely | 280/0 | 1/304 | 30.953 / 40.526 / 51.283 | — |
+| es-toolkit | 404/0 | 0/410 | 16.934 / 35.290 / 44.787 | — |
+| valibot | 577/0 | 0/577 | 37.983 / 51.378 / 75.486 | — |
+
+Remaining lint files relative to each source root
+
+- zod (5) `v3/ZodError.ts`, `v3/types.ts`, `v4/classic/schemas.ts`, `v4/core/schemas.ts`, `v4/core/util.ts`
+- hono (15) `helper/dev/index.ts`, `helper/websocket/index.ts`, `hono-base.ts`, `jsx/base.ts`, `jsx/components.ts`, `jsx/context.ts`, `jsx/dom/intrinsic-element/components.ts`, `jsx/dom/render.ts`, `jsx/hooks/index.ts`, `jsx/intrinsic-element/components.ts`, `jsx/signal/index.ts`, `jsx/streaming.ts`, `middleware/timing/timing.ts`, `router/reg-exp-router/prepared-router.ts`, `router/trie-router/node.ts`
+
+Check still needs recursive conditional and mapped aliases, generic indexed writes and spread inference for defu, followed by generic class and overload resolution for neverthrow. Unsupported compiler settings remain a separate blocker on several projects.
+
+Both core builds passed. Release and ASan+UBSan each passed 460 CLI tests. The sanitizer run reproduced all 60 release fixture results without sanitizer reports. Both fixture commands exited 1 because of remaining unsupported files. The release executable links only libSystem.
