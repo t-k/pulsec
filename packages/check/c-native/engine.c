@@ -4,6 +4,7 @@
 #include "type-ops.h"
 #include "type-flow.h"
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 /* Type zero is local poison. Never submit it to the verified relation. */
@@ -161,13 +162,20 @@ static Token *last(Token *t, Token *end) {
     t = t->next;
   return t;
 }
-static Type decline(Context *c) {
+static bool trace_decline_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0)
+    enabled = getenv("PULSEC_C_TRACE_DECLINE") != NULL;
+  return enabled != 0;
+}
+static Type decline_at(Context *c, const char *file, int line) {
+  if (!c->m->unsupported && trace_decline_enabled())
+    fprintf(stderr, "DECLINE %s <- %s:%d\n", c->m->path, file, line);
   c->m->unsupported = true;
   return BAD;
 }
-static Type unmodeled(Context *c) {
-  return c->project->lint ? BAD : decline(c);
-}
+#define decline(c) decline_at((c), __FILE__, __LINE__)
+#define unmodeled(c) ((c)->project->lint ? BAD : decline_at((c), __FILE__, __LINE__))
 static void diagnostic(Context *c, Token *at, int code, const char *rule, const char *message) {
   Report **tail = &c->m->reports;
   while (*tail && (*tail)->at->start < at->start)

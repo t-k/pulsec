@@ -2,6 +2,8 @@
 #include "utf8.h"
 #include "../../../native/compiler/generated/Custard.h"
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 typedef struct Name Name;
 struct Name {
@@ -637,8 +639,14 @@ void parse(Module *m, bool lint) {
           state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
         }
       }
-      if (state.status != 0)
+      if (state.status != 0) {
+        static int trace_parse = -1;
+        if (trace_parse < 0)
+          trace_parse = getenv("PULSEC_C_TRACE_DECLINE") != NULL;
+        if (!m->unsupported && trace_parse)
+          fprintf(stderr, "PARSE_UNSUP %s <- custard:status=%u\n", m->path, (unsigned)state.status);
         m->unsupported = true;
+      }
     }
   }
   release(&scratch);
