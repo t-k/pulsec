@@ -519,6 +519,9 @@ static Type awaited(Context *c, Type value, unsigned depth) {
   }
   if (ir->kinds[value] == PULSEC_TK_NOMINAL && (ir->a[value] == PROMISE || ir->a[value] == PROMISE_LIKE))
     return awaited(c, (Type)ir->masks[value], depth + 1);
+  /* An open slot can itself be a thenable. */
+  if (!c->project->lint && ir->kinds[value] == PULSEC_TK_TYPE_PARAM)
+    return decline(c);
   return thenable(ir, value, 0) ? BAD : value;
 }
 

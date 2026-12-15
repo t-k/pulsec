@@ -84,6 +84,21 @@ static void destructure(Context *c, Token *pattern, Type source) {
   }
 }
 
+/* An overload may return a more specific instance from a callback.
+   Compare the private storage only after proving identical brands and
+   callback inputs. Opaque imported brands have no such evidence. */
+static bool private_callback(IR *ir, Type from, Type to) {
+  PrivateField *a = ir->private_fields[returns(ir, from)], *b = ir->private_fields[returns(ir, to)];
+  if (!a || !b || a->owner != b->owner || a->methods || b->methods ||
+      ir->constructor[from] || ir->constructor[to] || ir->generic[from] || ir->generic[to] ||
+      ir->rest[from] || ir->rest[to] || ir->optional[from] != ir->optional[to] || ir->b[from] != ir->b[to])
+    return false;
+  for (unsigned i = 0; i < ir->b[from]; i++)
+    if (ir->elements[ir->a[from] + i] != ir->elements[ir->a[to] + i])
+      return false;
+  return satisfies_bound(ir, a->type, b->type);
+}
+
 static bool compatible_signature(IR *ir, Type sig, Type impl) {
   if (ir->rest[impl] || !returns(ir, sig) || !returns(ir, impl) || ir->b[sig] > ir->b[impl] ||
       ir->b[sig] - ir->optional[sig] < ir->b[impl] - ir->optional[impl] ||
@@ -91,9 +106,11 @@ static bool compatible_signature(IR *ir, Type sig, Type impl) {
        !(primitive_set(ir, returns(ir, sig), 0) && primitive_set(ir, returns(ir, impl), 0) &&
          assignable(ir, returns(ir, impl), returns(ir, sig)))))
     return false;
-  for (unsigned i = 0; i < ir->b[sig]; i++)
-    if (!assignable(ir, ir->elements[ir->a[sig] + i], ir->elements[ir->a[impl] + i]))
+  for (unsigned i = 0; i < ir->b[sig]; i++) {
+    Type from = ir->elements[ir->a[sig] + i], to = ir->elements[ir->a[impl] + i];
+    if (!assignable(ir, from, to) && !private_callback(ir, from, to))
       return false;
+  }
   return true;
 }
 
@@ -226,7 +243,28 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   Field *statics = NULL;
   Type overloads[32];
   unsigned signatures = 0;
+  bool optional_message = false;
   for (Token *key = first; more(key, NULL);) {
+    if (base && is(parent, "Error") && !lookup(c, "Error", false) && is(key, "constructor") &&
+        is(key->next, "(") && is(key->next->next, "{") && !optional_message && !signatures) {
+      Token *p = key->next->child, *call = key->next->next->child;
+      if (p->kind != WORD || is(p, "this") || !is(p->next, "?") || !is(p->next->next, ":") ||
+          !is(p->next->next->next, "string") || more(p->next->next->next->next, NULL) ||
+          !is(call, "super") || !is(call->next, "(") || more(after(call->next->next), NULL))
+        return decline(c);
+      Context local = *c;
+      local.scope = c->env;
+      unsigned optional = 0;
+      Token *arg = call->next->child;
+      if (!is(arg, p->text) || !is(arg->next, "??") || more(find(arg, NULL, ","), NULL) ||
+          !parameters(&local, key->next, inputs, &input_count, &optional) || input_count != 1 || optional != 1 ||
+          !assignable(ir, expression(&local, arg, NULL), STR))
+        return decline(c);
+      optional_message = true;
+      argument = inputs[0];
+      key = key->next->next->next;
+      continue;
+    }
     if (key == empty_ctor) {
       key = key->next->next->next;
       continue;
@@ -245,8 +283,6 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         if (is(member, f->key))
           return decline(c);
       Token *block = signature_end(params->next, NULL);
-      if (!is(block, "{"))
-        return decline(c);
       Context outer = *c;
       outer.env = c->application->env;
       for (unsigned i = 0; i < c->application->args.count; i++) {
@@ -258,6 +294,33 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       outer.application = NULL;
       outer.method_self = outer.self = BAD;
       outer.function_name = member;
+      if (is(head, "<")) {
+        Token *boundary = type_delimiter(params->next->next, block, "static");
+        if (is(block, ";") || (boundary != block && is(boundary, "static") && boundary->line > params->line)) {
+          Token *next = after(boundary);
+          if (!is(next, "static") || !is(next->next, member->text) || !is(next->next->next, "<"))
+            return decline(c);
+          Type public = generic_signature(&outer, head, boundary, true, true);
+          if (!public || ir->rest[public] || ir->narrowed[public])
+            return decline(c);
+          head = next->next->next;
+          Token *stop = type_delimiter(head->next, NULL, ">");
+          params = stop->next;
+          if (!is(stop, ">") || !is(params, "(") || !is(params->next, ":"))
+            return decline(c);
+          block = signature_end(params->next, NULL);
+          Context aligned = outer;
+          FunctionSlots *slots = ir->slots[public];
+          if (!is(block, "{") || !slots ||
+              !bind_types(&aligned, head->next, stop, slots->params, false, CONST_PARAM))
+            return decline(c);
+          Type impl = function(&aligned, params, params->next->next, block, false, true);
+          if (!impl || ir->narrowed[impl] || !compatible_signature(ir, public, impl))
+            return decline(c);
+        }
+      }
+      if (!is(block, "{"))
+        return decline(c);
       Type type = head == params ? function(&outer, params, params->next->next, block, false, signature)
                                  : generic_signature(&outer, head, block, true, signature);
       if (!type)
@@ -344,7 +407,6 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       method.function_name = key;
       method.method_self = application ? application->placeholder : receiver;
       method.guard++;
-      method.then_signature = is(key, "then") && promise_like;
       Token *boundary = field_end(stop->next->next->next);
       if (!c->origin->declaration && boundary && boundary->start <= block->start &&
           is(after(boundary), key->text) && (is(after(boundary)->next, "<") || is(after(boundary)->next, "("))) {
@@ -499,11 +561,12 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   if (ctor || signatures)
     return decline(c);
   Type instance = fields_record(c, fields, name->text);
-  if (instance && input_count > 1) {
+  if (instance && (input_count > 1 || optional_message)) {
     Type signature_id = callable(c, instance, inputs, input_count);
     if (!signature_id)
       return decline(c);
     ir->constructor[signature_id] = true;
+    ir->optional[signature_id] = optional_message;
     ir->constructor_signature[instance] = signature_id;
   }
   if (instance)

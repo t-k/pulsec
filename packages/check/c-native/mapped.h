@@ -125,6 +125,27 @@ static Type member_mapping(Context *c, Token *first) {
   if (!local_parameter(c, key) || !is(key->next, "in") || !is(key->next->next, "keyof") ||
       source->kind != WORD || is(source, key->text))
     return decline(c);
+  /* For a concrete utility result the keys and modifiers are already
+     materialized. Validate the uniform value even for an empty key set. */
+  if (is(source->next, "<") && (builtin_name(c, source, "Omit") || builtin_name(c, source, "Pick")) &&
+      is(index->next, "?") && is(index->next->next, ":")) {
+    Token *value = index->next->next->next, *end = type_delimiter(value, NULL, ";");
+    if (more(end->next, NULL) || mentions(value, end, key))
+      return decline(c);
+    Type base = annotation(c, source, NULL), item = annotation(c, value, end);
+    IR *ir = c->ir;
+    if (!item || ir->kinds[base] != PULSEC_TK_RECORD)
+      return decline(c);
+    Field *fields = NULL;
+    for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++) {
+      if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
+        return decline(c);
+      Field *f = NEW(c->scratch, Field);
+      *f = (Field){ir->key_names[i], item, ir->prop_flags[i] | PULSEC_FLAG_OPTIONAL, fields};
+      fields = f;
+    }
+    return fields_record(c, fields, "mapped");
+  }
   if (more(source->next, NULL)) {
     if (!is(source->next, "as") || !more(source->next->next, NULL))
       return decline(c);

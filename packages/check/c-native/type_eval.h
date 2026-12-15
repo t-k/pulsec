@@ -166,9 +166,25 @@ static bool bind_types(Context *local, Token *start, Token *end, TypeParamEnv ar
   }
   if (i != args.count)
     return false;
+  /* A constraint can apply a bounded generic to a later slot. Install
+     simple upper bounds before evaluating compound applications. */
+  if (open && !local->project->lint) {
+    for (i = 0; i < args.count; i++) {
+      Formal *f = &formals[i];
+      if (f->name->next == f->def)
+        continue;
+      Token *bound = f->name->next->next;
+      if (bound->kind == WORD && bound->next == f->def) {
+        f->bound = annotation(local, bound, f->def);
+        if (!acyclic_bound(ir, args.ids[i], f->bound, 0))
+          return false;
+        ir->b[args.ids[i]] = f->bound;
+      }
+    }
+  }
   for (i = 0; i < args.count; i++) {
     Formal *f = &formals[i];
-    if (f->name->next == f->def)
+    if (f->bound != PULSEC_INVALID_ID || f->name->next == f->def)
       continue;
     Token *bound = f->name->next->next;
     Context constraint = *local;
@@ -566,9 +582,10 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (depth >= 64 || ++ir->visits > ir->visit_limit)
     return decline(c);
   if (ir->indexed_fields[base] && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key]) {
-    base = ir->indexed_fields[base];
-    if (!property(ir, base, ir->names[key]))
-      return UNKNOWN;
+    Type fields = ir->indexed_fields[base];
+    if (!property(ir, fields, ir->names[key]))
+      return dictionary_item(ir, base);
+    base = fields;
   }
   if (ir->kinds[base] == PULSEC_TK_UNION) {
     Type a = indexed_value(c, ir->elements[ir->a[base]], key, depth + 1);
@@ -586,12 +603,18 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Type bound = ir->b[key];
     if (tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == base)
       return symbolic_index(c);
+    /* The union bounds a read, but cannot stand in for a particular
+       key when checking a write or comparing two unrelated slots. */
+    if (ir->kinds[base] == PULSEC_TK_RECORD &&
+        (ir->kinds[bound] == PULSEC_TK_LITERAL || ir->kinds[bound] == PULSEC_TK_UNION))
+      return project_bound(c, indexed_value(c, base, bound, depth + 1));
   }
   Type upper = ir->kinds[base] == PULSEC_TK_TYPE_PARAM ? ir->b[base] : ir->projected_bound[base];
   if (upper && upper < ir->count)
     return project_bound(c, indexed_value(c, upper, key, depth + 1));
   if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "size") &&
-      (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET)))
+      (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET) ||
+       tagged(ir, base, READONLY_MAP) || tagged(ir, base, READONLY_SET)))
     return NUMBER_TYPE;
   if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "includes") &&
       (base == STR || ir->kinds[base] == PULSEC_TK_ARRAY)) {
@@ -601,7 +624,9 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
       ir->optional[method] = 1;
     return method;
   }
-  if (tagged(ir, base, MAP) && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "has")) {
+  if (ir->weak_key[base] && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "has"))
+    return callable(c, BOOLEAN, &ir->weak_key[base], 1);
+  if ((tagged(ir, base, MAP) || tagged(ir, base, READONLY_MAP)) && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "has")) {
     Type entries = (Type)ir->masks[base];
     if (ir->kinds[entries] == PULSEC_TK_TUPLE && ir->b[entries] == 2)
       return callable(c, BOOLEAN, ir->elements + ir->a[entries], 1);

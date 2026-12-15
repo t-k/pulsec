@@ -5320,3 +5320,99 @@ test('indexed search method signatures preserve element and map key types', t =>
   for (const bad of [src.replace('a("x",1)', 'a(1)'), src.replace('b(2)', 'b("x")'), src.replace('c("key")', 'c(1)')])
     project(t, bad)('check', 2)
 })
+
+test('forward constraints check the later slot before applying the earlier bound', t => {
+  const src = 'interface Attr<R extends EventTarget>{ref:R} declare function view<P extends Attr<T>,T extends HTMLElement>(p:P):T;'
+  project(t, src)('check', 0)
+  project(t, src.replace('HTMLElement', 'string'))('check', 2)
+  project(t, src.replace('HTMLElement', 'T'))('check', 2)
+})
+test('generic PromiseLike forwarding preserves the payload slot', t => {
+  const src = 'function pass<T>(p:PromiseLike<T>):PromiseLike<T>{return p;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):PromiseLike<T>', '):PromiseLike<number>'))('check', 2)
+  project(t, 'async function read<T>(p:PromiseLike<T>):Promise<T>{return await p;}')('check', 2)
+})
+test('weak collection has signatures require the declared key', t => {
+  const src = 'declare const has:WeakMap<object,string>["has"]; declare const key:object; const b:boolean=has(key);'
+  project(t, src)('check', 0)
+  project(t, src.replace('has(key)', 'has(1)'))('check', 2)
+  project(t, src.replace('"has"', '"missing"'))('check', 2)
+})
+test('imported async generic functions specialize explicit Promise results', t => {
+  const src = 'import {load} from "./lib"; const p:Promise<number> = load<number>(1);'
+  const lib = 'export async function load<T>(value:T):Promise<T>{return value;}'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('(1)', '("bad")'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('Promise<T>', 'T')})('check', 2)
+})
+test('contextual record updates replace spread fields exactly once', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; interface Item{kind:"item"; value:number} function copy(x:Item):Readonly<Item>{return wrap({...x,value:1});}'
+  project(t, src, files)('check', 0)
+  for (const bad of ['value:"bad"', 'value:1,value:2', 'value:missing'])
+    project(t, src.replace('value:1', bad), files)('check', 2)
+})
+test('derived Error constructors validate the optional message and default', t => {
+  const lib = 'export class Failure extends Error {name="Failure"; constructor(message?:string){super(message ?? "failed");}}'
+  const src = 'import {Failure} from "./lib"; const s:string=new Failure().message; new Failure("x");'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('"x"', '1'), {'src/lib.ts':lib})('check', 2)
+  for (const bad of ['missing', '1', '"x");missing('])
+    project(t, src, {'src/lib.ts':lib.replace('"failed"', bad)})('check', 2)
+})
+test('symbol registry calls retain forward declaration identity', t => {
+  const src = 'function key(){return marker;} const marker:unique symbol=Symbol("key"); const other:unique symbol=Symbol("key"); const k:typeof marker=key();'
+  project(t, src)('check', 0)
+  project(t, src.replace('typeof marker','typeof other'))('check', 2)
+  project(t, src.replace('Symbol("key")','Symbol(missing)'))('check', 2)
+})
+test('qualified typeof preserves inferred constant record fields', t => {
+  const src = 'const row={name:"ok"}; const value:typeof row.name="yes";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"yes"', '1'))('check', 1)
+  project(t, src.replace('row.name', 'row.missing'))('check', 2)
+})
+test('inherited string dictionaries check named fields and retain index values', t => {
+  const src = 'interface Dict{[key:string]:string|number} interface Row extends Dict{name:string} type Item=Row["other"]; const v:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('name:string', 'name:boolean'))('check', 2)
+  project(t, src.replace('v:Item=1', 'v:Item=false'))('check', 2)
+})
+test('callback overload bounds compare private storage only within one declaration', t => {
+  const src = 'class Box<T>{private v:T;constructor(v:T){this.v=v;}} class Other<T>{private v:T;constructor(v:T){this.v=v;}} class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}'
+  project(t, src)('check', 0)
+  for (const bad of ['Other<unknown>', 'Box<string>'])
+    project(t, src.replace('Box<unknown>', bad))('check', 2)
+  project(t, src.replace('read(f:(x:number)', 'read(f:(x:string)'))('check', 2)
+})
+test('finite key bounds project all selected record properties', t => {
+  const src = 'interface Text<T extends string>{text:T} interface Row{a:string;b:string} type View<K extends keyof Row> = Text<Row[K]>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:string', 'b:number'))('check', 2)
+  project(t, src.replace('keyof Row', '"a"|"missing"'))('check', 2)
+})
+test('static generic overloads align public slots and verify the implementation', t => {
+  const src = 'class Cell<T>{private v:T;constructor(v:T){this.v=v;} static id<A>(x:A):A\nstatic id<B>(x:B):B{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('(x:B)', '(x:number)'))('check', 2)
+  project(t, src.replace('return x', 'return missing'))('check', 2)
+})
+test('contextual record returns validate defined arms of optional fields', t => {
+  const src = 'interface Row{kind:"row";n?:number} function make(n?:number):Readonly<Row>{return {kind:"row",n};}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('make(n?:number)', 'make(n?:string)'), src.replace('n?:number', 'n:number'), src.replace('",n}', '",n,extra:1}')])
+    project(t, bad)('check', 2)
+})
+test('optional uniform mappings select the concrete utility key set', t => {
+  const src = 'interface Style{color:string;reset():void} type Options={[K in keyof Omit<Style,"reset">]?:string|number}; const o:Options={color:1};'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('color:1', 'reset:1'), src.replace('color:1', 'color:false'), src.replace('Omit<Style', 'Omit<Missing'), src.replace('string|number', 'Missing')])
+    project(t, bad)('check', 2)
+})
+test('readonly collection queries preserve keys without enabling writes', t => {
+  const src = 'declare const m:ReadonlyMap<string,number>; declare const s:ReadonlySet<number>; const size:number=m.size+s.size; declare const has:ReadonlyMap<string,number>["has"]; has("x");'
+  project(t, src)('check', 0)
+  for (const bad of ['m.set("x",1);', 's.add(1);', 'has(1);', 'const other:ReadonlySet<string> =s;', 'type Bad=ReadonlyMap<number>;'])
+    project(t, src+bad)('check', 2)
+})

@@ -583,7 +583,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     return decline(c);
   Field *fields = NULL;
   IR *ir = c->ir;
-  Type parent = BAD, call = BAD;
+  Type parent = BAD, call = BAD, dictionary = BAD;
   for (Token *base = head->next;;) {
     Token *comma = type_delimiter(base, body, ",");
     if (base != body && (base->kind != WORD || (base->next != comma && !is(base->next, "<") && !is(base->next, "."))))
@@ -616,8 +616,12 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     if (ir->kinds[part] != PULSEC_TK_RECORD || ir->polymorphic[part])
       return decline(c);
     for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
-      if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
-        return decline(c);
+      if (ir->keys[i] == PULSEC_KEY_INDEX_STRING) {
+        if (dictionary || ir->b[part] != 1 || ir->prop_flags[i] || ir->props[i] == ANY)
+          return decline(c);
+        dictionary = part;
+        continue;
+      }
       Field *prior = fields;
       while (prior && !eq(prior->key, ir->key_names[i]))
         prior = prior->next;
@@ -638,6 +642,18 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     base = comma == body ? body : comma->next;
   }
   Type result = fields_record(c, fields, "interface");
+  if (dictionary) {
+    Type item = ir->props[ir->a[dictionary]];
+    for (Field *f = fields; f; f = f->next)
+      if (!assignable(ir, f->value, item) ||
+          ((f->flags & PULSEC_FLAG_OPTIONAL) && !assignable(ir, UNDEFINED, item)))
+        return decline(c);
+    Type indexed = pair(c, result, dictionary, true);
+    if (!indexed || call)
+      return decline(c);
+    ir->indexed_fields[indexed] = result;
+    return indexed;
+  }
   if (call)
     return pair(c, call, result, true);
   if (result)

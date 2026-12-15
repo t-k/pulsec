@@ -36,7 +36,7 @@ enum {
 enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
        DOM_EVENT_TYPE, DOM_EVENT_REST = DOM_EVENT_TYPE + 32, TYPED_ARRAY_BASE = DOM_EVENT_REST + 32 };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
@@ -133,7 +133,7 @@ struct Context {
   Token *block, *stream_object, *method_object, *function_body;
   Token *callee, *call_args, *contextual_member;
   Type call_context;
-  bool catch_scope, then_signature;
+  bool catch_scope;
   Type controller;
   Type self, callback, method_self;
   Token *arrow_site, *key_template;
@@ -305,6 +305,12 @@ static Type callable(Context *c, Type ret, Type *args, unsigned count) {
 static Type returns(IR *ir, Type id) {
   return ir->kinds[id] == PULSEC_TK_FUNCTION ? ir->elements[ir->a[id] + ir->b[id]] : BAD;
 }
+/* Indexed records pair their named fields with a single dictionary. */
+static Type dictionary_item(IR *ir, Type indexed) {
+  Type dictionary = ir->elements[ir->a[indexed] + 1];
+  return ir->props[ir->a[dictionary]];
+}
+
 static Type property(IR *ir, Type id, const char *key) {
   if (ir->kinds[id] != PULSEC_TK_RECORD)
     return BAD;
@@ -484,6 +490,33 @@ static bool argument_fits(IR *ir, Token *arg, Type value, Type expected) {
          assignable(ir, value, expected);
 }
 
+/* Without exactOptionalPropertyTypes, a present optional property may
+   contain undefined. Recheck the entire return against a temporary type
+   so required fields and every other union arm still use the core. */
+static bool optional_return(Context *c, Type from, Type to) {
+  IR *ir = c->ir;
+  if (ir->kinds[from] != PULSEC_TK_RECORD || ir->kinds[to] != PULSEC_TK_RECORD ||
+      ir->b[to] > LIMIT - ir->np || ir->incomplete[from] || ir->incomplete[to])
+    return false;
+  unsigned first = ir->a[to], end = first + ir->b[to], start = ir->np;
+  unsigned i = first;
+  while (i < end && !(ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL))
+    i++;
+  if (i == end)
+    return false;
+  for (i = first; i < end; i++) {
+    unsigned j = ir->np++;
+    ir->keys[j] = ir->keys[i];
+    ir->key_names[j] = ir->key_names[i];
+    ir->prop_flags[j] = ir->prop_flags[i];
+    ir->props[j] = ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL ? pair(c, ir->props[i], UNDEFINED, false) : ir->props[i];
+    if (!ir->props[j])
+      return false;
+  }
+  Type target = make(c, PULSEC_TK_RECORD, ir->names[to], start, ir->b[to], 0);
+  return target && assignable(ir, from, target);
+}
+
 static void check(Context *c, Token *at, Type from, Type to) {
   if (c->project->lint)
     return;
@@ -496,7 +529,7 @@ static void check(Context *c, Token *at, Type from, Type to) {
     decline(c);
     return;
   }
-  if (assignable(ir, from, to))
+  if (assignable(ir, from, to) || (is(at, "return") && optional_return(c, from, to)))
     return;
   /* A contextually typed method reports a signature mismatch at the
      property with related information, not a primitive return error. */
@@ -744,6 +777,7 @@ static Type record(Context *c, Token *token, bool literal) {
   } SelfIndex;
   SelfIndex *indices = NULL;
   Field *fields = NULL, *previous_method = NULL;
+  Field *spread = NULL;
   bool trailing_index = false;
   for (Token *t = token->child; more(t, NULL);) {
     if (!literal && !c->project->lint && fields && is(t, "[") && t->child->kind == WORD &&
@@ -776,6 +810,8 @@ static Type record(Context *c, Token *token, bool literal) {
         *f = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL, fields};
         fields = f;
       }
+      if (name == token->child)
+        spread = fields;
       t = t->next->next;
       continue;
     }
@@ -924,6 +960,20 @@ static Type record(Context *c, Token *token, bool literal) {
         return decline(c);
       t = is(end, ",") || is(end, ";") ? end->next : end;
       continue;
+    }
+    /* A later initializer replaces a spread property. Keep explicit
+       keys in the duplicate check even after replacing a spread key. */
+    if (spread && !optional && !eq(name->text, "__proto__")) {
+      Field **link = &fields;
+      while (*link && *link != spread)
+        link = &(*link)->next;
+      while (*link && !eq((*link)->key, name->text))
+        link = &(*link)->next;
+      if (*link) {
+        if (*link == spread)
+          spread = spread->next;
+        *link = (*link)->next;
+      }
     }
     for (Field *f = fields; f; f = f->next)
       if (eq(f->key, name->text))
@@ -1223,16 +1273,16 @@ static Type string_tuple(Context *c, Token *items) {
   return tuple;
 }
 
-/* Open callback slots are permitted only while checking a then signature. */
-static bool promise_like_payload(IR *ir, Type id, unsigned depth, bool slots) {
+/* Preserve open payload slots by identity. Awaiting one requires a concrete substitution. */
+static bool promise_like_payload(IR *ir, Type id, unsigned depth) {
   if (!id || depth >= 48 || ++ir->visits > ir->visit_limit)
     return false;
   if (ir->kinds[id] == PULSEC_TK_UNION)
-    return promise_like_payload(ir, ir->elements[ir->a[id]], depth + 1, slots) &&
-           promise_like_payload(ir, ir->elements[ir->a[id] + 1], depth + 1, slots);
+    return promise_like_payload(ir, ir->elements[ir->a[id]], depth + 1) &&
+           promise_like_payload(ir, ir->elements[ir->a[id] + 1], depth + 1);
   if (ir->kinds[id] == PULSEC_TK_RECORD)
     return !property(ir, id, "then");
-  return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL || (slots && ir->kinds[id] == PULSEC_TK_TYPE_PARAM);
+  return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL || ir->kinds[id] == PULSEC_TK_TYPE_PARAM;
 }
 
 static Type read_type(Context *c, Token *t, Token *end) {
@@ -1615,7 +1665,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && is(t->next->next, ".") &&
       t->next->next->next->kind == WORD && !more(t->next->next->next->next, end)) {
     Binding *base = lookup(c, t->next->text, false);
-    if (base && base->declared && !base->mutable && c->ir->kinds[base->type] == PULSEC_TK_RECORD) {
+    if (base && !base->mutable && !base->refinement && !base->type_only_value && c->ir->kinds[base->type] == PULSEC_TK_RECORD) {
       Token text = {.text = format(c->scratch, "'%s'", t->next->next->next->text)};
       base->read = true;
       return indexed_value(c, base->type, literal_type(c, &text, NULL), 0);
@@ -2079,7 +2129,15 @@ static Type read_type(Context *c, Token *t, Token *end) {
     if (c->project->lint && !c->project->no_dom && is(t, "NodeListOf") && !type_owner(c->origin, t) &&
         is(arg, "ChildNode") && arg->next == tail && !type_owner(c->origin, arg) && !lookup(c, arg->text, true))
       return container(c, 0, DOM_ELEMENT);
-    if (is(t, "Map") || (c->project->lint && is(t, "WeakMap"))) {
+    if (!c->project->lint && builtin_name(c, t, "ReadonlySet")) {
+      Type item = annotation(c, arg, tail);
+      Type id = item ? make(c, PULSEC_TK_NOMINAL, t->text, READONLY_SET, PULSEC_INVALID_ID, item) : BAD;
+      if (id)
+        c->ir->deferred[id] = true;
+      return id;
+    }
+    bool readonly_map = !c->project->lint && builtin_name(c, t, "ReadonlyMap");
+    if (readonly_map || is(t, "Map") || (c->project->lint && is(t, "WeakMap"))) {
       Token *comma = type_delimiter(arg, tail, ",");
       if (!is(comma, ","))
         return unmodeled(c);
@@ -2113,7 +2171,14 @@ static Type read_type(Context *c, Token *t, Token *end) {
       unsigned first = ir->ne;
       ir->elements[ir->ne++] = key;
       ir->elements[ir->ne++] = value;
-      Type map = container(c, MAP, make(c, PULSEC_TK_TUPLE, "tuple", first, 2, 2));
+      Type entries = make(c, PULSEC_TK_TUPLE, "tuple", first, 2, 2);
+      if (readonly_map) {
+        Type id = entries ? make(c, PULSEC_TK_NOMINAL, t->text, READONLY_MAP, PULSEC_INVALID_ID, entries) : BAD;
+        if (id)
+          ir->deferred[id] = true;
+        return id;
+      }
+      Type map = container(c, MAP, entries);
       if (map && c->project->lint)
         ir->generic[map] = t;
       return map;
@@ -2146,7 +2211,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     }
     if (is(t, "PromiseLike") && !c->project->lint) {
       Type item = annotation(c, arg, tail);
-      if (!promise_like_payload(c->ir, item, 0, c->then_signature) || type_owner(c->origin, t) || lookup(c, t->text, true))
+      if (!promise_like_payload(c->ir, item, 0) || type_owner(c->origin, t) || lookup(c, t->text, true))
         return decline(c);
       return container(c, PROMISE_LIKE, item);
     }
@@ -2484,7 +2549,6 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
   if (signature && c->project->lint && !ret && !async && more(result, end))
     ret = make(c, PULSEC_TK_NOMINAL, "unresolved return", OPAQUE, PULSEC_INVALID_ID, 0);
   if (!signature) {
-    inner.then_signature = false;
     track_parameters(&inner, params);
     if (!is(end, "{"))
       return unmodeled(c);
@@ -2936,6 +3000,9 @@ static void index_functions(Context *c, Token *only) {
   }
 }
 
+static bool registry_symbol(Context *, Token *, Token *);
+static Type registry_symbol_type(Context *, Token *);
+
 static Type module_signature(Context *c, Token *name) {
   if (c->origin != c->m && !c->usage && c->depth < 48) {
     Token *source = name;
@@ -2981,6 +3048,9 @@ static Type module_signature(Context *c, Token *name) {
         Context local = *c;
         local.depth++;
         local.env = local.scope = c->globals;
+        if (is(start, "unique") && is(start->next, "symbol") && start->next->next == init &&
+            registry_symbol(&local, init->next, stop))
+          return registry_symbol_type(c, decl->next);
         return annotation(&local, start, init);
       }
     }
@@ -3344,8 +3414,11 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       if (signature) {
         Token *arg = args->child;
         for (unsigned i = 0; i < c->ir->b[signature]; i++) {
-          if (!more(arg, NULL))
+          if (!more(arg, NULL)) {
+            if (i + c->ir->optional[signature] >= c->ir->b[signature])
+              break;
             return decline(c);
+          }
           Token *comma = find(arg, NULL, ",");
           Type expected = c->ir->elements[c->ir->a[signature] + i];
           Type actual = expression(c, arg, comma);
@@ -3816,7 +3889,7 @@ static Type property_type(Context *c, Type record_id, const char *key, bool writ
   if (ir->indexed_fields[record_id]) {
     Type fields = ir->indexed_fields[record_id];
     if (!property(ir, fields, key))
-      return write ? decline(c) : UNKNOWN;
+      return write ? decline(c) : dictionary_item(ir, record_id);
     record_id = fields;
   }
   if (record_id && record_id == ir->template_strings)
@@ -4513,7 +4586,8 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (c->project->lint)
       return target;
     Type source = expression(c, t, assertion);
-    if (target && ir->indexed_fields[source] && indexed_refinement(c, ir->indexed_fields[source], target, 0))
+    if (target && ir->indexed_fields[source] && dictionary_item(ir, source) == UNKNOWN &&
+        indexed_refinement(c, ir->indexed_fields[source], target, 0))
       return target;
     if (source == ANY && target && (target == NUMBER_TYPE || target == STR || target == BOOLEAN ||
         (ir->kinds[target] == PULSEC_TK_UNION && tagged(ir, ir->elements[ir->a[target]], OBJECT_PROTOTYPE) &&
@@ -5192,7 +5266,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         return pair(c, iterator_result(c, item, completion), UNDEFINED, false);
       return decline(c);
     }
-    if (!c->project->lint && is(key, "size") && (tagged(ir, v, BLOB) || tagged(ir, v, MAP) || tagged(ir, v, SET))) {
+    if (!c->project->lint && is(key, "size") && (tagged(ir, v, BLOB) || tagged(ir, v, MAP) || tagged(ir, v, SET) ||
+        tagged(ir, v, READONLY_MAP) || tagged(ir, v, READONLY_SET))) {
       v = NUMBER_TYPE;
       continue;
     }
@@ -5565,8 +5640,6 @@ static Type deferred_record(Context *c, Token *head) {
   return fn;
 }
 
-static bool registry_symbol(Context *, Token *, Token *);
-
 static Type registry_symbol_type(Context *c, Token *declaration) {
   IR *ir = c->ir;
   for (Type i = FIRST_LOCAL; i < ir->count; i++)
@@ -5771,17 +5844,18 @@ static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
     if (!c->project->lint && !alias && !async && is(n, "function") && (is(tail, "<") || is(tail, "(")) &&
         !unique_declaration(m->tokens, "function", n->next, false))
       return overload_signatures(&sub, n->next);
-    if (!c->project->lint && !alias && !async && is(n, "function") && is(tail, "<")) {
+    if (!c->project->lint && !alias && is(n, "function") && is(tail, "<")) {
       Token *stop = type_delimiter(tail->next, NULL, ">");
       Token *params = stop->next;
       if (!is(stop, ">") || !is(params, "(") || !is(params->next, ":"))
         return decline(c);
       FunctionSlots *slots = function_slots(&sub, tail->next, stop);
       Token *body = signature_end(params->next, NULL);
-      if (!slots || (!is(body, "{") && !m->declaration))
+      if (!slots || (!is(body, "{") && !m->declaration) ||
+          (async && (!m->root || unique_declaration(m->tokens, "function", n->next, false) != n)))
         return decline(c);
       Type fn = function(&sub, params, params->next->next, body, false, true);
-      if (!fn)
+      if (!fn || (async && !tagged(c->ir, returns(c->ir, fn), PROMISE)))
         return decline(c);
       c->ir->slots[fn] = slots;
       c->ir->generic[fn] = tail->next;
@@ -7027,7 +7101,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (!p->lint && !ambient && is(t, "class") && is(name->next, "extends") &&
         is(name->next->next, "Error") && is(name->next->next->next, "{") &&
-        more(name->next->next->next->child, NULL) && !lookup(c, "Error", false)) {
+        more(name->next->next->next->child, NULL) && !lookup(c, "Error", false) &&
+        (is(name->next->next->next->child, "constructor") || merged_record(module_symbol(c->origin, name)))) {
       Token *body = name->next->next->next;
       if (merged_record(module_symbol(c->origin, name)) || !error_constructor(c, name, body))
         decline(c);
