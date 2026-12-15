@@ -227,7 +227,7 @@ static Type common_fields(Context *c, Type a, Type b) {
   return make(c, PULSEC_TK_RECORD, "mapped", start, ir->np - start, 0);
 }
 
-typedef enum { ELEMENT, HEAD_REST, MAPPED, BINARY, SHARED_KEYS, PAYLOAD_UNION } Pattern;
+typedef enum { ELEMENT, HEAD_REST, MAPPED, BINARY, SHARED_KEYS, PAYLOAD_UNION, TRANSPARENT } Pattern;
 typedef struct {
   Pattern pattern;
   TypeExpr *expression;
@@ -458,4 +458,78 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
     return input;
   Type selected = is(branch, alias->head->text) ? head : rest;
   return alias->recurse ? instantiate(c, alias, selected, depth + 1) : selected;
+}
+
+/* Primitive constraints use builtin IDs, so binder IDs stay contiguous.
+   The verified subtype checker follows the constraint in data_b only
+   when a parameter is the source of an assignment. */
+static bool local_parameter(Context *, Token *);
+static Type parameter_bound(Token *param, Token *comma) {
+  if (param->next == comma)
+    return PULSEC_INVALID_ID;
+  if (!is(param->next, "extends") || param->next->next->next != comma)
+    return BAD;
+  for (Type i = BOOLEAN; i <= UNKNOWN; i++)
+    if (i != OBJECT && is(param->next->next, library.names[i]))
+      return i;
+  return BAD;
+}
+
+typedef struct FunctionSlots {
+  Type first;
+  unsigned count;
+} FunctionSlots;
+
+static FunctionSlots *function_slots(Context *local, Token *param, Token *stop) {
+  FunctionSlots *slots = NEW(local->scratch, FunctionSlots);
+  slots->first = local->ir->count;
+  local->scope = local->env;
+  while (more(param, stop)) {
+    Token *comma = type_delimiter(param, stop, ",");
+    Type bound = parameter_bound(param, comma);
+    if (!bound || !local_parameter(local, param) || slots->count == 32)
+      return NULL;
+    Type id = make(local, PULSEC_TK_TYPE_PARAM, param->text, local->ir->count, bound, 0);
+    if (!id || !bind(local, param, id, true, false))
+      return NULL;
+    slots->count++;
+    param = comma == stop ? stop : comma->next;
+  }
+  return slots->count >= 2 ? slots : NULL;
+}
+
+/* Infer only direct parameters. Composite returns need substitution
+   throughout the type graph and must never leak open slots to the caller. */
+static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *slots) {
+  IR *ir = c->ir;
+  Type inferred[32] = {0};
+  unsigned count = 0;
+  if (ir->optional[fn] || ir->rest[fn] || ir->overload[fn])
+    return decline(c);
+  for (Token *t = args->child; more(t, NULL);) {
+    if (count >= ir->b[fn] || is(t, "..."))
+      return decline(c);
+    Token *comma = find(t, NULL, ",");
+    Type value = expression(c, t, comma);
+    Type expected = ir->elements[ir->a[fn] + count++];
+    unsigned slot = expected - slots->first;
+    if (!value)
+      return decline(c);
+    if (slot < slots->count) {
+      Type bound = ir->b[expected];
+      if ((bound != PULSEC_INVALID_ID && !assignable(ir, value, bound)) ||
+          (inferred[slot] && inferred[slot] != value))
+        return decline(c);
+      inferred[slot] = value;
+    } else if (expected >= FIRST_LOCAL || !assignable(ir, value, expected))
+      return decline(c);
+    t = comma->next;
+  }
+  if (count != ir->b[fn])
+    return decline(c);
+  Type result = returns(ir, fn);
+  unsigned slot = result - slots->first;
+  if (slot < slots->count)
+    return inferred[slot] ? inferred[slot] : decline(c);
+  return result < FIRST_LOCAL && result != PARAM ? result : decline(c);
 }

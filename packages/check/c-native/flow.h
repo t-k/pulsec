@@ -219,18 +219,31 @@ static bool direct_export(Module *module, Token *name) {
   return false;
 }
 
-/* Restrict multi-star barrels to direct, unambiguous public names.
-   Overloads in one module share an owner. Transitive stars, aliases
-   and destructured exports require a larger export graph. */
-static bool distinct_stars(Context *c, Export *stars) {
+/* Validate the entire star closure, even for names that have no consumer.
+   A repeated declaration in one owner can be an overload. */
+typedef struct PublicName PublicName;
+struct PublicName {
+  const char *name;
+  Module *owner;
+  PublicName *next;
+};
+
+static bool collect_stars(Context *c, Export *stars, PublicName **names, unsigned depth, unsigned *budget) {
+  if (depth == 32)
+    return false;
   for (Export *s = stars; s; s = s->next) {
     Module *m = s->target;
-    if (!m || m == c->origin || m->syntax_error || !m->is_module || !m->tokens)
+    if (!*budget || !m || m == c->origin || m->syntax_error || !m->is_module || !m->tokens)
+      return false;
+    (*budget)--;
+    if (m->stars && !collect_stars(c, m->stars, names, depth + 1, budget))
       return false;
     for (Token *t = m->tokens; more(t, NULL); t = t->next) {
       if (!is(t, "export"))
         continue;
       Token *kind = t->next;
+      if (is(kind, "*") && is(kind->next, "from"))
+        continue;
       if (is(kind, "declare"))
         kind = kind->next;
       if (is(kind, "async") || is(kind, "abstract"))
@@ -243,12 +256,27 @@ static bool distinct_stars(Context *c, Export *stars) {
         if (more(type_delimiter(name, stop, ","), stop))
           return false;
       }
-      for (Export *prior = stars; prior != s; prior = prior->next)
-        if (prior->target != m && direct_export(prior->target, name))
+      PublicName **bucket = &names[type_bucket(name->text)];
+      PublicName *prior = *bucket;
+      while (prior && !eq(prior->name, name->text))
+        prior = prior->next;
+      if (prior) {
+        if (prior->owner != m || depth)
           return false;
+        continue;
+      }
+      PublicName *entry = NEW(c->scratch, PublicName);
+      *entry = (PublicName){name->text, m, *bucket};
+      *bucket = entry;
     }
   }
   return true;
+}
+
+static bool distinct_stars(Context *c, Export *stars) {
+  PublicName *names[TYPE_BUCKETS] = {0};
+  unsigned budget = 1024;
+  return collect_stars(c, stars, names, 0, &budget);
 }
 
 static void check_reexport(Context *c, Token *name, bool explicit_type) {
@@ -309,10 +337,14 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names, boo
         return false;
       n = n->next;
     }
-    if ((c->project->verbatim || c->project->isolated) && type_only_export(e->target, n))
+    Token *source = n;
+    Module *owner = check_source(e->target, &source, type_list || inline_type);
+    if (!owner)
+      return false;
+    if ((c->project->verbatim || c->project->isolated) && type_only_export(owner, source))
       check_reexport(c, n, type_list || inline_type);
     Token *alias = is(n->next, "as") ? n->next->next : n;
-    if (n->kind != WORD || alias->kind != WORD || !direct_export(e->target, n) ||
+    if (n->kind != WORD || alias->kind != WORD || !direct_export(owner, source) ||
         direct_export(c->origin, alias) || (more(alias->next, NULL) && !is(alias->next, ",")))
       return false;
     bind(&published, alias, BAD, false, false);

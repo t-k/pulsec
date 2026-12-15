@@ -313,40 +313,54 @@ static Type lint_signature(Context *c, Token *params, bool async) {
 /* Follow only actual star exports. Bound cycles and reject ambiguity
    across the entire graph, including conflicts below intermediate barrels. */
 static bool star_search(Module *module, Token *name, Module **stack, unsigned depth,
-                        unsigned *budget, Module **result) {
+                        unsigned *budget, Module **result, Token **resolved, bool allow_type) {
   if (!module || module->syntax_error || depth == 32 || !*budget)
     return false;
   for (unsigned i = 0; i < depth; i++)
     if (stack[i] == module)
-      return true;
+      return !resolved;
   (*budget)--;
   stack[depth] = module;
   for (Export *entry = module->exports; entry; entry = entry->next) {
     if (eq(entry->name, name->text)) {
       if (*result && *result != module)
         return false;
+      if (resolved && *result && !is(*resolved, name->text))
+        return false;
+      if (resolved)
+        *resolved = name;
       *result = module;
       return true;
     }
   }
   for (TokenRef *r = module->named_exports; r; r = r->next) {
     Token *t = r->token;
-    Token *path = t->next->next->next;
-    for (Token *item = t->next->child; more(item, NULL); item = find(item, NULL, ",")->next) {
-      if (is(item->next, "as") && is(item->next->next, name->text))
+    bool type_list = is(t->next, "type");
+    Token *list = type_list ? t->next->next : t->next;
+    Token *path = list->next->next;
+    for (Token *item = list->child; more(item, NULL); item = find(item, NULL, ",")->next) {
+      bool inline_type = resolved && is(item, "type") && item->next->kind == WORD && !is(item->next, "as");
+      Token *source = inline_type ? item->next : item;
+      bool renamed = is(source->next, "as");
+      Token *published = renamed ? source->next->next : source;
+      if (!is(published, name->text))
+        continue;
+      if (!is(list->next, "from") || (!resolved && renamed) || ((type_list || inline_type) && !allow_type))
         return false;
-      if (!is(item, name->text) || (more(item->next, NULL) && !is(item->next, ",")))
+      if (more(published->next, NULL) && !is(published->next, ","))
         continue;
       for (Edge *edge = module->edges; edge; edge = edge->next) {
         size_t n = strlen(edge->spec);
         if (edge->reexport && strlen(path->text) == n + 2 && !strncmp(path->text + 1, edge->spec, n))
-          return star_search(edge->target, name, stack, depth + 1, budget, result);
+          return star_search(edge->target, source, stack, depth + 1, budget, result, resolved, allow_type);
       }
       return false;
     }
   }
+  if (resolved && is(name, "default"))
+    return true;
   for (Export *star = module->stars; star; star = star->next)
-    if (!star_search(star->target, name, stack, depth + 1, budget, result))
+    if (!star_search(star->target, name, stack, depth + 1, budget, result, resolved, allow_type))
       return false;
   return true;
 }
@@ -354,7 +368,14 @@ static bool star_search(Module *module, Token *name, Module **stack, unsigned de
 static Module *star_source(Module *module, Token *name) {
   Module *stack[32], *result = NULL;
   unsigned budget = 512;
-  return star_search(module, name, stack, 0, &budget, &result) ? result : NULL;
+  return star_search(module, name, stack, 0, &budget, &result, NULL, false) ? result : NULL;
+}
+
+/* Keep the source spelling separate from the import-site diagnostic token. */
+static Module *check_source(Module *module, Token **name, bool allow_type) {
+  Module *stack[32], *result = NULL;
+  unsigned budget = 1024;
+  return star_search(module, *name, stack, 0, &budget, &result, name, allow_type) ? result : NULL;
 }
 
 static Type awaited(Context *c, Type value, unsigned depth) {

@@ -57,6 +57,13 @@ static inline unsigned type_bucket(const char *name) {
     hash = hash * 31 + *p;
   return hash % TYPE_BUCKETS;
 }
+typedef struct Directive Directive;
+struct Directive {
+  Token at;
+  unsigned target;
+  bool expect, used;
+  Directive *next;
+};
 struct Module {
   const char *path;
   char *source;
@@ -70,6 +77,7 @@ struct Module {
   TokenRef *types[TYPE_BUCKETS], *imports, *named_exports;
   Module *hash_next, *pending_next;
   Report *reports;
+  Directive *directives;
   Arena arena;
 };
 typedef struct {

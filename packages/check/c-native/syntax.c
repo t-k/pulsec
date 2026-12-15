@@ -15,6 +15,8 @@ typedef struct {
   char *view;
   TmtPulseMemory_tape tape;
   unsigned pos, line, column;
+  bool directives;
+  Directive *last_directive, *pending;
   Name *names[512];
 } Lexer;
 
@@ -191,6 +193,73 @@ static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
   return false;
 }
 
+/* Scan only parser-confirmed trivia. A later directive wins over an
+   earlier one, and only blank lines and line comments can intervene. */
+static void directive_trivia(Lexer *l, unsigned end) {
+  Module *m = l->m;
+  const char *s = m->source;
+
+  while (l->pos < end && !m->syntax_error) {
+    unsigned start = l->pos;
+    if (s[start] != '/' || start + 1 >= end || (s[start + 1] != '/' && s[start + 1] != '*')) {
+      advance(l, start + 1);
+      continue;
+    }
+    bool block = s[start + 1] == '*';
+    Token at = {.start = start, .line = l->line, .column = l->column};
+    unsigned body = start + 2;
+    if (block) {
+      if (l->pending && l->line > l->pending->at.line)
+        l->pending = NULL;
+      advance(l, body);
+      while (l->pos < end && !(s[l->pos] == '*' && s[l->pos + 1] == '/')) {
+        advance(l, l->pos + 1);
+        if (l->column == 1)
+          body = l->pos;
+      }
+      if (l->pos + 2 > end) {
+        m->syntax_error = true;
+        return;
+      }
+      if (l->line != at.line)
+        at = (Token){.start = body, .line = l->line, .column = 1};
+      advance(l, l->pos + 2);
+    } else {
+      if (body < end && s[body] == '/')
+        body++;
+      while (l->pos < end && l->line == at.line && s[l->pos] != '\n' && s[l->pos] != '\r')
+        advance(l, l->pos + 1);
+      if (l->line != at.line)
+        m->unsupported = true;
+    }
+    while (body < l->pos && (s[body] == ' ' || s[body] == '\t'))
+      body++;
+    if (block && body < l->pos && s[body] == '*') {
+      body++;
+      while (body < l->pos && (s[body] == ' ' || s[body] == '\t'))
+        body++;
+    }
+    bool expect = !strncmp(s + body, "@ts-expect-error", 16);
+    if (expect || !strncmp(s + body, "@ts-ignore", 10)) {
+      Directive *d = l->last_directive;
+      if (!d || d->at.line != at.line) {
+        d = NEW(&m->arena, Directive);
+        if (l->last_directive)
+          l->last_directive->next = d;
+        else
+          m->directives = d;
+        l->last_directive = d;
+      }
+      *d = (Directive){.at = at, .expect = expect};
+      l->pending = d;
+    }
+  }
+  if (l->pending && end < m->size && l->line > l->pending->at.line) {
+    l->pending->target = l->line;
+    l->pending = NULL;
+  }
+}
+
 static Token *tree(Lexer *l, char close, unsigned depth) {
   Module *m = l->m;
   Token *head = NULL, **tail = &head, *prev = NULL;
@@ -203,7 +272,10 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
       m->syntax_error = true;
       break;
     }
-    advance(l, trivia.at);
+    if (l->directives)
+      directive_trivia(l, trivia.at);
+    else
+      advance(l, trivia.at);
     if (l->pos >= m->size)
       break;
     unsigned start = l->pos, at = start + 1;
@@ -411,7 +483,7 @@ static TokenRef **index_token(Module *m, TokenRef **slot, Token *t) {
   return &ref->next;
 }
 
-static void index_exports(Module *m) {
+static void index_exports(Module *m, bool lint) {
   Export **star = &m->stars;
   TokenRef **imports = &m->imports, **named = &m->named_exports;
   for (Token *t = m->tokens; t->kind != END; t = t->next) {
@@ -422,7 +494,9 @@ static void index_exports(Module *m) {
     if (!eq(t->text, "export"))
       continue;
     Token *n = t->next;
-    if (eq(n->text, "{") && eq(n->next->text, "from")) {
+    if (!lint && eq(n->text, "type") && eq(n->next->text, "{"))
+      n = n->next;
+    if (eq(n->text, "{") && (!lint || eq(n->next->text, "from"))) {
       named = index_token(m, named, t);
       continue;
     }
@@ -527,10 +601,11 @@ void parse(Module *m, bool lint) {
   if (m->size > 1048576)
     m->syntax_error = true;
   if (!m->syntax_error) {
+    l.directives = !lint && (strstr(m->source, "@ts-ignore") || strstr(m->source, "@ts-expect-error"));
     l.pos = TmtPulseParser_source_start(l.tape);
     m->tokens = tree(&l, 0, 0);
     if (!m->syntax_error) {
-      index_exports(m);
+      index_exports(m, lint);
       if (l.view)
         l.tape.source = (uint8_t *)l.view;
       TmtPulseParser_parser_state state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);

@@ -45,6 +45,7 @@ typedef struct {
   bool assertion[LIMIT], const_object[LIMIT];
   Token *generic[LIMIT], *receiver_target[LIMIT];
   Module *owner[LIMIT];
+  struct FunctionSlots *slots[LIMIT];
   bool strings[LIMIT], literals[LIMIT], array_guard[LIMIT];
   bool space[LIMIT], constructor[LIMIT], prototype[LIMIT], rest[LIMIT];
   void *classes[LIMIT], *projections[LIMIT], *aliases[LIMIT], *omissions[LIMIT];
@@ -73,9 +74,9 @@ struct Binding {
   Type type, bound, truthy;
   bool alias, mutable, declared, refinement, read, fixed_key, free_parameter, open_table, loop_key;
   Binding *tracked;
-  Binding *next, *variable;
+  Binding *next, *variable, *type_env;
   Module *module;
-  Token *declaration, *import_keyword, *literal, *open_params, *payload;
+  Token *declaration, *import_keyword, *literal, *open_params, *payload, *alias_end;
   bool namespace_import, binary_import, local_class, type_only_value;
   struct Field *methods;
 };
@@ -732,6 +733,25 @@ static Type read_type(Context *c, Token *t, Token *end) {
       return projected_member(c, annotation(c, t, index), &field, 0);
     }
   }
+  if (!c->project->lint && is(t->next, ".") && more(t->next, end) &&
+      more(t->next->next, end) && (!more(t->next->next->next, end) ||
+      (is(t->next->next->next, "<") && type_delimiter(t->next->next->next->next, end, ">")->next == end))) {
+    Binding *ns = lookup(c, t->text, true);
+    if (ns && ns->namespace_import) {
+      ns->variable->read = true;
+      Token *key = t->next->next;
+      Token *args = key->next;
+      Module *owner = check_source(ns->module, &key, true);
+      if (more(args, end)) {
+        Token *decl = owner ? unique_declaration(owner->tokens, "interface", key, true) : NULL;
+        if (!decl || !is(decl->next->next, "<"))
+          return decline(c);
+        Binding open = {.module = owner, .open_params = decl->next->next->next};
+        return open_instance(c, &open, args->next, last(args, end));
+      }
+      return exported(c, owner, key, true);
+    }
+  }
   if (c->project->lint && is(t->next, ".") && more(t->next, end) &&
       (!more(t->next->next->next, end) || (is(t->next->next->next, "<") &&
       !more(type_delimiter(t->next->next->next->next, end, ">")->next, end)))) {
@@ -993,9 +1013,13 @@ static Type read_type(Context *c, Token *t, Token *end) {
     if (alias) {
       if (alias->payload)
         return payload_instance(c, alias, arg, tail, NULL);
+      if (!c->project->lint && alias->module && alias->open_params)
+        return open_instance(c, alias, arg, tail);
       if (!c->project->lint && c->ir->aliases[alias->type]) {
         GenericAlias *def = c->ir->aliases[alias->type];
         Token *comma = type_delimiter(arg, tail, ",");
+        if (def->pattern == TRANSPARENT)
+          return open_instance(c, def->arms[0], arg, tail);
         if (def->pattern == PAYLOAD_UNION) {
           Type a = payload_instance(c, def->arms[0], arg, tail, NULL);
           Type b = payload_instance(c, def->arms[1], arg, tail, NULL);
@@ -1559,6 +1583,8 @@ static Type call(Context *c, Type fn, Token *args) {
     return unmodeled(c);
   if (!c->project->lint && ir->constructor[fn])
     return unmodeled(c);
+  if (!c->project->lint && ir->slots[fn])
+    return infer_slots(c, fn, args, ir->slots[fn]);
   if (!c->project->lint && ir->overload[fn]) {
     Type values[32];
     unsigned count = 0;
@@ -1828,6 +1854,12 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   if (b) {
     if (c->usage)
       b->read = true;
+    if (b->namespace_import && is(t->next, ".") && more(t->next, end) && more(t->next->next, end)) {
+      Token *key = t->next->next;
+      *rest = key->next;
+      Module *owner = check_source(b->module, &key, false);
+      return exported(c, owner, key, false);
+    }
     if (b->payload || b->namespace_import)
       return decline(c);
     if (c->project->lint && b->bound && is(t->next, ".") && more(t->next, end))
@@ -3505,7 +3537,23 @@ static Type alias_type(Context *c, Token *name, Token *end) {
   GenericAlias *alias = generic_alias(c, name, end);
   if (!alias) {
     Bound result = bounded_alias(c, name, end);
-    return result ? make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, result, 0) : decline(c);
+    if (result)
+      return make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, result, 0);
+    Token *param = name->next->next;
+    if (!is(param->next, ">") || !is(param->next->next, "=") || !local_parameter(c, param) ||
+        is(param, name->text) || mentions(param->next->next->next, end, name))
+      return decline(c);
+    Binding *decl = NEW(c->scratch, Binding);
+    decl->open_params = param;
+    decl->module = c->origin;
+    decl->type_env = c->env;
+    decl->alias_end = end;
+    if (!open_instance(c, decl, NULL, NULL))
+      return decline(c);
+    alias = NEW(c->scratch, GenericAlias);
+    alias->pattern = TRANSPARENT;
+    alias->name = name;
+    alias->arms[0] = decl;
   }
   Type id = make(c, PULSEC_TK_NOMINAL, name->text, OPAQUE, PULSEC_INVALID_ID, 0);
   if (id)
@@ -3554,6 +3602,19 @@ static Type deferred_record(Context *c, Token *head) {
   if (fn && is(head, "<"))
     c->ir->owner[fn] = c->origin;
   return fn;
+}
+
+static bool registry_symbol(Context *, Token *, Token *);
+
+static Type registry_symbol_type(Context *c, Token *declaration) {
+  IR *ir = c->ir;
+  for (Type i = FIRST_LOCAL; i < ir->count; i++)
+    if (ir->kinds[i] == PULSEC_TK_NOMINAL && ir->a[i] >= LIMIT && ir->receiver_target[i] == declaration)
+      return i;
+  Type id = make(c, PULSEC_TK_NOMINAL, "unique symbol", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+  if (id)
+    ir->receiver_target[id] = declaration;
+  return id;
 }
 
 static Type exported(Context *c, Module *m, Token *name, bool alias) {
@@ -3648,6 +3709,23 @@ static Type exported(Context *c, Module *m, Token *name, bool alias) {
       return fn;
     }
     if (!c->project->lint && !alias && !async && is(n, "function") && is(tail, "<") &&
+        (is(tail->next->next, ",") || is(tail->next->next, "extends")) && unique_declaration(m->tokens, "function", name, true) == n) {
+      Token *stop = type_delimiter(tail->next, NULL, ">");
+      Token *params = stop->next;
+      if (!is(stop, ">") || !is(params, "(") || !is(params->next, ":"))
+        return decline(c);
+      FunctionSlots *slots = function_slots(&sub, tail->next, stop);
+      Token *body = signature_end(params->next, NULL);
+      if (!slots || !is(body, "{"))
+        return decline(c);
+      Type fn = function(&sub, params, params->next->next, body, false, true);
+      if (!fn)
+        return decline(c);
+      c->ir->slots[fn] = slots;
+      c->ir->generic[fn] = tail->next;
+      return fn;
+    }
+    if (!c->project->lint && !alias && !async && is(n, "function") && is(tail, "<") &&
         tail->next->kind == WORD && is(tail->next->next, ">") && unique_declaration(m->tokens, "function", name, true) == n) {
       Token *params = tail->next->next->next;
       if (!is(params, "(") || !is(params->next, ":"))
@@ -3663,6 +3741,10 @@ static Type exported(Context *c, Module *m, Token *name, bool alias) {
     }
     if (!alias && (is(n, "const") || (c->project->lint && is(n, "let")))) {
       Token *end = statement_end(tail, NULL), *init = find(tail, end, "=");
+      if (!c->project->lint && is(init, "=") && (tail == init ||
+          (is(tail, ":") && is(tail->next, "unique") && is(tail->next->next, "symbol") && tail->next->next->next == init)) &&
+          registry_symbol(&sub, init->next, end))
+        return registry_symbol_type(c, n->next);
       if (is(tail, ":"))
         return annotation(&sub, tail->next, init);
       if (is(init, "=")) {
@@ -3789,22 +3871,27 @@ static void imports(Context *c, Token *keyword, Token *end) {
   bool alias = is(t, "type");
   if (alias)
     t = t->next;
-  if (!c->project->lint && !alias && is(t, "*") && is(t->next, "as")) {
+  if (!c->project->lint && is(t, "*") && is(t->next, "as")) {
     Token *name = t->next->next, *path = name->next->next;
-    Module *target = namespace_module(c->origin, name, false);
+    Module *target = namespace_module(c->origin, name, alias);
     if (c->depth != 1 || !is(name->next, "from") || path->kind != STRING || path->next != end ||
         !target || target == c->origin || !target->is_module || lookup(c, name->text, true)) {
       decline(c);
       return;
     }
-    /* Only the namespace identity can be re-exported. A use that needs
-       its value or a concrete member must still go through lowering. */
-    Binding *ns = bind(c, name, BAD, false, false);
+    Binding *ns = bind(c, name, BAD, true, false);
+    Binding *value = alias ? NULL : bind(c, name, BAD, false, false);
     if (ns) {
       ns->namespace_import = true;
-      track_usage(c, ns, name, false);
+      ns->type_only_value = alias;
+      ns->module = target;
+      if (value) {
+        value->namespace_import = true;
+        value->module = target;
+        ns->variable = value;
+      }
+      track_usage(c, ns->variable, name, false);
     }
-    bind(c, name, BAD, true, false);
     return;
   }
   if (!is(t, "{") || !is(t->next, "from") || t->next->next->kind != STRING) {
@@ -3839,11 +3926,16 @@ static void imports(Context *c, Token *keyword, Token *end) {
     if (is(n, "type"))
       n = n->next;
     Token *local = is(n->next, "as") ? n->next->next : n;
-    Module *source_module = c->project->lint && !e->target->syntax_error ? star_source(e->target, n) : e->target;
+    Token *site = n;
+    Module *source_module = c->project->lint ? star_source(e->target, n) : check_source(e->target, &n, type);
+    if (!c->project->lint && !source_module) {
+      decline(c);
+      return;
+    }
     if (!c->project->lint && !source_module->syntax_error && type_only_export(source_module, n)) {
       if (c->project->verbatim && !type)
-        diagnostic(c, n, 1484, NULL, format(&c->m->arena,
-            "'%s' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.", n->text));
+        diagnostic(c, site, 1484, NULL, format(&c->m->arena,
+            "'%s' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.", site->text));
       if (c->project->verbatim || c->project->isolated || is(type_declaration(source_module, n), "interface"))
         type = true;
     }
@@ -4366,6 +4458,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
     local.globals = c->env;
   if (generator)
     unmodeled(c);
+  FunctionSlots *slots = NULL;
   Type constraint = BAD;
   if (is(params, "<")) {
     Token *stop = type_delimiter(params->next, end, ">");
@@ -4374,7 +4467,12 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
     bool dependent = c->project->lint && is(param->next, ",") && key->kind == WORD && !is(key, param->text) &&
                      is(key->next, "extends") && is(key->next->next, "keyof") &&
                      is(key->next->next->next, param->text) && key->next->next->next->next == stop;
-    if (param->kind == WORD && is(stop, ">") && (param->next == stop || is(param->next, "extends") || dependent)) {
+    Token *comma = type_delimiter(param, stop, ",");
+    if (!c->project->lint && is(stop, ">") && comma != stop && comma->next != stop) {
+      slots = function_slots(&local, param, stop);
+      if (!slots || c->pending_overload)
+        decline(c);
+    } else if (param->kind == WORD && is(stop, ">") && (param->next == stop || is(param->next, "extends") || dependent)) {
       if (param->next != stop && !dependent) {
         Token *bound_end = c->project->lint ? type_delimiter(param->next->next, stop, ",") : stop;
         constraint = annotation(c, param->next->next, bound_end);
@@ -4407,6 +4505,8 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
   if (!is(ret, ":") && ret != body)
     unmodeled(c);
   bool signature = !is(body, "{");
+  if (slots && signature && !ambient)
+    decline(c);
   Token *next = signature ? after(body) : body->next;
   /* Once the overload result is opaque no further declaration can
      restore agreement. Always traverse the implementation itself. */
@@ -4415,7 +4515,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
     return next;
   /* Publish a recursive signature only inside its own implementation.
      The ordinary declaration below still checks the complete body. */
-  if (!c->project->lint && !signature && !async && !constraint && !c->pending_overload &&
+  if (!c->project->lint && !signature && !async && !slots && !constraint && !c->pending_overload &&
       is(name->next, "<") && is(ret, ":") && is(ret->next, name->next->next->text) && ret->next->next == body) {
     Type self = function(&local, params, ret->next, body, false, true);
     if (self && !c->ir->rest[self] && c->ir->b[self] && c->ir->elements[c->ir->a[self]] == PARAM) {
@@ -4427,6 +4527,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
   if (generator && c->project->lint && !is(ret, ":"))
     type = BAD;
   if (type) {
+    c->ir->slots[type] = slots;
     c->ir->constraint[type] = constraint;
     if (!c->project->lint && is(name->next, "<"))
       c->ir->generic[type] = name->next->next;
@@ -4681,7 +4782,23 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (is(t, "interface") || is(t, "class")) {
       Token *body = type_delimiter(name, end, "{");
-      if (is(t, "class") || body != name->next || !is(body, "{")) {
+      if (!p->lint && is(t, "interface") && is(body, "{") && is(name->next, "<")) {
+        Binding *env = c->env;
+        Type id = make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, UNBOUND, 0);
+        Binding *decl = bind(c, name, id, true, false);
+        if (decl) {
+          decl->open_params = name->next->next;
+          decl->type_env = env;
+          decl->module = c->origin;
+          if (!open_instance(c, decl, NULL, NULL) || c->usage)
+            decline(c);
+        }
+      } else if (!p->lint && is(t, "interface") && is(name->next, "extends") && is(body, "{")) {
+        Type type = interface_record(c, name->next, body);
+        Binding *decl = bind(c, name, type, true, false);
+        if (!exported_decl)
+          track_usage(c, decl, name, false);
+      } else if (is(t, "class") || body != name->next || !is(body, "{")) {
         unmodeled(c);
         if (p->lint && is(t, "class") && is(body, "{")) {
           Context local = *c;
@@ -5091,7 +5208,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       if (registry) {
         /* Unique symbol identity belongs to the declaration, even when
            two calls use identical registry keys. Reserve a disjoint range. */
-        expected = make(c, PULSEC_TK_NOMINAL, "unique symbol", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
+        expected = registry_symbol_type(c, name);
       } else if (!expected && is(colon, ":"))
         expected = annotation(c, colon->next, init);
       if (p->lint && expected && is(init, "=") && is(init->next, "async") && is(init->next->next, "(") &&
@@ -5397,7 +5514,7 @@ static bool unsupported_reference(const Project *p, Module *m) {
 void check_module(const Project *p, Module *m, Arena *scratch) {
   if (m->syntax_error)
     return;
-  if (!p->lint && (m->unresolved || strstr(m->source, "@ts-expect-error") || strstr(m->source, "@ts-ignore") ||
+  if (!p->lint && (m->unresolved ||
                    strstr(m->source, "@ts-nocheck") || unsupported_reference(p, m)))
     m->unsupported = true;
   /* skipLibCheck affects declaration diagnostics only. Discovery and
@@ -5458,4 +5575,29 @@ void check_module(const Project *p, Module *m, Arena *scratch) {
   statements(&c, m->tokens, NULL);
   if (!m->unsupported)
     unused_diagnostics(&c, usage);
+  if (!p->lint && m->directives) {
+    Report **cursor = &m->reports;
+    for (Directive *d = m->directives; d; d = d->next) {
+      if (!d->target)
+        continue;
+      while (*cursor && (*cursor)->at->line < d->target)
+        cursor = &(*cursor)->next;
+      while (*cursor && (*cursor)->at->line == d->target) {
+        d->used = true;
+        *cursor = (*cursor)->next;
+      }
+    }
+    if (!m->unsupported && !p->unsupported_config) {
+      cursor = &m->reports;
+      for (Directive *d = m->directives; d; d = d->next) {
+        if (!d->expect || d->used)
+          continue;
+        while (*cursor && (*cursor)->at->start < d->at.start)
+          cursor = &(*cursor)->next;
+        Report *unused = NEW(&m->arena, Report);
+        *unused = (Report){&d->at, 2578, NULL, "Unused '@ts-expect-error' directive.", *cursor};
+        *cursor = unused;
+      }
+    }
+  }
 }

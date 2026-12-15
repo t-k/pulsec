@@ -465,3 +465,20 @@ The core and all 539 CLI tests passed with and without ASan/UBSan. The two fixtu
 First failures in export resolution fell from 109 to 62 in es-toolkit, while 182 remained in valibot and 64 in radashi. First failures can move to later stages. In jose, 26 files still stopped at import syntax. The checker does not interpret suppression directives or load Node ambient declarations for composite projects.
 
 Nine-run check medians in milliseconds (C11 / Go+C / tsgo) were 5.516 / 26.877 / 35.641 for defu, 5.041 / 25.561 / 51.611 for ms and 5.070 / 26.235 / 32.684 for cookie.
+
+## Check forwarding and directives
+- engine.c, flow.h, check.h, syntax.c and test/run.mjs. Extend the existing star collision and namespace publication tests to cover consumers, qualified type and value positions, private names, ambiguous owners, and type-only misuse.
+- Replace the blanket directive rejection case with used and unused expectations, comments versus strings, intervening lines, multiple diagnostics, and incomplete lowering. Preserve lint behavior and compare both fixture probes.
+- generics.h and engine.c. Compare independent generic slots in a body, local calls and imported calls. Reject incompatible returns, duplicate names and inconsistent repeated inference. Extend direct star conflict coverage to nested disjoint and overlapping barrels.
+- Validate generic interface bodies at declaration and at substitution. Exercise imported parameters, inherited readonly fields, overlapping bases, invalid arity, unknown members and local shadowing.
+- lint.h and syntax.c. Compare named and type-only re-export aliases against coincident names from stars. Validate cycle limits, import-site coordinates and runtime visibility.
+- Check transparent generic aliases with lexical capture, nested records and missing arguments. Preserve declaration identity for registry symbols, including aliases, and reject distinct declarations with identical keys. Compare directive line positions and same-line precedence against the reference.
+- Check primitive upper bounds in the extracted subtype relation and at call/instantiation sites. Exercise typed namespace access to generic interfaces, extra parameters, wrong bounds, and rejected narrowing to a free parameter.
+
+### Verification results
+
+The core and 550 CLI tests passed in release and ASan/UBSan builds. All 15 fixture reports were identical between builds. Both probes matched reference JSON in both modes. Lint matched exit status for all 1,828 files, including baseline diagnostics in radashi, zod, kysely and hono. Check reached 387 independent files out of 1,909. Only defu, ms and cookie matched exit status on both inputs. The other 12 projects returned 2 on both inputs.
+
+First failures included ErrorMessage in 151 valibot files, $ZodErrorMap in 59 zod files, unresolved type names in 122 kysely files, and unsupported type expressions in 77 es-toolkit files. These counts measure the first failed lowering per file, not the number that would become independent after a single change. Hono also requires composite and Node ambient support.
+
+Nine-run median check times in milliseconds (C11 / Go+C / tsgo) were 2.827 / 12.695 / 18.098 for defu, 2.821 / 13.069 / 28.757 for ms and 3.288 / 13.726 / 18.721 for cookie.

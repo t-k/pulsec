@@ -211,8 +211,22 @@ test('promise returned in a JSX callback is not a statement', t => {
   const run = project(t, 'export const v = 1;', { 'src/view.tsx': 'export const el = <div onClick={() => { debugger; }} />;' }, { include: ['src/**/*'] })
   assert.equal(run('lint', 1, '--json', '--rule', 'no-debugger').reports.length, 1)
 })
-test('unverified source directives', t => {
-  project(t, '// @ts-expect-error\nconst x = 1;')('check', 2, '--json')
+test('check directives apply only to diagnostics on the next code line', t => {
+  const bad = 'const x: number = "x";'
+  for (const tag of ['@ts-ignore', '@ts-expect-error']) {
+    const src = '  // ' + tag + ': reason\r\n// explanation\r\n\r\n' + bad + ' const y: string = 2;\nconst z: number = "z";'
+    assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => [r.code, r.line]), [[2322, 5]])
+    project(t, '// ' + tag + '\nconst x = missing;')('check', 2)
+    project(t, 'const text = "// ' + tag + '";\n' + bad)('check', 1)
+  }
+  project(t, '// @ts-ignore\nconst x = 1;')('check', 0)
+  const src = '  // @ts-expect-error\nconst x = 1;\n// @ts-expect-error'
+  const reports = project(t, src)('check', 1, '--json').reports
+  assert.deepEqual(reports.map(r => [r.code, r.line, r.column, r.message]), [1, 3].map(line =>
+    [2578, line, line === 1 ? 3 : 1, "Unused '@ts-expect-error' directive."]))
+  project(t, '// @ts-expect-error\n// @ts-ignore\n' + bad)('check', 1)
+  project(t, '/* @ts-expect-error */\n' + bad)('check', 0)
+  project(t, '// @ts-ignore\ndebugger;')('lint', 1)
 })
 test('strict capability check for unsupported expressions inside a function', t => {
   project(t, 'const bad: string = "x"; function f(): number { return missing; }')('check', 2, '--json')
@@ -2686,4 +2700,106 @@ test('Array length construction respects annotated writes and shadowing', t => {
     project(t, src.replace('(3)', '(missing)'))('check', 2)
     project(t, src.replace('(3)', '("a")'))('check', 2)
   }
+})
+
+test('check resolves named imports across nested barrels and rejects ambiguous owners', t => {
+  const files = { 'src/api.ts': 'export * from "./middle";', 'src/middle.ts': 'export { n } from "./leaf";', 'src/leaf.ts': 'export const n: number = 1;' }
+  const src = 'import { n as x } from "./api"; const y: string = x;'
+  assert.deepEqual(project(t, src, files)('check', 1, '--json').reports.map(r => r.code), [2322])
+  project(t, src, { ...files, 'src/api.ts': 'export * from "./middle"; export * from "./other";', 'src/other.ts': 'export const n = "x";' })('check', 2)
+})
+test('qualified imports separate type and value namespaces', t => {
+  const files = { 'src/lib.d.ts': 'export type Size = number; export declare const size: number;' }
+  const src = 'import type * as types from "./lib"; import * as api from "./lib"; '
+  assert.deepEqual(project(t, src + 'const x: types.Size = api.size; const y: string = api.size;', files)('check', 1, '--json').reports.map(r => r.code), [2322])
+  for (const bad of ['const x = types.size;', 'const x: types.Missing = 1;', 'const x = api.Size;'])
+    project(t, src + bad, files)('check', 2)
+})
+test('independent generic function parameters survive local and imported calls', t => {
+  const fn = 'export function second<A, B>(a: A, b: B): B { return b; }'
+  for (const imported of [true, false]) {
+    const files = imported ? { 'src/lib.ts': fn } : {}
+    const src = imported ? 'import {second} from "./lib";' : fn
+    project(t, src + 'const x: string = second(1, "x");', files)('check', 0)
+    assert.deepEqual(project(t, src + 'const x: number = second(1, "x");', files)('check', 1, '--json').reports.map(r => r.code), [2322])
+    project(t, src + 'second(1);', files)('check', 2)
+  }
+  project(t, fn.replace('return b', 'return a'))('check', 2)
+  project(t, fn.replace('<A, B>', '<A, A>'))('check', 2)
+  project(t, 'function f<A,B>(x:A,y:B,z:A):B{return y;} f(1,2,"x");')('check', 2)
+})
+test('disjoint nested stars publish distinct declarations', t => {
+  const files = { 'src/api.ts': 'export * from "./a"; export * from "./b";', 'src/a.ts': 'export * from "./leaf";', 'src/leaf.ts': 'export const x = 1;', 'src/b.ts': 'export const y = 2;' }
+  const src = 'import {x,y} from "./api"; const n: number = x; const m: number = y;'
+  project(t, src, files)('check', 0)
+  project(t, src, { ...files, 'src/b.ts': 'export const x = 2; export const y = 2;' })('check', 2)
+})
+test('generic interfaces substitute each field and validate inherited records', t => {
+  const lib = 'export interface Pair<A,B> { readonly first: A; second: B }'
+  const body = 'interface Child extends Pair<number,string> { flag: boolean } function get(x: Child): string { const n: number = x.first; return x.second; }'
+  for (const imported of [true, false]) {
+    const src = (imported ? 'import type {Pair} from "./lib";' : lib) + body
+    const files = imported ? { 'src/lib.ts': lib } : {}
+    project(t, src, files)('check', 0)
+    assert.deepEqual(project(t, src.replace('n: number', 'n: boolean'), files)('check', 1, '--json').reports.map(r => r.code), [2322])
+    for (const bad of ['Pair<number>', 'Pair<string,number,string>', 'Pair<number,Missing>'])
+      project(t, src.replace('Pair<number,string>', bad), files)('check', 2)
+    project(t, src.replace('flag: boolean', 'first: string'), files)('check', 2)
+  }
+  project(t, lib.replace('second: B', 'second: Missing'))('check', 2)
+  project(t, lib + 'interface Tagged<T> extends Pair<T,string> { tag: T } function read(x:Tagged<number>):number{return x.first;}')('check', 0)
+})
+test('explicit barrel aliases outrank stars and preserve type-only visibility', t => {
+  const files = {
+    'src/leaf.ts': 'export const n: number = 1; export type Count = number;',
+    'src/api.ts': 'export { n as value } from "./leaf"; export type { Count as Size } from "./leaf"; export * from "./other";',
+    'src/other.ts': 'export const value: string = ""; export type Size = string;'
+  }
+  const src = 'import {value, type Size} from "./api"; const n: Size = value; const bad: string = value;'
+  assert.deepEqual(project(t, src, files)('check', 1, '--json').reports.map(r => r.code), [2322])
+  project(t, src, {...files, 'src/api.ts': 'export type {n as value, Count as Size} from "./leaf";'})('check', 2)
+  project(t, 'import {value} from "./api";', {...files, 'src/api.ts': 'export { value } from "./loop";', 'src/loop.ts': 'export { value } from "./api";'})('check', 2)
+})
+test('block directive positions follow the final comment line', t => {
+  const src = [
+    '/**', '  * @ts-expect-error */', 'const x = 1;',
+    '/* @ts-ignore */ const y = 1;', 'const z: number = "z";',
+    '/* @ts-expect-error */ // @ts-ignore', 'const a: number = "a";',
+    '// @ts-expect-error', '/* barrier */', 'const b: number = "b";'
+  ].join('\n')
+  assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => [r.code, r.line, r.column]),
+    [[2578, 2, 1], [2578, 8, 1], [2322, 10, 7]])
+})
+test('transparent aliases preserve type arguments and lexical bindings', t => {
+  const src = 'type Name = string; type Entry<T> = { name: Name; item: T }; type List<T> = Entry<T>[]; function f(x: Entry<number>):string{const y:number=x.item;return x.name;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('y:number', 'y:string'))('check', 1)
+  project(t, src.replace('item: T', 'item: Missing'))('check', 2)
+  const files = {'src/lib.ts': 'export type Box<T> = {item:T};'}
+  project(t, 'import type {Box} from "./lib"; function f(x:Box<string>):string{return x.item;}', files)('check', 0)
+  project(t, 'import type {Box} from "./lib"; type Bad = Box<string,number>;', files)('check', 2)
+})
+test('imported unique symbol identity follows declarations across barrels', t => {
+  const files = {'src/lib.ts': 'export const a: unique symbol = Symbol.for("a"); export const b: unique symbol = Symbol.for("a");', 'src/api.ts': 'export {a as key} from "./lib";'}
+  const src = 'import {key} from "./api"; import {a,b} from "./lib"; const x: typeof key = a;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('key = a', 'key = b'), files)('check', 2)
+})
+test('primitive bounds constrain independent parameters without collapsing their identities', t => {
+  const fn = 'export function choose<A extends string,B extends number>(x:A,y:B):B { const s:string=x; return y; }'
+  const files = {'src/lib.ts': fn}
+  for (const imported of [false, true]) {
+    const src = imported ? 'import {choose} from "./lib"; ' : fn
+    project(t, src + 'const n:number=choose("a",1);', imported ? files : {})('check', 0)
+    project(t, src + 'choose(1,1);', imported ? files : {})('check', 2)
+  }
+  project(t, fn.replace('return y', 'return 1'))('check', 2)
+  project(t, fn.replace('B extends number', 'B extends string').replace('return y', 'return x'))('check', 2)
+})
+test('namespace generic member checks its argument in the importing scope', t => {
+  const files = {'src/lib.d.ts':'export interface Box<T extends string> { readonly value: T }'}
+  const src = 'import type * as api from "./lib"; type Text=string; function read(x:api.Box<Text>):string{return x.value;}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Text=string', 'Text=number'), files)('check', 2)
+  project(t, src.replace('Box<Text>', 'Box<Text,Text>'), files)('check', 2)
 })
