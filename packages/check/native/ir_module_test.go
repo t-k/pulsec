@@ -105,6 +105,34 @@ func TestIRSoundnessCounterexamples(t *testing.T) {
 				"b.ts": `import { r } from "./a"; export const ok = r.pat.test("x");`,
 			},
 		},
+		{
+			name:  "do-while-continue-condition",
+			files: map[string]string{"mod.ts": `export function bad(x: string | null): number { do { if (x === null) continue; return 1; } while (x.length > 0); return 0; }`},
+		},
+		{
+			name:  "uppercase-bad-constraint",
+			files: map[string]string{"mod.ts": `export type BadConstraint = Uppercase<number>;`},
+		},
+		{
+			name:  "uppercase-string-assign",
+			files: map[string]string{"mod.ts": `export const badAssign: Uppercase<string> = "abc";`},
+		},
+		{
+			name:  "f-bounded-class-invalid-arg",
+			files: map[string]string{"mod.ts": `export class Box<T extends 1 | Box<1>> { val!: T; } export type Bad = Box<Box<Box<1>>>;`},
+		},
+		{
+			name:  "array-indexed-direct-circular",
+			files: map[string]string{"mod.ts": `export type Bad1 = Array<Bad1>[number];`},
+		},
+		{
+			name:  "array-indexed-union-circular",
+			files: map[string]string{"mod.ts": `export type Bad2 = Array<Bad2 | string>[number] | number;`},
+		},
+		{
+			name:  "bigint64array-slice-not-number",
+			files: map[string]string{"mod.ts": `export const n: number = BigInt64Array.of(1n).slice();`},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

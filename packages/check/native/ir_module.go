@@ -2910,7 +2910,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				c.valCache[decl] = c.tRegExp
 				return c.tRegExp, true
 			}
-			if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.AsNewExpression().Expression) && init.AsNewExpression().Expression.Text() == "RegExp" {
+			if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.AsNewExpression().Expression) && init.AsNewExpression().Expression.Text() == "RegExp" && (f.Locals == nil || f.Locals["RegExp"] == nil) {
 				c.valCache[decl] = c.tRegExp
 				return c.tRegExp, true
 			}

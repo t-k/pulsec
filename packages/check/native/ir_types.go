@@ -3356,14 +3356,8 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				c.arena.dataB[el] == 1 && c.arena.propKeys[c.arena.dataA[el]] == keyIndexString {
 				return c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(objT), 10)+":"+strconv.FormatUint(uint64(c.arena.dataA[idxT]), 10)), el), true
 			}
-			if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkNominal {
-				for rDecl, rPH := range c.resolving {
-					if rPH == el {
-						if dDepth, isDirect := c.directAlias[rDecl]; isDirect && c.guardedDepth == dDepth {
-							return 0, false
-						}
-					}
-				}
+			if c.containsDirectCyclePH(el, 0) {
+				return 0, false
 			}
 			return el, true
 		}
@@ -4883,7 +4877,12 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tBigInt, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tBigInt, c.tUndefined), false), c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined)}, 0, c.tString, false), c.tBigInt},
 				[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0, 0},
 			)
-			return c.internNominal(name, biBase, argTID), true
+			biNom := c.internNominal(name, biBase, argTID)
+			biSliceFn := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, biNom, false)
+			biSt := c.arena.dataA[biBase]
+			c.arena.patchProp(biSt+5, biSliceFn)
+			c.arena.patchProp(biSt+6, biSliceFn)
+			return biNom, true
 		}
 		return c.internNominal(name, c.arena.dataB[c.tUint8Array], argTID), true
 	case "ReadonlySet":
@@ -5189,7 +5188,6 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				}
 				return s, true
 			}
-			nonASCII := false
 			var mapStr func(uint32) (uint32, bool)
 			mapStr = func(tid uint32) (uint32, bool) {
 				if int(tid) >= len(c.arena.kinds) {
@@ -5202,7 +5200,6 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					if c.arena.masks[tid] == irMaskString {
 						conv, okASCII := applyCase(c.keyNames[c.arena.dataA[tid]])
 						if !okASCII {
-							nonASCII = true
 							return 0, false
 						}
 						return c.addStringLiteral(conv), true
@@ -5222,13 +5219,17 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				}
 				return 0, false
 			}
+			if !c.arena.isSubtype(arg, c.tString, 32) {
+				return 0, false
+			}
 			if mapped, okM := mapStr(arg); okM {
 				return mapped, true
 			}
-			if nonASCII {
+			// Non-ASCII literal must fall back to the reference checker for exact JS case mapping.
+			if int(arg) < len(c.arena.kinds) && (c.arena.kinds[arg] == tkLiteral || c.arena.kinds[arg] == tkUnion) {
 				return 0, false
 			}
-			return c.tString, true
+			return c.internNominal("Intrinsic:"+name, c.tString, arg), true
 		}
 	case "NoInfer":
 		if len(typeArgs) == 1 {
@@ -8163,19 +8164,6 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 // 既定値を補い、既存の具体化を使える場合も必ず現在の制約を検査する。
 func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.Node, typeArgs []*ast.Node, args []uint32, key *genericCacheKey, usable *bool) (uint32, bool) {
 	tps := decl.TypeParameters()
-	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
-		reqCount := 0
-		for _, tp := range tps {
-			if tp.AsTypeParameterDeclaration().DefaultType == nil {
-				reqCount++
-			}
-		}
-		if len(typeArgs) >= reqCount && len(typeArgs) <= len(tps) {
-			if prev, active := c.resolving[decl]; active {
-				return prev, true
-			}
-		}
-	}
 	var constraints [6]uint32
 	for i, tp := range tps {
 		param := tp.AsTypeParameterDeclaration()
@@ -8419,19 +8407,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			// For unconstrained `infer X` (marked with flagOptional on tkTypeParam), TypeScript
 			// infers X's implicit constraint from the target parameter's constraint.
 			if tpDecl.Constraint != nil {
-				var addedClassPH bool
-				if decl.Kind == ast.KindClassDeclaration {
-					if _, active := c.resolving[decl]; !active {
-						c.resolving[decl] = c.internNominal(name, c.tObject, invalidIRID)
-						addedClassPH = true
-					}
-				}
-				c.inTPConstraint++
 				constraintTID, ok := c.lowerTypeNode(declFile, tpDecl.Constraint, depth+1)
-				c.inTPConstraint--
-				if addedClassPH {
-					delete(c.resolving, decl)
-				}
 				if !ok {
 					return 0, false
 				}
@@ -8540,7 +8516,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			}
 		}
 		previousDepth, hadDepth := c.directAlias[decl]
-		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
+		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType || decl.Type().Kind == ast.KindIndexedAccessType) {
 			c.directAlias[decl] = c.guardedDepth
 		}
 		prevCycleBreak := c.cycleBreakGen
@@ -10497,20 +10473,6 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 		return 0, false
 	}
 	tps := decl.TypeParameters()
-	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
-		allDefault := true
-		for _, tp := range tps {
-			if tp.AsTypeParameterDeclaration().DefaultType == nil {
-				allDefault = false
-				break
-			}
-		}
-		if allDefault {
-			if prev, active := c.resolving[decl]; active {
-				return prev, true
-			}
-		}
-	}
 	prevEnv := c.typeParamEnv
 	newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
 	for k, v := range prevEnv {
@@ -11281,4 +11243,28 @@ func (c *irModuleChecker) inferGuardedMap(f *ast.SourceFile, fn, e *ast.Node) (u
 	}
 	rt := c.arena.elems[c.arena.dataA[method]+c.arena.dataB[method]]
 	return c.arena.addNode(tkArray, 0, 0, rt, 0), true
+}
+
+func (c *irModuleChecker) containsDirectCyclePH(tid uint32, depth int) bool {
+	if depth > 16 || int(tid) >= len(c.arena.kinds) {
+		return false
+	}
+	switch c.arena.kinds[tid] {
+	case tkNominal:
+		for rDecl, rPH := range c.resolving {
+			if rPH == tid {
+				if dDepth, isDirect := c.directAlias[rDecl]; isDirect && c.guardedDepth == dDepth {
+					return true
+				}
+			}
+		}
+	case tkUnion, tkIntersection:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		for i := uint32(0); i < cnt; i++ {
+			if c.containsDirectCyclePH(c.arena.elems[st+i], depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }

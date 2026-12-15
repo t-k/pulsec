@@ -1043,13 +1043,13 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
+		f.restoreFlow(before)
 		if stop {
 			f.prog.emit(opSetReachable, 1, 0, 0)
 		}
 		if _, ok := f.lowerExpr(ds.Expression, 0); !ok {
 			return false, false
 		}
-		f.restoreFlow(before)
 		return true, false
 	case ast.KindForStatement:
 		fs := s.AsForStatement()

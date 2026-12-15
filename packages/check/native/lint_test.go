@@ -256,6 +256,71 @@ n();
 `,
 			wantCount: 1,
 		},
+		{
+			name: "augmented-number-identity-literal",
+			code: `interface Number { then(cb: () => void): void; }
+function id<T>(x: T): T { return x; }
+id(0);
+`,
+			wantCount: 1,
+		},
+		{
+			name: "instantiation-expression-identity",
+			code: `function id<T>(x: T): T { return x; }
+const f = id<Promise<number> | number>;
+f(1);
+`,
+			wantCount: 1,
+		},
+		{
+			name: "generic-target-type-arg-erasure",
+			code: `interface Safe { run(): void; }
+interface Evil { run(): Promise<void>; }
+interface Api<U extends Safe> { api: U; }
+declare function call<T>(fn: (x: T) => void): void;
+call<Api<Evil>>((x) => { x.api.run(); });
+`,
+			wantCount: 1,
+		},
+		{
+			name: "leading-this-and-spread-misalignment",
+			code: `interface Safe { run(): void; }
+interface Evil { run(): Promise<void>; }
+declare function call<S, T>(this: void, first: (p: S) => void, second: (p: T) => void): void;
+call<Safe, Evil>(() => {}, (p) => { p.run(); });
+declare function withThis<S, T>(cb: (this: Safe, p: T) => void): void;
+withThis<Safe, Evil>(function (p) { p.run(); });
+declare function spreadCall<S, T>(a: string, cb1: (p: S) => void, cb2: (p: T) => void): void;
+const prefix: [string, (p: Safe) => void] = ["a", () => {}];
+spreadCall<Safe, Evil>(...prefix, (p) => { p.run(); });
+`,
+			wantCount: 3,
+		},
+		{
+			name: "non-preserving-ret-alias-and-spread",
+			code: `interface Safe { run(): void; }
+interface Evil { run(): Promise<void>; }
+type Ret<X> = { ok: true };
+declare function make<T = Evil>(cb: (p: T) => void): Ret<T>;
+export const r1: Ret<Safe> = make((p) => { p.run(); });
+interface Box<X> { v: X; }
+declare function make2<T>(cb: (p: T) => void, n: number, val: T): Box<T>;
+declare const rest: [number, Evil];
+export const r2: Box<Safe> = make2((p) => { p.run(); }, ...rest);
+`,
+			wantCount: 1,
+		},
+		{
+			name: "assertion-call-on-member",
+			code: `interface Safe { run(): void; }
+interface Evil extends Safe { run(): Promise<void>; }
+interface Box { sub: Safe; }
+function assertEvil(x: Safe): asserts x is Evil { void x; }
+declare function use<T>(fn: (p: T) => void): void;
+use<Box>((p) => { assertEvil(p.sub); p.sub.run(); });
+`,
+			wantCount: 1,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
