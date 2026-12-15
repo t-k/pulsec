@@ -450,3 +450,18 @@ Check default root casing conflicts on case-insensitive volumes. Keep paths requ
 The normal and ASan/UBSan core binaries passed. Both CLI suites passed 531 tests. Across 15 projects, normal and sanitized fixture reports were identical. Lint matched both exit codes and JSON for all 1,828 files. Check matched clean and injected JSON for all projects, including the TS2322 probe, and matched exit codes for defu, ms and cookie. The other twelve projects returned status 2. Check classified 333 of 1,909 files as independent. The new independent files were in es-toolkit (42), valibot (241) and jose (1, src/index.ts). Hono still requires composite project and Node ambient type support. The Wave 9 neverthrow and immer file lists remain open. Payload methods and guards cover local, previously checked declarations. Recursive mapped aliases cover guarded record transforms. Neither capability proves full support for the respective fixtures.
 
 The nine-run clean check medians in milliseconds (C11 / Go+C / tsgo) were 2.547 / 12.248 / 15.436 for defu, 2.540 / 21.412 / 24.562 for ms and 2.506 / 11.519 / 15.110 for cookie.
+
+## Wave 11
+- engine.c and builtins.h extend check only. Existing identity and primitive guard cases do not cover readonly array parameters, mutable slice results, nullish predicates or builtin constructor shadowing.
+- In test/run.mjs exercise indexed reads, copying, mutation rejection, incorrect arity and argument types, predicate body and target errors, and TS2322 after a successful call. Compare both fixture modes with the reference.
+- Cover imported single-parameter array signatures, multiple arguments, Set construction and spread, contextual array callbacks and empty array initializers. Reject mismatched element types, shadowed Set, writes to readonly arrays, invalid callbacks and ambiguous overloads.
+- Numeric accumulators and indexed writes must check the receiver, mutability, index and RHS. Exercise missing arguments, mixed arithmetic, readonly targets, literal array copies and callbacks whose inferred predicates would narrow the output.
+- Reference counterexamples TS2353 and TS2345 require conservative rejection for excess record properties and rigid outer type parameters in callbacks. Check numeric Array length overloads, shadowing and indexed writes after construction.
+
+### Wave 11 results
+
+The core and all 539 CLI tests passed with and without ASan/UBSan. The two fixture reports were byte-identical. All 15 lint projects matched on clean and injected inputs (1,828 independent). Check matched JSON on both inputs for all projects, including the injected TS2322. Only defu, ms and cookie matched exit status. The other 12 returned status 2. Check reached 375 of 1,909 files, gaining 32 in es-toolkit, eight in radashi and two in valibot.
+
+First failures in export resolution fell from 109 to 62 in es-toolkit, while 182 remained in valibot and 64 in radashi. First failures can move to later stages. In jose, 26 files still stopped at import syntax. The checker does not interpret suppression directives or load Node ambient declarations for composite projects.
+
+Nine-run check medians in milliseconds (C11 / Go+C / tsgo) were 5.516 / 26.877 / 35.641 for defu, 5.041 / 25.561 / 51.611 for ms and 5.070 / 26.235 / 32.684 for cookie.

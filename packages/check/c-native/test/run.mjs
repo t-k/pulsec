@@ -2606,3 +2606,84 @@ test('namespace value visibility stays separate from local types and duplicate m
   project(t, 'export namespace Result { export function f():number{return 1;} } type Result = number;')('check', 0)
   project(t, 'import type { type A } from "./lib";', {'src/lib.ts':'export type A = number;'}, waveOptions({verbatimModuleSyntax:true}))('check', 2)
 })
+
+test('readonly array reads and copies preserve element types', t => {
+  const copy = 'function copy<T>(xs: readonly T[], n: number): T[] { return xs.slice(0, n); } '
+  project(t, copy + 'const xs: number[] = copy([1,2], 1);')('check', 0)
+  for (const result of ['xs', 'xs.slice("1")', 'xs.slice(0, 1, 2)', 'xs.reverse()', 'xs.slice(missing)'])
+    project(t, copy.replace('xs.slice(0, n)', result))('check', 2)
+  project(t, copy + 'const xs: string[] = copy([1], 1);')('check', 2)
+  project(t, copy + 'copy([1], "x");')('check', 2)
+  project(t, 'function first<T>(xs:readonly T[]):T { return xs[0]; } const x:string = first([1]);')('check', 1)
+})
+
+test('string transformations check arguments and chained results', t => {
+  const prefix = 'const text = "abc"; '
+  for (const call of ['substring(0,1).toUpperCase()', 'replace(/a/g,"b")', 'charAt(0)']) {
+    const { reports } = project(t, prefix + 'const bad:number = text.' + call + ';')('check', 1, '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+  for (const call of ['substring()', 'substring("x")', 'charAt(1,2)', 'replace(/x/,1)', 'replace(missing,"")'])
+    project(t, prefix + 'text.' + call + ';')('check', 2)
+})
+
+test('nullish and builtin predicates check their subject, target and body', t => {
+  const guard = 'function date(x:unknown):x is Date { return x instanceof Date; }'
+  project(t, guard + 'function nil(x:unknown):x is null | undefined { return x == null; }')('check', 0)
+  project(t, guard.replace('unknown', 'string'))('check', 2)
+  project(t, guard.replace('x instanceof Date', '42'))('check', 1)
+  project(t, 'const Date = 1; ' + guard)('check', 2)
+  project(t, guard.replace('x instanceof', 'missing instanceof'))('check', 2)
+})
+
+test('imported array generics infer one element across arguments', t => {
+  const files = {'src/lib.ts': 'export function merge<T>(a: readonly T[], b: readonly T[]): T[] { return a.concat(b); }'}
+  const prefix = 'import {merge} from "./lib"; '
+  project(t, prefix + 'const n:number[] = merge([1],[2]);', files)('check', 0)
+  project(t, prefix + 'merge([1],["a"]);', files)('check', 2)
+  project(t, prefix + 'merge([1]);', files)('check', 2)
+  project(t, prefix + 'merge([1], [2]);', {'src/lib.ts': 'export function merge<T>(a:T[]):T[]; ' + files['src/lib.ts']})('check', 2)
+})
+
+test('Set construction, membership and array callbacks retain their element type', t => {
+  const src = 'function diff<T>(a:readonly T[], b:readonly T[]):T[] { const set = new Set(b); return a.filter(x => !set.has(x)); }'
+  project(t, src)('check', 0)
+  project(t, src.replace('set.has(x)', 'set.has(1)'))('check', 2)
+  project(t, src.replace('set.has(x)', 'missing(x)'))('check', 2)
+  project(t, src.replace('a.filter(x => !set.has(x))', '[...set]'))('check', 0)
+  project(t, 'const Set = 1; ' + src)('check', 2)
+  project(t, 'const bad:string[] = [...new Set([1])];')('check', 2)
+  project(t, 'const xs:readonly number[] = [1]; xs.push(2);')('check', 2)
+  project(t, 'const xs:number[] = []; xs.push("wrong");')('check', 2)
+  project(t, 'const xs:number[] = []; xs.push(2);')('check', 0)
+})
+
+test('numeric accumulation and array writes check both operands', t => {
+  const sum = 'function sum(xs:readonly number[]):number { let n=0; for(let i=0;i<xs.length;i++){ n += xs[i] ** 2; } n -= 1; return n % 3; }'
+  project(t, sum)('check', 0)
+  for (const change of ['n += "x"', 'n -= missing', 'n *= "x"', 'n += xs["x"]', 'n += -2 ** 2'])
+    project(t, sum.replace('n -= 1', change))('check', 2)
+  project(t, 'const xs:number[] = []; xs[0] = 2;')('check', 0)
+  project(t, 'const xs:number[] = []; xs[0] = "x";')('check', 1)
+  project(t, 'const xs:readonly number[] = []; xs[0] = 2;')('check', 2)
+  project(t, 'const xs:number[] = []; xs["x"] = 2;')('check', 2)
+  project(t, 'const xs:(string|number)[] = [1]; xs.filter(x => typeof x === "string").push(2);')('check', 2)
+})
+
+test('collection arguments and captured type parameters cannot erase errors', t => {
+  project(t, 'const xs:{x:number}[]=[]; xs.push({x:1,y:2});')('check', 2)
+  project(t, 'function bad<T>(xs:readonly T[], f:(t:T)=>void):void { f(1); }')('check', 2)
+  project(t, 'function ok<T>(xs:readonly T[], f:(t:T)=>void):void { f(xs[0]); }')('check', 0)
+  project(t, 'function bad<T>(xs:readonly T[], f:(t:T)=>T):void { f<number>(1); }')('check', 2)
+})
+
+test('Array length construction respects annotated writes and shadowing', t => {
+  for (const ctor of ['Array', 'new Array']) {
+    const src = 'const xs:number[] = ' + ctor + '(3); '
+    project(t, src + 'xs[0] = 1;')('check', 0)
+    project(t, src + 'xs[0] = "wrong";')('check', 1)
+    project(t, 'const Array = 42; ' + src)('check', 2)
+    project(t, src.replace('(3)', '(missing)'))('check', 2)
+    project(t, src.replace('(3)', '("a")'))('check', 2)
+  }
+})

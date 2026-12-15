@@ -15,6 +15,16 @@ static bool arguments(Context *c, Token *args, Type *values, unsigned *count, un
   return true;
 }
 
+/* The standard single numeric length overload returns any[]. */
+static Type array_length_call(Context *c, Token *name, Token *args) {
+  Type arg[1];
+  unsigned count;
+  if (lexical_declaration(c, name) || type_owner(c->origin, name) ||
+      !arguments(c, args, arg, &count, 1) || count != 1 || arg[0] != NUMBER_TYPE)
+    return decline(c);
+  return container(c, 0, ANY);
+}
+
 static Type construct(Context *c, Token *name, Token *args) {
   Type v[7] = {0};
   unsigned n;
@@ -52,11 +62,61 @@ static Type math_call(Context *c, Token *key, Token *args) {
   return NUMBER_TYPE;
 }
 
+/* Structural subtyping alone cannot check excess properties on fresh
+   object arguments, including records nested in arrays. */
+static bool collection_argument(IR *ir, Type arg, Type item) {
+  return arg == item || (arg <= UNKNOWN && assignable(ir, arg, item));
+}
+
 static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
+  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && is(key, "filter")) {
+    Token *param = args->child, *body = param->next->next;
+    if (param->kind != WORD || !is(param->next, "=>") || is(body, "{") || more(find(body, NULL, ","), NULL))
+      return decline(c);
+    /* General filter callbacks can infer a type predicate. Membership
+       tests on a Set always yield a plain boolean. */
+    Token *receiver = is(body, "!") ? body->next : body;
+    Binding *set = lookup(c, receiver->text, false);
+    Token *call = receiver->next->next->next;
+    if (!set || !tagged(c->ir, set->type, SET) || is(receiver, param->text) || !is(receiver->next, ".") ||
+        !is(receiver->next->next, "has") || !is(call, "(") || more(call->next, NULL))
+      return decline(c);
+    Context callback = *c;
+    callback.scope = c->env;
+    callback.async = false;
+    Type item = c->ir->a[self];
+    Binding *arg = bind(&callback, param, item, false, false);
+    track_usage(&callback, arg, param, true);
+    if (expression(&callback, body, NULL) != BOOLEAN)
+      return decline(c);
+    return container(c, 0, item);
+  }
   Type v[3] = {0};
   unsigned n;
   if (!arguments(c, args, v, &n, 3))
     return unmodeled(c);
+  if (tagged(c->ir, self, SET) && is(key, "has") && n == 1 &&
+      collection_argument(c->ir, v[0], (Type)c->ir->masks[self]))
+    return BOOLEAN;
+  if (c->ir->kinds[self] == PULSEC_TK_ARRAY) {
+    Type item = c->ir->a[self];
+    if (is(key, "concat") && n == 1 && c->ir->kinds[v[0]] == PULSEC_TK_ARRAY && c->ir->a[v[0]] == item)
+      return container(c, 0, item);
+    if (is(key, "push") && !(c->ir->flags[self] & PULSEC_FLAG_READONLY)) {
+      for (unsigned i = 0; i < n; i++)
+        if (!collection_argument(c->ir, v[i], item))
+          return decline(c);
+      return NUMBER_TYPE;
+    }
+    if (is(key, "slice") && n <= 2 && (!n || v[0] == NUMBER_TYPE) && (n < 2 || v[1] == NUMBER_TYPE))
+      return container(c, 0, item);
+    if ((is(key, "indexOf") || is(key, "lastIndexOf")) && (n == 1 || (n == 2 && v[1] == NUMBER_TYPE)) &&
+        collection_argument(c->ir, v[0], item))
+      return NUMBER_TYPE;
+    if (is(key, "join") && (!n || (n == 1 && v[0] == STR)))
+      return STR;
+    return decline(c);
+  }
   if (self == DATE && !n) {
     if (is(key, "getTime") || is(key, "getUTCFullYear") || is(key, "valueOf") || is(key, "getFullYear") ||
         is(key, "getMonth") || is(key, "getDate") || is(key, "getDay") || is(key, "getUTCMilliseconds"))
@@ -77,6 +137,14 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       return BYTES;
   }
   if (self == STR || c->ir->literals[self]) {
+    if (!c->project->lint) {
+      if (is(key, "substring") && (n == 1 || (n == 2 && v[1] == NUMBER_TYPE)) && v[0] == NUMBER_TYPE)
+        return STR;
+      if (is(key, "charAt") && n == 1 && v[0] == NUMBER_TYPE)
+        return STR;
+      if (is(key, "replace") && n == 2 && (v[0] == STR || v[0] == REGEXP) && v[1] == STR)
+        return STR;
+    }
     if (!n && (is(key, "toLowerCase") || is(key, "toUpperCase") || is(key, "trim") || is(key, "toString")))
       return STR;
     if (n <= 2 && (n < 2 || v[1] == NUMBER_TYPE)) {
