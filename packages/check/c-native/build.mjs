@@ -48,7 +48,8 @@ if (!lintOnly) {
   const generator = resolve(dir, 'gen_lib_snapshot')
   const image = resolve(dir, 'libs.bin')
   const assembly = resolve(dir, 'libs.s')
-  const shared = ['v2/lexer.c', 'v2/parser.c', 'v2/binder.c', 'v2/snapshot.c']
+  const shared = ['v2/lexer.c', 'v2/parser.c', 'v2/binder.c', 'v2/snapshot.c',
+    native + '/check/v2-snapshot.c', native + '/check/generated/PulsecV2Snapshot.c']
   sources.push('v2/v2.c', 'v2/diag.c', 'v2/types.c', 'v2/relate.c', 'v2/check.c', ...shared, assembly)
   function run(command, args) {
     const result = spawnSync(command, args, { cwd: here, stdio: 'inherit' })

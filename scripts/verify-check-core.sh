@@ -11,9 +11,9 @@ pict_check=${PICT_CHECK_EXE:-pict-check}
 out=native/check/generated
 work=$(mktemp -d "${TMPDIR:-/tmp}/pulsec-type-flow.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/cache" "$work/pal_flow" "$work/pal_ir" "$work/pal_ops" "$work/pal_stmt" "$work/pal_cache"
+mkdir -p "$work/cache" "$work/pal_flow" "$work/pal_ir" "$work/pal_ops" "$work/pal_stmt" "$work/pal_snap" "$work/pal_cache"
 
-for module in PulsecTypeSets PulsecTypeFlow PulsecTypeIR PulsecTypeOps PulsecStmtCheck; do
+for module in PulsecTypeSets PulsecTypeFlow PulsecTypeIR PulsecTypeOps PulsecStmtCheck PulsecV2Snapshot; do
   "$fstar" --report_assumes error --include proof/fstar --cache_checked_modules \
     --cache_dir "$work/cache" "proof/fstar/$module.fst"
 done
@@ -65,11 +65,23 @@ done
   -bundle "Custard=*[rename=PulsecStmtCheck,rename-prefix]" \
   -skip-compilation -tmpdir "$work" "$work/stmt-check.krml"
 
-if grep -q 'init_globals' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h" "$work/PulsecTypeOps.c" "$work/PulsecTypeOps.h" "$work/PulsecStmtCheck.c" "$work/PulsecStmtCheck.h"; then
+"$fstar" --report_assumes error --include proof/fstar --cache_dir "$work/cache" \
+  --codegen KrmlC \
+  --custard_entry PulsecV2Snapshot.validate_header \
+  --custard_entry PulsecV2Snapshot.validate_section_step \
+  --custard_entry PulsecV2Snapshot.validate_counts \
+  --custard_entry PulsecV2Snapshot.mask128_contains \
+  --custard_entry PulsecV2Snapshot.mask128_subset \
+  -o "$work/v2-snapshot.krml" proof/fstar/PulsecV2Snapshot.fst
+"$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
+  -bundle "Custard=*[rename=PulsecV2Snapshot,rename-prefix]" \
+  -skip-compilation -tmpdir "$work" "$work/v2-snapshot.krml"
+
+if grep -q 'init_globals' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h" "$work/PulsecTypeOps.c" "$work/PulsecTypeOps.h" "$work/PulsecStmtCheck.c" "$work/PulsecStmtCheck.h" "$work/PulsecV2Snapshot.c" "$work/PulsecV2Snapshot.h"; then
   echo "Unexpected init_globals in KaRaMeL output" >&2
   exit 1
 fi
-if grep -q 'krml_checked_int_t' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h" "$work/PulsecTypeOps.c" "$work/PulsecTypeOps.h" "$work/PulsecStmtCheck.c" "$work/PulsecStmtCheck.h"; then
+if grep -q 'krml_checked_int_t' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h" "$work/PulsecTypeOps.c" "$work/PulsecTypeOps.h" "$work/PulsecStmtCheck.c" "$work/PulsecStmtCheck.h" "$work/PulsecV2Snapshot.c" "$work/PulsecV2Snapshot.h"; then
   echo "Unexpected krml_checked_int_t in KaRaMeL output" >&2
   exit 1
 fi
@@ -90,6 +102,10 @@ fi
   -c "$work/PulsecStmtCheck.c" -o "$work/stmt-check-core.o"
 "${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
   -c native/check/stmt-check.c -o "$work/stmt-check.o"
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  -c "$work/PulsecV2Snapshot.c" -o "$work/v2-snapshot-core.o"
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  -c native/check/v2-snapshot.c -o "$work/v2-snapshot.o"
 
 # C-with-PAL verification of the C boundary contracts.
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
@@ -132,6 +148,14 @@ for fst in "$work/pal_ops/Func_pulsec_check_type_ops_caps.fst" "$work/pal_ops/Fu
   fi
 done
 
+"$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
+  --only-function pulsec_v2_validate_layout \
+  native/check/v2-snapshot.c -o "$work/pal_snap"
+"$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+  --include "$pal_root/pulse" --include "$work/pal_snap" \
+  --cache_checked_modules --cache_dir "$work/pal_cache" \
+  "$work/pal_snap/FuncImpl_pulsec_v2_validate_layout.fst"
+
 # Model checking: prefer targeted-model-checking (tmc) when available, falling back to cbmc.
 tmc=${TMC_EXE:-$(command -v tmc 2>/dev/null || true)}
 if [ -z "$tmc" ] && [ -x "$HOME/work/targeted-model-checking/tmc" ]; then
@@ -164,7 +188,12 @@ if [ -n "$tmc" ] && [ -x "$tmc" ]; then
     --unit "$work/PulsecStmtCheck.c" --unit native/check/stmt-check.c \
     verification/cbmc/verify_check_stmt.c proof_check_stmt_exec >"$work/cbmc4.log" 2>&1 &
   p4=$!
-  for idx in 1 2 3 4; do
+  PATH=$cbmc_path "$tmc" --engine cbmc --unwind 4 \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    --unit "$work/PulsecV2Snapshot.c" --unit native/check/v2-snapshot.c \
+    verification/cbmc/verify_v2_snapshot.c proof_v2_snapshot_validator >"$work/cbmc5.log" 2>&1 &
+  p5=$!
+  for idx in 1 2 3 4 5; do
     eval "pid=\$p$idx"
     if ! wait "$pid"; then
       cat "$work/cbmc$idx.log" >&2
@@ -215,7 +244,13 @@ else
     --unwind 3 --unwinding-assertions \
     "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/verify_check_stmt.c >"$work/cbmc6.log" 2>&1 &
   p6=$!
-  for idx in 1 2 3 4 5 6; do
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_v2_snapshot_validator \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 4 --unwinding-assertions \
+    "$work/PulsecV2Snapshot.c" native/check/v2-snapshot.c verification/cbmc/verify_v2_snapshot.c >"$work/cbmc7.log" 2>&1 &
+  p7=$!
+  for idx in 1 2 3 4 5 6 7; do
     eval "pid=\$p$idx"
     if ! wait "$pid"; then
       cat "$work/cbmc$idx.log" >&2
@@ -286,14 +321,20 @@ case "${1:-}" in
   '') ;;
   *) echo 'Usage: scripts/verify-check-core.sh [--update]' >&2; exit 2 ;;
 esac
-for file in Custard.c Custard.h PulsecTypeIR.c PulsecTypeIR.h PulsecTypeOps.c PulsecTypeOps.h PulsecStmtCheck.c PulsecStmtCheck.h; do
+for file in Custard.c Custard.h PulsecTypeIR.c PulsecTypeIR.h PulsecTypeOps.c PulsecTypeOps.h PulsecStmtCheck.c PulsecStmtCheck.h PulsecV2Snapshot.c PulsecV2Snapshot.h; do
   sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$work/$file" >"$work/stable"
   if [ "${1:-}" = '--update' ]; then
     cp "$work/stable" "$out/$file"
-    cp "$work/stable" "$csrc/$file"
+    case "$file" in
+      PulsecV2Snapshot.*) ;;
+      *) cp "$work/stable" "$csrc/$file" ;;
+    esac
   else
     diff -u "$out/$file" "$work/stable"
-    diff -u "$csrc/$file" "$work/stable"
+    case "$file" in
+      PulsecV2Snapshot.*) ;;
+      *) diff -u "$csrc/$file" "$work/stable" ;;
+    esac
   fi
 done
 for pair in \

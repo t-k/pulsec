@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "v2-snapshot.h"
 #include <string.h>
 #include <strings.h>
 
@@ -33,29 +34,32 @@ static bool valid_string(const V2Snapshot *s, uint32_t i) {
 }
 
 static bool contains(const uint64_t mask[2], uint32_t id) {
-  return (mask[id / 64] >> (id % 64)) & 1;
+  return pulsec_v2_mask128_contains(mask[0], mask[1], id);
 }
 
 bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
-  if (!out || !data || length < sizeof(V2Header) || (uintptr_t)data % 8)
+  if (!out || !data || length > UINT32_MAX || (uintptr_t)data % 8)
+    return false;
+  if (length < sizeof(V2Header))
     return false;
   const V2Header *h = data;
-  if (h->magic != V2_MAGIC || h->endian != V2_ENDIAN || h->version != 1 || h->alignment != 8 ||
-      h->size != length || h->reserved)
+  if (!pulsec_v2_validate_header(h->magic, h->endian, h->version, h->alignment,
+                                 h->size, h->reserved, (uint32_t)sizeof(V2Header),
+                                 (uint32_t)length))
     return false;
   const V2Section *sections = h->section;
-  uint64_t end = sizeof *h;
+  uint32_t offsets[SECTION_COUNT], counts[SECTION_COUNT];
   for (unsigned i = 0; i < SECTION_COUNT; i++) {
-    if (sections[i].offset != ((end + 7) & ~UINT64_C(7)))
-      return false;
-    end = sections[i].offset + (uint64_t)sections[i].count * v2_stride[i];
-    if (end > length)
-      return false;
+    offsets[i] = sections[i].offset;
+    counts[i] = sections[i].count;
   }
+  if (!pulsec_v2_validate_layout(offsets, counts, v2_stride, SECTION_COUNT,
+                                 (uint32_t)sizeof(V2Header), (uint32_t)length))
+    return false;
 #define COUNT(k) sections[k].count
 #define PART(k) (const void *)((const char *)data + sections[k].offset)
-  if (end != length || !COUNT(STRINGS) || !COUNT(FILES) || COUNT(FILES) > 128 ||
-      !COUNT(GLOBALS) || COUNT(ATOMS) != COUNT(NODES) || COUNT(HIGH_FLAGS) != COUNT(NODES) ||
+  if (!pulsec_v2_validate_counts(COUNT(STRINGS), COUNT(FILES), COUNT(GLOBALS),
+                                 COUNT(ATOMS), COUNT(NODES), COUNT(HIGH_FLAGS)) ||
       h->checksum != v2_checksum(data, length))
     return false;
   V2Snapshot s = {h, PART(STRINGS), PART(ATOMS), PART(FILES), PART(NODES), PART(CHILDREN),
@@ -69,8 +73,9 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
         !f.count || f.count > COUNT(NODES) - node || !contains(f.mask, i))
       return false;
     for (uint32_t j = 0; j < 128; j++)
-      if (contains(f.mask, j) && (j >= COUNT(FILES) || (s.files[j].mask[0] & ~f.mask[0]) ||
-                                  (s.files[j].mask[1] & ~f.mask[1])))
+      if (contains(f.mask, j) &&
+          (j >= COUNT(FILES) ||
+           !pulsec_v2_mask128_subset(s.files[j].mask[0], s.files[j].mask[1], f.mask[0], f.mask[1])))
         return false;
     size_t size = strlen(s.strings + f.source);
     uint32_t root = node + f.count - 1;
