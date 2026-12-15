@@ -3438,3 +3438,149 @@ test('fresh options reject unknown properties at every call boundary', t => {
     project(t, prefix+'const opts={flag:true,extra:1};'+call+'opts);')('check', 0)
   }
 })
+test('numeric template slots retain integer literals and their affixes', t => {
+  const src = 'type Label<N extends number> = `#${N}!`; const x:Label<2|-3> = "#-3!";'
+  project(t, src)('check', 0)
+  project(t, src.replace('#-3!', '#4!'))('check', 2)
+  project(t, src.replace('2|-3', 'symbol'))('check', 2)
+})
+test('unknown takes the false branch of a strict nullish test', t => {
+  const src = 'type F<T> = T extends null | undefined ? number : string; const x:F<unknown> = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+})
+test('predicates on optional inputs retain their parameter type', t => {
+  const src = 'function isArray(value?:any):value is any[]{return Array.isArray(value);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('value?:any', 'value?:number'))('check', 2)
+  project(t, src.replace('Array.isArray(value)', 'missing(value)'))('check', 2)
+})
+test('contextual numeric templates require matching affixes and a numeric expression', t => {
+  const src = 'function f(n:number):{label:`<=${number}px`}{return {label:`<=${n}px`};}'
+  project(t, src)('check', 0)
+  for (const bad of ['>=${n}px', '<=${n}pt', '<=${missing}px', '<=${"bad"}px'])
+    project(t, src.replace('<=${n}px', bad))('check', 2)
+})
+test('annotated anonymous functions parse commas inside the result type', t => {
+  const src = 'const f = function(n:number):Record<string,number>{return {a:n};};'
+  project(t, src)('check', 0)
+  project(t, src.replace('a:n', 'a:missing'))('check', 2)
+  project(t, src.replace('a:n', 'a:"bad"'))('check', 2)
+})
+test('nested numeric patterns share identity only for the same text', t => {
+  const src = 'function f(x:{label:`>=${number}ms`}):{label:`>=${number}ms`}{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('>=', '<='))('check', 2)
+  project(t, src.replace('ms', 's'))('check', 2)
+})
+test('typed callbacks infer a result slot while checking input types', t => {
+  const src = 'function apply<A,B>(a:A,f:(v:A)=>B):B{return f(a);} function cb(n:number):string{return "ok";} const s:string=apply(1,cb);'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('n:number', 'n:string'))('check', 2)
+})
+test('open records distinguish both key and value identities', t => {
+  const src = 'function f<K extends PropertyKey,J extends PropertyKey>(x:Record<K,number>):Record<K,number>{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Record<K,number>', 'Record<J,number>'))('check', 2)
+  project(t, src.replace('Record<K,number>', 'Record<K,string>'))('check', 2)
+})
+test('union length requires every alternative to have a length', t => {
+  const src = 'function size(v:string|ArrayLike<unknown>|readonly number[]):number{return v.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('readonly number[]', 'boolean'))('check', 2)
+  project(t, src.replace('v.length', 'v.missing'))('check', 2)
+})
+test('indexed string elements and array-like values preserve distinct types', t => {
+  const src = 'type Item=string[number]; const s:Item="ok"; type N=ArrayLike<number>[number]; const n:N=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('n:N=1', 'n:N="bad"'))('check', 1)
+})
+test('unknown fails a guard composed of array and dictionary types', t => {
+  const src = 'type F<T> = T extends Record<string,unknown>|readonly unknown[] ? number : string; const s:F<unknown> = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '42'))('check', 1)
+  project(t, src.replace('readonly unknown[]', 'Missing'))('check', 2)
+})
+test('a leading boolean discriminant holds in the true branch of a conjunction', t => {
+  const src = 'type D={ok:true;value:string}|{ok:false;value:unknown}; function f(d:D){if(d.ok && d.value.length>0){const n:number=d.value.length;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('&&', '&& true ||'))('check', 2)
+  project(t, src.replace('){const n', '){}else{const n'))('check', 2)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+})
+test('bigint arithmetic checks both operands and the literal target', t => {
+  const src = 'function f(n:bigint):bigint{let x=0n; if(n>0n){x+=n*2n;}return x-1n;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('2n', '2'))('check', 2)
+  project(t, src.replace('x+=n*2n', 'x+=1'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2019',types:[]}})('check', 2)
+})
+test('string and numeric dictionary indices preserve their value type', t => {
+  const src = 'function f(v:Record<string|number,boolean>):boolean{return v[1];}'
+  project(t, src)('check', 0)
+  project(t, src.replace('v[1]', 'v[true]'))('check', 2)
+  project(t, src.replace('|number', '|Missing'))('check', 2)
+  project(t, src.replace('):boolean', '):number'))('check', 1)
+})
+test('iterator result reads account for both yield and completion', t => {
+  const src = 'function read(v:IteratorResult<number,string>):number|string{return v.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number|string', 'number'))('check', 2)
+  project(t, src.replace('v.value', 'v.other'))('check', 2)
+  project(t, src.replace('number,string', 'number,Missing'))('check', 2)
+})
+test('the integer intersection test for any keeps both boolean literals distinct', t => {
+  const src = 'type A<T> = 0 extends 1 & T ? true : false; const a:A<any> = true; const b:A<unknown> = false; const c:A<never> = false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('= true;', '= false;'))('check', 2)
+  project(t, src.replace('& T', '& Missing'))('check', 2)
+  project(t, src.replace('1 &', '0 &'))('check', 2)
+})
+test('size on a Blob and collection union requires the DOM library', t => {
+  const src = 'function size(x:Blob|Map<unknown,unknown>|Set<unknown>):number{return x.size;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Set<unknown>', 'string'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2022',lib:['ES2022'],types:[]}})('check', 2)
+})
+test('iterator completion leaves the yield type after an early return', t => {
+  const config = {compilerOptions:{strict:true,target:'ESNext',lib:['ESNext'],types:[]}}
+  const src = 'function head(it:Iterator<string>):string|undefined{const r=it.next();if(r.done){return undefined;}it.return?.();return r.value;}'
+  project(t, src, {}, config)('check', 0)
+  for (const bad of [src.replace('string|undefined','number|undefined'),src.replace('next()', 'next(missing)'),src.replace('return?.()', 'return?.(missing)')])
+    project(t, bad, {}, config)('check', 2)
+})
+test('optional direct calls check the arguments and retain undefined', t => {
+  const src = 'function call(f?: (n:number)=>string):string|undefined{return f?.(1);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('?.(1)', '?.("bad")'))('check', 2)
+  project(t, src.replace('string|undefined', 'string'))('check', 2)
+})
+test('open record writes and reads use the same key slot and value type', t => {
+  const src = 'function f<K extends PropertyKey,J extends PropertyKey>(key:K,other:J):Record<K,number>{const out={} as Record<K,number>;out[key]=(out[key]??0)+1;return out;}'
+  project(t, src)('check', 0)
+  const {reports} = project(t, src.replace('(out[key]??0)+1','"bad"'))('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code,r.column]), [[2322,122]])
+  for (const bad of [src.replace('out[key]=','out[other]='),src.replace('out[key]??','out[other]??'),src.replace('??0','??"oops"'),src.replace('{} as','{x:missing} as')])
+    project(t, bad)('check', 2)
+})
+test('array-valued records preserve their element and readonly flags', t => {
+  const config = {compilerOptions:{strict:true,target:'ESNext',lib:['ESNext'],types:[]}}
+  const src = 'function group<K extends PropertyKey,T>(k:K,v:T):Record<K,T[]>{const out={} as Record<K,T[]>;if(!Object.hasOwn(out,k)){out[k]=[];}out[k].push(v);return out;}'
+  project(t, src, {}, config)('check', 0)
+  for (const bad of [src.replace('out,k','out,missing'),src.replace('push(v)','push(42)'),src.replace('as Record<K,T[]>','as Record<K,readonly T[]>')])
+    project(t, bad, {}, config)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2020',lib:['ES2020'],types:[]}})('check', 2)
+})
+test('numeric interpolations widen when stored without a contextual type', t => {
+  const src = 'function f(n:number):{label:`${number}`}{const x=`${n}`;return {label:x};}'
+  project(t, src)('check', 2)
+  project(t, src.replace('const x=', 'const x:`${number}`='))('check', 0)
+  project(t, src.replace('label:x','label:`${n}`'))('check', 0)
+})
+test('contextual numeric templates retain union alternatives', t => {
+  const src = 'type Out=`${number}ms`|`${number} s`; function f(n:number):Out{return `${n}ms`;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('${n}ms','${n}s'))('check', 2)
+})

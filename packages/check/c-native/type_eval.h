@@ -386,6 +386,16 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   Type upper = ir->kinds[base] == PULSEC_TK_TYPE_PARAM ? ir->b[base] : ir->projected_bound[base];
   if (upper && upper < ir->count)
     return project_bound(c, indexed_value(c, upper, key, depth + 1));
+  if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "size") &&
+      (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET)))
+    return NUMBER_TYPE;
+  if (key == NUMBER_TYPE && base == STR)
+    return STR;
+  if (key == NUMBER_TYPE && tagged(ir, base, ARRAY_LIKE))
+    return (Type)ir->masks[base];
+  if (ir->strings[key] && ir->kinds[key] == PULSEC_TK_LITERAL && eq(ir->names[key], "length") &&
+      (base == STR || tagged(ir, base, ARRAY_LIKE) || ir->kinds[base] == PULSEC_TK_ARRAY))
+    return NUMBER_TYPE;
   if (key == NUMBER_TYPE && ir->kinds[base] == PULSEC_TK_ARRAY)
     return ir->a[base];
   if (key == NUMBER_TYPE && ir->kinds[base] == PULSEC_TK_TUPLE) {
@@ -523,6 +533,12 @@ static bool infer_value(IR *ir, const FunctionSlots *slots, TypeParamEnv actual,
              tagged(ir, value, ir->a[expected])) {
     expected = (Type)ir->masks[expected];
     value = (Type)ir->masks[value];
+  }
+  /* The instantiated call below still checks the full callback signature. */
+  if (returns(ir, expected) && returns(ir, value) && !ir->generic[value] && !ir->overload[value] &&
+      !ir->constructor[value] && !ir->narrowed[value] && !ir->narrowed[expected]) {
+    expected = returns(ir, expected);
+    value = returns(ir, value);
   }
   for (unsigned i = 0; i < actual.count; i++) {
     if (slots->params.ids[i] != expected)
@@ -722,6 +738,16 @@ static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *s
   return returns(ir, concrete);
 }
 
+/* Unknown cannot extend a union made entirely of object shapes. */
+static bool object_guard(IR *ir, Type type, unsigned depth) {
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[type] == PULSEC_TK_UNION)
+    return object_guard(ir, ir->elements[ir->a[type]], depth + 1) &&
+           object_guard(ir, ir->elements[ir->a[type] + 1], depth + 1);
+  return ir->kinds[type] == PULSEC_TK_RECORD || ir->kinds[type] == PULSEC_TK_ARRAY;
+}
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
@@ -770,9 +796,10 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       return decline(c);
     return make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   }
-  /* Structural values are disjoint from null and undefined under strict
-     checking. Other structural guards still require a complete relation. */
-  if ((ir->kinds[input] == PULSEC_TK_RECORD || ir->kinds[input] == PULSEC_TK_ARRAY ||
+  if (input == UNKNOWN && object_guard(ir, test, 0))
+    return annotation(&local, colon->next, end);
+  /* Neither unknown nor structural values extend a strict nullish guard. */
+  if ((input == UNKNOWN || ir->kinds[input] == PULSEC_TK_RECORD || ir->kinds[input] == PULSEC_TK_ARRAY ||
        ir->kinds[input] == PULSEC_TK_TUPLE || ir->kinds[input] == PULSEC_TK_FUNCTION) &&
       (test == NULL_TYPE || test == UNDEFINED ||
        (ir->kinds[test] == PULSEC_TK_UNION &&
@@ -925,6 +952,8 @@ struct Mapping {
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);
 static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigned depth) {
   IR *ir = c->ir;
+  if (is(name, "Record"))
+    return make(c, PULSEC_TK_NOMINAL, "Record", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   bool select = is(name, "Pick") || is(name, "Omit");
   if (!base || depth >= 48 || ++ir->visits > ir->visit_limit || select != (keys != BAD))
     return decline(c);
@@ -1003,15 +1032,22 @@ static Type mapped_record(Context *c, Token *name, Type base, Type keys, unsigne
   /* The legacy unary PARAM is shared across signatures and has no lexical identity. */
   if (base == PARAM || keys == PARAM)
     return lower_mapping(c, name, base, keys, depth);
-  Mapping **bucket = &ir->mappings[(base * 31 + keys) % 256];
+  /* Repeated array annotations allocate fresh IDs even for the same slot. */
+  bool array = is(name, "Record") && ir->kinds[base] == PULSEC_TK_ARRAY && ir->a[base] != PARAM;
+  Type hash = array ? ir->a[base] : base;
+  Mapping **bucket = &ir->mappings[(hash * 31 + keys) % 256];
   for (Mapping *m = *bucket; m; m = m->next)
-    if (m->base == base && m->keys == keys && is(name, m->operation))
+    if (m->keys == keys && is(name, m->operation) &&
+        (m->base == base || (array && ir->kinds[m->base] == PULSEC_TK_ARRAY &&
+         ir->a[m->base] == ir->a[base] && ir->flags[m->base] == ir->flags[base])))
       return m->result;
   Type value = lower_mapping(c, name, base, keys, depth);
   if (value) {
     Mapping *m = NEW(c->scratch, Mapping);
     *m = (Mapping){name->text, base, keys, value, *bucket};
     *bucket = m;
+    if (is(name, "Record") && ir->kinds[keys] == PULSEC_TK_TYPE_PARAM)
+      ir->open_records[value] = m;
   }
   return value;
 }

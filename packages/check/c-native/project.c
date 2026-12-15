@@ -418,9 +418,13 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->no_dom = true;
     p->disposable = false;
     p->iterator_helpers = false;
+    p->object_has_own = false;
     for (Json *j = lib->child; j; j = j->next) {
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
         p->iterator_helpers = true;
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.object") ||
+          (!strncasecmp(j->value, "es202", 5) && strlen(j->value) == 6 && j->value[5] >= '2' && j->value[5] <= '5')))
+        p->object_has_own = true;
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
       if (j->kind == '"' && !strcasecmp(j->value, "esnext.disposable"))
@@ -763,6 +767,7 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
   if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))
     p->unsupported_config = true;
