@@ -281,8 +281,19 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   } while (t->stack[t->top] != index);
   if (ok)
     ok = v2_check_component(t->modules, t->stack + t->top, end - t->top, t->graph);
+  const char *cause = NULL;
+  if (!ok && t->modules[index].decline) {
+    for (size_t k = t->top; k < end && !cause; k++) {
+      const char *message = t->modules[t->stack[k]].decline;
+      if (message && *message)
+        cause = message;
+    }
+  }
   for (size_t k = t->top; k < end; k++) {
     size_t j = t->stack[k];
+    if (cause && !*t->modules[j].decline)
+      t->modules[j].decline = format(t->graph->arena, "%s:1:1 KindSourceFile dependency declined: %s",
+                                    p->files[j]->path, cause);
     t->modules[j].state = ok ? V2_CHECKED : V2_UNCHECKED;
     if (!ok)
       p->files[j]->unsupported = true;

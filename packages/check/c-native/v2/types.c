@@ -132,7 +132,45 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     }
     return substitute(g, t.base, args[0], pending, depth + 1);
   }
-  if (t.kind == TYPE_DEFERRED && t.parameter) {
+  if (t.kind == TYPE_DEFERRED && t.conditional) {
+    TypeId *args = t.aliasTypeArguments;
+    if (args[0] == TYPE_UNKNOWN && g->types[args[1]].kind == TYPE_PARAMETER) {
+      TypeId target = substitute(g, args[1], mapper, pending, depth + 1);
+      if (target == TYPE_UNKNOWN || target == TYPE_ANY)
+        return substitute(g, args[2], mapper, pending, depth + 1);
+    }
+    if (g->types[args[0]].kind == TYPE_PARAMETER && args[1] == TYPE_STRING) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      if (subject == TYPE_NEVER)
+        return TYPE_NEVER;
+      if (g->types[subject].kind == TYPE_PARAMETER)
+        subject = g->types[subject].base;
+      if (subject != TYPE_ANY && subject != TYPE_UNKNOWN && g->types[subject].kind != TYPE_UNION) {
+        Relation match = v2_relate(g, subject, TYPE_STRING);
+        if (match != REL_MAYBE || g->types[subject].kind == TYPE_APPLICATION)
+          return substitute(g, args[match == REL_TRUE ? 2 : 3], mapper, pending, depth + 1);
+      }
+    }
+    Signature *test = g->types[args[1]].signature;
+    if (test && test->count == 1 && test->parameters[0] == TYPE_ANY && test->predicate &&
+        g->types[test->predicate].inferred && args[2] == test->predicate && args[3] == TYPE_NEVER) {
+      TypeId source_type = substitute(g, args[0], mapper, pending, depth + 1);
+      Signature *fn = g->types[source_type].signature;
+      if (fn && fn->count == 1 && !fn->overload)
+        return fn->predicate ? fn->predicate : TYPE_NEVER;
+    }
+  }
+  if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "InstanceType") && t.aliasCount == 1) {
+    TypeId arg = substitute(g, t.aliasTypeArguments[0], mapper, pending, depth + 1);
+    if (g->types[arg].kind == TYPE_CLASS && g->types[arg].signature)
+      return g->types[arg].signature->result;
+    if (g->types[arg].kind != TYPE_PARAMETER)
+      return TYPE_POISON;
+    t.aliasTypeArguments = NEW(g->arena, TypeId);
+    t.aliasTypeArguments[0] = arg;
+    return v2_type(g, t);
+  }
+  if (t.kind == TYPE_DEFERRED && (t.parameter || t.base == TYPE_STRING)) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);

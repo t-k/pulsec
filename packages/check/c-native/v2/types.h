@@ -7,7 +7,7 @@ typedef uint32_t TypeId;
 typedef enum {
   TYPE_ERROR, TYPE_POISON, TYPE_NEVER, TYPE_UNKNOWN, TYPE_VOID, TYPE_UNDEFINED, TYPE_NULL,
   TYPE_BOOLEAN, TYPE_NUMBER, TYPE_STRING, TYPE_REGEXP, TYPE_MATCH, TYPE_MATCH_GROUPS, TYPE_GROUPS, TYPE_EXCEPTION,
-  TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL,
+  TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL, TYPE_BIGINT,
   TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY,
   TYPE_PROMISE, TYPE_CLASS, TYPE_TUPLE, TYPE_ENUM, TYPE_UNIQUE, TYPE_LIB, TYPE_INDEXED, TYPE_COLLECTION, TYPE_APPLICATION
 } V2TypeKind;
@@ -43,7 +43,7 @@ typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded;
   const char *literal;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
@@ -51,7 +51,7 @@ typedef struct {
   TypeId *members, *display;
   TypeId *parameters;
   uint32_t parameter_count;
-  uint32_t count;
+  uint32_t count, optional_count;
   Signature *signature;
   Property *properties;
 } V2Type;
@@ -61,6 +61,7 @@ typedef struct {
   uint32_t count, capacity;
   Instantiated *instances;
   struct RelationEntry *relations;
+  bool comparison_overflow;
 } TypeGraph;
 typedef enum { REL_FALSE, REL_TRUE, REL_MAYBE } Relation;
 typedef enum { FLOW_START, FLOW_ASSIGN, FLOW_TRUE, FLOW_FALSE, FLOW_RETURN, FLOW_THROW, FLOW_JOIN } FlowKind;

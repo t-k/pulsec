@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
-const [binary, tsgo, fixtures] = process.argv.slice(2)
+const [binary, tsgo, fixtures, ...selected] = process.argv.slice(2).filter(arg => arg !== '--latency-only')
+const manifest = JSON.parse(readFileSync(new URL('../../bench/v2-oracle/manifest.json', import.meta.url), 'utf8'))
 if (!fixtures || process.platform !== 'darwin')
-  throw new Error('Usage on macOS: node test/v2-bench.mjs <C executable> <standalone tsgo> <fixture root> [--latency-only]')
+  throw new Error('Usage on macOS: node test/v2-bench.mjs <C executable> <standalone tsgo> <fixture root> [project ...] [--latency-only]')
 
 const latencyOnly = process.argv.includes('--latency-only')
 const env = { ...process.env, PULSEC_C_V2: '0', PULSEC_NATIVE_STATS: '0' }
@@ -24,8 +25,11 @@ function invoke(command, rss) {
   return Number(match[1])
 }
 
-for (const project of ['defu', 'ms', 'cookie', 'neverthrow', 'jose', 'immer']) {
-  const config = realpathSync(join(fixtures, project, project === 'jose' ? 'tsconfig.json' : 'tsconfig.pulsec.json'))
+const projects = selected.length ? selected : ['defu', 'ms', 'cookie', 'neverthrow', 'jose', 'immer']
+for (const project of projects) {
+  const spec = manifest.projects.find(p => p.name === project)
+  if (!spec) throw new Error('Unknown fixture ' + project)
+  const config = realpathSync(join(fixtures, project, spec.subdir, spec.tsconfig))
   const engines = [
     { name: 'v2', command: [binary, 'check', '--v2', '--json', '-p', config] },
     { name: 'tsgo', command: [tsgo, '--noEmit', '--pretty', 'false', '-p', config] }

@@ -6604,7 +6604,7 @@ test('v2 narrows both arms of a typeof guard', t => {
 })
 
 test('v2 refuses an unhandled operator in a nested initializer', t => {
-  const run = project(t, 'export const x = 1 + (2 << 3);')
+  const run = project(t, 'export const x = 1 + (2 ^ 3);')
   assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
 
@@ -6697,7 +6697,7 @@ test('v2 keeps poison inside async and contextual initializers', t => {
   for (const source of ['async function f(): Promise<number> { return await (1 ** 2); }',
     'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];']) {
     assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
-    assert.equal(project(t, source.replace('**', '<<'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+    assert.equal(project(t, source.replace('**', '^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
   }
 })
 
@@ -7108,4 +7108,175 @@ test('v2 reports the constraint when a generic return is incompatible', t => {
   assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.message]), [
     [2322, "Type 'T' is not assignable to type 'string'.\n  Type 'number' is not assignable to type 'string'."]
   ])
+})
+
+test('v2 preserves reduced primitive aliases across interface inheritance', t => {
+  for (const [before, optional, valid] of [[true, true, true], [false, true, false], [true, false, false], [false, false, true]]) {
+    const alias = 'type AlgorithmName = "A" | (string & {});'
+    const base = `interface Base { alg${optional ? '?' : ''}: AlgorithmName }`
+    const run = project(t, [
+      ...(before ? [alias, base] : [base, alias]),
+      'interface Derived extends Base { alg: string }',
+      `const result: Derived = { alg: ${valid ? '"B"' : '42'} };`
+    ].join('\n'))
+    assert.deepEqual(run('check', valid ? 0 : 1, '--v2', '--json').reports.map(r => r.code), valid ? [] : [2322])
+  }
+})
+
+test('v2 checks typed array constructor properties', t => {
+  const run = project(t, 'const bytes: Uint8Array = Uint8Array.prototype; const size: string = Uint8Array.BYTES_PER_ELEMENT;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 separates static and instance overrides and checks derived Error constructors', t => {
+  const run = project(t, [
+    'class Failure extends Error {',
+    '  static code: string = "base"; code: number = 1;',
+    '  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = this.constructor.name; }',
+    '}',
+    'class Child extends Failure { static override code: string = "child"; override code: number = 2; }',
+    'const instance: string = new Child("bad").code;',
+    'const tag: number = Child.code;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[6, 2322], [7, 2322]])
+})
+
+test('v2 checks WebCrypto usage literals and optional tuple entries in returned records', t => {
+  const run = project(t, [
+    'interface Options { usages: KeyUsage[]; formats?: readonly [first: "raw" | "jwk", second?: "spki"] }',
+    'function defaults(): Options { return { usages: ["encrypt", "decrypt"], formats: ["raw"] }; }',
+    'const bad: KeyUsage = "read";'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[3, 2322]])
+})
+
+test('v2 checks typed arrow bodies after publishing their signatures in an import cycle', t => {
+  const run = project(t, 'import { read } from "./other.js"; export interface Options { id: string } export const x: number = read({ id: "x" });', {
+    'src/other.ts': 'import type { Options } from "./main.js"; type Read = (opts: Options) => number; export const read: Read = opts => opts.id;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the resolved result of a WebCrypto signature', t => {
+  const run = project(t, 'async function f(key: CryptoKey, data: Uint8Array<ArrayBuffer>): Promise<string> { return await crypto.subtle.sign("HMAC", key, data); }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 propagates signed shifts through async returns and nested initializers', t => {
+  const run = project(t, 'export const x = 1 + (2 << 3); async function shifted(): Promise<string> { return x >> 2; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks named fields after nested tuple and rest destructuring', t => {
+  const run = project(t, [
+    'function f(tuple: [{ key: number; value: string }, boolean, number]): string {',
+    '  const [{ key, ...rest }, , last] = tuple;',
+    '  const valid: string = rest.value;',
+    '  return key + last;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 keeps a pending promise visible in its finally callback', t => {
+  const run = project(t, [
+    'async function f(input: Promise<number>): Promise<string> {',
+    '  let active: Promise<number> | undefined;',
+    '  const pending = (active = input.finally(() => { if (active === pending) active = undefined; }));',
+    '  return await pending;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 checks optional receiver narrowing and signed array offsets', t => {
+  const run = project(t, [
+    'function f(bytes?: Uint8Array): string {',
+    '  return bytes?.byteLength ? bytes.subarray(bytes.byteLength >> 1).byteLength : 0;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 preserves unused declarations during error recovery and declaration merging', t => {
+  const run = project(t, [
+    'export {};',
+    'class Sample { read() { return this.missing; } }',
+    'const fn: () => number = () => "bad";',
+    'const value: Absent = 1;',
+    'interface Item { id: number } interface Item { id: string }',
+    'interface Used { a: number } interface Used { b: string }',
+    'export function f(x: Used) { return x.a; }'
+  ].join('\n'), {}, { compilerOptions: { strict: true, target: 'ES2022', types: [], noUnusedLocals: true } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [
+    [2, 6196], [2, 2339], [3, 6133], [3, 2322], [4, 6133], [4, 2304], [5, 6196], [5, 6196], [5, 2717]
+  ])
+})
+
+test('v2 checks public parameter properties after a derived constructor prelude', t => {
+  const run = project(t, [
+    'export class Detail extends Error {',
+    '  constructor(public input: number) {',
+    '    const description = String(input);',
+    '    super(description);',
+    '  }',
+    '}',
+    'const bad: string = new Detail(1).input;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[7, 2322]])
+})
+
+test('v2 rejects a missing super call after a derived constructor prelude', t => {
+  const run = project(t, 'class Detail extends Error { constructor(public value: number) { const copy = value; } }')
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 resolves symbol queries and computed keys across modules', t => {
+  const run = project(t, [
+    'import { tag } from "./keys";',
+    'export interface Tagged { [tag](): string }',
+    'export type Value = ReturnType<Tagged[tag]>;',
+    'const bad: Value = 1;'
+  ].join('\n'), { 'src/keys.ts': 'export const tag = Symbol.for("tag"); export type tag = typeof tag;' })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 validates recursive tuple and mapped type operands', t => {
+  const source = [
+    'type Tail<T extends readonly unknown[]> = T extends readonly [any, ...infer R] ? Tail<R> : [];',
+    'type Common<A, B> = { [K in keyof A & keyof B]: [A[K], B[K]] };',
+    'type Guard<T> = (value: unknown) => value is T;',
+    'type Value<F> = F extends (value: any) => value is infer R ? R : never;'
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('B[K]', 'Missing[K]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 diagnoses a recursive conditional instantiation only on the nonterminating branch', t => {
+  const run = project(t, 'type Loop<T> = T extends string ? Loop<T> : T; type OK = Loop<number>; type Bad = Loop<"x">;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.column]), [[2589, 83]])
+})
+
+test('v2 distinguishes 100 and 101 levels of structural comparison', t => {
+  const tuples = (type, levels) => '['.repeat(levels) + type + ']'.repeat(levels)
+  const records = (type, levels) => tuples(`{ x: ${type} }`, levels - 1)
+  const arrays = (type, levels) => type + '[]'.repeat(levels)
+  for (const nest of [tuples, records, arrays]) {
+    const source = (levels, target) => `type A = ${nest('number', levels)}; type B = ${nest(target, levels)}; declare const a: A; const b: B = a;`
+    assert.equal(project(t, source(100, 'number'))('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    const run = project(t, source(101, 'string'))
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.message]),
+      [[2321, "Excessive stack depth comparing types 'A' and 'B'."]])
+  }
+})
+
+test('v2 narrows a boolean discriminant on a constructor parameter property', t => {
+  const run = project(t, `type State<T> = { done: true; result: T } | { done: false; result: undefined };
+    const empty: State<never> = {done: false, result: undefined};
+    class Task<K,T> {
+      constructor(private key: K, private state: State<T>) {}
+      result(other: T): T { if (this.state.done) return this.state.result; return other; }
+      reset(): Task<K,T> { return new Task(this.key, empty); }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
