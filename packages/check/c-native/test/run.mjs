@@ -4361,3 +4361,67 @@ test('lint review F11: leading UTF-8 BOM is stripped with accurate column number
   assert.equal(r2[0].line, 1)
   assert.equal(r2[0].column, 2)
 })
+
+test('DOMイベントの除外と再指定で読み取り型を保持する', t => {
+  const src = "type Replace<T extends EventTarget, E extends Event=Event> = Omit<E,'currentTarget'> & {readonly currentTarget:T}; declare const e:Replace<HTMLDivElement>; "
+  project(t, src+'const d:HTMLDivElement=e.currentTarget; const s:string=e.type;')('check', 0)
+  project(t, src+'const n:number=e.type;')('check', 1)
+  for (const use of ['const x=e.missing;', 'const x:HTMLInputElement=e.currentTarget;', 'e.currentTarget=e.currentTarget;'])
+    project(t, src+use)('check', 2)
+  project(t, "declare const e:Omit<Event,'currentTarget'>; const x=e.currentTarget;")('check', 2)
+  project(t, src, {}, waveOptions({lib:['ES2022']}))('check', 2)
+})
+
+test('DOMイベントの交差型は再指定した対象の制約を満たす必要がある', t => {
+  const src = "type Ev<T extends EventTarget=EventTarget> = Omit<Event,'currentTarget'> & {readonly currentTarget:T}; type Handler<E extends Ev> = {handle(event:E):void}['handle']; declare const h:Handler<Ev<HTMLInputElement>>; declare const e:Ev<HTMLInputElement>; h(e);"
+  project(t, src)('check', 0)
+  project(t, src.replace('extends Ev>', 'extends Ev<HTMLDivElement>>'))('check', 2)
+  project(t, src.replace('Handler<Ev<HTMLInputElement>>', 'Handler<{currentTarget:HTMLInputElement}>'))('check', 2)
+})
+
+test('DOMイベントの派生型は追加フィールドを維持する', t => {
+  const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; declare const m:Ev<MouseEvent>; "
+  project(t, src+'const a:boolean=e.active; const s:string=m.type;')('check', 0)
+  project(t, src+'const a:string=e.active;')('check', 1)
+  for (const extra of ['const a:Ev<Changed> = m;', 'const a:Ev<InputEvent> = m;', 'const a=m.active;'])
+    project(t, src+extra)('check', 2)
+  project(t, src.replace('active:boolean','type:number'))('check', 2)
+})
+
+test('非公開フィールドを複数のメソッドで参照しても公開しない', t => {
+  const src = 'class Cell<T>{private value:T; constructor(x:T){this.value=x;} read():T{return this.value;} other(x:T):T{return x;}} const c=new Cell<number>(1); '
+  project(t, src+'const n:number=c.read(); const k:number=c.other(2);')('check', 0)
+  project(t, src+'const s:string=c.read();')('check', 1)
+  project(t, src+'const k=c.value;')('check', 1)
+  for (const bad of ['this.missing', '"wrong"'])
+    project(t, src.replace('return this.value', 'return '+bad))('check', 2)
+  project(t, src.replace('other(x:T)', 'value(x:T)'))('check', 2)
+  project(t, src.replace('read():T', 'read()'))('check', 2)
+  project(t, src.replace('return x;', 'return missing;'))('check', 2)
+})
+
+test('再帰クラスのメソッドは実引数と戻り値を保持する', t => {
+  const src = 'class Chain<T>{next(x:Chain<T>):Chain<T>{return x;} value(x:T):T{return x;}} const c=new Chain<number>(); '
+  project(t, src+'const n:number=c.next(c).value(1);')('check', 0)
+  project(t, src+'const s:string=c.next(c).value(1);')('check', 1)
+  project(t, src.replace('return x;', 'return missing;'))('check', 2)
+})
+
+test('PromiseLikeのレコードと共用体をawait後も検査する', t => {
+  const src = 'type Item<T> = {value:T}; declare const p:PromiseLike<Item<number>>; async function read(){const x=await p; const n:number=x.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src+'const q:PromiseLike<Item<string>> = p;')('check', 2)
+  project(t, src+'p.catch(()=>{});')('check', 2)
+  const union = 'declare const p:PromiseLike<number|string>; async function read(){const n:number|string=await p;}'
+  project(t, union)('check', 0)
+  project(t, union.replace('n:number|string', 'n:number'))('check', 2)
+  project(t, 'declare const p:PromiseLike<{then():number}>; async function f(){const v=await p;}')('check', 2)
+})
+
+test('非公開フィールドを持つクラスのimplementsは公開メソッドと照合する', t => {
+  const src = 'interface Reader<T>{read():T} class Box<T> implements Reader<T>{private v:T; constructor(x:T){this.v=x;} read():T{return this.v;}} const n:number=new Box<number>(1).read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('Reader<T>{private', 'Reader<string>{private'))('check', 2)
+  project(t, src.replace('read():T}', 'v:T}'))('check', 2)
+})

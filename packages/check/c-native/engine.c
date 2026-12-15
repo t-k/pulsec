@@ -35,7 +35,8 @@ enum {
 enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET, DOM_EVENT_TYPE, TYPED_ARRAY_BASE };
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
+       DOM_EVENT_TYPE, DOM_EVENT_REST = DOM_EVENT_TYPE + 32, TYPED_ARRAY_BASE = DOM_EVENT_REST + 32 };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
   uint64_t masks[LIMIT];
@@ -62,7 +63,8 @@ typedef struct {
   Type projected_bound[LIMIT], template_strings, variadic_items[LIMIT];
   bool incomplete[LIMIT];
   struct FactoryBound *factory_bounds;
-  Type base_record[LIMIT];
+  Type base_record[LIMIT], event_fields[LIMIT];
+  bool omitted_event[LIMIT];
   struct SourceEntry *sources[256];
   struct ValueEntry *values[TYPE_BUCKETS];
   struct Forward *forwards[TYPE_BUCKETS];
@@ -124,7 +126,7 @@ struct Context {
   Type call_context;
   bool catch_scope;
   Type controller;
-  Type self, callback;
+  Type self, callback, method_self;
   Refinement *refinements, *collections;
   Token *fresh_read;
   Type fresh_value;
@@ -552,6 +554,7 @@ static Type recursive_methods(Context *c, Token *object) {
 static Type callable_interface(Context *, Token *);
 static Type generic_signature(Context *, Token *, Token *, bool, bool);
 static Type class_instance(Context *, Token *, bool);
+static Type class_members(Context *, Token *, bool, Type, Token *);
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);
 
 static Type uniform_mapping(Context *, Token *, Token *, Token *);
@@ -1091,6 +1094,18 @@ static Type string_tuple(Context *c, Token *items) {
   return tuple;
 }
 
+/* thenを持つ構造型は独自の解決規則を必要とする。未解決の型引数もここでは展開しない。 */
+static bool promise_like_payload(IR *ir, Type id, unsigned depth) {
+  if (!id || depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[id] == PULSEC_TK_UNION)
+    return promise_like_payload(ir, ir->elements[ir->a[id]], depth + 1) &&
+           promise_like_payload(ir, ir->elements[ir->a[id] + 1], depth + 1);
+  if (ir->kinds[id] == PULSEC_TK_RECORD)
+    return !property(ir, id, "then");
+  return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL;
+}
+
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
@@ -1572,8 +1587,12 @@ static Type read_type(Context *c, Token *t, Token *end) {
       /* DOM型を区別し、未定義のメンバーを推測しない。 */
       if (!c->project->no_dom) {
         static const char *const elements[] = {
-          "HTMLInputElement", "HTMLDivElement", "HTMLElement", "Element", "EventTarget", "Event"
+          "HTMLInputElement", "HTMLDivElement", "HTMLElement", "Element", "EventTarget", "Event",
+          "AnimationEvent", "ClipboardEvent", "CompositionEvent", "DragEvent", "FocusEvent", "FormDataEvent",
+          "InputEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "SecurityPolicyViolationEvent",
+          "SubmitEvent", "TouchEvent", "TransitionEvent", "UIEvent", "WheelEvent", "PictureInPictureEvent"
         };
+        _Static_assert(sizeof(elements) / sizeof(elements[0]) <= DOM_EVENT_REST - DOM_INPUT, "DOM event tags");
         for (unsigned i = 0; i < sizeof(elements) / sizeof(elements[0]); i++)
           if (is(t, elements[i]) && !type_owner(c->origin, t)) {
             Type id = make(c, PULSEC_TK_NOMINAL, elements[i], DOM_INPUT + i, PULSEC_INVALID_ID, 0);
@@ -1841,7 +1860,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     }
     if (is(t, "PromiseLike") && !c->project->lint) {
       Type item = annotation(c, arg, tail);
-      if (!item || item > UNKNOWN || type_owner(c->origin, t))
+      if (!promise_like_payload(c->ir, item, 0) || type_owner(c->origin, t) || lookup(c, t->text, true))
         return decline(c);
       return container(c, PROMISE_LIKE, item);
     }
@@ -2138,7 +2157,8 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
   Context inner = *c;
   inner.scope = c->env;
   if (!c->project->lint)
-    inner.self = BAD;
+    inner.self = c->method_self;
+  inner.method_self = BAD;
   if (c->project->lint) {
     inner.parent = c;
     inner.block = NULL;
@@ -3325,6 +3345,28 @@ static Type without_undefined(IR *ir, Type type) {
 
 static Type property_type(Context *c, Type record_id, const char *key, bool write) {
   IR *ir = c->ir;
+  if (!c->project->lint && !write) {
+    if (ir->kinds[record_id] == PULSEC_TK_INTERSECTION) {
+      Type left = ir->elements[ir->a[record_id]], right = ir->elements[ir->a[record_id] + 1];
+      if (event_remainder(ir, left) && ir->kinds[right] == PULSEC_TK_RECORD) {
+        if (eq(key, "currentTarget"))
+          return property_type(c, right, key, false);
+        if (property(ir, right, key))
+          return decline(c);
+        record_id = left;
+      }
+    }
+    if (event_remainder(ir, record_id) || event_type(ir, record_id)) {
+      if (property(ir, ir->event_fields[record_id], key))
+        return property_type(c, ir->event_fields[record_id], key, false);
+      if (eq(key, "type"))
+        return STR;
+      if (eq(key, "bubbles") || eq(key, "cancelable") || eq(key, "defaultPrevented"))
+        return BOOLEAN;
+      if (eq(key, "timeStamp"))
+        return NUMBER_TYPE;
+    }
+  }
   if (!c->project->lint && !write && ir->kinds[record_id] == PULSEC_TK_UNION) {
     Token text = {.text = format(c->scratch, "'%s'", key)};
     return indexed_value(c, record_id, literal_type(c, &text, NULL), 0);
@@ -4657,6 +4699,10 @@ static Type expr(Context *c, Token *t, Token *end) {
     }
     PrivateField *hidden = ir->private_fields[v];
     if (hidden && is(key, hidden->field->text)) {
+      if (v == c->self && is(t, "this")) {
+        v = hidden->type;
+        continue;
+      }
       Token *param = hidden->owner->next->next;
       if (!is(param->next, ">"))
         return decline(c);
@@ -4666,6 +4712,8 @@ static Type expr(Context *c, Token *t, Token *end) {
       v = hidden->type;
       continue;
     }
+    if (hidden)
+      v = hidden->methods;
     Type member = key == t->next->next ? refined_property(c, lookup(c, t->text, false), key) : BAD;
     if (!member)
       member = property_type(c, v, key->text, false);

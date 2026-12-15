@@ -62,6 +62,18 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
       (ir->base_record[value] && assignable(ir, ir->base_record[value], bound)))
     return true;
+  if (tagged(ir, bound, DOM_EVENT_TYPE) && event_type(ir, value))
+    return true;
+  /* 同一のEvent残部に必須のcurrentTargetだけを戻した場合は、DOMの継承関係も検査する。 */
+  if (ir->kinds[value] == PULSEC_TK_INTERSECTION && ir->kinds[bound] == PULSEC_TK_INTERSECTION &&
+      event_remainder(ir, ir->elements[ir->a[value]]) &&
+      tagged(ir, ir->elements[ir->a[bound]], DOM_EVENT_REST)) {
+    Type a = ir->elements[ir->a[value] + 1], b = ir->elements[ir->a[bound] + 1];
+    if (ir->kinds[a] == PULSEC_TK_RECORD && ir->kinds[b] == PULSEC_TK_RECORD &&
+        ir->b[a] == 1 && ir->b[b] == 1 && eq(ir->key_names[ir->a[b]], "currentTarget") &&
+        ir->prop_flags[ir->a[a]] == PULSEC_FLAG_READONLY && ir->prop_flags[ir->a[b]] == PULSEC_FLAG_READONLY)
+      return satisfies_bound_at(ir, property(ir, a, "currentTarget"), property(ir, b, "currentTarget"), depth + 1);
+  }
   /* Each source arm may carry a different projection or inherited base. */
   if (ir->kinds[value] == PULSEC_TK_UNION)
     return satisfies_bound_at(ir, ir->elements[ir->a[value]], bound, depth + 1) &&
@@ -209,18 +221,18 @@ static bool bind_types(Context *local, Token *start, Token *end, TypeParamEnv ar
 
 typedef struct PrivateField {
   Token *owner, *field;
-  Type type;
+  Type type, methods;
 } PrivateField;
 
-/* 非公開フィールドだけを持つクラスは公開レコードに変換しない。初期化の右辺は唯一の引数に限定する。 */
-static Type private_constructor(Context *c, Token *name, Token *field) {
+/* 非公開フィールドの識別子と公開メソッドの型を分離する。初期化の右辺は唯一の引数に限定する。 */
+static Type private_constructor(Context *c, Token *name, Token *field, bool signature) {
   if (c->usage || field->kind != WORD || field->text[0] == '#' || is(field, "constructor") || !is(field->next, ":"))
     return decline(c);
   Token *stop = statement_end(field, NULL), *ctor = after(stop);
   if (!is(ctor, "constructor") || !is(ctor->next, "(") || !is(ctor->next->next, "{"))
     return decline(c);
   Token *param = ctor->next->child, *body = ctor->next->next, *lhs = body->child;
-  if (param->kind != WORD || is(param, "this") || !is(param->next, ":") || more(body->next, NULL) ||
+  if (param->kind != WORD || is(param, "this") || !is(param->next, ":") ||
       !is(lhs, "this") || !is(lhs->next, ".") || !is(lhs->next->next, field->text))
     return decline(c);
   Token *op = lhs->next->next->next;
@@ -235,7 +247,13 @@ static Type private_constructor(Context *c, Token *name, Token *field) {
     c->ir->deferred[id] = true;
     c->ir->constructor_arg[id] = arg;
     c->ir->private_fields[id] = NEW(c->scratch, PrivateField);
-    *c->ir->private_fields[id] = (PrivateField){name, field, target};
+    PrivateField *hidden = c->ir->private_fields[id];
+    *hidden = (PrivateField){name, field, target, BAD};
+    if (more(body->next, NULL)) {
+      hidden->methods = class_members(c, name, signature, id, body->next);
+      if (!hidden->methods)
+        return decline(c);
+    }
   }
   return id;
 }
@@ -317,18 +335,21 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
       result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
       if (result)
         ir->deferred[result] = true;
-    } else if (private_field && after == body && !owner->declaration) {
-      result = private_constructor(&local, name, field);
     } else if (is(body, "{") && (after == body || (is(after, "implements") && after->next != body))) {
-      Token instance = *name;
-      instance.next = body;
-      result = class_instance(&local, &instance, !open);
+      if (private_field && !owner->declaration)
+        result = private_constructor(&local, name, field, !open);
+      else {
+        Token instance = *name;
+        instance.next = body;
+        result = class_instance(&local, &instance, !open);
+      }
+      Type members = ir->private_fields[result] ? ir->private_fields[result]->methods : result;
       for (Token *base = after->next; result && after != body && base != body;) {
         Token *comma = type_delimiter(base, body, ",");
         if (base->kind != WORD || (base->next != comma && !is(base->next, "<")))
           return decline(c);
         Type contract = annotation(&local, base, comma);
-        if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, result, contract))
+        if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, members, contract))
           return decline(c);
         base = comma == body ? body : comma->next;
       }
@@ -1521,6 +1542,18 @@ static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigne
     Type id = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
     if (id)
       ir->mapped_from[id] = select ? id : root;
+    return id;
+  }
+  /* Eventの未展開のメンバーを保ち、除外前の型には戻せないようにする。 */
+  if (is(name, "Omit") && event_type(ir, base) &&
+      ir->kinds[keys] == PULSEC_TK_LITERAL && ir->strings[keys] && eq(ir->names[keys], "currentTarget")) {
+    unsigned tag = ir->event_fields[base] ? LIMIT + ir->count :
+                   DOM_EVENT_REST + ir->a[base] - DOM_EVENT_TYPE;
+    Type id = make(c, PULSEC_TK_NOMINAL, "Omit", tag, PULSEC_INVALID_ID, 0);
+    if (id) {
+      ir->event_fields[id] = ir->event_fields[base];
+      ir->omitted_event[id] = ir->deferred[id] = true;
+    }
     return id;
   }
   if (!select && ir->kinds[base] == PULSEC_TK_UNION) {

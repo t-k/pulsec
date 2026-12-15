@@ -134,6 +134,10 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
 /* Restrict inheritance to previously checked, local instance records with
    implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
+  return class_members(c, name, signature, BAD, NULL);
+}
+
+static Type class_members(Context *c, Token *name, bool signature, Type receiver, Token *methods) {
   Field *fields = NULL;
   IR *ir = c->ir;
   Token *body = name->next, *parent = NULL;
@@ -148,9 +152,9 @@ static Type class_instance(Context *c, Token *name, bool signature) {
     if (ir->kinds[base] != PULSEC_TK_RECORD || ir->constructor_arg[base])
       return decline(c);
   }
-  Token *first = body->child;
+  Token *first = receiver ? methods : body->child;
   Type argument = BAD;
-  if (!base && is(first, "constructor") && is(first->next, "(") && is(first->next->next, "{")) {
+  if (!receiver && !base && is(first, "constructor") && is(first->next, "(") && is(first->next->next, "{")) {
     Token *params = first->next, *block = params->next, *modifier = params->child;
     Token *key = modifier->next;
     if (!is(modifier, "readonly") || key->kind != WORD || is(key, "constructor") || is(key, "this") ||
@@ -166,6 +170,10 @@ static Type class_instance(Context *c, Token *name, bool signature) {
     first = block->next;
   }
   for (Token *key = first; more(key, NULL);) {
+    /* 非公開状態を持つクラスでは、宣言時と具体化時に同じ公開シグネチャが必要。 */
+    if (receiver && (is(key, "then") || is(key, ir->private_fields[receiver]->field->text) ||
+                     (!is(key->next, "(") && !is(key->next, "<"))))
+      return decline(c);
     bool override = is(key, "override") && key->next->kind == WORD;
     if (override)
       key = key->next;
@@ -185,15 +193,19 @@ static Type class_instance(Context *c, Token *name, bool signature) {
         return decline(c);
       Context method = *c;
       method.function_name = key;
+      method.method_self = receiver;
+      method.guard++;
       value = generic_signature(&method, params, block, true, signature);
       next = block->next;
     } else if (is(params, "(")) {
       Token *block = signature_end(params->next, NULL);
       if (!is(block, "{") || (params->next != block && !is(params->next, ":")) ||
-          (signature && params->next == block))
+          ((signature || receiver) && params->next == block))
         return decline(c);
       Context method = *c;
       method.function_name = key;
+      method.method_self = receiver;
+      method.guard++;
       Token *result = params->next == block ? NULL : params->next->next;
       if (is(result, "this") && is(result->next, "is"))
         value = receiver_method(&method, params, result, block, signature);

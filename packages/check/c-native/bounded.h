@@ -557,6 +557,15 @@ static bool field_override(Context *c, Type value, Type target) {
   return true;
 }
 
+static bool event_type(IR *ir, Type id) {
+  return (ir->event_fields[id] && !ir->omitted_event[id]) ||
+         (ir->kinds[id] == PULSEC_TK_NOMINAL && ir->a[id] >= DOM_EVENT_TYPE && ir->a[id] < DOM_EVENT_REST);
+}
+
+static bool event_remainder(IR *ir, Type id) {
+  return ir->omitted_event[id];
+}
+
 static Type interface_record(Context *c, Token *head, Token *body) {
   if (!is(body, "{"))
     return decline(c);
@@ -577,6 +586,24 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     Type part = base == body ? own : annotation(c, base, comma);
     if (base == head->next && comma == body)
       parent = part;
+    if (base == head->next && comma == body && tagged(ir, part, DOM_EVENT_TYPE)) {
+      /* Eventの既存メンバーの上書きやインデックス署名は扱わない。 */
+      static const char *const inherited[] = {
+        "bubbles", "cancelBubble", "cancelable", "composed", "currentTarget", "defaultPrevented",
+        "eventPhase", "isTrusted", "returnValue", "srcElement", "target", "timeStamp", "type",
+        "composedPath", "initEvent", "preventDefault", "stopImmediatePropagation", "stopPropagation",
+        "NONE", "CAPTURING_PHASE", "AT_TARGET", "BUBBLING_PHASE"
+      };
+      for (unsigned i = 0; i < sizeof(inherited) / sizeof(inherited[0]); i++)
+        if (property(ir, own, inherited[i]))
+          return decline(c);
+      Type id = make(c, PULSEC_TK_NOMINAL, "Event", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+      if (id) {
+        ir->event_fields[id] = own;
+        ir->deferred[id] = true;
+      }
+      return id;
+    }
     if (ir->kinds[part] != PULSEC_TK_RECORD || ir->polymorphic[part])
       return decline(c);
     for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
