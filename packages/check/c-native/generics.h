@@ -153,6 +153,7 @@ typedef struct {
   Pattern pattern;
   TypeExpr *expression;
   Token *name, *parameter, *head, *rest, *yes, *no;
+  Type head_bound, rest_bound;
   int readonly;
   bool recurse;
 } GenericAlias;
@@ -223,10 +224,27 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
     alias->pattern = HEAD_REST;
     alias->head = pattern->child->next;
     Token *comma = alias->head->next;
+    if (is(comma, "extends")) {
+      Token *bound = comma->next;
+      comma = type_delimiter(bound, NULL, ",");
+      alias->head_bound = annotation(c, bound, comma);
+      if (alias->head_bound < BOOLEAN || alias->head_bound > STR)
+        return NULL;
+    }
     if (!is(comma, ",") || !is(comma->next, "...") || !is(comma->next->next, "infer"))
       return NULL;
     alias->rest = comma->next->next->next;
-    if (alias->rest->kind != WORD || more(alias->rest->next, NULL) || is(alias->rest, param->text) ||
+    Token *tail = alias->rest->next;
+    if (is(tail, "extends")) {
+      Type bound = annotation(c, tail->next, NULL);
+      if (c->ir->kinds[bound] != PULSEC_TK_ARRAY)
+        return NULL;
+      alias->rest_bound = c->ir->a[bound];
+      if (alias->rest_bound < BOOLEAN || alias->rest_bound > STR)
+        return NULL;
+    } else if (more(tail, NULL))
+      return NULL;
+    if (alias->rest->kind != WORD || is(alias->rest, param->text) ||
         is(alias->rest, alias->head->text) || is(alias->rest, name->text))
       return NULL;
     question = pattern->next;
@@ -287,7 +305,22 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
         head = head == NEVER ? ir->elements[start + i] : pair(c, head, ir->elements[start + i], false);
     } else if (count) {
       head = ir->elements[start];
-      rest = make(c, PULSEC_TK_TUPLE, "tuple", start + 1, count - 1, count - 1);
+      /* Inferred bounds are tested against the entire slot. A union
+         inside a tuple is not itself a distributive conditional. */
+      for (unsigned i = 0; i < count; i++) {
+        Type bound = i ? alias->rest_bound : alias->head_bound;
+        Type value = ir->elements[start + i];
+        if (!bound)
+          continue;
+        if (value == ANY || value == PARAM || ir->kinds[value] == PULSEC_TK_NOMINAL)
+          return decline(c);
+        if (!assignable(ir, value, bound)) {
+          head = BAD;
+          break;
+        }
+      }
+      if (head)
+        rest = make(c, PULSEC_TK_TUPLE, "tuple", start + 1, count - 1, count - 1);
     }
   } else if (ir->kinds[input] == PULSEC_TK_ARRAY) {
     if (alias->pattern == ELEMENT && !(ir->flags[input] & PULSEC_FLAG_READONLY))

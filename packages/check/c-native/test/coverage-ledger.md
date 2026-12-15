@@ -350,3 +350,49 @@ Outstanding paths for the first five projects, relative to their fixture roots
 - preact (10) `src/dom.d.ts`, `src/index.d.ts`, `src/jsx.d.ts`, `test/ts/custom-elements.tsx`, `test/ts/dom-attributes.test-d.tsx`, `test/ts/jsx-namespace.test-d.tsx`, `test/ts/preact-global.test-d.tsx`, `test/ts/preact.tsx`, `test/ts/refs.tsx`, `test/ts/toggle-event.test-d.tsx`
 - immer (15) `src/core/current.ts`, `src/core/finalize.ts`, `src/core/immerClass.ts`, `src/core/proxy.ts`, `src/core/scope.ts`, `src/immer.ts`, `src/internal.ts`, `src/plugins/arrayMethods.ts`, `src/plugins/mapset.ts`, `src/plugins/patches.ts`, `src/types/types-external.ts`, `src/types/types-internal.ts`, `src/utils/common.ts`, `src/utils/errors.ts`, `src/utils/plugins.ts`
 - ts-pattern (18) `src/errors.ts`, `src/index.ts`, `src/internals/helpers.ts`, `src/is-matching.ts`, `src/match.ts`, `src/patterns.ts`, `src/types/BuildMany.ts`, `src/types/DeepExclude.ts`, `src/types/DistributeUnions.ts`, `src/types/ExtractPreciseValue.ts`, `src/types/FindSelected.ts`, `src/types/InvertPattern.ts`, `src/types/IsMatching.ts`, `src/types/KnownPattern.ts`, `src/types/Match.ts`, `src/types/Pattern.ts`, `src/types/PrimitivePattern.ts`, `src/types/helpers.ts`
+
+## Wave 7 lint projections
+
+Existing tests cover simple indexed fields, single interface bases, contextual callbacks and descriptor targets. Exercise repeated indexed access, generic method constraints, imported namespaces, inherited callback contracts, class fields and definite assignment. Pair plain results with thenables, shadowing and unknown members. Require clean and injected fixture comparisons for every completed project. Reuse the existing combinatorial and formal cases.
+
+### Wave 7 collection and callback results
+
+Cover forwarded generic callbacks, initialized indexed arrays, mixed array spreads, map entry iteration, optional cleanup and DOM unions. Exercise async callback and array element counterexamples. Keep dynamic methods on unresolved receivers unsupported. Verify tuple holes, shadowed imports and overload agreement.
+
+### Wave 7 declaration resolution
+
+Check a type-only star followed by named re-exports, an inherited void method versus an async method, and a generic array return inferred from the last argument. For overloaded reference factories require every signature to agree on the projected generic wrapper and nullable alternatives. Verify module augmentation through a key-constrained getter and a local imported alias. Keep computed or conflicting signatures unresolved.
+
+### Wave 7 check
+
+The existing tuple suite handles unconstrained variadic inference. Add head and rest constraints with positive and negative branches, unions and unsupported constraints. Use the verified subtype operation for each concrete constraint. Existing re-export tests cover single stars. Require disjoint direct declarations for multiple stars and reject duplicate names and uninspected transitive stars. Check derived Error constructors with public parameters, definite initialization across nested catch branches, invalid super arguments, shadowed builtins and later errors.
+
+### Wave 7 review
+
+Preserve the declared return when a callable object context supplies destructured parameters. Check augmented fields against the originating interface and compare wrong keys and conflicting extensions. Preserve promise effects through a type-only barrel, quoted fields, a later class declaration, generic identity imports, and an overloaded nullable wrapper. Require exact TS2322 text for a literal assigned to never.
+
+## Wave 7 verification log (2026-12-15)
+
+Release and ASan+UBSan passed the C core and all 492 CLI tests. Clang accepted the C11 sources with -Wall -Wextra -Werror. The release executable links only libSystem. This wave reused the existing formal and combinatorial artifacts.
+
+Both builds produced identical counts and comparisons on clean and injected inputs. All 1,828 lint files are independent. The 15 outstanding lint files above are resolved. Check covers 32 independent files with 1,877 unsupported. Every zero-unsupported row matched reference JSON bytes and exit status on both inputs. All injected probes were present. The other 13 check rows matched JSON but returned 2 on both inputs, so both fixture runs exited 1. Timings are rotating nine-run clean medians in milliseconds for C / Go+C / tsgo. Incomplete rows were excluded from timing.
+
+| Project | Lint independent/unsupported | Check independent/unsupported | Lint ms | Check ms |
+| --- | --- | --- | --- | --- |
+| defu | 3/0 | 1/2 | 2.306 / 10.786 / 15.205 | — |
+| ms | 1/0 | 1/0 | 2.419 / 11.273 / 15.545 | 2.444 / 11.701 / 25.200 |
+| cookie | 1/0 | 1/0 | 2.552 / 10.941 / 15.248 | 2.543 / 11.901 / 16.083 |
+| jose | 1/0 | 0/47 | 2.703 / 3.767 / 16.049 | — |
+| neverthrow | 5/0 | 1/4 | 3.243 / 12.648 / 16.858 | — |
+| immer | 18/0 | 4/14 | 3.540 / 12.991 / 17.326 | — |
+| radashi | 167/0 | 10/157 | 5.689 / 15.287 / 19.780 | — |
+| ts-pattern | 20/0 | 3/17 | 4.395 / 12.336 / 16.564 | — |
+| es-toolkit | 404/0 | 0/410 | 11.194 / 21.406 / 27.324 | — |
+| zod | 125/0 | 3/122 | 23.734 / 63.849 / 78.419 | — |
+| kysely | 280/0 | 2/303 | 19.367 / 22.907 / 29.584 | — |
+| hono | 157/0 | 0/157 | 18.328 / 54.771 / 79.298 | — |
+| valibot | 577/0 | 0/577 | 24.919 / 34.503 / 47.864 | — |
+| preact | 7/0 | 0/10 | 6.481 / 12.905 / 32.896 | — |
+| trpc | 62/0 | 6/57 | 6.396 / 19.100 / 23.837 | — |
+
+Check gained one independent file each in immer, ts-pattern and kysely. Remove `src/internal.ts` and `src/errors.ts` from the Wave 6 outstanding lists for immer and ts-pattern respectively. The defu merge still requires recursive mapped types, dependent keys and callable generics. The neverthrow overloads, preact JSX settings and jose compiler options remain unresolved.

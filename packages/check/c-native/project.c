@@ -427,6 +427,21 @@ static Module **path_slot(Project *p, const char *real) {
   return &p->by_path[hash % 512];
 }
 
+/* Resolve a relative augmentation against the frozen project graph. */
+Module *augmentation_target(const Project *p, Arena *scratch, const Module *from, const char *quoted) {
+  size_t n = strlen(quoted);
+  if (n < 3 || quoted[1] != '.' || strchr(quoted, '\\'))
+    return NULL;
+  const char *spec = format(scratch, "%.*s", (int)n - 2, quoted + 1);
+  const char *path = locate(scratch, parent(scratch, from->path), spec, false);
+  char canonical[PATH_MAX];
+  if (path && realpath(path, canonical))
+    for (size_t i = 0; i < p->count; i++)
+      if (eq(p->files[i]->path, canonical))
+        return p->files[i];
+  return NULL;
+}
+
 static Module *add_canonical(Project *p, const char *real, bool root) {
   Module **slot = path_slot(p, real);
   for (Module *file = *slot; file; file = file->hash_next)

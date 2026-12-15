@@ -79,6 +79,7 @@ typedef struct {
 } Project;
 
 bool load_project(Project *, const char *);
+Module *augmentation_target(const Project *, Arena *, const Module *, const char *);
 void parse(Module *, bool lint);
 void check_module(const Project *, Module *, Arena *);
 typedef enum { DISCOVER, PARSE, CHECK } Phase;

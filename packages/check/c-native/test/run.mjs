@@ -762,7 +762,8 @@ test('tuple head and rest inference', t => {
   const alias = 'type Head<T> = T extends [infer H, ...infer R] ? H : never; type Tail<T> = T extends [infer H, ...infer R] ? R : never; '
   project(t, alias + 'const x: Head<Tail<[number, string]>> = "ok";')('check', 0)
   project(t, alias + 'const x: Head<[number, string]> = "wrong";')('check', 1)
-  project(t, alias + 'const x: Head<[]> = 1;')('check', 2)
+  const {reports} = project(t, alias + 'const x: Head<[]> = 1;')('check', 1, '--json')
+  assert.equal(reports[0].message, "Type '1' is not assignable to type 'never'.")
 })
 test('mapped records preserve fields and readonly modifiers', t => {
   const alias = 'type Mutable<T> = { -readonly [K in keyof T]: T[K] }; '
@@ -2136,4 +2137,124 @@ test('registry symbols keep distinct declaration identities in type queries', t 
   const literal = 'export const name = "key"; export type Name = typeof name; const s: Name = "key";'
   project(t, literal)('check', 0)
   project(t, literal.replace('Name = "key"', 'Name = "other"'))('check', 2)
+})
+
+for (const [result, status] of [['void', 0], ['Promise<void>', 1], ['Missing', 2]]) {
+  test('indexed callback and class field ' + result, t => {
+    const source = `
+      interface Context { report(): ${result} }
+      type Effect<T> = { run: (value: T, ctx: Context) => void };
+      class Base {
+        apply(fn: Effect<string>["run"]): void {}
+        test() { this.apply((arg, ctx) => { const emit = () => ctx.report(); emit(); }); }
+      }
+      class Actions { fire = () => { ${status === 1 ? 'return Promise.resolve(1);' : ''} }; }
+      const actions = new Actions();
+      actions.fire();
+    `
+    const {reports} = project(t, source)('lint', status, '--json')
+    if (status !== 2) assert.equal(reports.length, status * 2)
+  })
+}
+test('definite assignment preserves array elements', t => {
+  const {reports} = project(t, 'let xs!: Promise<void>[]; xs.push(Promise.resolve()); xs.pop();')('lint', 1, '--json')
+  assert.equal(reports.length, 1)
+})
+test('callback inference and mixed spreads preserve promises', t => {
+  const {reports} = project(t, `
+    const run = <T>(flag: boolean, fn: () => T): T => fn();
+    run(true, () => Promise.resolve(1));
+    const xs = [Promise.resolve(2)];
+    const ys = [...xs, 1]; ys;
+    const groups: Record<string, Promise<number>[]> = {};
+    (groups["k"] ||= []).push(Promise.resolve(3));
+    (groups["k"] ||= []).pop();
+  `)('lint', 1, '--json')
+  assert.equal(reports.length, 3)
+})
+test('generic arrays infer a promise element through a context', t => {
+  const {reports} = project(t, `
+    interface Box<T> { values: T[] }
+    const read = <T>(box: Box<T>): T[] => box.values;
+    declare const box: Box<Promise<void>>;
+    read(box).pop();
+  `)('lint', 1, '--json')
+  assert.equal(reports.length, 1)
+})
+test('inherited class expression methods retain their effect', t => {
+  const {reports} = project(t, `
+    class Parent<T> { async work(x:T) {} }
+    const Local = class<T> extends Parent<T> { other() {} };
+    const instance = new Local<string>();
+    instance.work("ok");
+  `)('lint', 1, '--json')
+  assert.equal(reports.length, 1)
+})
+
+test('tuple inference checks head and rest bounds before selecting a branch', t => {
+  const types = `
+    type First<T> = T extends [infer H extends string, ...infer R] ? H : never;
+    type All<T> = T extends [infer H, ...infer R extends number[]] ? H : never;
+  `
+  project(t, types + 'const a: First<[number] | [string]> = "ok"; const b: All<[string, number]> = "ok";')('check', 0)
+  project(t, types + 'const wrong: First<[number]> = 1;')('check', 1)
+  project(t, types + 'const wrong: All<[string, boolean]> = "no";')('check', 1)
+  project(t, types.replace('extends string', 'extends Missing'))('check', 2)
+})
+test('multiple direct star exports require distinct names', t => {
+  const src = 'export * from "./one"; export * from "./two";'
+  const files = {'src/one.ts': 'export const x = 1;', 'src/two.ts': 'export type Y = number;'}
+  project(t, src, files)('check', 0)
+  project(t, src + 'const bad: number = "x";', files)('check', 1)
+  project(t, src, {...files, 'src/two.ts': 'export const x = 2;'})('check', 2)
+  project(t, src, {...files, 'src/two.ts': 'export * from "./one";'})('check', 2)
+})
+test('error parameter property and nested catch assignment', t => {
+  const src = 'export class Problem extends Error { constructor(public input: unknown) { let text; try { text = JSON.stringify(input); } catch (e) { try { text = String(input); } catch (e) { text = "fallback"; } } super(`problem ${text}`); } }'
+  project(t, src)('check', 0)
+  project(t, src + ' const bad: string = 1;')('check', 1)
+  project(t, src.replace('text = "fallback";', ''))('check', 2)
+  project(t, src.replace('super(`problem ${text}`)', 'super(1)'))('check', 2)
+  project(t, 'const String = () => 1; ' + src)('check', 2)
+})
+test('callable object context never replaces the declared result', t => {
+  const src = `import type { Component } from "./api";
+    const view: Component<{ fire: () => Promise<void> }> = async ({fire}) => { fire(); };
+    view({fire: async () => {}});
+  `
+  const files = {
+    'src/api.ts': 'export type * from "./types";',
+    'src/types.ts': 'export type { Component } from "./lib";',
+    'src/lib.ts': 'export type Component<P> = { (props: P): Promise<void> };'
+  }
+  const {reports} = project(t, src, files)('lint', 1, '--json')
+  assert.deepEqual(reports.map(r => r.line), [2, 3])
+})
+test('indexed getter follows a unique augmentation and rejects conflicts', t => {
+  const src = 'import type {Read} from "./lib"; declare const read: Read; read("job").run();'
+  const files = {
+    'src/lib.ts': 'export interface Registry {} export interface Read { <K extends keyof Registry>(key: K): Registry[K] }',
+    'src/extra.ts': 'import type {Jobs} from "./jobs"; declare module "./lib" { interface Registry extends Jobs {} }',
+    'src/jobs.ts': 'export type Jobs = { job: { run(): Promise<void> } };'
+  }
+  project(t, src, files)('lint', 1, '--json')
+  project(t, src.replace('job', 'missing'), files)('lint', 2)
+  project(t, src, {...files, 'src/extra2.ts': files['src/extra.ts']})('lint', 2)
+})
+test('nullable generic wrappers keep async callbacks', t => {
+  const src = `
+    type Ref<T> = { current: T }
+    function wrap<T>(x: T): Ref<T>
+    function wrap<T>(x: T | null): Ref<T | null>
+    function wrap<T>(x: T | null): Ref<T | null> { return { current: x } }
+    const ref = wrap<() => Promise<void>>(null);
+    ref.current?.();
+  `
+  project(t, src)('lint', 1, '--json')
+  project(t, src.replace('Ref<T>\n', 'Other<T>\n'))('lint', 2)
+})
+test('quoted names and multiple bases cannot hide a thenable', t => {
+  const src = 'interface A { "label": string } interface B { id: number } interface C extends A, B {} declare const value: C; value;'
+  project(t, src)('lint', 0)
+  project(t, src.replace('"label": string', '"then"(cb: () => void): void'))('lint', 2)
 })

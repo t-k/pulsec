@@ -68,8 +68,22 @@ static bool unique_symbol(Module *owner, Token *key) {
   return false;
 }
 
-/* Closed interfaces have a fixed set of named members. A single
-   interface base can contribute then, even through several imports. */
+static Token *namespace_interface(Module *owner, Token *ns, Token *name) {
+  Token *found = NULL;
+  for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "namespace") || !is(t->next, ns->text) || !is(t->next->next, "{"))
+      continue;
+    for (Token *m = t->next->next->child; more(m, NULL); m = m->next)
+      if (is(m, "export") && is(m->next, "interface") && is(m->next->next, name->text)) {
+        if (found)
+          return NULL;
+        found = m->next;
+      }
+  }
+  return found;
+}
+
+/* Every base must have a closed set of named members. */
 static bool plain_interface(Module *owner, Token *decl, unsigned depth) {
   if (depth >= 16 || !is(decl, "interface"))
     return false;
@@ -79,11 +93,17 @@ static bool plain_interface(Module *owner, Token *decl, unsigned depth) {
   for (TokenRef *r = owner->types[type_bucket(decl->next->text)]; r; r = r->next)
     if (r->token != decl && is(r->token->next, decl->next->text))
       return false;
-  for (Token *m = body->child; more(m, NULL); m = m->next) {
-    if (is(m, "then") || m->kind == STRING)
+  for (Token *prev = NULL, *m = body->child; more(m, NULL); prev = m, m = m->next) {
+    if (is(m, "then") || (m->kind == STRING && (is(m, "\"then\"") || is(m, "'then'") || strchr(m->text, '\\'))))
       return false;
     if (is(m, "[") && more(m->child, NULL)) {
       Token *key = m->child;
+      if (is(prev, "<") && is(m->next, ">"))
+        continue;
+      if (prev && (prev->kind == WORD || is(prev, "[")) && prev->line == m->line &&
+          key->kind == STRING && !more(key->next, NULL) && !is(m->next, ":") && !is(m->next, "(") &&
+          !is(m->next, "?") && !is(m->next, "<"))
+        continue;
       if (!unique_symbol(owner, key) && !(key->kind == WORD && is(key->next, ":") && is(key->next->next, "string") &&
             !more(key->next->next->next, NULL) && is(m->next, ":")))
         return false;
@@ -92,19 +112,33 @@ static bool plain_interface(Module *owner, Token *decl, unsigned depth) {
   Token *base = type_delimiter(decl->next, body, "extends");
   if (base == body)
     return true;
-  Token *name = base->next, *tail = name->next;
-  if (is(tail, "<"))
-    tail = type_delimiter(tail->next, body, ">")->next;
-  if (name->kind != WORD || tail != body)
-    return false;
-  Module *parent = type_owner(owner, name);
-  if (parent)
-    return plain_interface(parent, type_declaration(parent, name), depth + 1);
-  if (!is(name, "Error") || name->next != body)
-    return false;
-  for (TokenRef *r = owner->imports; r; r = r->next)
-    if (mentions(r->token, statement_end(r->token, NULL), name))
+  while (more(base, body)) {
+    Token *name = base->next, *tail = name->next;
+    Module *parent = type_owner(owner, name);
+    Token *ancestor = parent ? type_declaration(parent, name) : NULL;
+    if (is(tail, ".")) {
+      Token *member = tail->next;
+      Module *ns = namespace_module(owner, name, true);
+      parent = ns ? star_source(ns, member) : parent;
+      ancestor = parent ? (ns ? type_declaration(parent, member) : namespace_interface(parent, name, member)) : NULL;
+      tail = member->next;
+    }
+    if (is(tail, "<"))
+      tail = type_delimiter(tail->next, body, ">")->next;
+    if (name->kind != WORD || (tail != body && !is(tail, ",")))
       return false;
+    if (parent) {
+      if (!plain_interface(parent, ancestor, depth + 1))
+        return false;
+    } else {
+      if (!is(name, "Error") || name->next != body)
+        return false;
+      for (TokenRef *r = owner->imports; r; r = r->next)
+        if (mentions(r->token, statement_end(r->token, NULL), name))
+          return false;
+    }
+    base = tail;
+  }
   return true;
 }
 
@@ -176,6 +210,10 @@ static bool imported_symbol_key(Module *owner, Token *key) {
       continue;
     Token *assign = t->next->next->next, *ctor = assign->next;
     Context scope = {.block = source->tokens};
+    if (is(assign, ":") && is(assign->next, "unique") && is(assign->next->next, "symbol") &&
+        is(assign->next->next->next, "=") && is(assign->next->next->next->next, "Symbol") &&
+        !lexical_declaration(&scope, assign->next->next->next->next))
+      return true;
     return is(assign, "=") && is(ctor, "Symbol") && is(ctor->next, "(") &&
            ctor->next->next == statement_end(t, NULL) && !lexical_declaration(&scope, ctor);
   }
@@ -228,7 +266,7 @@ static Type projection(Context *c, Module *owner, Token *decl) {
     Projection *p = NEW(c->scratch, Projection);
     *p = (Projection){owner, decl, c->env};
     c->ir->projections[id] = p;
-    if (plain_interface(owner, decl, 0) || (is(decl, "class") && class_body(owner, decl->next)) ||
+    if (plain_interface(owner, decl, 0) || (is(decl, "class") && decl->next->kind == WORD && class_body(owner, decl->next)) ||
         (is(decl, "{") && (plain_fields(owner, decl) || recursive_data(owner, decl))))
       c->ir->promise_flags[id] = COMPUTED;
     else if (promise_interface(owner, decl))
@@ -326,7 +364,10 @@ static Type resolve_type_in(Context *c, Module *owner, Token *name, Token *args,
   Expansion expansion = {decl, c->expanding};
   if (is(decl, "type")) {
     for (Expansion *e = c->expanding; e; e = e->parent)
-      if (e->decl == decl)
+      if (e->decl == decl && is(decl->next->next, "=") && is(decl->next->next->next, "{") &&
+          decl->next->next->next->next == statement_end(decl, NULL))
+        return projection(c, owner, decl->next->next->next);
+      else if (e->decl == decl)
         return make(c, PULSEC_TK_NOMINAL, "recursive", OPAQUE, PULSEC_INVALID_ID, 0);
   }
   Context local = *c;
@@ -422,7 +463,72 @@ static Type resolve_type_in(Context *c, Module *owner, Token *name, Token *args,
 }
 
 static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
-  return resolve_type_in(c, type_owner(c->origin, name), name, args, end);
+  Module *owner = type_owner(c->origin, name);
+  if (!owner) {
+    for (TokenRef *r = c->origin->imports; r; r = r->next) {
+      Token *list = is(r->token->next, "type") ? r->token->next->next : r->token->next;
+      if (!is(list, "{") || !is(list->next, "from") || !more(find(list->child, NULL, name->text), NULL))
+        continue;
+      Token *path = list->next->next;
+      for (Edge *e = c->origin->edges; e; e = e->next)
+        if (!e->reexport && e->target && !e->target->syntax_error && strlen(path->text) == strlen(e->spec) + 2 &&
+            !strncmp(path->text + 1, e->spec, strlen(e->spec)) && !type_declaration(e->target, name))
+          owner = e->target;
+    }
+  }
+  if (owner && !type_declaration(owner, name)) {
+    Module *star = NULL;
+    for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+      if (!is(t, "export") || !is(t->next, "type") || !is(t->next->next, "*") || !is(t->next->next->next, "from"))
+        continue;
+      Token *path = t->next->next->next->next;
+      for (Edge *e = owner->edges; e; e = e->next)
+        if (e->target && strlen(path->text) == strlen(e->spec) + 2 && !strncmp(path->text + 1, e->spec, strlen(e->spec))) {
+          if (star)
+            return BAD;
+          star = e->target;
+        }
+    }
+    if (star && !owner->stars)
+      owner = star;
+    if (type_declaration(owner, name))
+      return resolve_type_in(c, owner, name, args, end);
+    for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
+      if (!is(t, "export"))
+        continue;
+      Token *list = is(t->next, "type") ? t->next->next : t->next;
+      if (!is(list, "{"))
+        continue;
+      for (Token *n = list->child; more(n, NULL); n = find(n, NULL, ",")->next) {
+        Token *local = is(n->next, "as") ? n->next->next : n;
+        if (!is(local, name->text))
+          continue;
+        if (!is(list->next, "from"))
+          return resolve_type_in(c, owner, n, args, end);
+        Token *path = list->next->next;
+        for (Edge *e = owner->edges; e; e = e->next)
+          if (e->reexport && e->target && strlen(path->text) == strlen(e->spec) + 2 &&
+              !strncmp(path->text + 1, e->spec, strlen(e->spec)))
+            return resolve_type_in(c, star_source(e->target, n), n, args, end);
+      }
+    }
+  }
+  if (!owner || !type_declaration(owner, name)) {
+    for (TokenRef *r = c->origin->imports; r; r = r->next) {
+      Token *list = is(r->token->next, "type") ? r->token->next->next : r->token->next;
+      if (!is(list, "{") || !is(list->next, "from"))
+        continue;
+      for (Token *n = list->child; more(n, NULL); n = find(n, NULL, ",")->next)
+        if (is(n->next, "as") && is(n->next->next, name->text)) {
+          Token *path = list->next->next;
+          for (Edge *e = c->origin->edges; e; e = e->next)
+            if (!e->reexport && e->target && strlen(path->text) == strlen(e->spec) + 2 &&
+                !strncmp(path->text + 1, e->spec, strlen(e->spec)))
+              return resolve_type_in(c, star_source(e->target, n), n, args, end);
+        }
+    }
+  }
+  return resolve_type_in(c, owner, name, args, end);
 }
 
 static Token *field_end(Token *type) {
@@ -516,7 +622,7 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
     Type a = ir->elements[ir->a[receiver]], b = ir->elements[ir->a[receiver] + 1];
     Type left = projected_member(c, a, key, depth + 1);
     Type right = projected_member(c, b, key, depth + 1);
-    if (ir->kinds[receiver] == PULSEC_TK_INTERSECTION || a == UNDEFINED || b == UNDEFINED || a == NULL_TYPE || b == NULL_TYPE)
+    if (ir->kinds[receiver] == PULSEC_TK_INTERSECTION || a == VOID || b == VOID || a == UNDEFINED || b == UNDEFINED || a == NULL_TYPE || b == NULL_TYPE)
       return left ? left : right;
     if (left == right)
       return left;
@@ -552,7 +658,7 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
   local.env = p->env;
   local.origin = p->owner;
   Token *decl = p->decl;
-  Token *body = is(decl, "{") ? decl : type_delimiter(decl->next->next, NULL, "{");
+  Token *body = is(decl, "{") ? decl : type_delimiter(decl->next, NULL, "{");
   if (!is(body, "{"))
     return BAD;
   if (is(decl, "namespace")) {
@@ -564,6 +670,16 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
       Token *member = async ? t->next->next : t->next;
       if (!is(member->next, key->text))
         continue;
+      if (!fn && is(member, "const") && is(member->next->next, "=") && is(member->next->next->next, "(")) {
+        Token *params = member->next->next->next;
+        Token *arrow = type_delimiter(params->next, statement_end(member, NULL), "=>");
+        if (!is(arrow, "=>"))
+          return BAD;
+        fn = expression(&local, params, statement_end(member, NULL));
+        if (!fn)
+          return BAD;
+        continue;
+      }
       if (fn || !is(member, "function"))
         return BAD;
       fn = lint_signature(&local, member->next->next, async);
@@ -582,7 +698,8 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
         }
       }
     }
-    if (!is(t, key->text))
+    if (!is(t, key->text) && !(t->kind == STRING && strlen(t->text) == strlen(key->text) + 2 &&
+        !strncmp(t->text + 1, key->text, strlen(key->text))))
       continue;
     if (is(prev, ".") || is(prev, "?."))
       continue;
@@ -591,12 +708,12 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
         continue;
       if (p->owner != c->origin) {
         Binding *symbol = lookup(c, key->child->text, false);
-        if (!symbol || symbol->type != SYMBOL_TYPE || symbol->module != p->owner ||
+        if (!symbol || symbol->type != SYMBOL_TYPE || (symbol->module != p->owner && symbol->module != direct_value_source(p->owner, key->child)) ||
             !is(symbol->declaration, key->child->text))
           continue;
       }
     }
-    Token *type = is(t->next, "?") ? t->next->next : t->next;
+    Token *type = is(t->next, "?") || is(t->next, "!") ? t->next->next : t->next;
     if (is(type, "(") || is(type, "<")) {
       Token *params = is(type, "<") ? type_delimiter(type->next, NULL, ">")->next : type;
       if (is(params, "(") && is(params->next, ":")) {
@@ -608,7 +725,13 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
           return result;
         Type args[32];
         unsigned count = 0, optional = 0;
-        if (c->contextual_member == key && !is(type, "<") && !parameters(&local, params, args, &count, &optional))
+        if (c->contextual_member == key && is(type, "<") && is(type->next->next, "extends")) {
+          Token *param = type->next, *bound = param->next->next;
+          Token *close = type_delimiter(bound, params, ">");
+          if (close->next == params && type_delimiter(bound, close, ",") == close)
+            bind(&local, param, annotation(&local, bound, close), true, false);
+        }
+        if (c->contextual_member == key && !parameters(&local, params, args, &count, &optional))
           return BAD;
         Type fn = callable(c, result, args, count);
         if (fn && c->contextual_member == key && is(params->child, "...") && is(decl, "interface")) {
@@ -621,6 +744,15 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
         return fn;
       }
       return lint_signature(&local, type, is(prev, "async"));
+    }
+    if (is(type, "=") && is(decl, "class") && is(type->next, "(") && is(type->next->next, "=>") &&
+        is(type->next->next->next, "{")) {
+      Token *block = type->next->next->next;
+      if (bare_returns(block->child))
+        return callable(c, VOID, NULL, 0);
+      if (is(block->child, "return") && is(block->child->next, "Promise") &&
+          !lexical_declaration(&local, block->child->next) && is(statement_end(block->child, NULL), ";") && !more(statement_end(block->child, NULL)->next, NULL))
+        return expression(&local, type->next, block->next);
     }
     if (is(type, "=") && is(decl, "class") && is(type->next, "(") && is(type->next->next, ":")) {
       Token *result = type->next->next->next;
@@ -728,7 +860,8 @@ static Type namespace_constructor(Context *c, Projection *ns, Token *key) {
    supplies T only for a direct, invariant Factory<T> return in the same
    module. Explicit type arguments take precedence. */
 static Type argument_context(Context *c, Token *start, Token *args, Token *actual, Type result) {
-  if (!is(actual, "(") || (!is(actual->next, "=>") && !is(actual->next, ":")) || start->kind != WORD)
+  if ((!is(actual, "{") && (!is(actual, "(") || (!is(actual->next, "=>") && !is(actual->next, ":")))) ||
+      start->kind != WORD)
     return BAD;
   Token *name = start, *decl = NULL;
   Module *owner = NULL;
@@ -803,8 +936,62 @@ static Type argument_context(Context *c, Token *start, Token *args, Token *actua
       Binding *arg = lookup(&target, p->decl->next->next->next->text, true);
       inferred = arg ? arg->type : BAD;
     }
-    if (inferred)
+    if (inferred) {
       bind(&local, generic, inferred, true, false);
+      Token *second = type_delimiter(generic, params, ",");
+      if (is(second, ",") && is(second->next->next, "=") && types == args && p) {
+        Context target = local;
+        target.env = p->env;
+        Token *params_start = p->decl->next->next;
+        Token *other = type_delimiter(params_start->next, NULL, ",")->next;
+        Binding *slot = lookup(&target, other->text, true);
+        if (slot && is(ret->next->next->next, ",") && is(ret->next->next->next->next, second->next->text))
+          bind(&local, second->next, slot->type, true, false);
+      }
+    }
+  }
+  if (is(actual, "{")) {
+    Token *map = colon->next;
+    if (!generic || !is(map->next, "<") || !is(map->next->next, generic->text) ||
+        !is(map->next->next->next, ">") || map->next->next->next->next != type_delimiter(map, NULL, ","))
+      return BAD;
+    Module *source = type_owner(owner, map);
+    Token *alias = source ? type_declaration(source, map) : NULL;
+    if (!is(alias, "type") || !is(alias->next->next, "<"))
+      return BAD;
+    Token *param = alias->next->next->next, *body = param->next->next->next;
+    if (!is(param->next, ">") || !is(param->next->next, "=") || !is(body, "{") ||
+        !is(body->child, "[") || !is(body->child->next, "?") || !is(body->child->next->next, ":"))
+      return BAD;
+    Token *key = body->child->child, *marker = body->next->next;
+    if (!is(key->next, "in") || !is(key->next->next, "keyof") || !is(key->next->next->next, param->text) ||
+        more(key->next->next->next->next, NULL) || !is(body->next, "&") || !is(marker, "ThisType") ||
+        type_owner(source, marker) || !is(marker->next, "<") || !is(marker->next->next, param->text) ||
+        !is(marker->next->next->next, ">") || marker->next->next->next->next != statement_end(alias, NULL))
+      return BAD;
+    Token *value = body->child->next->next->next;
+    if (!is(value, "(") || !is(value->child, param->text) || !is(value->child->next, "[") ||
+        !is(value->child->next->child, key->text) || more(value->child->next->child->next, NULL) ||
+        !is(value->child->next->next, "extends") || !is(value->next, "|") || !is(value->next->next, "undefined") ||
+        !is(value->next->next->next, ";") || more(value->next->next->next->next, NULL))
+      return BAD;
+    /* Only accept a mapped signature that preserves the original
+       argument tuple, result and non-callable alternative. */
+    Token *args = value->child->next->next->next, *result = args->next->next;
+    if (!is(args, "(") || !is(args->child, "...") || !is(args->child->next->next, ":") ||
+        !is(args->child->next->next->next, "infer") || !is(args->next, "=>") || !is(result, "infer") ||
+        !is(result->next->next, "?"))
+      return BAD;
+    Token *copy = result->next->next->next, *fallback = copy->next->next->next->next;
+    if (!is(copy, "(") || !is(copy->child, "...") || !is(copy->child->next->next, ":") ||
+        !is(copy->child->next->next->next, args->child->next->next->next->next->text) ||
+        more(copy->child->next->next->next->next, NULL) || !is(copy->next, "=>") ||
+        !is(copy->next->next, result->next->text) || !is(copy->next->next->next, ":") ||
+        !is(fallback, param->text) || !is(fallback->next, "[") || !is(fallback->next->child, key->text) ||
+        more(fallback->next->child->next, NULL) || more(fallback->next->next, NULL))
+      return BAD;
+    Binding *target = lookup(&local, generic->text, true);
+    return target ? target->type : BAD;
   }
   return annotation(&local, colon->next, type_delimiter(colon->next, NULL, ","));
 }
@@ -840,6 +1027,55 @@ static Type rest_callback(Context *c, Type receiver, Token *key) {
     return BAD;
   Token *end = field_end(body->child->next->next);
   return !more(end, NULL) || ((is(end, ";") || is(end, ",")) && !more(end->next, NULL)) ? fn : BAD;
+}
+
+/* A static factory returning its own class may inherit overloaded
+   methods. Use only identical callback inputs across every signature. */
+static Type inherited_callback(Context *c, Token *base, Token *key) {
+  if (lookup(c, base->text, false) || !is(base->next, ".") || !is(base->next->next->next, "(") ||
+      !is(base->next->next->next->next, ".") || base->next->next->next->next->next != key)
+    return BAD;
+  Token *decl = type_declaration(c->origin, base);
+  if (!is(decl, "class") || !is(decl->next->next, "extends"))
+    return BAD;
+  Token *parent = decl->next->next->next, *body = type_delimiter(parent, NULL, "{");
+  if (!is(body, "{") || more(find(body->child, NULL, key->text), NULL))
+    return BAD;
+  Token *factory = find(body->child, NULL, base->next->next->text);
+  if (!is(factory->next, "=") || !is(factory->next->next, "(") || !is(factory->next->next->next, ":") ||
+      !is(factory->next->next->next->next, base->text) || !is(factory->next->next->next->next->next, "=>"))
+    return BAD;
+  Token *ancestor = type_declaration(c->origin, parent);
+  if (!is(ancestor, "class"))
+    return BAD;
+  Token *members = type_delimiter(ancestor->next, NULL, "{");
+  Token *common = NULL;
+  if (!is(members, "{"))
+    return BAD;
+  for (Token *m = members->child; more(m, NULL); m = m->next) {
+    if (!is(m, key->text))
+      continue;
+    Token *params = is(m->next, "<") ? type_delimiter(m->next->next, NULL, ">")->next : m->next;
+    if (!is(params, "(") || !is(params->child->next, ":"))
+      return BAD;
+    Token *fn = params->child->next->next;
+    if (!is(fn, "(") || !is(fn->next, "=>"))
+      return BAD;
+    if (common) {
+      Token *a = common->child, *b = fn->child;
+      for (; more(a, NULL) && more(b, NULL); a = a->next, b = b->next)
+        if (a->child || b->child || !is(a, b->text))
+          return BAD;
+      if (more(a, NULL) || more(b, NULL))
+        return BAD;
+    }
+    common = fn;
+  }
+  if (!common)
+    return BAD;
+  Context local = *c;
+  local.env = local.scope = NULL;
+  return annotation(&local, common, NULL);
 }
 
 /* Bind the first callback of a uniquely declared method, using the
@@ -1131,7 +1367,12 @@ static Type tuple_slot(Context *c, Type type, unsigned index, unsigned depth) {
   IR *ir = c->ir;
   if (depth > 24 || ++ir->visits > ir->visit_limit)
     return BAD;
+  if (type == ANY)
+    return ANY;
   if (ir->kinds[type] == PULSEC_TK_UNION) {
+    Type x = ir->elements[ir->a[type]], y = ir->elements[ir->a[type] + 1];
+    if (x == UNDEFINED || y == UNDEFINED)
+      return tuple_slot(c, x == UNDEFINED ? y : x, index, depth + 1);
     Type a = tuple_slot(c, ir->elements[ir->a[type]], index, depth + 1);
     Type b = tuple_slot(c, ir->elements[ir->a[type] + 1], index, depth + 1);
     return pair(c, a, b, false);
@@ -1344,4 +1585,123 @@ static Type string_index(Context *c, Projection *p) {
   local.env = p->env;
   local.origin = p->owner;
   return annotation(&local, start, stop);
+}
+
+/* Select a null argument only when every overload wraps its input
+   unchanged in the same generic record. */
+static Type nullable_overload(Context *c, Token *name, Token *arg, Token *close) {
+  Token *wrapper = NULL;
+  Type selected = BAD;
+  for (Token *t = c->origin->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "function") || !is(t->next, name->text))
+      continue;
+    Token *generic = t->next->next, *list = generic->next->next->next;
+    if (!is(generic, "<") || !is(generic->next->next, ">") || !is(list, "(") || !is(list->next, ":"))
+      return BAD;
+    Token *param = generic->next, *ret = list->next->next;
+    Token *input = list->child->next;
+    if (is(input, "?"))
+      input = input->next;
+    if (!is(input, ":") || !is(input->next, param->text) || !is(ret->next, "<") ||
+        !is(ret->next->next, param->text) || (wrapper && !is(ret, wrapper->text)))
+      return BAD;
+    wrapper = ret;
+    if (is(signature_end(list->next, NULL), "{"))
+      continue;
+    Token *a = input->next->next, *b = ret->next->next->next;
+    if (is(a, "|") && is(b, "|") && (is(a->next, "null") || is(a->next, "undefined")) && is(b->next, a->next->text)) {
+      if (is(a->next, "null")) {
+        Context local = *c;
+        Type value = annotation(c, arg, close);
+        if (!value || selected)
+          return BAD;
+        local.env = local.scope = NULL;
+        bind(&local, param, value, true, false);
+        selected = annotation(&local, ret, b->next->next->next);
+      }
+      a = a->next->next;
+      b = b->next->next;
+    }
+    if (more(a, NULL) || !is(b, ">") || b->next != signature_end(list->next, NULL))
+      return BAD;
+  }
+  return selected;
+}
+
+/* Resolve the literal key of a <K extends keyof Table>(k: K): Table[K]
+   signature through a module augmentation of an empty exported interface. */
+static Type augmented_result(Context *c, Projection *sig, Token *args) {
+  if (!sig || !is(sig->decl, "interface") || args->child->kind != STRING || more(args->child->next, NULL))
+    return BAD;
+  Token *body = type_delimiter(sig->decl->next, NULL, "{");
+  if (!is(body, "{"))
+    return BAD;
+  Token *table = NULL;
+  for (Token *t = body->child; more(t, NULL); t = t->next) {
+    if (!is(t, "<") || !is(t->next->next, "extends") || !is(t->next->next->next, "keyof"))
+      continue;
+    Token *base = t->next->next->next->next, *params = base->next->next;
+    if (!is(base->next, ">") || !is(params, "(") || !is(params->child->next, ":") ||
+        !is(params->child->next->next, t->next->text) || more(params->child->next->next->next, NULL) ||
+        !is(params->next, ":") || !is(params->next->next, base->text))
+      continue;
+    Token *index = params->next->next->next;
+    if (table || !is(index, "[") || !is(index->child, t->next->text) || more(index->child->next, NULL) ||
+        more(index->next, NULL))
+      return BAD;
+    table = base;
+  }
+  if (!table)
+    return BAD;
+  Token *decl = type_declaration(sig->owner, table);
+  if (!is(decl, "interface") || !is(decl->next->next, "{") || more(decl->next->next->child, NULL))
+    return BAD;
+  Type literal = literal_type(c, args->child, NULL);
+  if (!literal)
+    return BAD;
+  Token field = {.text = c->ir->names[literal], .kind = WORD};
+  Type result = BAD;
+  for (size_t i = 0; i < c->project->count; i++) {
+    Module *m = c->project->files[i];
+    if (!m->tokens || m->syntax_error || !strstr(m->source, table->text))
+      continue;
+    for (Token *t = m->tokens; more(t, NULL); t = t->next) {
+      if (!is(t, "module") || t->next->kind != STRING || !is(t->next->next, "{"))
+        continue;
+      Token *part = t->next->next->child;
+      if (!is(part, "interface") || !is(part->next, table->text) || !is(part->next->next, "extends"))
+        continue;
+      Token *base = part->next->next->next;
+      Module *owner = type_owner(m, base);
+      Token *alias = owner ? type_declaration(owner, base) : NULL;
+      if (!is(alias, "type") || !is(alias->next->next, "=") || !is(alias->next->next->next, "{") ||
+          !more(find(alias->next->next->next->child, NULL, field.text), NULL))
+        continue;
+      Module *target = augmentation_target(c->project, c->scratch, m, t->next->text);
+      if (!target)
+        return BAD;
+      if (target != sig->owner) {
+        bool linked = false;
+        for (Token *e = target->tokens; more(e, NULL); e = e->next) {
+          if (!is(e, "export") || !is(e->next, "type") || !is(e->next->next, "{"))
+            continue;
+          Token *list = e->next->next;
+          if (is(list->next, "from") && more(find(list->child, NULL, table->text), NULL) &&
+              augmentation_target(c->project, c->scratch, target, list->next->next->text) == sig->owner)
+            linked = true;
+        }
+        if (!linked)
+          continue;
+      }
+      if (result || !is(base->next, "{") || more(base->next->child, NULL))
+        return BAD;
+      Context local = *c;
+      local.env = local.scope = NULL;
+      local.origin = owner;
+      result = projected_member(&local, projection(&local, owner, alias->next->next->next), &field, 0);
+      if (!result)
+        return BAD;
+    }
+  }
+  return result;
 }

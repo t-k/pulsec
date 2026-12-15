@@ -35,7 +35,8 @@ static Token *class_body(Module *module, Token *name) {
         continue;
       if (is(p, "[") && is(prev, "<") && before && before->kind == WORD && is(p->next, ">"))
         continue;
-      if (is(p, "then") || (p->kind == STRING && !((is(prev, ",") || is(prev, "<")) && is(p->next, ">"))) ||
+      if (is(p, "then") || (p->kind == STRING && !((is(prev, ",") || is(prev, "<")) && is(p->next, ">")) &&
+          !((is(prev, "=") || is(prev, "<") || is(prev, ",")) && !is(p, "'then'") && !is(p, "\"then\""))) ||
           (is(p, "[") && more(p->child, NULL) && !(error && is(p->child->next, ":") && is(p->child->next->next, "string") &&
                             !more(p->child->next->next->next, NULL) && is(p->next, ":") && is(p->next->next, "unknown")) &&
                           !(is(p->child, "Symbol") && is(p->child->next, ".") &&
@@ -434,6 +435,10 @@ static void bind_contextual(Context *c, Token *params, Type callback) {
       if (is(arg, "[")) {
         unsigned index = 0;
         for (Token *slot = arg->child; more(slot, NULL); slot = find(slot, NULL, ",")->next) {
+          if (is(slot, ",")) {
+            index++;
+            continue;
+          }
           if (slot->kind != WORD || (more(slot->next, NULL) && !is(slot->next, ","))) {
             decline(c);
             break;
@@ -504,10 +509,10 @@ static Type platform_type(Token *name) {
   for (Type i = DOM_DOCUMENT; i < FIRST_LOCAL; i++)
     if (is(name, library.names[i]))
       return i;
-  if (is(name, "HTMLElement") || is(name, "SVGElement") || is(name, "MathMLElement") || is(name, "HTMLHeadElement") ||
+  if (is(name, "Text") || is(name, "HTMLElement") || is(name, "SVGElement") || is(name, "MathMLElement") || is(name, "HTMLHeadElement") ||
       is(name, "HTMLFormElement") || is(name, "HTMLInputElement") || is(name, "HTMLButtonElement"))
     return DOM_ELEMENT;
-  if (is(name, "MouseEvent") || is(name, "SubmitEvent"))
+  if (is(name, "MouseEvent") || is(name, "SubmitEvent") || is(name, "CustomEvent"))
     return DOM_EVENT;
   return BAD;
 }

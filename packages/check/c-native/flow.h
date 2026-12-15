@@ -171,6 +171,38 @@ static bool direct_export(Module *module, Token *name) {
   return false;
 }
 
+/* Restrict multi-star barrels to direct, unambiguous public names.
+   Overloads in one module share an owner. Transitive stars, aliases
+   and destructured exports require a larger export graph. */
+static bool distinct_stars(Context *c, Export *stars) {
+  for (Export *s = stars; s; s = s->next) {
+    Module *m = s->target;
+    if (!m || m == c->origin || m->syntax_error || !m->is_module || !m->tokens)
+      return false;
+    for (Token *t = m->tokens; more(t, NULL); t = t->next) {
+      if (!is(t, "export"))
+        continue;
+      Token *kind = t->next;
+      if (is(kind, "declare"))
+        kind = kind->next;
+      if (is(kind, "async") || is(kind, "abstract"))
+        kind = kind->next;
+      Token *name = kind->next;
+      if (name->kind != WORD || !direct_export(m, name))
+        return false;
+      if (is(kind, "const") || is(kind, "let") || is(kind, "var")) {
+        Token *stop = statement_end(kind, NULL);
+        if (more(type_delimiter(name, stop, ","), stop))
+          return false;
+      }
+      for (Export *prior = stars; prior != s; prior = prior->next)
+        if (prior->target != m && direct_export(prior->target, name))
+          return false;
+    }
+  }
+  return true;
+}
+
 static bool reexports(Context *c, Token *list, Token *stop, Binding **names) {
   Token *path = list->next->next;
   if (!is(list->next, "from") || path->kind != STRING || path->next != stop)
@@ -309,4 +341,67 @@ static void indexed_batch(Context *loop, Token *statement, Token *index, Token *
   Type item = expression(loop, rhs, stop);
   if (item)
     list->type = container(loop, 0, item);
+}
+
+/* Definite assignment for a straight-line initializer with nested
+   fallback expressions. Each path writes the same local exactly once. */
+static Type assigned_value(Context *c, Token *local, Token *t, Token *end, unsigned depth) {
+  if (depth >= 24 || !more(t, end))
+    return BAD;
+  if (is(t, "try") && is(t->next, "{") && is(t->next->next, "catch")) {
+    Token *arg = t->next->next->next;
+    Token *handler = is(arg, "(") ? arg->next : arg;
+    if (!is(handler, "{") || more(handler->next, end))
+      return BAD;
+    Context caught = *c;
+    if (is(arg, "(")) {
+      Token *ex = arg->child;
+      if (ex->kind != WORD || more(ex->next, NULL) || is(ex, local->text))
+        return BAD;
+      caught.scope = c->env;
+      bind(&caught, ex, c->project->catch_any ? ANY : UNKNOWN, false, false);
+    }
+    Type normal = assigned_value(c, local, t->next->child, NULL, depth + 1);
+    Type fallback = assigned_value(&caught, local, handler->child, NULL, depth + 1);
+    return pair(c, normal, fallback, false);
+  }
+  if (!is(t, local->text) || !is(t->next, "=") || mentions(t->next->next, end, local))
+    return BAD;
+  Token *stop = statement_end(t, end);
+  if (more(stop, end) && (!is(stop, ";") || more(stop->next, end)))
+    return BAD;
+  return expression(c, t->next->next, stop);
+}
+
+static bool error_constructor(Context *c, Token *name, Token *body) {
+  Token *member = body->child, *params = member->next, *block = params->next;
+  Token *base = name->next->next;
+  if (!is(member, "constructor") || !is(params, "(") || !is(block, "{") || more(block->next, NULL) ||
+      type_owner(c->origin, base) || lexical_declaration(c, base) || lookup(c, "Error", false))
+    return false;
+  Token *param = params->child;
+  if (is(param, "public"))
+    param = param->next;
+  if (param->kind != WORD || !is(param->next, ":") || more(param->next->next->next, NULL) ||
+      (!is(param->next->next, "unknown") && !is(param->next->next, "string")) ||
+      is(param, "name") || is(param, "message") || is(param, "stack") || is(param, "constructor"))
+    return false;
+  Context local = *c;
+  local.scope = c->env;
+  local.block = block->child;
+  local.parent = c;
+  bind(&local, param, annotation(c, param->next->next, NULL), false, false);
+  Token *call = block->child;
+  if (is(call, "let") && call->next->kind == WORD && is(call->next->next, ";")) {
+    Token *variable = call->next, *init = variable->next->next;
+    call = find(init, NULL, "super");
+    Type value = assigned_value(&local, variable, init, call, 0);
+    if (!value)
+      return false;
+    bind(&local, variable, value, false, true);
+  }
+  if (!is(call, "super") || !is(call->next, "(") || more(after(call->next->next), NULL))
+    return false;
+  Type arg = expression(&local, call->next->child, NULL);
+  return arg && assignable(c->ir, arg, STR);
 }
