@@ -8547,12 +8547,8 @@ func (f *irFuncCtx) resolvePrivateRecv(recv uint32) uint32 {
 	if recv == f.thisTID {
 		return recv
 	}
-	base := recv
-	if f.c.arena.kinds[base] == tkTypeParam && f.c.arena.dataB[base] != invalidIRID && int(f.c.arena.dataB[base]) < len(f.c.arena.kinds) {
-		base = f.c.arena.dataB[base]
-	}
-	if f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.kinds[base] == tkNominal &&
-		f.c.arena.dataA[f.thisTID] == f.c.arena.dataA[base] {
+	if f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.kinds[recv] == tkNominal &&
+		f.c.arena.dataA[f.thisTID] == f.c.arena.dataA[recv] {
 		return f.thisTID
 	}
 	return recv

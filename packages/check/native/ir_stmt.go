@@ -1036,6 +1036,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 	case ast.KindDoStatement:
 		ds := s.AsDoStatement()
 		f.widenLoopMutatedVars(s)
+		before := f.cloneFlow()
 		f.prog.emit(opScopePush, 0, 0, 0)
 		ok, stop := f.lowerBranchStmt(ds.Statement, depth+1)
 		f.prog.emit(opScopePop, 0, 0, 0)
@@ -1048,6 +1049,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if _, ok := f.lowerExpr(ds.Expression, 0); !ok {
 			return false, false
 		}
+		f.restoreFlow(before)
 		return true, false
 	case ast.KindForStatement:
 		fs := s.AsForStatement()

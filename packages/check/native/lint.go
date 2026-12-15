@@ -237,22 +237,31 @@ func identityReturnParamIndex(d *ast.Node) (int, bool) {
 		return -1, false
 	}
 	idx := -1
+	argIdx := 0
 	for i, p := range d.Parameters() {
 		pd := p.AsParameterDeclaration()
+		if i == 0 && pd.Name() != nil && (pd.Name().Kind == ast.KindThisKeyword || (ast.IsIdentifier(pd.Name()) && pd.Name().Text() == "this")) {
+			if pd.Type != nil && nodeMentionsIdent(pd.Type, tpName) {
+				return -1, false
+			}
+			continue
+		}
 		if pd.DotDotDotToken != nil || pd.Type == nil {
 			if pd.Type != nil && nodeMentionsIdent(pd.Type, tpName) {
 				return -1, false
 			}
+			argIdx++
 			continue
 		}
 		if pd.Type.Kind == ast.KindTypeReference && ast.IsIdentifier(pd.Type.AsTypeReferenceNode().TypeName) && pd.Type.AsTypeReferenceNode().TypeName.Text() == tpName && len(pd.Type.TypeArguments()) == 0 {
 			if idx != -1 {
 				return -1, false
 			}
-			idx = i
+			idx = argIdx
 		} else if nodeMentionsIdent(pd.Type, tpName) {
 			return -1, false
 		}
+		argIdx++
 	}
 	return idx, idx >= 0
 }
@@ -297,16 +306,17 @@ func hasExplicitReturnType(d *ast.Node) bool {
 	return false
 }
 
-const plainPrimitiveFlags = checker.TypeFlagsAnyOrUnknown |
+const nonBoxedPlainFlags = checker.TypeFlagsAnyOrUnknown |
 	checker.TypeFlagsVoid |
 	checker.TypeFlagsUndefined |
 	checker.TypeFlagsNull |
-	checker.TypeFlagsBooleanLike |
+	checker.TypeFlagsNever
+
+const boxedPrimitiveFlags = checker.TypeFlagsBooleanLike |
 	checker.TypeFlagsNumberLike |
 	checker.TypeFlagsStringLike |
 	checker.TypeFlagsBigIntLike |
-	checker.TypeFlagsESSymbolLike |
-	checker.TypeFlagsNever
+	checker.TypeFlagsESSymbolLike
 
 func isNonThenableReturnType(c *checker.Checker, r *checker.Type) bool {
 	if r == nil {
@@ -320,8 +330,11 @@ func isNonThenableReturnType(c *checker.Checker, r *checker.Type) bool {
 		}
 		return true
 	}
-	if r.Flags()&plainPrimitiveFlags != 0 {
+	if r.Flags()&nonBoxedPlainFlags != 0 {
 		return true
+	}
+	if r.Flags()&boxedPrimitiveFlags != 0 {
+		return c.GetPropertyOfType(r, "then") == nil
 	}
 	if r.Flags()&checker.TypeFlagsObject == 0 || c.IsArrayType(r) || r.IsTupleType() {
 		return false
@@ -408,16 +421,26 @@ func fastContextualExprType(c *checker.Checker, expr *ast.Node, depth int) *chec
 
 func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *checker.Type {
 	paramName := ident.Text()
+	identSym := c.GetSymbolAtLocation(ident)
+	if identSym == nil {
+		return nil
+	}
 	var fnNode *ast.Node
+	var paramNode *ast.Node
 	paramIdx := -1
 	for cur := ident.Parent; cur != nil; cur = cur.Parent {
 		switch cur.Kind {
 		case ast.KindFunctionDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
 			return nil
 		case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindMethodDeclaration:
+			argPos := 0
 			for i, p := range cur.Parameters() {
 				pd := p.AsParameterDeclaration()
+				if i == 0 && pd.Name() != nil && (pd.Name().Kind == ast.KindThisKeyword || (ast.IsIdentifier(pd.Name()) && pd.Name().Text() == "this")) {
+					continue
+				}
 				if pd.DotDotDotToken != nil || pd.Name() == nil || !ast.IsIdentifier(pd.Name()) {
+					argPos++
 					continue
 				}
 				if pd.Name().Text() == paramName {
@@ -425,9 +448,11 @@ func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *ch
 						return nil // Annotated parameter: normal checker path is already fast.
 					}
 					fnNode = cur
-					paramIdx = i
+					paramNode = p
+					paramIdx = argPos
 					break
 				}
+				argPos++
 			}
 			if fnNode != nil {
 				break
@@ -441,7 +466,16 @@ func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *ch
 			break
 		}
 	}
-	if fnNode == nil || paramIdx < 0 || fnNode.Parent == nil {
+	if fnNode == nil || paramNode == nil || paramIdx < 0 || fnNode.Parent == nil {
+		return nil
+	}
+	// Ensure ident actually resolves to this parameter symbol (not a shadowed inner binding).
+	paramSym := c.GetSymbolAtLocation(paramNode.Name())
+	if paramSym == nil || paramSym != identSym {
+		return nil
+	}
+	// Bail out if the parameter may be narrowed or reassigned anywhere in fnNode's body.
+	if paramMayBeNarrowedOrReassigned(fnNode.Body(), paramName) {
 		return nil
 	}
 	// Case 1: Arrow/FunctionExpression assigned to `lhs = (p0, p1) => ...`
@@ -499,7 +533,7 @@ func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *ch
 		if pTypeNode == nil || pTypeNode.Kind != ast.KindTypeReference || !ast.IsIdentifier(pTypeNode.AsTypeReferenceNode().TypeName) || len(pTypeNode.TypeArguments()) != 0 {
 			return nil
 		}
-		return resolveCallTypeArg(c, callNode, fnDecl, fnTPs, pTypeNode.AsTypeReferenceNode().TypeName.Text())
+		return resolveCallTypeArg(c, callNode, fnDecl, fnParams, argIdx, fnTPs, pTypeNode.AsTypeReferenceNode().TypeName.Text())
 	}
 	// Case 3: MethodDeclaration inside ObjectLiteralExpression passed to `fn<T>(..., { m(p0) { ... } })`
 	if fnNode.Kind == ast.KindMethodDeclaration && fnNode.Parent.Kind == ast.KindObjectLiteralExpression &&
@@ -536,7 +570,7 @@ func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *ch
 		if mName == nil || !ast.IsIdentifier(mName) {
 			return nil
 		}
-		targetType := resolveCallTypeArg(c, callNode, fnDecl, fnTPs, trArgs[0].AsTypeReferenceNode().TypeName.Text())
+		targetType := resolveCallTypeArg(c, callNode, fnDecl, fnParams, argIdx, fnTPs, trArgs[0].AsTypeReferenceNode().TypeName.Text())
 		if targetType == nil || targetType.Flags()&checker.TypeFlagsObject == 0 {
 			return nil
 		}
@@ -581,7 +615,7 @@ func singleCallSigDecl(c *checker.Checker, callNode *ast.Node) (*ast.Node, []*as
 	return fnDecl, fnDecl.Parameters(), fnDecl.TypeParameters(), true
 }
 
-func resolveCallTypeArg(c *checker.Checker, callNode, fnDecl *ast.Node, fnTPs []*ast.Node, tpName string) *checker.Type {
+func resolveCallTypeArg(c *checker.Checker, callNode, fnDecl *ast.Node, fnParams []*ast.Node, curArgIdx int, fnTPs []*ast.Node, tpName string) *checker.Type {
 	tpIdx := -1
 	for i, tp := range fnTPs {
 		if tp.Name().Text() == tpName {
@@ -596,6 +630,23 @@ func resolveCallTypeArg(c *checker.Checker, callNode, fnDecl *ast.Node, fnTPs []
 	if typeArgs := callNode.TypeArguments(); tpIdx < len(typeArgs) {
 		taNode = typeArgs[tpIdx]
 	} else if callNode.Parent != nil && callNode.Parent.Kind == ast.KindVariableDeclaration {
+		// Only recover T from contextual variable type `const X: Ret<T> = fn(...)` when no other
+		// passed value argument can provide an inference candidate for T.
+		callArgs := callNode.Arguments()
+		otherProvidesTP := false
+		for i, p := range fnParams {
+			if i == curArgIdx || i >= len(callArgs) {
+				continue
+			}
+			pd := p.AsParameterDeclaration()
+			if pd.Type != nil && nodeMentionsIdent(pd.Type, tpName) {
+				otherProvidesTP = true
+				break
+			}
+		}
+		if otherProvidesTP {
+			return nil
+		}
 		// Soundly extract explicit type argument from `const X: Ret<T> = fn(...)` when fn's return type is `Ret<tpName, ...>`.
 		vdType := callNode.Parent.AsVariableDeclaration().Type
 		var fnRet *ast.Node
@@ -652,15 +703,87 @@ func isThisReturnDecl(d *ast.Node) bool {
 	return rt != nil && rt.Kind == ast.KindThisType
 }
 
+// paramMayBeNarrowedOrReassigned conservatively returns true if `paramName` is reassigned
+// or referenced inside a control-flow condition / short-circuit expression in `body`.
+func paramMayBeNarrowedOrReassigned(body *ast.Node, paramName string) bool {
+	if body == nil {
+		return false
+	}
+	risky := false
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil || risky {
+			return
+		}
+		switch n.Kind {
+		case ast.KindIfStatement:
+			if nodeMentionsIdent(n.AsIfStatement().Expression, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindConditionalExpression:
+			if nodeMentionsIdent(n.AsConditionalExpression().Condition, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindSwitchStatement:
+			if nodeMentionsIdent(n.AsSwitchStatement().Expression, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindWhileStatement:
+			if nodeMentionsIdent(n.AsWhileStatement().Expression, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindDoStatement:
+			if nodeMentionsIdent(n.AsDoStatement().Expression, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindForStatement:
+			if nodeMentionsIdent(n.AsForStatement().Condition, paramName) {
+				risky = true
+				return
+			}
+		case ast.KindBinaryExpression:
+			be := n.AsBinaryExpression()
+			op := be.OperatorToken.Kind
+			if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken || op == ast.KindQuestionQuestionToken {
+				if nodeMentionsIdent(be.Left, paramName) {
+					risky = true
+					return
+				}
+			} else if ast.IsAssignmentOperator(op) {
+				lhs := ast.SkipParentheses(be.Left)
+				if ast.IsIdentifier(lhs) && lhs.Text() == paramName {
+					risky = true
+					return
+				}
+			}
+		case ast.KindCallExpression:
+			// Assertion functions (`assert(x)`) can narrow their arguments even as standalone calls.
+			for _, arg := range n.Arguments() {
+				if ast.IsIdentifier(ast.SkipParentheses(arg)) && ast.SkipParentheses(arg).Text() == paramName {
+					risky = true
+					return
+				}
+			}
+		}
+		n.ForEachChild(func(ch *ast.Node) bool {
+			walk(ch)
+			return risky
+		})
+	}
+	walk(body)
+	return risky
+}
+
 // isTransparentMemberWrapper checks whether a 1-arg type alias preserves member parameter types
 // (e.g. Partial<T>, Required<T>, Readonly<T>, or `{ [K in keyof T]?: ... } & ThisType<T>`).
 func isTransparentMemberWrapper(c *checker.Checker, typeName *ast.Node) bool {
 	if !ast.IsIdentifier(typeName) {
 		return false
-	}
-	switch typeName.Text() {
-	case "Partial", "Required", "Readonly":
-		return true
 	}
 	sym := c.GetSymbolAtLocation(typeName)
 	if sym == nil {

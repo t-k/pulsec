@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -179,10 +180,97 @@ export const T1: Ctor<Target> = make(
 		t.Fatalf("parity mismatch: code=%d vs %d\ngot:  %s\nwant: %s", code, refCode, got, want)
 	}
 	for _, snippet := range []string{"own(inst, \"b\", p)", "own(inst, \"c\", p.catch(() => 0))", "payload.save()", "reg.addAsync(this)"} {
-		_ = snippet
+		off := strings.Index(text, snippet)
+		if off < 0 {
+			t.Fatalf("snippet not found: %s", snippet)
+		}
+		line := 1 + strings.Count(text[:off], "\n")
+		wantLine := fmt.Sprintf(`"line":%d`, line)
+		if !strings.Contains(string(got), wantLine) {
+			t.Fatalf("expected diagnostic at %s (%s), got: %s", wantLine, snippet, got)
+		}
 	}
 	if strings.Count(string(got), "no-floating-promises") != 4 {
 		t.Fatalf("expected 4 floating promise diagnostics, got: %s", got)
+	}
+}
+
+func TestFloatingPromiseFastPathCounterexamples(t *testing.T) {
+	cases := []struct {
+		name      string
+		code      string
+		wantCount int
+	}{
+		{
+			name: "explicit-this-param",
+			code: `declare function id<T>(this: void, x: T, ignored: number): T;
+id(Promise.resolve(), 0);
+`,
+			wantCount: 1,
+		},
+		{
+			name: "shadowed-param",
+			code: `interface A { run(): void; }
+declare function use<T>(cb: (x: T) => void): void;
+use<A>(x => { { const x = { run: async () => 0 }; x.run(); } });
+`,
+			wantCount: 1,
+		},
+		{
+			name: "narrowed-param",
+			code: `interface A { run(): void; }
+interface B extends A { run(): Promise<void>; }
+declare function isB(x: A): x is B;
+declare function use<T>(cb: (x: T) => void): void;
+use<A>(x => { if (isB(x)) x.run(); });
+`,
+			wantCount: 1,
+		},
+		{
+			name: "contextual-var-with-other-arg",
+			code: `interface A { run(): void; }
+interface B extends A { run(): Promise<void>; }
+interface Ret<T> { v: T; }
+declare function use<T>(cb: (x: T) => void, value: T): Ret<T>;
+declare const b: B;
+export const r: Ret<A> = use(x => { x.run(); }, b);
+`,
+			wantCount: 1,
+		},
+		{
+			name: "user-defined-partial-wrapper",
+			code: `export interface P { run(): void; }
+export interface Q { run(): Promise<void>; }
+export interface X { reg(p: P): void; }
+type Partial<T> = { [K in keyof T]: (p: Q) => void };
+declare function use<T>(m: Partial<T>): void;
+use<X>({ reg(p) { p.run(); } });
+`,
+			wantCount: 1,
+		},
+		{
+			name: "augmented-number-thenable",
+			code: `interface Number { then(cb: () => void): void; }
+declare function n(): number;
+n();
+`,
+			wantCount: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeAffected(t, "tsconfig.json", `{"compilerOptions":{"module":"esnext","strict":true,"target":"es2022","types":[]}}`)
+			writeAffected(t, "index.ts", tc.code)
+			got, code := run([]string{"lint", "--json"})
+			want, refCode := run([]string{"lint", "--reference", "--json"})
+			if code != refCode || string(got) != string(want) {
+				t.Fatalf("parity mismatch: code=%d vs %d\ngot:  %s\nwant: %s", code, refCode, got, want)
+			}
+			if gotCount := strings.Count(string(got), "no-floating-promises"); gotCount != tc.wantCount {
+				t.Fatalf("expected %d no-floating-promises, got %d: %s", tc.wantCount, gotCount, got)
+			}
+		})
 	}
 }
 

@@ -3356,6 +3356,15 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				c.arena.dataB[el] == 1 && c.arena.propKeys[c.arena.dataA[el]] == keyIndexString {
 				return c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(objT), 10)+":"+strconv.FormatUint(uint64(c.arena.dataA[idxT]), 10)), el), true
 			}
+			if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkNominal {
+				for rDecl, rPH := range c.resolving {
+					if rPH == el {
+						if dDepth, isDirect := c.directAlias[rDecl]; isDirect && c.guardedDepth == dDepth {
+							return 0, false
+						}
+					}
+				}
+			}
 			return el, true
 		}
 		// Symbolic generic index access `T[K]` when K is a type param, or `T[keyof T]` when T is a type param
@@ -4383,7 +4392,11 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 	case "Date":
 		if len(typeArgs) == 0 {
 			numFn := c.addFuncType(nil, 0, c.tNumber, false)
-			numSet := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, true)
+			optNum := c.addUnion(c.tNumber, c.tUndefined)
+			numSet1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
+			numSet12 := c.addFuncType([]uint32{c.tNumber, optNum}, 1, c.tNumber, false)
+			numSet13 := c.addFuncType([]uint32{c.tNumber, optNum, optNum}, 1, c.tNumber, false)
+			numSet14 := c.addFuncType([]uint32{c.tNumber, optNum, optNum, optNum}, 1, c.tNumber, false)
 			strFn := c.addFuncType(nil, 0, c.tString, false)
 			dateRec := c.addRecord(
 				[]string{
@@ -4399,8 +4412,8 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					strFn, strFn, strFn, strFn, strFn,
 					numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn,
 					numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn,
-					numSet, numSet, numSet, numSet, numSet, numSet, numSet, numSet,
-					numSet, numSet, numSet, numSet, numSet, numSet, numSet,
+					numSet1, numSet13, numSet12, numSet1, numSet14, numSet13, numSet12, numSet1,
+					numSet13, numSet12, numSet1, numSet14, numSet13, numSet12, numSet1,
 				},
 				make([]uint8, 43),
 			)
@@ -4864,6 +4877,14 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				argTID = tArg
 			}
 		}
+		if name == "BigInt64Array" || name == "BigUint64Array" {
+			biBase := c.addRecordKeys(
+				[]uint32{c.internKey("length"), c.internKey("byteLength"), c.internKey("byteOffset"), c.internKey("buffer"), c.internKey("set"), c.internKey("subarray"), c.internKey("slice"), c.internKey("fill"), c.internKey("at"), c.internKey("join"), keyIndexNumber},
+				[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tBigInt, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tBigInt, c.tUndefined), false), c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined)}, 0, c.tString, false), c.tBigInt},
+				[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0, 0},
+			)
+			return c.internNominal(name, biBase, argTID), true
+		}
 		return c.internNominal(name, c.arena.dataB[c.tUint8Array], argTID), true
 	case "ReadonlySet":
 		elT := c.tAny
@@ -5144,27 +5165,31 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			if !ok {
 				return 0, false
 			}
-			applyCase := func(s string) string {
+			applyCase := func(s string) (string, bool) {
+				for i := 0; i < len(s); i++ {
+					if s[i] >= 0x80 {
+						return "", false
+					}
+				}
 				switch name {
 				case "Uppercase":
-					return strings.ToUpper(s)
+					return strings.ToUpper(s), true
 				case "Lowercase":
-					return strings.ToLower(s)
+					return strings.ToLower(s), true
 				case "Capitalize":
 					if s == "" {
-						return s
+						return s, true
 					}
-					r := []rune(s)
-					return strings.ToUpper(string(r[0])) + string(r[1:])
+					return strings.ToUpper(s[:1]) + s[1:], true
 				case "Uncapitalize":
 					if s == "" {
-						return s
+						return s, true
 					}
-					r := []rune(s)
-					return strings.ToLower(string(r[0])) + string(r[1:])
+					return strings.ToLower(s[:1]) + s[1:], true
 				}
-				return s
+				return s, true
 			}
+			nonASCII := false
 			var mapStr func(uint32) (uint32, bool)
 			mapStr = func(tid uint32) (uint32, bool) {
 				if int(tid) >= len(c.arena.kinds) {
@@ -5175,7 +5200,12 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					return c.tNever, true
 				case tkLiteral:
 					if c.arena.masks[tid] == irMaskString {
-						return c.addStringLiteral(applyCase(c.keyNames[c.arena.dataA[tid]])), true
+						conv, okASCII := applyCase(c.keyNames[c.arena.dataA[tid]])
+						if !okASCII {
+							nonASCII = true
+							return 0, false
+						}
+						return c.addStringLiteral(conv), true
 					}
 					return 0, false
 				case tkUnion:
@@ -5194,6 +5224,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			}
 			if mapped, okM := mapStr(arg); okM {
 				return mapped, true
+			}
+			if nonASCII {
+				return 0, false
 			}
 			return c.tString, true
 		}
@@ -5786,9 +5819,16 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			case ast.KindCallExpression:
 				ce := initNode.AsCallExpression()
 				if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.AsPropertyAccessExpression().Expression) &&
-					ce.Expression.AsPropertyAccessExpression().Expression.Text() == "Math" {
-					pt = c.tNumber
-					break
+					ce.Expression.AsPropertyAccessExpression().Expression.Text() == "Math" &&
+					(f.Locals == nil || f.Locals["Math"] == nil) {
+					switch ce.Expression.AsPropertyAccessExpression().Name().Text() {
+					case "floor", "ceil", "round", "trunc", "abs", "sign", "sqrt", "cbrt", "clz32", "fround",
+						"exp", "log", "log2", "log10", "sin", "cos", "tan", "min", "max", "hypot", "pow", "imul", "atan2", "random":
+						pt = c.tNumber
+					}
+					if pt == c.tNumber {
+						break
+					}
 				}
 				if !ast.IsIdentifier(ce.Expression) {
 					return 0, false
@@ -8124,8 +8164,16 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.Node, typeArgs []*ast.Node, args []uint32, key *genericCacheKey, usable *bool) (uint32, bool) {
 	tps := decl.TypeParameters()
 	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
-		if prev, active := c.resolving[decl]; active {
-			return prev, true
+		reqCount := 0
+		for _, tp := range tps {
+			if tp.AsTypeParameterDeclaration().DefaultType == nil {
+				reqCount++
+			}
+		}
+		if len(typeArgs) >= reqCount && len(typeArgs) <= len(tps) {
+			if prev, active := c.resolving[decl]; active {
+				return prev, true
+			}
 		}
 	}
 	var constraints [6]uint32
@@ -10450,8 +10498,17 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 	}
 	tps := decl.TypeParameters()
 	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
-		if prev, active := c.resolving[decl]; active {
-			return prev, true
+		allDefault := true
+		for _, tp := range tps {
+			if tp.AsTypeParameterDeclaration().DefaultType == nil {
+				allDefault = false
+				break
+			}
+		}
+		if allDefault {
+			if prev, active := c.resolving[decl]; active {
+				return prev, true
+			}
 		}
 	}
 	prevEnv := c.typeParamEnv

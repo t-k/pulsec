@@ -2940,7 +2940,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						} else if v.Kind == ast.KindTrueKeyword || v.Kind == ast.KindFalseKeyword {
 							vt, okV = c.tBoolean, true
 						} else if pa.Initializer.Kind == ast.KindRegularExpressionLiteral ||
-							(pa.Initializer.Kind == ast.KindNewExpression && ast.IsIdentifier(pa.Initializer.AsNewExpression().Expression) && pa.Initializer.AsNewExpression().Expression.Text() == "RegExp") {
+							(pa.Initializer.Kind == ast.KindNewExpression && ast.IsIdentifier(pa.Initializer.AsNewExpression().Expression) && pa.Initializer.AsNewExpression().Expression.Text() == "RegExp" && (f.Locals == nil || f.Locals["RegExp"] == nil)) {
 							vt, okV = c.tRegExp, true
 						}
 						if !okV {
@@ -3641,10 +3641,14 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
 		num2 := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 2, c.tNumber, false)
 		numN := c.addFuncType([]uint32{c.tNumber}, 0, c.tNumber, true)
+		mathFlags := make([]uint8, 29)
+		for i := 24; i < 29; i++ {
+			mathFlags[i] = flagReadonly
+		}
 		tid = c.addRecord(
 			[]string{"floor", "ceil", "round", "trunc", "abs", "sign", "sqrt", "cbrt", "clz32", "fround", "exp", "log", "log2", "log10", "sin", "cos", "tan", "min", "max", "hypot", "pow", "imul", "atan2", "random", "PI", "E", "LN2", "LN10", "SQRT2"},
 			[]uint32{num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, numN, numN, numN, num2, num2, num2, c.addFuncType(nil, 0, c.tNumber, false), c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber},
-			make([]uint8, 29),
+			mathFlags,
 		)
 	case "Date":
 		dateT, _ := c.lowerBuiltinTypeRef(c.file, "Date", nil, 0)
@@ -3756,7 +3760,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 	case "Uint8Array":
 		u8Ret := c.internNominal("Uint8Array", c.arena.dataB[c.tUint8Array], c.tArrayBuffer)
-		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, u8Ret, false)
+		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
 		u8Static := c.addRecord(
 			[]string{"of", "from", "BYTES_PER_ELEMENT", "prototype"},
 			[]uint32{
@@ -3778,7 +3782,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		if name == "BigInt64Array" || name == "BigUint64Array" {
 			elT = c.tBigInt
 		}
-		taCtor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, taRet, false)
+		taCtor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, taT, false)
 		taStatic := c.addRecord(
 			[]string{"of", "from", "BYTES_PER_ELEMENT", "prototype"},
 			[]uint32{
