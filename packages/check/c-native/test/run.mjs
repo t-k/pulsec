@@ -4747,3 +4747,150 @@ test('mixed variance candidates cannot silently replace one another', t => {
   const src = 'type Both<T> = T extends (x:infer R)=>infer R ? R : never; declare const value:Both<(x:number)=>string>;'
   project(t, src)('check', 2)
 })
+
+test('class fields preserve annotations, modifiers and optional reads', t => {
+  const src = 'class Box { declare readonly label: string; public data!: { n: number }; note?: string; items: number[] = [1]; } const box = new Box(); '
+  project(t, src + 'const n: number = box.data.n; const s: string | undefined = box.note;')('check', 0)
+  project(t, src + 'const n: number = box.label;')('check', 1)
+  project(t, src + 'box.label = "x";')('check', 2)
+  project(t, src + 'const s: string = box.note;')('check', 2)
+  project(t, 'class Box { items: number[] = ["x"]; }')('check', 2)
+  project(t, 'class Box { declare x: number = 1; }')('check', 2)
+  project(t, 'class Box { x!: number = 1; }')('check', 2)
+})
+test('strict property initialization respects overrides and declaration-only fields', t => {
+  const src = 'class Box { x: number; y: string | undefined; z!: string; declare a: boolean; }'
+  assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => [r.code, r.column]), [[2564, 13]])
+  project(t, src, {}, {compilerOptions: {strict: true, strictPropertyInitialization: false}})('check', 0)
+  project(t, 'class Box<T> { value!: T; } const n: number = new Box<number>().value;')('check', 0)
+  project(t, 'class Box<T> { value!: T; } const n: number = new Box<string>().value;')('check', 1)
+})
+test('a const assertion ends before a type declaration on a new line', t => {
+  const src = 'const phases = {start: 1} as const\ntype Count = number; '
+  project(t, src + 'const n: Count = 1;')('check', 0)
+  project(t, src + 'const n: Count = "x";')('check', 1)
+})
+test('conditional template captures use the first separator and retain the suffix', t => {
+  const src = 'type Tail<T extends string> = T extends `${infer Head}.${infer Rest}` ? Rest : never; '
+  project(t, src + 'const s: Tail<"a.b.c"> = "b.c";')('check', 0)
+  project(t, src + 'const s: Tail<"a.b.c"> = "c";')('check', 2)
+  project(t, src + 'const s: Tail<"abc"> = "c";')('check', 1)
+  project(t, src.replace('? Rest', '? Missing'))('check', 2)
+})
+test('default classes and local default references keep their declared signatures', t => {
+  for (const lib of ['export default class Item { value!: number; }', 'class Item { value!: number; } export default Item;']) {
+    const src = 'import Item from "./lib"; const n: number = new Item().value;'
+    project(t, src, {'src/lib.ts': lib})('check', 0)
+    project(t, src.replace('n: number', 'n: string'), {'src/lib.ts': lib})('check', 1)
+  }
+  const files = {'src/lib.ts': 'const id = (n: number): number => n; export default id;'}
+  project(t, 'import id from "./lib"; const n: number = id(1);', files)('check', 0)
+  project(t, 'import id from "./lib"; const n: string = id(1);', files)('check', 1)
+})
+test('anonymous default functions check the owner body and imported calls', t => {
+  const lib = 'export default function (n: number): number { return n; }'
+  const src = 'import f from "./lib"; const n: number = f(1);'
+  project(t, src, {'src/lib.ts': lib})('check', 0)
+  project(t, src.replace('n: number', 'n: string'), {'src/lib.ts': lib})('check', 1)
+  project(t, src, {'src/lib.ts': lib.replace('return n', 'return "x"')})('check', 1)
+})
+test('forward annotated constants resolve in function bodies without bypassing local shadows', t => {
+  const src = 'function read(): number { return later; } const later: number = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('later: number = 1', 'later: string = "x"'))('check', 1)
+  project(t, src.replace('return later;', 'return later; const later: string = "bad";'))('check', 2)
+  project(t, 'const early = later; const later: number = 1;')('check', 2)
+})
+test('numeric globals check arity, argument types and shadowing', t => {
+  project(t, 'const n: number = Number.POSITIVE_INFINITY; const b: boolean = isNaN(Number.NaN); const x: bigint = BigInt(1);')('check', 0)
+  project(t, 'const n: number = isNaN(1);')('check', 1)
+  for (const src of ['isNaN("x");', 'isNaN(1, 2);', 'BigInt({});', 'BigInt(missing);', 'const Number = {}; Number.NaN;'])
+    project(t, src)('check', 2)
+})
+test('empty constructors and ambient generic constructors validate signatures', t => {
+  project(t, 'class Box { constructor() {} n!: number; } const n: number = new Box().n;')('check', 0)
+  project(t, 'class Box { constructor() { missing(); } }')('check', 2)
+  const src = 'import type * as lib from "./lib"; declare const box: lib.Box<string>; const s: string = box.value;'
+  const lib = 'export class Box<T> { constructor(value?: T); value: T; }'
+  project(t, src, {'src/lib.d.ts': lib})('check', 0)
+  project(t, src.replace('s: string', 's: number'), {'src/lib.d.ts': lib})('check', 1)
+  project(t, src, {'src/lib.d.ts': lib.replace('value?: T', 'value?: Missing')})('check', 2)
+})
+test('callable type parameter utilities defer until a concrete application', t => {
+  const src = 'type Wrap<F extends (...args: any[]) => any> = (...args: Parameters<F>) => ReturnType<F>; declare const f: Wrap<(n: number) => string>; '
+  project(t, src + 'const s: string = f(1);')('check', 0)
+  project(t, src + 'f("x");')('check', 2)
+  project(t, 'type Invalid<F extends string> = Parameters<F>;')('check', 2)
+  project(t, 'type Invalid<F extends number> = ReturnType<F>;')('check', 2)
+})
+test('guarded record indices are available only on the matching conditional branch', t => {
+  const src = 'type Read<T> = T extends {options: string[]} ? T["options"][number] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace('["options"]', '["missing"]'))('check', 2)
+  project(t, src.replace(': never', ': T["options"]'))('check', 2)
+})
+test('single assignment constructors prove initialization and validate both sides', t => {
+  const src = 'class Box { readonly value: number; constructor(n: number) { this.value = n; } } const n: number = new Box(1).value;'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('n: number)', 'n: string)'), src.replace('= n;', '= missing;'), src.replace('= n;', '= n; missing();'), src.replace('Box(1)', 'Box("x")')])
+    project(t, bad)('check', 2)
+  project(t, 'class C { items: number[] = []; } const a: number[] = new C().items;')('check', 0)
+  project(t, 'class C { items: number[] = [missing]; }')('check', 2)
+})
+test('imported subclasses preserve local base fields and inherited modifiers', t => {
+  const files = {'src/lib.ts': 'class Base { readonly n!: number; } export class Child extends Base { s!: string; }'}
+  const src = 'import {Child} from "./lib"; const x = new Child(); '
+  project(t, src + 'const n: number = x.n;', files)('check', 0)
+  project(t, src + 'const n: string = x.n;', files)('check', 1)
+  project(t, src + 'x.n = 1;', files)('check', 2)
+})
+test('callable bounds retain result restrictions and tuple arity', t => {
+  const src = 'type Args<F extends (...args: any[]) => string> = Parameters<F>; type A = Args<(n: number) => string>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number) => string', 'number) => number'))('check', 2)
+  project(t, 'declare const f: (...args: [number, string]) => number; const x: number = f(1,"s");')('check', 0)
+  project(t, 'declare const f: (...args: [number, string]) => number; f(1);')('check', 2)
+})
+test('conditional index checks require every record arm to expose the key', t => {
+  const src = 'type Item<T> = T extends {a: number[]} | {a: string[]} ? T["a"][number] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace('a: string', 'b: string'))('check', 2)
+})
+test('constructor assignments preserve argument order and optional field reads', t => {
+  const lib = 'export class Pair { readonly n: number; s?: string; constructor(n: number, s: string | undefined) { this.n = n; this.s = s; } }'
+  const src = 'import {Pair} from "./lib"; const pair = new Pair(1, "x"); const s: string | undefined = pair.s;'
+  project(t, src, {'src/lib.ts': lib})('check', 0)
+  for (const args of ['"x", 1', '1', '1, "s", 2'])
+    project(t, src.replace('1, "x"', args), {'src/lib.ts': lib})('check', 2)
+  for (const bad of [lib.replace('this.s = s;', ''), lib.replace('this.s = s;', 'this.n = n;'), lib.replace('this.n = n;', 'this.n = s;')])
+    project(t, bad)('check', 2)
+})
+test('local export aliases retain the public generic overload list', t => {
+  const files = {'src/lib.ts': 'function pick<A,B>(x:A,y:B):B; function pick<A,B,C>(x:A,y:B,z:C):C; function pick(x:any,y:any,z?:any):any {return z;} export {pick as choose};'}
+  const src = 'import {choose} from "./lib"; const s: string = choose(1,"s"); const n: number = choose(1,"s",2);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n: number', 'n: string'), files)('check', 1)
+  project(t, src + 'choose(1);', files)('check', 2)
+})
+test('readonly primitive field initializers keep literal types across imports', t => {
+  const files = {'src/lib.ts': 'export class Box { readonly kind = "box"; n = 1; }'}
+  const src = 'import {Box} from "./lib"; const b = new Box(); const k: "box" = b.kind; const n: number = b.n;'
+  project(t, src, files)('check', 0)
+  project(t, src + 'b.kind = "box";', files)('check', 2)
+  project(t, src.replace('n: number', 'n: string'), files)('check', 1)
+})
+test('typed weak maps retain key and payload identity and check constructors', t => {
+  const src = 'class Cache { data: WeakMap<object, string> = new WeakMap(); } const cache = new Cache(); '
+  project(t, src + 'const m: WeakMap<object, string> = cache.data;')('check', 0)
+  project(t, src + 'const m: WeakMap<object, number> = cache.data;')('check', 2)
+  project(t, 'const m: WeakMap<object, number> = new WeakMap<object, number>();')('check', 0)
+  for (const bad of [src.replace('object', 'number'), src.replace('string', 'Missing'), src.replace('WeakMap()', 'WeakMap(missing)'), 'const WeakMap = 0; ' + src])
+    project(t, bad)('check', 2)
+})
+test('an empty constructor does not initialize required fields', t => {
+  const src = 'class Box { x: number; y?: string = undefined; constructor() {} }'
+  assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => r.code), [2564])
+  project(t, src.replace('x: number', 'x!: number'))('check', 0)
+  project(t, src.replace('= undefined', '= 42'))('check', 2)
+  project(t, 'class Box { constructor() {} constructor() {} }')('check', 2)
+})

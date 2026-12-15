@@ -123,3 +123,50 @@ static Type match_conditional(Context *c, Type input, Token *bound, Token *quest
     return decline(c);
   return annotation(c, colon->next, end);
 }
+
+/* Delimited string captures consume the first matching separator. Adjacent
+   captures need UTF-16 splitting and cannot use this byte-oriented path. */
+static Type template_capture(Context *c, Type input, Token *pattern, Token *question, Token *end) {
+  IR *ir = c->ir;
+  Token *colon = conditional_colon(question->next, end);
+  bool open = open_graph(c, input);
+  if (!colon || pattern->parts->start != pattern->start + 1 || strchr(pattern->text, '\\') ||
+      (!open && (!ir->strings[input] || ir->kinds[input] != PULSEC_TK_LITERAL)))
+    return decline(c);
+  Context yes = *c;
+  yes.scope = c->env;
+  const char *rest = open ? NULL : ir->names[input];
+  size_t len = strlen(pattern->text);
+  for (Token *part = pattern->parts; part; part = part->next) {
+    Token *name = part->child->next;
+    if (!is(part->child, "infer") || !local_parameter(c, name) || more(name->next, NULL))
+      return decline(c);
+    size_t start = name->next->start - pattern->start;
+    size_t stop = part->next ? part->next->start - pattern->start : len - 1;
+    if (stop >= len || start > stop || (part->next ? start == stop : start != stop))
+      return decline(c);
+    Type captured;
+    if (open) {
+      captured = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, STR, 0);
+    } else {
+      const char *cut = rest + strlen(rest);
+      if (part->next) {
+        const char *sep = format(c->scratch, "%.*s", (int)(stop - start), pattern->text + start);
+        cut = strstr(rest, sep);
+        if (!cut)
+          return annotation(c, colon->next, end);
+      }
+      Token text = {.text = format(c->scratch, "'%.*s'", (int)(cut - rest), rest)};
+      captured = literal_type(c, &text, NULL);
+      rest = cut + (stop - start);
+    }
+    Binding *slot = bind(&yes, name, captured, true, false);
+    if (!captured || !slot)
+      return decline(c);
+    slot->type_param = true;
+  }
+  Type result = annotation(&yes, question->next, colon);
+  if (!open)
+    return result;
+  return result && annotation(c, colon->next, end) ? deferred_conditional(c) : decline(c);
+}

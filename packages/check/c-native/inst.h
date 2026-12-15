@@ -145,6 +145,9 @@ static bool unresolved_graph(IR *ir, Type id, bool *seen, unsigned depth, bool i
         return true;
     break;
   case PULSEC_TK_NOMINAL:
+    if (ir->weak_key[id])
+      return unresolved_graph(ir, ir->weak_key[id], seen, depth + 1, include_slots) ||
+             unresolved_graph(ir, ir->weak_value[id], seen, depth + 1, include_slots);
     if (tagged(ir, id, PROMISE) || tagged(ir, id, PROMISE_LIKE) ||
         (include_slots && (tagged(ir, id, MAP) || tagged(ir, id, SET))))
       return unresolved_graph(ir, (Type)ir->masks[id], seen, depth + 1, include_slots);

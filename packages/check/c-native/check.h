@@ -85,6 +85,7 @@ typedef struct {
   Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
   bool lint, debugger, floating, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
+  bool strict, property_init, property_init_set;
   bool verbatim, isolated, implicit_returns, implicit_override, consistent_case;
   bool object_has_own, bigint_literals, iterator_helpers, erasable, reject_unreachable, reject_labels;
   const char *root_dir;

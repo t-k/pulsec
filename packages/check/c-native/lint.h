@@ -434,11 +434,17 @@ static Module *explicit_source(SourceEntry *e, Token **source) {
       Module *imported = value_import(m, source);
       if (imported)
         return imported;
+      bool function_group = false;
       for (Token *d = m->tokens; more(d, NULL); d = d->next) {
         if (!(is(d, "const") || is(d, "function") || is(d, "class")) || !is(d->next, key->text))
           continue;
-        if (e->source)
-          return NULL;
+        if (e->source) {
+          if (!function_group || !is(d, "function"))
+            return NULL;
+          /* The signature lowerer validates the entire overload group. */
+          continue;
+        }
+        function_group = is(d, "function");
         e->source = d->next;
       }
       if (e->source) {

@@ -672,6 +672,7 @@ Token *type_delimiter(Token *t, Token *end, const char *delimiter) {
 Token *statement_end(Token *t, Token *end) {
   if ((token_is(t, "return") || token_is(t, "break") || token_is(t, "continue")) && t->next->line > t->line)
     return t->next;
+  Token *previous = NULL;
   while (t && t != end && t->kind != END && !token_is(t, ";")) {
     Token *next = t->next;
     unsigned line = t->line;
@@ -681,6 +682,10 @@ Token *statement_end(Token *t, Token *end) {
         tail = tail->next;
       line = tail->line;
     }
+    if (next->line > line && previous && token_is(previous, "as") && token_is(t, "const") &&
+        (token_is(next, "type") || token_is(next, "interface") || token_is(next, "const")) && next->next->kind == WORD)
+      return next;
+    previous = t;
     if (next->line > line && (token_is(next, "export") || token_is(next, "declare") || token_is(next, "import") ||
                               (token_is(t, "!") && (token_is(next, "let") || token_is(next, "const"))) ||
                               (token_is(t, "void") && (token_is(next, "type") || token_is(next, "const") ||

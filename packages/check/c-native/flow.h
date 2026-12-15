@@ -158,8 +158,21 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       return decline(c);
   }
   Token *first = receiver ? methods : body->child;
-  Type argument = BAD;
-  if (!receiver && !base && is(first, "constructor") && is(first->next, "(") && is(first->next->next, "{")) {
+  Type argument = BAD, inputs[32];
+  unsigned input_count = 0, assigned = 0;
+  Token *ctor = NULL, *param = NULL, *write = NULL, *empty_ctor = NULL;
+  if (!receiver && !base && is(first, "constructor") && is(first->next, "(") &&
+      is(first->next->next, ";") && application && c->origin->declaration) {
+    /* Ambient generic instance queries do not expose a construction signature. */
+    Context local = *c;
+    local.scope = c->env;
+    Type args[32];
+    unsigned count = 0, optional = 0;
+    if (!parameters(&local, first->next, args, &count, &optional))
+      return decline(c);
+    first = first->next->next->next;
+  } else if (!receiver && !base && is(first, "constructor") && is(first->next, "(") &&
+             is(first->next->next, "{") && is(first->next->child, "readonly") && !c->origin->declaration) {
     Token *params = first->next, *block = params->next, *modifier = params->child;
     Token *key = modifier->next;
     if (!is(modifier, "readonly") || key->kind != WORD || is(key, "constructor") || is(key, "this") ||
@@ -174,18 +187,51 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     *fields = (Field){key->text, argument, PULSEC_FLAG_READONLY, NULL};
     first = block->next;
   }
+  if (first == body->child && !receiver && !base && !c->origin->declaration) {
+    Token *candidate = find(first, NULL, "constructor");
+    if (is(candidate, "constructor") && is(candidate->next, "(") && is(candidate->next->next, "{") &&
+        !more(candidate->next->child, NULL) && !more(candidate->next->next->child, NULL)) {
+      empty_ctor = candidate;
+    } else if (is(candidate, "constructor") && is(candidate->next, "(") && is(candidate->next->next, "{")) {
+      ctor = candidate;
+      Context local = *c;
+      local.scope = c->env;
+      unsigned optional = 0;
+      if (c->usage || !parameters(&local, ctor->next, inputs, &input_count, &optional) ||
+          !input_count || optional || (input_count > 1 && (application || merged_record(module_symbol(c->origin, name)))))
+        return decline(c);
+      argument = inputs[0];
+      param = ctor->next->child;
+      write = ctor->next->next->child;
+    }
+  }
   if (application && application->placeholder)
     ir->constructor_arg[application->placeholder] = argument;
   for (Token *key = first; more(key, NULL);) {
+    if (key == empty_ctor) {
+      key = key->next->next->next;
+      continue;
+    }
     if (application)
       application->known_fields = fields;
     /* 非公開状態を持つクラスでは、宣言時と具体化時に同じ公開シグネチャが必要。 */
     if (receiver && ((is(key, "then") && !promise_like) || is(key, ir->private_fields[receiver]->field->text) ||
                      (!is(key->next, "(") && !is(key->next, "<"))))
       return decline(c);
+    bool declared = is(key, "declare") && key->next->kind == WORD;
+    if (declared)
+      key = key->next;
+    if (is(key, "public") && key->next->kind == WORD)
+      key = key->next;
     bool override = is(key, "override") && key->next->kind == WORD;
     if (override)
       key = key->next;
+    bool readonly = is(key, "readonly") && key->next->kind == WORD;
+    if (readonly)
+      key = key->next;
+    unsigned flags = readonly ? PULSEC_FLAG_READONLY : 0;
+    if ((declared && override) || ((readonly || declared) && (is(key->next, "(") || is(key->next, "<"))))
+      return decline(c);
     if (key->kind != WORD || is(key, "constructor") || key->text[0] == '#')
       return decline(c);
     for (Field *prev = fields; prev; prev = prev->next)
@@ -223,15 +269,79 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         value = function(&method, params, result, block, false, signature);
       next = block->next;
     } else {
-      Token *stop = statement_end(key, NULL), *init = find(params, stop, "=");
-      if (init == stop || (params != init && !is(params, ":")) || (signature && params == init))
+      bool definite = is(params, "!"), optional = is(params, "?");
+      if (optional)
+        flags |= PULSEC_FLAG_OPTIONAL;
+      if (optional || definite)
+        params = params->next;
+      Token *stop = statement_end(key, NULL), *init = type_delimiter(params, stop, "=");
+      bool initialized = init != stop;
+      if ((params != init && !is(params, ":")) || (params == init && !initialized) ||
+          (initialized && (declared || definite || c->origin->declaration)) ||
+          (definite && (declared || c->origin->declaration)))
         return decline(c);
-      /* Only the owner evaluates the field initializer. */
-      Type actual = signature ? BAD : expression(c, init->next, stop);
-      value = params == init ? actual : annotation(c, params->next, init);
-      if (value < BOOLEAN || value > STR || (!signature && !assignable(ir, actual, value)))
+      /* Only the owner checks the initializer. Imports use the declared type. */
+      value = params == init ? BAD : annotation(c, params->next, init);
+      Type actual = BAD;
+      if (initialized && params == init && (readonly || signature)) {
+        Token *rhs = init->next;
+        if (rhs->next != stop || (rhs->kind != STRING && rhs->kind != NUMBER && !is(rhs, "true") && !is(rhs, "false")))
+          return decline(c);
+        actual = expression(c, rhs, stop);
+        if (!actual)
+          return decline(c);
+        value = readonly ? (rhs->kind == STRING ? literal_type(c, rhs, NULL) : scalar_literal(c, rhs)) : actual;
+        actual = value;
+      } else if (initialized && !signature) {
+        Token *rhs = init->next;
+        if (ir->weak_key[value] && is(rhs, "new") && is(rhs->next, "WeakMap") && is(rhs->next->next, "(") &&
+            !more(rhs->next->next->child, NULL) && rhs->next->next->next == stop &&
+            !lookup(c, "WeakMap", false) && !lexical_declaration(c, rhs->next))
+          actual = value;
+        else
+          actual = ir->kinds[value] == PULSEC_TK_ARRAY && is(rhs, "[") && !more(rhs->child, NULL) && rhs->next == stop
+                     ? container(c, 0, NEVER) : expression(c, rhs, stop);
+        if (params == init)
+          value = actual;
+      }
+      if (!value)
         return decline(c);
+      if (initialized && !signature) {
+        Type target = optional ? pair(c, value, UNDEFINED, false) : value;
+        if (!target || !actual || !argument_fits(ir, init->next, actual, target))
+          return decline(c);
+      }
       next = after(stop);
+      if (ctor && !initialized && !declared && !definite) {
+        /* Consume exactly one direct assignment per field and parameter.
+           No conditional or nested write proves definite initialization. */
+        if (assigned >= input_count || param->kind != WORD || is(param, "this") || !is(param->next, ":") ||
+            !is(write, "this") || !is(write->next, ".") || !is(write->next->next, key->text))
+          return decline(c);
+        Token *op = write->next->next->next;
+        Type target = optional ? pair(c, value, UNDEFINED, false) : value;
+        if (!target || !is(op, "=") || !is(op->next, param->text) ||
+            statement_end(write, NULL) != op->next->next || !assignable(ir, inputs[assigned], target))
+          return decline(c);
+        assigned++;
+        param = type_delimiter(param, NULL, ",")->next;
+        write = after(op->next->next);
+        if (next == ctor) {
+          if (assigned != input_count || more(write, NULL))
+            return decline(c);
+          next = ctor->next->next->next;
+          ctor = NULL;
+        }
+      } else if (!initialized && !signature && !declared && !optional && !definite && !c->origin->declaration &&
+          (c->project->property_init_set ? c->project->property_init : c->project->strict) &&
+          !assignable(ir, UNDEFINED, value)) {
+        if (!empty_ctor && more(find(first, NULL, "constructor"), NULL))
+          return decline(c);
+        diagnostic(c, key, 2564, NULL, format(&c->m->arena,
+            "Property '%s' has no initializer and is not definitely assigned in the constructor.", key->text));
+      }
+      if (base && (optional || (!initialized && !declared)) && property(ir, base, key->text))
+        return decline(c);
     }
     Type inherited = property(ir, base, key->text);
     if (!value || (override && !inherited))
@@ -239,13 +349,13 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     if (inherited) {
       if (!!returns(ir, inherited) != !!returns(ir, value) || !assignable(ir, value, inherited))
         return decline(c);
-      if (!override && c->project->implicit_override)
+      if (!signature && !override && c->project->implicit_override)
         diagnostic(c, key, 4114, NULL, format(&c->m->arena,
             "This member must have an 'override' modifier because it overrides a member in the base class '%s'.",
             parent->text));
     }
     Field *field = NEW(c->scratch, Field);
-    *field = (Field){key->text, value, false, fields};
+    *field = (Field){key->text, value, flags, fields};
     fields = field;
     key = next;
   }
@@ -256,12 +366,21 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         f = f->next;
       if (!f) {
         f = NEW(c->scratch, Field);
-        *f = (Field){ir->key_names[i], ir->props[i], false, fields};
+        *f = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i], fields};
         fields = f;
       }
     }
   }
+  if (ctor)
+    return decline(c);
   Type instance = fields_record(c, fields, name->text);
+  if (instance && input_count > 1) {
+    Type signature_id = callable(c, instance, inputs, input_count);
+    if (!signature_id)
+      return decline(c);
+    ir->constructor[signature_id] = true;
+    ir->constructor_signature[instance] = signature_id;
+  }
   if (instance)
     ir->constructor_arg[instance] = argument;
   return instance;

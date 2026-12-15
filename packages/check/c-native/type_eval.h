@@ -33,6 +33,13 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
       (ir->base_record[value] && assignable(ir, ir->base_record[value], bound)))
     return true;
+  if (returns(ir, value) && returns(ir, bound) && !ir->constructor[value] && !ir->constructor[bound] &&
+      ir->rest[bound] && ir->b[bound] == 1 && !ir->generic[bound] && !ir->overload[bound] &&
+      !ir->generic[value] && !ir->overload[value] && !ir->narrowed[bound] && !ir->assertion[bound]) {
+    Type rest = ir->elements[ir->a[bound]];
+    if (ir->kinds[rest] == PULSEC_TK_ARRAY && ir->a[rest] == ANY)
+      return assignable(ir, returns(ir, value), returns(ir, bound));
+  }
   if (tagged(ir, bound, DOM_EVENT_TYPE) && event_type(ir, value))
     return true;
   /* 同一のEvent残部に必須のcurrentTargetだけを戻した場合は、DOMの継承関係も検査する。 */
@@ -803,6 +810,17 @@ static Type utility_type(Context *c, Token *name, Token *arg, Token *tail) {
     return result;
   }
   bool ctor = is(name, "ConstructorParameters") || is(name, "InstanceType");
+  if (!ctor && ir->kinds[base] == PULSEC_TK_TYPE_PARAM && ir->b[base] < ir->count) {
+    Type constraint = ir->b[base];
+    if (!returns(ir, constraint) || ir->constructor[constraint])
+      return decline(c);
+    /* A subtype may have fewer parameters or a narrower return type.
+       Re-evaluate the utility when substituting concrete arguments. */
+    Type result = deferred_conditional(c);
+    if (result && is(name, "Parameters"))
+      ir->parameter_tuple[result] = true;
+    return result;
+  }
   if (!returns(ir, base) || ir->constructor[base] != ctor || ir->overload[base] || ir->generic[base])
     return decline(c);
   if (is(name, "ReturnType") || is(name, "InstanceType"))
@@ -1357,6 +1375,8 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   Token *bound = name->next->next, *question = type_delimiter(bound, end, "?");
   if (!more(question, end))
     return decline(c);
+  if (bound->kind == TEMPLATE && bound->parts && bound->next == question && is(bound->parts->child, "infer"))
+    return template_capture(&local, input, bound, question, end);
   bool projection = is(question->next, name->text) && is(question->next->next, "[");
   if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM && is(bound->next, "<") &&
       is(bound->next->next, "infer") && more(find(bound, question, "extends"), question) &&
@@ -1380,9 +1400,10 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       ir->kinds[test] == PULSEC_TK_RECORD && is(question->next, name->text) && is(question->next->next, "[")) {
     Type path = test;
     for (Token *p = question->next->next; p != colon; p = p->next) {
-      if (!is(p, "[") || p->child->kind != STRING || more(p->child->next, NULL))
+      if (!is(p, "[") || (p->child->kind != STRING && !is(p->child, "number")) || more(p->child->next, NULL))
         return decline(c);
-      path = indexed_value(c, path, literal_type(c, p->child, NULL), 0);
+      Type key = is(p->child, "number") ? NUMBER_TYPE : literal_type(c, p->child, NULL);
+      path = indexed_value(c, path, key, 0);
       if (!path)
         return decline(c);
     }
@@ -1395,6 +1416,14 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
         (test == STR || test == NUMBER_TYPE || test == BOOLEAN ||
          (ir->kinds[test] == PULSEC_TK_ARRAY && (ir->flags[test] & PULSEC_FLAG_READONLY) &&
           (ir->a[test] == ANY || ir->a[test] == UNKNOWN)))) {
+      slot->type = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, test, 0);
+      if (!slot->type)
+        return decline(c);
+    }
+    if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM &&
+        (ir->kinds[test] == PULSEC_TK_RECORD ||
+         (ir->kinds[test] == PULSEC_TK_UNION && ir->kinds[ir->elements[ir->a[test]]] == PULSEC_TK_RECORD &&
+          ir->kinds[ir->elements[ir->a[test] + 1]] == PULSEC_TK_RECORD))) {
       slot->type = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, test, 0);
       if (!slot->type)
         return decline(c);

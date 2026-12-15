@@ -326,7 +326,7 @@ static bool supported_option(Json *j) {
   const char *bools[] = {
       "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
-      "strict", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
+      "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
@@ -397,6 +397,12 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       p->reject_labels = get(opts, "allowUnusedLabels")->kind == 'f';
     if (get(opts, "allowUnreachableCode"))
       p->reject_unreachable = get(opts, "allowUnreachableCode")->kind == 'f';
+    if (get(opts, "strict"))
+      p->strict = get(opts, "strict")->kind == 't';
+    if (get(opts, "strictPropertyInitialization")) {
+      p->property_init_set = true;
+      p->property_init = get(opts, "strictPropertyInitialization")->kind == 't';
+    }
     if (get(opts, "erasableSyntaxOnly"))
       p->erasable = get(opts, "erasableSyntaxOnly")->kind == 't';
     if (value(opts, "module"))

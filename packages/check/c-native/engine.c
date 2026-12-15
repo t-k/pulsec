@@ -44,6 +44,7 @@ typedef struct {
   uint32_t a[LIMIT], b[LIMIT], elements[LIMIT], keys[LIMIT], props[LIMIT];
   const char *names[LIMIT], *key_names[LIMIT];
   uint32_t count, ne, np;
+  Type constructor_signature[LIMIT], weak_key[LIMIT], weak_value[LIMIT];
   Type indexed_fields[LIMIT], constructor_arg[LIMIT], array_input[LIMIT], mapped_from[LIMIT];
   Type constraint[LIMIT], prefix[LIMIT], suffix[LIMIT], overload[LIMIT], narrowed[LIMIT];
   bool assertion[LIMIT], const_object[LIMIT], deferred[LIMIT];
@@ -56,7 +57,7 @@ typedef struct {
   uint8_t modifier[LIMIT], optional[LIMIT], promise_flags[LIMIT];
   struct NamespaceScope *namespaces;
   struct Instance *instances[1024], *interfaces[LIMIT], *pending[LIMIT];
-  bool polymorphic[LIMIT];
+  bool polymorphic[LIMIT], parameter_tuple[LIMIT];
   struct PrivateField *private_fields[LIMIT];
   struct PendingBound *bounds;
   struct IndexMemo *indices[256];
@@ -1759,6 +1760,27 @@ static Type read_type(Context *c, Token *t, Token *end) {
     }
     if (!c->project->lint && (is(t, "WeakSet") || is(t, "WeakMap")) && !type_owner(c->origin, t)) {
       bool map = is(t, "WeakMap");
+      if (map && !is(arg, "WeakKey") && !is(arg, "any")) {
+        Token *comma = type_delimiter(arg, tail, ",");
+        if (comma == tail || type_delimiter(comma->next, tail, ",") != tail)
+          return decline(c);
+        IR *ir = c->ir;
+        Type key = annotation(c, arg, comma), item = annotation(c, comma->next, tail);
+        Type bound = ir->kinds[key] == PULSEC_TK_TYPE_PARAM ? ir->b[key] : key;
+        if (!key || !item || bound >= ir->count || (bound != OBJECT && !array_type(ir, bound) &&
+            !(ir->kinds[bound] == PULSEC_TK_RECORD && ir->b[bound] && assignable(ir, bound, OBJECT))))
+          return decline(c);
+        /* Preserve both arguments. Never use Map's iterable surface for a WeakMap. */
+        for (Type id = FIRST_LOCAL; id < ir->count; id++)
+          if (ir->weak_key[id] == key && ir->weak_value[id] == item)
+            return id;
+        Type id = make(c, PULSEC_TK_NOMINAL, "WeakMap", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+        if (id) {
+          ir->weak_key[id] = key;
+          ir->weak_value[id] = item;
+        }
+        return id;
+      }
       if ((!is(arg, "WeakKey") && !is(arg, "any")) || type_owner(c->origin, arg) || lookup(c, arg->text, true) ||
           (map ? !is(arg->next, ",") || !is(arg->next->next, "any") || arg->next->next->next != tail
                : arg->next != tail))
@@ -2154,7 +2176,7 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
       IR *ir = inner->ir;
       bool open_array = ir->kinds[type] == PULSEC_TK_TYPE_PARAM && array_constraint(ir, ir->b[type], 0);
       bool capture = inner->captures && is(colon->next, "infer") && ir->kinds[type] == PULSEC_TK_TYPE_PARAM;
-      if (opt || more(comma, NULL) || (!array_type(ir, type) && !open_array && !capture && type != ANY))
+      if (opt || more(comma, NULL) || (!array_type(ir, type) && !open_array && !capture && !ir->parameter_tuple[type] && type != ANY))
         return false;
       (*optional)++;
     }
@@ -2412,6 +2434,14 @@ static Type call(Context *c, Type fn, Token *args) {
     return unmodeled(c);
   if (!c->project->lint && ir->constructor[fn])
     return unmodeled(c);
+  if (!c->project->lint && !ir->slots[fn] && !ir->overload[fn] && ir->rest[fn] && ir->b[fn] == 1) {
+    Type tuple = ir->elements[ir->a[fn]];
+    if (ir->kinds[tuple] == PULSEC_TK_TUPLE && !ir->rest[tuple] && !ir->optional[tuple]) {
+      fn = callable(c, ret, ir->elements + ir->a[tuple], ir->b[tuple]);
+      if (!fn)
+        return decline(c);
+    }
+  }
   if (!c->project->lint && !ir->slots[fn] && ir->rest[fn] &&
       (!ir->b[fn] || ir->kinds[ir->elements[ir->a[fn] + ir->b[fn] - 1]] != PULSEC_TK_ARRAY))
     return decline(c);
@@ -2708,6 +2738,27 @@ static Type module_signature(Context *c, Token *name) {
     else
       overloaded = true;
   }
+  if (!found && c->in_function) {
+    Token *decl = unique_declaration(c->origin->tokens, "const", name, false);
+    if (decl && is(decl->next->next, ":")) {
+      for (const Context *scope = c; scope; scope = scope->parent) {
+        if (scope->block == c->origin->tokens)
+          break;
+        Context block = *scope;
+        block.parent = NULL;
+        if (lexical_declaration(&block, name))
+          return decline(c);
+      }
+      Token *start = decl->next->next->next, *stop = statement_end(decl, NULL);
+      Token *init = type_delimiter(start, stop, "=");
+      if (init != stop) {
+        Context local = *c;
+        local.depth++;
+        local.env = local.scope = c->globals;
+        return annotation(&local, start, init);
+      }
+    }
+  }
   if (!found || found->busy || !is(found->body, "{"))
     return decline(c);
   if (found->type)
@@ -2970,6 +3021,8 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     }
     Binding *ctor = lookup(c, name->text, false);
     if (!c->project->lint && ctor && ctor->type_name) {
+      if (ctor->module && ctor->module->declaration)
+        return decline(c);
       Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
       Token *call = close ? close->next : args;
       if ((close && !is(close, ">")) || !is(call, "("))
@@ -3061,6 +3114,22 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     if (ctor && !c->project->lint && is(args, "(") && c->ir->constructor[ctor->type]) {
       Type instance = returns(c->ir, ctor->type);
       instance = force_instance(c, instance);
+      Type signature = c->ir->constructor_signature[instance];
+      if (signature) {
+        Token *arg = args->child;
+        for (unsigned i = 0; i < c->ir->b[signature]; i++) {
+          if (!more(arg, NULL))
+            return decline(c);
+          Token *comma = find(arg, NULL, ",");
+          Type expected = c->ir->elements[c->ir->a[signature] + i];
+          Type actual = expression(c, arg, comma);
+          if (!actual || !argument_fits(c->ir, arg, actual, expected))
+            return decline(c);
+          arg = comma->next;
+        }
+        *rest = args->next;
+        return more(arg, NULL) ? decline(c) : instance;
+      }
       Type expected = c->ir->constructor_arg[instance];
       if (expected) {
         Token *arg = args->child;
@@ -3083,6 +3152,15 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
         return decline(c);
       *rest = close->next->next;
       return container(c, 0, annotation(c, args->next, close));
+    }
+    if (!c->project->lint && is(args, "<") && is(name, "WeakMap") &&
+        !lexical_declaration(c, name) && !type_owner(c->origin, name)) {
+      Token *close = type_delimiter(args->next, end, ">");
+      if (!is(close, ">") || !is(close->next, "(") || more(close->next->child, NULL))
+        return decline(c);
+      *rest = close->next->next;
+      Type id = annotation(c, name, close->next);
+      return c->ir->weak_key[id] ? id : decline(c);
     }
     if (is(args, "<") && (is(name, "Map") || is(name, "Set") ||
         (is(name, "Promise") && !lookup(c, name->text, false) && !lexical_declaration(c, name)) ||
@@ -3178,6 +3256,17 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     *rest = t->next->next;
     return array_length_call(c, t, t->next);
   }
+  if (!c->project->lint && (is(t, "BigInt") || is(t, "isNaN")) && is(t->next, "(") &&
+      !lexical_declaration(c, t) && !type_owner(c->origin, t)) {
+    Type arg[1];
+    unsigned count;
+    *rest = t->next->next;
+    if (!arguments(c, t->next, arg, &count, 1) || count != 1 || !arg[0])
+      return decline(c);
+    if (is(t, "isNaN"))
+      return assignable(c->ir, arg[0], NUMBER_TYPE) ? BOOLEAN : decline(c);
+    return arg[0] == STR || arg[0] == NUMBER_TYPE || arg[0] == BIGINT || arg[0] == BOOLEAN ? BIGINT : decline(c);
+  }
   if (is(t, "Number") && is(t->next, "(")) {
     *rest = t->next->next;
     Type arg[1];
@@ -3205,6 +3294,12 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return SYMBOL_TYPE;
     }
     Token *method = t->next->next, *args = method->next;
+    if (!c->project->lint && is(t, "Number") && !lexical_declaration(c, t) && !type_owner(c->origin, t) &&
+        (is(method, "NaN") || is(method, "POSITIVE_INFINITY") || is(method, "NEGATIVE_INFINITY") ||
+         is(method, "MAX_VALUE") || is(method, "MIN_VALUE"))) {
+      *rest = args;
+      return NUMBER_TYPE;
+    }
     if (!c->project->lint && is(t, "Number") && !more(args, end) &&
         (is(method, "isFinite") || is(method, "isInteger") || is(method, "isSafeInteger") || is(method, "isNaN")) &&
         !lexical_declaration(c, t) && !type_owner(c->origin, t)) {
@@ -4978,6 +5073,8 @@ static Token *body_end(Token *t, Token *end) {
   return after(statement_end(t, end));
 }
 static Type class_constructor(Context *c, Type instance) {
+  if (c->ir->constructor_signature[instance])
+    return c->ir->constructor_signature[instance];
   Type arg = c->ir->constructor_arg[instance];
   Type constructor = callable(c, instance, &arg, arg ? 1 : 0);
   if (constructor)
@@ -5139,15 +5236,41 @@ static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
     bool async = is(n, "async");
     if (async)
       n = n->next;
-    if (!c->project->lint && !alias && is(name, "default") && is(n, "default") &&
-        is(n->next, "function") && n->next->next->kind == WORD)
+    if (!c->project->lint && !alias && is(name, "default") && is(n, "default")) {
       n = n->next;
-    else if (!is(n->next, name->text))
+      if (is(n, "function") && is(n->next, "(") && is(n->next->next, ":")) {
+        Token *ret = n->next->next, *body = signature_end(ret, NULL);
+        return is(body, "{") ? function(&sub, n->next, ret->next, body, false, true) : decline(c);
+      }
+      if (n->kind == WORD && is(n->next, ";")) {
+        Token *decl = unique_declaration(m->tokens, "const", n, false);
+        if (!decl)
+          decl = unique_declaration(m->tokens, "class", n, false);
+        if (!decl)
+          decl = unique_declaration(m->tokens, "function", n, false);
+        return decl ? exported(c, m, decl->next, false) : decline(c);
+      }
+      if ((!is(n, "class") && !is(n, "function")) || n->next->kind != WORD)
+        return decline(c);
+    } else if (!is(n->next, name->text))
       continue;
     Token *tail = n->next->next;
     if (c->project->lint && !alias && is(n, "const") && is(tail, "=") && is(tail->next, "{"))
       return BAD;
-    if (!c->project->lint && is(n, "class") && is(tail, "{")) {
+    if (!c->project->lint && is(n, "class") &&
+        (is(tail, "{") || (is(tail, "extends") && is(tail->next->next, "{")))) {
+      if (is(tail, "extends")) {
+        Token *base = unique_declaration(m->tokens, "class", tail->next, false);
+        if (!base || base->start >= n->start || !is(base->next->next, "{"))
+          return decline(c);
+        Type ctor = exported(c, m, base->next, false);
+        if (!ctor || !c->ir->constructor[ctor])
+          return decline(c);
+        Binding *binding = bind(&sub, base->next, ctor, false, false);
+        if (!binding)
+          return decline(c);
+        binding->local_class = true;
+      }
       Type instance = class_instance(&sub, n->next, true);
       return alias ? instance : class_constructor(&sub, instance);
     }
@@ -6324,11 +6447,20 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       continue;
     }
     if (is(t, "default") && exported_decl) {
-      if (!p->lint && !outer->depth && is(t->next, "function") && t->next->next->kind == WORD) {
+      if (!p->lint && !outer->depth && ((is(t->next, "function") &&
+          (t->next->next->kind == WORD || is(t->next->next, "("))) ||
+          (is(t->next, "class") && t->next->next->kind == WORD))) {
         Context exports = *c;
         exports.env = published;
         exports.scope = NULL;
         published = bind(&exports, t, BAD, false, false);
+        if (is(t->next, "function") && is(t->next->next, "(")) {
+          Token *params = t->next->next, *ret = params->next, *body = signature_end(ret, end);
+          if (!is(ret, ":") || !is(body, "{") || !function(c, params, ret->next, body, false, false))
+            decline(c);
+          t = is(body, "{") ? body->next : after(body);
+          continue;
+        }
       } else
         unmodeled(c);
       t = t->next;
