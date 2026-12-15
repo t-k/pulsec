@@ -92,16 +92,18 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
 static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instantiated **pending, unsigned depth) {
   if (depth >= 128 || source >= g->count || source == TYPE_POISON)
     return TYPE_POISON;
-  if (source == mapper.parameter)
-    return mapper.argument;
+  for (const TypeMapper *m = &mapper; m; m = m->next)
+    if (source == m->parameter)
+      return m->argument;
   V2Type t = g->types[source];
   if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
     return TYPE_POISON;
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
-      t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION)
+      t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
   for (Instantiated *i = *pending; i; i = i->next)
-    if (i->source == source && i->mapper.parameter == mapper.parameter && i->mapper.argument == mapper.argument)
+    if (i->source == source && i->mapper.parameter == mapper.parameter && i->mapper.argument == mapper.argument &&
+        i->mapper.next == mapper.next)
       return i->result;
   Instantiated *entry = NEW(g->arena, Instantiated);
   *entry = (Instantiated){source, TYPE_POISON, mapper, *pending};
@@ -116,6 +118,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   entry->result = v2_type(g, t);
   if (entry->result == TYPE_POISON)
     return TYPE_POISON;
+  if (t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
+    TypeId *items = alloc_zero(g->arena, (t.count + 1) * sizeof *items);
+    for (uint32_t i = 0; i < t.count; i++) {
+      items[i] = substitute(g, t.members[i], mapper, pending, depth + 1);
+      if (items[i] == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    t.members = items;
+  }
   if (t.base) {
     t.base = substitute(g, t.base, mapper, pending, depth + 1);
     if (t.base == TYPE_POISON)
@@ -131,21 +142,28 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     *tail = copy;
     tail = &copy->next;
   }
-  if (t.signature) {
+  Signature **link = &t.signature;
+  for (Signature *original = t.signature; original; original = original->overload) {
     Signature *sig = NEW(g->arena, Signature);
-    *sig = *t.signature;
-    if (sig->overload || sig->generic || !sig->result)
+    *sig = *original;
+    if (sig->generic || sig->parameter || !sig->result)
       return TYPE_POISON;
     sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
     for (uint32_t i = 0; i < sig->count; i++) {
-      sig->parameters[i] = substitute(g, t.signature->parameters[i], mapper, pending, depth + 1);
+      sig->parameters[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
       if (sig->parameters[i] == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    if (sig->predicate) {
+      sig->predicate = substitute(g, sig->predicate, mapper, pending, depth + 1);
+      if (sig->predicate == TYPE_POISON)
         return TYPE_POISON;
     }
     sig->result = substitute(g, sig->result, mapper, pending, depth + 1);
     if (sig->result == TYPE_POISON)
       return TYPE_POISON;
-    t.signature = sig;
+    *link = sig;
+    link = &sig->overload;
   }
   g->types[entry->result] = t;
   return entry->result;

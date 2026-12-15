@@ -47,6 +47,14 @@ static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *s
     return to == TYPE_STRING ? REL_TRUE : REL_FALSE;
   if (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY && a->readonly && !b->readonly)
     return REL_FALSE;
+  if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
+    if (a->count != b->count || (a->readonly && !b->readonly) || !eq(a->literal, b->literal))
+      return incomplete(unknown);
+    for (uint32_t i = 0; i < a->count; i++)
+      if (relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE)
+        return incomplete(unknown);
+    return REL_TRUE;
+  }
   if (a->kind == TYPE_LIB && b->kind == TYPE_LIB)
     return eq(a->literal, b->literal) ? REL_TRUE : incomplete(unknown);
   if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
@@ -57,6 +65,8 @@ static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *s
       (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
     return relate(g, a->base, b->base, &current, depth + 1, unknown);
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD) {
+    if (a->base && b->base && !a->properties && !b->properties && !a->signature && !b->signature)
+      return relate(g, a->base, b->base, &current, depth + 1, unknown);
     if (a->base || b->base || a->signature || b->signature)
       return incomplete(unknown);
     bool common = false;

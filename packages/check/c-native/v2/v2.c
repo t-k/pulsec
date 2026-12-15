@@ -86,6 +86,8 @@ typedef struct {
   Scope local, exports;
   Module *module;
   V2Ast ast;
+  size_t order, low;
+  bool stacked;
 } Unit;
 
 static bool activate(Program *program) {
@@ -226,27 +228,65 @@ int v2_dump_symbols(Project *p) {
   return 0;
 }
 
-static void check_unit(Program *program, Unit *units, V2Exports *modules, TypeGraph *graph,
-                       size_t index, unsigned depth) {
-  Module *m = units[index].module;
-  if (!m || m->unsupported || modules[index].state == V2_CHECKED)
+typedef struct {
+  Program *program;
+  Unit *units;
+  V2Exports *modules;
+  TypeGraph *graph;
+  size_t *stack, top, order;
+} Traversal;
+
+/* Visit dependencies first. Only members of the same strongly connected
+   component need to share a declaration pass. */
+static void check_unit(Traversal *t, size_t index, unsigned depth) {
+  Unit *u = &t->units[index];
+  Module *m = u->module;
+  if (!m || m->unsupported || u->order)
     return;
-  if (depth > 128 || modules[index].state == V2_CHECKING) {
+  if (depth > 128) {
     m->unsupported = true;
     return;
   }
-  modules[index].state = V2_CHECKING;
-  for (Edge *e = m->edges; e; e = e->next)
-    if (e->target)
-      for (size_t j = 0; j < program->p->count; j++)
-        if (units[j].module == e->target) {
-          check_unit(program, units, modules, graph, j, depth + 1);
-          break;
-        }
-  if (m->unsupported || v2_check_module(program->p, index, modules, graph, &units[index].ast, &program->lib) == TYPE_POISON)
-    m->unsupported = true;
-  else
-    modules[index].state = V2_CHECKED;
+  u->order = u->low = ++t->order;
+  u->stacked = true;
+  t->stack[t->top++] = index;
+  t->modules[index].state = V2_CHECKING;
+  Project *p = t->program->p;
+  for (Edge *e = m->edges; e; e = e->next) {
+    if (!e->target)
+      continue;
+    for (size_t j = 0; j < p->count; j++) {
+      Unit *v = &t->units[j];
+      if (v->module != e->target)
+        continue;
+      bool visited = v->order != 0;
+      if (!visited)
+        check_unit(t, j, depth + 1);
+      size_t low = visited ? v->order : v->low;
+      if (v->stacked && low < u->low)
+        u->low = low;
+      break;
+    }
+  }
+  if (u->low != u->order)
+    return;
+  size_t end = t->top;
+  bool ok = true;
+  do {
+    size_t j = t->stack[--t->top];
+    Unit *v = &t->units[j];
+    v->stacked = false;
+    if (!v2_prepare_module(p, j, t->modules, t->graph, &v->ast, &t->program->lib))
+      ok = false;
+  } while (t->stack[t->top] != index);
+  if (ok)
+    ok = v2_check_component(t->modules, t->stack + t->top, end - t->top, t->graph);
+  for (size_t k = t->top; k < end; k++) {
+    size_t j = t->stack[k];
+    t->modules[j].state = ok ? V2_CHECKED : V2_UNCHECKED;
+    if (!ok)
+      p->files[j]->unsupported = true;
+  }
 }
 
 void v2_run_project(Project *p) {
@@ -261,11 +301,12 @@ void v2_run_project(Project *p) {
   TypeGraph graph;
   v2_types_init(&graph, &p->arena);
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
+  Traversal traversal = {&program, units, modules, &graph, alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
-      check_unit(&program, units, modules, &graph, i, 0);
+      check_unit(&traversal, i, 0);
   for (size_t i = 0; i < p->count; i++)
-    check_unit(&program, units, modules, &graph, i, 0);
+    check_unit(&traversal, i, 0);
   for (size_t i = 0; i < p->count; i++)
     v2_free_ast(&units[i].ast);
 }

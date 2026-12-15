@@ -6695,8 +6695,10 @@ test('v2 checks readonly, excess and nested properties', t => {
 
 test('v2 keeps poison inside async and contextual initializers', t => {
   for (const source of ['async function f(): Promise<number> { return await (1 ** 2); }',
-    'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];'])
-    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+    'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];']) {
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    assert.equal(project(t, source.replace('**', '<<'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
 })
 
 test('v2 follows a recursive generic interface and a conditional alias', t => {
@@ -6759,4 +6761,241 @@ test('v2 resolves typed ambient constants before module bodies', t => {
   const { stats, reports } = run('check', 1, '--v2', '--json')
   assert.equal(stats.Unsupported, 0)
   assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+for (const cycle of [false, true]) {
+  for (const namespace of [false, true]) {
+    for (const invalid of [false, true]) {
+      test(`v2 links signatures before bodies (cycle=${cycle}, namespace=${namespace}, invalid=${invalid})`, t => {
+        const source = `import ${namespace ? '* as lib' : '{ convert }'} from "./lib.js";
+          export function identity(x: number): number { return x; }
+          export function use(x: number): number { return ${namespace ? 'lib.' : ''}convert(x); }`
+        const lib = `${cycle ? 'import { identity } from "./main.js";' : ''}
+          export function convert(x: number): number { return ${invalid ? '"bad"' : cycle ? 'identity(x)' : 'x'}; }`
+        const run = project(t, source, { 'src/lib.ts': lib })
+        const { stats, reports } = run('check', invalid ? 1 : 0, '--v2', '--json')
+        assert.equal(stats.Unsupported, 0)
+        assert.deepEqual(reports.map(r => r.code), invalid ? [2322] : [])
+      })
+    }
+  }
+}
+
+test('v2 checks namespace calls through a local re-export and an ambient module', t => {
+  const run = project(t, 'import { api } from "./barrel.js"; const bad: string = api.read(1);', {
+    'src/barrel.ts': 'import * as api from "./api.js"; export { api };',
+    'src/api.d.ts': 'export function read(x: number): number;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 substitutes both parameters of a recursive interface', t => {
+  const run = project(t, 'interface Chain<T,E> { value: T; error: E; next?: Chain<T,E> } function error(c: Chain<number,string>): number { return c.error; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 selects method overloads on a generic class and preserves this', t => {
+  const run = project(t, 'class Pair<T,E> { constructor(readonly value:T) {} self():this {return this;} read(x:number):number; read(x:string):string; read(x:number|string):number|string {return x;} } const p = new Pair<number,string>(1); const bad:number = p.self().read("x");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves qualified types without exposing type-only imports as values', t => {
+  const files = { 'src/types.d.ts': 'export interface Box<T> { value: T }' }
+  const run = project(t, 'import type * as types from "./types.js"; export function f(b: types.Box<string>): number { return b.value; }', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'import type * as types from "./types.js"; types.Box;', files)('check', 2, '--v2')
+})
+
+test('v2 reports unused declarations and applies directives to the following line', t => {
+  const run = project(t, [
+    'export function foo(a:number,b:string):number { const k = 1; return a; }',
+    'const hidden = 3;',
+    'type Name = number;',
+    'function unused(): void {}',
+    '// @ts-expect-error',
+    'export const good: number = 5;',
+    '// @ts-ignore',
+    'export const ignored: number = "bad";',
+    '// @ts-expect-error',
+    'export const expected: string = 1;',
+    'export const bad: number = "bad";'
+  ].join('\n'), {}, { compilerOptions: { strict: true, target: 'ES2022', types: [], noUnusedLocals: true, noUnusedParameters: true } })
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.column, r.code]), [
+    [1, 30, 6133], [1, 55, 6133], [2, 7, 6133], [3, 6, 6196], [4, 10, 6133], [5, 1, 2578], [11, 14, 2322]
+  ])
+})
+
+test('v2 extracts collection elements in conditional types', t => {
+  const run = project(t, [
+    'type Item<T> = T extends readonly (infer U)[] ? U : never;',
+    'type Value<T> = T extends ReadonlyMap<infer K, infer V> ? V : never;',
+    'type ElementOf<T> = T extends ReadonlySet<infer V> ? V : never;',
+    'const a: Item<readonly number[]> = "bad";',
+    'const b: Value<Map<string, number>> = "bad";',
+    'const c: ElementOf<Set<boolean>> = "bad";'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), [
+    "Type 'string' is not assignable to type 'number'.",
+    "Type 'string' is not assignable to type 'number'.",
+    "Type 'string' is not assignable to type 'boolean'."
+  ])
+})
+
+test('v2 maps a readonly named tuple without widening its entries', t => {
+  const run = project(t, 'type Writable<T> = {-readonly [K in keyof T]: T[K]}; type Pair = readonly [left: string, right: number]; function read(p: Writable<Pair>): string { return p[1]; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 reads WebCrypto keys and typed array elements', t => {
+  const run = project(t, 'function read(key: CryptoKey, data: Uint16Array): string { const name: string = key.algorithm.name; return data[0]; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 binds mutually recursive interfaces and forwards signatures through export stars', t => {
+  const run = project(t, 'import { read } from "./barrel"; import type { Right } from "./right"; export interface Left { r: Right; value: string } export function use(l: Left): number { return read(l.r); }', {
+    'src/barrel.ts': 'export * from "./right";',
+    'src/right.ts': 'import type { Left } from "./main"; export interface Right { l: Left } export function read(r: Right): string { return r.l.value; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 keeps an unresolved cycle unsupported', t => {
+  const run = project(t, 'import { missing } from "./lib"; export function f(): number { return missing(); }', {
+    'src/lib.ts': 'import { f } from "./main"; export function g(): number { return f(); }'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 2)
+})
+
+test('v2 reports return, erasability, reachability, label and override diagnostics in source order', t => {
+  const config = { compilerOptions: { strict: true, target: 'ES2022', types: [], noImplicitReturns: true,
+    noImplicitOverride: true, erasableSyntaxOnly: true, allowUnusedLabels: false, allowUnreachableCode: false } }
+  const run = project(t, [
+    'export function a(x:boolean): number { if(x) return 1; }',
+    'export function b(x:boolean): number | undefined { if(x) return 1; }',
+    'export function c(x:boolean) { if(x) return 1; }',
+    'export class Ok<T> { constructor(readonly value:T) {} }',
+    'export function f():number {return 1; return 2;}',
+    'unused: { const x=1; }',
+    'export enum X {A}',
+    'export class A { f():number{return 1} x:number=1 }',
+    'export class B extends A { f():number{return 2} x:number=2 }'
+  ].join('\n'), {}, config)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.column, r.code]), [
+    [1,31,2366], [2,31,7030], [3,17,7030], [4,34,1294], [5,39,7027], [6,1,7028], [7,13,1294], [9,28,4114], [9,49,4114]
+  ])
+  project(t, 'class A { f():number{return 1} } class B extends A { override f():number{return 2} }', {}, config)('check', 0, '--v2')
+})
+
+test('v2 checks constrained dictionary spreads and inherited string keys', t => {
+  const run = project(t, [
+    'interface Base { "label": string }',
+    'interface Row extends Base { id: string }',
+    'function table<T extends Row>(rows: Record<string, Omit<T, "id">>): Record<string,T> {',
+    '  const result: Record<string,T> = {} as unknown as Record<string,T>;',
+    '  for (const id in rows) { result[id] = { ...rows[id], id } as T; }',
+    '  return result;',
+    '}',
+    'function read(r: Row): number { return r.label; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[8, 2322]])
+})
+
+test('v2 narrows both sides of a two-parameter union using a this predicate', t => {
+  const source = [
+    'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } }',
+    'class Err<T,E> { constructor(readonly error:E) {} isOk(): this is Ok<T,E> { return false; } }',
+    'type Result<T,E> = Ok<T,E> | Err<T,E>;',
+    'function read(result:Result<number,string>):number {',
+    '  if (result.isOk()) return result.value;',
+    '  return result.error;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[6, 2322]])
+  project(t, source.replace('result.error;', 'result.error.length;'))('check', 0, '--v2')
+})
+
+test('v2 validates forward implements and constrained inference before accepting a program', t => {
+  for (const source of [
+    'class C implements I {} interface I { x: number }',
+    'type X<T> = T extends Array<infer U extends string> ? U : never; const bad: X<number[]> = 1;'
+  ]) project(t, source)('check', 2, '--v2')
+})
+
+test('v2 reports verbatim type-only re-exports', t => {
+  const run = project(t, 'export { I as J } from "./lib";', { 'src/lib.ts': 'export interface I { a: number }' },
+    { compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', types: [], verbatimModuleSyntax: true } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.column, r.code]), [[10, 1205]])
+})
+
+test('v2 publishes exported constants before checking cyclic bodies in either file order', t => {
+  for (const name of ['a', 'z']) {
+    const run = project(t, `import {x} from "./${name}"; export function f(): number {return x}`,
+      { [`src/${name}.ts`]: 'import "./main"; export const x = 1;' })
+    assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+})
+
+test('v2 prioritizes specialized string overloads over broad signatures', t => {
+  const run = project(t, 'function f(x:string):number; function f(x:"a"):string; function f(x:string):number|string{return x} const bad:number=f("a");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves defaults, index signatures and narrowed intersections in declaration modules', t => {
+  const run = project(t, 'import type { Row, Box } from "./api"; export function get(r: Row, b: Box): number { const id: string = r.id; return b.value; }', {
+    'src/api.d.ts': [
+      'interface Base { id: string; value: boolean }',
+      'interface Fields extends Partial<Pick<Base, "id">> { [key:string]: unknown }',
+      'export type Row = Fields & { id: string };',
+      'export interface Box<T extends string = string> { value: T }'
+    ].join('\n')
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 infers the WebCrypto Promise payload from the active library', t => {
+  const run = project(t, 'import type { SigningKey } from "./types"; function read(key:SigningKey):number { return key.extractable; }', {
+    'src/types.d.ts': 'export type SigningKey = typeof globalThis extends { crypto: { subtle: { generateKey(...args:any[]):Promise<infer R> } } } ? Extract<R,{type:string}> : never;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), ["Type 'boolean' is not assignable to type 'number'."])
+})
+
+test('v2 binds mapped indices and conditional rest parameters in overloaded interfaces', t => {
+  const source = [
+    'type Copy<T> = { readonly [K in keyof T]: T[K] extends object ? Copy<T[K]> : T[K] };',
+    'type Curry<F> = F extends (x: infer S, ...rest: infer A) => any ? ReturnType<F> extends S ? (x:Copy<S>, ...rest:A) => S : never : never;',
+    'interface Produce { <F>(f:Curry<F>):F; <T>(v:T):T }'
+  ].join('\n')
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('T[K] extends', 'T[Missing] extends'))('check', 2, '--v2')
+})
+
+test('v2 checks typed array accumulation and numeric byte writes', t => {
+  const run = project(t, [
+    'const max = 2 ** 32;',
+    'export function join(...parts:Uint8Array[]): Uint8Array {',
+    '  const size = parts.reduce((sum, {length}) => sum + length, 0);',
+    '  const out = new Uint8Array(size); let i = 0;',
+    '  for (const part of parts) { out.set(part,i); i += part.length; }',
+    '  if (size >= max) throw new RangeError("too large");',
+    '  out.set([size >>> 8, size & 255], 0); return out;',
+    '}',
+    'const decoder = new TextDecoder("utf-8", {fatal:true});',
+    'const bad: number = decoder.decode(join());'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[10, 2322]])
+})
+
+test('v2 instantiates interface predicates and retains earlier method overloads', t => {
+  const source = [
+    'interface Ok<T,E> { value:T; isOk(): this is Ok<T,E> }',
+    'interface Err<T,E> { error:E; isOk(): this is Ok<T,E> }',
+    'function read(x:Ok<number,string>|Err<number,string>):number {',
+    '  if (x.isOk()) return x.value;',
+    '  return x.error;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+  const run = project(t, 'interface F { get(x:string):string; get(x:number):number } function read(f:F):number { return f.get("s") }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
