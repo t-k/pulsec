@@ -236,6 +236,7 @@ static char *value(Json *obj, const char *key) {
 typedef struct {
   Json *files, *include, *exclude, *paths;
   const char *base, *out;
+  bool classic_jsx, factory, fragment;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
   bool relative = spec[0] == '.' || spec[0] == '/';
@@ -302,6 +303,16 @@ static bool supported_option(Json *j) {
         return true;
     return false;
   }
+  if (eq(j->key, "jsx"))
+    return j->kind == '"' && !strcasecmp(j->value, "react");
+  if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory")) {
+    if (j->kind != '"' || !isalpha((unsigned char)j->value[0]))
+      return false;
+    for (const char *s = j->value + 1; *s; s++)
+      if (!isalnum((unsigned char)*s) && *s != '_' && *s != '$')
+        return false;
+    return true;
+  }
   if (eq(j->key, "types") || eq(j->key, "lib"))
     return j->kind == '[';
   if (eq(j->key, "outDir"))
@@ -357,6 +368,12 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *opts = get(obj, "compilerOptions");
   if (opts && opts->kind != '{')
     return false;
+  Json *skip = get(opts, "skipLibCheck");
+  if (skip)
+    p->skip_lib_check = skip->kind == 't';
+  c->classic_jsx |= get(opts, "jsx") != NULL;
+  c->factory |= get(opts, "jsxFactory") != NULL;
+  c->fragment |= get(opts, "jsxFragmentFactory") != NULL;
   Json *catch_type = get(opts, "useUnknownInCatchVariables");
   if (catch_type)
     p->catch_any = catch_type->kind == 'f';
@@ -466,6 +483,7 @@ static Module *add_canonical(Project *p, const char *real, bool root) {
   *slot = m;
   m->root = root;
   m->tsx = ends(real, ".tsx");
+  m->declaration = ends(real, ".d.ts") || ends(real, ".d.cts") || ends(real, ".d.mts");
   p->files[p->count++] = m;
   return m;
 }
@@ -680,6 +698,8 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx)))
+    p->unsupported_config = true;
   for (Json *j = c.files ? c.files->child : NULL; j; j = j->next)
     if (!add(p, j->value, true))
       return false;

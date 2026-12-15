@@ -5,14 +5,16 @@
    parameters, 2 and 3 are their respective inferred element types. */
 typedef struct TypeExpr TypeExpr;
 struct TypeExpr {
-  enum { SLOT, ARRAY_OF, EITHER, INFER_ELEMENT, RECURSE } op;
+  enum { SLOT, ARRAY_OF, EITHER, INFER_ELEMENT, RECURSE, TUPLE_GUARD, EXCLUSION, DEFERRED_CALL } op;
   unsigned slot;
+  Type guard;
   TypeExpr *left, *right;
 };
 
 typedef struct {
   Token *name, *vars[4], *at, *end;
   Context *context;
+  bool guarded;
 } AliasParser;
 
 static bool consume_type(AliasParser *p, const char *text) {
@@ -22,11 +24,55 @@ static bool consume_type(AliasParser *p, const char *text) {
   return true;
 }
 
+static bool primitive_set(IR *, Type, unsigned);
+
 static TypeExpr *alias_expression(AliasParser *p, unsigned depth, bool conditional) {
   if (depth >= 32 || ++p->context->ir->visits > 8192 || !more(p->at, p->end))
     return NULL;
   TypeExpr *node = NEW(p->context->scratch, TypeExpr);
-  if (consume_type(p, "Array")) {
+  Binding *target = lookup(p->context, p->at->text, true);
+  if (conditional && is(p->at, "[")) {
+    Token *test = p->at->child;
+    if (more(test->next, NULL) || (!is(test, p->vars[0]->text) && !is(test, p->vars[1]->text)))
+      return NULL;
+    node->op = TUPLE_GUARD;
+    node->slot = is(test, p->vars[1]->text);
+    p->at = p->at->next;
+    if (!consume_type(p, "extends") || !is(p->at, "[") || more(p->at->child->next, NULL))
+      return NULL;
+    Token *key = p->at->child;
+    Binding *bound = lookup(p->context, key->text, true);
+    if (!bound || !primitive_set(p->context->ir, bound->type, 0) ||
+        is(key, p->vars[0]->text) || is(key, p->vars[1]->text))
+      return NULL;
+    node->guard = bound->type;
+    p->at = p->at->next;
+    bool outer = p->guarded;
+    p->guarded = true;
+    if (!consume_type(p, "?") || !(node->left = alias_expression(p, depth + 1, true)) ||
+        !consume_type(p, ":") || !(node->right = alias_expression(p, depth + 1, true)))
+      return NULL;
+    p->guarded = outer;
+    return node;
+  }
+  if ((target && target->binary_import) || is(p->at, "Exclude")) {
+    if (is(p->at, p->name->text) || is(p->at, p->vars[0]->text) || is(p->at, p->vars[1]->text))
+      return NULL;
+    if (target && target->binary_import) {
+      /* Without a guard, two modules can form an immediate alias cycle
+         even when both declarations have the right arity. */
+      if (!p->guarded)
+        return NULL;
+      node->op = DEFERRED_CALL;
+    } else if (target || type_owner(p->context->origin, p->at))
+      return NULL;
+    else
+      node->op = EXCLUSION;
+    p->at = p->at->next;
+    if (!consume_type(p, "<") || !(node->left = alias_expression(p, depth + 1, true)) ||
+        !consume_type(p, ",") || !(node->right = alias_expression(p, depth + 1, true)) || !consume_type(p, ">"))
+      return NULL;
+  } else if (consume_type(p, "Array")) {
     node->op = ARRAY_OF;
     if (!consume_type(p, "<") || !(node->left = alias_expression(p, depth + 1, true)) || !consume_type(p, ">"))
       return NULL;
@@ -76,6 +122,26 @@ static TypeExpr *alias_expression(AliasParser *p, unsigned depth, bool condition
 
 typedef struct { Type slots[4]; } TypeArgs;
 
+/* Keep conditional tests closed over primitive unions. In particular,
+   do not interpret a failed structural comparison as a negative guard. */
+static bool primitive_set(IR *ir, Type type, unsigned depth) {
+  if (depth >= 32 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[type] != PULSEC_TK_UNION)
+    return (type >= UNDEFINED && type <= BIGINT) || type == NEVER;
+  return primitive_set(ir, ir->elements[ir->a[type]], depth + 1) &&
+         primitive_set(ir, ir->elements[ir->a[type] + 1], depth + 1);
+}
+
+static Type exclude_members(Context *c, Type source, Type filter) {
+  IR *ir = c->ir;
+  if (ir->kinds[source] != PULSEC_TK_UNION)
+    return assignable(ir, source, filter) ? NEVER : source;
+  Type a = exclude_members(c, ir->elements[ir->a[source]], filter);
+  Type b = exclude_members(c, ir->elements[ir->a[source] + 1], filter);
+  return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
+}
+
 static Type evaluate_alias(Context *c, TypeExpr *root, TypeExpr *node, TypeArgs args, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 48 || ++ir->visits > 8192)
@@ -83,6 +149,19 @@ static Type evaluate_alias(Context *c, TypeExpr *root, TypeExpr *node, TypeArgs 
   unsigned i = node->slot;
   Type type = args.slots[i];
   switch (node->op) {
+  case DEFERRED_CALL:
+    return decline(c);
+  case TUPLE_GUARD:
+    if (!primitive_set(ir, type, 0) || !primitive_set(ir, node->guard, 0))
+      return decline(c);
+    return evaluate_alias(c, root, assignable(ir, type, node->guard) ? node->left : node->right, args, depth + 1);
+  case EXCLUSION: {
+    Type source = evaluate_alias(c, root, node->left, args, depth + 1);
+    Type filter = evaluate_alias(c, root, node->right, args, depth + 1);
+    if (!primitive_set(ir, source, 0) || !primitive_set(ir, filter, 0))
+      return decline(c);
+    return exclude_members(c, source, filter);
+  }
   case SLOT:
     return type;
   case ARRAY_OF:
@@ -177,7 +256,7 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
       alias->pattern = SHARED_KEYS;
       return alias;
     }
-    AliasParser parser = {name, {param, second}, rhs, end, c};
+    AliasParser parser = {name, {param, second}, rhs, end, c, false};
     alias->pattern = BINARY;
     alias->expression = alias_expression(&parser, 0, true);
     return alias->expression && parser.at == end ? alias : NULL;

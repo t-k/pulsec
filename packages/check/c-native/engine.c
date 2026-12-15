@@ -75,7 +75,8 @@ struct Binding {
   Binding *tracked;
   Binding *next, *variable;
   Module *module;
-  Token *declaration, *import_keyword, *literal;
+  Token *declaration, *import_keyword, *literal, *open_params, *payload;
+  bool namespace_import, binary_import;
 };
 typedef struct Refinement Refinement;
 struct Refinement {
@@ -555,6 +556,64 @@ static Type transform(Context *c, Type id, const char *op, unsigned depth) {
 #include "generics.h"
 #include "bounded.h"
 
+/* A class with just an empty constructor and a readonly parameter
+   property has a complete structural instance type. Keep the constructor
+   separate so it cannot escape as an ordinary function. */
+static bool payload_class(Context *c, Token *name, Token *body) {
+  Token *first = name->next->next, *last_param = first;
+  if (is(first->next, ","))
+    last_param = first->next->next;
+  if (!local_parameter(c, first) || !local_parameter(c, last_param) ||
+      (first != last_param && is(first, last_param->text)) || !is(last_param->next, ">") ||
+      last_param->next->next != body || !is(body, "{"))
+    return false;
+  Token *ctor = body->child, *args = ctor->next;
+  if (!is(ctor, "constructor") || !is(args, "(") || !is(args->next, "{") ||
+      more(args->next->child, NULL) || more(args->next->next, NULL) || !is(args->child, "readonly"))
+    return false;
+  Token *field = args->child->next, *param = field->next->next;
+  if (field->kind != WORD || is(field, "constructor") || field->text[0] == '#' || !is(field->next, ":") ||
+      (!is(param, first->text) && !is(param, last_param->text)) || more(param->next, NULL))
+    return false;
+  Binding *alias = bind(c, name, BAD, true, false);
+  Binding *value = bind(c, name, BAD, false, false);
+  if (!alias || !value)
+    return false;
+  alias->payload = value->payload = field;
+  alias->open_params = value->open_params = first;
+  return true;
+}
+
+static Type payload_instance(Context *c, Binding *cls, Token *start, Token *end, Token *args) {
+  Token *field = cls->payload, *first = cls->open_params;
+  Type payload = BAD;
+  if (start) {
+    Token *comma = type_delimiter(start, end, ",");
+    if (is(first->next, ",") != (comma != end))
+      return decline(c);
+    Type a = annotation(c, start, comma);
+    Type b = comma == end ? a : annotation(c, comma->next, end);
+    if (!a || !b || a == PARAM || b == PARAM)
+      return decline(c);
+    payload = is(field->next->next, first->text) ? a : b;
+  }
+  if (args) {
+    if (!is(args, "(") || !more(args->child, NULL) || more(find(args->child, NULL, ","), NULL))
+      return decline(c);
+    Type actual = expression(c, args->child, NULL);
+    if (!actual || (payload && !assignable(c->ir, actual, payload)))
+      return decline(c);
+    if (!payload)
+      payload = actual;
+  }
+  if (payload < BOOLEAN || payload > STR)
+    return decline(c);
+  Type id = fields_record(c, &(Field){field->text, payload, false, NULL}, cls->name);
+  if (id)
+    c->ir->prop_flags[c->ir->a[id]] |= PULSEC_FLAG_READONLY;
+  return id;
+}
+
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
@@ -796,6 +855,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
     Binding *shadow = lookup(c, t->text, true);
     if (shadow && c->usage)
       shadow->read = true;
+    if (shadow && (shadow->payload || shadow->namespace_import))
+      return decline(c);
     if (shadow && (c->ir->aliases[shadow->type] || tagged(c->ir, shadow->type, DECL_ONLY)))
       return unmodeled(c);
     if (shadow && (shadow->type || !c->project->lint))
@@ -837,6 +898,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
     Token *arg = t->next->next;
     Binding *alias = lookup(c, t->text, true);
     if (alias) {
+      if (alias->payload)
+        return payload_instance(c, alias, arg, tail, NULL);
       if (!c->project->lint && c->ir->aliases[alias->type]) {
         GenericAlias *def = c->ir->aliases[alias->type];
         Token *comma = type_delimiter(arg, tail, ",");
@@ -1584,6 +1647,8 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   if (b) {
     if (c->usage)
       b->read = true;
+    if (b->payload || b->namespace_import)
+      return decline(c);
     if (c->project->lint && b->bound && is(t->next, ".") && more(t->next, end))
       return b->bound;
     return b->type;
@@ -1624,6 +1689,14 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   if (is(t, "new")) {
     Token *name = t->next, *args = name->next;
     Binding *ctor = lookup(c, name->text, false);
+    if (ctor && ctor->payload) {
+      Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
+      Token *call = close ? close->next : args;
+      if ((close && !is(close, ">")) || !more(call, end) || !is(call, "("))
+        return decline(c);
+      *rest = call->next;
+      return payload_instance(c, ctor, close ? args->next : NULL, close, call);
+    }
     if (c->project->lint && ctor && c->ir->kinds[ctor->type] == PULSEC_TK_NOMINAL &&
         c->ir->a[ctor->type] == LOCAL_STORAGE_CTOR) {
       if (is(args, "<"))
@@ -3260,6 +3333,12 @@ static Type deferred_record(Context *c, Token *head) {
 static Type exported(Context *c, Module *m, Token *name, bool alias) {
   if (!m || m->syntax_error || !m->tokens)
     return unmodeled(c);
+  if (!c->project->lint && m->declaration) {
+    unsigned matches = 0;
+    for (Export *e = m->exports; e; e = e->next)
+      if (e->name && is(name, e->name) && ++matches > 1)
+        return decline(c);
+  }
   Context sub = *c;
   sub.env = NULL;
   sub.origin = m;
@@ -3444,11 +3523,28 @@ static Type exported(Context *c, Module *m, Token *name, bool alias) {
   }
   return unmodeled(c);
 }
+static bool direct_export(Module *, Token *);
 static void imports(Context *c, Token *keyword, Token *end) {
   Token *t = keyword->next;
   bool alias = is(t, "type");
   if (alias)
     t = t->next;
+  if (!c->project->lint && !alias && is(t, "*") && is(t->next, "as")) {
+    Token *name = t->next->next, *path = name->next->next;
+    Module *target = namespace_module(c->origin, name, false);
+    if (c->depth != 1 || c->usage || !is(name->next, "from") || path->kind != STRING || path->next != end ||
+        !target || target == c->origin || !target->is_module || lookup(c, name->text, true)) {
+      decline(c);
+      return;
+    }
+    /* Only the namespace identity can be re-exported. A use that needs
+       its value or a concrete member must still go through lowering. */
+    Binding *ns = bind(c, name, BAD, false, false);
+    if (ns)
+      ns->namespace_import = true;
+    bind(c, name, BAD, true, false);
+    return;
+  }
   if (!is(t, "{") || !is(t->next, "from") || t->next->next->kind != STRING) {
     unmodeled(c);
     return;
@@ -3478,6 +3574,34 @@ static void imports(Context *c, Token *keyword, Token *end) {
       n = n->next;
     Token *local = is(n->next, "as") ? n->next->next : n;
     Module *source_module = c->project->lint && !e->target->syntax_error ? star_source(e->target, n) : e->target;
+    if (!c->project->lint && !c->usage && !source_module->syntax_error) {
+      Token *decl = type_declaration(source_module, n);
+      if (decl && direct_export(source_module, n)) {
+        Token *params = decl->next->next, *a = params->next, *b = a->next->next;
+        bool binary = !type && is(decl, "type") && is(params, "<") && a->kind == WORD &&
+                      is(a->next, ",") && b->kind == WORD && is(b->next, ">") &&
+                      is(b->next->next, "=") && !is(a, b->text);
+        if (binary || (type && is(decl, "interface") && is(params, "<"))) {
+          /* The owner checks the body. Record the signature for use in
+             open aliases without claiming a concrete instance type. */
+          Type id = make(c, PULSEC_TK_NOMINAL, local->text, DECL_ONLY, UNBOUND, 0);
+          Binding *open = bind(c, local, id, true, false);
+          if (open) {
+            open->module = source_module;
+            open->binary_import = binary;
+            open->open_params = binary ? NULL : a;
+          }
+          n = local->next;
+          if (is(n, ","))
+            n = n->next;
+          else if (more(n, NULL))
+            decline(c);
+          continue;
+        }
+        if (is(decl, "type") && is(params, "="))
+          type = true;
+      }
+    }
     Type value = exported(c, source_module, n, type);
     Binding *imported = bind(c, local, value, type, false);
     if (imported && c->usage && c->project->unused_locals) {
@@ -4180,6 +4304,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       t = body->next;
       continue;
     }
+    if (!p->lint && !ambient && is(t, "class") && is(name->next, "<")) {
+      Token *body = type_delimiter(name->next, end, "{");
+      if (!payload_class(c, name, body))
+        decline(c);
+      t = body->next;
+      continue;
+    }
     if (!p->lint && !ambient && is(t, "class") && is(name->next, "{")) {
       Type instance = class_instance(c, name, false);
       bind(c, name, instance, true, false);
@@ -4209,7 +4340,12 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     if (is(t, "type")) {
       Token *stop = statement_end(t, end);
       if (!p->lint && is(name->next, "<")) {
-        bind(c, name, alias_type(c, name, stop), true, false);
+        if (open_interface_alias(c, name, stop)) {
+          Binding *open = bind(c, name, make(c, PULSEC_TK_NOMINAL, name->text, DECL_ONLY, UNBOUND, 0), true, false);
+          if (open)
+            open->open_params = name->next->next;
+        } else
+          bind(c, name, alias_type(c, name, stop), true, false);
       } else if (is(name->next, "=")) {
         Type type;
         if (!p->lint && c->depth == 1 && (row_name(c, name) || plain_union(c, name)) &&
@@ -4872,12 +5008,29 @@ static void unused_diagnostics(Context *c, Binding *first) {
   }
 }
 
+static bool unsupported_reference(const Project *p, Module *m) {
+  const char *ref = strstr(m->source, "<reference ");
+  if (!ref)
+    return false;
+  const char dom[] = "<reference lib=\"dom\" />";
+  return !m->declaration || p->no_dom || strncmp(ref, dom, sizeof(dom) - 1) ||
+         strstr(ref + sizeof(dom) - 1, "<reference ");
+}
+
 void check_module(const Project *p, Module *m, Arena *scratch) {
   if (m->syntax_error)
     return;
   if (!p->lint && (m->unresolved || strstr(m->source, "@ts-expect-error") || strstr(m->source, "@ts-ignore") ||
-                   strstr(m->source, "@ts-nocheck") || strstr(m->source, "<reference ")))
+                   strstr(m->source, "@ts-nocheck") || unsupported_reference(p, m)))
     m->unsupported = true;
+  /* skipLibCheck affects declaration diagnostics only. Discovery and
+     parsing have already run, and imports still lower at the use site. */
+  if (!p->lint && p->skip_lib_check && m->declaration && m->is_module) {
+    for (Token *t = m->tokens; more(t, NULL); t = t->next)
+      if (is(t, "declare") && (is(t->next, "global") || is(t->next, "module")))
+        m->unsupported = true;
+    return;
+  }
   if (p->lint && !p->floating && !strstr(m->source, "debugger"))
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = NEW(scratch, IR)};

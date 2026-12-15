@@ -2332,3 +2332,116 @@ test('unary type predicates narrow both members and check their own body', t => 
   project(t, guard.replace('x is string', 'x is boolean'))('check', 2)
   project(t, guard.replace('typeof x === "string"', '42'))('check', 1)
 })
+
+test('namespace imports can be published under multiple names', t => {
+  const files = {'src/lib.ts': 'export const x = 1;'}
+  const src = 'import * as api from "./lib"; export {api, api as tools};'
+  project(t, src, files)('check', 0)
+  const result = project(t, src + ' export const bad: number = "x";', files)('check', 1, '--json')
+  assert.deepEqual(result.reports.map(r => r.code), [2322])
+  for (const bad of ['export {missing};', 'export {api as tools};', 'export const tools = 1;', 'api.missing();'])
+    project(t, src + bad, files)('check', 2)
+  project(t, src, {'src/lib.ts':'const x = 1;'})('check', 2)
+  project(t, src)('check', 2)
+})
+
+test('open type aliases validate imported interface parameters before deferring instantiation', t => {
+  const files = {'src/lib.ts':'export interface Box<A, B, K extends string = "x", D = A> { value: A }'}
+  const src = 'import type {Box} from "./lib"; export type Wrapped<T> = Box<T, unknown, any>; export type Choice<U> = U | Wrapped<U>;'
+  // The interface body must also be checked in its own module.
+  const run = source => project(t, source, files)('check', 2, '--json').stats
+  assert.equal(run(src).Independent, 1)
+  for (const bad of ['Box<T>', 'Box<T, unknown, number>', 'Box<X, unknown>', 'Box<T, T, any, T, T>'])
+    assert.equal(run(src.replace('Box<T, unknown, any>', bad)).Independent, 0)
+  assert.equal(run(src + ' const x: Choice<number> = 1;').Independent, 0)
+})
+
+test('tuple guards do not distribute but Exclude removes individual union members', t => {
+  const src = 'type P = number | string; type Filter<A,B> = [B] extends [P] ? Exclude<A,B> : B; '
+  project(t, src + 'const n: Filter<number | string,string> = 1; const b: Filter<number,string | boolean> = false;')('check', 0)
+  const r = project(t, src + 'const n: Filter<number | string,string> = "bad";')('check', 1, '--json')
+  assert.equal(r.reports[0].code, 2322)
+  for (const bad of ['Missing', 'Exclude<A>', 'Exclude<A,Z>'])
+    project(t, src.replace(': B;', ': ' + bad + ';'))('check', 2)
+  project(t, 'type Exclude<A,B> = B; ' + src)('check', 2)
+})
+
+test('a conditional branch can refer to a binary type imported without the type modifier', t => {
+  const files = {'src/lib.ts':'export type Apply<X,Y> = X | Y; export type Primitive = string | number;'}
+  const src = 'import {Apply, Primitive} from "./lib"; type Diff<A,B> = [B] extends [Primitive] ? Exclude<A,B> : Exclude<Apply<A,B>,B>; '
+  project(t, src + 'const n: Diff<number,string> = 1;', files)('check', 0)
+  project(t, src.replace('Apply<A,B>', 'Apply<A>'), files)('check', 2)
+  project(t, src + 'const x = Apply;', files)('check', 2)
+  project(t, src, {'src/lib.ts': files['src/lib.ts'].replace('X,Y','X extends string,Y')})('check', 2)
+})
+
+test('generic classes carry a readonly constructor parameter into the instance record', t => {
+  const src = 'class Ok<T,E> { constructor(readonly value:T) {} } class Err<T,E> { constructor(readonly error:E) {} } '
+  const use = 'const a: Ok<number,string> = new Ok<number,string>(1); const b = new Err("x"); '
+  project(t, src + use + 'const n: number = a.value; const e: string = b.error;')('check', 0)
+  const r = project(t, src + use + 'const n: string = a.value; const e: number = b.error;')('check', 1, '--json')
+  assert.deepEqual(r.reports.map(r => r.code), [2322, 2322])
+  for (const bad of ['a.value = 2;', 'const x = new Ok<string,number>(1);', 'new Ok();', 'new Err(1,2);',
+                     'new Ok<number>(1);', 'const x = Ok;', 'const x = b.value;'])
+    project(t, src + use + bad)('check', 2)
+  project(t, src.replace('{}', '{ missing(); }'))('check', 2)
+  project(t, src.replace('value:T', 'value:Missing'))('check', 2)
+})
+
+test('classic JSX settings preserve checks outside JSX and decline untyped elements', t => {
+  const compilerOptions = {strict:true, jsx:'react', jsxFactory:'h', jsxFragmentFactory:'Fragment'}
+  const run = (source, status, options = compilerOptions) => project(t, '', {'src/view.tsx': source}, {
+    compilerOptions: options, include:['src/**/*.tsx']
+  })('check', status, '--json')
+  run('export const n: number = 1;', 0)
+  assert.equal(run('export const n: number = "bad";', 1).reports[0].code, 2322)
+  run('const child = <div>{missing}</div>;', 2)
+  for (const overrides of [{jsxFactory:'bad-name'}, {jsxFactory:undefined}, {jsx:'react-jsx'}, {jsxFragmentFactory:42}])
+    run('const x = 1;', 2, {...compilerOptions, ...overrides})
+})
+
+test('skipLibCheck still parses declarations and checks their uses', t => {
+  const config = {compilerOptions:{strict:true, skipLibCheck:true}}
+  const files = {'src/lib.d.ts':'export type Other = Missing; export type Count = number;'}
+  const src = 'import type {Count} from "./lib"; const x: Count = '
+  project(t, src + '1;', files, config)('check', 0)
+  project(t, src + '"x";', files, config)('check', 1)
+  project(t, src + '1;', files)('check', 2)
+  project(t, src + '1;', {'src/lib.d.ts': 'export type Count = number; interface Bad {'}, config)('check', 2)
+  project(t, src + '1;', {'src/lib.ts': files['src/lib.d.ts']}, config)('check', 2)
+  project(t, 'const x = 1;', {'src/lib.d.ts': 'import "./absent";'}, config)('check', 2)
+})
+
+test('ambient namespace exports still require well-formed declarations', t => {
+  const run = (lib, status) => project(t, 'export const n: number = 1;', {'src/lib.d.ts': lib}, {
+    compilerOptions:{strict:true, skipLibCheck:true, lib:['ES2022','DOM']}
+  })('check', status)
+  const src = 'export as namespace Lib; export interface Value { x: number }'
+  run(src, 0)
+  run(src.replace('Lib;', ';'), 2)
+  run(src + ' export type Invalid = ;', 2)
+  run('/// <reference lib="dom" />\nexport type T = HTMLElement;', 0)
+  run('/// <reference path="absent" />\nexport type T = HTMLElement;', 2)
+})
+
+test('ambient function and namespace merging requires valid syntax in both parts', t => {
+  const lib = 'export function f(x:number): string; export function f(x:string): number; export namespace f { export import Types = Other; }'
+  const run = (source, decl, status) => project(t, source, {'src/lib.d.ts':decl}, {
+    compilerOptions:{strict:true, skipLibCheck:true}
+  })('check', status)
+  run('export const n = 1;', lib, 0)
+  run('export const n = 1;', lib.replace('= Other', '='), 2)
+  run('import {f} from "./lib"; const x = f(1);', lib, 2)
+})
+
+test('open aliases reject impossible bounds and uninstantiated tuple guards', t => {
+  const files = {'src/lib.d.ts':'type Empty = never; export interface Box<T, K extends Empty> { x: T }'}
+  const options = {compilerOptions:{strict:true, skipLibCheck:true}}
+  project(t, 'import type {Box} from "./lib"; type W<T> = Box<T,any>;', files, options)('check', 2)
+  project(t, 'import type {Box} from "./lib"; type W<A,B> = [A] extends [Box] ? A : B;', files, options)('check', 2)
+})
+
+test('an imported binary alias cannot hide an unguarded cycle', t => {
+  const files = {'src/lib.ts':'import {A} from "./main"; export type B<X,Y> = A<X,Y>;'}
+  project(t, 'import {B} from "./lib"; export type A<X,Y> = B<X,Y>;', files)('check', 2)
+})

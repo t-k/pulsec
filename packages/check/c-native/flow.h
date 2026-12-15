@@ -204,6 +204,22 @@ static bool distinct_stars(Context *c, Export *stars) {
 }
 
 static bool reexports(Context *c, Token *list, Token *stop, Binding **names) {
+  if (list->next == stop && more(list->child, NULL)) {
+    Context published = *c;
+    published.env = *names;
+    published.scope = NULL;
+    for (Token *n = list->child; more(n, NULL);) {
+      Binding *ns = lookup(c, n->text, false);
+      Token *alias = is(n->next, "as") ? n->next->next : n;
+      if (!ns || !ns->namespace_import || alias->kind != WORD || direct_export(c->origin, alias) ||
+          (more(alias->next, NULL) && !is(alias->next, ",")))
+        return false;
+      bind(&published, alias, BAD, false, false);
+      n = alias->next->next;
+    }
+    *names = published.env;
+    return true;
+  }
   Token *path = list->next->next;
   if (!is(list->next, "from") || path->kind != STRING || path->next != stop)
     return false;

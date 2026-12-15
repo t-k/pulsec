@@ -60,7 +60,7 @@ struct Module {
   char *source;
   size_t size;
   bool imported;
-  bool root, tsx, is_module, syntax_error, unresolved, unsupported;
+  bool root, tsx, declaration, is_module, syntax_error, unresolved, unsupported;
   Token *tokens;
   Edge *edges;
   Export *exports, *stars;
@@ -73,7 +73,7 @@ typedef struct {
   Arena arena;
   Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
-  bool lint, debugger, floating, json, unsupported_config, no_dom, disposable, catch_any, unused_locals, unused_parameters;
+  bool lint, debugger, floating, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
   int error;
   const char *message;
 } Project;

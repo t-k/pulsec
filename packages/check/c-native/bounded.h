@@ -457,3 +457,72 @@ static Type variadic_arrow(Context *c, Token *params, Token *end) {
   bind(&inner, name, tuple, false, false);
   return expression(&inner, params->next->next, end) == ANY ? c->result : decline(c);
 }
+
+/* Even any fails an impossible constraint. Require a concrete witness
+   in a named union before admitting any in a constrained slot. */
+static bool inhabited_bound(Module *module, Token *name, unsigned depth) {
+  if (is(name, "string") || is(name, "number") || is(name, "boolean") || is(name, "unknown"))
+    return true;
+  if (!module || depth >= 4)
+    return false;
+  Module *owner = type_owner(module, name);
+  Token *decl = owner ? type_declaration(owner, name) : NULL;
+  if (!is(decl, "type") || !is(decl->next->next, "="))
+    return false;
+  Token *first = decl->next->next->next, *end = statement_end(decl, NULL);
+  if (is(first, "|"))
+    first = first->next;
+  if (first->next != end && !is(first->next, "|"))
+    return false;
+  return first->kind == STRING || is(first, "{") ||
+         (first->kind == WORD && inhabited_bound(owner, first, depth + 1));
+}
+
+/* An open interface application is well formed independently of the
+   member types checked by its owner. Only unconstrained slots can take
+   an arbitrary parameter. Never use this evidence as an instance type. */
+static bool open_interface_alias(Context *c, Token *name, Token *end) {
+  Token *param = name->next->next, *at = param->next;
+  if (!local_parameter(c, param) || is(param, name->text) || !take_token(&at, ">") || !take_token(&at, "="))
+    return false;
+  bool applied = false;
+  do {
+    if (is(at, param->text)) {
+      at = at->next;
+      continue;
+    }
+    Binding *target = lookup(c, at->text, true);
+    if (!target || target->payload || !target->open_params || !is(at->next, "<"))
+      return false;
+    Token *slot = target->open_params;
+    at = at->next->next;
+    if (is(at, ">"))
+      return false;
+    Token *next = type_delimiter(slot, NULL, ">");
+    while (!is(slot, ">")) {
+      if (slot->kind != WORD || ++c->ir->visits > c->ir->visit_limit)
+        return false;
+      Token *comma = type_delimiter(slot, next, ",");
+      Token *def = type_delimiter(slot, comma, "=");
+      if (is(at, ">")) {
+        if (def == comma)
+          return false;
+      } else {
+        if (is(slot->next, "extends")) {
+          if (!is(at, "any") || slot->next->next->kind != WORD || slot->next->next->next != def ||
+              !inhabited_bound(target->module, slot->next->next, 0))
+            return false;
+        } else if (slot->next != def || !(is(at, param->text) || is(at, "unknown") || is(at, "any")))
+          return false;
+        at = at->next;
+        if (!is(at, ">") && !take_token(&at, ","))
+          return false;
+      }
+      slot = comma == next ? next : comma->next;
+    }
+    if (!take_token(&at, ">"))
+      return false;
+    applied = true;
+  } while (take_token(&at, "|"));
+  return applied && at == end;
+}

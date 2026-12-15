@@ -435,6 +435,71 @@ static void index_exports(Module *m) {
   }
 }
 
+/* Declaration files have implicit ambient modifiers. Supply them on a
+   separate recognizer tape, keeping all original tokens for name resolution. */
+static TmtPulseMemory_tape ambient_tape(Lexer *l, Token *head) {
+  TmtPulseMemory_tape tape = l->tape;
+  char *view = alloc_zero(l->scratch, 2 * tape.size + 1);
+  unsigned from = 0, used = 0;
+  char *source = alloc_zero(l->scratch, tape.size + 1);
+  memcpy(source, tape.source, tape.size);
+  Token *function_name = NULL;
+  for (Token *t = head; t->kind != END; t = t->next) {
+    if (eq(t->text, "class") && t->next->kind == WORD) {
+      Token *body = type_delimiter(t->next->next, NULL, "{");
+      if (eq(body->text, "{")) {
+        /* Optional ambient methods use the same signature grammar as
+           required ones. Keep the optional flag on the original tree. */
+        for (Token *key = body->child; key->kind != END; key = key->next) {
+          Token *mark = key->next;
+          if (key->kind == WORD && eq(mark->text, "?") && eq(mark->next->text, "(") &&
+              eq(mark->next->next->text, ":"))
+            source[mark->start] = ' ';
+        }
+      }
+    }
+    if (!eq(t->text, "export"))
+      continue;
+    Token *kind = t->next;
+    if (eq(kind->text, "function"))
+      function_name = kind->next;
+    if (function_name && eq(kind->text, "namespace") && eq(kind->next->text, function_name->text) &&
+        eq(kind->next->next->text, "{")) {
+      /* The recognizer has one binding per name. Validate the merged
+         namespace separately so both declarations are syntax checked. */
+      Token *after = kind->next->next->next;
+      TmtPulseMemory_tape part = tape;
+      part.source += t->start;
+      part.size = after->start - t->start;
+      part.capture_types = true;
+      memset(part.bindings, 0, 6975 * sizeof(*part.bindings));
+      if (TmtPulseParser_parse_candidates(part, false, true).status == 0)
+        memset(source + t->start, ' ', part.size);
+    }
+    if (t == head && eq(kind->text, "as") && eq(kind->next->text, "namespace")) {
+      Token *name = kind->next->next;
+      if (name->kind == WORD && eq(name->next->text, ";")) {
+        memcpy(view, "declare var ", 12);
+        used = 12;
+        from = name->start;
+      }
+    } else if (eq(kind->text, "class") || eq(kind->text, "const") ||
+               (eq(kind->text, "abstract") && eq(kind->next->text, "class"))) {
+      memcpy(view + used, source + from, kind->start - from);
+      used += kind->start - from;
+      from = kind->start;
+      memcpy(view + used, "declare ", 8);
+      used += 8;
+    }
+  }
+  memcpy(view + used, source + from, tape.size - from);
+  tape.source = (uint8_t *)view;
+  tape.size = used + tape.size - from;
+  tape.bindings = alloc_zero(l->scratch, 6975 * sizeof(TmtPulseMemory_binding_name));
+  tape.capture_types = true;
+  return tape;
+}
+
 void parse(Module *m, bool lint) {
   Arena scratch = {0};
   Lexer l = {.m = m, .scratch = &scratch,
@@ -455,6 +520,10 @@ void parse(Module *m, bool lint) {
       if (l.view)
         l.tape.source = (uint8_t *)l.view;
       TmtPulseParser_parser_state state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
+      if (!lint && m->declaration && state.status != 0) {
+        l.tape = ambient_tape(&l, m->tokens);
+        state = TmtPulseParser_parse_candidates(l.tape, false, true);
+      }
       if (lint && state.status != 0) {
         char *view = alloc_zero(&scratch, m->size + 1);
         memcpy(view, l.tape.source, m->size);
