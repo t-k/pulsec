@@ -92,6 +92,7 @@ typedef struct {
   bool verbatim, isolated, implicit_returns, implicit_override, consistent_case;
   bool error_cause, segmenter, object_has_own, bigint_literals, async_iteration, iterator_helpers, erasable, reject_unreachable, reject_labels;
   const char *root_dir;
+  const char *jsx_factory, *jsx_fragment;
   const char *target, **libs;
   size_t lib_count;
   uint64_t active_libs[2];
@@ -102,6 +103,9 @@ typedef struct {
 bool load_project(Project *, const char *);
 Module *augmentation_target(const Project *, Arena *, const Module *, const char *);
 void parse(Module *, bool lint);
+#ifndef PULSEC_LINT_ONLY
+void scan_directives(Module *);
+#endif
 void legacy_check_module(Project *p, Module *m);
 typedef enum { DISCOVER, PARSE, CHECK } Phase;
 void run_phase(Project *, Phase);

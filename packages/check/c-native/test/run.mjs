@@ -7280,3 +7280,320 @@ test('v2 narrows a boolean discriminant on a constructor parameter property', t 
     }`)
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
+
+for (const row of readFileSync(join(import.meta.dirname, 'path-map.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  test('v2 path mapping ' + row, t => {
+    const [pattern, target, capture] = row.split('\t')
+    const name = capture === 'nested' ? 'sub/item' : 'item'
+    const suffix = pattern === 'suffix' ? '/api' : ''
+    const spec = 'pkg/lib/' + name + suffix
+    const key = pattern === 'exact' ? spec : 'pkg/lib/*' + suffix
+    const path = './lib/' + (pattern === 'exact' ? name : '*') + '/entry'
+    const paths = { 'pkg/*': ['./wrong'], [key]: target === 'first' ? [path, './wrong'] : ['./missing', path] }
+    const run = project(t, `import { n } from '${spec}'; const x: string = n;`, {
+      [`lib/${name}/entry.ts`]: 'export const n: number = 1;',
+      'wrong.ts': 'export const n = "wrong";'
+    }, { compilerOptions: { strict: true, target: 'ES2022', paths } })
+    const { reports, stats } = run('check', 1, '--v2', '--json')
+    assert.equal(stats.Unsupported, 0)
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  })
+}
+
+const classicJsx = { compilerOptions: { strict: true, target: 'ES2022', jsx: 'react', jsxFactory: 'h', jsxFragmentFactory: 'Fragment' }, include: ['src/**/*.tsx'] }
+const jsxDeclarations = `export {};
+declare function h(...args: any[]): any;
+declare const Fragment: string;
+declare global {
+  namespace JSX {
+    interface Element { node: number }
+    interface IntrinsicElements { 'x-tag': { title: string; content?: JSX.Element }; div: {} }
+    interface ElementChildrenAttribute { content: {} }
+    interface IntrinsicAttributes { key?: string }
+  }
+}
+`
+test('v2 classic JSX checks custom attributes and nested children', t => {
+  const run = project(t, '', { 'src/view.tsx': jsxDeclarations + 'const view: JSX.Element = <x-tag title={42}><div /></x-tag>;' }, classicJsx)
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => [r.code, r.line, r.column, r.related[0].code, r.related[0].column]), [[2322, 12, 34, 6500, 46]])
+})
+test('v2 classic JSX checks fragments and function components', t => {
+  const run = project(t, '', { 'src/view.tsx': jsxDeclarations + `
+function Label(props: { text: string }): JSX.Element { return <x-tag title={props.text} />; }
+const view: JSX.Element = <><Label text="ok" key="id" /><div /></>;` }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves active DOM event bases and redundant reference directives', t => {
+  const run = project(t, `/// <reference lib="dom" />
+interface Toggle extends Event { readonly source: Element | null }
+interface Init extends EventInit { source?: Element | null }
+function nameOf(event: Toggle): string { return event.type; }
+function check(event: Toggle): number { return event.bubbles; }
+const options: Init = { cancelable: true };`, {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022', 'dom'] }
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 declines inactive library and path reference directives', t => {
+  for (const directive of ['lib="dom"', 'path="./types.d.ts"']) {
+    const run = project(t, '/// <reference ' + directive + ' />\nconst n = 1;', {}, {
+      compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022'] }
+    })
+    assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks an ambient event constructor and its instance', t => {
+  const run = project(t, `export {};
+interface Toggle extends Event { readonly source: Element | null }
+declare var Toggle: { prototype: Toggle; new (type: string, init?: Init): Toggle };
+interface Init extends EventInit { source?: Element | null }
+const event = new Toggle("open");
+const wrong: number = event.type;`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 classic JSX uses a leading pragma and factory namespace before global JSX', t => {
+  const run = project(t, '', { 'src/view.tsx': `/** @jsx createElement */
+export {};
+declare function createElement(...args: any[]): any;
+declare namespace createElement.JSX {
+  interface Element { node: number }
+  interface IntrinsicElements { div: {} }
+}
+declare global { namespace JSX { interface Element { other: string } } }
+const view: { node: number } = <div />;` }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 maps inherited CSS property names after omitting methods', t => {
+  const run = project(t, `type Style = { [K in keyof Omit<CSSStyleDeclaration, 'item' | 'removeProperty'>]?: string | number | null | undefined };
+interface Props extends Style { cssText?: string | null }
+const good: Props = { marginTop: 20, cssText: null };
+function check(style: Props): boolean { return style.marginTop; }`, {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022', 'dom'] }
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 follows DOM element heritage for generic defaults and member access', t => {
+  const run = project(t, `interface Target<T extends EventTarget = SVGElement> { current: T }
+function read(t: Target<HTMLDivElement>): string { return t.current.tagName; }
+function invalid(t: Target<SVGElement>): number { return t.current.tagName; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[3, 2322]])
+})
+
+test('v2 checks forward generic interface bases in declaration files', t => {
+  const run = project(t, 'import { data } from "./lib"; const bad: number = data.value;', {
+    'src/lib.d.ts': 'export interface Row<T> extends Base<T> { id: number }\ninterface Base<T> { value: T }\nexport declare const data: Row<string>;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 declines circular generic interface bases', t => {
+  const run = project(t, 'export {};', {
+    'src/lib.d.ts': 'export interface A<T> extends B<T> {}\ninterface B<T> extends A<T> {}'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 instantiates a generic base across an ambient import cycle', t => {
+  const run = project(t, 'import { x } from "./derived"; const wrong: number = x.value;', {
+    'src/derived.d.ts': 'import { Base } from "./base"; export interface Row<T> extends Base<T> { id: number } export declare const x: Row<string>;',
+    'src/base.d.ts': 'import { Row } from "./derived"; export interface Base<T> { value: T } export type Item = Row<string>;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves forward indexed members with interface defaults', t => {
+  const run = project(t, 'interface Entry<T = string> { alias: Entry["value"]; value: T } function read(e: Entry<number>): number { return e.alias; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a constraint referencing a later type parameter', t => {
+  const run = project(t, `interface Box<T> { value: T }
+type Data<X extends Box<T>, T extends EventTarget = EventTarget> = X;
+export {};`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks inherited and own fields of active DOM event types', t => {
+  const run = project(t, 'function read(ev: MouseEvent): string { return ev.type; } function bad(ev: MouseEvent): boolean { return ev.clientX; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 extracts the DOM parser input type from its method parameters', t => {
+  const run = project(t, "type Html = Parameters<DOMParser['parseFromString']>[0]; const bad: Html = 0;")
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 imports a JSX namespace through a declaration factory alias', t => {
+  const run = project(t, '', {
+    'src/ui.d.ts': `export namespace Types {
+  export interface Element { node: number }
+  export interface IntrinsicElements { div: { title: string } }
+}
+export function h(...args: any[]): any;
+export namespace h { export import JSX = Types; }`,
+    'src/view.tsx': 'import { h } from "./ui"; const view: {node: number} = <div title="ok" />; const bad: string = view.node;'
+  }, classicJsx)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 merges an ambient abstract class with its generic interface', t => {
+  const run = project(t, 'import { Component } from "./ui"; function f(c: Component<string>): string { c.mount(); return c.props; } function bad(c: Component<number>): string { return c.props; }', {
+    'src/ui.d.ts': 'export interface Component<P = {}> { mount(): void } export abstract class Component<P> { constructor(props?: P); props: P; abstract render(): string; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves global type names from export as namespace', t => {
+  const run = project(t, 'import { x } from "./ui"; const value: ui.Data = x; const bad: string = value.length;', {
+    'src/ui.d.ts': 'export as namespace ui; export type Data = ArrayLike<string>; export declare const x: Data;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 selects JSX props using required attributes and literal values', t => {
+  const run = project(t, '', {
+    'src/view.tsx': `function h(): void {}
+declare namespace JSX {
+  interface Element {}
+  interface IntrinsicElements { a: { href: string, role: 'link' } | { href?: never, role: 'button' } }
+}
+const first = <a href="x" role="link" />;
+const second = <a role="button" />;`
+  }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks destructured parameters in an inferred subclass override', t => {
+  const run = project(t, 'import { Base } from "./ui"; class Derived extends Base<{name: string}> { render({name}: {name: string}) { return name; } }', {
+    'src/ui.d.ts': 'export interface Base<P> {} export abstract class Base<P> { constructor(props?: P); abstract render(props: P): string; }'
+  })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 scans directives independently of declaration diagnostics in TSX', t => {
+  const run = project(t, '', {
+    'src/main.tsx': `// @ts-expect-error
+const invalid: string = 1;
+class X implements { id: string } {}
+const duplicate = 1;
+const duplicate = 2;`
+  }, classicJsx)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2500, 2451, 2451])
+})
+
+test('v2 narrows nullable values in the true arm of a conjunction', t => {
+  const run = project(t, 'function clamp(x: number, y: number | null | undefined): number { return y != null && x > y ? y : x; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 types callback defaults and iteration over readonly array entries', t => {
+  const run = project(t, `function map<T>(items: readonly T[], get: (value: T, index: number) => T = x => x): T[] {
+  const out: T[] = [];
+  for (const [i, item] of items.entries()) out.push(get(item, i));
+  return out;
+}
+const bad: string = map([1])[0];`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks string and number library results in array callbacks', t => {
+  const run = project(t, `function ordered(items: readonly string[]): string[] {
+  return items.slice().sort((a: string, b: string) => a.localeCompare(b));
+}
+const text: string = Math.random();
+const score: number = 'abc'.substring(0, 1);`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 infers the same indexed argument across repeated generic reads', t => {
+  const run = project(t, `function same<T>(a: T, b: T): boolean { return Object.is(a, b); }
+function compare<T>(a: T, b: T, key: keyof T): boolean { return same(a[key], b[key]); }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks unseeded reductions and string replacement callbacks', t => {
+  const run = project(t, `function max(xs: readonly number[]): number { return xs.reduce((a, b) => Math.max(a, b, 0)); }
+function upper(text: string): string { return text.replace(/a/g, ch => ch.toUpperCase()); }
+const wrong: number = upper('abc');`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks numeric index signatures and omitted for initializers', t => {
+  const run = project(t, `interface Sequence { [index: number]: bigint; length: number }
+function first(xs: Sequence): bigint {
+  let i = 0;
+  for (; i < xs.length; i++) { return xs[i]; }
+  return xs[0];
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks typed rest callbacks and generic promise executors', t => {
+  const run = project(t, `function later<T>(item: T): Promise<T> { return new Promise<T>(resolve => resolve(item)); }
+function wrap<T extends any[], R>(fn: (...args: T) => R): (...args: T) => R {
+  return (...args: T): R => fn(...args);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 respects readonly fields initialized in the constructor', t => {
+  const run = project(t, `class Limit {
+  readonly remaining: number;
+  constructor(readonly maximum: number) {
+    if (maximum <= 0) throw new Error('invalid');
+    this.remaining = maximum;
+  }
+}
+const limit = new Limit(2);
+limit.remaining = 3;`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 checks calls through unions with different arities', t => {
+  const run = project(t, `function choose<T>(test: boolean, fn: (n: number) => T, value: T): T {
+  const get = test ? fn : () => value;
+  return get(1);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 types indexed array map and optional filter callbacks', t => {
+  const run = project(t, `function indices(xs: readonly string[]): number[] {
+  return xs.map((item, index) => index + item.length);
+}
+function filter(xs: readonly number[]): number[] {
+  return xs?.filter(x => !!x);
+}
+const bad: string = indices(['x'])[0];`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks every callable union member when applying an argument list', t => {
+  const run = project(t, `function run(fn: ((a: number) => string) | ((a: string) => string), args: any[]): string {
+  const wrong: number = fn.apply(null, args as any);
+  return fn.apply(null, args as any);
+}`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks a delayed closure against a later typed local', t => {
+  const run = project(t, `function run(n: number): number {
+  const first = (value: number): number => next(value);
+  const next = (value: number): number => value + 1;
+  return first(n);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks array length writes and iterates arrays mixed with iterables', t => {
+  const run = project(t, `function collect(items: string[] | Iterable<string>, output: string[]): void {
+  output.length = 0;
+  for (const item of items) output.push(item);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})

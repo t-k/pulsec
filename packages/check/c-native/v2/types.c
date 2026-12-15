@@ -1,6 +1,7 @@
 #include "types.h"
 #include <stdlib.h>
 
+enum { INSTANCE_BUCKETS = 256 };
 struct Instantiated {
   TypeId source, result;
   TypeMapper mapper;
@@ -30,6 +31,24 @@ void v2_types_init(TypeGraph *g, Arena *arena) {
 static int compare_ids(const void *a, const void *b) {
   TypeId x = *(const TypeId *)a, y = *(const TypeId *)b;
   return (x > y) - (x < y);
+}
+
+enum { UNION_BUCKETS = 4096 };
+typedef struct UnionEntry {
+  TypeId id;
+  struct UnionEntry *next;
+} UnionEntry;
+
+struct UnionIndex {
+  uint32_t indexed;
+  UnionEntry *buckets[UNION_BUCKETS];
+};
+
+static unsigned union_bucket(const TypeId *members, uint32_t count) {
+  uint32_t hash = count;
+  for (uint32_t i = 0; i < count; i++)
+    hash = hash * 16777619u ^ members[i];
+  return hash % UNION_BUCKETS;
 }
 
 TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
@@ -83,11 +102,29 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   TypeId *members = alloc_zero(g->arena, n * sizeof *members);
   memcpy(members, display, n * sizeof *members);
   qsort(members, n, sizeof *members, compare_ids);
-  for (uint32_t i = TYPE_LITERAL; i < g->count; i++) {
-    V2Type t = g->types[i];
-    if (t.kind == TYPE_UNION && t.count == n && !memcmp(t.members, members, n * sizeof *members))
-      return i;
+  /* Preserve the earliest matching slot, including aliases completed in
+     place. Rebuild after a forward declaration changes an indexed slot. */
+  if (!g->unions || g->unions->indexed > g->count)
+    g->unions = NEW(g->arena, struct UnionIndex);
+  struct UnionIndex *index = g->unions;
+  while (index->indexed < g->count) {
+    TypeId id = index->indexed++;
+    const V2Type *t = &g->types[id];
+    if (t->kind != TYPE_UNION)
+      continue;
+    unsigned bucket = union_bucket(t->members, t->count);
+    UnionEntry *entry = NEW(g->arena, UnionEntry);
+    *entry = (UnionEntry){id, index->buckets[bucket]};
+    index->buckets[bucket] = entry;
   }
+  TypeId match = 0;
+  for (UnionEntry *e = index->buckets[union_bucket(members, n)]; e; e = e->next) {
+    const V2Type *t = &g->types[e->id];
+    if (t->kind == TYPE_UNION && t->count == n && !memcmp(t->members, members, n * sizeof *members))
+      match = e->id;
+  }
+  if (match)
+    return match;
   return v2_type(g, (V2Type){.kind = TYPE_UNION, .members = members, .display = display, .count = n});
 }
 
@@ -108,6 +145,14 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (source == m->parameter)
       return m->argument;
   V2Type t = g->types[source];
+  if (t.kind == TYPE_PARAMETER && t.parameter && g->types[t.base].kind == TYPE_RECORD)
+    for (const TypeMapper *m = &mapper; m; m = m->next)
+      if (m->parameter == t.parameter && g->types[m->argument].kind == TYPE_RECORD)
+        return m->argument;
+  /* A non-generic forward alias has no free parameters to substitute.
+     Keep its slot so completion in the owning module updates this use. */
+  if (t.incomplete && t.kind == TYPE_DEFERRED && !t.aliasCount && !t.parameter)
+    return source;
   if (t.incomplete)
     return TYPE_POISON;
   /* Preserve the identity of named interfaces without type parameters. */
@@ -124,7 +169,12 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
         return TYPE_POISON;
       args[j] = (TypeMapper){target.parameters[j], arg, j + 1 < t.count ? &args[j + 1] : NULL};
     }
-    if (target.lazy) {
+    bool unchanged = true;
+    for (uint32_t j = 0; j < t.count; j++)
+      unchanged &= args[j].argument == t.members[j];
+    if (unchanged)
+      return source;
+    if (target.lazy || target.incomplete) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)
         t.members[j] = args[j].argument;
@@ -134,6 +184,86 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   }
   if (t.kind == TYPE_DEFERRED && t.conditional) {
     TypeId *args = t.aliasTypeArguments;
+    /* Distribute a naked type parameter over records and infer the value
+       of a single property in the successful branch. */
+    V2Type pattern = g->types[args[1]];
+    /* An ordinary array can be empty, so it cannot satisfy a tuple
+       pattern with a mandatory final element. */
+    if (pattern.kind == TYPE_DEFERRED && pattern.aliasCount == 2 && g->types[pattern.base].kind == TYPE_ARRAY &&
+        g->types[pattern.aliasTypeArguments[1]].inferred) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      if (g->types[subject].kind == TYPE_ARRAY)
+        return substitute(g, args[3], mapper, pending, depth + 1);
+    }
+    if (g->types[args[0]].kind == TYPE_PARAMETER && pattern.kind == TYPE_RECORD &&
+        pattern.properties && !pattern.properties->next && !pattern.base && !pattern.signature) {
+      Property *field = pattern.properties;
+      TypeId inferred = field->type;
+      V2Type value = g->types[inferred];
+      if (field->optional && value.kind == TYPE_UNION && value.count == 2 && value.members[0] == TYPE_UNDEFINED)
+        inferred = value.members[1];
+      if (g->types[inferred].inferred) {
+        TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+        V2Type input = g->types[subject];
+        uint32_t count = input.kind == TYPE_UNION ? input.count : 1;
+        TypeId *parts = alloc_zero(g->arena, count * sizeof *parts);
+        for (uint32_t j = 0; j < count; j++) {
+          TypeId arm = input.kind == TYPE_UNION ? input.members[j] : subject;
+          if (g->types[arm].kind != TYPE_RECORD)
+            return TYPE_POISON;
+          Property *p = g->types[arm].properties;
+          while (p && !eq(p->name, field->name))
+            p = p->next;
+          if (!p || (p->optional && !field->optional))
+            return TYPE_POISON;
+          TypeId actual = p->type;
+          V2Type prop = g->types[actual];
+          if (p->optional && prop.kind == TYPE_UNION && prop.members[0] == TYPE_UNDEFINED)
+            actual = v2_union(g, prop.members + 1, prop.count - 1);
+          TypeMapper *bindings = alloc_zero(g->arena, 3 * sizeof *bindings);
+          bindings[0] = mapper;
+          bindings[1] = (TypeMapper){args[0], arm, bindings};
+          bindings[2] = (TypeMapper){inferred, actual, bindings + 1};
+          parts[j] = substitute(g, args[2], bindings[2], pending, depth + 1);
+        }
+        return v2_union(g, parts, count);
+      }
+    }
+    if (pattern.kind == TYPE_COLLECTION && eq(pattern.literal, "PromiseLike") && pattern.count == 1 &&
+        g->types[pattern.members[0]].inferred) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      V2Type input = g->types[subject];
+      if (subject == TYPE_ANY) {
+        TypeId yes = substitute(g, args[2], (TypeMapper){pattern.members[0], TYPE_UNKNOWN, &mapper}, pending, depth + 1);
+        TypeId no = substitute(g, args[3], mapper, pending, depth + 1);
+        return v2_union(g, (TypeId[]){yes, no}, 2);
+      }
+      if (input.kind == TYPE_PROMISE || (input.kind == TYPE_COLLECTION && eq(input.literal, "PromiseLike"))) {
+        TypeId value = input.kind == TYPE_PROMISE ? input.base : input.members[0];
+        return substitute(g, args[2], (TypeMapper){pattern.members[0], value, &mapper}, pending, depth + 1);
+      }
+    }
+    if (((pattern.kind == TYPE_TUPLE && pattern.count == 1 && pattern.members[0] == TYPE_NEVER) ||
+         (pattern.kind == TYPE_DEFERRED && pattern.aliasCount == 1 && pattern.aliasTypeArguments[0] == TYPE_NEVER &&
+          g->types[pattern.base].kind == TYPE_ARRAY)) &&
+        g->types[args[0]].kind == TYPE_TUPLE && g->types[args[0]].count == 1) {
+      TypeId subject = substitute(g, g->types[args[0]].members[0], mapper, pending, depth + 1);
+      if (subject != TYPE_POISON && subject != TYPE_ANY && g->types[subject].kind != TYPE_PARAMETER)
+        return substitute(g, args[subject == TYPE_NEVER ? 2 : 3], mapper, pending, depth + 1);
+      if (g->types[subject].kind == TYPE_PARAMETER) {
+        V2Type left = g->types[args[2]], right = g->types[args[3]];
+        V2Type union_type = g->types[g->types[right.parameter].base];
+        if (left.kind == TYPE_DEFERRED && right.kind == TYPE_DEFERRED && union_type.kind == TYPE_UNION)
+          for (uint32_t k = 0; k < union_type.count; k++) {
+            V2Type arm = g->types[union_type.members[k]];
+            if (left.parameter && arm.parameter == left.parameter && left.aliasCount == 1 && arm.aliasCount == 1 &&
+                right.aliasCount == 2 && g->types[right.parameter].parameters &&
+                arm.aliasTypeArguments[0] == g->types[right.parameter].parameters[1] &&
+                left.aliasTypeArguments[0] == right.aliasTypeArguments[1])
+              return substitute(g, args[3], mapper, pending, depth + 1);
+          }
+      }
+    }
     if (args[0] == TYPE_UNKNOWN && g->types[args[1]].kind == TYPE_PARAMETER) {
       TypeId target = substitute(g, args[1], mapper, pending, depth + 1);
       if (target == TYPE_UNKNOWN || target == TYPE_ANY)
@@ -170,13 +300,18 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     t.aliasTypeArguments[0] = arg;
     return v2_type(g, t);
   }
-  if (t.kind == TYPE_DEFERRED && (t.parameter || t.base == TYPE_STRING)) {
+  if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
+      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
       if (args[j] == TYPE_POISON)
         return TYPE_POISON;
+      if (t.intersection && args[j] == TYPE_ANY)
+        return TYPE_ANY;
     }
+    if (t.aliasCount && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
+      return source;
     t.aliasTypeArguments = args;
     return v2_type(g, t);
   }
@@ -185,17 +320,26 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
-  for (Instantiated *i = *pending; i; i = i->next)
+  Instantiated **bucket = &pending[(source ^ (mapper.argument * 31u)) % INSTANCE_BUCKETS];
+  for (Instantiated *i = *bucket; i; i = i->next)
     if (i->source == source && same_mapper(&i->mapper, &mapper))
       return i->result;
   Instantiated *entry = NEW(g->arena, Instantiated);
-  *entry = (Instantiated){source, TYPE_POISON, mapper, *pending};
-  *pending = entry;
+  *entry = (Instantiated){source, TYPE_POISON, mapper, *bucket};
+  /* Callers may build mapper chains on the stack or refine them later. */
+  TypeMapper *owned = &entry->mapper;
+  for (const TypeMapper *link = mapper.next; link; link = link->next) {
+    TypeMapper *copy = NEW(g->arena, TypeMapper);
+    *copy = *link;
+    owned->next = copy;
+    owned = copy;
+  }
+  *bucket = entry;
   if (t.kind == TYPE_UNION) {
     TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++)
       items[i] = substitute(g, t.display[i], mapper, pending, depth + 1);
-    entry->result = v2_union(g, items, t.count);
+    entry->result = !memcmp(items, t.display, t.count * sizeof *items) ? source : v2_union(g, items, t.count);
     return entry->result;
   }
   entry->result = v2_type(g, t);
@@ -215,6 +359,16 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (t.base == TYPE_POISON)
       return TYPE_POISON;
   }
+  if (t.kind == TYPE_RECORD && t.parameter && t.base && !t.properties && !t.parameter_count) {
+    t.parameter = substitute(g, t.parameter, mapper, pending, depth + 1);
+    if (t.parameter == TYPE_POISON)
+      return TYPE_POISON;
+  }
+  if (t.construct) {
+    t.construct = substitute(g, t.construct, mapper, pending, depth + 1);
+    if (t.construct == TYPE_POISON)
+      return TYPE_POISON;
+  }
   Property **tail = &t.properties;
   for (Property *p = t.properties; p; p = p->next) {
     Property *copy = NEW(g->arena, Property);
@@ -231,6 +385,16 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     *sig = *original;
     if (!sig->result)
       return TYPE_POISON;
+    if (sig->constraint && sig->type_count) {
+      sig->constraint = substitute(g, sig->constraint, mapper, pending, depth + 1);
+      if (sig->constraint == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    if (sig->this_type) {
+      sig->this_type = substitute(g, sig->this_type, mapper, pending, depth + 1);
+      if (sig->this_type == TYPE_POISON)
+        return TYPE_POISON;
+    }
     sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
     for (uint32_t i = 0; i < sig->count; i++) {
       sig->parameters[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
@@ -255,9 +419,14 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
 TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
   if (mapper.argument >= g->count || mapper.argument == TYPE_POISON || mapper.parameter == TYPE_POISON)
     return TYPE_POISON;
-  Instantiated *pending = g->instances;
-  TypeId result = substitute(g, source, mapper, &pending, 0);
-  if (result != TYPE_POISON)
-    g->instances = pending;
+  /* A failed substitution must not publish provisional recursive entries. */
+  Instantiated *pending[INSTANCE_BUCKETS] = {0};
+  if (g->instances)
+    memcpy(pending, g->instances, sizeof pending);
+  TypeId result = substitute(g, source, mapper, pending, 0);
+  if (result != TYPE_POISON && (!g->instances || memcmp(pending, g->instances, sizeof pending))) {
+    g->instances = alloc_zero(g->arena, sizeof pending);
+    memcpy(g->instances, pending, sizeof pending);
+  }
   return result;
 }

@@ -1,0 +1,3 @@
+pattern: exact, prefix, suffix
+target: first, fallback
+capture: single, nested

@@ -604,7 +604,7 @@ static TmtPulseMemory_tape ambient_tape(Lexer *l, Token *head) {
   return tape;
 }
 
-void parse(Module *m, bool lint) {
+static void scan_module(Module *m, bool lint, bool trivia_only) {
   Arena scratch = {0};
   Lexer l = {.m = m, .scratch = &scratch,
              .line = 1,
@@ -620,7 +620,7 @@ void parse(Module *m, bool lint) {
     l.directives = !lint && (strstr(m->source, "@ts-ignore") || strstr(m->source, "@ts-expect-error"));
     l.pos = TmtPulseParser_source_start(l.tape);
     m->tokens = tree(&l, 0, 0);
-    if (!m->syntax_error) {
+    if (!m->syntax_error && !trivia_only) {
       index_exports(m, lint);
       if (l.view)
         l.tape.source = (uint8_t *)l.view;
@@ -650,6 +650,17 @@ void parse(Module *m, bool lint) {
   }
   release(&scratch);
 }
+
+void parse(Module *m, bool lint) {
+  scan_module(m, lint, false);
+}
+
+#ifndef PULSEC_LINT_ONLY
+/* The caller already parsed the complete source with the v2 parser. */
+void scan_directives(Module *m) {
+  scan_module(m, false, true);
+}
+#endif
 
 static bool token_is(Token *t, const char *text) {
   return t && eq(t->text, text);

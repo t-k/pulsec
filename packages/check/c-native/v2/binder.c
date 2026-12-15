@@ -67,6 +67,8 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     spaces = 7;
     break;
   case KModuleDeclaration:
+    if (n.child_count == 3 && a->nodes[kids[0]].kind == KDeclareKeyword && a->nodes[kids[1]].kind == KStringLiteral)
+      return true; /* Module augmentations introduce no local binding. */
     flags = 512;
     spaces = SYM_NAMESPACE | SYM_VALUE;
     if (id != UINT32_MAX && a->atoms[id].length == 6 &&

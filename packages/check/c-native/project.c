@@ -388,6 +388,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (skip)
     p->skip_lib_check = skip->kind == 't';
   c->classic_jsx |= get(opts, "jsx") != NULL;
+  if (value(opts, "jsxFactory"))
+    p->jsx_factory = value(opts, "jsxFactory");
+  if (value(opts, "jsxFragmentFactory"))
+    p->jsx_fragment = value(opts, "jsxFragmentFactory");
   c->factory |= get(opts, "jsxFactory") != NULL;
   c->fragment |= get(opts, "jsxFragmentFactory") != NULL;
   Json *catch_type = get(opts, "useUnknownInCatchVariables");
@@ -674,11 +678,29 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   Arena *a = &p->arena;
   const char *dir = parent(a, m->path);
   Json *mapping = get(config->paths, edge->spec);
+  const char *capture = NULL;
+  if (!mapping && config->paths && config->paths->kind == '{' && edge->spec[0] != '.' && edge->spec[0] != '/') {
+    size_t length = strlen(edge->spec), best = 0;
+    for (Json *pattern = config->paths->child; pattern; pattern = pattern->next) {
+      const char *star = strchr(pattern->key, '*');
+      if (!star || strchr(star + 1, '*'))
+        continue;
+      size_t prefix = star - pattern->key, suffix = strlen(star + 1);
+      if ((mapping && prefix <= best) || length < prefix + suffix ||
+          strncmp(pattern->key, edge->spec, prefix) || !ends(edge->spec, star + 1))
+        continue;
+      mapping = pattern;
+      best = prefix;
+      capture = format(a, "%.*s", (int)(length - prefix - suffix), edge->spec + prefix);
+    }
+  }
   const char *target = NULL;
   for (Json *j = mapping ? mapping->child : NULL; j && !target && !edge->target; j = j->next) {
     if (j->kind != '"')
       continue;
-    const char *spec = join(a, config->base, j->value);
+    const char *star = capture ? strchr(j->value, '*') : NULL;
+    const char *mapped = star ? format(a, "%.*s%s%s", (int)(star - j->value), j->value, capture, star + 1) : j->value;
+    const char *spec = join(a, config->base, mapped);
     edge->target = first_candidate(p, config->base, spec);
     if (!edge->target)
       target = locate(a, config->base, spec, false);

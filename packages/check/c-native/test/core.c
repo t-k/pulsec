@@ -226,6 +226,23 @@ static void graph_invariants(void) {
   TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
   TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);
   assert(v2_instantiate(&g, poly, (TypeMapper){param, TYPE_STRING}) == a);
+  TypeId other = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+  TypeMapper tail = {param, TYPE_STRING};
+  TypeMapper chain = {other, TYPE_BOOLEAN, &tail};
+  assert(v2_instantiate(&g, poly, chain) == a);
+  TypeId sequence = v2_type(&g, (V2Type){.kind = TYPE_ARRAY, .base = param});
+  TypeId instance = v2_instantiate(&g, sequence, chain);
+  assert(g.types[instance].base == TYPE_STRING);
+  TypeMapper equal_tail = {param, TYPE_STRING};
+  assert(v2_instantiate(&g, sequence, (TypeMapper){other, TYPE_BOOLEAN, &equal_tail}) == instance);
+  tail.argument = TYPE_NUMBER;
+  assert(v2_instantiate(&g, poly, chain) == TYPE_NUMBER);
+  for (unsigned i = 0; i < 4096; i++) {
+    TypeId key = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+    TypeId u = v2_union(&g, (TypeId[]){key, TYPE_NULL}, 2);
+    assert(u == v2_union(&g, (TypeId[]){TYPE_NULL, key}, 2));
+  }
+  assert(a == v2_union(&g, (TypeId[]){TYPE_NUMBER, TYPE_STRING}, 2));
   release(&arena);
 }
 

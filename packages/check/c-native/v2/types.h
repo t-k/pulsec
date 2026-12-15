@@ -13,7 +13,7 @@ typedef enum {
 } V2TypeKind;
 typedef struct Signature Signature;
 struct Signature {
-  TypeId *parameters, result, parameter, constraint, key_parameter, predicate;
+  TypeId *parameters, result, overridden, this_type, parameter, constraint, key_parameter, predicate;
   uint32_t count, required;
   Signature *overload;
   struct V2Diag *origin;
@@ -41,7 +41,7 @@ struct TypeMapper {
 typedef struct Instantiated Instantiated;
 typedef struct {
   V2TypeKind kind;
-  TypeId base, parameter, default_type, thenable, excluded;
+  TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal;
   bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
@@ -54,12 +54,15 @@ typedef struct {
   uint32_t count, optional_count;
   Signature *signature;
   Property *properties;
+  struct V2Entry *namespace_entries;
 } V2Type;
 typedef struct {
   Arena *arena;
   V2Type *types;
   uint32_t count, capacity;
-  Instantiated *instances;
+  Instantiated **instances;
+  struct UnionIndex *unions;
+  struct NameIndex *names;
   struct RelationEntry *relations;
   bool comparison_overflow;
 } TypeGraph;
@@ -87,7 +90,7 @@ typedef struct {
   enum { V2_UNCHECKED, V2_CHECKING, V2_DECLARED, V2_CHECKED } state;
   V2Entry *entries;
   struct Checker *checker;
-  const char *decline;
+  const char *decline, *global_name;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);

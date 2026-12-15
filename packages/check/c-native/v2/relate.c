@@ -40,9 +40,52 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   /* A parameter satisfies its whole constraint even when it satisfies
      no individual arm of that constraint for all substitutions. */
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->base == TYPE_STRING &&
+      b->base == TYPE_STRING && a->literal && b->literal && eq(a->literal, b->literal) &&
+      a->aliasCount == b->aliasCount && !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->excluded == b->excluded &&
+      g->types[a->parameter].literal && g->types[b->parameter].literal && eq(g->types[a->parameter].literal, "keyof") &&
+      eq(g->types[b->parameter].literal, "keyof") && g->types[a->parameter].aliasCount == 1 &&
+      g->types[b->parameter].aliasCount == 1 &&
+      relate(g, a->base, b->base, &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, b->base, a->base, &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, g->types[a->parameter].aliasTypeArguments[0], g->types[b->parameter].aliasTypeArguments[0],
+             &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "mapped") && eq(b->literal, "mapped") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      a->default_type == b->default_type && a->aliasTypeArguments[1] == b->aliasTypeArguments[1])
+    return REL_TRUE;
   if (a->kind == TYPE_APPLICATION && b->kind == TYPE_RECORD && !b->properties &&
       !b->signature && !b->base && !b->incomplete && !b->literal)
     return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "keyof") && eq(b->literal, "keyof") && a->aliasCount == 1 && b->aliasCount == 1 &&
+      a->aliasTypeArguments[0] == b->aliasTypeArguments[0])
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Omit") && eq(b->literal, "Omit") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, 2 * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_PARAMETER && a->excluded == TYPE_UNDEFINED && b->kind == TYPE_DEFERRED &&
+      b->parameter && b->aliasCount == 1 && b->aliasTypeArguments[0] == a->base) {
+    V2Type alias = g->types[b->parameter], body = g->types[alias.base];
+    if (body.intersection && body.aliasCount == 2 && body.aliasTypeArguments[0] == alias.parameter) {
+      V2Type rest = g->types[body.aliasTypeArguments[1]];
+      if (rest.kind == TYPE_UNION && rest.count == 2 && rest.members[0] == TYPE_NULL) {
+        V2Type empty = g->types[rest.members[1]];
+        if (empty.kind == TYPE_RECORD && !empty.properties && !empty.base && !empty.signature && !empty.construct && !empty.number_index)
+          return REL_TRUE;
+      }
+    }
+  }
+  if (a->intersection && b->intersection && a->aliasCount && a->aliasCount == b->aliasCount) {
+    for (uint32_t k = 0; k < a->aliasCount; k++)
+      if (relate(g, a->aliasTypeArguments[k], b->aliasTypeArguments[k], &current, depth + 1, unknown) != REL_TRUE)
+        return incomplete(unknown);
+    return REL_TRUE;
+  }
   if (a->kind == TYPE_PARAMETER && a->base == to)
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base &&
@@ -140,8 +183,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_LIB && eq(b->literal, "Function"))
     return REL_TRUE;
-  if (a->kind == TYPE_LIB && b->kind == TYPE_LIB)
-    return eq(a->literal, b->literal) ? REL_TRUE : incomplete(unknown);
+  if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(a->literal, b->literal))
+      return REL_TRUE;
+    if (a->base && g->types[a->base].kind == TYPE_LIB)
+      return relate(g, a->base, to, &current, depth + 1, unknown);
+    return incomplete(unknown);
+  }
   if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
     return REL_TRUE;
   if (a->kind == TYPE_ENUM && (to == a->base || to == a->parameter))
@@ -150,6 +198,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
     return relate(g, a->base, b->base, &current, depth + 1, unknown);
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD) {
+    if (!a->base && !a->signature && !a->construct && !a->number_index && !a->properties && !a->incomplete &&
+        b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal)
+      return REL_TRUE;
+    if (b->construct && a->construct != b->construct)
+      return incomplete(unknown);
+    if (b->number_index && a->number_index != b->number_index)
+      return incomplete(unknown);
     if (a->base && b->base && !a->properties && !b->properties && !a->signature && !b->signature)
       return relate(g, a->base, b->base, &current, depth + 1, unknown);
     bool indexed = a->base == TYPE_UNKNOWN && b->base == TYPE_UNKNOWN;
@@ -184,8 +239,14 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       }
     return result;
   }
+  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
+      !b->base && !b->construct && !b->number_index) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional || p->owner)
+        return incomplete(unknown);
+  }
   if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) &&
-      (b->kind == TYPE_FUNCTION || (b->kind == TYPE_RECORD && b->signature && !b->base && !b->properties))) {
+      (b->kind == TYPE_FUNCTION || (b->kind == TYPE_RECORD && b->signature && !b->base && !b->construct && !b->number_index && (!b->properties || a->kind == TYPE_FUNCTION)))) {
     Signature *x = a->signature, *y = b->signature;
     if (x == y)
       return REL_TRUE;
@@ -215,6 +276,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_RECORD && b->kind == TYPE_PARAMETER && b->base == TYPE_UNKNOWN)
     return REL_FALSE;
+  if (a->kind == TYPE_RECORD && (b->kind == TYPE_LITERAL || to == TYPE_STRING ||
+      to == TYPE_BOOLEAN || to == TYPE_NUMBER || to == TYPE_NULL || to == TYPE_UNDEFINED))
+    return REL_FALSE;
+  if (b->kind == TYPE_RECORD && (a->kind == TYPE_LITERAL || from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN)) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional && !eq(p->name, "length") && !eq(p->name, "toString") && !eq(p->name, "valueOf") &&
+          p->type != TYPE_ANY && g->types[p->type].kind != TYPE_FUNCTION)
+        return REL_FALSE;
+  }
   if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
     return incomplete(unknown);
   if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL)
