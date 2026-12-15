@@ -5,16 +5,32 @@ typedef struct {
   Token *alias, *args;
 } ClassUnion;
 
+static bool mentions(Token *, Token *, Token *);
+
 static Token *class_body(Module *module, Token *name) {
   for (Token *t = module->tokens; more(t, NULL); t = t->next) {
     if (!is(t, "class") || !is(t->next, name->text))
       continue;
     Token *body = type_delimiter(t->next->next, NULL, "{");
-    if (!is(body, "{") || more(type_delimiter(t->next->next, body, "extends"), body))
+    if (!is(body, "{"))
       return NULL;
+    Token *base = type_delimiter(t->next->next, body, "extends");
+    bool error = more(base, body) && is(base->next, "Error") && base->next->next == body;
+    if (more(base, body)) {
+      if (!error)
+        return NULL;
+      for (Token *d = module->tokens; more(d, NULL); d = d->next)
+        if (((is(d, "class") || is(d, "function") || is(d, "interface") || is(d, "var") ||
+              is(d, "const") || is(d, "let") || is(d, "namespace")) && is(d->next, "Error")) ||
+            (is(d, "interface") && is(d->next, name->text)) ||
+            (is(d, "import") && mentions(d, statement_end(d, NULL), base->next)))
+          return NULL;
+    }
     for (Token *p = body->child; more(p, NULL); p = p->next)
       if (is(p, "then") || p->kind == STRING ||
-          (is(p, "[") && !(is(p->child, "Symbol") && is(p->child->next, ".") &&
+          (is(p, "[") && !(error && is(p->child->next, ":") && is(p->child->next->next, "string") &&
+                            !more(p->child->next->next->next, NULL) && is(p->next, ":") && is(p->next->next, "unknown")) &&
+                          !(is(p->child, "Symbol") && is(p->child->next, ".") &&
                             is(p->child->next->next, "iterator") && !more(p->child->next->next->next, NULL))) ||
           (is(p, "constructor") && is(p->next, "(") && more(find(p->next->child, NULL, "then"), NULL)))
         return NULL;
@@ -171,9 +187,13 @@ static bool returns_argument(Token *t, Token *arg) {
 }
 
 static bool mentions(Token *t, Token *end, Token *name) {
-  for (; more(t, end); t = t->next)
+  for (; more(t, end); t = t->next) {
     if (is(t, name->text) || (t->child && mentions(t->child, NULL, name)))
       return true;
+    for (Token *part = t->parts; part; part = part->next)
+      if (mentions(part->child, NULL, name))
+        return true;
+  }
   return false;
 }
 
@@ -316,7 +336,7 @@ static Type awaited(Context *c, Type value, unsigned depth) {
     Type right = awaited(c, ir->elements[ir->a[value] + 1], depth + 1);
     return pair(c, left, right, false);
   }
-  if (ir->kinds[value] == PULSEC_TK_NOMINAL && ir->a[value] == PROMISE)
+  if (ir->kinds[value] == PULSEC_TK_NOMINAL && (ir->a[value] == PROMISE || ir->a[value] == PROMISE_LIKE))
     return awaited(c, (Type)ir->masks[value], depth + 1);
   return thenable(ir, value, 0) ? BAD : value;
 }
@@ -354,8 +374,119 @@ static void bind_contextual(Context *c, Token *params, Type callback) {
     return;
   unsigned i = 0;
   for (Token *arg = params->child; more(arg, NULL) && i < ir->b[callback]; arg = find(arg, NULL, ",")->next) {
-    if (arg->kind == WORD && (!more(arg->next, NULL) || is(arg->next, ",")))
-      bind(c, arg, ir->elements[ir->a[callback] + i], false, false);
+    if (!more(arg->next, NULL) || is(arg->next, ",")) {
+      Type type = ir->elements[ir->a[callback] + i];
+      if (arg->kind == WORD)
+        bind(c, arg, type, false, false);
+      if (is(arg, "[")) {
+        unsigned index = 0;
+        for (Token *slot = arg->child; more(slot, NULL); slot = find(slot, NULL, ",")->next) {
+          if (slot->kind != WORD || (more(slot->next, NULL) && !is(slot->next, ","))) {
+            decline(c);
+            break;
+          }
+          bind(c, slot, tuple_slot(c, type, index++, 0), false, false);
+        }
+      }
+    }
     i++;
   }
+}
+
+/* Only a direct property of the constructor's source object can supply
+   a controller context. Nested callbacks do not inherit this hint. */
+static void stream_parameter(Context *c, Token *object, Type controller, Token *params) {
+  for (Token *key = object->child; more(key, NULL); key = find(key, NULL, ",")->next) {
+    Token *name = is(key, "async") ? key->next : key;
+    Token *list = name->next;
+    if (is(list, ":")) {
+      list = list->next;
+      if (is(list, "async"))
+        list = list->next;
+      if (!is(list->next, "=>"))
+        continue;
+    }
+    if (list != params)
+      continue;
+    Token *arg = list->child;
+    if (controller == TRANSFORM_CONTROLLER && is(name, "transform"))
+      arg = type_delimiter(arg, NULL, ",")->next;
+    else if (!is(name, "start") && !is(name, controller == READ_CONTROLLER ? "pull" : "flush"))
+      return;
+    if (arg->kind == WORD && (!more(arg->next, NULL) || is(arg->next, ",")))
+      bind(c, arg, controller, false, false);
+    return;
+  }
+}
+
+static Type iteration_element(Context *c, Type source, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 32 || ++ir->visits > 8192)
+    return BAD;
+  if (ir->kinds[source] == PULSEC_TK_ARRAY)
+    return ir->a[source];
+  if (ir->kinds[source] == PULSEC_TK_UNION) {
+    Type a = ir->elements[ir->a[source]], b = ir->elements[ir->a[source] + 1];
+    if (a == UNDEFINED || b == UNDEFINED)
+      return iteration_element(c, a == UNDEFINED ? b : a, depth + 1);
+    Type left = iteration_element(c, a, depth + 1);
+    Type right = iteration_element(c, b, depth + 1);
+    return pair(c, left, right, false);
+  }
+  if (ir->kinds[source] != PULSEC_TK_TUPLE)
+    return BAD;
+  Type item = NEVER;
+  for (unsigned i = 0; i < ir->b[source]; i++) {
+    Type value = ir->elements[ir->a[source] + i];
+    item = item == NEVER ? value : pair(c, item, value, false);
+  }
+  return item;
+}
+
+static Type web_object(Context *c, Token *name) {
+  Type symbol = is(name, "URL") ? WEB_URL : is(name, "FormData") ? FORM_DATA : SEARCH_PARAMS;
+  return make(c, PULSEC_TK_NOMINAL, name->text, symbol, PULSEC_INVALID_ID, 0);
+}
+
+static bool lexical_declaration(Context *c, Token *name) {
+  for (const Context *scope = c; scope; scope = scope->parent)
+    for (Token *t = scope->block; more(t, NULL); t = t->next)
+      if (((is(t, "const") || is(t, "let") || is(t, "var") || is(t, "function") || is(t, "class")) &&
+           (is(t->next, name->text) || (t->next->child && mentions(t->next->child, NULL, name)))) ||
+          (is(t, "import") && mentions(t, statement_end(t, NULL), name)))
+        return true;
+  return false;
+}
+
+/* Tuple slots are evaluated before publication. A missing slot must not
+   borrow the promise classification of another element. */
+static Type tuple_values(Context *c, Token *array, bool unwrap) {
+  Type values[64];
+  unsigned count = 0;
+  for (Token *p = array->child; more(p, NULL);) {
+    if (count == 64 || is(p, "..."))
+      return BAD;
+    Token *comma = find(p, NULL, ",");
+    Type value = expression(c, p, comma);
+    if (unwrap && value)
+      value = awaited(c, value, 0);
+    if (!value)
+      value = make(c, PULSEC_TK_NOMINAL, "unresolved slot", OPAQUE, PULSEC_INVALID_ID, 0);
+    if (!value)
+      return BAD;
+    values[count++] = value;
+    p = comma->next;
+  }
+  IR *ir = c->ir;
+  if (count > LIMIT - ir->ne)
+    return decline(c);
+  unsigned start = ir->ne;
+  for (unsigned i = 0; i < count; i++)
+    ir->elements[ir->ne++] = values[i];
+  return make(c, PULSEC_TK_TUPLE, "tuple", start, count, count);
+}
+
+static Type array_callback(Context *c, Type array) {
+  Type args[] = {iteration_element(c, array, 0), NUMBER_TYPE, array};
+  return callable(c, VOID, args, 3);
 }

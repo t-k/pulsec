@@ -1,7 +1,7 @@
 # Native C coverage ledger
 
 ## 対象ファイル
-engine.c, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv
+engine.c, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv, test/streams.pict, test/streams.seed.tsv, test/streams.tsv, test/Fresh.tla, test/Fresh.cfg
 
 ## Obligations
 - Keep a failed lowering sticky and retain later diagnostics. The existing CLI and partial-check tests cover this. Compare clean and injected status and stdout bytes per fixture.
@@ -84,3 +84,38 @@ The table gives independent/unsupported counts. Timing triples are interleaved c
 Before and after export indexing, path reuse and parallel root discovery, all fixture statuses, output comparisons and file counts agreed. The Radashi lint median changed from 19.124 to 5.857 ms on this host. The test runner measures fresh processes and these numbers are workload dependent.
 
 Targeted mutation testing of three JSX parser conditions killed four of six mutants. Two surviving mutants accept equality in the preliminary closing-name length check. At that boundary the next byte is the terminating NUL and the subsequent delimiter check still rejects the input. The core assertions cover complete and truncated closing tags.
+
+## Wave 3 obligations (2026-12-15)
+- Check the catch parameter's lexical scope, inherited option, explicit annotation and TS2322. Existing try tests only return an unrelated binding. Check direct named re-exports against the target's declarations, reject duplicate, missing and unresolved exports.
+- Exercise contextual stream methods by constructor, method and spelling. Existing controller tests have explicit types. Preserve shadowing, explicit annotations, nested discarded promises and unsupported results. Cover async iterator lookup, variadic tuples, assertion methods and unknown alternatives.
+- Prefer declaration-based contextual typing over a syntax-only method table. The latter cannot distinguish a promise-returning user method from the platform method. Validate with negative cases, both fixture probes and sanitizer runs.
+
+## PICT
+The stream model combines controller kind, method syntax and body. The nine generated rows cover 21 pairs and three required cases including a nested diagnostic.
+
+必須の組み合わせ: streams.seed.tsv
+
+## TLA+
+The existing Flow and Imports models cover sticky errors and dependency cycles. Fresh checks the lexical write condition over three events. TLC explored 21 states for Flow, seven for Imports and 60 for Fresh. No new queue or concurrent protocol is introduced.
+
+## Additional Wave 3 obligations
+- Verify getter-returned call interfaces only when all signatures have a void result. Reject mixed or merged signatures. Cover imported namespaces, Web API declarations and constructors, shadowed globals, nested calls in assignment and callback bodies. Check contextual this against the generic wrapper declaration, including a promise-valued method.
+- For two-parameter aliases, validate both conditional arms before instantiation, scope infer variables to the true arm, distribute over unions, permit recursion only on a smaller array element, and reject incorrect arity, hidden references and constructor shadowing. Compare primitive and array element assignments. The prior mapped and head/rest tests exercise one parameter only.
+- For noUnusedLocals and noUnusedParameters check module versus script scope, nested reads, shadowing, writes, exported names, parameter underscores, type references and overrides. For untracked imports, generic parameters, destructuring and overloaded declarations, retain incomplete status.
+- Prevent platform fallback for lexically shadowed APIs, including later declarations. Keep hoisted block var incomplete. Require the unmodified Error base and no then declaration for derived error projections. Check generic byte buffers, variadic tuple indices, readonly arrays, and dynamic string-indexed interfaces.
+- Check a fresh collection assigned to a field declared unknown. Use the receiver only for known mutators and only without a later replacement or competing write. Other declared receiver types must retain their own method results. Fresh.tla models the bounded proof obligation for lexical write scanning. Scope and syntax recognition are checked separately by counterexamples.
+- Check Promise.all on typed arrays and tuples, tuple assertions, array mapping with async callbacks and heterogeneous slots. Keep unresolved tuple elements opaque and verify that one slot cannot substitute for another. Include direct discarded arrays and nested promise collections.
+- Object.entries of string index signatures supplies key and value slots. Set iteration preserves its element, unknown elements stay incomplete. Verify lexical shadows of constructors and destructured names.
+- Check homomorphic mapped aliases against an exact value projection, remapped keys and a changed value. A string index signature does not declare a named then property. Reject computed properties and declaration merging. Exercise conditional record keys with invariant array elements.
+- Once an overload return has become opaque, additional signatures cannot make it determinate. Keep the implementation body visible and reject discarded unresolved calls. Check a long signature list against the same visit budget.
+- For a fresh empty array, project an element only from a single indexed assignment in the immediately following loop, consumed by the immediately following Promise.all. Reject aliasing, intervening writes, unknown elements and later reuse. Verify diagnostics inside loop and consumer.
+- Check length on strings, arrays and unions while preserving user-defined length types. Gate symbolic disposal on an explicitly included library and reject local type or Symbol replacements. Verify async disposal diagnostics. Check compound field replacement and references embedded in templates.
+- Check one-way assignment of Promise to PromiseLike for closed primitive results, await, resolution, incompatible payloads, shadowing and invalid async annotations. A shorter overload is allowed only when the implementation's additional parameters are optional. Test required tails, implementation-only calls and parameter mismatch.
+- Reject a false assignment to PromiseLike after recursive await. Explicit Promise.resolve payloads and nested promise annotations must not preserve a promise wrapper that TypeScript flattens.
+- Extend the unused binding obligation to named import groups. Compare tsgo positions, TS6192 for a wholly unused group, TS6133 for a value or inline type, TS6196 for an import type declaration, and exemptions for aliases starting with an underscore. Class imports remain incomplete with unused checks.
+
+## Wave 3 verification log (2026-12-15)
+- The C core tests and 342 CLI cases passed in both release and ASan plus UBSan builds. The adapter and unit sources passed Clang C11 with -Wall -Wextra -Werror. The executable links only libSystem on macOS.
+- The fixture runner returned 1 in both builds. All 60 stdout comparisons matched the reference, including all 30 injected diagnostics. Both probes matched exit status and bytes with zero unsupported files on 11 lint and two check projects. Lint still declined 8 files in trpc, 19 in zod, 3 in valibot and 44 in hono. Check still declined 2 in defu, 47 in jose, 4 in neverthrow and 16 in immer.
+- The 13 qualifying mode and project combinations were timed over nine rotating rounds. The C executable had the lowest median in all 13. No timing was recorded for the other combinations.
+- Fourteen additional named import cases matched reference exit status and JSON. Targeted mutation of the three option comparisons at project.c lines 361 through 367 killed all three mutants. This check does not cover the full lowering.

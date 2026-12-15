@@ -60,7 +60,7 @@ typedef struct {
   Arena arena;
   Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
-  bool lint, debugger, floating, json, unsupported_config, no_dom;
+  bool lint, debugger, floating, json, unsupported_config, no_dom, disposable, catch_any, unused_locals, unused_parameters;
   int error;
   const char *message;
 } Project;

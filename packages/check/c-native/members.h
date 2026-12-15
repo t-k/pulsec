@@ -73,9 +73,15 @@ static Type projection(Context *c, Module *owner, Token *decl) {
       for (Token *m = owner->tokens; plain && more(m, NULL); m = m->next)
         if (m != decl && is(m, "interface") && is(m->next, decl->next->text))
           plain = false;
-      for (Token *m = body->child; plain && more(m, NULL); m = m->next)
-        if (is(m, "then") || m->kind == STRING || (is(m, "[") && more(m->child, NULL)))
+      for (Token *m = body->child; plain && more(m, NULL); m = m->next) {
+        if (is(m, "then") || m->kind == STRING)
           plain = false;
+        if (is(m, "[") && more(m->child, NULL)) {
+          Token *key = m->child;
+          plain = key->kind == WORD && is(key->next, ":") && is(key->next->next, "string") &&
+                  !more(key->next->next->next, NULL) && is(m->next, ":");
+        }
+      }
     }
     if (plain || (is(decl, "class") && class_body(owner, decl->next)))
       c->ir->promise_flags[id] = COMPUTED;
@@ -204,6 +210,22 @@ static Type resolve_type(Context *c, Token *name, Token *args, Token *end) {
     if (!is(body, "="))
       return BAD;
     Token *rhs = body->next, *stop = statement_end(body, NULL);
+    /* A homomorphic map with an optional empty intersection preserves
+       non-null record members. Do not erase key remapping or modifiers. */
+    if (is(rhs, "{") && is(rhs->child, "[") && (!more(rhs->next, stop) ||
+        (is(rhs->next, "&") && is(rhs->next->next, "{") && !more(rhs->next->next->child, NULL) &&
+         !more(rhs->next->next->next, stop)))) {
+      Token *key = rhs->child->child, *source = key->next->next->next;
+      Token *value = rhs->child->next->next, *index = value->next;
+      if (key->kind == WORD && is(key->next, "in") && is(key->next->next, "keyof") &&
+          source->kind == WORD && !is(key, source->text) && !more(source->next, NULL) &&
+          is(rhs->child->next, ":") && is(value, source->text) && is(index, "[") &&
+          is(index->child, key->text) && !more(index->child->next, NULL) && !more(index->next, NULL)) {
+        Binding *base = lookup(&local, source->text, true);
+        if (base && (c->ir->kinds[base->type] == PULSEC_TK_RECORD || c->ir->projections[base->type]))
+          return base->type;
+      }
+    }
     if (is(rhs, "{") && !more(rhs->next, stop))
       return projection(&local, owner, rhs);
     /* For an open object parameter the array test is deferred. Its
@@ -284,12 +306,50 @@ static Type merge_collection(Context *c, Type a, Type b) {
   return container(c, ir->a[a], UNKNOWN);
 }
 
+typedef struct {
+  Type base;
+  Token *keys, *end;
+} Omission;
+
+static Type omit_projection(Context *c, Type base, Token *keys, Token *end) {
+  if (!base || keys == end)
+    return BAD;
+  for (Token *t = keys; more(t, end); t = t->next->next) {
+    if (t->kind != STRING || strchr(t->text, '\\'))
+      return BAD;
+    if (t->next == end)
+      break;
+    if (!is(t->next, "|") || t->next->next == end)
+      return BAD;
+  }
+  Type id = make(c, PULSEC_TK_NOMINAL, "Omit", OPAQUE, PULSEC_INVALID_ID, 0);
+  if (id) {
+    Omission *o = NEW(c->scratch, Omission);
+    *o = (Omission){base, keys, end};
+    c->ir->omissions[id] = o;
+  }
+  return id;
+}
+
 static Type projected_member(Context *c, Type receiver, Token *key, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 24 || ++ir->visits > 8192)
     return BAD;
   if (receiver == ANY)
     return ANY;
+  Omission *omit = ir->omissions[receiver];
+  if (omit) {
+    if (key->kind != WORD)
+      return BAD;
+    size_t len = strlen(key->text);
+    for (Token *t = omit->keys; more(t, omit->end); t = t->next->next) {
+      if (strlen(t->text) == len + 2 && !strncmp(t->text + 1, key->text, len))
+        return BAD;
+      if (t->next == omit->end)
+        break;
+    }
+    return projected_member(c, omit->base, key, depth + 1);
+  }
   if (ir->kinds[receiver] == PULSEC_TK_UNION || ir->kinds[receiver] == PULSEC_TK_INTERSECTION) {
     Type a = ir->elements[ir->a[receiver]], b = ir->elements[ir->a[receiver] + 1];
     Type left = projected_member(c, a, key, depth + 1);
@@ -315,6 +375,14 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
       return container(c, 0, pair(c, ir->a[left], ir->a[right], false));
     return pair(c, left, right, false);
   }
+  if (is(key, "length") && (receiver == STR || receiver == BYTES || ir->kinds[receiver] == PULSEC_TK_ARRAY))
+    return NUMBER_TYPE;
+  if (array_type(ir, receiver)) {
+    if (is(key, "push") || is(key, "unshift"))
+      return callable(c, NUMBER_TYPE, NULL, 0);
+    if (is(key, "forEach"))
+      return callable(c, VOID, NULL, 0);
+  }
   Projection *p = ir->projections[receiver];
   if (!p)
     return property(ir, receiver, key->text);
@@ -325,6 +393,23 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
   Token *body = is(decl, "{") ? decl : type_delimiter(decl->next->next, NULL, "{");
   if (!is(body, "{"))
     return BAD;
+  if (is(decl, "namespace")) {
+    Type fn = BAD;
+    for (Token *t = body->child; more(t, NULL); t = t->next) {
+      if (!is(t, "export"))
+        continue;
+      bool async = is(t->next, "async");
+      Token *member = async ? t->next->next : t->next;
+      if (!is(member->next, key->text))
+        continue;
+      if (fn || !is(member, "function"))
+        return BAD;
+      fn = lint_signature(&local, member->next->next, async);
+      if (!fn)
+        return BAD;
+    }
+    return fn;
+  }
   for (Token *prev = NULL, *t = body->child; more(t, NULL); prev = t, t = t->next) {
     if (is(t, "constructor") && is(t->next, "(")) {
       for (Token *f = t->next->child; more(f, NULL); f = f->next) {
@@ -345,8 +430,8 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
       if (is(params, "(") && is(params->next, ":")) {
         Token *ret = params->next->next;
         Token *stop = field_end(ret);
-        Token *code = find(ret, stop, "{");
-        Type result = annotation(&local, ret, code);
+        Token *code = type_delimiter(ret, stop, "{");
+        Type result = signature_result(&local, ret, code);
         if (is(prev, "get"))
           return result;
         Type fn = callable(c, result, NULL, 0);
@@ -480,4 +565,78 @@ static Type registry_accessor(Context *c, Token *params) {
     }
   }
   return BAD;
+}
+
+/* A closed set of call signatures has a known result even when overload
+   selection depends on types that are not represented in the lint IR. */
+static bool void_signatures(Projection *p) {
+  if (!p || !is(p->decl, "interface"))
+    return false;
+  Token *name = p->decl->next, *body = type_delimiter(name->next, NULL, "{");
+  if (!is(body, "{") || more(type_delimiter(name->next, body, "extends"), body))
+    return false;
+  for (Token *t = p->owner->tokens; more(t, NULL); t = t->next)
+    if (t != p->decl && is(t, "interface") && is(t->next, name->text))
+      return false;
+  bool found = false;
+  for (Token *t = body->child; more(t, NULL);) {
+    if (is(t, "<"))
+      t = type_delimiter(t->next, NULL, ">")->next;
+    if (!is(t, "(") || !is(t->next, ":") || !is(t->next->next, "void"))
+      return false;
+    Token *result = t->next->next;
+    t = result->next;
+    if (is(t, ";") || is(t, ","))
+      t = t->next;
+    else if (more(t, NULL) && t->line == result->line)
+      return false;
+    found = true;
+  }
+  return found;
+}
+
+/* In a direct return, Omit<T, "key"> & ThisType<T> contextually types
+   the object's methods with the same T returned by the wrapper. */
+static bool contextual_wrapper(Context *c, Token *start, Token *end) {
+  if (start->kind != WORD || !is(start->next, "(") || start->next->next != end ||
+      !is(start->next->child, "{") || more(start->next->child->next, NULL))
+    return false;
+  Binding *b = lookup(c, start->text, false);
+  if (!b || !b->declaration || !b->module || !is(b->declaration->next, "<"))
+    return false;
+  Token *param = b->declaration->next->next, *stop = type_delimiter(param, NULL, ">");
+  Token *comma = type_delimiter(param, stop, ","), *params = stop->next;
+  if ((comma != stop && comma->next != stop) || !is(params, "(") || !is(params->next, ":") ||
+      !is(params->next->next, param->text) || signature_end(params->next, NULL) != params->next->next->next)
+    return false;
+  Token *arg = params->child, *omit = arg->next->next;
+  if (!is(arg->next, ":") || !is(omit, "Omit") || !is(omit->next, "<") ||
+      !is(omit->next->next, param->text) || !is(omit->next->next->next, ","))
+    return false;
+  Token *key = omit->next->next->next->next, *self = key->next->next->next;
+  return key->kind == STRING && is(key->next, ">") && is(key->next->next, "&") &&
+         is(self, "ThisType") && is(self->next, "<") && is(self->next->next, param->text) &&
+         is(self->next->next->next, ">") && !more(self->next->next->next->next, NULL) &&
+         !type_owner(b->module, self) && !type_owner(b->module, omit);
+}
+
+/* No named exceptions or inherited properties may change the result of
+   a dynamic string lookup. */
+static Type string_index(Context *c, Projection *p) {
+  if (!is(p->decl, "interface") || !is(p->decl->next->next, "{"))
+    return BAD;
+  Token *index = p->decl->next->next->child;
+  if (!is(index, "[") || !is(index->child->next, ":") || !is(index->child->next->next, "string") ||
+      more(index->child->next->next->next, NULL) || !is(index->next, ":"))
+    return BAD;
+  Token *start = index->next->next, *stop = field_end(start);
+  if (more(stop, NULL) && (!(is(stop, ";") || is(stop, ",")) || more(stop->next, NULL)))
+    return BAD;
+  for (Token *t = p->owner->tokens; more(t, NULL); t = t->next)
+    if (t != p->decl && is(t, "interface") && is(t->next, p->decl->next->text))
+      return BAD;
+  Context local = *c;
+  local.env = p->env;
+  local.origin = p->owner;
+  return annotation(&local, start, stop);
 }

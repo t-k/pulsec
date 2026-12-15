@@ -309,7 +309,8 @@ static bool supported_option(Json *j) {
   if (eq(j->key, "paths"))
     return j->kind == '{';
   const char *bools[] = {
-      "strict", "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
+      "strict", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
+      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
@@ -356,12 +357,24 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *opts = get(obj, "compilerOptions");
   if (opts && opts->kind != '{')
     return false;
+  Json *catch_type = get(opts, "useUnknownInCatchVariables");
+  if (catch_type)
+    p->catch_any = catch_type->kind == 'f';
+  Json *locals = get(opts, "noUnusedLocals"), *params = get(opts, "noUnusedParameters");
+  if (locals)
+    p->unused_locals = locals->kind == 't';
+  if (params)
+    p->unused_parameters = params->kind == 't';
   Json *lib = get(opts, "lib");
   if (lib && lib->kind == '[') {
     p->no_dom = true;
-    for (Json *j = lib->child; j; j = j->next)
+    p->disposable = false;
+    for (Json *j = lib->child; j; j = j->next) {
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
+      if (j->kind == '"' && !strcasecmp(j->value, "esnext.disposable"))
+        p->disposable = true;
+    }
   }
   if (value(opts, "outDir"))
     c->out = join(a, dir, value(opts, "outDir"));

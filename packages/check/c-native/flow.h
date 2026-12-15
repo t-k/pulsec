@@ -79,7 +79,8 @@ static void destructure(Context *c, Token *pattern, Type source) {
 }
 
 static bool compatible_signature(IR *ir, Type sig, Type impl) {
-  if (ir->rest[impl] || !returns(ir, sig) || !returns(ir, impl) || ir->b[sig] != ir->b[impl] || ir->optional[sig] > ir->optional[impl] ||
+  if (ir->rest[impl] || !returns(ir, sig) || !returns(ir, impl) || ir->b[sig] > ir->b[impl] ||
+      ir->b[sig] - ir->optional[sig] < ir->b[impl] - ir->optional[impl] ||
       !assignable(ir, returns(ir, sig), returns(ir, impl)))
     return false;
   for (unsigned i = 0; i < ir->b[sig]; i++)
@@ -150,4 +151,125 @@ static void join_assignments(Context *c, Binding *left, Binding *right) {
       c->env = joined;
     }
   }
+}
+
+/* A named re-export introduces no local binding. Its source is checked
+   separately. Restrict resolution to actual top-level declarations. */
+static bool direct_export(Module *module, Token *name) {
+  for (Token *t = module->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "export"))
+      continue;
+    Token *kind = t->next;
+    if (is(kind, "declare"))
+      kind = kind->next;
+    if (is(kind, "async") || is(kind, "abstract"))
+      kind = kind->next;
+    if (is(kind->next, name->text) && (is(kind, "type") || is(kind, "interface") || is(kind, "class") ||
+        is(kind, "const") || is(kind, "let") || is(kind, "function") || is(kind, "namespace")))
+      return true;
+  }
+  return false;
+}
+
+static bool reexports(Context *c, Token *list, Token *stop, Binding **names) {
+  Token *path = list->next->next;
+  if (!is(list->next, "from") || path->kind != STRING || path->next != stop)
+    return false;
+  Edge *e = c->origin->edges;
+  while (e && (!e->reexport || strlen(e->spec) + 2 != strlen(path->text) ||
+               strncmp(path->text + 1, e->spec, strlen(e->spec))))
+    e = e->next;
+  if (!e || !e->target || e->target == c->origin || e->target->syntax_error)
+    return false;
+  Context published = *c;
+  published.env = *names;
+  published.scope = NULL;
+  for (Token *n = list->child; more(n, NULL);) {
+    if (is(n, "type") && n->next->kind == WORD && !is(n->next, "as"))
+      n = n->next;
+    Token *alias = is(n->next, "as") ? n->next->next : n;
+    if (n->kind != WORD || alias->kind != WORD || !direct_export(e->target, n) ||
+        direct_export(c->origin, alias) || (more(alias->next, NULL) && !is(alias->next, ",")))
+      return false;
+    bind(&published, alias, BAD, false, false);
+    n = alias->next->next;
+  }
+  *names = published.env;
+  return true;
+}
+
+/* A property declared unknown can be initialized with a fresh collection.
+   Reject a second direct or computed write, including in a branch or a
+   closure. Do not infer the element type from the empty initializer. */
+static bool stable_receiver(Token *t, Token *end, Token *name, Token *field, unsigned *budget) {
+  for (; more(t, end); t = t->next) {
+    if (!*budget)
+      return false;
+    (*budget)--;
+    if (is(t, name->text)) {
+      Token *next = t->next;
+      if (is(next, "["))
+        return false;
+      if (is(next, ".") && is(next->next, field->text))
+        next = next->next->next;
+      if (assignment_operator(next) || is(next, "++") || is(next, "--") || is(next, "!"))
+        return false;
+    }
+    if (t->child && !stable_receiver(t->child, NULL, name, field, budget))
+      return false;
+    if (t->parts)
+      return false;
+  }
+  return true;
+}
+
+static void fresh_collection(Context *c, Token *name, Token *stop, Token *end) {
+  Token *field = name->next->next, *value = field->next->next;
+  bool array = is(value, "[") && !more(value->child, NULL) && value->next == stop;
+  if (!array && !(is(value, "new") && (is(value->next, "Set") || is(value->next, "Map")) &&
+                  is(value->next->next, "(") && !more(value->next->next->child, NULL) &&
+                  value->next->next->next == stop && !lookup(c, value->next->text, false) &&
+                  !lexical_declaration(c, value->next)))
+    return;
+  Binding *base = lookup(c, name->text, false);
+  if (!base || projected_member(c, base->type, field, 0) != UNKNOWN)
+    return;
+  unsigned budget = 4096;
+  if (!stable_receiver(stop, end, name, field, &budget))
+    return;
+  Type collection = expression(c, value, stop);
+  if (!collection)
+    return;
+  Refinement *r = NEW(c->scratch, Refinement);
+  *r = (Refinement){base, field->text, collection, c->collections};
+  c->collections = r;
+}
+
+/* A single loop write followed immediately by Promise.all can determine
+   the awaited element without modeling arbitrary evolving array types. */
+static void indexed_batch(Context *loop, Token *statement, Token *index, Token *end) {
+  Token *header = statement->next, *body = header->next, *name = body->child;
+  if (name->kind != WORD || is(name, index->text) || !is(name->next, "[") ||
+      !is(name->next->child, index->text) || more(name->next->child->next, NULL) ||
+      !is(name->next->next, "=") || mentions(header->child, NULL, name))
+    return;
+  Binding *list = lookup(loop, name->text, false);
+  if (!list || !list->declaration || list->declaration->next->next->next->next != statement)
+    return;
+  Token *rhs = name->next->next->next, *stop = statement_end(rhs, NULL);
+  if (more(after(stop), NULL) || mentions(rhs, stop, name))
+    return;
+  Token *consumer = body->next;
+  if (!is(consumer, "const") || consumer->next->kind != WORD || !is(consumer->next->next, "="))
+    return;
+  Token *await = consumer->next->next->next, *call = await->next;
+  if (!is(await, "await") || !is(call, "Promise") || !is(call->next, ".") || !is(call->next->next, "all"))
+    return;
+  Token *args = call->next->next->next;
+  if (!is(args, "(") || !is(args->child, name->text) || more(args->child->next, NULL) ||
+      !is(args->next, ";") || mentions(args->next, end, name))
+    return;
+  Type item = expression(loop, rhs, stop);
+  if (item)
+    list->type = container(loop, 0, item);
 }

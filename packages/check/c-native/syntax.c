@@ -276,7 +276,8 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
         at = end.at;
       }
     } else {
-      static const char *const ops[] = {"===",
+      static const char *const ops[] = {">>>=", ">>=", "<<=", "**=", "%=", "&=", "|=", "^=",
+                                        "===",
                                         "!==",
                                         "...",
                                         "&&=",
@@ -336,7 +337,8 @@ static bool lint_view(Token *head, char *view, bool top) {
       Token *body = n->next;
       memset(view + t->start, ' ', body->start - t->start);
       for (Token *member = body->child; member->kind != END; member = member->next)
-        if (eq(member->text, "export") && eq(member->next->text, "function"))
+        if (eq(member->text, "export") && (eq(member->next->text, "function") ||
+            (eq(member->next->text, "async") && eq(member->next->next->text, "function"))))
           memset(view + member->start, ' ', 6);
       changed = true;
     }

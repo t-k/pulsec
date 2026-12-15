@@ -1,9 +1,157 @@
 /* Validate the entire alias, including inactive branches, before keeping
    the declaration for instantiation. Recursive applications must consume
    an array layer or a nonempty tuple prefix. */
-typedef enum { ELEMENT, HEAD_REST, MAPPED } Pattern;
+/* Two array parameters can be tested independently. Slots 0 and 1 are
+   parameters, 2 and 3 are their respective inferred element types. */
+typedef struct TypeExpr TypeExpr;
+struct TypeExpr {
+  enum { SLOT, ARRAY_OF, EITHER, INFER_ELEMENT, RECURSE } op;
+  unsigned slot;
+  TypeExpr *left, *right;
+};
+
+typedef struct {
+  Token *name, *vars[4], *at, *end;
+  Context *context;
+} AliasParser;
+
+static bool consume_type(AliasParser *p, const char *text) {
+  if (!more(p->at, p->end) || !is(p->at, text))
+    return false;
+  p->at = p->at->next;
+  return true;
+}
+
+static TypeExpr *alias_expression(AliasParser *p, unsigned depth, bool conditional) {
+  if (depth >= 32 || ++p->context->ir->visits > 8192 || !more(p->at, p->end))
+    return NULL;
+  TypeExpr *node = NEW(p->context->scratch, TypeExpr);
+  if (consume_type(p, "Array")) {
+    node->op = ARRAY_OF;
+    if (!consume_type(p, "<") || !(node->left = alias_expression(p, depth + 1, true)) || !consume_type(p, ">"))
+      return NULL;
+  } else if (consume_type(p, p->name->text)) {
+    /* Recurse on a strict subterm of the first parameter only. */
+    node->op = RECURSE;
+    if (!p->vars[2] || !consume_type(p, "<") || !consume_type(p, p->vars[2]->text) ||
+        !consume_type(p, ",") || !consume_type(p, p->vars[1]->text) || !consume_type(p, ">"))
+      return NULL;
+  } else {
+    unsigned i = 0;
+    while (i < 4 && !(p->vars[i] && is(p->at, p->vars[i]->text)))
+      i++;
+    if (i == 4)
+      return NULL;
+    p->at = p->at->next;
+    node->slot = i;
+    if (conditional && consume_type(p, "extends")) {
+      if (i >= 2 || p->vars[i+2] || !consume_type(p, "Array") || !consume_type(p, "<") ||
+          !consume_type(p, "infer") || p->at->kind != WORD || is(p->at, "Array") || is(p->at, p->name->text))
+        return NULL;
+      Token *element = p->at;
+      for (unsigned j = 0; j < 4; j++)
+        if (is(p->vars[j], element->text))
+          return NULL;
+      p->at = element->next;
+      if (!consume_type(p, ">") || !consume_type(p, "?"))
+        return NULL;
+      node->op = INFER_ELEMENT;
+      p->vars[i+2] = element;
+      node->left = alias_expression(p, depth + 1, true);
+      p->vars[i+2] = NULL;
+      if (!node->left || !consume_type(p, ":") || !(node->right = alias_expression(p, depth + 1, true)))
+        return NULL;
+      return node;
+    }
+  }
+  if (consume_type(p, "|")) {
+    TypeExpr *either = NEW(p->context->scratch, TypeExpr);
+    either->op = EITHER;
+    either->left = node;
+    either->right = alias_expression(p, depth + 1, false);
+    return either->right ? either : NULL;
+  }
+  return node;
+}
+
+typedef struct { Type slots[4]; } TypeArgs;
+
+static Type evaluate_alias(Context *c, TypeExpr *root, TypeExpr *node, TypeArgs args, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 48 || ++ir->visits > 8192)
+    return decline(c);
+  unsigned i = node->slot;
+  Type type = args.slots[i];
+  switch (node->op) {
+  case SLOT:
+    return type;
+  case ARRAY_OF:
+    return container(c, 0, evaluate_alias(c, root, node->left, args, depth + 1));
+  case EITHER: {
+    Type a = evaluate_alias(c, root, node->left, args, depth + 1);
+    Type b = evaluate_alias(c, root, node->right, args, depth + 1);
+    return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
+  }
+  case RECURSE:
+    return evaluate_alias(c, root, root, (TypeArgs){{args.slots[2], args.slots[1]}}, depth + 1);
+  case INFER_ELEMENT:
+    if (type == NEVER)
+      return NEVER;
+    if (ir->kinds[type] == PULSEC_TK_UNION) {
+      args.slots[i] = ir->elements[ir->a[type]];
+      Type a = evaluate_alias(c, root, node, args, depth + 1);
+      args.slots[i] = ir->elements[ir->a[type] + 1];
+      Type b = evaluate_alias(c, root, node, args, depth + 1);
+      return a == NEVER ? b : b == NEVER ? a : pair(c, a, b, false);
+    }
+    if (ir->kinds[type] == PULSEC_TK_ARRAY && !(ir->flags[type] & PULSEC_FLAG_READONLY)) {
+      args.slots[i+2] = ir->a[type];
+      return evaluate_alias(c, root, node->left, args, depth + 1);
+    }
+    if (!type || (type > UNKNOWN && ir->kinds[type] != PULSEC_TK_LITERAL))
+      return decline(c);
+    return evaluate_alias(c, root, node->right, args, depth + 1);
+  }
+  return decline(c);
+}
+
+static bool shared_keys(Token *body, Token *a, Token *b) {
+  Token *key = body->child;
+  if (!is(key, "-") || !is(key->next, "readonly") || !is(key->next->next, "["))
+    return false;
+  Token *index = key->next->next, *k = index->child, *first = k->next->next;
+  Token *second = first->next->next->next, *value = index->next->next;
+  return k->kind == WORD && !is(k, a->text) && !is(k, b->text) && is(k->next, "in") &&
+         is(first, "keyof") && is(first->next, a->text) && is(first->next->next, "&") &&
+         is(second, "keyof") && is(second->next, b->text) && !more(second->next->next, NULL) &&
+         is(index->next, ":") && is(value, a->text) && is(value->next, "[") &&
+         is(value->next->child, k->text) && !more(value->next->child->next, NULL) &&
+         (!more(value->next->next, NULL) || (is(value->next->next, ";") && !more(value->next->next->next, NULL)));
+}
+
+static Type common_fields(Context *c, Type a, Type b) {
+  IR *ir = c->ir;
+  if (ir->kinds[a] != PULSEC_TK_RECORD || ir->kinds[b] != PULSEC_TK_RECORD ||
+      ir->b[a] > LIMIT - ir->np || (ir->b[b] && ir->keys[ir->a[b]] == PULSEC_KEY_INDEX_STRING))
+    return decline(c);
+  unsigned start = ir->np;
+  for (unsigned i = ir->a[a]; i < ir->a[a] + ir->b[a]; i++) {
+    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING || (ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL))
+      return decline(c);
+    if (property(ir, b, ir->key_names[i])) {
+      unsigned j = ir->np++;
+      ir->keys[j] = ir->keys[i];
+      ir->key_names[j] = ir->key_names[i];
+      ir->props[j] = ir->props[i];
+    }
+  }
+  return make(c, PULSEC_TK_RECORD, "mapped", start, ir->np - start, 0);
+}
+
+typedef enum { ELEMENT, HEAD_REST, MAPPED, BINARY, SHARED_KEYS } Pattern;
 typedef struct {
   Pattern pattern;
+  TypeExpr *expression;
   Token *name, *parameter, *head, *rest, *yes, *no;
   int readonly;
   bool recurse;
@@ -16,6 +164,23 @@ static bool alias_result(GenericAlias *alias, Token *value, bool positive) {
 
 static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   Token *param = name->next->next;
+  if (is(name->next, "<") && param->kind == WORD && is(param->next, ",")) {
+    Token *second = param->next->next, *rhs = second->next->next->next;
+    if (second->kind != WORD || is(param, second->text) || is(name, param->text) || is(name, second->text) ||
+        !is(second->next, ">") || !is(second->next->next, "=") || is(param, "Array") || is(second, "Array") ||
+        is(name, "Array") || type_owner(c->origin, &(Token){.text = "Array"}) || lookup(c, "Array", true))
+      return NULL;
+    GenericAlias *alias = NEW(c->scratch, GenericAlias);
+    alias->name = name;
+    if (is(rhs, "{") && rhs->next == end && shared_keys(rhs, param, second)) {
+      alias->pattern = SHARED_KEYS;
+      return alias;
+    }
+    AliasParser parser = {name, {param, second}, rhs, end, c};
+    alias->pattern = BINARY;
+    alias->expression = alias_expression(&parser, 0, true);
+    return alias->expression && parser.at == end ? alias : NULL;
+  }
   if (!is(name->next, "<") || param->kind != WORD || !is(param->next, ">") ||
       !is(param->next->next, "=") || is(param, name->text))
     return NULL;

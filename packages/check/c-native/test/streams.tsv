@@ -1,0 +1,10 @@
+controller	syntax	body
+readable	method	clean
+transform	async	floating
+readable	arrow	unknown
+transform	arrow	clean
+readable	async	clean
+readable	method	floating
+readable	arrow	floating
+transform	method	unknown
+transform	async	unknown

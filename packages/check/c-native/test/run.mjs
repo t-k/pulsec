@@ -192,7 +192,7 @@ for (const source of ['const x: Promise<number> = Promise.resolve<string>("x");'
   'const x: number = (1, "bad");', 'function f(x: number) { return x; } f();',
   'const t: number = "a" as unknown as number;', 'const t = Promise.resolve(1); t.then(null);',
   'const n: number = (null as any).foo;', 'const n: boolean = typeof missing === "number";',
-  'const x: unknown = "x"; const y: number = x;', 'type Bad = Missing;']) {
+  'type Bad = Missing;']) {
   test('unsupported check ' + source, t => { project(t, source)('check', 2, '--json') })
 }
 test('overlapping global scripts cannot be independently accepted', t => {
@@ -248,7 +248,7 @@ test('a re-export does not introduce a binding into the lint root', t => {
     'lib.ts': 'export async function task(): Promise<void> {} debugger; const bad: number = "x";'
   })
   assert.deepEqual(run('lint', 1, '--json').reports.map(r => r.ruleId), ['no-floating-promises'])
-  assert.deepEqual(run('check', 2, '--json').reports.map(r => r.code), [2322])
+  assert.deepEqual(run('check', 1, '--json').reports.map(r => r.code), [2322])
 })
 for (const source of [
   'function id<T extends string>(x: T): T { return x; } const s: string = id("ok");',
@@ -920,4 +920,329 @@ test('mutable predicate refinements do not escape the branch', t => {
   const src = 'declare function isTask(v: unknown): v is Promise<void>; declare let x: unknown; if (isTask(x)) { x; } x;'
   assert.equal(project(t, src)('lint', 1, '--json').reports.length, 1)
   project(t, 'declare function ensure(v: unknown): asserts v is object; const x = Promise.resolve(); ensure(x); x;')('lint', 1)
+})
+
+test('unknown assigned to a primitive gives a precise diagnostic', t => {
+  const { reports } = project(t, 'const x: unknown = "x"; const y: number = x;')('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.message]), [[2322, "Type 'unknown' is not assignable to type 'number'."]])
+})
+test('catch variables respect inherited and explicit types and stay local', t => {
+  const src = 'const e = 1; try { throw 1; } catch (e) { const s: string = e; } const n: number = e;'
+  const files = { 'base.json': '{"compilerOptions":{"strict":true,"useUnknownInCatchVariables":false}}' }
+  const config = { extends: './base' }
+  project(t, src, files, config)('check', 0)
+  const override = { extends: './base', compilerOptions: { useUnknownInCatchVariables: true } }
+  for (const opts of [{}, override]) {
+    const { reports } = project(t, src, files, opts)('check', 1, '--json')
+    assert.deepEqual(reports.map(r => [r.code, r.message]), [[2322, "Type 'unknown' is not assignable to type 'string'."]])
+  }
+  project(t, src.replace('(e)', '(e: any)'))('check', 0)
+  project(t, src.replace('(e)', '(e: unknown)'), files, config)('check', 1)
+  project(t, src.replace('(e)', '(e: string)'), files, config)('check', 2)
+  project(t, src, files, { compilerOptions: { useUnknownInCatchVariables: 'false' } })('check', 2)
+})
+test('direct named re-exports validate source names and collisions', t => {
+  const files = { 'src/lib.ts': 'export const n = 1; export type T = number; const hidden = 2;' }
+  const src = 'export { n as v, type T } from "./lib";'
+  project(t, src, files)('check', 0)
+  for (const bad of ['export {hidden} from "./lib";', 'export {missing} from "./lib";', src + 'export {n as v} from "./lib";', src + 'export const v = 1;'])
+    project(t, bad, files)('check', 2)
+  const { reports } = project(t, src + 'export const x: number = "bad";', files)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+for (const row of readFileSync(join(import.meta.dirname, 'streams.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  const [kind, syntax, body] = row.split('\t')
+  test('stream ' + row, t => {
+    const ctor = kind === 'readable' ? 'ReadableStream<string>' : 'TransformStream<string, string>'
+    const method = kind === 'readable' ? 'pull' : 'transform'
+    const args = kind === 'readable' ? '(c)' : '(chunk, c)'
+    const head = syntax === 'arrow' ? method + ': ' + args + ' =>' : (syntax === 'async' ? 'async ' : '') + method + args
+    const extra = { clean: '', floating: 'Promise.resolve(1);', unknown: 'mystery();' }[body]
+    const src = 'const s = new ' + ctor + '({ ' + head + ' { c.enqueue("x");\n' + extra + ' } });'
+    const { reports } = project(t, src)('lint', body === 'clean' ? 0 : body === 'floating' ? 1 : 2, '--json')
+    assert.deepEqual(reports.map(r => r.line), body === 'floating' ? [2] : [])
+  })
+}
+test('controller context never replaces explicit types or unrelated parameters', t => {
+  project(t, 'new ReadableStream({pull(c: {close(): Promise<void>}) { c.close(); }});')('lint', 1)
+  for (const src of [
+    'declare const ReadableStream: any; new ReadableStream({ pull(c) { c.close(); } });',
+    'new ReadableStream({ cancel(c) { c.close(); } });',
+    'new TransformStream({ transform(c, other) { c.enqueue(1); } });',
+    'new ReadableStream({ pull(c) { function f(c: unknown) { c.close(); } } });'
+  ]) project(t, src)('lint', 2)
+})
+test('async iterator protocol retains promise results and shadowing', t => {
+  const src = 'async function f(xs: AsyncIterable<string, void>) { const it = xs[Symbol.asyncIterator](); await it.return?.();\nit.next(); }'
+  assert.deepEqual(project(t, src)('lint', 1, '--json').reports.map(r => r.line), [2])
+  project(t, 'declare const Symbol: any; ' + src)('lint', 2)
+  project(t, 'interface AsyncIterable<T, R> {} ' + src)('lint', 2)
+})
+test('tuple iteration and array methods require evidence from every alternative', t => {
+  const src = 'interface Item { run(): Promise<void> } declare const xs: [Item, ...Item[]]; for (const x of xs) { x.run(); }'
+  project(t, src)('lint', 1)
+  project(t, 'declare const xs: [number] | [string, ...string[]] | undefined; xs?.push();')('lint', 0)
+  project(t, 'declare const xs: [number] | {push(): Promise<number>}; xs.push();')('lint', 1)
+  project(t, 'declare const xs: [number] | Missing; xs.push();')('lint', 2)
+})
+test('projected assertion and predicate methods have synchronous returns', t => {
+  const src = 'interface C<T> { init(x: unknown): asserts x is T; test(x: unknown): x is T; } declare const c: C<Promise<void>>; c.init(1); c.test(2);'
+  project(t, src)('lint', 0)
+  project(t, 'interface C<T> { init(x: unknown): Promise<T> } declare const c: C<void>; c.init(1);')('lint', 1)
+})
+test('type-only method bodies and variable declarations are not expression statements', t => {
+  project(t, 'interface F<T> { f(): T extends number ? T : Array<{ n: T; data: T }>; } declare var p: Promise<void>; var a,b; p;')('lint', 1)
+  project(t, 'var a,b; a = Promise.resolve(1); a;')('lint', 1)
+  project(t, 'var a = (() => { Promise.resolve(1); })();')('lint', 2)
+})
+test('callable getter interfaces require a uniform overload result', t => {
+  const src = 'interface Write<T> { (v: T): void; <K extends string>(k: K, v: T): void; } class C { get write(): Write<string> { return () => {}; } } declare const c: C; c.write("x");'
+  project(t, src)('lint', 0)
+  project(t, src.replace('v: T): void;', 'v: T): Promise<void>;'))('lint', 2)
+  project(t, src + 'interface Write<T> { (): Promise<void>; }')('lint', 2)
+})
+test('namespace functions retain their declared return type', t => {
+  const files = {'src/lib.ts': 'export namespace N { export function fail(): never { throw 1; } export async function work(): Promise<void> {} }'}
+  const src = 'import {N as api} from "./lib"; api.fail();\napi.work();'
+  assert.deepEqual(project(t, src, files)('lint', 1, '--json').reports.map(r => r.line), [2])
+  project(t, src + 'api.unknown();', files)('lint', 2)
+})
+test('web globals and form data preserve shadowing and callback traversal', t => {
+  const src = 'const u = new URL("/"); u.searchParams.append("k","v"); const p = new URLSearchParams(); p.set("x","a"); const data = new FormData(); data.append("k","v"); data.forEach(() => { Promise.resolve(1); }); queueMicrotask(() => {}); requestAnimationFrame(() => {}); atob("YQ==");'
+  project(t, src)('lint', 1)
+  project(t, src, {}, { compilerOptions: { strict: true, lib: ["ES2022"] } })('lint', 2)
+  project(t, 'class FormData { append(): Promise<void> { return Promise.resolve(); } } new FormData().append();')('lint', 1)
+  project(t, 'declare function queueMicrotask(): Promise<void>; queueMicrotask();')('lint', 1)
+})
+test('compound assignments keep visiting nested executable expressions', t => {
+  project(t, 'let a = 0; a <<= (() => { Promise.resolve(1); return 2; })();')('lint', 1)
+})
+test('two-parameter aliases distribute and merge array elements', t => {
+  const alias = 'type Combine<A, B> = A extends Array<infer X> ? B extends Array<infer Y> ? Array<X | Y> : B | Array<X> : B | A; '
+  project(t, alias + 'const a: Combine<number[], string[]> = [1]; const b: Combine<number, string> = "x";')('check', 0)
+  project(t, alias + 'const a: Combine<number[], string[]> = [false];')('check', 2)
+  project(t, alias + 'const a: Combine<number[], string> = "x";')('check', 0)
+  const recurse = 'type Deep<A, B> = A extends Array<infer E> ? Deep<E, B> : B; '
+  project(t, recurse + 'const a: Deep<string[][], number> = "bad";')('check', 1)
+  project(t, 'import type {Deep} from "./lib"; const a: Deep<number[] | string, number> = 2;', { 'src/lib.ts': 'export ' + recurse })('check', 0)
+  for (const bad of ['Deep<A, B>', 'Deep<E, A>', 'Missing', 'Deep<B, E>'])
+    project(t, recurse.replace('Deep<E, B>', bad))('check', 2)
+  for (const bad of ['Deep<number>', 'Deep<number, number, number>', 'Deep<any, number>'])
+    project(t, recurse + 'const a: ' + bad + ' = 1;')('check', 2)
+  project(t, 'type Bad<A, B> = A extends Array<infer E> ? B : E;')('check', 2)
+  project(t, 'type Bad<A, B> = A extends Array<infer E> ? B : Missing;')('check', 2)
+})
+test('shared keys of closed records project indexed values', t => {
+  const alias = 'type Common<A,B> = { -readonly [K in keyof A & keyof B]: A[K] }; '
+  const src = alias + 'declare const x: Common<Readonly<{ shared: number; a: string }>, { shared: string; b: boolean }>; '
+  project(t, src + 'x.shared = 1;')('check', 0)
+  project(t, src + 'const s: string = x.shared;')('check', 1)
+  project(t, src + 'const s: string = x.a;')('check', 2)
+  project(t, alias.replace('A[K]', 'A[Missing]'))('check', 2)
+})
+test('contextual object methods retain their declared receiver and parameter', t => {
+  const defs = 'interface Listener { next(): Promise<void> } interface Api { cache: {set(): Promise<void>}; start: (listener: Partial<Listener>) => void; } '
+  const obj = '{ cache: { set: async () => {} }, start(listener) { this.cache.set();\nlistener.next?.(); } }'
+  const files = { 'src/lib.ts': 'export function wrap<T extends object>(arg: Omit<T,"extra"> & ThisType<T>): T { return arg as T; }' }
+  for (const src of ['const x: Api = ' + obj, 'function f(): Api { return ' + obj + '; }', 'function f(): Api { return wrap(' + obj + '); }']) {
+    const run = project(t, 'import {wrap} from "./lib"; ' + defs + src, files)
+    assert.deepEqual(run('lint', 1, '--json').reports.map(r => r.line), [1,2])
+  }
+  project(t, defs + 'function f(): Api { return unknown(' + obj + '); }')('lint', 2)
+  project(t, defs + 'const x: Api = { start(listener: unknown) { listener.next(); } };')('lint', 2)
+})
+test('a recursive async arrow retains its own promise result', t => {
+  project(t, 'const visit = async (x: number) => { if (x) { await visit(x-1); } visit(0); };')('lint', 1)
+})
+test('unused locals and parameters follow reads, scopes and export visibility', t => {
+  const config = {compilerOptions: {strict: true, noUnusedLocals: true, noUnusedParameters: true}}
+  const src = 'export function f(arg: number, _x: string) { const lost = 3; let unused = 1; unused = 2; }\nconst unused = 1;\ntype Local = number;\ninterface Other { x:number }\nfunction g() {}'
+  const {reports} = project(t, src, {}, config)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.line,r.column,r.code]), [[1,19,6133],[1,52,6133],[1,66,6133],[2,7,6133],[3,6,6196],[4,11,6196],[5,10,6133]])
+  assert.equal(reports[0].message, "'arg' is declared but its value is never read.")
+  assert.equal(reports[4].message, "'Local' is declared but never used.")
+  project(t, 'type N = number; const n: N = 1; export function use(a: N) { return n+a; }', {}, config)('check', 0)
+  project(t, 'const global = 1; function f(n: number) { return n; }', {}, config)('check', 0)
+  project(t, 'export const x = (a: number) => 1;', {}, config)('check', 1)
+  project(t, 'export const x = (a: number) => a;', {}, config)('check', 0)
+  project(t, 'export function f(a: number) { const n = 0; { const n = 1; return a+n; } }', {}, config)('check', 1)
+  project(t, 'export function f(a: number) { const b = 0; }', { 'base.json': JSON.stringify(config) },
+    {extends: './base', compilerOptions: {noUnusedLocals: false, noUnusedParameters: false}})('check', 0)
+  project(t, 'const x = 1;', {}, {compilerOptions: {noUnusedLocals: 1}})('check', 2)
+  project(t, 'export function f<T>(x: number): number { return x; }', {}, config)('check', 2)
+})
+test('forward lexical bindings and hoisted var cannot expose a global fallback', t => {
+  project(t, 'export function f() { queueMicrotask(); } const queueMicrotask = async () => {};')('lint', 1)
+  project(t, 'export function f() { atob(); } const atob = make();')('lint', 2)
+  project(t, 'const p = 1; function f() { { var p; p = Promise.resolve(1); } p; }')('lint', 2)
+})
+test('only plain built-in Error subclasses have a known non-thenable result', t => {
+  const src = 'class Failure extends Error { constructor(message: string) { super(message); } } declare const e: Failure; Object.defineProperty(e, "x", {});'
+  project(t, src)('lint', 0)
+  project(t, 'class Error { then(cb: () => void) {} } ' + src)('lint', 2)
+  project(t, src.replace('constructor', 'then(cb: () => void) {} constructor'))('lint', 2)
+})
+test('generic byte arrays retain the library set method only on the global type', t => {
+  project(t, 'const x = new Uint8Array<ArrayBuffer>(2); x.set([1]); declare const y: Uint8Array<ArrayBuffer>; y.set([1]);')('lint', 0)
+  project(t, 'class Uint8Array<T> { set(): Promise<void> { throw 1; } } new Uint8Array<number>().set();')('lint', 1)
+})
+test('string-indexed schema and readonly array projections preserve element methods', t => {
+  const src = 'interface Item { work(): Promise<void> } interface Entries { [key: string]: Item } declare const entries: Entries; declare const key: string; entries[key].work();\ndeclare const items: Readonly<Item[]>; items[0].work();'
+  assert.deepEqual(project(t, src)('lint', 1, '--json').reports.map(r => r.line), [1,2])
+  project(t, src.replace('Item } declare', 'Missing } declare'))('lint', 2)
+})
+test('unknown absorbs unions before conditional distribution', t => {
+  project(t, 'type F<A,B> = A extends Array<infer X> ? X : B; const x: F<unknown | string[], number> = "bad";')('check', 1)
+})
+test('catch redeclaration and flow-changing writes stay incomplete', t => {
+  project(t, 'try { throw 1; } catch (e: unknown) { const e = 1; }')('check', 2)
+  project(t, 'try { throw 1; } catch (e: unknown) { e = 1; const n: number = e; }')('check', 2)
+  project(t, 'export function f(){ let n=0; return n++; }', {}, {compilerOptions:{ strict:true, noUnusedLocals:true }})('check', 0)
+})
+test('omitted properties do not leak through the replacement type', t => {
+  const src = 'interface A<T> { task(): void; keep(): Promise<T> } type B = Omit<A<void>, "task"> & {task(): Promise<void>}; declare const x: B; x.task();\nx.keep();'
+  assert.deepEqual(project(t, src)('lint', 1, '--json').reports.map(r => r.line), [1,2])
+  project(t, 'interface A { task(): Promise<void> } declare const x: Omit<A,"task">; x.task();')('lint', 2)
+})
+test('string keys in for-in loops and nullish optional calls', t => {
+  const src = 'interface D { [s: string]: {task(): Promise<void>} } declare const values: D; for (const k in values) { values[k].task(); }'
+  project(t, src)('lint', 1)
+  project(t, 'interface Empty { value?: undefined } declare const obj: Empty; obj.value?.run();')('lint', 0)
+  project(t, 'interface Mixed { value?: { run(): Promise<void> } } declare const obj: Mixed; obj.value?.run();')('lint', 1)
+  project(t, 'interface Missing { value?: Unresolved } declare const obj: Missing; obj.value?.run();')('lint', 2)
+})
+test('fresh collections refine only unambiguous writes to unknown fields', t => {
+  const start = 'interface State { data: unknown } function f(s: State, condition: boolean) { s.data = []; '
+  project(t, start + 'if (condition) { s.data.push(1); } }')('lint', 0)
+  for (const change of ['s.data = other;', 'if (condition) { s.data = other; }', 's[key] = other;', 's = other;', 's.data += other;', 's.data <<= other;'])
+    project(t, start + change + 's.data.push(1); }')('lint', 2)
+  project(t, start + 's.data.pop(); }')('lint', 2)
+  project(t, start.replace('unknown', '{ push(): Promise<void> }') + 's.data.push(); }')('lint', 1)
+  project(t, start.replace('[]', 'new Set()') + 's.data.add(1); }')('lint', 0)
+  project(t, start.replace('[]', 'new Map()') + 's.data.set("x", 1); }')('lint', 0)
+})
+test('array sort preserves floating promise collections', t => {
+  project(t, 'declare const values: Promise<void>[]; values.sort();')('lint', 1)
+  project(t, 'declare const values: number[]; values.sort();')('lint', 0)
+})
+test('awaited tuples preserve each promise and opaque result independently', t => {
+  const src = 'async function f() { const [n, item] = await Promise.all([Promise.resolve(1), Promise.resolve([Promise.resolve(1)])]); n;\nitem; }'
+  assert.deepEqual(project(t, src)('lint', 1, '--json').reports.map(r => r.line), [2])
+  project(t, 'async function f() { const [n, value] = await Promise.all([1, missing()]); value; }')('lint', 2)
+  project(t, 'const pair = [Promise.resolve(1), 1] as const; pair;')('lint', 1)
+})
+test('array mapping supplies item and index types and preserves the awaited row', t => {
+  const src = 'interface Job { run(): Promise<void> } declare const jobs: Job[]; async function f() { const rows = await Promise.all(jobs.map(async (job,i) => [i,job] as const)); for (const [i,job] of rows) { i;\njob.run(); } }'
+  assert.deepEqual(project(t, src)('lint', 1, '--json').reports.map(r => r.line), [2])
+  project(t, 'declare const jobs: number[]; jobs.map(async (job) => job);')('lint', 1)
+  project(t, 'declare const jobs: number[]; jobs.map((job) => job);')('lint', 0)
+  project(t, 'declare const jobs: number[]; jobs.map((job) => missing(job));')('lint', 2)
+  project(t, 'declare const jobs: number[]; jobs.map((job) => Promise.resolve(job));')('lint', 1)
+})
+test('entries and tuple callbacks retain declared task results', t => {
+  const src = 'interface Job { run(): Promise<void> } interface Jobs { [key: string]: Job } declare const jobs: Jobs; async function f() { const rows = await Promise.all(Object.entries(jobs).map(async ([k,j]) => [k,j] as const)); for (const [k,j] of rows) { j.run(); } }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('string]: Job', 'string]: Missing'))('lint', 2)
+  project(t, 'declare const Object: { entries(jobs: unknown): unknown }; ' + src)('lint', 2)
+  project(t, 'declare const xs: Set<Promise<number>>; [...xs];')('lint', 1)
+  project(t, 'function f(x: unknown) { if (x instanceof Set) { [...x]; } }')('lint', 2)
+})
+test('identity mapped aliases preserve members without assuming arbitrary mappings are identity', t => {
+  const src = 'type View<T> = { [K in keyof T]: T[K] } & {}; declare const row: View<{ jobs: Promise<void>[] }>; row.jobs;'
+  project(t, src)('lint', 1)
+  project(t, src.replace('T[K]', 'unknown'))('lint', 2)
+  project(t, src.replace('keyof T', 'keyof T as "other"'))('lint', 2)
+  const dict = 'type Index<T> = Record<T extends object ? keyof T : string, [Promise<void>, ...Promise<void>[]]>; declare const d: Index<undefined>; d["field"];'
+  project(t, dict)('lint', 1)
+})
+test('a string index signature cannot override an explicit then method', t => {
+  const src = 'interface Items { [name: string]: unknown } declare const table: Items; Object.assign({}, table);'
+  project(t, src)('lint', 0)
+  project(t, src.replace('unknown', 'unknown; then(ok: () => void, fail: () => void): void'))('lint', 2)
+  project(t, src.replace('name: string', 'computed'))('lint', 2)
+  project(t, 'interface Items { then(): void } ' + src)('lint', 2)
+})
+test('opaque overloads retain the implementation traversal under the visit budget', t => {
+  const overloads = 'function f(x: number): number; function f(x: string): string; ' +
+    'function f(x: [number, number, number, number, number, number, number, number]): string; '.repeat(850)
+  const src = overloads + 'function f(x: unknown): unknown { Promise.resolve(x); return x; }'
+  project(t, src)('lint', 1)
+  project(t, src + ' f(1);')('lint', 2)
+})
+test('a single indexed write supplies the immediately awaited array element', t => {
+  const src = 'interface Job { run(): Promise<void> } declare function load(): Promise<Job>; async function f() { const tasks = []; for (let i = 0; i < 3; i++) { tasks[i] = load(); } const rows = await Promise.all(tasks); rows[0].run(); }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('Promise<void>', 'void'))('lint', 0)
+  project(t, src.replace('= load()', '= missing()'))('lint', 2)
+  project(t, src.replace('= load()', '= load(); tasks[i] = other()'))('lint', 2)
+  project(t, src.replace('const rows', 'tasks.push(other()); const rows'))('lint', 2)
+  project(t, src.replace('= load()', '= load(tasks)'))('lint', 2)
+  project(t, src.replace('rows[0].run();', 'rows[0].run(); tasks.pop();'))('lint', 2)
+})
+test('length is numeric on both arms of a string or array union', t => {
+  project(t, 'function f(x: string | number[]) { const more = () => { return 0 < x.length; }; more(); }')('lint', 0)
+  project(t, 'declare const x: string | { length: Promise<void> }; x.length;')('lint', 1)
+  project(t, 'declare const x: string | Missing; x.length;')('lint', 2)
+})
+test('symbolic disposal retains the result and requires the library', t => {
+  const config = {compilerOptions: {strict: true, lib: ['ES2023','ESNext.Disposable']}}
+  const src = 'function f<T>(value: T) { const x = value as T & Partial<Disposable>; const fn = x[Symbol.dispose]; fn?.call(x); }'
+  const async = src.replace('Disposable','AsyncDisposable').replace('Symbol.dispose','Symbol.asyncDispose')
+  project(t, src, {}, config)('lint', 0)
+  project(t, async, {}, config)('lint', 1)
+  project(t, async.replace('function', 'async function').replace('fn?.', 'await fn?.'), {}, config)('lint', 0)
+  project(t, src)('lint', 2)
+  project(t, 'declare const Symbol: unknown; ' + src, {}, config)('lint', 2)
+  project(t, 'interface Disposable { [Symbol.dispose](): Promise<void> } ' + src, {}, config)('lint', 2)
+  project(t, src.replace('Symbol.dispose','Symbol.asyncDispose'), {}, config)('lint', 2)
+})
+test('primitive PromiseLike payloads are awaited without promising the full Promise API', t => {
+  const decl = 'declare const p: PromiseLike<number>; '
+  project(t, decl + 'const q: PromiseLike<number> = Promise.resolve(1);')('check', 0)
+  project(t, decl + 'const q: PromiseLike<number> = p;')('check', 0)
+  project(t, decl + 'const q: Promise<number> = Promise.resolve(p);')('check', 0)
+  project(t, decl + 'async function get(): Promise<number> { return await p; }')('check', 0)
+  project(t, decl + 'async function get(): Promise<string> { return await p; }')('check', 1)
+  project(t, decl + 'const q: Promise<number> = p;')('check', 2)
+  project(t, decl + 'const q: PromiseLike<string> = Promise.resolve(1);')('check', 2)
+  project(t, decl + 'const q: PromiseLike<string> = p;')('check', 2)
+  project(t, decl + 'async function get(): PromiseLike<number> { return 1; }')('check', 2)
+  project(t, decl + 'p.catch(() => {});')('check', 2)
+  project(t, 'type PromiseLike<T> = { value: T }; ' + decl + 'const q: PromiseLike<number> = Promise.resolve(1);')('check', 2)
+  project(t, decl + 'p;')('lint', 1)
+})
+test('overloads may omit an optional implementation tail', t => {
+  const decl = 'function f(x: number): number; function f(x: string): string; function f(x: string | number, y?: number): string | number { return x; } '
+  project(t, decl + 'const n: number = f(1); const s: string = f("x");')('check', 0)
+  project(t, decl + 'const n: number = f("x");')('check', 1)
+  project(t, decl + 'f(1, 2);')('check', 2)
+  project(t, decl.replace('y?:', 'y:'))('check', 2)
+  project(t, decl.replace('x: string | number', 'x: number'))('check', 2)
+})
+test('await unwraps nested promise-like payloads before comparison', t => {
+  const src = 'declare const p: Promise<PromiseLike<number>>; async function f() { const n: number = await p; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('n: number', 'n: PromiseLike<number>'))('check', 2)
+  project(t, src.replace('n: number', 'n: string'))('check', 1)
+  project(t, 'declare const p: PromiseLike<number>; const n: Promise<number> = Promise.resolve<PromiseLike<number>>(p);')('check', 0)
+})
+test('unused named imports are grouped per declaration with source locations', t => {
+  const files = {'src/lib.ts': 'export const a: number = 1; export const b: string = "x"; export type T = string; export type U = number;'}
+  const config = {compilerOptions: {strict: true, noUnusedLocals: true}}
+  const check = (src, expected) => {
+    const {reports} = project(t, src, files, config)('check', expected.length ? 1 : 0, '--json')
+    assert.deepEqual(reports.map(r => [r.line, r.column, r.code]), expected)
+  }
+  check('import {a,b} from "./lib";', [[1,1,6192]])
+  check('import type {T,U} from "./lib";', [[1,1,6192]])
+  check('import {a as unused} from "./lib";', [[1,14,6133]])
+  check('import type {T} from "./lib";', [[1,14,6196]])
+  check('import {type T} from "./lib";', [[1,14,6133]])
+  check('import {a as _a,b} from "./lib";', [[1,17,6133]])
+  check('import {a as _a,b as _b} from "./lib";', [])
+  check('import {a,b} from "./lib";\nimport type {T,U} from "./lib";\nexport const value:T=b;', [[1,9,6133],[2,16,6196]])
+  check('import {a,b} from "./lib";\nimport type {T,U} from "./lib";', [[1,1,6192],[2,1,6192]])
+  check('import {type T,b} from "./lib"; export const x:T=b;', [])
+  project(t, 'import {a} from "./lib"; export const x: string = a;', files, config)('check', 1)
+  project(t, 'import {a} from "./lib";', files, {compilerOptions: {noUnusedParameters: true}})('check', 0)
 })
