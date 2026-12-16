@@ -106,6 +106,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       (from == TYPE_EXCEPTION || (!b->construct && (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
        from == TYPE_SYMBOL || from == TYPE_BIGINT || a->kind == TYPE_LITERAL)) || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
     return REL_TRUE;
+  if (a->kind == TYPE_RECORD && a->asserted_type && b->kind == TYPE_DEFERRED && b->literal &&
+      eq(b->literal, "InstanceType") && b->aliasCount == 1) {
+    V2Type x = g->types[a->asserted_type], y = g->types[b->aliasTypeArguments[0]];
+    if (x.kind == TYPE_INDEXED && y.kind == TYPE_INDEXED && x.base == y.base &&
+        g->types[x.parameter].kind == TYPE_LITERAL && g->types[y.parameter].kind == TYPE_LITERAL &&
+        g->types[x.parameter].base == TYPE_STRING && g->types[y.parameter].base == TYPE_STRING &&
+        eq(g->types[x.parameter].literal, g->types[y.parameter].literal))
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
       !b->properties && b->signature->abstract && b->signature->rest && b->signature->count == 1 &&
       g->types[b->signature->parameters[0]].kind == TYPE_ARRAY &&
@@ -211,7 +220,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_RECORD && a->intersection && !a->incomplete && a->base == to && b->kind == TYPE_LIB)
     return REL_TRUE;
   if (a->intersection && a->aliasCount == 2 && a->aliasTypeArguments[0] == to &&
-      (to == TYPE_STRING || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
+      (to == TYPE_STRING || to == TYPE_NUMBER || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
     return REL_TRUE;
   if (to == TYPE_OBJECT && a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete) {
     for (uint32_t k = 0; k < a->aliasCount; k++) {
@@ -358,7 +367,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       !b->signature && !b->construct && b->readonly && b->properties && !b->properties->next &&
       !b->properties->owner && eq(b->properties->name, "length") && b->properties->type == TYPE_NUMBER)
     return relate(g, a->base, b->number_index, &current, depth + 1, unknown) == REL_TRUE ? REL_TRUE : incomplete(unknown);
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_COLLECTION && eq(b->literal, "AsyncIterable") &&
+      g->types[a->heritage].kind == TYPE_COLLECTION && eq(g->types[a->heritage].literal, b->literal))
+    return relate(g, a->heritage, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
+    if (eq(a->literal, "AsyncGenerator") && a->count == 2 && eq(b->literal, "AsyncIterable") &&
+        b->count == 3 && b->members[2] == TYPE_ANY && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)
+      return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
     bool iterable = eq(b->literal, "Iterable") && (eq(a->literal, "IterableIterator") || eq(a->literal, "IteratorObject"));
     if (a->count != b->count || (a->readonly && !b->readonly) || (!iterable && !eq(a->literal, b->literal)))
       return incomplete(unknown);

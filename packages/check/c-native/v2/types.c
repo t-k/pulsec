@@ -494,7 +494,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     TypeId arg = substitute(g, t.aliasTypeArguments[0], mapper, pending, depth + 1);
     if (g->types[arg].kind == TYPE_CLASS && g->types[arg].signature)
       return g->types[arg].signature->result;
-    if (g->types[arg].kind != TYPE_PARAMETER)
+    if (g->types[arg].kind != TYPE_PARAMETER && g->types[arg].kind != TYPE_INDEXED)
       return TYPE_POISON;
     t.aliasTypeArguments = NEW(g->arena, TypeId);
     t.aliasTypeArguments[0] = arg;
@@ -643,7 +643,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (t.base == TYPE_POISON)
       return TYPE_POISON;
   }
-  if (t.kind == TYPE_RECORD && g->types[t.heritage].kind == TYPE_PROMISE) {
+  if (t.kind == TYPE_RECORD && (g->types[t.heritage].kind == TYPE_PROMISE ||
+      (g->types[t.heritage].kind == TYPE_COLLECTION && eq(g->types[t.heritage].literal, "AsyncIterable")))) {
     t.heritage = substitute(g, t.heritage, mapper, pending, depth + 1);
     if (t.heritage == TYPE_POISON)
       return TYPE_POISON;
