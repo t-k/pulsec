@@ -11047,3 +11047,44 @@ test('v2 distributes a conditional spread over record alternatives', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('ok: true', 'ok: missing()'))('check', 2, '--v2')
 })
+
+test('v2 checks each array alternative in a contextual spread', t => {
+  const src = 'declare const xs: string[] | number[]; declare function take(x: (string | number)[]): void; take([...xs])'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('number[]', 'boolean[]'))('check', 2, '--v2')
+})
+
+test('v2 contextualizes named async callbacks in array fields', t => {
+  const src = 'declare function take(x: Partial<{ fs: ((x: number) => Promise<number>)[] }>): void; take({ fs: [async function f(x) { return x }] })'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return x', 'return missing(x)'))('check', 2, '--v2')
+})
+
+test('v2 tracks an immediate property assignment on a local arrow', t => {
+  const src = 'function make(n: number) { const f = () => n; f.value = n; return f.value }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('= n;', '= missing;'))('check', 2, '--v2')
+})
+
+test('v2 infers the promised result of an async thunk', t => {
+  const src = 'declare function run<T>(fn: () => Promise<T>): T; const x: number = run(async () => 1)'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=> 1', '=> missing()'))('check', 2, '--v2')
+})
+
+test('v2 isolates nested generator yield annotations from outer inference', t => {
+  const src = 'async function* outer() { async function* inner(): AsyncGenerator<number> { yield 1 } yield 2 }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('yield 1', 'yield "bad"'))('check', 1, '--v2')
+})
+
+test('v2 checks nonrecursive leaves of a recursive mapped index', t => {
+  const src = `
+    interface Tree { [key: string]: string | Tree }
+    type CopyTree<T extends Tree> = { [K in keyof T]: T[K] extends infer V ? V extends string ? V : V extends Tree ? CopyTree<V> : never : never }
+    type Checked<T extends Tree> = T
+    type Result<T extends Tree> = Checked<CopyTree<T>>
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('extends string ? V', 'extends string ? number'))('check', 2, '--v2')
+})

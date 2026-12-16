@@ -543,6 +543,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
        g->types[t.aliasTypeArguments[1]].kind == TYPE_INDEXED ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION) ||
        g->types[t.aliasTypeArguments[0]].kind == TYPE_APPLICATION ||
+       (g->types[t.aliasTypeArguments[0]].kind == TYPE_INDEXED && g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION) ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
