@@ -10806,6 +10806,17 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if (v2_relate(&c->graph, source, target) == REL_TRUE)
     return true;
   V2Type x = c->graph.types[source], y = c->graph.types[target];
+  /* Compare complete instances through their original type arguments before
+     descending into recursive members. Require compatibility both ways. */
+  if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD && x.application && y.application &&
+      !x.incomplete && !y.incomplete && !x.fresh && !y.fresh && !x.intersection && !y.intersection) {
+    V2Type a = c->graph.types[x.application], b = c->graph.types[y.application];
+    if (a.kind == TYPE_APPLICATION && b.kind == TYPE_APPLICATION && a.base == b.base &&
+        a.count && a.count == b.count && c->graph.types[a.base].parameter_count == a.count &&
+        v2_relate(&c->graph, x.application, y.application) == REL_TRUE &&
+        v2_relate(&c->graph, y.application, x.application) == REL_TRUE)
+      return true;
+  }
   if (y.kind == TYPE_INDEXED && y.base == source && x.kind == TYPE_PARAMETER && !y.excluded &&
       c->graph.types[y.parameter].kind == TYPE_LITERAL && c->graph.types[y.parameter].base == TYPE_STRING) {
     Property *field = instance_member(c, bound(c, y.base), c->graph.types[y.parameter].literal);
