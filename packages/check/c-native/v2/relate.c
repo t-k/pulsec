@@ -220,6 +220,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_INDEXED && a->default_type)
     return relate(g, a->default_type, to, &current, depth + 1, unknown);
+  /* Each constituent of the constraint can match a different target arm. */
+  if (a->kind == TYPE_PARAMETER && b->kind == TYPE_UNION && g->types[a->base].kind == TYPE_UNION &&
+      relate(g, a->base, to, &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
   if (a->kind == TYPE_UNION || b->kind == TYPE_UNION) {
     bool all = a->kind == TYPE_UNION;
     const V2Type *u = all ? a : b;
@@ -336,9 +340,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return incomplete(unknown);
     return REL_TRUE;
   }
-  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_LIB && eq(b->literal, "Function"))
+  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) && b->kind == TYPE_LIB && eq(b->literal, "Function"))
     return REL_TRUE;
   if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(b->literal, "ChildNode") && (eq(a->literal, "Element") || eq(a->literal, "CharacterData") ||
+        eq(a->literal, "DocumentType")))
+      return REL_TRUE;
     if (eq(a->literal, "File") && eq(b->literal, "Blob"))
       return REL_TRUE;
     if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||

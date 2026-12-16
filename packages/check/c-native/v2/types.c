@@ -173,8 +173,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
      The owning declaration will complete its bound and default. */
   if (t.incomplete && t.kind == TYPE_PARAMETER)
     return source;
-  /* A top-level record alias has no free parameters. Copies may introduce new ones. */
-  if (t.kind == TYPE_RECORD && t.closed_alias == source)
+  /* A closed top-level alias has no free parameters. Copies may introduce new ones. */
+  if ((t.kind == TYPE_RECORD || t.kind == TYPE_UNION) && t.closed_alias == source)
     return source;
   /* Preserve the identity of named interfaces without type parameters. */
   if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)

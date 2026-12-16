@@ -10171,3 +10171,60 @@ test('v2 slices union arrays without conflating element types', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('): number[] | string[]', '): boolean[]'))('check', 1, '--v2')
 })
+
+test('v2 checks ChildNode indexing and text creation against Node', t => {
+  const source = 'function nodeText(doc: Document, list: NodeListOf<ChildNode>): Node { return list.length ? list[0] : doc.createTextNode(\'\'); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): Node', '): number'))('check', 1, '--v2')
+})
+
+test('v2 preserves the selected optional tuple slot', t => {
+  const source = 'function first(pair: [string, number] | undefined): string | undefined { return pair?.[0]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string | undefined', '): number | undefined'))('check', 1, '--v2')
+})
+
+test('v2 projects a computed literal key across record unions', t => {
+  const source = 'function value(obj: { key: number } | { key: string }, k: string): number | string { return obj[k as \'key\']; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): number | string', '): number'))('check', 1, '--v2')
+})
+
+test('v2 flattens a union of scalar and array elements by one level', t => {
+  const source = 'function flatten(path: string | string[]): string[] { return [path].flat(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string[]', '): number[]'))('check', 1, '--v2')
+})
+
+test('v2 accepts non-boolean find predicates and preserves the result type', t => {
+  const source = 'function choose(items: string[]): string | undefined { return items.find(s => s.length); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string | undefined', '): number | undefined'))('check', 1, '--v2')
+})
+
+test('v2 checks deletion against the declared optional property', t => {
+  const source = 'function remove(o: { active?: boolean }) { if (o.active) delete o.active; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 preserves const keys when spreading a readonly tuple', t => {
+  const source = 'function lookup(o: { a: string, b: string }) { const keys = [\'a\'] as const; const other = \'b\' as const; return [...keys, other].map(k => o[k]); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 permits writes to let bindings in entry iteration', t => {
+  const source = 'function modify(o: Record<string, string>) { for (let [key, value] of Object.entries(o)) { key = key.trim(); o[key] = value; } }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 recognizes the ChildNode mixin on Element', t => {
+  const source = 'function view(x: Element): ChildNode { return x; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks each member of a constrained union and the nullish fallback', t => {
+  const source = 'function statusCode<T extends 301 | 302>(status?: T): 301 | 302 | 303 { return status ?? 302; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('?? 302', '?? 304'))('check', 1, '--v2')
+  project(t, source.replace('301 | 302 | 303', '302 | 303'))('check', 1, '--v2')
+})
