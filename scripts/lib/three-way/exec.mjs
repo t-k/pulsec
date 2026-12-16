@@ -37,7 +37,22 @@ export async function runJobs(jobs, { timeoutMs = 20000, workDir }) {
     for (const [id, obs] of got) results.set(id, obs);
     const rest = pending.filter((j) => !results.has(j.id));
     if (rest.length === 0) break;
-    // The first job without a result is the one that brought the child down.
+    // The first job without a result is the suspect that brought the child down.
+    // On a non-timeout child crash during a multi-job batch, re-run that single job
+    // in a fresh isolated child once so transient V8/Node vm crashes are not misattributed.
+    if (!killedForTimeout && pending.length > 1) {
+      const solo = await runChild([rest[0]], { timeoutMs, workDir });
+      if (solo.got.has(rest[0].id)) {
+        results.set(rest[0].id, solo.got.get(rest[0].id));
+        pending = rest.slice(1);
+        continue;
+      }
+      results.set(rest[0].id, solo.killedForTimeout
+        ? { phase: 'timeout', error: 'Timeout', value: null, exports: null, log: [] }
+        : { phase: 'crash', error: `exit:${solo.exit}`, value: null, exports: null, log: [] });
+      pending = rest.slice(1);
+      continue;
+    }
     results.set(rest[0].id, killedForTimeout
       ? { phase: 'timeout', error: 'Timeout', value: null, exports: null, log: [] }
       : { phase: 'crash', error: `exit:${exit}`, value: null, exports: null, log: [] });
