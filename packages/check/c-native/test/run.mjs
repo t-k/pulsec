@@ -10425,3 +10425,63 @@ test('array conversions and insertions check their element types', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('3,4', "3,'4'"))('check', 2, '--v2')
 })
+
+test('v2 checks annotated route callback patterns and stream pairs', t => {
+  const run = project(t, `
+    interface Route { path: string }
+    const routes: Route[] = [{ path: '/' }]
+    const paths: string[] = routes.map(({ path }: Route) => path)
+    routes.reduce((acc, { path }: Route) => { acc.push(path); return acc }, [] as string[])
+    function connect() {
+      const { readable, writable } = new TransformStream()
+      const input: ReadableStream = readable
+      const output: WritableStream = writable
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks message data and URL constructor unions', t => {
+  const run = project(t, `
+    type Incoming = Omit<MessageEvent, 'data'> & { readonly data: string }
+    const create = (data: string): Incoming => new MessageEvent('message', { data: data })
+    const copy = (url: string | URL | null): URL | null => url ? new URL(url) : null
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks optional overload parameters and indexed route alternatives', t => {
+  const run = project(t, `
+    interface Lookup {
+      (s: string): string
+      (s: string, key: string, prefix?: string): string | undefined
+    }
+    const lookup: Lookup = (s, key?, prefix?: string) => key ? prefix : s
+    const pattern = (p: readonly [string, string, RegExp | true] | '*'): RegExp =>
+      p[2] === true || p === '*' ? /./ : p[2]
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects an incompatible annotated callback pattern', t => {
+  const run = project(t, `
+    const routes = [{ path: '/' }]
+    routes.map(({ path }: { path: number }) => path)
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 discriminates callable tuple heads and retains spread overrides', t => {
+  const run = project(t, `
+    interface Options { secure?: boolean }
+    const secure = (opt?: Options): Options => ({ ...opt, secure: true })
+    const route = (...args: [() => string, Options] | [Options, string]): string => {
+      if (typeof args[0] === 'function') {
+        const [get] = args
+        return get()
+      }
+      return args[1]
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
