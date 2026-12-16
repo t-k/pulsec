@@ -233,6 +233,24 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     TypeId key = substitute(g, t.parameter, mapper, pending, depth + 1);
     if (object == TYPE_POISON || key == TYPE_POISON)
       return TYPE_POISON;
+    V2Type receiver = g->types[object], index = g->types[key];
+    if (t.literal && (eq(t.literal, "Parameters") || eq(t.literal, "ConstructorParameters")) &&
+        receiver.kind != TYPE_PARAMETER && receiver.kind != TYPE_INDEXED) {
+      Signature *sig = receiver.signature;
+      if (receiver.kind != (eq(t.literal, "Parameters") ? TYPE_FUNCTION : TYPE_CLASS) ||
+          !sig || sig->generic || sig->overload || sig->rest || index.kind != TYPE_LITERAL || index.base != TYPE_NUMBER)
+        return TYPE_POISON;
+      unsigned long k = strtoul(index.literal, NULL, 10);
+      return k < sig->count ? sig->parameters[k] : TYPE_POISON;
+    }
+    V2Type original = g->types[t.base];
+    if (original.kind == TYPE_DEFERRED && original.literal && eq(original.literal, "InstanceType") &&
+        receiver.kind == TYPE_RECORD && index.kind == TYPE_LITERAL && index.base == TYPE_STRING) {
+      for (Property *p = receiver.properties; p; p = p->next)
+        if (eq(p->name, index.literal) && !p->optional && !p->owner)
+          return p->type;
+      return TYPE_POISON;
+    }
     if (object == TYPE_ANY && g->types[key].kind == TYPE_LITERAL)
       return object;
     if (key == TYPE_NUMBER && g->types[object].kind == TYPE_ARRAY)

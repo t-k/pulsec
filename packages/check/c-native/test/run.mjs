@@ -10890,3 +10890,60 @@ test('v2 checks callbacks against the direct generic base of a factory result', 
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace('sink.next(value)', 'sink.next(missing)'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks string union separators and inherited Blob properties', t => {
+  const source = `
+    interface NamedBlob extends Blob { readonly name: string }
+    function normalize(file: NamedBlob, sep: '.' | '-' | '_'): string {
+      return file.name.split(sep).join('.') + file.size
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('file.size', 'missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 projects constructor methods and specialized inferred returns', t => {
+  const source = `
+    interface Bus { on(key: string, cb: (event: number) => void): void }
+    type Ctor = new (url: string) => Bus
+    type Listener<T extends Ctor> = Parameters<InstanceType<T>['on']>[1]
+    type Payload<T extends Ctor> = Parameters<Listener<T>>[0]
+    function box<T>(value: T) { return { value } }
+    type Box<T> = ReturnType<typeof box<T>>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'on'", "'missing'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows async iterator steps before enqueuing a stream chunk', t => {
+  const source = `
+    function stream<T>(input: AsyncIterable<T, void>): ReadableStream<T> {
+      const it = input[Symbol.asyncIterator]()
+      return new ReadableStream({
+        async cancel() { await it.return?.() },
+        async pull(controller) {
+          const step = await it.next()
+          if (step.done) { controller.close(); return }
+          controller.enqueue(step.value)
+        }
+      })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('step.value', '42'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks the disposal contract of an async iterator resource', t => {
+  const source = `
+    declare function acquire<T, R, N>(input: AsyncIterable<T, R, N>): AsyncIterator<T, R, N> & AsyncDisposable
+    async function* read<T>(input: AsyncIterable<T>): AsyncGenerator<T> {
+      await using it = acquire(input)
+      const step = await it.next()
+      if (step.done) return step.value
+      yield step.value
+    }
+  `
+  const config = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2023', 'ESNext.Disposable'], types: [] } }
+  assert.equal(project(t, source, {}, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace(' & AsyncDisposable', ''), {}, config)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
