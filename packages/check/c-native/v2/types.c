@@ -154,6 +154,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
      Keep its slot so completion in the owning module updates this use. */
   if (t.incomplete && t.kind == TYPE_DEFERRED && !t.aliasCount && !t.parameter)
     return source;
+  /* A reserved formal not captured by the mapper keeps its identity.
+     The owning declaration will complete its bound and default. */
+  if (t.incomplete && t.kind == TYPE_PARAMETER)
+    return source;
+  /* Preserve the identity of named interfaces without type parameters. */
+  if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)
+    return source;
   if (t.incomplete)
     return TYPE_POISON;
   /* A top-level function cannot capture the enclosing interface's parameters. */
@@ -166,9 +173,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (!own)
       return source;
   }
-  /* Preserve the identity of named interfaces without type parameters. */
-  if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)
-    return source;
   if (t.kind == TYPE_INDEXED) {
     TypeId object = substitute(g, t.base, mapper, pending, depth + 1);
     TypeId key = substitute(g, t.parameter, mapper, pending, depth + 1);
@@ -200,7 +204,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       unchanged &= args[j].argument == t.members[j];
     if (unchanged)
       return source;
-    if (target.lazy || target.incomplete) {
+    if (target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)
         t.members[j] = args[j].argument;
@@ -340,6 +344,16 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
           return substitute(g, args[match == REL_TRUE ? 2 : 3], mapper, pending, depth + 1);
       }
     }
+    if (g->types[args[0]].kind == TYPE_PARAMETER && pattern.kind == TYPE_LITERAL) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      if (subject == TYPE_NEVER || subject == TYPE_POISON)
+        return subject;
+      if (g->types[subject].kind == TYPE_LITERAL) {
+        Relation match = v2_relate(g, subject, args[1]);
+        if (match != REL_MAYBE)
+          return substitute(g, args[match == REL_TRUE ? 2 : 3], mapper, pending, depth + 1);
+      }
+    }
     Signature *test = g->types[args[1]].signature;
     if (test && test->count == 1 && test->parameters[0] == TYPE_ANY && test->predicate &&
         g->types[test->predicate].inferred && args[2] == test->predicate && args[3] == TYPE_NEVER) {
@@ -373,6 +387,10 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       return TYPE_POISON;
   }
   if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
+      (t.conditional && t.aliasCount == 4 && (g->types[t.aliasTypeArguments[0]].kind == TYPE_DEFERRED ||
+       g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
+       (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
+        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
@@ -407,8 +425,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     return source;
   Instantiated **bucket = &pending[(source ^ (mapper.argument * 31u)) % INSTANCE_BUCKETS];
   for (Instantiated *i = *bucket; i; i = i->next)
-    if (i->source == source && same_mapper(&i->mapper, &mapper))
+    if (i->source == source && same_mapper(&i->mapper, &mapper)) {
+      /* Allocate a back edge only for recursive unions. Keep the slot out
+         of the union index until its substituted members are known. */
+      if (i->result == TYPE_POISON && t.kind == TYPE_UNION)
+        i->result = v2_type(g, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
       return i->result;
+    }
   Instantiated *entry = NEW(g->arena, Instantiated);
   *entry = (Instantiated){source, TYPE_POISON, mapper, *bucket};
   /* Callers may build mapper chains on the stack or refine them later. */
@@ -424,7 +447,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++)
       items[i] = substitute(g, t.display[i], mapper, pending, depth + 1);
-    entry->result = !memcmp(items, t.display, t.count * sizeof *items) ? source : v2_union(g, items, t.count);
+    TypeId result = !memcmp(items, t.display, t.count * sizeof *items) ? source : v2_union(g, items, t.count);
+    if (result == TYPE_POISON)
+      return TYPE_POISON;
+    if (entry->result == TYPE_POISON)
+      entry->result = result;
+    else
+      g->types[entry->result] = g->types[result];
     return entry->result;
   }
   entry->result = v2_type(g, t);
@@ -468,6 +497,10 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   for (Signature *original = t.signature; original; original = original->overload) {
     Signature *sig = NEW(g->arena, Signature);
     *sig = *original;
+    /* Only the overloads are visible to callers. The original body still
+       has to infer a result compatible with every overload. */
+    if (!sig->result && sig->implementation && sig->overload)
+      sig->result = sig->overload->result;
     if (!sig->result)
       return TYPE_POISON;
     if (sig->constraint && sig->type_count) {

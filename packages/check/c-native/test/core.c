@@ -226,6 +226,13 @@ static void graph_invariants(void) {
   TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
   TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);
   assert(v2_instantiate(&g, poly, (TypeMapper){param, TYPE_STRING}) == a);
+  TypeId children = v2_type(&g, (V2Type){.kind = TYPE_ARRAY});
+  TypeId tree = v2_union(&g, (TypeId[]){param, children}, 2);
+  g.types[children].base = tree;
+  TypeId strings = v2_instantiate(&g, tree, (TypeMapper){param, TYPE_STRING});
+  assert(g.types[strings].kind == TYPE_UNION && g.types[strings].count == 2);
+  assert(g.types[strings].display[0] == TYPE_STRING);
+  assert(g.types[g.types[strings].display[1]].base == strings);
   TypeId other = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
   TypeMapper tail = {param, TYPE_STRING};
   TypeMapper chain = {other, TYPE_BOOLEAN, &tail};

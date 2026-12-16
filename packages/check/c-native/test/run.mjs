@@ -8356,3 +8356,84 @@ test('v2 preserves tuple key order in diagnostics for exported identity records'
   })
   assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), [`Type '"c"' is not assignable to type '"a" | "b"'.`])
 })
+
+test('v2 preserves getter results alongside optional tuple elements', t => {
+  for (const [annotation, element, target] of [
+    ['', 'number?', 'number'],
+    [': number', 'value?: number', 'string'],
+    [': number', 'number?', 'string'],
+    ['', 'value?: number', 'string'],
+    [': number', 'value?: number', 'number']
+  ]) {
+    const run = project(t, [
+      `const args: [${element}] = [];`,
+      `class Box { value = 1; get current()${annotation} { return this.value; } }`,
+      `const result: ${target} = new Box().current;`
+    ].join('\n'))
+    const errors = target === 'string'
+    assert.deepEqual(run('check', +errors, '--v2', '--json').reports.map(r => [r.line, r.code]), errors ? [[3, 2322]] : [])
+  }
+})
+
+test('v2 checks paired accessors and object defaults on methods', t => {
+  const run = project(t, [
+    'interface Options { path: string[] }',
+    'class Box {',
+    '  value = 0;',
+    '  get current() { return this.value; }',
+    '  set current(input: number) { this.value = input; }',
+    '  read(options: Options = { path: [] }): number { return this.current; }',
+    '}',
+    'const bad: string = new Box().read();'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[8, 2322]])
+})
+
+test('v2 validates key subsets through Pick aliases and conditional guards', t => {
+  const run = project(t, [
+    'type Without<T, K extends keyof T> = Pick<T, Exclude<keyof T, K>>;',
+    'type Fields<T extends { key: string }> = { [P in keyof Without<T, "key">]: T[P] };',
+    'type Value<T> = "value" extends keyof T ? T["value"] : never;'
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves forward string enum members without losing their identities', t => {
+  const run = project(t, [
+    'interface Item { kind: Kind.A }',
+    'enum Kind { A = "a", B = "b" }',
+    'const ok: Kind.A = Kind.A;',
+    'const label: string = Kind.B;',
+    'const wrong: Kind.A = Kind.B;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 completes a local ReturnType alias after inferring the function result', t => {
+  const run = project(t, [
+    'function make() { return { value: 1 }; }',
+    'type Built = ReturnType<typeof make>;',
+    'const wrong: Built = { value: "x" };'
+  ].join('\n'))
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  assert.deepEqual(reports[0].related.map(r => [r.code, r.line, r.column]), [[6500, 1, 28]])
+})
+
+test('v2 checks anonymous default functions with nullable parameter defaults', t => {
+  const run = project(t, 'import make from "./make"; const wrong: string = make();', {
+    'src/make.ts': 'export default function (input: string | null = null): number { return 1; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 reports the declared type for an invalid optional tuple element', t => {
+  const run = project(t, 'const args: [number?] = ["bad"];')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message),
+    ["Type 'string' is not assignable to type 'number'."])
+})
+
+test('v2 resolves InstanceType for numeric typed array constructors', t => {
+  const run = project(t, 'const bytes: InstanceType<typeof Uint8Array> = new Uint8Array(4);')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
