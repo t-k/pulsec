@@ -278,7 +278,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if ((a->kind == TYPE_PROMISE && b->kind == TYPE_PROMISE) ||
       (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
     return relate(g, a->base, b->base, &current, depth + 1, unknown);
-  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD) {
+  /* A pure call signature is checked by the function relation below. */
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
+      !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
+        !a->signature->this_type && !b->signature->this_type && !b->signature->predicate)) {
     if (!a->base && !a->signature && !a->construct && !a->number_index && !a->properties && !a->incomplete &&
         b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal)
       return REL_TRUE;
@@ -288,7 +291,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return incomplete(unknown);
     if (a->base && b->base && !a->properties && !b->properties && !a->signature && !b->signature)
       return relate(g, a->base, b->base, &current, depth + 1, unknown);
-    bool indexed = a->base == TYPE_UNKNOWN && b->base == TYPE_UNKNOWN;
+    bool indexed = a->base == TYPE_UNKNOWN && (b->base == TYPE_UNKNOWN ||
+        (a->fresh && a->properties && !b->base));
     if ((!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
       return incomplete(unknown);
     bool common = false;

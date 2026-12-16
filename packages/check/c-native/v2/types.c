@@ -154,15 +154,30 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
      Keep its slot so completion in the owning module updates this use. */
   if (t.incomplete && t.kind == TYPE_DEFERRED && !t.aliasCount && !t.parameter)
     return source;
+  /* Substitution cannot change the element of a primitive array. */
+  if (t.kind == TYPE_ARRAY && t.base < TYPE_LITERAL)
+    return source;
   /* A reserved formal not captured by the mapper keeps its identity.
      The owning declaration will complete its bound and default. */
   if (t.incomplete && t.kind == TYPE_PARAMETER)
+    return source;
+  /* A top-level record alias has no free parameters. Copies may introduce new ones. */
+  if (t.kind == TYPE_RECORD && t.closed_alias == source)
     return source;
   /* Preserve the identity of named interfaces without type parameters. */
   if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)
     return source;
   if (t.incomplete)
     return TYPE_POISON;
+  /* An interface instantiated with primitive arguments is closed under further substitution. */
+  if (t.kind == TYPE_RECORD && t.application) {
+    V2Type app = g->types[t.application];
+    bool closed = app.kind == TYPE_APPLICATION && app.count;
+    for (uint32_t j = 0; closed && j < app.count; j++)
+      closed = app.members[j] < TYPE_LITERAL;
+    if (closed)
+      return source;
+  }
   /* A top-level function cannot capture the enclosing interface's parameters. */
   if (t.kind == TYPE_FUNCTION && t.module_function) {
     bool own = false;
@@ -400,6 +415,17 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
         return TYPE_POISON;
       if (t.intersection && args[j] == TYPE_ANY)
         return TYPE_ANY;
+    }
+    if (t.parameter && t.aliasCount == 1 && args[0] == TYPE_NEVER) {
+      V2Type alias = g->types[t.parameter];
+      for (unsigned j = 0; j < 16 && alias.kind == TYPE_ALIAS && alias.aliasCount == 1 && alias.parameter; j++) {
+        V2Type body = g->types[alias.base];
+        if (body.conditional && body.aliasCount == 4 && body.aliasTypeArguments[0] == alias.parameter)
+          return TYPE_NEVER;
+        if (body.kind != TYPE_DEFERRED || !body.parameter || body.aliasCount != 1 || body.aliasTypeArguments[0] != alias.parameter)
+          break;
+        alias = g->types[body.parameter];
+      }
     }
     if (t.literal && eq(t.literal, "FlatArray") && t.aliasCount == 2 && g->types[args[0]].kind == TYPE_ARRAY) {
       TypeId element = g->types[args[0]].base;

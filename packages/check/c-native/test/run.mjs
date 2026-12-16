@@ -8608,3 +8608,184 @@ test('v2 rejects incompatible dictionary aliases in contravariant wrappers', t =
   const source = 'interface Holder<in T> { put: (value: T) => void } type Dict = { [key: string]: number }; type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>; interface List<A extends readonly Entry<string>[]> { items: A } type View<K extends string, A extends readonly Entry<K>[]> = List<A>;'
   project(t, source)('check', 2, '--v2')
 })
+
+test('v2 keeps inferred default callbacks callable inside the implementation', t => {
+  const source = 'function apply<T>(x: T, map = (value: T) => value) { return map(x) }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows the same indexed read on the right of a disjunction', t => {
+  const source = `
+    interface Bounds { low?: number | bigint; high?: number | bigint }
+    function compare(b: Bounds, k: "low" | "high", value: number | bigint): boolean {
+      return b[k] === undefined || value > b[k]
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('> b[k]', '> b["high"]'))('check', 2, '--v2')
+})
+
+test('v2 checks optional option spreads with an explicit required field', t => {
+  const source = `
+    interface Options { value: string; label?: string }
+    function use(options: Options): string { return options.value }
+    function run(value: string, options?: Omit<Options, "value">): string {
+      return use({ ...options, value })
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('label?:', 'label:'))('check', 1, '--v2')
+})
+
+test('v2 retains a property after initializing it with nullish assignment', t => {
+  project(t, `
+    interface Options { items?: number[] }
+    function add(o: Options, x: number): void {
+      o.items ??= []
+      if (!o.items.includes(x)) o.items.push(x)
+    }`)('check', 0, '--v2')
+})
+
+test('v2 checks explicit array arguments on generic factory calls', t => {
+  const source = `
+    function create<T>(make: () => T): T { return make() }
+    function list<U>(): U[] { return create<U[]>(() => []) }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 reads the shared element type of independently instantiated arrays', t => {
+  project(t, `
+    interface Entry<T> { value: T; path: string[] }
+    function first(e: Entry<number> | Entry<string>): string { return e.path[0] }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks annotated map entries before dependent arrow functions', t => {
+  const source = `
+    const replacements: Map<string, string> = new Map([["a", "b"]])
+    const replace = (s: string): string => replacements.get(s) ?? s`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows optional fields in contextual conditional object spreads', t => {
+  project(t, `
+    interface Options { values?: string[] }
+    const update = (o: Options): Options =>
+      o.values && !o.values.includes("a") ? { ...o, values: [...o.values, "a"] } : o
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves closed record aliases through callback substitution', t => {
+  project(t, `
+    type Tree = { children?: Tree[]; [key: string]: unknown }
+    type Visit<T> = (tree: Tree, value: T) => void
+    function use(visit: Visit<string>): void {}
+    function pass(visit: Visit<string>): void { use(visit) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks required fields after spreading unknown dictionary entries', t => {
+  const source = `
+    interface Options { label: string; enabled?: boolean }
+    function use(o: Options): string { return o.label }
+    function run(options: Record<string, unknown>, label: string): string {
+      return use({ ...options, label })
+    }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks generic record fields in inferred overload returns', t => {
+  const source = `
+    type Result<T> = { items: T[]; ok: boolean }
+    function make<T>(x: T): Result<T>
+    function make<T>(x: T) { return { items: [x], ok: true } }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('ok: true', 'ok: 42'))('check', 2, '--v2')
+})
+
+test('v2 reads length and maps an array union with an empty tuple', t => {
+  project(t, `
+    function copy(xs: string[] | []): string[] {
+      if (xs.length) return xs.map(x => x)
+      return []
+    }`)('check', 0, '--v2')
+})
+
+test('v2 projects required argument fields from generic interfaces', t => {
+  const source = `
+    interface Box<T> { items: T[]; name: string }
+    function read(box: { name: string }): string { return box.name }
+    function run<T>(box: Box<T>): string { return read(box) }`
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('name: string }', 'name: number }'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 reads a common array field across conditional alias branches', t => {
+  const source = `
+    type Tree<T, U> = T extends string ? { values: U[] } : { values: U[]; extra?: T }
+    function append<T, U>(tree: Tree<T, U>, value: U): void { tree.values.push(value) }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('values: U[]; extra', 'other: U[]; extra'))('check', 2, '--v2')
+})
+
+test('v2 checks template alias arguments under an indexed conditional guard', t => {
+  const source = 'type FormatValue<T> = T extends undefined ? "" : T; type Strings<A extends unknown[]> = { [K in keyof A]: A[K] extends string ? `${FormatValue<A[K]>}` : never };'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extends string ?', 'extends object ?'))('check', 2, '--v2')
+})
+
+test('v2 retains the declared bound of a refined conditional key', t => {
+  const source = `
+    interface Box<T> { data: { id: T } }
+    interface Flag { flag: true }
+    type Value<T> = T extends { data: { id: any } } ? T["data"]["id"] : unknown
+    type Lookup<K extends Box<string>> = K extends Flag ? Partial<Record<Value<K>, boolean>> : Record<Value<K>, boolean>`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Box<string>', 'Box<object>'))('check', 2, '--v2')
+})
+
+test('v2 checks callable interfaces with distributive never inputs', t => {
+  const source = `
+    type Input<T> = T extends any ? { value: T } : never
+    interface Sink<T> { (input: Input<T>): string }
+    interface Base<T> { sink?: Sink<never> }
+    interface Derived<T> extends Base<T> { sink?: Sink<string>; data: T }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Sink<never>', 'Sink<number>'))('check', 2, '--v2')
+})
+
+test('v2 checks secondary generic bases and self-indexed constraints', t => {
+  const source = `
+    interface Root { id: string }
+    interface Pair<out A, out B> extends Root { a: A; b: B }
+    interface Extra { extra: number }
+    interface Both<T> extends Extra, Pair<T, number> {}
+    interface Parent<T> { pair: Pair<T, number> }
+    interface Good<A> extends Parent<A> { pair: Both<A> }
+    interface Wrap<A, B, T extends Pair<A, B>> { pair: T }
+    interface View<T extends Pair<unknown, unknown>> extends Wrap<T["a"], T["b"], T> {}`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Both<A>', 'Both<boolean>'))('check', 2, '--v2')
+})
+
+test('v2 resolves local inferred results before dependent functions', t => {
+  project(t, `
+    const empty: symbol[] = []
+    function normalize(xs: symbol[]) { return { keys: xs.length ? xs : empty } }
+    type Normalized = ReturnType<typeof normalize>
+    function count(input: Normalized) { return input.keys.length }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks arguments on optional methods of any receivers', t => {
+  const source = 'function run(o: any, key: string) { return o?.traits?.has(key) }'
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('has(key)', 'has(1 + true)'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2365])
+})
+
+test('v2 declines stale property reads after replacing the receiver', t => {
+  project(t, `
+    interface Options { items?: number[] }
+    function count(o: Options) { o.items ??= []; o = {}; return o.items.length }
+  `)('check', 2, '--v2')
+})
