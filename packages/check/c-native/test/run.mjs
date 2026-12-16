@@ -8175,3 +8175,42 @@ test('v2 checks a nested property after removing undefined from an indexed acces
   const bad = source.replace('x: {message: string}', 'x: {message: number}')
   assert.equal(project(t, bad)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 preserves element types when iterating fixed and aliased tuples', t => {
+  for (const shape of ['[number, number]', 'readonly [number, number]', 'Wrap<number[]>', 'Wrap<readonly number[]>']) {
+    for (const valid of [true, false]) {
+      const source = `type Wrap<T> = T | Readonly<T>;
+        function visit(xs: ${shape}) {
+          for (const x of xs) { const y: ${valid ? 'number' : 'string'} = x; }
+        }`
+      const { reports } = project(t, source)('check', valid ? 0 : 1, '--v2', '--json')
+      assert.deepEqual(reports.map(r => r.code), valid ? [] : [2322])
+    }
+  }
+})
+
+test('v2 checks push against the uniform element of a rest tuple', t => {
+  const source = 'function append(xs: [number, ...number[]]) { xs.push(1); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('push(1)', 'push(false)')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 does not use an unreachable mapped value as a dictionary element', t => {
+  const source = `interface Dictionary { [key: string]: number }
+    type Values<T extends Dictionary> = { [K in keyof T]: K extends keyof T ? never : T[K] }[keyof T];
+    const value: Values<Dictionary> = 1;`
+  const result = project(t, source)('check', 2, '--v2', '--json')
+  assert.equal(result.stats.Unsupported, 1)
+})
+
+test('v2 checks a method inherited from a generic spread', t => {
+  const source = `interface Model { run(n: number): number }
+    function copy<T extends Model>(source: T): Model {
+      return { ...source, run(n) { return n; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('return n;', 'return "wrong";')
+  const result = project(t, bad)('check', 1, '--v2', '--json')
+  assert.deepEqual(result.reports.map(r => r.code), [2322])
+})

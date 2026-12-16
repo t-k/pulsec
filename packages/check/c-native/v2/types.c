@@ -234,6 +234,18 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     /* Distribute a naked type parameter over records and infer the value
        of a single property in the successful branch. */
     V2Type pattern = g->types[args[1]];
+    if (g->types[args[0]].kind == TYPE_PARAMETER && pattern.kind == TYPE_UNION) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      if (subject == TYPE_UNDEFINED || subject == TYPE_NULL) {
+        bool objects = true;
+        for (uint32_t k = 0; k < pattern.count; k++) {
+          V2TypeKind kind = g->types[pattern.members[k]].kind;
+          objects &= kind == TYPE_APPLICATION || kind == TYPE_RECORD;
+        }
+        if (objects)
+          return substitute(g, args[3], mapper, pending, depth + 1);
+      }
+    }
     /* An ordinary array can be empty, so it cannot satisfy a tuple
        pattern with a mandatory final element. */
     if (pattern.kind == TYPE_DEFERRED && pattern.aliasCount == 2 && g->types[pattern.base].kind == TYPE_ARRAY &&
