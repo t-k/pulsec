@@ -2254,6 +2254,10 @@ static TypeId open_type(Checker *c, uint32_t i) {
       }
       if (count == 2 && domain.literal && eq(domain.literal, "keyof") && domain.aliasCount == 1 &&
           node(c, child(c, i, 0)).kind == KTypeParameter) {
+        if (n.child_count == 3 && node(c, child(c, i, 1)).kind == KMinusToken && args[1] == TYPE_UNKNOWN) {
+          c->graph.types[result].literal = "required keys";
+          c->graph.types[result].default_type = domain.aliasTypeArguments[0];
+        }
         bool optional = n.child_count == 3 && node(c, child(c, i, 1)).kind == KQuestionToken;
         V2Type item = c->graph.types[optional ? without(c, args[1], TYPE_UNDEFINED) : args[1]];
         if ((optional || n.child_count == 2) && item.kind == TYPE_INDEXED && !item.excluded &&
@@ -11916,7 +11920,11 @@ static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
     if (c->graph.types[callback].kind == TYPE_FUNCTION)
       contextual = callback;
   }
-  if (c->graph.types[contextual].kind == TYPE_APPLICATION && node(c, i).kind == KObjectLiteralExpression) {
+  V2Type context = c->graph.types[contextual];
+  bool readonly_record = context.kind == TYPE_DEFERRED && context.literal && eq(context.literal, "Readonly") &&
+      context.aliasCount == 1 && c->graph.types[context.aliasTypeArguments[0]].kind == TYPE_RECORD &&
+      c->graph.types[context.aliasTypeArguments[0]].properties;
+  if ((context.kind == TYPE_APPLICATION || readonly_record) && node(c, i).kind == KObjectLiteralExpression) {
     receiver = contextual;
     TypeId shape = concrete_record(c, contextual, 0);
     if (shape == TYPE_POISON) {
@@ -14703,7 +14711,9 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         concrete->generic = false;
         args[k] = fn;
       }
-      if (explicit_count && node(c, arg).kind == KStringLiteral) {
+      bool constrained_key = s->type_count == 1 && s->parameters[k - explicit_count] == map[0].parameter &&
+          c->graph.types[c->graph.types[map[0].parameter].base].kind == TYPE_UNION;
+      if ((explicit_count || constrained_key) && node(c, arg).kind == KStringLiteral) {
         const char *key = literal_key(c, args[k]);
         if (key)
           args[k] = string_type(c, TYPE_LITERAL, key);
@@ -14789,6 +14799,12 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         }
       }
       V2Type ctor = c->graph.types[formal_type];
+      if (s->type_count == 1 && ctor.kind == TYPE_INDEXED && ctor.parameter == map[0].parameter &&
+          !ctor.excluded && ctor.default_type && c->graph.types[map[0].argument].kind == TYPE_LITERAL) {
+        TypeId value = indexed_properties(c, c->graph.types[ctor.base], map[0].argument);
+        valid = value != TYPE_POISON && accepts_argument(c, args[k], value, 0);
+        continue;
+      }
       if (ctor.construct && !ctor.properties && !ctor.base && !ctor.number_index && !ctor.signature &&
           c->graph.types[args[k]].construct && satisfies_constraint(c, c->graph.types[args[k]].construct, ctor.construct, 0))
         continue;
@@ -27527,6 +27543,11 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
           narrowed = other;
       }
     }
+    if (variants.kind == TYPE_PARAMETER && c->graph.types[variants.base].kind == TYPE_UNION) {
+      TypeId present = without(c, variants.base, TYPE_UNDEFINED);
+      if (c->graph.types[present].kind == TYPE_RECORD || c->graph.types[present].kind == TYPE_ARRAY)
+        narrowed = present;
+    }
     if (narrowed == original)
       *name = NULL;
     *yes = negated ? original : narrowed;
@@ -31527,7 +31548,8 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
       uint16_t access = field.child_count ? node(c, child(c, m, 0)).kind : 0;
       if (access == KPrivateKeyword || access == KProtectedKeyword || access == KPublicKeyword)
         index++;
-      bool abstract_method = abstract && field.kind == KMethodDeclaration && access == KAbstractKeyword;
+      bool abstract_method = abstract && field.kind == KMethodDeclaration && access != KPrivateKeyword &&
+          index < field.child_count && node(c, child(c, m, index)).kind == KAbstractKeyword;
       index += abstract_method;
       bool is_static = (field.kind == KMethodDeclaration || field.kind == KGetAccessor || field.kind == KPropertyDeclaration) &&
           index < field.child_count && node(c, child(c, m, index)).kind == KStaticKeyword;
@@ -31695,9 +31717,13 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
               !eq(c->graph.types[sig->result].literal, "AsyncIterableIterator") ||
               v2_relate(&c->graph, TYPE_VOID, c->graph.types[sig->result].members[1]) != REL_TRUE)
             return decline(c, init, "incompatible empty async generator");
-        } else if (node(c, init).kind == KArrowFunction ||
+        } else if ((!is_static && node(c, init).kind == KCallExpression &&
+                    node(c, init).child_count == 2 && node(c, child(c, init, 1)).kind == KObjectLiteralExpression) ||
+                   node(c, init).kind == KArrowFunction ||
                    (node(c, init).kind == KIdentifier && !find(c->values, text(c, init))) ||
                    (node(c, init).kind == KArrayLiteralExpression && c->graph.types[type].incomplete)) {
+          /* Object arguments can bind methods declared later in the class.
+             Check the initializer in the body pass with all members in scope. */
           c->signatures[m] = NEW(c->graph.arena, Signature);
           c->signatures[m]->result = type;
         } else if (type == TYPE_POISON || check_expr(c, child(c, m, index + 2), type, key) == TYPE_POISON)
@@ -34228,6 +34254,32 @@ static bool check_statement(Checker *c, uint32_t i) {
         c->graph.types[wrapper.aliasTypeArguments[0]].kind == TYPE_RECORD) {
       expected = wrapper.aliasTypeArguments[0];
       contextual_return = true;
+    }
+    /* T & { [K in keyof T]-?: unknown } requires presence without
+       stripping undefined from the original property types. */
+    if (wrapper.kind == TYPE_RECORD && wrapper.properties && !wrapper.base && !wrapper.number_index &&
+        !wrapper.incomplete && node(c, expression).kind == KSatisfiesExpression && node(c, expression).child_count == 2 &&
+        node(c, child(c, expression, 0)).kind == KObjectLiteralExpression) {
+      V2Type ref = c->graph.types[annotation(c, child(c, expression, 1))];
+      V2Type alias = c->graph.types[ref.parameter], body = c->graph.types[alias.base];
+      if (ref.kind == TYPE_DEFERRED && ref.aliasCount == 1 && ref.aliasTypeArguments[0] == expected &&
+          alias.kind == TYPE_ALIAS && alias.parameter && body.intersection && body.aliasCount == 2 &&
+          body.aliasTypeArguments[0] == alias.parameter) {
+        V2Type map = c->graph.types[body.aliasTypeArguments[1]];
+        if (map.literal && eq(map.literal, "required keys") && map.default_type == alias.parameter) {
+          wrapper.properties = NULL;
+          for (Property *p = c->graph.types[expected].properties; p; p = p->next) {
+            Property *field = NEW(c->graph.arena, Property);
+            *field = *p;
+            field->optional = false;
+            field->next = wrapper.properties;
+            wrapper.properties = field;
+          }
+          expected = v2_type(&c->graph, wrapper);
+          expression = child(c, expression, 0);
+          contextual_return = true;
+        }
+      }
     }
     bool application = contextual_return || node(c, expression).kind == KObjectLiteralExpression &&
         (c->graph.types[expected].kind == TYPE_APPLICATION ||

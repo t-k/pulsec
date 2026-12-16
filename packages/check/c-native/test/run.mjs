@@ -11430,3 +11430,47 @@ test('v2 narrows inherited union members and private fields through predicates',
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('return this.#node.right', 'return this.#node.left'))('check', 1, '--v2')
 })
+
+test('v2 checks bound methods declared after a dispatch table', t => {
+  const source = `
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    export abstract class Visitor {
+      readonly #handlers: Record<'a', (x: string) => void> = freeze({ a: this.visit.bind(this) })
+      protected abstract visit(x: string): void
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.visit', 'this.missing'))('check', 2, '--v2')
+})
+
+test('v2 checks a readonly record keyed by discriminants', t => {
+  const source = `
+    type NodeKind = { kind: 'a' } | { kind: 'b' }
+    export const kinds: Readonly<Record<NodeKind['kind'], true>> = { a: true, b: true }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('b: true', 'b: false'))('check', 1, '--v2')
+})
+
+test('v2 resolves the required property selected by an inferred key', t => {
+  const source = `
+    interface Item { id: string; flag?: true; name?: string }
+    type Props = Omit<Item, 'id'>
+    type Factory = Readonly<{ make<K extends keyof Props>(key: K, value: Required<Props>[K]): Item }>
+    export function create(factory: Factory) { return factory.make('name', 'abc') }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'name', 'abc'", "'flag', 'abc'"))('check', 2, '--v2')
+})
+
+test('v2 checks every key in a mapped intersection on return', t => {
+  const source = `
+    type Complete<T> = T & { [K in keyof T]-?: unknown }
+    interface Item { kind: 'item'; name?: string }
+    export function copy(x: Item): Item {
+      return { kind: 'item', name: x.name } satisfies Complete<Item>
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace(', name: x.name', ''))('check', 1, '--v2')
+})
