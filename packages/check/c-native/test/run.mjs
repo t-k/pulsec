@@ -10947,3 +10947,25 @@ test('v2 checks the disposal contract of an async iterator resource', t => {
   assert.equal(project(t, source, {}, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace(' & AsyncDisposable', ''), {}, config)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 preserves literal brands and selected generic fields', t => {
+  const source = `
+    const marker = 'tag' as 'tag' & { brand: 'tag' }
+    interface Box<T> { value: T }
+    type Selected<T> = Pick<Box<T>, 'value'>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'value'", "'missing'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 resolves branded computed keys and constrained dictionary defaults', t => {
+  const source = `
+    const key = 'ready' as 'ready' & { brand: 'ready' }
+    type Flag = { [key]: true }
+    interface Dictionary { [key: string]: number }
+    type Options<T extends Dictionary = {}> = { values: T }
+    type Default = Options
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('[key]', '[missing]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
