@@ -137,6 +137,18 @@ static bool same_mapper(const TypeMapper *a, const TypeMapper *b) {
   return a == b;
 }
 
+static bool closed_application(TypeGraph *g, TypeId id, unsigned depth) {
+  if (id < TYPE_LITERAL)
+    return id != TYPE_POISON;
+  V2Type t = g->types[id];
+  if (depth >= 8 || t.kind != TYPE_APPLICATION || !t.count)
+    return false;
+  for (uint32_t i = 0; i < t.count; i++)
+    if (!closed_application(g, t.members[i], depth + 1))
+      return false;
+  return true;
+}
+
 /* Install record placeholders in the local substitution before following
    their properties. Publish only after the entire substitution succeeds. */
 static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instantiated **pending, unsigned depth) {
@@ -174,7 +186,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     V2Type app = g->types[t.application];
     bool closed = app.kind == TYPE_APPLICATION && app.count;
     for (uint32_t j = 0; closed && j < app.count; j++)
-      closed = app.members[j] < TYPE_LITERAL;
+      closed = closed_application(g, app.members[j], 0);
     if (closed)
       return source;
   }
@@ -408,6 +420,14 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     t.aliasTypeArguments = NEW(g->arena, TypeId);
     t.aliasTypeArguments[0] = arg;
     return v2_type(g, t);
+  }
+  /* A key remapping over keyof unknown has no keys to transform. */
+  if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && !t.parameter && t.aliasCount == 3 &&
+      g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].conditional) {
+    V2Type domain = g->types[g->types[t.aliasTypeArguments[0]].base];
+    if (domain.literal && eq(domain.literal, "keyof") && domain.aliasCount == 1 &&
+        substitute(g, domain.aliasTypeArguments[0], mapper, pending, depth + 1) == TYPE_UNKNOWN)
+      return v2_type(g, (V2Type){.kind = TYPE_RECORD});
   }
   /* Rebind a mapped key when the enclosing generic changes its domain. */
   if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && !t.parameter && t.aliasCount == 2 &&

@@ -22,6 +22,7 @@ struct Signature {
   bool implementation, ambient, abstract, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean, method;
   TypeId *type_params;
   uint32_t type_count;
+  TypeId receiver;
 };
 typedef struct Property Property;
 struct Property {
@@ -31,7 +32,7 @@ struct Property {
   bool optional, readonly;
   struct V2Diag *origin;
   TypeId owner;
-  bool protected_member, wraps_this;
+  bool protected_member, wraps_this, independent_signature;
 };
 typedef struct TypeMapper TypeMapper;
 struct TypeMapper {
@@ -39,14 +40,19 @@ struct TypeMapper {
   const TypeMapper *next;
 };
 typedef struct Instantiated Instantiated;
+typedef struct InterfaceBase {
+  TypeId type;
+  struct InterfaceBase *next;
+} InterfaceBase;
 typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   TypeId heritage, application, closed_alias;
+  InterfaceBase *other_bases;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
   uint32_t aliasCount;

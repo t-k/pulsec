@@ -48,6 +48,15 @@ bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth
     a = g->types[a.application];
   if (b.application)
     b = g->types[b.application];
+  if (a.kind == TYPE_ARRAY && b.kind == TYPE_ARRAY && a.readonly == b.readonly)
+    return v2_same_application(g, a.base, b.base, depth + 1);
+  if (a.kind == TYPE_DEFERRED && b.kind == TYPE_DEFERRED && a.parameter && a.parameter == b.parameter &&
+      g->types[a.parameter].kind == TYPE_ALIAS && a.aliasCount && a.aliasCount == b.aliasCount) {
+    for (uint32_t k = 0; k < a.aliasCount; k++)
+      if (!v2_same_application(g, a.aliasTypeArguments[k], b.aliasTypeArguments[k], depth + 1))
+        return false;
+    return true;
+  }
   if (a.kind != TYPE_APPLICATION || b.kind != TYPE_APPLICATION || a.base != b.base || a.count != b.count)
     return false;
   for (uint32_t k = 0; k < a.count; k++)

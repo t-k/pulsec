@@ -9283,3 +9283,59 @@ test('v2 declines predicates on rest parameters and incompatible mapped override
   project(t, 'interface Guard { valid(...xs: unknown[]): xs is string[] }')('check', 2, '--v2')
   project(t, 'interface A<T, U> { x: Record<keyof T, number> } interface B<T, U> extends A<T, U> { x: Record<keyof U, number> }')('check', 2, '--v2')
 })
+
+test('v2 compares anonymous overload options with omitted optional fields', t => {
+  const source = `
+    function create<T extends string[]>(options: { items: T }): void
+    function create(options?: { items?: string[] | number; flag?: boolean }): void {}`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('items: T', 'items: boolean'))('check', 2, '--v2')
+})
+
+test('v2 rebinds inherited aliases of this before checking overrides', t => {
+  const source = `
+    interface Box<T> { value: T }
+    interface Extended<T> extends Box<T> { extra: number }
+    type BaseView<T> = Box<T>
+    type View<T> = Extended<T>
+    interface Base { view: BaseView<this> }
+    interface Child extends Base { view: View<this> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extends Box<T>', 'extends Box<number>'))('check', 2, '--v2')
+})
+
+test('v2 compares generic fluent methods with renamed parameters', t => {
+  const source = `
+    interface Base<T> { value: T; set<U>(x: U): Base<U> }
+    interface Child<T> extends Base<T> { set<V>(x: V): Child<V> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Child<V>', 'Child<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks optional mapped callbacks against the selected field', t => {
+  const source = `
+    interface Row { name: string; count: number }
+    declare function compute<T>(f: { [K in keyof T]?: (x: T) => T[K] }): T
+    const row = compute<Row>({ name: x => x.name })`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('name: x', 'missing: x'))('check', 2, '--v2')
+  project(t, source.replace('x.name', 'x.count'))('check', 1, '--v2')
+})
+
+test('v2 forwards an optional tuple after a fixed argument', t => {
+  const source = `
+    declare function send(prefix: string, n?: number): boolean
+    const forward: (n?: number) => boolean = (...args) => send("key", ...args)`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('forward: (n?: number)', 'forward: (n?: string)'))('check', 2, '--v2')
+})
+
+test('v2 preserves empty tuple and constrained array spreads', t => {
+  project(t, `
+    declare function empty(): number
+    function forward(...args: Parameters<typeof empty>) { return empty(...args) }`)('check', 0, '--v2')
+  project(t, `
+    function forward<T extends any[]>(fn: (...args: T) => number, ...args: T) {
+      return (fn as any)(...args)
+    }`)('check', 0, '--v2')
+})
