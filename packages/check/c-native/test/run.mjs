@@ -11123,3 +11123,48 @@ test('v2 validates header rows and async iterator element types', t => {
   project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<unknown> { return x }')('check', 0, '--v2')
   project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<number> { return x }')('check', 2, '--v2')
 })
+
+test('v2 checks conditional constructor arguments against the awaited callback result', t => {
+  const source = `
+    type Callback = (...args: any[]) => object | Promise<object>
+    type Unwrap<T> = T extends (...args: any[]) => infer R ? Awaited<R> : T
+    class Box<T extends object> {
+      change<U extends object | Callback>() { return new Box<U extends Callback ? Unwrap<U> : U>() }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Promise<object>', 'Promise<string>'))('check', 2, '--v2')
+})
+
+test('v2 keeps optional fields after destructuring a partial generic record', t => {
+  const source = `
+    interface Options<T> { items: T[]; label: string }
+    type Input = Options<number>
+    function read(o: Partial<Input>) { const { items = [], ...rest } = o; return rest.label }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Partial<Input>)', 'Partial<Input>): number'))('check', 1, '--v2')
+})
+
+test('v2 joins a cached promise only after replacing its unique symbol sentinel', t => {
+  const source = `
+    function once<T>(fn: () => Promise<T>): () => Promise<T> {
+      const empty = Symbol()
+      let value: Promise<T> | typeof empty = empty
+      return (): Promise<T> => {
+        if (value === empty) value = fn()
+        return value
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value = fn()', 'value = empty'))('check', 2, '--v2')
+})
+
+test('v2 narrows indexed receivers and retains the generic spread source', t => {
+  const guard = `
+    function isRecord(x: unknown): x is Record<string, unknown> { return typeof x === 'object' && x !== null }
+    function valid(value: unknown) { return isRecord(value) && isRecord(value['item']) && 'code' in value['item'] }`
+  project(t, guard)('check', 0, '--v2')
+  project(t, guard.replace(" && isRecord(value['item'])", ''))('check', 2, '--v2')
+  const update = "function update<T extends { value: string }>(item: T): T { return { ...item, value: 'ok' } }"
+  project(t, update)('check', 0, '--v2')
+  project(t, update.replace('...item, ', ''))('check', 2, '--v2')
+})
