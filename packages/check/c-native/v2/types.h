@@ -53,6 +53,7 @@ typedef struct {
   bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
+  const Instantiated *instance;
   TypeId heritage, application, closed_alias, implemented;
   InterfaceBase *other_bases;
   uint32_t aliasSymbol;
@@ -90,6 +91,7 @@ void v2_types_init(TypeGraph *, Arena *);
 TypeId v2_type(TypeGraph *, V2Type);
 void v2_index_union(TypeGraph *, TypeId);
 TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
+bool v2_direct_base(TypeGraph *, TypeId, TypeId);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
 bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);
 Relation v2_relate(TypeGraph *, TypeId, TypeId);

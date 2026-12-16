@@ -605,6 +605,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       g->types[entry->result] = g->types[result];
     return entry->result;
   }
+  if (t.kind == TYPE_RECORD)
+    t.instance = entry;
   t.application = 0;
   entry->result = v2_type(g, t);
   if (entry->result == TYPE_POISON)
@@ -709,4 +711,30 @@ TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
     memcpy(g->instances, pending, sizeof pending);
   }
   return result;
+}
+
+/* Compare the substituted arguments of a direct generic base without
+   recursively relating overloaded methods on the two interfaces. */
+static TypeId mapped_argument(const Instantiated *instance, TypeId id) {
+  for (const TypeMapper *m = &instance->mapper; m; m = m->next)
+    if (m->parameter == id)
+      return m->argument;
+  return id;
+}
+
+bool v2_direct_base(TypeGraph *g, TypeId derived, TypeId base) {
+  V2Type d = g->types[derived], b = g->types[base], app = g->types[d.heritage];
+  if (d.kind != TYPE_RECORD || b.kind != TYPE_RECORD || !d.instance || !b.instance ||
+      d.incomplete || b.incomplete || app.kind != TYPE_APPLICATION || !app.count)
+    return false;
+  const Instantiated *inner = g->types[b.instance->source].instance;
+  V2Type decl = g->types[app.base];
+  if (!inner || inner->source != app.base || decl.parameter_count != app.count || !decl.parameters)
+    return false;
+  for (uint32_t i = 0; i < app.count; i++) {
+    TypeId actual = mapped_argument(b.instance, mapped_argument(inner, decl.parameters[i]));
+    if (actual == TYPE_POISON || actual != mapped_argument(d.instance, app.members[i]))
+      return false;
+  }
+  return true;
 }

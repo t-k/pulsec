@@ -10818,3 +10818,75 @@ test('v2 narrows the source of a destructured settlement tag', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace('result.value', 'result.missing'))('check', 1, '--v2', '--json').reports[0].code, 2339)
 })
+
+test('v2 checks DOM exception predicates, construction and form entry tuples', t => {
+  const source = `
+    function aborted(x: unknown): x is DOMException | Error { return x instanceof Error }
+    function read(data: FormData) {
+      for (const [key, value] of data.entries()) {
+        const entry: FormDataEntryValue = value
+        throw new DOMException(key, 'AbortError')
+      }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('DOMException(key', 'DOMException(42'))('check', 1, '--v2', '--json').reports[0].code, 2345)
+})
+
+test('v2 checks a guarded freeze and indexed Error subclass', t => {
+  const source = `
+    class Wrapped extends Error {
+      [key: string]: unknown
+      constructor(input: object) {
+        super('wrapped')
+        if (Object.freeze) Object.freeze(input)
+      }
+    }
+    function wrap(input: object): Error { return new Wrapped(input) }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 keeps generic keys in a recursive comparison after truthiness guards', t => {
+  const source = `
+    const equal = <T>(a: T, b: T): boolean => {
+      const objects = a && b && typeof a === 'object' && typeof b === 'object'
+      return !!objects && Object.entries(a).every(([k, v]) => equal(v, b[k as keyof T]))
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks recursive proxy traps and their arguments', t => {
+  const source = `
+    const empty = () => {}
+    function make(path: readonly string[], memo: Record<string, unknown>) {
+      const name = path.join('.')
+      memo[name] ??= new Proxy(empty, {
+        get(target, key) {
+          if (typeof key !== 'string') return undefined
+          return make([...path, key], memo)
+        }
+      })
+      return memo[name]
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('...path, key', '...path, missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks callbacks against the direct generic base of a factory result', t => {
+  const source = `
+    interface Sink<T, E> { next(value: T): void; error(error: E): void }
+    interface Stream<T, E> { subscribe(sink: Partial<Sink<T, E>>): void }
+    interface Extended<T, E> extends Stream<T, E> { close(): void }
+    declare function create<T, E>(cb: (sink: Sink<T, E>) => void): Extended<T, E>
+    function map<T, E>(input: Stream<T, E>): Stream<T, E> {
+      return create(sink => {
+        input.subscribe({ next(value) { sink.next(value) }, error(e) { sink.error(e) } })
+      })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('sink.next(value)', 'sink.next(missing)'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})

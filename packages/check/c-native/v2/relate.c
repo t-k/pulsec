@@ -341,6 +341,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     return REL_TRUE;
   }
+  if (a->kind == TYPE_RECORD && a->heritage == TYPE_EXCEPTION && to == TYPE_EXCEPTION)
+    return REL_TRUE;
   if (a->kind == TYPE_RECORD && g->types[a->heritage].kind == TYPE_PROMISE &&
       (b->kind == TYPE_PROMISE || (b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))))
     return relate(g, a->heritage, to, &current, depth + 1, unknown);
