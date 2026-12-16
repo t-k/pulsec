@@ -8870,3 +8870,80 @@ test('v2 checks an inferred getter against an implemented property', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('name: string', 'name: number'))('check', 2, '--v2')
 })
+
+test('v2 checks the replacer and result of JSON.stringify in a getter', t => {
+  const source = `
+    function replace(key: string, value: any): any { return value; }
+    class Details {
+      get message(): string { return JSON.stringify({ id: 1 }, replace, 2); }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('key: string', 'key: number'))('check', 2, '--v2')
+})
+
+test('v2 narrows a tagged record through a switch and a nested in guard', t => {
+  const source = `
+    type InputEventRecord = { tag: "text"; value: string | { prefix: string } | { suffix: string } } |
+      { tag: "count"; count: number };
+    function render(event: InputEventRecord): string {
+      switch (event.tag) {
+        case "text":
+          if (typeof event.value === "object") {
+            if ("prefix" in event.value) return event.value.prefix;
+            return event.value.suffix;
+          }
+          return event.value;
+        case "count": return event.count.toString();
+        default: return "";
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('event.count.toString()', 'event.count'))('check', 1, '--v2')
+})
+
+test('v2 checks optional string dictionaries and finite required mapped keys', t => {
+  const source = `
+    type Key = "a" | "b";
+    type Label = { value: string };
+    const labels: { [k in "left" | "right"]: Label } = { left: { value: "L" }, right: { value: "R" } };
+    const names: { [k in Key | (string & {})]?: string } = { a: labels.left.value };
+    function lookupName(key: string): string { return names[key] ?? key; }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('a: labels.left.value', 'a: 42'))('check', 1, '--v2')
+})
+
+test('v2 checks each variant of a returned record with a union tag', t => {
+  const source = `
+    type Result = { state: "ok"; value: number } | { state: "dirty"; value: number } | { state: "stop" };
+    function result(state: "ok" | "dirty" | "stop", value: number): Result {
+      return { state, value };
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: number):', 'value: string):'))('check', 1, '--v2')
+})
+
+test('v2 removes a promised branch after a generic predicate returns false', t => {
+  const source = `
+    type Item<T> = { kind: "ok"; data: T } | { kind: "empty" };
+    type Later<T> = Promise<Item<T>>;
+    type Either<T> = Item<T> | Later<T>;
+    const isLater = <T>(value: Either<T>): value is Later<T> => value instanceof Promise;
+    function unwrap<T>(value: Either<T>): Item<T> {
+      if (isLater(value)) throw new Error("async");
+      return value;
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('if (isLater(value))', 'if (!isLater(value))'))('check', 2, '--v2')
+})
+
+test('v2 distributes a spread over an intersection of omitted variants', t => {
+  const source = `
+    type EventData = { tag: "ok"; path: string; value: number } | { tag: "error"; path: string; reason: string };
+    type Strip<T extends object> = T extends any ? Omit<T, "path"> : never;
+    type Input = Strip<EventData> & { path?: string };
+    function normalize(data: Input): EventData {
+      return { ...data, path: "root" };
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('path: "root"', 'path: 1'))('check', 1, '--v2')
+})
