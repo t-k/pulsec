@@ -8437,3 +8437,73 @@ test('v2 resolves InstanceType for numeric typed array constructors', t => {
   const run = project(t, 'const bytes: InstanceType<typeof Uint8Array> = new Uint8Array(4);')
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
+
+test('v2 binds a type parameter inside its own generic constraint', t => {
+  const run = project(t, 'interface Box<T> { value: T } declare function read<T extends Box<T>>(x: T): T;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves optional mapped callbacks with an indexed return', t => {
+  const run = project(t, 'declare function compute<T>(f: { [K in keyof T]?: (x: T) => T[K] }): T;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects missing types in recursive bounds and mapped callbacks', t => {
+  for (const source of [
+    'declare function read<T extends Missing<T>>(x: T): T;',
+    'declare function compute<T>(f: { [K in keyof T]?: (x: T) => Missing<K> }): T;'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks mixed string and number indexes in either order', t => {
+  for (const fields of ['[key: string]: string | number; [n: number]: string', '[n: number]: string; [key: string]: string | number']) {
+    const run = project(t, `type Table = { ${fields} }; const bad: Table[number] = 1;`)
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+  }
+  project(t, 'type Bad = { [key: string]: string; [n: number]: number };')('check', 2, '--v2')
+})
+
+test('v2 retains a nullable record after assigning an empty default', t => {
+  const run = project(t, 'interface Options<T> { flag?: boolean; item?: T } function run(options?: Options<any> | null) { const { flag } = (options ??= {}); return flag; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks the result of JSON.stringify with a null replacer and indentation', t => {
+  const run = project(t, 'const bad: number = JSON.stringify({ a: 1 }, null, 2);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+})
+
+test('v2 checks rest tuple prefixes against a readonly constraint', t => {
+  const source = 'interface List<T extends Readonly<[string, ...string[]]>> { items: T }'
+  project(t, source + ' type Valid = List<Readonly<[string, string, ...string[]]>>;')('check', 0, '--v2')
+  project(t, source + ' type Invalid = List<Readonly<[string, number, ...string[]]>>;')('check', 2, '--v2')
+})
+
+test('v2 checks generic application members against structural bounds', t => {
+  const declarations = `
+    interface Base { id: string }
+    interface Detail<T> extends Base { value: T }
+    interface Source<T = Detail<number>> { data: T }
+    interface Container<T extends { data: Base }> { item: T }
+  `
+  project(t, declarations + 'declare function wrap<T extends Source>(x: T): Container<T>;')('check', 0, '--v2')
+  project(t, declarations + 'type Invalid = Container<Source<{ id: number }>>;')('check', 2, '--v2')
+})
+
+test('v2 substitutes generic defaults in dependent members', t => {
+  const run = project(t, `
+    interface Pair<A, B> { first: A; second: B }
+    interface Box<T, U = Pair<T, string>> { value: U }
+    declare const box: Box<number>;
+    const bad: string = box.value.first;
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+})
+
+test('v2 checks a WeakSet initializer containing built-in prototypes', t => {
+  const run = project(t, 'const instances = new WeakSet<object>([Object.prototype, Error.prototype]); const contains = (value: object): boolean => instances.has(value);')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  project(t, 'const invalid = new WeakSet<string>(["a"]);')('check', 2, '--v2')
+})
