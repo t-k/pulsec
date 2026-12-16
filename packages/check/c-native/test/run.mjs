@@ -11474,3 +11474,37 @@ test('v2 checks every key in a mapped intersection on return', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace(', name: x.name', ''))('check', 1, '--v2')
 })
+
+test('v2 resolves protected overrides against the base method', t => {
+  const base = 'class Base { protected map(x: string): string { return x } }'
+  for (const modifier of ['protected override', 'protected', 'override']) {
+    const source = base + ` class Child extends Base { ${modifier} map(x: string): string { return super.map(x) } }`
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+  project(t, base.replace('protected', 'private') + ' class Child extends Base { map(x: string): string { return x } }')('check', 2, '--v2', '--json')
+})
+
+test('v2 checks super arguments and rejects instance fields on super', t => {
+  const child = ' class Child extends Base { run(): string { return super.map(1) } }'
+  const method = 'class Base { protected map(x: string): string { return x } }'
+  const field = 'class Base { protected map = (x: number): string => "ok" }'
+  assert.equal(project(t, method + child)('check', 1, '--v2', '--json').reports[0].code, 2345)
+  project(t, field + child)('check', 2, '--v2', '--json')
+})
+
+test('v2 preserves generic protected overrides and private guards', t => {
+  const source = `
+    interface Item { name: string }
+    class Base { protected visit<T extends Item>(x: T): T { return x } }
+    class Child extends Base {
+      protected override visit<T extends Item>(x: T): T { return super.visit(x) }
+      #isText(x: unknown): x is string { return typeof x === "string" }
+      size(x: unknown): number { if (this.#isText(x)) return x.length; return 0 }
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 retains conditional template keys for nested indexed types', t => {
+  const source = 'type Lookup<D, K extends keyof D, S extends string> = S extends `${infer A}.${infer B}.${infer C}` ? `${A}.${B}` extends K ? C extends keyof D[`${A}.${B}`] ? D[`${A}.${B}`][C] : never : never : never'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
