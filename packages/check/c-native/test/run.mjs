@@ -8214,3 +8214,145 @@ test('v2 checks a method inherited from a generic spread', t => {
   const result = project(t, bad)('check', 1, '--v2', '--json')
   assert.deepEqual(result.reports.map(r => r.code), [2322])
 })
+
+for (const [scope, kind, invalid] of [
+  ['exported', 'constant', false], ['local', 'type', false],
+  ['exported', 'function', true], ['exported', 'type', true],
+  ['local', 'constant', true], ['local', 'function', false]
+]) {
+  test(`v2 checks ${scope} namespace ${kind} (invalid=${invalid})`, t => {
+    const body = `namespace Kit {
+      type Private = number;
+      export type Item = Private;
+      export const version = { major: 4, patch: 7 as number } as const;
+      export function read(x: Item): number { return x; }
+    }`
+    const files = scope === 'local' ? {} : {
+      'src/lib.ts': 'export ' + body,
+      'src/barrel.ts': 'export * from "./lib.js";'
+    }
+    const prefix = scope === 'local' ? body : 'import { Kit } from "./barrel.js";'
+    const value = kind === 'function' ? 'Kit.read(1)' : kind === 'constant' ? 'Kit.version.patch' : 'item'
+    const source = prefix + ` const item: Kit.Item = 1; const result: ${invalid ? 'string' : 'number'} = ${value};`
+    const run = project(t, source, files)
+    assert.deepEqual(run('check', invalid ? 1 : 0, '--v2', '--json').reports.map(r => r.code), invalid ? [2322] : [])
+  })
+}
+
+test('v2 forwards both spaces through a namespace barrel', t => {
+  const run = project(t, 'import { api } from "./barrel.js"; const x: api.Item = api.make(); const bad: string = x.value;', {
+    'src/barrel.ts': 'export * as api from "./api.js";',
+    'src/api.ts': 'export interface Item { value: number } export function make(): Item { return {value: 1}; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a later interface default and narrows initialized constructor parameters', t => {
+  const run = project(t, `export interface Use<T = Later> { item: T }
+    export interface Later<T = string> { data: T }
+    class Doc {
+      args: string[];
+      constructor(args: string[] = [], flag: number = 0) { this.args = args; }
+    }
+    function read(x: Use): number { return x.item.data; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves fluent this through an abstract generic base', t => {
+  const source = `export abstract class Base<T = string> {
+      abstract read(): T;
+      chain(): this { return this; }
+    }
+    class Text extends Base<string> {
+      read(): string { return "ok"; }
+      size(): number { return 1; }
+    }`
+  const run = project(t, source + 'const wrong: string = new Text().chain().size();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, source + 'new Base<string>();')('check', 2, '--v2')
+})
+
+test('v2 checks merged generic namespaces and common interface ancestors', t => {
+  const run = project(t, `export interface Schema<T> { data: Schema.Data<T> }
+    export declare namespace Schema {
+      export interface Data<T> { value: T }
+      export interface Left<T> extends Data<T> { left: string }
+      export interface Right<T> extends Data<T> { right: number }
+    }
+    export interface Both<T> extends Schema.Left<T>, Schema.Right<T> {}
+    function read(x: Both<string>): number { return x.value; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 expands finite template products and resolves computed literal keys', t => {
+  const run = project(t, 'type A = "x" | "y"; type B = "a" | "b"; type Tag = `${A}_${B}`; const key = "~tag"; type Row = { [key]: Tag }; const good: Row = { "~tag": "x_b" }; const bad: Tag = "x_c";')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 infers a map function expression and permits truthy filter callbacks', t => {
+  const run = project(t, 'const values: string[] = ["a"]; const out = values.filter(x => x).map(function (x) { return x.repeat(2); }); const bad: number = out[0];')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 instantiates an inherited generic property before checking the override', t => {
+  const source = `export interface Inner<T> { value: T }
+    export interface Derived<T> extends Inner<T> { name: string }
+    export interface Base<T> { data: Inner<T> }
+    export interface Child<T> extends Base<T> { data: Derived<T> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('data: Derived<T>', 'data?: Derived<T>'))('check', 2, '--v2')
+})
+
+test('v2 merges namespace blocks without publishing private aliases', t => {
+  const lib = `export namespace Kit { type Private = string; export type Name = Private; export const name = "a"; }
+    export namespace Kit { export function read(): Name { return name; } }`
+  const files = { 'src/kit.ts': lib }
+  const run = project(t, 'import { Kit } from "./kit.js"; const wrong: number = Kit.read();', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'import { Kit } from "./kit.js"; type Hidden = Kit.Private;', files)('check', 2, '--v2')
+})
+
+test('v2 publishes a value-only namespace and checks its body', t => {
+  const source = 'export namespace Kit { export function read(): string { return 1; } }'
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves generic interface defaults through a cyclic namespace import', t => {
+  const run = project(t, 'import type * as api from "./api.js"; export interface Item { field: api.Pair }', {
+    'src/api.ts': 'import type { Item } from "./main.js"; export interface Pair<T = string, U = T> { first: T; second: U; parent?: Item } export function read(x: Pair): number { return x.second; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 maps nonempty literal tuples to identity records in namespace calls', t => {
+  const source = `export namespace Kit {
+    export const tags = <T extends string, U extends [T, ...T[]]>(xs: U): { [K in U[number]]: K } => { throw 0; };
+  }
+  const tags: { a: "a"; b: "b" } = Kit.tags(["a", "b"]); const bad: number = tags.a;`
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 exports a literal record together with its keyof type', t => {
+  const files = { 'src/kinds.ts': 'export const Kind = { a: "a", b: "b" } as const; export type Kind = keyof typeof Kind;' }
+  const run = project(t, 'import { Kind } from "./kinds.js"; const ok: Kind = Kind.a; const wrong: Kind = "c";', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 binds exported intersections before cyclic imports use them', t => {
+  const run = project(t, 'import type { Issue } from "./issues.js"; export interface Item { issue: Issue }', {
+    'src/issues.ts': 'import type { Item } from "./main.js"; export type Issue = { parent?: Item } & { message: string };'
+  })
+  run('check', 0, '--v2')
+})
+
+test('v2 resolves a forward alias with an omitted type argument', t => {
+  project(t, 'export interface Result { value: Box } export type Box<T = string> = { item: T };')('check', 0, '--v2')
+})
+
+test('v2 preserves tuple key order in diagnostics for exported identity records', t => {
+  const run = project(t, 'import { Kind } from "./kinds.js"; const ok: Kind = Kind.a; const wrong: Kind = "c";', {
+    'src/kit.ts': 'export namespace Kit { export const tags = <T extends string, U extends [T, ...T[]]>(xs: U): { [K in U[number]]: K } => { throw 0; }; }',
+    'src/kinds.ts': 'import { Kit } from "./kit.js"; export const Kind = Kit.tags(["a", "b"]); export type Kind = keyof typeof Kind;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), [`Type '"c"' is not assignable to type '"a" | "b"'.`])
+})
