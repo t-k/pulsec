@@ -46,7 +46,7 @@ typedef struct {
   bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
-  TypeId heritage;
+  TypeId heritage, application;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
   uint32_t aliasCount;

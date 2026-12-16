@@ -391,7 +391,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
         (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
-      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") ||
+      (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
@@ -416,6 +416,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     t.aliasTypeArguments = args;
     if (t.literal && eq(t.literal, "Extract") && t.aliasCount == 2)
       t.base = args[1];
+    if (t.literal && eq(t.literal, "Exclude") && t.aliasCount == 2)
+      t.base = args[0];
     return v2_type(g, t);
   }
   if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
@@ -456,6 +458,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       g->types[entry->result] = g->types[result];
     return entry->result;
   }
+  t.application = 0;
   entry->result = v2_type(g, t);
   if (entry->result == TYPE_POISON)
     return TYPE_POISON;

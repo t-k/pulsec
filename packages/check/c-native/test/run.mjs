@@ -8507,3 +8507,104 @@ test('v2 checks a WeakSet initializer containing built-in prototypes', t => {
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
   project(t, 'const invalid = new WeakSet<string>(["a"]);')('check', 2, '--v2')
 })
+
+test('v2 follows input variance through generic record fields', t => {
+  const prefix = 'interface Payload<T> { value: T } interface Handler<T> { run(x: Payload<T>): void } '
+  project(t, prefix + 'interface Sink<in T> { handler: Handler<T> }')('check', 0, '--v2')
+  project(t, prefix + 'interface Bad<in T> { payload: Payload<T> }')('check', 2, '--v2')
+})
+
+test('v2 checks explicit receivers in contextual object methods', t => {
+  const source = 'interface Receiver { message: string } const obj: { get(): string } = { get(this: Receiver) { return this.message; } };'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.message', 'this.missing'))('check', 1, '--v2')
+})
+
+test('v2 infers never arrays in nested object fields', t => {
+  project(t, 'const obj = { issues: [] }; const xs: string[] = obj.issues;')('check', 0, '--v2')
+})
+
+test('v2 checks descriptor setter arity after removing the receiver', t => {
+  const source = 'Object.defineProperty({}, "x", { get() { return 1; }, set(this: object, value: unknown) {} });'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: unknown', 'a: number, b: number'))('check', 2, '--v2')
+})
+
+test('v2 substitutes projected keys inside Exclude bounds', t => {
+  const source = 'type Select<T extends { def: object }, K extends Exclude<keyof T["def"], "skip">> = K; interface Schema { def: { id: number; skip: string } } type Result = Select<Schema, "id">;'
+  project(t, source)('check', 0, '--v2')
+  for (const key of ['skip', 'missing'])
+    project(t, source.replace('"id"', JSON.stringify(key)))('check', 2, '--v2')
+})
+
+test('v2 retains a forwarding getter type in a generic constraint', t => {
+  const source = 'interface Data<T> { load: () => T } class Box<T extends object> { data!: Data<T>; get value() { return this.data.load(); } } type Wrap<T extends object> = T; type Value<B extends Box<{id: number}>> = Wrap<B["value"]>;'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks nested projections of a conditional rest argument', t => {
+  const source = 'type Input<T> = T extends { meta: { input: any } } ? T["meta"]["input"] : unknown; interface Box<T> { meta: { input: T } } type F<A extends Box<unknown[]>> = (...args: Input<A>) => void;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('unknown[]', 'number'))('check', 2, '--v2')
+})
+
+test('v2 validates every element of a union of excluded keys', t => {
+  const source = 'type Select<T, K extends Exclude<keyof T, "skip">> = K; interface Schema { id: number; name: string; skip: boolean } type Result = Select<Schema, "id" | "name">;'
+  project(t, source)('check', 0, '--v2')
+  for (const key of ['skip', 'missing'])
+    project(t, source.replace('"name"', JSON.stringify(key)))('check', 2, '--v2')
+})
+
+test('v2 validates both halves of remapped dictionary merges', t => {
+  const prefix = 'type Dict = { [k: string]: number }; type Merge<A extends object, B extends object> = keyof A & keyof B extends never ? A & B : { [K in keyof A as K extends keyof B ? never : K]: A[K] } & { [K in keyof B]: B[K] }; interface Box<T extends Dict> { data: T } '
+  project(t, prefix + 'type Good<X extends Dict, Y extends Dict> = Box<Merge<X, Y>>;')('check', 0, '--v2')
+  project(t, prefix + 'type Bad<X extends Dict, Y extends { [k: string]: string }> = Box<Merge<X, Y>>;')('check', 2, '--v2')
+})
+
+test('v2 checks annotated regexp exports in cycles before and after linking', t => {
+  for (const name of ['a', 'z']) {
+    const run = project(t, `import {pattern} from "./${name}"; export function read(): RegExp { return pattern; }`,
+      { [`src/${name}.ts`]: 'import "./main"; export const pattern: RegExp = /test/;' })
+    run('check', 0, '--v2')
+  }
+})
+
+test('v2 resolves key-constrained dictionary aliases in array bounds', t => {
+  const source = 'interface Holder<T> { data: T } type Dict = { [key: string]: number }; type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>; interface List<A extends readonly Entry<string>[]> { items: A } type View<K extends string, A extends readonly Entry<K>[]> = List<A>;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Entry<K>[]', 'Holder<{ bad: string }>[]'))('check', 2, '--v2')
+})
+
+test('v2 checks finite string record fields and rejects wrong values', t => {
+  const source = 'const record: Record<"a" | "b", number> = { a: 1, b: 2 }; const n: number = record.b;'
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('b: 2', 'b: "bad"'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 forwards a typed default import by name in a cycle', t => {
+  const run = project(t, 'import { read } from "./bridge"; export function f(): number { return read(); }', {
+    'src/bridge.ts': 'import read from "./impl"; export { read };',
+    'src/impl.ts': 'import "./main"; const read: () => number = () => 1; export default read;'
+  })
+  run('check', 0, '--v2')
+})
+
+test('v2 rejects hidden output positions under generic applications', t => {
+  for (const field of ['value: Promise<T>', 'value: Set<T>', '[key: number]: T']) {
+    project(t, `interface Data<T> { ${field} } interface Invalid<in T> { data: Data<T> }`)('check', 2, '--v2')
+  }
+})
+
+test('v2 rejects incompatible concrete callback inputs', t => {
+  const source = 'interface Sink<T> { put: (value: T) => void } type Use<T extends Sink<unknown>> = T; type Bad = Use<Sink<string>>;'
+  project(t, source)('check', 2, '--v2')
+  const inherited = source.replace('type Use', 'interface Child<T> extends Sink<T> {} type Use').replace('Use<Sink<string>>', 'Use<Child<string>>')
+  project(t, inherited)('check', 2, '--v2')
+  project(t, inherited.replace('Child<string>', 'Child<unknown>'))('check', 0, '--v2')
+})
+
+test('v2 rejects incompatible dictionary aliases in contravariant wrappers', t => {
+  const source = 'interface Holder<in T> { put: (value: T) => void } type Dict = { [key: string]: number }; type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>; interface List<A extends readonly Entry<string>[]> { items: A } type View<K extends string, A extends readonly Entry<K>[]> = List<A>;'
+  project(t, source)('check', 2, '--v2')
+})
