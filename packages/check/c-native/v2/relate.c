@@ -363,7 +363,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
       !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
         !a->signature->this_type && !b->signature->this_type && !b->signature->predicate)) {
-    if (!a->base && !a->signature && !a->construct && !a->number_index && !a->literal && !a->incomplete &&
+    if ((!a->base || (a->fresh && a->properties && a->base == b->base)) &&
+        !a->signature && !a->construct && !a->number_index && !a->literal && !a->incomplete &&
         b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal && !b->number_index && !b->incomplete) {
       for (Property *p = a->properties; p; p = p->next)
         if (p->owner || relate(g, p->type, b->base, &current, depth + 1, unknown) != REL_TRUE)

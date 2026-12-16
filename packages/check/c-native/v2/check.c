@@ -613,6 +613,43 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
             base = c->graph.types[shape];
           }
         }
+        /* Materialize a finite homomorphic base of the form
+           { [K in keyof R]: F<R[K]> } without enumerating open key sets. */
+        if (base.kind == TYPE_DEFERRED && !base.parameter && base.base == TYPE_OBJECT &&
+            base.aliasCount == 2 && !base.intersection && !base.optional_map && !base.readonly_output) {
+          TypeId key = base.aliasTypeArguments[0];
+          V2Type value = c->graph.types[base.aliasTypeArguments[1]];
+          V2Type domain = c->graph.types[c->graph.types[key].base];
+          if (value.kind == TYPE_DEFERRED && value.parameter && value.aliasCount == 1) {
+            V2Type projection = c->graph.types[value.aliasTypeArguments[0]], fields = c->graph.types[projection.base];
+            bool finite = domain.kind == TYPE_UNION;
+            for (uint32_t h = 0; finite && h < domain.count; h++) {
+              V2Type literal = c->graph.types[domain.members[h]];
+              finite = literal.kind == TYPE_LITERAL && literal.base == TYPE_STRING && member(fields, literal.literal);
+            }
+            if (projection.kind == TYPE_INDEXED && (finite || (domain.literal && eq(domain.literal, "keyof") &&
+                domain.aliasCount == 1 && projection.base == domain.aliasTypeArguments[0])) &&
+                projection.parameter == key && fields.kind == TYPE_RECORD && !fields.incomplete &&
+                !fields.base && !fields.number_index && fields.properties) {
+              base = (V2Type){.kind = TYPE_RECORD};
+              for (Property *p = fields.properties; p; p = p->next) {
+                if (p->owner || p->optional || (finite && v2_relate(&c->graph, string_type(c, TYPE_LITERAL, p->name),
+                    c->graph.types[key].base) != REL_TRUE))
+                  return TYPE_POISON;
+                TypeId *arg = NEW(c->graph.arena, TypeId);
+                *arg = p->type;
+                value.aliasTypeArguments = arg;
+                Property *copy = NEW(c->graph.arena, Property);
+                *copy = *p;
+                copy->type = v2_type(&c->graph, value);
+                if (copy->type == TYPE_POISON)
+                  return TYPE_POISON;
+                copy->next = base.properties;
+                base.properties = copy;
+              }
+            }
+          }
+        }
         if (base.kind != TYPE_RECORD || base.incomplete || (base.signature && callable) ||
             (index && base.base && index != base.base)) {
           decline(c, syntax, "unsupported interface base");
@@ -842,7 +879,7 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
     return TYPE_POISON;
   if (index)
     for (Property *p = props; p; p = p->next)
-      if (v2_relate(&c->graph, p->type, index) != REL_TRUE)
+      if (v2_relate(&c->graph, p->type, index) != REL_TRUE && !satisfies_constraint(c, p->type, index, 0))
         return TYPE_POISON;
   if (array_interface) {
     if (index || callable || construct)
@@ -2559,6 +2596,48 @@ static bool inherited_application(Checker *c, TypeId source, TypeId target, unsi
 
 /* An eager instance can also occur as a pending application. Require
    identical arguments even when their variance has not been inferred. */
+/* Prove a tuple fold by induction. Each head transformation must preserve
+   the bound for every branch, including branches that erase the head. */
+static bool preserves_bound(Checker *c, TypeId id, TypeId input, TypeId constraint, unsigned depth) {
+  if (depth >= 16 || id == TYPE_POISON)
+    return false;
+  V2Type t = c->graph.types[id];
+  if (id == input || (t.kind == TYPE_PARAMETER && t.parameter == input && t.base == constraint))
+    return true;
+  if (t.conditional && t.aliasCount == 4)
+    return preserves_bound(c, t.aliasTypeArguments[2], input, constraint, depth + 1) &&
+           preserves_bound(c, t.aliasTypeArguments[3], input, constraint, depth + 1);
+  if (t.kind == TYPE_DEFERRED && t.parameter && t.aliasCount == 1) {
+    V2Type alias = c->graph.types[t.parameter];
+    return alias.kind == TYPE_ALIAS && alias.parameter &&
+           preserves_bound(c, t.aliasTypeArguments[0], input, constraint, depth + 1) &&
+           preserves_bound(c, alias.base, alias.parameter, constraint, depth + 1);
+  }
+  return t.kind == TYPE_RECORD && !t.incomplete && v2_relate(&c->graph, id, constraint) == REL_TRUE;
+}
+
+static bool tuple_fold_constraint(Checker *c, V2Type ref, V2Type body, TypeId constraint) {
+  V2Type tuple = c->graph.types[ref.aliasTypeArguments[0]];
+  if (tuple.kind != TYPE_TUPLE || tuple.optional_count || tuple.trailing_rest)
+    return false;
+  V2Type pattern = c->graph.types[body.aliasTypeArguments[1]];
+  V2Type step = c->graph.types[body.aliasTypeArguments[2]];
+  if (pattern.kind != TYPE_DEFERRED || c->graph.types[pattern.base].kind != TYPE_ARRAY ||
+      pattern.aliasCount != 2 || !step.intersection || step.aliasCount != 2)
+    return false;
+  TypeId head = pattern.aliasTypeArguments[0];
+  V2Type rest = c->graph.types[pattern.aliasTypeArguments[1]];
+  V2Type recurse = c->graph.types[step.aliasTypeArguments[1]];
+  if (!c->graph.types[head].inferred || rest.aliasCount != 1 || !c->graph.types[rest.aliasTypeArguments[0]].inferred ||
+      recurse.parameter != ref.parameter || recurse.aliasCount != 1 || recurse.aliasTypeArguments[0] != rest.aliasTypeArguments[0] ||
+      v2_relate(&c->graph, body.aliasTypeArguments[3], constraint) != REL_TRUE)
+    return false;
+  for (uint32_t k = 0; k < tuple.count; k++)
+    if (v2_relate(&c->graph, tuple.members[k], constraint) != REL_TRUE)
+      return false;
+  return preserves_bound(c, step.aliasTypeArguments[0], head, constraint, 0);
+}
+
 static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned depth) {
   if (depth >= 64)
     return false;
@@ -2579,6 +2658,13 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
     for (uint32_t j = 0; j < arms.count; j++)
       if (arms.members[j] == arg)
         return true;
+  }
+  if (t.kind == TYPE_UNION && bound_type.kind == TYPE_RECORD && bound_type.base &&
+      c->graph.types[bound_type.base].literal && eq(c->graph.types[bound_type.base].literal, "template index")) {
+    for (uint32_t k = 0; k < t.count; k++)
+      if (!satisfies_constraint(c, t.members[k], constraint, depth + 1))
+        return false;
+    return true;
   }
   if (c->graph.types[constraint].kind == TYPE_APPLICATION && t.kind == TYPE_UNION && t.count) {
     for (uint32_t k = 0; k < t.count; k++) {
@@ -2698,6 +2784,15 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   if (t.kind == TYPE_COLLECTION && wanted.kind == TYPE_COLLECTION && t.literal && wanted.literal &&
       eq(t.literal, "Set") && eq(wanted.literal, "Set") && t.count == 1 && wanted.count == 1)
     return satisfies_constraint(c, t.members[0], wanted.members[0], depth + 1);
+  if (wanted.kind == TYPE_DEFERRED && wanted.literal && eq(wanted.literal, "keyof") && wanted.aliasCount == 1) {
+    V2Type keys = c->graph.types[bound(c, arg)];
+    for (uint32_t k = 0; keys.intersection && k < keys.aliasCount; k++) {
+      V2Type part = c->graph.types[keys.aliasTypeArguments[k]];
+      if (part.kind == TYPE_DEFERRED && part.literal && eq(part.literal, "keyof") && part.aliasCount == 1 &&
+          v2_same_application(&c->graph, part.aliasTypeArguments[0], wanted.aliasTypeArguments[0], 0))
+        return true;
+    }
+  }
   if (wanted.intersection && !t.intersection && wanted.aliasCount) {
     for (uint32_t j = 0; j < wanted.aliasCount; j++)
       if (!satisfies_constraint(c, arg, wanted.aliasTypeArguments[j], depth + 1))
@@ -2731,6 +2826,24 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   if (wanted.kind == TYPE_DEFERRED && wanted.literal && eq(wanted.literal, "Exclude") && wanted.aliasCount == 2 &&
       t.kind == TYPE_LITERAL && t.base == TYPE_STRING && v2_relate(&c->graph, arg, wanted.aliasTypeArguments[1]) == REL_FALSE)
     return satisfies_constraint(c, arg, wanted.aliasTypeArguments[0], depth + 1);
+  /* A remap changes the keys, but every surviving value must still
+     satisfy the index signature. Prove both conditional outcomes. */
+  bool template_index = wanted.kind == TYPE_DEFERRED && wanted.literal &&
+      eq(wanted.literal, "template index") && wanted.aliasCount == 2;
+  bool string_index = wanted.kind == TYPE_RECORD && wanted.base && !wanted.number_index &&
+      !wanted.properties && !wanted.signature && !wanted.construct && !wanted.all_keys && !wanted.parameter;
+  if (t.kind == TYPE_DEFERRED && (template_index || string_index)) {
+    if (t.conditional && t.aliasCount == 4)
+      return satisfies_constraint(c, t.aliasTypeArguments[2], constraint, depth + 1) &&
+             satisfies_constraint(c, t.aliasTypeArguments[3], constraint, depth + 1);
+    V2Type map = t.parameter ? c->graph.types[c->graph.types[t.parameter].base] : t;
+    if (map.kind == TYPE_DEFERRED && !map.parameter && !map.literal && !map.conditional && !map.intersection &&
+        map.base == TYPE_OBJECT && !map.optional_map && (map.aliasCount == 2 || map.aliasCount == 3) &&
+        c->graph.types[map.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
+        satisfies_constraint(c, map.aliasTypeArguments[map.aliasCount - 1],
+                             template_index ? wanted.aliasTypeArguments[1] : wanted.base, depth + 1))
+      return true;
+  }
   if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && !t.conditional && !t.intersection &&
       t.aliasCount == 2 && c->graph.types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER) {
     if (constraint == TYPE_OBJECT)
@@ -2975,6 +3088,11 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
         return true;
   if (t.kind == TYPE_DEFERRED && t.parameter && c->graph.types[t.parameter].kind == TYPE_ALIAS) {
     V2Type alias = c->graph.types[t.parameter], body = c->graph.types[alias.base];
+    if (body.conditional && body.aliasCount == 4 && body.aliasTypeArguments[1] == TYPE_UNKNOWN &&
+        body.aliasTypeArguments[3] == TYPE_NEVER && wanted.kind == TYPE_RECORD &&
+        c->graph.types[body.aliasTypeArguments[2]].kind == TYPE_RECORD &&
+        v2_relate(&c->graph, body.aliasTypeArguments[2], constraint) == REL_TRUE)
+      return true;
     if (body.intersection && alias.parameters && alias.aliasCount == t.aliasCount)
       for (uint32_t j = 0; j < alias.aliasCount; j++)
         for (uint32_t k = 0; k < body.aliasCount; k++)
@@ -3012,6 +3130,8 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
           return true;
     }
     if (body.conditional && t.aliasCount == 1 && body.aliasTypeArguments[0] == alias.parameter) {
+      if (wanted.kind == TYPE_RECORD && tuple_fold_constraint(c, t, body, constraint))
+        return true;
       V2Type field = c->graph.types[body.aliasTypeArguments[2]];
       V2Type owner = c->graph.types[field.base];
       if (field.kind == TYPE_INDEXED && owner.kind == TYPE_INDEXED &&
@@ -3570,6 +3690,8 @@ static bool alias_defaults(Checker *c, TypeId id) {
   return false;
 }
 
+static TypeId dictionary_entry(Checker *, TypeId, TypeId, TypeId, unsigned);
+
 static TypeId alias_reference(Checker *c, uint32_t i, TypeId id) {
   V2Type alias = c->graph.types[id];
   if (alias.kind != TYPE_ALIAS || node(c, i).child_count > alias.aliasCount + 1)
@@ -3792,7 +3914,11 @@ static TypeId alias_reference(Checker *c, uint32_t i, TypeId id) {
     TypeMapper *map = alloc_zero(c->graph.arena, alias.aliasCount * sizeof *map);
     for (uint32_t k = 0; k < alias.aliasCount; k++)
       map[k] = (TypeMapper){alias.parameters[k], args[k], k ? &map[k - 1] : NULL};
-    return v2_instantiate(&c->graph, alias.base, map[alias.aliasCount - 1]);
+    TypeId resolved = v2_instantiate(&c->graph, alias.base, map[alias.aliasCount - 1]);
+    if (resolved == TYPE_POISON && alias.aliasCount == 1 && alias.parameter &&
+        c->graph.types[alias.base].kind == TYPE_UNION && c->graph.types[args[0]].kind == TYPE_RECORD)
+      return dictionary_entry(c, alias.base, alias.parameter, args[0], 0);
+    return resolved;
   }
   if (!c->open && alias.aliasCount == 1 && alias.base && alias.parameter) {
     V2Type test = c->graph.types[alias.base];
@@ -3971,7 +4097,7 @@ static TypeId instantiate_record(Checker *c, TypeId id, uint32_t i, Signature **
   for (uint32_t j = 0; c->forward_alias && j < count; j++)
     lazy |= c->graph.types[record.parameters[j]].variance != VAR_DEFAULT ||
             c->graph.types[c->graph.types[record.parameters[j]].base].kind == TYPE_APPLICATION;
-  if ((!ctor && record.lazy) || lazy || c->open || record.incomplete || (c->module->declaration && (c->self || node(c, node(c, i).parent).kind == KUnionType)) || (c->self && c->graph.types[c->self].incomplete)) {
+  if ((!ctor && (record.lazy || (c->in_function && count > 1 && node(c, i).child_count == 1))) || lazy || c->open || record.incomplete || (c->module->declaration && (c->self || node(c, node(c, i).parent).kind == KUnionType)) || (c->self && c->graph.types[c->self].incomplete)) {
     TypeId *args = alloc_zero(c->graph.arena, count * sizeof *args);
     for (uint32_t k = 0; k < count; k++)
       args[k] = map[k].argument;
@@ -4925,6 +5051,38 @@ static TypeId lower_type(Checker *c, uint32_t i) {
   case KParenthesizedType: return n.child_count == 1 ? annotation(c, child(c, i, 0)) : TYPE_POISON;
   case KObjectKeyword: return TYPE_OBJECT;
   case KTypeQuery: {
+    if (n.child_count > 1 && node(c, child(c, i, 0)).kind == KIdentifier) {
+      const char *name = text(c, child(c, i, 0));
+      Binding *binding = find(c->values, name);
+      if (!binding)
+        binding = find(c->functions, name);
+      Signature *fn = binding ? c->graph.types[binding->type].signature : NULL;
+      if (!fn || !fn->type_params || fn->type_count != n.child_count - 1 || fn->overload || fn->predicate)
+        return TYPE_POISON;
+      TypeMapper *map = alloc_zero(c->graph.arena, fn->type_count * sizeof *map);
+      for (uint32_t k = 0; k < fn->type_count; k++) {
+        TypeId arg = annotation(c, child(c, i, k + 1));
+        if (arg == TYPE_POISON)
+          return TYPE_POISON;
+        map[k] = (TypeMapper){fn->type_params[k], arg, k ? map + k - 1 : NULL};
+      }
+      TypeMapper mapper = map[fn->type_count - 1];
+      for (uint32_t k = 0; k < fn->type_count; k++) {
+        TypeId bound = v2_instantiate(&c->graph, c->graph.types[map[k].parameter].base, mapper);
+        if (bound == TYPE_POISON || !satisfies_constraint(c, map[k].argument, bound, 0))
+          return TYPE_POISON;
+      }
+      TypeId type = v2_instantiate(&c->graph, binding->type, mapper);
+      if (type == TYPE_POISON || !c->graph.types[type].signature)
+        return TYPE_POISON;
+      Signature *inst = NEW(c->graph.arena, Signature);
+      *inst = *c->graph.types[type].signature;
+      inst->generic = false;
+      inst->type_count = inst->parameter = inst->constraint = 0;
+      inst->type_params = NULL;
+      use_binding(c, binding);
+      return v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = inst, .asserted_type = binding->type});
+    }
     if (n.child_count == 1 && node(c, child(c, i, 0)).kind == KQualifiedName) {
       uint32_t q = child(c, i, 0);
       if (node(c, q).child_count != 2 || node(c, child(c, q, 0)).kind != KIdentifier)
@@ -5920,7 +6078,7 @@ other_intersection:
           !find(c->types, "globalThis") && !find(c->values, "globalThis")) {
         const char *type = text(c, child(c, id, 1));
         size_t length = strlen(type);
-        if (length >= 5 && eq(type + length - 5, "Event") && global(c, type, SYM_TYPE))
+        if ((eq(type, "ResponseInit") || (length >= 5 && eq(type + length - 5, "Event"))) && global(c, type, SYM_TYPE))
           return library_record(c, type);
       }
       if (n.child_count == 2 && eq(text(c, child(c, id, 0)), "globalThis") && !find(c->types, "globalThis") &&
@@ -6074,7 +6232,9 @@ other_intersection:
       bool open_intersection = c->self && c->graph.types[c->self].parameter_count && n.child_count == 2 &&
                                node(c, child(c, i, 1)).kind == KIntersectionType;
       if (n.child_count == 2 && eq(ref, "Readonly") &&
-          (c->open || open_intersection || node(c, child(c, i, 1)).kind == KUnknownKeyword || node(c, child(c, i, 1)).kind == KTypeLiteral ||
+          (c->open || open_intersection || (node(c, child(c, i, 1)).kind == KTypeReference &&
+           find(c->types, text(c, child(c, i, 1))) && c->graph.types[find(c->types, text(c, child(c, i, 1)))->type].kind == TYPE_PARAMETER) ||
+           node(c, child(c, i, 1)).kind == KUnknownKeyword || node(c, child(c, i, 1)).kind == KTypeLiteral ||
            node(c, child(c, i, 1)).kind == KTypeQuery ||
            (node(c, child(c, i, 1)).kind == KTypeReference && node(c, child(c, i, 1)).child_count == 3 &&
             eq(text(c, child(c, child(c, i, 1), 0)), "Record")))) {
@@ -6292,7 +6452,7 @@ other_intersection:
       if (n.child_count == 2 && eq(ref, "Partial")) {
         TypeId source = annotation(c, child(c, i, 1));
         V2Type record = c->graph.types[source];
-        if (record.kind == TYPE_RECORD && record.base && record.parameter && !record.properties) {
+        if (record.kind == TYPE_RECORD && record.base && (record.parameter || record.base == TYPE_ANY) && !record.properties && !record.signature && !record.construct && !record.number_index) {
           record.base = pair(c, record.base, TYPE_UNDEFINED);
           return record.base == TYPE_POISON ? TYPE_POISON : v2_type(&c->graph, record);
         }
@@ -6365,7 +6525,7 @@ other_intersection:
         TypeId algorithm = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = p});
         return pair(c, TYPE_STRING, algorithm);
       }
-      if (n.child_count == 1 && (eq(ref, "BodyInit") || eq(ref, "HeadersInit") || eq(ref, "XMLHttpRequestBodyInit")))
+      if (n.child_count == 1 && (eq(ref, "FormDataEntryValue") || eq(ref, "BodyInit") || eq(ref, "HeadersInit") || eq(ref, "XMLHttpRequestBodyInit")))
         return library_declaration(c, ref, true);
       if (n.child_count == 1 && eq(ref, "URLSearchParams"))
         return library_type(c, ref);
@@ -6824,6 +6984,72 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
   if (ref.kind == TYPE_DEFERRED && ref.parameter && c->graph.types[want].application) {
     TypeId expanded = expand_alias(c, got);
     if (expanded != got && expanded != TYPE_POISON && v2_same_application(&c->graph, expanded, want, 0))
+      return got;
+  }
+  V2Type dictionary = c->graph.types[want];
+  if (ref.kind == TYPE_TUPLE && dictionary.kind == TYPE_UNION) {
+    TypeId defined = without(c, want, TYPE_NULL);
+    if (c->graph.types[defined].kind == TYPE_DEFERRED && expand_alias(c, defined) == got)
+      return got;
+  }
+  if (ref.kind == TYPE_DEFERRED && ref.parameter && dictionary.kind == TYPE_UNION) {
+    TypeId defined = without(c, want, TYPE_UNDEFINED);
+    if (defined != TYPE_POISON && expand_alias(c, got) == defined)
+      return got;
+  }
+  if (ref.kind == TYPE_RECORD && dictionary.kind == TYPE_RECORD && dictionary.base && ref.base &&
+      !ref.properties && !dictionary.properties && !dictionary.number_index && !dictionary.signature &&
+      !dictionary.construct && !dictionary.parameter && !dictionary.all_keys && !ref.incomplete && !dictionary.incomplete &&
+      c->graph.types[dictionary.base].kind == TYPE_DEFERRED && c->graph.types[dictionary.base].parameter) {
+    TypeId value = expand_alias(c, dictionary.base);
+    if (value != TYPE_POISON && v2_relate(&c->graph, ref.base, value) == REL_TRUE)
+      return got;
+  }
+  if (ref.kind == TYPE_RECORD && ref.fresh && dictionary.kind == TYPE_RECORD && node(c, at).kind == KNewExpression &&
+      node(c, at).child_count == 3 && node(c, child(c, at, 2)).kind == KObjectLiteralExpression) {
+    uint32_t obj = child(c, at, 2);
+    bool spread = node(c, obj).child_count != 0;
+    for (uint32_t k = 0; spread && k < node(c, obj).child_count; k++)
+      spread = node(c, child(c, obj, k)).kind == KSpreadAssignment;
+    if (spread) {
+      ref.fresh = false;
+      TypeId plain = v2_type(&c->graph, ref);
+      if (plain != TYPE_POISON && v2_relate(&c->graph, plain, want) == REL_TRUE)
+        return got;
+    }
+  }
+  if (ref.kind == TYPE_FUNCTION && dictionary.kind == TYPE_FUNCTION && ref.signature && dictionary.signature &&
+      ref.signature->type_count && dictionary.asserted_type == got)
+    return got;
+  if (ref.kind == TYPE_UNION && dictionary.kind == TYPE_UNION && ref.members[0] == TYPE_UNDEFINED &&
+      dictionary.members[0] == TYPE_UNDEFINED && ref.count == 2 && c->graph.types[ref.members[1]].kind == TYPE_DEFERRED) {
+    /* A closed annotation may already have expanded union aliases inside
+       tuple arguments while an open property still refers to them. */
+    V2Type deferred = c->graph.types[ref.members[1]];
+    TypeId value = ref.members[1];
+    if (deferred.parameter && deferred.aliasCount == 1) {
+      V2Type tuple = c->graph.types[deferred.aliasTypeArguments[0]];
+      if (tuple.kind == TYPE_TUPLE && !tuple.optional_count && !tuple.trailing_rest && tuple.count) {
+        TypeId *items = alloc_zero(c->graph.arena, tuple.count * sizeof *items);
+        bool changed = false;
+        for (uint32_t k = 0; k < tuple.count; k++) {
+          TypeId item = expand_alias(c, tuple.members[k]);
+          items[k] = c->graph.types[item].kind == TYPE_UNION ? item : tuple.members[k];
+          changed |= items[k] != tuple.members[k];
+        }
+        if (changed) {
+          tuple.members = items;
+          TypeId *arg = NEW(c->graph.arena, TypeId);
+          *arg = v2_type(&c->graph, tuple);
+          if (*arg == TYPE_POISON)
+            return TYPE_POISON;
+          deferred.aliasTypeArguments = arg;
+          value = v2_type(&c->graph, deferred);
+        }
+      }
+    }
+    TypeId expanded = expand_alias(c, value);
+    if (expanded != TYPE_POISON && v2_relate(&c->graph, expanded, without(c, want, TYPE_UNDEFINED)) == REL_TRUE)
       return got;
   }
   if (ref.kind == TYPE_ARRAY && c->graph.types[want].kind == TYPE_ARRAY &&
@@ -8122,6 +8348,26 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     TypeId expanded = expand_alias(c, want);
     if (c->graph.types[expanded].kind == TYPE_TUPLE)
       return check_expr(c, i, expanded, at);
+    V2Type choices = c->graph.types[expanded];
+    if (choices.kind == TYPE_UNION) {
+      TypeId selected = TYPE_POISON;
+      for (uint32_t k = 0; k < choices.count; k++) {
+        V2Type item = c->graph.types[choices.members[k]];
+        if (item.kind != TYPE_TUPLE || item.optional_count || item.trailing_rest) {
+          selected = TYPE_POISON;
+          break;
+        }
+        if (item.count == n.child_count) {
+          if (selected != TYPE_POISON) {
+            selected = TYPE_POISON;
+            break;
+          }
+          selected = choices.members[k];
+        }
+      }
+      if (selected != TYPE_POISON)
+        return check_expr(c, i, selected, at);
+    }
   }
   if (n.kind == KArrayLiteralExpression && target.kind == TYPE_DEFERRED && target.trailing_rest &&
       target.aliasCount && n.child_count >= target.aliasCount - 1) {
@@ -8555,6 +8801,19 @@ static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
   if (c->depth >= 128 || want == TYPE_POISON)
     return TYPE_POISON;
   c->depth++;
+  if (node(c, i).kind == KNewExpression && node(c, i).child_count == 1 && node(c, child(c, i, 0)).kind == KIdentifier) {
+    Binding *value = find(c->values, text(c, child(c, i, 0)));
+    V2Type type = c->graph.types[want];
+    V2Type app = type.application ? c->graph.types[type.application] : type;
+    if (value && app.kind == TYPE_APPLICATION && c->graph.types[value->type].kind == TYPE_CLASS) {
+      Signature *ctor = c->graph.types[value->type].signature;
+      if (ctor && ctor->result == app.base && !ctor->abstract && !ctor->required && !ctor->overload) {
+        use_binding(c, value);
+        c->depth--;
+        return want;
+      }
+    }
+  }
   TypeId contextual = without(c, want, TYPE_UNDEFINED);
   TypeId receiver = 0;
   if (node(c, i).kind == KObjectLiteralExpression && !node(c, i).child_count &&
@@ -8895,6 +9154,8 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
     if (!rest && arity == 1 && node(c, child(c, param, 0)).kind == KObjectBindingPattern) {
       uint32_t pattern = child(c, param, 0);
       TypeId input = resolve_context(c, sig->parameters[j]);
+      if (input == TYPE_POISON || c->graph.types[input].kind == TYPE_DEFERRED)
+        input = object_shape(c, sig->parameters[j], 0);
       V2Type entry = c->graph.types[input];
       if (entry.kind == TYPE_RECORD) {
         for (uint32_t k = 0; k < node(c, pattern).child_count; k++) {
@@ -9117,6 +9378,27 @@ static Property *callable_field(Checker *c, TypeId id, const char *name) {
 
 static bool compatible_assertion(Checker *c, TypeId source, TypeId target) {
   V2Type from = c->graph.types[source], to = c->graph.types[target];
+  if (from.kind == TYPE_FUNCTION && from.signature && to.kind == TYPE_RECORD && to.signature &&
+      to.signature->overload && !to.properties && !to.construct && !to.base && !to.number_index) {
+    /* A callable overload set can be asserted to a single matching signature. */
+    for (Signature *sig = to.signature; sig; sig = sig->overload) {
+      Signature *single = NEW(c->graph.arena, Signature);
+      *single = *sig;
+      single->overload = NULL;
+      TypeId candidate = v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = single});
+      if (candidate != TYPE_POISON && v2_relate(&c->graph, candidate, source) == REL_TRUE)
+        return true;
+    }
+  }
+  if (from.kind == TYPE_DEFERRED && from.parameter && to.kind == TYPE_DEFERRED && to.parameter) {
+    V2Type alias = c->graph.types[to.parameter], body = c->graph.types[alias.base];
+    if (body.intersection && alias.parameter && to.aliasCount == 1)
+      for (uint32_t k = 0; k < body.aliasCount; k++) {
+        TypeId part = v2_instantiate(&c->graph, body.aliasTypeArguments[k], (TypeMapper){alias.parameter, to.aliasTypeArguments[0]});
+        if (part != TYPE_POISON && v2_same_application(&c->graph, source, part, 0))
+          return true;
+      }
+  }
   if (to.intersection && to.aliasCount == 2 && from.kind == TYPE_ARRAY &&
       c->graph.types[to.aliasTypeArguments[0]].kind == TYPE_ARRAY && c->graph.types[to.aliasTypeArguments[1]].kind == TYPE_RECORD &&
       v2_relate(&c->graph, source, to.aliasTypeArguments[0]) == REL_TRUE)
@@ -9134,7 +9416,8 @@ static bool compatible_assertion(Checker *c, TypeId source, TypeId target) {
       TypeId part = from.members[k];
       if (part == TYPE_NULL || part == TYPE_UNDEFINED)
         continue;
-      if (v2_relate(&c->graph, target, part) == REL_TRUE || v2_relate(&c->graph, part, target) == REL_TRUE ||
+      if ((to.kind == TYPE_TUPLE && v2_same_application(&c->graph, expand_alias(c, part), target, 0)) ||
+          v2_relate(&c->graph, target, part) == REL_TRUE || v2_relate(&c->graph, part, target) == REL_TRUE ||
           (part == TYPE_OBJECT && to.intersection && to.aliasCount == 2 &&
            c->graph.types[to.aliasTypeArguments[1]].kind == TYPE_RECORD))
         return true;
@@ -12104,6 +12387,14 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context) {
           !target.incomplete && satisfies_constraint(c, c->graph.types[got].construct, target.construct, 0))
         continue;
     }
+    if (sig->parameter && mapper.argument == TYPE_POISON && projection.kind == TYPE_FUNCTION &&
+        projection.signature && projection.signature->result == sig->parameter && !projection.signature->count &&
+        input.kind == TYPE_FUNCTION && input.signature && !input.signature->required && !input.signature->generic &&
+        !input.signature->overload && input.signature->result && !input.signature->this_type &&
+        v2_relate(&c->graph, input.signature->result, c->graph.types[sig->parameter].base) == REL_TRUE) {
+      mapper.argument = input.signature->result;
+      continue;
+    }
     if (check_type(c, arg, got, want, true) == TYPE_POISON) {
       return TYPE_POISON;
     }
@@ -12513,6 +12804,45 @@ static TypeId receiver_method(Checker *, TypeId, TypeId);
 
 static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   uint32_t argc = node(c, i).child_count - 1;
+  if (argc == 1 && builtin(c, target, "queueMicrotask")) {
+    TypeId fn = synth_expr(c, child(c, i, 1));
+    Signature *sig = c->graph.types[fn].signature;
+    return (c->graph.types[fn].kind == TYPE_FUNCTION || c->graph.types[fn].kind == TYPE_RECORD) &&
+        sig && !sig->required && !sig->overload && !sig->this_type ? TYPE_VOID : TYPE_POISON;
+  }
+  if (argc == 1 && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 3 &&
+      node(c, child(c, target, 1)).kind == KQuestionDotToken && eq(text(c, child(c, target, 2)), "split") &&
+      lib_member(c, "String", "split")) {
+    TypeId input = synth_expr(c, child(c, target, 0));
+    TypeId arg = widen(c, synth_expr(c, child(c, i, 1)));
+    if (without(c, without(c, input, TYPE_UNDEFINED), TYPE_NULL) == TYPE_STRING && (arg == TYPE_STRING || arg == TYPE_REGEXP)) {
+      TypeId array = array_of(c, TYPE_STRING);
+      return input == TYPE_STRING ? array : pair(c, array, TYPE_UNDEFINED);
+    }
+  }
+  if (argc == 1 && node(c, target).kind == KPropertyAccessExpression &&
+      (node(c, target).child_count == 2 || node(c, target).child_count == 3) &&
+      eq(text(c, child(c, target, node(c, target).child_count - 1)), "forEach") &&
+      node(c, child(c, i, 1)).kind == KArrowFunction) {
+    TypeId original = synth_expr(c, child(c, target, 0));
+    TypeId receiver = node(c, target).child_count == 3 ? without(c, without(c, original, TYPE_UNDEFINED), TYPE_NULL) : original;
+    V2Type map = c->graph.types[receiver];
+    if (map.kind == TYPE_LIB && (eq(map.literal, "Headers") || eq(map.literal, "FormData")) &&
+        lib_member(c, map.literal, "forEach")) {
+      TypeId value = eq(map.literal, "Headers") ? TYPE_STRING : library_declaration(c, "FormDataEntryValue", true);
+      if (value == TYPE_POISON)
+        return TYPE_POISON;
+      TypeId callback = library_function(c, TYPE_VOID, 3, (TypeId[]){value, TYPE_STRING, receiver});
+      return callback != TYPE_POISON && contextual_arrow(c, child(c, i, 1), c->graph.types[callback].signature) != TYPE_POISON ?
+          TYPE_VOID : TYPE_POISON;
+    }
+    if (map.kind == TYPE_COLLECTION && map.count == 2 && eq(map.literal, "Map") && lib_member(c, "Map", "forEach")) {
+      TypeId args[] = {map.members[1], map.members[0], receiver};
+      TypeId callback = library_function(c, TYPE_VOID, 3, args);
+      return callback != TYPE_POISON && contextual_arrow(c, child(c, i, 1), c->graph.types[callback].signature) != TYPE_POISON ?
+          TYPE_VOID : TYPE_POISON;
+    }
+  }
   if (node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 &&
       builtin(c, child(c, target, 0), "console")) {
     const char *method = text(c, child(c, target, 1));
@@ -13150,8 +13480,14 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if ((((argc == 1 || argc == 2) && node(c, child(c, i, 1)).kind == KArrowFunction) ||
        (argc == 3 && node(c, child(c, i, 1)).kind == KArrayType)) &&
       node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 &&
-      eq(text(c, child(c, target, 1)), "reduce"))
-    return reduce_call(c, i, synth_expr(c, child(c, target, 0)));
+      (eq(text(c, child(c, target, 1)), "reduce") || eq(text(c, child(c, target, 1)), "reduceRight"))) {
+    Report **before = c->tail;
+    TypeId result = reduce_call(c, i, synth_expr(c, child(c, target, 0)));
+    /* Failed overloads require related locations from the library declarations. */
+    if (before != c->tail && eq(text(c, child(c, target, 1)), "reduceRight"))
+      return TYPE_POISON;
+    return result;
+  }
   if (argc > 2 && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 &&
       builtin(c, child(c, target, 0), "Math")) {
     const char *op = text(c, child(c, target, 1));
@@ -13917,7 +14253,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       lib_member(c, "ObjectConstructor", name) && v2_relate(&c->graph, second, keys(c)) == REL_TRUE)
     return pair(c, library_type(c, "PropertyDescriptor"), TYPE_UNDEFINED);
   if (argc == 2 && builtin(c, receiver, "Object") && eq(name, "hasOwn") && lib_member(c, "ObjectConstructor", name) &&
-      (arg == TYPE_ANY || arg == TYPE_OBJECT || c->graph.types[bound(c, arg)].kind == TYPE_RECORD || c->graph.types[arg].kind == TYPE_ARRAY) &&
+      (arg == TYPE_ANY || arg == TYPE_OBJECT || v2_relate(&c->graph, arg, TYPE_OBJECT) == REL_TRUE ||
+       c->graph.types[bound(c, arg)].kind == TYPE_RECORD || c->graph.types[arg].kind == TYPE_ARRAY) &&
       (v2_relate(&c->graph, second, keys(c)) == REL_TRUE ||
        (c->graph.types[second].kind == TYPE_PARAMETER && c->graph.types[second].parameter == arg)))
     return TYPE_BOOLEAN;
@@ -14391,6 +14728,28 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   }
   if (!argc && receiver_predicate(c, c->graph.types[base], name))
     return TYPE_BOOLEAN;
+  if (!argc && (eq(name, "trim") || eq(name, "toLowerCase") || eq(name, "toUpperCase")) &&
+      without(c, base, TYPE_UNDEFINED) == TYPE_STRING && lib_member(c, "String", name)) {
+    uint32_t chain = receiver;
+    while (node(c, chain).kind == KCallExpression && node(c, chain).child_count == 1) {
+      uint32_t fn = child(c, chain, 0);
+      if (node(c, fn).kind != KPropertyAccessExpression || node(c, fn).child_count != 2)
+        break;
+      const char *method = text(c, child(c, fn, 1));
+      if (!eq(method, "trim") && !eq(method, "toLowerCase") && !eq(method, "toUpperCase"))
+        break;
+      chain = child(c, fn, 0);
+    }
+    if (node(c, chain).kind == KElementAccessExpression && node(c, chain).child_count == 2) {
+      uint32_t call = child(c, chain, 0);
+      if (node(c, call).kind == KCallExpression && node(c, call).child_count == 2) {
+        uint32_t fn = child(c, call, 0);
+        if (node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 3 &&
+            node(c, child(c, fn, 1)).kind == KQuestionDotToken && eq(text(c, child(c, fn, 2)), "split"))
+          return base;
+      }
+    }
+  }
   if (c->graph.types[base].kind == TYPE_UNION && v2_relate(&c->graph, base, TYPE_STRING) != REL_TRUE) {
     V2Type u = c->graph.types[base];
     TypeId result = TYPE_NEVER;
@@ -14556,7 +14915,7 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
     if (argc == 1 && eq(name, "includes") && lib_member(c, "Array", name) &&
         v2_relate(&c->graph, arg, array.base) == REL_TRUE)
       return TYPE_BOOLEAN;
-    if (argc == 1 && eq(name, "indexOf") && satisfies_constraint(c, arg, array.base, 0))
+    if ((argc == 1 || (argc == 2 && widen(c, second) == TYPE_NUMBER)) && eq(name, "indexOf") && satisfies_constraint(c, arg, array.base, 0))
       return TYPE_NUMBER;
     if (!argc && eq(name, "reverse") && !array.readonly)
       return base;
@@ -15464,6 +15823,14 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
       return TYPE_POISON;
     bool rest = node(c, child(c, param, 0)).kind == KDotDotDotToken;
     uint32_t key = child(c, param, rest);
+    if (!rest && node(c, key).kind == KObjectBindingPattern && p.child_count == 2 &&
+        node(c, child(c, param, 1)).kind == KTypeLiteral) {
+      TypeId type = annotation(&local, child(c, param, 1));
+      if (type == TYPE_POISON || sig->required++ != sig->count || (!header && !bind_object(&local, key, type, true)))
+        return TYPE_POISON;
+      sig->parameters[sig->count++] = type;
+      continue;
+    }
     if (!rest && node(c, key).kind == KObjectBindingPattern && p.child_count == 3 &&
         node(c, child(c, param, 2)).kind == KObjectLiteralExpression) {
       TypeId type = annotation(&local, child(c, param, 1));
@@ -16194,6 +16561,8 @@ static bool mutable_number(Checker *c, uint32_t i) {
   if (node(c, i).kind != KIdentifier)
     return false;
   Binding *b = find(c->values, text(c, i));
+  if (!b && c->in_function && !find(c->functions, text(c, i)))
+    b = find(c->module_literals, text(c, i));
   use_binding(c, b);
   return b && b->writable && b->type == TYPE_NUMBER;
 }
@@ -16259,12 +16628,108 @@ static TypeId indexed_intersection(Checker *c, TypeId base) {
   return TYPE_POISON;
 }
 
+/* Resolve a closed dictionary value without unfolding recursive record
+   members. Unknown tests must leave the mapped type unresolved. */
+static TypeId dictionary_entry(Checker *c, TypeId id, TypeId param, TypeId input, unsigned depth) {
+  if (depth >= 16 || !id || id == TYPE_POISON)
+    return TYPE_POISON;
+  V2Type t = c->graph.types[id];
+  if (t.kind == TYPE_UNION) {
+    TypeId result = TYPE_NEVER;
+    for (uint32_t k = 0; k < t.count; k++) {
+      TypeId arm = dictionary_entry(c, t.members[k], param, input, depth + 1);
+      if (arm == TYPE_POISON)
+        return TYPE_POISON;
+      result = pair(c, result, arm);
+    }
+    return result;
+  }
+  if (t.kind == TYPE_DEFERRED && t.parameter && t.aliasCount == 1) {
+    V2Type alias = c->graph.types[t.parameter];
+    TypeId arg = t.aliasTypeArguments[0] == param ? input : t.aliasTypeArguments[0];
+    if (alias.kind == TYPE_ALIAS && alias.parameter && c->graph.types[arg].kind == TYPE_RECORD)
+      return dictionary_entry(c, alias.base, alias.parameter, arg, depth + 1);
+  }
+  if (t.conditional && t.aliasCount == 4 && t.aliasTypeArguments[0] == param) {
+    Relation r = v2_relate(&c->graph, input, t.aliasTypeArguments[1]);
+    if (r == REL_MAYBE)
+      return TYPE_POISON;
+    return dictionary_entry(c, t.aliasTypeArguments[r == REL_TRUE ? 2 : 3], param, input, depth + 1);
+  }
+  if (t.kind == TYPE_DEFERRED)
+    return TYPE_POISON;
+  return v2_instantiate(&c->graph, id, (TypeMapper){param, input});
+}
+
+static TypeId mapped_dictionary_entry(Checker *c, V2Type ref) {
+  if (ref.kind != TYPE_DEFERRED || !ref.parameter || ref.aliasCount != 1)
+    return TYPE_POISON;
+  V2Type alias = c->graph.types[ref.parameter], body = c->graph.types[alias.base];
+  V2Type input = c->graph.types[ref.aliasTypeArguments[0]];
+  if (!body.intersection || body.aliasCount != 2 || input.kind != TYPE_RECORD || !input.base ||
+      input.properties || input.parameter || input.number_index || input.incomplete)
+    return TYPE_POISON;
+  V2Type map = c->graph.types[body.aliasTypeArguments[0]], empty = c->graph.types[body.aliasTypeArguments[1]];
+  if (map.kind != TYPE_DEFERRED || map.base != TYPE_OBJECT || map.aliasCount != 2 || map.optional_map ||
+      map.readonly_output || empty.kind != TYPE_RECORD || empty.properties || empty.base || empty.signature ||
+      empty.number_index || empty.construct || empty.incomplete)
+    return TYPE_POISON;
+  TypeId key = map.aliasTypeArguments[0], result = map.aliasTypeArguments[1];
+  V2Type domain = c->graph.types[c->graph.types[key].base];
+  if (!domain.literal || !eq(domain.literal, "keyof") || domain.aliasCount != 1 ||
+      domain.aliasTypeArguments[0] != alias.parameter || !c->graph.types[result].conditional)
+    return TYPE_POISON;
+  TypeId value = dictionary_entry(c, input.base, 0, 0, 0);
+  if (value == TYPE_POISON)
+    return TYPE_POISON;
+  for (unsigned depth = 0; depth < 16; depth++) {
+    V2Type rule = c->graph.types[result];
+    if (!rule.conditional)
+      return v2_instantiate(&c->graph, result, (TypeMapper){alias.parameter, ref.aliasTypeArguments[0]});
+    V2Type index = c->graph.types[rule.aliasTypeArguments[1]];
+    if (index.kind != TYPE_INDEXED || index.base != alias.parameter || index.parameter != key)
+      return TYPE_POISON;
+    Relation r = v2_relate(&c->graph, rule.aliasTypeArguments[0], value);
+    if (r == REL_MAYBE) {
+      /* A plain dictionary supplies neither array length nor File members. */
+      V2Type required = c->graph.types[rule.aliasTypeArguments[0]], allowed = c->graph.types[value];
+      bool scalar = allowed.kind == TYPE_UNION;
+      for (uint32_t k = 0; scalar && k < allowed.count; k++) {
+        V2Type part = c->graph.types[allowed.members[k]];
+        scalar = part.kind == TYPE_STRING || part.kind == TYPE_ARRAY || (part.kind == TYPE_LIB && eq(part.literal, "File"));
+      }
+      for (uint32_t k = 0; scalar && required.kind == TYPE_UNION && k < required.count; k++) {
+        V2Type part = c->graph.types[required.members[k]];
+        if (part.kind == TYPE_RECORD && !part.incomplete && part.base && !part.properties && !part.heritage &&
+            !part.signature && !part.construct && !part.number_index && !part.array_interface)
+          r = REL_FALSE;
+      }
+    }
+    if (r == REL_MAYBE)
+      return TYPE_POISON;
+    result = rule.aliasTypeArguments[r == REL_TRUE ? 2 : 3];
+  }
+  return TYPE_POISON;
+}
+
 static TypeId element(Checker *c, uint32_t i) {
   uint32_t count = node(c, i).child_count;
   if (count != 2 && (count != 3 || node(c, child(c, i, 1)).kind != KQuestionDotToken))
     return TYPE_POISON;
   TypeId base = expand_alias(c, synth_expr(c, child(c, i, 0)));
   uint32_t index = child(c, i, count - 1);
+  if (count == 2 && node(c, child(c, i, 0)).kind == KCallExpression && node(c, index).kind == KNumericLiteral) {
+    uint32_t callee = child(c, child(c, i, 0), 0);
+    V2Type present = c->graph.types[without(c, base, TYPE_UNDEFINED)];
+    if (node(c, callee).kind == KPropertyAccessExpression && node(c, callee).child_count == 3 &&
+        node(c, child(c, callee, 1)).kind == KQuestionDotToken && present.kind == TYPE_ARRAY)
+      return pair(c, present.base, TYPE_UNDEFINED);
+  }
+  if (count == 2 && c->graph.types[base].kind == TYPE_DEFERRED) {
+    TypeId entry = mapped_dictionary_entry(c, c->graph.types[base]);
+    if (entry != TYPE_POISON && widen(c, synth_expr(c, index)) == TYPE_STRING)
+      return entry;
+  }
   V2Type conditional = c->graph.types[base];
   if (conditional.intersection && conditional.aliasCount == 2 && count == 2 &&
       c->graph.types[conditional.aliasTypeArguments[0]].kind == TYPE_ARRAY &&
@@ -16473,6 +16938,30 @@ static TypeId element(Checker *c, uint32_t i) {
       result = pair(c, result, tuple.members[position]);
     }
     return result;
+  }
+  if (c->graph.types[base].kind == TYPE_UNION && widen(c, raw_key) == TYPE_NUMBER) {
+    V2Type choices = c->graph.types[base];
+    TypeId values = TYPE_NEVER;
+    for (uint32_t k = 0; k < choices.count; k++) {
+      V2Type arm = c->graph.types[choices.members[k]];
+      if (arm.kind == TYPE_ARRAY)
+        values = pair(c, values, arm.base);
+      else if (arm.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
+               strspn(text(c, index), "0123456789") == strlen(text(c, index)) &&
+               strtoul(text(c, index), NULL, 10) >= arm.count && !arm.trailing_rest)
+        values = pair(c, values, TYPE_UNDEFINED);
+      else if (arm.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
+               strspn(text(c, index), "0123456789") == strlen(text(c, index)) &&
+               strtoul(text(c, index), NULL, 10) < arm.count && !arm.optional_count)
+        values = pair(c, values, arm.members[strtoul(text(c, index), NULL, 10)]);
+      else {
+        values = TYPE_POISON;
+        break;
+      }
+    }
+    if (values != TYPE_POISON && values != TYPE_NEVER && values != TYPE_UNDEFINED &&
+        (count == 2 || without(c, base, TYPE_UNDEFINED) == base))
+      return values;
   }
   if (count == 3 && base != TYPE_ANY && c->graph.types[raw_key].kind != TYPE_UNIQUE)
     return TYPE_POISON;
@@ -16819,6 +17308,17 @@ static TypeId element(Checker *c, uint32_t i) {
 
 static void remember_receiver(Checker *, uint32_t, uint32_t, TypeId);
 
+static bool constructor_write(Checker *c, uint32_t i) {
+  for (uint32_t parent = node(c, i).parent; parent != V2_NONE; parent = node(c, parent).parent) {
+    switch (node(c, parent).kind) {
+    case KConstructor: return true;
+    case KExpressionStatement: case KBlock: case KIfStatement: continue;
+    default: return false;
+    }
+  }
+  return false;
+}
+
 static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, bool plus) {
   TypeId target = TYPE_POISON;
   if (plus && node(c, left).kind == KParenthesizedExpression && node(c, left).child_count == 1) {
@@ -16834,6 +17334,8 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     }
   } else if (node(c, left).kind == KIdentifier) {
     Binding *b = find(c->values, text(c, left));
+    if (!b && c->in_function && !find(c->functions, text(c, left)))
+      b = find(c->module_literals, text(c, left));
     if (b && b->writable && !plus && b->type == TYPE_UNDEFINED && !b->assignment_type && b->declaration &&
         node(c, right).kind == KCallExpression) {
       uint32_t decl = node(c, b->declaration - 1).parent;
@@ -16849,6 +17351,10 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     }
     if (b && b->writable) {
       target = b->assignment_type ? b->assignment_type : b->type;
+      if (plus && c->graph.types[target].kind == TYPE_UNION && v2_relate(&c->graph, target, TYPE_NUMBER) == REL_TRUE &&
+          b->declaration && node(c, node(c, b->declaration - 1).parent).kind == KVariableDeclaration &&
+          node(c, node(c, b->declaration - 1).parent).child_count == 2)
+        target = TYPE_NUMBER;
       if (plus && b->type == TYPE_STRING && v2_relate(&c->graph, TYPE_STRING, target) == REL_TRUE)
         target = TYPE_STRING;
     }
@@ -16858,6 +17364,13 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
   } else if (node(c, left).kind == KElementAccessExpression) {
     TypeId object = synth_expr(c, child(c, left, 0));
     V2Type index = c->graph.types[expand_alias(c, object)];
+    if (!plus && index.kind == TYPE_UNION && index.count == 2 && node(c, left).child_count == 2 &&
+        widen(c, synth_expr(c, child(c, left, 1))) == TYPE_STRING) {
+      V2Type a = c->graph.types[index.members[0]], b = c->graph.types[index.members[1]];
+      if (a.kind == TYPE_RECORD && b.kind == TYPE_RECORD && a.fresh && b.fresh && !a.readonly && !b.readonly &&
+          !a.properties && !b.properties && !a.number_index && !b.number_index && (!a.base || !b.base) && (a.base || b.base))
+        return check_expr(c, right, a.base ? a.base : b.base, left);
+    }
     if (!plus && index.kind == TYPE_RECORD && index.base && index.readonly && suppressed_line(c, left) &&
         node(c, left).child_count == 2 && widen(c, synth_expr(c, child(c, left, 1))) == TYPE_STRING &&
         synth_expr(c, right) != TYPE_POISON)
@@ -16881,7 +17394,8 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     }
   } else if (node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2) {
     TypeId base = synth_expr(c, child(c, left, 0));
-    if (c->graph.types[base].kind == TYPE_PARAMETER && c->graph.types[bound(c, base)].kind == TYPE_RECORD)
+    if (c->graph.types[base].kind == TYPE_PARAMETER && (c->graph.types[bound(c, base)].kind == TYPE_RECORD ||
+        c->graph.types[bound(c, base)].kind == TYPE_APPLICATION))
       base = bound(c, base);
     if (c->graph.types[base].kind == TYPE_DEFERRED && c->graph.types[base].parameter) {
       TypeId shape = expand_alias(c, base);
@@ -16905,7 +17419,8 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     }
     if (c->graph.types[base].kind == TYPE_DEFERRED && c->graph.types[base].parameter) {
       TypeId shape = object_shape(c, base, 0);
-      if (c->graph.types[shape].kind == TYPE_RECORD && c->graph.types[shape].base == TYPE_UNKNOWN)
+      if (c->graph.types[shape].kind == TYPE_RECORD && (c->graph.types[shape].base == TYPE_UNKNOWN ||
+          (!c->graph.types[shape].base && c->graph.types[shape].properties)))
         base = shape;
     }
     V2Type intersection = c->graph.types[base];
@@ -16958,10 +17473,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     else if (c->graph.types[base].kind == TYPE_RECORD || c->graph.types[base].kind == TYPE_APPLICATION) {
       Property *p = instance_member(c, base, name);
       if (p && p->readonly && !(base == c->self && node(c, child(c, left, 0)).kind == KThisKeyword &&
-          node(c, i).parent != V2_NONE && node(c, node(c, i).parent).parent != V2_NONE &&
-          node(c, node(c, node(c, i).parent).parent).kind == KBlock &&
-          node(c, node(c, node(c, i).parent).parent).parent != V2_NONE &&
-          node(c, node(c, node(c, node(c, i).parent).parent).parent).kind == KConstructor)) {
+          constructor_write(c, i))) {
         if (synth_expr(c, right) == TYPE_POISON)
           return TYPE_POISON;
         return diagnostic(c, child(c, left, 1), 2540, format(c->graph.arena,
@@ -17149,6 +17661,8 @@ static bool narrow_conjunction(Checker *c, uint32_t i, unsigned depth) {
       c->values->non_nullish = true;
       return true;
     }
+    if (b && b->condition && node(c, b->condition - 1).kind == KCallExpression)
+      return narrow_conjunction(c, b->condition - 1, depth + 1);
     if (b && b->condition && node(c, b->condition - 1).kind == KBinaryExpression) {
       if (!narrow_conjunction(c, b->condition - 1, depth + 1))
         return false;
@@ -17478,6 +17992,24 @@ static TypeId synth(Checker *c, uint32_t i) {
     if (!b && c->in_function)
       b = find(c->module_literals, name);
     use_binding(c, b);
+    if (!b && c->in_function) {
+      /* Only a closure can read the annotated binding during its own initializer. */
+      for (uint32_t outer = node(c, i).parent; outer != V2_NONE; outer = node(c, outer).parent) {
+        if (node(c, outer).kind != KArrowFunction)
+          continue;
+        uint32_t prop = node(c, outer).parent;
+        if (prop == V2_NONE || node(c, prop).kind != KPropertyAssignment)
+          break;
+        uint32_t obj = node(c, prop).parent;
+        if (obj == V2_NONE || node(c, obj).kind != KObjectLiteralExpression)
+          break;
+        uint32_t decl = node(c, obj).parent;
+        if (decl != V2_NONE && node(c, decl).kind == KVariableDeclaration && node(c, decl).child_count == 3 &&
+            eq(text(c, child(c, decl, 0)), name))
+          return annotation(c, child(c, decl, 1));
+        break;
+      }
+    }
     if (!b && (eq(name, "decodeURI") || eq(name, "decodeURIComponent") || eq(name, "encodeURIComponent")) &&
         global(c, name, SYM_VALUE))
       return library_function(c, TYPE_STRING, 1, (TypeId[]){TYPE_STRING});
@@ -17511,7 +18043,8 @@ static TypeId synth(Checker *c, uint32_t i) {
     if (!b && (eq(name, "window") || eq(name, "self")) && global(c, name, SYM_VALUE))
       return v2_type(&c->graph, (V2Type){.kind = TYPE_LIB, .literal = "Window & typeof globalThis", .base = global_this_type(c)});
     if (!b && eq(name, "fetch") && global(c, name, SYM_VALUE)) {
-      TypeId args[] = {TYPE_STRING, TYPE_OBJECT};
+      TypeId input = pair(c, TYPE_STRING, pair(c, library_type(c, "Request"), library_type(c, "URL")));
+      TypeId args[] = {input, TYPE_OBJECT};
       TypeId fn = library_function(c, promise(c, library_type(c, "Response")), 2, args);
       if (fn != TYPE_POISON)
         c->graph.types[fn].signature->required = 1;
@@ -17681,6 +18214,10 @@ static TypeId synth(Checker *c, uint32_t i) {
     }
     if ((n.child_count == 2 || n.child_count == 3) && builtin(c, target, "setTimeout"))
       return builtin_call(c, i, target);
+    if (n.child_count == 2 && builtin(c, target, "Error")) {
+      TypeId message = synth_expr(c, child(c, i, 1));
+      return v2_relate(&c->graph, message, TYPE_STRING) == REL_TRUE ? TYPE_EXCEPTION : TYPE_POISON;
+    }
     if (n.child_count == 2 && builtin(c, target, "structuredClone"))
       return synth_expr(c, child(c, i, 1));
     if (n.child_count == 3 && builtin(c, target, "parseInt")) {
@@ -17732,7 +18269,10 @@ static TypeId synth(Checker *c, uint32_t i) {
       return synth_expr(c, child(c, i, 1)) != TYPE_POISON ? TYPE_ANY : TYPE_POISON;
     if (n.child_count == 2 && builtin(c, target, "Boolean"))
       return synth_expr(c, child(c, i, 1)) != TYPE_POISON ? TYPE_BOOLEAN : TYPE_POISON;
-    if (node(c, target).kind == KPropertyAccessExpression || builtin(c, target, "parseFloat") ||
+    if (node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 &&
+        node(c, child(c, target, 1)).kind == KPrivateIdentifier && node(c, child(c, target, 0)).kind == KThisKeyword)
+      return call(c, i);
+    if (node(c, target).kind == KPropertyAccessExpression || builtin(c, target, "queueMicrotask") || builtin(c, target, "parseFloat") ||
         builtin(c, target, "BigInt") || builtin(c, target, "Array") ||
         builtin(c, target, "String") || builtin(c, target, "Number") || builtin(c, target, "encodeURIComponent") ||
         builtin(c, target, "decodeURIComponent") || builtin(c, target, "btoa") || builtin(c, target, "atob"))
@@ -17797,6 +18337,23 @@ static TypeId synth(Checker *c, uint32_t i) {
       if (builtin(c, child(c, i, 0), name)) {
         if (eq(name, "String") && n.child_count == 2 && synth_expr(c, child(c, i, 1)) != TYPE_POISON)
           return library_type(c, "String");
+        if (eq(name, "Request") && n.child_count == 3 && node(c, child(c, i, 2)).kind == KObjectLiteralExpression) {
+          TypeId input = pair(c, TYPE_STRING, pair(c, library_type(c, "URL"), library_type(c, "Request")));
+          TypeId init = library_record(c, "RequestInit");
+          if (input == TYPE_POISON || init == TYPE_POISON || check_expr(c, child(c, i, 1), input, i) == TYPE_POISON ||
+              check_expr(c, child(c, i, 2), init, i) == TYPE_POISON)
+            return TYPE_POISON;
+          return library_type(c, name);
+        }
+        if (eq(name, "Response") && n.child_count == 3 && node(c, child(c, i, 2)).kind == KIdentifier) {
+          TypeId init = library_record(c, "ResponseInit");
+          TypeId body = library_declaration(c, "BodyInit", true);
+          if (init == TYPE_POISON || body == TYPE_POISON ||
+              check_expr(c, child(c, i, 1), pair(c, body, pair(c, TYPE_NULL, TYPE_UNDEFINED)), i) == TYPE_POISON ||
+              check_expr(c, child(c, i, 2), pair(c, init, TYPE_UNDEFINED), i) == TYPE_POISON)
+            return TYPE_POISON;
+          return library_type(c, name);
+        }
         if (eq(name, "Response") && n.child_count == 3 && node(c, child(c, i, 2)).kind == KObjectLiteralExpression) {
           TypeId body = synth_expr(c, child(c, i, 1));
           if (widen(c, body) != TYPE_STRING && body != TYPE_NULL && body != library_type(c, "ArrayBuffer") &&
@@ -17819,7 +18376,7 @@ static TypeId synth(Checker *c, uint32_t i) {
               }
               continue;
             }
-            TypeId type = eq(key, "status") ? TYPE_NUMBER : eq(key, "headers") ? library_type(c, "Headers") : TYPE_POISON;
+            TypeId type = eq(key, "status") ? TYPE_NUMBER : eq(key, "statusText") ? TYPE_STRING : eq(key, "headers") ? library_type(c, "Headers") : TYPE_POISON;
             if (type == TYPE_POISON || check_expr(c, child(c, prop, 1), type, prop) == TYPE_POISON)
               return TYPE_POISON;
           }
@@ -18484,6 +19041,16 @@ static TypeId synth(Checker *c, uint32_t i) {
       if (sig && !sig->generic && !sig->overload && !sig->rest && !sig->this_type)
         return contextual_arrow(c, child(c, operand, 0), sig) == TYPE_POISON ? TYPE_POISON : asserted;
     }
+    if (n.kind == KAsExpression && node(c, operand).kind == KArrayLiteralExpression &&
+        node(c, child(c, i, 1)).kind == KTypeReference && node(c, child(c, i, 1)).child_count > 1) {
+      TypeId asserted = annotation(c, child(c, i, 1));
+      TypeId target = expand_alias(c, asserted);
+      if (c->graph.types[target].kind == TYPE_TUPLE && c->graph.types[target].count == node(c, operand).child_count) {
+        Report **before = c->tail;
+        TypeId checked = check_expr(c, operand, target, operand);
+        return checked == TYPE_POISON || before != c->tail ? TYPE_POISON : asserted;
+      }
+    }
     if (n.kind == KAsExpression && builtin(c, operand, "URL") && global(c, "URL", SYM_TYPE)) {
       uint32_t target = child(c, i, 1);
       if (node(c, target).kind == KIntersectionType && node(c, target).child_count == 2) {
@@ -19011,6 +19578,35 @@ static TypeId synth(Checker *c, uint32_t i) {
       if (c->graph.types[present].kind == TYPE_LIB && c->graph.types[present].base)
         return pair(c, present, synth_expr(c, right));
     }
+    if (op == KBarBarEqualsToken && node(c, left).kind == KElementAccessExpression &&
+        node(c, left).child_count == 2) {
+      TypeId receiver = synth_expr(c, child(c, left, 0));
+      V2Type container = c->graph.types[receiver];
+      if (container.kind == TYPE_RECORD && !container.readonly && container.base == a && a == c->self &&
+          node(c, right).kind == KNewExpression && node(c, right).child_count == 1 &&
+          node(c, child(c, right, 0)).kind == KIdentifier) {
+        Binding *binding = find(c->values, text(c, child(c, right, 0)));
+        Signature *ctor = binding ? c->graph.types[binding->type].signature : NULL;
+        if (ctor && c->graph.types[binding->type].kind == TYPE_CLASS && ctor->result == a &&
+            !ctor->abstract && !ctor->overload && !ctor->required) {
+          use_binding(c, binding);
+          flow(c, FLOW_ASSIGN, i, NULL);
+          return a;
+        }
+      }
+      if (!container.readonly && container.kind == TYPE_ARRAY && c->graph.types[a].kind == TYPE_ARRAY &&
+          node(c, right).kind == KArrayLiteralExpression && check_expr(c, right, a, right) != TYPE_POISON) {
+        flow(c, FLOW_ASSIGN, i, NULL);
+        return a;
+      }
+      if (!container.readonly && container.kind == TYPE_TUPLE && c->graph.types[a].kind == TYPE_UNION) {
+        TypeId present = without(c, a, TYPE_UNDEFINED);
+        if (present != a && check_expr(c, right, present, right) != TYPE_POISON) {
+          flow(c, FLOW_ASSIGN, i, NULL);
+          return present;
+        }
+      }
+    }
     if (op == KBarBarEqualsToken && node(c, left).kind == KIdentifier && c->graph.types[a].kind == TYPE_UNION) {
       TypeId present = without(c, a, TYPE_UNDEFINED);
       if (present != a && (present == TYPE_NUMBER || c->graph.types[present].kind == TYPE_PROMISE || c->graph.types[present].kind == TYPE_ARRAY)) {
@@ -19035,7 +19631,9 @@ static TypeId synth(Checker *c, uint32_t i) {
       flow(c, FLOW_ASSIGN, i, NULL);
       return a;
     }
-    if (op == KQuestionQuestionEqualsToken) {
+    if (op == KQuestionQuestionEqualsToken ||
+        (op == KBarBarEqualsToken && node(c, left).kind == KPropertyAccessExpression &&
+         c->graph.types[without(c, a, TYPE_UNDEFINED)].kind == TYPE_LIB)) {
       TypeId assigned = assignment(c, i, left, right, false);
       if (assigned == TYPE_POISON)
         return TYPE_POISON;
@@ -19075,7 +19673,7 @@ static TypeId synth(Checker *c, uint32_t i) {
          c->graph.types[a].kind == TYPE_PARAMETER || c->graph.types[a].kind == TYPE_COLLECTION))
       return TYPE_BOOLEAN;
     if (op == KInstanceOfKeyword && (builtin(c, right, "String") || builtin(c, right, "Promise") || builtin(c, right, "WeakMap") ||
-        builtin(c, right, "WeakSet") || builtin(c, right, "DataView") || builtin(c, right, "File") || builtin(c, right, "ArrayBuffer") || builtin(c, right, "SharedArrayBuffer") || builtin(c, right, "Blob")) &&
+        builtin(c, right, "WeakSet") || builtin(c, right, "DataView") || builtin(c, right, "File") || builtin(c, right, "Request") || builtin(c, right, "ArrayBuffer") || builtin(c, right, "SharedArrayBuffer") || builtin(c, right, "Blob")) &&
         ((builtin(c, right, "Promise") && (c->graph.types[a].kind == TYPE_RECORD || c->graph.types[a].kind == TYPE_APPLICATION || c->graph.types[a].kind == TYPE_PROMISE)) || a == TYPE_ANY || a == TYPE_UNKNOWN || c->graph.types[a].kind == TYPE_PARAMETER || c->graph.types[a].kind == TYPE_UNION || c->graph.types[a].kind == TYPE_LIB))
       return TYPE_BOOLEAN;
     Binding *saved = c->values;
@@ -19117,6 +19715,8 @@ static TypeId synth(Checker *c, uint32_t i) {
       return TYPE_BOOLEAN;
     }
     if (op == KQuestionQuestionToken) {
+      if (a == TYPE_STRING || a == TYPE_NUMBER || a == TYPE_BOOLEAN || a == TYPE_BIGINT)
+        return a;
       TypeId present = without(c, without(c, a, TYPE_UNDEFINED), TYPE_NULL);
       if (c->graph.types[present].signature && c->graph.types[present].signature == c->graph.types[b].signature)
         return present;
@@ -19388,7 +19988,7 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     return present != TYPE_POISON;
   }
   if (node(c, subject).kind == KElementAccessExpression && node(c, subject).child_count == 2 &&
-      node(c, child(c, subject, 0)).kind == KIdentifier && node(c, child(c, subject, 1)).kind == KNumericLiteral) {
+      reference(c, child(c, subject, 0)) && node(c, child(c, subject, 1)).kind == KNumericLiteral) {
     TypeId original = synth_expr(c, subject);
     TypeId present = without(c, without(c, original, TYPE_UNDEFINED), TYPE_NULL);
     *name = text(c, subject);
@@ -19685,6 +20285,8 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     if (original == TYPE_POISON)
       return false;
     TypeId narrowed = without(c, without(c, original, TYPE_UNDEFINED), TYPE_NULL);
+    if (c->graph.types[original].kind == TYPE_UNION)
+      narrowed = without(c, narrowed, TYPE_VOID);
     V2Type variants = c->graph.types[narrowed];
     if (variants.kind == TYPE_UNION && variants.count == 2) {
       for (uint32_t k = 0; k < 2; k++) {
@@ -19883,10 +20485,10 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
       }
     }
   }
-  if (op == KInstanceOfKeyword && reference(c, lhs) && builtin(c, rhs, "Headers")) {
+  if (op == KInstanceOfKeyword && reference(c, lhs) && (builtin(c, rhs, "Headers") || builtin(c, rhs, "Request"))) {
     TypeId source = synth_expr(c, lhs);
     *name = text(c, lhs);
-    *yes = library_type(c, "Headers");
+    *yes = library_type(c, text(c, rhs));
     *no = without(c, source, *yes);
     return *yes != TYPE_POISON && *no != TYPE_POISON;
   }
@@ -20849,6 +21451,9 @@ static bool bind_object(Checker *c, uint32_t pattern, TypeId source, bool writab
     if (node(c, part).kind != KBindingElement || !count || count > 2)
       return decline(c, part, "unsupported object binding");
     uint32_t key = child(c, part, 0), id = child(c, part, count - 1);
+    bool default_literal = count == 2 && (node(c, id).kind == KFalseKeyword || node(c, id).kind == KTrueKeyword);
+    if (default_literal)
+      id = key;
     if (node(c, id).kind != KIdentifier)
       return decline(c, id, "unsupported nested target");
     TypeId type;
@@ -20857,7 +21462,7 @@ static bool bind_object(Checker *c, uint32_t pattern, TypeId source, bool writab
     } else {
       if (node(c, key).kind != KIdentifier && !(count == 2 && node(c, key).kind == KStringLiteral))
         return false;
-      if (count == 2) {
+      if (count == 2 && !default_literal) {
         V2LexerState l = {.s = c->source, .size = node(c, part).end, .end = node(c, key).end};
         v2_next(&l);
         if (l.kind != KColonToken)
@@ -20867,6 +21472,11 @@ static bool bind_object(Checker *c, uint32_t pattern, TypeId source, bool writab
       if (!field)
         return false;
       type = source == TYPE_ANY ? TYPE_ANY : project_property(c, source, field, 0);
+      if (default_literal) {
+        type = without(c, type, TYPE_UNDEFINED);
+        if (type != TYPE_BOOLEAN)
+          return false;
+      }
       excluded = pair(c, excluded, string_type(c, TYPE_LITERAL, field));
     }
     if (type == TYPE_POISON)
@@ -20950,6 +21560,27 @@ static bool destructure(Checker *c, uint32_t pattern, uint32_t init) {
   TypeId type = fallback ? without(c, without(c, synth_expr(c, child(c, init, 0)), TYPE_UNDEFINED), TYPE_NULL) :
       synth_expr(c, init);
   V2Type source = c->graph.types[type];
+  if (source.kind == TYPE_UNION && source.count == 2 && node(c, init).kind == KConditionalExpression) {
+    /* A fresh literal arm can only contribute optional fields already
+       present on the other arm when collapsing a destructuring source. */
+    for (uint32_t j = 0; j < 2; j++) {
+      V2Type literal = c->graph.types[source.members[j]], other = c->graph.types[source.members[1 - j]];
+      if (literal.kind != TYPE_RECORD || !literal.fresh || literal.base || other.kind != TYPE_RECORD || other.base)
+        continue;
+      bool subset = true;
+      for (Property *p = other.properties; p; p = p->next)
+        subset &= p->optional && !p->owner;
+      for (Property *p = literal.properties; p; p = p->next) {
+        Property *q = member(other, p->name);
+        subset &= q && v2_relate(&c->graph, p->type, q->type) == REL_TRUE;
+      }
+      if (subset) {
+        type = source.members[1 - j];
+        source = other;
+        break;
+      }
+    }
+  }
   if ((source.kind == TYPE_RECORD || type == TYPE_ANY) && !fallback && node(c, pattern).child_count) {
     uint32_t last = child(c, pattern, node(c, pattern).child_count - 1);
     if (node(c, last).child_count == 2 && node(c, child(c, last, 0)).kind == KDotDotDotToken)
@@ -22685,7 +23316,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
         ctor->parameters[0] = rest;
         continue;
       }
-      if (parameter && (check_body || (field.child_count > 2 && node(c, child(c, m, 0)).kind == KParameter) ||
+      if (parameter && (check_body || field.child_count == 1 || (field.child_count > 2 && node(c, child(c, m, 0)).kind == KParameter) ||
           (field.child_count == 2 &&
           node(c, child(c, m, 0)).kind == KParameter && node(c, child(c, m, 0)).child_count == 3 &&
           node(c, child(c, child(c, m, 0), 2)).kind == KObjectLiteralExpression))) {
@@ -23647,6 +24278,17 @@ static bool declarations(Checker *c, bool forward) {
     }
     if (n.kind == KVariableStatement && n.child_count == j + 1) {
       uint32_t list = child(c, i, j);
+      if (node(c, list).kind == KVariableDeclarationList && (node(c, list).flags & 1) && node(c, list).child_count == 1) {
+        uint32_t d = child(c, list, 0);
+        if (node(c, d).child_count == 2 && node(c, child(c, d, 0)).kind == KIdentifier &&
+            (node(c, child(c, d, 1)).kind == KTrueKeyword || node(c, child(c, d, 1)).kind == KFalseKeyword ||
+             node(c, child(c, d, 1)).kind == KNumericLiteral)) {
+          uint32_t id = child(c, d, 0);
+          TypeId primitive = node(c, child(c, d, 1)).kind == KNumericLiteral ? TYPE_NUMBER : TYPE_BOOLEAN;
+          push(c, &c->module_literals, text(c, id), primitive, true);
+          c->module_literals->declaration = id + 1;
+        }
+      }
       if (node(c, list).kind == KVariableDeclarationList && (node(c, list).flags & 2) && node(c, list).child_count == 1) {
         uint32_t d = child(c, list, 0);
         if (node(c, d).child_count == 2 && node(c, child(c, d, 0)).kind == KIdentifier) {
@@ -24060,7 +24702,9 @@ static bool declare_values(Checker *c) {
         return decline(c, expr, "unsupported exported function assertion");
       c->checked[d] = true;
     }
-    if (!exported && (node(c, expr).kind != KArrowFunction || node(c, expr).child_count < 4 ||
+    bool never_arrow = node(c, expr).kind == KArrowFunction && node(c, expr).child_count == 3 &&
+        node(c, child(c, expr, 0)).kind == KNeverKeyword;
+    if (!exported && !never_arrow && (node(c, expr).kind != KArrowFunction || node(c, expr).child_count < 4 ||
         node(c, child(c, expr, 0)).kind != KTypeParameter ||
         node(c, child(c, expr, node(c, expr).child_count - 3)).kind != KTypeReference))
       continue;
@@ -24145,8 +24789,9 @@ static bool bodies(Checker *c) {
         }
         if (!c->checked[d] && node(c, d).child_count == 3 && node(c, child(c, d, 2)).kind == KNewExpression) {
           uint32_t expr = child(c, d, 2);
-          if (node(c, expr).child_count == 2 && builtin(c, child(c, expr, 0), "Map") &&
-              node(c, child(c, expr, 1)).kind == KArrayLiteralExpression) {
+          if ((node(c, expr).child_count == 2 && builtin(c, child(c, expr, 0), "Map") &&
+               node(c, child(c, expr, 1)).kind == KArrayLiteralExpression) ||
+              (node(c, expr).child_count == 1 && builtin(c, child(c, expr, 0), "Set"))) {
             if (!statement(c, d))
               return false;
             c->checked[d] = true;
@@ -24990,6 +25635,26 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     uint32_t expression = child(c, i, 0);
     TypeId expected = c->expected;
+    if (node(c, expression).kind == KArrayLiteralExpression && c->graph.types[expected].kind == TYPE_DEFERRED) {
+      V2Type choices = c->graph.types[expand_alias(c, expected)];
+      TypeId match = 0;
+      for (uint32_t k = 0; choices.kind == TYPE_UNION && k < choices.count; k++) {
+        V2Type arm = c->graph.types[choices.members[k]];
+        if (arm.kind != TYPE_TUPLE || arm.optional_count || arm.trailing_rest) {
+          match = 0;
+          break;
+        }
+        if (arm.count == node(c, expression).child_count) {
+          if (match) {
+            match = 0;
+            break;
+          }
+          match = choices.members[k];
+        }
+      }
+      if (match)
+        expected = match;
+    }
     if (c->async && node(c, expression).kind == KCallExpression && c->graph.types[expected].kind == TYPE_DEFERRED) {
       TypeId expanded = expand_alias(c, expected);
       if (c->graph.types[expanded].kind == TYPE_UNION)

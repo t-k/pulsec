@@ -9814,3 +9814,196 @@ test('v2 distinguishes object unions from scalar spread arguments', t => {
   `)('check', 0, '--v2')
   project(t, 'declare function one(n: number): void; one(...new Uint8Array(3))')('check', 2, '--v2')
 })
+
+test('v2 checks explicit fields alongside a spread string index', t => {
+  project(t, `
+    type HeadersMap = Record<'mime', 'text'> | Record<string, string | string[]>
+    function merge(mime: string, extra?: HeadersMap): HeadersMap {
+      return { mime, ...extra }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 accepts common keys of equivalent generic alias applications', t => {
+  project(t, `
+    type Result<K extends keyof Targets> = K
+    type Targets<A = string, B = number> = { a: A, b: B }
+    type Select<I, K extends keyof I & keyof Targets> = Result<K>
+  `)('check', 0, '--v2')
+})
+
+test('v2 resolves the qualified DOM response initializer', t => {
+  project(t, 'function make(init?: globalThis.ResponseInit): Response { return new Response(null, init) }')('check', 0, '--v2')
+})
+
+test('v2 verifies both branches of a recursive tuple intersection', t => {
+  const source = `
+    type Env = { value?: number }
+    type Wrap<T extends Env> = { env: T }
+    type Use<A extends Env, B extends Env> = Wrap<Fold<[A, B]>>
+    type Head<T> = T extends Env ? (Env extends T ? {} : T) : T
+    type Fold<T extends any[]> = T extends [infer H, ...infer R] ? Head<H> & Fold<R> : {}
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Fold<R> : {}', 'Fold<R> : { value: string }'))('check', 2, '--v2')
+})
+
+test('v2 resolves the DOM form entry alias and narrows Request', t => {
+  project(t, `
+    function get(entry: FormDataEntryValue, x: Request | string): string {
+      return x instanceof Request ? x.url : x
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks remapped values against nested template index constraints', t => {
+  const source = `
+    type Endpoint = { status: number }
+    type Schema = { [path: string]: { [method: \`get\${string}\`]: Endpoint } }
+    type Base<S extends Schema> = { schema: S }
+    type Use<S extends Schema> = Base<S | Remap<S>>
+    type Path<K extends string> = \`\${K}\`
+    type Remap<S extends Schema> = {
+      [P in keyof S as Path<P & string>]: [S[P]] extends [Record<string, Endpoint>]
+        ? { [M in keyof S[P]]: Copy<S[P][M]> } : never
+    }
+    type Copy<T extends Endpoint> = T extends unknown ? { status: T['status'] } : never
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("T['status']", 'string'))('check', 2, '--v2')
+})
+
+test('v2 evaluates conditional dictionary entries selected by boolean options', t => {
+  const source = `
+    type Values<T> = string | (T extends { all: true } ? string[] : never)
+    type Select<T> = { [K in keyof T]: string[] extends T[K] ? string | string[] : string } & {}
+    type Fields<T> = Select<Record<string, Values<T>>>
+    function read(fields: Fields<{ all: true }>, key: string): string | string[] {
+      return fields[key]
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks the signature selected by an overloaded callable assertion', t => {
+  const source = `
+    type Convert = { (s: string, count: number): string; (): string }
+    const convert: Convert = ((s: string | undefined, count: number): string => s || '') as Convert
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('count: number): string =>', 'count: number): number =>').replace("s || ''", 'count'))('check', 2, '--v2')
+})
+
+test('v2 retains map callback key and value order through optional calls', t => {
+  const source = `
+    function visit(data: Map<string, number> | undefined): void {
+      data?.forEach((value, key) => { const n: number = value; const s: string = key })
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2')
+})
+
+test('v2 types nested readonly assignments only in a constructor', t => {
+  const source = `
+    class Field {
+      readonly name?: string
+      constructor(value?: string) {
+        if (value) { this.name = value }
+      }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('constructor', 'setName'))('check', 1, '--v2')
+})
+
+test('v2 handles logical assignment to a recursive generic dictionary', t => {
+  project(t, `
+    class Tree<T> {
+      #children: Record<string, Tree<T>> = Object.create(null)
+      child(key: string): Tree<T> {
+        return (this.#children[key] ||= new Tree())
+      }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 contextualizes a DOM headers callback and preserves optional string methods', t => {
+  project(t, `
+    function read(headers: Headers): string | undefined {
+      const result: Record<string, string> = {}
+      headers.forEach((value, key) => { result[key] = value })
+      return headers.get('type')?.split(';')[0].trim().toLowerCase()
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks a generic instantiation expression in a type query', t => {
+  const source = `
+    function pick<T extends string>(value: T): T { return value }
+    const fn: typeof pick<string> = pick
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('pick<string>', 'pick<number>'))('check', 2, '--v2')
+})
+
+test('v2 declines unsafe optional method receivers and constructor callbacks', t => {
+  project(t, 'function read(x?: { name?: string }) { return x?.name.trim() }')('check', 2, '--v2')
+  project(t, 'class Job {}\nqueueMicrotask(Job)')('check', 2, '--v2')
+})
+
+test('v2 captures later mutable numeric module bindings in functions', t => {
+  project(t, 'function bump(): void { version++ }\nlet version = 0')('check', 0, '--v2')
+})
+
+test('v2 checks the message of Error called without new', t => {
+  project(t, "function fail(): never { throw Error('missing') }")('check', 0, '--v2')
+  project(t, "function fail(): never { throw Error(42) }")('check', 2, '--v2')
+})
+
+test('v2 checks lazy initialization of an optional DOM property', t => {
+  project(t, `
+    class Page {
+      #response: Response | undefined
+      response(value: Response): Response { return (this.#response ||= value) }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 matches an instantiated constructor alias against an optional target', t => {
+  project(t, `
+    type Box<T> = { value: T }
+    type Factory = new <T>() => Box<T>
+    function create(factory: Factory): Box<string> | undefined {
+      let result: Box<string> | undefined
+      result = new factory<string>()
+      return result
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks right-fold callback types with an initial value', t => {
+  const source = 'function sum(xs: number[]): number { return xs.reduceRight((a, x) => a + x, 0) }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('a + x', "'wrong'"))('check', 2, '--v2')
+})
+
+test('v2 checks tuple assertions before assigning nullable aliases', t => {
+  const source = `
+    type Entry<T> = [T, number]
+    function save<T>(data: Record<string, Entry<T> | null>, value: T): void {
+      data['item'] = [value, 1] as Entry<T>
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value, 1', "value, 'bad'"))('check', 2, '--v2')
+})
+
+test('v2 uses tuple length to choose an unambiguous union member', t => {
+  project(t, `
+    type Entry<T> = [T, string] | [T]
+    function save<T>(data: Record<string, Entry<T>>, value: T): void {
+      data['item'] = [value, 'key']
+    }
+  `)('check', 0, '--v2')
+})
