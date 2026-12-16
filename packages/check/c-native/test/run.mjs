@@ -10352,3 +10352,60 @@ test('v2 keeps a fluent path parameter out of observable fields', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace("label: string = ''", 'label!: P'))('check', 2, '--v2')
 })
+
+test('v2 contextually checks named async functions and literal defaults', t => {
+  const source = `
+    type Handler = (value: number) => Promise<number>
+    function make({ offset = 1 }: { offset?: number }): Handler {
+      return async function add(value) { return value + offset }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value + offset', '"bad"'))('check', 1, '--v2')
+})
+
+test('v2 preserves optional calls and literal tuple element types', t => {
+  const source = `
+    const names = ['first', 'last'] as const
+    type Field = (typeof names)[number]
+    function build(base: string, field: Field, value?: string) {
+      const url = new URL('/path', base)
+      url.searchParams.append(field, value?.replace(/x/g, '') ?? '')
+      return url.href
+    }
+    const field: Field = 'first'`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("= 'first'", "= 'missing'"))('check', 1, '--v2')
+})
+
+test('v2 narrows a double negation before testing a string', t => {
+  project(t, 'const matches = (s: string | null): boolean => !!s && /a/.test(s)')('check', 0, '--v2')
+  project(t, 'const matches = (s: string | null): boolean => /a/.test(s)')('check', 1, '--v2')
+})
+
+test('v2 checks a generic implementation in a constructor fallback', t => {
+  const source = `
+    interface Store<T> { read(): T }
+    class Empty<T> implements Store<T> { read(): T { throw new Error() } }
+    class Chain<T> implements Store<T> {
+      constructor(init: { stores: Store<T>[] }) {}
+      read(): T { throw new Error() }
+    }
+    class Base<T> { store!: Store<T> }
+    class Derived<T> extends Base<T> {
+      constructor(options: { store?: Store<T> }) {
+        super()
+        this.store = options.store ?? new Chain({ stores: [new Empty()] })
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks an optional callback inside a conditional tuple', t => {
+  const source = `
+    type Read = (input: string | string[]) => string | string[]
+    function reader(skip: boolean): [Read | undefined, string] {
+      return skip ? [undefined, ''] : [(input) => input.slice(), 'copy']
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('input.slice()', '42'))('check', 1, '--v2')
+})

@@ -237,7 +237,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     return result;
   }
-  if (to == TYPE_OBJECT && a->kind == TYPE_LIB && eq(a->literal, "CryptoKey"))
+  if (to == TYPE_OBJECT && a->kind == TYPE_LIB && (eq(a->literal, "CryptoKey") || eq(a->literal, "Response")))
     return REL_TRUE;
   if (to == TYPE_OBJECT && ((a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD) || a->kind == TYPE_ARRAY || a->kind == TYPE_TUPLE || a->kind == TYPE_RECORD ||
       a->kind == TYPE_COLLECTION || a->kind == TYPE_FUNCTION || a->kind == TYPE_CLASS || a->kind == TYPE_EXCEPTION))
@@ -343,6 +343,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) && b->kind == TYPE_LIB && eq(b->literal, "Function"))
     return REL_TRUE;
   if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(b->literal, "ArrayBufferLike") && (eq(a->literal, "ArrayBuffer") || eq(a->literal, "SharedArrayBuffer")))
+      return REL_TRUE;
     if (eq(b->literal, "ChildNode") && (eq(a->literal, "Element") || eq(a->literal, "CharacterData") ||
         eq(a->literal, "DocumentType")))
       return REL_TRUE;

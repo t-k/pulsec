@@ -189,6 +189,25 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       closed = closed_application(g, app.members[j], 0);
     if (closed)
       return source;
+    /* A parameter rename leaves closed arguments and empty defaults intact. */
+    if (!mapper.next && !t.fresh && !t.incomplete && app.kind == TYPE_APPLICATION &&
+        g->types[mapper.argument].kind == TYPE_PARAMETER && app.count > 1 && app.members[0] == mapper.parameter) {
+      bool stable = true, has_default = false;
+      for (uint32_t j = 1; stable && j < app.count; j++) {
+        V2Type arg = g->types[app.members[j]];
+        bool empty = arg.kind == TYPE_RECORD && !arg.properties && !arg.signature && !arg.base &&
+            !arg.number_index && !arg.construct && !arg.heritage && !arg.incomplete && !arg.intersection && !arg.parameter;
+        has_default |= empty;
+        stable = empty || closed_application(g, app.members[j], 0);
+      }
+      if (stable && has_default) {
+        TypeId *items = alloc_zero(g->arena, app.count * sizeof *items);
+        memcpy(items, app.members, app.count * sizeof *items);
+        items[0] = mapper.argument;
+        app.members = items;
+        return v2_type(g, app);
+      }
+    }
   }
   /* A top-level function cannot capture the enclosing interface's parameters. */
   if (t.kind == TYPE_FUNCTION && t.module_function) {
@@ -237,6 +256,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (depth >= 16)
       for (const TypeMapper *m = &mapper; m; m = m->next)
         recursive |= m->parameter == target.parameters[0];
+    /* Keep open callable interfaces symbolic until the enclosing class is specialized. */
+    for (uint32_t j = 0; target.signature && j < t.count; j++)
+      recursive |= g->types[args[j].argument].kind == TYPE_PARAMETER;
     if (recursive || target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)
