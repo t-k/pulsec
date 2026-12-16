@@ -11009,3 +11009,41 @@ test('v2 checks a numeric limit on optional string splitting', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('string | undefined =', 'number | undefined ='))('check', 1, '--v2')
 })
+
+test('v2 partitions constrained arrays before mapping', t => {
+  const src = 'interface A { n: number } interface B { s: string } function f<T extends A | B | A[] | B[]>(x: T) { return Array.isArray(x) ? x.map(item => typeof item) : typeof x }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('typeof item', 'missing(item)'))('check', 2, '--v2')
+})
+
+test('v2 inherits optional fields from a generic omission', t => {
+  const src = 'interface Base<T> { value: T; drop: string } interface Options<T> extends Partial<Omit<Base<T>, "drop">> { drop: number } const x: Options<number> = { drop: 1 }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('drop: 1', 'drop: "bad"'))('check', 1, '--v2')
+})
+
+test('v2 projects every numeric key and narrows unknown status fields', t => {
+  const src = `
+    declare const codes: { "400": "bad"; "404": "missing" }
+    declare const key: 400 | 404
+    const label: "bad" | "missing" = codes[key]
+    function statusCode(data: Record<string, unknown>): number {
+      if (typeof data["status"] === "number") return data["status"]
+      return 200
+    }
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('label: "bad" | "missing"', 'label: "bad"'))('check', 1, '--v2')
+})
+
+test('v2 propagates optional access only through a required array field', t => {
+  const src = 'declare const info: { items: { n: number }[] } | undefined; const values: number[] | undefined = info?.items.map(item => item.n)'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('items:', 'items?:'))('check', 2, '--v2')
+})
+
+test('v2 distributes a conditional spread over record alternatives', t => {
+  const src = 'function merge(x: { a: string } | { b: number }, flag: boolean) { return { ...x, ...(flag && { ok: true }) } }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ok: true', 'ok: missing()'))('check', 2, '--v2')
+})

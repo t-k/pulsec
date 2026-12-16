@@ -332,6 +332,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   }
   if (t.kind == TYPE_DEFERRED && t.conditional) {
     TypeId *args = t.aliasTypeArguments;
+    if (args[0] == TYPE_OBJECT && args[1] == TYPE_OBJECT)
+      return substitute(g, args[2], mapper, pending, depth + 1);
     if (g->types[args[0]].kind == TYPE_APPLICATION && v2_same_application(g, args[0], args[1], 0))
       return substitute(g, args[2], mapper, pending, depth + 1);
     /* Distribute a naked type parameter over records and infer the value
