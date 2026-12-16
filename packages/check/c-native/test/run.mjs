@@ -10485,3 +10485,42 @@ test('v2 discriminates callable tuple heads and retains spread overrides', t => 
   `)
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
+
+test('v2 narrows fixed tuple unions by length in both branches', t => {
+  const run = project(t, `
+    const read = (rows: [string[]] | [number[], string[]]): string =>
+      rows.length === 2 ? rows[1][rows[0][0]] : rows[0][0]
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 retains the class type and constructor query on type-only imports', t => {
+  const run = project(t, `
+    import type { Box } from './box'
+    type Read = (typeof Box.prototype)['read']
+    export const read = (box: Box): string => box.read()
+  `, { 'src/box.ts': 'export class Box { read(): string { return "ok" } }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks nested optional maps over numeric and string literal keys', t => {
+  const run = project(t, `
+    type Status = -1 | 200
+    type Format = 'text' | 'json'
+    type Responses = { [S in Status]?: { [F in Format]?: unknown } }
+    const responses: Responses = {}
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 string enum values must match the literal union', t => {
+  const run = project(t, `
+    enum Usage { Read = 'read', Other = 'other' }
+    type Access = 'read' | 'write'
+    const ok: Access = Usage.Read
+    const bad: Access = Usage.Other
+  `)
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})

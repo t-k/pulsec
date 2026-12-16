@@ -224,6 +224,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     TypeId key = substitute(g, t.parameter, mapper, pending, depth + 1);
     if (object == TYPE_POISON || key == TYPE_POISON)
       return TYPE_POISON;
+    if (object == TYPE_ANY && g->types[key].kind == TYPE_LITERAL)
+      return object;
     if (key == TYPE_NUMBER && g->types[object].kind == TYPE_ARRAY)
       return g->types[object].base;
     if (object == t.base && key == t.parameter)
@@ -402,8 +404,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     }
     if (g->types[args[0]].kind == TYPE_PARAMETER && args[1] == TYPE_STRING) {
       TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
-      if (subject == TYPE_NEVER)
-        return TYPE_NEVER;
+      if (subject == TYPE_NEVER || subject == TYPE_POISON)
+        return subject;
+      if (subject == TYPE_UNKNOWN)
+        return substitute(g, args[3], mapper, pending, depth + 1);
+      if (subject == TYPE_ANY) {
+        TypeId yes = substitute(g, args[2], mapper, pending, depth + 1);
+        TypeId no = substitute(g, args[3], mapper, pending, depth + 1);
+        return v2_union(g, (TypeId[]){yes, no}, 2);
+      }
       V2Type choices = g->types[subject];
       if (choices.kind == TYPE_UNION) {
         TypeId *values = alloc_zero(g->arena, choices.count * sizeof *values);
@@ -501,6 +510,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       (t.conditional && t.aliasCount == 4 && (g->types[t.aliasTypeArguments[0]].kind == TYPE_DEFERRED ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_RECORD && g->types[t.aliasTypeArguments[1]].kind == TYPE_LIB) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_INDEXED ||
+       (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION) ||
        g->types[t.aliasTypeArguments[0]].kind == TYPE_APPLICATION ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
@@ -617,6 +627,11 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     Property *copy = NEW(g->arena, Property);
     *copy = *p;
     copy->type = substitute(g, p->type, mapper, pending, depth + 1);
+    if (p->projection && copy->type != TYPE_POISON) {
+      TypeId projected = substitute(g, p->projection, mapper, pending, depth + 1);
+      if (projected == TYPE_POISON || projected == TYPE_ANY)
+        copy->type = projected;
+    }
     if (p->write_type)
       copy->write_type = substitute(g, p->write_type, mapper, pending, depth + 1);
     if (copy->type == TYPE_POISON || copy->write_type == TYPE_POISON)

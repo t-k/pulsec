@@ -363,6 +363,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
     return REL_TRUE;
+  if (a->kind == TYPE_ENUM && a->enum_value && b->kind == TYPE_LITERAL && b->base == TYPE_STRING)
+    return eq(a->enum_value, b->literal) ? REL_TRUE : REL_FALSE;
   if (a->kind == TYPE_ENUM && (to == a->base || to == a->parameter))
     return REL_TRUE;
   if ((a->kind == TYPE_PROMISE && b->kind == TYPE_PROMISE) ||
