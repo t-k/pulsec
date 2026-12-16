@@ -152,7 +152,10 @@ static bool add_binding(void *data, V2Binding binding) {
     sym->first->owner->unsupported = true;
     u->module->unsupported = true;
   }
-  if (sym->frozen && (v2_spaces(&program->lib, sym->frozen, program->p->active_libs) & binding.spaces))
+  /* Global interface extensions are checked with the module declarations. */
+  bool extension = u->module->is_module && scope == &program->global &&
+      u->ast.nodes[binding.node].kind == KInterfaceDeclaration && eq(name, "SymbolConstructor");
+  if (!extension && sym->frozen && (v2_spaces(&program->lib, sym->frozen, program->p->active_libs) & binding.spaces))
     u->module->unsupported = true;
   sym->flags |= binding.flags;
   sym->spaces |= binding.spaces;

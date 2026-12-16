@@ -11168,3 +11168,43 @@ test('v2 narrows indexed receivers and retains the generic spread source', t => 
   project(t, update)('check', 0, '--v2')
   project(t, update.replace('...item, ', ''))('check', 2, '--v2')
 })
+
+test('v2 checks readonly bigint result fields and constructor assignments', t => {
+  const source = `
+    class Result {
+      readonly count: bigint
+      readonly changed?: bigint
+      constructor(count: bigint, changed: bigint | undefined) {
+        this.count = count
+        this.changed = changed
+      }
+    }
+    class Maybe {
+      readonly count: bigint | undefined
+      constructor(count: bigint | undefined) { this.count = count }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.count = count', 'this.count = changed'))('check', 1, '--v2')
+})
+
+test('v2 infers optional booleans from destructured defaults', t => {
+  const source = 'function enabled({ flag = false } = {}): boolean { return flag }'
+  project(t, source + '\nenabled(); enabled({ flag: true })')('check', 0, '--v2')
+  project(t, source + '\nenabled({ flag: 1 })')('check', 1, '--v2')
+})
+
+test('v2 resolves an ambient class before its declaration', t => {
+  project(t, `
+    export interface Client { send(request: RequestData): void }
+    export declare class RequestData { pause(): void }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks a global typed array subclass with static signatures', t => {
+  project(t, 'export const value = 1', {
+    'src/bytes.d.ts': `declare class Bytes extends Uint8Array {
+      static isBytes(value: unknown): value is Bytes
+      static compare(a: Uint8Array, b: Uint8Array): number
+    }`
+  })('check', 0, '--v2')
+})

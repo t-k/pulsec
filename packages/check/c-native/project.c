@@ -832,6 +832,10 @@ static void discover(const Project *p, Module *m) {
        the debugger rule never needs dependency types. */
     if (p->lint && !p->floating)
       continue;
+    /* A computed import has no static dependency. Its expression is checked by v2. */
+    if (p->check_v2 && kind == TMT_AN_REC_DYNAMIC_IMPORT && (r[0] >> 8 & TMT_AN_FLAG_DYNAMIC) &&
+        r[3] == TMT_AN_NONE && r[4] == TMT_AN_NONE)
+      continue;
     if (r[3] >= r[4] || r[4] > m->size) {
       m->unresolved = true;
       continue;
