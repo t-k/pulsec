@@ -11088,3 +11088,38 @@ test('v2 checks nonrecursive leaves of a recursive mapped index', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('extends string ? V', 'extends string ? number'))('check', 2, '--v2')
 })
+
+test('v2 preserves optional chains and ambient global dictionaries', t => {
+  project(t, `
+    export function read(headers: Headers) {
+      const test = globalThis.settings?.env?.['MODE'] === 'test'
+      return test && headers.get('accept')?.split(',').some(s => s.trim() === 'json')
+    }`, { 'src/env.d.ts': 'declare var settings: { env: Record<string, string | undefined> };' })('check', 0, '--v2')
+})
+
+test('v2 checks annotated callbacks and discriminated tuple spreads', t => {
+  project(t, `
+    type Pair = [undefined, string] | [Error, undefined]
+    type Row = [...Pair, index: number]
+    function rows(xs: string[]) {
+      return xs.map((s, i): Row => { return [undefined, s, i] })
+    }`)('check', 0, '--v2')
+  project(t, 'function done() { return { done: true, value: undefined } as const }')('check', 0, '--v2')
+})
+
+test('v2 joins a guarded assertion with the undefined branch', t => {
+  project(t, `
+    function ensure(x: unknown): asserts x is string { if (typeof x !== 'string') throw new Error() }
+    function read(x: unknown): string | undefined {
+      if (x !== undefined) { ensure(x) }
+      return x
+    }`)('check', 0, '--v2')
+  project(t, 'function tag(x: unknown): "stop" { if (x === "stop") return x; throw new Error() }')('check', 0, '--v2')
+})
+
+test('v2 validates header rows and async iterator element types', t => {
+  project(t, 'const headers = new Headers([["vary", "accept"]])')('check', 0, '--v2')
+  project(t, 'const headers = new Headers([["vary", 1]])')('check', 2, '--v2')
+  project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<unknown> { return x }')('check', 0, '--v2')
+  project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<number> { return x }')('check', 2, '--v2')
+})

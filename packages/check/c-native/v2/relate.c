@@ -371,10 +371,11 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       g->types[a->heritage].kind == TYPE_COLLECTION && eq(g->types[a->heritage].literal, b->literal))
     return relate(g, a->heritage, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
-    if (eq(a->literal, "AsyncGenerator") && a->count == 2 && eq(b->literal, "AsyncIterable") &&
+    if ((eq(a->literal, "AsyncGenerator") || eq(a->literal, "AsyncIterableIterator")) && a->count == 2 && eq(b->literal, "AsyncIterable") &&
         b->count == 3 && b->members[2] == TYPE_ANY && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)
       return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
     bool iterable = eq(b->literal, "Iterable") && (eq(a->literal, "IterableIterator") || eq(a->literal, "IteratorObject"));
+    iterable |= eq(b->literal, "AsyncIterable") && eq(a->literal, "AsyncIterableIterator");
     if (a->count != b->count || (a->readonly && !b->readonly) || (!iterable && !eq(a->literal, b->literal)))
       return incomplete(unknown);
     for (uint32_t i = 0; i < a->count; i++)
