@@ -9221,3 +9221,65 @@ test('v2 instantiates nested constructor parameter types', t => {
   project(t, src)('check', 0, '--v2')
   assert.deepEqual(project(t, src.replace('"ok"', '1'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 narrows a unique symbol independently of undefined', t => {
+  const src = 'const pending: unique symbol = Symbol("pending"); function read(v: string | typeof pending | undefined): string { if (v === pending) return "wait"; if (v !== undefined) return v; return ""; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return v;', 'return 1;'))('check', 1, '--v2')
+})
+
+test('v2 preserves optionality when indexing a mapped callback table', t => {
+  const src = 'type Key = "a" | "b"; type Table = { [K in Key]?: (value: K) => number }; function read(table: Table, key: Key) { return table[key]; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('key: Key', 'key: "c"'))('check', 2, '--v2')
+})
+
+test('v2 permits fixed projections in bivariant method parameters', t => {
+  const src = 'interface View<out T extends { value: string }> { clone(value?: T["value"]): this; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('clone(value?: T["value"]): this', 'clone: (value?: T["value"]) => this'))('check', 2, '--v2')
+})
+
+test('v2 checks method predicates against the named parameter', t => {
+  const src = 'interface Guard { valid(value: unknown): value is string; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('unknown', 'number'))('check', 2, '--v2')
+})
+
+test('v2 resolves a type through a re-exported namespace', t => {
+  const files = { 'src/base.ts': 'export type Item = number;', 'src/index.ts': 'export * as group from "./base";' }
+  const src = 'import * as api from "./index"; export const value: api.group.Item = 1;'
+  project(t, src, files)('check', 0, '--v2')
+  project(t, src.replace('= 1', '= "bad"'), files)('check', 1, '--v2')
+})
+
+test('v2 infers a result through an inherited generic application', t => {
+  const src = 'interface Base<out T> { value: T } interface Derived<T> extends Base<T> { tag: string } declare function read<T, U>(x: Base<T>, y: U): T; function run(d: Derived<number>): number { return read(d, 1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number', '): string'))('check', 1, '--v2')
+})
+
+test('v2 retains literal equality narrowing alongside unique symbol guards', t => {
+  project(t, 'function read(v: string | true): string { if (v === true) return "wait"; return v; }')('check', 0, '--v2')
+})
+
+test('v2 checks keys intersected with the domain of an indexed shape', t => {
+  const src = `
+    type Mask<K extends PropertyKey> = { [P in K]?: true };
+    interface Obj<S extends Record<string, number> = Record<string, number>> { shape: S }
+    declare function pick<T extends Obj, M extends Mask<keyof T["shape"]>>(v: T, m: M): Pick<T["shape"], keyof T["shape"] & keyof M>;
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('keyof T["shape"] & ', ''))('check', 2, '--v2')
+})
+
+test('v2 compares quoted overrides with both inherited declarations', t => {
+  const src = 'interface Left { "x-y": string } interface Right { "x-y": number } interface Both extends Left, Right { "x-y": never }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('never', 'string'))('check', 2, '--v2')
+})
+
+test('v2 declines predicates on rest parameters and incompatible mapped overrides', t => {
+  project(t, 'interface Guard { valid(...xs: unknown[]): xs is string[] }')('check', 2, '--v2')
+  project(t, 'interface A<T, U> { x: Record<keyof T, number> } interface B<T, U> extends A<T, U> { x: Record<keyof U, number> }')('check', 2, '--v2')
+})
