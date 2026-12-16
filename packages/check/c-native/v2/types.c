@@ -1,7 +1,8 @@
 #include "types.h"
 #include <stdlib.h>
 
-enum { INSTANCE_BUCKETS = 256 };
+/* Balance chains in large generic graphs against the per-instantiation table copy. */
+enum { INSTANCE_BUCKETS = 1024 };
 struct Instantiated {
   TypeId source, result;
   TypeMapper mapper;

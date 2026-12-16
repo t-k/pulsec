@@ -8013,3 +8013,165 @@ test('v2 follows a numeric projection inside a generic return type', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('value: xs[0]', 'value: false'))('check', 2, '--v2')
 })
+
+test('v2 checks async map callback bindings and awaited results', t => {
+  for (const [input, params, result] of [
+    ['string[]', 'value, index', 'index'],
+    ['[string, number][]', '[key, value]', 'value']
+  ]) {
+    const source = `async function f(xs: ${input}) {
+      const rows = await Promise.all(xs.map(async (${params}) => { return ${result}; }));
+      const n: number = rows[0];
+    }`
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+    assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+  }
+})
+
+test('v2 tracks indexed writes before Promise.all and declines escaping arrays', t => {
+  for (const type of ['number', 'string']) {
+    const other = type === 'number' ? 'string' : 'number'
+    for (const write of ['', 'const alias = xs; alias[1] = b;', 'xs[1] = b;']) {
+      for (const valid of [true, false]) {
+        const target = valid ? 'number | string' : other
+        const source = `async function f(a: Promise<${type}>, b: Promise<${other}>) {
+          const xs = [];
+          xs[0] = a;
+          ${write}
+          const rows = await Promise.all(xs);
+          const value: ${target} = rows[0];
+        }`
+        const status = write.includes('alias') ? 2 : valid ? 0 : 1
+        const { stats, reports } = project(t, source)('check', status, '--v2', '--json')
+        assert.equal(stats.Unsupported, Number(status === 2))
+        if (status === 1) assert.equal(reports[0].code, 2322)
+      }
+    }
+  }
+})
+
+test('v2 checks union writes and preserves positional types in async map', t => {
+  const source = `interface A { readonly path?: [string, ...string[]] }
+    interface B { readonly path?: [string, ...string[]] }
+    async function f(items: (A | B)[]) {
+      const rows = await Promise.all(items.map(async (item, i) => [i, item] as const));
+      for (const [i, item] of rows) {
+        const index: number = i;
+        if (item.path) item.path.unshift("x");
+        else item.path = ["x"];
+      }
+    }`
+  const { reports } = project(t, source)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2540])
+  assert.equal(project(t, source.replace('else item.path', 'else // @ts-expect-error\n item.path'))('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks overriding methods after a generic spread', t => {
+  const source = `interface Job<T> { value: T; run: (x: T) => T }
+    function wrap<T>(job: Job<T>): Job<T> {
+      return { ...job, run(x) { return x; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('return x;', 'return missing;'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks a projected array result through a mutable mapped type', t => {
+  const source = `interface Item<T> { value: T }
+    type Value<T extends Item<unknown>> = T['value'];
+    type Values<T extends Item<unknown>[]> = { -readonly [K in keyof T]: Value<T[K]> };
+    function values(xs: number[]): Values<Item<number>[]> { return xs; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('xs: number[]', 'xs: string[]'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks keys in optional map deletion', t => {
+  const source = 'function clear(m: Map<string, number> | undefined, key: string) { m?.delete(key); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('key: string', 'key: number'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 declines untracked writes around Promise.all', t => {
+  for (const extra of ['xs[1] = "later";', 'const set = () => { xs[1] = "later"; };']) {
+    const source = `async function f(p: Promise<number>) {
+      const xs = [];
+      xs[0] = p;
+      const rows = await Promise.all(xs);
+      ${extra}
+      const n: number = rows[0];
+    }`
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 projects the element types of a union of arrays', t => {
+  const source = 'type Items = string[] | number[]; function f(x: string) { const v: Items[number] = x; }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('x: string', 'x: boolean'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks async map does not treat the third parameter as an index', t => {
+  const source = 'async function f(xs: string[]) { const ys = xs.map(async (x, i, array: number) => array); }'
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 preserves Promise.all tuple positions next to any', t => {
+  const source = `async function f(a: any, b: Promise<number>) {
+    const rows = await Promise.all([a, b]);
+    const n: number = rows[1];
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks both branches when inheriting a method receiver', t => {
+  const source = `interface Job<T> { value: T; run: (x: number) => number }
+    function wrap(job: Job<string> | Job<number>): Job<string | number> {
+      return { ...job, run(x) { return x; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('Job<string | number>', 'Job<string>'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks optional includes against every possible array element type', t => {
+  const source = 'function f(xs: number[] | [number, ...number[]] | undefined) { return xs?.includes(1); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('xs: number[]', 'xs: string[]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows optional array properties in conditional expressions', t => {
+  const source = `function f(config?: { items?: string[] }) {
+    const values = config?.items ? config.items.map(x => x.length) : [];
+    const n: number = values[0];
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 consumes an expected JSON.stringify overload error for a mixed replacer', t => {
+  const source = `function stringify(x: unknown, replacer: ((k: string, v: any) => any) | string[]) {
+    return JSON.stringify(x,
+      // @ts-expect-error
+      replacer, 2);
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 reads nested indexed projections on a rest tuple', t => {
+  const source = `interface Item<T> { readonly types?: { issue: T } }
+    type Issue<T extends Item<{message: string}>> = NonNullable<T['types']>['issue'];
+    function f<T extends Item<{message: string}>>(xs: [Issue<T>, ...Issue<T>[]]) {
+      const ys: [Issue<T>, ...Issue<T>[]] = xs;
+      const text: string = ys[0].message;
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('text: string', 'text: number'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks a nested property after removing undefined from an indexed access', t => {
+  const source = `interface Item<T> { readonly types?: { issue: T } }
+    type Issue<T extends Item<{message: string}>> = NonNullable<T['types']>['issue'];
+    function f<T extends Item<{message: string}>>(x: {message: string}): Issue<T> { return x; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('x: {message: string}', 'x: {message: number}')
+  assert.equal(project(t, bad)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
