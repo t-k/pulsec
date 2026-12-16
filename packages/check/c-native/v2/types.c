@@ -623,6 +623,11 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (t.base == TYPE_POISON)
       return TYPE_POISON;
   }
+  if (t.kind == TYPE_RECORD && g->types[t.heritage].kind == TYPE_PROMISE) {
+    t.heritage = substitute(g, t.heritage, mapper, pending, depth + 1);
+    if (t.heritage == TYPE_POISON)
+      return TYPE_POISON;
+  }
   if (t.kind == TYPE_RECORD && t.parameter && t.base && !t.properties && !t.parameter_count) {
     t.parameter = substitute(g, t.parameter, mapper, pending, depth + 1);
     if (t.parameter == TYPE_POISON)

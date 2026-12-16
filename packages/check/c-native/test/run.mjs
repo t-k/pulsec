@@ -10699,3 +10699,51 @@ test('v2 accepts a Promise as an object', t => {
   `)
   assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
 })
+
+test('v2 checks ambient variables, forward Partial, Promise bases and guarded indexes', t => {
+  const run = project(t, `
+    export interface Subscription<T> extends Promise<T> { cancel(): void }
+    interface Source<T, E> { subscribe(observer: Partial<Observer<T, E>>): void }
+    export interface Observer<T, E> { next(value: T): void; error(value: E): void }
+    export type Values<T> = string extends keyof T ? T[string] : number extends keyof T ? T[number] : never
+  `, { 'src/env.d.ts': 'declare var runtime: { env: Record<string, string | undefined> }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 2)
+})
+
+test('v2 narrows function-scoped variables after a false predicate exits', t => {
+  const run = project(t, `
+    function object(x: unknown): x is Record<string, unknown> { return typeof x === 'object' }
+    function check(x: unknown): boolean {
+      var ctor, proto
+      if (object(x) === false) return false
+      ctor = x.constructor
+      proto = ctor.prototype
+      if (object(proto) === false) return false
+      return proto.hasOwnProperty('key')
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks disposal hooks and reports readonly symbol writes', t => {
+  const run = project(t, `
+    Symbol.dispose ??= Symbol()
+    Symbol.asyncDispose ??= Symbol()
+    function wrap<T>(value: T) {
+      const it = value as T & Partial<Disposable>
+      const previous = it[Symbol.dispose]
+      it[Symbol.dispose] = () => { previous?.call(it) }
+    }
+  `, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2023', 'ESNext.Disposable'] } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540, 2540])
+})
+
+test('v2 substitutes the inherited Promise result type', t => {
+  const run = project(t, `
+    export interface Subscription<T> extends Promise<T> { cancel(): void }
+    declare const pending: Subscription<number>
+    const valid: Promise<number> = pending
+    const invalid: Promise<string> = pending
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})

@@ -341,6 +341,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     return REL_TRUE;
   }
+  if (a->kind == TYPE_RECORD && g->types[a->heritage].kind == TYPE_PROMISE &&
+      (b->kind == TYPE_PROMISE || (b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))))
+    return relate(g, a->heritage, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_PROMISE && b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))
     return relate(g, a->base, b->members[0], &current, depth + 1, unknown);
   if (a->kind == TYPE_RECORD && g->types[a->base].kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION)
@@ -396,6 +399,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
       !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
         !a->signature->this_type && !b->signature->this_type && !b->signature->predicate)) {
+    if (g->types[b->heritage].kind == TYPE_PROMISE &&
+        relate(g, from, b->heritage, &current, depth + 1, unknown) != REL_TRUE)
+      return incomplete(unknown);
     if ((!a->base || (a->fresh && a->properties && a->base == b->base)) &&
         !a->signature && !a->construct && !a->number_index && !a->literal && !a->incomplete &&
         b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal && !b->number_index && !b->incomplete) {
