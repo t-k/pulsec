@@ -11369,3 +11369,64 @@ test('v2 checks explicit overload parameters and readonly array assertions', t =
     }
   `)('check', 0, '--v2')
 })
+
+test('v2 queries exported string arrays and infers readonly array wrappers', t => {
+  const source = `
+    export const items = ["a", "b"]
+    type Item<T> = T extends ReadonlyArray<infer I> ? I : never
+    export type Name = Item<typeof items>
+    function wrap<T>(value: T | ReadonlyArray<T>): ReadonlyArray<T> { throw 0 }
+    function trim(value: string): string { return value.trim() }
+    function names(value: string | ReadonlyArray<string>): string[] { return wrap(value).map(trim) }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source + 'const bad: typeof items = [1]')('check', 1, '--v2')
+})
+
+test('v2 checks lazy record initialization and generic builder copies', t => {
+  const source = `
+    interface Props { value: number }
+    let cached: Props
+    function make(): Props { return { value: 1 } }
+    function get(): Props { return cached ||= make() }
+    class Builder<N extends string> {
+      readonly #props: Props
+      constructor(props: Props) { this.#props = props }
+      copy(): Builder<N> { return new Builder({ ...this.#props, value: 2 }) }
+    }
+    class Choice<T> {
+      readonly #value: string | number
+      constructor(value: string | number) { this.#value = value }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('||= make()', '||= missing()'))('check', 2, '--v2')
+})
+
+test('v2 narrows inherited union members and private fields through predicates', t => {
+  const source = `
+    interface Base { value: number }
+    interface Child<out T> extends Base { item: T }
+    function isBase(x: unknown): x is Base { throw 0 }
+    function parse(x: string | Child<number>): string {
+      if (isBase(x)) throw 0
+      return x.trim()
+    }
+    interface Left { kind: "left"; left: string }
+    interface Right { kind: "right"; right: string }
+    interface Guard { is(x: Left | Right): x is Left }
+    function guard(): Guard { throw 0 }
+    const check = guard()
+    class Path<T> {
+      readonly #node: Left | Right
+      constructor(node: Left | Right) { this.#node = node }
+      read(): string {
+        if (check.is(this.#node)) return this.#node.left
+        return this.#node.right
+      }
+    }
+    type ElementOf<O> = NonNullable<O>[keyof NonNullable<O> & number]
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('return this.#node.right', 'return this.#node.left'))('check', 1, '--v2')
+})

@@ -547,7 +547,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
-        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || t.aliasTypeArguments[1] == TYPE_VOID || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
+        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || t.aliasTypeArguments[1] == TYPE_OBJECT || t.aliasTypeArguments[1] == TYPE_VOID || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
