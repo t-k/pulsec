@@ -231,7 +231,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       unchanged &= args[j].argument == t.members[j];
     if (unchanged)
       return source;
-    if (target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
+    /* A recursive application can change arguments at every level.
+       Preserve the application and instantiate its members on demand. */
+    bool recursive = false;
+    if (depth >= 16)
+      for (const TypeMapper *m = &mapper; m; m = m->next)
+        recursive |= m->parameter == target.parameters[0];
+    if (recursive || target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)
         t.members[j] = args[j].argument;
@@ -376,6 +382,19 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
       if (subject == TYPE_NEVER)
         return TYPE_NEVER;
+      V2Type choices = g->types[subject];
+      if (choices.kind == TYPE_UNION) {
+        TypeId *values = alloc_zero(g->arena, choices.count * sizeof *values);
+        for (uint32_t j = 0; j < choices.count; j++) {
+          TypeId arm = choices.members[j];
+          Relation match = v2_relate(g, arm, TYPE_STRING);
+          if (match == REL_MAYBE || arm == TYPE_ANY || g->types[arm].kind == TYPE_PARAMETER)
+            return TYPE_POISON;
+          TypeMapper branch = {args[0], arm, &mapper};
+          values[j] = substitute(g, args[match == REL_TRUE ? 2 : 3], branch, pending, depth + 1);
+        }
+        return v2_union(g, values, choices.count);
+      }
       if (g->types[subject].kind == TYPE_PARAMETER)
         subject = g->types[subject].base;
       if (subject != TYPE_ANY && subject != TYPE_UNKNOWN && g->types[subject].kind != TYPE_UNION) {
@@ -576,7 +595,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     Property *copy = NEW(g->arena, Property);
     *copy = *p;
     copy->type = substitute(g, p->type, mapper, pending, depth + 1);
-    if (copy->type == TYPE_POISON)
+    if (p->write_type)
+      copy->write_type = substitute(g, p->write_type, mapper, pending, depth + 1);
+    if (copy->type == TYPE_POISON || copy->write_type == TYPE_POISON)
       return TYPE_POISON;
     *tail = copy;
     tail = &copy->next;

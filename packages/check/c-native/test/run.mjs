@@ -10007,3 +10007,167 @@ test('v2 uses tuple length to choose an unambiguous union member', t => {
     }
   `)('check', 0, '--v2')
 })
+
+test('v2 checks hoisted local function bodies even after a return', t => {
+  for (const [async, after, bad] of [[true, true, false], [false, false, false], [false, true, true], [true, false, true]]) {
+    const type = async ? 'Promise<number>' : 'number'
+    const fn = `${async ? 'async ' : ''}function read(): ${type} { return ${bad ? '"wrong"' : '42'}; }`
+    const body = after ? `return read(); ${fn}` : `${fn} return read();`
+    const run = project(t, `function outer(): ${type} { ${body} }`)
+    assert.deepEqual(run('check', bad ? 1 : 0, '--v2', '--json').reports.map(d => d.code), bad ? [2322] : [])
+  }
+})
+
+test('v2 projects constructor parameters using class parameter constraints', t => {
+  const source = 'class Pair<T extends string> { constructor(x: T, y: number) {} } function read(args: ConstructorParameters<typeof Pair>): number { return args[1]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('args[1]', 'args[0]'))('check', 1, '--v2')
+})
+
+test('v2 checks response bodies and response metadata passed to a wrapper', t => {
+  const source = 'function wrap(body?: BodyInit | null, options?: globalThis.ResponseInit): Response { return new Response(body, options); } function copy(res: Response) { return wrap(res.body, res); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 resolves an inherited index through a namespace interface', t => {
+  const source = 'namespace N { export interface Base { value: string } } interface Derived extends N.Base {} type Value = Derived["value"]; const x: Value = "ok";'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 preserves dictionary rest bindings', t => {
+  project(t, 'function read(props: Record<string, any>) { const { x, ...rest } = props; return rest.y || x; }')('check', 0, '--v2')
+})
+
+test('v2 publishes typed array exports in a cycle', t => {
+  const source = 'import { read } from "./other"; export const values: string[] = []; export function get(): string { return read(); }'
+  project(t, source, { 'src/other.ts': 'import { values } from "./main"; export function read(): string { return values[0]; }' })('check', 0, '--v2')
+})
+
+test('v2 checks assertions across instantiations with an unknown argument', t => {
+  project(t, 'interface Store<T> { items: T[]; save: (value:T) => void } function erase<T>(s: Store<T>) { return s as Store<unknown>; }')('check', 0, '--v2')
+})
+
+test('v2 uses the constraint for return-only promise type parameters', t => {
+  project(t, 'declare function read<T extends string>(key: number): Promise<T>; const result = read(1);')('check', 0, '--v2')
+})
+
+test('v2 resolves a captured immutable binding without exposing it to eager reads', t => {
+  const source = 'function run() { const read = () => state.value; const state: {value: number} = {value: 1}; return read(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('() => ', ''))('check', 2, '--v2')
+})
+
+test('v2 checks header entries, cookie lists and append arguments', t => {
+  const source = 'function copy(h: Headers) { for (const [key, value] of h.entries()) h.append(key, value); for (const value of h.getSetCookie()) h.append("set-cookie", value); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks string literal assertions to branded strings', t => {
+  project(t, 'type Brand = string & { tag: true }; const value = "" as Brand;')('check', 0, '--v2')
+})
+
+test('v2 reads inherited DOM attributes by name', t => {
+  project(t, 'function read(e: HTMLElement): string | null { return e.getAttribute("rel"); }')('check', 0, '--v2')
+})
+
+test('v2 preserves a numeric literal under a finite generic constraint', t => {
+  const source = 'function respond<T extends string, U extends 200 | 404>(text: T, code: U): U { return code; } const result: 404 = respond("missing", 404);'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 keeps distinct accessor read and write types', t => {
+  const source = 'class Box { get current(): number { return 1; } set current(value: number | undefined) {} } const box = new Box(); box.current = undefined; const value: number = box.current;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: number = box', 'value: string = box'))('check', 1, '--v2')
+})
+
+test('v2 checks a generic callback assertion against its unknown instantiation', t => {
+  const source = 'type Scope = <T>(fn?: () => T) => T; const scope = ((fn?: () => unknown) => { if (fn) return fn(); }) as Scope;'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 infers a callback input from a later generic argument', t => {
+  const source = 'function make<R,A>(create: (get: () => A) => R, arg: A): R { return create(() => arg); } const result: number = make(get => get(), 1);'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('result: number', 'result: string'))('check', 1, '--v2')
+})
+
+test('v2 distributes a string conditional across promise and string arguments', t => {
+  const source = 'declare function convert<T extends string | Promise<string>>(v: T): T extends string ? number : boolean; function run(v: string | Promise<string>): number | boolean { return convert(v); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 counts captured module state as read in a function initializer', t => {
+  const source = 'let pending = false; const read = (): boolean => !pending; export const result = read();'
+  project(t, source, {}, { compilerOptions: { strict: true, noUnusedLocals: true, target: 'ES2022', types: [] } })('check', 0, '--v2')
+})
+
+test('v2 checks the boolean bodyUsed flag', t => {
+  const source = 'function consumed(res: Response): boolean { return res.bodyUsed; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('boolean', 'string'))('check', 1, '--v2')
+})
+
+test('v2 exposes a typed function table through a module cycle', t => {
+  const source = 'import { read } from "./other"; export const api = { value: (x: string): string => x }; export function get(): string { return read(); }'
+  project(t, source, { 'src/other.ts': 'import { api } from "./main"; export function read(): string { return api.value("a"); }' })('check', 0, '--v2')
+})
+
+test('v2 preserves closed recursive union aliases through generic records', t => {
+  const source = 'type Child = string | Child[]; type Box<T> = { value: T; children: Child }; function read(b: Box<number>): Child { return b.children; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 updates numeric tuple positions only on writable tuples', t => {
+  const source = 'function bump(pair: [number, string]) { return pair[0]++; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('[number', 'readonly [number'))('check', 2, '--v2')
+})
+
+test('v2 iterates typed DOM query results and checks a labelled break', t => {
+  const source = 'function find(root: HTMLElement, tag: string) { const nodes: NodeListOf<HTMLElement> = root.querySelectorAll<HTMLElement>(tag); outer: for (const e of nodes) { if (e.getAttribute("id")) break outer; } }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows an unconstrained type parameter in a promise guard', t => {
+  project(t, 'function run<T>(value: T) { if (value instanceof Promise) return value.finally(() => {}) as T; return value; }')('check', 0, '--v2')
+})
+
+test('v2 checks both alternatives of a tuple array push', t => {
+  const source = 'function save(a: [string, Record<string, number>][] | [string, Record<string, string>][], key: string) { a.push([key, {}]); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 accepts a named cleanup for finally', t => {
+  project(t, 'function done(): void {} function run(input: Promise<number>): Promise<number> { return input.finally(done); }')('check', 0, '--v2')
+})
+
+test('v2 writes select values and indices', t => {
+  const source = 'function update(el: HTMLSelectElement, value: string) { el.value = value; if (!el.multiple && el.selectedIndex === -1) el.selectedIndex = 0; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: string', 'value: number'))('check', 1, '--v2')
+})
+
+test('v2 initializes an indexed any slot with an empty array', t => {
+  project(t, 'function init(a: any[], i: number) { return a[i] ||= []; }')('check', 0, '--v2')
+})
+
+test('v2 iterates generic dictionary aliases stored in tuples', t => {
+  project(t, 'type Dict<T> = Record<string, T>; function keys<T>(item: [Dict<T>]) { for (const k in item[0]) { return k; } }')('check', 0, '--v2')
+})
+
+test('v2 narrows unknown errors using the DOM exception constructor', t => {
+  const source = 'function invalid(e: unknown): boolean { return e instanceof DOMException && e.name === "InvalidCharacterError"; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 captures module dictionaries initialized without a prototype', t => {
+  const source = 'let cache: Record<string, HTMLElement> = Object.create(null); const read = (key: string) => cache[key];'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 slices union arrays without conflating element types', t => {
+  const source = 'function copy(items: number[] | string[]): number[] | string[] { return items.slice(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): number[] | string[]', '): boolean[]'))('check', 1, '--v2')
+})

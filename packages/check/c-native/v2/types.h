@@ -33,6 +33,7 @@ struct Property {
   struct V2Diag *origin;
   TypeId owner;
   bool protected_member, wraps_this, independent_signature, abstract_field;
+  TypeId write_type;
 };
 typedef struct TypeMapper TypeMapper;
 struct TypeMapper {
