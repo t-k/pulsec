@@ -8789,3 +8789,84 @@ test('v2 declines stale property reads after replacing the receiver', t => {
     function count(o: Options) { o.items ??= []; o = {}; return o.items.length }
   `)('check', 2, '--v2')
 })
+
+test('v2 resolves optional fields inherited through a flattened conditional alias', t => {
+  const source = `
+    type Identity<T> = T;
+    type Flat<T> = Identity<{ [P in keyof T]: T[P] }>;
+    type Nonempty<T> = keyof T extends never ? never : T;
+    type Options<T> = Flat<Partial<Nonempty<T>>>;
+    interface Config extends Options<{ count: number }> { name: string }
+    const value: Config = { name: "ok" };
+    const count: number | undefined = value.count;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('number | undefined', 'string'))('check', 1, '--v2')
+})
+
+test('v2 distributes contextual object aliases over tagged records', t => {
+  const source = `
+    type Result<T> = T extends any ? T & { note?: string } : never;
+    type Choice = { kind: "left", left: number } | { kind: "right", right: string };
+    const value: Result<Choice> = { kind: "left", left: 1 };`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('left: 1', 'left: false'))('check', 1, '--v2')
+})
+
+test('v2 checks dictionary bounds in derived generic holders', t => {
+  const source = `
+    type Dict = { [key: string]: number };
+    interface Base { name: string }
+    interface Holder<T extends Dict> extends Base { data: T; next(): Holder<T> }
+    type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>;
+    interface List<A extends readonly Entry<string>[]> { items: A }
+    type View<K extends string, A extends readonly Entry<K>[]> = List<A>;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('data: T', 'put: (input: T) => void'))('check', 2, '--v2')
+})
+
+test('v2 keeps the second interface contribution to nested projected keys', t => {
+  const source = `
+    interface A { info: { def: { left: string } } }
+    interface B { info: { def: { right: string } } }
+    type PickKey<T extends A & B, K extends keyof T["info"]["def"]> = K;
+    type Use<T extends A & B> = PickKey<T, "left" | "right">;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('"right"', '"missing"'))('check', 2, '--v2')
+})
+
+test('v2 uses secondary boolean literals when record tags coincide', t => {
+  const source = `
+    type Entry = { code: "x", inclusive?: true, values: number[] } | { code: "x", inclusive: false, values: [], indices: number[] };
+    type Input<T> = T extends any ? T & { data: unknown } : never;
+    const entry: Input<Entry> = { code: "x", data: 1, inclusive: false, values: [], indices: [1] };`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('indices: [1]', 'indices: ["bad"]'))('check', 1, '--v2')
+})
+
+test('v2 resolves constructor prototypes and verifies abstract calls', t => {
+  const source = `
+    abstract class Item {
+      abstract read(value: number): string;
+      constructor(input: number) {
+        const proto = new.target.prototype;
+        if (Object.setPrototypeOf) Object.setPrototypeOf(this, proto);
+      }
+      run(): string { return this.read(1); }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.read(1)', 'this.read(false)'))('check', 1, '--v2')
+})
+
+test('v2 checks an inferred getter against an implemented property', t => {
+  const source = `
+    interface Named { name: string }
+    class Entry implements Named {
+      value: string = "";
+      get name() {
+        if (!this.value) { this.value = "default"; }
+        return this.value;
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('name: string', 'name: number'))('check', 2, '--v2')
+})
