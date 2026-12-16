@@ -9134,3 +9134,90 @@ test('v2 narrows a for loop guard only within the loop', t => {
   project(t, src)('check', 0, '--v2')
   project(t, src.replace('} }', '} seen.add(x); }'))('check', 2, '--v2')
 })
+
+test('v2 checks the finalizer after a catch and preserves termination', t => {
+  const src = 'function f(): number { try { return 1; } catch (e) { throw e; } finally { const x: number = 1; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('x: number', 'x: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 contextually initializes an optional weak set', t => {
+  project(t, 'function f(s: {seen?: WeakSet<object>}, key: object) { s.seen ??= new WeakSet(); s.seen.add(key); }')('check', 0, '--v2')
+})
+
+test('v2 contextually checks tuple results of array map', t => {
+  const src = 'function f(keys: string[]) { const pairs: [string, number][] = keys.map(key => [key, 1]); return pairs; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('[key, 1]', '[key, key]'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves literal fallbacks and optional string search positions', t => {
+  const src = 'function f(s: string, pos?: number, mode?: "a" | "b") { const m: "a" | "b" = mode ?? "a"; return s.includes(m, pos); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('pos?: number', 'pos?: string'))('check', 2, '--v2')
+})
+
+test('v2 checks anonymous record fields against the string index type', t => {
+  const src = 'function f(r: { a: number; b: number }) { const map: Record<string, number> = r; return map; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('b: number', 'b: string'))('check', 2, '--v2')
+})
+
+test('v2 narrows array and optional numeric fields on their guarded paths', t => {
+  const src = 'interface Link { up?: Link; issues: Link | number | unknown[] } function f(link?: Link) { if (typeof link?.issues === "number") { const n: number = link.issues; } while (link && Array.isArray(link.issues)) { const a: unknown[] = link.issues; link = link.up; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 contextualizes tuple fields returned by an immediately invoked arrow', t => {
+  const src = 'const bounds: Record<"a" | "b", [number, number]> = (() => ({ a: [-1, 1], b: [0, 2] }))();'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('[0, 2]', '[0, "x"]'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 allows bivariant method inputs but checks their result type', t => {
+  const src = 'interface Handler { run(x: unknown): number } function f(run: (x: string) => number) { const h: Handler = { run }; return h; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=> number', '=> string'))('check', 2, '--v2')
+})
+
+test('v2 infers a generator with a single yield and constant object fields', t => {
+  const src = 'function f() { const opts = { off: null, start: -1 } as const; return function* () { yield opts.start; }; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('opts.start', 'opts.missing'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 writes optional properties against their declared types after narrowing', t => {
+  const src = 'function f(x: { ref?: string | null }) { if (x.ref === null) return; x.ref = null; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('x.ref = null', 'x.ref = 42'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 narrows a union by a disjunction of tags', t => {
+  const src = 'function f(x: { k: "a"; n: number } | { k: "b"; n: number } | { k: "c" }) { if (x.k === "a" || x.k === "b") { const n: number = x.n; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('const n: number', 'const n: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 provides the string key to a JSON replacer', t => {
+  const src = 'function f(x: unknown) { return JSON.stringify(x, (key, value) => { const k: string = key; return value; }); }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('k: string', 'k: number'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the last remaining discriminant before narrowing to never', t => {
+  const src = 'declare function done(x: never): void; function f(x: { kind: "a" } | { kind: "b" }) { if (x.kind === "a") return; else if (x.kind === "b") return; else done(x); }'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 propagates optional calls through a required property', t => {
+  const src = 'function f(get?: () => { name: string }) { const name: string = get?.().name ?? "none"; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('const name: string', 'const name: number'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 instantiates nested constructor parameter types', t => {
+  const src = 'class Box<T> { constructor(readonly input: { value: T }) {} } const b = new Box<string>({ value: "ok" });'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('"ok"', '1'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})

@@ -225,7 +225,18 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
         t.members[j] = args[j].argument;
       return v2_type(g, t);
     }
-    return substitute(g, t.base, args[0], pending, depth + 1);
+    TypeId instance = substitute(g, t.base, args[0], pending, depth + 1);
+    if (instance != TYPE_POISON && instance != t.base && g->types[instance].kind == TYPE_RECORD &&
+        !g->types[instance].application) {
+      t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
+      for (uint32_t j = 0; j < t.count; j++)
+        t.members[j] = args[j].argument;
+      TypeId app = v2_type(g, t);
+      if (app == TYPE_POISON)
+        return TYPE_POISON;
+      g->types[instance].application = app;
+    }
+    return instance;
   }
   if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "mapped projection") && t.aliasCount == 2) {
     TypeId owner = substitute(g, t.default_type, mapper, pending, depth + 1);
@@ -250,6 +261,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   }
   if (t.kind == TYPE_DEFERRED && t.conditional) {
     TypeId *args = t.aliasTypeArguments;
+    if (g->types[args[0]].kind == TYPE_APPLICATION && v2_same_application(g, args[0], args[1], 0))
+      return substitute(g, args[2], mapper, pending, depth + 1);
     /* Distribute a naked type parameter over records and infer the value
        of a single property in the successful branch. */
     V2Type pattern = g->types[args[1]];
@@ -394,6 +407,28 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       return TYPE_POISON;
     t.aliasTypeArguments = NEW(g->arena, TypeId);
     t.aliasTypeArguments[0] = arg;
+    return v2_type(g, t);
+  }
+  /* Rebind a mapped key when the enclosing generic changes its domain. */
+  if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && t.aliasCount == 2 &&
+      g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER) {
+    V2Type key = g->types[t.aliasTypeArguments[0]];
+    TypeId domain = substitute(g, key.base, mapper, pending, depth + 1);
+    if (domain == TYPE_POISON)
+      return TYPE_POISON;
+    TypeId *args = alloc_zero(g->arena, 2 * sizeof *args);
+    args[0] = t.aliasTypeArguments[0];
+    if (key.base != domain) {
+      key.base = domain;
+      args[0] = v2_type(g, key);
+    }
+    TypeMapper inner = {t.aliasTypeArguments[0], args[0], &mapper};
+    args[1] = substitute(g, t.aliasTypeArguments[1], inner, pending, depth + 1);
+    if (args[0] == TYPE_POISON || args[1] == TYPE_POISON)
+      return TYPE_POISON;
+    if (args[0] == t.aliasTypeArguments[0] && args[1] == t.aliasTypeArguments[1])
+      return source;
+    t.aliasTypeArguments = args;
     return v2_type(g, t);
   }
   if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "rest tuple")) {

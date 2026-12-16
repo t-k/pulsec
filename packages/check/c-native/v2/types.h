@@ -19,7 +19,7 @@ struct Signature {
   struct V2Diag *origin;
   struct V2Diag *parameters_at;
   const char *first_name;
-  bool implementation, ambient, abstract, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean;
+  bool implementation, ambient, abstract, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean, method;
   TypeId *type_params;
   uint32_t type_count;
 };
@@ -31,7 +31,7 @@ struct Property {
   bool optional, readonly;
   struct V2Diag *origin;
   TypeId owner;
-  bool protected_member;
+  bool protected_member, wraps_this;
 };
 typedef struct TypeMapper TypeMapper;
 struct TypeMapper {
@@ -43,7 +43,7 @@ typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   TypeId heritage, application, closed_alias;
