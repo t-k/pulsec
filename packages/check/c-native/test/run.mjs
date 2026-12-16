@@ -9000,3 +9000,137 @@ test('v2 binds inherited generic return arguments to the derived receiver', t =>
     class Wrap<T> extends Base { item!: T }
   `)('check', 0, '--v2')
 })
+
+test('v2 checks optional ErrorConstructor extensions', t => {
+  const source = 'let ctor: (ErrorConstructor & { limit?: number }) | null = "capture" in Error ? Error : null;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('limit?', 'limit'))('check', 2, '--v2')
+})
+
+test('v2 preserves generic defineProperty targets and checks keys', t => {
+  const source = 'function define<T, K extends keyof T>(obj: T, key: K): T { return Object.defineProperty(obj, key, { value: 1 }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('key: K', 'key: boolean'))('check', 2, '--v2')
+})
+
+test('v2 checks empty typed WeakSets and function prototypes', t => {
+  const source = 'function Item(this: any) {} Item.prototype = {}; const seen = new WeakSet<object>();'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('WeakSet<object>', 'WeakSet<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks assertions to unconstrained generic indexed values', t => {
+  const source = 'function read<T, K extends keyof T>(): T[K] { return undefined as T[K]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('T, K', 'T extends {x:number}, K').replace('extends keyof T', 'extends "x"'))('check', 2, '--v2')
+})
+
+test('v2 checks descriptor setter bodies with contextual values', t => {
+  const source = 'Object.defineProperty({}, "x", { set(value) { const n: number = value; } });'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('= value', '= "bad"'))('check', 1, '--v2')
+  project(t, 'const o = { set(value) {} };')('check', 2, '--v2')
+})
+
+test('v2 narrows the result of an aliased conjunction', t => {
+  const src = 'function f(opts?: { x: string }) { const seen = opts && new WeakSet<object>(); if (seen) seen.add({}); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('add({})', 'add(1)'))('check', 2, '--v2')
+})
+
+test('v2 checks assertions from Function to callable records', t => {
+  const source = 'interface Getter { (): number; raw: number } declare const fn: Function; const n: number = (fn as Getter).raw;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('(): number;', ''))('check', 2, '--v2')
+})
+
+test('v2 checks constructors of empty derived class expressions', t => {
+  const src = 'abstract class Base { constructor(...args: any[]) {} } const Derived: new () => any = class extends Base {};'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('...args: any[]', 'x: number'))('check', 2, '--v2')
+  project(t, src.replace('constructor', 'abstract run(): void; constructor'))('check', 2, '--v2')
+})
+
+test('v2 checks guarded optional constructors and well-known symbol keys', t => {
+  const source = 'function setup(o?: { Parent?: new () => any }) { Object.defineProperty({}, Symbol.hasInstance, { value: (x: any) => { if (o?.Parent && x instanceof o.Parent) return true; return false; } }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('new () => any', 'number'))('check', 2, '--v2')
+})
+
+test('v2 relates both parts of a callable alias assertion', t => {
+  const src = 'type Fn<T> = ((x: unknown) => T) & { code?: string }; function cast<T>(fn: Fn<T>) { return fn as Fn<unknown>; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('fn: Fn<T>', 'fn: Fn<number>').replace('as Fn<unknown>', 'as Fn<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks symbol index values across optional reads and writes', t => {
+  const src = 'declare const key: unique symbol; declare const r: Record<symbol, number> | undefined; const n: number | undefined = r?.[key]; if (r) r[key] = 1;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('= 1;', '= "bad";'))('check', 1, '--v2')
+})
+
+test('v2 instantiates callable intersections at generic call sites', t => {
+  const src = 'type Fn<T> = ((x: number) => T) & { code?: string }; function apply<T>(x: T, f: (x: number) => T): T { return f(1); } function use<T>(x: T, f: Fn<T>): T { apply(x, f); return f(1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f: Fn<T>', 'f: Fn<string>'))('check', 2, '--v2')
+})
+
+test('v2 spreads map keys and selects the string overload', t => {
+  const src = 'declare function write(fn: () => void): void; declare function write(line: string): void; declare const map: Map<string, number>; const names = ["first", ...map.keys()]; write(names.join(","));'
+  project(t, src)('check', 0, '--v2')
+  project(t, 'declare const iter: Iterator<number>; const items = [...iter];')('check', 2, '--v2')
+})
+
+test('v2 checks promise method queries and dynamic binding', t => {
+  const src = 'function f(p: Promise<unknown>, fn: any) { if (typeof p.then === "function") fn.bind(p); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('p.then', 'p.missing'))('check', 2, '--v2')
+})
+
+test('v2 checks optional fields on generic callable intersections', t => {
+  const src = 'type Fn<T> = ((x: unknown) => T) & { code?: string }; function f<T>(fn: Fn<T>) { fn.code = "ok"; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('"ok"', '1'))('check', 1, '--v2')
+})
+
+test('v2 keeps the continuation reachable after a literal switch break', t => {
+  const src = 'function f(x: "a" | "b"): number { switch (x) { case "a": break; case "b": return 2; default: void (x satisfies never); throw new Error(); } return 1; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return 1', 'return "bad"'))('check', 1, '--v2')
+})
+
+test('v2 checks optional set membership and contextual method callbacks', t => {
+  const source = 'interface Doc { visit(fn: (d: Doc) => void): void; tags?: Set<string> } function run(doc: Doc) { doc.visit(d => { if (d.tags?.has("a") === true) return; }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('has("a")', 'has(42)'))('check', 2, '--v2')
+})
+
+test('v2 resolves namespace constants in optional computed keys', t => {
+  const src = 'import * as ns from "./key"; declare const obj: { [ns.key]?: number } | undefined; const n: number | undefined = obj?.[ns.key];'
+  project(t, src, { 'src/key.ts': 'export const key = "field";' })('check', 0, '--v2')
+  project(t, src, { 'src/key.ts': 'export const key = "field" as string;' })('check', 2, '--v2')
+})
+
+test('v2 flattens a single array level with contextual elements', t => {
+  const src = 'declare const rows: { values: number[] }[]; const flat = rows.flatMap(row => row.values); const n: number = flat[0];'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('n: number', 'n: string'))('check', 1, '--v2')
+})
+
+test('v2 narrows a negated typeof disjunction on the same variable', t => {
+  const src = 'function key(x: unknown, y: unknown): string | symbol { if (!(typeof x === "string" || typeof x === "number" || typeof x === "symbol")) throw new Error(); return typeof x === "number" ? x.toString() : x; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('typeof x === "symbol"', 'typeof y === "symbol"'))('check', 2, '--v2')
+})
+
+test('v2 checks unannotated implementations of generic methods', t => {
+  const src = 'interface Ops { copy<T extends object>(value: T, extra: boolean): T } const ops: Ops = { copy(value) { return value; } };'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return value', 'return {}'))('check', 2, '--v2')
+})
+
+test('v2 narrows a for loop guard only within the loop', t => {
+  const src = 'function f(x: object | undefined, seen: Set<object>) { for (; x && !seen.has(x); x = undefined) { seen.add(x); } }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('} }', '} seen.add(x); }'))('check', 2, '--v2')
+})

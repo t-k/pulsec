@@ -38,6 +38,24 @@ static bool same_projection(const V2Type *source, const V2Type *target) {
       (!target->excluded || source->excluded == target->excluded);
 }
 
+bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth) {
+  if (left == right)
+    return true;
+  if (depth >= 64)
+    return false;
+  V2Type a = g->types[left], b = g->types[right];
+  if (a.application)
+    a = g->types[a.application];
+  if (b.application)
+    b = g->types[b.application];
+  if (a.kind != TYPE_APPLICATION || b.kind != TYPE_APPLICATION || a.base != b.base || a.count != b.count)
+    return false;
+  for (uint32_t k = 0; k < a.count; k++)
+    if (!v2_same_application(g, a.members[k], b.members[k], depth + 1))
+      return false;
+  return true;
+}
+
 static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
   if (depth >= 128 || from == TYPE_POISON || to == TYPE_POISON || from >= g->count || to >= g->count)
     return incomplete(unknown);
@@ -55,6 +73,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return REL_MAYBE;
   Pair current = {from, to, stack};
   const V2Type *a = &g->types[from], *b = &g->types[to];
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && a->signature == b->signature &&
+      (b->base == from || a->base == to))
+    return REL_TRUE;
   if (depth >= 100 && a->kind == b->kind &&
       (a->kind == TYPE_RECORD || a->kind == TYPE_TUPLE || a->kind == TYPE_ARRAY)) {
     g->comparison_overflow = true;
@@ -231,6 +252,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     return REL_TRUE;
   }
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD && a->application && b->application &&
+      !a->incomplete && !b->incomplete && !a->fresh && !b->fresh && v2_same_application(g, from, to, 0))
+    return REL_TRUE;
   if (a->kind == TYPE_APPLICATION && b->kind == TYPE_APPLICATION && a->base == b->base && a->count == b->count) {
     V2Type owner = g->types[a->base];
     for (uint32_t i = 0; i < a->count; i++) {

@@ -81,6 +81,7 @@ void v2_types_init(TypeGraph *, Arena *);
 TypeId v2_type(TypeGraph *, V2Type);
 TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
+bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);
 Relation v2_relate(TypeGraph *, TypeId, TypeId);
 typedef struct V2Entry V2Entry;
 struct V2Entry {
