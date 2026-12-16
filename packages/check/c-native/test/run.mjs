@@ -10524,3 +10524,56 @@ test('v2 string enum values must match the literal union', t => {
   assert.equal(stats.Unsupported, 0)
   assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
 })
+
+test('v2 preserves string enum elements through Object.values', t => {
+  const run = project(t, `
+    enum Mode { Read = 'read', Write = 'write' }
+    const modes = Object.values(Mode)
+    const present: boolean = modes.includes(Mode.Read)
+    const wrong: number = modes[0]
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 checks named callbacks and typed generator expressions', t => {
+  const run = project(t, `
+    function apply(fn: (input: string) => unknown) { return fn('ok') }
+    const value = apply(function convert(input) { return input.toUpperCase() })
+    const items = function* <T>(item: T): Generator<T> { yield item }
+    const request: Request = new Request('https://example.org')
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 joins definite object assignments across try and catch', t => {
+  const run = project(t, `
+    function read(): { ok: boolean } {
+      let result: { ok: boolean } | undefined
+      try { result = { ok: true } } catch (error) { result = { ok: false } }
+      return result
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 declines an object return when only one try path assigns', t => {
+  const run = project(t, `
+    function read(): { ok: boolean } {
+      let result: { ok: boolean } | undefined
+      try { result = { ok: true } } catch (error) {}
+      return result
+    }
+  `)
+  const { stats } = run('check', 2, '--v2', '--json')
+  assert.equal(stats.Unsupported, 1)
+})
+
+test('v2 checks URLSearchParams callbacks and tuple forwarding', t => {
+  const run = project(t, `
+    const params = new URLSearchParams()
+    params.forEach((value, key) => { params.append(key, value) })
+    const connect = (...args: ConstructorParameters<typeof WebSocket>) => new WebSocket(...args)
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})

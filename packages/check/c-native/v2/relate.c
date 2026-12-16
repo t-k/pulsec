@@ -94,6 +94,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       eq(a->literal, "Readonly") && eq(b->literal, "Readonly") && a->aliasCount == 1 && b->aliasCount == 1)
     return relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown);
   if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
+      g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER && b->kind == TYPE_RECORD && b->base == TYPE_ANY &&
+      !b->properties && !b->signature && !b->construct && !b->number_index && !b->parameter && !b->incomplete)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
       (to == TYPE_OBJECT || (b->kind == TYPE_RECORD && b->base == TYPE_ANY)))
     return relate(g, a->aliasTypeArguments[0], to, &current, depth + 1, unknown);
   if (b->kind == TYPE_RECORD && !b->base && !b->properties && !b->signature &&
@@ -142,6 +146,11 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return REL_TRUE;
   }
   if (a->kind == TYPE_DEFERRED && a->base == TYPE_STRING && to == TYPE_STRING)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Partial") && eq(b->literal, "Partial") && a->aliasCount == 1 && b->aliasCount == 1 &&
+      relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, b->aliasTypeArguments[0], a->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
       (eq(a->literal, "Pick") || eq(a->literal, "Partial") || eq(a->literal, "Required")) &&
