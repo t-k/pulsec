@@ -10747,3 +10747,74 @@ test('v2 substitutes the inherited Promise result type', t => {
   `)
   assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
 })
+
+test('v2 preserves numeric inverse keys and all names sharing a value', t => {
+  const source = `
+    type Names<V, T extends Record<PropertyKey, PropertyKey>> = { [K in keyof T]: V extends T[K] ? K : never }[keyof T]
+    type Inverse<T extends Record<PropertyKey, PropertyKey>> = { [V in T[keyof T]]: Names<V, T> }
+    const codes = { first: -1, second: -1, third: -2 } as const
+    const inverse: Inverse<typeof codes> = { [-1]: 'second', [-2]: 'third' }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'second'", "'third'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks branded literals, mixed index domains and async iterable inference', t => {
+  const source = `
+    type Brand = 'tag' & { brand: 'tag' }
+    type Json = string | { readonly [key: string | number]: Json; [key: symbol]: never }
+    type Transform<T> = T extends AsyncIterable<infer A, infer B, infer C> ? AsyncIterable<A, B, C> : T
+    type Exact = { a?: 0 | undefined } extends { a?: 0 } ? false : true
+    const exact: Exact = false
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('symbol]: never', 'symbol]: Missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 requires both branches to initialize a protected field', t => {
+  const source = `
+    class Box {
+      protected readonly value: string
+      protected constructor(input: string)
+      protected constructor(input: number)
+      protected constructor(input: string | number) {
+        if (typeof input === 'string') { this.value = input } else { this.value = 'default' }
+      }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const invalid of [source.replace("this.value = 'default'", ''), source + 'new Box(1)']) {
+    assert.equal(project(t, invalid)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks a closure capturing a later subscription and an async iterator', t => {
+  const source = `
+    interface Handle { stop(): void }
+    interface Source { listen(): Handle }
+    function observe(source: Source, signal: AbortSignal): AsyncIterableIterator<number> {
+      function cancel() { subscription.stop() }
+      const subscription = source.listen()
+      signal.addEventListener('abort', cancel, { once: true })
+      const iterator: AsyncIterableIterator<number> = {
+        [Symbol.asyncIterator]() { return iterator },
+        async next() { return { value: 1, done: false } }
+      }
+      return iterator
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 narrows the source of a destructured settlement tag', t => {
+  const source = `
+    function read<T>(input: PromiseSettledResult<T>): T {
+      const result = input
+      const { status } = result
+      if (status === 'fulfilled') { return result.value }
+      throw result.reason
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('result.value', 'result.missing'))('check', 1, '--v2', '--json').reports[0].code, 2339)
+})
