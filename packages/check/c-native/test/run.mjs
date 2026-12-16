@@ -10228,3 +10228,127 @@ test('v2 checks each member of a constrained union and the nullish fallback', t 
   project(t, source.replace('?? 302', '?? 304'))('check', 1, '--v2')
   project(t, source.replace('301 | 302 | 303', '302 | 303'))('check', 1, '--v2')
 })
+
+test('v2 distributes return types and calls across callback aliases', t => {
+  const source = `
+    type Fn<T> = (arg: T) => T
+    type Both = Fn<string> | Fn<number>
+    const result: ReturnType<Both> = 1`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('= 1', '= false'))('check', 1, '--v2')
+})
+
+test('v2 binds a contextual rest tuple after a fixed parameter', t => {
+  const source = `const f: (head: string, count: number, flag?: boolean) => number =
+    (head, ...tail) => { return tail[0] }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('tail[0]', 'head'))('check', 1, '--v2')
+})
+
+test('v2 projects optional element access over every key', t => {
+  const source = `function read(obj: { x: string, y: number } | undefined, key: 'x' | 'y'): string | number | undefined {
+    return obj?.[key]
+  }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'y'", "'missing'"))('check', 2, '--v2')
+})
+
+test('v2 preserves rest fields in an intersection with a discriminated union', t => {
+  project(t, `
+    type Options<T> = { value: T } & ({ strict?: true } | { strict: false })
+    function read<T>(options: Options<T>) {
+      const { strict, ...rest } = options
+      return rest.value
+    }`)('check', 0, '--v2')
+})
+
+test('v2 checks request cloning and response construction', t => {
+  const source = `
+    function copy(req: Request, init?: RequestInit): Request {
+      const cloned = req.clone()
+      return new Request(cloned, init)
+    }
+    async function respond(r: Promise<Response>, mime: string | null) {
+      const headers = new Response(null, { headers: mime ? { 'Content-Type': mime } : undefined })
+      return new Response(null, await r)
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('req.clone()', 'req.clone(42)'))('check', 2, '--v2')
+})
+
+test('v2 resolves literal indexed promise results before then callbacks', t => {
+  const source = `
+    type Parts = { raw: ArrayBuffer, label: string }
+    declare function get<K extends keyof Parts>(key: K): Promise<Parts[K]>
+    const text = get('raw').then(buffer => new TextDecoder().decode(buffer))`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("get('raw')", "get('label')"))('check', 2, '--v2')
+})
+
+test('v2 checks aliased rest callbacks against each overload', t => {
+  const source = `
+    class Payload<P extends string> {
+      name: string = ''
+    }
+    type Fn<P extends string> = (value: Payload<P>) => void
+    type Path<A extends string, B extends string> = A extends '' ? B : A
+    interface Register<A extends string> {
+      <T extends string>(...handlers: Fn<Path<A, T>>[]): void
+      <T extends string>(name: string, handler: Fn<T>): void
+    }
+    class Service<A extends string> {
+      register: Register<A> = (first: string | Fn<string>, ...handlers: Fn<string>[]) => {}
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('...handlers: Fn<string>[]', '...handlers: number[]'))('check', 2, '--v2')
+})
+
+test('v2 checks all observable fields of this against a specialized union arm', t => {
+  const source = `
+    type Options = { flag: boolean }
+    interface Consumer {
+      <O extends Partial<Options>, U extends string>(value: Box | number, opts?: O): Promise<U>
+      <U extends string>(value: Box | number, opts?: Partial<Options>): Promise<U>
+    }
+    declare const consume: Consumer
+    class Box<T extends string = 'a', I = {}> {
+      get<U extends string>(value: U): U
+      get(value: string) { return value }
+      value: string = 'a'
+      check(opts?: Partial<Options>): Promise<string> { return consume(this, opts) }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("value: string = 'a'", "value!: T"))('check', 2, '--v2')
+})
+
+test('v2 calls every member of a deferred callback union', t => {
+  const source = `
+    type Callback<T> = (value: T) => string
+    type Other<T> = (value: T) => number
+    type Action<T> = Callback<T> | Other<T>
+    function run<T>(fn: Action<T>, value: T) { return fn(value) }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('fn(value)', 'fn()'))('check', 2, '--v2')
+})
+
+test('v2 reads request metadata and checks indexed body methods', t => {
+  const source = `
+    function copy(req: Request) {
+      const init: RequestInit = { cache: req.cache, credentials: req.credentials, keepalive: req.keepalive }
+      return new Request(req.url, init)
+    }
+    function read<K extends 'blob' | 'formData'>(key: K, req: Request) { return req[key]() }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'blob'", "'bodyUsed'"))('check', 2, '--v2')
+})
+
+test('v2 keeps a fluent path parameter out of observable fields', t => {
+  const source = `
+    type Path<A extends string, B extends string> = A extends '' ? B : A
+    class Builder<P extends string> {
+      label: string = ''
+      next<Q extends string>(key: Q): Builder<Path<P, Q>> { return this }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("label: string = ''", 'label!: P'))('check', 2, '--v2')
+})
