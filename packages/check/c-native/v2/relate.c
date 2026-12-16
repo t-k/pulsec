@@ -197,6 +197,19 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       }
     }
   }
+  if (a->kind == TYPE_DEFERRED && a->base == TYPE_OBJECT && !a->incomplete && a->aliasCount >= 2 &&
+      g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER && b->kind == TYPE_RECORD &&
+      !b->base && !b->properties && !b->signature && !b->construct && !b->number_index && !b->incomplete && !b->parameter)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && a->parameter && !a->incomplete && b->kind == TYPE_LIB &&
+      g->types[a->parameter].kind == TYPE_ALIAS) {
+    V2Type body = g->types[g->types[a->parameter].base];
+    for (uint32_t k = 0; body.intersection && !body.incomplete && k < body.aliasCount; k++)
+      if (body.aliasTypeArguments[k] == to)
+        return REL_TRUE;
+  }
+  if (a->kind == TYPE_RECORD && a->intersection && !a->incomplete && a->base == to && b->kind == TYPE_LIB)
+    return REL_TRUE;
   if (a->intersection && a->aliasCount == 2 && a->aliasTypeArguments[0] == to &&
       (to == TYPE_STRING || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
     return REL_TRUE;

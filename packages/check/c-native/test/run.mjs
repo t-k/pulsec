@@ -10577,3 +10577,69 @@ test('v2 checks URLSearchParams callbacks and tuple forwarding', t => {
   `)
   assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
 })
+
+test('v2 checks an empty interface augmentation against a relative re-export', t => {
+  const run = project(t, `
+    import type { Fields } from './fields'
+    declare module './api' { interface Variables extends Fields {} }
+  `, {
+    'src/api.ts': "export type { Variables } from './context'",
+    'src/context.ts': 'export interface Variables {}',
+    'src/fields.ts': 'export interface Fields { id: string }'
+  })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 4)
+})
+
+test('v2 narrows a property for overload selection with a typeof equality guard', t => {
+  const run = project(t, `
+    interface ReadKey { (key: string): string; (): number }
+    declare const readKey: ReadKey
+    function read(options: { key: string | { name: string } }): string {
+      if (typeof options.key == 'string') return readKey(options.key)
+      return readKey(options.key.name)
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 checks bigint defaults and membership on conditional sets', t => {
+  const run = project(t, `
+    function has(x: { value?: bigint; flag?: boolean }, { list = [] }: { list?: string[] }) {
+      const a: Set<bigint> = new Set()
+      const b: Set<bigint> = new Set()
+      const flag = (x.flag ||= list.length > 0)
+      const value = (x.value ||= 1n)
+      return (flag ? a : b).has(value)
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 resolves nested literal keys on a forward generic alias', t => {
+  const run = project(t, `
+    type Box<T> = { inner: { value: T } }
+    type TextBox = Box<string>
+    type Value = TextBox['inner']['value']
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 rejects conflicting inherited fields in a module augmentation', t => {
+  const run = project(t, `
+    import type { Fields } from './fields'
+    declare module './api' { interface Variables extends Fields {} }
+  `, {
+    'src/api.ts': 'export interface Variables { id: number }',
+    'src/fields.ts': 'export interface Fields { id: string }'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 declines an unresolved nested key on a forward generic alias', t => {
+  const run = project(t, `
+    type Box<T> = { inner: { value: T } }
+    type TextBox = Box<string>
+    type Value = TextBox['inner']['missing']
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
