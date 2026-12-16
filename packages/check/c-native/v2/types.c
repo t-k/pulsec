@@ -52,6 +52,18 @@ static unsigned union_bucket(const TypeId *members, uint32_t count) {
   return hash % UNION_BUCKETS;
 }
 
+/* Forward aliases can become unions after their slots were indexed. */
+void v2_index_union(TypeGraph *g, TypeId id) {
+  struct UnionIndex *index = g->unions;
+  if (!index || id >= index->indexed)
+    return;
+  const V2Type *t = &g->types[id];
+  unsigned bucket = union_bucket(t->members, t->count);
+  UnionEntry *entry = NEW(g->arena, UnionEntry);
+  *entry = (UnionEntry){id, index->buckets[bucket]};
+  index->buckets[bucket] = entry;
+}
+
 TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   bool any = false;
   size_t total = 0;
@@ -104,7 +116,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   memcpy(members, display, n * sizeof *members);
   qsort(members, n, sizeof *members, compare_ids);
   /* Preserve the earliest matching slot, including aliases completed in
-     place. Rebuild after a forward declaration changes an indexed slot. */
+     place. Forward declarations may enter the index out of order. */
   if (!g->unions || g->unions->indexed > g->count)
     g->unions = NEW(g->arena, struct UnionIndex);
   struct UnionIndex *index = g->unions;
@@ -113,15 +125,12 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
     const V2Type *t = &g->types[id];
     if (t->kind != TYPE_UNION)
       continue;
-    unsigned bucket = union_bucket(t->members, t->count);
-    UnionEntry *entry = NEW(g->arena, UnionEntry);
-    *entry = (UnionEntry){id, index->buckets[bucket]};
-    index->buckets[bucket] = entry;
+    v2_index_union(g, id);
   }
   TypeId match = 0;
   for (UnionEntry *e = index->buckets[union_bucket(members, n)]; e; e = e->next) {
     const V2Type *t = &g->types[e->id];
-    if (t->kind == TYPE_UNION && t->count == n && !memcmp(t->members, members, n * sizeof *members))
+    if ((!match || e->id < match) && t->kind == TYPE_UNION && t->count == n && !memcmp(t->members, members, n * sizeof *members))
       match = e->id;
   }
   if (match)
@@ -261,7 +270,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     /* Keep open callable interfaces symbolic until the enclosing class is specialized. */
     for (uint32_t j = 0; target.signature && j < t.count; j++)
       recursive |= g->types[args[j].argument].kind == TYPE_PARAMETER;
-    if (recursive || target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
+    /* Keep nested multi-argument applications symbolic until member lookup
+       instead of repeatedly expanding the entire enclosing class graph. */
+    if ((t.count >= 2 && depth >= 5) || recursive || target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)
         t.members[j] = args[j].argument;
@@ -515,7 +526,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
-        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
+        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || t.aliasTypeArguments[1] == TYPE_VOID || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);

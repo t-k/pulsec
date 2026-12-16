@@ -10643,3 +10643,59 @@ test('v2 declines an unresolved nested key on a forward generic alias', t => {
   `)
   assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 preserves a generic value through an overloaded initializer', t => {
+  const run = project(t, `
+    type State = { <T>(x: T | (() => T)): [T]; <T = undefined>(): [T | undefined] }
+    declare const state: State
+    function wrap<T>(x: T): T { const [v] = state(() => x); return v }
+    function wrong<T>(x: T): string { const [v] = state(() => x); return v }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 declines unproven compatibility of an exposed generic default', t => {
+  const run = project(t, `
+    class Box<A = any, B extends object = {}> { first!: A; value!: B }
+    declare const box: Box
+    function read<A = any, B extends object = {}>(): Box<A, B> { return box }
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows a correlated tuple value only on the present branch', t => {
+  const run = project(t, `
+    type Pair = [undefined] | [{ id: number }, { value: string }]
+    function read(pair: Pair): string {
+      const [key, item] = pair
+      if (key) return item.value
+      return item.value
+    }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[6, 18048]])
+})
+
+test('v2 eliminates the true literal after a truthy optional property guard', t => {
+  const run = project(t, `
+    function pick(opts?: { stream?: boolean | { id: number } }): number {
+      if (opts?.stream) {
+        if (opts.stream === true) return 0
+        const bad: string = opts.stream.id
+        return opts.stream.id
+      }
+      return 1
+    }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 accepts a Promise as an object', t => {
+  const run = project(t, `
+    declare const pending: Promise<number>
+    const result: object = pending
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})

@@ -73,6 +73,7 @@ typedef struct {
   Instantiated **instances;
   struct UnionIndex *unions;
   struct NameIndex *names;
+  struct LibraryLines *library_lines;
   struct RelationEntry *relations;
   bool comparison_overflow;
 } TypeGraph;
@@ -87,6 +88,7 @@ struct FlowNode {
 
 void v2_types_init(TypeGraph *, Arena *);
 TypeId v2_type(TypeGraph *, V2Type);
+void v2_index_union(TypeGraph *, TypeId);
 TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
 bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);

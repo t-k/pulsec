@@ -262,7 +262,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (to == TYPE_OBJECT && a->kind == TYPE_LIB && (eq(a->literal, "CryptoKey") || eq(a->literal, "Response") || eq(a->literal, "ReadableStream")))
     return REL_TRUE;
   if (to == TYPE_OBJECT && ((a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD) || a->kind == TYPE_ARRAY || a->kind == TYPE_TUPLE || a->kind == TYPE_RECORD ||
-      a->kind == TYPE_COLLECTION || a->kind == TYPE_FUNCTION || a->kind == TYPE_CLASS || a->kind == TYPE_EXCEPTION))
+      a->kind == TYPE_PROMISE || a->kind == TYPE_COLLECTION || a->kind == TYPE_FUNCTION || a->kind == TYPE_CLASS || a->kind == TYPE_EXCEPTION))
     return REL_TRUE;
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD && a->parameter && b->parameter &&
       a->literal && b->literal && eq(a->literal, "ProxyHandler") && eq(b->literal, "ProxyHandler")) {
