@@ -2491,6 +2491,13 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
       t.aliasCount == 2 && c->graph.types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER) {
     if (constraint == TYPE_OBJECT)
       return true;
+    if (!t.parameter && wanted.kind == TYPE_ARRAY && wanted.readonly) {
+      V2Type key = c->graph.types[t.aliasTypeArguments[0]], domain = c->graph.types[key.base];
+      if (domain.literal && eq(domain.literal, "keyof") && domain.aliasCount == 1 &&
+          c->graph.types[bound(c, domain.aliasTypeArguments[0])].kind == TYPE_ARRAY &&
+          satisfies_constraint(c, t.aliasTypeArguments[1], wanted.base, depth + 1))
+        return true;
+    }
     if (wanted.kind == TYPE_RECORD && wanted.base && !wanted.number_index && !wanted.properties &&
         !wanted.signature && !wanted.construct && !wanted.all_keys &&
         satisfies_constraint(c, t.aliasTypeArguments[1], wanted.base, depth + 1))
@@ -7815,7 +7822,18 @@ static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
     result = contextual;
   else if ((target.kind == TYPE_APPLICATION || (target.kind == TYPE_RECORD && target.parameter)) && node(c, i).kind == KNewExpression) {
     TypeId expected = c->expected;
+    /* A different generic class can infer its argument from the contextual
+       interface's methods. Preserve those fields for contextual_call. */
     c->expected = target.application ? target.application : contextual;
+    if (target.application && node(c, i).child_count && node(c, child(c, i, 0)).kind == KIdentifier) {
+      Binding *ctor = find(c->values, text(c, child(c, i, 0)));
+      if (ctor && c->graph.types[ctor->type].kind == TYPE_CLASS) {
+        Signature *sig = c->graph.types[ctor->type].signature;
+        if (sig && sig->parameter && c->graph.types[sig->result].parameter_count == 1 &&
+            sig->result != c->graph.types[target.application].base)
+          c->expected = contextual;
+      }
+    }
     TypeId instance = synth_expr(c, i);
     c->expected = expected;
     result = accepts_argument(c, instance, target.application ? target.application : contextual, 0) ? contextual : check_type(c, at, instance, contextual, false);
@@ -14283,6 +14301,12 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
           single = false;
       if (!j && selected == V2_NONE && node(c, i).child_count == 2 && c->graph.types[source].kind == TYPE_UNION)
         single = true;
+      /* An optional dictionary adds an index to the preceding fields. */
+      if (single && j && !index && props && c->graph.types[source].kind == TYPE_UNION) {
+        V2Type dict = c->graph.types[without(c, source, TYPE_UNDEFINED)];
+        if (dict.kind == TYPE_RECORD && dict.base && !dict.properties && !dict.signature)
+          single = false;
+      }
       if (single && ((!j && c->graph.types[source].kind == TYPE_DEFERRED) ||
           c->graph.types[source].kind == TYPE_UNION)) {
         TypeId shape = c->graph.types[source].kind == TYPE_DEFERRED ? object_shape(c, source, 0) : source;
@@ -19069,11 +19093,22 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     for (uint32_t j = 0; j < x.aliasCount; j++)
       if (c->graph.types[x.aliasTypeArguments[j]].kind == TYPE_RECORD)
         return true;
+  if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base != y.base) {
+    TypeId parent = inherited_specialization(c, a, b, depth);
+    if (parent != TYPE_POISON && overload_related(c, parent, b, depth + 1))
+      return true;
+  }
+  if (x.kind == TYPE_APPLICATION && y.heritage && !y.incomplete) {
+    TypeId parent = inherited_specialization(c, b, a, depth);
+    if (parent != TYPE_POISON && overload_related(c, parent, a, depth + 1))
+      return true;
+  }
   if (x.kind == TYPE_APPLICATION && y.application && !x.incomplete && !y.incomplete) {
     V2Type applied = c->graph.types[y.application];
     if (applied.kind == TYPE_APPLICATION && applied.base == x.base && applied.count == x.count) {
+      /* Preserve erased parameters just as for two deferred applications. */
       for (uint32_t k = 0; k < x.count; k++)
-        if (!overload_related(c, bound(c, x.members[k]), applied.members[k], depth + 1))
+        if (!overload_related(c, x.members[k], applied.members[k], depth + 1))
           return false;
       return true;
     }

@@ -410,7 +410,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     return v2_type(g, t);
   }
   /* Rebind a mapped key when the enclosing generic changes its domain. */
-  if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && t.aliasCount == 2 &&
+  if (t.kind == TYPE_DEFERRED && t.base == TYPE_OBJECT && !t.parameter && t.aliasCount == 2 &&
       g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER) {
     V2Type key = g->types[t.aliasTypeArguments[0]];
     TypeId domain = substitute(g, key.base, mapper, pending, depth + 1);
