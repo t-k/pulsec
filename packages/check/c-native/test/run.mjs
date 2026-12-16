@@ -11508,3 +11508,13 @@ test('v2 retains conditional template keys for nested indexed types', t => {
   const source = 'type Lookup<D, K extends keyof D, S extends string> = S extends `${infer A}.${infer B}.${infer C}` ? `${A}.${B}` extends K ? C extends keyof D[`${A}.${B}`] ? D[`${A}.${B}`][C] : never : never : never'
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
+
+test('v2 checks named WeakSet elements and distinct inherited private slots', t => {
+  const source = 'interface Item { id: number } class Base { #items = 1 } class Child extends Base { #items = new WeakSet<Item>() }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks a private callback stored by a generic constructor', t => {
+  const source = 'class Task<T> { readonly #run: () => Promise<T>; constructor(run: () => Promise<T>) { this.#run = run } async execute(): Promise<T> { return await this.#run() } }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
