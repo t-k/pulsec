@@ -71,12 +71,13 @@ typedef struct Checker {
   Binding *scope, *block_exit;
   bool trace, forwarding, forward_alias;
   unsigned annotation_depth;
+  struct ConstraintFrame *active_constraints;
   uint32_t last_line, last_start;
   bool in_function, terminated, async, switch_break;
   PendingArrow *arrows;
   Signature *inferring_signature;
   struct Checker *inference_owner;
-  Binding *module_literals, *constant_keys, *function_queries, *namespace_exports;
+  Binding *module_literals, *object_queries, *constant_keys, *function_queries, *namespace_exports;
 } Checker;
 
 static V2AstNode node(Checker *c, uint32_t i) { return c->ast->nodes[i]; }
@@ -1360,6 +1361,7 @@ static TypeId partial_record(Checker *c, V2Type record) {
 }
 
 static TypeId expand_alias(Checker *, TypeId);
+static TypeId inverse_record(Checker *, V2Type, TypeId, V2Type);
 static TypeId expand_union_members(Checker *, TypeId, bool);
 static TypeId element_projection(Checker *, TypeId);
 static TypeId contextual_union(Checker *, TypeId);
@@ -2955,7 +2957,26 @@ static bool implemented_application(Checker *c, TypeId source, TypeId target) {
       y.members[0] == TYPE_UNKNOWN && c->graph.types[c->graph.types[contract].heritage].kind == TYPE_PROMISE;
 }
 
+typedef struct ConstraintFrame {
+  TypeId argument, constraint;
+  struct ConstraintFrame *parent;
+} ConstraintFrame;
+
+static bool check_constraint(Checker *, TypeId, TypeId, unsigned);
+
 static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned depth) {
+  /* A cyclic expansion is not evidence that the constraint holds. */
+  for (ConstraintFrame *f = c->active_constraints; f; f = f->parent)
+    if (f->argument == arg && f->constraint == constraint)
+      return false;
+  ConstraintFrame frame = {arg, constraint, c->active_constraints};
+  c->active_constraints = &frame;
+  bool result = check_constraint(c, arg, constraint, depth);
+  c->active_constraints = frame.parent;
+  return result;
+}
+
+static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned depth) {
   if (depth >= 64)
     return false;
   V2Type t = c->graph.types[arg];
@@ -4361,8 +4382,20 @@ static TypeId alias_reference(Checker *c, uint32_t i, TypeId id) {
         if (alias.parameters && body.aliasTypeArguments[k] == alias.parameters[j] && args[j] == TYPE_ANY)
           return TYPE_ANY;
   }
+  if (alias.aliasCount == 1 && alias.parameter && c->graph.types[alias.base].kind == TYPE_DEFERRED) {
+    V2Type input = c->graph.types[args[0]];
+    if (input.kind == TYPE_RECORD && input.properties && input.properties->type == TYPE_NUMBER) {
+      TypeId inverse = inverse_record(c, c->graph.types[alias.base], alias.parameter, input);
+      if (inverse != TYPE_POISON)
+        return inverse;
+    }
+  }
   if (!c->open && alias.aliasCount == 1 && c->graph.types[alias.base].kind == TYPE_INDEXED) {
     V2Type index = c->graph.types[alias.base], source = c->graph.types[args[0]];
+    if (index.base == alias.parameter && keys_of(c, index.parameter, alias.parameter) &&
+        source.kind == TYPE_RECORD && !source.properties && !source.base && source.number_index &&
+        !source.incomplete && !source.signature && !source.construct)
+      return source.number_index;
     if (index.base == alias.parameter && keys_of(c, index.parameter, alias.parameter) &&
         source.kind == TYPE_RECORD && source.properties && !source.base && !source.number_index &&
         !source.incomplete && !source.signature && !source.construct) {
@@ -4584,6 +4617,20 @@ static TypeId instantiate_record(Checker *c, TypeId id, uint32_t i, Signature **
       V2Type field = c->graph.types[p->type];
       lazy = field.kind == TYPE_DEFERRED && field.parameter && field.aliasCount > 1;
     }
+  /* Leave recursive generic methods on an open return type for member lookup.
+     Substituting their result eagerly would revisit the same interface. */
+  if (!ctor && !record.heritage && node(c, i).parent != V2_NONE && node(c, node(c, i).parent).kind == KFunctionDeclaration) {
+    bool open = false;
+    for (uint32_t j = 0; j < count; j++)
+      open |= c->graph.types[map[j].argument].kind == TYPE_PARAMETER;
+    for (Property *p = record.properties; open && !lazy && p; p = p->next) {
+      Signature *method = c->graph.types[p->type].signature;
+      if (method && method->method && method->type_count && method->result) {
+        V2Type result = c->graph.types[method->result];
+        lazy = result.kind == TYPE_APPLICATION && result.base == id;
+      }
+    }
+  }
   bool erased = !ctor && count && arity == count + 1 && (c->forward_alias ||
       (record.heritage && c->graph.types[c->graph.types[record.heritage].heritage].kind == TYPE_APPLICATION));
   for (uint32_t j = 0; erased && j < count; j++)
@@ -5523,6 +5570,24 @@ static TypeId projection_domain(Checker *c, TypeId source, TypeId key, unsigned 
     return TYPE_POISON;
   TypeId id = bound(c, source);
   V2Type t = c->graph.types[id];
+  /* Indexing an explicitly dynamic receiver preserves its type. */
+  if (source == TYPE_ANY && c->graph.types[key].kind == TYPE_LITERAL)
+    return source;
+  if (t.conditional && t.aliasCount == 4) {
+    TypeId result = TYPE_NEVER;
+    for (uint32_t j = 2; j < 4; j++) {
+      TypeId arm = t.aliasTypeArguments[j];
+      if (arm == TYPE_NEVER)
+        continue;
+      TypeId part = projection_domain(c, arm, key, depth + 1);
+      if (part == TYPE_POISON)
+        return TYPE_POISON;
+      result = pair(c, result, part);
+      if (result == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    return result;
+  }
   if (t.kind == TYPE_INDEXED) {
     V2Type outer = c->graph.types[bound(c, t.base)];
     if (outer.intersection && c->graph.types[t.parameter].kind == TYPE_LITERAL) {
@@ -5563,6 +5628,9 @@ static TypeId projection_domain(Checker *c, TypeId source, TypeId key, unsigned 
       }
     if (t.parameter && c->graph.types[t.parameter].kind == TYPE_ALIAS) {
       V2Type alias = c->graph.types[t.parameter], body = c->graph.types[alias.base];
+      if (body.conditional && body.aliasCount == 4 && alias.parameter &&
+          body.aliasTypeArguments[0] == alias.parameter && t.aliasCount == 1)
+        return projection_domain(c, alias.base, key, depth + 1);
       if (body.intersection && alias.parameters && alias.aliasCount == t.aliasCount)
         for (uint32_t j = 0; j < t.aliasCount; j++)
           for (uint32_t k = 0; k < body.aliasCount; k++)
@@ -5753,6 +5821,15 @@ static TypeId lower_type(Checker *c, uint32_t i) {
     }
     if (!b)
       b = find(c->module_literals, text(c, child(c, i, 0)));
+    if (!b) {
+      Binding *object = find(c->object_queries, text(c, child(c, i, 0)));
+      if (object) {
+        TypeId expanded = expand_alias(c, object->type);
+        if (expanded == TYPE_POISON)
+          return TYPE_POISON;
+        return c->graph.types[expanded].number_index ? expanded : object->type;
+      }
+    }
     if (!b) {
       Binding *type = find(c->types, text(c, child(c, i, 0)));
       if (type && type->type && c->graph.types[type->type].kind == TYPE_RECORD &&
@@ -11037,6 +11114,33 @@ static bool accepts_empty_object(Checker *c, TypeId id, unsigned depth) {
 static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
   if (c->depth >= 128 || want == TYPE_POISON)
     return TYPE_POISON;
+  if (node(c, i).kind == KAsExpression && node(c, i).child_count == 2 &&
+      eq(text(c, child(c, i, 1)), "const") && node(c, child(c, i, 0)).kind == KObjectLiteralExpression) {
+    TypeId expanded = expand_alias(c, want);
+    V2Type shape = c->graph.types[expanded];
+    if (shape.kind == TYPE_RECORD && shape.number_index && !shape.base && !shape.properties &&
+        !shape.signature && !shape.construct && !shape.heritage && !shape.incomplete) {
+      uint32_t object = child(c, i, 0);
+      for (uint32_t j = 0; j < node(c, object).child_count; j++) {
+        uint32_t prop = child(c, object, j);
+        if (node(c, prop).kind != KPropertyAssignment || node(c, prop).child_count != 2 ||
+            node(c, child(c, prop, 0)).kind != KNumericLiteral)
+          return TYPE_POISON;
+        const char *key = text(c, child(c, prop, 0));
+        if (strlen(key) > 15 || (*key == '0' && key[1]) || strspn(key, "0123456789") != strlen(key))
+          return TYPE_POISON;
+        for (uint32_t k = 0; k < j; k++)
+          if (eq(key, text(c, child(c, child(c, object, k), 0))))
+            return TYPE_POISON;
+        uint32_t value = child(c, prop, 1);
+        const char *literal = node(c, value).kind == KStringLiteral ? slice(c, value, 1, 1) : NULL;
+        TypeId actual = literal ? string_type(c, TYPE_LITERAL, literal) : synth_expr(c, value);
+        if (actual == TYPE_POISON || v2_relate(&c->graph, actual, shape.number_index) != REL_TRUE)
+          return TYPE_POISON;
+      }
+      return want;
+    }
+  }
   if (node(c, i).kind == KIdentifier && c->graph.types[want].kind == TYPE_UNION) {
     TypeId present = without(c, want, TYPE_NULL);
     if (present != want && c->graph.types[present].kind == TYPE_DEFERRED && c->graph.types[present].parameter) {
@@ -12443,6 +12547,20 @@ static TypeId inverse_record(Checker *c, V2Type map, TypeId parameter, V2Type so
   if (entry.kind != TYPE_INDEXED || entry.base != owner || entry.parameter != key)
     return TYPE_POISON;
   V2Type result = {.kind = TYPE_RECORD};
+  /* A numeric index in the inverse accepts every source name whose
+     declared value is number, even when the initializer uses literals. */
+  if (source.properties->type == TYPE_NUMBER) {
+    TypeId names = TYPE_NEVER;
+    for (Property *p = source.properties; p; p = p->next) {
+      if (p->optional || p->owner || p->type != TYPE_NUMBER)
+        return TYPE_POISON;
+      names = pair(c, names, string_type(c, TYPE_LITERAL, p->name));
+      if (names == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    result.number_index = names;
+    return v2_type(&c->graph, result);
+  }
   for (Property *p = source.properties; p; p = p->next) {
     V2Type number = c->graph.types[p->type];
     if (p->optional || p->owner || number.kind != TYPE_LITERAL || number.base != TYPE_NUMBER || !number.literal)
@@ -30789,6 +30907,26 @@ static bool declarations(Checker *c, bool forward) {
           }
         }
         if (node(c, d).child_count == 3 && node(c, child(c, d, 0)).kind == KIdentifier &&
+            node(c, child(c, d, 1)).kind == KTypeReference) {
+          uint32_t init = child(c, d, 2);
+          if (node(c, init).kind == KAsExpression && node(c, init).child_count == 2 &&
+              eq(text(c, child(c, init, 1)), "const"))
+            init = child(c, init, 0);
+          if (node(c, init).kind == KObjectLiteralExpression) {
+            /* Publish only the declared type. Eager reads must still respect declaration order. */
+            const char *name = text(c, child(c, d, 0));
+            for (uint32_t k = 0; k < c->ast->nodes_len; k++)
+              if (node(c, k).kind == KTypeQuery && node(c, k).child_count == 1 &&
+                  eq(text(c, child(c, k, 0)), name)) {
+                TypeId type = annotation(c, child(c, d, 1));
+                if (type == TYPE_POISON)
+                  return false;
+                push(c, &c->object_queries, name, type, false);
+                break;
+              }
+          }
+        }
+        if (node(c, d).child_count == 3 && node(c, child(c, d, 0)).kind == KIdentifier &&
             ((node(c, child(c, d, 1)).kind == KTypeLiteral && node(c, child(c, d, 2)).kind == KCallExpression) ||
              (node(c, child(c, d, 1)).kind == KTypeReference && node(c, child(c, d, 2)).kind == KNewExpression &&
               node(c, child(c, d, 2)).child_count == 3 && builtin(c, child(c, child(c, d, 2), 0), "WeakMap"))) &&
@@ -32740,7 +32878,7 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
   ast.root = block;
   const V2Ast *outer_ast = c->ast;
   Binding *types = c->types, *values = c->values, *functions = c->functions, *queries = c->function_queries;
-  Binding *literals = c->module_literals;
+  Binding *literals = c->module_literals, *objects = c->object_queries;
   Signature **signatures = c->signatures;
   V2Exports *module = &c->modules[c->index];
   V2Entry *entries = module->entries;
@@ -32811,6 +32949,7 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
   c->functions = functions;
   c->function_queries = queries;
   c->module_literals = literals;
+  c->object_queries = objects;
   if (ok && props) {
     Binding *previous = find(values, name);
     if (previous) {

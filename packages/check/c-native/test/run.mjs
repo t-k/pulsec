@@ -10969,3 +10969,31 @@ test('v2 resolves branded computed keys and constrained dictionary defaults', t 
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace('[key]', '[missing]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 resolves declared object types before checking function signatures', t => {
+  const source = `export const codes: Record<number, string> = { 400: 'bad' } as const;
+    export function lookup(code: keyof typeof codes): string { return codes[code]; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks numeric inverse values against the declared source names', t => {
+  const source = `
+    type Names<V, T extends Record<PropertyKey, PropertyKey>> = { [K in keyof T]: V extends T[K] ? K : never }[keyof T]
+    type Inverse<T extends Record<PropertyKey, PropertyKey>> = { [V in T[keyof T]]: Names<V, T> }
+    export const codes: Record<'bad' | 'missing', number> = { bad: 400, missing: 404 }
+    export const names: Inverse<typeof codes> = { 400: 'bad', 404: 'missing' } as const
+    export function lookup(code: keyof typeof names) { return names[code] }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const value of ["'other'", 'unknownName'])
+    assert.equal(project(t, source.replace("400: 'bad'", '400: ' + value))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 retains constraints on recursive generic method results', t => {
+  const source = `
+    interface Builder<T, B extends boolean> { add<U>(value: U): Builder<U, B> }
+    declare function create<T>(): Builder<T, false>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('T, false', 'T, string'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
