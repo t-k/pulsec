@@ -9339,3 +9339,170 @@ test('v2 preserves empty tuple and constrained array spreads', t => {
       return (fn as any)(...args)
     }`)('check', 0, '--v2')
 })
+
+test('v2 applies a directive to both missing runtime references in a conditional', t => {
+  const source = "export const version = typeof Bun !== 'undefined' ? Bun.version : undefined"
+  for (const directive of ['expect-error', 'ignore']) {
+    const run = project(t, '// @ts-' + directive + '\n' + source + '\nexport const bad: number = "x"')
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  }
+})
+
+test('v2 checks string methods, function arity and numeric literal exclusions', t => {
+  const run = project(t, `
+    type Code = 101 | 200 | 204 | -1
+    type Body = Exclude<Code, 101 | 204>
+    export const status: Body = 200
+    export const last = (s: string) => s.concat('a').at(-1)
+    export const arity = (f: Function): number => f.length
+    export const bad: Body = 101
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves Node async storage through inherited compiler options', t => {
+  const files = {
+    'base.json': JSON.stringify({ compilerOptions: { strict: true, skipLibCheck: true, target: 'ES2022', types: ['node'] } }),
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />',
+    'node_modules/@types/node/async_hooks.d.ts': `declare module "async_hooks" {
+      class AsyncLocalStorage<T> {
+        getStore(): T | undefined;
+        run<R>(store: T, callback: () => R): R;
+      }
+    }
+    declare module "node:async_hooks" { export * from "async_hooks"; }`
+  }
+  const config = { extends: './base.json', compilerOptions: { noUnusedLocals: true } }
+  const source = `import { AsyncLocalStorage as Storage } from 'node:async_hooks'
+    const storage = new Storage<string>()
+    export const current: string | undefined = storage.getStore()
+    export const value: number = storage.run('ok', () => 1)`
+  project(t, source, files, config)('check', 0, '--v2')
+  project(t, source.replace('value: number', 'value: boolean'), files, config)('check', 1, '--v2')
+  delete files['node_modules/@types/node/index.d.ts']
+  project(t, source, files, config)('check', 2, '--v2')
+})
+
+test('v2 reports each missing Bun reference once without the directive', t => {
+  const run = project(t, "export const ok = typeof Bun !== 'undefined' ? Bun.version : undefined")
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.column]), [[2868, 26], [2868, 48]])
+})
+
+test('v2 checks reassignment inside a recursive let initializer and preserves unrelated diagnostics', t => {
+  const run = project(t, `
+    export let cached = (): boolean => {
+      // @ts-expect-error The optional runtime is not installed.
+      const version: string = typeof Bun !== 'undefined' ? Bun.version : undefined
+      const result = version.startsWith('1.')
+      cached = () => result
+      return result
+    }
+    export const bad: number = cached()
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks filtered mapped keys and const object values', t => {
+  project(t, `
+    type TextKeys<T> = { [K in keyof T as K extends symbol ? never : K]: T[K] }
+    export type Values<T> = { [K in keyof TextKeys<T>]: T[K] }
+    export const kinds = { '3d': 'image', text: 'text' } as const
+    export type Kind = (typeof kinds)[keyof typeof kinds]
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks response headers, string sets and loops with omitted conditions', t => {
+  project(t, `
+    const seen = new Set('abc')
+    export const read = (request: Request): string | null => {
+      for (let i = 0; ; i++) {
+        if (seen.has(request.url.charAt(i))) break
+      }
+      return request.headers.get('x-id')
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 rejects comments pretending to declare an ambient Node class', t => {
+  const files = {
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />',
+    'node_modules/@types/node/async_hooks.d.ts': `/*
+      declare module "async_hooks" {
+        class AsyncLocalStorage<T> {
+          getStore(): T | undefined;
+          run<R>(store: T, callback: () => R): R;
+        }
+      }
+      declare module "node:async_hooks" { export * from "async_hooks"; }
+    */`
+  }
+  const config = { compilerOptions: { strict: true, skipLibCheck: true, target: 'ES2022', types: ['node'] } }
+  project(t, `import { AsyncLocalStorage } from 'node:async_hooks'
+    export const store = new AsyncLocalStorage<string>()`, files, config)('check', 2, '--v2')
+})
+
+test('v2 checks binary body conversions and digest results', t => {
+  project(t, `
+    export const hash = (s: string): Promise<ArrayBuffer> => {
+      const data: ArrayBufferView | ArrayBuffer = new TextEncoder().encode(s)
+      return crypto.subtle.digest({ name: 'SHA-256' }, data as ArrayBuffer)
+    }
+    export const form = (input: ArrayBuffer, mime: string): Promise<FormData> => {
+      const response = new Response(input, { headers: { 'Content-Type': mime } })
+      return response.formData()
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 validates deferred keys and default type arguments after resolving aliases', t => {
+  const source = `
+    export type InputValue<T extends Input | Input['value']> = T
+    export type Input = { value?: string }
+    export type Result<T> = Response | Promise<T>
+    export type Handler<T extends Result<any> = Response> = () => T
+    export type Options<T extends Partial<Flags> = {}> = T
+    export type Flags = { all: boolean }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("Input['value']", "Input['missing']"))('check', 2, '--v2')
+  project(t, source.replace('= Response>', '= number>'))('check', 2, '--v2')
+})
+
+test('v2 retains array operations on an intersection with metadata', t => {
+  project(t, `
+    type Parts = (string | Promise<string>)[]
+    type BufferWithTags = Parts & { tags: string[] }
+    export const build = (items: unknown[]): number => {
+      const parts = [''] as BufferWithTags
+      for (const item of items.flat(Infinity)) {
+        const value = item as any
+        if (typeof value === 'number') {
+          (parts[0] as string) += value
+        } else {
+          parts.unshift('', value)
+        }
+      }
+      return parts.length
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks toString on a value narrowed from any to bigint', t => {
+  const run = project(t, `
+    export function stringify(value: any): string {
+      if (typeof value === 'bigint') return value.toString()
+      return ''
+    }
+    export const bad: number = stringify(1n)
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves global event types shadowed by exported aliases', t => {
+  project(t, `
+    export type Event = globalThis.Event
+    export type MouseEvent = globalThis.MouseEvent
+    export type DragEvent = globalThis.DragEvent
+    export type ComponentClass<_Props = {}, _State = {}> = unknown
+  `)('check', 0, '--v2')
+})

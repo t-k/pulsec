@@ -307,9 +307,10 @@ int main(int argc, char **argv) {
   }
   if (mode == LEGACY && env && eq(env, "1"))
     mode = V2;
+  p.check_v2 = mode == V2;
   if (mode == SHADOW) {
     /* Reload from CLI options only. No modules, arenas or reports cross engines. */
-    Project other = {.lint = p.lint, .debugger = p.debugger, .floating = p.floating, .json = p.json};
+    Project other = {.check_v2 = true, .lint = p.lint, .debugger = p.debugger, .floating = p.floating, .json = p.json};
     shadow = &comparison;
     if (load_project(&other, project)) {
       v2_run_project(&other);

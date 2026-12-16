@@ -1,5 +1,8 @@
 #include "check.h"
 #include "analyzer.h"
+#ifndef PULSEC_LINT_ONLY
+#include "v2/ast.h"
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <fnmatch.h>
@@ -238,7 +241,7 @@ static char *value(Json *obj, const char *key) {
 }
 
 typedef struct {
-  Json *files, *include, *exclude, *paths;
+  Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
   bool classic_jsx, factory, fragment, explicit_lib;
 } Config;
@@ -432,6 +435,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
         *flags[i] = option->kind == 't';
     }
   }
+  if (get(opts, "types"))
+    c->types = get(opts, "types");
   Json *locals = get(opts, "noUnusedLocals"), *params = get(opts, "noUnusedParameters");
   if (locals)
     p->unused_locals = locals->kind == 't';
@@ -483,7 +488,7 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   }
   for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
     if (!p->lint &&
-        (!supported_option(j) || (eq(j->key, "types") && j->child) || (eq(j->key, "strict") && j->kind != 't')))
+        (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't')))
       p->unsupported_config = true;
     if (eq(j->key, "allowJs") && j->kind == 't')
       p->unsupported_config = true;
@@ -674,9 +679,84 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
       return m;
   return NULL;
 }
+#ifndef PULSEC_LINT_ONLY
+static bool declaration_atom(const V2Ast *ast, const char *src, uint32_t id, const char *value) {
+  V2Atom atom = ast->atoms[id];
+  return atom.length == strlen(value) && !memcmp(src + atom.start, value, atom.length);
+}
+
+/* Validate the ambient class and its re-export once, outside the project roots.
+   Only the two supported overloads are modeled by the v2 expression checker. */
+static bool async_storage_declaration(const char *src, const V2Ast *ast) {
+  bool storage = false, reexport = false;
+  for (uint32_t i = 0; i < ast->nodes_len; i++) {
+    V2AstNode module = ast->nodes[i];
+    if (module.parent != ast->root || module.kind != KModuleDeclaration || module.child_count != 3)
+      continue;
+    const uint32_t *parts = ast->children + module.first_child;
+    V2AstNode block = ast->nodes[parts[2]];
+    if (ast->nodes[parts[0]].kind != KDeclareKeyword || block.kind != KModuleBlock)
+      continue;
+    bool alias = declaration_atom(ast, src, parts[1], "\"node:async_hooks\"");
+    if (!alias && !declaration_atom(ast, src, parts[1], "\"async_hooks\""))
+      continue;
+    for (uint32_t j = 0; j < block.child_count; j++) {
+      V2AstNode decl = ast->nodes[ast->children[block.first_child + j]];
+      if (!decl.child_count)
+        continue;
+      const uint32_t *items = ast->children + decl.first_child;
+      if (alias) {
+        if (decl.kind == KExportDeclaration && decl.child_count == 1 && declaration_atom(ast, src, items[0], "\"async_hooks\""))
+          reexport = true;
+        continue;
+      }
+      if (decl.kind != KClassDeclaration || decl.child_count < 4 || !declaration_atom(ast, src, items[0], "AsyncLocalStorage") ||
+          ast->nodes[items[1]].kind != KTypeParameter || !declaration_atom(ast, src, items[1], "T"))
+        continue;
+      bool get = false, run = false;
+      for (uint32_t k = 2; k < decl.child_count; k++) {
+        V2AstNode method = ast->nodes[items[k]];
+        if (method.kind != KMethodDeclaration || !method.child_count)
+          continue;
+        const uint32_t *args = ast->children + method.first_child;
+        if (method.child_count == 2 && declaration_atom(ast, src, args[0], "getStore") &&
+            declaration_atom(ast, src, args[1], "T | undefined"))
+          get = true;
+        if (method.child_count == 5 && declaration_atom(ast, src, args[0], "run") &&
+            declaration_atom(ast, src, args[1], "R") && declaration_atom(ast, src, args[2], "store: T") &&
+            declaration_atom(ast, src, args[3], "callback: () => R") && declaration_atom(ast, src, args[4], "R"))
+          run = true;
+      }
+      storage |= get && run;
+    }
+  }
+  return storage && reexport;
+}
+
+static bool node_declarations(Arena *a, const char *dir) {
+  const char *entry = locate(a, dir, "@types/node", false);
+  const char *index = entry ? read_all(a, entry, NULL) : NULL;
+  if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
+    return false;
+  dir = parent(a, entry);
+  if (strstr(index, "/// <reference path=\"web-globals/fetch.d.ts\"") && !locate(a, dir, "undici-types", false))
+    return false;
+  size_t size;
+  const char *src = read_all(a, join(a, dir, "async_hooks.d.ts"), &size);
+  V2Ast ast = {0};
+  bool ok = src && v2_parse(&ast, src, size, false, true) && !ast.diag_len && async_storage_declaration(src, &ast);
+  v2_free_ast(&ast);
+  return ok;
+}
+#endif
+
 static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   Arena *a = &p->arena;
   const char *dir = parent(a, m->path);
+#ifndef PULSEC_LINT_ONLY
+  if (p->node_types && eq(edge->spec, "node:async_hooks"))
+    return;
+#endif
   Json *mapping = get(config->paths, edge->spec);
   const char *capture = NULL;
   if (!mapping && config->paths && config->paths->kind == '{' && edge->spec[0] != '.' && edge->spec[0] != '/') {
@@ -827,6 +907,17 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  p->explicit_types = c.types != NULL;
+  if (!p->lint && c.types && c.types->child) {
+#ifndef PULSEC_LINT_ONLY
+    Json *item = c.types->child;
+    if (p->check_v2 && p->skip_lib_check && !item->next && item->kind == '"' && eq(item->value, "node")) {
+      p->node_types = node_declarations(a, parent(a, real));
+    }
+#endif
+    if (!p->node_types)
+      p->unsupported_config = true;
+  }
   p->target = c.target;
   if (!c.explicit_lib && c.target)
     p->error_cause = !strcasecmp(c.target, "esnext") ||

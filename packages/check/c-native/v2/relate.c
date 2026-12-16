@@ -184,6 +184,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       }
     }
   }
+  if (a->intersection && a->aliasCount == 2 && a->aliasTypeArguments[0] == to &&
+      (to == TYPE_STRING || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
+    return REL_TRUE;
   if (a->intersection && b->intersection && a->aliasCount && a->aliasCount == b->aliasCount) {
     for (uint32_t k = 0; k < a->aliasCount; k++)
       if (relate(g, a->aliasTypeArguments[k], b->aliasTypeArguments[k], &current, depth + 1, unknown) != REL_TRUE)
@@ -325,6 +328,11 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_LIB && eq(b->literal, "Function"))
     return REL_TRUE;
   if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
+        eq(a->literal, "Uint8ClampedArray") || eq(a->literal, "Uint16Array") || eq(a->literal, "Uint32Array") ||
+        eq(a->literal, "Int8Array") || eq(a->literal, "Int16Array") || eq(a->literal, "Int32Array") ||
+        eq(a->literal, "Float32Array") || eq(a->literal, "Float64Array")))
+      return REL_TRUE;
     if (eq(a->literal, b->literal))
       return REL_TRUE;
     if (a->base && g->types[a->base].kind == TYPE_LIB)

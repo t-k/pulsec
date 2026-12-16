@@ -96,6 +96,7 @@ typedef struct {
   const char *target, **libs;
   size_t lib_count;
   uint64_t active_libs[2];
+  bool check_v2, explicit_types, node_types;
   int error;
   const char *message;
 } Project;
