@@ -19,7 +19,7 @@ struct Signature {
   struct V2Diag *origin;
   struct V2Diag *parameters_at;
   const char *first_name;
-  bool implementation, ambient, abstract, returns_this, generic, rest, async, generator, recursive_boolean;
+  bool implementation, ambient, abstract, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean;
   TypeId *type_params;
   uint32_t type_count;
 };

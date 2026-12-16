@@ -8947,3 +8947,56 @@ test('v2 distributes a spread over an intersection of omitted variants', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('path: "root"', 'path: 1'))('check', 1, '--v2')
 })
+
+test('v2 preserves readonly dictionary values and entry types', t => {
+  const source = `
+    type Dict = Readonly<Record<string, string | number>>
+    function values(d: Dict): (string | number)[] { return Object.values(d) }
+    function entries(d: Dict): [string, string | number][] { return Object.entries(d) }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('(string | number)[]', 'number[]'))('check', 1, '--v2')
+  project(t, source.replace('[string, string | number]', '[string, number]'))('check', 1, '--v2')
+})
+
+test('v2 infers a class parameter from a getter callback', t => {
+  const source = `
+    class Box<T> {
+      read: (() => T) | undefined;
+      cached: T | undefined;
+      constructor(getter: () => T) { this.read = getter; this.cached = undefined }
+      get value(): T { return this.read!() }
+    }
+    function make<T>(getter: () => T): { value: T } { return new Box(getter) }
+  `
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows filtered dictionary values with a typeof guard', t => {
+  const source = `
+    function numbers(d: Readonly<Record<string, string | number>>): number[] {
+      return Object.values(d).filter(v => typeof v === "number")
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('number[]', 'string[]'))('check', 1, '--v2')
+})
+
+test('v2 checks Number.EPSILON as a numeric constant', t => {
+  project(t, 'const tolerance: number = 4 * Number.EPSILON')('check', 0, '--v2')
+  project(t, 'const tolerance: string = Number.EPSILON')('check', 1, '--v2')
+})
+
+test('v2 infers a unique symbol for a described const sentinel', t => {
+  project(t, 'const key = Symbol("key"); const copy: typeof key = key')('check', 0, '--v2')
+})
+
+test('v2 binds inherited generic return arguments to the derived receiver', t => {
+  project(t, `
+    class Base {
+      wrap(): Wrap<this> { throw 1 }
+      twice(): Wrap<Wrap<this>> { return this.wrap().wrap() }
+    }
+    class Wrap<T> extends Base { item!: T }
+  `)('check', 0, '--v2')
+})
