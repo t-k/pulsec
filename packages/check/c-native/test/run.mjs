@@ -10409,3 +10409,19 @@ test('v2 checks an optional callback inside a conditional tuple', t => {
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('input.slice()', '42'))('check', 1, '--v2')
 })
+
+test('stream instances are valid weak keys', t => {
+  project(t, 'const m:WeakMap<ReadableStream,string>=new WeakMap<ReadableStream,string>();')('check', 0, '--v2')
+  project(t, 'type Invalid=WeakMap<string,string>;')('check', 2, '--v2')
+})
+
+test('bigint shifts preserve the operand domain', t => {
+  const src = 'let x=1n; x <<= 8n; const y:bigint=(x >> 2n) | 1n;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('8n', '8'))('check', 2, '--v2')
+})
+test('array conversions and insertions check their element types', t => {
+  const src = "const a='1.2'.split('.').map(Number); a.splice(0,1,3,4); a.fill(0);"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('3,4', "3,'4'"))('check', 2, '--v2')
+})
