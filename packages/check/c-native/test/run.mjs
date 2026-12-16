@@ -10997,3 +10997,15 @@ test('v2 retains constraints on recursive generic method results', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace('T, false', 'T, string'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 narrows a function-local registry symbol in a closure', t => {
+  const src = 'function memo(value: string) { const key = Symbol.for("memo"); let slot: string | typeof key = value; return (): string => { if (slot !== key) return slot; return value; }; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return slot;', 'return 1;'))('check', 1, '--v2')
+})
+
+test('v2 checks a numeric limit on optional string splitting', t => {
+  const src = 'declare const s: string | undefined; const part: string | undefined = s?.split(";", 1)[0]?.trim();'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('string | undefined =', 'number | undefined ='))('check', 1, '--v2')
+})

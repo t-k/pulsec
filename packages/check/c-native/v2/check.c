@@ -16471,12 +16471,13 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       }
     }
   }
-  if (argc == 1 && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 3 &&
+  if ((argc == 1 || argc == 2) && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 3 &&
       node(c, child(c, target, 1)).kind == KQuestionDotToken && eq(text(c, child(c, target, 2)), "split") &&
       lib_member(c, "String", "split")) {
     TypeId input = synth_expr(c, child(c, target, 0));
     TypeId arg = widen(c, synth_expr(c, child(c, i, 1)));
-    if (without(c, without(c, input, TYPE_UNDEFINED), TYPE_NULL) == TYPE_STRING && (arg == TYPE_STRING || arg == TYPE_REGEXP)) {
+    if (without(c, without(c, input, TYPE_UNDEFINED), TYPE_NULL) == TYPE_STRING && (arg == TYPE_STRING || arg == TYPE_REGEXP) &&
+        (argc == 1 || widen(c, synth_expr(c, child(c, i, 2))) == TYPE_NUMBER)) {
       TypeId array = array_of(c, TYPE_STRING);
       return input == TYPE_STRING ? array : pair(c, array, TYPE_UNDEFINED);
     }
@@ -16772,7 +16773,7 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       if (table.kind == TYPE_COLLECTION && !table.readonly && (eq(table.literal, "Map") || eq(table.literal, "Set")))
         return present == source ? TYPE_VOID : pair(c, TYPE_VOID, TYPE_UNDEFINED);
     }
-    if (((!argc && eq(method, "toLowerCase")) || (argc == 1 && eq(method, "includes"))) &&
+    if (((!argc && (eq(method, "toLowerCase") || eq(method, "trim"))) || (argc == 1 && eq(method, "includes"))) &&
         lib_member(c, "String", method)) {
       TypeId source = synth_expr(c, child(c, target, 0));
       if (source == TYPE_ANY)
@@ -31931,6 +31932,13 @@ static bool check_statement(Checker *c, uint32_t i) {
     } else {
       type = c->in_function && node(c, init).kind == KArrayLiteralExpression && !node(c, init).child_count ?
           array_of(c, TYPE_ANY) : synth_expr(c, init);
+      if (type == TYPE_SYMBOL && !writable && node(c, init).kind == KCallExpression && node(c, init).child_count == 2 &&
+          node(c, child(c, init, 1)).kind == KStringLiteral) {
+        uint32_t fn = child(c, init, 0);
+        if (node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 2 &&
+            builtin(c, child(c, fn, 0), "Symbol") && eq(text(c, child(c, fn, 1)), "for"))
+          type = v2_type(&c->graph, (V2Type){.kind = TYPE_UNIQUE});
+      }
       if (c->in_function && node(c, init).kind == KCallExpression && c->graph.types[type].kind == TYPE_DEFERRED &&
           c->graph.types[type].parameter && !c->graph.types[type].base) {
         TypeId mapped = transformed_spread(c, c->graph.types[type]);
