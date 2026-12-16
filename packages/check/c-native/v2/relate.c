@@ -98,7 +98,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       !b->properties && !b->signature && !b->construct && !b->number_index && !b->parameter && !b->incomplete)
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
-      (to == TYPE_OBJECT || (b->kind == TYPE_RECORD && b->base == TYPE_ANY)))
+      (to == TYPE_OBJECT || (b->kind == TYPE_RECORD && b->base == TYPE_ANY) ||
+       (b->kind == TYPE_RECORD && g->types[a->aliasTypeArguments[0]].kind == TYPE_RECORD) ||
+       (b->kind == TYPE_ARRAY && b->readonly && g->types[a->aliasTypeArguments[0]].kind == TYPE_ARRAY)))
     return relate(g, a->aliasTypeArguments[0], to, &current, depth + 1, unknown);
   if (b->kind == TYPE_RECORD && !b->base && !b->properties && !b->signature &&
       (!b->construct || (g->types[b->construct].kind == TYPE_CLASS && g->types[b->construct].signature &&

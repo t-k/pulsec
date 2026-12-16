@@ -11208,3 +11208,103 @@ test('v2 checks a global typed array subclass with static signatures', t => {
     }`
   })('check', 0, '--v2')
 })
+
+test('v2 retains string key constraints inside conditional templates', t => {
+  project(t, 'export type Label<O,T> = { [K in keyof O & string]: K extends keyof T ? `field:${K}` : never }')('check', 0, '--v2')
+  project(t, 'export type Label<O,T> = { [K in keyof O]: K extends keyof T ? `field:${K}` : never }')('check', 2, '--v2')
+})
+
+test('v2 follows mapped keys through nested conditional aliases', t => {
+  project(t, `
+    type Filter<V,K> = V extends null ? never : K
+    type Keep<V,K> = V extends undefined ? never : Filter<V,K>
+    type Keys<T> = { [K in keyof T]: Keep<T[K],K> }[keyof T]
+    export type Fields<T> = { [K in Keys<T>]: T[K] }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows object unions in array and string guards', t => {
+  project(t, `
+    function text(x: unknown): x is string { return typeof x === 'string' }
+    export function size(x: ArrayLike<unknown> | string | object): number {
+      if (Array.isArray(x) || text(x)) return x.length
+      return 0
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves generic readonly results and array elements', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    function list(value: unknown): value is readonly unknown[] { return Array.isArray(value) }
+    export function wrap<T>(value: T | ReadonlyArray<T>): ReadonlyArray<T> {
+      if (list(value)) return value
+      return freeze([value])
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 recognizes string dictionaries through tuple identity aliases', t => {
+  project(t, `
+    type Identity<T> = [T] extends [unknown] ? T : never
+    type Dict<K extends keyof any,V> = Identity<{ [P in K]: V }>
+    function read(x: Record<string, unknown>) { return x.key }
+    export function use(x: Dict<string,unknown>) { return read(x) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks detached Object prototype tags', t => {
+  project(t, 'const tag = Object.prototype.toString; export function name(x: unknown): string { return tag.call(x) }')('check', 0, '--v2')
+})
+
+test('v2 checks readonly factories and their method bodies', t => {
+  const source = `
+    interface NodeBase { readonly kind: 'item' | 'other' }
+    interface Item extends NodeBase { readonly kind: 'item'; readonly name: string }
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    type Factory = Readonly<{ is(x: NodeBase): x is Item; create(name: string): Readonly<Item> }>
+    export const factory: Factory = freeze<Factory>({
+      is(x): x is Item { return x.kind === 'item' },
+      create(name) { return freeze({ kind: 'item', name }) }
+    })
+    export const item: Item = factory.create('a')
+  `
+  project(t, source)('check', 0, '--v2')
+  const wrong = source.replace("kind: 'item', name", "kind: 'item', name: 42")
+  const { reports } = project(t, wrong)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks readonly object returns with optional spreads and defaults', t => {
+  project(t, `
+    interface Item { readonly name: string; readonly flag?: boolean }
+    type Maker = { create(name: string, flag?: boolean, opts?: { flag?: boolean }): Readonly<Item> }
+    export const maker: Maker = { create(name, flag = false, opts?) { return { name, flag, ...opts } } }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves finite suffixes and numeric template spans', t => {
+  project(t, 'type Op = "a" | "b"; export type Label = `${Op}$` | `size(${number}, ${number})`')('check', 0, '--v2')
+})
+
+test('v2 checks spreads from readonly dictionaries', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    const first: Readonly<Record<'a' | 'b', true>> = freeze({ a: true, b: true })
+    const second: Readonly<Record<'d' | 'e', true>> = freeze({ d: true, e: true })
+    export const all: Readonly<Record<'a' | 'b' | 'c' | 'd' | 'e', true>> = freeze({ ...first, ...second, c: true })
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks readonly fields initialized by a generic call', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    interface Props { readonly names: readonly string[] }
+    export class Holder {
+      readonly #props: Props
+      constructor(props: Props) { this.#props = freeze(props) }
+      getNames(): readonly string[] { return this.#props.names }
+    }
+    export function empty(): readonly string[] { return freeze([]) }
+  `)('check', 0, '--v2')
+})
