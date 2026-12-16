@@ -32,7 +32,7 @@ struct Property {
   bool optional, readonly;
   struct V2Diag *origin;
   TypeId owner;
-  bool protected_member, wraps_this, independent_signature;
+  bool protected_member, wraps_this, independent_signature, abstract_field;
 };
 typedef struct TypeMapper TypeMapper;
 struct TypeMapper {

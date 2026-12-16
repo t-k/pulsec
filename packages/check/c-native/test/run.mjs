@@ -9506,3 +9506,311 @@ test('v2 resolves global event types shadowed by exported aliases', t => {
     export type ComponentClass<_Props = {}, _State = {}> = unknown
   `)('check', 0, '--v2')
 })
+
+test('v2 follows DocumentFragment ancestry and preserves numeric spread elements', t => {
+  const run = project(t, `
+    declare const fragment: DocumentFragment
+    const node: Node = fragment
+    const bytes = new Uint8Array([0xff, ...new TextEncoder().encode("key")])
+    const numbers: number[] = [...bytes]
+    const bad: string[] = numbers
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'declare const data: ArrayBuffer; const xs = [...data]')('check', 2, '--v2')
+})
+
+test('v2 resolves concrete interface tests against the global Function type', t => {
+  const run = project(t, `
+    interface Empty {}
+    interface Callable { (x: string): number }
+    type A = Empty extends Function ? number : string
+    type B = Callable extends Function ? number : string
+    const a: A = "ok"
+    const b: B = 1
+    const bad: A = 1
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 projects fetch request options from the DOM library', t => {
+  const run = project(t, `
+    interface Options extends Omit<RequestInit, "headers"> { headers?: HeadersInit }
+    declare const options: Options
+    const method: string | undefined = options.method
+    const bad: number = options.keepalive
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'declare const options: RequestInit', {}, { compilerOptions: { strict: true, lib: ['ES2022'] } })('check', 2, '--v2')
+})
+
+test('v2 links a generic class exported under a local alias in a type cycle', t => {
+  project(t, `
+    import type { Factory } from './factory'
+    class Product<T> { factory?: Factory<T> }
+    export { Product as Item }
+  `, { 'src/factory.ts': "import type { Item } from './main'; export interface Factory<T> { (): Item<T> }" })('check', 0, '--v2')
+})
+
+test('v2 checks optional class initializers and earlier constant references', t => {
+  project(t, 'const label = "ok"; export class Box { label: string = label; items?: string[] = [] }')('check', 0, '--v2')
+  project(t, 'export class Box { items?: string[] = [42] }')('check', 1, '--v2')
+})
+
+test('v2 clones request headers and spreads bytes into String.fromCharCode', t => {
+  project(t, `
+    declare const request: Request
+    const headers = new Headers(request.headers)
+    headers.delete("test")
+    const text: string = String.fromCharCode(...new Uint8Array(2))
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks generic implementations with trailing optional arguments', t => {
+  const source = `
+    interface Pool { run<T>(fn: () => T): Promise<T> }
+    function make(): Pool {
+      const run = async <U>(fn: () => U, extra?: Promise<U>): Promise<U> => fn()
+      return { run }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extra?:', 'extra:'))('check', 2, '--v2')
+})
+
+test('v2 combines required properties and optional indexed projections', t => {
+  project(t, `
+    type Keys = 'window' | 'priority'
+    type Options = Required<Omit<RequestInit, Keys>> & { [K in Keys]?: RequestInit[K] }
+    declare const options: Options
+    const method: string = options.method
+    const priority: RequestPriority | undefined = options.priority
+  `)('check', 0, '--v2')
+})
+
+test('v2 infers the second element of a required parameter tuple', t => {
+  project(t, `
+    type Fn = (value: string, props?: number) => void
+    type Props = [...Required<Parameters<Fn>>] extends [unknown, infer P] ? P : unknown
+    const props: Props = 42
+    const bad: Props = "x"
+  `)('check', 1, '--v2')
+})
+
+test('v2 checks a single assignment from a constructor options object', t => {
+  project(t, 'class Box<T> { #xs: T[] = []; constructor(init: {xs:T[]}) { this.#xs = init.xs } }')('check', 0, '--v2')
+})
+
+test('v2 narrows an optional promise after logical assignment', t => {
+  project(t, `
+    function ensure<T>(p?: Promise<T>, done?: (x:T) => void): Promise<T> {
+      p ||= new Promise<T>(r => (done = r))
+      return p
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks private methods and tuple arguments read from arrays', t => {
+  project(t, `
+    class Box { #read(): number { return 1 } }
+    interface Sink { put(x: string, y: number): void }
+    function send(s: Sink, rows: [string, number][]) { s.put(...rows[0]) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves key domains for nested generic projections and optional maps', t => {
+  project(t, `
+    interface Env { vars: Record<string, unknown> }
+    interface Read<E extends Env> { <K extends keyof E['vars']>(key: K): E['vars'][K] }
+    interface Fields { name: string; age: number }
+    type Flags = { [K in keyof Fields]?: {} }
+    const flags: Flags = { name: true }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks omitted timer delays and request properties', t => {
+  project(t, `
+    declare const request: Request
+    const method: string = request.method
+    const signal: AbortSignal = request.signal
+    setTimeout(() => method)
+  `)('check', 0, '--v2')
+  project(t, 'setTimeout(42)')('check', 2, '--v2')
+})
+
+test('v2 checks readable stream controllers and pipe options', t => {
+  project(t, `
+    declare const dest: WritableStream
+    const stream = new ReadableStream({
+      async pull(controller) {
+        controller.enqueue("x")
+        controller.close()
+      },
+      cancel: () => {}
+    })
+    dest.getWriter().releaseLock()
+    stream.pipeTo(dest, {preventClose: true, preventAbort: true})
+  `)('check', 0, '--v2')
+  project(t, 'new ReadableStream({ async pull(controller) { controller.missing() } })')('check', 2, '--v2')
+})
+
+test('v2 infers a callback result through optional promise arguments', t => {
+  project(t, `
+    function run<T>(fn: () => T, p?: Promise<T>, done?: (x: T) => void): Promise<T> {
+      p ||= new Promise<T>(r => (done = r))
+      setTimeout(() => run(fn, p, done))
+      return p
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks methods returning the same generic tuple alias', t => {
+  project(t, `
+    import type { Output, Provider } from "./provider"
+    class Box<T> {
+      get(key: string): Output<T> { throw 0 }
+      install(p: Provider<T>) { this.get = p.get.bind(p) }
+    }
+  `, { 'src/provider.ts': 'export type Output<T> = [[T, Record<string, number>][], string[]] | [[T, Record<string, string>][]]; export interface Provider<T> { get(key: string): Output<T> }' })('check', 0, '--v2')
+})
+
+test('v2 preserves template index domains when projecting their values', t => {
+  const source = 'type Table = { [name: `$${Lowercase<string>}`]: number }; type Value = Table[keyof Table]; '
+  project(t, source + 'const good: Value = 1')('check', 0, '--v2')
+  project(t, source + 'const bad: Value = "wrong"')('check', 1, '--v2')
+  project(t, source + 'type Bad = Table["other"]')('check', 2, '--v2')
+})
+
+test('v2 accepts generic response metadata and empty constructor options', t => {
+  project(t, `
+    type Metadata<T> = { data: T }
+    interface Send { <T>(value:T): Response & Metadata<T> }
+    type Options<T> = { value?: T } & ({ strict?: true } | { strict: false })
+    class Box<T> { constructor(options: Options<T> = {}) {} }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks abstract readonly properties in subclasses', t => {
+  const source = 'abstract class EventBase { abstract readonly request: Request; abstract wait(): void } '
+  project(t, source + 'class EventImpl extends EventBase { readonly request!: Request; wait(): void {} }')('check', 0, '--v2')
+  project(t, source + 'class Missing extends EventBase { wait(): void {} }')('check', 2, '--v2')
+})
+
+test('v2 preserves conditional results on generic call signatures', t => {
+  project(t, 'interface Convert { <T extends string | Promise<string>>(x:T): T extends string ? Response : Promise<Response> }')('check', 0, '--v2')
+})
+
+test('v2 treats unknown as the identity of intersections', t => {
+  project(t, 'type Props = unknown & { value: string }; const a: Props = {value: "ok"}')('check', 0, '--v2')
+  project(t, 'type Props = unknown & { value: string }; const a: Props = {value: 1}')('check', 1, '--v2')
+})
+
+test('v2 instantiates conditional callback aliases and File defaults', t => {
+  project(t, `
+    interface Empty {}
+    type Handler<T> = (x:T) => Empty extends Response ? Empty : Response
+    type Fields<T extends string | Blob = string | File> = { data:T }
+    declare const h: Handler<number>
+    declare const f: Fields
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks generic factories with explicit type arguments and no value arguments', t => {
+  const source = 'type Factory = new <T>() => { value: T }; declare const C: Factory; '
+  project(t, source + 'const n: number = new C<number>().value')('check', 0, '--v2')
+  project(t, source + 'const n: string = new C<number>().value')('check', 1, '--v2')
+  project(t, source + 'new C<number>(1)')('check', 2, '--v2')
+})
+
+test('v2 scopes inferred mapped values to the true branch', t => {
+  const source = 'type Value<T, K extends string> = T extends { [P in K]: infer R } ? R : never;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace(': never', ': R'))('check', 2, '--v2')
+  project(t, source.replace('? R', '? P'))('check', 2, '--v2')
+})
+
+test('v2 normalizes redundant string intersections', t => {
+  project(t, 'type Header = string & {}; type Table = Record<string & Header, string>; const t: Table = {key: "x"}')('check', 0, '--v2')
+})
+
+test('v2 limits union keys to shared properties', t => {
+  const source = 'type Options = { a: number; b?: string } | { b: string; c: number }; '
+  project(t, source + 'const key: keyof Options = "b"')('check', 0, '--v2')
+  project(t, source + 'const key: keyof Options = "a"')('check', 1, '--v2')
+})
+
+test('v2 resolves repeated alias applications in nested maps', t => {
+  project(t, `
+    type Wrap<T> = { props: T }
+    type Copy<T> = { [P in keyof Wrap<T>]: { [K in keyof Wrap<T>[P]]: Wrap<T>[P][K] } }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows a scalar wrapped as a singleton array', t => {
+  project(t, `
+    function wrap(value: string | Promise<string> | (string | Promise<string>)[]) {
+      if (!Array.isArray(value)) value = [value]
+      return value.length
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 projects common keys and filters literal keys', t => {
+  project(t, `
+    type Options = { a: string; b: number } | { a: string; b: number; c: boolean }
+    function read(o: Options, key: keyof Options): string | number { return o[key] }
+    type BodyMap = { json: any; text: string; bytes: Uint8Array }
+    type Read<K extends Exclude<keyof BodyMap, "json">> = BodyMap[K]
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks optional matches and slices of literal unions', t => {
+  project(t, `
+    declare const input: string | undefined
+    declare const choice: 'Strict' | 'Lax'
+    const tail: string = choice.slice(1)
+    if (input?.match(/x/)) { const text: string = input }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows optional receivers and fields after a guard returns', t => {
+  project(t, `
+    function read(o?: { values?: unknown[][] }) {
+      if (!o?.values) return
+      const row: unknown[] = o.values[0]
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks object bounds on conditional record intersections', t => {
+  project(t, `
+    interface Vars {}
+    interface Env { vars?: object }
+    interface Box<T extends Env> { data: T }
+    type Wrapped<T extends Env> = Box<T extends never ? { vars: Vars & Record<PropertyKey, any> } : T>
+    type Opt<T> = T extends true ? { key: string } & { required: true } : { key: string }
+    declare function accept(o?: { key: string }): void
+    function send<T>(v?: Opt<T>) { accept(v) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 retains readonly intersections and const tuple guards', t => {
+  project(t, `
+    interface Fields {}
+    class Container<T extends { data: object }> {
+      get value(): Readonly<Fields & (T extends never ? {} : T['data'])> { return {} as any }
+    }
+    function first(raw: readonly [string, number] | string | null) {
+      const input = raw
+      const array = Array.isArray(input)
+      const key: string = array ? input[0] : input || ''
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 distinguishes object unions from scalar spread arguments', t => {
+  project(t, `
+    class Box { name?: string = undefined }
+    function hasHeaders(r: Box | Request) { return 'headers' in r }
+  `)('check', 0, '--v2')
+  project(t, 'declare function one(n: number): void; one(...new Uint8Array(3))')('check', 2, '--v2')
+})

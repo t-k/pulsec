@@ -458,6 +458,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   }
   if (t.kind == TYPE_DEFERRED && (t.parameter || t.intersection || t.base == TYPE_STRING ||
       (t.conditional && t.aliasCount == 4 && (g->types[t.aliasTypeArguments[0]].kind == TYPE_DEFERRED ||
+       (g->types[t.aliasTypeArguments[0]].kind == TYPE_RECORD && g->types[t.aliasTypeArguments[1]].kind == TYPE_LIB) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_INDEXED ||
        g->types[t.aliasTypeArguments[0]].kind == TYPE_APPLICATION ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
@@ -465,7 +466,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
         (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
-      eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
+      eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);

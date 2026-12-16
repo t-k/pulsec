@@ -222,6 +222,17 @@ static void graph_invariants(void) {
   assert(v2_relate(&g, TYPE_NUMBER, a) == REL_TRUE);
   assert(v2_relate(&g, a, TYPE_NUMBER) == REL_FALSE);
   assert(v2_relate(&g, TYPE_POISON, TYPE_UNKNOWN) == REL_MAYBE);
+  TypeId fields = v2_type(&g, (V2Type){.kind = TYPE_RECORD});
+  TypeId dictionary = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .base = TYPE_ANY});
+  TypeId parts[] = {fields, dictionary};
+  TypeId intersection = v2_type(&g, (V2Type){.kind = TYPE_DEFERRED, .intersection = true,
+      .aliasTypeArguments = parts, .aliasCount = 2});
+  assert(v2_relate(&g, intersection, TYPE_OBJECT) == REL_TRUE);
+  assert(v2_relate(&g, intersection, TYPE_NUMBER) != REL_TRUE);
+  TypeId file = v2_type(&g, (V2Type){.kind = TYPE_LIB, .literal = "File"});
+  TypeId blob = v2_type(&g, (V2Type){.kind = TYPE_LIB, .literal = "Blob"});
+  assert(v2_relate(&g, file, blob) == REL_TRUE);
+  assert(v2_relate(&g, blob, file) != REL_TRUE);
   assert(v2_union(&g, (TypeId[]){TYPE_UNKNOWN, TYPE_POISON}, 2) == TYPE_POISON);
   TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
   TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);

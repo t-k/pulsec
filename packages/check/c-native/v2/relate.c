@@ -99,7 +99,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (b->kind == TYPE_RECORD && !b->base && !b->properties && !b->signature &&
       (!b->construct || (g->types[b->construct].kind == TYPE_CLASS && g->types[b->construct].signature &&
        g->types[b->construct].signature->result == to)) && !b->number_index && !b->incomplete && !b->parameter &&
-      (from == TYPE_EXCEPTION || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
+      (from == TYPE_EXCEPTION || (!b->construct && (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
+       from == TYPE_SYMBOL || from == TYPE_BIGINT || a->kind == TYPE_LITERAL)) || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
     return REL_TRUE;
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
       !b->properties && b->signature->abstract && b->signature->rest && b->signature->count == 1 &&
@@ -118,6 +119,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       eq(a->literal, "mapped projection") && eq(b->literal, "mapped projection") &&
       a->default_type == b->default_type && a->aliasCount == 2 && b->aliasCount == 2 &&
       g->types[a->aliasTypeArguments[1]].parameter == g->types[b->aliasTypeArguments[1]].parameter)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && !a->incomplete && !b->incomplete &&
+      !a->excluded && !b->excluded && v2_same_application(g, from, to, 0))
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter && b->parameter &&
       a->aliasCount == 1 && b->aliasCount == 1 && a->aliasTypeArguments[0] == b->aliasTypeArguments[0] &&
@@ -187,6 +191,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->intersection && a->aliasCount == 2 && a->aliasTypeArguments[0] == to &&
       (to == TYPE_STRING || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
     return REL_TRUE;
+  if (to == TYPE_OBJECT && a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete) {
+    for (uint32_t k = 0; k < a->aliasCount; k++) {
+      V2Type part = g->types[a->aliasTypeArguments[k]];
+      if (part.kind == TYPE_RECORD && !part.incomplete && (part.base || part.signature || part.construct))
+        return REL_TRUE;
+    }
+  }
   if (a->intersection && b->intersection && a->aliasCount && a->aliasCount == b->aliasCount) {
     for (uint32_t k = 0; k < a->aliasCount; k++)
       if (relate(g, a->aliasTypeArguments[k], b->aliasTypeArguments[k], &current, depth + 1, unknown) != REL_TRUE)
@@ -328,6 +339,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_LIB && eq(b->literal, "Function"))
     return REL_TRUE;
   if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(a->literal, "File") && eq(b->literal, "Blob"))
+      return REL_TRUE;
     if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
         eq(a->literal, "Uint8ClampedArray") || eq(a->literal, "Uint16Array") || eq(a->literal, "Uint32Array") ||
         eq(a->literal, "Int8Array") || eq(a->literal, "Int16Array") || eq(a->literal, "Int32Array") ||
