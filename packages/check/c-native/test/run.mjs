@@ -11308,3 +11308,64 @@ test('v2 checks readonly fields initialized by a generic call', t => {
     export function empty(): readonly string[] { return freeze([]) }
   `)('check', 0, '--v2')
 })
+
+test('v2 checks contextual overloads with a shared result', t => {
+  const source = `
+    type Maker = { make(x: string, n: number): string; make(x: number, n: number): string }
+    export const maker: Maker = { make(x, n) { return String(x) } }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('String(x)', 'n'))('check', 1, '--v2')
+})
+
+test('v2 checks correlated keys of a forward projection', t => {
+  const source = `
+    type Props = Omit<Item, 'id'>
+    interface Item { id: string; flag?: true; name?: string }
+    type Maker = Readonly<{ make<K extends keyof Props>(key: K, value: Required<Props>[K]): Readonly<Item> }>
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    export const maker: Maker = freeze<Maker>({
+      make(key, value) { return freeze({ id: 'a', [key]: value }) }
+    })
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('[key]: value', '[key]: 42'))('check', 2, '--v2')
+})
+
+test('v2 narrows a stable computed key and checks readonly generic updates', t => {
+  project(t, `
+    type Fields = { a?: string; b?: string }
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    function copy(s: string): string { return s }
+    type Maker = { update<T extends Fields>(x: T, a: string): Readonly<T> }
+    export const maker: Maker = { update(x, a) { return freeze({ ...x, a }) } }
+    export function read(x: Fields, first: boolean) {
+      const key = first ? 'a' : 'b'
+      return x[key] ? copy(x[key]) : ''
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 validates union predicates after cyclic imports resolve', t => {
+  const source = `
+    import type { B } from './b'
+    export interface A { kind: 'a' }
+    type Both = A | B
+    export type Factory = Readonly<{ is(x: { kind: string }): x is Both }>
+  `
+  const files = kind => ({ 'src/b.ts': `import type { A } from './main'; export interface B { kind: ${kind}; a?: A }` })
+  project(t, source, files("'b'"))('check', 0, '--v2')
+  project(t, source, files('number'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit overload parameters and readonly array assertions', t => {
+  project(t, `
+    interface Item { name: string }
+    interface Result { items: Item[] }
+    type Maker = { make(x: Item[], flag?: boolean): Result; make(x: string[], flag?: boolean): Result }
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    export const maker: Maker = {
+      make(x: Item[] | string[], flag?: boolean): Result { return freeze({ items: freeze(x) as Item[] }) }
+    }
+  `)('check', 0, '--v2')
+})
