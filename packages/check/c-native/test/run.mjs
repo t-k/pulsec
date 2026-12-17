@@ -12115,3 +12115,26 @@ test('v2 requires a table key in both branches of a mapped receiver', t => {
   const dropped = source.replace('P in keyof D | K', 'P in K')
   assert.equal(project(t, dropped)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks join columns against their own table aliases', t => {
+  const source = [
+    'type Drain<T> = T',
+    'type Alias<D,E> = E extends string ? E extends `${string} as ${infer A}` ? A : E extends keyof D ? E : never : never',
+    'type Row<D,E,A> = E extends `${infer T} as ${infer X}` ? X extends A ? T extends keyof D ? D[T] : never : never : never',
+    'type From<D,E> = Drain<{[C in keyof D | Alias<D,E>]: C extends Alias<D,E> ? Row<D,E,C> : C extends keyof D ? D[C] : never}>',
+    'type Tables<D,B extends keyof D,E> = Drain<B | Alias<D,E>>',
+    'type Col<D,B extends keyof D> = {[T in B]: keyof D[T]}[B] & string',
+    'type Qualified<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D,E> = Drain<Col<From<D,E>,Tables<D,B,E>> | Qualified<From<D,E>,Tables<D,B,E>>>',
+    "type Table<D> = keyof D & string",
+    "type Named<D> = `${Table<D>} as ${string}`",
+    "type Input<D,B> = Table<D> | Named<D> | B",
+    'interface Query<D,B extends keyof D> { leftJoin<E extends Input<D,B>, L extends Ref<D,B,E>, R extends Ref<D,B,E>>(table:E,l:L,r:R): E }',
+    'declare const q: Query<{users:{uid:number}, pets:{pid:number}}, "users">',
+    "q.leftJoin('pets as p', 'p.pid', 'users.uid')"
+  ].join('\n')
+  for (const text of [source, source.replace('p.pid', 'pid')])
+    assert.equal(project(t, text)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const text of [source.replace('p.pid', 'x.pid'), source.replace('users.uid', 'users.pid')])
+    assert.deepEqual(project(t, text)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
