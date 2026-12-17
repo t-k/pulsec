@@ -5,6 +5,185 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+enum { LOCAL_VALUE = 1, LOCAL_TYPE, PARAMETER };
+enum { NAME_BUCKETS = 1024 };
+
+static bool v2_check_is_line_end(uint8_t ch, uint8_t next)
+  _ensures(return == (ch == '\n' || (ch == '\r' && next != '\n')))
+{
+  return ch == '\n' || (ch == '\r' && next != '\n');
+}
+
+static uint32_t v2_check_lines_next_cap(uint32_t cap)
+  _requires(cap <= 0x7fffffffu)
+  _ensures((cap == 0u ==> return == 256u) &&
+           (cap > 0u ==> return == cap * 2u) &&
+           return > cap)
+{
+  return cap ? 2u * cap : 256u;
+}
+
+static uint32_t v2_check_line_upper_bound(const uint32_t *starts, uint32_t count, uint32_t pos)
+  _requires(count <= 0x3fffffffu && _array(starts, count))
+  _ensures(return <= count)
+{
+  uint32_t lo = 0;
+  uint32_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count)
+    _decreases(hi - lo)
+  {
+    uint32_t mid = lo + (hi - lo) / 2u;
+    if (starts[mid] <= pos)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static bool v2_check_should_track(bool has_tracked, uint8_t kind, bool unused_params,
+                                  bool starts_underscore, bool unused_locals,
+                                  bool in_function, bool is_module)
+  _ensures(return == (has_tracked &&
+                      (kind == PARAMETER ? (unused_params && !starts_underscore)
+                                         : (unused_locals && (in_function || is_module)))))
+{
+  if (!has_tracked)
+    return false;
+  if (kind == PARAMETER)
+    return unused_params && !starts_underscore;
+  return unused_locals && (in_function || is_module);
+}
+
+static TypeId v2_check_widen_type(TypeId id, uint32_t kind, TypeId base)
+  _ensures((kind == TYPE_LITERAL ==> return == base) &&
+           (kind != TYPE_LITERAL ==> return == id))
+{
+  return kind == TYPE_LITERAL ? base : id;
+}
+
+static uint32_t v2_check_name_bucket(uint32_t hash)
+  _ensures(return < NAME_BUCKETS && return == (hash % NAME_BUCKETS))
+{
+  return hash % NAME_BUCKETS;
+}
+
+static uint32_t v2_check_name_hash_step(uint32_t hash, uint8_t ch)
+  _ensures(return == (hash * 31u + (uint32_t)ch))
+{
+  return hash * 31u + (uint32_t)ch;
+}
+
+static bool v2_check_is_indexable_type(uint32_t kind, bool readonly, bool has_literal,
+                                       TypeId base, bool fresh)
+  _ensures(return == ((kind == TYPE_ARRAY && !readonly) ||
+                      (has_literal &&
+                       (kind == TYPE_LIB ||
+                        ((kind == TYPE_LITERAL || kind == TYPE_TEMPLATE) &&
+                         base == TYPE_STRING && !fresh)))))
+{
+  bool array = kind == TYPE_ARRAY && !readonly;
+  if (array)
+    return true;
+  if (!has_literal)
+    return false;
+  if (kind == TYPE_LIB)
+    return true;
+  return (kind == TYPE_LITERAL || kind == TYPE_TEMPLATE) && base == TYPE_STRING && !fresh;
+}
+
+static bool v2_check_slice_len_ok(uint32_t atom_len, uint32_t left, uint32_t right)
+  _ensures(return == (left <= atom_len && right <= atom_len - left))
+{
+  return left <= atom_len && right <= atom_len - left;
+}
+
+static bool v2_check_empty_dict_flags(uint32_t val_kind, TypeId val_base, bool val_has_members,
+                                      uint32_t dom_kind, TypeId dom_base, bool dom_has_members)
+  _ensures(return == (dom_kind == TYPE_RECORD && dom_base != 0u && dom_base != TYPE_POISON &&
+                      !dom_has_members && val_kind == TYPE_RECORD && val_base == 0u &&
+                      !val_has_members))
+{
+  return dom_kind == TYPE_RECORD && dom_base != 0u && dom_base != TYPE_POISON &&
+         !dom_has_members && val_kind == TYPE_RECORD && val_base == 0u && !val_has_members;
+}
+
+static bool v2_check_variance_parent_ok(uint16_t parent_kind)
+  _ensures(return == (parent_kind == KInterfaceDeclaration || parent_kind == KClassDeclaration))
+{
+  return parent_kind == KInterfaceDeclaration || parent_kind == KClassDeclaration;
+}
+
+static unsigned v2_check_combine_variance(bool has_in, bool has_out)
+  _ensures(((has_in && has_out) ==> return == VAR_BOTH) &&
+           ((has_in && !has_out) ==> return == VAR_IN) &&
+           ((!has_in && has_out) ==> return == VAR_OUT) &&
+           ((!has_in && !has_out) ==> return == VAR_DEFAULT))
+{
+  if (has_in && has_out)
+    return VAR_BOTH;
+  if (has_in)
+    return VAR_IN;
+  if (has_out)
+    return VAR_OUT;
+  return VAR_DEFAULT;
+}
+
+static bool v2_check_is_ref_base_kind(uint16_t kind)
+  _ensures(return == (kind == KIdentifier || kind == KThisKeyword || kind == KNonNullExpression))
+{
+  return kind == KIdentifier || kind == KThisKeyword || kind == KNonNullExpression;
+}
+
+static bool v2_check_is_loop_break_barrier(uint16_t kind)
+  _ensures(return == (kind == KForStatement || kind == KForInStatement ||
+                      kind == KForOfStatement || kind == KWhileStatement ||
+                      kind == KDoStatement || kind == KSwitchStatement ||
+                      kind == KFunctionExpression || kind == KArrowFunction ||
+                      kind == KFunctionDeclaration || kind == KClassDeclaration))
+{
+  return kind == KForStatement || kind == KForInStatement || kind == KForOfStatement ||
+         kind == KWhileStatement || kind == KDoStatement || kind == KSwitchStatement ||
+         kind == KFunctionExpression || kind == KArrowFunction ||
+         kind == KFunctionDeclaration || kind == KClassDeclaration;
+}
+
+static bool v2_check_is_return_barrier(uint16_t kind)
+  _ensures(return == (kind == KFunctionExpression || kind == KArrowFunction ||
+                      kind == KFunctionDeclaration || kind == KClassDeclaration))
+{
+  return kind == KFunctionExpression || kind == KArrowFunction ||
+         kind == KFunctionDeclaration || kind == KClassDeclaration;
+}
+
+static bool v2_check_needs_type_only_export(bool only, TypeId value, bool verbatim, bool isolated)
+  _ensures(return == (!only && value == 0u && (verbatim || isolated)))
+{
+  return !only && value == 0u && (verbatim || isolated);
+}
+
+static bool v2_check_needs_super_trigger(uint16_t kind, unsigned depth)
+  _ensures(return == (depth >= 128u || kind == KThisKeyword ||
+                      kind == KSuperKeyword || kind == KReturnStatement))
+{
+  return depth >= 128u || kind == KThisKeyword || kind == KSuperKeyword || kind == KReturnStatement;
+}
+
+static bool v2_check_needs_super_barrier(uint16_t kind)
+  _ensures(return == (kind == KFunctionDeclaration || kind == KFunctionExpression ||
+                      kind == KClassDeclaration))
+{
+  return kind == KFunctionDeclaration || kind == KFunctionExpression || kind == KClassDeclaration;
+}
+
+static bool v2_check_lib_mask_subset(uint64_t req0, uint64_t req1,
+                                     uint64_t active0, uint64_t active1)
+  _ensures(return == (((req0 & ~active0) == 0u) && ((req1 & ~active1) == 0u)))
+{
+  return (req0 & ~active0) == 0u && (req1 & ~active1) == 0u;
+}
+
 typedef struct Binding Binding;
 struct Binding {
   const char *name;
@@ -107,10 +286,10 @@ static void push(Checker *c, Binding **list, const char *name, TypeId type, bool
   *b = (Binding){name, type, writable, *list, false};
   *list = b;
 }
-enum { LOCAL_VALUE = 1, LOCAL_TYPE, PARAMETER };
 static void track(Checker *c, Binding *binding, uint32_t id, uint8_t kind) {
-  if (!c->tracked || (kind == PARAMETER ? !c->project->unused_parameters || binding->name[0] == '_' :
-      !c->project->unused_locals || (!c->in_function && !c->module->is_module)))
+  if (!v2_check_should_track(c->tracked != NULL, kind, c->project->unused_parameters,
+                             binding->name[0] == '_', c->project->unused_locals,
+                             c->in_function, c->module->is_module))
     return;
   binding->usage = id + 1;
   c->tracked[id] = kind;
@@ -128,7 +307,7 @@ static void flow(Checker *c, FlowKind kind, uint32_t i, FlowNode *other) {
 }
 static TypeId widen(Checker *c, TypeId t) {
   V2Type type = c->graph.types[t];
-  return type.kind == TYPE_LITERAL ? type.base : t;
+  return v2_check_widen_type(t, type.kind, type.base);
 }
 static Property *member(V2Type type, const char *name) {
   for (Property *p = type.properties; p; p = p->next)
@@ -222,10 +401,10 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
     c->graph.library_lines = lines;
   }
   for (uint32_t j = lines->scanned; j < pos; j++) {
-    if (c->source[j] != '\n' && (c->source[j] != '\r' || c->source[j + 1] == '\n'))
+    if (!v2_check_is_line_end((uint8_t)c->source[j], (uint8_t)c->source[j + 1]))
       continue;
     if (lines->count == lines->capacity) {
-      lines->capacity = lines->capacity ? 2 * lines->capacity : 256;
+      lines->capacity = v2_check_lines_next_cap(lines->capacity);
       uint32_t *starts = alloc_zero(c->graph.arena, lines->capacity * sizeof *starts);
       if (lines->count)
         memcpy(starts, lines->starts, lines->count * sizeof *starts);
@@ -235,14 +414,7 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
   }
   if (pos > lines->scanned)
     lines->scanned = pos;
-  uint32_t lo = 0, hi = lines->count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2;
-    if (lines->starts[mid] <= pos)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
+  uint32_t lo = v2_check_line_upper_bound(lines->starts, lines->count, pos);
   *start = lo ? lines->starts[lo - 1] : 0;
   return lo + 1;
 }
@@ -257,7 +429,7 @@ static V2Diag *location(Checker *c, uint32_t i) {
       line = c->last_line;
     }
     for (uint32_t j = start; j < pos; j++)
-      if (c->source[j] == '\n' || (c->source[j] == '\r' && c->source[j + 1] != '\n')) {
+      if (v2_check_is_line_end((uint8_t)c->source[j], (uint8_t)c->source[j + 1])) {
         line++;
         start = j + 1;
       }
@@ -350,17 +522,16 @@ typedef struct NameEntry {
   struct NameEntry *next;
 } NameEntry;
 
-enum { NAME_BUCKETS = 1024 };
 struct NameIndex {
   uint32_t indexed;
   NameEntry *entries[NAME_BUCKETS];
 };
 
 static unsigned name_hash(const char *value) {
-  unsigned hash = 0;
+  uint32_t hash = 0;
   while (*value)
-    hash = hash * 31u + (unsigned char)*value++;
-  return hash % NAME_BUCKETS;
+    hash = v2_check_name_hash_step(hash, (uint8_t)*value++);
+  return v2_check_name_bucket(hash);
 }
 
 static struct NameIndex *type_index(TypeGraph *graph) {
@@ -371,10 +542,10 @@ static struct NameIndex *type_index(TypeGraph *graph) {
     TypeId id = index->indexed++;
     const V2Type *type = graph->types + id;
     bool array = type->kind == TYPE_ARRAY && !type->readonly;
-    if (!array && (!type->literal || (type->kind != TYPE_LIB &&
-        ((type->kind != TYPE_LITERAL && type->kind != TYPE_TEMPLATE) || type->base != TYPE_STRING || type->fresh))))
+    if (!v2_check_is_indexable_type(type->kind, type->readonly, type->literal != NULL,
+                                    type->base, type->fresh))
       continue;
-    NameEntry **head = &index->entries[array ? type->base % NAME_BUCKETS : name_hash(type->literal)];
+    NameEntry **head = &index->entries[array ? v2_check_name_bucket(type->base) : name_hash(type->literal)];
     NameEntry *entry = NEW(graph->arena, NameEntry);
     *entry = (NameEntry){id, *head};
     *head = entry;
@@ -402,7 +573,7 @@ static TypeId string_type(Checker *c, V2TypeKind kind, const char *value) {
 
 static const char *slice(Checker *c, uint32_t i, unsigned left, unsigned right) {
   V2Atom a = c->ast->atoms[i];
-  if (a.length < left + right)
+  if (!v2_check_slice_len_ok(a.length, left, right))
     return NULL;
   size_t length = a.length - left - right;
   char *s = alloc_zero(c->graph.arena, length + 1);
@@ -1845,26 +2016,29 @@ static bool readonly_output(Checker *c, uint32_t i, uint32_t start, const char *
 
 /* An empty object has no properties that could violate an index signature. */
 static bool empty_dictionary_default(V2Type value, V2Type domain) {
-  return domain.kind == TYPE_RECORD && domain.base && domain.base != TYPE_POISON &&
-      !domain.incomplete && !domain.signature && !domain.construct && !domain.properties && !domain.heritage &&
-      value.kind == TYPE_RECORD && !value.base && !value.properties && !value.heritage &&
-      !value.incomplete && !value.signature && !value.construct && !value.number_index;
+  bool dom_has_members = domain.incomplete || domain.signature != NULL || domain.construct != 0 ||
+                         domain.properties != NULL || domain.heritage != 0;
+  bool val_has_members = value.properties != NULL || value.heritage != 0 || value.incomplete ||
+                         value.signature != NULL || value.construct != 0 || value.number_index != 0;
+  return v2_check_empty_dict_flags(value.kind, value.base, val_has_members,
+                                   domain.kind, domain.base, dom_has_members);
 }
 
 static TypeId type_parameter(Checker *c, uint32_t i) {
   V2AstNode n = node(c, i);
   uint32_t first = n.child_count && node(c, child(c, i, 0)).kind == KConstKeyword;
   unsigned variance = VAR_DEFAULT;
-  if (!first && n.parent != V2_NONE &&
-      (node(c, n.parent).kind == KInterfaceDeclaration || node(c, n.parent).kind == KClassDeclaration)) {
+  if (!first && n.parent != V2_NONE && v2_check_variance_parent_ok(node(c, n.parent).kind)) {
+    bool has_in = false, has_out = false;
     if (first < n.child_count && node(c, child(c, i, first)).kind == KInKeyword) {
-      variance = VAR_IN;
+      has_in = true;
       first++;
     }
     if (first < n.child_count && node(c, child(c, i, first)).kind == KOutKeyword) {
-      variance = variance == VAR_IN ? VAR_BOTH : VAR_OUT;
+      has_out = true;
       first++;
     }
+    variance = v2_check_combine_variance(has_in, has_out);
     if (variance == VAR_OUT && first < n.child_count &&
         !output_positions(c, n.parent, text(c, child(c, i, first)), false, 0, &variance)) {
       bool ignored = false;
@@ -30955,7 +31129,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
 static bool reference(Checker *c, uint32_t i) {
   while (node(c, i).kind == KPropertyAccessExpression && node(c, i).child_count == 2)
     i = child(c, i, 0);
-  return node(c, i).kind == KIdentifier || node(c, i).kind == KThisKeyword || node(c, i).kind == KNonNullExpression;
+  return v2_check_is_ref_base_kind(node(c, i).kind);
 }
 
 static TypeId literal_guard(Checker *c, uint32_t test, const char **subject) {
@@ -32858,17 +33032,14 @@ static bool branch(Checker *c, uint32_t i) {
 
 static bool breaks_loop(Checker *c, uint32_t i) {
   V2AstNode n = node(c, i);
-  switch (n.kind) {
-  case KBreakStatement: return true;
-  case KForStatement: case KForInStatement: case KForOfStatement: case KWhileStatement: case KDoStatement:
-  case KSwitchStatement: case KFunctionExpression: case KArrowFunction: case KFunctionDeclaration: case KClassDeclaration:
+  if (n.kind == KBreakStatement)
+    return true;
+  if (v2_check_is_loop_break_barrier(n.kind))
     return false;
-  default:
-    for (uint32_t j = 0; j < n.child_count; j++)
-      if (breaks_loop(c, child(c, i, j)))
-        return true;
-    return false;
-  }
+  for (uint32_t j = 0; j < n.child_count; j++)
+    if (breaks_loop(c, child(c, i, j)))
+      return true;
+  return false;
 }
 
 static bool loop(Checker *c, uint32_t i) {
@@ -34592,16 +34763,14 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
 
 static bool returns_value(Checker *c, uint32_t i) {
   V2AstNode n = node(c, i);
-  switch (n.kind) {
-  case KReturnStatement: return n.child_count != 0;
-  case KFunctionExpression: case KArrowFunction: case KFunctionDeclaration: case KClassDeclaration:
+  if (n.kind == KReturnStatement)
+    return n.child_count != 0;
+  if (v2_check_is_return_barrier(n.kind))
     return false;
-  default:
-    for (uint32_t k = 0; k < n.child_count; k++)
-      if (returns_value(c, child(c, i, k)))
-        return true;
-    return false;
-  }
+  for (uint32_t k = 0; k < n.child_count; k++)
+    if (returns_value(c, child(c, i, k)))
+      return true;
+  return false;
 }
 
 static bool reverse_parameters(Checker *c, uint32_t i, uint32_t first, uint32_t count) {
@@ -35336,7 +35505,7 @@ static bool type_only(Checker *c, uint32_t i) {
 }
 
 static void check_type_export(Checker *c, uint32_t item, TypeId value, bool only) {
-  if (!only && !value && (c->project->verbatim || c->project->isolated))
+  if (v2_check_needs_type_only_export(only, value, c->project->verbatim, c->project->isolated))
     diagnostic(c, item, 1205, format(c->graph.arena,
         "Re-exporting a type when '%s' is enabled requires using 'export type'.",
         c->project->verbatim ? "verbatimModuleSyntax" : "isolatedModules"));
@@ -35672,9 +35841,9 @@ static bool assigns_field(Checker *c, uint32_t stmt, const char *target, unsigne
 
 static bool needs_super(Checker *c, uint32_t i, unsigned depth) {
   V2AstNode n = node(c, i);
-  if (depth >= 128 || n.kind == KThisKeyword || n.kind == KSuperKeyword || n.kind == KReturnStatement)
+  if (v2_check_needs_super_trigger(n.kind, depth))
     return true;
-  if (n.kind == KFunctionDeclaration || n.kind == KFunctionExpression || n.kind == KClassDeclaration)
+  if (v2_check_needs_super_barrier(n.kind))
     return false;
   for (uint32_t k = 0; k < n.child_count; k++)
     if (needs_super(c, child(c, i, k), depth + 1))
@@ -39776,7 +39945,7 @@ static bool active_references(const Project *p, const V2Snapshot *lib, const cha
       source++;
     uint64_t mask[2] = {0};
     if (strncmp(source, "/>", 2) || !v2_activate(lib, name, mask) ||
-        (mask[0] & ~p->active_libs[0]) || (mask[1] & ~p->active_libs[1]))
+        !v2_check_lib_mask_subset(mask[0], mask[1], p->active_libs[0], p->active_libs[1]))
       return false;
   }
   return true;
