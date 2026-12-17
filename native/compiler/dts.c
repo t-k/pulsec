@@ -982,13 +982,17 @@ static inline int64_t skip_trivia(_array const uint8_t *src, uint32_t size, uint
   if (pos >= size) return (int64_t)pos;
   uint8_t c = src[pos];
   if (!is_ws(c) && c != '/') return (int64_t)pos;
+  bool ignored_nl = false;
+#ifdef C2PULSE
+  uint32_t iter_start = pos;
+#endif
   while (pos < size)
-    _invariant(_live(pos))
+    _invariant(_live(pos) && _live(ignored_nl) && _live(iter_start))
     _invariant(pos >= _old(pos) && pos <= size && size <= src._length)
     _decreases(size - pos)
   {
 #ifdef C2PULSE
-    const uint32_t iter_start = pos;
+    iter_start = pos;
 #endif
     pos = skip_ws(src, size, pos);
     if (pos >= size) break;
@@ -1006,7 +1010,6 @@ static inline int64_t skip_trivia(_array const uint8_t *src, uint32_t size, uint
         continue;
       }
       if (src[pos + 1U] == '*') {
-        bool ignored_nl = false;
         if (!skip_block_comment(src, size, &pos, &ignored_nl)) return -1;
         continue;
       }
@@ -1471,14 +1474,16 @@ static inline uint8_t dts_scan_line_for_comment_or_template(_array const uint8_t
   _ensures(return != 2U ==> *tpl_pos_out == end)
 {
   *tpl_pos_out = end;
+  uint8_t c = 0U;
+  int64_t se = 0;
   while (i + 1U < end)
-    _invariant(_live(i))
+    _invariant(_live(i) && _live(c) && _live(se))
     _invariant(i >= _old(i) && i <= end && end <= src._length)
     _decreases(end - i)
   {
-    const uint8_t c = src[i];
+    c = src[i];
     if (c == '\'' || c == '"') {
-      const int64_t se = skip_string(src, end, i);
+      se = skip_string(src, end, i);
       if (se < 0) {
         *tpl_pos_out = end;
         return 1U;
