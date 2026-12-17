@@ -277,7 +277,7 @@ register_kernel analyzer-lowering "analyzer.c#4" "native/compiler/analyzer.c" an
 register_kernel analyzer-lowering "lowering.c#1" "native/compiler/lowering.c" space enum_safe enum_int32 span_at_or_after jsx_blank jsx_newline jsx_space_width
 register_kernel analyzer-lowering "lowering.c#2" "native/compiler/lowering.c" pragma_space opens_namespace namespace_record enum_record encloses name_hash legacy_record
 register_kernel analyzer-lowering "lowering.c#3" "native/compiler/lowering.c" enum_reserved enum_apply pragma_hidden dotted_property assertion_keyword_value value_keyword
-register_kernel analyzer-lowering "lowering.c#4" "native/compiler/lowering.c" blank_unicode_width blank_unicode_scalar plain_triple_slash_line
+register_kernel analyzer-lowering "lowering.c#4" "native/compiler/lowering.c" blank_unicode_width blank_unicode_scalar blank_lines plain_triple_slash_line
 
 # Shard 7: bundler-1 (bundler-parse.c)
 register_kernel bundler-1 "bundler-parse.c#1" "native/compiler/bundler-parse.c" b_is_id_start b_is_id_cont b_is_ctrl_kw b_base36_digit bnd_hex_val

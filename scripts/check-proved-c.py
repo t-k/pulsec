@@ -89,6 +89,11 @@ RE_FUNC_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\s*\(([^)]*
 # Cleared to empty (0 legacy exceptions allowed).
 LEGACY_NO_ENSURES_ALLOWLIST = set()
 
+# Shrinking allowlist of functions permitted to use PAL_LIMIT (cannot grow without explicit review).
+PAL_LIMIT_ALLOWLIST = {
+    ("packages/check/c-native/v2/lexer.c", "v2_kind_name"),
+}
+
 APPROVED_CHECK_REF_PREFIXES = (
     "verification/cbmc/",
     "scripts/verify-",
@@ -101,13 +106,17 @@ APPROVED_CHECK_REF_PREFIXES = (
 )
 
 TRIVIAL_CONTRACT_PATTERNS = [
-    (re.compile(r"\b_ensures\s*\(\s*(?:true|1)\s*\)"), "trivial _ensures(true/1)"),
-    (re.compile(r"\b_ensures\s*\(\s*return\s*==\s*return\s*\)"), "tautological _ensures(return == return)"),
-    (re.compile(r"\b_ensures\s*\(\s*(\d+)\s*==\s*\1\s*\)"), "tautological _ensures(N == N)"),
-    (re.compile(r"\b_requires\s*\(\s*(?:false|0)\s*\)"), "unsatisfiable _requires(false/0)"),
-    (re.compile(r"\b_invariant\s*\(\s*(?:true|1)\s*\)"), "trivial _invariant(true/1)"),
+    (re.compile(r"\b_ensures\s*\(\s*\(*\s*(?:true|1)\s*\)*\s*\)"), "trivial _ensures(true/1)"),
+    (re.compile(r"\b_ensures\s*\(\s*\(*\s*([A-Za-z_]\w*)\s*==\s*\1\s*\)*\s*\)"), "tautological _ensures(x == x)"),
+    (re.compile(r"\b_ensures\s*\(\s*\(*\s*(\d+)\s*==\s*\1\s*\)*\s*\)"), "tautological _ensures(N == N)"),
+    (re.compile(r"\b_ensures\s*\(\s*\(*\s*return\s*<=\s*(?:UINT32_MAX|UINT64_MAX|INT32_MAX|INT64_MAX|SIZE_MAX)\s*\)*\s*\)"), "vacuous type-bound _ensures(return <= TYPE_MAX)"),
+    (re.compile(r"\b_requires\s*\(\s*\(*\s*(?:false|0)\s*\)*\s*\)"), "unsatisfiable _requires(false/0)"),
+    (re.compile(r"\b_invariant\s*\(\s*\(*\s*(?:true|1)\s*\)*\s*\)"), "trivial _invariant(true/1)"),
     (re.compile(r"\b_(?:requires|ensures|invariant)\s*\([^)]*<==>"), "unsupported <==> in PAL contract (use ==)"),
 ]
+
+RE_LOOP_KW = re.compile(r"\b(?:for|while|do)\b")
+RE_BRANCH_KW = re.compile(r"\b(?:if|switch|for|while|do)\b")
 
 
 def conditionals(text):
@@ -398,16 +407,18 @@ def registered_cbmc_files(root=ROOT):
     sh = root / "scripts/verify-cbmc.sh"
     if not sh.is_file():
         return set()
-    return set(re.findall(r'"(verification/cbmc/[^"]+\.c)"', sh.read_text()))
+    active = re.sub(r"(?m)(^|[ \t])#.*$", "", sh.read_text())
+    return set(re.findall(r'"(verification/cbmc/[^"]+\.c)"', active))
 
 
 def registered_tla_files(root=ROOT):
     sh = root / "scripts/verify-tla.sh"
     if not sh.is_file():
         return set()
+    active = re.sub(r"(?m)(^|[ \t])#.*$", "", sh.read_text())
     return {
         m if "/" in m else f"verification/tla/{m}"
-        for m in re.findall(r'schedule_tlc\s+"[^"]+"\s+"[^"]+"\s+"([^"]+\.tla)"', sh.read_text())
+        for m in re.findall(r'schedule_tlc\s+"[^"]+"\s+"[^"]+"\s+"([^"]+\.tla)"', active)
     }
 
 
@@ -456,14 +467,15 @@ def read_exceptions(root=ROOT):
                 f"(allowed: {', '.join(sorted(ALLOWED_BLOCKERS))})"
             )
             continue
-        if not check_ref:
+        ref_items = [r.strip() for r in check_ref.split(";") if r.strip()]
+        if not ref_items:
             errors.append(f"{EXCEPTIONS}:{number}: missing check_ref for {path}:{fn_name}")
             continue
-        for ref_item in [r.strip() for r in check_ref.split(";") if r.strip()]:
+        for ref_item in ref_items:
             ref_path = ref_item.split("#", 1)[0].strip()
-            if not (root / ref_path).exists():
+            if not ref_path or not (root / ref_path).is_file():
                 errors.append(
-                    f"{EXCEPTIONS}:{number}: check_ref path '{ref_path}' does not exist in repo (for {path}:{fn_name})"
+                    f"{EXCEPTIONS}:{number}: check_ref path '{ref_path}' does not exist as a file in repo (for {path}:{fn_name})"
                 )
             elif not (ref_path.endswith(".tla") or ref_path.startswith(APPROVED_CHECK_REF_PREFIXES)):
                 errors.append(
@@ -588,7 +600,9 @@ def analyze_file_blockers(path, bodies, contracts, proved_names, pure_macros=Non
                 b.add("CSTR")
             if RE_PTR_GRAPH.search(body):
                 b.add("PTR_GRAPH")
-            if RE_STUB.search(inner) or path.endswith(("/fuzz.c", "/pal.h")) or path in ("fuzz.c", "pal.h"):
+            if RE_STUB.search(inner) or path.endswith("/pal.h") or path == "pal.h":
+                b.add("STUB")
+            elif (path.endswith("/fuzz.c") or path == "fuzz.c") and (inner.strip().count("\n") + 1) <= 6 and not RE_BRANCH_KW.search(inner) and not callees:
                 b.add("STUB")
             # External (non-file, non-PAL-proved) call implies external impure dependency
             ext_calls = callees - file_fns - proved_names
@@ -615,24 +629,26 @@ def analyze_file_blockers(path, bodies, contracts, proved_names, pure_macros=Non
                     if len(propagated[fn]) != before_len:
                         changed = True
 
-    # Wrapper eligibility: <= 25 lines and directly calls a PAL-proved function
+    # Wrapper eligibility: <= 12 body lines, no loops, and directly calls a PAL-proved function visible in this file
     for fn in unproved_nodes:
         body = bodies[fn]
-        lines = body.count("\n") + 1
-        if lines <= 25 and (calls.get(fn, set()) & proved_names):
+        bidx = body.find("{")
+        inner = body[bidx:] if bidx >= 0 else body
+        lines = inner.strip().count("\n") + 1
+        if lines <= 12 and not RE_LOOP_KW.search(inner) and (calls.get(fn, set()) & proved_names):
             propagated[fn].add("WRAPPER")
 
     return direct, propagated, calls
 
 
-def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions, pure_macros_by_file=None):
+def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions, pure_macros_by_file=None, visible_proved_by_file=None):
     """Mechanically validate:
     1. No PAL-registered function has a trivial/vacuous contract or missing _ensures (for non-void).
     2. Every excepted function's claimed blocker tag is evidenced in its C body/call graph.
-    3. Pure scalar/array kernels (no blockers & no impure callees) are rejected unless WRAPPER/STUB/PAL_LIMIT.
+    3. Pure scalar/array kernels (no blockers & no impure callees) are rejected unless WRAPPER/STUB/allowlisted PAL_LIMIT.
     """
     errors = []
-    proved_names = {fn for _, fn in contracts}
+    global_proved_names = {fn for _, fn in contracts}
 
     # 1. Check PAL contract quality
     for path, fn in sorted(contracts):
@@ -656,11 +672,21 @@ def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, 
     for p, items in sorted(by_file.items()):
         bodies = bodies_by_file.get(p, {})
         pmac = (pure_macros_by_file or {}).get(p, set())
-        direct, propagated, _calls = analyze_file_blockers(p, bodies, contracts, proved_names, pure_macros=pmac)
+        if visible_proved_by_file is not None and p in visible_proved_by_file:
+            p_proved = visible_proved_by_file[p]
+        else:
+            p_proved = {fn for fp, fn in contracts if fp == p}
+        direct, propagated, _calls = analyze_file_blockers(p, bodies, contracts, p_proved, pure_macros=pmac)
         for fn, meta in sorted(items):
             blocker = meta["blocker"]
             line_no = meta["line"]
             if fn not in bodies:
+                continue
+            if blocker == "PAL_LIMIT" and (p, fn) not in PAL_LIMIT_ALLOWLIST:
+                errors.append(
+                    f"{EXCEPTIONS}:{line_no}: PAL_LIMIT is restricted to PAL_LIMIT_ALLOWLIST; "
+                    f"new PAL_LIMIT entry rejected for {p}: {fn}"
+                )
                 continue
             evidenced = propagated.get(fn, set())
             impure_blockers = evidenced - {"WRAPPER", "STUB"}
@@ -668,7 +694,7 @@ def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, 
             if not impure_blockers and blocker not in ("WRAPPER", "STUB", "PAL_LIMIT"):
                 errors.append(
                     f"{EXCEPTIONS}:{line_no}: pure/PAL-provable function cannot be excepted as {blocker}: "
-                    f"{p}: {fn} (prove it with PAL, or if genuinely blocked by PAL tooling use PAL_LIMIT)"
+                    f"{p}: {fn} (prove it with PAL)"
                 )
                 continue
             if blocker != "PAL_LIMIT" and blocker not in evidenced:
@@ -801,22 +827,36 @@ def main():
 
     # Check PAL-proved -> excepted regressions against base commit
     prev_proved = proved_before(all_functions)
+    if prev_proved is None and os.environ.get("CI") == "true":
+        sys.exit("check-proved-c: cannot verify PAL regression check in CI without git history (use fetch-depth: 0)")
     if prev_proved is not None:
         regressed = (prev_proved & exceptions.keys()) - contracts
         failed |= listed("regressed from PAL-proved to excepted", regressed)
 
-    # Mechanical body/blocker/contract validation (collect pure #define macros per file + included headers)
+    # Mechanical body/blocker/contract validation (collect pure #define macros & visible PAL functions per file + included headers)
     by_name = header_index()
+    proved_by_file = {}
+    for fp, fn in contracts:
+        proved_by_file.setdefault(fp, set()).add(fn)
     pure_macros_by_file = {}
+    visible_proved_by_file = {}
     for p in bodies_by_file:
         src_p = (ROOT / p).read_text(errors="replace") if (ROOT / p).is_file() else ""
         pm = collect_pure_macros(src_p)
+        vp = set(proved_by_file.get(p, ()))
         for h in included(p, by_name):
             if (ROOT / h).is_file():
                 pm |= collect_pure_macros((ROOT / h).read_text(errors="replace"))
+            vp |= proved_by_file.get(h, set())
         pure_macros_by_file[p] = pm
+        visible_proved_by_file[p] = vp
     mech_errors = validate_exceptions_and_contracts(
-        all_functions, bodies_by_file, contracts, exceptions, pure_macros_by_file=pure_macros_by_file
+        all_functions,
+        bodies_by_file,
+        contracts,
+        exceptions,
+        pure_macros_by_file=pure_macros_by_file,
+        visible_proved_by_file=visible_proved_by_file,
     )
     for err in mech_errors:
         print(f"check-proved-c: {err}", file=sys.stderr)
