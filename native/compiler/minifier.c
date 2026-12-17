@@ -509,7 +509,7 @@ static inline bool tok_eq(_array const uint8_t *src, const min_tok_t *t, _array 
 }
 
 static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t ch)
-  _ensures(return <==> (t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch))
+  _ensures(return == (t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch))
 {
   (void)src;
   return t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch;
@@ -672,16 +672,70 @@ static bool is_js_reserved(_array const char *s, uint32_t len)
 
 /* Words that can never be a binding name, in sloppy scripts either: `let` followed by one of them is an
  * identifier (`let\n function f() {}`, `let instanceof C`), not the start of a declaration. */
-static bool is_always_reserved_word(const uint8_t *src, uint32_t s, uint32_t len) {
-  static const char *const words[] = {
-    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
-    "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof",
-    "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
-    "while", "with"
-  };
-  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-    size_t l = strlen(words[i]);
-    if (len == l && memcmp(src + s, words[i], l) == 0) return true;
+static bool is_always_reserved_word(_array const uint8_t *src, uint32_t s, uint32_t len)
+  _requires(s <= src._length && len <= src._length - s && s <= 0x7fffffffU && len <= 0x7fffffffU)
+  _ensures((len < 2U || len > 10U || len == 9U) ==> !return)
+  _ensures(len == 2U ==> (return == ((src[s] == 100U && src[s + 1U] == 111U) || (src[s] == 105U && src[s + 1U] == 102U) || (src[s] == 105U && src[s + 1U] == 110U))))
+{
+  if (len == 2U) {
+    if (src[s] == 'd' && src[s + 1U] == 'o') return true;
+    if (src[s] == 'i' && src[s + 1U] == 'f') return true;
+    if (src[s] == 'i' && src[s + 1U] == 'n') return true;
+    return false;
+  }
+  if (len == 3U) {
+    if (memcmp(src + s, "for", 3) == 0) return true;
+    if (memcmp(src + s, "new", 3) == 0) return true;
+    if (memcmp(src + s, "try", 3) == 0) return true;
+    if (memcmp(src + s, "var", 3) == 0) return true;
+    return false;
+  }
+  if (len == 4U) {
+    if (memcmp(src + s, "case", 4) == 0) return true;
+    if (memcmp(src + s, "else", 4) == 0) return true;
+    if (memcmp(src + s, "enum", 4) == 0) return true;
+    if (memcmp(src + s, "null", 4) == 0) return true;
+    if (memcmp(src + s, "this", 4) == 0) return true;
+    if (memcmp(src + s, "true", 4) == 0) return true;
+    if (memcmp(src + s, "void", 4) == 0) return true;
+    if (memcmp(src + s, "with", 4) == 0) return true;
+    return false;
+  }
+  if (len == 5U) {
+    if (memcmp(src + s, "break", 5) == 0) return true;
+    if (memcmp(src + s, "catch", 5) == 0) return true;
+    if (memcmp(src + s, "class", 5) == 0) return true;
+    if (memcmp(src + s, "const", 5) == 0) return true;
+    if (memcmp(src + s, "false", 5) == 0) return true;
+    if (memcmp(src + s, "super", 5) == 0) return true;
+    if (memcmp(src + s, "throw", 5) == 0) return true;
+    if (memcmp(src + s, "while", 5) == 0) return true;
+    return false;
+  }
+  if (len == 6U) {
+    if (memcmp(src + s, "delete", 6) == 0) return true;
+    if (memcmp(src + s, "export", 6) == 0) return true;
+    if (memcmp(src + s, "import", 6) == 0) return true;
+    if (memcmp(src + s, "return", 6) == 0) return true;
+    if (memcmp(src + s, "switch", 6) == 0) return true;
+    if (memcmp(src + s, "typeof", 6) == 0) return true;
+    return false;
+  }
+  if (len == 7U) {
+    if (memcmp(src + s, "default", 7) == 0) return true;
+    if (memcmp(src + s, "extends", 7) == 0) return true;
+    if (memcmp(src + s, "finally", 7) == 0) return true;
+    return false;
+  }
+  if (len == 8U) {
+    if (memcmp(src + s, "continue", 8) == 0) return true;
+    if (memcmp(src + s, "debugger", 8) == 0) return true;
+    if (memcmp(src + s, "function", 8) == 0) return true;
+    return false;
+  }
+  if (len == 10U) {
+    if (memcmp(src + s, "instanceof", 10) == 0) return true;
+    return false;
   }
   return false;
 }
@@ -911,13 +965,24 @@ static bool u32_stack_push(u32_stack_t *s, uint32_t val) {
   return true;
 }
 
-/* Helper: find last non-comment token index before `limit` in `out`, or UINT32_MAX */
-static uint32_t prev_code_tok(const min_tok_vec_t *out, uint32_t limit) {
-  for (uint32_t i = limit; i > 0; i--) {
-    uint16_t k = out->items[i - 1U].kind;
-    if (k != MT_LEGAL_COMMENT && k != MT_SHEBANG) return i - 1U;
+static uint32_t prev_code_idx(_array const min_tok_t *toks, uint32_t i)
+  _requires(toks._length >= i)
+  _ensures(return == UINT32_MAX || (return < i && toks[return].kind != MT_LEGAL_COMMENT && toks[return].kind != MT_SHEBANG))
+{
+  while (i > 0)
+    _invariant(_live(i))
+    _invariant(i <= _old(i))
+    _decreases(i)
+  {
+    i--;
+    if (toks[i].kind != MT_LEGAL_COMMENT && toks[i].kind != MT_SHEBANG) return i;
   }
   return UINT32_MAX;
+}
+
+/* Helper: find last non-comment token index before `limit` in `out`, or UINT32_MAX */
+static uint32_t prev_code_tok(const min_tok_vec_t *out, uint32_t limit) {
+  return prev_code_idx(out->items, limit);
 }
 
 /* Helper: find last non-comment token index in `out`, or UINT32_MAX */
@@ -1096,46 +1161,81 @@ static inline bool tok_is_plain_word(_array const uint8_t *src, const min_tok_t 
   return t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) == 0U && tok_eq(src, t, s, slen);
 }
 
+static inline bool tok_at_is_plain_word(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t idx, _array const char *s, uint32_t slen)
+  _requires(idx < toks._length && slen > 0U && s._length >= slen && toks[idx].start <= src._length && toks[idx].len <= src._length - toks[idx].start)
+  _ensures(return ==> (toks[idx].kind == MT_IDENT && (toks[idx].flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) == 0U && toks[idx].len == slen))
+{
+  if (toks[idx].kind != MT_IDENT) return false;
+  if ((toks[idx].flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) != 0U) return false;
+  if (toks[idx].len != slen) return false;
+  return memcmp(src + toks[idx].start, s, slen) == 0;
+}
+
 /* Kind bits (MIN_CTX_ASYNC, MIN_CTX_GEN) of the function whose head `[async] function [*] [name] (` ends
- * at the last token of `out`, or UINT32_MAX when the `(` about to be read opens no such head. */
-static uint32_t function_keyword_head_kind(const uint8_t *src, const min_tok_vec_t *out) {
-  uint32_t p = last_code_tok(out);
+ * at the last token of `toks[0..count)`, or UINT32_MAX when the `(` about to be read opens no such head. */
+static uint32_t function_keyword_head_kind_arr(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t count)
+  _requires(count <= toks._length && count <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < count ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return == UINT32_MAX || return <= (MIN_CTX_ASYNC + MIN_CTX_GEN))
+  _ensures(count == 0U ==> return == UINT32_MAX)
+{
+  uint32_t p = prev_code_idx(toks, count);
   if (p == UINT32_MAX) return UINT32_MAX;
   uint32_t kind = 0U;
-  if (out->items[p].kind == MT_IDENT && !tok_is_plain_word(src, &out->items[p], "function", 8U)) {
-    if (out->items[p].flags & MTF_PROP_ACCESS) return UINT32_MAX;
-    p = prev_code_tok(out, p);
+  if (toks[p].kind == MT_IDENT && !tok_at_is_plain_word(src, toks, p, "function", 8U)) {
+    if ((toks[p].flags & MTF_PROP_ACCESS) != 0U) return UINT32_MAX;
+    p = prev_code_idx(toks, p);
     if (p == UINT32_MAX) return UINT32_MAX;
   }
-  if (is_punct_ch(src, &out->items[p], '*')) {
-    kind |= MIN_CTX_GEN;
-    p = prev_code_tok(out, p);
+  if (toks[p].kind == MT_PUNCT && toks[p].len == 1U && toks[p].first_ch == '*') {
+    kind = MIN_CTX_GEN;
+    p = prev_code_idx(toks, p);
     if (p == UINT32_MAX) return UINT32_MAX;
   }
-  if (!tok_is_plain_word(src, &out->items[p], "function", 8U)) return UINT32_MAX;
-  uint32_t a = prev_code_tok(out, p);
-  if (a != UINT32_MAX && tok_is_plain_word(src, &out->items[a], "async", 5U) &&
-      (out->items[p].flags & MTF_HAD_NL) == 0U) {
-    kind |= MIN_CTX_ASYNC;
+  if (!tok_at_is_plain_word(src, toks, p, "function", 8U)) return UINT32_MAX;
+  uint32_t a = prev_code_idx(toks, p);
+  if (a != UINT32_MAX && tok_at_is_plain_word(src, toks, a, "async", 5U) &&
+      (toks[p].flags & MTF_HAD_NL) == 0U) {
+    kind = kind + MIN_CTX_ASYNC;
   }
   return kind;
 }
 
+static uint32_t function_keyword_head_kind(const uint8_t *src, const min_tok_vec_t *out) {
+  return function_keyword_head_kind_arr(src, out->items, out->count);
+}
+
 /* Kind bits of the method whose head `[static] [async] [*] [get|set] key (` ends at the last token of
- * `out`, or UINT32_MAX. Only called for a `(` directly inside an object literal or a class body. */
-static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, bool in_class) {
-  uint32_t key = last_code_tok(out);
+ * `toks[0..count)`, or UINT32_MAX. Only called for a `(` directly inside an object literal or a class body. */
+static uint32_t method_head_kind_arr(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t count, bool in_class)
+  _requires(count <= toks._length && count <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < count ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return == UINT32_MAX || return <= (MIN_CTX_ASYNC + MIN_CTX_GEN))
+  _ensures(count < 2U ==> return == UINT32_MAX)
+{
+  uint32_t key = prev_code_idx(toks, count);
   if (key == UINT32_MAX) return UINT32_MAX;
-  const min_tok_t *kt = &out->items[key];
-  if (kt->kind == MT_IDENT) {
-    if (kt->flags & MTF_PROP_ACCESS) return UINT32_MAX;
-  } else if (kt->kind == MT_STRING || kt->kind == MT_NUMBER) {
+  if (toks[key].kind == MT_IDENT) {
+    if ((toks[key].flags & MTF_PROP_ACCESS) != 0U) return UINT32_MAX;
+  } else if (toks[key].kind == MT_STRING || toks[key].kind == MT_NUMBER) {
     /* a literal key */
-  } else if (is_punct_ch(src, kt, ']')) {
+  } else if (toks[key].kind == MT_PUNCT && toks[key].len == 1U && toks[key].first_ch == ']') {
     uint32_t depth = 0U;
-    for (;;) {
-      if (is_punct_ch(src, &out->items[key], ']')) depth++;
-      else if (is_punct_ch(src, &out->items[key], '[') && --depth == 0U) break;
+    for (;;)
+      _invariant(_live(key) && _live(depth))
+      _invariant(key < count && depth <= count - key)
+      _decreases(key)
+    {
+      if (toks[key].kind == MT_PUNCT && toks[key].len == 1U)
+        _ensures(depth <= (count - key) + 1U)
+      {
+        if (toks[key].first_ch == ']') {
+          depth++;
+        } else if (toks[key].first_ch == '[' && depth > 0U) {
+          depth--;
+          if (depth == 0U) break;
+        }
+      }
       if (key == 0U) return UINT32_MAX;
       key--;
     }
@@ -1144,34 +1244,42 @@ static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, b
   }
   uint32_t kind = 0U;
   uint32_t first = key;
-  uint32_t q = prev_code_tok(out, key);
-  if (q != UINT32_MAX && is_punct_ch(src, &out->items[q], '*')) {
-    kind |= MIN_CTX_GEN;
+  uint32_t q = prev_code_idx(toks, key);
+  if (q != UINT32_MAX && toks[q].kind == MT_PUNCT && toks[q].len == 1U && toks[q].first_ch == '*')
+    _ensures((q == UINT32_MAX || q < count) && (count < 2U ==> q == UINT32_MAX) && first < count && kind <= MIN_CTX_GEN && toks._length >= count)
+  {
+    kind = MIN_CTX_GEN;
     first = q;
-    q = prev_code_tok(out, q);
+    q = prev_code_idx(toks, q);
   }
-  if (q != UINT32_MAX && tok_is_plain_word(src, &out->items[q], "async", 5U) &&
-      (out->items[first].flags & MTF_HAD_NL) == 0U) {
-    kind |= MIN_CTX_ASYNC;
+  if (q != UINT32_MAX && tok_at_is_plain_word(src, toks, q, "async", 5U) &&
+      (toks[first].flags & MTF_HAD_NL) == 0U)
+    _ensures((q == UINT32_MAX || q < count) && (count < 2U ==> q == UINT32_MAX) && first < count && kind <= (MIN_CTX_ASYNC + MIN_CTX_GEN) && toks._length >= count)
+  {
+    kind = kind + MIN_CTX_ASYNC;
     first = q;
-    q = prev_code_tok(out, q);
+    q = prev_code_idx(toks, q);
   }
   if (q == UINT32_MAX) return UINT32_MAX;
-  const min_tok_t *qt = &out->items[q];
-  if (is_punct_ch(src, qt, '{') || is_punct_ch(src, qt, ',') ||
-      tok_is_plain_word(src, qt, "get", 3U) || tok_is_plain_word(src, qt, "set", 3U)) {
+  if ((toks[q].kind == MT_PUNCT && toks[q].len == 1U && (toks[q].first_ch == '{' || toks[q].first_ch == ',')) ||
+      tok_at_is_plain_word(src, toks, q, "get", 3U) || tok_at_is_plain_word(src, toks, q, "set", 3U)) {
     return kind;
   }
   if (in_class) {
-    if (is_punct_ch(src, qt, ';') || is_punct_ch(src, qt, '}') || tok_is_plain_word(src, qt, "static", 6U)) {
+    if ((toks[q].kind == MT_PUNCT && toks[q].len == 1U && (toks[q].first_ch == ';' || toks[q].first_ch == '}')) ||
+        tok_at_is_plain_word(src, toks, q, "static", 6U)) {
       return kind;
     }
     /* After a field whose initializer ends at a line break (`x = 1\n m() {}`). */
-    if ((out->items[first].flags & MTF_HAD_NL) != 0U && (qt->flags & MTF_EXPR_VALUE) != 0U) return kind;
+    if ((toks[first].flags & MTF_HAD_NL) != 0U && (toks[q].flags & MTF_EXPR_VALUE) != 0U) return kind;
     /* After a field without an initializer whose name is a keyword (`return\n m() {}`). */
-    if ((out->items[first].flags & MTF_HAD_NL) != 0U && qt->kind == MT_IDENT) return kind;
+    if ((toks[first].flags & MTF_HAD_NL) != 0U && toks[q].kind == MT_IDENT) return kind;
   }
   return UINT32_MAX;
+}
+
+static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, bool in_class) {
+  return method_head_kind_arr(src, out->items, out->count, in_class);
 }
 
 /* `await` or `yield` where the tokenizer found it to be an operator (elsewhere it is a plain name). */
@@ -2460,6 +2568,8 @@ static bool min_span_has_nl(_array const uint8_t *src, uint32_t len, uint32_t st
   _requires(src._length >= len && start <= end && end <= len && len <= 0x7fffffffU)
   _ensures(start == end ==> !return)
   _ensures(!return ==> _forall(uint32_t j, (j >= start && j < end) ==> (src[j] != 10U && src[j] != 13U)))
+  _ensures(_forall(uint32_t j, (j >= start && j < end) ==> (src[j] != 10U && src[j] != 13U && src[j] != 0xE2U)) ==> !return)
+  _ensures((start < end && (src[start] == 10U || src[start] == 13U)) ==> return)
 {
   if (end > len) return false;
   for (uint32_t p = start; p < end; p++)
@@ -2470,7 +2580,7 @@ static bool min_span_has_nl(_array const uint8_t *src, uint32_t len, uint32_t st
   {
     uint8_t c = src[p];
     if (c == '\n' || c == '\r') return true;
-    if (c == 0xE2U && p + 2U < end && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
+    if (c == 0xE2U && end - p > 2U && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
   }
   return false;
 }
@@ -2485,21 +2595,6 @@ static bool had_nl_between(const uint8_t *src, const min_tok_t *toks, uint32_t p
     }
   }
   return false;
-}
-
-static uint32_t prev_code_idx(_array const min_tok_t *toks, uint32_t i)
-  _requires(toks._length >= i)
-  _ensures(return == UINT32_MAX || (return < i && toks[return].kind != MT_LEGAL_COMMENT && toks[return].kind != MT_SHEBANG))
-{
-  while (i > 0)
-    _invariant(_live(i))
-    _invariant(i <= _old(i))
-    _decreases(i)
-  {
-    i--;
-    if (toks[i].kind != MT_LEGAL_COMMENT && toks[i].kind != MT_SHEBANG) return i;
-  }
-  return UINT32_MAX;
 }
 
 /* `class`, `function` or `extends` used as a keyword (not as a property or member name): the head of a
@@ -2535,62 +2630,112 @@ static bool is_heritage_extends(_array const uint8_t *src, _array const min_tok_
  * before its body, so no statement can end while the count is above zero. With `stop_at_zero` the walk
  * returns as soon as a body brace closes the last open head and stores that brace in `*body_brace`;
  * it also gives up at a `;` or an unmatched closer, where no head can still be open in valid code. */
-static uint32_t count_open_heads(const uint8_t *src, const min_tok_t *toks, uint32_t from, uint32_t to,
-                                 uint32_t pending, bool stop_at_zero, uint32_t *body_brace) {
+static uint32_t count_open_heads(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t from, uint32_t to,
+                                 uint32_t pending, bool stop_at_zero, uint32_t *body_brace)
+  _requires(from <= to && to <= toks._length && to <= 0x7fffffffU && src._length <= 0x7fffffffU && pending <= 0x7fffffffU - (to - from))
+  _requires(_forall(uint32_t j, j < to ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return <= pending + (to - from))
+  _ensures(*body_brace == _old(*body_brace) || (stop_at_zero && return == 0U && *body_brace >= from && *body_brace < to))
+  _ensures((stop_at_zero && return == 0U && pending > 0U) ==> (*body_brace >= from && *body_brace < to))
+  _ensures((from == to) ==> (return == pending && *body_brace == _old(*body_brace)))
+{
+  if (from == to) return pending;
   uint32_t depth = 0U;
-  uint32_t prev = UINT32_MAX;
-  for (uint32_t j = from; j < to; j++) {
-    const min_tok_t *t = &toks[j];
-    if (t->kind == MT_LEGAL_COMMENT || t->kind == MT_SHEBANG) continue;
-    if (t->kind == MT_TEMPLATE) {
-      if (tmpl_closes_subst(src, t)) {
+  bool prev_is_extends = false;
+  uint32_t cur_pending = pending;
+  for (uint32_t j = from; j < to; j++)
+    _invariant(_live(j) && _live(depth) && _live(prev_is_extends) && _live(cur_pending))
+    _invariant(j >= from && j <= to && depth <= j - from && cur_pending <= pending + (j - from))
+    _invariant((stop_at_zero && pending > 0U) ==> cur_pending > 0U)
+    _invariant(*body_brace == _old(*body_brace))
+    _decreases(to - j)
+  {
+    if (toks[j].kind == MT_LEGAL_COMMENT || toks[j].kind == MT_SHEBANG) continue;
+    bool cur_is_extends = false;
+    if (toks[j].kind == MT_TEMPLATE)
+      _ensures(depth <= (j - from) + 1U && cur_pending <= pending + (j - from) + 1U &&
+               ((stop_at_zero && pending > 0U) ==> cur_pending > 0U) &&
+               *body_brace == _old(*body_brace) && toks._length >= to && src._length <= 0x7fffffffU)
+    {
+      bool closes = toks[j].len > 0U && src[toks[j].start] == '}';
+      bool opens = toks[j].len >= 2U && src[toks[j].start + toks[j].len - 2U] == '$' &&
+                   src[toks[j].start + toks[j].len - 1U] == '{';
+      if (closes && !opens)
+        _ensures(depth <= (j - from) + 1U && *body_brace == _old(*body_brace))
+      {
         if (depth > 0U) depth--;
-        else if (stop_at_zero) return pending;
+        else if (stop_at_zero) return cur_pending;
+      } else if (closes && opens) {
+        if (depth == 0U) {
+          if (stop_at_zero) return cur_pending;
+          depth++;
+        }
+      } else if (opens) {
+        depth++;
       }
-      if (tmpl_opens_subst(src, t)) depth++;
-    } else if (t->kind == MT_PUNCT && t->len == 1U) {
-      uint8_t c = t->first_ch;
-      if (c == '{') {
+    } else if (toks[j].kind == MT_PUNCT && toks[j].len == 1U) {
+      uint8_t c = toks[j].first_ch;
+      bool is_open_br = (c == '(' || c == '[');
+      bool is_close_br = (c == ')' || c == ']' || c == '}');
+      if (c == '{')
+        _ensures(depth <= (j - from) + 1U && cur_pending <= pending + (j - from) + 1U &&
+                 ((stop_at_zero && pending > 0U) ==> cur_pending > 0U) &&
+                 *body_brace == _old(*body_brace))
+      {
         /* A brace right after `extends` is an object literal; any other one at depth 0 is the body of the
          * innermost head still open. */
-        bool after_extends = prev != UINT32_MAX && is_header_keyword(src, &toks[prev]) &&
-                             tok_eq(src, &toks[prev], "extends", 7U);
-        if (depth == 0U && pending > 0U && !after_extends) {
-          pending--;
-          if (stop_at_zero && pending == 0U) {
+        if (depth == 0U && cur_pending > 0U && !prev_is_extends) {
+          cur_pending--;
+          if (stop_at_zero && cur_pending == 0U) {
             *body_brace = j;
             return 0U;
           }
         }
         depth++;
-      } else if (c == '(' || c == '[') {
+      } else if (is_open_br) {
         depth++;
-      } else if (c == ')' || c == ']' || c == '}') {
+      } else if (is_close_br) {
         if (depth > 0U) depth--;
-        else if (stop_at_zero) return pending;
+        else if (stop_at_zero) return cur_pending;
       } else if (c == ';' && depth == 0U && stop_at_zero) {
-        return pending;
+        return cur_pending;
       }
-    } else if (depth == 0U && is_header_keyword(src, t) && !tok_eq(src, t, "extends", 7U)) {
-      pending++;
+    } else {
+      if (is_header_keyword(src, &toks[j])) {
+        if (tok_eq(src, &toks[j], "extends", 7U)) {
+          cur_is_extends = true;
+        } else if (depth == 0U) {
+          cur_pending++;
+        }
+      }
     }
-    prev = j;
+    prev_is_extends = cur_is_extends;
   }
-  return pending;
+  return cur_pending;
 }
 
 /* True when a class or function head that starts at bracket depth 0 in `[body, k)` still waits for its
  * body at `toks[k]`. */
-static bool header_awaits_body(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body) {
-  return count_open_heads(src, toks, body, k, 0U, false, NULL) > 0U;
+static bool header_awaits_body(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t k, uint32_t body)
+  _requires(body <= k && k <= toks._length && k <= 0x7fffffffU && src._length <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < k ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(body == k ==> !return)
+{
+  uint32_t unused_brace = 0U;
+  return count_open_heads(src, toks, body, k, 0U, false, &unused_brace) > 0U;
 }
 
 /* The `{` that opens the body of the class whose `class` keyword is `toks[class_kw]`, or `n` when the
  * tokens after it do not form a class head. The heritage may itself hold whole classes, functions and
  * object literals (`class extends mix({}) {`, `class extends class {} {`). */
-static uint32_t find_class_body_brace(const uint8_t *src, const min_tok_t *toks, uint32_t n, uint32_t class_kw) {
+static uint32_t find_class_body_brace(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t n, uint32_t class_kw)
+  _requires(class_kw < n && n <= toks._length && n <= 0x7fffffffU && src._length <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return > class_kw && return <= n)
+{
   uint32_t body_brace = n;
-  (void)count_open_heads(src, toks, class_kw + 1U, n, 1U, true, &body_brace);
+  uint32_t rem = count_open_heads(src, toks, class_kw + 1U, n, 1U, true, &body_brace);
+  (void)rem;
   return body_brace;
 }
 

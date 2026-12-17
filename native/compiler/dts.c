@@ -468,8 +468,9 @@ static inline uint32_t dts_skip_struct_run(const uint8_t *src, uint32_t i, uint3
 
 /* Module-mode strict binding identifier check (rejects JS reserved & strict-mode reserved words). */
 static inline bool dts_is_valid_binding_ident(_array const uint8_t *src, uint32_t start, uint32_t len)
-  _requires(start <= src._length && len <= src._length - start)
+  _requires(start <= src._length && len <= src._length - start && start <= 0x7fffffffU && len <= 0x7fffffffU)
   _ensures(len == 0U ==> !return)
+  _ensures((len == 4U && src[start] == 101U && src[start + 1U] == 118U && src[start + 2U] == 97U && src[start + 3U] == 108U) ==> !return)
 {
   if (len == 0U) return false;
   const uint8_t kw = dv_classify_kw(src + start, len);
@@ -479,26 +480,54 @@ static inline bool dts_is_valid_binding_ident(_array const uint8_t *src, uint32_
       kw == DV_KW_INTERFACE || kw == DV_KW_IMPLEMENTS) {
     return false;
   }
-  if (len == 4U && memcmp(src + start, "eval", 4) == 0) return false;
-  if (len == 7U && memcmp(src + start, "package", 7) == 0) return false;
-  if (len == 9U && memcmp(src + start, "arguments", 9) == 0) return false;
+  if (len == 4U) {
+    if (src[start] == 'e' && src[start + 1U] == 'v' && src[start + 2U] == 'a' && src[start + 3U] == 'l') return false;
+  }
+  if (len == 7U) {
+    if (memcmp(src + start, "package", 7) == 0) return false;
+  }
+  if (len == 9U) {
+    if (memcmp(src + start, "arguments", 9) == 0) return false;
+  }
   return true;
 }
 
 static inline bool dts_is_primitive_type_kw(_array const uint8_t *s, uint32_t len)
   _requires(s._length >= len)
   _ensures((len < 3U || len > 9U || len == 8U) ==> !return)
+  _ensures(return ==> (s[0] == 97U || s[0] == 118U || s[0] == 110U || s[0] == 115U || s[0] == 98U || s[0] == 117U))
+  _ensures(len == 3U ==> (return == (s[0] == 97U && s[1] == 110U && s[2] == 121U)))
+  _ensures(len == 4U ==> (return == ((s[0] == 118U && s[1] == 111U && s[2] == 105U && s[3] == 100U) || (s[0] == 110U && s[1] == 117U && s[2] == 108U && s[3] == 108U))))
+  _ensures(len == 5U ==> (return == (s[0] == 110U && s[1] == 101U && s[2] == 118U && s[3] == 101U && s[4] == 114U)))
 {
-  switch (len) {
-    case 3U: return memcmp(s, "any", 3) == 0;
-    case 4U: return memcmp(s, "void", 4) == 0 || memcmp(s, "null", 4) == 0;
-    case 5U: return memcmp(s, "never", 5) == 0;
-    case 6U: return memcmp(s, "number", 6) == 0 || memcmp(s, "string", 6) == 0 ||
-                    memcmp(s, "bigint", 6) == 0 || memcmp(s, "symbol", 6) == 0;
-    case 7U: return memcmp(s, "boolean", 7) == 0 || memcmp(s, "unknown", 7) == 0;
-    case 9U: return memcmp(s, "undefined", 9) == 0;
-    default: return false;
+  if (len == 3U) return s[0] == 'a' && s[1] == 'n' && s[2] == 'y';
+  if (len == 4U) {
+    if (s[0] == 'v' && s[1] == 'o' && s[2] == 'i' && s[3] == 'd') return true;
+    if (s[0] == 'n' && s[1] == 'u' && s[2] == 'l' && s[3] == 'l') return true;
+    return false;
   }
+  if (len == 5U) return s[0] == 'n' && s[1] == 'e' && s[2] == 'v' && s[3] == 'e' && s[4] == 'r';
+  if (len == 6U) {
+    uint8_t c0 = s[0];
+    if (c0 == 'n') return memcmp(s, "number", 6) == 0;
+    if (c0 == 's') {
+      if (memcmp(s, "string", 6) == 0) return true;
+      return memcmp(s, "symbol", 6) == 0;
+    }
+    if (c0 == 'b') return memcmp(s, "bigint", 6) == 0;
+    return false;
+  }
+  if (len == 7U) {
+    uint8_t c0 = s[0];
+    if (c0 == 'b') return memcmp(s, "boolean", 7) == 0;
+    if (c0 == 'u') return memcmp(s, "unknown", 7) == 0;
+    return false;
+  }
+  if (len == 9U) {
+    if (s[0] == 'u') return memcmp(s, "undefined", 9) == 0;
+    return false;
+  }
+  return false;
 }
 
 /* Matches `[spaces] (0 | [1-9][0-9]*) [spaces] ';'` without allocating or invoking the full expr verifier. */
@@ -1023,6 +1052,57 @@ static int64_t skip_string(_array const uint8_t *src, uint32_t size, uint32_t po
 
 static int64_t skip_balanced_code(const uint8_t *src, uint32_t size, uint32_t pos, uint8_t open, uint8_t close, uint32_t rec_depth);
 
+/* Whitelist of punctuation bytes that can immediately precede a regex literal. */
+static inline bool dts_prev_byte_allows_regex(uint8_t prev)
+  _ensures(return == (prev == 40U || prev == 91U || prev == 123U || prev == 44U || prev == 59U ||
+                      prev == 58U || prev == 63U || prev == 33U || prev == 126U || prev == 43U ||
+                      prev == 45U || prev == 42U || prev == 47U || prev == 37U || prev == 38U ||
+                      prev == 124U || prev == 94U || prev == 60U || prev == 62U || prev == 61U))
+{
+  return prev == '(' || prev == '[' || prev == '{' || prev == ',' || prev == ';' ||
+         prev == ':' || prev == '?' || prev == '!' || prev == '~' || prev == '+' ||
+         prev == '-' || prev == '*' || prev == '/' || prev == '%' || prev == '&' ||
+         prev == '|' || prev == '^' || prev == '<' || prev == '>' || prev == '=';
+}
+
+/* Keywords that allow a following `/` to begin a regex literal rather than division. */
+static inline bool dts_prev_word_allows_regex(_array const uint8_t *w, uint32_t len)
+  _requires(w._length >= len)
+  _ensures((len < 2U || len > 10U || len == 7U || len == 8U || len == 9U) ==> !return)
+  _ensures(len == 2U ==> (return == ((w[0] == 105U && w[1] == 110U) || (w[0] == 111U && w[1] == 102U) || (w[0] == 100U && w[1] == 111U))))
+  _ensures(len == 3U ==> (return == (w[0] == 110U && w[1] == 101U && w[2] == 119U)))
+{
+  if (len == 2U) {
+    if (w[0] == 'i' && w[1] == 'n') return true;
+    if (w[0] == 'o' && w[1] == 'f') return true;
+    if (w[0] == 'd' && w[1] == 'o') return true;
+    return false;
+  }
+  if (len == 3U) return w[0] == 'n' && w[1] == 'e' && w[2] == 'w';
+  if (len == 4U) {
+    if (memcmp(w, "case", 4) == 0) return true;
+    if (memcmp(w, "void", 4) == 0) return true;
+    if (memcmp(w, "else", 4) == 0) return true;
+    return false;
+  }
+  if (len == 5U) {
+    if (memcmp(w, "throw", 5) == 0) return true;
+    if (memcmp(w, "yield", 5) == 0) return true;
+    if (memcmp(w, "await", 5) == 0) return true;
+    return false;
+  }
+  if (len == 6U) {
+    if (memcmp(w, "return", 6) == 0) return true;
+    if (memcmp(w, "typeof", 6) == 0) return true;
+    if (memcmp(w, "delete", 6) == 0) return true;
+    return false;
+  }
+  if (len == 10U) {
+    return memcmp(w, "instanceof", 10) == 0;
+  }
+  return false;
+}
+
 /* Checks if a `/` at `slash_pos` can start a regex literal based on the preceding token. */
 static bool slash_allows_regex(const uint8_t *src, uint32_t slash_pos) {
   uint32_t p = slash_pos;
@@ -1071,26 +1151,10 @@ static bool slash_allows_regex(const uint8_t *src, uint32_t slash_pos) {
     uint32_t bp = s;
     while (bp > 0 && is_ws(src[bp - 1U])) bp--;
     if (bp > 0 && src[bp - 1U] == '.') return false;
-    const uint32_t len = p - s;
-    const uint8_t *w = src + s;
-    if ((len == 6U && memcmp(w, "return", 6) == 0) ||
-        (len == 4U && memcmp(w, "case", 4) == 0) ||
-        (len == 5U && memcmp(w, "throw", 5) == 0) ||
-        (len == 2U && (memcmp(w, "in", 2) == 0 || memcmp(w, "of", 2) == 0 || memcmp(w, "do", 2) == 0)) ||
-        (len == 6U && (memcmp(w, "typeof", 6) == 0 || memcmp(w, "delete", 6) == 0)) ||
-        (len == 4U && (memcmp(w, "void", 4) == 0 || memcmp(w, "else", 4) == 0)) ||
-        (len == 3U && memcmp(w, "new", 3) == 0) ||
-        (len == 5U && (memcmp(w, "yield", 5) == 0 || memcmp(w, "await", 5) == 0)) ||
-        (len == 10U && memcmp(w, "instanceof", 10) == 0)) {
-      return true;
-    }
-    return false;
+    return dts_prev_word_allows_regex(src + s, p - s);
   }
   /* Whitelist punctuation that can precede a regex literal (rejects non-ASCII identifiers, `1.`, `}`, etc.). */
-  return prev == '(' || prev == '[' || prev == '{' || prev == ',' || prev == ';' ||
-         prev == ':' || prev == '?' || prev == '!' || prev == '~' || prev == '+' ||
-         prev == '-' || prev == '*' || prev == '/' || prev == '%' || prev == '&' ||
-         prev == '|' || prev == '^' || prev == '<' || prev == '>' || prev == '=';
+  return dts_prev_byte_allows_regex(prev);
 }
 
 static int64_t skip_regex_literal(_array const uint8_t *src, uint32_t size, uint32_t pos)
@@ -1552,6 +1616,26 @@ static int64_t scan_type_end(const uint8_t *src, uint32_t size, uint32_t pos, ui
   return scan_type_end_ex(src, size, pos, stop1, stop2, false);
 }
 
+/* Updates paren/brace/bracket nesting depth for one byte; returns false on unmatched closer. */
+static inline bool dts_brace_depth_step(uint8_t c, uint32_t *paren, uint32_t *brace, uint32_t *bracket)
+  _requires(*paren < 0x7fffffffU && *brace < 0x7fffffffU && *bracket < 0x7fffffffU)
+  _ensures((c == 40U) ==> (return && *paren == _old(*paren) + 1U && *brace == _old(*brace) && *bracket == _old(*bracket)))
+  _ensures((c == 41U) ==> (return == (_old(*paren) > 0U) && (return ==> (*paren == _old(*paren) - 1U && *brace == _old(*brace) && *bracket == _old(*bracket)))))
+  _ensures((c == 123U) ==> (return && *brace == _old(*brace) + 1U && *paren == _old(*paren) && *bracket == _old(*bracket)))
+  _ensures((c == 125U) ==> (return == (_old(*brace) > 0U) && (return ==> (*brace == _old(*brace) - 1U && *paren == _old(*paren) && *bracket == _old(*bracket)))))
+  _ensures((c == 91U) ==> (return && *bracket == _old(*bracket) + 1U && *paren == _old(*paren) && *brace == _old(*brace)))
+  _ensures((c == 93U) ==> (return == (_old(*bracket) > 0U) && (return ==> (*bracket == _old(*bracket) - 1U && *paren == _old(*paren) && *brace == _old(*brace)))))
+  _ensures((c != 40U && c != 41U && c != 123U && c != 125U && c != 91U && c != 93U) ==> (return && *paren == _old(*paren) && *brace == _old(*brace) && *bracket == _old(*bracket)))
+{
+  if (c == '(') { *paren = *paren + 1U; return true; }
+  if (c == ')') { if (*paren == 0U) return false; *paren = *paren - 1U; return true; }
+  if (c == '{') { *brace = *brace + 1U; return true; }
+  if (c == '}') { if (*brace == 0U) return false; *brace = *brace - 1U; return true; }
+  if (c == '[') { *bracket = *bracket + 1U; return true; }
+  if (c == ']') { if (*bracket == 0U) return false; *bracket = *bracket - 1U; return true; }
+  return true;
+}
+
 /* Scans to the end of a top-level statement (`;` at depth 0). Rejects ASI newlines & multiline block comments. */
 static int64_t scan_stmt_end(const uint8_t *src, uint32_t size, uint32_t pos, bool reject_comma) {
   uint32_t paren = 0, brace = 0, bracket = 0;
@@ -1593,13 +1677,9 @@ static int64_t scan_stmt_end(const uint8_t *src, uint32_t size, uint32_t pos, bo
       i = (uint32_t)end;
       continue;
     }
-    if (c == '(') paren++;
-    else if (c == ')') { if (paren == 0) return -1; paren--; }
-    else if (c == '{') brace++;
-    else if (c == '}') { if (brace == 0) return -1; brace--; }
-    else if (c == '[') bracket++;
-    else if (c == ']') { if (bracket == 0) return -1; bracket--; }
-    else if ((c == '\n' || c == '\r') && paren == 0 && brace == 0 && bracket == 0) return -1;
+    if (c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']') {
+      if (!dts_brace_depth_step(c, &paren, &brace, &bracket)) return -1;
+    } else if ((c == '\n' || c == '\r') && paren == 0 && brace == 0 && bracket == 0) return -1;
     else if (reject_comma && c == ',' && paren == 0 && brace == 0 && bracket == 0) return -1;
     i++;
   }
