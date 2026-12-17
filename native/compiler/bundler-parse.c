@@ -1474,15 +1474,24 @@ static char *unquote_str(const uint8_t *src, const bnd_tok_t *t) {
   return out;
 }
 
-static uint32_t find_close(const uint8_t *src, const bnd_tok_t *toks, uint32_t n,
-                           uint32_t open_i, uint8_t op, uint8_t cl) {
-  uint32_t d = 0;
-  for (uint32_t i = open_i; i < n; i++) {
-    if (b_is_p(src, &toks[i], op)) d++;
-    else if (b_is_p(src, &toks[i], cl)) {
-      if (d == 0) return n;
+static uint32_t find_close(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t n,
+                           uint32_t open_i, uint8_t op, uint8_t cl)
+  _requires(toks._length >= n && open_i <= n && n <= 0x7ffffffeU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return >= open_i && return <= n)
+{
+  uint32_t d = 0U;
+  for (uint32_t i = open_i; i < n; i++)
+    _invariant(_live(i) && _live(d) && i >= open_i && i <= n)
+    _invariant(toks._length >= n && _forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+    _decreases(n - i)
+  {
+    bnd_tok_t tok = toks[i];
+    if (b_is_p(src, &tok, op)) d++;
+    else if (b_is_p(src, &tok, cl)) {
+      if (d == 0U) return n;
       d--;
-      if (d == 0) return i;
+      if (d == 0U) return i;
     }
   }
   return n;
@@ -1836,104 +1845,212 @@ static bool bnd_tok_only_continues(_array const uint8_t *src, const bnd_tok_t *t
   }
 }
 
-static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
-  /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
-  if (toks[start].kind == BT_IDENT && b_tok_eq(src, &toks[start], "import", 6U) &&
-      start + 1U < n && !b_is_p(src, &toks[start + 1U], '(') && !b_is_p(src, &toks[start + 1U], '.')) {
-    uint32_t k = start + 1U;
-    if (toks[k].kind != BT_STRING) {
-      uint32_t cdep = 0;
-      while (k < n) {
-        if (b_is_p(src, &toks[k], '{')) cdep++;
-        else if (b_is_p(src, &toks[k], '}') && cdep > 0) cdep--;
-        else if (cdep == 0 && toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "from", 4U) &&
-                 k + 1U < n && toks[k + 1U].kind == BT_STRING) {
+static bool bnd_is_stmt_decl_start(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t n, uint32_t start)
+  _requires(toks._length >= n && start < n && n <= 0x7ffffffeU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(toks[start].kind != BT_IDENT ==> !return)
+{
+  bnd_tok_t tstart = toks[start];
+  if (tstart.kind != BT_IDENT) return false;
+  if (b_tok_eq(src, &tstart, "function", 8U)) return true;
+  if (b_tok_eq(src, &tstart, "class", 5U)) return true;
+  if (b_tok_eq(src, &tstart, "if", 2U)) return true;
+  if (b_tok_eq(src, &tstart, "for", 3U)) return true;
+  if (b_tok_eq(src, &tstart, "while", 5U)) return true;
+  if (b_tok_eq(src, &tstart, "switch", 6U)) return true;
+  if (b_tok_eq(src, &tstart, "try", 3U)) return true;
+  if (start + 1U < n && b_tok_eq(src, &tstart, "export", 6U)) {
+    bnd_tok_t ts1 = toks[start + 1U];
+    if (b_tok_eq(src, &ts1, "function", 8U)) return true;
+    if (b_tok_eq(src, &ts1, "class", 5U)) return true;
+    if (b_tok_eq(src, &ts1, "async", 5U)) return true;
+    if (start + 2U < n && b_tok_eq(src, &ts1, "default", 7U)) {
+      bnd_tok_t ts2 = toks[start + 2U];
+      if (b_tok_eq(src, &ts2, "function", 8U)) return true;
+      if (b_tok_eq(src, &ts2, "class", 5U)) return true;
+    }
+  }
+  return false;
+}
+
+static bool bnd_is_asi_stmt_kw(_array const uint8_t *src, const bnd_tok_t *ti, const bnd_tok_t *tp)
+  _requires(ti->start <= src._length && ti->len <= src._length - ti->start)
+  _requires(tp->start <= src._length && tp->len <= src._length - tp->start)
+  _ensures(ti->kind != BT_IDENT ==> !return)
+{
+  if (ti->kind != BT_IDENT) return false;
+  if (b_tok_eq(src, ti, "import", 6U)) return true;
+  if (b_tok_eq(src, ti, "export", 6U)) return true;
+  if (b_tok_eq(src, ti, "const", 5U)) return true;
+  if (b_tok_eq(src, ti, "let", 3U)) return true;
+  if (b_tok_eq(src, ti, "var", 3U)) return true;
+  if (b_tok_eq(src, ti, "function", 8U)) return true;
+  if (b_tok_eq(src, ti, "class", 5U)) return true;
+  if (b_tok_eq(src, ti, "if", 2U)) return true;
+  if (b_tok_eq(src, ti, "for", 3U)) return true;
+  if (b_tok_eq(src, ti, "while", 5U)) return true;
+  if (b_tok_eq(src, ti, "try", 3U)) return true;
+  if (b_tok_eq(src, ti, "switch", 6U)) return true;
+  if (b_tok_eq(src, ti, "else", 4U) && !b_is_p(src, tp, '}')) return true;
+  return false;
+}
+
+static bool bnd_is_asi_prev_cont(_array const uint8_t *src, const bnd_tok_t *tp)
+  _requires(tp->start <= src._length && tp->len <= src._length - tp->start)
+  _ensures((tp->len == 0U || tp->len > 7U) ==> !return)
+{
+  if (b_is_p(src, tp, '=')) return true;
+  if (b_is_p(src, tp, ',')) return true;
+  if (b_is_p(src, tp, ':')) return true;
+  if (b_is_p(src, tp, '+')) return true;
+  if (b_is_p(src, tp, '-')) return true;
+  if (b_is_p(src, tp, '?')) return true;
+  if (b_tok_eq(src, tp, "=>", 2U)) return true;
+  if (b_tok_eq(src, tp, "&&", 2U)) return true;
+  if (b_tok_eq(src, tp, "||", 2U)) return true;
+  if (b_tok_eq(src, tp, "??", 2U)) return true;
+  if (b_tok_eq(src, tp, "export", 6U)) return true;
+  if (b_tok_eq(src, tp, "default", 7U)) return true;
+  if (b_tok_eq(src, tp, "async", 5U)) return true;
+  if (b_tok_eq(src, tp, "return", 6U)) return true;
+  if (b_tok_eq(src, tp, "yield", 5U)) return true;
+  if (b_tok_eq(src, tp, "await", 5U)) return true;
+  if (b_tok_eq(src, tp, "throw", 5U)) return true;
+  return false;
+}
+
+/* If a static `import ... 'spec'` statement starts at `start`, return its end token index in [start, n); else `n`. */
+static uint32_t bnd_find_import_stmt_end(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t n, uint32_t start)
+  _requires(toks._length >= n && start < n && n <= 0x7ffffffeU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return >= start && return <= n)
+  _ensures(start + 1U == n ==> return == n)
+  _ensures(toks[start].kind != BT_IDENT ==> return == n)
+{
+  bnd_tok_t tstart = toks[start];
+  if (tstart.kind != BT_IDENT || start + 1U >= n) return n;
+  if (!b_tok_eq(src, &tstart, "import", 6U)) return n;
+  bnd_tok_t tnext0 = toks[start + 1U];
+  if (b_is_p(src, &tnext0, '(')) return n;
+  if (b_is_p(src, &tnext0, '.')) return n;
+  uint32_t k = start + 1U;
+  if (tnext0.kind != BT_STRING) {
+    uint32_t cdep = 0U;
+    while (k < n)
+      _invariant(_live(k) && _live(cdep) && k >= start + 1U && k <= n)
+      _invariant(toks._length >= n && _forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+      _decreases(n - k)
+    {
+      bnd_tok_t tk = toks[k];
+      if (b_is_p(src, &tk, '{')) {
+        cdep += 1U;
+        k += 1U;
+        continue;
+      }
+      if (b_is_p(src, &tk, '}')) {
+        if (cdep > 0U) cdep -= 1U;
+        k += 1U;
+        continue;
+      }
+      if (cdep == 0U && tk.kind == BT_IDENT && k + 1U < n) {
+        if (b_tok_eq(src, &tk, "from", 4U) && toks[k + 1U].kind == BT_STRING) {
           k = k + 1U;
           break;
         }
-        k++;
       }
-    }
-    if (k < n) {
-      if (k + 2U < n && toks[k + 1U].kind == BT_IDENT &&
-          (b_tok_eq(src, &toks[k + 1U], "with", 4U) || b_tok_eq(src, &toks[k + 1U], "assert", 6U)) &&
-          b_is_p(src, &toks[k + 2U], '{')) {
-        uint32_t cb = find_close(src, toks, n, k + 2U, '{', '}');
-        if (cb < n) k = cb;
-      }
-      if (k + 1U < n && b_is_p(src, &toks[k + 1U], ';')) return k + 1U;
-      return k;
+      k += 1U;
     }
   }
+  if (k < start || k >= n) return n;
+  if (k + 2U < n && toks[k + 1U].kind == BT_IDENT) {
+    bnd_tok_t tk1 = toks[k + 1U];
+    bnd_tok_t tk2 = toks[k + 2U];
+    bool kw_attr = b_tok_eq(src, &tk1, "with", 4U);
+    if (!kw_attr) kw_attr = b_tok_eq(src, &tk1, "assert", 6U);
+    if (kw_attr && b_is_p(src, &tk2, '{')) {
+      uint32_t cb = find_close(src, toks, n, k + 2U, '{', '}');
+      if (cb < n && cb >= start) k = cb;
+    }
+  }
+  if (k < start || k >= n) return n;
+  if (k + 1U < n) {
+    bnd_tok_t tk1 = toks[k + 1U];
+    if (b_is_p(src, &tk1, ';')) return k + 1U;
+  }
+  return k;
+}
 
-  uint32_t pdep = 0, bdep = 0, cdep = 0;
+static uint32_t find_stmt_end_flat(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t n, uint32_t start)
+  _requires(toks._length >= n && start < n && n <= 0x7ffffffeU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return >= start && return < n)
+  _ensures(start + 1U == n ==> return == start)
+  _ensures((toks[start].kind == BT_PUNCT && toks[start].len == 1U && src[toks[start].start] == 59U) ==> return == start)
+{
+  /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
+  uint32_t imp_end = bnd_find_import_stmt_end(src, toks, n, start);
+  if (imp_end < n) return imp_end;
+  if (toks[start].kind == BT_PUNCT && toks[start].len == 1U && src[toks[start].start] == ';') return start;
+
+  uint32_t pdep = 0U, bdep = 0U, cdep = 0U;
   /* Open template substitutions: nothing inside `${ ... }` ends the statement (`${\nfunction () {}()\n}`). */
   int32_t tdep = 0;
-  for (uint32_t i = start; i < n; i++) {
-    if (toks[i].kind == BT_TEMPLATE) { tdep += bnd_tmpl_depth_delta(src, &toks[i]); continue; }
-    if (b_is_p(src, &toks[i], '(')) { pdep++; continue; }
-    if (b_is_p(src, &toks[i], ')')) { if (pdep > 0) pdep--; continue; }
-    if (b_is_p(src, &toks[i], '[')) { bdep++; continue; }
-    if (b_is_p(src, &toks[i], ']')) { if (bdep > 0) bdep--; continue; }
-    if (b_is_p(src, &toks[i], '{')) { cdep++; continue; }
-    if (b_is_p(src, &toks[i], '}')) {
-      if (cdep > 0) cdep--;
-      if (pdep == 0 && bdep == 0 && cdep == 0 && tdep <= 0) {
+  for (uint32_t i = start; i < n; i++)
+    _invariant(_live(i) && _live(pdep) && _live(bdep) && _live(cdep) && _live(tdep))
+    _invariant(i >= start && i <= n)
+    _invariant((int64_t)tdep <= (int64_t)i - (int64_t)start && (int64_t)tdep >= (int64_t)start - (int64_t)i)
+    _invariant(toks._length >= n && _forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+    _decreases(n - i)
+  {
+    bnd_tok_t ti = toks[i];
+    if (ti.kind == BT_TEMPLATE) {
+      tdep += bnd_tmpl_depth_delta(src, &ti);
+      continue;
+    }
+    if (b_is_p(src, &ti, '(')) { pdep++; continue; }
+    if (b_is_p(src, &ti, ')')) { if (pdep > 0U) pdep--; continue; }
+    if (b_is_p(src, &ti, '[')) { bdep++; continue; }
+    if (b_is_p(src, &ti, ']')) { if (bdep > 0U) bdep--; continue; }
+    if (b_is_p(src, &ti, '{')) { cdep++; continue; }
+    if (b_is_p(src, &ti, '}')) {
+      if (cdep > 0U) cdep--;
+      if (pdep == 0U && bdep == 0U && cdep == 0U && tdep <= 0) {
         /* If block closes a declaration/control statement, check if followed by `else`/`catch`/`finally` or `;` */
-        if (i + 1U < n && b_is_p(src, &toks[i + 1U], ';')) return i + 1U;
-        if (i + 1U < n && toks[i + 1U].kind == BT_IDENT &&
-            (b_tok_eq(src, &toks[i + 1U], "else", 4U) || b_tok_eq(src, &toks[i + 1U], "catch", 5U) ||
-             b_tok_eq(src, &toks[i + 1U], "finally", 7U) || b_tok_eq(src, &toks[i + 1U], "from", 4U))) {
-          continue;
-        }
-        if (!(toks[i].flags & BTF_OBJ_BRACE) && (toks[i].flags & BTF_EXPR_VALUE) && i + 1U < n &&
-            (toks[i + 1U].flags & BTF_HAD_NL) && !bnd_asi_after_operand(src, &toks[i], &toks[i + 1U])) {
-          /* The body of a function expression or class expression ends an operand: the next line goes on with the
-           * expression unless it can only start a statement (`function () {} <newline> (1)` calls). */
-          continue;
-        }
-        if (!(toks[i].flags & BTF_OBJ_BRACE)) {
-          /* Statement-ending block (function/class/if/for/while/try/export {}) */
-          if (i + 1U >= n || ((toks[i + 1U].flags & BTF_HAD_NL) && !bnd_tok_only_continues(src, &toks[i + 1U])) ||
-              (toks[start].kind == BT_IDENT &&
-               (b_tok_eq(src, &toks[start], "function", 8U) || b_tok_eq(src, &toks[start], "class", 5U) ||
-                b_tok_eq(src, &toks[start], "if", 2U) || b_tok_eq(src, &toks[start], "for", 3U) ||
-                b_tok_eq(src, &toks[start], "while", 5U) || b_tok_eq(src, &toks[start], "switch", 6U) ||
-                b_tok_eq(src, &toks[start], "try", 3U) ||
-                (b_tok_eq(src, &toks[start], "export", 6U) && start + 1U < n &&
-                 (b_tok_eq(src, &toks[start + 1U], "function", 8U) || b_tok_eq(src, &toks[start + 1U], "class", 5U) ||
-                  b_tok_eq(src, &toks[start + 1U], "async", 5U) ||
-                  (b_tok_eq(src, &toks[start + 1U], "default", 7U) && start + 2U < n &&
-                   (b_tok_eq(src, &toks[start + 2U], "function", 8U) || b_tok_eq(src, &toks[start + 2U], "class", 5U)))))))) {
-            return i;
+        if (i + 1U < n) {
+          bnd_tok_t ti1 = toks[i + 1U];
+          if (b_is_p(src, &ti1, ';')) return i + 1U;
+          if (ti1.kind == BT_IDENT) {
+            bool cont_kw = b_tok_eq(src, &ti1, "else", 4U);
+            if (!cont_kw) cont_kw = b_tok_eq(src, &ti1, "catch", 5U);
+            if (!cont_kw) cont_kw = b_tok_eq(src, &ti1, "finally", 7U);
+            if (!cont_kw) cont_kw = b_tok_eq(src, &ti1, "from", 4U);
+            if (cont_kw) continue;
           }
+          if (!(ti.flags & BTF_OBJ_BRACE) && (ti.flags & BTF_EXPR_VALUE) && (ti1.flags & BTF_HAD_NL)) {
+            if (!bnd_asi_after_operand(src, &ti, &ti1)) {
+              /* The body of a function expression or class expression ends an operand: the next line goes on with the
+               * expression unless it can only start a statement (`function () {} <newline> (1)` calls). */
+              continue;
+            }
+          }
+          if (!(ti.flags & BTF_OBJ_BRACE)) {
+            /* Statement-ending block (function/class/if/for/while/try/export {}) */
+            if ((ti1.flags & BTF_HAD_NL) && !bnd_tok_only_continues(src, &ti1)) return i;
+            if (bnd_is_stmt_decl_start(src, toks, n, start)) return i;
+          }
+        } else {
+          if (!(ti.flags & BTF_OBJ_BRACE)) return i;
         }
       }
       continue;
     }
-    if (pdep == 0 && bdep == 0 && cdep == 0 && tdep <= 0) {
-      if (b_is_p(src, &toks[i], ';')) return i;
+    if (pdep == 0U && bdep == 0U && cdep == 0U && tdep <= 0) {
+      if (b_is_p(src, &ti, ';')) return i;
       /* ASI boundary at newline when next token starts a new top-level keyword */
-      if (i > start && (toks[i].flags & BTF_HAD_NL) && toks[i].kind == BT_IDENT && !(toks[i].flags & BTF_PROP_ACCESS)) {
-        if (b_tok_eq(src, &toks[i], "import", 6U) || b_tok_eq(src, &toks[i], "export", 6U) ||
-            b_tok_eq(src, &toks[i], "const", 5U) || b_tok_eq(src, &toks[i], "let", 3U) ||
-            b_tok_eq(src, &toks[i], "var", 3U) || b_tok_eq(src, &toks[i], "function", 8U) ||
-            b_tok_eq(src, &toks[i], "class", 5U) || b_tok_eq(src, &toks[i], "if", 2U) ||
-            b_tok_eq(src, &toks[i], "for", 3U) || b_tok_eq(src, &toks[i], "while", 5U) ||
-            b_tok_eq(src, &toks[i], "try", 3U) || b_tok_eq(src, &toks[i], "switch", 6U) ||
-            (b_tok_eq(src, &toks[i], "else", 4U) && !b_is_p(src, &toks[i - 1U], '}'))) {
-          /* Do not split `import\n...` or `export\n...` at the first token after keyword */
-          if (!b_is_p(src, &toks[i - 1U], '=') && !b_is_p(src, &toks[i - 1U], ',') &&
-              !b_is_p(src, &toks[i - 1U], ':') && !b_is_p(src, &toks[i - 1U], '+') &&
-              !b_is_p(src, &toks[i - 1U], '-') && !b_is_p(src, &toks[i - 1U], '?') &&
-              !b_tok_eq(src, &toks[i - 1U], "=>", 2U) && !b_tok_eq(src, &toks[i - 1U], "&&", 2U) &&
-              !b_tok_eq(src, &toks[i - 1U], "||", 2U) && !b_tok_eq(src, &toks[i - 1U], "??", 2U) &&
-              !b_tok_eq(src, &toks[i - 1U], "export", 6U) &&
-              !b_tok_eq(src, &toks[i - 1U], "default", 7U) && !b_tok_eq(src, &toks[i - 1U], "async", 5U) &&
-              !b_tok_eq(src, &toks[i - 1U], "return", 6U) && !b_tok_eq(src, &toks[i - 1U], "yield", 5U) &&
-              !b_tok_eq(src, &toks[i - 1U], "await", 5U) && !b_tok_eq(src, &toks[i - 1U], "throw", 5U)) {
-            return i - 1U;
-          }
+      if (i > start && (ti.flags & BTF_HAD_NL) && ti.kind == BT_IDENT && !(ti.flags & BTF_PROP_ACCESS)) {
+        bnd_tok_t tp = toks[i - 1U];
+        if (bnd_is_asi_stmt_kw(src, &ti, &tp) && !bnd_is_asi_prev_cont(src, &tp)) {
+          return i - 1U;
         }
       }
     }

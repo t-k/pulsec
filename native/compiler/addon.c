@@ -714,10 +714,14 @@ error:
 /* Well-formed UTF-8 as defined by the Unicode standard, table 3-7. */
 static bool valid_utf8(_array const uint8_t *text, size_t size)
   _requires(text._length == size)
+  _ensures(size == 0 ==> return)
+  _ensures((size == 1 && text[0] >= 0x80) ==> !return)
+  _ensures(_forall(size_t k, k < size ==> text[k] < 0x80) ==> return)
 {
   size_t at = 0;
   while (at < size)
     _invariant(_live(at) && at <= size && text._length == size)
+    _invariant((size == 1 && text[0] >= 0x80) ==> at == 0)
     _decreases(size - at)
   {
 #ifndef TMT_SCALAR_SCANS

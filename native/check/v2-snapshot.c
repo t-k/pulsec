@@ -104,6 +104,9 @@ bool pulsec_v2_validate_layout(
   _requires(offsets._length >= section_count)
   _requires(counts._length >= section_count)
   _requires(strides._length >= section_count)
+  _ensures((header_size == 0U || total_length < header_size) ==> !return)
+  _ensures((header_size > 0U && total_length >= header_size && section_count == 0U) ==>
+           (return == (header_size == total_length)))
 {
   if (header_size == 0U || total_length < header_size) {
     return false;
@@ -116,7 +119,11 @@ bool pulsec_v2_validate_layout(
   uint64_t cur_end = (uint64_t)header_size;
   uint64_t total64 = (uint64_t)total_length;
   for (uint32_t i = 0U; i < section_count; i++)
-    _invariant(i <= section_count)
+    _invariant(_live(i) && i <= section_count)
+    _invariant(offsets._length >= section_count && counts._length >= section_count && strides._length >= section_count)
+    _invariant(total64 == (uint64_t)total_length)
+    _invariant(i == 0U ==> cur_end == (uint64_t)header_size)
+    _decreases(section_count - i)
   {
     cur_end = PulsecV2Snapshot_validate_section_step(
       cur_end, total64, offsets[i], counts[i], strides[i]

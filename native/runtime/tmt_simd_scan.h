@@ -5,6 +5,18 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef C2PULSE
+#include "pal.h"
+#else
+#ifndef _requires
+#define _requires(p)
+#define _ensures(p)
+#define _invariant(p)
+#define _decreases(p)
+#define _array
+#endif
+#endif
+
 /* Bit 1: identifier_start ([A-Za-z_$]); Bit 2: identifier_continue ([A-Za-z0-9_$]). */
 static const uint8_t tmt_id_lut[256] = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -66,7 +78,9 @@ static inline unsigned tmt_comment_run(const uint8_t *source, bool newline) {
 }
 
 /* Whether sixteen bytes are pure ASCII without LF or CR (1 UTF-16 unit each, same line). */
-static inline bool tmt_ascii_line_run(const uint8_t *source) {
+static inline bool tmt_ascii_line_run(const uint8_t *source)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+{
   const uint8x16_t bytes = vld1q_u8(source);
   uint8x16_t blocked = vcgeq_u8(bytes, vdupq_n_u8(128));
   blocked = vorrq_u8(blocked, vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('\n')), vceqq_u8(bytes, vdupq_n_u8('\r'))));
@@ -190,7 +204,9 @@ static inline bool tmt_erase_type_run(uint8_t *output, const uint8_t *source) {
 
 #define TMT_PROJECTION_LANE_SHIFT 2
 
-static inline unsigned tmt_projection_width(void) { return 16; }
+static inline unsigned tmt_projection_width(void)
+  _ensures(return == 16U)
+{ return 16; }
 
 /* The caller supplies sixteen candidate starts and one following byte. */
 static inline uint64_t tmt_projection_mask(const uint8_t *source, unsigned width) {
@@ -246,7 +262,9 @@ static inline unsigned tmt_ascii_line_count(const uint8_t *source) {
   return mask ? (unsigned)__builtin_ctz(mask) : 16U;
 }
 
-static inline bool tmt_ascii_line_run(const uint8_t *source) {
+static inline bool tmt_ascii_line_run(const uint8_t *source)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+{
   return tmt_ascii_line_count(source) == 16U;
 }
 
@@ -359,13 +377,17 @@ static inline bool tmt_erase_type_run(uint8_t *output, const uint8_t *source) {
 extern "C"
 #endif
 __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(unsigned long feature);
-static inline unsigned tmt_projection_width(void) {
+static inline unsigned tmt_projection_width(void)
+  _ensures(return == 0U || return == 16U || return == 32U)
+{
   if (IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */)) return 32;
   if (IsProcessorFeaturePresent(36 /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */)) return 16;
   return 0;
 }
 #else
-static inline unsigned tmt_projection_width(void) {
+static inline unsigned tmt_projection_width(void)
+  _ensures(return == 0U || return == 16U || return == 32U)
+{
   if (__builtin_cpu_supports("avx2")) return 32;
   if (__builtin_cpu_supports("ssse3")) return 16;
   return 0;
@@ -427,17 +449,6 @@ static inline uint64_t tmt_projection_mask(const uint8_t *source, unsigned width
   return width == 32 ? tmt_projection_mask32(source) : tmt_projection_mask16(source);
 }
 #else
-#ifdef C2PULSE
-#include "pal.h"
-#else
-#ifndef _requires
-#define _requires(p)
-#define _ensures(p)
-#define _invariant(p)
-#define _decreases(p)
-#define _array
-#endif
-#endif
 
 static inline unsigned tmt_simd_scan(_array const uint8_t *source, uint8_t delimiter, uint8_t extra)
   _requires(source._length >= 16)
@@ -498,6 +509,7 @@ static inline unsigned tmt_ascii_line_count(_array const uint8_t *source)
 static inline bool tmt_ascii_line_run(_array const uint8_t *source)
   _requires(source._length >= 16)
   _ensures(return ==> _forall(uint32_t k, k < 16U ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+  _ensures(!return ==> _exists(uint32_t k, k < 16U && (source[k] >= 128 || source[k] == 10 || source[k] == 13)))
 {
   return tmt_ascii_line_count(source) == 16U;
 }
