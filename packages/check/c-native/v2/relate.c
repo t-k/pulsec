@@ -1,4 +1,90 @@
 #include "types.h"
+#include "pal.h"
+
+static uint32_t v2_relate_slot_index(TypeId from, TypeId to)
+  _ensures(return < 256u && return == ((from * 31u + to) % 256u))
+{
+  return (from * 31u + to) % 256u;
+}
+
+static bool v2_relate_app_depth_ok(unsigned depth)
+  _ensures(return == (depth < 64u))
+{
+  return depth < 64u;
+}
+
+static bool v2_relate_pair_in_bounds(TypeId from, TypeId to, uint32_t count, unsigned depth)
+  _ensures(return == (depth < 128u && from != TYPE_POISON && to != TYPE_POISON &&
+                      from < count && to < count))
+{
+  return depth < 128u && from != TYPE_POISON && to != TYPE_POISON &&
+         from < count && to < count;
+}
+
+static TypeId v2_relate_normalize_primitive(TypeId id, uint32_t kind)
+  _ensures((kind < TYPE_LITERAL ==> return == kind) &&
+           (kind >= TYPE_LITERAL ==> return == id))
+{
+  return kind < TYPE_LITERAL ? kind : id;
+}
+
+static uint32_t v2_relate_any_result(TypeId to)
+  _ensures((to == TYPE_NEVER ==> return == REL_FALSE) &&
+           (to != TYPE_NEVER ==> return == REL_TRUE))
+{
+  return to == TYPE_NEVER ? REL_FALSE : REL_TRUE;
+}
+
+static bool v2_relate_is_trivial_true(TypeId from, TypeId to)
+  _ensures(return == (from == to || from == TYPE_NEVER || to == TYPE_UNKNOWN ||
+                      from == TYPE_ERROR || to == TYPE_ERROR))
+{
+  return from == to || from == TYPE_NEVER || to == TYPE_UNKNOWN ||
+         from == TYPE_ERROR || to == TYPE_ERROR;
+}
+
+static bool v2_relate_same_projection_fields(uint32_t target_kind,
+                                             TypeId src_base, TypeId tgt_base,
+                                             TypeId src_param, TypeId tgt_param,
+                                             TypeId src_excl, TypeId tgt_excl)
+  _ensures(return == (target_kind == TYPE_INDEXED && src_base == tgt_base &&
+                      src_param == tgt_param &&
+                      (tgt_excl == 0u || src_excl == tgt_excl)))
+{
+  return target_kind == TYPE_INDEXED && src_base == tgt_base &&
+         src_param == tgt_param && (tgt_excl == 0u || src_excl == tgt_excl);
+}
+
+static bool v2_relate_overflow_kind(uint32_t a_kind, uint32_t b_kind, unsigned depth)
+  _ensures(return == (depth >= 100u && a_kind == b_kind &&
+                      (a_kind == TYPE_RECORD || a_kind == TYPE_TUPLE || a_kind == TYPE_ARRAY)))
+{
+  return depth >= 100u && a_kind == b_kind &&
+         (a_kind == TYPE_RECORD || a_kind == TYPE_TUPLE || a_kind == TYPE_ARRAY);
+}
+
+static bool v2_relate_is_primitive_boxed_source(TypeId from, uint32_t kind)
+  _ensures(return == (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
+                      from == TYPE_SYMBOL || from == TYPE_BIGINT || kind == TYPE_LITERAL))
+{
+  return from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
+         from == TYPE_SYMBOL || from == TYPE_BIGINT || kind == TYPE_LITERAL;
+}
+
+static bool v2_relate_is_non_record_target(TypeId to, uint32_t kind)
+  _ensures(return == (kind == TYPE_LITERAL || to == TYPE_STRING || to == TYPE_BOOLEAN ||
+                      to == TYPE_NUMBER || to == TYPE_NULL || to == TYPE_UNDEFINED))
+{
+  return kind == TYPE_LITERAL || to == TYPE_STRING || to == TYPE_BOOLEAN ||
+         to == TYPE_NUMBER || to == TYPE_NULL || to == TYPE_UNDEFINED;
+}
+
+static uint32_t v2_relate_finalize_cached(uint32_t result, bool unknown)
+  _ensures(((result == REL_MAYBE && !unknown) ==> return == REL_TRUE) &&
+           (!(result == REL_MAYBE && !unknown) ==> return == result))
+{
+  return (result == REL_MAYBE && !unknown) ? REL_TRUE : result;
+}
 
 /* An active pair is a provisional success only within this proof. No
    descendant result is published, even if it returns before a failing sibling. */
@@ -34,14 +120,15 @@ static bool same_literal_set(TypeGraph *g, TypeId left, TypeId right) {
 }
 
 static bool same_projection(const V2Type *source, const V2Type *target) {
-  return target->kind == TYPE_INDEXED && source->base == target->base && source->parameter == target->parameter &&
-      (!target->excluded || source->excluded == target->excluded);
+  return v2_relate_same_projection_fields(target->kind, source->base, target->base,
+                                          source->parameter, target->parameter,
+                                          source->excluded, target->excluded);
 }
 
 bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth) {
   if (left == right)
     return true;
-  if (depth >= 64)
+  if (!v2_relate_app_depth_ok(depth))
     return false;
   V2Type a = g->types[left], b = g->types[right];
   if (a.application)
@@ -66,16 +153,14 @@ bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth
 }
 
 static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
-  if (depth >= 128 || from == TYPE_POISON || to == TYPE_POISON || from >= g->count || to >= g->count)
+  if (!v2_relate_pair_in_bounds(from, to, g->count, depth))
     return incomplete(unknown);
   /* Forward references retain their slot when a union reduces to a primitive. */
-  if (g->types[from].kind < TYPE_LITERAL)
-    from = g->types[from].kind;
-  if (g->types[to].kind < TYPE_LITERAL)
-    to = g->types[to].kind;
+  from = v2_relate_normalize_primitive(from, g->types[from].kind);
+  to = v2_relate_normalize_primitive(to, g->types[to].kind);
   if (from == TYPE_ANY || to == TYPE_ANY)
-    return to == TYPE_NEVER ? REL_FALSE : REL_TRUE;
-  if (from == to || from == TYPE_NEVER || to == TYPE_UNKNOWN || from == TYPE_ERROR || to == TYPE_ERROR)
+    return (Relation)v2_relate_any_result(to);
+  if (v2_relate_is_trivial_true(from, to))
     return REL_TRUE;
   for (const Pair *p = stack; p; p = p->previous)
     if (p->from == from && p->to == to)
@@ -105,8 +190,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (b->kind == TYPE_RECORD && !b->base && !b->properties && !b->signature &&
       (!b->construct || (g->types[b->construct].kind == TYPE_CLASS && g->types[b->construct].signature &&
        g->types[b->construct].signature->result == to)) && !b->number_index && !b->incomplete && !b->parameter &&
-      (from == TYPE_EXCEPTION || (!b->construct && (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
-       from == TYPE_SYMBOL || from == TYPE_BIGINT || a->kind == TYPE_LITERAL)) || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
+      (from == TYPE_EXCEPTION || (!b->construct && v2_relate_is_primitive_boxed_source(from, a->kind)) || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
     return REL_TRUE;
   if (a->kind == TYPE_RECORD && a->asserted_type && b->kind == TYPE_DEFERRED && b->literal &&
       eq(b->literal, "InstanceType") && b->aliasCount == 1) {
@@ -125,8 +209,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && a->signature == b->signature &&
       (b->base == from || a->base == to))
     return REL_TRUE;
-  if (depth >= 100 && a->kind == b->kind &&
-      (a->kind == TYPE_RECORD || a->kind == TYPE_TUPLE || a->kind == TYPE_ARRAY)) {
+  if (v2_relate_overflow_kind(a->kind, b->kind, depth)) {
     g->comparison_overflow = true;
     return incomplete(unknown);
   }
@@ -518,8 +601,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_RECORD && b->kind == TYPE_PARAMETER && b->base == TYPE_UNKNOWN)
     return REL_FALSE;
-  if (a->kind == TYPE_RECORD && (b->kind == TYPE_LITERAL || to == TYPE_STRING ||
-      to == TYPE_BOOLEAN || to == TYPE_NUMBER || to == TYPE_NULL || to == TYPE_UNDEFINED))
+  if (a->kind == TYPE_RECORD && v2_relate_is_non_record_target(to, b->kind))
     return REL_FALSE;
   if (b->kind == TYPE_RECORD && (a->kind == TYPE_LITERAL || from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN)) {
     for (Property *p = b->properties; p; p = p->next)
@@ -545,12 +627,10 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     return relate(g, from, to, NULL, 0, &unknown);
   if (!g->relations)
     g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
-  RelationEntry *slot = &g->relations[(from * 31u + to) & 255u];
+  RelationEntry *slot = &g->relations[v2_relate_slot_index(from, to)];
   if (slot->from == from && slot->to == to)
     return slot->result;
-  Relation result = relate(g, from, to, NULL, 0, &unknown);
-  if (result == REL_MAYBE && !unknown)
-    result = REL_TRUE;
+  Relation result = (Relation)v2_relate_finalize_cached(relate(g, from, to, NULL, 0, &unknown), unknown);
   if (result != REL_MAYBE)
     *slot = (RelationEntry){from, to, result};
   return result;

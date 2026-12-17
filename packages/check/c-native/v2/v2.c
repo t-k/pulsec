@@ -1,9 +1,65 @@
 #include "v2.h"
 #include "ast.h"
 #include "../json.h"
+#include "pal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
+
+static uint32_t v2_combine_node_flags(uint16_t low, uint16_t high)
+  _ensures(return == ((uint32_t)low | ((uint32_t)high << 16u)))
+{
+  return (uint32_t)low | ((uint32_t)high << 16u);
+}
+
+static uint32_t v2_scope_bucket(uint32_t hash)
+  _ensures(return < 128u && return == (hash % 128u))
+{
+  return hash % 128u;
+}
+
+static bool v2_is_module_indicator_kind(uint16_t k)
+  _ensures(return == (k == KExportKeyword || k == KImportDeclaration ||
+                      k == KExportDeclaration || k == KExportAssignment))
+{
+  return k == KExportKeyword || k == KImportDeclaration ||
+         k == KExportDeclaration || k == KExportAssignment;
+}
+
+static bool v2_target_full_name_fits(size_t target_len, size_t buf_size)
+  _ensures(return == (target_len <= buf_size && buf_size - target_len >= 6u))
+{
+  return target_len <= buf_size && buf_size - target_len >= 6u;
+}
+
+static int v2_compare_u32_order(uint32_t a, uint32_t b)
+  _ensures((a < b ==> return == -1) && (a == b ==> return == 0) && (a > b ==> return == 1))
+{
+  if (a < b)
+    return -1;
+  if (a > b)
+    return 1;
+  return 0;
+}
+
+static bool v2_scc_depth_ok(unsigned depth)
+  _ensures(return == (depth <= 128u))
+{
+  return depth <= 128u;
+}
+
+static size_t v2_scc_min_low(size_t cur_low, size_t cand_low, bool stacked)
+  _ensures(((stacked && cand_low < cur_low) ==> return == cand_low) &&
+           (!(stacked && cand_low < cur_low) ==> return == cur_low))
+{
+  return stacked && cand_low < cur_low ? cand_low : cur_low;
+}
+
+static bool v2_is_top_level_parent(uint32_t parent, uint32_t grandparent, uint32_t root)
+  _ensures(return == (parent != V2_NONE && (parent == root || grandparent == root)))
+{
+  return parent != V2_NONE && (parent == root || grandparent == root);
+}
 
 typedef struct {
   uint32_t node, parent;
@@ -17,7 +73,7 @@ static bool dump(const V2Ast *a) {
   while (top) {
     Entry e = stack[--top];
     V2AstNode n = a->nodes[e.node];
-    uint32_t f = n.flags | ((uint32_t)a->high_flags[e.node] << 16);
+    uint32_t f = v2_combine_node_flags(n.flags, a->high_flags[e.node]);
     printf("%s{\"i\":%u,\"p\":%d,\"k\":\"%s\",\"pos\":%u,\"end\":%u", i ? "," : "", i, (int)e.parent,
            v2_kind_name(n.kind), n.pos, n.end);
     if (f)
@@ -112,7 +168,7 @@ static bool activate(Program *program) {
   }
   char name[32];
   size_t length = strlen(target);
-  if (length + sizeof ".full" > sizeof name)
+  if (!v2_target_full_name_fits(length, sizeof name))
     return false;
   memcpy(name, target, length);
   memcpy(name + length, ".full", sizeof ".full");
@@ -129,7 +185,7 @@ static bool add_binding(void *data, V2Binding binding) {
   for (uint32_t i = binding.node; i != V2_NONE; i = u->ast.nodes[i].parent)
     if (u->ast.nodes[i].kind == KModuleBlock)
       scope = &program->global;
-  Local **bucket = &scope->buckets[v2_hash_name(name) % 128];
+  Local **bucket = &scope->buckets[v2_scope_bucket(v2_hash_name(name))];
   Local *sym = *bucket;
   while (sym && !eq(name, sym->name))
     sym = sym->next;
@@ -179,9 +235,10 @@ static bool bind_unit(Unit *u, Program *program, Module *m) {
   for (uint32_t i = 0; i < u->ast.nodes_len; i++) {
     uint16_t k = u->ast.nodes[i].kind;
     uint32_t parent = u->ast.nodes[i].parent;
-    if (parent == V2_NONE || (parent != u->ast.root && u->ast.nodes[parent].parent != u->ast.root))
+    uint32_t grandparent = parent != V2_NONE ? u->ast.nodes[parent].parent : V2_NONE;
+    if (!v2_is_top_level_parent(parent, grandparent, u->ast.root))
       continue;
-    if (k == KExportKeyword || k == KImportDeclaration || k == KExportDeclaration || k == KExportAssignment)
+    if (v2_is_module_indicator_kind(k))
       m->is_module = true;
   }
   return v2_bind(&u->ast, m->source, add_binding, u);
@@ -193,8 +250,8 @@ static int compare_symbols(const void *left, const void *right) {
   if (!order)
     order = strcmp(a->first->path, b->first->path);
   if (!order)
-    order = (a->first->node.pos > b->first->node.pos) - (a->first->node.pos < b->first->node.pos);
-  return order ? order : (a->flags > b->flags) - (a->flags < b->flags);
+    order = v2_compare_u32_order(a->first->node.pos, b->first->node.pos);
+  return order ? order : v2_compare_u32_order(a->flags, b->flags);
 }
 
 int v2_dump_symbols(Project *p) {
@@ -246,7 +303,7 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   Module *m = u->module;
   if (!m || m->unsupported || u->order)
     return;
-  if (depth > 128) {
+  if (!v2_scc_depth_ok(depth)) {
     m->unsupported = true;
     return;
   }
@@ -266,8 +323,7 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
       if (!visited)
         check_unit(t, j, depth + 1);
       size_t low = visited ? v->order : v->low;
-      if (v->stacked && low < u->low)
-        u->low = low;
+      u->low = v2_scc_min_low(u->low, low, v->stacked);
       break;
     }
   }

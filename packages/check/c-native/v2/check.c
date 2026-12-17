@@ -1,5 +1,6 @@
 #include "types.h"
 #include "diag.h"
+#include "pal.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

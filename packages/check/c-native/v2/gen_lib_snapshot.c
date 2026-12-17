@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "pal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,67 @@
 typedef struct { void *data; uint32_t count, capacity; } Buffer;
 static Buffer buffers[SECTION_COUNT];
 static uint32_t file_id, node_base;
+
+static bool v2_gen_argc_valid(int argc)
+  _ensures(return == (argc >= 5 && argc <= 259 && (argc % 2) != 0))
+{
+  return argc >= 5 && argc <= 259 && (argc % 2) != 0;
+}
+
+static bool v2_gen_append_fits(uint32_t cur_count, size_t add_count, size_t stride)
+  _requires(stride > 0u)
+  _ensures(return == ((size_t)cur_count <= (size_t)(UINT32_MAX / stride) &&
+                      add_count <= (size_t)(UINT32_MAX / stride) - (size_t)cur_count))
+{
+  size_t limit = (size_t)UINT32_MAX / stride;
+  return (size_t)cur_count <= limit && add_count <= limit - (size_t)cur_count;
+}
+
+static uint32_t v2_gen_next_capacity(uint32_t count)
+  _ensures(return >= count &&
+           (count < 2147483647u ==> return == count * 2u) &&
+           (count >= 2147483647u ==> return == count))
+{
+  return count < UINT32_MAX / 2u ? count * 2u : count;
+}
+
+static size_t v2_gen_align8(size_t size)
+  _requires(size <= 4294967288u)
+  _ensures(return >= size && return <= size + 7u && (return % 8u) == 0u)
+{
+  size_t rem = size % 8u;
+  return rem == 0u ? size : size + (8u - rem);
+}
+
+static uint32_t v2_gen_mask_word(uint32_t id)
+  _requires(id < 128u)
+  _ensures(return < 2u && return == id / 64u)
+{
+  return id / 64u;
+}
+
+static uint64_t v2_gen_mask_bit(uint32_t id)
+  _requires(id < 128u)
+  _ensures(return == ((uint64_t)1u << (id % 64u)))
+{
+  return UINT64_C(1) << (id % 64u);
+}
+
+static uint32_t v2_gen_relocate_parent(uint32_t parent, uint32_t base)
+  _requires(parent == V2_NONE || parent <= UINT32_MAX - base)
+  _ensures((parent == V2_NONE ==> return == V2_NONE) &&
+           (parent != V2_NONE ==> return == parent + base))
+{
+  return parent != V2_NONE ? parent + base : V2_NONE;
+}
+
+static bool v2_gen_section_fits(size_t aligned_offset, uint32_t count, uint32_t stride)
+  _requires(aligned_offset <= UINT32_MAX)
+  _ensures(return == ((uint64_t)count * (uint64_t)stride <= (uint64_t)UINT32_MAX - (uint64_t)aligned_offset))
+{
+  uint64_t bytes = (uint64_t)count * (uint64_t)stride;
+  return bytes <= (uint64_t)UINT32_MAX - (uint64_t)aligned_offset;
+}
 
 static void require(bool ok, const char *message) {
   if (!ok) {
@@ -17,11 +79,11 @@ static void require(bool ok, const char *message) {
 static uint32_t append(unsigned section, const void *data, size_t count) {
   Buffer *b = buffers + section;
   size_t stride = v2_stride[section];
-  require(count <= UINT32_MAX / stride - b->count, "section too large");
+  require(v2_gen_append_fits(b->count, count, stride), "section too large");
   uint32_t start = b->count;
   b->count += count;
   if (b->count > b->capacity) {
-    b->capacity = b->count < UINT32_MAX / 2 ? 2 * b->count : b->count;
+    b->capacity = v2_gen_next_capacity(b->count);
     b->data = realloc(b->data, stride * b->capacity);
     require(b->data != NULL, "allocation failed");
   }
@@ -71,12 +133,11 @@ static void parse_file(const char *path, const char *name) {
   node_base = buffers[NODES].count;
   V2File f = {.name = string(name), .source = string(text + (!strncmp(text, "\xef\xbb\xbf", 3) ? 3 : 0)),
               .first = node_base, .count = a.nodes_len};
-  f.mask[file_id / 64] = UINT64_C(1) << (file_id % 64);
+  f.mask[v2_gen_mask_word(file_id)] = v2_gen_mask_bit(file_id);
   append(FILES, &f, 1);
   require(v2_bind(&a, text, declare, NULL), path);
   for (uint32_t i = 0; i < a.nodes_len; i++) {
-    if (a.nodes[i].parent != V2_NONE)
-      a.nodes[i].parent += node_base;
+    a.nodes[i].parent = v2_gen_relocate_parent(a.nodes[i].parent, node_base);
     a.nodes[i].first_child += buffers[CHILDREN].count;
   }
   for (uint32_t i = 0; i < a.children_len; i++)
@@ -105,19 +166,19 @@ static void closure(void) {
           break;
       }
       require(j < file_id, p);
-      files[i].mask[j / 64] |= UINT64_C(1) << (j % 64);
+      files[i].mask[v2_gen_mask_word(j)] |= v2_gen_mask_bit(j);
     }
   }
   for (uint32_t j = 0; j < file_id; j++)
     for (uint32_t i = 0; i < file_id; i++)
-      if (files[i].mask[j / 64] & (UINT64_C(1) << (j % 64))) {
+      if (files[i].mask[v2_gen_mask_word(j)] & v2_gen_mask_bit(j)) {
         files[i].mask[0] |= files[j].mask[0];
         files[i].mask[1] |= files[j].mask[1];
       }
 }
 
 int main(int argc, char **argv) {
-  require(argc >= 5 && argc <= 259 && argc % 2, "expected output version [path name]...");
+  require(v2_gen_argc_valid(argc), "expected output version [path name]...");
   V2Header h = {.magic = V2_MAGIC, .version = 1, .endian = V2_ENDIAN, .alignment = 8,
                 .lib_version = string(argv[2])};
   for (unsigned i = 0; i < 8192; i++)
@@ -127,10 +188,11 @@ int main(int argc, char **argv) {
   closure();
   size_t size = sizeof h;
   for (unsigned i = 0; i < SECTION_COUNT; i++) {
-    size = (size + 7) & ~(size_t)7;
+    require(size <= UINT32_MAX - 7u, "image too large");
+    size = v2_gen_align8(size);
     h.section[i] = (V2Section){size, buffers[i].count};
+    require(v2_gen_section_fits(size, buffers[i].count, v2_stride[i]), "image too large");
     size += (size_t)buffers[i].count * v2_stride[i];
-    require(size <= UINT32_MAX, "image too large");
   }
   h.size = size;
   unsigned char *image = calloc(1, size);

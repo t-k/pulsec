@@ -1,3 +1,77 @@
+static bool v2_jsx_is_factory_ident_char(uint8_t ch)
+  _ensures(return == ((ch >= 48u && ch <= 57u) || (ch >= 65u && ch <= 90u) ||
+                      (ch >= 97u && ch <= 122u) || ch == 36u || ch == 95u))
+{
+  return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+         (ch >= 'a' && ch <= 'z') || ch == '$' || ch == '_';
+}
+
+static bool v2_jsx_is_ascii_space(uint8_t ch)
+  _ensures(return == (ch == 32u || ch == 9u || ch == 10u || ch == 13u))
+{
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+static bool v2_jsx_is_intrinsic_tag_name(_array const uint8_t *name, size_t len)
+  _requires(name._length >= len)
+  _ensures((len == 0u ==> !return) &&
+           ((len > 0u && name[0] >= 97u && name[0] <= 122u) ==> return))
+{
+  if (len == 0u)
+    return false;
+  if (name[0] >= 'a' && name[0] <= 'z')
+    return true;
+  size_t i = 0;
+  while (i < len)
+    _invariant(_live(i))
+    _invariant(i <= len && name._length >= len)
+    _decreases(len - i)
+  {
+    if (name[i] == '-')
+      return true;
+    i++;
+  }
+  return false;
+}
+
+static bool v2_jsx_is_attr_value_kind(uint16_t k)
+  _ensures(return == (k == KStringLiteral || k == KNumericLiteral ||
+                      k == KCallExpression || k == KConditionalExpression ||
+                      k == KTrueKeyword || k == KFalseKeyword))
+{
+  return k == KStringLiteral || k == KNumericLiteral ||
+         k == KCallExpression || k == KConditionalExpression ||
+         k == KTrueKeyword || k == KFalseKeyword;
+}
+
+static bool v2_jsx_is_tag_kind(uint16_t k)
+  _ensures(return == (k == KIdentifier || k == KPropertyAccessExpression))
+{
+  return k == KIdentifier || k == KPropertyAccessExpression;
+}
+
+static bool v2_jsx_is_blank_multiline_text(_array const uint8_t *s, size_t len)
+  _requires(s._length >= len)
+  _ensures(len == 0u ==> !return)
+{
+  bool has_newline = false;
+  size_t i = 0;
+  while (i < len)
+    _invariant(_live(i) && _live(has_newline))
+    _invariant(i <= len && s._length >= len)
+    _invariant(i == 0u ==> !has_newline)
+    _decreases(len - i)
+  {
+    uint8_t ch = s[i];
+    if (!v2_jsx_is_ascii_space(ch))
+      return false;
+    if (ch == '\n' || ch == '\r')
+      has_newline = true;
+    i++;
+  }
+  return has_newline;
+}
+
 static const char *jsx_factory(Arena *arena, const char *source, const char *fallback) {
   while (true) {
     source += strspn(source, " \t\r\n");
@@ -16,7 +90,7 @@ static const char *jsx_factory(Arena *arena, const char *source, const char *fal
       p += 4;
       p += strspn(p, " \t");
       const char *start = p;
-      while (p < end && (isalnum((unsigned char)*p) || *p == '$' || *p == '_'))
+      while (p < end && v2_jsx_is_factory_ident_char((uint8_t)*p))
         p++;
       if (p == start || (p < end && !isspace((unsigned char)*p)))
         return NULL;
@@ -140,9 +214,7 @@ static TypeId jsx_alternative(Checker *c, V2Type options, uint32_t attrs) {
       uint32_t value = child(c, attr, 1);
       if (node(c, value).kind == KJsxExpression && node(c, value).child_count == 1)
         value = child(c, value, 0);
-      if (node(c, value).kind != KStringLiteral && node(c, value).kind != KNumericLiteral &&
-          node(c, value).kind != KCallExpression && node(c, value).kind != KConditionalExpression &&
-          node(c, value).kind != KTrueKeyword && node(c, value).kind != KFalseKeyword)
+      if (!v2_jsx_is_attr_value_kind((uint16_t)node(c, value).kind))
         p->type = 0;
       else {
         p->type = synth_expr(c, value);
@@ -360,10 +432,10 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
     if (node(c, opening).child_count != 2)
       return TYPE_POISON;
     uint32_t tag = child(c, opening, 0), attrs = child(c, opening, 1);
-    if ((node(c, tag).kind != KIdentifier && node(c, tag).kind != KPropertyAccessExpression) || node(c, attrs).kind != KJsxAttributes)
+    if (!v2_jsx_is_tag_kind((uint16_t)node(c, tag).kind) || node(c, attrs).kind != KJsxAttributes)
       return TYPE_POISON;
     const char *name = text(c, tag);
-    if (islower((unsigned char)*name) || strchr(name, '-')) {
+    if (v2_jsx_is_intrinsic_tag_name((const uint8_t *)name, strlen(name))) {
       TypeId intrinsic = jsx_type(ns, "IntrinsicElements");
       Property *p = member(c->graph.types[intrinsic], name);
       Property *extension = member(c->graph.types[c->jsx_extension], name);
@@ -452,9 +524,11 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
   bool supplied = false;
   for (uint32_t j = 1; !single && j + 1 < node(c, i).child_count; j++) {
     uint32_t value = child(c, i, j);
-    if (node(c, value).kind == KJsxText && strpbrk(text(c, value), "\n\r") &&
-        !text(c, value)[strspn(text(c, value), " \t\r\n")])
-      continue;
+    if (node(c, value).kind == KJsxText) {
+      const char *t = text(c, value);
+      if (v2_jsx_is_blank_multiline_text((const uint8_t *)t, strlen(t)))
+        continue;
+    }
     if (node(c, value).kind == KJsxTextAllWhiteSpaces)
       continue;
     if (node(c, value).kind == KJsxExpression) {
