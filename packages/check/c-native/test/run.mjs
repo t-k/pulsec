@@ -11981,3 +11981,31 @@ test('v2 checks aliased table literals against the keys of the receiver', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
   assert.equal(project(t, source.replaceAll('users as u', 'missing as u'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks column arguments against the selected table', t => {
+  const source = `
+    type DB = { people: { name: string }, pets: { age: number } }
+    type Column<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    declare function pick(x: Column<DB, 'people'>): void
+    pick('name')
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source + "pick('age')\npick(42)")
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2345, 2345])
+})
+
+test('v2 preserves the selected column literal across overloads', t => {
+  const source = `
+    type DB = { people: { name: string, id: number } }
+    type Column<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    interface Query {
+      select<S extends Column<DB, 'people'>>(s: readonly S[]): S
+      select<S extends Column<DB, 'people'>>(s: S): S
+    }
+    declare const query: Query
+    const selected: 'name' = query.select('name')
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source.replace("selected: 'name'", "selected: 'id'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})

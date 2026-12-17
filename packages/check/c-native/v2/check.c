@@ -9152,6 +9152,20 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
   if (c->graph.types[got].kind == TYPE_FUNCTION && c->graph.types[want].kind == TYPE_UNION &&
       c->graph.types[want].count == 2 && c->graph.types[without(c, want, TYPE_UNDEFINED)].kind == TYPE_FUNCTION)
     return check_type(c, at, got, without(c, want, TYPE_UNDEFINED), argument);
+  if (argument && c->graph.types[want].kind == TYPE_DEFERRED && c->graph.types[want].aliasCount == 2) {
+    V2Type ref = c->graph.types[want], body = c->graph.types[c->graph.types[ref.parameter].base];
+    if (body.intersection && body.aliasCount == 2 && body.aliasTypeArguments[1] == TYPE_STRING &&
+        c->graph.types[body.aliasTypeArguments[0]].kind == TYPE_INDEXED &&
+        c->graph.types[ref.aliasTypeArguments[0]].kind == TYPE_RECORD) {
+      TypeId expanded = expand_alias(c, want);
+      if (expanded == TYPE_POISON)
+        return TYPE_POISON;
+      if (literal_key(c, expanded) || c->graph.types[expanded].kind == TYPE_UNION || expanded == TYPE_NEVER) {
+        const char *key = literal_key(c, got);
+        return check_type(c, at, key ? string_type(c, TYPE_LITERAL, key) : got, expanded, true);
+      }
+    }
+  }
   if (argument && (got == TYPE_STRING || literal_key(c, got)) && c->graph.types[want].kind == TYPE_DEFERRED &&
       c->graph.types[want].aliasCount && (c->graph.types[want].aliasTypeArguments[0] == TYPE_ANY ||
       c->graph.types[c->graph.types[want].aliasTypeArguments[0]].kind == TYPE_RECORD)) {
@@ -14607,12 +14621,12 @@ static TypeId expand_alias(Checker *c, TypeId id) {
           if ((key == TYPE_STRING || label) && ref.aliasTypeArguments[0] == TYPE_ANY)
             return TYPE_STRING;
           Property *table = label ? member(c->graph.types[ref.aliasTypeArguments[0]], label) : NULL;
-          if (table && !table->optional) {
+          if (table && !table->optional && !table->owner) {
             V2Type fields = c->graph.types[table->type];
             if (fields.kind == TYPE_RECORD && !fields.base && !fields.incomplete && !fields.heritage && !fields.other_bases) {
               TypeId names = TYPE_NEVER;
               for (Property *p = fields.properties; p; p = p->next) {
-                if (p->owner || !p->name)
+                if (p->owner || !p->name || (*p->name && strspn(p->name, "0123456789") == strlen(p->name)))
                   return id;
                 names = pair(c, names, string_type(c, TYPE_LITERAL, p->name));
                 if (names == TYPE_POISON)
@@ -16374,10 +16388,27 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           c->graph.types[c->graph.types[constraint].aliasTypeArguments[0]].kind == TYPE_RECORD)) {
         const char *value = literal_key(c, args[0]);
         TypeId choices = value ? expand_alias(c, constraint) : TYPE_POISON;
-        bool matched = false;
+        bool scalar = s->type_count == 1 && count == 1 && s->count == 1;
+        const char *only = literal_key(c, choices);
+        bool matched = scalar && only && eq(only, value);
         for (unsigned level = 0; level < 3 && !matched && c->graph.types[choices].kind == TYPE_UNION; level++) {
           V2Type options = c->graph.types[choices];
           for (uint32_t j = 0; j < options.count && !matched; j++) {
+            if (scalar) {
+              TypeId arm = expand_alias(c, options.members[j]);
+              if (arm == TYPE_POISON)
+                return TYPE_POISON;
+              V2Type part = c->graph.types[arm];
+              for (uint32_t h = 0; h < (part.kind == TYPE_UNION ? part.count : 1); h++) {
+                const char *name = literal_key(c, part.kind == TYPE_UNION ? part.members[h] : arm);
+                if (name && eq(name, value)) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (matched)
+                break;
+            }
             V2Type ref = c->graph.types[options.members[j]], alias = c->graph.types[ref.parameter];
             V2Type pattern = c->graph.types[alias.base];
             if (ref.aliasCount != 1 || alias.kind != TYPE_ALIAS || !alias.parameter || !pattern.binder ||
