@@ -2833,15 +2833,21 @@ static bool concise_arrow_is_async(_array const uint8_t *src, _array const min_t
   if (arrow == UINT32_MAX) return false;
   uint32_t p = prev_code_idx(toks, arrow);
   if (p == UINT32_MAX) return false;
-  if (is_punct_ch(src, &toks[p], ')')) {
+  if (toks[p].kind == MT_PUNCT && toks[p].len == 1U && toks[p].first_ch == ')') {
     uint32_t depth = 0U;
     for (;;)
       _invariant(_live(p) && _live(depth))
       _invariant(p < arrow && arrow < body && depth <= arrow - p)
       _decreases(p)
     {
-      if (is_punct_ch(src, &toks[p], ')')) depth++;
-      else if (is_punct_ch(src, &toks[p], '(') && depth > 0U && --depth == 0U) break;
+      if (toks[p].kind == MT_PUNCT && toks[p].len == 1U && toks[p].first_ch == ')')
+        _ensures(depth <= arrow - p + 1U && p < arrow && arrow < body && body <= toks._length)
+      {
+        depth++;
+      } else if (toks[p].kind == MT_PUNCT && toks[p].len == 1U && toks[p].first_ch == '(' && depth > 0U) {
+        depth--;
+        if (depth == 0U) break;
+      }
       if (p == 0U) return false;
       p--;
     }
@@ -3230,13 +3236,13 @@ static bool is_keep_names_fn_init(_array const uint8_t *src, _array const min_to
   _ensures((ident_idx + 2U >= n) ==> !return)
 {
   uint32_t eq = next_code_idx(toks, n, ident_idx);
-  if (eq >= n || !is_punct_ch(src, &toks[eq], '=')) return false;
+  if (eq >= n || !(toks[eq].kind == MT_PUNCT && toks[eq].len == 1U && toks[eq].first_ch == '=')) return false;
   uint32_t rhs = next_code_idx(toks, n, eq);
   uint32_t rhs_nx = (rhs < n) ? next_code_idx(toks, n, rhs) : n;
   return rhs < n && (tok_eq(src, &toks[rhs], "function", 8U) ||
                      tok_eq(src, &toks[rhs], "class", 5U) ||
                      tok_eq(src, &toks[rhs], "async", 5U) ||
-                     is_punct_ch(src, &toks[rhs], '(') ||
+                     (toks[rhs].kind == MT_PUNCT && toks[rhs].len == 1U && toks[rhs].first_ch == '(') ||
                      (toks[rhs].kind == MT_IDENT && rhs_nx < n && tok_eq(src, &toks[rhs_nx], "=>", 2U)));
 }
 
@@ -4748,8 +4754,8 @@ static bool prev_requires_statement(_array const uint8_t *src, _array const min_
   _ensures((pi != UINT32_MAX && toks[pi].kind != MT_PUNCT && toks[pi].kind != MT_IDENT) ==> !return)
 {
   if (pi == UINT32_MAX) return false;
-  if (is_punct_ch(src, &toks[pi], ')')) return (toks[pi].flags & MTF_EXPR_VALUE) == 0U;
-  if (is_punct_ch(src, &toks[pi], ':')) return (toks[pi].flags & MTF_NO_STMT_START) == 0U;
+  if (toks[pi].kind == MT_PUNCT && toks[pi].len == 1U && toks[pi].first_ch == ')') return (toks[pi].flags & MTF_EXPR_VALUE) == 0U;
+  if (toks[pi].kind == MT_PUNCT && toks[pi].len == 1U && toks[pi].first_ch == ':') return (toks[pi].flags & MTF_NO_STMT_START) == 0U;
   if (toks[pi].kind == MT_IDENT &&
       (tok_eq(src, &toks[pi], "else", 4U) || tok_eq(src, &toks[pi], "do", 2U))) {
     return true;
@@ -4775,40 +4781,52 @@ static bool is_single_stmt_unbraceable(_array const uint8_t *src, _array const m
   /* Disallow lexical/function/class declarations, nested if (dangling else), labels, or blocks */
   if (toks[first].kind == MT_IDENT) {
     uint32_t nf = next_code_idx(toks, close_brace, first);
-    if (nf < close_brace && is_punct_ch(src, &toks[nf], ':')) return false;
-    if (tok_eq(src, &toks[first], "let", 3U) || tok_eq(src, &toks[first], "const", 5U) ||
-        tok_eq(src, &toks[first], "class", 5U) || tok_eq(src, &toks[first], "function", 8U) ||
-        tok_eq(src, &toks[first], "async", 5U) || tok_eq(src, &toks[first], "if", 2U) ||
-        tok_eq(src, &toks[first], "for", 3U) || tok_eq(src, &toks[first], "while", 5U) ||
-        tok_eq(src, &toks[first], "do", 2U) || tok_eq(src, &toks[first], "switch", 6U) ||
-        tok_eq(src, &toks[first], "try", 3U) || tok_eq(src, &toks[first], "with", 4U) ||
-        tok_eq(src, &toks[first], "var", 3U)) {
-      return false;
-    }
-  } else if (is_punct_ch(src, &toks[first], '{') || is_punct_ch(src, &toks[first], ';')) {
+    if (nf < close_brace && toks[nf].kind == MT_PUNCT && toks[nf].len == 1U && toks[nf].first_ch == ':') return false;
+    if (tok_eq(src, &toks[first], "let", 3U)) return false;
+    if (tok_eq(src, &toks[first], "const", 5U)) return false;
+    if (tok_eq(src, &toks[first], "class", 5U)) return false;
+    if (tok_eq(src, &toks[first], "function", 8U)) return false;
+    if (tok_eq(src, &toks[first], "async", 5U)) return false;
+    if (tok_eq(src, &toks[first], "if", 2U)) return false;
+    if (tok_eq(src, &toks[first], "for", 3U)) return false;
+    if (tok_eq(src, &toks[first], "while", 5U)) return false;
+    if (tok_eq(src, &toks[first], "do", 2U)) return false;
+    if (tok_eq(src, &toks[first], "switch", 6U)) return false;
+    if (tok_eq(src, &toks[first], "try", 3U)) return false;
+    if (tok_eq(src, &toks[first], "with", 4U)) return false;
+    if (tok_eq(src, &toks[first], "var", 3U)) return false;
+  } else if (toks[first].kind == MT_PUNCT && toks[first].len == 1U && (toks[first].first_ch == '{' || toks[first].first_ch == ';')) {
     return false;
   }
   /* Must be a single statement: no inner `{`, `}`, or non-trailing `;` or ASI newline */
   uint32_t pd = 0, bd = 0;
   for (uint32_t k = first; k < close_brace; k++)
     _invariant(_live(k) && _live(pd) && _live(bd))
-    _invariant(k >= first && k <= close_brace && pd <= k - first && bd <= k - first)
+    _invariant(k >= first && k <= close_brace && pd <= k - first && bd <= k - first && toks._length >= close_brace)
     _decreases(close_brace - k)
   {
     if (toks[k].flags & MTF_SKIP) continue;
     if (toks[k].kind == MT_LEGAL_COMMENT) return false;
     if (k > first && pd == 0 && bd == 0 && (toks[k].flags & MTF_HAD_NL)) return false;
-    if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '}')) return false;
-    if (is_punct_ch(src, &toks[k], '(')) pd++;
-    else if (is_punct_ch(src, &toks[k], ')')) { if (pd == 0) return false; pd--; }
-    else if (is_punct_ch(src, &toks[k], '[')) bd++;
-    else if (is_punct_ch(src, &toks[k], ']')) { if (bd == 0) return false; bd--; }
-    else if (pd == 0 && bd == 0 && is_punct_ch(src, &toks[k], ';')) {
+    if (toks[k].kind == MT_PUNCT && toks[k].len == 1U && (toks[k].first_ch == '{' || toks[k].first_ch == '}')) return false;
+    if (toks[k].kind == MT_PUNCT && toks[k].len == 1U && toks[k].first_ch == '(')
+      _ensures(pd <= k - first + 1U && bd <= k - first + 1U && toks._length >= close_brace)
+    {
+      pd++;
+    } else if (toks[k].kind == MT_PUNCT && toks[k].len == 1U && toks[k].first_ch == ')') {
+      if (pd == 0) return false;
+      pd--;
+    } else if (toks[k].kind == MT_PUNCT && toks[k].len == 1U && toks[k].first_ch == '[') {
+      bd++;
+    } else if (toks[k].kind == MT_PUNCT && toks[k].len == 1U && toks[k].first_ch == ']') {
+      if (bd == 0) return false;
+      bd--;
+    } else if (pd == 0 && bd == 0 && toks[k].kind == MT_PUNCT && toks[k].len == 1U && toks[k].first_ch == ';') {
       /* Only allow a single trailing semicolon immediately before `}` */
       uint32_t nk = k + 1U;
       while (nk < close_brace && (toks[nk].flags & MTF_SKIP))
         _invariant(_live(nk))
-        _invariant(nk > k && nk <= close_brace)
+        _invariant(nk > k && nk <= close_brace && toks._length >= close_brace)
         _decreases(close_brace - nk)
       {
         nk++;
