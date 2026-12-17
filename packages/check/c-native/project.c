@@ -142,11 +142,24 @@ static char *parent(Arena *a, const char *path) {
   size_t slash = path_parent_len((const uint8_t *)path, strlen(path));
   return slash == 0 ? "/" : format(a, "%.*s", (int)slash, path);
 }
+static size_t skip_dot_slash_prefix(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return <= n)
+  _ensures(n - return < 2u || s[return] != 46u || s[return + 1] != 47u)
+{
+  size_t i = 0;
+  while (n - i >= 2u && s[i] == '.' && s[i + 1] == '/')
+    _invariant(i <= n && s._length == n)
+    _decreases(n - i)
+  {
+    i += 2;
+  }
+  return i;
+}
 static char *join(Arena *a, const char *dir, const char *file) {
   if (*file == '/')
     return format(a, "%s", file);
-  while (!strncmp(file, "./", 2))
-    file += 2;
+  file += skip_dot_slash_prefix((const uint8_t *)file, strlen(file));
   return format(a, "%s%s%s", dir, eq(dir, "/") ? "" : "/", file);
 }
 
@@ -159,9 +172,15 @@ static bool has_utf8_bom(_array const uint8_t *s, size_t n)
   return n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF;
 }
 
+static bool is_valid_file_size(int64_t size)
+  _ensures(return == (size >= 0 && size <= 33554432))
+{
+  return size >= 0 && size <= 33554432;
+}
+
 static char *read_all(Arena *a, const char *path, size_t *length) {
   struct stat st;
-  if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 32 * 1024 * 1024)
+  if (stat(path, &st) || !S_ISREG(st.st_mode) || !is_valid_file_size((int64_t)st.st_size))
     return NULL;
   FILE *f = fopen(path, "rb");
   if (!f)
@@ -411,6 +430,24 @@ static bool is_es202x_range(_array const uint8_t *s, size_t n, uint8_t lo, uint8
     return false;
   return s[5] >= lo && s[5] <= hi;
 }
+static bool is_valid_jsx_factory_bytes(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(n == 0u ==> !return)
+  _ensures(return ==> (n > 0u && ((s[0] >= 65u && s[0] <= 90u) || (s[0] >= 97u && s[0] <= 122u))))
+{
+  if (n == 0u || !is_jsx_ident_start(s[0]))
+    return false;
+  size_t i = 1;
+  while (i < n)
+    _invariant(1u <= i && i <= n && s._length == n)
+    _decreases(n - i)
+  {
+    if (!is_jsx_ident_cont(s[i]))
+      return false;
+    i++;
+  }
+  return true;
+}
 static bool supported_option(Json *j) {
   const char *targets[] = {"es2015", "es6",    "es2016", "es2017", "es2018", "es2019", "es2020",
                            "es2021", "es2022", "es2023", "es2024", "es2025", "esnext", NULL};
@@ -431,14 +468,8 @@ static bool supported_option(Json *j) {
   }
   if (eq(j->key, "jsx"))
     return j->kind == '"' && !strcasecmp(j->value, "react");
-  if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory")) {
-    if (j->kind != '"' || !is_jsx_ident_start((unsigned char)j->value[0]))
-      return false;
-    for (const char *s = j->value + 1; *s; s++)
-      if (!is_jsx_ident_cont((unsigned char)*s))
-        return false;
-    return true;
-  }
+  if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory"))
+    return j->kind == '"' && is_valid_jsx_factory_bytes((const uint8_t *)j->value, strlen(j->value));
   if (eq(j->key, "types") || eq(j->key, "lib"))
     return j->kind == '[';
   if (eq(j->key, "outDir") || eq(j->key, "rootDir"))
@@ -463,6 +494,38 @@ static bool segmenter_lib(const char *name) {
 static bool async_iteration_lib(const char *name) {
   return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2018") || !strcasecmp(name, "es2019") ||
          is_es202x_range((const uint8_t *)name, strlen(name), '0', '5');
+}
+
+static size_t count_dotdot_prefix(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return <= n / 3u)
+{
+  size_t count = 0;
+  size_t i = 0;
+  while (n - i >= 3u && s[i] == '.' && s[i + 1] == '.' && s[i + 2] == '/')
+    _invariant(i <= n && count <= n / 3u && i == count * 3u && s._length == n)
+    _decreases(n - i)
+  {
+    i += 3;
+    count++;
+  }
+  return count;
+}
+
+static size_t trim_trailing_slashes(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return <= n)
+  _ensures(n > 0u ==> return >= 1u)
+  _ensures(return > 1u ==> s[return - 1] != 47u)
+{
+  size_t i = n;
+  while (i > 1u && s[i - 1] == '/')
+    _invariant(i <= n && (n > 0u ==> i >= 1u) && s._length == n)
+    _decreases(i)
+  {
+    i--;
+  }
+  return i;
 }
 
 static bool config(Project *p, Config *c, const char *path, int depth) {
@@ -493,14 +556,14 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       if (j->kind != '"')
         return false;
       const char *base = dir;
-      while (!strncmp(j->value, "../", 3)) {
+      size_t ups = count_dotdot_prefix((const uint8_t *)j->value, strlen(j->value));
+      for (size_t u = 0; u < ups; u++) {
         base = parent(a, base);
         j->value += 3;
       }
       j->value = join(a, base, j->value);
-      size_t n = strlen(j->value);
-      while (n > 1 && j->value[n - 1] == '/')
-        j->value[--n] = 0;
+      size_t n = trim_trailing_slashes((const uint8_t *)j->value, strlen(j->value));
+      j->value[n] = 0;
     }
   }
   Json *opts = get(obj, "compilerOptions");
@@ -662,10 +725,29 @@ static Module **path_slot(Project *p, const char *real) {
   return &p->by_path[path_hash_bucket((const uint8_t *)real, strlen(real))];
 }
 
+static bool is_augmentation_quoted_relative(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(n < 3u ==> !return)
+  _ensures(return ==> (n >= 3u && s[1] == 46u))
+{
+  if (n < 3u || s[1] != '.')
+    return false;
+  size_t i = 0;
+  while (i < n)
+    _invariant(i <= n && s._length == n)
+    _decreases(n - i)
+  {
+    if (s[i] == '\\')
+      return false;
+    i++;
+  }
+  return true;
+}
+
 /* Resolve a relative augmentation against the frozen project graph. */
 Module *augmentation_target(const Project *p, Arena *scratch, const Module *from, const char *quoted) {
   size_t n = strlen(quoted);
-  if (n < 3 || quoted[1] != '.' || strchr(quoted, '\\'))
+  if (!is_augmentation_quoted_relative((const uint8_t *)quoted, n))
     return NULL;
   const char *spec = format(scratch, "%.*s", (int)n - 2, quoted + 1);
   const char *path = locate(scratch, parent(scratch, from->path), spec, false);
@@ -811,7 +893,8 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
   Arena *a = &p->arena;
   if (!is_relative_or_abs_spec((uint8_t)*spec))
     return NULL;
-  while (!strncmp(spec, "../", 3)) {
+  size_t ups = count_dotdot_prefix((const uint8_t *)spec, strlen(spec));
+  for (size_t u = 0; u < ups; u++) {
     dir = parent(a, dir);
     spec += 3;
   }
@@ -957,6 +1040,12 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   }
 }
 
+static bool is_discover_import_record(unsigned kind)
+  _ensures(return == (kind == TMT_AN_REC_IMPORT || kind == TMT_AN_REC_REEXPORT || kind == TMT_AN_REC_DYNAMIC_IMPORT))
+{
+  return kind == TMT_AN_REC_IMPORT || kind == TMT_AN_REC_REEXPORT || kind == TMT_AN_REC_DYNAMIC_IMPORT;
+}
+
 static bool discover_span_valid(uint32_t start, uint32_t end, size_t size)
   _ensures(return == (start < end && (size_t)end <= size))
 {
@@ -978,7 +1067,7 @@ static void discover(const Project *p, Module *m) {
   for (uint32_t k = 0; k < res.buf.count; k++) {
     uint32_t *r = res.buf.data + k * TMT_AN_RECORD_WORDS;
     unsigned kind = r[0] & 255;
-    if (kind != TMT_AN_REC_IMPORT && kind != TMT_AN_REC_REEXPORT && kind != TMT_AN_REC_DYNAMIC_IMPORT)
+    if (!is_discover_import_record(kind))
       continue;
     /* Lint visits roots only. A re-export creates no local binding, and
        the debugger rule never needs dependency types. */

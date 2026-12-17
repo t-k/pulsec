@@ -175,6 +175,27 @@ static bool regex_position(Token *prev, Token *prev2) {
 }
 static Token *tree(Lexer *l, char close, unsigned depth);
 
+static bool is_ascii_space(uint8_t c)
+  _ensures(return == (c == 32u || (c >= 9u && c <= 13u)))
+{
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static size_t skip_ascii_space(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> !(s[return] == 32u || (s[return] >= 9u && s[return] <= 13u)))
+{
+  size_t i = at;
+  while (i < len && is_ascii_space(s[i]))
+    _invariant(at <= i && i <= len && s._length == len)
+    _decreases(len - i)
+  {
+    i++;
+  }
+  return i;
+}
+
 /* Keep JSX text out of the JS lexer. The compiler still validates the full
    source. Embedded expressions are ordinary token trees in source order. */
 static bool jsx_start(Lexer *l, Token *prev, Token *prev2) {
@@ -187,11 +208,10 @@ static bool jsx_start(Lexer *l, Token *prev, Token *prev2) {
   unsigned name = TmtPulseParser_jsx_name_end(l->tape, at, l->tape.size);
   if (name <= at || name >= l->m->size)
     return false;
-  while (isspace((unsigned char)s[name]))
-    name++;
+  name = (unsigned)skip_ascii_space((const uint8_t *)s, l->m->size, name);
   /* In TSX, generic arrows require a comma, constraint or default. */
   return s[name] != ',' && s[name] != '=' &&
-         (strncmp(s + name, "extends", 7) || !isspace((unsigned char)s[name + 7]));
+         (strncmp(s + name, "extends", 7) || !is_ascii_space((uint8_t)s[name + 7]));
 }
 
 static bool is_jsx_name_char(uint8_t c)
@@ -224,6 +244,21 @@ static bool nesting_depth_exceeded(unsigned depth)
   return depth > 128u;
 }
 
+static size_t scan_jsx_attr_quote_end(_array const uint8_t *s, size_t len, size_t at, uint8_t quote)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> s[return] == quote)
+{
+  size_t i = at;
+  while (i < len && s[i] != quote)
+    _invariant(at <= i && i <= len && s._length == len)
+    _decreases(len - i)
+  {
+    i++;
+  }
+  return i;
+}
+
 static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
   Module *m = l->m;
   const char *s = m->source;
@@ -247,8 +282,7 @@ static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
       at = l->pos;
     } else if (tag) {
       if (ch == '"' || ch == '\'') {
-        while (at < m->size && s[at] != ch)
-          at++;
+        at = (unsigned)scan_jsx_attr_quote_end((const uint8_t *)s, m->size, at, (uint8_t)ch);
         if (at == m->size)
           return false;
         at++;
@@ -266,8 +300,7 @@ static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
         if (at + len >= m->size || memcmp(s + name, s + at, len))
           return false;
         at += len;
-        while (isspace((unsigned char)s[at]))
-          at++;
+        at = (unsigned)skip_ascii_space((const uint8_t *)s, m->size, at);
         if (s[at] != '>')
           return false;
         advance(l, at + 1);
@@ -311,6 +344,13 @@ static bool is_block_comment_close(_array const uint8_t *s, size_t end, size_t a
   _ensures((at >= end || end - at < 2) ==> !return)
 {
   return at < end && end - at >= 2 && s[at] == '*' && s[at + 1] == '/';
+}
+
+static bool is_ts_directive_head(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(return == (len - at >= 4u && s[at] == 64u && s[at + 1] == 116u && s[at + 2] == 115u && s[at + 3] == 45u))
+{
+  return len - at >= 4u && s[at] == '@' && s[at + 1] == 't' && s[at + 2] == 's' && s[at + 3] == '-';
 }
 
 /* Scan only parser-confirmed trivia. A later directive wins over an
@@ -357,8 +397,13 @@ static void directive_trivia(Lexer *l, unsigned end) {
       body++;
       body = (unsigned)skip_hspace((const uint8_t *)s, l->pos, body);
     }
-    bool expect = !strncmp(s + body, "@ts-expect-error", 16);
-    if (expect || !strncmp(s + body, "@ts-ignore", 10)) {
+    bool expect = false;
+    bool ignore = false;
+    if (is_ts_directive_head((const uint8_t *)s, m->size, body)) {
+      expect = !strncmp(s + body, "@ts-expect-error", 16);
+      ignore = !expect && !strncmp(s + body, "@ts-ignore", 10);
+    }
+    if (expect || ignore) {
       Directive *d = l->last_directive;
       if (!d || d->at.line != at.line) {
         d = NEW(&m->arena, Directive);
@@ -408,6 +453,51 @@ static bool is_ascii_ident_cont(uint8_t c)
 {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
          (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+static bool is_template_subst_start(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len)
+  _ensures(return == (at < len && len - at >= 2u && s[at] == 36u && s[at + 1] == 123u))
+{
+  return at < len && len - at >= 2u && s[at] == '$' && s[at + 1] == '{';
+}
+
+static size_t match_js_op_len(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at < len)
+  _ensures(return >= 1u && return <= 4u && return <= len - at)
+  _ensures(return == 4u ==> (len - at >= 4u && s[at] == 62u && s[at + 1] == 62u && s[at + 2] == 62u && s[at + 3] == 61u))
+  _ensures(len - at == 1u ==> return == 1u)
+{
+  size_t rem = len - at;
+  if (rem < 2u)
+    return 1u;
+  uint8_t c0 = s[at];
+  uint8_t c1 = s[at + 1];
+  if (rem >= 4u && c0 == '>' && c1 == '>' && s[at + 2] == '>' && s[at + 3] == '=')
+    return 4u;
+  if (rem >= 3u) {
+    uint8_t c2 = s[at + 2];
+    if (c2 == '=' && c0 == c1) {
+      if (c0 == '>' || c0 == '<' || c0 == '*' || c0 == '=' || c0 == '&' || c0 == '|' || c0 == '?')
+        return 3u;
+    }
+    if (c0 == '!' && c1 == '=' && c2 == '=')
+      return 3u;
+    if (c0 == '.' && c1 == '.' && c2 == '.')
+      return 3u;
+  }
+  if (c1 == '=') {
+    if (c0 == '%' || c0 == '&' || c0 == '|' || c0 == '^' || c0 == '=' || c0 == '!' ||
+        c0 == '<' || c0 == '>' || c0 == '+' || c0 == '-' || c0 == '*' || c0 == '/')
+      return 2u;
+  }
+  if (c0 == c1) {
+    if (c0 == '?' || c0 == '&' || c0 == '|' || c0 == '+' || c0 == '-' || c0 == '*')
+      return 2u;
+  }
+  if ((c0 == '=' && c1 == '>') || (c0 == '?' && c1 == '.'))
+    return 2u;
+  return 1u;
 }
 
 static Token *tree(Lexer *l, char close, unsigned depth) {
@@ -473,7 +563,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
       t->kind = c == '`' ? TEMPLATE : STRING;
       Token **part = &t->parts;
       while (at < m->size && s[at] != c && !m->syntax_error) {
-        if (c == '`' && s[at] == '$' && s[at + 1] == '{') {
+        if (c == '`' && is_template_subst_start((const uint8_t *)s, m->size, at)) {
           *part = NEW(&m->arena, Token);
           (*part)->start = at;
           advance(l, at + 2);
@@ -501,36 +591,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
         at = end.at;
       }
     } else {
-      static const char *const ops[] = {">>>=", ">>=", "<<=", "**=", "%=", "&=", "|=", "^=",
-                                        "===",
-                                        "!==",
-                                        "...",
-                                        "&&=",
-                                        "||=",
-                                        "?"
-                                        "?=",
-                                        "=>",
-                                        "==",
-                                        "!=",
-                                        "<=",
-                                        ">=",
-                                        "?.",
-                                        "??",
-                                        "&&",
-                                        "||",
-                                        "++",
-                                        "--",
-                                        "+=",
-                                        "-=",
-                                        "*=",
-                                        "/=",
-                                        "**",
-                                        NULL};
-      for (int i = 0; ops[i]; i++)
-        if (!strncmp(s + start, ops[i], strlen(ops[i]))) {
-          at = start + (unsigned)strlen(ops[i]);
-          break;
-        }
+      at = start + (unsigned)match_js_op_len((const uint8_t *)s, m->size, start);
     }
     t->text = intern(l, s + start, at - start);
     advance(l, at);

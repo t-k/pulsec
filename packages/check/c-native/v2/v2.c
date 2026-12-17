@@ -61,6 +61,35 @@ static bool v2_is_top_level_parent(uint32_t parent, uint32_t grandparent, uint32
   return parent != V2_NONE && (parent == root || grandparent == root);
 }
 
+static bool v2_is_es6_target(_array const uint8_t *s, size_t len)
+  _requires(s._length == len)
+  _ensures((len != 3u && len != 6u) ==> !return)
+  _ensures(return ==> ((len == 3u && (s[0] == 101u || s[0] == 69u) && (s[1] == 115u || s[1] == 83u) && s[2] == 54u) ||
+                       (len == 6u && (s[0] == 101u || s[0] == 69u) && (s[1] == 115u || s[1] == 83u) &&
+                        s[2] == 50u && s[3] == 48u && s[4] == 49u && s[5] == 53u)))
+{
+  if (len == 3u)
+    return (s[0] == 'e' || s[0] == 'E') && (s[1] == 's' || s[1] == 'S') && s[2] == '6';
+  if (len == 6u)
+    return (s[0] == 'e' || s[0] == 'E') && (s[1] == 's' || s[1] == 'S') &&
+           s[2] == '2' && s[3] == '0' && s[4] == '1' && s[5] == '5';
+  return false;
+}
+
+static bool v2_cross_file_merge_conflict(bool is_global, bool has_first, bool same_owner,
+                                         uint32_t existing_spaces, uint32_t binding_spaces)
+  _ensures(return == (is_global && has_first && !same_owner && (existing_spaces & binding_spaces) != 0u))
+{
+  return is_global && has_first && !same_owner && (existing_spaces & binding_spaces) != 0u;
+}
+
+static bool v2_frozen_space_conflict(bool is_extension, bool has_frozen,
+                                     uint32_t frozen_spaces, uint32_t binding_spaces)
+  _ensures(return == (!is_extension && has_frozen && (frozen_spaces & binding_spaces) != 0u))
+{
+  return !is_extension && has_frozen && (frozen_spaces & binding_spaces) != 0u;
+}
+
 typedef struct {
   uint32_t node, parent;
 } Entry;
@@ -158,7 +187,8 @@ static bool activate(Program *program) {
     return true;
   }
   const char *target = p->target ? p->target : "esnext";
-  if (!strcasecmp(target, "es6") || !strcasecmp(target, "es2015")) {
+  size_t length = strlen(target);
+  if (v2_is_es6_target((const uint8_t *)target, length)) {
     for (uint32_t i = 0; i < lib->header->section[FILES].count; i++)
       if (eq(lib->strings + lib->files[i].name, "es6")) {
         memcpy(p->active_libs, lib->files[i].mask, sizeof p->active_libs);
@@ -167,7 +197,6 @@ static bool activate(Program *program) {
     return false;
   }
   char name[32];
-  size_t length = strlen(target);
   if (!v2_target_full_name_fits(length, sizeof name))
     return false;
   memcpy(name, target, length);
@@ -202,8 +231,9 @@ static bool add_binding(void *data, V2Binding binding) {
       sym->spaces = v2_spaces(&program->lib, sym->frozen, program->p->active_libs);
     }
   }
-  if (scope == &program->global && sym->first && sym->first->owner != u->module &&
-      (sym->spaces & binding.spaces)) {
+  if (v2_cross_file_merge_conflict(scope == &program->global, sym->first != NULL,
+                                   sym->first != NULL && sym->first->owner == u->module,
+                                   sym->spaces, binding.spaces)) {
     /* Cross-file merges need a single checked body before either file can complete. */
     sym->first->owner->unsupported = true;
     u->module->unsupported = true;
@@ -211,7 +241,9 @@ static bool add_binding(void *data, V2Binding binding) {
   /* Global interface extensions are checked with the module declarations. */
   bool extension = u->module->is_module && scope == &program->global &&
       u->ast.nodes[binding.node].kind == KInterfaceDeclaration && eq(name, "SymbolConstructor");
-  if (!extension && sym->frozen && (v2_spaces(&program->lib, sym->frozen, program->p->active_libs) & binding.spaces))
+  if (v2_frozen_space_conflict(extension, sym->frozen != NULL,
+                               sym->frozen ? v2_spaces(&program->lib, sym->frozen, program->p->active_libs) : 0u,
+                               binding.spaces))
     u->module->unsupported = true;
   sym->flags |= binding.flags;
   sym->spaces |= binding.spaces;
