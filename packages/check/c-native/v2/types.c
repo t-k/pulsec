@@ -648,7 +648,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
       items[i] = substitute(g, t.display[i], mapper, pending, depth + 1);
     TypeId result = !memcmp(items, t.display, t.count * sizeof *items) ? source : v2_union(g, items, t.count);
     if (result == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
     if (entry->result == TYPE_POISON)
       entry->result = result;
     else
@@ -660,36 +660,36 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
   t.application = 0;
   entry->result = v2_type(g, t);
   if (entry->result == TYPE_POISON)
-    return TYPE_POISON;
+    goto fail;
   if (t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
     TypeId *items = alloc_zero(g->arena, (t.count + 1) * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++) {
       items[i] = substitute(g, t.members[i], mapper, pending, depth + 1);
       if (items[i] == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     t.members = items;
   }
   if (t.base) {
     t.base = substitute(g, t.base, mapper, pending, depth + 1);
     if (t.base == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
   }
   if (t.kind == TYPE_RECORD && (g->types[t.heritage].kind == TYPE_PROMISE ||
       (g->types[t.heritage].kind == TYPE_COLLECTION && eq(g->types[t.heritage].literal, "AsyncIterable")))) {
     t.heritage = substitute(g, t.heritage, mapper, pending, depth + 1);
     if (t.heritage == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
   }
   if (t.kind == TYPE_RECORD && t.parameter && t.base && !t.properties && !t.parameter_count) {
     t.parameter = substitute(g, t.parameter, mapper, pending, depth + 1);
     if (t.parameter == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
   }
   if (t.construct) {
     t.construct = substitute(g, t.construct, mapper, pending, depth + 1);
     if (t.construct == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
   }
   Property **tail = &t.properties;
   for (Property *p = t.properties; p; p = p->next) {
@@ -704,7 +704,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
     if (p->write_type)
       copy->write_type = substitute(g, p->write_type, mapper, pending, depth + 1);
     if (copy->type == TYPE_POISON || copy->write_type == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
     *tail = copy;
     tail = &copy->next;
   }
@@ -717,43 +717,50 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
     if (!sig->result && sig->implementation && sig->overload)
       sig->result = sig->overload->result;
     if (!sig->result)
-      return TYPE_POISON;
+      goto fail;
     if (sig->constraint && sig->type_count) {
       sig->constraint = substitute(g, sig->constraint, mapper, pending, depth + 1);
       if (sig->constraint == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     if (sig->type_count == 2 && sig->type_params && sig->constraint == TYPE_STRING && sig->count == 2 &&
         sig->parameters[1] == sig->type_params[1] && g->types[sig->parameters[0]].kind == TYPE_UNION) {
       TypeId domain = sig->second_constraint ? sig->second_constraint : g->types[sig->type_params[1]].base;
       sig->second_constraint = substitute(g, domain, mapper, pending, depth + 1);
       if (sig->second_constraint == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     if (sig->this_type) {
       sig->this_type = substitute(g, sig->this_type, mapper, pending, depth + 1);
       if (sig->this_type == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
     for (uint32_t i = 0; i < sig->count; i++) {
       sig->parameters[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
       if (sig->parameters[i] == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     if (sig->predicate) {
       sig->predicate = substitute(g, sig->predicate, mapper, pending, depth + 1);
       if (sig->predicate == TYPE_POISON)
-        return TYPE_POISON;
+        goto fail;
     }
     sig->result = substitute(g, sig->result, mapper, pending, depth + 1);
     if (sig->result == TYPE_POISON)
-      return TYPE_POISON;
+      goto fail;
     *link = sig;
     link = &sig->overload;
   }
   g->types[entry->result] = t;
   return entry->result;
+fail:
+  for (Instantiated **pp = &pending[page]->slots[slot]; *pp; pp = &(*pp)->next)
+    if (*pp == entry) {
+      *pp = entry->next;
+      break;
+    }
+  return TYPE_POISON;
 }
 
 TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {

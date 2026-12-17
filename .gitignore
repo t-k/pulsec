@@ -5,3 +5,4 @@ docs.local/
 *.profdata
 .DS_Store
 .tmc/
+packages/check/c-native/vendor/

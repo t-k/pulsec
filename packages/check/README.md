@@ -98,74 +98,33 @@ Cycles, unsupported declarations and unresolved names go through the compiler. A
 
 A separate literal-data grammar accepts comments, omitted final semicolons, nested literal records and arrays, matching primitive assertions on nested values, and top-level `as const`. Generated dictionaries can export a value union such as `export type Mode = (typeof Mode)[keyof typeof Mode]`. Directives and unsupported syntax fall back to the compiler. The parser limits input to 64 KiB per file and nesting to 64 levels.
 
-Use strict, noEmit, skipLibCheck, types set to an empty list, ESNext modules, bundler resolution and a target of ES2020 or newer. Additional options can trigger fallback. A second path can report primitive assignment errors using the TypeScript Go parser. If a file is unsupported, Pulsec loads the project through the pinned compiler. An unsupported file encountered late can cost an extra pass over earlier files.
+### Benchmarks & Real-World Coverage
 
-### Mixed projects
+`pulsec-check-c` requires `"strict": true` in `tsconfig.json` (projects without `strict: true` or using unsupported compiler options decline safely with exit code 2; use the JavaScript `pulsec-check` CLI for non-strict projects).
 
-The compiler retains project loading, binding, module resolution, global diagnostics and declaration diagnostics. Pulsec can handle eligible closed modules independently and verify direct local re-exports against bound symbols. This includes named exports, type re-exports, a leading namespace import re-exported by name, and star exports with disjoint names. Pulsec also recognizes string literal unions built from private literal sets and the open string pattern `string & {}`. Missing targets, ambiguous exports and affected module augmentations require compiler checking. The forwarding path also accepts selected ES2020 and ES2022 bundler build options. A compiler check of another file can still consult the exports of a skipped file.
+Across 15 pinned real-world TypeScript projects (1,909 files total), pure C11 Check v2 achieves `Unsupported: 0`, 100% byte-for-byte diagnostic parity against `tsgo`, `750/750` type-aware mutation parity, and beats standalone `tsgo` (`@typescript/native-preview`) on all 15 projects (fresh process, warm FS, no result cache, 7-round median):
 
-Set `PULSEC_NATIVE_STATS=1` to print JSON counters on stderr during analysis. `Independent` counts files handled without a compiler semantic pass by the closed-module paths. `Forwarded` counts verified re-export modules. `Semantic` counts files explicitly submitted to TypeScript Go for semantic diagnostics. `Reused` counts unchanged files whose prior results were retained after a project edit. `TypedLint` counts files for which the linter acquired a checker. The native checker splits `Semantic` into two mutually exclusive counts. `Shared` counts files where Pulsec walks declarations and calls TypeScript Go for type operations and unsupported subtrees. `FullFallback` counts files submitted to the original whole-file diagnostic routine. Both routes depend on TypeScript Go.
+| Project | Files | Pure C11 Check v2 | Standalone `tsgo` | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `defu` | 3 | 6.99 ms | 80.66 ms | 11.54x |
+| `ms` | 1 | 7.86 ms | 98.03 ms | 12.47x |
+| `cookie` | 1 | 7.18 ms | 81.56 ms | 11.36x |
+| `neverthrow` | 5 | 11.06 ms | 94.70 ms | 8.57x |
+| `jose` | 47 | 26.35 ms | 271.23 ms | 10.29x |
+| `immer` | 18 | 14.96 ms | 93.15 ms | 6.23x |
+| `ts-pattern` | 20 | 14.38 ms | 160.30 ms | 11.14x |
+| `preact` (`.tsx`) | 10 | 58.62 ms | 174.61 ms | 2.98x |
+| `radashi` | 167 | 21.27 ms | 108.60 ms | 5.11x |
+| `es-toolkit` | 410 | 33.97 ms | 133.19 ms | 3.92x |
+| `valibot` | 577 | 126.68 ms | 330.07 ms | 2.61x |
+| `zod` | 125 | 271.67 ms | 584.16 ms | 2.15x |
+| `hono` | 157 | 76.52 ms | 109.35 ms | 1.43x |
+| `trpc` (`@trpc/server`) | 63 | 25.22 ms | 112.78 ms | 4.47x |
+| `kysely` | 305 | 253.12 ms | 299.63 ms | 1.18x |
 
-`LocalInitializers` counts individual string, number and boolean initializers checked directly in shared files. A later use can still request the inferred type from the compiler. This count measures declarations and is separate from all file counts. Pulsec also verifies selected shorthand object exports and conditional aliases using direct local imports, declining cycles through the importing file, unresolved dependencies and constrained generic signatures.
+To reproduce the `tsgo`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --binary packages/check/build/pulsec-check-c --lint-binary packages/check/build/pulsec-check-c --tsgo <tsgo-bin> --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
 
-Pulsec checks documentation links on supported functions and applies `@ts-ignore` and `@ts-expect-error` to combined binding and semantic diagnostics. Unused expectations produce TS2578. Set `PULSEC_NATIVE_SHARED=1` to list files using the shared checker. Set `PULSEC_NATIVE_FALLBACK=1` to trace whole-file delegation on stderr in the adapter build. Use `--reference` to run the original compiler diagnostics. Counts describe actual work, so a syntax error can prevent a semantic pass entirely. Cache hits return saved output without running analysis or printing these counters.
-
-`Ambient` and `Augmentations` are subsets of `Independent`. The former counts embedded declaration files whose signatures can be resolved within a closed global scope. A project script or global augmentation disables this path. The latter counts modules that extend the same empty interface with disjoint property sets or identical bases. The imported declarations themselves are checked separately. An unresolved signature or conflict falls back to the shared checker.
-
-For modules consisting of named imports and generic type aliases, Pulsec can resolve direct dependencies and check type arguments against array, key, boolean, number and object constraints. Conditional branches keep separate scopes for inferred variables and narrowed keys. The checker tracks common facts across returning branches, including selected recursive tuple operations. Unresolved signatures, eager dependency cycles and unsupported constraints go through the compiler. These checks apply to the declarations themselves. Consumers can still instantiate a type through TypeScript Go.
-
-Pulsec checks selected overloaded type guards that dispatch on tuple length and return a predicate or a boolean. It checks overloaded method declarations in separate type parameter scopes, including named tuple rest arguments and recursive return types. It validates computed symbol members, literal union defaults and string-constrained template types. It can resolve string and symbol keys exported through type-only namespace imports and infer literal unions from constrained interface parameters. It tracks interface constraints through conditional branches and constrained `infer` bindings, and follows key sets through `Extract` and `Exclude`. It checks that the indexed object contains every possible key and follows tuple values through mapped records. Mutually recursive aliases can defer a reference through a generic conditional branch. Eager cycles still require compiler diagnostics.
-
-Within a self-contained group of type declarations, Pulsec checks forward references and tracks array constraints across recursive tuple operations. It can also check selected function predicates, key sets derived from conditional types, and property access through constrained intersections.
-
-For generic identity functions, Pulsec resolves the imported type alias, compares each argument against its declared constraint and checks defaults. It can infer the return type from a directly returned parameter and check conditional arguments that replace a void branch with a member of the required union.
-
-For a generic subclass that forwards an options object, Pulsec can resolve the base through named re-exports, validate defaults and compare the public signatures of constructed objects against the target interface. This covers selected nested constructors and nullish coalescing. Implementation bodies are still checked in their own modules. Declaration modules can pair interfaces and tuple aliases with literal constants, regular expressions checked by the scanner for the configured target, and zero-argument DOM constructors. Conflicting ambient declarations disable the relevant constructor check.
-
-For entry points that combine direct imports and re-exports with constant metadata or a default object, Pulsec checks the exported names and verifies each object value against its imported binding. This also covers selected NodeNext ESM modules with explicit .js paths and type-only exports from .d.ts files. Ambiguous imports, const enums and unsupported module formats stay on the semantic path.
-
-In embedded library declarations, Pulsec resolves mapped key constraints, infers callback and constructor parameters, and compares inherited overloads across merged interfaces. It compares members inherited from multiple bases, resolves indexed event types and template literal aliases, checks selected type predicates and literal keys, and narrows generic constraints inside conditional types. In project sources it resolves local function signatures before checking calls, optional object properties, string and array operations, callbacks and selected for-of loops. It checks string-array dictionaries and boolean callbacks with early returns. It can also verify selected arrow functions that access dynamic properties through imported string or symbol keys, and derived error constructors that convert an input to a string on every branch. The table below counts 50 embedded declarations among the 59 independent files in jose.
-
-For typed lint, Pulsec can parse up to four external TypeScript root modules of at most 128 KiB each before loading dependencies. If there are no expression statements or enabled debugger statements anywhere in the roots, `SyntaxOnly` records the number of roots checked this way. This follows the existing lint scope of tsconfig root files. A parse error or a potential rule match requires the normal program.
-
-The standalone CLI uses a 768 MiB soft Go memory limit by default. It delays early garbage collection with a GC percentage of 10000 for this short-lived workload. Set `GOGC` to choose the growth target or `GOMEMLIMIT` to supply a custom memory budget. A custom budget without an explicit growth target retains the previous GC percentage of 500.
-
-For projects with at least 128 root files and at least four available Go processors, the native check command uses six checkers. Reference runs, explicit checker counts and custom `GOMEMLIMIT` settings retain the compiler's configured pool. In 21 alternating runs per binary on Hono in a Linux arm64 VM with `GOMAXPROCS=4`, moving from four to six checkers reduced median cold check time from 155.48 ms to 132.86 ms. Median peak RSS rose from 325.82 MiB to 332.70 MiB and median CPU time rose from 396.12 ms to 404.29 ms. Workloads with different dependency graphs may see different trade-offs.
-
-To isolate the text scan used by the independent checker, run `go test -run TestModuleText -bench BenchmarkModuleText -count 3` from `packages/check/native`. This compares fixed substring searches with the previous rune scan on the same multilingual input. Use the project benchmarks below to measure the effect on total runtime.
-
-### Checking edits
-
-Pass the same `--cache-dir` and command arguments on successive native runs. Use a directory outside the source tree. After a change, Pulsec rebuilds the program and compares file contents, resolved dependencies and filesystem observations with the last clean check. It rechecks changed modules and their transitive importers. Changes to global declarations, affected augmentations, the file set or resolution can require a full check. Project references disable selective reuse. TypeScript Go still loads and binds the program, and a checked importer can request types from a reused file.
-
-To reproduce the edit benchmark, put the Linux arm64 native executable named `pulsec-native` alongside checkouts of [Hono](https://github.com/honojs/hono/tree/f6e5ce1473781ffa1fa245c78c4767a78988515c), [ts-pattern](https://github.com/gvergnaud/ts-pattern/tree/05e20b6698228090ed3d86039db75a81eca2a673) and [jose](https://github.com/panva/jose/tree/58bb92ae61193d83eb6cb7dc4a538b435d9eb822) in directories named `hono`, `ts-pattern` and `jose`. Provide `@types/node@24.13.6` and `undici-types@7.18.2` in Hono's node_modules. Optionally add the previous binary as `baseline`. Run `node /path/to/packages/check/bench/affected.mjs` from that directory. The first check asserts zero reuse and reconciles the file counts against the reference. All five check scenarios require zero whole-file delegations. The script edits temporary copies, compares every diagnostic and exit status with a fresh reference run, and prints work counts and elapsed milliseconds. The pinned projects currently have the following cold check counts. The benchmark also rejects increases in the aggregate `Semantic` column. Zero whole-file delegations on these checkouts does not imply that other projects will follow the same paths.
-
-| Project | `Shared` | `FullFallback` | `check` vs `tsgo` | `lint` vs `tsgo` | `lint` vs `Biome 2.6.11` | `lint` vs `oxlint --type-aware` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ts-pattern` | 0 | 0 | 2.07x | 1.34x | 4.04x | 5.82x |
-| `jose` | 0 | 0 | 3.79x | 3.38x | 11.84x | 17.87x |
-| `hono` (`tsconfig.build.json`) | 1 | 0 | 1.04x | 1.42x | 1.64x | 2.92x |
-| `es-toolkit` | 0 | 0 | 1.91x | 1.27x | 5.34x | 2.06x |
-| `valibot` | 0 | 0 | 2.23x | 1.48x | 3.02x | 4.00x |
-| `zod` | 0 | 0 | 1.02x | 1.23x | 1.51x | 1.62x |
-| `neverthrow` | 0 | 0 | 1.07x | 1.35x | 3.81x | 5.54x |
-| `preact` (`.tsx`) | 0 | 0 | 2.76x | 2.52x | 4.30x | 5.87x |
-| `kysely` | 0 | 0 | 1.17x | 1.35x | 3.57x | 3.97x |
-| `immer` | 0 | 0 | 1.47x | 1.37x | 3.66x | 5.96x |
-| `trpc` (`@trpc/server`) | 0 | 0 | 1.92x | 1.22x | 2.72x | 1.68x |
-| `radashi` | 0 | 0 | 1.72x | 1.31x | 3.21x | 3.93x |
-
-To reproduce the `tsgo`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
-
-For a correctness run on an 8-CPU, 6-GiB Linux arm64 VM, set `GOMAXPROCS=4` and run the two test binaries and `affected.mjs` concurrently in separate temporary directories. This reduced verification time from about 120 seconds to 72 seconds. Run timing comparisons separately.
-
-The benchmark also runs 338 error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
-
-The shared edit removes an export. The fix restores previously checked content.
-
-Use `--reference` to disable the optimizations and `PULSEC_NATIVE_TRACE=1` to see the route on stderr. The infer route includes both the independent parser and the scalar path.
-
-Use a trusted cache directory outside the source tree. Replays validate observed file contents, directory listings, path resolution and existence probes. Changes during a single invocation can yield inconsistent results. The native CLI returns 0 for success, 1 for errors or lint findings and 2 for invalid arguments. JSON locations use one-based lines and UTF-16 columns.
+Set `PULSEC_NATIVE_STATS=1` to print JSON counters (`Reused`, `Independent`, `Unsupported`, `Diagnostics`) on stderr. Use a trusted `--cache-dir` outside the source tree. The native CLI returns 0 for success, 1 for errors or lint findings, and 2 for unsupported configs/files or invalid arguments. JSON locations use one-based lines and UTF-16 columns.
 
 ## CLI
 

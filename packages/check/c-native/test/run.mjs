@@ -4111,6 +4111,22 @@ test('persistent cache-dir reuses verified results, invalidates edits, ignores t
   assert.equal(u2.stats.Reused, 0)
 })
 
+test('v2 cache key invalidates when tsconfig strict or lib changes', t => {
+  const dir = mkdtempSync(join(root, 'cache-cfg-'))
+  const cacheDir = mkdtempSync(join(root, 'cache-cfg-dir-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); rmSync(cacheDir, { recursive: true, force: true }) })
+  writeFileSync(join(dir, 'index.ts'), 'export const n: number = 1;\n')
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ['ES2022'] }, files: ['index.ts'] }))
+  const r1 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r1.status, 0)
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { noEmit: true, lib: ['ES2022'] }, files: ['index.ts'] }))
+  const r2 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r2.status, 2)
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ['ES2022', 'NoSuchLib'] }, files: ['index.ts'] }))
+  const r3 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r3.status, 2)
+})
+
 test('key extraction preserves finite keys through a non-distributive conditional', t => {
   const src = 'type Keys<T> = [T] extends [unknown] ? Extract<keyof T,string> | `${Extract<keyof T,number>}` : never; type K=Keys<{a:number;b:string}>; '
   project(t, src+'const k:K="a";')('check', 0)

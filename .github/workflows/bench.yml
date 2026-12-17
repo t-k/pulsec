@@ -197,9 +197,6 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
-      - name: Build pure C11 pulsec-check-c
-        run: |
-          (cd packages/check/c-native && node build.mjs)
       - name: Install competitor engines in isolated temp directory
         shell: bash
         run: |
@@ -210,6 +207,10 @@ jobs:
             npm init -y >/dev/null
             npm install --no-audit --no-fund @typescript/native-preview @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript >/dev/null
           )
+      - name: Build pure C11 pulsec-check-c
+        shell: bash
+        run: |
+          (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/node_modules/typescript/lib" node build.mjs)
       - name: Run @pulsec/check & type-aware lint benchmarks (vs tsgo, Biome, oxlint --type-aware, ESLint)
         shell: bash
         run: |

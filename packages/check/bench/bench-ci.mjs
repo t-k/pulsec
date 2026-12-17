@@ -399,12 +399,18 @@ try {
 
     lint();
 
-    // Warmup external linters once
+    // Warmup external linters once (0 = clean, 1 = findings; any other exit code is a runner/config failure)
+    function checkLinterRun(label, res) {
+      if (res.status !== 0 && res.status !== 1) {
+        throw new Error(`${label} failed (rc=${res.status}) on ${spec.name}: ${res.stderr || res.stdout}`);
+      }
+      return res.ms;
+    }
     if (biomeBin) {
-      runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir });
+      checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir }));
     }
     if (oxlintBin) {
-      runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir });
+      checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir }));
     }
 
     const lintPulsec = [];
@@ -413,10 +419,10 @@ try {
     for (let i = 0; i < rounds; i++) {
       lintPulsec.push(lint());
       if (biomeBin) {
-        lintBiome.push(runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir }).ms);
+        lintBiome.push(checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir })));
       }
       if (oxlintBin) {
-        lintOxlint.push(runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir }).ms);
+        lintOxlint.push(checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir })));
       }
     }
 
@@ -424,13 +430,10 @@ try {
     let eslintMs = null;
     if (eslintBin && spec.eslint) {
       const eslintEnv = { ...process.env, PULSEC_ESLINT_TSCONFIG: './' + spec.tsconfig };
-      const warm = runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv });
-      if (warm.status === 2) {
-        throw new Error(`ESLint failed (rc=2) on ${spec.name}: ${warm.stderr || warm.stdout}`);
-      }
+      checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv }));
       const esTimes = [];
       for (let i = 0; i < eslintRounds; i++) {
-        esTimes.push(runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv }).ms);
+        esTimes.push(checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv })));
       }
       eslintMs = median(esTimes);
     }

@@ -99,15 +99,25 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->consistent_case << 15) | ((uint64_t)p->object_has_own << 16) | ((uint64_t)p->bigint_literals << 17) |
       ((uint64_t)p->iterator_helpers << 18) | ((uint64_t)p->erasable << 19) | ((uint64_t)p->reject_unreachable << 20) |
       ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22) | ((uint64_t)p->segmenter << 23) |
-      ((uint64_t)p->check_v2 << 24);
+      ((uint64_t)p->check_v2 << 24) | ((uint64_t)p->strict << 25) | ((uint64_t)p->property_init << 26) |
+      ((uint64_t)p->property_init_set << 27) | ((uint64_t)p->error_cause << 28) |
+      ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
+  pulsec_sha256_str(&ctx, p->target);
+  pulsec_sha256_str(&ctx, p->jsx_factory);
+  pulsec_sha256_str(&ctx, p->jsx_fragment);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
+  for (size_t i = 0; i < p->lib_count; i++)
+    pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);
+  pulsec_sha256_u64(&ctx, p->active_libs[0]);
+  pulsec_sha256_u64(&ctx, p->active_libs[1]);
   pulsec_sha256_u64(&ctx, (uint64_t)p->count);
   for (size_t i = 0; i < p->count; i++) {
     const Module *m = p->files[i];
     pulsec_sha256_str(&ctx, m->path);
     uint64_t mf = ((uint64_t)m->root << 0) | ((uint64_t)m->tsx << 1) | ((uint64_t)m->declaration << 2) |
-                  ((uint64_t)m->unsupported << 3);
+                  ((uint64_t)m->unsupported << 3) | ((uint64_t)m->unresolved << 4);
     pulsec_sha256_u64(&ctx, mf);
     pulsec_sha256_u64(&ctx, (uint64_t)m->size);
     if (m->source && m->size > 0)

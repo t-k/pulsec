@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- **BREAKING (`@pulsec/check`)**: Removed the Go/CGO `pulsec-native` runner (`packages/check/native/`, `-49,693` LOC of Go) completely and promoted pure C11 Check v2 (`packages/check/build/pulsec-check-c`) to the default native `check` engine. Build with `npm run build:native --workspace @pulsec/check` using a C11 compiler (Go is no longer required).
+- **BREAKING (`@pulsec/check`)**: Removed the Go/CGO `pulsec-native` runner (`packages/check/native/`, `-49,693` LOC of Go) completely and promoted pure C11 Check v2 (`packages/check/build/pulsec-check-c`) to the default native `check` engine. Build with `npm run build:native --workspace @pulsec/check` using a C11 compiler (Go is no longer required). `pulsec-check-c` requires `"strict": true` in `tsconfig.json` and declines non-strict or unsupported configs with exit code 2 (use the JavaScript `pulsec-check` CLI for non-strict projects).
 - Updated `.github/workflows/bench.yml` and `packages/check/bench/bench-ci.mjs` to benchmark `pulsec-check-c` directly against standalone `@typescript/native-preview` (`tsgo`), `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint`.
 - Upgrade the companion packages together with `pulsec` 0.7.0 (`@pulsec/check` 0.2.0, `@pulsec/lint` 0.2.0, and the rest of the `@pulsec/*` workspace).
 

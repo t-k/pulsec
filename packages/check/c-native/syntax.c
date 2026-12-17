@@ -1,6 +1,6 @@
 #include "check.h"
 #include "utf8.h"
-#include "../../../native/compiler/generated/Custard.h"
+#include "compiler/generated/Custard.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
