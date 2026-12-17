@@ -11724,3 +11724,48 @@ test('v2 keeps generic arguments inside array elements', t => {
   `
   assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks literal union membership in templates and forwards optional error options', t => {
+  const source = [
+    "type Mode = 'read' | 'write'",
+    "export const message = \`mode \${'read' satisfies Mode}\`",
+    'export class Failure extends Error { constructor(options?: ErrorOptions) { super(message, options) } }'
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'read' satisfies", "'other' satisfies"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 follows readonly array item aliases through includes and record access', t => {
+  const source = `
+    export const levels = ['info', 'warn'] as const
+    type Item<T> = T extends ReadonlyArray<infer I> ? I : never
+    type Level = Item<typeof levels>
+    export function enabled(level: Level, mask: Readonly<Record<Level, boolean>>): boolean {
+      return levels.includes(level) && mask[level]
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('includes(level)', "includes('missing')")
+  assert.equal(project(t, invalid)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers a promise result from a contextual async consumer with options', t => {
+  const source = `
+    interface Client { id: number }
+    interface Options { timeout: number }
+    interface Provider {
+      run<T>(fn: (client: Client) => Promise<T>, options?: Options): Promise<T>
+    }
+    export async function use(provider: Provider, options?: Options): Promise<number> {
+      return await provider.run(async client => { return client.id }, options)
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const [invalid, code] of [
+    [source.replace('client.id', 'client.missing'), 2339],
+    [source.replace('Promise<number>', 'Promise<string>'), 2322]
+  ]) {
+    const { reports } = project(t, invalid)('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [code])
+  }
+})
