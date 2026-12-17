@@ -71,7 +71,7 @@ typedef struct {
   Arena *arena;
   V2Type *types;
   uint32_t count, capacity;
-  Instantiated **instances;
+  struct InstancePage **instances;
   struct UnionIndex *unions;
   struct NameIndex *names;
   struct LibraryLines *library_lines;

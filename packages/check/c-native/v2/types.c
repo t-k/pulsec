@@ -1,8 +1,11 @@
 #include "types.h"
 #include <stdlib.h>
 
-/* Balance chains in large generic graphs against the per-instantiation table copy. */
-enum { INSTANCE_BUCKETS = 1024 };
+/* 型グラフのコピー間で未変更のページを共有する。 */
+enum { INSTANCE_PAGES = 128, INSTANCE_SLOTS = 512 };
+struct InstancePage {
+  Instantiated *slots[INSTANCE_SLOTS];
+};
 struct Instantiated {
   TypeId source, result;
   TypeMapper mapper;
@@ -13,7 +16,13 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
   if (g->count == g->capacity) {
     if (g->capacity >= (1u << 20))
       return TYPE_POISON;
-    g->capacity = g->capacity ? g->capacity * 2 : 64;
+    /* 古い配列もアリーナに残るため、大きなグラフでは再コピーの回数を抑える。 */
+    if (g->capacity >= (1u << 17))
+      g->capacity = 1u << 20;
+    else if (g->capacity >= 8192)
+      g->capacity *= 8;
+    else
+      g->capacity = g->capacity ? g->capacity * 2 : 64;
     V2Type *types = alloc_zero(g->arena, g->capacity * sizeof *types);
     if (g->count)
       memcpy(types, g->types, g->count * sizeof *types);
@@ -34,7 +43,7 @@ static int compare_ids(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
-enum { UNION_BUCKETS = 4096 };
+enum { UNION_BUCKETS = 65536 };
 typedef struct UnionEntry {
   TypeId id;
   struct UnionEntry *next;
@@ -160,7 +169,7 @@ static bool closed_application(TypeGraph *g, TypeId id, unsigned depth) {
 
 /* Install record placeholders in the local substitution before following
    their properties. Publish only after the entire substitution succeeds. */
-static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instantiated **pending, unsigned depth) {
+static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct InstancePage **pending, unsigned depth) {
   if (depth >= 128 || source >= g->count || source == TYPE_POISON)
     return TYPE_POISON;
   for (const TypeMapper *m = &mapper; m; m = m->next)
@@ -601,8 +610,14 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
-  Instantiated **bucket = &pending[(source ^ (mapper.argument * 31u)) % INSTANCE_BUCKETS];
-  for (Instantiated *i = *bucket; i; i = i->next)
+  /* 先頭の引数が共通でも後続の型引数で分散させ、同一性はチェーン全体で判定する。 */
+  unsigned hash = 0;
+  for (const TypeMapper *m = &mapper; m; m = m->next)
+    hash = (hash ^ m->argument) * 2654435761u;
+  hash ^= source;
+  unsigned page = (hash / INSTANCE_SLOTS) % INSTANCE_PAGES, slot = hash % INSTANCE_SLOTS;
+  Instantiated *head = pending[page] ? pending[page]->slots[slot] : NULL;
+  for (Instantiated *i = head; i; i = i->next)
     if (i->source == source && same_mapper(&i->mapper, &mapper)) {
       /* Allocate a back edge only for recursive unions. Keep the slot out
          of the union index until its substituted members are known. */
@@ -611,7 +626,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       return i->result;
     }
   Instantiated *entry = NEW(g->arena, Instantiated);
-  *entry = (Instantiated){source, TYPE_POISON, mapper, *bucket};
+  *entry = (Instantiated){source, TYPE_POISON, mapper, head};
   /* Callers may build mapper chains on the stack or refine them later. */
   TypeMapper *owned = &entry->mapper;
   for (const TypeMapper *link = mapper.next; link; link = link->next) {
@@ -620,7 +635,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     owned->next = copy;
     owned = copy;
   }
-  *bucket = entry;
+  if (!pending[page] || (g->instances && pending[page] == g->instances[page])) {
+    struct InstancePage *copy = NEW(g->arena, struct InstancePage);
+    if (pending[page])
+      *copy = *pending[page];
+    pending[page] = copy;
+  }
+  pending[page]->slots[slot] = entry;
   if (t.kind == TYPE_UNION) {
     TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++)
@@ -739,7 +760,7 @@ TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
   if (mapper.argument >= g->count || mapper.argument == TYPE_POISON || mapper.parameter == TYPE_POISON)
     return TYPE_POISON;
   /* A failed substitution must not publish provisional recursive entries. */
-  Instantiated *pending[INSTANCE_BUCKETS] = {0};
+  struct InstancePage *pending[INSTANCE_PAGES] = {0};
   if (g->instances)
     memcpy(pending, g->instances, sizeof pending);
   TypeId result = substitute(g, source, mapper, pending, 0);
