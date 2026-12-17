@@ -12203,3 +12203,20 @@ test('v2 checks callbacks mixed with column aliases', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
   assert.deepEqual(project(t, source.replace('eb.id', '"bad"'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 checks set operands and ordered output keys', t => {
+  const source = [
+    'interface Expr<O> { readonly expressionType: O | undefined }',
+    'type Operand<O> = Expr<O> | ReadonlyArray<Expr<O>> | (() => Expr<O>)',
+    'type Order<O> = (keyof O & string) | Expr<unknown>',
+    'interface Query<O> extends Expr<O> { unionAll<E extends Operand<O>>(e:E):Query<O>; orderBy<K extends Order<O>>(key:K):Query<O>; execute():Promise<O[]> }',
+    'declare const lhs: Query<{id:number,name:string}>',
+    'declare const rhs: Query<{id:number,name:string}>',
+    "const rows: Promise<{id:number,name:string}[]> = lhs.unionAll(rhs).orderBy('name').orderBy('id').execute()"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [source.replace('rhs: Query<{id', 'rhs: Query<{other'), source.replace('rhs: Query<{id:number', 'rhs: Query<{id:string'), source.replace("'name'", "'missing'")])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const wrongResult = source.replace('rows: Promise<{id:number', 'rows: Promise<{id:string')
+  assert.deepEqual(project(t, wrongResult)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
