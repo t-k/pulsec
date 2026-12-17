@@ -157,7 +157,11 @@ static inline bool is_utf8_bom(_array const uint8_t *src, uint32_t len, uint32_t
 
 /* ECMAScript WhiteSpace & LineTerminator Unicode sequences (UTF-8):
  * U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF */
-static inline uint32_t min_uni_ws_len(const uint8_t *src, uint32_t len, uint32_t pos, bool *is_nl_out) {
+static inline uint32_t min_uni_ws_len(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos < len && len <= 0x7fffffffU)
+  _ensures((return == 0U || return == 2U || return == 3U) && pos + return <= len)
+  _ensures(return == 2U ==> (src[pos] == 0xC2U && src[pos + 1U] == 0xA0U))
+{
   uint8_t b0 = src[pos];
   if (b0 == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
   if (pos + 2U >= len) return 0U;
@@ -166,7 +170,7 @@ static inline uint32_t min_uni_ws_len(const uint8_t *src, uint32_t len, uint32_t
   if (b0 == 0xE2U) {
     if (b1 == 0x80U) {
       if (b2 >= 0x80U && b2 <= 0x8AU) return 3U; /* U+2000..U+200A */
-      if (b2 == 0xA8U || b2 == 0xA9U) { if (is_nl_out) *is_nl_out = true; return 3U; } /* U+2028/U+2029 */
+      if (b2 == 0xA8U || b2 == 0xA9U) return 3U; /* U+2028/U+2029 */
       if (b2 == 0xAFU) return 3U; /* U+202F */
     } else if (b1 == 0x81U && b2 == 0x9FU) {
       return 3U; /* U+205F */
@@ -177,20 +181,66 @@ static inline uint32_t min_uni_ws_len(const uint8_t *src, uint32_t len, uint32_t
   return 0U;
 }
 
-static inline bool is_ident_start_at(const uint8_t *src, uint32_t len, uint32_t pos) {
+static inline bool is_ident_start_at(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos < len && len <= 0x7fffffffU)
+  _ensures(((MIN_LUT[src[pos]] & 1U) != 0U) ==> return)
+  _ensures((src[pos] < 0x80U && (MIN_LUT[src[pos]] & 1U) == 0U && src[pos] != 92U) ==> !return)
+{
   uint8_t c = src[pos];
   if (is_ascii_ident_start(c)) return true;
   if (c == '\\' && pos + 1U < len && src[pos + 1U] == 'u') return true;
   if (c >= 0x80U) {
-    if (min_uni_ws_len(src, len, pos, NULL) > 0U) return false;
+    if (min_uni_ws_len(src, len, pos) > 0U) return false;
     return true;
   }
   return false;
 }
 
+static inline uint32_t min_scan_ascii_ident_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
+  while (pos < len && (MIN_LUT[src[pos]] & 2U) != 0)
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
+    pos++;
+  }
+  return pos;
+}
+
+static inline uint32_t min_scan_ident_escape_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos + 2U <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos + 2U && return <= len)
+{
+  pos += 2U;
+  if (pos < len && src[pos] == '{') {
+    pos++;
+    while (pos < len && src[pos] != '}')
+      _invariant(_live(pos))
+      _invariant(pos >= _old(pos) + 3U && pos <= len)
+      _decreases(len - pos)
+    {
+      pos++;
+    }
+    if (pos < len) pos++;
+  } else {
+    pos = (len - pos >= 4U) ? (pos + 4U) : len;
+  }
+  return pos;
+}
+
 /* Scan identifier continuation stopping before Unicode NBSP / LS / PS / BOM. */
-static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t len, uint32_t pos, bool *has_escape) {
-  for (;;) {
+static inline uint32_t scan_ident_end(_array const uint8_t *src, uint32_t len, uint32_t pos, bool *has_escape)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
+  while (pos < len)
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
 #if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
     /* Fast scalar prefix for short identifiers (1..3 bytes), then 16-byte SIMD for medium/long identifiers */
     uint32_t s0 = pos;
@@ -207,29 +257,18 @@ static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t len, uint32_t
     }
 scalar_tail:
 #endif
-    while (pos < len && (MIN_LUT[src[pos]] & 2U) != 0) pos++;
-    if (pos >= len) break;
-    uint8_t c = src[pos];
-    if (c == '\\' && pos + 1U < len && src[pos + 1U] == 'u') {
+    pos = min_scan_ascii_ident_end(src, len, pos);
+    if (pos >= len) return pos;
+    if (src[pos] == '\\' && pos + 1U < len && src[pos + 1U] == 'u') {
       *has_escape = true;
-      pos += 2U;
-      if (pos < len && src[pos] == '{') {
-        pos++;
-        while (pos < len && src[pos] != '}') pos++;
-        if (pos < len) pos++;
-      } else {
-        for (uint32_t k = 0; k < 4U && pos < len; k++) pos++;
-      }
+      pos = min_scan_ident_escape_end(src, len, pos);
       continue;
     }
-    if (c >= 0x80U) {
-      if (min_uni_ws_len(src, len, pos, NULL) > 0U) {
-        break;
-      }
-      pos++;
+    if (src[pos] >= 0x80U && min_uni_ws_len(src, len, pos) == 0U) {
+      pos = pos + 1U;
       continue;
     }
-    break;
+    return pos;
   }
   return pos;
 }
@@ -379,16 +418,25 @@ static inline uint32_t scan_block_comment_end(const uint8_t *src, uint32_t len, 
   return len;
 }
 
-static bool is_legal_comment(const uint8_t *src, uint32_t start, uint32_t end) {
+static bool is_legal_comment(_array const uint8_t *src, uint32_t start, uint32_t end)
+  _requires(src._length >= end && start <= end && end <= 0x7fffffffU)
+  _ensures((end - start < 4U) ==> !return)
+  _ensures((end - start >= 4U && src[start + 2U] == 33U) ==> return)
+  _ensures(return ==> (end - start >= 4U && (src[start + 2U] == 33U ||
+                       _exists(uint32_t j, j >= start + 2U && j + 8U <= end && src[j] == 64U))))
+{
   if (end - start < 4U) return false;
   if (src[start + 2U] == '!') return true;
   uint32_t i = start + 2U;
-  while (i + 8U <= end) {
-    const uint8_t *p = (const uint8_t *)memchr(src + i, '@', (end - 7U) - i);
-    if (!p) return false;
-    i = (uint32_t)(p - src);
-    if (i + 8U <= end && memcmp(src + i, "@license", 8U) == 0) return true;
-    if (i + 9U <= end && memcmp(src + i, "@preserve", 9U) == 0) return true;
+  while (i + 8U <= end)
+    _invariant(_live(i))
+    _invariant(i >= start + 2U && i <= end)
+    _decreases(end - i)
+  {
+    if (src[i] == '@') {
+      if (memcmp(src + i, "@license", 8U) == 0) return true;
+      if (i + 9U <= end && memcmp(src + i, "@preserve", 9U) == 0) return true;
+    }
     i++;
   }
   return false;
@@ -694,34 +742,54 @@ static uint32_t scan_regex_end(_array const uint8_t *src, uint32_t len, uint32_t
   return len;
 }
 
-static uint32_t scan_number_end(const uint8_t *src, uint32_t len, uint32_t pos, bool *has_dot) {
+static inline uint32_t min_scan_digits_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
+  while (pos < len && (is_digit(src[pos]) || src[pos] == '_'))
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
+    pos++;
+  }
+  return pos;
+}
+
+static uint32_t scan_number_end(_array const uint8_t *src, uint32_t len, uint32_t pos, bool *has_dot)
+  _requires(src._length >= len && pos < len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
   *has_dot = false;
   if (src[pos] == '0' && pos + 1U < len) {
     uint8_t n = src[pos + 1U];
     if (n == 'x' || n == 'X' || n == 'b' || n == 'B' || n == 'o' || n == 'O') {
       pos += 2U;
-      while (pos < len && (is_ascii_ident_cont(src[pos]) || src[pos] == '_')) pos++;
+      while (pos < len && (is_ascii_ident_cont(src[pos]) || src[pos] == '_'))
+        _invariant(_live(pos))
+        _invariant(pos >= _old(pos) + 2U && pos <= len)
+        _decreases(len - pos)
+      {
+        pos++;
+      }
       return pos;
     }
   }
-  while (pos < len && (is_digit(src[pos]) || src[pos] == '_')) pos++;
-  if (pos < len && src[pos] == '.' && !(pos + 1U < len && src[pos + 1U] == '.')) {
+  pos = min_scan_digits_end(src, len, pos);
+  if (pos < len && src[pos] == '.' &&
+      !(pos + 2U < len && src[pos + 1U] == '.' && src[pos + 2U] == '.')) {
+    /* Includes `1..toString()` where `src[pos + 1U] == '.'` stops `min_scan_digits_end` immediately. */
     *has_dot = true;
-    pos++;
-    while (pos < len && (is_digit(src[pos]) || src[pos] == '_')) pos++;
-  } else if (pos < len && src[pos] == '.' && pos + 1U < len && src[pos + 1U] == '.' &&
-             !(pos + 2U < len && src[pos + 2U] == '.')) {
-    /* `1..toString()` -> `1.` is the number token (has_dot = true), followed by `.toString()` */
-    *has_dot = true;
-    pos++;
+    pos = pos + 1U;
   }
+  pos = min_scan_digits_end(src, len, pos);
   if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
     *has_dot = true; /* scientific notation also cannot be immediately followed by `.prop` without care, wait: 1e2.toString() IS valid */
-    pos++;
-    if (pos < len && (src[pos] == '+' || src[pos] == '-')) pos++;
-    while (pos < len && (is_digit(src[pos]) || src[pos] == '_')) pos++;
+    pos = pos + 1U;
+    if (pos < len && (src[pos] == '+' || src[pos] == '-')) pos = pos + 1U;
   }
-  if (pos < len && src[pos] == 'n') pos++;
+  pos = min_scan_digits_end(src, len, pos);
+  if (pos < len && src[pos] == 'n') pos = pos + 1U;
   return pos;
 }
 
@@ -1223,10 +1291,9 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         continue;
       }
       if (c >= 0x80U) {
-        bool uni_nl = false;
-        uint32_t uw = min_uni_ws_len(src, len, pos, &uni_nl);
+        uint32_t uw = min_uni_ws_len(src, len, pos);
         if (uw > 0U) {
-          if (uni_nl) had_nl = true;
+          if (uw == 3U && is_utf8_ls_ps(src, len, pos)) had_nl = true;
           pos += uw;
           continue;
         }
@@ -1460,7 +1527,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
             uint8_t nc = src[np];
             if (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f' || nc == '\v') { np++; continue; }
             if (nc >= 0x80U) {
-              uint32_t uw = min_uni_ws_len(src, len, np, NULL);
+              uint32_t uw = min_uni_ws_len(src, len, np);
               if (uw > 0U) { np += uw; continue; }
             }
             if (nc == '/' && np + 1U < len && src[np + 1U] == '/') {
@@ -1882,17 +1949,31 @@ static bool u64_set_insert(u64_set_t *s, uint64_t h) {
   }
 }
 
+static inline bool min_u64_set_probe_has(_array const uint64_t *keys, uint32_t cap, uint64_t h)
+  _requires(keys._length == cap && cap > 0U)
+  _ensures(return ==> _exists(uint32_t j, j < cap && keys[j] == (h ? h : 1ULL)))
+{
+  const uint64_t key = h ? h : 1ULL;
+  const uint32_t mask = cap - 1U;
+  uint32_t idx = (uint32_t)key & mask;
+  if (idx >= cap) idx = 0U;
+  for (uint32_t probe = 0; probe < cap; probe++)
+    _invariant(_live(probe) && _live(idx) && _live(key))
+    _invariant(probe <= cap && idx < cap && key == (h ? h : 1ULL) && keys._length == cap)
+    _decreases(cap - probe)
+  {
+    const uint64_t cur = keys[idx];
+    if (cur == key) return true;
+    if (cur == 0ULL) return false;
+    idx = (idx + 1U) & mask;
+    if (idx >= cap) idx = 0U;
+  }
+  return false;
+}
+
 static bool u64_set_has(const u64_set_t *s, uint64_t h) {
   if (!s->keys || s->cap == 0) return false;
-  if (h == 0) h = 1ULL;
-  uint32_t mask = s->cap - 1U;
-  uint32_t idx = (uint32_t)h & mask;
-  for (;;) {
-    uint64_t cur = s->keys[idx];
-    if (cur == h) return true;
-    if (cur == 0) return false;
-    idx = (idx + 1U) & mask;
-  }
+  return min_u64_set_probe_has(s->keys, s->cap, h);
 }
 
 /* Open-addressing hash map `(scope_id, name_hash) -> sym_idx` for O(1) declare/lookup. */
@@ -2334,8 +2415,17 @@ static uint32_t encode_mangled_name(uint32_t ordinal, _array char *out)
   return len;
 }
 
-static bool range_has_hoisted_decl(const uint8_t *src, const min_tok_t *toks, uint32_t start, uint32_t end) {
-  for (uint32_t i = start; i < end; i++) {
+static bool range_has_hoisted_decl(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t start, uint32_t end)
+  _requires(toks._length >= end && start <= end && end <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, (j >= start && j < end) ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(start == end ==> !return)
+  _ensures(return ==> _exists(uint32_t j, j >= start && j < end && toks[j].kind == MT_IDENT && (toks[j].flags & MTF_PROP_ACCESS) == 0U))
+{
+  for (uint32_t i = start; i < end; i++)
+    _invariant(_live(i))
+    _invariant(i >= start && i <= end)
+    _decreases(end - i)
+  {
     if (toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS)) {
       if (tok_eq(src, &toks[i], "var", 3U) || tok_eq(src, &toks[i], "function", 8U)) {
         return true;
@@ -2366,17 +2456,32 @@ static uint32_t find_matching_delim(const uint8_t *src, _array const min_tok_t *
   return count;
 }
 
+static bool min_span_has_nl(_array const uint8_t *src, uint32_t len, uint32_t start, uint32_t end)
+  _requires(src._length >= len && start <= end && end <= len && len <= 0x7fffffffU)
+  _ensures(start == end ==> !return)
+  _ensures(!return ==> _forall(uint32_t j, (j >= start && j < end) ==> (src[j] != 10U && src[j] != 13U)))
+{
+  if (end > len) return false;
+  for (uint32_t p = start; p < end; p++)
+    _invariant(_live(p))
+    _invariant(p >= start && p <= end)
+    _invariant(_forall(uint32_t j, (j >= start && j < p) ==> (src[j] != 10U && src[j] != 13U)))
+    _decreases(end - p)
+  {
+    uint8_t c = src[p];
+    if (c == '\n' || c == '\r') return true;
+    if (c == 0xE2U && p + 2U < end && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
+  }
+  return false;
+}
+
 static bool had_nl_between(const uint8_t *src, const min_tok_t *toks, uint32_t prev_i, uint32_t next_i) {
   if ((toks[next_i].flags & MTF_HAD_NL) != 0U) return true;
   for (uint32_t k = prev_i + 1U; k < next_i; k++) {
     if ((toks[k].flags & MTF_HAD_NL) != 0U) return true;
     if (toks[k].kind == MT_LEGAL_COMMENT) {
       uint32_t s = toks[k].start, e = s + toks[k].len;
-      for (uint32_t p = s; p < e; p++) {
-        uint8_t c = src[p];
-        if (c == '\n' || c == '\r') return true;
-        if (c == 0xE2U && p + 2U < e && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
-      }
+      if (min_span_has_nl(src, e, s, e)) return true;
     }
   }
   return false;
@@ -2408,7 +2513,11 @@ static bool is_header_keyword(_array const uint8_t *src, const min_tok_t *t)
 }
 
 /* True when `toks[i]` is the `extends` of a class head: `class extends` or `class Name extends`. */
-static bool is_heritage_extends(const uint8_t *src, const min_tok_t *toks, uint32_t i) {
+static bool is_heritage_extends(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t i)
+  _requires(i < toks._length && i < 0x7fffffffU)
+  _requires(_forall(uint32_t j, j <= i ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(return ==> (toks[i].kind == MT_IDENT && (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) == 0U && i > 0U))
+{
   if (toks[i].kind != MT_IDENT || (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U ||
       !tok_eq(src, &toks[i], "extends", 7U)) {
     return false;
@@ -2486,16 +2595,24 @@ static uint32_t find_class_body_brace(const uint8_t *src, const min_tok_t *toks,
 }
 
 /* True when the concise arrow body that starts at `toks[body]` belongs to an `async` arrow function. */
-static bool concise_arrow_is_async(const uint8_t *src, const min_tok_t *toks, uint32_t body) {
+static bool concise_arrow_is_async(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t body)
+  _requires(body <= toks._length && body <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < body ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(body < 3U ==> !return)
+{
   uint32_t arrow = prev_code_idx(toks, body);
   if (arrow == UINT32_MAX) return false;
   uint32_t p = prev_code_idx(toks, arrow);
   if (p == UINT32_MAX) return false;
   if (is_punct_ch(src, &toks[p], ')')) {
     uint32_t depth = 0U;
-    for (;;) {
+    for (;;)
+      _invariant(_live(p) && _live(depth))
+      _invariant(p < arrow && arrow < body && depth <= arrow - p)
+      _decreases(p)
+    {
       if (is_punct_ch(src, &toks[p], ')')) depth++;
-      else if (is_punct_ch(src, &toks[p], '(') && --depth == 0U) break;
+      else if (is_punct_ch(src, &toks[p], '(') && depth > 0U && --depth == 0U) break;
       if (p == 0U) return false;
       p--;
     }
@@ -2716,15 +2833,25 @@ static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t
   return false;
 }
 
-static bool define_value_needs_parens(const char *val, uint32_t len) {
+static bool define_value_needs_parens(_array const uint8_t *val, uint32_t len)
+  _requires(val._length >= len && len <= 0x7fffffffU)
+  _ensures(len == 0U ==> !return)
+  _ensures((!return && len > 0U && val[0] != 34U && val[0] != 39U) ==>
+           _forall(uint32_t j, j < len ==> ((MIN_LUT[val[j]] & 2U) != 0U || val[j] == 46U)))
+{
   if (len == 0) return false;
   /* Matching endpoint characters do not imply one expression: (a)+(b) and "a"+"b"
    * both need grouping. Only omit the wrapper for one string token or word/number paths. */
   if (val[0] == '"' || val[0] == '\'') {
-    return scan_string_end((const uint8_t *)val, len, 1U, (uint8_t)val[0]) != len;
+    return scan_string_end(val, len, 1U, val[0]) != len;
   }
-  for (uint32_t i = 0; i < len; i++) {
-    uint8_t c = (uint8_t)val[i];
+  for (uint32_t i = 0; i < len; i++)
+    _invariant(_live(i))
+    _invariant(i <= len)
+    _invariant(_forall(uint32_t j, j < i ==> ((MIN_LUT[val[j]] & 2U) != 0U || val[j] == 46U)))
+    _decreases(len - i)
+  {
+    uint8_t c = val[i];
     if (!is_ascii_ident_cont(c) && c != '.') return true;
   }
   return false;
@@ -2868,7 +2995,11 @@ static void scope_declare_destruct_pinned(min_scope_ctx_t *sc, const uint8_t *sr
   }
 }
 
-static bool is_keep_names_fn_init(const uint8_t *src, const min_tok_t *toks, uint32_t n, uint32_t ident_idx) {
+static bool is_keep_names_fn_init(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t n, uint32_t ident_idx)
+  _requires(toks._length >= n && ident_idx < n && n <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < n ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures((ident_idx + 2U >= n) ==> !return)
+{
   uint32_t eq = next_code_idx(toks, n, ident_idx);
   if (eq >= n || !is_punct_ch(src, &toks[eq], '=')) return false;
   uint32_t rhs = next_code_idx(toks, n, eq);
@@ -3061,11 +3192,20 @@ static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min
  * name in the enclosing scope, which is what this pass did before it told the two apart. */
 #define MIN_KEEP_NAME_EVERYWHERE UINT32_MAX
 
+static inline uint32_t min_pairs_next_cap(uint32_t cap)
+  _ensures(return == 0U || (return > cap && return <= 0x3FFFFFFFU / 8U))
+{
+  const uint32_t max_cap = 0x3FFFFFFFU / 8U;
+  if (cap == 0U) return 16U;
+  if (cap > max_cap / 2U) return 0U;
+  return cap * 2U;
+}
+
 /* Appends a pair to a growing array of pairs; false when memory runs out (the array stays valid). */
 static bool u32_pairs_push(uint32_t **pairs, uint32_t *count, uint32_t *cap, uint32_t first, uint32_t second) {
   if (*count >= *cap) {
-    uint32_t ncap = *cap ? *cap * 2U : 16U;
-    if (ncap <= *cap || ncap > 0x3FFFFFFFU / (2U * sizeof(uint32_t))) return false;
+    uint32_t ncap = min_pairs_next_cap(*cap);
+    if (ncap == 0U) return false;
     uint32_t *next = (uint32_t *)realloc(*pairs, (size_t)ncap * 2U * sizeof(uint32_t));
     if (!next) return false;
     *pairs = next;
@@ -4373,7 +4513,11 @@ static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
   return false;
 }
 
-static bool prev_requires_statement(const uint8_t *src, const min_tok_t *toks, uint32_t pi) {
+static bool prev_requires_statement(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t pi)
+  _requires(pi == UINT32_MAX || (pi < toks._length && toks[pi].start <= src._length && toks[pi].len <= src._length - toks[pi].start))
+  _ensures(pi == UINT32_MAX ==> !return)
+  _ensures((pi != UINT32_MAX && toks[pi].kind != MT_PUNCT && toks[pi].kind != MT_IDENT) ==> !return)
+{
   if (pi == UINT32_MAX) return false;
   if (is_punct_ch(src, &toks[pi], ')')) return (toks[pi].flags & MTF_EXPR_VALUE) == 0U;
   if (is_punct_ch(src, &toks[pi], ':')) return (toks[pi].flags & MTF_NO_STMT_START) == 0U;
@@ -4384,10 +4528,20 @@ static bool prev_requires_statement(const uint8_t *src, const min_tok_t *toks, u
   return false;
 }
 
-static bool is_single_stmt_unbraceable(const uint8_t *src, const min_tok_t *toks, uint32_t open_brace, uint32_t close_brace) {
+static bool is_single_stmt_unbraceable(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t open_brace, uint32_t close_brace)
+  _requires(toks._length >= close_brace && open_brace <= close_brace && close_brace <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < close_brace ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
+  _ensures(close_brace <= open_brace + 1U ==> !return)
+{
   if (close_brace <= open_brace + 1U) return false; /* empty block `{}` stays `{}` */
   uint32_t first = open_brace + 1U;
-  while (first < close_brace && (toks[first].flags & MTF_SKIP)) first++;
+  while (first < close_brace && (toks[first].flags & MTF_SKIP))
+    _invariant(_live(first))
+    _invariant(first > open_brace && first <= close_brace)
+    _decreases(close_brace - first)
+  {
+    first++;
+  }
   if (first >= close_brace) return false;
   /* Disallow lexical/function/class declarations, nested if (dangling else), labels, or blocks */
   if (toks[first].kind == MT_IDENT) {
@@ -4407,7 +4561,11 @@ static bool is_single_stmt_unbraceable(const uint8_t *src, const min_tok_t *toks
   }
   /* Must be a single statement: no inner `{`, `}`, or non-trailing `;` or ASI newline */
   uint32_t pd = 0, bd = 0;
-  for (uint32_t k = first; k < close_brace; k++) {
+  for (uint32_t k = first; k < close_brace; k++)
+    _invariant(_live(k) && _live(pd) && _live(bd))
+    _invariant(k >= first && k <= close_brace && pd <= k - first && bd <= k - first)
+    _decreases(close_brace - k)
+  {
     if (toks[k].flags & MTF_SKIP) continue;
     if (toks[k].kind == MT_LEGAL_COMMENT) return false;
     if (k > first && pd == 0 && bd == 0 && (toks[k].flags & MTF_HAD_NL)) return false;
@@ -4419,7 +4577,13 @@ static bool is_single_stmt_unbraceable(const uint8_t *src, const min_tok_t *toks
     else if (pd == 0 && bd == 0 && is_punct_ch(src, &toks[k], ';')) {
       /* Only allow a single trailing semicolon immediately before `}` */
       uint32_t nk = k + 1U;
-      while (nk < close_brace && (toks[nk].flags & MTF_SKIP)) nk++;
+      while (nk < close_brace && (toks[nk].flags & MTF_SKIP))
+        _invariant(_live(nk))
+        _invariant(nk > k && nk <= close_brace)
+        _decreases(close_brace - nk)
+      {
+        nk++;
+      }
       if (nk < close_brace) return false;
     }
   }
@@ -4458,35 +4622,69 @@ static void min_map_push(tmt_min_map_t *m, uint32_t gl, uint32_t gc, uint32_t sl
   m->entries[m->count++] = (tmt_min_map_entry_t){ gl, gc, sl, sc };
 }
 
-static void min_advance_utf16_pos(const uint8_t *buf, size_t *pos, size_t target,
-                                  uint32_t *line, uint32_t *col) {
+static inline bool min_is_lf_at(_array const uint8_t *buf, size_t target, size_t p)
+  _requires(buf._length >= target && p <= target)
+  _ensures(return ==> (p < target && buf[p] == 10U))
+{
+  return p < target && buf[p] == '\n';
+}
+
+static void min_advance_utf16_pos(_array const uint8_t *buf, size_t *pos, size_t target,
+                                  uint32_t *line, uint32_t *col)
+  _requires(buf._length >= target && *pos <= target && target <= 0x3fffffffU &&
+            *line <= 0x3fffffffU && *col <= 0x3fffffffU)
+  _ensures(*pos == target &&
+           *line >= _old(*line) && *line <= _old(*line) + (target - _old(*pos)) &&
+           *col <= _old(*col) + 2U * (target - _old(*pos)))
+{
   size_t p = *pos;
-  while (p < target) {
-    uint8_t b = buf[p];
-    if (b == '\n') {
-      (*line)++;
-      *col = 0;
-      p++;
-    } else if (b == '\r') {
-      (*line)++;
-      *col = 0;
-      p += (p + 1U < target && buf[p + 1U] == '\n') ? 2U : 1U;
-    } else if (b < 0x80U) {
-      (*col)++;
-      p++;
-    } else if ((b & 0xC0U) == 0x80U) {
-      /* UTF-8 continuation byte: does not add a UTF-16 code unit */
-      p++;
-    } else if (b >= 0xF0U) {
-      /* 4-byte UTF-8 astral scalar = UTF-16 surrogate pair (2 code units) */
-      (*col) += 2U;
-      p++;
-    } else {
-      (*col)++;
-      p++;
+  uint32_t ln = *line;
+  uint32_t cl = *col;
+  while (p < target)
+    _invariant(_live(p) && _live(ln) && _live(cl))
+    _invariant(p >= _old(*pos) && p <= target)
+    _invariant(ln >= _old(*line) && ln <= _old(*line) + (p - _old(*pos)))
+    _invariant(cl <= _old(*col) + 2U * (p - _old(*pos)))
+    _decreases(target - p)
+  {
+    if (buf[p] == '\n') {
+      ln = ln + 1U;
+      cl = 0U;
+      p = p + 1U;
+      continue;
     }
+    if (buf[p] == '\r') {
+      ln = ln + 1U;
+      cl = 0U;
+      p = p + 1U;
+      if (min_is_lf_at(buf, target, p)) {
+        p = p + 1U;
+        continue;
+      }
+      continue;
+    }
+    if (buf[p] < 0x80U) {
+      cl = cl + 1U;
+      p = p + 1U;
+      continue;
+    }
+    if ((buf[p] & 0xC0U) == 0x80U) {
+      /* UTF-8 continuation byte: does not add a UTF-16 code unit */
+      p = p + 1U;
+      continue;
+    }
+    if (buf[p] >= 0xF0U) {
+      /* 4-byte UTF-8 astral scalar = UTF-16 surrogate pair (2 code units) */
+      cl = cl + 2U;
+      p = p + 1U;
+      continue;
+    }
+    cl = cl + 1U;
+    p = p + 1U;
   }
   *pos = p;
+  *line = ln;
+  *col = cl;
 }
 
 /* A spelling such as `true` can be an IdentifierName in a pattern, member or module list,
@@ -4816,7 +5014,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       emit_ptr = (const uint8_t *)def->value;
       emit_len = def->value_len;
       consume_extra = sc->define_hits[i].define_span_toks > 0 ? sc->define_hits[i].define_span_toks - 1U : 0;
-      wrap_parens = define_value_needs_parens(def->value, def->value_len);
+      wrap_parens = define_value_needs_parens((const uint8_t *)def->value, def->value_len);
       cur_kind = (emit_len > 0 && is_digit(emit_ptr[0])) ? MT_NUMBER : MT_IDENT;
       cur_num_has_dot = false;
     } else if (do_syntax && cur_kind == MT_NUMBER && emit_len >= 3U && emit_len < sizeof(num_scratch)) {
