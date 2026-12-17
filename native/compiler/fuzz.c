@@ -10,31 +10,47 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pal.h"
+#ifndef C2PULSE
 #include "TmtPulseValidator.h"
+#endif
 #include "dts.h"
 #include "fast-strip.h"
 #include "lowering.h"
 #include "source-map.h"
 
-bool tmt_valid_javascript_module(const char *code, size_t length) {
+bool tmt_valid_javascript_module(const char *code, size_t length)
+  _ensures(return == true)
+{
   (void)code;
   (void)length;
   return true;
 }
 
-bool tmt_valid_javascript_module_latin1(const char *code, size_t length) {
+bool tmt_valid_javascript_module_latin1(const char *code, size_t length)
+  _ensures(return == true)
+{
   (void)code;
   (void)length;
   return true;
 }
 
+static inline bool fuzz_projection_byte_ok(uint8_t before, uint8_t after)
+  _ensures(return == (before == after ||
+    (before != 10 && before != 13 &&
+      (after == 32 || after == 59 || after == 40 || after == 41 || after >= 128))))
+{
+  if (before == after) return true;
+  if (before == '\n' || before == '\r') return false;
+  return after == ' ' || after == ';' || after == '(' || after == ')' || after >= 0x80;
+}
+
+#ifndef C2PULSE
 /* A projection of unchanged length may only blank bytes, add a separator or move a parenthesis. */
 static void check_projection(const uint8_t *source, const char *code, size_t size) {
   for (size_t at = 0; at < size; at++) {
     const uint8_t before = source[at], after = (uint8_t)code[at];
-    if (before == after) continue;
-    if (before == '\n' || before == '\r') __builtin_trap();
-    if (after != ' ' && after != ';' && after != '(' && after != ')' && after < 0x80) __builtin_trap();
+    if (!fuzz_projection_byte_ok(before, after)) __builtin_trap();
   }
 }
 
@@ -139,3 +155,4 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   free(source);
   return 0;
 }
+#endif

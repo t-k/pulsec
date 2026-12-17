@@ -31,12 +31,26 @@ typedef struct {
   size_t length, capacity;
 } tmt_map_writer;
 
+static inline bool tmt_map_next_capacity(size_t length, size_t capacity, size_t extra, size_t max_size, _out size_t *out_cap)
+  _requires(length <= capacity && capacity <= max_size)
+  _ensures(return == (extra <= max_size - length))
+  _ensures(return ==> (*out_cap >= length + extra && *out_cap <= max_size))
+{
+  if (extra > max_size - length) {
+    *out_cap = capacity;
+    return false;
+  }
+  const size_t need = length + extra;
+  size_t grown = (capacity <= max_size / 2) ? (capacity * 2) : need;
+  if (grown < need) grown = need;
+  *out_cap = grown;
+  return true;
+}
+
 static inline bool tmt_map_reserve(tmt_map_writer *map, size_t extra) {
   if (map->capacity - map->length >= extra) return true;
-  if (extra > SIZE_MAX - map->length) return false;
-  const size_t need = map->length + extra;
-  size_t capacity = map->capacity <= SIZE_MAX / 2 ? map->capacity * 2 : need;
-  if (capacity < need) capacity = need;
+  size_t capacity = 0;
+  if (!tmt_map_next_capacity(map->length, map->capacity, extra, SIZE_MAX, &capacity)) return false;
   char *grown = realloc(map->text, capacity);
   if (!grown) return false;
   map->text = grown;
@@ -44,10 +58,22 @@ static inline bool tmt_map_reserve(tmt_map_writer *map, size_t extra) {
   return true;
 }
 
+static inline uint64_t tmt_map_vlq_zigzag(int64_t value)
+  _requires(value >= -4294967295LL && value <= 4294967295LL)
+  _ensures(return <= 8589934591ULL)
+  _ensures((value < 0) ==> (return % 2ULL == 1ULL))
+  _ensures((value >= 0) ==> (return % 2ULL == 0ULL))
+{
+  if (value < 0) {
+    return ((uint64_t)(-(value + 1)) + 1ULL) * 2ULL + 1ULL;
+  }
+  return (uint64_t)value * 2ULL;
+}
+
 /* The caller reserves seven bytes; `value` is a difference of uint32_t coordinates (at most 7 VLQ bytes). */
 static inline char *tmt_map_vlq_ptr(char *p, int64_t value) {
   static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  uint64_t bits = value < 0 ? (((uint64_t)(-(value + 1)) + 1ULL) << 1) | 1ULL : (uint64_t)value << 1;
+  uint64_t bits = tmt_map_vlq_zigzag(value);
   if (__builtin_expect(bits < 32, 1)) {
     *p++ = digits[bits];
     return p;
@@ -98,10 +124,27 @@ typedef struct {
   size_t count, capacity;
 } tmt_map_source;
 
+static inline size_t tmt_map_mark_next_cap(size_t capacity, size_t max_cap)
+  _requires(capacity <= max_cap / 2 && max_cap >= 64)
+  _ensures(return >= 64 && return > capacity && return <= max_cap)
+{
+  (void)max_cap;
+  return (capacity < 32) ? 64 : (capacity * 2);
+}
+
+static inline size_t tmt_map_mark_slot(size_t count, uint32_t target)
+  _requires(count >= 1)
+  _ensures(return < count)
+{
+  size_t index = (size_t)(target / 4096U);
+  if (index >= count) index = count - 1;
+  return index;
+}
+
 static inline bool tmt_map_mark(tmt_map_source *cursor) {
   if ((cursor->at.offset >> 12) < cursor->count) return true;
   if (cursor->count == cursor->capacity) {
-    const size_t capacity = cursor->capacity ? cursor->capacity * 2 : 64;
+    const size_t capacity = tmt_map_mark_next_cap(cursor->capacity, SIZE_MAX / sizeof(tmt_map_point));
     tmt_map_point *grown = realloc(cursor->marks, capacity * sizeof(*grown));
     if (!grown) return false;
     cursor->marks = grown;
@@ -130,8 +173,7 @@ static inline size_t tmt_map_terminator(_array const uint8_t *text, size_t size,
 static inline bool tmt_map_seek(tmt_map_source *cursor, const uint8_t *source, size_t size, uint32_t target) {
   if (target > size) return false;
   if (target < cursor->at.offset) {
-    size_t index = target >> 12;
-    if (index >= cursor->count) index = cursor->count - 1;
+    size_t index = tmt_map_mark_slot(cursor->count, target);
     if (cursor->marks[index].offset > target) index--;
     cursor->at = cursor->marks[index];
   }
@@ -163,10 +205,8 @@ static inline bool tmt_map_seek(tmt_map_source *cursor, const uint8_t *source, s
 
 static inline bool tmt_map_reserve_buf(tmt_map_writer *map, size_t extra, const char *stack_buf) {
   if (map->capacity - map->length >= extra) return true;
-  if (extra > SIZE_MAX - map->length) return false;
-  const size_t need = map->length + extra;
-  size_t capacity = map->capacity <= SIZE_MAX / 2 ? map->capacity * 2 : need;
-  if (capacity < need) capacity = need;
+  size_t capacity = 0;
+  if (!tmt_map_next_capacity(map->length, map->capacity, extra, SIZE_MAX, &capacity)) return false;
   if (map->text == stack_buf) {
     char *heap = (char *)malloc(capacity);
     if (!heap) return false;

@@ -146,18 +146,30 @@ static inline bool bnd_u64_set_add(bnd_u64_set_t *s, uint64_t h) {
   return false;
 }
 
-static inline bool bnd_u64_set_has(const bnd_u64_set_t *s, uint64_t h) {
-  if (!s->keys || !s->cap) return false;
-  if (!h) h = 1ULL;
-  uint32_t mask = s->cap - 1U;
-  uint32_t idx = (uint32_t)h & mask;
-  for (uint32_t probe = 0; probe < s->cap; probe++) {
-    uint64_t cur = s->keys[idx];
-    if (cur == h) return true;
-    if (!cur) return false;
+static inline bool bnd_u64_set_probe_has(_array const uint64_t *keys, uint32_t cap, uint64_t h)
+  _requires(keys._length == cap && cap > 0U)
+  _ensures(return ==> _exists(uint32_t j, j < cap && keys[j] == (h ? h : 1ULL)))
+{
+  const uint64_t key = h ? h : 1ULL;
+  const uint32_t mask = cap - 1U;
+  uint32_t idx = (uint32_t)key & mask;
+  if (idx >= cap) idx = 0U;
+  for (uint32_t probe = 0; probe < cap; probe++)
+    _invariant(_live(probe) && _live(idx) && _live(key))
+    _invariant(probe <= cap && idx < cap && key == (h ? h : 1ULL) && keys._length == cap)
+  {
+    const uint64_t cur = keys[idx];
+    if (cur == key) return true;
+    if (cur == 0ULL) return false;
     idx = (idx + 1U) & mask;
+    if (idx >= cap) idx = 0U;
   }
   return false;
+}
+
+static inline bool bnd_u64_set_has(const bnd_u64_set_t *s, uint64_t h) {
+  if (!s->keys || !s->cap) return false;
+  return bnd_u64_set_probe_has(s->keys, s->cap, h);
 }
 
 /* -------------------------------------------------------------------------

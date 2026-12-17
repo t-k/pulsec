@@ -2,10 +2,12 @@
 #include "dts.h"
 #include "fast-strip.h"
 #include "lowering.h"
+#include "pal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef C2PULSE
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <process.h>
@@ -15,7 +17,127 @@
 #include <sched.h>
 #include <stdatomic.h>
 #endif
+#endif
 
+static inline uint32_t dts_batch_worker_count(uint32_t concurrency, size_t count, uint32_t max_workers)
+  _requires(count >= 1 && max_workers >= 1U)
+  _ensures(return >= 1U && return <= max_workers && (size_t)return <= count)
+{
+  uint32_t workers = concurrency;
+  if (workers < 1U) workers = 1U;
+  if (workers > max_workers) workers = max_workers;
+  if ((size_t)workers > count) workers = (uint32_t)count;
+  return workers;
+}
+
+static inline uint32_t dts_batch_lpt_bucket(uint32_t size)
+  _ensures(return <= 2U)
+  _ensures((return == 0U) == (size >= 32768U))
+  _ensures((return == 1U) == (size >= 12288U && size < 32768U))
+  _ensures((return == 2U) == (size < 12288U))
+{
+  if (size >= 32768U) return 0U;
+  if (size >= 12288U) return 1U;
+  return 2U;
+}
+
+static inline void dts_batch_sort_large_bucket(
+  _array const tmt_dts_batch_item_t *items,
+  uint32_t count,
+  _array uint32_t *order,
+  uint32_t large_count)
+  _requires(items._length == count && order._length == count && large_count <= count)
+  _requires(_forall(uint32_t k, k < large_count ==> order[k] < count))
+  _ensures(items._length == count && order._length == count)
+{
+  /* Order the large bucket descending so the largest file starts immediately on slot 0.
+   * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
+  if (large_count > 1U && large_count <= 64U)
+    _ensures(items._length == count && order._length == count)
+  {
+    for (uint32_t a = 1U; a < large_count; a++)
+      _invariant(_live(a))
+      _invariant(a <= large_count && large_count <= count && items._length == count && order._length == count)
+      _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+    {
+      const uint32_t key = order[a];
+      const uint32_t ksz = items[key].size;
+      uint32_t b = a;
+      while (b > 0U && items[order[b - 1U]].size < ksz)
+        _invariant(_live(b))
+        _invariant(b <= a && a < large_count && large_count <= count && items._length == count && order._length == count)
+        _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+      {
+        order[b] = order[b - 1U];
+        b--;
+      }
+      order[b] = key;
+    }
+  } else if (large_count > 64U) {
+    uint32_t max_pos = 0U;
+    const uint32_t first_idx = order[max_pos];
+    uint32_t max_sz = items[first_idx].size;
+    for (uint32_t a = 1U; a < large_count; a++)
+      _invariant(_live(a) && _live(max_pos) && _live(max_sz))
+      _invariant(a <= large_count && max_pos < large_count && large_count <= count && items._length == count && order._length == count)
+      _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+    {
+      if (items[order[a]].size > max_sz) {
+        max_sz = items[order[a]].size;
+        max_pos = a;
+      }
+    }
+    if (max_pos != 0U && max_pos < count) {
+      const uint32_t tmp = order[0U];
+      order[0U] = order[max_pos];
+      order[max_pos] = tmp;
+    }
+  }
+}
+
+static inline void build_lpt_order(
+  _array const tmt_dts_batch_item_t *items,
+  uint32_t count,
+  _array uint32_t *order,
+  _out uint32_t *large_count_out)
+  _requires(items._length == count && order._length == count)
+  _ensures(*large_count_out <= count)
+{
+  uint32_t out_i = 0U;
+  for (uint32_t i0 = 0U; i0 < count; i0++)
+    _invariant(_live(i0) && _live(out_i))
+    _invariant(i0 <= count && out_i <= i0 && items._length == count && order._length == count)
+    _invariant(_forall(uint32_t k, k < out_i ==> order[k] < count))
+  {
+    if (dts_batch_lpt_bucket(items[i0].size) == 0U) {
+      order[out_i] = i0;
+      out_i++;
+    }
+  }
+  const uint32_t large_count = out_i;
+  dts_batch_sort_large_bucket(items, count, order, large_count);
+  for (uint32_t i1 = 0U; i1 < count; i1++)
+    _invariant(_live(i1) && _live(out_i) && _live(large_count))
+    _invariant(i1 <= count && out_i <= count && large_count <= count && items._length == count && order._length == count)
+  {
+    if (dts_batch_lpt_bucket(items[i1].size) == 1U && out_i < count) {
+      order[out_i] = i1;
+      out_i++;
+    }
+  }
+  for (uint32_t i2 = 0U; i2 < count; i2++)
+    _invariant(_live(i2) && _live(out_i) && _live(large_count))
+    _invariant(i2 <= count && out_i <= count && large_count <= count && items._length == count && order._length == count)
+  {
+    if (dts_batch_lpt_bucket(items[i2].size) == 2U && out_i < count) {
+      order[out_i] = i2;
+      out_i++;
+    }
+  }
+  *large_count_out = large_count;
+}
+
+#ifndef C2PULSE
 static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
   item->dts = NULL;
   item->dts_len = 0;
@@ -197,10 +319,7 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   size_t total_bytes = 0;
   for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
 
-  uint32_t workers = concurrency;
-  if (workers < 1U) workers = 1U;
-  if (workers > 32U) workers = 32U;
-  if ((size_t)workers > count) workers = (uint32_t)count;
+  uint32_t workers = dts_batch_worker_count(concurrency, count, 32U);
 
   if (workers <= 1U || total_bytes < 65536U) {
     void *ws = NULL;
@@ -261,7 +380,7 @@ typedef struct {
   /* Active job state */
   uint64_t generation;
   tmt_dts_batch_item_t *items;
-  const size_t *order;
+  const uint32_t *order;
   atomic_uchar *ready_flags;
   size_t count;
   size_t large_count;
@@ -272,8 +391,8 @@ typedef struct {
   /* Direct async completion state (non-NULL iff current job is async) */
   tmt_dts_batch_done_fn async_on_done;
   void *async_user_data;
-  size_t *async_heap_order;
-  size_t async_stack_order[256];
+  uint32_t *async_heap_order;
+  uint32_t async_stack_order[256];
   void *caller_ws;
 } dts_pool_t;
 
@@ -294,49 +413,6 @@ static dts_pool_t g_pool = {
   .caller_ws = NULL,
 };
 
-static void build_lpt_order(const tmt_dts_batch_item_t *items, size_t count, size_t *order, size_t *large_count_out) {
-  size_t out_i = 0;
-  for (size_t i = 0; i < count; i++) {
-    if (items[i].size >= 32768U) order[out_i++] = i;
-  }
-  const size_t large_count = out_i;
-  /* Order the large bucket descending so the largest file starts immediately on slot 0.
-   * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
-  if (large_count <= 64U) {
-    for (size_t a = 1; a < large_count; a++) {
-      const size_t key = order[a];
-      const uint32_t ksz = items[key].size;
-      size_t b = a;
-      while (b > 0 && items[order[b - 1U]].size < ksz) {
-        order[b] = order[b - 1U];
-        b--;
-      }
-      order[b] = key;
-    }
-  } else {
-    size_t max_pos = 0;
-    uint32_t max_sz = items[order[0]].size;
-    for (size_t a = 1; a < large_count; a++) {
-      if (items[order[a]].size > max_sz) {
-        max_sz = items[order[a]].size;
-        max_pos = a;
-      }
-    }
-    if (max_pos != 0) {
-      const size_t tmp = order[0];
-      order[0] = order[max_pos];
-      order[max_pos] = tmp;
-    }
-  }
-  for (size_t i = 0; i < count; i++) {
-    if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
-  }
-  for (size_t i = 0; i < count; i++) {
-    if (items[i].size < 12288U) order[out_i++] = i;
-  }
-  if (large_count_out) *large_count_out = large_count;
-}
-
 static void *pool_worker_main(void *arg) {
   const uint32_t tid = (uint32_t)(uintptr_t)arg;
   uint64_t seen_gen = 0;
@@ -354,7 +430,7 @@ static void *pool_worker_main(void *arg) {
     }
     seen_gen = g_pool.generation;
     tmt_dts_batch_item_t *items = g_pool.items;
-    const size_t *order = g_pool.order;
+    const uint32_t *order = g_pool.order;
     atomic_uchar *ready_flags = g_pool.ready_flags;
     const size_t count = g_pool.count;
     const size_t large_count = g_pool.large_count;
@@ -375,7 +451,7 @@ static void *pool_worker_main(void *arg) {
 
     tmt_dts_batch_done_fn done_cb = NULL;
     void *done_ud = NULL;
-    size_t *heap_order = NULL;
+    uint32_t *heap_order = NULL;
 
     pthread_mutex_lock(&g_pool.mu);
     g_pool.workers_finished++;
@@ -448,10 +524,7 @@ bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint3
   size_t total_bytes = 0;
   for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
 
-  uint32_t workers = concurrency;
-  if (workers < 1U) workers = 1U;
-  if (workers > DTS_POOL_MAX_WORKERS) workers = DTS_POOL_MAX_WORKERS;
-  if ((size_t)workers > count) workers = (uint32_t)count;
+  uint32_t workers = dts_batch_worker_count(concurrency, count, DTS_POOL_MAX_WORKERS);
   if (total_bytes < 65536U) workers = 1U;
 
   pthread_mutex_lock(&g_pool.mu);
@@ -468,17 +541,18 @@ bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint3
   }
   const uint32_t active_limit = (workers <= spawned) ? workers : spawned;
 
-  size_t *order = NULL;
-  size_t *heap_order = NULL;
-  if (active_limit > 1U && count > 1U) {
+  uint32_t *order = NULL;
+  uint32_t *heap_order = NULL;
+  if (active_limit > 1U && count > 1U && count <= UINT32_MAX) {
     if (count <= 256U) {
       order = g_pool.async_stack_order;
     } else {
-      heap_order = (size_t *)malloc(count * sizeof(size_t));
+      heap_order = (uint32_t *)malloc(count * sizeof(uint32_t));
       order = heap_order;
     }
     if (order) {
-      build_lpt_order(items, count, order, NULL);
+      uint32_t large_unused = 0U;
+      build_lpt_order(items, (uint32_t)count, order, &large_unused);
     }
   }
 
@@ -506,10 +580,7 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   size_t total_bytes = 0;
   for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
 
-  uint32_t workers = concurrency;
-  if (workers < 1U) workers = 1U;
-  if (workers > DTS_POOL_MAX_WORKERS) workers = DTS_POOL_MAX_WORKERS;
-  if ((size_t)workers > count) workers = (uint32_t)count;
+  uint32_t workers = dts_batch_worker_count(concurrency, count, DTS_POOL_MAX_WORKERS);
 
   /* Small batches run fastest inline without wakeup synchronization overhead. */
   if (workers <= 1U || total_bytes < 65536U) {
@@ -543,12 +614,15 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   }
 
   /* Schedule large files first (O(N) 3-bucket LPT) to avoid long-tail worker stalls. */
-  size_t stack_order[256];
-  size_t *order = (count <= 256U) ? stack_order : (size_t *)malloc(count * sizeof(size_t));
-  size_t large_count = 0;
+  uint32_t stack_order[256];
+  uint32_t *order = (count <= UINT32_MAX)
+    ? ((count <= 256U) ? stack_order : (uint32_t *)malloc(count * sizeof(uint32_t)))
+    : NULL;
+  uint32_t large_count_u32 = 0U;
   if (order) {
-    build_lpt_order(items, count, order, &large_count);
+    build_lpt_order(items, (uint32_t)count, order, &large_count_u32);
   }
+  const size_t large_count = (size_t)large_count_u32;
 
   atomic_uchar stack_ready[256];
   atomic_uchar *ready_flags = NULL;
@@ -687,3 +761,4 @@ void tmt_dts_batch_free_items(tmt_dts_batch_item_t *items, size_t count) {
     items[i].stripped_js = NULL;
   }
 }
+#endif
