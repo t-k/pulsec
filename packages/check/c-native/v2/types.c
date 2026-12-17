@@ -288,8 +288,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     /* Keep open callable interfaces symbolic until the enclosing class is specialized. */
     for (uint32_t j = 0; target.signature && j < t.count; j++)
       recursive |= g->types[args[j].argument].kind == TYPE_PARAMETER;
-    /* Keep nested multi-argument applications symbolic until member lookup
-       instead of repeatedly expanding the entire enclosing class graph. */
+    if (depth >= 3 && !target.signature && !target.construct && !target.base) {
+      unsigned methods = 0;
+      for (Property *p = target.properties; p; p = p->next) {
+        if (g->types[p->type].signature && ++methods == 32) {
+          recursive = true;
+          break;
+        }
+      }
+    }
     if ((t.count >= 2 && depth >= 5) || recursive || target.lazy || target.incomplete || (target.heritage && g->types[target.heritage].kind == TYPE_RECORD)) {
       t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
       for (uint32_t j = 0; j < t.count; j++)

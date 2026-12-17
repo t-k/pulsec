@@ -11857,3 +11857,105 @@ test('v2 checks attached methods as well as a generic call signature', t => {
   const wrong = source.replace('size(): number { return 1 }', 'size(): string { return "one" }')
   assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 retains index signatures and excludes string literals across predicates', t => {
+  const source = `
+    interface Named { name: string }
+    declare function dictionary(x: unknown): x is Record<string, unknown>
+    declare function named(x: unknown): x is Named
+    declare function stringValue(x: unknown): x is string
+    export function has(x: unknown) { return dictionary(x) && named(x) && stringValue(x.extra) }
+    export function pick(x: 'a' | 'b' | Named): Named {
+      if (stringValue(x)) return { name: x }
+      return x
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('dictionary(x) && ', '')
+  assert.deepEqual(project(t, invalid)('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 compares both branches of conditional async results', t => {
+  const source = `
+    type Row<T> = { value: T }
+    type Many<T> = T extends string ? T : Row<T>
+    type One<T> = T extends string ? T : Row<T> | undefined
+    export async function first<T>(items: Promise<Many<T>[]>): Promise<One<T>> {
+      const [item] = await items
+      return item
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('Row<T> | undefined', 'boolean | undefined')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks delegated array elements in async generators', t => {
+  const source = 'export async function* rows(xs: number[]): AsyncIterableIterator<number> { yield* xs }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('xs: number', 'xs: string')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks substitutions in generic template tags', t => {
+  const source = `
+    interface Box<T> { value: T }
+    declare function tag<T = unknown>(s: TemplateStringsArray, ...args: unknown[]): Box<T>
+    export function run(x: number): Box<string> { return tag\`id=\${x}\` }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const missing = source.replace('${x}', '${missing()}')
+  assert.equal(project(t, missing)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks the argument and result of a generic property constructor', t => {
+  const source = `
+    interface Cursor<T> { read(): T }
+    interface Options { cursor: new <T>(s: string) => Cursor<T> }
+    interface Client {
+      query<T>(s: string, args: unknown[]): Promise<T>
+      query<T>(c: Cursor<T>): Cursor<T>
+    }
+    export function read<T>(o: Options, db: Client): T {
+      return db.query(new o.cursor<T>('row')).read()
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace("'row'", '42')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 narrows numeric predicates through a guarded disjunction', t => {
+  const source = `
+    declare function num(x: unknown): x is number
+    declare function big(x: unknown): x is bigint
+    export function small(x: unknown): boolean {
+      if (big(x) || (num(x) && x % 1 === 0)) return x < 10
+      return false
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('return x < 10', 'return x.missing()')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers array-like elements without erasing the result', t => {
+  const source = `
+    function last<T>(xs: ArrayLike<T>): T | undefined { return xs[xs.length - 1] }
+    export function get(xs: readonly string[]): string | undefined { return last(xs) }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const bad = source.replace('readonly string[]', 'readonly number[]')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the explicit result parameter of a generic template tag', t => {
+  const source = `
+    interface Box<T> { value: T }
+    declare function tag<T = unknown>(s: TemplateStringsArray, ...args: unknown[]): Box<T>
+    export function read(): string { return tag<string>\`id\`.value }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const bad = source.replace('tag<string>', 'tag<number>')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
