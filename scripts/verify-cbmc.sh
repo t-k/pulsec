@@ -143,7 +143,7 @@ run_one_proof() {
   rcf="${SCRATCH}/${idx}_${key}.rc"
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[cbmc %02d/15] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" | tee "$logf"
+    printf '[cbmc %02d] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" | tee "$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -171,7 +171,7 @@ run_one_proof() {
       tmc_rc=0
     else
       tmc_rc=$?
-      if [ "$tmc_rc" -eq 124 ]; then
+      if [ "$tmc_rc" -eq 124 ] || grep -qi 'UNKNOWN' "${logf}.raw"; then
         tmc_used="tmc-cbmc"
         # shellcheck disable=SC2086
         if "$tmc_bin" --engine cbmc --unwind "$tmc_unwind" $tmc_extra $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
@@ -195,12 +195,12 @@ run_one_proof() {
       dt=$((t1 - t0))
       rm -f "${CACHE_DIR}/${key}_"*.ok
       printf 'ok\n' >"$stamp"
-      printf '[tmc  %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$tmc_used" | tee "$logf"
+      printf '[tmc  %02d] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$tmc_used" | tee "$logf"
       rm -f "${logf}.raw"
       echo 0 >"$rcf"
     else
       {
-        printf '[tmc  %02d/15] %-68s FAILED (exit=%d, %s)\n' "$idx" "$label" "$tmc_rc" "$tmc_used"
+        printf '[tmc  %02d] %-68s FAILED (exit=%d, %s)\n' "$idx" "$label" "$tmc_rc" "$tmc_used"
         tail -n 30 "${logf}.raw"
       } | tee "$logf" >&2
       rm -f "${logf}.raw"
@@ -212,13 +212,13 @@ run_one_proof() {
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${key}_"*.ok
     printf 'ok\n' >"$stamp"
-    printf '[cbmc %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$eff_solver" | tee "$logf"
+    printf '[cbmc %02d] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$eff_solver" | tee "$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
     rc=$?
     {
-      printf '[cbmc %02d/15] %-68s FAILED (exit=%d)\n' "$idx" "$label" "$rc"
+      printf '[cbmc %02d] %-68s FAILED (exit=%d)\n' "$idx" "$label" "$rc"
       tail -n 30 "${logf}.raw"
     } | tee "$logf" >&2
     rm -f "${logf}.raw"
@@ -257,6 +257,8 @@ schedule_proof() {
 
 INC_STD="-Inative/compiler -Inative/runtime"
 INC_LOW="-Inative/compiler -Inative/compiler/generated -Inative/runtime"
+INC_CHECK="-Ipackages/check/c-native -Inative/compiler -Inative/runtime"
+INC_V2="-Ipackages/check/c-native -Ipackages/check/c-native/v2 -Inative/compiler"
 
 # Schedule heaviest proofs first (LPT order) to minimize parallel makespan.
 schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
@@ -303,6 +305,30 @@ schedule_proof "bundler_ht_cap" "bundler-internal.h (bnd_next_ht_cap production 
 
 schedule_proof "bundler_bitset" "bundler-internal.h (bnd_bitset_words contract)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_TEST_PROD_CAP" "--function proof_bnd_bitset_words --unsigned-overflow-check --unwind 2 --object-bits 12"
+
+schedule_proof "c_native_sha256" "cache.h (pulsec_sha256 streaming invariants, padding & NIST vectors)" \
+  "verification/cbmc/verify_c_native_core.c" "$INC_CHECK" "--function proof_cache_sha256_streaming --unwind 65 --object-bits 12"
+
+schedule_proof "c_native_project" "project.c (arena alignment/overflow/release & JSONC peek/depth guard)" \
+  "verification/cbmc/verify_c_native_core.c" "$INC_CHECK" "--function proof_project_arena_and_json --unwind 5 --object-bits 12"
+
+schedule_proof "addon_arena" "addon.c (addon_arena_next_cap & ensure_arena_cap realloc/OOM)" \
+  "verification/cbmc/verify_addon_arena.c" "$INC_STD" "--function proof_addon_arena_cap_and_realloc --unwind 5 --object-bits 12"
+
+schedule_proof "addon_binding_table" "addon.c (addon_binding_hash_slot & new_binding linear probing)" \
+  "verification/cbmc/verify_addon_arena.c" "$INC_STD" "--function proof_addon_binding_table --unwind 5 --object-bits 12"
+
+schedule_proof "v2_parser_grow_rollback" "v2/parser.c (grow/OOM/overflow & checkpoint rollback)" \
+  "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_PARSER" "--function proof_v2_parser_grow_and_rollback --unwind 5 --object-bits 12"
+
+schedule_proof "v2_types_union_cap" "v2/types.c (type-table cap/saturation, union dedup/sort & bounds)" \
+  "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_TYPES" "--function proof_v2_types_union_and_cap --unwind 5 --object-bits 12"
+
+schedule_proof "v2_relate_cache_bounds" "v2/relate.c (coinductive cache slot, pair bounds & finalization)" \
+  "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_RELATE" "--function proof_v2_relate_cache_bounds --unwind 4 --object-bits 12"
+
+schedule_proof "v2_check_lines_arena" "v2/check.c + project.c (library_line growth/bsearch & alloc_zero)" \
+  "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_CHECK" "--function proof_v2_check_lines_and_arena --unwind 5 --object-bits 12"
 
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid

@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [lint, check-core, runtime-compiler-1, runtime-compiler-2, runtime-compiler-3, bundler-1, bundler-2, c-native, c-native-v2]
+        shard: [lint, check-core, runtime-compiler-1, fast-strip-dts, minifier, analyzer-lowering, bundler-1, bundler-2, c-native, c-native-v2]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -141,7 +141,7 @@ jobs:
             build/cbmc-cache
             build/smt-cache
             build/tla-cache
-          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h') }}
+          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/addon.c', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'packages/check/c-native/**') }}
           restore-keys: |
             formal-results-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned TLA+ tools (v1.8.0)

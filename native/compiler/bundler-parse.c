@@ -2475,19 +2475,19 @@ static bool b_is_keyword_like(_array const uint8_t *w, uint32_t len)
   }
 }
 
-/* Decode `\uXXXX` / `\u{X...}` at `js[p]` into UTF-8. Returns the number of source bytes consumed (0 if it is
- * not a well-formed identifier escape) and stores the encoded bytes in `out` (`*out_len` <= 4). */
-static uint32_t b_decode_ident_escape(_array const uint8_t *js, uint32_t p, uint32_t len, _array uint8_t *out, uint32_t *out_len)
-  _requires(js._length == len && out._length >= 4U && p <= len)
-  _ensures(return <= len - p)
-  _ensures(return == 0U || (*out_len >= 1U && *out_len <= 4U))
+/* Parse `\uXXXX` / `\u{X...}` at `js[p]` and return the Unicode scalar value (or `0xFFFFFFFFU` if invalid).
+ * On success, `*out_q` holds the end offset (`p < *out_q && *out_q <= len`). */
+static uint32_t b_parse_ident_escape_cp(_array const uint8_t *js, uint32_t p, uint32_t len, uint32_t *out_q)
+  _requires(js._length == len && p <= len)
+  _ensures(return == 0xFFFFFFFFU || (return <= 0x10FFFFU && p < *out_q && *out_q <= len))
 {
-  if (len - p <= 2U || js[p] != '\\' || js[p + 1U] != 'u') return 0U;
+  *out_q = p;
+  if (len - p <= 2U || js[p] != '\\' || js[p + 1U] != 'u') return 0xFFFFFFFFU;
   uint32_t q = p + 2U, cpt = 0U, digits = 0U;
   bool braced = js[q] == '{';
   if (braced) q++;
   while (q < len)
-    _invariant(_live(q) && _live(cpt) && _live(digits) && p + 2U <= q && q <= len && cpt <= 0x10FFFFU && js._length == len && out._length >= 4U)
+    _invariant(_live(q) && _live(cpt) && _live(digits) && p + 2U <= q && q <= len && cpt <= 0x10FFFFU && js._length == len)
     _decreases(len - q)
   {
     uint8_t c = js[q];
@@ -2499,16 +2499,30 @@ static uint32_t b_decode_ident_escape(_array const uint8_t *js, uint32_t p, uint
     cpt = (cpt << 4) | v;
     if (digits < 8U) digits++;
     q++;
-    if (cpt > 0x10FFFFU) return 0U;
+    if (cpt > 0x10FFFFU) return 0xFFFFFFFFU;
     if (!braced && digits == 4U) break;
   }
   if (braced) {
-    if (digits == 0U || q >= len || js[q] != '}') return 0U;
+    if (digits == 0U || q >= len || js[q] != '}') return 0xFFFFFFFFU;
     q++;
   } else if (digits != 4U) {
-    return 0U;
+    return 0xFFFFFFFFU;
   }
-  if (cpt >= 0xD800U && cpt <= 0xDFFFU) return 0U;
+  if (cpt >= 0xD800U && cpt <= 0xDFFFU) return 0xFFFFFFFFU;
+  *out_q = q;
+  return cpt;
+}
+
+/* Decode `\uXXXX` / `\u{X...}` at `js[p]` into UTF-8. Returns the number of source bytes consumed (0 if it is
+ * not a well-formed identifier escape) and stores the encoded bytes in `out` (`*out_len` <= 4). */
+static uint32_t b_decode_ident_escape(_array const uint8_t *js, uint32_t p, uint32_t len, _array uint8_t *out, uint32_t *out_len)
+  _requires(js._length == len && out._length >= 4U && p <= len)
+  _ensures(return <= len - p)
+  _ensures(return == 0U || (*out_len >= 1U && *out_len <= 4U))
+{
+  uint32_t q = p;
+  uint32_t cpt = b_parse_ident_escape_cp(js, p, len, &q);
+  if (cpt > 0x10FFFFU) return 0U;
   if (cpt < 0x80U) {
     /* only ASCII characters that can be part of an identifier */
     if (!((cpt >= 'a' && cpt <= 'z') || (cpt >= 'A' && cpt <= 'Z') || (cpt >= '0' && cpt <= '9') || cpt == '_' || cpt == '$')) return 0U;

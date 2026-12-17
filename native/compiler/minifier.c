@@ -4763,6 +4763,27 @@ static bool prev_requires_statement(_array const uint8_t *src, _array const min_
   return false;
 }
 
+static bool min_is_unbraceable_blocked_kw(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures((t->len < 2U || t->len > 8U) ==> !return)
+{
+  if (t->len < 2U || t->len > 8U) return false;
+  if (tok_eq(src, t, "let", 3U)) return true;
+  if (tok_eq(src, t, "const", 5U)) return true;
+  if (tok_eq(src, t, "class", 5U)) return true;
+  if (tok_eq(src, t, "function", 8U)) return true;
+  if (tok_eq(src, t, "async", 5U)) return true;
+  if (tok_eq(src, t, "if", 2U)) return true;
+  if (tok_eq(src, t, "for", 3U)) return true;
+  if (tok_eq(src, t, "while", 5U)) return true;
+  if (tok_eq(src, t, "do", 2U)) return true;
+  if (tok_eq(src, t, "switch", 6U)) return true;
+  if (tok_eq(src, t, "try", 3U)) return true;
+  if (tok_eq(src, t, "with", 4U)) return true;
+  if (tok_eq(src, t, "var", 3U)) return true;
+  return false;
+}
+
 static bool is_single_stmt_unbraceable(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t open_brace, uint32_t close_brace)
   _requires(toks._length >= close_brace && open_brace <= close_brace && close_brace <= 0x7fffffffU)
   _requires(_forall(uint32_t j, j < close_brace ==> (toks[j].start <= src._length && toks[j].len <= src._length - toks[j].start)))
@@ -4782,19 +4803,7 @@ static bool is_single_stmt_unbraceable(_array const uint8_t *src, _array const m
   if (toks[first].kind == MT_IDENT) {
     uint32_t nf = next_code_idx(toks, close_brace, first);
     if (nf < close_brace && toks[nf].kind == MT_PUNCT && toks[nf].len == 1U && toks[nf].first_ch == ':') return false;
-    if (tok_eq(src, &toks[first], "let", 3U)) return false;
-    if (tok_eq(src, &toks[first], "const", 5U)) return false;
-    if (tok_eq(src, &toks[first], "class", 5U)) return false;
-    if (tok_eq(src, &toks[first], "function", 8U)) return false;
-    if (tok_eq(src, &toks[first], "async", 5U)) return false;
-    if (tok_eq(src, &toks[first], "if", 2U)) return false;
-    if (tok_eq(src, &toks[first], "for", 3U)) return false;
-    if (tok_eq(src, &toks[first], "while", 5U)) return false;
-    if (tok_eq(src, &toks[first], "do", 2U)) return false;
-    if (tok_eq(src, &toks[first], "switch", 6U)) return false;
-    if (tok_eq(src, &toks[first], "try", 3U)) return false;
-    if (tok_eq(src, &toks[first], "with", 4U)) return false;
-    if (tok_eq(src, &toks[first], "var", 3U)) return false;
+    if (min_is_unbraceable_blocked_kw(src, &toks[first])) return false;
   } else if (toks[first].kind == MT_PUNCT && toks[first].len == 1U && (toks[first].first_ch == '{' || toks[first].first_ch == ';')) {
     return false;
   }
@@ -4826,7 +4835,7 @@ static bool is_single_stmt_unbraceable(_array const uint8_t *src, _array const m
       uint32_t nk = k + 1U;
       while (nk < close_brace && (toks[nk].flags & MTF_SKIP))
         _invariant(_live(nk))
-        _invariant(nk > k && nk <= close_brace && toks._length >= close_brace)
+        _invariant(nk <= close_brace && toks._length >= close_brace)
         _decreases(close_brace - nk)
       {
         nk++;

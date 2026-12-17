@@ -168,10 +168,26 @@ class TestAntiSlackingGates(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cpc.read_exceptions(root=root)
 
-            # Valid row -> accepted (approved verification prefix)
+            # ALLOC row with only a non-formal verification script -> rejected
             (root / "scripts/verify-real.sh").write_text("#!/bin/sh\n")
             (root / "verification/unproved-c.tsv").write_text(
                 "native/a.c\tfn1\tALLOC\tscripts/verify-real.sh#target\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
+
+            # Valid ALLOC row with TMC/CBMC formal-alternative harness -> accepted
+            (root / "verification/cbmc").mkdir()
+            (root / "verification/cbmc/verify_alloc.c").write_text("void proof(void) {}\n")
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tALLOC\tverification/cbmc/verify_alloc.c; scripts/verify-real.sh#target\treason long enough to pass\n"
+            )
+            rows = cpc.read_exceptions(root=root)
+            self.assertIn(("native/a.c", "fn1"), rows)
+
+            # Valid non-ALLOC row with approved verification prefix -> accepted
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tIO\tscripts/verify-real.sh#target\treason long enough to pass\n"
             )
             rows = cpc.read_exceptions(root=root)
             self.assertIn(("native/a.c", "fn1"), rows)
@@ -179,10 +195,13 @@ class TestAntiSlackingGates(unittest.TestCase):
             # Unapproved non-verification file (e.g. package.json) -> rejected
             (root / "package.json").write_text("{}\n")
             (root / "verification/unproved-c.tsv").write_text(
-                "native/a.c\tfn1\tALLOC\tpackage.json\treason long enough to pass\n"
+                "native/a.c\tfn1\tIO\tpackage.json\treason long enough to pass\n"
             )
             with self.assertRaises(SystemExit):
                 cpc.read_exceptions(root=root)
+
+    def test_legacy_no_ensures_allowlist_is_empty(self):
+        self.assertEqual(cpc.LEGACY_NO_ENSURES_ALLOWLIST, set())
 
 
 if __name__ == "__main__":

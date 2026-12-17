@@ -86,14 +86,8 @@ C_KEYWORDS = {
 RE_FUNC_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\s*\(([^)]*)\)([^\n]*(?:\\\n[^\n]*)*)", re.M)
 
 # Pre-existing non-void PAL-registered functions without an explicit _ensures clause.
-# This allowlist may ONLY shrink; no new non-void PAL function may omit _ensures.
-LEGACY_NO_ENSURES_ALLOWLIST = {
-    ("native/check/v2-snapshot.c", "pulsec_v2_validate_layout"),
-    ("native/compiler/addon.c", "valid_utf8"),
-    ("native/compiler/dts.c", "tmt_dts_valid_utf8"),
-    ("native/runtime/tmt_simd_scan.h", "tmt_ascii_line_run"),
-    ("native/runtime/tmt_simd_scan.h", "tmt_projection_width"),
-}
+# Cleared to empty (0 legacy exceptions allowed).
+LEGACY_NO_ENSURES_ALLOWLIST = set()
 
 APPROVED_CHECK_REF_PREFIXES = (
     "verification/cbmc/",
@@ -392,6 +386,25 @@ def proved_before(all_functions, root=ROOT):
     return parse_pal_registry_text(shown.stdout, all_functions, by_name, set(), root=root, strict_shards=False)
 
 
+FORMAL_ALT_CHECK_REF_PREFIXES = (
+    "verification/cbmc/",
+    "scripts/verify-cbmc.sh",
+    "scripts/verify-smt.sh",
+    "scripts/verify-tla.sh",
+    "native/compiler/fuzz.c",
+)
+
+BLOCKERS_REQUIRING_FORMAL_ALT = {"ALLOC"}
+
+
+def has_formal_alt_check_ref(check_ref):
+    for ref_item in [r.strip() for r in check_ref.split(";") if r.strip()]:
+        ref_path = ref_item.split("#", 1)[0].strip()
+        if ref_path.endswith(".tla") or ref_path.startswith(FORMAL_ALT_CHECK_REF_PREFIXES):
+            return True
+    return False
+
+
 def read_exceptions(root=ROOT):
     """Parse strict 5-column, 1-function-per-row verification/unproved-c.tsv:
        path<TAB>function<TAB>blocker<TAB>check_ref<TAB>reason
@@ -436,6 +449,12 @@ def read_exceptions(root=ROOT):
                 errors.append(
                     f"{EXCEPTIONS}:{number}: check_ref '{ref_path}' is not an approved verification harness/test target (for {path}:{fn_name})"
                 )
+        if blocker in BLOCKERS_REQUIRING_FORMAL_ALT and not has_formal_alt_check_ref(check_ref):
+            errors.append(
+                f"{EXCEPTIONS}:{number}: blocker '{blocker}' for {path}:{fn_name} requires at least one formal-alternative check_ref "
+                f"(TMC/CBMC verification/cbmc/*.c, Z3 SMT scripts/verify-smt.sh, TLA+ *.tla, or Fuzz native/compiler/fuzz.c); got '{check_ref}'"
+            )
+            continue
         if len(reason) < 20:
             errors.append(
                 f"{EXCEPTIONS}:{number}: reason too short (<20 chars) for {path}:{fn_name}"
