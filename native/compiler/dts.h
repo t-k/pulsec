@@ -51,6 +51,9 @@ tmt_dts_result_t tmt_emit_dts_prescanned_into(
  * Validates well-formed UTF-8 (Unicode Table 3-7) in linear time with an ASCII fast path.
  */
 bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)
-  _requires(text._length == size);
+  _requires(text._length == size)
+  _ensures(size == 0U ==> return)
+  _ensures((size == 1U && text[0] >= 0x80) ==> !return)
+  _ensures(_forall(size_t k, k < size ==> text[k] < 0x80) ==> return);
 
 #endif

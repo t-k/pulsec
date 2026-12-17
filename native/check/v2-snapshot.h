@@ -41,7 +41,10 @@ bool pulsec_v2_validate_layout(
 )
   _requires(offsets._length >= section_count)
   _requires(counts._length >= section_count)
-  _requires(strides._length >= section_count);
+  _requires(strides._length >= section_count)
+  _ensures((header_size == 0U || total_length < header_size) ==> !return)
+  _ensures((header_size > 0U && total_length >= header_size && section_count == 0U) ==>
+           (return == (header_size == total_length)));
 
 bool pulsec_v2_validate_counts(
   uint32_t strings_count,

@@ -19,11 +19,16 @@ enum { tmt_dts_size_limit = 1048576U };
  * ============================================================================ */
 
 bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)
+  _requires(text._length == size)
+  _ensures(size == 0U ==> return)
+  _ensures((size == 1U && text[0] >= 0x80) ==> !return)
+  _ensures(_forall(size_t k, k < size ==> text[k] < 0x80) ==> return)
 {
   size_t at = 0;
   while (at < size)
-    _invariant(_live(at))
-    _invariant(at <= size)
+    _invariant(_live(at) && at <= size && text._length == size)
+    _invariant((size == 1U && text[0] >= 0x80) ==> at == 0U)
+    _decreases(size - at)
   {
 #ifndef C2PULSE
     /* Fast ASCII skip 8 bytes at a time. */
@@ -1106,54 +1111,114 @@ static inline bool dts_prev_word_allows_regex(_array const uint8_t *w, uint32_t 
   return false;
 }
 
-/* Checks if a `/` at `slash_pos` can start a regex literal based on the preceding token. */
-static bool slash_allows_regex(const uint8_t *src, uint32_t slash_pos) {
-  uint32_t p = slash_pos;
-  while (p > 0) {
-    uint8_t c = src[p - 1U];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-      bool saw_nl = (c == '\n' || c == '\r');
-      p--;
-      if (saw_nl) {
-        /* If the preceding line contains a `//` comment outside strings, jump before `//`. */
-        uint32_t ls = p;
-        while (ls > 0 && src[ls - 1U] != '\n' && src[ls - 1U] != '\r') ls--;
-        uint32_t q = 0;
-        for (uint32_t k = ls; k + 1U < p; k++) {
-          uint8_t ch = src[k];
-          if (q) {
-            if (ch == '\\') { k++; continue; }
-            if (ch == q) q = 0;
-          } else {
-            if (ch == '"' || ch == '\'' || ch == '`') q = ch;
-            else if (ch == '/' && src[k + 1U] == '/') { p = k; break; }
-          }
-        }
-      }
-      continue;
-    }
-    if (c == '/' && p >= 2U && src[p - 2U] == '*') {
-      /* Skip backwards over block comment */
-      p -= 2U;
-      while (p >= 2U && !(src[p - 2U] == '/' && src[p - 1U] == '*')) p--;
-      if (p < 2U) return true;
-      p -= 2U;
-      continue;
-    }
-    break;
+/* If the line ending at `p` contains a `//` comment outside strings, return the offset of `//`; else `p`. */
+static uint32_t dts_strip_line_comment_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p)
+  _ensures(return <= p)
+{
+  if (p < 2U) return p;
+  uint32_t ls = p;
+  while (ls > 0U && src[ls - 1U] != '\n' && src[ls - 1U] != '\r')
+    _invariant(_live(ls) && ls <= p && src._length >= p)
+    _decreases(ls)
+  {
+    ls--;
   }
-  if (p == 0) return true;
+  uint32_t lim = p - 1U;
+  uint32_t q = 0U;
+  uint32_t k = ls;
+  while (k < lim)
+    _invariant(_live(k) && _live(q) && k <= p && lim == p - 1U && src._length >= p)
+    _decreases(k < lim ? (lim - k) : 0U)
+  {
+    uint8_t ch = src[k];
+    if (q != 0U) {
+      if (ch == '\\') {
+        k = (lim - k >= 2U) ? (k + 2U) : lim;
+        continue;
+      }
+      if (ch == q) q = 0U;
+    } else {
+      if (ch == '"' || ch == '\'' || ch == '`') q = ch;
+      else if (ch == '/' && src[k + 1U] == '/') return k;
+    }
+    k++;
+  }
+  return p;
+}
+
+/* Skip backwards over a block comment ending with `*` `/` at `p - 2 .. p - 1`. Returns 0 if unterminated. */
+static uint32_t dts_skip_block_comment_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p >= 2U)
+  _ensures(return < p)
+{
+  uint32_t q = p - 2U;
+  while (q >= 2U && !(src[q - 2U] == '/' && src[q - 1U] == '*'))
+    _invariant(_live(q) && q <= p - 2U && src._length >= p)
+    _decreases(q)
+  {
+    q--;
+  }
+  if (q < 2U) return 0U;
+  return q - 2U;
+}
+
+/* Checks if a `/` at `slash_pos` can start a regex literal based on the preceding token. */
+static bool slash_allows_regex(_array const uint8_t *src, uint32_t slash_pos)
+  _requires(src._length >= slash_pos)
+  _ensures(slash_pos == 0U ==> return)
+  _ensures((slash_pos > 0U &&
+            (src[slash_pos - 1U] == 41U || src[slash_pos - 1U] == 93U ||
+             src[slash_pos - 1U] == 34U || src[slash_pos - 1U] == 39U ||
+             src[slash_pos - 1U] == 96U)) ==> !return)
+{
+  if (slash_pos == 0U) return true;
+  {
+    uint8_t last = src[slash_pos - 1U];
+    if (last == ')' || last == ']' || last == '"' || last == '\'' || last == '`') return false;
+  }
+  uint32_t p = slash_pos;
+  while (p > 0U)
+    _invariant(_live(p) && p <= slash_pos && src._length >= slash_pos)
+    _decreases(p)
+  {
+    uint32_t next_p = p;
+    uint8_t c = src[p - 1U];
+    if (c == '\n' || c == '\r') {
+      next_p = dts_strip_line_comment_back(src, p - 1U);
+    } else if (c == ' ' || c == '\t' || c == '\f' || c == '\v') {
+      next_p = p - 1U;
+    } else if (c == '/' && p >= 2U && src[p - 2U] == '*') {
+      next_p = dts_skip_block_comment_back(src, p);
+    }
+    if (next_p < p) {
+      p = next_p;
+    } else {
+      break;
+    }
+  }
+  if (p == 0U) return true;
   const uint8_t prev = src[p - 1U];
   if (prev == ')' || prev == ']' || prev == '"' || prev == '\'' || prev == '`') return false;
   if (prev == '+' && p >= 2U && src[p - 2U] == '+') return false;
   if (prev == '-' && p >= 2U && src[p - 2U] == '-') return false;
   if (is_id_part(prev)) {
     uint32_t s = p;
-    while (s > 0 && is_id_part(src[s - 1U])) s--;
+    while (s > 0U && is_id_part(src[s - 1U]))
+      _invariant(_live(s) && s <= p && p <= slash_pos && src._length >= slash_pos)
+      _decreases(s)
+    {
+      s--;
+    }
     /* Member access like `o.return / 2` is division, not a regex literal. */
     uint32_t bp = s;
-    while (bp > 0 && is_ws(src[bp - 1U])) bp--;
-    if (bp > 0 && src[bp - 1U] == '.') return false;
+    while (bp > 0U && is_ws(src[bp - 1U]))
+      _invariant(_live(bp) && bp <= s && s <= p && p <= slash_pos && src._length >= slash_pos)
+      _decreases(bp)
+    {
+      bp--;
+    }
+    if (bp > 0U && src[bp - 1U] == '.') return false;
     return dts_prev_word_allows_regex(src + s, p - s);
   }
   /* Whitelist punctuation that can precede a regex literal (rejects non-ASCII identifiers, `1.`, `}`, etc.). */
