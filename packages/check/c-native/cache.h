@@ -139,9 +139,31 @@ static void pulsec_sha256_update(PulsecSha256 *ctx, const void *data, size_t n) 
   }
 }
 
+static inline void pulsec_sha256_u64_bytes(uint64_t v, _array uint8_t *out)
+  _requires(out._length == 8)
+  _ensures(out._length == 8)
+  _ensures(out[0] == (uint8_t)(v % 256ULL))
+  _ensures(out[1] == (uint8_t)((v / 256ULL) % 256ULL))
+  _ensures(out[2] == (uint8_t)((v / 65536ULL) % 256ULL))
+  _ensures(out[3] == (uint8_t)((v / 16777216ULL) % 256ULL))
+  _ensures(out[4] == (uint8_t)((v / 4294967296ULL) % 256ULL))
+  _ensures(out[5] == (uint8_t)((v / 1099511627776ULL) % 256ULL))
+  _ensures(out[6] == (uint8_t)((v / 281474976710656ULL) % 256ULL))
+  _ensures(out[7] == (uint8_t)(v / 72057594037927936ULL))
+{
+  out[0] = (uint8_t)(v % 256ULL);
+  out[1] = (uint8_t)((v / 256ULL) % 256ULL);
+  out[2] = (uint8_t)((v / 65536ULL) % 256ULL);
+  out[3] = (uint8_t)((v / 16777216ULL) % 256ULL);
+  out[4] = (uint8_t)((v / 4294967296ULL) % 256ULL);
+  out[5] = (uint8_t)((v / 1099511627776ULL) % 256ULL);
+  out[6] = (uint8_t)((v / 281474976710656ULL) % 256ULL);
+  out[7] = (uint8_t)(v / 72057594037927936ULL);
+}
+
 static void pulsec_sha256_u64(PulsecSha256 *ctx, uint64_t v) {
   uint8_t b[8];
-  for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (i * 8));
+  pulsec_sha256_u64_bytes(v, b);
   pulsec_sha256_update(ctx, b, 8);
 }
 

@@ -184,6 +184,112 @@ static bool v2_check_lib_mask_subset(uint64_t req0, uint64_t req1,
   return (req0 & ~active0) == 0u && (req1 & ~active1) == 0u;
 }
 
+static bool v2_check_is_compound_num_assign_op(uint16_t op)
+  _ensures(return == (op == KBarEqualsToken || op == KMinusEqualsToken ||
+                      op == KAsteriskEqualsToken || op == KSlashEqualsToken ||
+                      op == KPercentEqualsToken))
+{
+  return op == KBarEqualsToken || op == KMinusEqualsToken ||
+         op == KAsteriskEqualsToken || op == KSlashEqualsToken ||
+         op == KPercentEqualsToken;
+}
+
+static bool v2_check_is_equality_op(uint16_t op)
+  _ensures(return == (op == KEqualsEqualsToken || op == KExclamationEqualsToken ||
+                      op == KEqualsEqualsEqualsToken || op == KExclamationEqualsEqualsToken))
+{
+  return op == KEqualsEqualsToken || op == KExclamationEqualsToken ||
+         op == KEqualsEqualsEqualsToken || op == KExclamationEqualsEqualsToken;
+}
+
+static bool v2_check_is_relational_op(uint16_t op)
+  _ensures(return == (op == KGreaterThanToken || op == KLessThanToken ||
+                      op == KGreaterThanEqualsToken || op == KLessThanEqualsToken))
+{
+  return op == KGreaterThanToken || op == KLessThanToken ||
+         op == KGreaterThanEqualsToken || op == KLessThanEqualsToken;
+}
+
+static TypeId v2_check_numeric_binary_result(uint16_t op, TypeId operand)
+  _ensures(((operand != TYPE_NUMBER && operand != TYPE_BIGINT) ==> return == TYPE_POISON) &&
+           ((operand == TYPE_NUMBER || operand == TYPE_BIGINT) ==> (
+             ((op == KLessThanLessThanToken || op == KGreaterThanGreaterThanToken ||
+               op == KBarToken || op == KAsteriskAsteriskToken || op == KAmpersandToken ||
+               op == KCaretToken || op == KPlusToken || op == KMinusToken ||
+               op == KAsteriskToken || op == KSlashToken || op == KPercentToken) ==> return == operand) &&
+             ((op == KGreaterThanGreaterThanGreaterThanToken) ==>
+               return == (operand == TYPE_NUMBER ? TYPE_NUMBER : TYPE_POISON)) &&
+             ((op == KLessThanToken || op == KGreaterThanToken ||
+               op == KLessThanEqualsToken || op == KGreaterThanEqualsToken) ==> return == TYPE_BOOLEAN) &&
+             ((!(op == KLessThanLessThanToken || op == KGreaterThanGreaterThanToken ||
+                 op == KBarToken || op == KAsteriskAsteriskToken || op == KAmpersandToken ||
+                 op == KCaretToken || op == KPlusToken || op == KMinusToken ||
+                 op == KAsteriskToken || op == KSlashToken || op == KPercentToken ||
+                 op == KGreaterThanGreaterThanGreaterThanToken ||
+                 op == KLessThanToken || op == KGreaterThanToken ||
+                 op == KLessThanEqualsToken || op == KGreaterThanEqualsToken)) ==> return == TYPE_POISON))))
+{
+  if (operand != TYPE_NUMBER && operand != TYPE_BIGINT)
+    return TYPE_POISON;
+  if (op == KLessThanLessThanToken || op == KGreaterThanGreaterThanToken || op == KBarToken ||
+      op == KAsteriskAsteriskToken || op == KAmpersandToken || op == KCaretToken ||
+      op == KPlusToken || op == KMinusToken || op == KAsteriskToken ||
+      op == KSlashToken || op == KPercentToken)
+    return operand;
+  if (op == KGreaterThanGreaterThanGreaterThanToken)
+    return operand == TYPE_NUMBER ? TYPE_NUMBER : TYPE_POISON;
+  if (op == KLessThanToken || op == KGreaterThanToken ||
+      op == KLessThanEqualsToken || op == KGreaterThanEqualsToken)
+    return TYPE_BOOLEAN;
+  return TYPE_POISON;
+}
+
+static bool v2_check_is_numeric_literal_kind(uint16_t kind)
+  _ensures(return == (kind == KNumericLiteral || kind == KBigIntLiteral))
+{
+  return kind == KNumericLiteral || kind == KBigIntLiteral;
+}
+
+static bool v2_check_is_string_literal_type(uint32_t kind, TypeId base)
+  _ensures(return == (kind == TYPE_LITERAL && base == TYPE_STRING))
+{
+  return kind == TYPE_LITERAL && base == TYPE_STRING;
+}
+
+static bool v2_check_is_access_modifier(uint16_t kind)
+  _ensures(return == (kind == KPrivateKeyword || kind == KProtectedKeyword || kind == KPublicKeyword))
+{
+  return kind == KPrivateKeyword || kind == KProtectedKeyword || kind == KPublicKeyword;
+}
+
+static bool v2_check_is_method_prefix_modifier(uint16_t kind)
+  _ensures(return == (kind == KOverrideKeyword || kind == KStaticKeyword ||
+                      kind == KProtectedKeyword || kind == KPrivateKeyword ||
+                      kind == KPublicKeyword))
+{
+  return kind == KOverrideKeyword || kind == KStaticKeyword ||
+         kind == KProtectedKeyword || kind == KPrivateKeyword ||
+         kind == KPublicKeyword;
+}
+
+static bool v2_check_overload_tuple_arity_ok(uint32_t overload_count, uint32_t overload_required,
+                                             uint32_t tuple_count, uint32_t tuple_optional)
+  _ensures(return == (tuple_optional <= tuple_count &&
+                      overload_count <= tuple_count &&
+                      overload_required >= tuple_count - tuple_optional))
+{
+  return tuple_optional <= tuple_count &&
+         overload_count <= tuple_count &&
+         overload_required >= tuple_count - tuple_optional;
+}
+
+static bool v2_check_overload_arity_ok(uint32_t overload_count, uint32_t overload_required,
+                                       uint32_t impl_count, uint32_t impl_required)
+  _ensures(return == (overload_required <= impl_count && overload_count >= impl_required))
+{
+  return overload_required <= impl_count && overload_count >= impl_required;
+}
+
 typedef struct Binding Binding;
 struct Binding {
   const char *name;
@@ -598,7 +704,7 @@ static TypeId map_strings(Checker *c, TypeId input, const char *intrinsic, const
   size_t length = prefix ? strlen(prefix) : 0;
   for (uint32_t j = 0; j < count; j++) {
     V2Type part = c->graph.types[t.kind == TYPE_UNION ? t.display[j] : input];
-    if (part.kind != TYPE_LITERAL || part.base != TYPE_STRING)
+    if (!v2_check_is_string_literal_type(part.kind, part.base))
       return TYPE_POISON;
     char *s = alloc_zero(c->graph.arena, length + strlen(part.literal) + 1);
     if (prefix)
@@ -29862,7 +29968,7 @@ static TypeId synth(Checker *c, uint32_t i) {
       TypeId base = widen(c, synth_expr(c, value));
       if (base != TYPE_NUMBER && base != TYPE_BIGINT)
         return TYPE_POISON;
-      if (node(c, value).kind == KNumericLiteral || node(c, value).kind == KBigIntLiteral)
+      if (v2_check_is_numeric_literal_kind(node(c, value).kind))
         return v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = format(c->graph.arena, "-%s", text(c, value)),
             .fresh = true, .base = base});
       return base;
@@ -30685,8 +30791,7 @@ static TypeId synth(Checker *c, uint32_t i) {
           return TYPE_POISON;
       return synth_expr(c, right);
     }
-    if ((op == KBarEqualsToken || op == KMinusEqualsToken || op == KAsteriskEqualsToken ||
-         op == KSlashEqualsToken || op == KPercentEqualsToken) && mutable_number(c, left)) {
+    if (v2_check_is_compound_num_assign_op(op) && mutable_number(c, left)) {
       TypeId bits = synth_expr(c, right);
       return v2_relate(&c->graph, bits, TYPE_NUMBER) == REL_TRUE ? TYPE_NUMBER : TYPE_POISON;
     }
@@ -30974,8 +31079,7 @@ static TypeId synth(Checker *c, uint32_t i) {
         node(c, right).kind == KTrueKeyword || node(c, right).kind == KIdentifier) &&
         v2_relate(&c->graph, synth_expr(c, right), a) == REL_TRUE)
       return TYPE_BOOLEAN;
-    if (op == KEqualsEqualsToken || op == KExclamationEqualsToken ||
-        op == KEqualsEqualsEqualsToken || op == KExclamationEqualsEqualsToken) {
+    if (v2_check_is_equality_op(op)) {
       if (c->graph.types[a].kind == TYPE_LIB && eq(c->graph.types[a].literal, "Function") &&
           c->graph.types[b].kind == TYPE_CLASS && builtin(c, right, "Error"))
         return TYPE_BOOLEAN;
@@ -31073,7 +31177,7 @@ static TypeId synth(Checker *c, uint32_t i) {
       a = TYPE_NUMBER;
     if (c->graph.types[b].kind == TYPE_ENUM)
       b = TYPE_NUMBER;
-    if ((op == KGreaterThanToken || op == KLessThanToken || op == KGreaterThanEqualsToken || op == KLessThanEqualsToken) &&
+    if (v2_check_is_relational_op(op) &&
         ((bound(c, a) == bound(c, b) && (bound(c, a) == TYPE_DATE ||
           (c->graph.types[bound(c, a)].kind == TYPE_UNION && v2_relate(&c->graph, bound(c, a),
            v2_union(&c->graph, (TypeId[]){TYPE_NUMBER, TYPE_BIGINT, TYPE_DATE, TYPE_BOOLEAN, TYPE_STRING}, 5)) == REL_TRUE))) ||
@@ -31100,18 +31204,9 @@ static TypeId synth(Checker *c, uint32_t i) {
       return TYPE_BIGINT;
     if (bound(c, a) == TYPE_BIGINT && bound(c, b) == TYPE_BIGINT)
       a = b = TYPE_BIGINT;
-    if (a != b || (a != TYPE_NUMBER && a != TYPE_BIGINT))
+    if (a != b)
       return TYPE_POISON;
-    switch (op) {
-    case KLessThanLessThanToken: case KGreaterThanGreaterThanToken: case KBarToken: return a;
-    case KGreaterThanGreaterThanGreaterThanToken: return a == TYPE_NUMBER ? TYPE_NUMBER : TYPE_POISON;
-    case KAsteriskAsteriskToken: case KAmpersandToken: case KCaretToken:
-    case KPlusToken: case KMinusToken: case KAsteriskToken: case KSlashToken: case KPercentToken:
-      return a;
-    case KLessThanToken: case KGreaterThanToken: case KLessThanEqualsToken: case KGreaterThanEqualsToken:
-      return TYPE_BOOLEAN;
-    default: return TYPE_POISON;
-    }
+    return v2_check_numeric_binary_result(op, a);
   }
   default: return TYPE_POISON;
   }
@@ -35207,8 +35302,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
           bool matched = false;
           for (uint32_t j = 0; j < choices.count && !matched; j++) {
             V2Type tuple = c->graph.types[choices.display[j]];
-            if (tuple.kind != TYPE_TUPLE || tuple.trailing_rest || s->count > tuple.count ||
-                s->required < tuple.count - tuple.optional_count)
+            if (tuple.kind != TYPE_TUPLE || tuple.trailing_rest ||
+                !v2_check_overload_tuple_arity_ok(s->count, s->required, tuple.count, tuple.optional_count))
               continue;
             matched = true;
             for (uint32_t k = 0; k < s->count && matched; k++)
@@ -35220,7 +35315,7 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         }
         if (sig->rest && sig->count == 1 && c->graph.types[sig->parameters[0]].kind == TYPE_TUPLE) {
           V2Type tuple = c->graph.types[sig->parameters[0]];
-          if (s->count > tuple.count || s->required < tuple.count - tuple.optional_count)
+          if (!v2_check_overload_tuple_arity_ok(s->count, s->required, tuple.count, tuple.optional_count))
             return decline(c, i, "overload outside tuple rest arity");
           for (uint32_t k = 0; k < s->count; k++)
             if (!overload_related(c, s->parameters[k], tuple.members[k], 0))
@@ -35242,7 +35337,7 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
           }
           continue;
         }
-        if (s->required > sig->count || s->count < sig->required)
+        if (!v2_check_overload_arity_ok(s->count, s->required, sig->count, sig->required))
           return decline(c, i, "incompatible overload arity");
         for (uint32_t k = 0; k < s->count && k < sig->count; k++)
           if (!(sig->rest && k + 1 == sig->count && !s->rest &&
@@ -36414,7 +36509,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
       }
       uint32_t index = 0;
       uint16_t access = field.child_count ? node(c, child(c, m, 0)).kind : 0;
-      if (access == KPrivateKeyword || access == KProtectedKeyword || access == KPublicKeyword)
+      if (v2_check_is_access_modifier(access))
         index++;
       bool abstract_method = abstract && field.kind == KMethodDeclaration && access != KPrivateKeyword &&
           index < field.child_count && node(c, child(c, m, index)).kind == KAbstractKeyword;
@@ -36530,7 +36625,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
           type = v2_type(&c->graph, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
         ro = true;
       } else if (field.kind == KMethodDeclaration) {
-        if (index != override + is_static + abstract_method + (access == KProtectedKeyword || access == KPrivateKeyword || access == KPublicKeyword) || !declare_function(c, m, index))
+        if (index != override + is_static + abstract_method + v2_check_is_access_modifier(access) || !declare_function(c, m, index))
           return decline(c, m, "unsupported method signature");
         Signature *method = c->signatures[m];
         if (method->async && !method->result && !method->count && method->implementation &&
@@ -38816,8 +38911,7 @@ static bool check_statement(Checker *c, uint32_t i) {
       if ((node(c, m).kind == KMethodDeclaration || node(c, m).kind == KGetAccessor || node(c, m).kind == KSetAccessor) &&
           !c->checked[m]) {
         uint16_t first = node(c, child(c, m, 0)).kind;
-        uint32_t offset = first == KOverrideKeyword || first == KStaticKeyword || first == KProtectedKeyword ||
-            first == KPrivateKeyword || first == KPublicKeyword;
+        uint32_t offset = v2_check_is_method_prefix_modifier(first);
         if (offset && node(c, m).child_count > 1 && node(c, child(c, m, 1)).kind == KStaticKeyword)
           offset++;
         if (offset < node(c, m).child_count && node(c, child(c, m, offset)).kind == KOverrideKeyword)
