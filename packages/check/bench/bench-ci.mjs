@@ -124,6 +124,7 @@ const FIXTURES = [
     repo: 'https://github.com/kysely-org/kysely.git',
     sha: '5f4c40d288e083e2db6fd011ea859f0969671eaf',
     tsconfig: 'tsconfig.pulsec.json',
+    lintTsconfig: 'tsconfig.lint.json',
     extraFiles: {
       'pulsec-buffer.d.ts': 'declare class Buffer extends Uint8Array {\n  static isBuffer(obj: unknown): obj is Buffer;\n  static compare(buf1: Uint8Array, buf2: Uint8Array): number;\n}\n',
       'tsconfig.pulsec.json': JSON.stringify({
@@ -138,7 +139,22 @@ const FIXTURES = [
           lib: ['ES2023', 'DOM'],
         },
         include: ['src/**/*.ts', 'pulsec-buffer.d.ts'],
-        exclude: ['src/dialect/postgres/**', 'src/dialect/mysql/**', 'src/dialect/sqlite/**', 'src/dialect/mssql/**', 'src/migration/file-migration-provider.ts'],
+      }, null, 2),
+      'tsconfig.lint.json': JSON.stringify({
+        extends: './tsconfig.pulsec.json',
+        exclude: [
+          'src/dialect/mssql/mssql-adapter.ts',
+          'src/dialect/mssql/mssql-driver.ts',
+          'src/dialect/mssql/mssql-introspector.ts',
+          'src/dialect/mssql/mssql-query-compiler.ts',
+          'src/dialect/mysql/mysql-adapter.ts',
+          'src/dialect/mysql/mysql-driver.ts',
+          'src/dialect/mysql/mysql-introspector.ts',
+          'src/dialect/postgres/postgres-adapter.ts',
+          'src/dialect/postgres/postgres-driver.ts',
+          'src/dialect/postgres/postgres-introspector.ts',
+          'src/dialect/sqlite/sqlite-introspector.ts',
+        ],
       }, null, 2),
     },
     lintTarget: 'src',
@@ -197,6 +213,171 @@ const FIXTURES = [
     lintTarget: 'src',
     eslint: true,
   },
+  {
+    name: 'defu',
+    repo: 'https://github.com/unjs/defu.git',
+    sha: '82632b66f5914e9946edce300e10633a3d5c0cb7',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ESNext',
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          esModuleInterop: true,
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
+    name: 'ms',
+    repo: 'https://github.com/vercel/ms.git',
+    sha: '4ff48cec099f0514c3e9bbca18706c9c21122bfb',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          moduleResolution: 'bundler',
+          module: 'esnext',
+          target: 'es2022',
+          esModuleInterop: true,
+          noEmit: true,
+          strict: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+        exclude: ['src/**/*.test.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
+    name: 'cookie',
+    repo: 'https://github.com/jshttp/cookie.git',
+    sha: 'a437ef03993af559900010f62c294647589c29db',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          target: 'ES2023',
+          lib: ['ES2023'],
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+        exclude: ['src/**/*.spec.ts', 'src/**/*.bench.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
+    name: 'preact',
+    repo: 'https://github.com/preactjs/preact.git',
+    sha: 'de320a8d1ddda6a1b67713479366f9d66c236ff9',
+    tsconfig: 'test/ts/tsconfig.pulsec.json',
+    extraFiles: {
+      'test/ts/tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'es6',
+          module: 'es6',
+          moduleResolution: 'bundler',
+          lib: ['es6', 'dom'],
+          strict: true,
+          noEmit: true,
+          types: [],
+          jsx: 'react',
+          jsxFactory: 'createElement',
+          jsxFragmentFactory: 'Fragment',
+          skipLibCheck: true,
+          paths: {
+            preact: ['../../'],
+            'preact/*': ['../../*'],
+          },
+        },
+        include: ['./**/*.ts', './**/*.tsx'],
+        exclude: ['./**/*.test.tsx', './**/*.test-d.tsx'],
+      }, null, 2),
+    },
+    lintTarget: 'test/ts',
+    eslint: false,
+  },
+  {
+    name: 'valibot',
+    repo: 'https://github.com/fabian-hiller/valibot.git',
+    sha: '2e5fd07834e050067143cf3cc8d6ba8eb9938f66',
+    tsconfig: 'library/tsconfig.pulsec.json',
+    extraFiles: {
+      'library/tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          allowImportingTsExtensions: true,
+          lib: ['ES2023', 'DOM'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          noEmit: true,
+          skipLibCheck: true,
+          strict: true,
+          target: 'ES2022',
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+        exclude: ['src/**/*.test.ts', 'src/**/*.test-d.ts', 'src/vitest/**'],
+      }, null, 2),
+    },
+    lintTarget: 'library/src',
+    eslint: false,
+  },
+  {
+    name: 'hono',
+    repo: 'https://github.com/honojs/hono.git',
+    sha: 'f6e5ce1473781ffa1fa245c78c4767a78988515c',
+    tsconfig: 'tsconfig.build.json',
+    npmPackages: ['@types/node@24.13.6', 'undici-types@7.18.2'],
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
+    name: 'trpc',
+    repo: 'https://github.com/trpc/trpc.git',
+    sha: '5f78df5dc8a689833d593c1fad25422e1b9914b0',
+    tsconfig: 'packages/server/tsconfig.pulsec.json',
+    extraFiles: {
+      'packages/server/pulsec-env.d.ts': 'declare var process: { env: Record<string, string | undefined> };\n',
+      'packages/server/tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          lib: ['ES2023', 'ESNext.Disposable', 'DOM', 'DOM.Iterable', 'DOM.AsyncIterable'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+          paths: {
+            '@trpc/server': ['./src'],
+            '@trpc/server/*': ['./src/*'],
+          },
+        },
+        include: ['src/**/*.ts', 'pulsec-env.d.ts'],
+        exclude: ['src/**/*.test.ts', 'src/__tests__/**', 'src/adapters/**'],
+      }, null, 2),
+    },
+    lintTarget: 'packages/server/src',
+    eslint: false,
+  },
 ];
 
 function median(values) {
@@ -234,9 +415,28 @@ function ensureFixture(spec) {
   if (spec.extraFiles) {
     for (const [rel, content] of Object.entries(spec.extraFiles)) {
       const dst = path.join(dir, rel);
-      if (!fs.existsSync(dst)) {
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (!fs.existsSync(dst) || fs.readFileSync(dst, 'utf8') !== content) {
         fs.writeFileSync(dst, content);
+      }
+    }
+  }
+  if (spec.npmPackages?.length) {
+    const nmDir = path.join(dir, 'node_modules');
+    if (!fs.existsSync(nmDir)) {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `pulsec-bench-npm-${spec.name}-`));
+      try {
+        const r = spawnSync(
+          'npm',
+          ['install', '--no-audit', '--no-fund', '--ignore-scripts', ...spec.npmPackages],
+          { cwd: tmp, encoding: 'utf8' },
+        );
+        if (r.status !== 0) {
+          throw new Error(`npm install failed for ${spec.name}: ${r.stderr || r.stdout}`);
+        }
+        fs.cpSync(path.join(tmp, 'node_modules'), nmDir, { recursive: true });
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
       }
     }
   }
@@ -371,6 +571,7 @@ try {
   for (const spec of FIXTURES) {
     const dir = ensureFixture(spec);
     const tsconfigPath = path.join(dir, spec.tsconfig);
+    const lintTsconfigPath = path.join(dir, spec.lintTsconfig ?? spec.tsconfig);
 
     function measure(cmd, args, allowed = [0]) {
       const run = runTimed(cmd, args);
@@ -381,7 +582,7 @@ try {
     }
     const check = () => measure(binary, ['check', '-p', tsconfigPath]);
     const reference = () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]);
-    const lint = () => measure(lintBinary, ['lint', '-p', tsconfigPath], [0, 1]);
+    const lint = () => measure(lintBinary, ['lint', '-p', lintTsconfigPath], [0, 1]);
     check();
     reference();
     // Interleaved check benchmark
