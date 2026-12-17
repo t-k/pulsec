@@ -54,11 +54,24 @@ struct TokenRef {
   TokenRef *next;
 };
 enum { TYPE_BUCKETS = 32 };
-static inline unsigned type_bucket(const char *name) {
+static inline unsigned type_bucket_n(_array const uint8_t *name, size_t len)
+  _requires(name._length == len)
+  _ensures(return < TYPE_BUCKETS)
+  _ensures(len == 0 ==> return == 0u)
+{
   unsigned hash = 0;
-  for (const unsigned char *p = (const unsigned char *)name; *p; p++)
-    hash = hash * 31 + *p;
+  size_t i = 0;
+  while (i < len)
+    _invariant(i <= len && name._length == len && (i == 0 ==> hash == 0u))
+    _decreases(len - i)
+  {
+    hash = hash * 31u + (unsigned)name[i];
+    i++;
+  }
   return hash % TYPE_BUCKETS;
+}
+static inline unsigned type_bucket(const char *name) {
+  return type_bucket_n((const uint8_t *)name, strlen(name));
 }
 typedef struct Directive Directive;
 struct Directive {

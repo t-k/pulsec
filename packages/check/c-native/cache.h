@@ -2,12 +2,14 @@
 /* Content-addressed persistent result cache for `--cache-dir` (Phase 3).
    Pure C11 + POSIX atomic write/rename with embedded SHA-256 (zero external libs). */
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "pal.h"
 
 typedef struct {
   uint32_t state[8];
@@ -16,8 +18,74 @@ typedef struct {
   size_t len;
 } PulsecSha256;
 
-static inline uint32_t pulsec_rotr32(uint32_t x, unsigned n) {
+static inline uint32_t pulsec_rotr32(uint32_t x, uint32_t n)
+  _requires(n >= 1u && n < 32u)
+  _ensures(return == ((x >> n) | (x << (32u - n))))
+{
   return (x >> n) | (x << (32u - n));
+}
+
+static inline size_t pulsec_sha256_take(size_t buf_len, size_t remaining)
+  _requires(buf_len < 64 && remaining > 0)
+  _ensures(return >= 1 && return <= remaining && buf_len + return <= 64)
+  _ensures(remaining >= 64 - buf_len ==> return == 64 - buf_len)
+  _ensures(remaining < 64 - buf_len ==> return == remaining)
+{
+  size_t take = 64 - buf_len;
+  if (take > remaining) take = remaining;
+  return take;
+}
+
+static inline size_t pulsec_sha256_pad_zeros(size_t len_after_marker)
+  _requires(len_after_marker >= 1 && len_after_marker <= 64)
+  _ensures(len_after_marker > 56 ==> (return == 64 - len_after_marker && len_after_marker + return == 64))
+  _ensures(len_after_marker <= 56 ==> (return == 56 - len_after_marker && len_after_marker + return == 56))
+{
+  return len_after_marker > 56 ? 64 - len_after_marker : 56 - len_after_marker;
+}
+
+static void pulsec_sha256_compress(_array uint32_t *state, _array const uint8_t *block, _array uint32_t *w,
+                                   _array const uint32_t *k)
+  _requires(state._length == 8 && block._length == 64 && w._length == 64 && k._length == 64)
+  _ensures(state._length == 8 && w._length == 64)
+{
+  size_t i = 0;
+  while (i < 16)
+    _invariant(i <= 16 && state._length == 8 && block._length == 64 && w._length == 64 && k._length == 64)
+    _decreases(16 - i)
+  {
+    w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
+           ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
+    i++;
+  }
+  while (i < 64)
+    _invariant(i >= 16 && i <= 64 && state._length == 8 && block._length == 64 && w._length == 64 && k._length == 64)
+    _decreases(64 - i)
+  {
+    uint32_t s0 = pulsec_rotr32(w[i - 15], 7u) ^ pulsec_rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3);
+    uint32_t s1 = pulsec_rotr32(w[i - 2], 17u) ^ pulsec_rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    i++;
+  }
+  uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+  uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+  i = 0;
+  while (i < 64)
+    _invariant(i <= 64 && state._length == 8 && block._length == 64 && w._length == 64 && k._length == 64)
+    _decreases(64 - i)
+  {
+    uint32_t S1 = pulsec_rotr32(e, 6u) ^ pulsec_rotr32(e, 11u) ^ pulsec_rotr32(e, 25u);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+    uint32_t S0 = pulsec_rotr32(a, 2u) ^ pulsec_rotr32(a, 13u) ^ pulsec_rotr32(a, 22u);
+    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t temp2 = S0 + maj;
+    h = g; g = f; f = e; e = d + temp1;
+    d = c; c = b; b = a; a = temp1 + temp2;
+    i++;
+  }
+  state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+  state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
 static void pulsec_sha256_transform(PulsecSha256 *ctx, const uint8_t block[64]) {
@@ -32,29 +100,7 @@ static void pulsec_sha256_transform(PulsecSha256 *ctx, const uint8_t block[64]) 
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
   };
   uint32_t w[64];
-  for (int i = 0; i < 16; i++) {
-    w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
-           ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
-  }
-  for (int i = 16; i < 64; i++) {
-    uint32_t s0 = pulsec_rotr32(w[i - 15], 7) ^ pulsec_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-    uint32_t s1 = pulsec_rotr32(w[i - 2], 17) ^ pulsec_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-  }
-  uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-  uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-  for (int i = 0; i < 64; i++) {
-    uint32_t S1 = pulsec_rotr32(e, 6) ^ pulsec_rotr32(e, 11) ^ pulsec_rotr32(e, 25);
-    uint32_t ch = (e & f) ^ ((~e) & g);
-    uint32_t temp1 = h + S1 + ch + k[i] + w[i];
-    uint32_t S0 = pulsec_rotr32(a, 2) ^ pulsec_rotr32(a, 13) ^ pulsec_rotr32(a, 22);
-    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-    uint32_t temp2 = S0 + maj;
-    h = g; g = f; f = e; e = d + temp1;
-    d = c; c = b; b = a; a = temp1 + temp2;
-  }
-  ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-  ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+  pulsec_sha256_compress(ctx->state, block, w, k);
 }
 
 static void pulsec_sha256_init(PulsecSha256 *ctx) {
@@ -69,8 +115,7 @@ static void pulsec_sha256_init(PulsecSha256 *ctx) {
 static void pulsec_sha256_update(PulsecSha256 *ctx, const void *data, size_t n) {
   const uint8_t *p = (const uint8_t *)data;
   while (n > 0) {
-    size_t take = 64 - ctx->len;
-    if (take > n) take = n;
+    size_t take = pulsec_sha256_take(ctx->len, n);
     memcpy(ctx->buf + ctx->len, p, take);
     ctx->len += take;
     p += take;
@@ -103,11 +148,13 @@ static void pulsec_sha256_final(PulsecSha256 *ctx, uint8_t out[32]) {
   uint64_t total_bits = ctx->bitlen + (uint64_t)ctx->len * 8u;
   ctx->buf[ctx->len++] = 0x80u;
   if (ctx->len > 56) {
-    memset(ctx->buf + ctx->len, 0, 64 - ctx->len);
+    memset(ctx->buf + ctx->len, 0, pulsec_sha256_pad_zeros(ctx->len));
     pulsec_sha256_transform(ctx, ctx->buf);
     ctx->len = 0;
+    memset(ctx->buf, 0, 56);
+  } else {
+    memset(ctx->buf + ctx->len, 0, pulsec_sha256_pad_zeros(ctx->len));
   }
-  memset(ctx->buf + ctx->len, 0, 56 - ctx->len);
   for (int i = 0; i < 8; i++)
     ctx->buf[56 + i] = (uint8_t)(total_bits >> (56 - i * 8));
   pulsec_sha256_transform(ctx, ctx->buf);
@@ -119,11 +166,28 @@ static void pulsec_sha256_final(PulsecSha256 *ctx, uint8_t out[32]) {
   }
 }
 
-static void pulsec_hex32(const uint8_t hash[32], char hex[65]) {
-  static const char digits[] = "0123456789abcdef";
-  for (int i = 0; i < 32; i++) {
-    hex[i * 2]     = digits[hash[i] >> 4];
-    hex[i * 2 + 1] = digits[hash[i] & 0xf];
+static inline char pulsec_hex_digit(uint8_t nibble)
+  _requires(nibble < 16)
+  _ensures(nibble < 10 ==> return == (char)(48 + nibble))
+  _ensures(nibble >= 10 ==> return == (char)(87 + nibble))
+  _ensures((return >= '0' && return <= '9') || (return >= 'a' && return <= 'f'))
+{
+  return nibble < 10 ? (char)('0' + nibble) : (char)('a' + (nibble - 10));
+}
+
+static void pulsec_hex32(_array const uint8_t *hash, _array char *hex)
+  _requires(hash._length == 32 && hex._length == 65)
+  _ensures(hex._length == 65 && hex[64] == 0)
+{
+  size_t i = 0;
+  while (i < 32)
+    _invariant(i <= 32 && hash._length == 32 && hex._length == 65)
+    _decreases(32 - i)
+  {
+    uint8_t b = hash[i];
+    hex[i * 2] = pulsec_hex_digit((uint8_t)(b / 16u));
+    hex[i * 2 + 1] = pulsec_hex_digit((uint8_t)(b % 16u));
+    i++;
   }
   hex[64] = '\0';
 }
@@ -138,19 +202,65 @@ static void pulsec_hex32(const uint8_t hash[32], char hex[65]) {
    payload[payload_len] = exact stdout bytes */
 enum { PULSEC_CACHE_HDR = 8 + 32 + 4 + 8 + 8 + 8, PULSEC_CACHE_MAX_PAYLOAD = 16 * 1024 * 1024 };
 
-static inline void pulsec_put_u32(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+static inline bool pulsec_cache_header_valid(uint32_t st, uint64_t plen)
+  _ensures(return == (st <= 1u && plen <= 16777216ULL))
+{
+  return st <= 1u && plen <= PULSEC_CACHE_MAX_PAYLOAD;
 }
-static inline uint32_t pulsec_get_u32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+
+static inline void pulsec_put_u32(_array uint8_t *p, uint32_t v)
+  _requires(p._length >= 4)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[0] == (uint8_t)(v % 256u))
+  _ensures(p[1] == (uint8_t)((v / 256u) % 256u))
+  _ensures(p[2] == (uint8_t)((v / 65536u) % 256u))
+  _ensures(p[3] == (uint8_t)(v / 16777216u))
+{
+  p[0] = (uint8_t)(v % 256u);
+  p[1] = (uint8_t)((v / 256u) % 256u);
+  p[2] = (uint8_t)((v / 65536u) % 256u);
+  p[3] = (uint8_t)(v / 16777216u);
 }
-static inline void pulsec_put_u64(uint8_t *p, uint64_t v) {
-  for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8));
+static inline uint32_t pulsec_get_u32(_array const uint8_t *p)
+  _requires(p._length >= 4)
+  _ensures(return == (uint32_t)p[0] + (uint32_t)p[1] * 256u +
+                     (uint32_t)p[2] * 65536u + (uint32_t)p[3] * 16777216u)
+{
+  return (uint32_t)p[0] + (uint32_t)p[1] * 256u +
+         (uint32_t)p[2] * 65536u + (uint32_t)p[3] * 16777216u;
 }
-static inline uint64_t pulsec_get_u64(const uint8_t *p) {
-  uint64_t v = 0;
-  for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (i * 8);
-  return v;
+static inline void pulsec_put_u64(_array uint8_t *p, uint64_t v)
+  _requires(p._length >= 8)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[0] == (uint8_t)(v % 256ULL))
+  _ensures(p[1] == (uint8_t)((v / 256ULL) % 256ULL))
+  _ensures(p[2] == (uint8_t)((v / 65536ULL) % 256ULL))
+  _ensures(p[3] == (uint8_t)((v / 16777216ULL) % 256ULL))
+  _ensures(p[4] == (uint8_t)((v / 4294967296ULL) % 256ULL))
+  _ensures(p[5] == (uint8_t)((v / 1099511627776ULL) % 256ULL))
+  _ensures(p[6] == (uint8_t)((v / 281474976710656ULL) % 256ULL))
+  _ensures(p[7] == (uint8_t)(v / 72057594037927936ULL))
+{
+  p[0] = (uint8_t)(v % 256ULL);
+  p[1] = (uint8_t)((v / 256ULL) % 256ULL);
+  p[2] = (uint8_t)((v / 65536ULL) % 256ULL);
+  p[3] = (uint8_t)((v / 16777216ULL) % 256ULL);
+  p[4] = (uint8_t)((v / 4294967296ULL) % 256ULL);
+  p[5] = (uint8_t)((v / 1099511627776ULL) % 256ULL);
+  p[6] = (uint8_t)((v / 281474976710656ULL) % 256ULL);
+  p[7] = (uint8_t)(v / 72057594037927936ULL);
+}
+static inline uint64_t pulsec_get_u64(_array const uint8_t *p)
+  _requires(p._length >= 8)
+  _ensures(return == (uint64_t)p[0] + (uint64_t)p[1] * 256ULL +
+                     (uint64_t)p[2] * 65536ULL + (uint64_t)p[3] * 16777216ULL +
+                     (uint64_t)p[4] * 4294967296ULL + (uint64_t)p[5] * 1099511627776ULL +
+                     (uint64_t)p[6] * 281474976710656ULL + (uint64_t)p[7] * 72057594037927936ULL)
+{
+  return (uint64_t)p[0] + (uint64_t)p[1] * 256ULL +
+         (uint64_t)p[2] * 65536ULL + (uint64_t)p[3] * 16777216ULL +
+         (uint64_t)p[4] * 4294967296ULL + (uint64_t)p[5] * 1099511627776ULL +
+         (uint64_t)p[6] * 281474976710656ULL + (uint64_t)p[7] * 72057594037927936ULL;
 }
 
 static void pulsec_mkdir_p(const char *dir) {
@@ -192,7 +302,7 @@ static bool pulsec_cache_read(const char *cache_dir, const uint8_t key[32],
   uint64_t indep = pulsec_get_u64(hdr + 44);
   uint64_t diags = pulsec_get_u64(hdr + 52);
   uint64_t plen = pulsec_get_u64(hdr + 60);
-  if (st > 1u || plen > PULSEC_CACHE_MAX_PAYLOAD) {
+  if (!pulsec_cache_header_valid(st, plen)) {
     fclose(fp);
     return false;
   }
