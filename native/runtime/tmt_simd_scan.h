@@ -426,6 +426,279 @@ static __attribute__((target("avx2"))) inline uint32_t tmt_projection_mask32(con
 static inline uint64_t tmt_projection_mask(const uint8_t *source, unsigned width) {
   return width == 32 ? tmt_projection_mask32(source) : tmt_projection_mask16(source);
 }
+#else
+#ifdef C2PULSE
+#include "pal.h"
+#else
+#ifndef _requires
+#define _requires(p)
+#define _ensures(p)
+#define _invariant(p)
+#define _decreases(p)
+#define _array
+#endif
+#endif
+
+static inline unsigned tmt_simd_scan(_array const uint8_t *source, uint8_t delimiter, uint8_t extra)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==>
+    (source[k] != 13 && source[k] != 10 && source[k] != 226 && source[k] != delimiter && source[k] != extra)))
+  _ensures(return < 16U ==>
+    (source[return] == 13 || source[return] == 10 || source[return] == 226 || source[return] == delimiter || source[return] == extra))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] != 13 && source[i] != 10 && source[i] != 226 && source[i] != delimiter && source[i] != extra)
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==>
+      (source[k] != 13 && source[k] != 10 && source[k] != 226 && source[k] != delimiter && source[k] != extra)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline unsigned tmt_comment_run(_array const uint8_t *source, bool newline)
+  _requires(source._length >= 17)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==>
+    (!(source[k] == 42 && source[k + 1] == 47) && (newline || (source[k] != 13 && source[k] != 10 && source[k] != 226)))))
+  _ensures(return < 16U ==>
+    ((source[return] == 42 && source[return + 1] == 47) || (!newline && (source[return] == 13 || source[return] == 10 || source[return] == 226))))
+{
+  uint32_t i = 0U;
+  while (i < 16U &&
+         !(source[i] == '*' && source[i + 1] == '/') &&
+         (newline || (source[i] != 13 && source[i] != 10 && source[i] != 226)))
+    _invariant(_live(i) && i <= 16U && source._length >= 17)
+    _invariant(_forall(uint32_t k, k < i ==>
+      (!(source[k] == 42 && source[k + 1] == 47) && (newline || (source[k] != 13 && source[k] != 10 && source[k] != 226)))))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline unsigned tmt_ascii_line_count(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+  _ensures(return < 16U ==> (source[return] >= 128 || source[return] == 10 || source[return] == 13))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] < 128 && source[i] != '\n' && source[i] != '\r')
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline bool tmt_ascii_line_run(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==> (source[k] < 128 && source[k] != 10 && source[k] != 13)))
+{
+  return tmt_ascii_line_count(source) == 16U;
+}
+
+static inline unsigned tmt_map_blank_count(_array const uint8_t *from, _array const uint8_t *to)
+  _requires(from._length >= 16 && to._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==> (from[k] < 128 && from[k] != 10 && from[k] != 13 && to[k] == 32)))
+  _ensures(return < 16U ==> (from[return] >= 128 || from[return] == 10 || from[return] == 13 || to[return] != 32))
+{
+  uint32_t i = 0U;
+  while (i < 16U && from[i] < 128 && from[i] != '\n' && from[i] != '\r' && to[i] == ' ')
+    _invariant(_live(i) && i <= 16U && from._length >= 16 && to._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==> (from[k] < 128 && from[k] != 10 && from[k] != 13 && to[k] == 32)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline bool tmt_map_blank_run(_array const uint8_t *from, _array const uint8_t *to)
+  _requires(from._length >= 16 && to._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==> (from[k] < 128 && from[k] != 10 && from[k] != 13 && to[k] == 32)))
+{
+  return tmt_map_blank_count(from, to) == 16U;
+}
+
+static inline unsigned tmt_map_word_count(_array const uint8_t *from, _array const uint8_t *to)
+  _requires(from._length >= 16 && to._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==>
+    (from[k] == to[k] &&
+     ((to[k] >= 97 && to[k] <= 122) || (to[k] >= 65 && to[k] <= 90) || (to[k] >= 48 && to[k] <= 57) || to[k] == 95 || to[k] == 36))))
+  _ensures(return < 16U ==>
+    (from[return] != to[return] ||
+     !((to[return] >= 97 && to[return] <= 122) || (to[return] >= 65 && to[return] <= 90) || (to[return] >= 48 && to[return] <= 57) || to[return] == 95 || to[return] == 36)))
+{
+  uint32_t i = 0U;
+  while (i < 16U && from[i] == to[i] &&
+         ((to[i] >= 'a' && to[i] <= 'z') || (to[i] >= 'A' && to[i] <= 'Z') || (to[i] >= '0' && to[i] <= '9') || to[i] == '_' || to[i] == '$'))
+    _invariant(_live(i) && i <= 16U && from._length >= 16 && to._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==>
+      (from[k] == to[k] &&
+       ((to[k] >= 97 && to[k] <= 122) || (to[k] >= 65 && to[k] <= 90) || (to[k] >= 48 && to[k] <= 57) || to[k] == 95 || to[k] == 36))))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline bool tmt_map_word_run(_array const uint8_t *from, _array const uint8_t *to)
+  _requires(from._length >= 16 && to._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==>
+    (from[k] == to[k] &&
+     ((to[k] >= 97 && to[k] <= 122) || (to[k] >= 65 && to[k] <= 90) || (to[k] >= 48 && to[k] <= 57) || to[k] == 95 || to[k] == 36))))
+{
+  return tmt_map_word_count(from, to) == 16U;
+}
+
+static inline unsigned tmt_ident_run(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==>
+    ((source[k] >= 97 && source[k] <= 122) || (source[k] >= 65 && source[k] <= 90) || (source[k] >= 48 && source[k] <= 57) || source[k] == 95 || source[k] == 36)))
+  _ensures(return < 16U ==>
+    !((source[return] >= 97 && source[return] <= 122) || (source[return] >= 65 && source[return] <= 90) || (source[return] >= 48 && source[return] <= 57) || source[return] == 95 || source[return] == 36))
+{
+  uint32_t i = 0U;
+  while (i < 16U &&
+         ((source[i] >= 'a' && source[i] <= 'z') || (source[i] >= 'A' && source[i] <= 'Z') || (source[i] >= '0' && source[i] <= '9') || source[i] == '_' || source[i] == '$'))
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==>
+      ((source[k] >= 97 && source[k] <= 122) || (source[k] >= 65 && source[k] <= 90) || (source[k] >= 48 && source[k] <= 57) || source[k] == 95 || source[k] == 36)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline unsigned tmt_template_run(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==> (source[k] != 96 && source[k] != 36 && source[k] != 92)))
+  _ensures(return < 16U ==> (source[return] == 96 || source[return] == 36 || source[return] == 92))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] != '`' && source[i] != '$' && source[i] != '\\')
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==> (source[k] != 96 && source[k] != 36 && source[k] != 92)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline unsigned tmt_hspace_run(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==> (source[k] == 32 || source[k] == 9)))
+  _ensures(return < 16U ==> (source[return] != 32 && source[return] != 9))
+{
+  uint32_t i = 0U;
+  while (i < 16U && (source[i] == ' ' || source[i] == '\t'))
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==> (source[k] == 32 || source[k] == 9)))
+  {
+    i++;
+  }
+  return i;
+}
+
+static inline unsigned tmt_space_run(_array const uint8_t *source, bool *has_nl)
+  _requires(source._length >= 16)
+  _ensures(return <= 16U)
+  _ensures(_forall(uint32_t k, k < return ==> (source[k] == 32 || source[k] == 9 || source[k] == 10 || source[k] == 13)))
+  _ensures(return < 16U ==> (source[return] != 32 && source[return] != 9 && source[return] != 10 && source[return] != 13))
+  _ensures(_old(*has_nl) ==> *has_nl)
+{
+  uint32_t i = 0U;
+  bool nl = *has_nl;
+  while (i < 16U && (source[i] == ' ' || source[i] == '\t' || source[i] == '\n' || source[i] == '\r'))
+    _invariant(_live(i) && _live(nl) && i <= 16U && source._length >= 16)
+    _invariant(_old(*has_nl) ==> nl)
+    _invariant(_forall(uint32_t k, k < i ==> (source[k] == 32 || source[k] == 9 || source[k] == 10 || source[k] == 13)))
+  {
+    if (source[i] == '\n' || source[i] == '\r') nl = true;
+    i++;
+  }
+  *has_nl = nl;
+  return i;
+}
+
+static inline bool tmt_jsx_quote_run(_array const uint8_t *source, bool decode)
+  _requires(source._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==>
+    (source[k] >= 32 && source[k] != 34 && source[k] != 92 && (!decode || (source[k] != 38 && source[k] != 226)))))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] >= 32 && source[i] != '"' && source[i] != '\\' &&
+         (!decode || (source[i] != '&' && source[i] != 0xe2)))
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==>
+      (source[k] >= 32 && source[k] != 34 && source[k] != 92 && (!decode || (source[k] != 38 && source[k] != 226)))))
+  {
+    i++;
+  }
+  return i == 16U;
+}
+
+static inline bool tmt_jsx_text_run(_array const uint8_t *source)
+  _requires(source._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==>
+    (source[k] > 32 && source[k] < 128 && source[k] != 60 && source[k] != 62 && source[k] != 123 && source[k] != 125)))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] > 32 && source[i] < 128 &&
+         source[i] != '<' && source[i] != '>' && source[i] != '{' && source[i] != '}')
+    _invariant(_live(i) && i <= 16U && source._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==>
+      (source[k] > 32 && source[k] < 128 && source[k] != 60 && source[k] != 62 && source[k] != 123 && source[k] != 125)))
+  {
+    i++;
+  }
+  return i == 16U;
+}
+
+static inline bool tmt_erase_type_run(_array uint8_t *output, _array const uint8_t *source)
+  _requires(output._length >= 16 && source._length >= 16)
+  _ensures(return ==> _forall(uint32_t k, k < 16U ==>
+    (source[k] < 128 && ((source[k] == 10 || source[k] == 13) ? output[k] == source[k] : output[k] == 32))))
+  _ensures(!return ==> _forall(uint32_t k, k < 16U ==> output[k] == _old(output[k])))
+{
+  uint32_t i = 0U;
+  while (i < 16U && source[i] < 128)
+    _invariant(_live(i) && i <= 16U && source._length >= 16 && output._length >= 16)
+    _invariant(_forall(uint32_t k, k < i ==> source[k] < 128))
+    _invariant(_forall(uint32_t k, k < 16U ==> output[k] == _old(output[k])))
+  {
+    i++;
+  }
+  if (i < 16U) return false;
+  uint32_t j = 0U;
+  while (j < 16U)
+    _invariant(_live(j) && j <= 16U && source._length >= 16 && output._length >= 16)
+    _invariant(_forall(uint32_t k, k < 16U ==> source[k] < 128))
+    _invariant(_forall(uint32_t k, k < j ==> ((source[k] == 10 || source[k] == 13) ? output[k] == source[k] : output[k] == 32)))
+  {
+    const uint8_t b = source[j];
+    output[j] = (b == '\n' || b == '\r') ? b : ' ';
+    j++;
+  }
+  return true;
+}
+
+#define TMT_PROJECTION_LANE_SHIFT 0
+
+static inline unsigned tmt_projection_width(void)
+  _ensures(return == 0U)
+{
+  return 0U;
+}
 #endif
 
 #endif

@@ -10,6 +10,11 @@
 static inline size_t tmt_utf8_step(_array const uint8_t *text, size_t size, size_t at)
   _requires(text._length == size && at < size)
   _ensures(return <= 4 && return <= size - at)
+  _ensures(text[at] < 0x80 ==> return == 1)
+  _ensures(return == 1 ==> text[at] < 0x80)
+  _ensures(return == 2 ==> (text[at] >= 0xc2 && text[at] <= 0xdf && size - at >= 2))
+  _ensures(return == 3 ==> size - at >= 3)
+  _ensures(return == 4 ==> (text[at] >= 0xf0 && text[at] <= 0xf4 && size - at >= 4))
 {
   const uint8_t lead = text[at];
   if (lead < 0x80) return 1;

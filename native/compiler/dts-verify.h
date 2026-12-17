@@ -134,7 +134,9 @@ static inline uint32_t dv_skip_ws(_array const uint8_t *src, uint32_t end, uint3
   return i;
 }
 
-static inline dv_t dv_init(const uint8_t *src, uint32_t start, uint32_t end, bool in_async, bool in_gen, bool in_fn) {
+static inline dv_t dv_init(_array const uint8_t *src, uint32_t start, uint32_t end, bool in_async, bool in_gen, bool in_fn)
+  _ensures(return.end == end && return.pos == start && return.steps == 0U && return.max_steps >= 256U)
+{
   const uint32_t budget = dv_step_budget(start, end);
   return (dv_t){ src, end, start, true, in_async, in_gen, false, false, in_fn, 0U, budget, { 0 } };
 }
@@ -145,20 +147,32 @@ typedef struct {
   dv_tok_t tok;
 } dv_mark_t;
 
-static inline dv_mark_t dv_save(const dv_t *p) {
+static inline dv_mark_t dv_save(const dv_t *p)
+  _ensures(return.pos == p->pos && return.allow_regex == p->allow_regex)
+{
   return (dv_mark_t){ p->pos, p->allow_regex, p->tok };
 }
 
-static inline void dv_restore(dv_t *p, dv_mark_t m) {
+static inline void dv_restore(dv_t *p, dv_mark_t m)
+  _ensures(p->pos == m.pos && p->allow_regex == m.allow_regex)
+{
   p->pos = m.pos;
   p->allow_regex = m.allow_regex;
   p->tok = m.tok;
 }
 
-static inline bool dv_is_id_start(uint8_t c) { return (tmt_id_lut[c] & 1U) != 0; }
-static inline bool dv_is_id_cont(uint8_t c) { return (tmt_id_lut[c] & 2U) != 0; }
+static inline bool dv_is_id_start(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 1U) != 0))
+{ return (tmt_id_lut[c] & 1U) != 0; }
+static inline bool dv_is_id_cont(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 2U) != 0))
+{ return (tmt_id_lut[c] & 2U) != 0; }
 
-static inline uint8_t dv_classify_kw(const uint8_t *s, uint32_t len) {
+static inline uint8_t dv_classify_kw(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures(return < DV_KW_COUNT)
+  _ensures((len < 2U || len > 10U) ==> return == DV_KW_NONE)
+{
   switch (len) {
     case 2:
       if (s[0] == 'a' && s[1] == 's') return DV_KW_AS;
@@ -250,11 +264,15 @@ static inline uint8_t dv_classify_kw(const uint8_t *s, uint32_t len) {
   }
 }
 
-static inline bool dv_is_punc(const dv_t *p, uint8_t ch) {
+static inline bool dv_is_punc(const dv_t *p, uint8_t ch)
+  _ensures(return == (p->tok.kind == DV_TOK_PUNC && p->tok.ch == ch))
+{
   return p->tok.kind == DV_TOK_PUNC && p->tok.ch == ch;
 }
 
-static inline bool dv_is_kw(const dv_t *p, uint8_t kw) {
+static inline bool dv_is_kw(const dv_t *p, uint8_t kw)
+  _ensures(return == (p->tok.kind == DV_TOK_ID && p->tok.kw == kw))
+{
   return p->tok.kind == DV_TOK_ID && p->tok.kw == kw;
 }
 
@@ -749,7 +767,10 @@ static bool dv_parse_block(dv_t *p, uint32_t depth);
 static bool dv_parse_type(dv_t *p, uint32_t depth);
 static bool dv_parse_binding_pattern(dv_t *p, uint32_t depth);
 
-static inline bool dv_is_binding_id(const dv_t *p) {
+static inline bool dv_is_binding_id(const dv_t *p)
+  _requires(p->tok.kw < DV_KW_COUNT)
+  _ensures(return ==> (p->tok.kind == DV_TOK_ID && !(p->in_async && p->tok.kw == DV_KW_AWAIT)))
+{
   if (p->tok.kind != DV_TOK_ID) return false;
   if (dv_kw_reserved[p->tok.kw]) return false;
   if (p->in_async && p->tok.kw == DV_KW_AWAIT) return false;
@@ -776,7 +797,9 @@ static inline bool dv_consume_gt(dv_t *p) {
   return false;
 }
 
-static inline bool dv_starts_gt(const dv_t *p) {
+static inline bool dv_starts_gt(const dv_t *p)
+  _ensures(return == ((p->tok.kind == DV_TOK_PUNC && p->tok.ch == 62) || ((p->tok.kind == DV_TOK_OP || p->tok.kind == DV_TOK_ASSIGN) && p->tok.ch == 62)))
+{
   return dv_is_punc(p, '>') || ((p->tok.kind == DV_TOK_OP || p->tok.kind == DV_TOK_ASSIGN) && p->tok.ch == '>');
 }
 
@@ -1553,7 +1576,12 @@ static bool dv_parse_unary(dv_t *p, uint32_t depth, bool *lval_out) {
   return dv_parse_postfix(p, depth + 1U, lval_out);
 }
 
-static bool dv_is_binary_op(const dv_t *p, bool allow_in) {
+static bool dv_is_binary_op(const dv_t *p, bool allow_in)
+  _ensures(p->tok.kind == DV_TOK_OP ==> return)
+  _ensures((p->tok.kind == DV_TOK_ID && p->tok.kw == DV_KW_INSTANCEOF) ==> return)
+  _ensures((allow_in && p->tok.kind == DV_TOK_ID && p->tok.kw == DV_KW_IN) ==> return)
+  _ensures((p->tok.kind != DV_TOK_OP && p->tok.kind != DV_TOK_PUNC && p->tok.kind != DV_TOK_ID) ==> !return)
+{
   if (p->tok.kind == DV_TOK_OP) return true;
   if (p->tok.kind == DV_TOK_PUNC) {
     const uint8_t c = p->tok.ch;

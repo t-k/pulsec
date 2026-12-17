@@ -65,11 +65,15 @@ static inline void tmt_map_vlq(tmt_map_writer *map, int64_t value) {
   map->length = (size_t)(tmt_map_vlq_ptr(map->text + map->length, value) - map->text);
 }
 
-static inline bool tmt_map_word(uint8_t byte) {
-  return (unsigned)((byte | 32) - 'a') < 26u || (unsigned)(byte - '0') < 10u || byte == '_' || byte == '$' || byte >= 0x80;
+static inline bool tmt_map_word(uint8_t byte)
+  _ensures(return == ((byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95 || byte == 36 || byte >= 128))
+{
+  return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '$' || byte >= 0x80;
 }
 
-static inline bool tmt_map_blank(uint8_t byte) {
+static inline bool tmt_map_blank(uint8_t byte)
+  _ensures(return == (byte == 32 || byte == 9 || byte == 11 || byte == 12))
+{
   return byte == ' ' || byte == '\t' || byte == '\v' || byte == '\f';
 }
 
@@ -180,32 +184,48 @@ static inline bool tmt_map_reserve_buf(tmt_map_writer *map, size_t extra, const 
 
 /* Build a line-start offset table for short ASCII sources so backwards seeks (e.g. parameter properties)
  * jump directly to (line, column) in O(log L) without rescanning from byte 0 or allocating marks. */
-static inline bool tmt_map_build_ascii_lines(const uint8_t *source, size_t size,
-  uint32_t *line_starts, uint32_t max_lines, uint32_t *out_count)
+static inline bool tmt_map_build_ascii_lines(_array const uint8_t *source, size_t size,
+  _array uint32_t *line_starts, uint32_t max_lines, uint32_t *out_count)
+  _requires(source._length == size && line_starts._length == max_lines && max_lines >= 1U && size <= 0xFFFFFFFFU)
+  _ensures(return ==> (*out_count >= 1U && *out_count <= max_lines))
 {
   uint32_t n = 0;
   line_starts[n++] = 0;
   size_t i = 0;
-  while (i < size) {
+  bool overflow = false;
+  while (i < size && !overflow)
+    _invariant(_live(i) && _live(n) && _live(overflow))
+    _invariant(i <= size && n >= 1U && n <= max_lines)
+    _invariant(source._length == size && line_starts._length == max_lines)
+  {
     const uint8_t b = source[i];
-    if (b == '\n') {
-      if (n >= max_lines) return false;
-      i++;
-      line_starts[n++] = (uint32_t)i;
-    } else if (b == '\r') {
-      if (n >= max_lines) return false;
-      i += (i + 1 < size && source[i + 1] == '\n') ? 2 : 1;
-      line_starts[n++] = (uint32_t)i;
+    if (b == '\n' || b == '\r')
+      _ensures(i <= size && n >= 1U && n <= max_lines && source._length == size && line_starts._length == max_lines)
+    {
+      if (n < max_lines) {
+        size_t adv = 1;
+        if (b == '\r' && i + 1 < size && source[i + 1] == '\n') {
+          adv = 2;
+        }
+        i += adv;
+        line_starts[n] = (uint32_t)i;
+        n++;
+      } else {
+        overflow = true;
+      }
     } else {
       i++;
     }
   }
+  if (overflow) return false;
   *out_count = n;
   return true;
 }
 
-static inline bool tmt_map_seek_ascii(tmt_map_point *at, const uint8_t *source, size_t size,
-  const uint32_t *line_starts, uint32_t line_count, uint32_t target)
+static inline bool tmt_map_seek_ascii(tmt_map_point *at, _array const uint8_t *source, size_t size,
+  _array const uint32_t *line_starts, uint32_t line_count, uint32_t target)
+  _requires(source._length == size && line_starts._length == line_count && line_count >= 1U)
+  _ensures(return ==> (target <= size && at->offset == target && at->line < line_count))
 {
   if (target > size) return false;
   /* Reject a target landing between CR and LF. */
@@ -220,8 +240,11 @@ static inline bool tmt_map_seek_ascii(tmt_map_point *at, const uint8_t *source, 
   }
   /* Binary search for the greatest line_starts[lo] <= target. */
   uint32_t lo = 0, hi = line_count;
-  while (lo + 1 < hi) {
-    const uint32_t mid = lo + ((hi - lo) >> 1);
+  while (lo + 1 < hi)
+    _invariant(_live(lo) && _live(hi))
+    _invariant(lo < hi && hi <= line_count && line_starts._length == line_count)
+  {
+    const uint32_t mid = lo + ((hi - lo) / 2U);
     if (line_starts[mid] <= target) lo = mid;
     else hi = mid;
   }
