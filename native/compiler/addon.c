@@ -66,6 +66,21 @@ static bool ordered(TmtGrammar_span span, uint32_t size, uint32_t *previous)
   return true;
 }
 
+static uint32_t addon_binding_hash_slot(_array const uint8_t *source, uint32_t first, uint32_t last, uint32_t cap)
+  _requires(first <= last && last <= source._length && cap >= 1U)
+  _ensures(return < cap)
+{
+  uint32_t hash = 2166136261U;
+  for (uint32_t at = first; at < last; at++)
+    _invariant(_live(at) && _live(hash))
+    _invariant(at >= first && at <= last)
+    _decreases(last - at)
+  {
+    hash = (hash ^ (uint32_t)source[at]) * 16777619U;
+  }
+  return hash % cap;
+}
+
 #ifndef C2PULSE
 static bool blank_edits(uint8_t *output, uint32_t size, TmtPulseCompiler_edit_plan plan) {
   return TmtPulseCompiler_blank_range(output, size, plan.binding.first, plan.binding.last) &&
@@ -76,9 +91,7 @@ static bool blank_edits(uint8_t *output, uint32_t size, TmtPulseCompiler_edit_pl
 enum { declaration_limit = 512, declaration_slots = 1024 };
 
 static bool new_binding(const uint8_t *source, TmtGrammar_span name, TmtGrammar_span *seen) {
-  uint32_t hash = 2166136261U;
-  for (uint32_t at = name.first; at < name.last; at++) hash = (hash ^ source[at]) * 16777619U;
-  unsigned slot = hash % declaration_slots;
+  unsigned slot = addon_binding_hash_slot(source, name.first, name.last, declaration_slots);
   const uint32_t size = name.last - name.first;
   while (seen[slot].last) {
     const TmtGrammar_span entry = seen[slot];

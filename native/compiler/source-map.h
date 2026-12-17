@@ -70,20 +70,56 @@ static inline uint64_t tmt_map_vlq_zigzag(int64_t value)
   return (uint64_t)value * 2ULL;
 }
 
+/* Encodes a zigzagged VLQ value (<= 2^33 - 1) into 1..7 6-bit base64 digit indices in `out`. */
+static inline uint32_t tmt_map_vlq_encode_digits(uint64_t bits, _array uint8_t *out)
+  _requires(bits <= 8589934591ULL && out._length >= 7U)
+  _ensures(return >= 1U && return <= 7U)
+  _ensures(bits < 32ULL ==> (return == 1U && out[0] == (uint8_t)bits && out[0] < 32U))
+  _ensures(out[return - 1U] < 32U)
+  _ensures(_forall(uint32_t j, j < return ==> out[j] < 64U))
+  _ensures(_forall(uint32_t j, j < return - 1U ==> out[j] >= 32U))
+{
+  if (bits < 32ULL) {
+    out[0] = (uint8_t)bits;
+    return 1U;
+  }
+  uint32_t n = 0U;
+  uint64_t rem = bits;
+  while (rem >= 32ULL)
+    _invariant(_live(n) && _live(rem))
+    _invariant(n <= 6U && out._length >= 7U)
+    _invariant(n == 0U ==> rem <= 8589934591ULL)
+    _invariant(n == 1U ==> rem <= 268435455ULL)
+    _invariant(n == 2U ==> rem <= 8388607ULL)
+    _invariant(n == 3U ==> rem <= 262143ULL)
+    _invariant(n == 4U ==> rem <= 8191ULL)
+    _invariant(n == 5U ==> rem <= 255ULL)
+    _invariant(n == 6U ==> rem <= 7ULL)
+    _invariant(_forall(uint32_t j, j < n ==> (out[j] >= 32U && out[j] < 64U)))
+    _decreases(6U - n)
+  {
+    const uint8_t digit = (uint8_t)((rem % 32ULL) + 32ULL);
+    rem = rem / 32ULL;
+    out[n] = digit;
+    n++;
+  }
+  out[n] = (uint8_t)rem;
+  return n + 1U;
+}
+
 /* The caller reserves seven bytes; `value` is a difference of uint32_t coordinates (at most 7 VLQ bytes). */
 static inline char *tmt_map_vlq_ptr(char *p, int64_t value) {
   static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  uint64_t bits = tmt_map_vlq_zigzag(value);
-  if (__builtin_expect(bits < 32, 1)) {
+  const uint64_t bits = tmt_map_vlq_zigzag(value);
+  if (__builtin_expect(bits < 32ULL, 1)) {
     *p++ = digits[bits];
     return p;
   }
-  do {
-    unsigned digit = bits & 31;
-    bits >>= 5;
-    if (bits) digit |= 32;
-    *p++ = digits[digit];
-  } while (bits);
+  uint8_t encoded[7];
+  const uint32_t count = tmt_map_vlq_encode_digits(bits, encoded);
+  for (uint32_t i = 0; i < count; i++) {
+    *p++ = digits[encoded[i]];
+  }
   return p;
 }
 
@@ -134,10 +170,20 @@ static inline size_t tmt_map_mark_next_cap(size_t capacity, size_t max_cap)
 
 static inline size_t tmt_map_mark_slot(size_t count, uint32_t target)
   _requires(count >= 1)
-  _ensures(return < count)
+  _ensures(return < count && return <= (size_t)(target / 4096U))
 {
   size_t index = (size_t)(target / 4096U);
   if (index >= count) index = count - 1;
+  return index;
+}
+
+static inline size_t tmt_map_select_mark_slot(_array const tmt_map_point *marks, size_t count, uint32_t target)
+  _requires(marks._length == count && count >= 1U)
+  _ensures(return < count && return <= (size_t)(target / 4096U))
+  _ensures(return == 0U || marks[return].offset <= target || (return + 1U < count && marks[return + 1U].offset > target))
+{
+  size_t index = tmt_map_mark_slot(count, target);
+  if (index > 0U && marks[index].offset > target) index--;
   return index;
 }
 
@@ -175,8 +221,7 @@ static inline size_t tmt_map_terminator(_array const uint8_t *text, size_t size,
 static inline bool tmt_map_seek(tmt_map_source *cursor, const uint8_t *source, size_t size, uint32_t target) {
   if (target > size) return false;
   if (target < cursor->at.offset) {
-    size_t index = tmt_map_mark_slot(cursor->count, target);
-    if (cursor->marks[index].offset > target) index--;
+    const size_t index = tmt_map_select_mark_slot(cursor->marks, cursor->count, target);
     cursor->at = cursor->marks[index];
   }
   while (cursor->at.offset < target) {

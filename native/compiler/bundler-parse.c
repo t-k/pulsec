@@ -471,13 +471,20 @@ static inline bool b_is_id_cont(uint8_t c)
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
 
-static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *lit, uint32_t len) {
-  return t->len == len && memcmp(s + t->start, lit, len) == 0;
+static inline bool b_tok_eq(_array const uint8_t *s, const bnd_tok_t *t, _array const char *lit, uint32_t len)
+  _requires(lit._length >= len && t->start <= s._length && t->len <= s._length - t->start)
+  _ensures(return ==> (t->len == len && (len == 0U || s[t->start] == (uint8_t)lit[0])))
+  _ensures(t->len != len ==> !return)
+{
+  return t->len == len &&
+         (len == 0U || (s[t->start] == (uint8_t)lit[0] &&
+                        (len == 1U || memcmp(s + t->start + 1U, lit + 1U, len - 1U) == 0)));
 }
 
 static inline bool b_is_p(_array const uint8_t *s, const bnd_tok_t *t, uint8_t ch)
   _requires(t->start <= s._length && t->len <= s._length - t->start)
-  _ensures(return ==> (t->kind == BT_PUNCT && t->len == 1U))
+  _ensures(return ==> (t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch))
+  _ensures((t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch) ==> return)
   _ensures((t->kind != BT_PUNCT || t->len != 1U) ==> !return)
 {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
@@ -554,18 +561,46 @@ static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint
   return flags;
 }
 
-static bool b_is_regex_kw(const uint8_t *s, uint32_t st, uint32_t len) {
+static bool b_is_regex_kw(_array const uint8_t *s, uint32_t st, uint32_t len)
+  _requires(st <= s._length && len <= s._length - st)
+  _ensures((len < 2U || len == 9U || len > 10U) ==> !return)
+{
   switch (len) {
-    case 2: return memcmp(s + st, "in", 2) == 0 || memcmp(s + st, "do", 2) == 0;
-    case 3: return memcmp(s + st, "new", 3) == 0;
-    case 4: return memcmp(s + st, "case", 4) == 0 || memcmp(s + st, "else", 4) == 0 || memcmp(s + st, "void", 4) == 0;
-    case 5: return memcmp(s + st, "throw", 5) == 0 || memcmp(s + st, "yield", 5) == 0 || memcmp(s + st, "await", 5) == 0;
-    case 6: return memcmp(s + st, "return", 6) == 0 || memcmp(s + st, "typeof", 6) == 0 ||
-                   memcmp(s + st, "delete", 6) == 0 || memcmp(s + st, "export", 6) == 0;
-    case 7: return memcmp(s + st, "default", 7) == 0 || memcmp(s + st, "extends", 7) == 0;
-    case 8: return memcmp(s + st, "debugger", 8) == 0;
-    case 10: return memcmp(s + st, "instanceof", 10) == 0;
-    default: return false;
+    case 2U:
+      if (memcmp(s + st, "in", 2U) == 0) return true;
+      if (memcmp(s + st, "do", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(s + st, "new", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(s + st, "case", 4U) == 0) return true;
+      if (memcmp(s + st, "else", 4U) == 0) return true;
+      if (memcmp(s + st, "void", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(s + st, "throw", 5U) == 0) return true;
+      if (memcmp(s + st, "yield", 5U) == 0) return true;
+      if (memcmp(s + st, "await", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(s + st, "return", 6U) == 0) return true;
+      if (memcmp(s + st, "typeof", 6U) == 0) return true;
+      if (memcmp(s + st, "delete", 6U) == 0) return true;
+      if (memcmp(s + st, "export", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(s + st, "default", 7U) == 0) return true;
+      if (memcmp(s + st, "extends", 7U) == 0) return true;
+      return false;
+    case 8U:
+      if (memcmp(s + st, "debugger", 8U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(s + st, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
 }
 
@@ -580,10 +615,18 @@ static bool b_is_ctrl_kw(_array const uint8_t *s, uint32_t st, uint32_t len)
   return false;
 }
 
-static bool b_is_pure_comment(const uint8_t *s, uint32_t cs, uint32_t ce) {
-  for (uint32_t i = cs + 2U; i + 8U <= ce; i++) {
-    if ((s[i] == '#' || s[i] == '@') && i + 9U <= ce && memcmp(s + i + 1U, "__PURE__", 8U) == 0) {
-      return true;
+static bool b_is_pure_comment(_array const uint8_t *s, uint32_t cs, uint32_t ce)
+  _requires(cs <= ce && ce <= s._length)
+  _ensures((ce - cs < 11U) ==> !return)
+{
+  if (ce - cs < 11U) return false;
+  uint32_t limit = ce - 9U;
+  for (uint32_t i = cs + 2U; i <= limit; i++)
+    _invariant(i >= cs + 2U && i <= limit + 1U && limit == ce - 9U && ce <= s._length)
+    _decreases(limit + 1U - i)
+  {
+    if (s[i] == '#' || s[i] == '@') {
+      if (memcmp(s + i + 1U, "__PURE__", 8U) == 0) return true;
     }
   }
   return false;
@@ -1703,34 +1746,94 @@ static inline int32_t bnd_tmpl_depth_delta(_array const uint8_t *src, const bnd_
 
 /* After the `}` that ends an operand (`prev`), the token `cur` on a new line can only start a statement: no
  * expression goes on with a name, a literal, a block or a prefix operator. */
-static bool bnd_asi_after_operand(const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur) {
+static bool bnd_asi_after_operand(_array const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur)
+  _requires(cur->start <= src._length && cur->len <= src._length - cur->start)
+  _ensures((cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) ==> return)
+  _ensures((cur->kind != BT_IDENT && cur->kind != BT_STRING && cur->kind != BT_NUMBER &&
+            cur->kind != BT_REGEX && cur->kind != BT_PUNCT) ==> !return)
+  _ensures((cur->kind == BT_IDENT && (cur->flags & BTF_PROP_ACCESS) != 0U) ==> !return)
+{
   (void)prev;
+  uint32_t st = cur->start;
+  uint32_t n = cur->len;
   if (cur->kind == BT_IDENT) {
-    return (cur->flags & BTF_PROP_ACCESS) == 0 && !b_tok_eq(src, cur, "in", 2U) && !b_tok_eq(src, cur, "instanceof", 10U);
+    if ((cur->flags & BTF_PROP_ACCESS) != 0U) return false;
+    if (n == 2U) {
+      if (memcmp(src + st, "in", 2U) == 0) return false;
+    }
+    if (n == 10U) {
+      if (memcmp(src + st, "instanceof", 10U) == 0) return false;
+    }
+    return true;
   }
   if (cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) return true;
   if (cur->kind != BT_PUNCT) return false; /* a template tags the operand */
-  return b_is_p(src, cur, '{') || b_is_p(src, cur, '}') || b_is_p(src, cur, ';') || b_is_p(src, cur, '!') ||
-         b_is_p(src, cur, '~') || b_is_p(src, cur, '@') || b_is_p(src, cur, '#') ||
-         b_tok_eq(src, cur, "++", 2U) || b_tok_eq(src, cur, "--", 2U);
+  if (n == 1U) {
+    uint8_t c = src[st];
+    return c == '{' || c == '}' || c == ';' || c == '!' || c == '~' || c == '@' || c == '#';
+  }
+  if (n == 2U) {
+    if (memcmp(src + st, "++", 2U) == 0) return true;
+    if (memcmp(src + st, "--", 2U) == 0) return true;
+  }
+  return false;
 }
 
 /* True for a token that can only continue an expression and never begins a statement: the line break before it
  * ends nothing (`c ? () => { ... } <newline> : other`, `function () {} <newline> .bind(x)`). */
-static bool bnd_tok_only_continues(const uint8_t *src, const bnd_tok_t *t) {
+static bool bnd_tok_only_continues(_array const uint8_t *src, const bnd_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures((t->kind != BT_IDENT && t->kind != BT_PUNCT) ==> !return)
+  _ensures((t->kind == BT_IDENT && ((t->flags & BTF_PROP_ACCESS) != 0U || (t->len != 2U && t->len != 10U))) ==> !return)
+  _ensures((t->kind == BT_PUNCT && (t->len == 0U || t->len > 4U)) ==> !return)
+{
+  uint32_t st = t->start;
+  uint32_t n = t->len;
   if (t->kind == BT_IDENT) {
-    return !(t->flags & BTF_PROP_ACCESS) && (b_tok_eq(src, t, "in", 2U) || b_tok_eq(src, t, "instanceof", 10U));
+    if ((t->flags & BTF_PROP_ACCESS) != 0U) return false;
+    if (n == 2U) {
+      if (memcmp(src + st, "in", 2U) == 0) return true;
+    }
+    if (n == 10U) {
+      if (memcmp(src + st, "instanceof", 10U) == 0) return true;
+    }
+    return false;
   }
   if (t->kind != BT_PUNCT) return false;
-  static const char *const cont[] = {
-    ":", "?", ",", ".", "?.", ")", "]", "=", "*", "%", "&&", "||", "??", "|", "&", "^", "<", ">", "<=", ">=",
-    "==", "===", "!=", "!==", "**", "<<", ">>", ">>>", "=>", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=",
-    ">>>=", "&=", "|=", "^=", "&&=", "||=", "?\?=",
-  };
-  for (size_t i = 0; i < sizeof(cont) / sizeof(cont[0]); i++) {
-    if (b_tok_eq(src, t, cont[i], (uint32_t)strlen(cont[i]))) return true;
+  switch (n) {
+    case 1U: {
+      uint8_t c = src[st];
+      return c == ':' || c == '?' || c == ',' || c == '.' || c == ')' || c == ']' || c == '=' ||
+             c == '*' || c == '%' || c == '|' || c == '&' || c == '^' || c == '<' || c == '>';
+    }
+    case 2U: {
+      uint8_t c0 = src[st], c1 = src[st + 1U];
+      return (c0 == '?' && (c1 == '.' || c1 == '?')) ||
+             (c0 == '&' && (c1 == '&' || c1 == '=')) ||
+             (c0 == '|' && (c1 == '|' || c1 == '=')) ||
+             (c0 == '<' && (c1 == '=' || c1 == '<')) ||
+             (c0 == '>' && (c1 == '=' || c1 == '>')) ||
+             (c0 == '=' && (c1 == '=' || c1 == '>')) ||
+             (c0 == '!' && c1 == '=') ||
+             (c0 == '*' && (c1 == '*' || c1 == '=')) ||
+             ((c0 == '+' || c0 == '-' || c0 == '/' || c0 == '%' || c0 == '^') && c1 == '=');
+    }
+    case 3U: {
+      uint8_t c0 = src[st], c1 = src[st + 1U], c2 = src[st + 2U];
+      if (c2 == '=') {
+        return (c0 == '=' && c1 == '=') || (c0 == '!' && c1 == '=') ||
+               (c0 == '*' && c1 == '*') || (c0 == '<' && c1 == '<') ||
+               (c0 == '>' && c1 == '>') || (c0 == '&' && c1 == '&') ||
+               (c0 == '|' && c1 == '|') || (c0 == '?' && c1 == '?');
+      }
+      return c0 == '>' && c1 == '>' && c2 == '>';
+    }
+    case 4U:
+      if (memcmp(src + st, ">>>=", 4U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
-  return false;
 }
 
 static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
@@ -2172,18 +2275,87 @@ static uint32_t collect_destr_bindings(
 
 /* Words that must keep their escaped spelling: an escaped keyword is not that keyword (`l\u0065t`, `\u0061wait`).
  * `eval` is not one of them: `\u0065val(x)` is a direct eval like `eval(x)`. */
-static bool b_is_keyword_like(const uint8_t *w, uint32_t len) {
-  static const char *const kws[] = {
-    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
-    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
-    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
-    "let", "static", "await", "async", "of", "get", "set", "implements", "interface", "package", "private",
-    "protected", "public", "undefined", "as", "from", "target", "meta",
-  };
-  for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
-    if (strlen(kws[i]) == len && memcmp(kws[i], w, len) == 0) return true;
+static bool b_is_keyword_like(_array const uint8_t *w, uint32_t len)
+  _requires(w._length >= len)
+  _ensures((len < 2U || len > 10U) ==> !return)
+{
+  switch (len) {
+    case 2U:
+      if (memcmp(w, "as", 2U) == 0) return true;
+      if (memcmp(w, "do", 2U) == 0) return true;
+      if (memcmp(w, "if", 2U) == 0) return true;
+      if (memcmp(w, "in", 2U) == 0) return true;
+      if (memcmp(w, "of", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(w, "for", 3U) == 0) return true;
+      if (memcmp(w, "get", 3U) == 0) return true;
+      if (memcmp(w, "let", 3U) == 0) return true;
+      if (memcmp(w, "new", 3U) == 0) return true;
+      if (memcmp(w, "set", 3U) == 0) return true;
+      if (memcmp(w, "try", 3U) == 0) return true;
+      if (memcmp(w, "var", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(w, "case", 4U) == 0) return true;
+      if (memcmp(w, "else", 4U) == 0) return true;
+      if (memcmp(w, "enum", 4U) == 0) return true;
+      if (memcmp(w, "from", 4U) == 0) return true;
+      if (memcmp(w, "meta", 4U) == 0) return true;
+      if (memcmp(w, "null", 4U) == 0) return true;
+      if (memcmp(w, "this", 4U) == 0) return true;
+      if (memcmp(w, "true", 4U) == 0) return true;
+      if (memcmp(w, "void", 4U) == 0) return true;
+      if (memcmp(w, "with", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(w, "async", 5U) == 0) return true;
+      if (memcmp(w, "await", 5U) == 0) return true;
+      if (memcmp(w, "break", 5U) == 0) return true;
+      if (memcmp(w, "catch", 5U) == 0) return true;
+      if (memcmp(w, "class", 5U) == 0) return true;
+      if (memcmp(w, "const", 5U) == 0) return true;
+      if (memcmp(w, "false", 5U) == 0) return true;
+      if (memcmp(w, "super", 5U) == 0) return true;
+      if (memcmp(w, "throw", 5U) == 0) return true;
+      if (memcmp(w, "while", 5U) == 0) return true;
+      if (memcmp(w, "yield", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(w, "delete", 6U) == 0) return true;
+      if (memcmp(w, "export", 6U) == 0) return true;
+      if (memcmp(w, "import", 6U) == 0) return true;
+      if (memcmp(w, "public", 6U) == 0) return true;
+      if (memcmp(w, "return", 6U) == 0) return true;
+      if (memcmp(w, "static", 6U) == 0) return true;
+      if (memcmp(w, "switch", 6U) == 0) return true;
+      if (memcmp(w, "target", 6U) == 0) return true;
+      if (memcmp(w, "typeof", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(w, "default", 7U) == 0) return true;
+      if (memcmp(w, "extends", 7U) == 0) return true;
+      if (memcmp(w, "finally", 7U) == 0) return true;
+      if (memcmp(w, "package", 7U) == 0) return true;
+      if (memcmp(w, "private", 7U) == 0) return true;
+      return false;
+    case 8U:
+      if (memcmp(w, "continue", 8U) == 0) return true;
+      if (memcmp(w, "debugger", 8U) == 0) return true;
+      if (memcmp(w, "function", 8U) == 0) return true;
+      return false;
+    case 9U:
+      if (memcmp(w, "interface", 9U) == 0) return true;
+      if (memcmp(w, "protected", 9U) == 0) return true;
+      if (memcmp(w, "undefined", 9U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(w, "implements", 10U) == 0) return true;
+      if (memcmp(w, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
-  return false;
 }
 
 /* Decode `\uXXXX` / `\u{X...}` at `js[p]` into UTF-8. Returns the number of source bytes consumed (0 if it is
@@ -2626,26 +2798,68 @@ static bool bnd_asi_ends_expr(const uint8_t *src, const bnd_tok_t *prev, const b
  * follow an operator, an opening bracket, a `,` or the `${` of a template, and a statement can only follow
  * `;`, `{`, `}`, `)`, a keyword such as `else`, or a line break after a complete expression. A `:` is
  * read as that of a property or conditional, not of a label or `case`, like before. */
-static bool bnd_kw_begins_expression(const uint8_t *src, const bnd_tok_t *toks, uint32_t ts, uint32_t kw) {
+static bool bnd_kw_begins_expression(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t ts, uint32_t kw)
+  _requires(kw <= ts || (kw < toks._length && toks[kw - 1U].start <= src._length && toks[kw - 1U].len <= src._length - toks[kw - 1U].start))
+  _ensures(kw <= ts ==> !return)
+  _ensures((kw > ts && toks[kw - 1U].kind != BT_TEMPLATE && toks[kw - 1U].kind != BT_PUNCT && toks[kw - 1U].kind != BT_IDENT) ==> !return)
+  _ensures((kw > ts && toks[kw - 1U].kind == BT_IDENT && (toks[kw - 1U].flags & BTF_PROP_ACCESS) != 0U) ==> !return)
+{
   if (kw <= ts) return false;
-  const bnd_tok_t *p = &toks[kw - 1U];
-  if (p->kind == BT_TEMPLATE) {
-    return p->len >= 2U && src[p->start + p->len - 2U] == '$' && src[p->start + p->len - 1U] == '{';
+  bnd_tok_t prev = toks[kw - 1U];
+  uint32_t st = prev.start;
+  uint32_t n = prev.len;
+  if (prev.kind == BT_TEMPLATE) {
+    return n >= 2U && src[st + n - 2U] == '$' && src[st + n - 1U] == '{';
   }
-  if (p->kind == BT_PUNCT) {
-    if (b_is_p(src, p, ';') || b_is_p(src, p, '{') || b_is_p(src, p, '}') || b_is_p(src, p, ')') || b_is_p(src, p, ']')) return false;
+  if (prev.kind == BT_PUNCT) {
+    if (n == 1U) {
+      uint8_t c = src[st];
+      if (c == ';' || c == '{' || c == '}' || c == ')' || c == ']') return false;
+    }
     /* `a++ <newline> function f() {}` */
-    if (b_tok_eq(src, p, "++", 2U) || b_tok_eq(src, p, "--", 2U)) return false;
+    if (n == 2U) {
+      if (memcmp(src + st, "++", 2U) == 0) return false;
+      if (memcmp(src + st, "--", 2U) == 0) return false;
+    }
     return true;
   }
-  if (p->kind != BT_IDENT || (p->flags & BTF_PROP_ACCESS)) return false;
-  if (!(toks[kw].flags & BTF_HAD_NL) &&
-      (b_tok_eq(src, p, "return", 6U) || b_tok_eq(src, p, "throw", 5U) || b_tok_eq(src, p, "yield", 5U))) return true;
-  static const char *const operators[] = { "await", "void", "typeof", "new", "delete", "in", "instanceof", "extends", "case" };
-  for (size_t i = 0; i < sizeof(operators) / sizeof(operators[0]); i++) {
-    if (b_tok_eq(src, p, operators[i], (uint32_t)strlen(operators[i]))) return true;
+  if (prev.kind != BT_IDENT || (prev.flags & BTF_PROP_ACCESS) != 0U) return false;
+  if ((toks[kw].flags & BTF_HAD_NL) == 0U) {
+    if (n == 6U) {
+      if (memcmp(src + st, "return", 6U) == 0) return true;
+    }
+    if (n == 5U) {
+      if (memcmp(src + st, "throw", 5U) == 0) return true;
+      if (memcmp(src + st, "yield", 5U) == 0) return true;
+    }
   }
-  return false;
+  switch (n) {
+    case 2U:
+      if (memcmp(src + st, "in", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(src + st, "new", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(src + st, "void", 4U) == 0) return true;
+      if (memcmp(src + st, "case", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(src + st, "await", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(src + st, "typeof", 6U) == 0) return true;
+      if (memcmp(src + st, "delete", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(src + st, "extends", 7U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(src + st, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
+  }
 }
 
 /* True when the `:` at `colon` certainly is that of a conditional `a ? b : c` in the block opened at
@@ -2793,23 +3007,53 @@ static char *b_ident_text(const uint8_t *src, const bnd_tok_t *t) {
  * such an eval is let through. */
 /* True when the string or template token holds an escape for U+0000: the decoded text, a C string, would end
  * there and hide the code after it. */
-static bool b_literal_escapes_nul(const uint8_t *src, const bnd_tok_t *t) {
-  const uint8_t *s = src + t->start;
-  for (uint32_t i = 0; i + 1U < t->len; i++) {
-    if (s[i] == 0U) return true;
-    if (s[i] != '\\') continue;
-    uint8_t e = s[++i];
-    if (e == '0') return true; /* `\0`, and a legacy octal escape that a module rejects anyway */
-    if (e == 'x') { if (i + 2U < t->len && s[i + 1U] == '0' && s[i + 2U] == '0') return true; continue; }
-    if (e != 'u') continue;
-    uint32_t j = i + 1U;
-    bool braced = j < t->len && s[j] == '{';
-    if (braced) j++;
-    uint32_t digits = 0;
-    while (j < t->len && s[j] == '0') { j++; digits++; }
-    if (braced ? (digits > 0U && j < t->len && s[j] == '}') : digits >= 4U) return true;
+static bool b_literal_escapes_nul_range(_array const uint8_t *src, size_t st, size_t n)
+  _requires(st <= src._length && n <= src._length - st)
+  _ensures(n < 2U ==> !return)
+{
+  if (n < 2U) return false;
+  size_t i = 0U;
+  while (n - i > 1U)
+    _invariant(_live(i) && i <= n)
+    _decreases(n - i)
+  {
+    uint8_t c = src[st + i];
+    if (c == 0U) return true;
+    if (c == '\\') {
+      i++;
+      uint8_t e = src[st + i];
+      if (e == '0') return true; /* `\0`, and a legacy octal escape that a module rejects anyway */
+      if (e == 'x') {
+        if (n - i > 2U && src[st + i + 1U] == '0' && src[st + i + 2U] == '0') return true;
+      } else if (e == 'u' && i + 1U < n) {
+        size_t j0 = i + 1U;
+        bool braced = (src[st + j0] == '{');
+        size_t j = braced ? (j0 + 1U) : j0;
+        size_t digits = 0U;
+        while (j < n && src[st + j] == '0')
+          _invariant(_live(j) && _live(digits) && j <= n)
+          _decreases(n - j)
+        {
+          j++;
+          digits++;
+        }
+        if (braced) {
+          if (digits > 0U && j < n && src[st + j] == '}') return true;
+        } else {
+          if (digits >= 4U) return true;
+        }
+      }
+    }
+    i++;
   }
   return false;
+}
+
+static bool b_literal_escapes_nul(_array const uint8_t *src, const bnd_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(t->len < 2U ==> !return)
+{
+  return b_literal_escapes_nul_range(src, t->start, t->len);
 }
 
 static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *toks, uint32_t open, uint32_t te) {

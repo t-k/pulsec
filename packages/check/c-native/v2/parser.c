@@ -106,6 +106,70 @@ static bool v2_parse_is_modifier_follower_kind(uint16_t k)
   return v2_parse_is_word_kind(k) || k == KStringLiteral || k == KNumericLiteral;
 }
 
+static bool v2_parse_made_progress(uint32_t prev_pos, uint32_t cur_pos)
+  _ensures(return == (cur_pos > prev_pos))
+{
+  return cur_pos > prev_pos;
+}
+
+static int32_t v2_parse_precedence(uint16_t kind, bool allow_in, bool newline_before)
+  _ensures(return >= 0 && return <= 14)
+  _ensures((return == 1) == (kind == KCommaToken))
+  _ensures((return == 2) == (kind >= KEqualsToken && kind <= KCaretEqualsToken))
+  _ensures((return == 3) == (kind == KQuestionToken))
+  _ensures((return == 4) == (kind == KBarBarToken || kind == KQuestionQuestionToken))
+  _ensures((return == 5) == (kind == KAmpersandAmpersandToken))
+  _ensures((return == 6) == (kind == KBarToken))
+  _ensures((return == 7) == (kind == KCaretToken))
+  _ensures((return == 8) == (kind == KAmpersandToken))
+  _ensures((return == 9) == (kind == KEqualsEqualsToken || kind == KExclamationEqualsToken ||
+                             kind == KEqualsEqualsEqualsToken || kind == KExclamationEqualsEqualsToken))
+  _ensures((return == 10) == (kind == KLessThanToken || kind == KGreaterThanToken ||
+                              kind == KLessThanEqualsToken || kind == KGreaterThanEqualsToken ||
+                              kind == KInstanceOfKeyword || (kind == KInKeyword && allow_in) ||
+                              (!newline_before && (kind == KAsKeyword || kind == KSatisfiesKeyword))))
+  _ensures((return == 11) == (kind == KLessThanLessThanToken || kind == KGreaterThanGreaterThanToken ||
+                              kind == KGreaterThanGreaterThanGreaterThanToken))
+  _ensures((return == 12) == (kind == KPlusToken || kind == KMinusToken))
+  _ensures((return == 13) == (kind == KAsteriskToken || kind == KSlashToken || kind == KPercentToken))
+  _ensures((return == 14) == (kind == KAsteriskAsteriskToken))
+{
+  if (kind == KCommaToken)
+    return 1;
+  if (v2_parse_is_assign_op(kind))
+    return 2;
+  if (kind == KQuestionToken)
+    return 3;
+  if (kind == KBarBarToken || kind == KQuestionQuestionToken)
+    return 4;
+  if (kind == KAmpersandAmpersandToken)
+    return 5;
+  if (kind == KBarToken)
+    return 6;
+  if (kind == KCaretToken)
+    return 7;
+  if (kind == KAmpersandToken)
+    return 8;
+  if (kind == KEqualsEqualsToken || kind == KExclamationEqualsToken ||
+      kind == KEqualsEqualsEqualsToken || kind == KExclamationEqualsEqualsToken)
+    return 9;
+  if (kind == KLessThanToken || kind == KGreaterThanToken ||
+      kind == KLessThanEqualsToken || kind == KGreaterThanEqualsToken ||
+      kind == KInstanceOfKeyword || (kind == KInKeyword && allow_in) ||
+      (!newline_before && (kind == KAsKeyword || kind == KSatisfiesKeyword)))
+    return 10;
+  if (kind == KLessThanLessThanToken || kind == KGreaterThanGreaterThanToken ||
+      kind == KGreaterThanGreaterThanGreaterThanToken)
+    return 11;
+  if (kind == KPlusToken || kind == KMinusToken)
+    return 12;
+  if (kind == KAsteriskToken || kind == KSlashToken || kind == KPercentToken)
+    return 13;
+  if (kind == KAsteriskAsteriskToken)
+    return 14;
+  return 0;
+}
+
 enum {
   Optional = 32,
   NoIn = 1024,
@@ -160,7 +224,7 @@ static void enter(Parser *p) {
 }
 static void leave(Parser *p) { p->state.depth--; }
 static bool progress(Parser *p, uint32_t *prev) {
-  if (*prev == L.start)
+  if (*prev != UINT32_MAX && !v2_parse_made_progress(*prev, L.start))
     fail(p);
   *prev = L.start;
   return true;
@@ -910,36 +974,7 @@ static void jsx(Parser *p) {
   leave(p);
 }
 static int precedence(Parser *p) {
-  if (is(","))
-    return 1;
-  if (v2_parse_is_assign_op((uint16_t)tok))
-    return 2;
-  if (is("?"))
-    return 3;
-  if (is("||") || is("??"))
-    return 4;
-  if (is("&&"))
-    return 5;
-  if (is("|"))
-    return 6;
-  if (is("^"))
-    return 7;
-  if (is("&"))
-    return 8;
-  if (is("==") || is("!=") || is("===") || is("!=="))
-    return 9;
-  if (is("<") || is(">") || is("<=") || is(">=") || is("instanceof") || (is("in") && !(ctx & NoIn)) ||
-      (!L.newline && (is("as") || is("satisfies"))))
-    return 10;
-  if (is("<<") || is(">>") || is(">>>"))
-    return 11;
-  if (is("+") || is("-"))
-    return 12;
-  if (is("*") || is("/") || is("%"))
-    return 13;
-  if (is("**"))
-    return 14;
-  return 0;
+  return (int)v2_parse_precedence((uint16_t)tok, !(ctx & NoIn), L.newline);
 }
 static bool arrow(Parser *p) {
   Mark m = mark();

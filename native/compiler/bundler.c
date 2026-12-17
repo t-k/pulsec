@@ -50,12 +50,22 @@ void tmt_bnd_result_free(tmt_bnd_result_t *res) {
  * Path Normalization & Runtime-Only Native Resolver (excludes .d.ts!)
  * ------------------------------------------------------------------------- */
 
-static bool path_is_abs(const char *p) {
-  if (!p || !p[0]) return false;
+static bool bnd_path_is_abs_n(_array const uint8_t *p, size_t len)
+  _requires(p._length >= len)
+  _ensures(len == 0U ==> !return)
+  _ensures((len > 0U && (p[0] == '/' || p[0] == '\\')) ==> return)
+  _ensures((len < 3U && (len == 0U || (p[0] != '/' && p[0] != '\\'))) ==> !return)
+{
+  if (len == 0U) return false;
   if (p[0] == '/' || p[0] == '\\') return true;
-  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+  if (len >= 3U && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
       p[1] == ':' && (p[2] == '/' || p[2] == '\\')) return true;
   return false;
+}
+
+static bool path_is_abs(const char *p) {
+  if (!p) return false;
+  return bnd_path_is_abs_n((const uint8_t *)p, strlen(p));
 }
 
 static bool path_is_decl_file(const char *p) {
@@ -163,8 +173,20 @@ static char *path_basename_no_ext(const char *p) {
   return bnd_strndup(base, n);
 }
 
+static bool bnd_is_relative_spec_n(_array const uint8_t *spec, size_t len)
+  _requires(spec._length >= len)
+  _ensures(len == 0U ==> !return)
+  _ensures((len > 0U && spec[0] != '.') ==> !return)
+  _ensures((len == 1U && spec[0] == '.') ==> return)
+  _ensures((len == 2U && spec[0] == '.' && (spec[1] == '/' || spec[1] == '.')) ==> return)
+{
+  if (len == 0U || spec[0] != '.') return false;
+  if (len == 1U || spec[1] == '/') return true;
+  return spec[1] == '.' && (len == 2U || spec[2] == '/');
+}
+
 static bool is_relative_spec(const char *spec) {
-  return (spec[0] == '.' && (spec[1] == '/' || spec[1] == '\0' || (spec[1] == '.' && (spec[2] == '/' || spec[2] == '\0'))));
+  return bnd_is_relative_spec_n((const uint8_t *)spec, strlen(spec));
 }
 
 static bool is_node_builtin(const char *spec) {
@@ -2927,10 +2949,22 @@ done:
   return result;
 }
 
+static bool bnd_path_is_typescript_n(_array const uint8_t *p, size_t n)
+  _requires(p._length >= n)
+  _ensures(n < 3U ==> !return)
+  _ensures((n == 3U && (p[0] != '.' || p[1] != 't' || p[2] != 's')) ==> !return)
+{
+  if (n >= 3U && p[n - 3U] == '.' && p[n - 2U] == 't' && p[n - 1U] == 's') return true;
+  if (n >= 4U && p[n - 4U] == '.') {
+    if (p[n - 3U] == 't' && p[n - 2U] == 's' && p[n - 1U] == 'x') return true;
+    if ((p[n - 3U] == 'm' || p[n - 3U] == 'c') && p[n - 2U] == 't' && p[n - 1U] == 's') return true;
+  }
+  return false;
+}
+
 static bool bnd_path_is_typescript(const char *p) {
-  size_t n = p ? strlen(p) : 0U;
-  return (n >= 3U && strcmp(p + n - 3U, ".ts") == 0) ||
-         (n >= 4U && (strcmp(p + n - 4U, ".tsx") == 0 || strcmp(p + n - 4U, ".mts") == 0 || strcmp(p + n - 4U, ".cts") == 0));
+  if (!p) return false;
+  return bnd_path_is_typescript_n((const uint8_t *)p, strlen(p));
 }
 
 /* TypeScript imports types and values with the same syntax, and a type has no export after lowering.
@@ -3355,13 +3389,13 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
  * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
  * `bnd_uni_ws_len`. */
 static inline bool bnd_is_id_start_byte(uint8_t c)
-  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+  _ensures(return == ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
 {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
 }
 
 static inline bool bnd_is_id_byte(uint8_t c)
-  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+  _ensures(return == ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
 {
   return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
 }
@@ -3390,8 +3424,12 @@ static uint32_t bnd_skip_regex_literal(_array const uint8_t *js, uint32_t limit,
   return i;
 }
 
-static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit);
-static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l);
+static inline uint32_t bnd_id_end(_array const uint8_t *js, uint32_t p, uint32_t limit)
+  _requires(js._length == limit && p <= limit)
+  _ensures(return >= p && return <= limit);
+static bool bnd_is_regex_prefix_kw(_array const uint8_t *js, uint32_t s, uint32_t l)
+  _requires(s <= js._length && l <= js._length - s)
+  _ensures((l < 2U || l == 7U || l == 9U || l > 10U) ==> !return);
 
 static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   if (!m->js || decl_idx >= m->decl_count) return true;
@@ -6750,11 +6788,42 @@ static const char *const bnd_builtin_reserved[] = {
   "__esmNS", "__esmR", "__commonJS", "__toESM"
 };
 
-static bool bnd_is_builtin_reserved(const char *name) {
-  for (size_t i = 0; i < sizeof(bnd_builtin_reserved) / sizeof(bnd_builtin_reserved[0]); i++) {
-    if (strcmp(name, bnd_builtin_reserved[i]) == 0) return true;
+static bool bnd_is_builtin_reserved_n(_array const uint8_t *s, size_t len)
+  _requires(s._length >= len)
+  _ensures((len < 5U || len == 8U || len > 11U) ==> !return)
+{
+  switch (len) {
+    case 5U:
+      if (memcmp(s, "Proxy", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(s, "Object", 6U) == 0) return true;
+      if (memcmp(s, "Symbol", 6U) == 0) return true;
+      if (memcmp(s, "__esmR", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(s, "Promise", 7U) == 0) return true;
+      if (memcmp(s, "Reflect", 7U) == 0) return true;
+      if (memcmp(s, "__esmNS", 7U) == 0) return true;
+      if (memcmp(s, "__toESM", 7U) == 0) return true;
+      return false;
+    case 9U:
+      if (memcmp(s, "TypeError", 9U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(s, "globalThis", 10U) == 0) return true;
+      if (memcmp(s, "__commonJS", 10U) == 0) return true;
+      return false;
+    case 11U:
+      if (memcmp(s, "SyntaxError", 11U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
-  return false;
+}
+
+static bool bnd_is_builtin_reserved(const char *name) {
+  return bnd_is_builtin_reserved_n((const uint8_t *)name, strlen(name));
 }
 
 /* An external import statement of esm output. It is kept as written unless one of its bindings was renamed (its
@@ -6902,18 +6971,87 @@ static void bnd_pick_hfn_name(const bnd_mod_t *m, uint32_t di, char *out, size_t
   }
 }
 
-static bool bnd_is_js_reserved(const char *s) {
-  static const char *const kws[] = {
-    "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
-    "delete", "do", "else", "enum", "eval", "export", "exports", "extends", "false", "finally", "for", "function",
-    "if", "implements", "import", "in", "instanceof", "interface", "let", "module", "new", "null",
-    "package", "private", "protected", "public", "require", "return", "static", "super", "switch", "this",
-    "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"
-  };
-  for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
-    if (strcmp(s, kws[i]) == 0) return true;
+static bool bnd_is_js_reserved_n(_array const uint8_t *s, size_t len)
+  _requires(s._length >= len)
+  _ensures((len < 2U || len > 10U) ==> !return)
+{
+  switch (len) {
+    case 2U:
+      if (memcmp(s, "do", 2U) == 0) return true;
+      if (memcmp(s, "if", 2U) == 0) return true;
+      if (memcmp(s, "in", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(s, "for", 3U) == 0) return true;
+      if (memcmp(s, "let", 3U) == 0) return true;
+      if (memcmp(s, "new", 3U) == 0) return true;
+      if (memcmp(s, "try", 3U) == 0) return true;
+      if (memcmp(s, "var", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(s, "case", 4U) == 0) return true;
+      if (memcmp(s, "else", 4U) == 0) return true;
+      if (memcmp(s, "enum", 4U) == 0) return true;
+      if (memcmp(s, "eval", 4U) == 0) return true;
+      if (memcmp(s, "null", 4U) == 0) return true;
+      if (memcmp(s, "this", 4U) == 0) return true;
+      if (memcmp(s, "true", 4U) == 0) return true;
+      if (memcmp(s, "void", 4U) == 0) return true;
+      if (memcmp(s, "with", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(s, "await", 5U) == 0) return true;
+      if (memcmp(s, "break", 5U) == 0) return true;
+      if (memcmp(s, "catch", 5U) == 0) return true;
+      if (memcmp(s, "class", 5U) == 0) return true;
+      if (memcmp(s, "const", 5U) == 0) return true;
+      if (memcmp(s, "false", 5U) == 0) return true;
+      if (memcmp(s, "super", 5U) == 0) return true;
+      if (memcmp(s, "throw", 5U) == 0) return true;
+      if (memcmp(s, "while", 5U) == 0) return true;
+      if (memcmp(s, "yield", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(s, "delete", 6U) == 0) return true;
+      if (memcmp(s, "export", 6U) == 0) return true;
+      if (memcmp(s, "import", 6U) == 0) return true;
+      if (memcmp(s, "module", 6U) == 0) return true;
+      if (memcmp(s, "public", 6U) == 0) return true;
+      if (memcmp(s, "return", 6U) == 0) return true;
+      if (memcmp(s, "static", 6U) == 0) return true;
+      if (memcmp(s, "switch", 6U) == 0) return true;
+      if (memcmp(s, "typeof", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(s, "default", 7U) == 0) return true;
+      if (memcmp(s, "exports", 7U) == 0) return true;
+      if (memcmp(s, "extends", 7U) == 0) return true;
+      if (memcmp(s, "finally", 7U) == 0) return true;
+      if (memcmp(s, "package", 7U) == 0) return true;
+      if (memcmp(s, "private", 7U) == 0) return true;
+      if (memcmp(s, "require", 7U) == 0) return true;
+      return false;
+    case 8U:
+      if (memcmp(s, "continue", 8U) == 0) return true;
+      if (memcmp(s, "debugger", 8U) == 0) return true;
+      if (memcmp(s, "function", 8U) == 0) return true;
+      return false;
+    case 9U:
+      if (memcmp(s, "arguments", 9U) == 0) return true;
+      if (memcmp(s, "interface", 9U) == 0) return true;
+      if (memcmp(s, "protected", 9U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(s, "implements", 10U) == 0) return true;
+      if (memcmp(s, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
-  return false;
+}
+
+static bool bnd_is_js_reserved(const char *s) {
+  return bnd_is_js_reserved_n((const uint8_t *)s, strlen(s));
 }
 
 static void emit_ext_reexp_cjs_holder(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t req_idx) {
@@ -7045,37 +7183,87 @@ static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, 
   buf_cstr(buf, ");\n");
 }
 
-static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
-  return (l == 6U && (memcmp(js + s, "return", 6U) == 0 || memcmp(js + s, "typeof", 6U) == 0 || memcmp(js + s, "delete", 6U) == 0)) ||
-         (l == 5U && (memcmp(js + s, "throw", 5U) == 0 || memcmp(js + s, "await", 5U) == 0 || memcmp(js + s, "yield", 5U) == 0 || memcmp(js + s, "class", 5U) == 0)) ||
-         (l == 8U && memcmp(js + s, "function", 8U) == 0) ||
-         (l == 4U && (memcmp(js + s, "void", 4U) == 0 || memcmp(js + s, "case", 4U) == 0 || memcmp(js + s, "else", 4U) == 0)) ||
-         (l == 3U && memcmp(js + s, "new", 3U) == 0) ||
-         (l == 2U && (memcmp(js + s, "in", 2U) == 0 || memcmp(js + s, "of", 2U) == 0 || memcmp(js + s, "do", 2U) == 0)) ||
-         (l == 10U && memcmp(js + s, "instanceof", 10U) == 0);
+static bool bnd_is_regex_prefix_kw(_array const uint8_t *js, uint32_t s, uint32_t l)
+  _requires(s <= js._length && l <= js._length - s)
+  _ensures((l < 2U || l == 7U || l == 9U || l > 10U) ==> !return)
+{
+  switch (l) {
+    case 2U:
+      if (memcmp(js + s, "in", 2U) == 0) return true;
+      if (memcmp(js + s, "of", 2U) == 0) return true;
+      if (memcmp(js + s, "do", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(js + s, "new", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(js + s, "void", 4U) == 0) return true;
+      if (memcmp(js + s, "case", 4U) == 0) return true;
+      if (memcmp(js + s, "else", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(js + s, "throw", 5U) == 0) return true;
+      if (memcmp(js + s, "await", 5U) == 0) return true;
+      if (memcmp(js + s, "yield", 5U) == 0) return true;
+      if (memcmp(js + s, "class", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(js + s, "return", 6U) == 0) return true;
+      if (memcmp(js + s, "typeof", 6U) == 0) return true;
+      if (memcmp(js + s, "delete", 6U) == 0) return true;
+      return false;
+    case 8U:
+      if (memcmp(js + s, "function", 8U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(js + s, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
+  }
 }
 
 /* End of the identifier starting at `p`, including `\u{...}` code point escapes */
-static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit) {
-  while (p < limit) {
-    if (js[p] == '\\' && p + 2U < limit && js[p + 1U] == 'u' && js[p + 2U] == '{') {
-      p += 3U;
-      while (p < limit && js[p] != '}') p++;
-      if (p < limit) p++;
+static inline uint32_t bnd_id_end(_array const uint8_t *js, uint32_t p, uint32_t limit)
+  _requires(js._length == limit && p <= limit)
+  _ensures(return >= p && return <= limit)
+{
+  uint32_t cur = p;
+  while (cur < limit)
+    _invariant(_live(cur) && cur >= p && cur <= limit && js._length == limit)
+    _decreases(limit - cur)
+  {
+    if (js[cur] == '\\' && limit - cur > 2U && js[cur + 1U] == 'u' && js[cur + 2U] == '{') {
+      cur += 3U;
+      while (cur < limit && js[cur] != '}')
+        _invariant(_live(cur) && cur >= p && cur <= limit && js._length == limit)
+        _decreases(limit - cur)
+      {
+        cur++;
+      }
+      if (cur < limit) cur++;
       continue;
     }
-    if (js[p] >= 0x80U && bnd_uni_ws_len(js, limit, p, NULL) > 0U) break;
-    if (!bnd_is_id_byte(js[p])) break;
-    p++;
+    if (js[cur] >= 0x80U && bnd_uni_ws_len(js, limit, cur, NULL) > 0U) break;
+    if (!bnd_is_id_byte(js[cur])) break;
+    cur++;
   }
-  return p;
+  return cur;
 }
 
 /* `{` after these keywords opens a statement/class body, never an object literal */
-static inline bool bnd_is_block_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
-  return (l == 4U && memcmp(js + s, "else", 4U) == 0) || (l == 2U && memcmp(js + s, "do", 2U) == 0) ||
-         (l == 3U && memcmp(js + s, "try", 3U) == 0) || (l == 7U && memcmp(js + s, "finally", 7U) == 0) ||
-         (l == 5U && memcmp(js + s, "class", 5U) == 0);
+static inline bool bnd_is_block_prefix_kw(_array const uint8_t *js, uint32_t s, uint32_t l)
+  _requires(s <= js._length && l <= js._length - s)
+  _ensures((l != 2U && l != 3U && l != 4U && l != 5U && l != 7U) ==> !return)
+{
+  switch (l) {
+    case 2U: if (memcmp(js + s, "do", 2U) == 0) return true; return false;
+    case 3U: if (memcmp(js + s, "try", 3U) == 0) return true; return false;
+    case 4U: if (memcmp(js + s, "else", 4U) == 0) return true; return false;
+    case 5U: if (memcmp(js + s, "class", 5U) == 0) return true; return false;
+    case 7U: if (memcmp(js + s, "finally", 7U) == 0) return true; return false;
+    default: return false;
+  }
 }
 
 /* Skip balanced delimiters (`()`, `[]`, `{}`) starting at `pos` inside `[0, limit)`.
@@ -10002,15 +10190,28 @@ static size_t bnd_cjs_body_end(_array const uint8_t *ed, size_t el, size_t hdr_e
   return el;
 }
 
-static bool bnd_is_simple_ident(const char *s) {
-  if (!s || !s[0]) return false;
-  unsigned char c0 = (unsigned char)s[0];
+static bool bnd_is_simple_ident_n(_array const uint8_t *s, size_t len)
+  _requires(s._length >= len)
+  _ensures(len == 0U ==> !return)
+  _ensures(return ==> (len > 0U &&
+    ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || s[0] == '_' || s[0] == '$')))
+{
+  if (len == 0U) return false;
+  uint8_t c0 = s[0];
   if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) return false;
-  for (size_t i = 1; s[i]; i++) {
-    unsigned char c = (unsigned char)s[i];
+  for (size_t i = 1U; i < len; i++)
+    _invariant(i >= 1U && i <= len && s._length >= len)
+    _decreases(len - i)
+  {
+    uint8_t c = s[i];
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$')) return false;
   }
   return true;
+}
+
+static bool bnd_is_simple_ident(const char *s) {
+  if (!s) return false;
+  return bnd_is_simple_ident_n((const uint8_t *)s, strlen(s));
 }
 
 /* Whether ES module code of chunk `cp` may read its top-level `this` (see `may_use_top_this`). */
@@ -10023,40 +10224,124 @@ static bool bnd_chunk_may_use_top_this(const bnd_graph_t *g, const bnd_chunk_pla
 }
 
 /* A word that cannot name a variable in `var <word>`, in sloppy or strict code. */
-static bool bnd_is_reserved_binding_word(const char *s, size_t len) {
-  static const char *const words[] = {
-    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
-    "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
-    "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return",
-    "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
-  };
-  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-    if (strlen(words[i]) == len && memcmp(words[i], s, len) == 0) return true;
+static bool bnd_is_reserved_binding_word(_array const char *s, size_t len)
+  _requires(s._length >= len)
+  _ensures((len < 2U || len > 10U) ==> !return)
+{
+  switch (len) {
+    case 2U:
+      if (memcmp(s, "do", 2U) == 0) return true;
+      if (memcmp(s, "if", 2U) == 0) return true;
+      if (memcmp(s, "in", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(s, "for", 3U) == 0) return true;
+      if (memcmp(s, "let", 3U) == 0) return true;
+      if (memcmp(s, "new", 3U) == 0) return true;
+      if (memcmp(s, "try", 3U) == 0) return true;
+      if (memcmp(s, "var", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(s, "case", 4U) == 0) return true;
+      if (memcmp(s, "else", 4U) == 0) return true;
+      if (memcmp(s, "enum", 4U) == 0) return true;
+      if (memcmp(s, "null", 4U) == 0) return true;
+      if (memcmp(s, "this", 4U) == 0) return true;
+      if (memcmp(s, "true", 4U) == 0) return true;
+      if (memcmp(s, "void", 4U) == 0) return true;
+      if (memcmp(s, "with", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(s, "await", 5U) == 0) return true;
+      if (memcmp(s, "break", 5U) == 0) return true;
+      if (memcmp(s, "catch", 5U) == 0) return true;
+      if (memcmp(s, "class", 5U) == 0) return true;
+      if (memcmp(s, "const", 5U) == 0) return true;
+      if (memcmp(s, "false", 5U) == 0) return true;
+      if (memcmp(s, "super", 5U) == 0) return true;
+      if (memcmp(s, "throw", 5U) == 0) return true;
+      if (memcmp(s, "while", 5U) == 0) return true;
+      if (memcmp(s, "yield", 5U) == 0) return true;
+      return false;
+    case 6U:
+      if (memcmp(s, "delete", 6U) == 0) return true;
+      if (memcmp(s, "export", 6U) == 0) return true;
+      if (memcmp(s, "import", 6U) == 0) return true;
+      if (memcmp(s, "public", 6U) == 0) return true;
+      if (memcmp(s, "return", 6U) == 0) return true;
+      if (memcmp(s, "static", 6U) == 0) return true;
+      if (memcmp(s, "switch", 6U) == 0) return true;
+      if (memcmp(s, "typeof", 6U) == 0) return true;
+      return false;
+    case 7U:
+      if (memcmp(s, "default", 7U) == 0) return true;
+      if (memcmp(s, "extends", 7U) == 0) return true;
+      if (memcmp(s, "finally", 7U) == 0) return true;
+      if (memcmp(s, "package", 7U) == 0) return true;
+      if (memcmp(s, "private", 7U) == 0) return true;
+      return false;
+    case 8U:
+      if (memcmp(s, "continue", 8U) == 0) return true;
+      if (memcmp(s, "debugger", 8U) == 0) return true;
+      if (memcmp(s, "function", 8U) == 0) return true;
+      return false;
+    case 9U:
+      if (memcmp(s, "interface", 9U) == 0) return true;
+      if (memcmp(s, "protected", 9U) == 0) return true;
+      return false;
+    case 10U:
+      if (memcmp(s, "implements", 10U) == 0) return true;
+      if (memcmp(s, "instanceof", 10U) == 0) return true;
+      return false;
+    default:
+      return false;
   }
-  return false;
 }
 
 /* `globalName` of the iife format: ASCII identifiers separated by dots (`a.b.Lib`). The first one names a
  * variable, so it cannot be a reserved word; the others name properties, which may be. */
-static bool bnd_global_name_is_valid(const char *s) {
-  if (!s || !s[0]) return false;
-  const char *part = s;
+static bool bnd_global_name_is_valid_n(_array const char *s, size_t total)
+  _requires(s._length >= total)
+  _ensures(total == 0U ==> !return)
+{
+  if (total == 0U) return false;
+  size_t pos = 0U;
   bool first = true;
-  for (;;) {
-    size_t len = 0;
-    while (part[len] && part[len] != '.') len++;
-    if (len == 0) return false;
-    unsigned char c0 = (unsigned char)part[0];
+  while (pos < total)
+    _invariant(_live(pos) && _live(first) && pos <= total && s._length >= total)
+    _invariant(first ==> pos == 0U)
+    _decreases(total - pos)
+  {
+    size_t seg_end = pos;
+    while (seg_end < total && s[seg_end] != '.')
+      _invariant(_live(seg_end) && seg_end >= pos && seg_end <= total && s._length >= total)
+      _decreases(total - seg_end)
+    {
+      seg_end++;
+    }
+    size_t seg_len = seg_end - pos;
+    if (seg_len == 0U) return false;
+    uint8_t c0 = (uint8_t)s[pos];
     if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) return false;
-    for (size_t i = 1; i < len; i++) {
-      unsigned char c = (unsigned char)part[i];
+    for (size_t i = pos + 1U; i < seg_end; i++)
+      _invariant(i >= pos + 1U && i <= seg_end && seg_end <= total && s._length >= total)
+      _decreases(seg_end - i)
+    {
+      uint8_t c = (uint8_t)s[i];
       if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$')) return false;
     }
-    if (first && bnd_is_reserved_binding_word(part, len)) return false;
+    if (first && bnd_is_reserved_binding_word(s, seg_len)) return false;
     first = false;
-    if (!part[len]) return true;
-    part += len + 1U;
+    if (seg_end == total) return true;
+    if (total - seg_end <= 1U) return false;
+    pos = seg_end + 1U;
   }
+  return false;
+}
+
+static bool bnd_global_name_is_valid(const char *s) {
+  if (!s) return false;
+  return bnd_global_name_is_valid_n(s, strlen(s));
 }
 
 /* Assigns the iife result to `globalName`. For `a.b.Lib`, as esbuild does, an object already on the path is

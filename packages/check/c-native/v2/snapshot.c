@@ -7,27 +7,77 @@
 const uint32_t v2_stride[] = {1, sizeof(V2Atom), sizeof(V2File), sizeof(V2AstNode), 4,
                              sizeof(V2Symbol), sizeof(V2Declaration), 4, 2};
 
+static uint32_t v2_checksum_lane_step(uint32_t lane, uint32_t word)
+  _ensures(return == ((lane ^ word) * 16777619u))
+{
+  return (lane ^ word) * 16777619u;
+}
+
+static uint32_t v2_checksum_read_word(_array const uint8_t *bytes, size_t off, size_t size)
+  _requires(bytes._length >= size && off < size)
+  _ensures((size - off == 1 ==> return == (uint32_t)bytes[off]) &&
+           (size - off == 2 ==> return == (uint32_t)bytes[off] + (uint32_t)bytes[off + 1] * 256u) &&
+           (size - off == 3 ==> return == (uint32_t)bytes[off] + (uint32_t)bytes[off + 1] * 256u +
+                                          (uint32_t)bytes[off + 2] * 65536u) &&
+           (size - off >= 4 ==> return == (uint32_t)bytes[off] + (uint32_t)bytes[off + 1] * 256u +
+                                          (uint32_t)bytes[off + 2] * 65536u + (uint32_t)bytes[off + 3] * 16777216u))
+{
+  size_t rem = size - off;
+  uint32_t w = (uint32_t)bytes[off];
+  if (rem >= 2)
+    w += (uint32_t)bytes[off + 1] * 256u;
+  if (rem >= 3)
+    w += (uint32_t)bytes[off + 2] * 65536u;
+  if (rem >= 4)
+    w += (uint32_t)bytes[off + 3] * 16777216u;
+  return w;
+}
+
+static void v2_checksum_update_bytes(_array const uint8_t *bytes, size_t size, size_t checksum_off,
+                                     _array uint32_t *lanes)
+  _requires(bytes._length >= size && lanes._length == 4)
+  _ensures(lanes._length == 4)
+{
+  size_t i = 0;
+  while (size - i >= 16)
+    _invariant(i <= size && bytes._length >= size && lanes._length == 4)
+    _decreases(size - i)
+  {
+    uint32_t w0 = (i == checksum_off) ? 0u : v2_checksum_read_word(bytes, i, size);
+    uint32_t w1 = (i + 4 == checksum_off) ? 0u : v2_checksum_read_word(bytes, i + 4, size);
+    uint32_t w2 = (i + 8 == checksum_off) ? 0u : v2_checksum_read_word(bytes, i + 8, size);
+    uint32_t w3 = (i + 12 == checksum_off) ? 0u : v2_checksum_read_word(bytes, i + 12, size);
+    lanes[0] = v2_checksum_lane_step(lanes[0], w0);
+    lanes[1] = v2_checksum_lane_step(lanes[1], w1);
+    lanes[2] = v2_checksum_lane_step(lanes[2], w2);
+    lanes[3] = v2_checksum_lane_step(lanes[3], w3);
+    i += 16;
+  }
+  while (i < size)
+    _invariant(i <= size && bytes._length >= size && lanes._length == 4)
+    _decreases(size - i)
+  {
+    uint32_t x = (i == checksum_off) ? 0u : v2_checksum_read_word(bytes, i, size);
+    size_t lane = (i / 4) % 4;
+    lanes[lane] = v2_checksum_lane_step(lanes[lane], x);
+    size_t step = size - i < 4 ? size - i : 4;
+    i += step;
+  }
+}
+
+static uint32_t v2_checksum_finalize(_array const uint32_t *lanes)
+  _requires(lanes._length == 4)
+  _ensures(return == lanes[0] + 31u * (lanes[1] + 31u * (lanes[2] + 31u * lanes[3])))
+{
+  return lanes[0] + 31u * (lanes[1] + 31u * (lanes[2] + 31u * lanes[3]));
+}
+
 /* Four independent lanes avoid a byte-at-a-time dependency chain. */
 uint32_t v2_checksum(const void *data, size_t size) {
-  uint32_t lanes[4] = {1, 2, 3, 4};
-  const unsigned char *p = data;
-  size_t i = 0;
-  for (; size - i >= 16; i += 16) {
-    uint32_t words[4];
-    memcpy(words, p + i, sizeof words);
-    if (i == (offsetof(V2Header, checksum) & ~(size_t)15))
-      words[offsetof(V2Header, checksum) % 16 / 4] = 0;
-    for (unsigned j = 0; j < 4; j++)
-      lanes[j] = (lanes[j] ^ words[j]) * 16777619u;
-  }
-  for (; i < size; i += 4) {
-    uint32_t x = 0;
-    if (i != offsetof(V2Header, checksum))
-      memcpy(&x, p + i, size - i < 4 ? size - i : 4);
-    unsigned lane = i / 4 % 4;
-    lanes[lane] = (lanes[lane] ^ x) * 16777619u;
-  }
-  return lanes[0] + 31 * (lanes[1] + 31 * (lanes[2] + 31 * lanes[3]));
+  uint32_t lanes[4] = {1u, 2u, 3u, 4u};
+  const uint8_t *p = (const uint8_t *)data;
+  v2_checksum_update_bytes(p, size, offsetof(V2Header, checksum), lanes);
+  return v2_checksum_finalize(lanes);
 }
 
 static bool v2_valid_string_offset(_array const char *strings, uint32_t str_count, uint32_t i)
