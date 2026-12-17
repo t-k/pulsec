@@ -11688,3 +11688,39 @@ test('v2 maps string columns through a mapped key projection', t => {
   `)
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
 })
+
+test('v2 narrows aliased string unions and checks empty list arguments', t => {
+  const source = `
+    interface NodeRef { read(): number }
+    type Column<DB, K extends keyof DB> = { [P in K]: keyof DB[P] }[K] & string
+    type Ref<DB, K extends keyof DB> = Column<DB, K> | NodeRef
+    function isText(x: unknown): x is string { return typeof x === 'string' }
+    function read(x: Ref<any, any>): number { return isText(x) ? 0 : x.read() }
+    function count(xs: Ref<any, any> | readonly Ref<any, any>[]): number { return 0 }
+    const size = count([])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('| NodeRef', '| NodeRef | boolean'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks boolean library guards and length-only array sources', t => {
+  const run = project(t, `
+    function isText(value: unknown): value is string { return typeof value === 'string' }
+    function read(xs: readonly unknown[], keys: Map<string, number>, text: string): unknown[] {
+      const sep = '.'
+      const values = Array.from({ length: keys.size })
+      if (xs.some(isText) && !keys.has(text) && text.includes(sep)) return text.split(sep)
+      return values
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 keeps generic arguments inside array elements', t => {
+  const source = `
+    type Wrapped<T> = { read(): T } | readonly T[]
+    function take(value: string): void {}
+    function use(value: Wrapped<any>): void { take(value) }
+  `
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
