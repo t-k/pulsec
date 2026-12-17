@@ -22,11 +22,24 @@ typedef struct {
   Name *names[512];
 } Lexer;
 
-static const char *intern(Lexer *l, const char *s, size_t n) {
+static uint32_t intern_hash_bucket(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return < 512u)
+{
   uint32_t h = 2166136261u;
-  for (size_t i = 0; i < n; i++)
-    h = (h ^ (uint8_t)s[i]) * 16777619u;
-  Name **slot = &l->names[h % 512];
+  size_t i = 0;
+  while (i < n)
+    _invariant(i <= n && s._length == n)
+    _decreases(n - i)
+  {
+    h = (h ^ (uint32_t)s[i]) * 16777619u;
+    i++;
+  }
+  return h % 512u;
+}
+
+static const char *intern(Lexer *l, const char *s, size_t n) {
+  Name **slot = &l->names[intern_hash_bucket((const uint8_t *)s, n)];
   for (Name *p = *slot; p; p = p->next)
     if (p->size == n && !memcmp(p->text, s, n))
       return p->text;
@@ -36,6 +49,14 @@ static const char *intern(Lexer *l, const char *s, size_t n) {
   p->next = *slot;
   *slot = p;
   return p->text;
+}
+
+static uint32_t utf8_col_width(size_t utf8_len)
+  _ensures(return == 1u || return == 2u)
+  _ensures(utf8_len == 4 ==> return == 2u)
+  _ensures(utf8_len != 4 ==> return == 1u)
+{
+  return utf8_len == 4 ? 2u : 1u;
 }
 
 static void advance(Lexer *l, unsigned end) {
@@ -53,9 +74,17 @@ static void advance(Lexer *l, unsigned end) {
         l->line++;
       l->column = 1;
     } else
-      l->column += n == 4 ? 2 : 1;
+      l->column += utf8_col_width(n);
     l->pos += (unsigned)n;
   }
+}
+
+static bool is_unicode_prop_char(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                      (c >= 48 && c <= 57) || c == 95))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_';
 }
 /* A property escape is a single regex atom. Validate the property name
    before retrying the compiler recognizer on a same-length literal view. */
@@ -86,7 +115,7 @@ static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
       continue;
     unsigned name = i + 2;
     i = name;
-    while (isalnum((unsigned char)s[i]) || s[i] == '_')
+    while (is_unicode_prop_char((unsigned char)s[i]))
       i++;
     if (s[i] != '}' || (in_class && (s[start - 1] == '-' || s[i + 1] == '-')))
       return failed;
@@ -144,13 +173,23 @@ static bool jsx_start(Lexer *l, Token *prev, Token *prev2) {
          (strncmp(s + name, "extends", 7) || !isspace((unsigned char)s[name + 7]));
 }
 
+static bool is_jsx_name_char(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                      (c >= 48 && c <= 57) || c == 95 || c == 46 ||
+                      c == 58 || c == 36 || c == 45))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+         c == ':' || c == '$' || c == '-';
+}
+
 static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
   Module *m = l->m;
   const char *s = m->source;
   if (depth > 128)
     return false;
   unsigned name = l->pos + 1, at = name;
-  while (isalnum((unsigned char)s[at]) || (s[at] && strchr("_.:$-", s[at])))
+  while (is_jsx_name_char((unsigned char)s[at]))
     at++;
   unsigned len = at - name;
   if (!len && s[at] != '>')
@@ -203,6 +242,21 @@ static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
   return false;
 }
 
+static size_t skip_hspace(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> (s[return] != 32 && s[return] != 9))
+{
+  size_t i = at;
+  while (i < len && (s[i] == ' ' || s[i] == '\t'))
+    _invariant(at <= i && i <= len && s._length == len)
+    _decreases(len - i)
+  {
+    i++;
+  }
+  return i;
+}
+
 /* Scan only parser-confirmed trivia. A later directive wins over an
    earlier one, and only blank lines and line comments can intervene. */
 static void directive_trivia(Lexer *l, unsigned end) {
@@ -242,12 +296,10 @@ static void directive_trivia(Lexer *l, unsigned end) {
       if (l->line != at.line)
         m->unsupported = true;
     }
-    while (body < l->pos && (s[body] == ' ' || s[body] == '\t'))
-      body++;
+    body = (unsigned)skip_hspace((const uint8_t *)s, l->pos, body);
     if (block && body < l->pos && s[body] == '*') {
       body++;
-      while (body < l->pos && (s[body] == ' ' || s[body] == '\t'))
-        body++;
+      body = (unsigned)skip_hspace((const uint8_t *)s, l->pos, body);
     }
     bool expect = !strncmp(s + body, "@ts-expect-error", 16);
     if (expect || !strncmp(s + body, "@ts-ignore", 10)) {
@@ -270,6 +322,38 @@ static void directive_trivia(Lexer *l, unsigned end) {
   }
 }
 
+static bool is_close_delim(uint8_t c)
+  _ensures(return == (c == 41 || c == 93 || c == 125))
+{
+  return c == ')' || c == ']' || c == '}';
+}
+
+static uint8_t matching_close_delim(uint8_t c)
+  _ensures(c == 40 ==> return == 41)
+  _ensures(c == 91 ==> return == 93)
+  _ensures(c == 123 ==> return == 125)
+  _ensures((c != 40 && c != 91 && c != 123) ==> return == 0)
+{
+  if (c == '(') return ')';
+  if (c == '[') return ']';
+  if (c == '{') return '}';
+  return 0;
+}
+
+static bool is_ascii_ident_start(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$';
+}
+
+static bool is_ascii_ident_cont(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                      (c >= 48 && c <= 57) || c == 95 || c == 36))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
 static Token *tree(Lexer *l, char close, unsigned depth) {
   Module *m = l->m;
   Token *head = NULL, **tail = &head, *prev = NULL, *prev2 = NULL;
@@ -290,7 +374,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
       break;
     unsigned start = l->pos, at = start + 1;
     unsigned char c = s[start];
-    if (strchr(")]}", c)) {
+    if (is_close_delim(c)) {
       if (c != close)
         m->syntax_error = true;
       advance(l, at);
@@ -316,10 +400,10 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
       prev = t;
       continue;
     }
-    if (isalpha(c) || (c == '#' && (isalpha((unsigned char)s[at]) || s[at] == '_' || s[at] == '$')) || c == '_' || c == '$' ||
+    if (is_ascii_ident_start(c) || (c == '#' && is_ascii_ident_start((unsigned char)s[at])) ||
         (c >= 128 && !TmtPulseScan_unicode_line_separator(l->tape.source, l->tape.size, start))) {
       t->kind = WORD;
-      while (at < m->size && (isalnum((unsigned char)s[at]) || s[at] == '_' || s[at] == '$' ||
+      while (at < m->size && (is_ascii_ident_cont((unsigned char)s[at]) ||
              ((unsigned char)s[at] >= 128 && !TmtPulseScan_unicode_line_separator(l->tape.source, l->tape.size, at))))
         at++;
     } else if (isdigit(c)) {
@@ -394,8 +478,9 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     }
     t->text = intern(l, s + start, at - start);
     advance(l, at);
-    if (c == '(' || c == '[' || c == '{')
-      t->child = tree(l, c == '(' ? ')' : c == '[' ? ']' : '}', depth + 1);
+    uint8_t close_delim = matching_close_delim(c);
+    if (close_delim)
+      t->child = tree(l, (char)close_delim, depth + 1);
     prev2 = prev;
     prev = t;
   }
@@ -410,6 +495,12 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
   end->column = l->column;
   end->next = end;
   return head;
+}
+
+static bool is_latin_key_2byte(uint8_t b0, uint8_t b1)
+  _ensures(return == ((b0 == 0xc3 && b1 != 0x97 && b1 != 0xb7) || b0 == 0xc4 || b0 == 0xc5))
+{
+  return (b0 == 0xc3 && b1 != 0x97 && b1 != 0xb7) || b0 == 0xc4 || b0 == 0xc5;
 }
 
 /* The recognizer treats contextual "infer" as a keyword and accepts ASCII
@@ -476,7 +567,7 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
     if (t->kind == WORD && eq(n->text, ":") && (unsigned char)t->text[0] >= 128) {
       /* Latin-1 and Latin Extended-A letters in object keys. */
       const unsigned char *s = (const unsigned char *)t->text;
-      if (strlen(t->text) == 2 && ((s[0] == 0xc3 && s[1] != 0x97 && s[1] != 0xb7) || s[0] == 0xc4 || s[0] == 0xc5)) {
+      if (strlen(t->text) == 2 && is_latin_key_2byte(s[0], s[1])) {
         memset(view + t->start, '_', 2);
         changed = true;
       }

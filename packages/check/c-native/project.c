@@ -27,14 +27,37 @@ static void fatal(const char *msg) {
   exit(2);
 }
 
+static bool alloc_align_size(size_t size, size_t unit, size_t header_size, size_t limit, _out size_t *out)
+  _requires(unit > 0 && header_size <= limit && unit <= limit - header_size)
+  _ensures(return ==> (*out >= size && *out % unit == 0 && *out <= limit - header_size))
+  _ensures(!return ==> *out == 0)
+{
+  if (size > limit - header_size - unit) {
+    *out = 0;
+    return false;
+  }
+  size_t aligned = ((size + unit - 1) / unit) * unit;
+  *out = aligned;
+  return true;
+}
+
+static size_t alloc_chunk_cap(size_t size)
+  _ensures(return >= 16384 && return >= size)
+  _ensures(size > 16384 ==> return == size)
+  _ensures(size <= 16384 ==> return == 16384)
+{
+  return size > 16384 ? size : 16384;
+}
+
 void *alloc_zero(Arena *a, size_t size) {
   size_t unit = sizeof(max_align_t);
-  if (size > SIZE_MAX - unit - sizeof(Chunk))
+  size_t aligned = 0;
+  if (!alloc_align_size(size, unit, sizeof(Chunk), SIZE_MAX, &aligned))
     fatal("allocation overflow");
-  size = (size + unit - 1) / unit * unit;
+  size = aligned;
   Chunk *c = a->head;
   if (!c || size > c->capacity - c->used) {
-    size_t cap = size > 16384 ? size : 16384;
+    size_t cap = alloc_chunk_cap(size);
     c = calloc(1, sizeof(Chunk) + cap);
     if (!c)
       fatal("out of memory");
@@ -76,13 +99,48 @@ static bool directory(const char *path) {
   struct stat st;
   return !stat(path, &st) && S_ISDIR(st.st_mode);
 }
+static bool ends_bytes(_array const uint8_t *s, size_t a, _array const uint8_t *suffix, size_t b)
+  _requires(s._length == a && suffix._length == b)
+  _ensures(return ==> a >= b)
+  _ensures(a < b ==> !return)
+  _ensures(b == 0 ==> return)
+{
+  if (a < b)
+    return false;
+  size_t off = a - b;
+  size_t i = 0;
+  while (i < b)
+    _invariant(i <= b && a >= b && off == a - b && s._length == a && suffix._length == b)
+    _decreases(b - i)
+  {
+    if (s[off + i] != suffix[i])
+      return false;
+    i++;
+  }
+  return true;
+}
 static bool ends(const char *s, const char *suffix) {
-  size_t a = strlen(s), b = strlen(suffix);
-  return a >= b && eq(s + a - b, suffix);
+  return ends_bytes((const uint8_t *)s, strlen(s), (const uint8_t *)suffix, strlen(suffix));
+}
+static size_t path_parent_len(_array const uint8_t *path, size_t n)
+  _requires(path._length == n)
+  _ensures(return < n || return == 0)
+  _ensures(return > 0 ==> path[return] == 47)
+{
+  size_t i = n;
+  while (i > 0)
+    _invariant(i <= n && path._length == n)
+    _decreases(i)
+  {
+    i--;
+    if (path[i] == '/')
+      return i;
+  }
+  return 0;
 }
 static char *parent(Arena *a, const char *path) {
-  const char *slash = strrchr(path, '/');
-  return !slash || slash == path ? "/" : format(a, "%.*s", (int)(slash - path), path);
+  size_t slash = path_parent_len((const uint8_t *)path, strlen(path));
+  return slash == 0 ? "/" : format(a, "%.*s", (int)slash, path);
 }
 static char *join(Arena *a, const char *dir, const char *file) {
   if (*file == '/')
@@ -90,6 +148,15 @@ static char *join(Arena *a, const char *dir, const char *file) {
   while (!strncmp(file, "./", 2))
     file += 2;
   return format(a, "%s%s%s", dir, eq(dir, "/") ? "" : "/", file);
+}
+
+static bool has_utf8_bom(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(n < 3 ==> !return)
+  _ensures(return ==> (n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF))
+  _ensures((n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) ==> return)
+{
+  return n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF;
 }
 
 static char *read_all(Arena *a, const char *path, size_t *length) {
@@ -105,7 +172,7 @@ static char *read_all(Arena *a, const char *path, size_t *length) {
   fclose(f);
   if (!ok || memchr(s, 0, n))
     return NULL;
-  if (n >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
+  if (has_utf8_bom((const uint8_t *)s, n)) {
     memmove(s, s + 3, n - 2);
     n -= 3;
   }
@@ -292,6 +359,37 @@ static const char *locate(Arena *a, const char *dir, const char *spec, bool conf
     dir = parent(a, dir);
   }
 }
+static bool is_jsx_ident_start(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static bool is_jsx_ident_cont(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                      (c >= 48 && c <= 57) || c == 95 || c == 36))
+{
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+static uint8_t ascii_tolower(uint8_t c)
+  _ensures((c >= 65 && c <= 90) ==> return == c + 32)
+  _ensures(!(c >= 65 && c <= 90) ==> return == c)
+  _ensures(return < 65 || return > 90)
+{
+  return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+static bool is_es202x_range(_array const uint8_t *s, size_t n, uint8_t lo, uint8_t hi)
+  _requires(s._length == n && lo <= hi)
+  _ensures(n != 6 ==> !return)
+  _ensures(return ==> (n == 6 && s[5] >= lo && s[5] <= hi))
+{
+  if (n != 6)
+    return false;
+  if (ascii_tolower(s[0]) != 'e' || ascii_tolower(s[1]) != 's' ||
+      s[2] != '2' || s[3] != '0' || s[4] != '2')
+    return false;
+  return s[5] >= lo && s[5] <= hi;
+}
 static bool supported_option(Json *j) {
   const char *targets[] = {"es2015", "es6",    "es2016", "es2017", "es2018", "es2019", "es2020",
                            "es2021", "es2022", "es2023", "es2024", "es2025", "esnext", NULL};
@@ -313,10 +411,10 @@ static bool supported_option(Json *j) {
   if (eq(j->key, "jsx"))
     return j->kind == '"' && !strcasecmp(j->value, "react");
   if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory")) {
-    if (j->kind != '"' || !isalpha((unsigned char)j->value[0]))
+    if (j->kind != '"' || !is_jsx_ident_start((unsigned char)j->value[0]))
       return false;
     for (const char *s = j->value + 1; *s; s++)
-      if (!isalnum((unsigned char)*s) && *s != '_' && *s != '$')
+      if (!is_jsx_ident_cont((unsigned char)*s))
         return false;
     return true;
   }
@@ -338,12 +436,12 @@ static bool supported_option(Json *j) {
 }
 static bool segmenter_lib(const char *name) {
   return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2022.intl") ||
-         (!strncasecmp(name, "es202", 5) && strlen(name) == 6 && name[5] >= '2' && name[5] <= '5');
+         is_es202x_range((const uint8_t *)name, strlen(name), '2', '5');
 }
 
 static bool async_iteration_lib(const char *name) {
   return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2018") || !strcasecmp(name, "es2019") ||
-         (!strncasecmp(name, "es202", 5) && strlen(name) == 6 && name[5] >= '0' && name[5] <= '5');
+         is_es202x_range((const uint8_t *)name, strlen(name), '0', '5');
 }
 
 static bool config(Project *p, Config *c, const char *path, int depth) {
@@ -468,10 +566,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
         p->iterator_helpers = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.object") ||
-          (!strncasecmp(j->value, "es202", 5) && strlen(j->value) == 6 && j->value[5] >= '2' && j->value[5] <= '5')))
+          is_es202x_range((const uint8_t *)j->value, strlen(j->value), '2', '5')))
         p->object_has_own = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.error") ||
-          (!strncasecmp(j->value, "es202", 5) && strlen(j->value) == 6 && j->value[5] >= '2' && j->value[5] <= '5')))
+          is_es202x_range((const uint8_t *)j->value, strlen(j->value), '2', '5')))
         p->error_cause = true;
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
@@ -524,11 +622,23 @@ static bool matches(Json *list, const char *path) {
       return true;
   return false;
 }
-static Module **path_slot(Project *p, const char *real) {
+static uint32_t path_hash_bucket(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return < 512u)
+{
   uint32_t hash = 2166136261u;
-  for (const unsigned char *s = (const unsigned char *)real; *s; s++)
-    hash = (hash ^ *s) * 16777619u;
-  return &p->by_path[hash % 512];
+  size_t i = 0;
+  while (i < n)
+    _invariant(i <= n && s._length == n)
+    _decreases(n - i)
+  {
+    hash = (hash ^ (uint32_t)s[i]) * 16777619u;
+    i++;
+  }
+  return hash % 512u;
+}
+static Module **path_slot(Project *p, const char *real) {
+  return &p->by_path[path_hash_bucket((const uint8_t *)real, strlen(real))];
 }
 
 /* Resolve a relative augmentation against the frozen project graph. */
@@ -872,11 +982,21 @@ static void *worker(void *data) {
   }
   return NULL;
 }
+static size_t worker_thread_count(size_t file_count, int64_t cpus)
+  _requires(file_count > 0)
+  _ensures(return >= 1 && return <= 8 && return <= file_count)
+  _ensures(file_count <= 8 ==> return == 1)
+  _ensures(cpus < 1 ==> return == 1)
+{
+  int64_t eff = file_count <= 8 ? 1 : cpus;
+  size_t n = eff < 1 ? 1 : eff > 8 ? 8 : (size_t)eff;
+  if (n > file_count)
+    n = file_count;
+  return n;
+}
 void run_phase(Project *p, Phase phase) {
   long cpus = p->count <= 8 ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
-  size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
-  if (n > p->count)
-    n = p->count;
+  size_t n = p->count == 0 ? 0 : worker_thread_count(p->count, (int64_t)cpus);
   Pool pool = {.project = p, .phase = phase};
   atomic_init(&pool.next, 0);
   pthread_t threads[8];
