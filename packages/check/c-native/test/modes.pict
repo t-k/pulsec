@@ -1,0 +1,3 @@
+mode: legacy, v2, env, shadow
+input: clean, error, unsupported
+cache: off, cold, warm

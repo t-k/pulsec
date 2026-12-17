@@ -1,7 +1,9 @@
 #include "check.h"
 #include "utf8.h"
-#include "../../../native/compiler/generated/Custard.h"
+#include "compiler/generated/Custard.h"
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 typedef struct Name Name;
 struct Name {
@@ -449,7 +451,6 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
       if (top && eq(t->text, "export") && eq(n->text, "namespace") && n->next->kind == WORD &&
           eq(n->next->next->text, "{"))
         memset(view + t->start, ' ', 6);
-      continue;
     }
     if (top && eq(t->text, "class") && n->kind == WORD) {
       Token *body = type_delimiter(n->next, NULL, "{");
@@ -466,7 +467,7 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
         }
       }
     }
-    if (top && eq(t->text, "export") && eq(n->text, "namespace"))
+    if (lint && top && eq(t->text, "export") && eq(n->text, "namespace"))
       memset(view + t->start, ' ', 6);
     if (eq(t->text, "type") && eq(n->text, "infer") && eq(n->next->text, "<")) {
       view[n->start] = 'I';
@@ -481,7 +482,7 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
       }
     }
     if (t->child)
-      changed |= syntax_view(t->child, view, false, tape, true);
+      changed |= syntax_view(t->child, view, false, tape, lint);
   }
   return changed;
 }
@@ -501,7 +502,8 @@ static void index_exports(Module *m, bool lint) {
   for (Token *t = m->tokens; t->kind != END; t = t->next) {
     if (eq(t->text, "import"))
       imports = index_token(m, imports, t);
-    if (eq(t->text, "interface") || eq(t->text, "type") || eq(t->text, "class"))
+    if (eq(t->text, "interface") || eq(t->text, "type") || eq(t->text, "class") ||
+        (!lint && (eq(t->text, "enum") || eq(t->text, "namespace") || eq(t->text, "function"))))
       index_token(m, &m->types[type_bucket(t->next->text)], t);
     if (!eq(t->text, "export"))
       continue;
@@ -527,6 +529,8 @@ static void index_exports(Module *m, bool lint) {
       if (eq(n->text, "declare"))
         n = n->next;
       if (eq(n->text, "async") || eq(n->text, "abstract"))
+        n = n->next;
+      if (!lint && eq(n->text, "const") && eq(n->next->text, "enum"))
         n = n->next;
       entry->name = !lint && eq(n->text, "default") ? "default" : n->next->text;
       entry->next = m->exports;
@@ -600,7 +604,7 @@ static TmtPulseMemory_tape ambient_tape(Lexer *l, Token *head) {
   return tape;
 }
 
-void parse(Module *m, bool lint) {
+static void scan_module(Module *m, bool lint, bool trivia_only) {
   Arena scratch = {0};
   Lexer l = {.m = m, .scratch = &scratch,
              .line = 1,
@@ -616,7 +620,7 @@ void parse(Module *m, bool lint) {
     l.directives = !lint && (strstr(m->source, "@ts-ignore") || strstr(m->source, "@ts-expect-error"));
     l.pos = TmtPulseParser_source_start(l.tape);
     m->tokens = tree(&l, 0, 0);
-    if (!m->syntax_error) {
+    if (!m->syntax_error && !trivia_only) {
       index_exports(m, lint);
       if (l.view)
         l.tape.source = (uint8_t *)l.view;
@@ -634,12 +638,29 @@ void parse(Module *m, bool lint) {
           state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
         }
       }
-      if (state.status != 0)
+      if (state.status != 0) {
+        static int trace_parse = -1;
+        if (trace_parse < 0)
+          trace_parse = getenv("PULSEC_C_TRACE_DECLINE") != NULL;
+        if (!m->unsupported && trace_parse)
+          fprintf(stderr, "PARSE_UNSUP %s <- custard:status=%u\n", m->path, (unsigned)state.status);
         m->unsupported = true;
+      }
     }
   }
   release(&scratch);
 }
+
+void parse(Module *m, bool lint) {
+  scan_module(m, lint, false);
+}
+
+#ifndef PULSEC_LINT_ONLY
+/* The caller already parsed the complete source with the v2 parser. */
+void scan_directives(Module *m) {
+  scan_module(m, false, true);
+}
+#endif
 
 static bool token_is(Token *t, const char *text) {
   return t && eq(t->text, text);
@@ -661,6 +682,7 @@ Token *type_delimiter(Token *t, Token *end, const char *delimiter) {
 Token *statement_end(Token *t, Token *end) {
   if ((token_is(t, "return") || token_is(t, "break") || token_is(t, "continue")) && t->next->line > t->line)
     return t->next;
+  Token *previous = NULL;
   while (t && t != end && t->kind != END && !token_is(t, ";")) {
     Token *next = t->next;
     unsigned line = t->line;
@@ -670,6 +692,10 @@ Token *statement_end(Token *t, Token *end) {
         tail = tail->next;
       line = tail->line;
     }
+    if (next->line > line && previous && token_is(previous, "as") && token_is(t, "const") &&
+        (token_is(next, "type") || token_is(next, "interface") || token_is(next, "const")) && next->next->kind == WORD)
+      return next;
+    previous = t;
     if (next->line > line && (token_is(next, "export") || token_is(next, "declare") || token_is(next, "import") ||
                               (token_is(t, "!") && (token_is(next, "let") || token_is(next, "const"))) ||
                               (token_is(t, "void") && (token_is(next, "type") || token_is(next, "const") ||

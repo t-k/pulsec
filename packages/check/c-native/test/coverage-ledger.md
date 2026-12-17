@@ -657,3 +657,13 @@ DOMの継承比較で等号を除く変異が生存したため、基底型同�
 
 ### 2026-12-15の検証結果
 PICTの9行で20組と必須3行を確認した。DOMの比較を対象にしたtmtcの変異検出は2/3から3/3になった。core-testは成功し、releaseとASan+UBSanで各760件が通った。15件のfixtureで両ビルドの結果が一致した。lintは1,828/0。checkは743/1,166で、変更前からes-toolkitのValueOf.tsが1件増えた。通常時とエラー注入時に終了コードまで一致したcheckは3件のまま。非公開フィールドのTS2345とTS2341は単独の例で参照実装とJSONおよび終了コードが一致した。
+
+## S1 AST
+### 対象ファイル
+build.mjs, main.c, v2/{ast.h,kinds.h,unicode.h,lexer.c,parser.c,v2.c,v2.h}, test/{core.c,run.mjs,ast-oracle.mjs}
+
+Existing CLI tests cover poison and lint isolation. Add preorder, parent, byte span and kind checks for TS, TSX and ambient declarations. Cross lexical modes with nested generics, failed speculation, line breaks, Unicode and division. Compare real projects with the Go dump and exercise large library inputs under sanitizers.
+### PICT
+Skipped by S1 request.
+### TLA+
+AstRollback models speculative allocation, context changes and restoration.

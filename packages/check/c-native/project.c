@@ -1,5 +1,8 @@
 #include "check.h"
 #include "analyzer.h"
+#ifndef PULSEC_LINT_ONLY
+#include "v2/ast.h"
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <fnmatch.h>
@@ -238,9 +241,9 @@ static char *value(Json *obj, const char *key) {
 }
 
 typedef struct {
-  Json *files, *include, *exclude, *paths;
+  Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
-  bool classic_jsx, factory, fragment;
+  bool classic_jsx, factory, fragment, explicit_lib;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
   bool relative = spec[0] == '.' || spec[0] == '/';
@@ -326,13 +329,23 @@ static bool supported_option(Json *j) {
   const char *bools[] = {
       "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
-      "strict", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
-      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
+      "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
+      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
   return false;
 }
+static bool segmenter_lib(const char *name) {
+  return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2022.intl") ||
+         (!strncasecmp(name, "es202", 5) && strlen(name) == 6 && name[5] >= '2' && name[5] <= '5');
+}
+
+static bool async_iteration_lib(const char *name) {
+  return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2018") || !strcasecmp(name, "es2019") ||
+         (!strncasecmp(name, "es202", 5) && strlen(name) == 6 && name[5] >= '0' && name[5] <= '5');
+}
+
 static bool config(Project *p, Config *c, const char *path, int depth) {
   Arena *a = &p->arena;
   if (depth > 24)
@@ -378,6 +391,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (skip)
     p->skip_lib_check = skip->kind == 't';
   c->classic_jsx |= get(opts, "jsx") != NULL;
+  if (value(opts, "jsxFactory"))
+    p->jsx_factory = value(opts, "jsxFactory");
+  if (value(opts, "jsxFragmentFactory"))
+    p->jsx_fragment = value(opts, "jsxFragmentFactory");
   c->factory |= get(opts, "jsxFactory") != NULL;
   c->fragment |= get(opts, "jsxFragmentFactory") != NULL;
   Json *catch_type = get(opts, "useUnknownInCatchVariables");
@@ -397,6 +414,12 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       p->reject_labels = get(opts, "allowUnusedLabels")->kind == 'f';
     if (get(opts, "allowUnreachableCode"))
       p->reject_unreachable = get(opts, "allowUnreachableCode")->kind == 'f';
+    if (get(opts, "strict"))
+      p->strict = get(opts, "strict")->kind == 't';
+    if (get(opts, "strictPropertyInitialization")) {
+      p->property_init_set = true;
+      p->property_init = get(opts, "strictPropertyInitialization")->kind == 't';
+    }
     if (get(opts, "erasableSyntaxOnly"))
       p->erasable = get(opts, "erasableSyntaxOnly")->kind == 't';
     if (value(opts, "module"))
@@ -412,6 +435,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
         *flags[i] = option->kind == 't';
     }
   }
+  if (get(opts, "types"))
+    c->types = get(opts, "types");
   Json *locals = get(opts, "noUnusedLocals"), *params = get(opts, "noUnusedParameters");
   if (locals)
     p->unused_locals = locals->kind == 't';
@@ -422,16 +447,36 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->no_dom = true;
     p->disposable = false;
     p->iterator_helpers = false;
+    p->async_iteration = false;
+    p->segmenter = false;
+    c->explicit_lib = true;
+    size_t count = 0;
+    for (Json *j = lib->child; j; j = j->next)
+      count++;
+    p->libs = alloc_zero(&p->arena, (count + 1) * sizeof *p->libs);
+    p->lib_count = 0;
+    for (Json *j = lib->child; j; j = j->next)
+      if (j->kind == '"')
+        p->libs[p->lib_count++] = j->value;
+    p->error_cause = false;
     p->object_has_own = false;
     for (Json *j = lib->child; j; j = j->next) {
+      if (j->kind == '"' && segmenter_lib(j->value))
+        p->segmenter = true;
+      if (j->kind == '"' && (async_iteration_lib(j->value) || !strcasecmp(j->value, "es2018.asynciterable")))
+        p->async_iteration = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
         p->iterator_helpers = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.object") ||
           (!strncasecmp(j->value, "es202", 5) && strlen(j->value) == 6 && j->value[5] >= '2' && j->value[5] <= '5')))
         p->object_has_own = true;
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.error") ||
+          (!strncasecmp(j->value, "es202", 5) && strlen(j->value) == 6 && j->value[5] >= '2' && j->value[5] <= '5')))
+        p->error_cause = true;
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
-      if (j->kind == '"' && !strcasecmp(j->value, "esnext.disposable"))
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext.disposable") ||
+            (!p->lint && !strcasecmp(j->value, "esnext"))))
         p->disposable = true;
     }
   }
@@ -443,7 +488,7 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   }
   for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
     if (!p->lint &&
-        (!supported_option(j) || (eq(j->key, "types") && j->child) || (eq(j->key, "strict") && j->kind != 't')))
+        (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't')))
       p->unsupported_config = true;
     if (eq(j->key, "allowJs") && j->kind == 't')
       p->unsupported_config = true;
@@ -634,15 +679,108 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
       return m;
   return NULL;
 }
+#ifndef PULSEC_LINT_ONLY
+static bool declaration_atom(const V2Ast *ast, const char *src, uint32_t id, const char *value) {
+  V2Atom atom = ast->atoms[id];
+  return atom.length == strlen(value) && !memcmp(src + atom.start, value, atom.length);
+}
+
+/* Validate the ambient class and its re-export once, outside the project roots.
+   Only the two supported overloads are modeled by the v2 expression checker. */
+static bool async_storage_declaration(const char *src, const V2Ast *ast) {
+  bool storage = false, reexport = false;
+  for (uint32_t i = 0; i < ast->nodes_len; i++) {
+    V2AstNode module = ast->nodes[i];
+    if (module.parent != ast->root || module.kind != KModuleDeclaration || module.child_count != 3)
+      continue;
+    const uint32_t *parts = ast->children + module.first_child;
+    V2AstNode block = ast->nodes[parts[2]];
+    if (ast->nodes[parts[0]].kind != KDeclareKeyword || block.kind != KModuleBlock)
+      continue;
+    bool alias = declaration_atom(ast, src, parts[1], "\"node:async_hooks\"");
+    if (!alias && !declaration_atom(ast, src, parts[1], "\"async_hooks\""))
+      continue;
+    for (uint32_t j = 0; j < block.child_count; j++) {
+      V2AstNode decl = ast->nodes[ast->children[block.first_child + j]];
+      if (!decl.child_count)
+        continue;
+      const uint32_t *items = ast->children + decl.first_child;
+      if (alias) {
+        if (decl.kind == KExportDeclaration && decl.child_count == 1 && declaration_atom(ast, src, items[0], "\"async_hooks\""))
+          reexport = true;
+        continue;
+      }
+      if (decl.kind != KClassDeclaration || decl.child_count < 4 || !declaration_atom(ast, src, items[0], "AsyncLocalStorage") ||
+          ast->nodes[items[1]].kind != KTypeParameter || !declaration_atom(ast, src, items[1], "T"))
+        continue;
+      bool get = false, run = false;
+      for (uint32_t k = 2; k < decl.child_count; k++) {
+        V2AstNode method = ast->nodes[items[k]];
+        if (method.kind != KMethodDeclaration || !method.child_count)
+          continue;
+        const uint32_t *args = ast->children + method.first_child;
+        if (method.child_count == 2 && declaration_atom(ast, src, args[0], "getStore") &&
+            declaration_atom(ast, src, args[1], "T | undefined"))
+          get = true;
+        if (method.child_count == 5 && declaration_atom(ast, src, args[0], "run") &&
+            declaration_atom(ast, src, args[1], "R") && declaration_atom(ast, src, args[2], "store: T") &&
+            declaration_atom(ast, src, args[3], "callback: () => R") && declaration_atom(ast, src, args[4], "R"))
+          run = true;
+      }
+      storage |= get && run;
+    }
+  }
+  return storage && reexport;
+}
+
+static bool node_declarations(Arena *a, const char *dir) {
+  const char *entry = locate(a, dir, "@types/node", false);
+  const char *index = entry ? read_all(a, entry, NULL) : NULL;
+  if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
+    return false;
+  dir = parent(a, entry);
+  if (strstr(index, "/// <reference path=\"web-globals/fetch.d.ts\"") && !locate(a, dir, "undici-types", false))
+    return false;
+  size_t size;
+  const char *src = read_all(a, join(a, dir, "async_hooks.d.ts"), &size);
+  V2Ast ast = {0};
+  bool ok = src && v2_parse(&ast, src, size, false, true) && !ast.diag_len && async_storage_declaration(src, &ast);
+  v2_free_ast(&ast);
+  return ok;
+}
+#endif
+
 static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   Arena *a = &p->arena;
   const char *dir = parent(a, m->path);
+#ifndef PULSEC_LINT_ONLY
+  if (p->node_types && eq(edge->spec, "node:async_hooks"))
+    return;
+#endif
   Json *mapping = get(config->paths, edge->spec);
+  const char *capture = NULL;
+  if (!mapping && config->paths && config->paths->kind == '{' && edge->spec[0] != '.' && edge->spec[0] != '/') {
+    size_t length = strlen(edge->spec), best = 0;
+    for (Json *pattern = config->paths->child; pattern; pattern = pattern->next) {
+      const char *star = strchr(pattern->key, '*');
+      if (!star || strchr(star + 1, '*'))
+        continue;
+      size_t prefix = star - pattern->key, suffix = strlen(star + 1);
+      if ((mapping && prefix <= best) || length < prefix + suffix ||
+          strncmp(pattern->key, edge->spec, prefix) || !ends(edge->spec, star + 1))
+        continue;
+      mapping = pattern;
+      best = prefix;
+      capture = format(a, "%.*s", (int)(length - prefix - suffix), edge->spec + prefix);
+    }
+  }
   const char *target = NULL;
   for (Json *j = mapping ? mapping->child : NULL; j && !target && !edge->target; j = j->next) {
     if (j->kind != '"')
       continue;
-    const char *spec = join(a, config->base, j->value);
+    const char *star = capture ? strchr(j->value, '*') : NULL;
+    const char *mapped = star ? format(a, "%.*s%s%s", (int)(star - j->value), j->value, capture, star + 1) : j->value;
+    const char *spec = join(a, config->base, mapped);
     edge->target = first_candidate(p, config->base, spec);
     if (!edge->target)
       target = locate(a, config->base, spec, false);
@@ -694,6 +832,10 @@ static void discover(const Project *p, Module *m) {
        the debugger rule never needs dependency types. */
     if (p->lint && !p->floating)
       continue;
+    /* A computed import has no static dependency. Its expression is checked by v2. */
+    if (p->check_v2 && kind == TMT_AN_REC_DYNAMIC_IMPORT && (r[0] >> 8 & TMT_AN_FLAG_DYNAMIC) &&
+        r[3] == TMT_AN_NONE && r[4] == TMT_AN_NONE)
+      continue;
     if (r[3] >= r[4] || r[4] > m->size) {
       m->unresolved = true;
       continue;
@@ -716,7 +858,6 @@ typedef struct {
 static void *worker(void *data) {
   Pool *pool = data;
   Project *p = pool->project;
-  Arena scratch = {0};
   for (;;) {
     size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
     if (i >= p->count)
@@ -727,13 +868,12 @@ static void *worker(void *data) {
     else if (pool->phase == PARSE)
       parse(m, p->lint);
     else if (!p->lint || m->root)
-      check_module(p, m, &scratch);
-    release(&scratch);
+      legacy_check_module(p, m);
   }
   return NULL;
 }
 void run_phase(Project *p, Phase phase) {
-  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  long cpus = p->count <= 8 ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
   size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
   if (n > p->count)
     n = p->count;
@@ -771,6 +911,25 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  p->explicit_types = c.types != NULL;
+  if (!p->lint && c.types && c.types->child) {
+#ifndef PULSEC_LINT_ONLY
+    Json *item = c.types->child;
+    if (p->check_v2 && p->skip_lib_check && !item->next && item->kind == '"' && eq(item->value, "node")) {
+      p->node_types = node_declarations(a, parent(a, real));
+    }
+#endif
+    if (!p->node_types)
+      p->unsupported_config = true;
+  }
+  p->target = c.target;
+  if (!c.explicit_lib && c.target)
+    p->error_cause = !strcasecmp(c.target, "esnext") ||
+                     (!strncasecmp(c.target, "es202", 5) && c.target[5] >= '2' && c.target[5] <= '5');
+  if (!c.explicit_lib && c.target) {
+    p->async_iteration = async_iteration_lib(c.target);
+    p->segmenter = segmenter_lib(c.target);
+  }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
   if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))

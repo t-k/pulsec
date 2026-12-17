@@ -18,18 +18,16 @@ The default rules are `no-debugger` and `no-floating-promises`. The latter inspe
 
 ## Native project lint
 
-For the two built-in rules, build the optional standalone project runner with Go 1.26 or newer.
+For the two built-in rules, build the standalone pure C11 project runner with a C11 compiler (no Go required).
 
 ```sh
 npm run build:native --workspace @pulsec/check
-packages/check/build/pulsec-native lint -p tsconfig.json --json
-packages/check/build/pulsec-native lint -p . --rule no-debugger
-packages/check/build/pulsec-native lint -p . --rule no-floating-promises --cache-dir ../pulsec-cache
+packages/check/build/pulsec-check-c lint -p tsconfig.json --json
+packages/check/build/pulsec-check-c lint -p . --rule no-debugger
+packages/check/build/pulsec-check-c lint -p . --rule no-floating-promises --cache-dir ../pulsec-cache
 ```
 
-With `--cache-dir`, native typed lint retains findings for unaffected root files across edits. It rebuilds the dependency graph before reusing findings and revisits transitive importers even when their own source is unchanged. Set `PULSEC_NATIVE_STATS=1` to see the number of roots reused (`Reused`) and the number acquiring a type checker (`TypedLint`). An exact snapshot hit skips analysis and emits no counters.
-
-The native runner reports findings in tsconfig root-file order. When every input passes the independent closed-module checker, its grammar excludes debugger and standalone expression statements, so the two built-in rules can return immediately. Use `--reference` to force the regular visitors. For mixed projects, the floating-promise visitor only acquires a checker when a rule actually requests a type. For example, explicit void discards and assignments can be classified syntactically. Set `PULSEC_NATIVE_STATS=1` to inspect the file count in `TypedLint`. Selecting only `no-debugger` skips type checking. The typed rule uses the pinned TypeScript Go checker, which may differ from your installed TypeScript. Use the Node.js CLI for custom rules, configuration modules, fixes, watch mode and editor integrations.
+With `--cache-dir`, native typed lint caches exact project snapshots across runs. Set `PULSEC_NATIVE_STATS=1` to inspect file counts (`Reused`, `Independent`, `Unsupported`, `Diagnostics`). Unsupported files decline safely with exit code 2. Use the Node.js CLI for custom rules, configuration modules, fixes, watch mode and editor integrations.
 
 ## Custom rules
 

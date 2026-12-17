@@ -1,0 +1,4 @@
+pattern	target	capture
+prefix	first	single
+exact	first	single
+suffix	fallback	nested

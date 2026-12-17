@@ -3,7 +3,272 @@
 #include <assert.h>
 #include <stdio.h>
 
+#include "../v2/diag.h"
+#include "../v2/types.h"
+#include <stdlib.h>
+
+static void diagnostic_bytes(void) {
+  V2DiagChild leaf = {.message = "leaf"};
+  V2DiagChild children[] = {{"first", &leaf, 1}, {"second", NULL, 0}};
+  V2DiagRelated note = {.category = V2_CAT_MESSAGE, .message = "note"};
+  V2DiagRelated related[] = {
+      {.category = V2_CAT_WARNING, .message = "warn", .related = &note, .related_count = 1},
+      {.category = V2_CAT_SUGGESTION, .message = "fix", .rule = "hint"}};
+  V2Diag d = {.file_name = "a.ts", .line = 1, .column = 10, .code = 2322, .category = V2_CAT_ERROR,
+              .message = "a < b & \"c\"", .children = children, .child_count = 2, .related = related, .related_count = 2};
+  char *buf = NULL;
+  size_t size = 0;
+  FILE *out = open_memstream(&buf, &size);
+  assert(out);
+  v2_emit_diag_json(out, &d);
+  assert(fclose(out) == 0);
+  assert(eq(buf, "{\"fileName\":\"a.ts\",\"line\":1,\"column\":10,\"code\":2322,\"category\":\"error\","
+                 "\"message\":\"a \\u003c b \\u0026 \\\"c\\\"\\n  first\\n    leaf\\n  second\","
+                 "\"related\":[{\"category\":\"warning\",\"message\":\"warn\",\"related\":[{\"category\":\"message\","
+                 "\"message\":\"note\"}]},{\"ruleId\":\"hint\",\"category\":\"suggestion\",\"message\":\"fix\"}]}"));
+  free(buf);
+  out = open_memstream(&buf, &size);
+  assert(out);
+  v2_emit_diag_text(out, &d);
+  assert(fclose(out) == 0);
+  assert(eq(buf, "a.ts:1:10 TS2322  a < b & \"c\"\n  first\n    leaf\n  second\n"));
+  free(buf);
+}
+
+static void ast_invariants(void) {
+  const char source[] = "a < b > c; (a + b); const x = f<A<B>>(v);";
+  V2Ast tree;
+  assert(v2_parse(&tree, source, sizeof(source) - 1, false, false));
+  assert(tree.nodes_len == tree.children_len + 1);
+  assert(tree.root == tree.nodes_len - 1);
+  assert(tree.nodes[tree.root].parent == UINT32_MAX);
+  uint32_t edges = 0;
+  for (uint32_t i = 0; i < tree.nodes_len; i++) {
+    V2AstNode node = tree.nodes[i];
+    assert(node.first_child == edges);
+    assert(node.kind != KParameter);
+    assert(node.pos <= node.end && node.end < sizeof(source));
+    assert(tree.atoms[i].start + tree.atoms[i].length <= node.end);
+    for (uint32_t j = 0; j < node.child_count; j++) {
+      uint32_t child = tree.children[edges++];
+      assert(child < i && tree.nodes[child].parent == i);
+    }
+  }
+  assert(edges == tree.children_len);
+  v2_free_ast(&tree);
+  assert(v2_utf16("aπ😀", 7) == 4);
+}
+
+typedef struct {
+  const V2Snapshot *image;
+  uint32_t file, count;
+} TextComparison;
+
+static bool match_declaration(void *data, V2Binding binding) {
+  TextComparison *ctx = data;
+  const V2Snapshot *s = ctx->image;
+  char *name = strndup(binding.name, binding.length);
+  assert(name);
+  const V2Symbol *symbol = v2_lookup(s, name);
+  free(name);
+  assert(symbol);
+  for (uint32_t j = symbol->first_decl; j != V2_NONE; j = s->decls[j].next) {
+    V2Declaration d = s->decls[j];
+    if (d.file == ctx->file && d.node == s->files[d.file].first + binding.node &&
+        d.flags == binding.flags && d.spaces == binding.spaces) {
+      ctx->count++;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void check_lib_diagnostic(const V2Snapshot *s) {
+  Module module = {.path = "library.ts", .source = "const n: string = 'text'.length;"};
+  Module *files[] = {&module};
+  Project project = {.strict = true, .files = files, .count = 1};
+  assert(v2_activate(s, "es2022", project.active_libs));
+  TypeGraph g;
+  v2_types_init(&g, &project.arena);
+  V2Ast tree;
+  V2Exports exports = {0};
+  module.size = strlen(module.source);
+  assert(v2_parse(&tree, module.source, module.size, false, false));
+  assert(v2_check_module(&project, 0, &exports, &g, &tree, s) != TYPE_POISON);
+  Report *r = module.reports;
+  assert(r && !r->next && r->code == 2322 && r->at->line == 1 && r->at->column == 7);
+  assert(eq(r->message, "Type 'number' is not assignable to type 'string'."));
+  v2_free_ast(&tree);
+  release(&project.arena);
+}
+
+static void compare_text(const V2Snapshot *s) {
+  TextComparison ctx = {.image = s};
+  V2Snapshot parsed = *s;
+  uint32_t count = s->header->section[NODES].count;
+  V2AstNode *nodes = calloc(count, sizeof *nodes);
+  V2Atom *atoms = calloc(count, sizeof *atoms);
+  uint16_t *flags = calloc(count, sizeof *flags);
+  uint32_t *children = calloc(count, sizeof *children);
+  assert(nodes && atoms && flags && children);
+  parsed.nodes = nodes;
+  parsed.atoms = atoms;
+  parsed.high_flags = flags;
+  parsed.children = children;
+  for (; ctx.file < s->header->section[FILES].count; ctx.file++) {
+    V2File f = s->files[ctx.file];
+    const char *source = s->strings + f.source;
+    V2Ast a;
+    assert(v2_parse(&a, source, strlen(source), false, true));
+    assert(a.nodes_len == f.count && v2_bind(&a, source, match_declaration, &ctx));
+    for (uint32_t j = 0; j < f.count; j++) {
+      V2AstNode n = a.nodes[j];
+      if (n.parent != V2_NONE)
+        n.parent += f.first;
+      n.first_child += f.first - ctx.file;
+      nodes[f.first + j] = n;
+      atoms[f.first + j] = a.atoms[j];
+      flags[f.first + j] = a.high_flags[j];
+      assert(!memcmp(&n, s->nodes + f.first + j, sizeof n));
+      assert(!memcmp(a.atoms + j, s->atoms + f.first + j, sizeof *a.atoms));
+      assert(a.high_flags[j] == s->high_flags[f.first + j]);
+    }
+    for (uint32_t j = 0; j < a.children_len; j++) {
+      children[f.first - ctx.file + j] = a.children[j] + f.first;
+      assert(a.children[j] + f.first == s->children[f.first - ctx.file + j]);
+    }
+    v2_free_ast(&a);
+  }
+  assert(ctx.count == s->header->section[DECLARATIONS].count);
+  check_lib_diagnostic(&parsed);
+  check_lib_diagnostic(s);
+  free(nodes);
+  free(atoms);
+  free(flags);
+  free(children);
+}
+
+static void snapshot_invariants(void) {
+  V2Snapshot s, rejected;
+  assert(v2_embedded(&s));
+  compare_text(&s);
+  uint64_t active[2] = {0};
+  assert(v2_activate(&s, "ES2022", active));
+  assert(v2_spaces(&s, v2_lookup(&s, "Array"), active) == (SYM_TYPE | SYM_VALUE));
+  assert(!v2_spaces(&s, v2_lookup(&s, "document"), active));
+  assert(v2_activate(&s, "DOM", active));
+  assert(v2_spaces(&s, v2_lookup(&s, "document"), active) == SYM_VALUE);
+  size_t size = s.header->size;
+  assert(!v2_snapshot_validate(&rejected, s.header, size - 1));
+  V2Header *copy = malloc(size);
+  assert(copy);
+  memcpy(copy, s.header, size);
+  ((unsigned char *)copy)[size - 1] ^= 1;
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  uint32_t *children = (void *)((char *)copy + copy->section[CHILDREN].offset);
+  children[0] = UINT32_MAX;
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  copy->section[FILES].offset += 1;
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  memcpy(copy, s.header, size);
+  ((char *)copy)[copy->section[STRINGS].offset + copy->section[STRINGS].count - 1] = 'x';
+  copy->checksum = v2_checksum(copy, size);
+  assert(!v2_snapshot_validate(&rejected, copy, size));
+  free(copy);
+}
+
+static void recursive_relation(TypeId leaf, bool cycle_first, bool nested) {
+  Arena arena = {0};
+  TypeGraph g;
+  v2_types_init(&g, &arena);
+  TypeId root[2], inner[2];
+  Property link[2], value[2], back[2];
+  for (unsigned i = 0; i < 2; i++) {
+    root[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = cycle_first ? link+i : value+i});
+    back[i] = (Property){"back", root[i]};
+    inner[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = back+i});
+    link[i] = (Property){"next", inner[i], cycle_first ? value+i : NULL};
+    value[i] = (Property){"value", i ? leaf : TYPE_NUMBER, cycle_first ? NULL : link+i};
+  }
+  Relation expected = leaf == TYPE_POISON ? REL_MAYBE : leaf == TYPE_NUMBER ? REL_TRUE : REL_FALSE;
+  assert(v2_relate(&g, root[0], root[1]) == expected);
+  TypeId *repeat = nested ? inner : root;
+  assert(v2_relate(&g, repeat[0], repeat[1]) == expected);
+  assert(v2_relate(&g, inner[0], inner[1]) == expected);
+  if (leaf == TYPE_POISON) {
+    value[1].type = TYPE_NUMBER;
+    assert(v2_relate(&g, root[0], root[1]) == REL_TRUE);
+    assert(v2_relate(&g, inner[0], inner[1]) == REL_TRUE);
+  }
+  release(&arena);
+}
+
+static void graph_invariants(void) {
+  for (int i = 0; i < 4; i++) {
+    recursive_relation(TYPE_NUMBER, i & 1, i & 2);
+    recursive_relation(TYPE_STRING, i & 1, i & 2);
+    recursive_relation(TYPE_POISON, i & 1, i & 2);
+  }
+  Arena arena = {0};
+  TypeGraph g;
+  v2_types_init(&g, &arena);
+  TypeId a = v2_union(&g, (TypeId[]){TYPE_STRING, TYPE_NUMBER, TYPE_STRING}, 3);
+  assert(a == v2_union(&g, (TypeId[]){TYPE_NUMBER, TYPE_STRING}, 2));
+  assert(g.types[a].display[0] == TYPE_STRING && g.types[a].members[0] == TYPE_NUMBER);
+  assert(v2_relate(&g, TYPE_NUMBER, a) == REL_TRUE);
+  assert(v2_relate(&g, a, TYPE_NUMBER) == REL_FALSE);
+  assert(v2_relate(&g, TYPE_POISON, TYPE_UNKNOWN) == REL_MAYBE);
+  TypeId fields = v2_type(&g, (V2Type){.kind = TYPE_RECORD});
+  TypeId dictionary = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .base = TYPE_ANY});
+  TypeId parts[] = {fields, dictionary};
+  TypeId intersection = v2_type(&g, (V2Type){.kind = TYPE_DEFERRED, .intersection = true,
+      .aliasTypeArguments = parts, .aliasCount = 2});
+  assert(v2_relate(&g, intersection, TYPE_OBJECT) == REL_TRUE);
+  assert(v2_relate(&g, intersection, TYPE_NUMBER) != REL_TRUE);
+  TypeId file = v2_type(&g, (V2Type){.kind = TYPE_LIB, .literal = "File"});
+  TypeId blob = v2_type(&g, (V2Type){.kind = TYPE_LIB, .literal = "Blob"});
+  assert(v2_relate(&g, file, blob) == REL_TRUE);
+  assert(v2_relate(&g, blob, file) != REL_TRUE);
+  assert(v2_union(&g, (TypeId[]){TYPE_UNKNOWN, TYPE_POISON}, 2) == TYPE_POISON);
+  TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
+  TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);
+  assert(v2_instantiate(&g, poly, (TypeMapper){param, TYPE_STRING}) == a);
+  TypeId children = v2_type(&g, (V2Type){.kind = TYPE_ARRAY});
+  TypeId tree = v2_union(&g, (TypeId[]){param, children}, 2);
+  g.types[children].base = tree;
+  TypeId strings = v2_instantiate(&g, tree, (TypeMapper){param, TYPE_STRING});
+  assert(g.types[strings].kind == TYPE_UNION && g.types[strings].count == 2);
+  assert(g.types[strings].display[0] == TYPE_STRING);
+  assert(g.types[g.types[strings].display[1]].base == strings);
+  TypeId other = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+  TypeMapper tail = {param, TYPE_STRING};
+  TypeMapper chain = {other, TYPE_BOOLEAN, &tail};
+  assert(v2_instantiate(&g, poly, chain) == a);
+  TypeId sequence = v2_type(&g, (V2Type){.kind = TYPE_ARRAY, .base = param});
+  TypeId instance = v2_instantiate(&g, sequence, chain);
+  assert(g.types[instance].base == TYPE_STRING);
+  TypeMapper equal_tail = {param, TYPE_STRING};
+  assert(v2_instantiate(&g, sequence, (TypeMapper){other, TYPE_BOOLEAN, &equal_tail}) == instance);
+  tail.argument = TYPE_NUMBER;
+  assert(v2_instantiate(&g, poly, chain) == TYPE_NUMBER);
+  for (unsigned i = 0; i < 4096; i++) {
+    TypeId key = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+    TypeId u = v2_union(&g, (TypeId[]){key, TYPE_NULL}, 2);
+    assert(u == v2_union(&g, (TypeId[]){TYPE_NULL, key}, 2));
+  }
+  assert(a == v2_union(&g, (TypeId[]){TYPE_NUMBER, TYPE_STRING}, 2));
+  release(&arena);
+}
+
 int main(void) {
+  graph_invariants();
+  snapshot_invariants();
+  ast_invariants();
+  diagnostic_bytes();
   Module m = {.source = "/* 😀 */ const foo = [foo];"};
   m.size = strlen(m.source);
   parse(&m, false);
@@ -17,9 +282,8 @@ int main(void) {
   for (int i = 0; i < 4; i++) {
     Module file = {.source = cases[i], .size = strlen(cases[i])};
     Project p = {.lint = i == 3, .floating = i == 3};
-    Arena scratch = {0};
     parse(&file, p.lint);
-    check_module(&p, &file, &scratch);
+    legacy_check_module(&p, &file);
     assert(!file.syntax_error);
     assert(file.unsupported == (i == 2));
     assert((file.reports != NULL) == (i == 0 || i == 3));
@@ -27,7 +291,6 @@ int main(void) {
       assert(file.reports->code == 2322);
     if (i == 3)
       assert(eq(file.reports->rule, "no-floating-promises"));
-    release(&scratch);
     release(&file.arena);
   }
   Module jsx = {.tsx = true, .source = "const ui = <><x a={first}>😀{second}</x></>;\nnext;"};

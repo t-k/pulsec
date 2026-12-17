@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Added
+
+- **Pure C11 TypeScript Check v2 (`packages/check/c-native/v2/`)**: Standalone pure C11 type checker with zero Go dependencies (`pulsec-check-c`), achieving `Unsupported: 0` and 100% byte-for-byte diagnostic parity against `tsgo` across 15 pinned real-world TypeScript projects (`defu`, `ms`, `cookie`, `neverthrow`, `jose`, `immer`, `ts-pattern`, `preact` `.tsx`, `radashi`, `es-toolkit`, `valibot`, `zod`, `hono`, `trpc`, `kysely` — 1,909 files total) with `750/750` type-aware mutation parity and `1.18x–12.47x` faster cold checking than standalone `tsgo` (`@typescript/native-preview`) on all 15 projects.
+- **Formally Verified Stdlib Snapshot Validator (`PulsecV2Snapshot.fst`, `native/check/v2-snapshot.c`)**: F\*/KaRaMeL + C-with-PAL + TMC/CBMC verified layout and bounds validator for precompiled stdlib snapshots (`scripts/verify-check-core.sh`), alongside TLA+ models (`AstRollback.tla`, `CoinductiveCache.tla`, `Heritage.tla`).
+- **Pure C11 Type-Aware Lint (`pulsec-check-c lint`)**: Standalone pure C11 `no-debugger` and `no-floating-promises` engine achieving `1,828/0` on the real-world corpus and sweeping `Biome` 8/8 on Ubuntu and macOS.
+
+### Changed
+
+- **BREAKING (`@pulsec/check`)**: Removed the Go/CGO `pulsec-native` runner (`packages/check/native/`, `-49,693` LOC of Go) completely and promoted pure C11 Check v2 (`packages/check/build/pulsec-check-c`) to the default native `check` engine. Build with `npm run build:native --workspace @pulsec/check` using a C11 compiler (Go is no longer required). `pulsec-check-c` requires `"strict": true` in `tsconfig.json` and declines non-strict or unsupported configs with exit code 2 (use the JavaScript `pulsec-check` CLI for non-strict projects).
+- Updated `.github/workflows/bench.yml` and `packages/check/bench/bench-ci.mjs` to benchmark `pulsec-check-c` directly against standalone `@typescript/native-preview` (`tsgo`), `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint`.
+- Upgrade the companion packages together with `pulsec` 0.7.0 (`@pulsec/check` 0.2.0, `@pulsec/lint` 0.2.0, and the rest of the `@pulsec/*` workspace).
+
+### Fixed
+
+- Isolated transient single-job V8/Node batch crashes in `scripts/lib/three-way/exec.mjs` so nightly three-way differential runs do not misattribute host crashes to compiler/minifier regressions.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added

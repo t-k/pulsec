@@ -465,6 +465,11 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
     /* Structural interface records need not have a string index signature. */
     if (alias->dictionary_guard)
       return decline(c);
+    if (ir->kinds[input] == PULSEC_TK_INTERSECTION && !alias->recurse && !alias->remap &&
+        !alias->readonly && !alias->optional) {
+      Token copy = {.text = "Copy"};
+      return mapped_record(c, &copy, input, BAD, depth + 1);
+    }
     if (ir->kinds[input] != PULSEC_TK_RECORD || count > LIMIT - ir->np)
       return decline(c);
     if (alias->remap) {

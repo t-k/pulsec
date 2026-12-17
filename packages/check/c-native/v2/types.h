@@ -1,0 +1,112 @@
+#pragma once
+#include "../check.h"
+#include "snapshot.h"
+
+typedef uint32_t TypeId;
+/* A diagnosed error can be complete. Poison always means incomplete. */
+typedef enum {
+  TYPE_ERROR, TYPE_POISON, TYPE_NEVER, TYPE_UNKNOWN, TYPE_VOID, TYPE_UNDEFINED, TYPE_NULL,
+  TYPE_BOOLEAN, TYPE_NUMBER, TYPE_STRING, TYPE_REGEXP, TYPE_MATCH, TYPE_MATCH_GROUPS, TYPE_GROUPS, TYPE_EXCEPTION,
+  TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL, TYPE_BIGINT,
+  TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY,
+  TYPE_PROMISE, TYPE_CLASS, TYPE_TUPLE, TYPE_ENUM, TYPE_UNIQUE, TYPE_LIB, TYPE_INDEXED, TYPE_COLLECTION, TYPE_APPLICATION
+} V2TypeKind;
+typedef struct Signature Signature;
+struct Signature {
+  TypeId *parameters, result, overridden, this_type, parameter, constraint, second_constraint, key_parameter, predicate;
+  uint32_t count, required;
+  Signature *overload;
+  struct V2Diag *origin;
+  struct V2Diag *parameters_at;
+  const char *first_name;
+  bool implementation, ambient, abstract, protected_constructor, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean, method;
+  TypeId *type_params;
+  uint32_t type_count;
+  TypeId receiver;
+};
+typedef struct Property Property;
+struct Property {
+  const char *name;
+  TypeId type;
+  Property *next;
+  bool optional, readonly;
+  struct V2Diag *origin;
+  TypeId owner;
+  bool protected_member, wraps_this, independent_signature, abstract_field, instance_method;
+  TypeId write_type, projection, entry_type;
+};
+typedef struct TypeMapper TypeMapper;
+struct TypeMapper {
+  TypeId parameter, argument;
+  const TypeMapper *next;
+};
+typedef struct Instantiated Instantiated;
+typedef struct InterfaceBase {
+  TypeId type;
+  struct InterfaceBase *next;
+} InterfaceBase;
+typedef struct {
+  V2TypeKind kind;
+  TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
+  const char *literal, *enum_value;
+  const V2AstNode *binder;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map, predicate_refinement;
+  enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
+  enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
+  const Instantiated *instance;
+  TypeId heritage, application, closed_alias, implemented;
+  InterfaceBase *other_bases;
+  uint32_t aliasSymbol;
+  TypeId *aliasTypeArguments;
+  uint32_t aliasCount;
+  TypeId *members, *display;
+  TypeId *parameters;
+  uint32_t parameter_count;
+  uint32_t count, optional_count;
+  Signature *signature;
+  Property *properties;
+  struct V2Entry *namespace_entries;
+} V2Type;
+typedef struct {
+  Arena *arena;
+  V2Type *types;
+  uint32_t count, capacity;
+  struct InstancePage **instances;
+  struct UnionIndex *unions;
+  struct NameIndex *names;
+  struct LibraryLines *library_lines;
+  struct RelationEntry *relations;
+  bool comparison_overflow;
+} TypeGraph;
+typedef enum { REL_FALSE, REL_TRUE, REL_MAYBE } Relation;
+typedef enum { FLOW_START, FLOW_ASSIGN, FLOW_TRUE, FLOW_FALSE, FLOW_RETURN, FLOW_THROW, FLOW_JOIN } FlowKind;
+typedef struct FlowNode FlowNode;
+struct FlowNode {
+  FlowKind kind;
+  uint32_t syntax;
+  FlowNode *before, *other;
+};
+
+void v2_types_init(TypeGraph *, Arena *);
+TypeId v2_type(TypeGraph *, V2Type);
+void v2_index_union(TypeGraph *, TypeId);
+TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
+bool v2_direct_base(TypeGraph *, TypeId, TypeId, TypeId);
+TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
+bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);
+Relation v2_relate(TypeGraph *, TypeId, TypeId);
+typedef struct V2Entry V2Entry;
+struct V2Entry {
+  const char *name;
+  TypeId value, type;
+  V2Entry *next;
+};
+typedef struct {
+  enum { V2_UNCHECKED, V2_CHECKING, V2_DECLARED, V2_CHECKED } state;
+  V2Entry *entries;
+  struct Checker *checker;
+  const char *decline, *global_name;
+} V2Exports;
+TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
+bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
+bool v2_check_component(V2Exports *, const size_t *, size_t, TypeGraph *);

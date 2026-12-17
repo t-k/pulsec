@@ -1,0 +1,557 @@
+#include "types.h"
+
+/* An active pair is a provisional success only within this proof. No
+   descendant result is published, even if it returns before a failing sibling. */
+typedef struct RelationEntry {
+  TypeId from, to;
+  Relation result;
+} RelationEntry;
+typedef struct Pair Pair;
+struct Pair { TypeId from, to; const Pair *previous; };
+
+/* Unknown operations are not coinductive assumptions. Only an active
+   structural pair can discharge a Maybe when the root unwinds. */
+static Relation incomplete(bool *unknown) {
+  *unknown = true;
+  return REL_MAYBE;
+}
+
+static bool same_literal_set(TypeGraph *g, TypeId left, TypeId right) {
+  if (left == right)
+    return true;
+  V2Type x = g->types[left], y = g->types[right];
+  if (x.kind != TYPE_UNION || y.kind != TYPE_UNION || x.count != y.count)
+    return false;
+  for (uint32_t k = 0; k < x.count; k++) {
+    if (x.display[k] == y.display[k])
+      continue;
+    V2Type a = g->types[x.display[k]], b = g->types[y.display[k]];
+    if (a.kind != TYPE_LITERAL || b.kind != TYPE_LITERAL || a.base != b.base ||
+        !a.literal || !b.literal || !eq(a.literal, b.literal))
+      return false;
+  }
+  return true;
+}
+
+static bool same_projection(const V2Type *source, const V2Type *target) {
+  return target->kind == TYPE_INDEXED && source->base == target->base && source->parameter == target->parameter &&
+      (!target->excluded || source->excluded == target->excluded);
+}
+
+bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth) {
+  if (left == right)
+    return true;
+  if (depth >= 64)
+    return false;
+  V2Type a = g->types[left], b = g->types[right];
+  if (a.application)
+    a = g->types[a.application];
+  if (b.application)
+    b = g->types[b.application];
+  if (a.kind == TYPE_ARRAY && b.kind == TYPE_ARRAY && a.readonly == b.readonly)
+    return v2_same_application(g, a.base, b.base, depth + 1);
+  if (a.kind == TYPE_DEFERRED && b.kind == TYPE_DEFERRED && a.parameter && a.parameter == b.parameter &&
+      g->types[a.parameter].kind == TYPE_ALIAS && a.aliasCount && a.aliasCount == b.aliasCount) {
+    for (uint32_t k = 0; k < a.aliasCount; k++)
+      if (!v2_same_application(g, a.aliasTypeArguments[k], b.aliasTypeArguments[k], depth + 1))
+        return false;
+    return true;
+  }
+  if (a.kind != TYPE_APPLICATION || b.kind != TYPE_APPLICATION || a.base != b.base || a.count != b.count)
+    return false;
+  for (uint32_t k = 0; k < a.count; k++)
+    if (!v2_same_application(g, a.members[k], b.members[k], depth + 1))
+      return false;
+  return true;
+}
+
+static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
+  if (depth >= 128 || from == TYPE_POISON || to == TYPE_POISON || from >= g->count || to >= g->count)
+    return incomplete(unknown);
+  /* Forward references retain their slot when a union reduces to a primitive. */
+  if (g->types[from].kind < TYPE_LITERAL)
+    from = g->types[from].kind;
+  if (g->types[to].kind < TYPE_LITERAL)
+    to = g->types[to].kind;
+  if (from == TYPE_ANY || to == TYPE_ANY)
+    return to == TYPE_NEVER ? REL_FALSE : REL_TRUE;
+  if (from == to || from == TYPE_NEVER || to == TYPE_UNKNOWN || from == TYPE_ERROR || to == TYPE_ERROR)
+    return REL_TRUE;
+  for (const Pair *p = stack; p; p = p->previous)
+    if (p->from == from && p->to == to)
+      return REL_MAYBE;
+  Pair current = {from, to, stack};
+  const V2Type *a = &g->types[from], *b = &g->types[to];
+  if (!a->incomplete && !b->incomplete && !a->fresh && !b->fresh &&
+      ((a->application && b->kind == TYPE_APPLICATION) || (b->application && a->kind == TYPE_APPLICATION)) &&
+      v2_same_application(g, from, to, 0))
+    return REL_TRUE;
+  if (b->kind == TYPE_RECORD && b->base == TYPE_ANY && !b->properties && !b->signature &&
+      !b->construct && !b->number_index && !b->parameter && !b->incomplete && !a->incomplete &&
+      (a->kind == TYPE_RECORD || (a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD)))
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Readonly") && eq(b->literal, "Readonly") && a->aliasCount == 1 && b->aliasCount == 1)
+    return relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown);
+  if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
+      g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER && b->kind == TYPE_RECORD && b->base == TYPE_ANY &&
+      !b->properties && !b->signature && !b->construct && !b->number_index && !b->parameter && !b->incomplete)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
+      (to == TYPE_OBJECT || (b->kind == TYPE_RECORD && b->base == TYPE_ANY) ||
+       (b->kind == TYPE_RECORD && g->types[a->aliasTypeArguments[0]].kind == TYPE_RECORD) ||
+       (b->kind == TYPE_ARRAY && b->readonly && g->types[a->aliasTypeArguments[0]].kind == TYPE_ARRAY)))
+    return relate(g, a->aliasTypeArguments[0], to, &current, depth + 1, unknown);
+  if (b->kind == TYPE_RECORD && !b->base && !b->properties && !b->signature &&
+      (!b->construct || (g->types[b->construct].kind == TYPE_CLASS && g->types[b->construct].signature &&
+       g->types[b->construct].signature->result == to)) && !b->number_index && !b->incomplete && !b->parameter &&
+      (from == TYPE_EXCEPTION || (!b->construct && (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN ||
+       from == TYPE_SYMBOL || from == TYPE_BIGINT || a->kind == TYPE_LITERAL)) || (a->kind == TYPE_RECORD && !a->incomplete && a->base && !a->properties)))
+    return REL_TRUE;
+  if (a->kind == TYPE_RECORD && a->asserted_type && b->kind == TYPE_DEFERRED && b->literal &&
+      eq(b->literal, "InstanceType") && b->aliasCount == 1) {
+    V2Type x = g->types[a->asserted_type], y = g->types[b->aliasTypeArguments[0]];
+    if (x.kind == TYPE_INDEXED && y.kind == TYPE_INDEXED && x.base == y.base &&
+        g->types[x.parameter].kind == TYPE_LITERAL && g->types[y.parameter].kind == TYPE_LITERAL &&
+        g->types[x.parameter].base == TYPE_STRING && g->types[y.parameter].base == TYPE_STRING &&
+        eq(g->types[x.parameter].literal, g->types[y.parameter].literal))
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
+      !b->properties && b->signature->abstract && b->signature->rest && b->signature->count == 1 &&
+      g->types[b->signature->parameters[0]].kind == TYPE_ARRAY &&
+      g->types[b->signature->parameters[0]].base == TYPE_ANY)
+    return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && a->signature == b->signature &&
+      (b->base == from || a->base == to))
+    return REL_TRUE;
+  if (depth >= 100 && a->kind == b->kind &&
+      (a->kind == TYPE_RECORD || a->kind == TYPE_TUPLE || a->kind == TYPE_ARRAY)) {
+    g->comparison_overflow = true;
+    return incomplete(unknown);
+  }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "mapped projection") && eq(b->literal, "mapped projection") &&
+      a->default_type == b->default_type && a->aliasCount == 2 && b->aliasCount == 2 &&
+      g->types[a->aliasTypeArguments[1]].parameter == g->types[b->aliasTypeArguments[1]].parameter)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && !a->incomplete && !b->incomplete &&
+      !a->excluded && !b->excluded && v2_same_application(g, from, to, 0))
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter && b->parameter &&
+      a->aliasCount == 1 && b->aliasCount == 1 && a->aliasTypeArguments[0] == b->aliasTypeArguments[0] &&
+      a->parameter != b->parameter) {
+    V2Type x = g->types[a->parameter], y = g->types[b->parameter];
+    V2Type left = g->types[x.base], right = g->types[y.base];
+    if (x.kind == TYPE_ALIAS && y.kind == TYPE_ALIAS && left.kind == TYPE_DEFERRED && right.kind == TYPE_DEFERRED &&
+        left.literal && right.literal && eq(left.literal, "Exclude") && eq(right.literal, "Exclude") &&
+        left.aliasCount == 2 && right.aliasCount == 2 && left.aliasTypeArguments[0] == x.parameter &&
+        right.aliasTypeArguments[0] == y.parameter && same_literal_set(g, left.aliasTypeArguments[1], right.aliasTypeArguments[1]))
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "FlatArray") && eq(b->literal, "FlatArray") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      a->aliasTypeArguments[1] == b->aliasTypeArguments[1]) {
+    V2Type x = g->types[a->aliasTypeArguments[0]], y = g->types[b->aliasTypeArguments[0]];
+    if (x.kind == TYPE_ARRAY && y.kind == TYPE_ARRAY && x.base == y.base)
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_DEFERRED && a->base == TYPE_STRING && to == TYPE_STRING)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Partial") && eq(b->literal, "Partial") && a->aliasCount == 1 && b->aliasCount == 1 &&
+      relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, b->aliasTypeArguments[0], a->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      (eq(a->literal, "Pick") || eq(a->literal, "Partial") || eq(a->literal, "Required")) &&
+      eq(a->literal, b->literal) && a->aliasCount && a->aliasCount == b->aliasCount &&
+      !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->base == TYPE_STRING &&
+      b->base == TYPE_STRING && a->literal && b->literal && eq(a->literal, b->literal) &&
+      a->aliasCount == b->aliasCount && !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->excluded == b->excluded &&
+      g->types[a->parameter].literal && g->types[b->parameter].literal && eq(g->types[a->parameter].literal, "keyof") &&
+      eq(g->types[b->parameter].literal, "keyof") && g->types[a->parameter].aliasCount == 1 &&
+      g->types[b->parameter].aliasCount == 1 &&
+      relate(g, a->base, b->base, &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, b->base, a->base, &current, depth + 1, unknown) == REL_TRUE &&
+      relate(g, g->types[a->parameter].aliasTypeArguments[0], g->types[b->parameter].aliasTypeArguments[0],
+             &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "mapped") && eq(b->literal, "mapped") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      a->default_type == b->default_type && a->aliasTypeArguments[1] == b->aliasTypeArguments[1])
+    return REL_TRUE;
+  if (a->kind == TYPE_APPLICATION && b->kind == TYPE_RECORD && !b->properties &&
+      !b->signature && !b->base && !b->incomplete && !b->literal)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "keyof") && eq(b->literal, "keyof") && a->aliasCount == 1 && b->aliasCount == 1 &&
+      a->aliasTypeArguments[0] == b->aliasTypeArguments[0])
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Omit") && eq(b->literal, "Omit") && a->aliasCount == 2 && b->aliasCount == 2 &&
+      !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, 2 * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_PARAMETER && a->excluded == TYPE_UNDEFINED && b->kind == TYPE_DEFERRED &&
+      b->parameter && b->aliasCount == 1 && b->aliasTypeArguments[0] == a->base) {
+    V2Type alias = g->types[b->parameter], body = g->types[alias.base];
+    if (body.intersection && body.aliasCount == 2 && body.aliasTypeArguments[0] == alias.parameter) {
+      V2Type rest = g->types[body.aliasTypeArguments[1]];
+      if (rest.kind == TYPE_UNION && rest.count == 2 && rest.members[0] == TYPE_NULL) {
+        V2Type empty = g->types[rest.members[1]];
+        if (empty.kind == TYPE_RECORD && !empty.properties && !empty.base && !empty.signature && !empty.construct && !empty.number_index)
+          return REL_TRUE;
+      }
+    }
+  }
+  if (a->kind == TYPE_DEFERRED && a->base == TYPE_OBJECT && !a->incomplete && a->aliasCount >= 2 &&
+      g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER && b->kind == TYPE_RECORD &&
+      !b->base && !b->properties && !b->signature && !b->construct && !b->number_index && !b->incomplete && !b->parameter)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && a->parameter && !a->incomplete && b->kind == TYPE_LIB &&
+      g->types[a->parameter].kind == TYPE_ALIAS) {
+    V2Type body = g->types[g->types[a->parameter].base];
+    for (uint32_t k = 0; body.intersection && !body.incomplete && k < body.aliasCount; k++)
+      if (body.aliasTypeArguments[k] == to)
+        return REL_TRUE;
+  }
+  if (a->kind == TYPE_RECORD && a->intersection && !a->incomplete && a->base == to && b->kind == TYPE_LIB)
+    return REL_TRUE;
+  if (a->intersection && a->aliasCount == 2 && a->aliasTypeArguments[0] == to &&
+      (to == TYPE_STRING || to == TYPE_NUMBER || b->kind == TYPE_ARRAY) && g->types[a->aliasTypeArguments[1]].kind == TYPE_RECORD)
+    return REL_TRUE;
+  if (to == TYPE_OBJECT && a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete) {
+    for (uint32_t k = 0; k < a->aliasCount; k++) {
+      V2Type part = g->types[a->aliasTypeArguments[k]];
+      if (part.kind == TYPE_RECORD && !part.incomplete && (part.base || part.signature || part.construct))
+        return REL_TRUE;
+    }
+  }
+  if (a->intersection && b->intersection && a->aliasCount && a->aliasCount == b->aliasCount) {
+    for (uint32_t k = 0; k < a->aliasCount; k++)
+      if (relate(g, a->aliasTypeArguments[k], b->aliasTypeArguments[k], &current, depth + 1, unknown) != REL_TRUE)
+        return incomplete(unknown);
+    return REL_TRUE;
+  }
+  /* A parameter satisfies its whole constraint even when it satisfies
+     no individual arm of that constraint for all substitutions. */
+  if (a->kind == TYPE_PARAMETER && a->base == to)
+    return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && same_projection(a, b))
+    return REL_TRUE;
+  /* Preserve the exact projection before falling back to its constraint. */
+  if (a->kind == TYPE_INDEXED && a->default_type && b->kind == TYPE_UNION) {
+    for (uint32_t k = 0; k < b->count; k++) {
+      const V2Type *arm = &g->types[b->members[k]];
+      if (same_projection(a, arm))
+        return REL_TRUE;
+    }
+  }
+  if (a->kind == TYPE_INDEXED && a->default_type)
+    return relate(g, a->default_type, to, &current, depth + 1, unknown);
+  /* Each constituent of the constraint can match a different target arm. */
+  if (a->kind == TYPE_PARAMETER && b->kind == TYPE_UNION && g->types[a->base].kind == TYPE_UNION &&
+      relate(g, a->base, to, &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
+  if (a->kind == TYPE_UNION || b->kind == TYPE_UNION) {
+    bool all = a->kind == TYPE_UNION;
+    const V2Type *u = all ? a : b;
+    Relation result = all ? REL_TRUE : REL_FALSE;
+    for (uint32_t i = 0; i < u->count; i++) {
+      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, unknown);
+      if (r == (all ? REL_FALSE : REL_TRUE))
+        return r;
+      if (r == REL_MAYBE)
+        result = r;
+    }
+    return result;
+  }
+  if (to == TYPE_OBJECT && a->kind == TYPE_LIB && (eq(a->literal, "CryptoKey") || eq(a->literal, "Response") || eq(a->literal, "ReadableStream")))
+    return REL_TRUE;
+  if (to == TYPE_OBJECT && ((a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD) || a->kind == TYPE_ARRAY || a->kind == TYPE_TUPLE || a->kind == TYPE_RECORD ||
+      a->kind == TYPE_PROMISE || a->kind == TYPE_COLLECTION || a->kind == TYPE_FUNCTION || a->kind == TYPE_CLASS || a->kind == TYPE_EXCEPTION))
+    return REL_TRUE;
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD && a->parameter && b->parameter &&
+      a->literal && b->literal && eq(a->literal, "ProxyHandler") && eq(b->literal, "ProxyHandler")) {
+    if (relate(g, a->parameter, b->parameter, &current, depth + 1, unknown) == REL_TRUE ||
+        relate(g, b->parameter, a->parameter, &current, depth + 1, unknown) == REL_TRUE)
+      return REL_TRUE;
+    return incomplete(unknown);
+  }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
+      eq(a->literal, "Awaited") && eq(b->literal, "Awaited") && a->aliasCount == 1 && b->aliasCount == 1)
+    return relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown);
+  if (a->kind == TYPE_TEMPLATE && b->kind == TYPE_TEMPLATE)
+    return eq(a->literal, b->literal) ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_TEMPLATE)
+    return to == TYPE_STRING ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY && a->readonly && !b->readonly)
+    return REL_FALSE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->aliasCount == 1 && b->aliasCount == 1 &&
+      a->aliasTypeArguments[0] == b->aliasTypeArguments[0]) {
+    if (a->literal && b->literal && eq(a->literal, "variadic tuple") && eq(b->literal, "variadic tuple") &&
+        (!a->readonly || b->readonly))
+      return REL_TRUE;
+    V2Type left = g->types[g->types[a->parameter].base], right = g->types[g->types[b->parameter].base];
+    if (left.literal && right.literal && eq(left.literal, "mapped array") && eq(right.literal, "mapped array"))
+      return REL_TRUE;
+  }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter &&
+      a->parameter == b->parameter && a->aliasCount == b->aliasCount &&
+      a->aliasCount) {
+    if (!memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+      return REL_TRUE;
+    for (uint32_t k = 0; k < a->aliasCount; k++) {
+      TypeId x = a->aliasTypeArguments[k], y = b->aliasTypeArguments[k];
+      if (relate(g, x, y, &current, depth + 1, unknown) != REL_TRUE ||
+          relate(g, y, x, &current, depth + 1, unknown) != REL_TRUE)
+        return incomplete(unknown);
+    }
+    return REL_TRUE;
+  }
+  if (a->kind == TYPE_PARAMETER && b->kind == TYPE_APPLICATION)
+    return relate(g, a->base, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_DEFERRED && a->base == TYPE_BOOLEAN && to == TYPE_BOOLEAN)
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_ARRAY && g->types[a->base].kind == TYPE_ARRAY)
+    return relate(g, a->base, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_TUPLE && b->kind == TYPE_TUPLE) {
+    if (a->count != b->count || (a->readonly && !b->readonly))
+      return REL_FALSE;
+    for (uint32_t k = 0; k < a->count; k++) {
+      Relation r = relate(g, a->members[k], b->members[k], &current, depth + 1, unknown);
+      if (r != REL_TRUE)
+        return r;
+    }
+    return REL_TRUE;
+  }
+  if (a->kind == TYPE_TUPLE && b->kind == TYPE_ARRAY) {
+    if (a->readonly && !b->readonly)
+      return REL_FALSE;
+    for (uint32_t i = 0; i < a->count; i++) {
+      Relation r = relate(g, a->members[i], b->base, &current, depth + 1, unknown);
+      if (r != REL_TRUE)
+        return r;
+    }
+    return REL_TRUE;
+  }
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD && a->application && b->application &&
+      !a->incomplete && !b->incomplete && !a->fresh && !b->fresh && v2_same_application(g, from, to, 0))
+    return REL_TRUE;
+  if (a->kind == TYPE_APPLICATION && b->kind == TYPE_APPLICATION && a->base == b->base && a->count == b->count) {
+    V2Type owner = g->types[a->base];
+    for (uint32_t i = 0; i < a->count; i++) {
+      unsigned variance = i < owner.parameter_count ? g->types[owner.parameters[i]].variance : VAR_DEFAULT;
+      if ((variance != VAR_IN && relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE) ||
+          ((variance & VAR_IN) && relate(g, b->members[i], a->members[i], &current, depth + 1, unknown) != REL_TRUE))
+        return incomplete(unknown);
+    }
+    return REL_TRUE;
+  }
+  if (a->kind == TYPE_RECORD && a->heritage == TYPE_EXCEPTION && to == TYPE_EXCEPTION)
+    return REL_TRUE;
+  if (a->kind == TYPE_RECORD && g->types[a->heritage].kind == TYPE_PROMISE &&
+      (b->kind == TYPE_PROMISE || (b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))))
+    return relate(g, a->heritage, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_PROMISE && b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))
+    return relate(g, a->base, b->members[0], &current, depth + 1, unknown);
+  if (a->kind == TYPE_RECORD && g->types[a->base].kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION)
+    return relate(g, a->base, to, &current, depth + 1, unknown);
+  if (a->array_interface && b->kind == TYPE_ARRAY)
+    return relate(g, a->number_index, b->base, &current, depth + 1, unknown);
+  if (a->kind == TYPE_ARRAY && b->array_interface && !a->readonly)
+    return relate(g, a->base, b->number_index, &current, depth + 1, unknown);
+  if (a->kind == TYPE_ARRAY && b->kind == TYPE_RECORD && b->number_index && !b->base &&
+      !b->signature && !b->construct && b->readonly && b->properties && !b->properties->next &&
+      !b->properties->owner && eq(b->properties->name, "length") && b->properties->type == TYPE_NUMBER)
+    return relate(g, a->base, b->number_index, &current, depth + 1, unknown) == REL_TRUE ? REL_TRUE : incomplete(unknown);
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_COLLECTION && eq(b->literal, "AsyncIterable") &&
+      g->types[a->heritage].kind == TYPE_COLLECTION && eq(g->types[a->heritage].literal, b->literal))
+    return relate(g, a->heritage, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
+    if ((eq(a->literal, "AsyncGenerator") || eq(a->literal, "AsyncIterableIterator")) && a->count == 2 && eq(b->literal, "AsyncIterable") &&
+        b->count == 3 && b->members[2] == TYPE_ANY && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)
+      return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
+    bool iterable = eq(b->literal, "Iterable") && (eq(a->literal, "IterableIterator") || eq(a->literal, "IteratorObject"));
+    iterable |= eq(b->literal, "AsyncIterable") && eq(a->literal, "AsyncIterableIterator");
+    if (a->count != b->count || (a->readonly && !b->readonly) || (!iterable && !eq(a->literal, b->literal)))
+      return incomplete(unknown);
+    for (uint32_t i = 0; i < a->count; i++)
+      if (relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE)
+        return incomplete(unknown);
+    return REL_TRUE;
+  }
+  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) && b->kind == TYPE_LIB && eq(b->literal, "Function"))
+    return REL_TRUE;
+  if (a->kind == TYPE_LIB && b->kind == TYPE_LIB) {
+    if (eq(b->literal, "ArrayBufferLike") && (eq(a->literal, "ArrayBuffer") || eq(a->literal, "SharedArrayBuffer")))
+      return REL_TRUE;
+    if (eq(b->literal, "ChildNode") && (eq(a->literal, "Element") || eq(a->literal, "CharacterData") ||
+        eq(a->literal, "DocumentType")))
+      return REL_TRUE;
+    if (eq(a->literal, "File") && eq(b->literal, "Blob"))
+      return REL_TRUE;
+    if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
+        eq(a->literal, "Uint8ClampedArray") || eq(a->literal, "Uint16Array") || eq(a->literal, "Uint32Array") ||
+        eq(a->literal, "Int8Array") || eq(a->literal, "Int16Array") || eq(a->literal, "Int32Array") ||
+        eq(a->literal, "Float32Array") || eq(a->literal, "Float64Array")))
+      return REL_TRUE;
+    if (eq(a->literal, b->literal))
+      return REL_TRUE;
+    if (a->base && g->types[a->base].kind == TYPE_LIB)
+      return relate(g, a->base, to, &current, depth + 1, unknown);
+    return incomplete(unknown);
+  }
+  if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
+    return REL_TRUE;
+  if (a->kind == TYPE_ENUM && a->enum_value && b->kind == TYPE_LITERAL && b->base == TYPE_STRING)
+    return eq(a->enum_value, b->literal) ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_ENUM && (to == a->base || to == a->parameter))
+    return REL_TRUE;
+  if ((a->kind == TYPE_PROMISE && b->kind == TYPE_PROMISE) ||
+      (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
+    return relate(g, a->base, b->base, &current, depth + 1, unknown);
+  /* A pure call signature is checked by the function relation below. */
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
+      !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
+        !a->signature->this_type && !b->signature->this_type && !b->signature->predicate)) {
+    if (g->types[b->heritage].kind == TYPE_PROMISE &&
+        relate(g, from, b->heritage, &current, depth + 1, unknown) != REL_TRUE)
+      return incomplete(unknown);
+    if ((!a->base || (a->fresh && a->properties && a->base == b->base)) &&
+        !a->signature && !a->construct && !a->number_index && !a->literal && !a->incomplete &&
+        b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal && !b->number_index && !b->incomplete) {
+      for (Property *p = a->properties; p; p = p->next)
+        if (p->owner || relate(g, p->type, b->base, &current, depth + 1, unknown) != REL_TRUE)
+          return incomplete(unknown);
+      return REL_TRUE;
+    }
+    if (b->construct && a->construct != b->construct)
+      return incomplete(unknown);
+    if (b->number_index && a->number_index != b->number_index)
+      return incomplete(unknown);
+    if (a->base && b->base && !a->properties && !b->properties && !a->signature && !b->signature)
+      return relate(g, a->base, b->base, &current, depth + 1, unknown);
+    bool indexed = a->base == TYPE_UNKNOWN && (b->base == TYPE_UNKNOWN ||
+        (a->fresh && a->properties && !b->base));
+    indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
+    if ((!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
+      return incomplete(unknown);
+    bool common = false;
+    Relation result = REL_TRUE;
+    for (Property *p = b->properties; p; p = p->next) {
+      Property *q = a->properties;
+      while (q && !eq(p->name, q->name))
+        q = q->next;
+      if (!q && p->optional)
+        continue;
+      if (!q || p->owner != q->owner || (q->optional && !p->optional))
+        return REL_FALSE;
+      common = true;
+      Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+      if (r == REL_FALSE)
+        return r;
+      if (r == REL_MAYBE)
+        result = r;
+    }
+    if (!indexed && !common && a->properties && b->properties)
+      return REL_FALSE;
+    if (a->fresh && b->base != TYPE_UNKNOWN)
+      for (Property *p = a->properties; p; p = p->next) {
+        Property *q = b->properties;
+        while (q && !eq(p->name, q->name))
+          q = q->next;
+        if (!q)
+          return REL_FALSE;
+      }
+    return result;
+  }
+  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
+      !b->base && !b->construct && !b->number_index) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional || p->owner)
+        return incomplete(unknown);
+  }
+  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) &&
+      (b->kind == TYPE_FUNCTION || (b->kind == TYPE_RECORD && b->signature && !b->base && !b->construct && !b->number_index && (!b->properties || a->kind == TYPE_FUNCTION)))) {
+    Signature *x = a->signature, *y = b->signature;
+    if (x == y)
+      return REL_TRUE;
+    if (y->rest && y->count == 1 && !y->overload && !y->generic && !y->this_type && !y->predicate &&
+        y->result == TYPE_ANY && g->types[y->parameters[0]].kind == TYPE_ARRAY &&
+        g->types[y->parameters[0]].base == TYPE_ANY)
+      return REL_TRUE;
+    /* A rest parameter accepts any number of fixed arguments of its element type. */
+    bool variadic_source = x->rest && !y->rest && x->count == 1 && g->types[x->parameters[0]].kind == TYPE_ARRAY;
+    bool variable = !x->rest && y->rest && y->count && g->types[y->parameters[y->count - 1]].kind == TYPE_ARRAY;
+    if (x->generic || y->generic || (!variable && !variadic_source && x->rest != y->rest) || (x->rest && y->rest && x->count != y->count) || x->parameter || y->parameter || x->overload || y->overload ||
+        (!variable && x->required > y->required) || !x->result || !y->result)
+      return incomplete(unknown);
+    Relation result = REL_TRUE;
+    for (uint32_t i = 0; (variadic_source || i < x->count) && (variable || i < y->count); i++) {
+      TypeId argument = variable && i >= y->count - 1 ? g->types[y->parameters[y->count - 1]].base : y->parameters[i];
+      TypeId parameter = variadic_source ? g->types[x->parameters[0]].base : x->parameters[i];
+      Relation r = relate(g, argument, parameter, &current, depth + 1, unknown);
+      if (r != REL_TRUE && y->method && relate(g, parameter, argument, &current, depth + 1, unknown) == REL_TRUE)
+        r = REL_TRUE;
+      if (r == REL_FALSE)
+        return r;
+      if (r == REL_MAYBE)
+        result = r;
+    }
+    Relation r = y->result == TYPE_VOID ? REL_TRUE : relate(g, x->result, y->result, &current, depth + 1, unknown);
+    return r == REL_TRUE ? result : r;
+  }
+  if (a->kind == TYPE_APPLICATION && a->base == to && a->count == b->parameter_count &&
+      !memcmp(a->members, b->parameters, a->count * sizeof(TypeId)))
+    return REL_TRUE;
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_APPLICATION && b->base == from &&
+      a->parameter_count == b->count) {
+    for (uint32_t j = 0; j < b->count; j++)
+      if (a->parameters[j] != b->members[j])
+        return b->members[j] == TYPE_NEVER ? REL_FALSE : incomplete(unknown);
+    return REL_TRUE;
+  }
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_PARAMETER && b->base == TYPE_UNKNOWN)
+    return REL_FALSE;
+  if (a->kind == TYPE_RECORD && (b->kind == TYPE_LITERAL || to == TYPE_STRING ||
+      to == TYPE_BOOLEAN || to == TYPE_NUMBER || to == TYPE_NULL || to == TYPE_UNDEFINED))
+    return REL_FALSE;
+  if (b->kind == TYPE_RECORD && (a->kind == TYPE_LITERAL || from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN)) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional && !eq(p->name, "length") && !eq(p->name, "toString") && !eq(p->name, "valueOf") &&
+          p->type != TYPE_ANY && g->types[p->type].kind != TYPE_FUNCTION)
+        return REL_FALSE;
+  }
+  if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
+    return incomplete(unknown);
+  if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL)
+    return a->base == b->base && eq(a->literal, b->literal) ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_LITERAL || a->kind == TYPE_PARAMETER)
+    return relate(g, a->base, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_FUNCTION || b->kind == TYPE_FUNCTION || b->kind == TYPE_PARAMETER)
+    return incomplete(unknown);
+  return from == TYPE_UNDEFINED && to == TYPE_VOID ? REL_TRUE : REL_FALSE;
+}
+
+Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
+  g->comparison_overflow = false;
+  bool unknown = false;
+  if (from < TYPE_LITERAL && to < TYPE_LITERAL)
+    return relate(g, from, to, NULL, 0, &unknown);
+  if (!g->relations)
+    g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
+  RelationEntry *slot = &g->relations[(from * 31u + to) & 255u];
+  if (slot->from == from && slot->to == to)
+    return slot->result;
+  Relation result = relate(g, from, to, NULL, 0, &unknown);
+  if (result == REL_MAYBE && !unknown)
+    result = REL_TRUE;
+  if (result != REL_MAYBE)
+    *slot = (RelationEntry){from, to, result};
+  return result;
+}

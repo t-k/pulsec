@@ -6,21 +6,6 @@ typedef struct {
   Binding *env;
 } Projection;
 
-static Token *type_declaration(Module *owner, Token *name) {
-  Token *found = NULL, *first_class = NULL;
-  /* Buckets are in reverse source order. */
-  for (TokenRef *r = owner->types[type_bucket(name->text)]; r; r = r->next) {
-    Token *t = r->token;
-    if (!is(t->next, name->text))
-      continue;
-    if (is(t, "class"))
-      first_class = t;
-    else if (!found)
-      found = t;
-  }
-  return first_class ? first_class : found;
-}
-
 static Module *namespace_module(Module *owner, Token *name, bool type) {
   for (TokenRef *r = owner->imports; r; r = r->next) {
     Token *t = r->token;

@@ -27,7 +27,7 @@ For open record types, `bounded.h` checks a restricted declaration grammar witho
 
 Typed lint tracks contextual stream controllers, selected DOM collections, async iteration, symbol-based disposal with an explicit ESNext.Disposable library, and per-slot results of Promise.all. It can also infer a batch from one indexed assignment in a loop immediately between an empty array declaration and its only consumption by Promise.all. A discarded call through an ambiguous overload remains incomplete even if the implementation has a known return type.
 
-Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 8,192 type entries, 8,192 element and property slots each, and depth and visit limits. The legacy Go runner remains the reference.
+Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 32,768 type entries, 32,768 element and property slots each, and a traversal budget of 131,072 visits per module. The IR resides in the scratch arena and passes live counts to the extracted core. The legacy Go runner remains the reference.
 
 ## Verification
 
@@ -56,3 +56,16 @@ LEAN_BENCH=1 BENCH_RUNS=9 node test/fixtures.mjs ../build/pulsec-check-c /path/t
 The fixture runner copies sources and configuration into temporary directories under build, appends a type mismatch and a floating promise in separate runs, and checks the reference actually reports each probe. It compares stdout bytes and process status, prints JSON lines, and exits 1 on any mismatch. Sanitizer reports or signals abort the run. Optional project names after the fixture root select a subset. Timings cover fresh processes with warm filesystem caches in rotating order. Both modes run on every selected project. Timings require zero unsupported files and identical status and stdout on both inputs. With no explicit project list, LEAN_BENCH=1 selects all fifteen projects. Each C run must reproduce its clean preflight, and both competitors must match the clean reference. Parity failures still exit 1.
 
 The default fixture list is `defu ms cookie jose neverthrow immer radashi ts-pattern`. To include the stretch projects, append the full list of fifteen names to the command, adding `es-toolkit zod kysely hono valibot preact trpc` after the first eight. The runner selects the fixture-specific configuration and entry point, including the TSX test project for Preact. Reported counts apply to those fixture snapshots.
+
+## C11 v2
+
+The normal and unit builds compile a host generator that parses TypeScript's standard declarations and embeds a read-only binary image in the executable. The generator reads the root TypeScript installation, falling back to the main checkout for linked worktrees. Set `PULSEC_TS_LIB` to the TypeScript package's lib directory to override it. The generator only freezes syntax and declarations. It does not run the checker. The lint-only build omits both the generator and the image.
+
+Use `check --v2` to select the experimental checker, `check --v2-dump-symbols` to inspect declarations, and `PULSEC_V2_TRACE=1` for unsupported syntax traces. The checker currently handles a subset of strict TypeScript. Cyclic imports, declaration-file checking and many generic instantiations can still return exit code 2. The fixture runner's `--v2` option selects v2 only for check, leaving lint on the lint engine.
+
+```sh
+node test/fixtures.mjs ../build/pulsec-check-c /path/to/pulsec-native /tmp/pulsec-fixtures-ro defu ms cookie --v2
+node test/v2-bench.mjs ../build/pulsec-check-c /path/to/tsgo /tmp/pulsec-fixtures-ro
+```
+
+The macOS benchmark warms each executable once, alternates the order for seven fresh processes per engine, and measures peak resident memory in a separate seven-round pass. It requires a successful clean check on every run. The image validator checks all section boundaries, references and the checksum on each launch. Its four-word checksum loop preserves the original byte order and handles a partial final word.

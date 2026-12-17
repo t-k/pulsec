@@ -1,5 +1,10 @@
 #include "check.h"
 #include "cache.h"
+#include "json.h"
+#ifndef PULSEC_LINT_ONLY
+#include "v2/v2.h"
+#include "v2/diag.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -46,28 +51,16 @@ void run(Project *p) {
 }
 static void quoted(FILE *out, const char *s) {
   fputc('"', out);
-  for (; *s; s++) {
-    unsigned char c = *s;
-    if (c == '"' || c == '\\') {
-      fputc('\\', out);
-      fputc(c, out);
-    } else if (c == '\n')
-      fputs("\\n", out);
-    else if (c == '\r')
-      fputs("\\r", out);
-    else if (c == '\t')
-      fputs("\\t", out);
-    else if (c < 32 || c == '<' || c == '>' || c == '&')
-      fprintf(out, "\\u%04x", c);
-    else if (c == 0xe2 && (unsigned char)s[1] == 0x80 && ((unsigned char)s[2] == 0xa8 || (unsigned char)s[2] == 0xa9)) {
-      fprintf(out, "\\u202%d", s[2] & 15);
-      s += 2;
-    } else
-      fputc(c, out);
-  }
+  json_fragment(out, s, false);
   fputc('"', out);
 }
 static void report(FILE *out, bool json, const char *file, const Report *r) {
+#ifndef PULSEC_LINT_ONLY
+  if (json && r->diagnostic) {
+    v2_emit_diag_json(out, r->diagnostic);
+    return;
+  }
+#endif
   if (json) {
     fputc('{', out);
     if (file) {
@@ -105,15 +98,26 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->isolated << 12) | ((uint64_t)p->implicit_returns << 13) | ((uint64_t)p->implicit_override << 14) |
       ((uint64_t)p->consistent_case << 15) | ((uint64_t)p->object_has_own << 16) | ((uint64_t)p->bigint_literals << 17) |
       ((uint64_t)p->iterator_helpers << 18) | ((uint64_t)p->erasable << 19) | ((uint64_t)p->reject_unreachable << 20) |
-      ((uint64_t)p->reject_labels << 21);
+      ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22) | ((uint64_t)p->segmenter << 23) |
+      ((uint64_t)p->check_v2 << 24) | ((uint64_t)p->strict << 25) | ((uint64_t)p->property_init << 26) |
+      ((uint64_t)p->property_init_set << 27) | ((uint64_t)p->error_cause << 28) |
+      ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
+  pulsec_sha256_str(&ctx, p->target);
+  pulsec_sha256_str(&ctx, p->jsx_factory);
+  pulsec_sha256_str(&ctx, p->jsx_fragment);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
+  for (size_t i = 0; i < p->lib_count; i++)
+    pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);
+  pulsec_sha256_u64(&ctx, p->active_libs[0]);
+  pulsec_sha256_u64(&ctx, p->active_libs[1]);
   pulsec_sha256_u64(&ctx, (uint64_t)p->count);
   for (size_t i = 0; i < p->count; i++) {
     const Module *m = p->files[i];
     pulsec_sha256_str(&ctx, m->path);
     uint64_t mf = ((uint64_t)m->root << 0) | ((uint64_t)m->tsx << 1) | ((uint64_t)m->declaration << 2) |
-                  ((uint64_t)m->unsupported << 3);
+                  ((uint64_t)m->unsupported << 3) | ((uint64_t)m->unresolved << 4);
     pulsec_sha256_u64(&ctx, mf);
     pulsec_sha256_u64(&ctx, (uint64_t)m->size);
     if (m->source && m->size > 0)
@@ -128,10 +132,41 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
   }
   pulsec_sha256_final(&ctx, key);
 }
-static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cache_key) {
-  size_t unsupported = 0, independent = 0, count = 0;
+typedef enum { LEGACY, V2, SHADOW } Mode;
+typedef struct {
+  int status;
+  size_t independent, unsupported, diagnostics;
+} Summary;
+
+static void release_project(Project *p) {
+  for (size_t i = 0; i < p->count; i++)
+    release(&p->files[i]->arena);
+  release(&p->arena);
+}
+
+static bool stats_enabled(void) {
   const char *stats = getenv("PULSEC_NATIVE_STATS");
-  bool statistics = stats && eq(stats, "1");
+  return stats && eq(stats, "1");
+}
+
+static void emit_stats(const Project *p, int status, size_t independent, size_t unsupported, size_t count,
+                       const Summary *shadow) {
+  fprintf(stderr,
+          "{\"Reused\":0,\"Independent\":%zu,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
+          "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":%zu,\"SyntaxOnly\":%zu,"
+          "\"Unsupported\":%zu,\"Diagnostics\":%zu",
+          independent, p->floating ? independent : 0, p->lint && !p->floating ? independent : 0, unsupported, count);
+  if (shadow)
+    fprintf(stderr, ",\"Shadow\":{\"V1Status\":%d,\"V2Status\":%d,\"V2Independent\":%zu,"
+                    "\"V2Unsupported\":%zu,\"V2Diagnostics\":%zu}",
+            status, shadow->status, shadow->independent, shadow->unsupported, shadow->diagnostics);
+  fputs("}\n", stderr);
+}
+
+static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cache_key,
+                     Summary *silent, const Summary *shadow) {
+  size_t unsupported = 0, independent = 0, count = 0;
+  bool statistics = stats_enabled();
   char *buf = NULL;
   size_t buf_len = 0;
   FILE *out = stdout;
@@ -143,10 +178,11 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
       capture = false;
     }
   }
-  if (p->json)
+  if (!silent && p->json)
     fputc('[', out);
   if (p->error) {
-    report(out, p->json, NULL, &(Report){.code = p->error, .message = p->message});
+    if (!silent)
+      report(out, p->json, NULL, &(Report){.code = p->error, .message = p->message});
     count++;
   }
   for (size_t i = 0; i < p->count; i++) {
@@ -154,21 +190,27 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     if (p->lint && !m->root)
       continue;
     if (m->unsupported || m->syntax_error || p->unsupported_config) {
-      if (!statistics)
+      if (!silent && !statistics)
         fprintf(stderr, "%s: unsupported %s\n", m->path, p->lint ? "lint" : "check");
       unsupported++;
     } else
       independent++;
     for (Report *r = m->reports; r; r = r->next) {
-      if (count && p->json)
-        fputc(',', out);
-      report(out, p->json, m->path, r);
+      if (!silent) {
+        if (count && p->json)
+          fputc(',', out);
+        report(out, p->json, m->path, r);
+      }
       count++;
     }
   }
+  int status = unsupported ? 2 : count ? 1 : 0;
+  if (silent) {
+    *silent = (Summary){status, independent, unsupported, count};
+    return status;
+  }
   if (p->json)
     fputs("]\n", out);
-  int status = unsupported ? 2 : count ? 1 : 0;
   if (capture) {
     bool stream_ok = !ferror(out) && fclose(out) == 0;
     if (buf) {
@@ -180,19 +222,20 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     }
   }
   if (statistics)
-    fprintf(stderr,
-            "{\"Reused\":0,\"Independent\":%zu,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
-            "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":%zu,\"SyntaxOnly\":%zu,"
-            "\"Unsupported\":%zu,\"Diagnostics\":%zu}\n",
-            independent, p->floating ? independent : 0, p->lint && !p->floating ? independent : 0, unsupported, count);
+    emit_stats(p, status, independent, unsupported, count, shadow);
   return status;
 }
 int emit(const Project *p) {
-  return emit_impl(p, NULL, NULL);
+  return emit_impl(p, NULL, NULL, NULL, NULL);
 }
 static int usage(int code) {
-  fputs("pulsec-native check|lint [-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir "
-        "path] [--reference]\n",
+  fputs("pulsec-check-c "
+#ifdef PULSEC_LINT_ONLY
+        "lint "
+#else
+        "check|lint [--v2|--v2-shadow|--v2-dump-ast|--v2-dump-symbols] "
+#endif
+        "[-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir path]\n",
         code ? stderr : stdout);
   return code;
 }
@@ -202,6 +245,15 @@ int main(int argc, char **argv) {
   if (argc < 2 || (!eq(argv[1], "check") && !eq(argv[1], "lint")))
     return usage(2);
   Project p = {.lint = eq(argv[1], "lint")};
+  Mode mode = LEGACY;
+#ifndef PULSEC_LINT_ONLY
+  bool dump_ast = false, dump_symbols = false;
+#endif
+  const char *env = getenv("PULSEC_C_V2");
+#ifdef PULSEC_LINT_ONLY
+  if (!p.lint || (env && eq(env, "1")))
+    return usage(2);
+#endif
   const char *project = "tsconfig.json", *rule = "", *cache_dir = NULL;
   for (int i = 2; i < argc; i++) {
     char *flag = argv[i];
@@ -212,6 +264,23 @@ int main(int argc, char **argv) {
     char *arg = strchr(flag, '=');
     if (arg)
       *arg++ = 0;
+#ifndef PULSEC_LINT_ONLY
+    if (eq(flag, "v2-dump-symbols") && !arg) {
+      dump_symbols = true;
+      continue;
+    }
+    if (eq(flag, "v2-dump-ast") && !arg) {
+      dump_ast = true;
+      continue;
+    }
+    if (eq(flag, "v2") || eq(flag, "v2-shadow")) {
+      Mode requested = eq(flag, "v2") ? V2 : SHADOW;
+      if (arg || (mode != LEGACY && mode != requested))
+        return usage(2);
+      mode = requested;
+      continue;
+    }
+#endif
     if (eq(flag, "json")) {
       if (arg && !eq(arg, "true") && !eq(arg, "false"))
         return usage(2);
@@ -235,10 +304,37 @@ int main(int argc, char **argv) {
   p.floating = p.lint && (!*rule || eq(rule, "no-floating-promises"));
   if (*rule && !p.debugger && !p.floating)
     return usage(2);
+  const Summary *shadow = NULL;
+#ifndef PULSEC_LINT_ONLY
+  Summary comparison;
+  if (dump_ast || dump_symbols) {
+    if (dump_ast && dump_symbols)
+      return usage(2);
+    if (p.lint || mode != LEGACY)
+      return usage(2);
+    int result = load_project(&p, project) ? (dump_ast ? v2_dump_ast(&p) : v2_dump_symbols(&p)) : 2;
+    release_project(&p);
+    return result;
+  }
+  if (mode == LEGACY && (!p.lint || (env && eq(env, "1"))))
+    mode = V2;
+  p.check_v2 = mode == V2;
+  if (mode == SHADOW) {
+    /* Reload from CLI options only. No modules, arenas or reports cross engines. */
+    Project other = {.check_v2 = true, .lint = p.lint, .debugger = p.debugger, .floating = p.floating, .json = p.json};
+    shadow = &comparison;
+    if (load_project(&other, project)) {
+      v2_run_project(&other);
+      emit_impl(&other, NULL, NULL, &comparison, NULL);
+    } else
+      comparison = (Summary){.status = other.error ? 1 : 2, .diagnostics = other.error != 0};
+    release_project(&other);
+  }
+#endif
   int status;
   if (load_project(&p, project)) {
     uint8_t cache_key[32];
-    bool use_cache = cache_dir && *cache_dir && !p.unsupported_config;
+    bool use_cache = mode != SHADOW && cache_dir && *cache_dir && !p.unsupported_config;
     bool hit = false;
     if (use_cache) {
       compute_cache_key(&p, cache_key);
@@ -249,8 +345,7 @@ int main(int argc, char **argv) {
         if (plen > 0)
           (void)fwrite(payload, 1, plen, stdout);
         free(payload);
-        const char *stats = getenv("PULSEC_NATIVE_STATS");
-        if (stats && eq(stats, "1"))
+        if (stats_enabled())
           fprintf(stderr,
                   "{\"Reused\":%llu,\"Independent\":0,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
                   "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":0,\"SyntaxOnly\":0,"
@@ -260,17 +355,22 @@ int main(int argc, char **argv) {
       }
     }
     if (!hit) {
-      run(&p);
-      status = emit_impl(&p, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL);
+#ifndef PULSEC_LINT_ONLY
+      if (mode == V2)
+        v2_run_project(&p);
+      else
+#endif
+        run(&p);
+      status = emit_impl(&p, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL, NULL, shadow);
     }
   } else if (p.error)
-    status = emit(&p);
+    status = emit_impl(&p, NULL, NULL, NULL, shadow);
   else {
     fprintf(stderr, "Unsupported or unreadable project: %s\n", project);
     status = 2;
+    if (shadow && stats_enabled())
+      emit_stats(&p, status, 0, 0, 0, shadow);
   }
-  for (size_t i = 0; i < p.count; i++)
-    release(&p.files[i]->arena);
-  release(&p.arena);
+  release_project(&p);
   return status;
 }

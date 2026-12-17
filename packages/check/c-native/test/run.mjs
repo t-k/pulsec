@@ -7,7 +7,7 @@ import { test } from 'node:test'
 const bin = resolve(process.argv[2] || join(import.meta.dirname, '../../build/pulsec-check-c'))
 const root = join(import.meta.dirname, '../build')
 mkdirSync(root, { recursive: true })
-function project(t, source, files = {}, config = {}) {
+function projectDirectory(t, source, files = {}, config = {}) {
   const dir = mkdtempSync(join(root, 'unit-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const tsconfig = { compilerOptions: { strict: true, target: 'ES2022', types: [] }, include: ['src/**/*.ts'], ...config }
@@ -15,6 +15,10 @@ function project(t, source, files = {}, config = {}) {
     mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), text)
   }
+  return dir
+}
+function cliProject(t, ...inputs) {
+  const dir = projectDirectory(t, ...inputs)
   return (mode, status, ...args) => {
     const result = spawnSync(bin, [mode, '-p', dir, ...args], {
       env: { ...process.env, PULSEC_NATIVE_STATS: '1' }, encoding: 'utf8'
@@ -27,11 +31,12 @@ function project(t, source, files = {}, config = {}) {
     return { reports, stats, file: join(dir, 'src/main.ts'), output: result.stdout }
   }
 }
+const project = cliProject
 const rows = readFileSync(join(import.meta.dirname, 'cli.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
 for (const row of rows) {
   const [mode, input, format] = row.split('\t')
   test(row, t => {
-    const source = { clean: 'const x: number = 42;', error: 'const x: number = "no"; debugger;', unsupported: 'const x = "unterminated' }[input]
+    const source = { clean: 'const x: number = 42;', error: mode === 'lint' ? 'const x: number = "no"; debugger;' : 'const x: number = "no";', unsupported: 'const x = "unterminated' }[input]
     const status = { clean: 0, error: 1, unsupported: 2 }[input]
     const { file, output, stats } = project(t, source)(mode, status, ...(format === 'json' ? ['--json'] : []))
     assert.equal(stats.Unsupported, Number(status === 2))
@@ -44,6 +49,22 @@ for (const row of rows) {
     assert.equal(output, format === 'json' ? JSON.stringify(status ? [report] : []) + '\n' : status ? text : '')
   })
 }
+test('default check reports unresolved types like explicit v2', t => {
+  const run = project(t, 'const x: Missing = 1;')
+  const actual = run('check', 1, '--json')
+  assert.deepEqual(actual.reports.map(r => r.code), [2304])
+  assert.equal(actual.output, run('check', 1, '--v2', '--json').output)
+})
+
+{
+  // Shadow mode exposes the legacy check results asserted by this suite.
+  function project(t, ...inputs) {
+    const run = cliProject(t, ...inputs)
+    return (mode, status, ...args) => mode === 'check'
+      ? run(mode, status, '--v2-shadow', ...args)
+      : run(mode, status, ...args)
+  }
+
 test('JSONC inheritance, exclusion, relative and package edges', t => {
   const run = project(t, 'import { n } from "../lib.js"; import { task } from "pkg"; const x: string = n; task();', {
     'base.json': '{/*test*/"include":["src"],"exclude":["**/*.spec.ts"],}',
@@ -2543,7 +2564,9 @@ test('generic payload methods check the declared payload and self predicate', t 
   const source = 'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } unwrap():T { return this.value; } id<U>(v:U):U { return v; } } const ok = new Ok<number,string>(1); '
   project(t, source + 'const a:number = ok.unwrap(); const b:boolean = ok.isOk(); const c:string = ok.id("x");')('check', 0)
   assert.deepEqual(project(t, source + 'const a:string = ok.unwrap(); const b:string = ok.isOk();')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
-  for (const bad of [source.replace('this.value', 'this.error'), source.replace('true', '1'), source.replace('return v;', 'return 1;'), source.replace('this is Ok', 'this is Missing')])
+  const invalid = project(t, source.replace('true', '1'))('check', 1, '--json')
+  assert.deepEqual(invalid.reports, [{fileName:invalid.file, line:1, column:76, code:2322, category:'error', message:"Type 'number' is not assignable to type 'boolean'."}])
+  for (const bad of [source.replace('this.value', 'this.error'), source.replace('return v;', 'return 1;'), source.replace('this is Ok', 'this is Missing')])
     project(t, bad)('check', 2)
 })
 test('generic identity overload is inferred only when the concrete signature misses', t => {
@@ -3973,10 +3996,12 @@ test('a derived interface cannot reuse the base receiver as polymorphic this', t
 test('foreign private classes carry identity without certifying their bodies', t => {
   const files = {'src/lib.ts':'export class Resource<T extends string>{readonly #id:T; constructor(id:T){this.#id=id;}} export class Other<T>{readonly #id:T; constructor(id:T){this.#id=id;}}'}
   const src = 'import type {Resource,Other} from "./lib"; declare const a:Resource<"a">; '
-  const check = suffix => project(t, src+suffix, files)('check', 2).stats.Independent
-  assert.equal(check('const b:Resource<"a"> = a;'), 1)
+  const check = (suffix, status = 2) => project(t, src+suffix, files)('check', status).stats.Independent
+  assert.equal(check('const b:Resource<"a"> = a;', 0), 2)
+  const invalid = {'src/lib.ts':files['src/lib.ts'].replace('this.#id=id', 'this.#id=false')}
+  assert.equal(project(t, src+'const b:Resource<"a"> = a;', invalid)('check', 2).stats.Independent, 1)
   for (const bad of ['const b:Other<"a"> = a;', 'const b:Resource<"b"> = a;', 'type Bad=Resource<number>;', 'const b=a.missing;', 'new Resource("a");'])
-    assert.equal(check(bad), 0)
+    assert.equal(check(bad), 1)
 })
 
 test('a nonempty rest tuple refines the defined arm of an optional parent', t => {
@@ -4048,7 +4073,7 @@ test('generic method overload declarations retain every signature', t => {
 test('persistent cache-dir reuses verified results, invalidates edits, ignores tampering, and never caches unsupported', t => {
   const cacheDir = mkdtempSync(join(root, 'cache-'))
   t.after(() => rmSync(cacheDir, { recursive: true, force: true }))
-  const run = project(t, 'export const n: number = 42;')
+  const run = cliProject(t, 'export const n: number = 42;')
   const cold = run('check', 0, '--json', '--cache-dir', cacheDir)
   assert.equal(cold.stats.Reused, 0)
   assert.equal(cold.stats.Independent, 1)
@@ -4079,11 +4104,27 @@ test('persistent cache-dir reuses verified results, invalidates edits, ignores t
   assert.equal(errWarm.output, errCold.output)
 
   // Unsupported results must never be cached.
-  const unsup = project(t, 'const x: Missing = 1;')
+  const unsup = cliProject(t, 'const x = "unfinished')
   const u1 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
   assert.equal(u1.stats.Reused, 0)
   const u2 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
   assert.equal(u2.stats.Reused, 0)
+})
+
+test('v2 cache key invalidates when tsconfig strict or lib changes', t => {
+  const dir = mkdtempSync(join(root, 'cache-cfg-'))
+  const cacheDir = mkdtempSync(join(root, 'cache-cfg-dir-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); rmSync(cacheDir, { recursive: true, force: true }) })
+  writeFileSync(join(dir, 'index.ts'), 'export const n: number = 1;\n')
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ['ES2022'] }, files: ['index.ts'] }))
+  const r1 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r1.status, 0)
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { noEmit: true, lib: ['ES2022'] }, files: ['index.ts'] }))
+  const r2 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r2.status, 2)
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ['ES2022', 'NoSuchLib'] }, files: ['index.ts'] }))
+  const r3 = spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cacheDir], { encoding: 'utf8' })
+  assert.equal(r3.status, 2)
 })
 
 test('key extraction preserves finite keys through a non-distributive conditional', t => {
@@ -4444,4 +4485,7848 @@ test('merge review L1-L5: property division, forward class Promise, ternary pare
   const { reports: rFp } = project(t, 'outer: { Promise.reject(1); break outer; }')('lint', 2, '--rule', 'no-floating-promises', '--json')
   assert.equal(rFp.length, 1)
   assert.equal(rFp[0].ruleId, 'no-floating-promises')
+})
+
+test('merged interfaces share generic slots across renamed imports', t => {
+  const lib = 'export interface Pair<T>{left:T} export interface Pair<T>{right:string}'
+  const src = 'import type {Pair as P} from "./lib"; function get(p:P<number>):string {const n:number=p.left; return p.right;}'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('n:number', 'n:string'), {'src/lib.ts':lib})('check', 1)
+  project(t, lib.replace('right:string', 'left:string'))('check', 2)
+  project(t, lib.replace('Pair<T>{right', 'Pair<U>{right'))('check', 2)
+})
+
+test('class and interface contribute to one instance in either order', t => {
+  const a = 'interface Item<T>{label:string} '
+  const b = 'class Item<T>{get(x:T):T{return x;}} '
+  const use = 'const x=new Item<number>(); const n:number=x.get(1); const s:string=x.label;'
+  for (const src of [a+b, b+a]) {
+    project(t, src+use)('check', 0)
+    project(t, src+use.replace('s:string','s:number'))('check', 1)
+  }
+})
+
+test('namespace members preserve the callable or constructor', t => {
+  for (const [decl, use] of [['function Api(x:number):number{return x;}', 'const x:number=Api(1);'], ['class Api {x=1;}', 'const x=new Api();']]) {
+    const src = decl+' namespace Api {export function label():string{return "ok";}} '+use+' const s:string=Api.label();'
+    project(t, src)('check', 0)
+    project(t, src.replace('s:string','s:number'))('check', 1)
+    project(t, src.replace('return "ok"', 'return missing'))('check', 2)
+  }
+})
+
+test('enum members retain owner and value type across imports', t => {
+  for (const prefix of ['', 'const ']) {
+    const files = {'src/lib.ts':'export '+prefix+'enum Kind { A, B = 4, C }'}
+    const src = 'import {Kind as K} from "./lib"; const a:K.A=K.A; const b:K=K.C; const n:number=K.B;'
+    project(t, src, files)('check', 0)
+    project(t, src.replace('a:K.A','a:K.B'), files)('check', 1)
+    project(t, src.replace('K.C','K.Missing'), files)('check', 2)
+  }
+})
+
+test('changing recursive arguments are forced only along selected paths', t => {
+  const src = 'interface Tree<T>{value:T; next:Tree<T[]>} function read(x:Tree<number>):number[][] {return x.next.next.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number[][]','string[][]'))('check', 2)
+  project(t, 'type Bad<T> = Bad<T[]>;')('check', 2)
+})
+
+test('recursive method applications preserve both receiver and method slots', t => {
+  const src = 'class Box<T,E>{map<A>(f:(x:T)=>A):Box<A,E>{return new Box<A,E>();} error(e:E):E{return e;}} const b=new Box<number,string>(); function text(n:number):string{return "s";} const v:string=b.map<string>(text).error("x");'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:string','v:number'))('check', 1)
+  project(t, src.replace('error("x")','error(1)'))('check', 2)
+})
+
+test('PromiseLike implementation validates callback input and both result slots', t => {
+  const src = 'interface Result<T,E>{value:T;error:E} class Job<T,E> implements PromiseLike<Result<T,E>> { then<A,B>(ok?:(r:Result<T,E>)=>A|PromiseLike<A>, bad?:(e:unknown)=>B|PromiseLike<B>):PromiseLike<A|B>{throw 1;} } const job=new Job<number,string>(); async function read(){const r=await job; const n:number=r.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('r:Result<T,E>', 'r:Result<E,T>'))('check', 2)
+  project(t, src.replace('PromiseLike<A|B>', 'PromiseLike<B>'))('check', 2)
+  project(t, src.replace('throw 1', 'return 1'))('check', 2)
+})
+
+test('merged namespace and alias survive a renamed module edge', t => {
+  const files = {'src/lib.ts':'export namespace Result {export function wrap<T>(value:T):T{return value;}} export type Result<T,E> = T|E;'}
+  const src = 'import {Result as R} from "./lib"; const n:R<number,boolean> = R.wrap(1);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('number,boolean','string,boolean'), files)('check', 2)
+})
+
+test('polymorphic recursion checks the mapped constructor payload', t => {
+  const src = 'class Ok<T,E>{constructor(readonly value:T){} map<A>(f:(x:T)=>A):Ok<A,E>{return new Ok<A,E>(f(this.value));}} const first=new Ok<number,string>(1); const s:string=first.map(x=>"ok").value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('f(this.value)','this.value'))('check', 2)
+  project(t, src.replace('f(this.value)','f(true)'))('check', 2)
+})
+
+test('mutual recursive declarations keep the changed element type', t => {
+  const src = 'interface Left<T>{next:Right<T[]>;value:T} interface Right<T>{next:Left<T>;value:T} function f(l:Left<number>):number[]{return l.next.next.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):number[]', '):string[]'))('check', 2)
+})
+
+test('enum initializers and const enum access stay checked', t => {
+  const src = 'const enum Tag {Good="ok", Bad="bad"} const s:string=Tag.Good;'
+  project(t, src)('check', 0)
+  project(t, src+'const invalid=Tag;')('check', 2)
+  project(t, src.replace('"bad"', 'missing'))('check', 2)
+  project(t, 'enum A{X} enum B{X} const wrong:A=B.X;')('check', 2)
+})
+
+test('star exports expose the declared const enum name', t => {
+  const files = {'src/lib.ts':'export const enum Tag{A,B}', 'src/bar.ts':'export * from "./lib";export * from "./other";', 'src/other.ts':'export const count=1;'}
+  const src = 'import {Tag} from "./bar"; const x:Tag=Tag.B;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Tag.B','Tag.C'), files)('check', 2)
+})
+
+test('enum values include implicit successors and equal aliases', t => {
+  const src = 'enum Step {Start=3, Next, Alias=4} const a:Step.Next=Step.Alias; const n:Step=4;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Step=4', 'Step=5'))('check', 2)
+})
+
+test('generic class namespaces retain constructor arguments across imports', t => {
+  const files = {'src/lib.ts':'export class Cell<T>{get(v:T):T{return v;}} export namespace Cell {export function label():string{return "s";}}'}
+  const src = 'import {Cell} from "./lib"; const c=new Cell<number>(); const n:number=c.get(1); const s:string=Cell.label();'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string','s:number'), files)('check', 1)
+  project(t, src.replace('get(1)','get("s")'), files)('check', 2)
+})
+
+test('Extract cannot discard a deferred instance as a disjoint nominal type', t => {
+  const src = 'type W={n:number}; class C<T>{x:number=1; next():C<W>{throw 1;}} declare const v:Extract<C<W>,{x:number}>; '
+  project(t, src+'const n:number=v.x;')('check', 0)
+  project(t, src+'const n:number=v;')('check', 2)
+})
+
+test('recursive union aliases substitute method and class parameters together', t => {
+  const src = [
+    'type Result<T,E> = Ok<T,E> | Err<T,E>;',
+    'class Ok<T,E>{constructor(readonly value:T){} map<A>(f:(x:T)=>A):Result<A,E>{return new Ok<A,E>(f(this.value));}}',
+    'class Err<T,E>{constructor(readonly error:E){} map<A>(f:(x:T)=>A):Result<A,E>{return new Err<A,E>(this.error);}}',
+    'const first=new Ok<number,string>(1); const s:Result<string,string> = first.map(x=>"ok");'
+  ].join('\n')
+  project(t, src)('check', 0)
+  project(t, src.replace('s:Result<string,string>', 's:Result<string,number>'))('check', 2)
+  project(t, src.replace('f(this.value)', 'f(false)'))('check', 2)
+})
+
+test('declaration file merges reject conflicting exports and incompatible fields', t => {
+  const src = 'import type {Row} from "./lib"; function f(r:Row):number{return r.id;}'
+  const lib = 'export interface Row {id:number} export interface Row {name:string}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src, {'src/lib.d.ts':lib.replace('name:string','id:string')})('check', 2)
+  project(t, lib.replace('export interface Row {name', 'interface Row {name'))('check', 2)
+})
+
+test('nested deferred fields cannot prove disjointness in Extract', t => {
+  const src = 'interface Tree<T>{x:T;next:Tree<T[]>} type Q=Extract<Tree<number>,{next:{x:number[]}}>; declare const v:Q; const y:string=v;'
+  project(t, src)('check', 2)
+  project(t, src.replace('{next:{x:number[]}}', '{x:number}').replace('y:string=v','y:number=v.x'))('check', 0)
+})
+
+test('private class implementations cannot hide invalid interface declarations', t => {
+  const src = 'class C<T>{private v:T;constructor(x:T){this.v=x;}}'
+  project(t, src)('check', 0)
+  project(t, 'interface C<T>{bad:Missing} '+src)('check', 2)
+})
+
+test('PromiseLike forwarding checks private storage and both callback arguments', t => {
+  const src = [
+    'interface Pair<T,E>{value:T;error:E}',
+    'class AsyncPair<T,E> implements PromiseLike<Pair<T,E>> {',
+    'private promise:Promise<Pair<T,E>>; constructor(p:Promise<Pair<T,E>>){this.promise=p;}',
+    'then<A,B>(ok?:(r:Pair<T,E>)=>A|PromiseLike<A>,bad?:(e:unknown)=>B|PromiseLike<B>):PromiseLike<A|B>{return this.promise.then(ok,bad);}}',
+    'declare const p:AsyncPair<number,string>; async function f(){const r=await p; const n:number=r.value;}'
+  ].join('\n')
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('then(ok,bad)', 'then(bad,ok)'))('check', 2)
+  project(t, src.replace('then(ok,bad)', 'then(ok,missing)'))('check', 2)
+})
+
+test('nested parameter constraints and callback results specialize the same call', t => {
+  const src = 'declare function transform<T extends number,U,V=U>(box:{items:T[]}, f:(x:T)=>U):V; const s:string=transform({items:[1]}, x=>"ok");'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('[1]', '["bad"]'))('check', 2)
+  project(t, src.replace('x=>"ok"', 'x=>x.missing'))('check', 2)
+})
+test('generic rest tuples retain argument positions and enforce their bound', t => {
+  const src = 'declare function pack<T extends unknown[]>(...args:[...T]):T; const row=pack(1,"x"); const s:string=row[1];'
+  project(t, src)('check', 0)
+  project(t, src.replace('row[1]', 'row[0]'))('check', 1)
+  project(t, src.replace('unknown[]', 'number[]'))('check', 2)
+})
+test('same arity generic overloads check public inputs and implementation bodies', t => {
+  const src = 'function choose<T,U>(x:number,y:T,z:U):T; function choose<T,U>(x:string,y:T,z:U):U; function choose<T,U>(x:number|string,y:T,z:U):T|U{return y;} const n:number=choose("x","a",1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('choose("x"', 'choose(true'))('check', 2)
+  project(t, src.replace('return y', 'return missing'))('check', 2)
+})
+test('nested infer bindings distribute over records and stay in the true branch', t => {
+  const src = 'type Read<T> = T extends {data:infer A} ? A extends {item:infer B} ? B : never : never; const n:Read<{data:{item:number}}|{other:string}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace(': never : never', ': B : never'))('check', 2)
+})
+test('contravariant infer candidates require every union member', t => {
+  const src = 'type Both<T> = (T extends unknown ? (x:T)=>void : never) extends (x:infer R)=>void ? R : never; declare const row:Both<{a:number}|{b:string}>; const n:number=row.a; const s:string=row.b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+})
+test('mapped key templates preserve value types and remove optionality', t => {
+  const src = 'type Fields<T> = {+readonly [K in keyof T as `get_${K & string}`]-?:T[K]}; declare const row:Fields<{id?:number}>; const n:number=row.get_id;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('row.get_id', 'row.id'))('check', 2)
+})
+test('mapped key filtering preserves only the selected fields', t => {
+  const src = 'type Keep<T> = {-readonly [K in keyof T as K extends "drop" ? never : K]+?:T[K]}; const row:Keep<{readonly n:number;drop:string}> ={n:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('{n:1}', '{}'))('check', 0)
+  project(t, src.replace('{n:1}', '{drop:"bad"}'))('check', 2)
+})
+test('constrained captures validate every nested pattern and fallback', t => {
+  const src = 'type PickItem<T> = T extends {box:{item:infer I extends string}} ? I : number; const a:PickItem<{box:{item:string}}> ="ok"; const b:PickItem<{box:{item:boolean}}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('> =1;', '> ="bad";'))('check', 1)
+})
+test('generic overload constraints distinguish typed variables', t => {
+  const src = 'function get<T extends number,U>(x:T,y:U):T; function get<T extends string,U>(x:T,y:U):U; function get<T,U>(x:T,y:U):T|U{throw 0;} declare const key:string; const n:number=get(key,1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('key:string', 'key:boolean'))('check', 2)
+})
+test('contextual callbacks use later arguments and nested parameter types', t => {
+  const src = 'declare function apply<T,U>(f:(box:{item:T})=>U,x:T):U; const n:number=apply(box=>box.item,1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('box.item', 'box.missing'))('check', 2)
+})
+test('a single generic slot is inferred through record and array edges', t => {
+  const src = 'declare function read<T>(box:{items:T[]}):T; const s:string=read({items:["ok"]});'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+})
+test('overloaded record parameters select the public result with explicit or inferred slots', t => {
+  const src = 'function select<T,U>(box:{n:number},a:T,b:U):T; function select<T,U>(box:{s:string},a:T,b:U):U; function select<T,U>(box:unknown,a:T,b:U):T|U{throw 0;} declare const box:{s:string}; const n:number=select(box,"a",1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('select(box', 'select<string,number>(box'))('check', 0)
+  project(t, src.replace('n:number=select', 'n:string=select'))('check', 1)
+  project(t, src.replace('select(box', 'select<number,string>(box'))('check', 2)
+})
+test('nested promise and tuple captures bind distinct result slots', t => {
+  const src = 'type PickSecond<T> = T extends Promise<[infer A,infer B]> ? B : never; const s:PickSecond<Promise<[number,string]>> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('? B', '? Missing'))('check', 2)
+})
+test('tuple wrappers suppress distribution over a union', t => {
+  const src = 'type All<T> = [T] extends [string] ? string : number; const n:All<string|number> =1; const s:All<string> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('="ok";', '=1;'))('check', 1)
+})
+test('mapped conditional values use the concrete member in each application', t => {
+  const src = 'type Unwrap<T> = {readonly [K in keyof T]:T[K] extends {item:infer I} ? I : T[K]}; declare const a:Unwrap<{x:{item:number};y:string}>; declare const b:Unwrap<{x:{item:string}}> ; const n:number=a.x; const s:string=b.x; const y:string=a.y;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number', 'n:string'))('check', 1)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src+'a.x=1;')('check', 2)
+})
+test('intersections inferred from three function domains retain each member', t => {
+  const src = 'type Merge<T> = (T extends any ? (x:T)=>void : never) extends (x:infer R)=>void ? R : never; declare const m:Merge<{x:number}|{y:string}|{z:boolean}>; const x:number=m.x; const z:boolean=m.z;'
+  project(t, src)('check', 0)
+  project(t, src.replace('z:boolean=m.z', 'z:number=m.z'))('check', 1)
+  project(t, src.replace('m.x', 'm.missing'))('check', 2)
+})
+test('array literals in variadic tuple parameters keep their positions', t => {
+  const src = 'declare function tuple<T extends unknown[]>(xs:[...T]):T; const row=tuple(["a",1]); const n:number=row[1];'
+  project(t, src)('check', 0)
+  project(t, src.replace('row[1]', 'row[0]'))('check', 1)
+  project(t, src.replace('["a",1]', '["a",missing]'))('check', 2)
+  project(t, src.replace('unknown[]', 'string[]'))('check', 2)
+})
+test('map value inference retains independent key and value types', t => {
+  const src = 'type Value<T> = T extends Map<infer K,infer V> ? V : never; const s:Value<Map<number,string>> ="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('="ok"', '=1'))('check', 1)
+  project(t, src.replace('? V', '? K'))('check', 1)
+})
+test('explicit rest tuples enforce empty and nonempty arities', t => {
+  const src = 'declare function pack<T extends unknown[]>(...args:T):T; const row=pack<[number,string]>(1,"a"); const n:number=row[0];'
+  project(t, src)('check', 0)
+  project(t, src.replace('(1,"a")', '()'))('check', 2)
+  project(t, src.replace('(1,"a")', '(1)'))('check', 2)
+  project(t, src.replace('(1,"a")', '(1,2)'))('check', 2)
+})
+test('callback inputs may retain resolved type variables owned by the caller', t => {
+  const files = {'src/lib.ts':'export function visit<T>(items:readonly T[],fn:(x:T)=>number):number{throw 0;}'}
+  const src = 'import {visit} from "./lib"; function outer<T>(items:readonly T[],f:(x:T)=>number):number{return visit(items,item=>f(item));}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('f(item)', 'f(missing)'), files)('check', 2)
+  project(t, 'declare function use<T,U>(fn:(x:T)=>U):U; const result=use(x=>x);')('check', 2)
+})
+test('function rest inference captures the parameter tuple separately from the result', t => {
+  const src = 'type Parts<T> = T extends (...args:infer A)=>infer R ? [A,R] : never; type F=Parts<(a:string,b:number)=>boolean>; const s:F[0][0]="ok"; const b:F[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('F[0][0]', 'F[0][1]'))('check', 1)
+  project(t, src.replace('=true', '=1'))('check', 1)
+  project(t, src.replace('[A,R]', '[A,Missing]'))('check', 2)
+})
+test('mixed variance candidates cannot silently replace one another', t => {
+  const src = 'type Both<T> = T extends (x:infer R)=>infer R ? R : never; declare const value:Both<(x:number)=>string>;'
+  project(t, src)('check', 2)
+})
+
+test('class fields preserve annotations, modifiers and optional reads', t => {
+  const src = 'class Box { declare readonly label: string; public data!: { n: number }; note?: string; items: number[] = [1]; } const box = new Box(); '
+  project(t, src + 'const n: number = box.data.n; const s: string | undefined = box.note;')('check', 0)
+  project(t, src + 'const n: number = box.label;')('check', 1)
+  project(t, src + 'box.label = "x";')('check', 2)
+  project(t, src + 'const s: string = box.note;')('check', 2)
+  project(t, 'class Box { items: number[] = ["x"]; }')('check', 2)
+  project(t, 'class Box { declare x: number = 1; }')('check', 2)
+  project(t, 'class Box { x!: number = 1; }')('check', 2)
+})
+test('strict property initialization respects overrides and declaration-only fields', t => {
+  const src = 'class Box { x: number; y: string | undefined; z!: string; declare a: boolean; }'
+  assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => [r.code, r.column]), [[2564, 13]])
+  project(t, src, {}, {compilerOptions: {strict: true, strictPropertyInitialization: false}})('check', 0)
+  project(t, 'class Box<T> { value!: T; } const n: number = new Box<number>().value;')('check', 0)
+  project(t, 'class Box<T> { value!: T; } const n: number = new Box<string>().value;')('check', 1)
+})
+test('a const assertion ends before a type declaration on a new line', t => {
+  const src = 'const phases = {start: 1} as const\ntype Count = number; '
+  project(t, src + 'const n: Count = 1;')('check', 0)
+  project(t, src + 'const n: Count = "x";')('check', 1)
+})
+test('conditional template captures use the first separator and retain the suffix', t => {
+  const src = 'type Tail<T extends string> = T extends `${infer Head}.${infer Rest}` ? Rest : never; '
+  project(t, src + 'const s: Tail<"a.b.c"> = "b.c";')('check', 0)
+  project(t, src + 'const s: Tail<"a.b.c"> = "c";')('check', 2)
+  project(t, src + 'const s: Tail<"abc"> = "c";')('check', 1)
+  project(t, src.replace('? Rest', '? Missing'))('check', 2)
+})
+test('default classes and local default references keep their declared signatures', t => {
+  for (const lib of ['export default class Item { value!: number; }', 'class Item { value!: number; } export default Item;']) {
+    const src = 'import Item from "./lib"; const n: number = new Item().value;'
+    project(t, src, {'src/lib.ts': lib})('check', 0)
+    project(t, src.replace('n: number', 'n: string'), {'src/lib.ts': lib})('check', 1)
+  }
+  const files = {'src/lib.ts': 'const id = (n: number): number => n; export default id;'}
+  project(t, 'import id from "./lib"; const n: number = id(1);', files)('check', 0)
+  project(t, 'import id from "./lib"; const n: string = id(1);', files)('check', 1)
+})
+test('anonymous default functions check the owner body and imported calls', t => {
+  const lib = 'export default function (n: number): number { return n; }'
+  const src = 'import f from "./lib"; const n: number = f(1);'
+  project(t, src, {'src/lib.ts': lib})('check', 0)
+  project(t, src.replace('n: number', 'n: string'), {'src/lib.ts': lib})('check', 1)
+  project(t, src, {'src/lib.ts': lib.replace('return n', 'return "x"')})('check', 1)
+})
+test('forward annotated constants resolve in function bodies without bypassing local shadows', t => {
+  const src = 'function read(): number { return later; } const later: number = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('later: number = 1', 'later: string = "x"'))('check', 1)
+  project(t, src.replace('return later;', 'return later; const later: string = "bad";'))('check', 2)
+  project(t, 'const early = later; const later: number = 1;')('check', 2)
+})
+test('numeric globals check arity, argument types and shadowing', t => {
+  project(t, 'const n: number = Number.POSITIVE_INFINITY; const b: boolean = isNaN(Number.NaN); const x: bigint = BigInt(1);')('check', 0)
+  project(t, 'const n: number = isNaN(1);')('check', 1)
+  for (const src of ['isNaN("x");', 'isNaN(1, 2);', 'BigInt({});', 'BigInt(missing);', 'const Number = {}; Number.NaN;'])
+    project(t, src)('check', 2)
+})
+test('empty constructors and ambient generic constructors validate signatures', t => {
+  project(t, 'class Box { constructor() {} n!: number; } const n: number = new Box().n;')('check', 0)
+  project(t, 'class Box { constructor() { missing(); } }')('check', 2)
+  const src = 'import type * as lib from "./lib"; declare const box: lib.Box<string>; const s: string = box.value;'
+  const lib = 'export class Box<T> { constructor(value?: T); value: T; }'
+  project(t, src, {'src/lib.d.ts': lib})('check', 0)
+  project(t, src.replace('s: string', 's: number'), {'src/lib.d.ts': lib})('check', 1)
+  project(t, src, {'src/lib.d.ts': lib.replace('value?: T', 'value?: Missing')})('check', 2)
+})
+test('callable type parameter utilities defer until a concrete application', t => {
+  const src = 'type Wrap<F extends (...args: any[]) => any> = (...args: Parameters<F>) => ReturnType<F>; declare const f: Wrap<(n: number) => string>; '
+  project(t, src + 'const s: string = f(1);')('check', 0)
+  project(t, src + 'f("x");')('check', 2)
+  project(t, 'type Invalid<F extends string> = Parameters<F>;')('check', 2)
+  project(t, 'type Invalid<F extends number> = ReturnType<F>;')('check', 2)
+})
+test('guarded record indices are available only on the matching conditional branch', t => {
+  const src = 'type Read<T> = T extends {options: string[]} ? T["options"][number] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace('["options"]', '["missing"]'))('check', 2)
+  project(t, src.replace(': never', ': T["options"]'))('check', 2)
+})
+test('single assignment constructors prove initialization and validate both sides', t => {
+  const src = 'class Box { readonly value: number; constructor(n: number) { this.value = n; } } const n: number = new Box(1).value;'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('n: number)', 'n: string)'), src.replace('= n;', '= missing;'), src.replace('= n;', '= n; missing();'), src.replace('Box(1)', 'Box("x")')])
+    project(t, bad)('check', 2)
+  project(t, 'class C { items: number[] = []; } const a: number[] = new C().items;')('check', 0)
+  project(t, 'class C { items: number[] = [missing]; }')('check', 2)
+})
+test('imported subclasses preserve local base fields and inherited modifiers', t => {
+  const files = {'src/lib.ts': 'class Base { readonly n!: number; } export class Child extends Base { s!: string; }'}
+  const src = 'import {Child} from "./lib"; const x = new Child(); '
+  project(t, src + 'const n: number = x.n;', files)('check', 0)
+  project(t, src + 'const n: string = x.n;', files)('check', 1)
+  project(t, src + 'x.n = 1;', files)('check', 2)
+})
+test('callable bounds retain result restrictions and tuple arity', t => {
+  const src = 'type Args<F extends (...args: any[]) => string> = Parameters<F>; type A = Args<(n: number) => string>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number) => string', 'number) => number'))('check', 2)
+  project(t, 'declare const f: (...args: [number, string]) => number; const x: number = f(1,"s");')('check', 0)
+  project(t, 'declare const f: (...args: [number, string]) => number; f(1);')('check', 2)
+})
+test('conditional index checks require every record arm to expose the key', t => {
+  const src = 'type Item<T> = T extends {a: number[]} | {a: string[]} ? T["a"][number] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace('a: string', 'b: string'))('check', 2)
+})
+test('constructor assignments preserve argument order and optional field reads', t => {
+  const lib = 'export class Pair { readonly n: number; s?: string; constructor(n: number, s: string | undefined) { this.n = n; this.s = s; } }'
+  const src = 'import {Pair} from "./lib"; const pair = new Pair(1, "x"); const s: string | undefined = pair.s;'
+  project(t, src, {'src/lib.ts': lib})('check', 0)
+  for (const args of ['"x", 1', '1', '1, "s", 2'])
+    project(t, src.replace('1, "x"', args), {'src/lib.ts': lib})('check', 2)
+  for (const bad of [lib.replace('this.s = s;', ''), lib.replace('this.s = s;', 'this.n = n;'), lib.replace('this.n = n;', 'this.n = s;')])
+    project(t, bad)('check', 2)
+})
+test('local export aliases retain the public generic overload list', t => {
+  const files = {'src/lib.ts': 'function pick<A,B>(x:A,y:B):B; function pick<A,B,C>(x:A,y:B,z:C):C; function pick(x:any,y:any,z?:any):any {return z;} export {pick as choose};'}
+  const src = 'import {choose} from "./lib"; const s: string = choose(1,"s"); const n: number = choose(1,"s",2);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n: number', 'n: string'), files)('check', 1)
+  project(t, src + 'choose(1);', files)('check', 2)
+})
+test('readonly primitive field initializers keep literal types across imports', t => {
+  const files = {'src/lib.ts': 'export class Box { readonly kind = "box"; n = 1; }'}
+  const src = 'import {Box} from "./lib"; const b = new Box(); const k: "box" = b.kind; const n: number = b.n;'
+  project(t, src, files)('check', 0)
+  project(t, src + 'b.kind = "box";', files)('check', 2)
+  project(t, src.replace('n: number', 'n: string'), files)('check', 1)
+})
+test('typed weak maps retain key and payload identity and check constructors', t => {
+  const src = 'class Cache { data: WeakMap<object, string> = new WeakMap(); } const cache = new Cache(); '
+  project(t, src + 'const m: WeakMap<object, string> = cache.data;')('check', 0)
+  project(t, src + 'const m: WeakMap<object, number> = cache.data;')('check', 2)
+  project(t, 'const m: WeakMap<object, number> = new WeakMap<object, number>();')('check', 0)
+  for (const bad of [src.replace('object', 'number'), src.replace('string', 'Missing'), src.replace('WeakMap()', 'WeakMap(missing)'), 'const WeakMap = 0; ' + src])
+    project(t, bad)('check', 2)
+})
+test('an empty constructor does not initialize required fields', t => {
+  const src = 'class Box { x: number; y?: string = undefined; constructor() {} }'
+  assert.deepEqual(project(t, src)('check', 1, '--json').reports.map(r => r.code), [2564])
+  project(t, src.replace('x: number', 'x!: number'))('check', 0)
+  project(t, src.replace('= undefined', '= 42'))('check', 2)
+  project(t, 'class Box { constructor() {} constructor() {} }')('check', 2)
+})
+test('named record guards compare required fields structurally', t => {
+  const src = 'type Shape={id:number}; type Decide<T> =T extends Shape ? string : number; const a:Decide<{id:number;extra:string}> ="ok"; const b:Decide<{id:string}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('> =1;', '> ="bad";'))('check', 1)
+})
+test('unique symbol guards distinguish records and other declarations', t => {
+  const src = 'declare const x:unique symbol; declare const y:unique symbol; type Key=typeof x; type Decide<T> =T extends Key ? string : number; const a:Decide<Key> ="ok"; const b:Decide<typeof y> =1; const c:Decide<{id:number}> =2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('> =2;', '> ="bad";'))('check', 1)
+})
+test('non-callable records and unknown fail array and function captures', t => {
+  const src = 'type Picked<T> = T extends (infer M)[] ? M : T extends (...args:infer P)=>infer R ? R : T extends object ? string : number; const a:Picked<Record<string,unknown>> ="ok"; const b:Picked<unknown> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+})
+test('mapped string dictionaries transform the value for every key', t => {
+  const src = 'type Wrap<V> ={item:V}; type Rows<T> = {[K in keyof T]:Wrap<T[K]>}; type Item=Rows<Record<string,number>>["key"]["item"]; const a:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('Wrap<T[K]>', 'Wrap<K>'))('check', 2)
+})
+test('fluent generic classes return their own receiver', t => {
+  const src = 'class Box<T>{constructor(readonly item:T){} self():this{return this;}} const n:number=new Box<number>(1).self().item;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('return this','return missing'))('check', 2)
+})
+test('two interpolated keys form a non-distributive conditional subject', t => {
+  const src = 'type Select<A extends string,B extends string> = `${A}.${B}` extends "a.b" ? string : number; const hit:Select<"a","b"> ="ok"; const miss:Select<"a","x"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '2'))('check', 1)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('${B}', '${Missing}'))('check', 2)
+})
+test('self indexed interfaces read only completed fields including optionality', t => {
+  const src = 'interface Row {id:number; copy:Row["id"]; tag?:string; label:Row["tag"]} declare const r:Row; const n:number=r.copy; const s:string|undefined=r.label;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('Row["id"]','Row["copy"]'))('check', 2)
+  project(t, src.replace('Row["id"]','Row["missing"]'))('check', 2)
+})
+test('forward self indices preserve the referenced type and reject cycles', t => {
+  const src = 'interface Row {copy:Row["id"]; id:number} declare const r:Row; const n:number=r.copy;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('id:number','id:Row["copy"]'))('check', 2)
+})
+test('exported classes inherit from direct value imports across modules', t => {
+  const src = 'import {Leaf} from "./leaf"; const n:number=new Leaf().id;'
+  const files = {'src/base.ts':'export class Base {id=1;}', 'src/leaf.ts':'import {Base} from "./base"; export class Mid extends Base {} export class Leaf extends Mid {}'}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {...files,'src/leaf.ts':files['src/leaf.ts'].replace('import ', 'import type ')})('check', 2)
+})
+test('unshadowed Error subclasses expose inherited fields and validate construction', t => {
+  const src = 'import {Failure} from "./lib"; const s:string=new Failure().message;'
+  const files = {'src/lib.ts':'export class Failure extends Error {}'}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string','s:number'), files)('check', 1)
+  project(t, src.replace('Failure()', 'Failure(1)'), files)('check', 2)
+  project(t, src, {'src/lib.ts':'class Error {message=1;} export class Failure extends Error {}'})('check', 1)
+})
+test('weak sets preserve key identity separately from weak maps', t => {
+  const src = 'interface Key {id:number} declare const a:WeakSet<Key>; const b:WeakSet<Key> =a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:WeakSet<Key>', 'b:WeakMap<Key,number>'))('check', 2)
+  project(t, 'type Invalid=WeakSet<string>;')('check', 2)
+  project(t, 'type Invalid=WeakSet<object,number>;')('check', 2)
+})
+test('transitive callable constraints preserve return bounds', t => {
+  const src = 'interface Slot<F extends (...xs:any[])=>string>{fn:F} type Outer<G extends (n:number)=>string,H extends G> = Slot<H>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number)=>string','number)=>number'))('check', 2)
+  project(t, src.replace('H extends G','H'))('check', 2)
+})
+test('ambient generic statics are checked outside the instance type', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number>; const n:number=b.get();'
+  const lib = 'export class Box<T>{constructor(value:T); static title?:string; static parse?(s:string):number; get():T;}'
+  const run = (text, source = src) => project(t, source, {'src/lib.d.ts':text})
+  run(lib)('check', 0)
+  run(lib, src.replace('n:number','n:string'))('check', 1)
+  run(lib, src.replace('b.get()', 'b.title'))('check', 2)
+  run(lib.replace('title?:string','title?:T'))('check', 2)
+  run(lib.replace('s:string','s:Missing'))('check', 2)
+  run(lib.replace('title?:string','title:string=missing'))('check', 2)
+})
+test('newline method overloads retain nested results and check their implementation', t => {
+  const src = 'type Pair<T,E> = {value:T;error:E}; class Box<T>{constructor(readonly item:T){} map<R>(x:R):Pair<Pair<R,T>,T>\nmap<R,E>(x:R,y:E):Pair<R,E>\nmap(x:any,y?:any):any{return x;}} const b=new Box<number>(1); const n:number=b.item;'
+  project(t, src)('check', 0)
+  project(t, src.replace('return x','return missing'))('check', 2)
+  project(t, src.replace('Pair<R,T>', 'Missing<R,T>'))('check', 2)
+  project(t, src.replace('x:any','x:string'))('check', 2)
+})
+test('generic boolean tests distinguish unknown, any and primitive subjects', t => {
+  const src = 'type IsAny<T> = 0 extends 1 & T ? true : false; type IsUnknown<T> = IsAny<T> extends true ? false : unknown extends T ? true : false; const a:IsUnknown<unknown> =true; const b:IsUnknown<any> =false; const c:IsUnknown<string> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=true;', '=false;'))('check', 2)
+  project(t, src.replace('=false;', '=true;'))('check', 2)
+  project(t, src.replace('unknown extends T','unknown extends Missing'))('check', 2)
+})
+test('explicit generator completion and input types remain distinct', t => {
+  const src = 'declare const source:Generator<string,number,boolean>; const dest:Generator<string,number,boolean> =source;'
+  project(t, src)('check', 0)
+  for (const bad of ['Generator<number,number,boolean>', 'Generator<string,string,boolean>', 'Generator<string,number,string>', 'AsyncGenerator<string,number,boolean>', 'Generator<string,number>', 'Generator<string,Missing>'])
+    project(t, src.replace('dest:Generator<string,number,boolean>', 'dest:'+bad))('check', 2)
+})
+test('ambient namespace exports retain the module type arguments', t => {
+  const src = 'import type * as lib from "./lib"; declare const x:lib.Box<number>; const n:number=x.child.value;'
+  const lib = 'export as namespace kit; export interface Item<T>{value:T} export interface Box<T>{child:kit.Item<T>}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src.replace('n:number','n:string'), {'src/lib.d.ts':lib})('check', 1)
+  project(t, src, {'src/lib.d.ts':lib.replace('kit.Item', 'kit.Missing')})('check', 2)
+})
+test('imported enum member types follow the declaration through a barrel', t => {
+  const files = {'src/kind.ts':'export const enum Kind {A,B}', 'src/api.ts':'export * from "./kind";', 'src/lib.ts':'import {Kind} from "./api"; export interface Row {kind:Kind.A}'}
+  const src = 'import {Kind} from "./api"; import type {Row} from "./lib"; declare const row:Row; const k:Kind.A=row.kind;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Kind.A','Kind.B'), files)('check', 1)
+  project(t, src, {...files,'src/lib.ts':files['src/lib.ts'].replace('Kind.A','Kind.Missing')})('check', 2)
+})
+test('callable interfaces preserve named fields through inheritance', t => {
+  const src = 'interface Fn<T>{(v:T):number; label:string;} interface Child extends Fn<number>{id:number} declare const c:Child; const s:string=c.label; const n:number=c.id;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('(v:T)', '(v:Missing)'))('check', 2)
+  project(t, src.replace('id:number','label:number'))('check', 2)
+})
+test('copy mappings keep nested record intersections and unknown indices', t => {
+  const src = 'type Copy<T> = {[K in keyof T]:T[K]}; type A=Copy<{a:number}&{b:string}&{c:boolean}&Record<string,unknown>>; declare const x:A; const b:string=x.b; const a:number=x.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:string=x','b:number=x'))('check', 1)
+  project(t, src.replace('string,unknown','string,number'))('check', 2)
+  project(t, src.replace('c:boolean','a:boolean'))('check', 2)
+})
+test('newline callable members keep the signature and named methods separate', t => {
+  const src = 'interface Api {<T>(x:T):T\nvalue<V>(v:V):V\nlabel:string} declare const api:Api; const s:string=api.label;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('(v:V)', '(v:Missing)'))('check', 2)
+})
+test('readonly labeled tuples preserve every optional suffix length', t => {
+  const src = 'type Args=readonly [id:number, label?:string, active?:boolean]; declare const a:readonly [number]; declare const b:readonly [number,string,boolean]; const x:Args=a; const y:Args=b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number,string,boolean','number,number,boolean'))('check', 2)
+  project(t, src.replace('active?:', 'active:'))('check', 2)
+  project(t, src.replace('label?:string','label?:Missing'))('check', 2)
+})
+test('readonly object keeps its nonprimitive constraint', t => {
+  const src = 'declare const obj:object; const ok:Readonly<object> =obj;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=obj', '="oops"'))('check', 1)
+})
+test('required unknown intersects an optional field without dropping undefined', t => {
+  const src = 'type Copy<T> = {[K in keyof T]:T[K]}; type Row=Copy<{readonly a?:string}&{readonly a:unknown}>; declare const x:Row; const s:string|undefined=x.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string|undefined','s:string'))('check', 2)
+  project(t, src.replace('a:unknown', 'a:number'))('check', 2)
+})
+test('ambient methods retain generic slots and abstract results', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number>; const s:string=b.convert<string>("s"); const n:number=b.get();'
+  const lib = 'export abstract class Box<T>{convert<U>(v:U):U; abstract get():T;}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src.replace('n:number','n:string'), {'src/lib.d.ts':lib})('check', 1)
+  project(t, src.replace('("s")','(1)'), {'src/lib.d.ts':lib})('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('get():T','get():Missing')})('check', 2)
+})
+test('coalescing a typed record index checks the fallback and keeps the declared result', t => {
+  const src = 'declare const d:Record<string,{a:number}>; declare const k:string; const r=d[k]??null; const n:number=r.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('??null','??missing'))('check', 2)
+})
+test('optional string mappings preserve absent values and validate the key domain', t => {
+  const src = 'type Key="red"|"blue"; type Dict={[K in Key | (string & {})]?:string}; const d:Dict={red:"r"}; declare const key:string; const v:string|undefined=d[key];'
+  project(t, src)('check', 0)
+  project(t, src.replace('red:"r"', 'red:1'))('check', 2)
+  project(t, src.replace('v:string|undefined', 'v:string'))('check', 2)
+  project(t, src.replace('Key |', 'Missing |'))('check', 2)
+  project(t, src.replace('string & {}', 'string & {brand:number}'))('check', 2)
+})
+test('readonly dynamic mappings retain identity without granting arbitrary member reads', t => {
+  const src = 'declare const x:Readonly<any>; const y:Readonly<any> =x;'
+  project(t, src)('check', 0)
+  project(t, src + 'const n:number=x;')('check', 2)
+  project(t, src + 'x.missing();')('check', 2)
+})
+test('dynamic picks require a property key and preserve an opaque result', t => {
+  const src = 'interface Test<S>{select<K extends keyof S>(key:K): Pick<S,K>|Partial<S>} declare const t:Test<any>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof S','boolean'))('check', 2)
+  project(t, src + 'const n:number=t.select("x").x;')('check', 2)
+})
+test('a key constrained to never cannot select any property', t => {
+  const src = 'interface Test<S>{select<K extends keyof S>(key:K): Pick<S,K>} declare const t:Test<{}>;'
+  project(t, src)('check', 0)
+  project(t, src + 't.select("missing");')('check', 2)
+  project(t, src.replace('keyof S','string'))('check', 2)
+})
+test('ambient interfaces can add empty defaults to explicit class slots', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number,string>; const s:string=b.label; const n:number=b.get();'
+  const lib = 'export interface Box<T={},U={}>{label:U;} export class Box<T,U>{get():T;}'
+  const run = (text, source = src) => project(t, source, {'src/lib.d.ts':text})
+  run(lib)('check', 0)
+  run(lib, src.replace('s:string','s:number'))('check', 1)
+  run(lib.replace('T={}', 'V={}'))('check', 2)
+  run(lib.replace('Box<T,U>', 'Box<T,U=number>'))('check', 2)
+})
+test('indexed DOM parser parameters preserve the media type set', t => {
+  const src = 'type Args=Parameters<DOMParser["parseFromString"]>; const s:Args[0]="text"; const m:Args[1]="text/html";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"text"', '42'))('check', 1)
+  project(t, src.replace('text/html', 'text/plain'))('check', 2)
+  project(t, src.replace('parseFromString', 'missing'))('check', 2)
+})
+test('matching source constraints do not make unrelated type parameters interchangeable', t => {
+  const src = 'interface Pair<T extends string,U extends T>{a:T;b:U} type Test<A extends string,B extends A> = Pair<A,B>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('B extends A', 'B extends string'))('check', 2)
+})
+test('imported arrow return errors belong only to the defining module', t => {
+  const src = 'import {f} from "./lib"; const s:Promise<string> =f();'
+  const run = body => project(t, src, {'src/lib.ts':'export const f=async ():Promise<string> =>{return '+body+';};'})
+  run('"ok"')('check', 0)
+  run('missing')('check', 2)
+  const {reports} = run('1')('check', 1, '--json')
+  assert.equal(reports.length, 1)
+  assert.match(reports[0].fileName, /lib\.ts$/)
+  assert.equal(reports[0].code, 2322)
+})
+
+test('check binds arrow inputs at the exact contextual expression', t => {
+  project(t, [
+    'type Convert = (s: string) => number;',
+    'const direct: Convert = s => s.length;',
+    'const block: () => Convert = () => { return (s) => s.length; };',
+    'function factory(): Convert { return (s) => s.length; }',
+    'const nested: () => Convert = () => (s) => s.length;',
+    'function use(n: number, f: Convert): number { return f("x"); }',
+    'const result: number = use(1, (v) => v.length);'
+  ].join('\n'))('check', 0, '--json')
+})
+for (const source of [
+  'const f: (x: string) => number = x => x;',
+  'const f: (x: string) => number = (x, y) => y;',
+  'const f: () => (x: string) => number = () => { return (x) => x.missing; };',
+  'const f: (x: string) => number = (x) => { const g = (y) => y.length; return x.length; };',
+  'function use(f: (x: number) => number) {} use((x) => x.length);',
+  'const f: (x: number) => number = (x) => { missing(); return x; };'
+]) test('check rejects unsafe callback context ' + source, t => project(t, source)('check', 2, '--json'))
+
+const taggedInput = 'type Input = {kind: "a"; size: number} | {kind: "b"; text: string};'
+test('check narrows tagged callback cases and equality guards', t => {
+  project(t, taggedInput + `
+    const f: (v: Input) => string = (v) => {
+      switch (v.kind) {
+        case "a": return v.size.toString();
+        default: return "";
+      }
+    };
+    function read(v: Input): string { if (v.kind === "b") return v.text; return ""; }
+  `)('check', 0, '--json')
+})
+for (const body of [
+  'switch (v.kind) { case "a": return v.text; default: return ""; }',
+  'switch (v.kind) { case "a": case "b": return v.text; default: return ""; }',
+  'if (v.kind === "a") return v.text; return "";',
+  'if (v.kind === "a") return v.size.toString(false); return "";'
+]) test('check preserves tag boundaries ' + body, t => {
+  project(t, taggedInput + 'function read(v: Input): string {' + body + '}')('check', 2, '--json')
+})
+
+test('indexed records allow compatible tagged assertions and string key unions', t => {
+  project(t, 'function read(v: {[k: string]: unknown; tag: "x"; key: string}, d: Record<string, string>) { const r = v as {tag: "x"; key: "a"} | {tag: "x"; key: "b"}; return d[r.key] ?? "fallback"; }')('check', 0, '--json')
+})
+for (const target of ['{tag: "x"; key: number}', '{tag: "y"; key: string}']) {
+  test('indexed assertions reject ' + target, t => {
+    project(t, 'function read(v: {[k: string]: unknown; tag: "x"; key: string}) { return v as ' + target + '; }')('check', 2, '--json')
+  })
+}
+
+test('guarded array fields retain unknown elements in parenthesized callbacks', t => {
+  const src = 'function show(x: {items: unknown}): string { if (x.items && Array.isArray(x.items) && x.items.length > 0) { return x.items.map((v) => `[${v}]`).join(","); } return ""; }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('v}', 'v.missing}'), src.replace('&& x.items.length', '|| x.items.length'), src.replace('isArray(x.items)', 'isArray(missing)'), src.replace('(v)', '(v, w)')])
+    project(t, bad)('check', 2)
+})
+test('array includes and nullable record reads validate their inputs', t => {
+  const src = 'function test(x: {key: string} | null, xs: string[]): boolean { if (x) return xs.includes(x.key ?? ""); return false; }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('if (x)', ''), src.replace('x.key ?? ""', '42'), src.replace('?? ""', '?? missing')])
+    project(t, bad)('check', 2)
+})
+test('literal indices select fixed tuple elements', t => {
+  const src = 'type Item = [number, string]["1"]; const x: Item = "ok";'
+  project(t, src)('check', 0)
+  for (const index of ['2', '01', '-1']) project(t, src.replace('"1"', '"' + index + '"'))('check', 2)
+})
+test('DOM constructor checks respect shadowing and library selection', t => {
+  const src = 'function test(x: unknown): x is File { if (typeof File === "undefined") return false; return x instanceof File; }'
+  project(t, src)('check', 0)
+  project(t, src.replaceAll('File', 'Blob'))('check', 0)
+  project(t, 'const File = 1; ' + src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['es2022'],types:[]}})('check', 2)
+})
+test('string const assertions preserve identity in type queries', t => {
+  const src = 'const key = "read" as const; const v: typeof key = "read";'
+  project(t, src)('check', 0)
+  project(t, src.replace('= "read";', '= "other";'))('check', 2)
+})
+test('qualified typeof reads declared record members', t => {
+  const src = 'declare const row: {name: string}; const value: typeof row.name = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('row.name', 'row.missing'))('check', 2)
+  project(t, src.replace('"ok"', '42'))('check', 1)
+})
+
+test('ambient overloads verify array rest arguments and reject overlapping arities', t => {
+  const lib = 'export function f(): string; export function f(head: number, ...rest: string[]): number;'
+  const src = 'import {f} from "./lib"; const s: string = f(); const n: number = f(1, "x", "y");'
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, config)('check', status)
+  check(src, lib, 0)
+  check(src.replace('"y"', '2'), lib, 2)
+  check(src, lib.replace('head: number, ', ''), 2)
+  check(src, lib.replace('string[]', 'Missing[]'), 2)
+})
+test('static methods of private generic classes are checked outside the instance scope', t => {
+  const src = 'class Cell<T> { private v:T; constructor(x:T){this.v=x;} static id<U>(v:U):U{return v;} read():T{return this.v;} } const n:number=new Cell<number>(1).read();'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('return v;', 'return missing;'), src.replace('id<U>(v:U):U', 'id<U>(v:T):T'), src.replace('.read()', '.id(1)')])
+    project(t, bad)('check', 2)
+})
+test('method overload callbacks may return a parameter bounded by the implementation result', t => {
+  const src = 'class C { run<R extends string>(f: () => R): string; run(f: () => string): string { return f(); } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string', 'extends number'))('check', 2)
+})
+test('optional boolean tags only compare against possible values', t => {
+  const src = 'function f(x: {flag?: true} | {flag: false}) { return x.flag === false; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('flag: false', 'flag: true'))('check', 2)
+})
+
+test('grouped cases return through the shared body', t => {
+  const src = 'function f(k:string): number { switch(k) {case "a": case "b": return 1; default: return 2;} }'
+  project(t, src)('check', 0)
+  project(t, src.replace('return 1;', 'return missing;'))('check', 2)
+})
+test('trailing unknown index signatures preserve named fields across newlines', t => {
+  const src = 'interface Row { id: number\n tags?: string[]\n [key: string]: unknown } function read(row: Row): number { return row.id; }'
+  project(t, src)('check', 0)
+  assert.equal(project(t, src.replace('row.id', 'row.absent'))('check', 1, '--json').reports[0].code, 2322)
+  project(t, src.replace(': unknown', ': string'))('check', 2)
+})
+test('finite mapped keys require all entries and bound indexed reads', t => {
+  const src = 'const d: {[K in "a" | "b"]: string} = {a:"x",b:"y"}; function read(k:"a"|"b"):string{return d[k];}'
+  project(t, src)('check', 0)
+  project(t, src.replace(',b:"y"', ''))('check', 2)
+  project(t, src.replace('k:"a"|"b"', 'k:"a"|"z"'))('check', 2)
+})
+test('ArrayBuffer-backed byte arrays keep their backing store identity', t => {
+  const src = 'type Bytes = Uint8Array<ArrayBuffer>; function size(b: Bytes): number { return b.length; }'
+  project(t, src)('check', 0)
+  project(t, src.replace('ArrayBuffer', 'number'))('check', 2)
+  project(t, src + 'declare const plain: Uint8Array; size(plain);')('check', 2)
+})
+test('tuple prefix lookup through an array rest bound checks the key', t => {
+  const src = 'type First<T extends readonly [string, ...number[]]> = T[0];'
+  project(t, src)('check', 0)
+  project(t, src.replace('T[0]', 'T["other"]'))('check', 2)
+})
+
+test('template key evidence stays in the matching conditional arm', t => {
+  const src = 'type Read<D, K extends keyof D, A extends string, B extends string, C extends string> = `${A}.${B}` extends K ? C extends keyof D[`${A}.${B}`] ? D[`${A}.${B}`][C] : never : never;'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('D[`${A}.', 'D[`${B}.'), src.replace(': never;', ': D[`${A}.${B}`];'), src.replace('[C]', '[A]')])
+    project(t, bad)('check', 2)
+})
+test('literal call arguments must belong to their finite domain', t => {
+  const src = 'function choose(k: "a" | "b"): string { return k; } choose("a");'
+  project(t, src)('check', 0)
+  project(t, src.replace('choose("a")', 'choose("c")'))('check', 2)
+})
+
+test('ambient generic overloads select by verified disjoint arity', t => {
+  const lib = 'export function pick(): number; export function pick<T extends string>(value:T): T;'
+  const src = 'import {pick} from "./lib"; const n: number = pick(); const s: string = pick("ok");'
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files, config)('check', 0)
+  project(t, src.replace('"ok"', 'false'), files, config)('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('extends string', 'extends Missing')}, config)('check', 2)
+})
+test('closed implementation returns can be narrower than method overloads', t => {
+  const src = 'class C { run<T>(value:T): string | number; run(value:unknown): string { return "ok"; } }'
+  project(t, src)('check', 0)
+  project(t, src.replace('string | number', 'number | boolean'))('check', 2)
+  project(t, src.replace('return "ok"', 'return missing'))('check', 2)
+})
+test('key constraints transfer through a conditional parameter only in the true arm', t => {
+  const src = 'type Read<D,K extends keyof D,T extends string> = T extends K ? D[T] : never;'
+  project(t, src)('check', 0)
+  project(t, src.replace(': never', ': D[T]'))('check', 2)
+})
+
+test('object keys use verified object bounds and reject unknown arguments', t => {
+  const src = 'function keys<T extends object>(v:T):string[]{ return Object.keys(v); }'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('extends object', 'extends unknown'), src.replace('keys(v)', 'keys(v,1)'), 'const Object=1; ' + src])
+    project(t, bad)('check', 2)
+})
+test('Number parsers validate strings and optional radix', t => {
+  const src = 'const n:number = Number.parseInt("1",10) + Number.parseFloat("1");'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('10', 'false'), src.replace('parseFloat("1")', 'parseFloat(1)'), 'const Number=1; ' + src])
+    project(t, bad)('check', 2)
+})
+test('indexed search method signatures preserve element and map key types', t => {
+  const src = 'declare const a: string["includes"]; declare const b: Array<number>["includes"]; declare const c: Map<string,number>["has"]; a("x",1); b(2); c("key");'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('a("x",1)', 'a(1)'), src.replace('b(2)', 'b("x")'), src.replace('c("key")', 'c(1)')])
+    project(t, bad)('check', 2)
+})
+
+test('forward constraints check the later slot before applying the earlier bound', t => {
+  const src = 'interface Attr<R extends EventTarget>{ref:R} declare function view<P extends Attr<T>,T extends HTMLElement>(p:P):T;'
+  project(t, src)('check', 0)
+  project(t, src.replace('HTMLElement', 'string'))('check', 2)
+  project(t, src.replace('HTMLElement', 'T'))('check', 2)
+})
+test('generic PromiseLike forwarding preserves the payload slot', t => {
+  const src = 'function pass<T>(p:PromiseLike<T>):PromiseLike<T>{return p;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):PromiseLike<T>', '):PromiseLike<number>'))('check', 2)
+  project(t, 'async function read<T>(p:PromiseLike<T>):Promise<T>{return await p;}')('check', 2)
+})
+test('weak collection has signatures require the declared key', t => {
+  const src = 'declare const has:WeakMap<object,string>["has"]; declare const key:object; const b:boolean=has(key);'
+  project(t, src)('check', 0)
+  project(t, src.replace('has(key)', 'has(1)'))('check', 2)
+  project(t, src.replace('"has"', '"missing"'))('check', 2)
+})
+test('imported async generic functions specialize explicit Promise results', t => {
+  const src = 'import {load} from "./lib"; const p:Promise<number> = load<number>(1);'
+  const lib = 'export async function load<T>(value:T):Promise<T>{return value;}'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('(1)', '("bad")'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('Promise<T>', 'T')})('check', 2)
+})
+test('contextual record updates replace spread fields exactly once', t => {
+  const files = {'src/lib.ts':'export function wrap<T>(value:T):Readonly<T>{throw 0;}'}
+  const src = 'import {wrap} from "./lib"; interface Item{kind:"item"; value:number} function copy(x:Item):Readonly<Item>{return wrap({...x,value:1});}'
+  project(t, src, files)('check', 0)
+  for (const bad of ['value:"bad"', 'value:1,value:2', 'value:missing'])
+    project(t, src.replace('value:1', bad), files)('check', 2)
+})
+test('derived Error constructors validate the optional message and default', t => {
+  const lib = 'export class Failure extends Error {name="Failure"; constructor(message?:string){super(message ?? "failed");}}'
+  const src = 'import {Failure} from "./lib"; const s:string=new Failure().message; new Failure("x");'
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('"x"', '1'), {'src/lib.ts':lib})('check', 2)
+  for (const bad of ['missing', '1', '"x");missing('])
+    project(t, src, {'src/lib.ts':lib.replace('"failed"', bad)})('check', 2)
+})
+test('symbol registry calls retain forward declaration identity', t => {
+  const src = 'function key(){return marker;} const marker:unique symbol=Symbol("key"); const other:unique symbol=Symbol("key"); const k:typeof marker=key();'
+  project(t, src)('check', 0)
+  project(t, src.replace('typeof marker','typeof other'))('check', 2)
+  project(t, src.replace('Symbol("key")','Symbol(missing)'))('check', 2)
+})
+test('qualified typeof preserves inferred constant record fields', t => {
+  const src = 'const row={name:"ok"}; const value:typeof row.name="yes";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"yes"', '1'))('check', 1)
+  project(t, src.replace('row.name', 'row.missing'))('check', 2)
+})
+test('inherited string dictionaries check named fields and retain index values', t => {
+  const src = 'interface Dict{[key:string]:string|number} interface Row extends Dict{name:string} type Item=Row["other"]; const v:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('name:string', 'name:boolean'))('check', 2)
+  project(t, src.replace('v:Item=1', 'v:Item=false'))('check', 2)
+})
+test('callback overload bounds compare private storage only within one declaration', t => {
+  const src = 'class Box<T>{private v:T;constructor(v:T){this.v=v;}} class Other<T>{private v:T;constructor(v:T){this.v=v;}} class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}'
+  project(t, src)('check', 0)
+  for (const bad of ['Other<unknown>', 'Box<string>'])
+    project(t, src.replace('Box<unknown>', bad))('check', 2)
+  project(t, src.replace('read(f:(x:number)', 'read(f:(x:string)'))('check', 2)
+})
+test('finite key bounds project all selected record properties', t => {
+  const src = 'interface Text<T extends string>{text:T} interface Row{a:string;b:string} type View<K extends keyof Row> = Text<Row[K]>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:string', 'b:number'))('check', 2)
+  project(t, src.replace('keyof Row', '"a"|"missing"'))('check', 2)
+})
+test('static generic overloads align public slots and verify the implementation', t => {
+  const src = 'class Cell<T>{private v:T;constructor(v:T){this.v=v;} static id<A>(x:A):A\nstatic id<B>(x:B):B{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('(x:B)', '(x:number)'))('check', 2)
+  project(t, src.replace('return x', 'return missing'))('check', 2)
+})
+test('contextual record returns validate defined arms of optional fields', t => {
+  const src = 'interface Row{kind:"row";n?:number} function make(n?:number):Readonly<Row>{return {kind:"row",n};}'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('make(n?:number)', 'make(n?:string)'), src.replace('n?:number', 'n:number'), src.replace('",n}', '",n,extra:1}')])
+    project(t, bad)('check', 2)
+})
+test('optional uniform mappings select the concrete utility key set', t => {
+  const src = 'interface Style{color:string;reset():void} type Options={[K in keyof Omit<Style,"reset">]?:string|number}; const o:Options={color:1};'
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('color:1', 'reset:1'), src.replace('color:1', 'color:false'), src.replace('Omit<Style', 'Omit<Missing'), src.replace('string|number', 'Missing')])
+    project(t, bad)('check', 2)
+})
+test('readonly collection queries preserve keys without enabling writes', t => {
+  const src = 'declare const m:ReadonlyMap<string,number>; declare const s:ReadonlySet<number>; const size:number=m.size+s.size; declare const has:ReadonlyMap<string,number>["has"]; has("x");'
+  project(t, src)('check', 0)
+  for (const bad of ['m.set("x",1);', 's.add(1);', 'has(1);', 'const other:ReadonlySet<string> =s;', 'type Bad=ReadonlyMap<number>;'])
+    project(t, src+bad)('check', 2)
+})
+test('nested row projections require a key of the exact row', t => {
+  const src = 'type Cell<D,T extends keyof D,C> = D[T][C & keyof D[T]];'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof D[T]', 'keyof D'))('check', 2)
+})
+test('DOM key usages retain their finite literal domain', t => {
+  project(t, 'type Usage = KeyUsage; const usage:Usage="sign";')('check', 0)
+  project(t, 'type Usage = KeyUsage;', {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'type Usage = KeyUsage; const usage:Usage="bogus";')('check', 2)
+})
+test('optional CSS keys must agree with the inherited index signature', t => {
+  const src = "type Styles = {[K in keyof Omit<CSSStyleDeclaration,'item'|'setProperty'>]?:string|undefined}; interface All {[k:string]:string|undefined} interface Props extends All, Styles {cssText?:string}"
+  project(t, src)('check', 0)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'type CSSStyleDeclaration=number;'+src)('check', 2)
+  project(t, src.replace('?:string', '?:number'))('check', 2)
+  project(t, src.replace('?:string', '?:Missing'))('check', 2)
+})
+test('qualified type queries resolve later constant records', t => {
+  const src = "type Kind=typeof codes.ok; const codes={ok:'yes'} as const;"
+  project(t, src)('check', 0)
+  project(t, src.replace('codes.ok', 'codes.missing'))('check', 2)
+})
+test('forward arrow signatures keep their parameter and body checks', t => {
+  const src = 'function run():number{return later(1);} const later=(x:number):number=>x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('later(1)', 'later(true)'))('check', 2)
+  project(t, src.replace('=>x', '=>false'))('check', 2)
+})
+test('exported concrete classes check their implemented interface', t => {
+  const files = {'src/lib.ts':'interface Shape {read():number} export class Box implements Shape {read():number{return 1;}}'}
+  const src = "import {Box} from './lib'; const x:number=new Box().read();"
+  project(t, src, files)('check', 0)
+  project(t, src, {'src/lib.ts':files['src/lib.ts'].replace('read():number', 'read():string')})('check', 2)
+})
+test('imported private callback results require matching producers', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} get():T{return this.v;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('{Box}', '{Box,Other}').replace('Box<unknown>', 'Other<unknown>'), {'src/lib.ts':lib+lib.replace('Box','Other')})('check', 2)
+  project(t, src.replace('Box<unknown>', 'Box<string>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('get():T', 'get(f: (x:T)=>T):T')})('check', 2)
+})
+test('iterator method checks each yield and the completion type', t => {
+  const src = 'class Items { *[Symbol.iterator]():Generator<number,string>{yield 1;return "done";} }'
+  project(t, src)('check', 0)
+  project(t, src.replace('yield 1', 'yield false'))('check', 2)
+  project(t, src.replace('"done"', '1'))('check', 2)
+  project(t, src.replace('return ', 'return\n'))('check', 2)
+  project(t, src.replace('yield ', 'yield\n'))('check', 2)
+  project(t, 'const Symbol=1;'+src)('check', 2)
+})
+test('namespace interface keys include inherited names in declarations', t => {
+  const files = {'src/api.d.ts':'export declare namespace Tags { export interface Base {a:number;} export interface All extends Base {b:string;} }'}
+  const src = "import type {Tags} from './api'; type Tag=keyof Tags.All; const k:Tag='a';"
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Tags.All', 'Tags.Missing'), files)('check', 2)
+  project(t, src.replace("'a'", "'c'"), files)('check', 2)
+})
+test('open template substitutions require string operands', t => {
+  const src = 'type Label<T extends string> = `${T} as ${string}`;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string', 'extends object'))('check', 2)
+})
+test('contextual async methods check the awaited result', t => {
+  const src = "interface API {run:(x:number)=>Promise<number>} function make():API{return {async 'run'(x){return x;}};}"
+  project(t, src)('check', 0)
+  project(t, src.replace('return x', 'return missing'))('check', 2)
+  project(t, src.replace('Promise<number>', 'number'))('check', 2)
+})
+test('record alias parameters shadow module aliases', t => {
+  const src = 'type Item<T> = T; type Row<Item,Other=Item> = {v:Item;w:Other}; const row:Row<number> = {v:1,w:2};'
+  project(t, src)('check', 0)
+  project(t, src.replace('w:2', 'w:false'))('check', 2)
+})
+test('nested constant conditionals keep each false arm', t => {
+  const src = 'type Test<X,Y> = null extends X ? null extends Y ? number : string : boolean; const v:Test<null,string> = "ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('number', 'Missing'))('check', 2)
+})
+test('constrained tuple overrides preserve the required and rest slots', t => {
+  const src = 'interface Base {items?:[string,...string[]]|undefined} interface Child<T extends string> extends Base {items?:[T,...T[]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string','extends number'))('check', 2)
+  project(t, src.replace('...T[]','...number[]'))('check', 2)
+})
+test('await distributes over known promises and primitive alternatives', t => {
+  const src = 'async function read(v:number|Promise<number>):Promise<number>{return await v;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:number','v:string'))('check', 2)
+})
+test('readonly intersections retain open arguments until instantiation', t => {
+  const src = 'type View<T> = Readonly<{name:string}&T>; const row:View<{v:number}> = {name:"ok",v:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:1','v:false'))('check', 2)
+  project(t, src.replace('&T','&Missing'))('check', 2)
+})
+test('mapped column names can appear in open templates', t => {
+  const src = 'type Keys<D,T extends keyof D> = {[K in T]:keyof D[K]}[T]&string; type Label<D,T extends keyof D> = `${Keys<D,T>} as ${string}`;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Keys<D,T>','Keys<D,boolean>'))('check', 2)
+})
+test('multiline conditional members retain both arms and the following field', t => {
+  const src = 'interface API<T> {run():null extends T\n ? string\n : number\n next:boolean}'
+  project(t, src)('check', 0)
+  project(t, src.replace('string', 'Missing'))('check', 2)
+  project(t, src.replace('boolean', 'Missing'))('check', 2)
+})
+test('array inference after excluding a nullable alternative', t => {
+  const src = 'type Item<T> = Exclude<T,null> extends ReadonlyArray<infer I> ? I : never; const n:Item<number[]|null> = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('= 1;', '= "bad";'))('check', 1)
+  project(t, src.replace('? I', '? Missing'))('check', 2)
+})
+test('global Boolean checks all arguments and respects shadowing', t => {
+  project(t, 'const v:boolean=Boolean(1);')('check', 0)
+  for (const src of ['Boolean(1,2);','Boolean(missing);','const Boolean=1; Boolean(true);'])
+    project(t, src)('check', 2)
+})
+test('static string conversions require numeric arguments', t => {
+  for (const method of ['fromCharCode', 'fromCodePoint']) {
+    const src = 'const text:string=String.'+method+'(65,66);'
+    project(t, src)('check', 0)
+    project(t, src.replace('66','false'))('check', 2)
+    project(t, 'const String=1;'+src)('check', 2)
+  }
+})
+test('discarded JSON parsing validates the input without exposing a result', t => {
+  project(t, 'function parse(s:string):void{JSON.parse(s);}')('check', 0)
+  project(t, 'JSON.parse(1);')('check', 2)
+  project(t, 'const JSON=0; JSON.parse("x");')('check', 2)
+  project(t, 'const n:number=JSON.parse("1");')('check', 2)
+})
+test('URL parsing validates the URL and optional base', t => {
+  const src = 'function parse(s:string):boolean{if(URL.canParse){return URL.canParse(s);} new URL(s,"https://example.com");return true;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('canParse(s)', 'canParse(1)'))('check', 2)
+  project(t, src.replace('"https://example.com"', 'true'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('ambient variable declarations require a checked type and no initializer', t => {
+  const src = 'declare var runtime:{env:Record<string,string|undefined>};'
+  project(t, src)('check', 0)
+  project(t, src.replace('Record', 'Missing'))('check', 2)
+  project(t, 'declare var runtime:number=1;')('check', 2)
+})
+test('assertion declarations validate the subject, predicate and body', t => {
+  const src = 'function ensure(x:unknown):asserts x is string {if(typeof x!=="string"){throw new Error("bad");}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('asserts x is string','asserts x'))('check', 0)
+  project(t, src.replace('ensure(', 'ensure<T>(')+' ensure<number>(1);')('check', 2)
+  project(t, src.replace('asserts x', 'asserts other'))('check', 2)
+  project(t, src.replace('x:unknown', 'x:number'))('check', 2)
+  project(t, src.replace('new Error("bad")','missing'))('check', 2)
+})
+test('tuple overrides check projected elements individually', t => {
+  const src = 'interface Base {items?:[string,...string[]]|undefined} interface Child<T extends {v:string}> extends Base {items?:[T["v"],...T["v"][]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:string','v:number'))('check', 2)
+  project(t, src.replace('...T["v"][]','...number[]'))('check', 2)
+})
+test('ambient generic rest overloads require a unique compatible signature', t => {
+  const lib = 'export function choose<T>(tag:number,value:T,...args:string[]):T; export function choose<T>(tag:string,value:T,...args:number[]):T;'
+  const src = "import {choose} from './lib'; const n:number=choose(1,2,'a','b');"
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, {compilerOptions:{strict:true,skipLibCheck:true,types:[]}})('check', status)
+  check(src, lib, 0)
+  check(src.replace("'b'", '3'), lib, 2)
+  check(src.replace("'b'", 'missing'), lib, 2)
+  check(src.replace(",'a','b'", ''), lib.replace('tag:string','tag:number'), 2)
+  check(src, lib.replace('args:number[]', 'args:Missing[]'), 2)
+})
+test('typeof distinguishes Error from a string message', t => {
+  const src = 'function fail(message:string|Error):never{if(typeof message==="string"){throw new Error(message);} throw message;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('===','!=='))('check', 2)
+  project(t, src.replace('throw message','throw new Error(message)'))('check', 2)
+})
+test('SVG elements share Element ancestry without inheriting from HTMLElement', t => {
+  const src = 'interface Target<T extends Element>{node:T} type Item=Target<SVGElement>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends Element','extends HTMLElement'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('ambient self projections resolve independent fields on the default instance', t => {
+  const src = "import type {Row} from './lib'; const row:Row<number> = {copy:'x',value:'x'};"
+  const lib = "export interface Row<T=string> {copy:Row['value'];value:string;}"
+  const check = (code, decl, status) => project(t, code, {'src/lib.d.ts':decl}, {compilerOptions:{strict:true,skipLibCheck:true,types:[]}})('check', status)
+  check(src, lib, 0)
+  check(src.replace("copy:'x'", 'copy:false'), lib, 2)
+  check(src, lib.replace("'value'", "'copy'"), 2)
+  check(src, lib.replace("'value'", "'missing'"), 2)
+})
+
+test('large record projections check fields beyond the original arena limit', t => {
+  const fields = Array.from({length: 8300}, (_, i) => `k${i}: number | string;`).join('')
+  const src = `interface Wide {${fields} tail: boolean;} const x: Wide['tail'] = true;`
+  project(t, src)('check', 0)
+  project(t, src.replace('= true', '= 1'))('check', 1)
+})
+test('readonly intersections preserve both optional member constraints', t => {
+  const src = 'type Both = Readonly<{x?: number|string} & {x?: number|boolean}>; const a:Both={x:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:1', 'x:true'))('check', 2)
+})
+test('array literal type indexes preserve element types', t => {
+  const src = "type List = readonly string[]; const x:List['12']='ok';"
+  project(t, src)('check', 0)
+  project(t, src.replace("'ok'", '42'))('check', 1)
+  project(t, src.replace("'12'", "'012'"))('check', 2)
+})
+test('forward property queries check every constant member', t => {
+  const src = "type Key=typeof codes.ok; const codes={bad:0,ok:'yes'} as const;"
+  project(t, src)('check', 0)
+  project(t, src.replace('codes.ok', 'codes.no'))('check', 2)
+  project(t, src.replace('bad:0', 'bad:missing'))('check', 2)
+})
+test('generic hash fields remain private and validate the constructor assignment', t => {
+  const src = 'class Cell<T>{readonly #value:T;constructor(x:T){this.#value=x;} read():T{return this.#value;}} const n:number=new Cell<number>(1).read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('.read()', '.#value'))('check', 2)
+  project(t, src.replace('#value=x', '#value=false'))('check', 2)
+})
+test('async class methods check their promised payload', t => {
+  const src = 'class C {async read(x:number):Promise<number>{return x;}} const p:Promise<number> = new C().read(1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('Promise<number>{', 'number{'))('check', 2)
+  project(t, src.replace('return x', 'return false'))('check', 1)
+})
+test('array sort comparators consume both elements and return numbers', t => {
+  const src = 'function order(xs:readonly number[]):number[]{return xs.slice().sort((a,b)=>a-b);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a-b', 'false'))('check', 2)
+  project(t, src.replace('(a,b)=>a-b', '(a:string,b:string)=>1'))('check', 2)
+  project(t, src.replace('a-b', 'a-missing'))('check', 2)
+  project(t, src.replace('.slice()', ''))('check', 2)
+})
+test('interface generic methods compare independent names under the same bound', t => {
+  const src = 'interface Id<T>{run<U>(x:U):U} class Impl<T> implements Id<T>{run<V>(x:V):V{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:V):V{return x', 'x:V):number{return 1'))('check', 2)
+  project(t, src.replace('run<V>', 'run<V extends number>'))('check', 2)
+  project(t, src.replace('run<U>', 'missing:number;run<U>'))('check', 2)
+})
+test('ambient function namespace aliases require a resolved namespace', t => {
+  const api = "import {Types} from './types'; export function f(x:number):string; export function f():number; export namespace f {export import Data = Types;}"
+  const files = {'src/api.d.ts':api, 'src/types.d.ts':'export namespace Types { export interface Item {x:number} }'}
+  const src = "import {f} from './api'; const x:string=f(1);"
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  project(t, src, files, config)('check', 0)
+  project(t, src, {...files, 'src/api.d.ts':api.replace('= Types', '= Missing')}, config)('check', 2)
+  project(t, src.replace('f(1)', 'f(true)'), files, config)('check', 2)
+})
+test('recursive private producers preserve storage and receiver identity', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} get():T{return this.v;} again():this{return this;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('Box<unknown>', 'Box<number>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('again()', 'again(x:T)')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('return this;', 'return false;')})('check', 2)
+})
+test('array search callbacks receive the index and readonly source', t => {
+  const src = 'function pos(xs:readonly number[]):number{return xs.findIndex((x,i,arr)=>x+i>arr.length);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x+i', 'x+missing'))('check', 2)
+  project(t, src.replace('arr.length', 'arr.push(1)'))('check', 2)
+})
+test('unseeded reductions keep the element type across calls', t => {
+  const src = 'function sum(xs:readonly number[]):number{return xs.reduce((a,b)=>a+b);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a+b', 'true'))('check', 2)
+  project(t, src.replace('a+b', 'a+missing'))('check', 2)
+})
+test('forward indexed constraints read later record bounds', t => {
+  const src = "interface Pair<K extends T['kind'], T extends {kind:string}> { key:K; value:T } type P=Pair<'ok',{kind:'ok'}>;"
+  project(t, src)('check', 0)
+  project(t, src.replace("T['kind']", "T['missing']"))('check', 2)
+  project(t, src.replace("Pair<'ok'", "Pair<'no'"))('check', 2)
+})
+test('concrete hash field receivers validate private reads and storage', t => {
+  const src = 'class Cell { readonly #value:number; constructor(x:number){this.#value=x;} read():number{return this.#value;} } const n:number=new Cell(1).read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('.read()', '.#value'))('check', 2)
+  project(t, src.replace('x:number', 'x:string'))('check', 2)
+  project(t, src.replace('this.#value;', 'this.#other;'))('check', 2)
+})
+test('quoted fields after line breaks keep their optional types', t => {
+  const src = "interface HeadersLike { x?:string\n 'x#id'?:number } const h:HeadersLike={'x#id':1};"
+  project(t, src)('check', 0)
+  project(t, src.replace("'x#id'?:number", "'x#id'?:Missing"))('check', 2)
+  project(t, src.replace("'x#id':1", "'x#id':false"))('check', 2)
+})
+test('newline call signatures require one applicable overload', t => {
+  const src = 'interface Read { (x:number):string\n(x:string):number\n():boolean } declare const read:Read; const s:string=read(1); const n:number=read("ok"); const b:boolean=read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('read(1)', 'read(false)'))('check', 2)
+  project(t, src.replace('read(1)', 'read(missing)'))('check', 2)
+  project(t, src.replace('x:string', 'x:number'))('check', 2)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('():boolean', '():Missing'))('check', 2)
+})
+test('event type queries preserve inherited and replaced members', t => {
+  const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; const flag:typeof e.active=true; const el:typeof e.currentTarget=e.currentTarget;"
+  project(t, src)('check', 0)
+  project(t, src.replace('e.active', 'e.missing'))('check', 2)
+  project(t, src.replace('=true', '=42'))('check', 1)
+})
+
+test('computed symbol fields preserve declaration identity through imports', t => {
+  const files = {'src/keys.ts': 'export const key:unique symbol=Symbol.for("id"); export const other:unique symbol=Symbol.for("id");'}
+  const src = 'import {key,other} from "./keys"; type Row = {[key]: number}; type Value = Row[typeof key]; const x:Value=1;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('typeof key', 'typeof other'), files)('check', 2)
+  project(t, src.replace(':Value=1', ':Value="bad"'), files)('check', 1)
+  project(t, 'const key="id"; type Row = {[key]: Missing};')('check', 2)
+})
+
+test('finite mapped values bind each key separately', t => {
+  const src = 'type Keys="a"|"b"; type Row = {[K in Keys]: K}; const a:Row["a"]="a"; const b:Row["b"]="b";'
+  project(t, src)('check', 0)
+  project(t, src.replace('["a"]="a"', '["a"]="b"'))('check', 2)
+  project(t, src.replace('["b"]', '["c"]'))('check', 2)
+  project(t, src.replace(': K}', ': Missing}'))('check', 2)
+})
+
+test('function length is numeric in indexed types and reads', t => {
+  const src = 'type Fn=(n:string)=>boolean; function size(f:Fn):Fn["length"] {return f.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Fn["length"]', 'string'))('check', 1)
+  project(t, src.replace('"length"', '"missing"'))('check', 2)
+})
+
+test('DOM streams preserve direction and library availability', t => {
+  const src = 'function stream(s:WritableStream):WritableStream{return s;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):WritableStream', '):ReadableStream'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+})
+
+test('static field initializers are checked separately from instance fields', t => {
+  const src = 'class Status { static code:string="ok"; code:number=1; } const s:string=Status.code;'
+  project(t, src)('check', 0)
+  project(t, src.replace('string="ok"', 'string=1'))('check', 2)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('code:number=1', 'static code:number=1'))('check', 2)
+})
+
+test('disposal methods require a checked body and the disposable library', t => {
+  const config = {compilerOptions:{strict:true,lib:['ESNext']}}
+  const src = 'function defer(f:()=>void):Disposable{return {[Symbol.dispose]:()=>{f();},};}'
+  project(t, src, {}, config)('check', 0)
+  project(t, src.replace('f();', 'missing();'), {}, config)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+})
+
+test('async disposal awaits both arms of a void or thenable callback', t => {
+  const config = {compilerOptions:{strict:true,lib:['ESNext']}}
+  const src = 'function defer(f:()=>void|PromiseLike<void>):AsyncDisposable{return {[Symbol.asyncDispose]:async ()=>{await f();},};}'
+  project(t, src, {}, config)('check', 0)
+  project(t, src.replace('await f()', 'await f(1)'), {}, config)('check', 2)
+  project(t, src.replace('asyncDispose', 'dispose'), {}, config)('check', 2)
+})
+
+test('named ambient class imports include merged instance fields', t => {
+  const lib = 'export interface Box<T>{label:T;} export abstract class Box<T>{get():T;}'
+  const src = 'import {Box} from "./lib"; declare const b:Box<number>; const n:number=b.label; const m:number=b.get();'
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src+'new Box<number>();', files)('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('label:T','get:number')})('check', 2)
+})
+
+test('global namespace type queries require an exported declaration', t => {
+  const lib = 'export as namespace kit; export interface Item<T>{value:T} export type Marker=number;'
+  const src = 'import type {Marker} from "./lib"; declare const x:kit.Item<Marker>; const n:number=x.value;'
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {'src/lib.d.ts':lib.replace('export interface','interface')})('check', 2)
+  project(t, src.replace('kit.Item','other.Item'), files)('check', 2)
+})
+
+test('readonly event extension writes report the property and still check the value', t => {
+  const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; "
+  project(t, src+'const flag:boolean=e.active;')('check', 0)
+  assert.equal(project(t, src+'e.active=true;')('check', 1, '--json').reports[0].code, 2540)
+  project(t, src+'e.active=missing();')('check', 2)
+})
+
+test('open record reads require the matching key parameter', t => {
+  const src = 'function read<K extends string,V>(row:Record<K,V>,key:K):Record<K,V>[K]{return row[key];}'
+  project(t, src)('check', 0)
+  project(t, src.replace('[K]', '[string]'))('check', 2)
+  project(t, src.replace('return row[key]', 'return key'))('check', 2)
+})
+
+test('homomorphic projections accept only keys of their own source', t => {
+  const src = 'type Values<T,U> = Required<T>[keyof T]; type Item=Values<{a:number},{}>; const n:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof T', 'keyof U'))('check', 2)
+  project(t, src.replace('Item=1', 'Item="bad"'))('check', 1)
+})
+
+test('private producers may pass their slot to a callback and return the receiver', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} tap(f:(x:T)=>void):this{f(this.v);return this;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('Box<unknown>', 'Box<number>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('=>void', '=>T')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('this.v);', 'missing);')})('check', 2)
+})
+
+test('generic implementations must satisfy every interface overload', t => {
+  const src = 'interface Id<T>{run<U>(x:U,y:number):U;run<V>(x:V,y:string):V} class Impl<T> implements Id<T>{run<W>(x:W,y:number|string):W{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number|string', 'number'))('check', 2)
+  project(t, src.replace('string):V', 'string):number'))('check', 2)
+  project(t, src.replace('run<U>', 'other:T;run<U>'))('check', 2)
+})
+
+test('array union mapping checks both inputs and the callback result', t => {
+  const src = 'function sizes(xs:string[]|readonly string[]):number[]{return xs.map(x=>x.length);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('readonly string', 'readonly number'))('check', 2)
+  project(t, src.replace('number[]', 'string[]'))('check', 2)
+  project(t, src.replace('x.length', 'missing(x)'))('check', 2)
+})
+
+test('symbol registry calls allow a single trailing comma', t => {
+  const src = 'const id:unique symbol=Symbol.for("id",); type Data={readonly [id]?:number}; declare const d:Data; const v:number|undefined=d[id];'
+  project(t, src)('check', 0)
+  project(t, src.replace('"id",', '"id",missing()'))('check', 2)
+  project(t, src.replace('number|undefined', 'number'))('check', 2)
+  project(t, src.replace('d[id]', 'd["id"]'))('check', 2)
+})
+
+test('static fields do not erase constructor arguments', t => {
+  const src = 'class Status {constructor(readonly name:string){} static code:number=1;} const v:Status=new Status("ok");'
+  project(t, src)('check', 0)
+  project(t, src.replace('new Status("ok")', 'new Status()'))('check', 2)
+  project(t, src.replace('new Status("ok")', 'new Status(1)'))('check', 2)
+})
+
+test('weak collection predicates preserve a defaulted WeakKey bound', t => {
+  const src = 'function test<K extends WeakKey=WeakKey,V=unknown>(x:unknown):x is WeakMap<K,V>{return x instanceof WeakMap;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('WeakMap<K,V>', 'WeakSet<K>').replace('instanceof WeakMap', 'instanceof WeakSet'))('check', 0)
+  project(t, src.replace('=WeakKey', '=string'))('check', 2)
+  project(t, 'type WeakKey=number;'+src)('check', 2)
+})
+
+test('well-known iterator keys remain distinct from text properties', t => {
+  const src = 'function test(v:unknown):boolean{return typeof (v as {[Symbol.iterator]?:unknown})[Symbol.iterator]==="function";}'
+  project(t, src)('check', 0)
+  project(t, src.replace(')[Symbol.iterator]', ')["iterator"]'))('check', 2)
+  project(t, src.replace('(v as', '(missing as'))('check', 2)
+  project(t, 'const Symbol=1;'+src)('check', 2)
+})
+
+test('bounded mapped domains retain key identity on specialization', t => {
+  const src = 'type Tags<T extends PropertyKey> = {[K in T]: K}; type X=Tags<"red"|"blue">; const x:X["red"]="red";'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends PropertyKey', 'extends unknown'))('check', 2)
+  project(t, src.replace('="red";', '="blue";'))('check', 2)
+  project(t, src.replace(']: K', ']: Missing'))('check', 2)
+})
+
+test('optional finite keys retain missing values and reject unknown keys', t => {
+  const src = 'type Row={[K in "x"|"y"]?:number}; declare const r:Row; const n:number|undefined=r.x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number|undefined', 'number'))('check', 2)
+  project(t, src.replace('r.x', 'r.z'))('check', 2)
+})
+
+test('ambient exported symbol fields use the declaring module identity', t => {
+  const lib = 'export declare const id:unique symbol; export interface Entry {[id]:number}'
+  const src = 'import {id,Entry} from "./lib"; declare const e:Entry; const n:number=e[id];'
+  const files = {'src/lib.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number', 'n:string'), files)('check', 1)
+  project(t, src, {'src/lib.ts':lib.replace('unique symbol', 'symbol')})('check', 2)
+})
+
+test('named record mappings retain optional keys under value transformations', t => {
+  const src = 'interface Row {name:string; id?:number} type View={[K in keyof Row]:{value:Row[K]}}; declare const v:View; const s:string=v.name.value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('v.name.value','v.id.value'))('check', 2)
+  project(t, src.replace('Row[K]', 'Row["other"]'))('check', 2)
+})
+
+test('mapped brands refine payloads without losing the source contract', t => {
+  const src = 'declare const id:unique symbol; type Mark<K extends string> = {[id]:{[P in K]:P}}; interface Box<T>{value:T;ok:boolean} function mark<T,K extends string>(x:Box<T>):Box<T & Mark<K>>{return x as Box<T & Mark<K>>;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:Box<T>', 'x:Box<number>'))('check', 2)
+  project(t, src.replace('x:Box<T>', 'x:{value:T;ok:boolean;extra:string}'))('check', 2)
+  project(t, src.replace('return x as', 'return missing as'))('check', 2)
+})
+
+test('global DOM constructor queries verify the binding and forwarded argument', t => {
+  const files = {'src/lib.ts':'export declare const Failure:typeof globalThis.DOMException;'}
+  const src = 'import {Failure} from "./lib"; class Timeout extends Failure {constructor(message="timeout"){super(message);}}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('super(message)', 'super(1)'), files)('check', 2)
+  project(t, src.replace('super(message);', 'super(message);missing();'), files)('check', 2)
+  project(t, src, files, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+  project(t, src, {'src/lib.ts':'const globalThis=1; '+files['src/lib.ts']})('check', 2)
+})
+
+test('global constructor alternatives validate both branches', t => {
+  const src = 'declare const host:typeof globalThis; const ctor:typeof host.DOMException=typeof host.DOMException!=="undefined"?host.DOMException:(Error as unknown as typeof host.DOMException);'
+  project(t, src)('check', 0)
+  project(t, src.replace('Error as', 'missing as'))('check', 2)
+  project(t, src.replace('?host.DOMException', '?host.missing'))('check', 2)
+  project(t, 'const Error=1;'+src)('check', 2)
+})
+
+test('Error subclasses expose checked required and zero argument constructors', t => {
+  for (const [params, message, args] of [['message:string','message','"ok"'],['','"failed"','']]) {
+    const src = `class Failure extends Error { constructor(${params}) { super(${message}); } } const s:string=new Failure(${args}).message;`
+    project(t, src)('check', 0)
+    project(t, src.replace('new Failure('+args+')','new Failure(1)'))('check', 2)
+    project(t, src.replace('super('+message+')','super(42)'))('check', 2)
+    project(t, src.replace('); }','); missing(); }'))('check', 2)
+  }
+})
+test('Error options preserve the optional message, cause and library boundary', t => {
+  const src = 'class Failure extends Error { constructor(message?:string, options?:ErrorOptions){super(message, options);} } new Failure(); new Failure("bad",{cause:42});'
+  project(t, src)('check', 0)
+  project(t, src.replace('cause:42','other:42'))('check', 2)
+  project(t, src.replace('message, options','options, message'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',types:[]}})('check', 2)
+})
+test('Error interfaces check inherited fields and optional stack', t => {
+  const src = 'interface Failure extends Error {code:number} declare const err:Failure; const s:string=err.message; const trace:string|undefined=err.stack;'
+  project(t, src)('check', 0)
+  project(t, src.replace('code:number','message:number'))('check', 2)
+  project(t, src.replace('code:number','name?:string'))('check', 2)
+})
+test('recursive record bounds apply to every tuple override slot', t => {
+  const src = 'interface Issue {id:number; children?:[Issue,...Issue[]]|undefined} interface Group<T extends Issue> extends Issue {children?:[T,...T[]]}'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends Issue>', 'extends {id:string}>'))('check', 2)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+})
+test('dictionary numeric keys and disjoint intersection lookups preserve types', t => {
+  const src = 'type D = {[key:string]:number}; type R = {x:string}&{y:number}; const n:D[number]=1; const v:R["y"]=2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="x";'))('check', 1)
+  project(t, src.replace('["y"]','["missing"]'))('check', 2)
+  project(t, src.replace('x:string','y:string'))('check', 2)
+})
+test('forward property queries on declared constants preserve optionality', t => {
+  const src = 'type Value=typeof settings.count; declare const settings:{count:number}; const n:Value=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('count:number','other:number'))('check', 2)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+})
+test('literal returns retain signed and string union members', t => {
+  const src = 'function cmp():-1|0|1{return -1;} function label():"x"|"y"{return "x";}'
+  project(t, src)('check', 0)
+  project(t, src.replace('return -1','return -2'))('check', 2)
+  project(t, src.replace('return "x"','return "z"'))('check', 2)
+})
+test('tuple return expressions match one complete branch', t => {
+  const src = 'function read(n:number):[number,null]|[null,string]{return [n,null];}'
+  project(t, src)('check', 0)
+  for (const bad of ['n,"x"', 'null,null', 'n', 'n,missing', 'n,null,1'])
+    project(t, src.replace('[n,null]', '['+bad+']'))('check', 2)
+})
+test('Error name writes check the expression and remaining statements', t => {
+  const src = 'class Failure extends Error {constructor(a:string,b:string){super(a);this.name=b;}} new Failure("a","b");'
+  project(t, src)('check', 0)
+  for (const bad of ['42', 'missing', 'b;missing()'])
+    project(t, src.replace('name=b','name='+bad))('check', 2)
+  project(t, src.replace('name=b','other=b'))('check', 2)
+})
+test('typed catch assertions retain a rigid result tuple', t => {
+  const src = 'function attempt<T,E=unknown>(f:()=>T):[null,T]|[E,null]{try{return [null,f()];}catch(err){return [err as E,null];}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('err as E','missing as E'))('check', 2)
+  project(t, src.replace('err as E','err as T'))('check', 2)
+})
+test('string predicates narrow only successful branches', t => {
+  const src = 'declare function valid(s:unknown):s is "a"|"b"; function parse(s:string):"a"|"b"{if(valid(s)){return s;}throw new Error("bad");}'
+  project(t, src)('check', 0)
+  project(t, src.replace('if(valid(s))','if(!valid(s))'))('check', 2)
+  project(t, src.replace('is "a"','is "c"'))('check', 2)
+})
+test('ordinary function arguments length retains its numeric type', t => {
+  const src = 'function count():number{return arguments.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number','string'))('check', 1)
+  project(t, 'const n=arguments.length;')('check', 2)
+  project(t, src.replace('length','missing'))('check', 2)
+})
+test('comparisons of explicitly dynamic operands still check both expressions', t => {
+  const src = 'function compare(a:any,b:any):-1|0|1{if(a<b){return -1;}return 0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a<b','a<missing'))('check', 2)
+  project(t, src.replace('a:any,b:any','a:unknown,b:unknown'))('check', 2)
+})
+test('optional dynamic parameters allow explicit numeric assertions', t => {
+  const src = 'function positive(n?:any):boolean{return (n as number)>0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('any','string'))('check', 2)
+  project(t, src.replace('n as','missing as'))('check', 2)
+})
+test('async typed catch tuples validate both Promise branches', t => {
+  const src = 'async function attempt<T extends string,E=unknown>(f:()=>Promise<T>):Promise<[null,T]|[E,null]>{try{const x=await f();return [null,x];}catch(err){return [err as E,null];}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('T extends string', 'T'))('check', 2)
+  project(t, src.replace('await f()', 'f()'))('check', 2)
+  project(t, src.replace('err as E','missing as E'))('check', 2)
+})
+test('array guards in conditional expressions preserve the element type', t => {
+  const src = 'function format(v:string|string[]|RegExp):string{return `x${Array.isArray(v)?v.join(","):v}`;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('join(",")','join(1)'))('check', 2)
+  project(t, src.replace('join(",")','missing()'))('check', 2)
+})
+test('contextual empty sets retain the annotated element for writes', t => {
+  const src = 'const seen:Set<string> = new Set(); function log(s:string):void{seen.add(s);console.warn(s);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('add(s)','add(1)'))('check', 2)
+  project(t, src.replace('warn(s)','warn(missing)'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+})
+test('fixed tuple length queries retain literal width', t => {
+  const src = 'type Size=[string,number]["length"]; const size:Size=2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=2;', '=3;'))('check', 2)
+})
+test('inherited intersections retain both disjoint record surfaces', t => {
+  const src = 'type Parent={x:string}&{y:number}; interface Child extends Parent {z:boolean} declare const v:Child; const n:number=v.y;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:string','y:string'))('check', 2)
+  project(t, src.replace('z:boolean','x:number'))('check', 2)
+})
+test('newline-delimited dictionary fields keep named obligations', t => {
+  const src = 'type Payload={[k:string]:unknown\nexp?:number\nname:string}; declare const p:Payload; const s:string=p.name;'
+  project(t, src)('check', 0)
+  project(t, src.replace('unknown', 'number'))('check', 2)
+  project(t, src.replace('p.name','p.exp'))('check', 2)
+})
+test('recursive inherited tuples require a verified bound for every element', t => {
+  const src = 'interface Base {id:number; children?:[Base,...Base[]]} interface Group<T extends Base> extends Base {children:[T,...T[]]} type NodeGroup = Group<NodeGroup>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('...T[]','...string[]'))('check', 2)
+  project(t, src.replace('extends Base {children','extends Base {id:string; children'))('check', 2)
+})
+test('Error constructors validate defaults and every direct field assignment', t => {
+  const src = 'class Failure extends Error {readonly detail?:string;readonly status:400|500;constructor(status:400|500=500, opts?:{message?:string;cause?:unknown}){super(opts?.message,{cause:opts?.cause});this.detail=opts?.message;this.status=status;}} const n:number=new Failure().status;'
+  project(t, src)('check', 0)
+  for (const bad of ['this.status="bad";', '', 'this.status=status;this.status=400;', 'this.other=status;'])
+    project(t, src.replace('this.status=status;',bad))('check', 2)
+  project(t, src.replace('=500,','=403,'))('check', 2)
+  project(t, src.replace('cause:opts?.cause','cause:missing'))('check', 2)
+  project(t, src.replace('cause:opts?.cause','cause:1,other:2'))('check', 2)
+  project(t, src.replace('new Failure()', 'new Failure(403)'))('check', 2)
+  project(t, src.replace('new Failure()', 'new Failure(400)'))('check', 0)
+})
+test('DOM performance call signatures check arity and shadowing', t => {
+  const src = 'function current():number{if(typeof performance!=="undefined"){return performance.now();}return Date.now();}'
+  project(t, src)('check', 0)
+  project(t, src.replace('performance.now()', 'performance.now(1)'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022'],types:[]}})('check', 2)
+  project(t, 'const performance={now:1};'+src)('check', 2)
+})
+test('forward computed keys preserve imported symbol identity', t => {
+  const files = {'src/keys.ts':'export const key:unique symbol=Symbol.for("k");export const other:unique symbol=Symbol.for("k");','src/barrel.ts':'export * from "./keys";'}
+  const src = 'type Box<T> = {[key]:T}; import {key,other} from "./barrel"; declare const b:Box<number>; const n:number=b[key];'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('b[key]', 'b[other]'), files)('check', 2)
+  project(t, src.replace('import {key','import {missing as key'), files)('check', 2)
+})
+test('tuple returns reject excess fields in fresh objects', t => {
+  project(t, 'function f():[{x:number}]{return [{x:1,y:2}];}')('check', 2)
+})
+test('conditional queries use the declared value type', t => {
+  const src = 'declare const settings:{count:number}; type Choice=typeof settings extends {count:number}?string:number; const x:Choice="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('count:number}?','count:string}?'))('check', 1)
+  project(t, src.replace('typeof settings','typeof missing'))('check', 2)
+})
+test('optional Error stack hooks require a compatible signature and complete arguments', t => {
+  const src = 'class Failure extends Error {constructor(message?:string, options?:{cause?:unknown}) {super(message,options);this.name=this.constructor.name;(Error as {captureStackTrace?:(target:object,ctor?:Function)=>void}).captureStackTrace?.(this,this.constructor);}} new Failure();'
+  project(t, src)('check', 0)
+  for (const bad of ['(missing,this.constructor)', '(this,42)', '(this,this.constructor);missing()'])
+    project(t, src.replace('(this,this.constructor)',bad))('check', 2)
+  project(t, src.replace('target:object','target:string'))('check', 2)
+  project(t, src.replace('constructor.name','constructor.missing'))('check', 2)
+  project(t, src.replace('Trace?.(', 'Trace('))('check', 2)
+})
+test('symbol keyed aliases retain their declaring module inside functions', t => {
+  const files = {'src/keys.ts':'export const key:unique symbol=Symbol.for("key");'}
+  const src = 'type Box<T> = {[key]:T}; import {key} from "./keys"; function get(v:Box<number>):number{return v[key];}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Box<number>', 'Box<string>'), files)('check', 1)
+})
+test('Error constructor arguments respect explicit libraries and unused parameters', t => {
+  const src = 'export class Failure extends Error {constructor(opts?:ErrorOptions){super("x",opts);}}'
+  project(t, src, {}, {compilerOptions:{target:'ES2022',strict:true,lib:['ES2021'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{target:'ES2021',strict:true,lib:['ES2022'],types:[]}})('check', 0)
+  const {reports} = project(t, src.replace('"x",opts','"x"'), {}, {compilerOptions:{strict:true,target:'ES2022',noUnusedParameters:true,types:[]}})('check', 1, '--json')
+  assert.equal(reports[0].code, 6133)
+})
+test('closed type query conditionals validate the unselected arm', t => {
+  const src = 'declare const settings:{count:number}; type Choice=typeof settings extends {count:number}?string:Missing;'
+  project(t, src)('check', 2)
+  project(t, src.replace('count:number}?string:Missing','count:string}?Missing:number'))('check', 2)
+})
+test('optional Error options require a common property on nonempty variables', t => {
+  const src = 'class Failure extends Error {constructor(opts?:ErrorOptions){super("x",opts);}} const o={cause:1}; new Failure(o);'
+  project(t, src)('check', 0)
+  project(t, src.replace('cause:1','other:1'))('check', 2)
+  project(t, src.replace('cause:1',''))('check', 0)
+  project(t, src.replace('Failure(o);','Failure(1);'))('check', 2)
+})
+test('numeric intersection detects explicit any and defers open inputs', t => {
+  const src = 'type Check<T> =0 extends T & 1 ? true : false; const a:Check<any> =true; const b:Check<number> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Check<any>', 'Check<string>'))('check', 2)
+  project(t, src.replace('T & 1','Missing & 1'))('check', 2)
+})
+test('explicit any indexed types still require a valid key', t => {
+  project(t, 'type Read<T> =T["id"];')('check', 2)
+  project(t, 'type Read=any["id"]; type Path=any[`key-${string}`];')('check', 0)
+  project(t, 'type Read=any[boolean];')('check', 2)
+  project(t, 'type Read=any[Missing];')('check', 2)
+})
+test('explicit any distributes over both outcomes of a primitive guard', t => {
+  const src = 'type PickArm<T> =T extends string ? number : string; const a:PickArm<any> =1; const b:PickArm<any> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '=true;'))('check', 2)
+  project(t, src.replace(': string;', ': Missing;'))('check', 2)
+})
+test('tuple constraints validate each element against the rest slot', t => {
+  const src = 'type Head<T extends readonly [string,...number[]]> =T[0]; const a:Head<readonly [string,number,number]> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('number,number', 'number,string'))('check', 2)
+  project(t, src.replace('readonly [string,number,number]', '[]'))('check', 2)
+  project(t, src.replace('extends readonly', 'extends'))('check', 2)
+})
+test('global parseInt checks radix, operands and lexical shadowing', t => {
+  const src = 'const n:number=parseInt("ff",16);'
+  project(t, src)('check', 0)
+  for (const args of ['1', '"s","x"', '"s",missing', '"s",2,3'])
+    project(t, src.replace('"ff",16', args))('check', 2)
+  project(t, 'function f(parseInt:(x:string)=>string):number{return parseInt("1");}')('check', 1)
+})
+test('string union defaults must be members of the declared domain', t => {
+  const src = 'function f(v:"a"|"b"="a"):string{return v;} f();'
+  project(t, src)('check', 0)
+  project(t, src.replace('="a"', '="c"'))('check', 2)
+})
+test('non-null optional numeric arguments retain their type', t => {
+  const src = 'function f(n?:number):number{return Math.floor(n!);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('?:number','?:string'))('check', 2)
+  project(t, src.replace('n!', 'missing!'))('check', 2)
+})
+test('numeric complement validates its complete operand', t => {
+  const src = 'function f(n:number):number{return ~~(n * 2);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n * 2','missing'))('check', 2)
+  project(t, src.replace('n * 2','"x"'))('check', 2)
+})
+test('numeric XOR assignment checks mutability and the right operand', t => {
+  const src = 'let n=1; n ^= 2;'
+  project(t, src)('check', 0)
+  for (const bad of ['"x"', 'missing', '2n'])
+    project(t, src.replace('2',bad))('check', 2)
+  project(t, src.replace('let','const'))('check', 2)
+})
+test('forward reads of module constants preserve scalar literals', t => {
+  const src = 'function f():number{return limit;} const limit=42;'
+  project(t, src)('check', 0)
+  project(t, src.replace('42','missing'))('check', 2)
+  project(t, src.replace('return limit;', 'return limit; const limit="s";'))('check', 2)
+  project(t, src.replace('42','"x"'))('check', 2)
+})
+test('conditional guards with explicit any validate named primitive unions', t => {
+  const src = 'type U=number|string; type A<T> = T extends U ? string : boolean; const a:A<any> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=false;', '=1;'))('check', 2)
+  project(t, src.replace('extends U','extends Missing'))('check', 2)
+})
+test('explicit any projections accept constrained keys only', t => {
+  const src = 'type Read<K extends string> = any[K];'
+  project(t, src)('check', 0)
+  project(t, src.replace('string','unknown'))('check', 2)
+  project(t, src.replace('any','unknown'))('check', 2)
+})
+test('explicit any tests against structural unions and key domains keep both arms', t => {
+  const src = 'type U={x:string}|number[]|string; type A<T> = T extends U ? number : string; const a:A<any> =1; const b:A<any> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '=true;'))('check', 2)
+  project(t, src.replace('number[]', 'Missing[]'))('check', 2)
+  const keys = 'type A<D,T> = T extends keyof D ? number : string; const x:A<any,any> ="s";'
+  project(t, keys)('check', 0)
+  project(t, keys.replace('="s"', '=true'))('check', 2)
+})
+test('typed numeric default assertions must reference the declared slot', t => {
+  const src = 'function depth<D extends number = 1>(d:D = 1 as D):D{return d;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('1 as D', '"bad" as D'))('check', 2)
+  project(t, src.replace('as D', 'as Missing'))('check', 2)
+  project(t, src.replace('d:D', 'd:string'))('check', 2)
+})
+test('dynamic type keys require an explicit dynamic receiver', t => {
+  project(t, 'type Read=any[any];')('check', 0)
+  project(t, 'type Read=unknown[any];')('check', 2)
+  project(t, 'type Read=any[unknown];')('check', 2)
+})
+test('dictionary projections validate string and numeric key constraints', t => {
+  const src = 'type Value<K extends string> = Record<string,number>[K]; const a:Value<"x"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string','extends number').replace('"x"','1'))('check', 0)
+  project(t, src.replace('extends string','extends symbol'))('check', 2)
+  project(t, src.replace('=1;', '="s";'))('check', 1)
+})
+test('numeric literal string indices select string characters', t => {
+  const src = 'type Char=string[0]; const c:Char="x";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"x"', '42'))('check', 1)
+  project(t, src.replace('[0]', '[false]'))('check', 2)
+})
+test('map callbacks receive the numeric index with the element type', t => {
+  const src = 'function f(xs:readonly string[]):number[]{return xs.map((x,i)=>x.length+i);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x.length+i', 'i.length'))('check', 2)
+  project(t, src.replace('x.length+i', 'missing(i)'))('check', 2)
+  project(t, src.replace('(x,i)', '(x,x)'))('check', 2)
+})
+test('generic construct signatures check explicit and inferred type arguments', t => {
+  const decl = 'type Factory=new <T extends number>(n:T)=>{value:T}; declare const C:Factory; '
+  project(t, decl+'const n:number=new C<number>(1).value;')('check', 0)
+  project(t, decl+'const n:number=new C(1).value;')('check', 0)
+  project(t, decl+'const n:string=new C(1).value;')('check', 1)
+  for (const expr of ['C(1)', 'new C<string>("bad")', 'new C<number>("bad")', 'new C(missing)', 'new C()', 'new C(1,2)'])
+    project(t, decl+expr+';')('check', 2)
+  project(t, decl.replace('value:T','value:Missing'))('check', 2)
+})
+test('generic constructors cannot be substituted by ordinary call signatures', t => {
+  const src = 'type Factory=new <T>(v:T)=>{v:T}; declare const C:Factory; const copy:Factory=C;'
+  project(t, src)('check', 0)
+  project(t, src.replace('C:Factory', 'C:<T>(v:T)=>{v:T}'))('check', 2)
+})
+test('async iterator signatures require the library and a unique symbol key', t => {
+  const src = 'interface Stream<T>{[Symbol.asyncIterator]():AsyncIterableIterator<T>} declare const s:Stream<string>; const i:AsyncIterableIterator<string> =s[Symbol.asyncIterator]();'
+  project(t, src)('check', 0)
+  project(t, src.replace('Iterator<string>', 'Iterator<number>'))('check', 2)
+  project(t, src.replace('Iterator<T>', 'Iterator<Missing>'))('check', 2)
+  project(t, src.replace('s[Symbol.asyncIterator]', 's[Symbol.iterator]'))('check', 2)
+  project(t, 'const Symbol={asyncIterator:"fake"};'+src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2022',lib:['ES2017'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2017',lib:['ES2023'],types:[]}})('check', 0)
+})
+test('open FlatArray projections retain both slot identities', t => {
+  const src = 'function f<T,U,D extends number,E extends number>(x:FlatArray<T[],D>):FlatArray<T[],D>{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<U[],D>'))('check', 2)
+  project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<T[],E>'))('check', 2)
+})
+test('generic tuple spreads preserve fixed positions on both sides', t => {
+  const src = 'type Add<T extends readonly unknown[]> = [string,...T,boolean]; type Row=Add<readonly [number]>; const s:Row[0]="ok"; const n:Row[1]=1; const b:Row[2]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Row[1]=1', 'Row[1]="bad"'))('check', 1)
+  project(t, src.replace('readonly [number]', 'number'))('check', 2)
+  project(t, src.replace(' extends readonly unknown[]', ''))('check', 2)
+  project(t, src.replace('boolean]', 'Missing]'))('check', 2)
+  project(t, 'type A<T extends string[]> = [...T,number]; type B<T extends string[]> = [number,...T];')('check', 0)
+})
+test('conditional rest captures retain the exact slice of a fixed tuple', t => {
+  const src = 'type Mid<T> = T extends readonly [infer A,...infer R,infer Z] ? R : never; type M=Mid<readonly [string,number,boolean,string]>; const n:M[0]=1; const b:M[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('M[0]=1', 'M[0]="bad"'))('check', 1)
+  project(t, src.replace('? R', '? Missing'))('check', 2)
+  project(t, src.replace(': never', ': Missing'))('check', 2)
+  const tail = 'type Tail<T> = T extends [unknown,...infer R] ? R : string; '
+  project(t, tail+'const n:Tail<[number]>["length"]=0; const s:Tail<[]> ="empty";')('check', 0)
+  project(t, tail+'const s:Tail<[]> =1;')('check', 1)
+  project(t, 'type Init<T> = T extends [...infer R,unknown] ? R : never; const n:Init<[number,string]>[0]=1;')('check', 0)
+})
+test('an explicit dynamic index accepts intersections only with a proven key domain', t => {
+  project(t, 'type Read<K> = any[K & keyof any];')('check', 0)
+  project(t, 'type Read<K> = any[string & K];')('check', 0)
+  project(t, 'type Read<K> = any[K & boolean];')('check', 2)
+  project(t, 'type Read<K> = any[Missing & string];')('check', 2)
+  project(t, 'type Read<K> = unknown[K & string];')('check', 2)
+})
+test('keyof slots satisfy the complete property key constraint', t => {
+  const src = 'type Keys<K extends PropertyKey> = K; type Fields<T> = Keys<keyof T>; const k:Fields<{name:string}> ="name";'
+  project(t, src)('check', 0)
+  project(t, src.replace('PropertyKey', 'string | number'))('check', 2)
+  project(t, src.replace('"name"', '"bad"'))('check', 2)
+})
+test('nested type queries require a declared path through each record', t => {
+  const src = 'declare const config:{db:{port:number}}; const n:typeof config.db.port=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('port=1', 'port="bad"'))('check', 1)
+  project(t, src.replace('db.port', 'missing.port'))('check', 2)
+  project(t, src.replace('db.port', 'db.missing'))('check', 2)
+  project(t, src.replace('db:', 'db?:'))('check', 2)
+})
+test('forward generic arrow signatures retain constraints and body checking', t => {
+  const src = 'function run():number{return id(1);} const id=<T extends number>(x:T):T=>x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('id(1)', 'id("bad")'))('check', 2)
+  project(t, src.replace('=>x', '=>missing'))('check', 2)
+})
+test('array constrained parameters expose a read-only numeric length proof', t => {
+  const src = 'function size<T extends readonly unknown[]>(a:T):number{return a.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace(' extends readonly unknown[]', ''))('check', 2)
+  project(t, src.replace('return', 'a.length=0; return'))('check', 2)
+  project(t, src.replace('a.length', 'a.missing'))('check', 2)
+})
+test('a checked record predicate refines only its unknown argument on the true path', t => {
+  const guard = 'function row(x:unknown):x is {id:number}{return false;} '
+  const src = guard+'function ok(x:unknown,y:unknown):boolean{return row(x) && x.id>0;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x.id', 'y.id'))('check', 2)
+  project(t, src.replace('x.id', 'x.bad'))('check', 2)
+  project(t, src.replace('&&', '||'))('check', 2)
+  project(t, src.replace('x is {id:number}', 'boolean'))('check', 2)
+  const choose = guard+'function read(x:unknown):number{return row(x)?x.id:0;}'
+  project(t, choose)('check', 0)
+  project(t, choose.replace('?x.id:0','?0:x.id'))('check', 2)
+})
+test('global object values require unshadowed bindings and known members', t => {
+  const src = 'const ctor:typeof globalThis.DOMException=globalThis.DOMException;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=globalThis.DOMException', '=globalThis.missing'))('check', 2)
+  project(t, src+'const globalThis={};')('check', 2)
+})
+test('segmenter reads check library selection, method arguments and iteration', t => {
+  const src = 'const s:Intl.Segmenter=new Intl.Segmenter(); const parts=s.segment("hi"); for(const part of parts){const text:string=part.segment; const i:number=part.index;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('part.index', 'part.missing'))('check', 2)
+  project(t, src.replace('part.index', 'part.segment'))('check', 1)
+  for (const arg of ['missing', '123', '"ok",missing', ''])
+    project(t, src.replace('"hi"', arg))('check', 2)
+  project(t, src.replace('Segmenter()', 'Segmenter(missing)'))('check', 2)
+  project(t, 'const Intl={};'+src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ESNext',lib:['ES2021'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2021',lib:['ES2022'],types:[]}})('check', 0)
+})
+test('module services require a checked initializer before use in every reader', t => {
+  const src = 'let s:Intl.Segmenter; export function size(x:string):number{if(!s){s=new Intl.Segmenter();} let n=0; for(const part of s.segment(x)){n++;} return n;}'
+  project(t, src)('check', 0)
+  for (const bad of ['s;', 'function read(){return s;}', 'const leaked=s;'])
+    project(t, src+bad)('check', 2)
+  for (const bad of ['if(s)', 'if(!x)', 'if(false)'])
+    project(t, src.replace('if(!s)',bad))('check', 2)
+  project(t, src.replace('s=new', 's.segment(x); s=new'))('check', 2)
+  project(t, src.replace('new Intl.Segmenter()', 's'))('check', 2)
+  project(t, src.replace('new Intl.Segmenter()', 'new Intl.Segmenter(missing)'))('check', 2)
+  const bytes = 'let enc:TextEncoder; export function size(x:string):number{if(!enc){enc=new TextEncoder();} return enc.encode(x).length;}'
+  project(t, bytes)('check', 0)
+  project(t, bytes.replace('encode(x)', 'encode(1)'))('check', 2)
+  project(t, bytes.replace('x:string', 'x:string,TextEncoder:number'))('check', 2)
+})
+test('deferred conditional arguments must satisfy the constraint in both branches', t => {
+  const src = 'type Check<X extends string> = X; type Cond<T> = T extends number ? "a" : "b"; type P<T> = Check<Cond<T>>; const a:P<number> ="a";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"b"', 'number'))('check', 2)
+  project(t, src.replace('"a" :', 'number :'))('check', 2)
+  project(t, src.replace('="a"', '="b"'))('check', 2)
+})
+test('mapped tuple spreads replay the element transform before appending', t => {
+  const src = 'type ReadValue<X extends {value:unknown}> = X["value"]; type Values<T extends readonly {value:unknown}[]> = {-readonly [K in keyof T]:ReadValue<T[K]>}; type Add<T extends readonly {value:unknown}[]> = [...Values<T>,boolean]; type A=Add<[{value:number}]>; const x:A[0]=1; const b:A[1]=true;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:A[0]=1', 'x:A[0]="bad"'))('check', 1)
+  project(t, src.replace('ReadValue<T[K]>', 'Missing<T[K]>'))('check', 2)
+  project(t, src.replace('[{value:number}]', '[{other:number}]'))('check', 2)
+})
+test('intersected keys must belong to the exact receiver and survive substitution', t => {
+  const src = 'type Read<T,K> = T[K & keyof T]; type D={id:number;name:string}; const a:Read<D,"id"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('K & keyof T', 'keyof T & K'))('check', 0)
+  project(t, src.replace(' =1;', ' ="bad";'))('check', 1)
+  project(t, src.replace('"id"', '"other"'))('check', 2)
+  project(t, 'type Read<T,K,U> = T[K & keyof U];')('check', 2)
+})
+test('rest inference checks fixed elements, mutability and width limits', t => {
+  const head = 'type Tail<T> = T extends [number,...infer R] ? R : string; '
+  project(t, head+'const a:Tail<[string]> ="no"; const b:Tail<readonly [number]> ="no";')('check', 0)
+  project(t, head+'const a:Tail<[string]> =1;')('check', 1)
+  const add = 'type Add<T extends readonly unknown[]> = [...T,boolean]; '
+  project(t, add+'const b:Add<[]>[0]=true;')('check', 0)
+  const tuple = n => '['+Array(n).fill('number').join(',')+']'
+  project(t, add+'const b:Add<'+tuple(63)+'>[63]=true;')('check', 0)
+  project(t, add+'type TooWide=Add<'+tuple(64)+'>;')('check', 2)
+})
+test('constrained rest inference keeps failed bounds on the false branch', t => {
+  const src = 'type Tail<T> = T extends [number,...infer R extends string[]] ? R : false; const s:Tail<[number,string]>[0]="ok"; const b:Tail<[number,number]> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '123'))('check', 1)
+  for (const items of ['infer R,...infer R', '...infer R,infer R'])
+    project(t, 'type Mixed<T> = T extends ['+items+'] ? R : string;')('check', 2)
+})
+
+}
+
+const modes = readFileSync(join(import.meta.dirname, 'modes.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
+for (const row of modes) {
+  test('execution contract ' + row, t => {
+    const [mode, input, cache] = row.split('\t')
+    const dir = projectDirectory(t, {
+      clean: 'const n = 1;', error: 'const n: number = "bad";', unsupported: 'const n = "'
+    }[input], { 'src/second.ts': 'export const other = 1;' })
+    const path = join(dir, 'cache')
+    const cacheArgs = cache === 'off' ? [] : ['--cache-dir', path]
+    function invoke(engine, args, stats = true) {
+      const flags = { legacy: [], env: [], v2: ['--v2'], shadow: ['--v2-shadow'] }[engine]
+      const result = spawnSync(bin, ['check', ...flags, '-p', dir, '--json', ...args], {
+        env: { ...process.env, PULSEC_C_V2: engine === 'env' ? '1' : '0', PULSEC_NATIVE_STATS: stats ? '1' : '0' },
+        encoding: 'utf8'
+      })
+      assert.equal(result.signal, null)
+      assert.doesNotMatch(result.stderr, /Sanitizer|runtime error:/)
+      return { ...result, stats: stats && JSON.parse(result.stderr) }
+    }
+    const baseline = invoke('legacy', cache === 'warm' ? cacheArgs : [])
+    assert.equal(baseline.status, { clean: 0, error: 1, unsupported: 2 }[input])
+    if (cache === 'warm' && input !== 'unsupported')
+      assert.equal(invoke('legacy', cacheArgs).stats.Reused, 2)
+    const actual = invoke(mode, cacheArgs)
+    const unsupported = Number(input === 'unsupported')
+    assert.equal(actual.status, baseline.status)
+    assert.equal(actual.stdout, baseline.stdout)
+    if (mode === 'shadow') {
+      assert.equal(actual.stats.Reused, 0)
+      if (cache === 'cold') assert.ok(!existsSync(path))
+    }
+    if (mode !== 'shadow') {
+      const reused = cache === 'warm' && !unsupported ? 2 : 0
+      assert.equal(actual.stats.Reused, reused)
+      assert.equal(actual.stats.Unsupported, unsupported)
+      assert.equal(actual.stats.Independent, 2 - unsupported - reused)
+      assert.equal(actual.stats.Diagnostics, Number(input === 'error'))
+    }
+    if (mode === 'shadow') {
+      assert.deepEqual(actual.stats, { ...baseline.stats, Shadow: {
+        V1Status: baseline.status, V2Status: baseline.status, V2Independent: 2 - unsupported, V2Unsupported: unsupported, V2Diagnostics: Number(input === 'error')
+      } })
+      const quiet = invoke(mode, cacheArgs, false)
+      assert.equal(quiet.stdout, baseline.stdout)
+      assert.equal(quiet.status, baseline.status)
+      assert.equal(quiet.stderr, invoke('legacy', [], false).stderr)
+    }
+  })
+}
+
+test('lint-only build preserves both lint rules and rejects v2', t => {
+  const dir = projectDirectory(t, 'debugger; Promise.resolve(1);')
+  const lint = join(dir, 'lint-only')
+  const build = spawnSync(process.execPath, [join(import.meta.dirname, '../build.mjs'), '--lint-only'],
+    { env: { ...process.env, PULSEC_C_OUT: lint }, encoding: 'utf8' })
+  assert.equal(build.status, 0, build.stderr)
+  const args = ['lint', '-p', dir, '--json']
+  const actual = spawnSync(lint, args, { encoding: 'utf8' })
+  assert.equal(actual.status, 1)
+  assert.equal(actual.stdout, spawnSync(bin, args, { encoding: 'utf8' }).stdout)
+  assert.deepEqual(JSON.parse(actual.stdout).map(r => r.ruleId), ['no-debugger', 'no-floating-promises'])
+  assert.equal(spawnSync(lint, [...args, '--v2']).status, 2)
+  assert.equal(spawnSync(lint, args, { env: { ...process.env, PULSEC_C_V2: '1' } }).status, 2)
+  assert.equal(spawnSync(lint, ['check', '-p', dir]).status, 2)
+})
+
+test('shadow compares incomplete project loads without producing stdout', t => {
+  const dir = projectDirectory(t, '', {}, { include: [], files: [] })
+  const result = spawnSync(bin, ['check', '--v2-shadow', '-p', dir, '--json'], {
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' }, encoding: 'utf8'
+  })
+  assert.equal(result.status, 2)
+  assert.equal(result.stdout, '')
+  const { Shadow } = JSON.parse(result.stderr.trim().split('\n').at(-1))
+  assert.equal(Shadow.V1Status, 2)
+  assert.equal(Shadow.V2Status, 2)
+})
+
+function ast(t, source, file = 'main.ts', status = 0) {
+  const dir = projectDirectory(t, '', { ['src/' + file]: source }, { files: ['src/' + file], include: undefined })
+  const result = spawnSync(bin, ['check', '--v2-dump-ast', '-p', dir], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  assert.equal(result.status, status, result.stderr)
+  assert.doesNotMatch(result.stderr, /Sanitizer|runtime error:/)
+  const files = JSON.parse(result.stdout)
+  assert.equal(files.length, 1)
+  const nodes = files[0].nodes
+  if (!status) {
+    assert.equal(nodes[0].k, 'KindSourceFile')
+    assert.equal(nodes[0].end, Buffer.byteLength(source.replace(/^\uFEFF/, '')))
+    assert.equal(nodes.at(-1).k, 'KindEndOfFile')
+    for (const [index, node] of nodes.entries()) {
+      assert.equal(node.i, index)
+      assert.ok(index ? node.p >= 0 && node.p < index : node.p === -1)
+      assert.ok(node.pos <= node.end)
+      if (index) assert.ok(nodes[node.p].pos <= node.pos && nodes[node.p].end >= node.end)
+    }
+  }
+  return nodes
+}
+
+test('AST rolls back failed generic calls and arrow parameters', t => {
+  const nodes = ast(t, 'a < b > c; (a + b) / c; fn<A<B<C>>, D>(x); new C<T>(); a >>> b;')
+  const kinds = nodes.map(n => n.k.slice(4))
+  assert.deepEqual(kinds.slice(1, 9), ['ExpressionStatement', 'BinaryExpression', 'BinaryExpression', 'Identifier', 'LessThanToken', 'Identifier', 'GreaterThanToken', 'Identifier'])
+  assert.equal(kinds.filter(k => k === 'TypeReference').length, 5)
+  for (const k of ['SlashToken', 'NewExpression', 'CallExpression', 'GreaterThanGreaterThanGreaterThanToken']) assert.ok(kinds.includes(k))
+  assert.ok(!kinds.includes('Parameter'))
+})
+
+test('AST switches between TSX attributes, text, expressions and generic arrows', t => {
+  const nodes = ast(t, 'const view = <T,>(v: T) => <><x-a a=">">hi {v}<B /></x-a></>', 'main.tsx')
+  for (const kind of ['ArrowFunction', 'JsxFragment', 'JsxText', 'JsxSelfClosingElement', 'JsxExpression', 'JsxAttribute'])
+    assert.ok(nodes.some(n => n.k === 'Kind' + kind), kind)
+})
+
+test('AST preserves byte offsets after BOM and handles Unicode ASI', t => {
+  const source = '\uFEFFfunction 日本語(){return\u2028π\u2029++x}'
+  const nodes = ast(t, source)
+  const ret = nodes.find(n => n.k === 'KindReturnStatement')
+  assert.equal(ret.end, Buffer.byteLength('function 日本語(){return'))
+  assert.equal(nodes[ret.i + 1].k, 'KindExpressionStatement')
+  assert.ok(nodes.some(n => n.k === 'KindPrefixUnaryExpression'))
+})
+
+test('AST rescans regex and nested templates without consuming division', t => {
+  const nodes = ast(t, 'const s = `a ${`b ${/[/]/g.test(x)}`} c ${a / b}`;')
+  assert.equal(nodes.filter(n => n.k === 'KindTemplateSpan').length, 3)
+  for (const k of ['RegularExpressionLiteral', 'SlashToken', 'TemplateMiddle']) assert.ok(nodes.some(n => n.k === 'Kind' + k))
+})
+
+test('AST retains ambient flags and mapped conditional tuple types', t => {
+  const nodes = ast(t, 'declare module "m" { type F<T> = { [K in keyof T]?: T[K] extends infer U ? [...U[]] : never }; }', 'lib.d.ts')
+  for (const k of ['ModuleDeclaration', 'MappedType', 'InferType', 'RestType', 'ConditionalType'])
+    assert.ok(nodes.find(n => n.k === 'Kind' + k).f & (1 << 23))
+})
+
+test('AST rejects malformed declarations and unfinished lexical modes', t => {
+  for (const input of ['const x = ;', 'type T = A<B;', 'const r = /unterminated', 'const x = `a ${1}'])
+    assert.deepEqual(ast(t, input, 'main.ts', 2), [])
+})
+
+test('AST grows past one MiB and 32K nodes', t => {
+  const nodes = ast(t, '/*' + 'x'.repeat(1024 * 1024) + '*/\n' + 'declare const x: number;\n'.repeat(7000), 'large.d.ts')
+  assert.ok(nodes.length > 32768)
+})
+
+test('AST splits angle tokens only inside type arguments', t => {
+  const nodes = ast(t, 'const r = a < b >= c; const t = f<<T>(v:T)=>T>(id); const y = a << b;')
+  for (const kind of ['GreaterThanEqualsToken', 'FunctionType', 'CallExpression', 'LessThanLessThanToken'])
+    assert.equal(nodes.filter(n => n.k === 'Kind' + kind).length, 1)
+})
+
+test('AST preserves decorators, private members and optional chains', t => {
+  const nodes = ast(t, '@sealed() export class Box<T> { #value!: T; read() { return this.#value?.toString()! } }')
+  for (const kind of ['Decorator', 'PrivateIdentifier', 'NonNullExpression', 'QuestionDotToken'])
+    assert.ok(nodes.some(n => n.k === 'Kind' + kind))
+  assert.ok(nodes.some(n => n.k === 'KindCallExpression' && n.f === 32))
+})
+
+test('AST validates identifier starts and JSX closing names', t => {
+  ast(t, 'const 𐐀π = 1; const \\u{10400}x = 2;')
+  ast(t, 'const 😀 = 1;', 'main.ts', 2)
+  ast(t, 'const view = <div><br/></span>', 'main.tsx', 2)
+})
+
+test('v2 infers a constrained identity and checks the result', t => {
+  const run = project(t, 'function id<T extends string>(x: T): T { return x; } const n: number = id("s");')
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 narrows both arms of a typeof guard', t => {
+  const run = project(t, 'function f(x: number | string): number { if (typeof x === "string") return x.length; return x; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 refuses an unhandled operator in a nested initializer', t => {
+  const source = 'export const x = 1 + (2 ^ 3);'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('2 ^', '2n ^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks finite numeric template suffixes and overloads', t => {
+  const run = project(t, [
+    "type Unit = 's' | 'ms';",
+    'type Duration = `\${number}\${Unit}`;',
+    'function format(v: number): Duration;',
+    'function format(v: number): Duration { return `\${v}ms`; }',
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects a missing switch case at satisfies never', t => {
+  const run = project(t, "type U = 'a' | 'b'; function f(x: U): number { switch(x) { case 'a': return 1; default: x satisfies never; throw 0; } }")
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks indexed records, optional callbacks and loop exits', t => {
+  const run = project(t, [
+    'interface Options { encode?: (s: string) => string }',
+    'function fallback(s: string): string { return s; }',
+    'function join(map: Record<string, string | undefined>, options?: Options): string {',
+    '  const encode = options?.encode ?? fallback;',
+    '  const keys = Object.keys(map);',
+    '  let result = "";',
+    '  for (let i = 0; i < keys.length; i++) {',
+    '    const value = map[keys[i]];',
+    '    if (value === undefined) continue;',
+    '    result += encode(value);',
+    '  }',
+    '  return result;',
+    '}'
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves named values and type-only aliases across modules', t => {
+  const run = project(t, 'import type { N as Value } from "./lib"; import { f } from "./lib"; export const result: Value = f(3);',
+    { 'src/lib.ts': 'export type N = number; export function f(n: number): N { return n; }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 2)
+})
+
+test('v2 refuses value access through a type-only import', t => {
+  const run = project(t, 'import type { f } from "./lib"; f(1);', { 'src/lib.ts': 'export function f(n: number): number { return n; }' })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 refuses collisions in a shared script scope', t => {
+  const run = project(t, 'const x = 1;', { 'src/b.ts': 'const x = 2;' })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 2)
+})
+
+test('v2 preserves declarations across merged symbol spaces', t => {
+  const dir = projectDirectory(t, 'interface A { x: string } interface A { y: number } class A {} namespace A { export const k = 1 } const enum E { X }')
+  const result = spawnSync(bin, ['check', '--v2-dump-symbols', '-p', dir], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  const list = JSON.parse(result.stdout)
+  assert.deepEqual(list.map(s => [s.name, s.flags, s.decls.length]), [['A', 32 | 64 | 512, 4], ['E', 128, 1]])
+})
+
+test('v2 refuses an inactive library member', t => {
+  const run = project(t, 'const finite = Number.isFinite(2);', {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['ES5'], types: [] }
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks both sides of an interface merge', t => {
+  const run = project(t, 'interface A { first: string } interface A { second: number } function f(a: A): number { return a.first.length + a.second; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks callbacks even when the return type is explicit any', t => {
+  const run = project(t, 'type Callback = (x: string) => any; function use(f: Callback): void {} use(x => { return x << 3; });')
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks awaited values and preserves Promise results', t => {
+  const run = project(t, 'async function f(): Promise<number> { return await Promise.resolve(1); } const p: Promise<string> = f();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks readonly, excess and nested properties', t => {
+  const run = project(t, 'interface A { readonly x?: number } const a: A = { y: 1 }; a.x = 2; const b: { x: { n: number } } = { x: { n: "bad" } };')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2353, 2540, 2322])
+})
+
+test('v2 keeps poison inside async and contextual initializers', t => {
+  for (const source of ['async function f(): Promise<number> { return await (1 ** 2); }',
+    'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];']) {
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    assert.equal(project(t, source.replace('**', '^'))('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    assert.equal(project(t, source.replace('1 **', '1n ^'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 follows a recursive generic interface and a conditional alias', t => {
+  const run = project(t, 'interface Link<T> { value: T; next?: Link<T> } type Select<T> = T extends string ? number : boolean; const x: Link<Select<string>> = { value: 1 }; const n: number = x.value;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks class parameter properties, this and private access', t => {
+  const run = project(t, 'class Box<T> { constructor(private readonly value: T) {} getValue(): T { return this.value; } self(): this { return this; } } const b = new Box<number>(1); const n: number = b.self().getValue(); const bad = b.value;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2341])
+})
+
+test('v2 narrows both records of a tagged union', t => {
+  const run = project(t, 'type U = { tag: "x"; data: number } | { tag: "y"; data: string }; function f(u: U): number { return u.tag === "x" ? u.data : u.data.length; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks tuple bounds and readonly array mutation', t => {
+  const run = project(t, 'const a: [number] = [1]; const x = a[1]; const b: readonly number[] = [1]; b.push(2);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2493, 2339])
+})
+
+test('v2 resolves symbol keys and enum members', t => {
+  const run = project(t, 'const k: unique symbol = Symbol.for("key"); const enum Tag { A, B } interface Item { [k]: Tag } function read(x: Item): Tag { return x[k]; } const t: Tag = Tag.A;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks Web API types against active libraries', t => {
+  const run = project(t, 'const bytes: Uint8Array = new TextEncoder().encode("s"); const text: string = new TextDecoder().decode(bytes); const size: number = bytes.byteLength;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 applies recursive readonly and writable mappings', t => {
+  const run = project(t, [
+    'type Freeze<T> = T extends object ? { readonly [K in keyof T]: Freeze<T[K]> } : T;',
+    'type Thaw<T> = T extends object ? { -readonly [K in keyof T]: Thaw<T[K]> } : T;',
+    'type Model = { nested: { count: number } };',
+    'function f(x: Freeze<Model>, y: Thaw<Freeze<Model>>): number { x.nested.count = 2; y.nested.count = 3; return y.nested.count; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 narrows an unknown value to an Error subclass', t => {
+  const run = project(t, 'interface Coded { code: string } class Failure extends Error implements Coded { readonly code = "E" } function f(x: unknown): string { if (x instanceof Failure) return x.message; return "ok"; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects structural implements clauses and incompatible callbacks', t => {
+  const run = project(t, 'class A implements { value: number } {} function f(g: (v: string) => number) { return g("a"); } f((v: number) => v);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2500, 2345])
+})
+
+test('v2 infers a constrained property key and its indexed result', t => {
+  const run = project(t, 'function get<T, K extends keyof T>(x: T, k: K) { return x[k]; } const v: number = get({ id: 1 }, "id"); get({ id: 1 }, "missing");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 resolves typed ambient constants before module bodies', t => {
+  const run = project(t, 'export const n: number = DEBUG;', { 'src/z.d.ts': 'declare const DEBUG: boolean;' })
+  const { stats, reports } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+for (const cycle of [false, true]) {
+  for (const namespace of [false, true]) {
+    for (const invalid of [false, true]) {
+      test(`v2 links signatures before bodies (cycle=${cycle}, namespace=${namespace}, invalid=${invalid})`, t => {
+        const source = `import ${namespace ? '* as lib' : '{ convert }'} from "./lib.js";
+          export function identity(x: number): number { return x; }
+          export function use(x: number): number { return ${namespace ? 'lib.' : ''}convert(x); }`
+        const lib = `${cycle ? 'import { identity } from "./main.js";' : ''}
+          export function convert(x: number): number { return ${invalid ? '"bad"' : cycle ? 'identity(x)' : 'x'}; }`
+        const run = project(t, source, { 'src/lib.ts': lib })
+        const { stats, reports } = run('check', invalid ? 1 : 0, '--v2', '--json')
+        assert.equal(stats.Unsupported, 0)
+        assert.deepEqual(reports.map(r => r.code), invalid ? [2322] : [])
+      })
+    }
+  }
+}
+
+test('v2 checks namespace calls through a local re-export and an ambient module', t => {
+  const run = project(t, 'import { api } from "./barrel.js"; const bad: string = api.read(1);', {
+    'src/barrel.ts': 'import * as api from "./api.js"; export { api };',
+    'src/api.d.ts': 'export function read(x: number): number;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 substitutes both parameters of a recursive interface', t => {
+  const run = project(t, 'interface Chain<T,E> { value: T; error: E; next?: Chain<T,E> } function error(c: Chain<number,string>): number { return c.error; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 selects method overloads on a generic class and preserves this', t => {
+  const run = project(t, 'class Pair<T,E> { constructor(readonly value:T) {} self():this {return this;} read(x:number):number; read(x:string):string; read(x:number|string):number|string {return x;} } const p = new Pair<number,string>(1); const bad:number = p.self().read("x");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves qualified types without exposing type-only imports as values', t => {
+  const files = { 'src/types.d.ts': 'export interface Box<T> { value: T }' }
+  const run = project(t, 'import type * as types from "./types.js"; export function f(b: types.Box<string>): number { return b.value; }', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'import type * as types from "./types.js"; types.Box;', files)('check', 2, '--v2')
+})
+
+test('v2 reports unused declarations and applies directives to the following line', t => {
+  const run = project(t, [
+    'export function foo(a:number,b:string):number { const k = 1; return a; }',
+    'const hidden = 3;',
+    'type Name = number;',
+    'function unused(): void {}',
+    '// @ts-expect-error',
+    'export const good: number = 5;',
+    '// @ts-ignore',
+    'export const ignored: number = "bad";',
+    '// @ts-expect-error',
+    'export const expected: string = 1;',
+    'export const bad: number = "bad";'
+  ].join('\n'), {}, { compilerOptions: { strict: true, target: 'ES2022', types: [], noUnusedLocals: true, noUnusedParameters: true } })
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.column, r.code]), [
+    [1, 30, 6133], [1, 55, 6133], [2, 7, 6133], [3, 6, 6196], [4, 10, 6133], [5, 1, 2578], [11, 14, 2322]
+  ])
+})
+
+test('v2 extracts collection elements in conditional types', t => {
+  const run = project(t, [
+    'type Item<T> = T extends readonly (infer U)[] ? U : never;',
+    'type Value<T> = T extends ReadonlyMap<infer K, infer V> ? V : never;',
+    'type ElementOf<T> = T extends ReadonlySet<infer V> ? V : never;',
+    'const a: Item<readonly number[]> = "bad";',
+    'const b: Value<Map<string, number>> = "bad";',
+    'const c: ElementOf<Set<boolean>> = "bad";'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), [
+    "Type 'string' is not assignable to type 'number'.",
+    "Type 'string' is not assignable to type 'number'.",
+    "Type 'string' is not assignable to type 'boolean'."
+  ])
+})
+
+test('v2 maps a readonly named tuple without widening its entries', t => {
+  const run = project(t, 'type Writable<T> = {-readonly [K in keyof T]: T[K]}; type Pair = readonly [left: string, right: number]; function read(p: Writable<Pair>): string { return p[1]; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 reads WebCrypto keys and typed array elements', t => {
+  const run = project(t, 'function read(key: CryptoKey, data: Uint16Array): string { const name: string = key.algorithm.name; return data[0]; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 binds mutually recursive interfaces and forwards signatures through export stars', t => {
+  const run = project(t, 'import { read } from "./barrel"; import type { Right } from "./right"; export interface Left { r: Right; value: string } export function use(l: Left): number { return read(l.r); }', {
+    'src/barrel.ts': 'export * from "./right";',
+    'src/right.ts': 'import type { Left } from "./main"; export interface Right { l: Left } export function read(r: Right): string { return r.l.value; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 keeps an unresolved cycle unsupported', t => {
+  const run = project(t, 'import { missing } from "./lib"; export function f(): number { return missing(); }', {
+    'src/lib.ts': 'import { f } from "./main"; export function g(): number { return f(); }'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 2)
+})
+
+test('v2 reports return, erasability, reachability, label and override diagnostics in source order', t => {
+  const config = { compilerOptions: { strict: true, target: 'ES2022', types: [], noImplicitReturns: true,
+    noImplicitOverride: true, erasableSyntaxOnly: true, allowUnusedLabels: false, allowUnreachableCode: false } }
+  const run = project(t, [
+    'export function a(x:boolean): number { if(x) return 1; }',
+    'export function b(x:boolean): number | undefined { if(x) return 1; }',
+    'export function c(x:boolean) { if(x) return 1; }',
+    'export class Ok<T> { constructor(readonly value:T) {} }',
+    'export function f():number {return 1; return 2;}',
+    'unused: { const x=1; }',
+    'export enum X {A}',
+    'export class A { f():number{return 1} x:number=1 }',
+    'export class B extends A { f():number{return 2} x:number=2 }'
+  ].join('\n'), {}, config)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.column, r.code]), [
+    [1,31,2366], [2,31,7030], [3,17,7030], [4,34,1294], [5,39,7027], [6,1,7028], [7,13,1294], [9,28,4114], [9,49,4114]
+  ])
+  project(t, 'class A { f():number{return 1} } class B extends A { override f():number{return 2} }', {}, config)('check', 0, '--v2')
+})
+
+test('v2 checks constrained dictionary spreads and inherited string keys', t => {
+  const run = project(t, [
+    'interface Base { "label": string }',
+    'interface Row extends Base { id: string }',
+    'function table<T extends Row>(rows: Record<string, Omit<T, "id">>): Record<string,T> {',
+    '  const result: Record<string,T> = {} as unknown as Record<string,T>;',
+    '  for (const id in rows) { result[id] = { ...rows[id], id } as T; }',
+    '  return result;',
+    '}',
+    'function read(r: Row): number { return r.label; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[8, 2322]])
+})
+
+test('v2 narrows both sides of a two-parameter union using a this predicate', t => {
+  const source = [
+    'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } }',
+    'class Err<T,E> { constructor(readonly error:E) {} isOk(): this is Ok<T,E> { return false; } }',
+    'type Result<T,E> = Ok<T,E> | Err<T,E>;',
+    'function read(result:Result<number,string>):number {',
+    '  if (result.isOk()) return result.value;',
+    '  return result.error;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[6, 2322]])
+  project(t, source.replace('result.error;', 'result.error.length;'))('check', 0, '--v2')
+})
+
+test('v2 validates forward implements and constrained inference before accepting a program', t => {
+  for (const source of [
+    'class C implements I {} interface I { x: number }',
+    'type X<T> = T extends Array<infer U extends string> ? U : never; const bad: X<number[]> = 1;'
+  ]) project(t, source)('check', 2, '--v2')
+})
+
+test('v2 reports verbatim type-only re-exports', t => {
+  const run = project(t, 'export { I as J } from "./lib";', { 'src/lib.ts': 'export interface I { a: number }' },
+    { compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', types: [], verbatimModuleSyntax: true } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.column, r.code]), [[10, 1205]])
+})
+
+test('v2 publishes exported constants before checking cyclic bodies in either file order', t => {
+  for (const name of ['a', 'z']) {
+    const run = project(t, `import {x} from "./${name}"; export function f(): number {return x}`,
+      { [`src/${name}.ts`]: 'import "./main"; export const x = 1;' })
+    assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+})
+
+test('v2 prioritizes specialized string overloads over broad signatures', t => {
+  const run = project(t, 'function f(x:string):number; function f(x:"a"):string; function f(x:string):number|string{return x} const bad:number=f("a");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves defaults, index signatures and narrowed intersections in declaration modules', t => {
+  const run = project(t, 'import type { Row, Box } from "./api"; export function get(r: Row, b: Box): number { const id: string = r.id; return b.value; }', {
+    'src/api.d.ts': [
+      'interface Base { id: string; value: boolean }',
+      'interface Fields extends Partial<Pick<Base, "id">> { [key:string]: unknown }',
+      'export type Row = Fields & { id: string };',
+      'export interface Box<T extends string = string> { value: T }'
+    ].join('\n')
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 infers the WebCrypto Promise payload from the active library', t => {
+  const run = project(t, 'import type { SigningKey } from "./types"; function read(key:SigningKey):number { return key.extractable; }', {
+    'src/types.d.ts': 'export type SigningKey = typeof globalThis extends { crypto: { subtle: { generateKey(...args:any[]):Promise<infer R> } } } ? Extract<R,{type:string}> : never;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), ["Type 'boolean' is not assignable to type 'number'."])
+})
+
+test('v2 binds mapped indices and conditional rest parameters in overloaded interfaces', t => {
+  const source = [
+    'type Copy<T> = { readonly [K in keyof T]: T[K] extends object ? Copy<T[K]> : T[K] };',
+    'type Curry<F> = F extends (x: infer S, ...rest: infer A) => any ? ReturnType<F> extends S ? (x:Copy<S>, ...rest:A) => S : never : never;',
+    'interface Produce { <F>(f:Curry<F>):F; <T>(v:T):T }'
+  ].join('\n')
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('T[K] extends', 'T[Missing] extends'))('check', 2, '--v2')
+})
+
+test('v2 checks typed array accumulation and numeric byte writes', t => {
+  const run = project(t, [
+    'const max = 2 ** 32;',
+    'export function join(...parts:Uint8Array[]): Uint8Array {',
+    '  const size = parts.reduce((sum, {length}) => sum + length, 0);',
+    '  const out = new Uint8Array(size); let i = 0;',
+    '  for (const part of parts) { out.set(part,i); i += part.length; }',
+    '  if (size >= max) throw new RangeError("too large");',
+    '  out.set([size >>> 8, size & 255], 0); return out;',
+    '}',
+    'const decoder = new TextDecoder("utf-8", {fatal:true});',
+    'const bad: number = decoder.decode(join());'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[10, 2322]])
+})
+
+test('v2 instantiates interface predicates and retains earlier method overloads', t => {
+  const source = [
+    'interface Ok<T,E> { value:T; isOk(): this is Ok<T,E> }',
+    'interface Err<T,E> { error:E; isOk(): this is Ok<T,E> }',
+    'function read(x:Ok<number,string>|Err<number,string>):number {',
+    '  if (x.isOk()) return x.value;',
+    '  return x.error;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+  const run = project(t, 'interface F { get(x:string):string; get(x:number):number } function read(f:F):number { return f.get("s") }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 traces the first unsupported annotation only when requested', t => {
+  const dir = projectDirectory(t, '\nconst x: Missing = 1; const y: Missing = 2;')
+  for (const flag of ['0', '1']) {
+    const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], {
+      encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '0', PULSEC_C_V2_TRACE_DECLINE: flag }
+    })
+    assert.equal(result.status, 2)
+    const lines = result.stderr.split('\n').filter(line => line.startsWith('[v2-decline]'))
+    assert.equal(lines.length, Number(flag))
+    if (lines.length) assert.match(lines[0], /main\.ts:2:10 KindTypeReference unsupported annotation$/)
+  }
+})
+
+test('v2 resolves mutually recursive forward class predicates with both type arguments', t => {
+  const source = [
+    'class Left<T,E> { constructor(readonly value:T) {} right(): this is Right<T,E> { return false; } }',
+    'class Right<T,E> { constructor(readonly error:E) {} right(): this is Right<T,E> { return true; } }',
+    'function read(x:Left<number,string>|Right<number,string>):number {',
+    '  if (x.right()) return x.error;',
+    '  return x.value;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 checks defaults and delayed class initializers against their declared types', t => {
+  const run = project(t, [
+    'class Config {',
+    '  constructor(options?: { enabled?: boolean }) { this.set(true); }',
+    '  set(flag: boolean = false): boolean { return flag; }',
+    '}',
+    'const bad: string = new Config().set();'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 checks generic arrows published through a cycle', t => {
+  const run = project(t, 'import { read } from "./other"; export const id = <T,E>(value:T, ignored:E):T => value; const bad:string = read();', {
+    'src/other.ts': 'import { id } from "./main"; export function read():number { return id(1, true); }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks generator yields and return types independently', t => {
+  const run = project(t, 'class Stream { *items():Generator<number,string> { yield "oops"; return 1; } }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 reports each declined file once and leaves supported files silent', t => {
+  const dir = projectDirectory(t, 'export const x: Missing = 1; const a: Missing = 0;', {
+    'src/other.ts': 'export const y: Missing = 2; const b: Missing = 0;',
+    'src/good.ts': 'export const z = 3;'
+  })
+  const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], {
+    encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '0', PULSEC_C_V2_TRACE_DECLINE: '1' }
+  })
+  assert.equal(result.status, 2)
+  assert.equal(result.stdout, '[]\n')
+  const files = result.stderr.trim().split('\n').filter(line => line.startsWith('[v2-decline]')).map(line => line.match(/^\[v2-decline\] .*\/([^/]+\.ts):1:\d+ KindTypeReference unsupported annotation$/)?.[1])
+  assert.deepEqual(files.sort(), ['main.ts', 'other.ts'])
+})
+
+test('v2 follows inferred local callees and checks the resulting type', t => {
+  const run = project(t, 'function outer() { return inner(); } function inner() { return 42; } const bad: string = outer();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks map entries and contextual set construction', t => {
+  const run = project(t, 'function read(m: Map<string,number>) { const seen: Set<string> = new Set(); for (const [k,v] of m) { seen.add(k); const bad: string = v; } }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 retains interface and enum identities through bare aliases', t => {
+  const run = project(t, [
+    'type A = I;',
+    'interface I { x: number }',
+    'enum E { A, B }',
+    'type Alias = E;',
+    'export function identity(x: E): Alias { return x; }',
+    'export function invalid(v: {}): A { return v; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.line), [6])
+})
+
+test('v2 declines recursive promise unwrapping', t => {
+  for (const type of ['Promise<P>', 'string | Promise<P>']) {
+    const dir = projectDirectory(t, `type P = ${type}; async function f(p: P) { return await p; }`)
+    const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], { timeout: 5000 })
+    assert.equal(result.status, 2)
+  }
+})
+
+test('v2 permits string methods on literal unions and checks nested returns', t => {
+  const run = project(t, [
+    'function outer(x: "a" | "b"): string {',
+    '  function inner(s: string): number { return s; }',
+    '  inner(x);',
+    '  return x.toLowerCase();',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[2, 2322]])
+})
+
+test('v2 reports the constraint when a generic return is incompatible', t => {
+  const run = project(t, 'function reject<T extends number>(x:T):string { return x; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.message]), [
+    [2322, "Type 'T' is not assignable to type 'string'.\n  Type 'number' is not assignable to type 'string'."]
+  ])
+})
+
+test('v2 preserves reduced primitive aliases across interface inheritance', t => {
+  for (const [before, optional, valid] of [[true, true, true], [false, true, false], [true, false, false], [false, false, true]]) {
+    const alias = 'type AlgorithmName = "A" | (string & {});'
+    const base = `interface Base { alg${optional ? '?' : ''}: AlgorithmName }`
+    const run = project(t, [
+      ...(before ? [alias, base] : [base, alias]),
+      'interface Derived extends Base { alg: string }',
+      `const result: Derived = { alg: ${valid ? '"B"' : '42'} };`
+    ].join('\n'))
+    assert.deepEqual(run('check', valid ? 0 : 1, '--v2', '--json').reports.map(r => r.code), valid ? [] : [2322])
+  }
+})
+
+test('v2 checks typed array constructor properties', t => {
+  const run = project(t, 'const bytes: Uint8Array = Uint8Array.prototype; const size: string = Uint8Array.BYTES_PER_ELEMENT;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 separates static and instance overrides and checks derived Error constructors', t => {
+  const run = project(t, [
+    'class Failure extends Error {',
+    '  static code: string = "base"; code: number = 1;',
+    '  constructor(message?: string, options?: { cause?: unknown }) { super(message, options); this.name = this.constructor.name; }',
+    '}',
+    'class Child extends Failure { static override code: string = "child"; override code: number = 2; }',
+    'const instance: string = new Child("bad").code;',
+    'const tag: number = Child.code;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[6, 2322], [7, 2322]])
+})
+
+test('v2 checks WebCrypto usage literals and optional tuple entries in returned records', t => {
+  const run = project(t, [
+    'interface Options { usages: KeyUsage[]; formats?: readonly [first: "raw" | "jwk", second?: "spki"] }',
+    'function defaults(): Options { return { usages: ["encrypt", "decrypt"], formats: ["raw"] }; }',
+    'const bad: KeyUsage = "read";'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[3, 2322]])
+})
+
+test('v2 checks typed arrow bodies after publishing their signatures in an import cycle', t => {
+  const run = project(t, 'import { read } from "./other.js"; export interface Options { id: string } export const x: number = read({ id: "x" });', {
+    'src/other.ts': 'import type { Options } from "./main.js"; type Read = (opts: Options) => number; export const read: Read = opts => opts.id;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the resolved result of a WebCrypto signature', t => {
+  const run = project(t, 'async function f(key: CryptoKey, data: Uint8Array<ArrayBuffer>): Promise<string> { return await crypto.subtle.sign("HMAC", key, data); }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 propagates signed shifts through async returns and nested initializers', t => {
+  const run = project(t, 'export const x = 1 + (2 << 3); async function shifted(): Promise<string> { return x >> 2; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks named fields after nested tuple and rest destructuring', t => {
+  const run = project(t, [
+    'function f(tuple: [{ key: number; value: string }, boolean, number]): string {',
+    '  const [{ key, ...rest }, , last] = tuple;',
+    '  const valid: string = rest.value;',
+    '  return key + last;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 keeps a pending promise visible in its finally callback', t => {
+  const run = project(t, [
+    'async function f(input: Promise<number>): Promise<string> {',
+    '  let active: Promise<number> | undefined;',
+    '  const pending = (active = input.finally(() => { if (active === pending) active = undefined; }));',
+    '  return await pending;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 checks optional receiver narrowing and signed array offsets', t => {
+  const run = project(t, [
+    'function f(bytes?: Uint8Array): string {',
+    '  return bytes?.byteLength ? bytes.subarray(bytes.byteLength >> 1).byteLength : 0;',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 preserves unused declarations during error recovery and declaration merging', t => {
+  const run = project(t, [
+    'export {};',
+    'class Sample { read() { return this.missing; } }',
+    'const fn: () => number = () => "bad";',
+    'const value: Absent = 1;',
+    'interface Item { id: number } interface Item { id: string }',
+    'interface Used { a: number } interface Used { b: string }',
+    'export function f(x: Used) { return x.a; }'
+  ].join('\n'), {}, { compilerOptions: { strict: true, target: 'ES2022', types: [], noUnusedLocals: true } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [
+    [2, 6196], [2, 2339], [3, 6133], [3, 2322], [4, 6133], [4, 2304], [5, 6196], [5, 6196], [5, 2717]
+  ])
+})
+
+test('v2 checks public parameter properties after a derived constructor prelude', t => {
+  const run = project(t, [
+    'export class Detail extends Error {',
+    '  constructor(public input: number) {',
+    '    const description = String(input);',
+    '    super(description);',
+    '  }',
+    '}',
+    'const bad: string = new Detail(1).input;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[7, 2322]])
+})
+
+test('v2 rejects a missing super call after a derived constructor prelude', t => {
+  const run = project(t, 'class Detail extends Error { constructor(public value: number) { const copy = value; } }')
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 resolves symbol queries and computed keys across modules', t => {
+  const run = project(t, [
+    'import { tag } from "./keys";',
+    'export interface Tagged { [tag](): string }',
+    'export type Value = ReturnType<Tagged[tag]>;',
+    'const bad: Value = 1;'
+  ].join('\n'), { 'src/keys.ts': 'export const tag = Symbol.for("tag"); export type tag = typeof tag;' })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 validates recursive tuple and mapped type operands', t => {
+  const source = [
+    'type Tail<T extends readonly unknown[]> = T extends readonly [any, ...infer R] ? Tail<R> : [];',
+    'type Common<A, B> = { [K in keyof A & keyof B]: [A[K], B[K]] };',
+    'type Guard<T> = (value: unknown) => value is T;',
+    'type Value<F> = F extends (value: any) => value is infer R ? R : never;'
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('B[K]', 'Missing[K]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 diagnoses a recursive conditional instantiation only on the nonterminating branch', t => {
+  const run = project(t, 'type Loop<T> = T extends string ? Loop<T> : T; type OK = Loop<number>; type Bad = Loop<"x">;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.column]), [[2589, 83]])
+})
+
+test('v2 distinguishes 100 and 101 levels of structural comparison', t => {
+  const tuples = (type, levels) => '['.repeat(levels) + type + ']'.repeat(levels)
+  const records = (type, levels) => tuples(`{ x: ${type} }`, levels - 1)
+  const arrays = (type, levels) => type + '[]'.repeat(levels)
+  for (const nest of [tuples, records, arrays]) {
+    const source = (levels, target) => `type A = ${nest('number', levels)}; type B = ${nest(target, levels)}; declare const a: A; const b: B = a;`
+    assert.equal(project(t, source(100, 'number'))('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    const run = project(t, source(101, 'string'))
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.message]),
+      [[2321, "Excessive stack depth comparing types 'A' and 'B'."]])
+  }
+})
+
+test('v2 narrows a boolean discriminant on a constructor parameter property', t => {
+  const run = project(t, `type State<T> = { done: true; result: T } | { done: false; result: undefined };
+    const empty: State<never> = {done: false, result: undefined};
+    class Task<K,T> {
+      constructor(private key: K, private state: State<T>) {}
+      result(other: T): T { if (this.state.done) return this.state.result; return other; }
+      reset(): Task<K,T> { return new Task(this.key, empty); }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+for (const row of readFileSync(join(import.meta.dirname, 'path-map.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  test('v2 path mapping ' + row, t => {
+    const [pattern, target, capture] = row.split('\t')
+    const name = capture === 'nested' ? 'sub/item' : 'item'
+    const suffix = pattern === 'suffix' ? '/api' : ''
+    const spec = 'pkg/lib/' + name + suffix
+    const key = pattern === 'exact' ? spec : 'pkg/lib/*' + suffix
+    const path = './lib/' + (pattern === 'exact' ? name : '*') + '/entry'
+    const paths = { 'pkg/*': ['./wrong'], [key]: target === 'first' ? [path, './wrong'] : ['./missing', path] }
+    const run = project(t, `import { n } from '${spec}'; const x: string = n;`, {
+      [`lib/${name}/entry.ts`]: 'export const n: number = 1;',
+      'wrong.ts': 'export const n = "wrong";'
+    }, { compilerOptions: { strict: true, target: 'ES2022', paths } })
+    const { reports, stats } = run('check', 1, '--v2', '--json')
+    assert.equal(stats.Unsupported, 0)
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  })
+}
+
+const classicJsx = { compilerOptions: { strict: true, target: 'ES2022', jsx: 'react', jsxFactory: 'h', jsxFragmentFactory: 'Fragment' }, include: ['src/**/*.tsx'] }
+const jsxDeclarations = `export {};
+declare function h(...args: any[]): any;
+declare const Fragment: string;
+declare global {
+  namespace JSX {
+    interface Element { node: number }
+    interface IntrinsicElements { 'x-tag': { title: string; content?: JSX.Element }; div: {} }
+    interface ElementChildrenAttribute { content: {} }
+    interface IntrinsicAttributes { key?: string }
+  }
+}
+`
+test('v2 classic JSX checks custom attributes and nested children', t => {
+  const run = project(t, '', { 'src/view.tsx': jsxDeclarations + 'const view: JSX.Element = <x-tag title={42}><div /></x-tag>;' }, classicJsx)
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => [r.code, r.line, r.column, r.related[0].code, r.related[0].column]), [[2322, 12, 34, 6500, 46]])
+})
+test('v2 classic JSX checks fragments and function components', t => {
+  const run = project(t, '', { 'src/view.tsx': jsxDeclarations + `
+function Label(props: { text: string }): JSX.Element { return <x-tag title={props.text} />; }
+const view: JSX.Element = <><Label text="ok" key="id" /><div /></>;` }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves active DOM event bases and redundant reference directives', t => {
+  const run = project(t, `/// <reference lib="dom" />
+interface Toggle extends Event { readonly source: Element | null }
+interface Init extends EventInit { source?: Element | null }
+function nameOf(event: Toggle): string { return event.type; }
+function check(event: Toggle): number { return event.bubbles; }
+const options: Init = { cancelable: true };`, {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022', 'dom'] }
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 declines inactive library and path reference directives', t => {
+  for (const directive of ['lib="dom"', 'path="./types.d.ts"']) {
+    const run = project(t, '/// <reference ' + directive + ' />\nconst n = 1;', {}, {
+      compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022'] }
+    })
+    assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks an ambient event constructor and its instance', t => {
+  const run = project(t, `export {};
+interface Toggle extends Event { readonly source: Element | null }
+declare var Toggle: { prototype: Toggle; new (type: string, init?: Init): Toggle };
+interface Init extends EventInit { source?: Element | null }
+const event = new Toggle("open");
+const wrong: number = event.type;`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 classic JSX uses a leading pragma and factory namespace before global JSX', t => {
+  const run = project(t, '', { 'src/view.tsx': `/** @jsx createElement */
+export {};
+declare function createElement(...args: any[]): any;
+declare namespace createElement.JSX {
+  interface Element { node: number }
+  interface IntrinsicElements { div: {} }
+}
+declare global { namespace JSX { interface Element { other: string } } }
+const view: { node: number } = <div />;` }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 maps inherited CSS property names after omitting methods', t => {
+  const run = project(t, `type Style = { [K in keyof Omit<CSSStyleDeclaration, 'item' | 'removeProperty'>]?: string | number | null | undefined };
+interface Props extends Style { cssText?: string | null }
+const good: Props = { marginTop: 20, cssText: null };
+function check(style: Props): boolean { return style.marginTop; }`, {}, {
+    compilerOptions: { strict: true, target: 'ES2022', lib: ['es2022', 'dom'] }
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 follows DOM element heritage for generic defaults and member access', t => {
+  const run = project(t, `interface Target<T extends EventTarget = SVGElement> { current: T }
+function read(t: Target<HTMLDivElement>): string { return t.current.tagName; }
+function invalid(t: Target<SVGElement>): number { return t.current.tagName; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[3, 2322]])
+})
+
+test('v2 checks forward generic interface bases in declaration files', t => {
+  const run = project(t, 'import { data } from "./lib"; const bad: number = data.value;', {
+    'src/lib.d.ts': 'export interface Row<T> extends Base<T> { id: number }\ninterface Base<T> { value: T }\nexport declare const data: Row<string>;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+test('v2 declines circular generic interface bases', t => {
+  const run = project(t, 'export {};', {
+    'src/lib.d.ts': 'export interface A<T> extends B<T> {}\ninterface B<T> extends A<T> {}'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 instantiates a generic base across an ambient import cycle', t => {
+  const run = project(t, 'import { x } from "./derived"; const wrong: number = x.value;', {
+    'src/derived.d.ts': 'import { Base } from "./base"; export interface Row<T> extends Base<T> { id: number } export declare const x: Row<string>;',
+    'src/base.d.ts': 'import { Row } from "./derived"; export interface Base<T> { value: T } export type Item = Row<string>;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves forward indexed members with interface defaults', t => {
+  const run = project(t, 'interface Entry<T = string> { alias: Entry["value"]; value: T } function read(e: Entry<number>): number { return e.alias; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a constraint referencing a later type parameter', t => {
+  const run = project(t, `interface Box<T> { value: T }
+type Data<X extends Box<T>, T extends EventTarget = EventTarget> = X;
+export {};`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks inherited and own fields of active DOM event types', t => {
+  const run = project(t, 'function read(ev: MouseEvent): string { return ev.type; } function bad(ev: MouseEvent): boolean { return ev.clientX; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 extracts the DOM parser input type from its method parameters', t => {
+  const run = project(t, "type Html = Parameters<DOMParser['parseFromString']>[0]; const bad: Html = 0;")
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 imports a JSX namespace through a declaration factory alias', t => {
+  const run = project(t, '', {
+    'src/ui.d.ts': `export namespace Types {
+  export interface Element { node: number }
+  export interface IntrinsicElements { div: { title: string } }
+}
+export function h(...args: any[]): any;
+export namespace h { export import JSX = Types; }`,
+    'src/view.tsx': 'import { h } from "./ui"; const view: {node: number} = <div title="ok" />; const bad: string = view.node;'
+  }, classicJsx)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 merges an ambient abstract class with its generic interface', t => {
+  const run = project(t, 'import { Component } from "./ui"; function f(c: Component<string>): string { c.mount(); return c.props; } function bad(c: Component<number>): string { return c.props; }', {
+    'src/ui.d.ts': 'export interface Component<P = {}> { mount(): void } export abstract class Component<P> { constructor(props?: P); props: P; abstract render(): string; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves global type names from export as namespace', t => {
+  const run = project(t, 'import { x } from "./ui"; const value: ui.Data = x; const bad: string = value.length;', {
+    'src/ui.d.ts': 'export as namespace ui; export type Data = ArrayLike<string>; export declare const x: Data;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 selects JSX props using required attributes and literal values', t => {
+  const run = project(t, '', {
+    'src/view.tsx': `function h(): void {}
+declare namespace JSX {
+  interface Element {}
+  interface IntrinsicElements { a: { href: string, role: 'link' } | { href?: never, role: 'button' } }
+}
+const first = <a href="x" role="link" />;
+const second = <a role="button" />;`
+  }, classicJsx)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks destructured parameters in an inferred subclass override', t => {
+  const run = project(t, 'import { Base } from "./ui"; class Derived extends Base<{name: string}> { render({name}: {name: string}) { return name; } }', {
+    'src/ui.d.ts': 'export interface Base<P> {} export abstract class Base<P> { constructor(props?: P); abstract render(props: P): string; }'
+  })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 scans directives independently of declaration diagnostics in TSX', t => {
+  const run = project(t, '', {
+    'src/main.tsx': `// @ts-expect-error
+const invalid: string = 1;
+class X implements { id: string } {}
+const duplicate = 1;
+const duplicate = 2;`
+  }, classicJsx)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2500, 2451, 2451])
+})
+
+test('v2 narrows nullable values in the true arm of a conjunction', t => {
+  const run = project(t, 'function clamp(x: number, y: number | null | undefined): number { return y != null && x > y ? y : x; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 types callback defaults and iteration over readonly array entries', t => {
+  const run = project(t, `function map<T>(items: readonly T[], get: (value: T, index: number) => T = x => x): T[] {
+  const out: T[] = [];
+  for (const [i, item] of items.entries()) out.push(get(item, i));
+  return out;
+}
+const bad: string = map([1])[0];`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks string and number library results in array callbacks', t => {
+  const run = project(t, `function ordered(items: readonly string[]): string[] {
+  return items.slice().sort((a: string, b: string) => a.localeCompare(b));
+}
+const text: string = Math.random();
+const score: number = 'abc'.substring(0, 1);`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 infers the same indexed argument across repeated generic reads', t => {
+  const run = project(t, `function same<T>(a: T, b: T): boolean { return Object.is(a, b); }
+function compare<T>(a: T, b: T, key: keyof T): boolean { return same(a[key], b[key]); }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks unseeded reductions and string replacement callbacks', t => {
+  const run = project(t, `function max(xs: readonly number[]): number { return xs.reduce((a, b) => Math.max(a, b, 0)); }
+function upper(text: string): string { return text.replace(/a/g, ch => ch.toUpperCase()); }
+const wrong: number = upper('abc');`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks numeric index signatures and omitted for initializers', t => {
+  const run = project(t, `interface Sequence { [index: number]: bigint; length: number }
+function first(xs: Sequence): bigint {
+  let i = 0;
+  for (; i < xs.length; i++) { return xs[i]; }
+  return xs[0];
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks typed rest callbacks and generic promise executors', t => {
+  const run = project(t, `function later<T>(item: T): Promise<T> { return new Promise<T>(resolve => resolve(item)); }
+function wrap<T extends any[], R>(fn: (...args: T) => R): (...args: T) => R {
+  return (...args: T): R => fn(...args);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 respects readonly fields initialized in the constructor', t => {
+  const run = project(t, `class Limit {
+  readonly remaining: number;
+  constructor(readonly maximum: number) {
+    if (maximum <= 0) throw new Error('invalid');
+    this.remaining = maximum;
+  }
+}
+const limit = new Limit(2);
+limit.remaining = 3;`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 checks calls through unions with different arities', t => {
+  const run = project(t, `function choose<T>(test: boolean, fn: (n: number) => T, value: T): T {
+  const get = test ? fn : () => value;
+  return get(1);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 types indexed array map and optional filter callbacks', t => {
+  const run = project(t, `function indices(xs: readonly string[]): number[] {
+  return xs.map((item, index) => index + item.length);
+}
+function filter(xs: readonly number[]): number[] {
+  return xs?.filter(x => !!x);
+}
+const bad: string = indices(['x'])[0];`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks every callable union member when applying an argument list', t => {
+  const run = project(t, `function run(fn: ((a: number) => string) | ((a: string) => string), args: any[]): string {
+  const wrong: number = fn.apply(null, args as any);
+  return fn.apply(null, args as any);
+}`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks a delayed closure against a later typed local', t => {
+  const run = project(t, `function run(n: number): number {
+  const first = (value: number): number => next(value);
+  const next = (value: number): number => value + 1;
+  return first(n);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks array length writes and iterates arrays mixed with iterables', t => {
+  const run = project(t, `function collect(items: string[] | Iterable<string>, output: string[]): void {
+  output.length = 0;
+  for (const item of items) output.push(item);
+}`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+test('v2 keeps bigint arithmetic separate from number arithmetic', t => {
+  const source = 'function step(x: bigint): bigint { let y = 0n; y += x * BigInt(2); return y > 0n ? y / 2n : -1n; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('2n', '2'))('check', 2, '--v2')
+  project(t, source, {}, { compilerOptions: { strict: true, target: 'ES2019', types: [] } })('check', 2, '--v2')
+})
+test('v2 checks typed array construction and ambient values', t => {
+  const source = 'export {}; declare let size: number; function make<T>(x: T): T[] { const a = new Array<T>(size); a[0] = x; return a; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('size: number', 'size: boolean'))('check', 2, '--v2')
+})
+test('v2 checks array callbacks and bigint defaults in the function body', t => {
+  const source = 'function sort(xs: readonly bigint[], step = 1n): bigint[] { return xs.slice().sort((a,b) => a < b * step ? -1 : 1); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('b * step', 'b * 1'))('check', 2, '--v2')
+})
+test('v2 supports ambient global queries and binary object guards', t => {
+  const source = 'export {}; declare let root: typeof globalThis; const alias: typeof globalThis = root || globalThis; function view(x: unknown) { return ArrayBuffer.isView(x) && !(x instanceof DataView); }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 checks array callbacks through generic wrappers', t => {
+  const src = 'function map<T>(xs: readonly T[], f: (v: T) => unknown): T[] { return xs.slice(); } function wrap<U>(xs: U[], f: (v: U) => unknown): U[] { return map(xs, f); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('(v: U)', '(v: string)'))('check', 2, '--v2')
+})
+test('v2 supports ambient DOM constructor aliases and typeof switch arms', t => {
+  const src = 'const C: typeof globalThis.DOMException = globalThis.DOMException; class E extends C { constructor() { super("error"); } } function size(x: unknown): number { switch (typeof x) { case "string": return x.length; case "number": return x; default: return 0; } }'
+  project(t, src)('check', 0, '--v2')
+})
+test('v2 checks nested empty arrays and map entries', t => {
+  const source = 'function rows(xs: string[], end = xs.length): string[][] { const m = new Map<string, number>([["n", end]]); return [[]]; }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 checks string and numeric library methods', t => {
+  const source = 'function format(x: string): string { return Array.from(x.trimStart()).reverse().join("").padStart(Math.pow(2, 3), "0"); }'
+  project(t, source)('check', 0, '--v2')
+})
+test('v2 distinguishes endless loops from reachable breaks', t => {
+  const source = 'function f(x: boolean): number { while (true) { if (x) return 1; } }'
+  project(t, source)('check', 0, '--v2')
+  assert.deepEqual(project(t, source.replace('return 1', 'break'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2355])
+})
+test('v2 checks Iterator.from helpers against the active library', t => {
+  const source = 'function f<T>(it: Iterator<T>, cb: (x: T, i: number) => boolean): boolean { return Iterator.from(it).some(cb); }'
+  const config = { compilerOptions: { strict: true, target: 'ESNext', lib: ['ESNext'], types: [] } }
+  project(t, source, {}, config)('check', 0, '--v2')
+  project(t, source.replace('i: number', 'i: string'), {}, config)('check', 2, '--v2')
+  project(t, source)('check', 2, '--v2')
+})
+test('v2 checks DataView offsets and numeric array buffers', t => {
+  const source = 'function read(): number { const a = new Int32Array([1,2]); const v = new DataView(a.buffer); v.setInt32(0, 2); return ~v.getUint32(0) ^ 1; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('getUint32(0)', 'getUint32(false)'))('check', 2, '--v2')
+})
+
+test('v2 compares callback aliases inside parameter and result types', t => {
+  const src = 'type Sink<T> = (x: T) => boolean; type Op = (emit: Sink<number>) => Sink<number>; function use<T>(x:T, op:Op):T {return x;} function f(op:(emit: Sink<number>) => Sink<number>):number {return use(1,op);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('emit: Sink<number>) => Sink<number>):number', 'emit: Sink<string>) => Sink<number>):number'))('check', 2, '--v2')
+})
+
+test('v2 preserves generic projections and casing assertions', t => {
+  project(t, 'function f<T extends Record<string,any>, K extends keyof T>(x:T):Pick<T,K> {const r = {} as Pick<T,K>; return r;}')('check', 0, '--v2')
+  project(t, 'function f<T extends string>(x:T):Capitalize<T> {return x.toUpperCase() as Capitalize<T>;}')('check', 0, '--v2')
+})
+
+test('v2 checks each delayed closure after binding captured constants', t => {
+  const src = 'function f(signal?:AbortSignal):void { const a=()=>{ clearTimeout(id); }; const b=()=>{ clearTimeout(id); }; if(signal?.aborted) return; const id=1; a(); b(); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('id=1', 'id=false'))('check', 2, '--v2')
+})
+
+test('v2 checks recursive string alias constraints after completing the alias', t => {
+  const source = 'type Join<S extends string> = S extends `${infer H}_${infer T}` ? `${Lowercase<H>}${Capitalize<Join<T>>}` : Lowercase<S>;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Lowercase<S>', '{x:number}'))('check', 2, '--v2')
+})
+
+test('v2 checks optional abort event listener options', t => {
+  const src = 'function f(signal?:AbortSignal):void {const off=()=>{signal?.removeEventListener("abort",off);}; signal?.addEventListener("abort",off,{once:true});}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('once:true', 'once:1'))('check', 2, '--v2')
+})
+
+test('v2 checks key ownership across generic wrappers', t => {
+  const src = 'function pick<T extends Record<string,any>, K extends keyof T>(x:T, keys:readonly K[]):Pick<T,K> {return {} as Pick<T,K>;} function f<T extends Record<string,any>, K extends keyof T>(x:T, keys:readonly K[]):Pick<T,K> {return pick(x,keys);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('keys:readonly K[]', 'keys:K[]'))('check', 2, '--v2')
+})
+
+test('v2 checks rest elements forwarded with a generic array', t => {
+  const src = 'function append<T>(xs:readonly T[], ...items:T[]):T[] {return items;} function wrap<T>(xs:readonly T[], ys:T[]):T[] {return append(xs,...ys);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ys:T[]', 'ys:number[]'))('check', 2, '--v2')
+})
+
+test('v2 checks partial writes through keyof', t => {
+  const src = 'function f<T extends Record<string,number>>(obj:T, key:keyof T):Partial<T> {const out:Partial<T>={}; out[key]=obj[key]; return out;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=obj[key]', '="bad"'))('check', 2, '--v2')
+})
+
+test('v2 narrows the common predicate of overloaded guards', t => {
+  const src = 'function list(x?:any):x is any[]; function list<T>(x?:any):x is any[]; function list(x?:any):x is any[] {return Array.isArray(x);} function f<T>(x:T):number {if (list(x)) return x.length; return 0;}'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 checks FlatArray assertions and numeric depth defaults', t => {
+  const src = 'function f<T,D extends number=1>(x:T, depth=1 as D):FlatArray<T[],D> {Math.floor(depth); return x as FlatArray<T[],D>;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('1 as D', 'false as D'))('check', 2, '--v2')
+  project(t, src, {}, {compilerOptions:{target:"ES2018",lib:["ES2018"],strict:true,types:[]}})('check', 2, '--v2')
+})
+
+test('v2 validates properties attached to returned functions', t => {
+  const src = 'interface F { (x:number):number; clear:()=>void; } function make():F {const f=function (x:number) {return x;}; const clear=()=>{}; f.clear=clear; return f;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f.clear=clear;', ''))('check', 2, '--v2')
+  project(t, src.replace('return x;', 'return false;'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit map parameters and one level of FlatArray substitution', t => {
+  const src = 'function flat<T,D extends number=1>(xs:readonly T[], depth=1 as D):Array<FlatArray<T[],D>> {return [];} function f<T>(xs:T[][]):T[] {return flat(xs.map((x:T[], i:number)=>x));}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('i:number', 'i:string'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit type arguments before forwarding a spread', t => {
+  const src = 'function first<T,K>(x:T,k:K,...rest:number[]):T {return x;} function f<U>(x:U,ns:number[]):U {return first<U,string>(x,"key",...ns);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ns:number[]', 'ns:string[]'))('check', 2, '--v2')
+})
+
+test('v2 tracks unique symbols on function declarations', t => {
+  const src = 'export function f():number {return 1;} const tag:unique symbol=Symbol("tag"); f.tag=tag; const x:typeof tag=f.tag;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f.tag=tag;', ''))('check', 2, '--v2')
+})
+
+test('v2 validates the signal used to remove an event listener', t => {
+  const src = 'function f(s?:AbortSignal):void {const c=new AbortController(); s?.addEventListener("abort",()=>c.abort(),{once:true,signal:c.signal});}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('signal:c.signal', 'signal:c'))('check', 2, '--v2')
+})
+
+test('v2 relates arrays to ArrayLike and map entries to Iterable', t => {
+  const src = 'function f(xs:readonly string[], m:Map<number,string>):void {const x:ArrayLike<string>=xs; const y:Iterable<[number,string]>=m.entries();}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ArrayLike<string>', 'ArrayLike<boolean>'))('check', 2, '--v2')
+  project(t, src.replace('[number,string]', '[string,string]'))('check', 2, '--v2')
+})
+
+test('v2 resolves later module constants only in function bodies', t => {
+  const src = 'export function rank(x:number):boolean {return x === rankValue;} const rankValue=1;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src, {}, { compilerOptions: { strict: true, noUnusedLocals: true, target: 'ES2022', types: [] } })('check', 0, '--v2')
+  project(t, 'const x=rankValue; const rankValue=1;')('check', 2, '--v2')
+})
+
+test('v2 checks typed array union members and mixed numeric ordering', t => {
+  const src = 'function render(xs:Uint8Array|BigInt64Array):string {return xs.length ? xs.join(",") : "";} function lt(a:number|bigint,b:number|bigint):boolean {return a<b;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('BigInt64Array', 'ArrayBuffer'))('check', 2, '--v2')
+})
+
+test('v2 compares mapped projections independently of the bound key name', t => {
+  const src = 'type Value<X> = X extends Iterator<infer V> ? V : never; function f<T extends Iterator<unknown>[]>(x:{[I in keyof T]:Value<T[I]>}):{[K in keyof T]:Value<T[K]>} {return x;}'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 compares separate aliases of the same exclusion', t => {
+  const src = 'type A<T> = Exclude<T, false | 0>; type B<T> = Exclude<T, false | 0>; function f<T>(xs:A<T>[]):B<T>[] {return xs;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('false | 0', 'false | 1'))('check', 2, '--v2')
+})
+
+test('v2 substitutes iterator element types in rest tuples', t => {
+  const src = 'type Elem<X>=X extends Iterator<infer V>?V:never; declare function zip<T extends Iterator<unknown>[]>(...xs:T):{[K in keyof T]:Elem<T[K]>}; function f<T,U>(a:Iterator<T>,b:Iterator<U>):[T,U] {return zip(a,b);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace(':[T,U]', ':[U,T]'))('check', 2, '--v2')
+})
+
+test('v2 checks fixed arguments against a target rest element', t => {
+  const src = 'function f(x: string, y: string): number {return x.length+y.length;} const g: (...args: string[]) => number = f;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('args: string', 'args: number'))('check', 2, '--v2')
+})
+
+test('v2 handles direct recursive returns and callable length', t => {
+  project(t, 'function f(x: boolean) {if (x) return true; return f(true);} const n: number = f.length;')('check', 0, '--v2')
+})
+
+test('v2 checks declared map callback results', t => {
+  const src = 'function f(xs: string[]): number[] {return xs.map((x): number => x.length);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x.length', 'x'))('check', 2, '--v2')
+})
+
+test('v2 forwards variadic tuples between equivalent mapped array aliases', t => {
+  const src = 'type A<T extends unknown[]> = {[K in keyof T]: Array<T[K]>}; type B<T extends unknown[]> = {[I in keyof T]: Array<T[I]>}; declare function unzip<T extends unknown[]>(x: ReadonlyArray<[...T]>): A<T>; function f<T extends unknown[]>(x: ReadonlyArray<[...T]>): B<T> {const n: number = x[0].length; const r = unzip(x); r[0][0] = x[0][0]; return r;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Array<T[I]>', 'Array<number>'))('check', 2, '--v2')
+})
+
+test('v2 preserves the key domain of record constraints in intersections', t => {
+  const src = 'function f<T extends Record<PropertyKey, any>, S extends Record<PropertyKey, any>>(x: T): T & S {return x;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replaceAll('PropertyKey', 'string'))('check', 2, '--v2')
+  project(t, src.replaceAll('any', 'unknown'))('check', 2, '--v2')
+})
+
+test('v2 narrows void callback results after an undefined check', t => {
+  project(t, 'function check(fn: () => boolean | void): boolean {const x = fn(); if (x !== undefined) return x; return false;}')('check', 0, '--v2')
+})
+
+test('v2 checks rest callbacks passed through array destructuring', t => {
+  const src = 'function run(...fs: Array<(...args: any[]) => any>) {const [first, ...tail] = fs; return first.apply(null, tail);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Array<(...args: any[]) => any>', 'Array<number>'))('check', 2, '--v2')
+})
+
+test('v2 checks numeric date construction and mutable regexp state', t => {
+  const src = 'function copy(d: Date, r: RegExp) {const re = new RegExp(r.source, r.flags); re.lastIndex = r.lastIndex; return new Date(d.getTime());}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('new Date(d.getTime())', 'new Date(true)'))('check', 2, '--v2')
+})
+
+test('v2 checks inherited array methods and optional properties', t => {
+  const src = 'interface Group extends Array<number> {active?: boolean;} function add(group: Group, value: number) {group.active = true; group.push(value); return group.length;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value: number', 'value: string'))('check', 1, '--v2')
+})
+
+test('v2 checks iterator factories on iterables', t => {
+  project(t, 'function next(xs: Iterable<unknown>) {const iterator = xs[Symbol.iterator](); const step = iterator.next(); return step.done;}')('check', 0, '--v2')
+})
+
+test('v2 checks code point conversions and their optional results', t => {
+  const src = 'function encode(s: string): string {const cp = s.codePointAt(0); return cp === undefined ? String.fromCharCode(0) : String.fromCodePoint(cp);}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('fromCodePoint(cp)', 'fromCodePoint(s)'))('check', 2, '--v2')
+})
+
+test('v2 checks XOR assignments inside loops without an update clause', t => {
+  const src = 'function sum(xs: number[]) {let x = 0; for (let i = 0; i < xs.length;) {x ^= xs[i]; i++;} return x;}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('number[]', 'bigint[]'))('check', 2, '--v2')
+  project(t, src.replace('let x', 'const x'))('check', 2, '--v2')
+})
+
+test('v2 checks segmenter availability and granularity', t => {
+  const src = "function words(s: string) {const it = new Intl.Segmenter('en', {granularity: 'word'}); return it.segment(s);}"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace("'word'", "'invalid'"))('check', 2, '--v2')
+  project(t, src.replace('segment(s)', 'segment(1)'))('check', 2, '--v2')
+  project(t, src, {}, {compilerOptions: {strict: true, target: 'ES2020', types: []}})('check', 2, '--v2')
+})
+
+test('v2 preserves earlier exclusions on the false branch of a disjunction', t => {
+  const src = "function keys(v: unknown) {if (v === null || typeof v !== 'object' || Array.isArray(v)) return 0; return Reflect.ownKeys(v).length;}"
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 limits output parameters to covariant interface members', t => {
+  project(t, 'export interface View<out T> {readonly data: T;}')('check', 0, '--v2')
+  project(t, 'export interface View<out T> {readonly put: (item: T) => void;}')('check', 2, '--v2')
+  project(t, 'function read<out T>(item: T): T {return item;}')('check', 2, '--v2')
+})
+
+test('v2 preserves an optional generic callback across recursive calls', t => {
+  const src = 'type Fn = <A, B extends keyof A>(a: A, b: B, value: A[B]) => any; function pass<T>(v: T, done: boolean, fn?: Fn): T {if (!done) return pass(v, true, fn); return v;}'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 validates variance through recursive interface imports', t => {
+  for (const [variance, bound, cyclic] of [
+    ['out', false, false], ['in', true, true], ['in out', true, true],
+    ['in', false, false], ['out', true, true], ['in out', false, true], ['in out', true, false]
+  ]) {
+    const item = 'export interface Item { n: number; }'
+    const prefix = cyclic ? 'import type { Item } from "./item";' : item
+    const files = cyclic ? {'src/item.ts': 'import type { View } from "./main"; export interface Item { n: number; view?: View<Item>; }'} : {}
+    const fields = (variance === 'out' ? '' : 'put: (x: T) => void;') + (variance === 'in' ? '' : 'value: T;')
+    project(t, prefix + `export interface View<${variance} T${bound ? ' extends Item' : ''}> { ${fields} }`, files)('check', 0, '--v2')
+  }
+  project(t, 'export interface Bad<in T> { value: T; }')('check', 2, '--v2')
+  project(t, 'export interface Bad<in T> { get: () => T; }')('check', 2, '--v2')
+})
+
+test('v2 resolves a forward function query and checks quoted object methods', t => {
+  project(t, 'export interface Source { read: typeof read; } export function read(): number { return 1; }')('check', 0, '--v2')
+  project(t, "export const obj = { '~run'(n: number): number {return n;} };")('check', 0, '--v2')
+  const { reports } = project(t, "export const obj = { '~run'(): number {return 'bad';} };")('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks a projected property under a named conditional constraint', t => {
+  const src = "interface Shape { value: string } type Values<T extends Record<string, unknown>> = { [K in keyof T]: T[K] extends Shape ? T[K]['value'] : never };"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace("'value'", "'missing'"))('check', 2, '--v2')
+})
+
+test('v2 checks both parts of an overload against a tuple rest parameter', t => {
+  const src = "function collect(x: string, y: number): void; function collect(...args: [string, ...number[]]): void {}"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x: string', 'x: boolean'))('check', 2, '--v2')
+  project(t, src.replace('y: number', 'y: string'))('check', 2, '--v2')
+})
+
+test('v2 compares input and invariant parameters in the declared directions', t => {
+  const sink = 'interface Sink<in T> { put: (x: T) => void } '
+  project(t, sink + 'function f(x: Sink<unknown>): Sink<number> { return x; }')('check', 0, '--v2')
+  project(t, sink + 'function f(x: Sink<number>): Sink<unknown> { return x; }')('check', 2, '--v2')
+  project(t, sink.replace('in T', 'in out T') + 'function f(x: Sink<unknown>): Sink<number> { return x; }')('check', 2, '--v2')
+})
+
+test('v2 substitutes earlier arguments in recursive constraints', t => {
+  const pair = 'interface Pair<T, U extends T> { next: Pair<T, U> }'
+  project(t, pair)('check', 0, '--v2')
+  project(t, pair.replace('Pair<T, U>', 'Pair<U, T>'))('check', 2, '--v2')
+  project(t, pair.replace('Pair<T, U>', 'Pair<string, U>'))('check', 2, '--v2')
+})
+
+test('v2 checks contextual quoted methods on returned generic objects', t => {
+  for (const async of [false, true]) {
+    const result = async ? 'Promise<number>' : 'number'
+    const src = `interface Box<T> { value: T; '~run': (n: T) => ${result} }
+      function make(): Box<number> { return { value: 1, ${async ? 'async ' : ''}'~run'(n) { return this.value + n; } }; }`
+    project(t, src)('check', 0, '--v2')
+    const { reports } = project(t, src.replace('this.value + n', "'bad'"))('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+})
+
+test('v2 preserves exported generic functions referenced inside a generic interface', t => {
+  const src = 'interface Item<T> { create: typeof create; value: T } export function create<T>(value: T): Item<T> { return { create, value }; }'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 checks callback constraints with nested generic aliases', t => {
+  const src = 'interface Box<out T> { value: T } type Fn<T> = string | ((x: T) => string); interface C<T extends Fn<Box<number>>> { fn: T } type A = C<Fn<Box<unknown>>>;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('Box<unknown>', 'Box<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks each interpolated value and both static template fragments', t => {
+  const src = 'interface Label<T extends number> { text: `n=${T}!` } function make(n: number): Label<number> { return { text: `n=${n}!` }; }'
+  project(t, src)('check', 0, '--v2')
+  for (const bad of ['x=${n}!', 'n=${n}?', 'n=${false}!'])
+    project(t, src.replace('n=${n}!', bad))('check', 2, '--v2')
+})
+
+test('v2 contextually checks a generic factory with an omitted receiver property', t => {
+  const src = "interface Model { x: number; read: (n: number) => number } function fill<T extends Model>(obj: Omit<T,'x'> & ThisType<T>): T { return obj as T; } function make(): Model { return fill({ read(n) { return this.x + n; } }); }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('this.x + n', "'bad'"))('check', 1, '--v2')
+})
+
+test('v2 distinguishes projected record keys from a concrete index signature', t => {
+  const src = "function build<T extends readonly string[], V>(keys: T, value: V) {\n  const result: Record<T[number], V> = {};\n  return result;\n}"
+  const { reports } = project(t, src)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.column, r.code, r.message]), [
+    [2, 9, 2322, "Type '{}' is not assignable to type 'Record<T[number], V>'."]
+  ])
+  project(t, src.replace('  const', '  // @ts-expect-error\n  const'))('check', 0, '--v2')
+  project(t, src.replace('T[number]', 'string[][number]'))('check', 0, '--v2')
+})
+
+test('v2 maps a rest tuple of keys into a regular expression', t => {
+  const src = "const lengths = { a: 1, b: 2 } as const; type Key = keyof typeof lengths; function pattern(keys: [Key, ...Key[]]): RegExp { return RegExp(keys.map(k => `x{${lengths[k]}}`).join('|'), 'u'); }"
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 projects numeric access and map callbacks over mutable and readonly arrays', t => {
+  const src = 'type List<T> = T[] | Readonly<T[]>; function read(xs: List<number>): number { return xs[0]; } function map(xs: List<number>): number[] { return xs.map(x => x + 1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number {', '): string {'))('check', 1, '--v2')
+  project(t, src.replace('x + 1', 'x.missing()'))('check', 2, '--v2')
+})
+
+test('v2 infers a generic argument through an optional application', t => {
+  const src = 'interface Box<out T> { value: T } declare function read<T>(x?: Box<T>): T; function get(x?: Box<number>): number { return read(x); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number {', '): string {'))('check', 1, '--v2')
+})
+
+test('v2 narrows a truthy unknown before checking object membership', t => {
+  const src = "function has(x: unknown) { if (x && typeof x === 'object') return 'key' in x; return false; }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('x && ', ''))('check', 2, '--v2')
+})
+
+test('v2 distinguishes a required tuple from an optional undefined property', t => {
+  const src = 'interface A { items?: undefined; value: number } interface B { items: [string, ...string[]]; value: string } function f(x: A | B): number { if (x.items) return x.value.length; return x.value; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value.length', 'value'))('check', 1, '--v2')
+})
+
+test('v2 recognizes undefined even under an error directive', t => {
+  const { reports } = project(t, '// @ts-expect-error\nconst value = undefined;')('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2578])
+})
+
+test('v2 enumerates keys of a narrowed object without assuming an index signature', t => {
+  const src = "function keys(x: unknown): string[] { const names: string[] = []; if (x && typeof x === 'object') { for (const k in x) names.push(k); } return names; }"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('names.push(k)', 'names.push(x[k])'))('check', 2, '--v2')
+})
+
+test('v2 follows a numeric projection inside a generic return type', t => {
+  const src = 'interface Item<out T> { value: T } type List<T> = T[] | Readonly<T[]>; type ElementOf<A extends List<unknown>> = A[number]; function read(xs: List<number>): Item<ElementOf<List<number>>> { return { value: xs[0] }; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('value: xs[0]', 'value: false'))('check', 2, '--v2')
+})
+
+test('v2 checks async map callback bindings and awaited results', t => {
+  for (const [input, params, result] of [
+    ['string[]', 'value, index', 'index'],
+    ['[string, number][]', '[key, value]', 'value']
+  ]) {
+    const source = `async function f(xs: ${input}) {
+      const rows = await Promise.all(xs.map(async (${params}) => { return ${result}; }));
+      const n: number = rows[0];
+    }`
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+    assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+  }
+})
+
+test('v2 tracks indexed writes before Promise.all and declines escaping arrays', t => {
+  for (const type of ['number', 'string']) {
+    const other = type === 'number' ? 'string' : 'number'
+    for (const write of ['', 'const alias = xs; alias[1] = b;', 'xs[1] = b;']) {
+      for (const valid of [true, false]) {
+        const target = valid ? 'number | string' : other
+        const source = `async function f(a: Promise<${type}>, b: Promise<${other}>) {
+          const xs = [];
+          xs[0] = a;
+          ${write}
+          const rows = await Promise.all(xs);
+          const value: ${target} = rows[0];
+        }`
+        const status = write.includes('alias') ? 2 : valid ? 0 : 1
+        const { stats, reports } = project(t, source)('check', status, '--v2', '--json')
+        assert.equal(stats.Unsupported, Number(status === 2))
+        if (status === 1) assert.equal(reports[0].code, 2322)
+      }
+    }
+  }
+})
+
+test('v2 checks union writes and preserves positional types in async map', t => {
+  const source = `interface A { readonly path?: [string, ...string[]] }
+    interface B { readonly path?: [string, ...string[]] }
+    async function f(items: (A | B)[]) {
+      const rows = await Promise.all(items.map(async (item, i) => [i, item] as const));
+      for (const [i, item] of rows) {
+        const index: number = i;
+        if (item.path) item.path.unshift("x");
+        else item.path = ["x"];
+      }
+    }`
+  const { reports } = project(t, source)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2540])
+  assert.equal(project(t, source.replace('else item.path', 'else // @ts-expect-error\n item.path'))('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks overriding methods after a generic spread', t => {
+  const source = `interface Job<T> { value: T; run: (x: T) => T }
+    function wrap<T>(job: Job<T>): Job<T> {
+      return { ...job, run(x) { return x; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('return x;', 'return missing;'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks a projected array result through a mutable mapped type', t => {
+  const source = `interface Item<T> { value: T }
+    type Value<T extends Item<unknown>> = T['value'];
+    type Values<T extends Item<unknown>[]> = { -readonly [K in keyof T]: Value<T[K]> };
+    function values(xs: number[]): Values<Item<number>[]> { return xs; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('xs: number[]', 'xs: string[]'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks keys in optional map deletion', t => {
+  const source = 'function clear(m: Map<string, number> | undefined, key: string) { m?.delete(key); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('key: string', 'key: number'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 declines untracked writes around Promise.all', t => {
+  for (const extra of ['xs[1] = "later";', 'const set = () => { xs[1] = "later"; };']) {
+    const source = `async function f(p: Promise<number>) {
+      const xs = [];
+      xs[0] = p;
+      const rows = await Promise.all(xs);
+      ${extra}
+      const n: number = rows[0];
+    }`
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 projects the element types of a union of arrays', t => {
+  const source = 'type Items = string[] | number[]; function f(x: string) { const v: Items[number] = x; }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('x: string', 'x: boolean'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks async map does not treat the third parameter as an index', t => {
+  const source = 'async function f(xs: string[]) { const ys = xs.map(async (x, i, array: number) => array); }'
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 preserves Promise.all tuple positions next to any', t => {
+  const source = `async function f(a: any, b: Promise<number>) {
+    const rows = await Promise.all([a, b]);
+    const n: number = rows[1];
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks both branches when inheriting a method receiver', t => {
+  const source = `interface Job<T> { value: T; run: (x: number) => number }
+    function wrap(job: Job<string> | Job<number>): Job<string | number> {
+      return { ...job, run(x) { return x; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('Job<string | number>', 'Job<string>'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks optional includes against every possible array element type', t => {
+  const source = 'function f(xs: number[] | [number, ...number[]] | undefined) { return xs?.includes(1); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('xs: number[]', 'xs: string[]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows optional array properties in conditional expressions', t => {
+  const source = `function f(config?: { items?: string[] }) {
+    const values = config?.items ? config.items.map(x => x.length) : [];
+    const n: number = values[0];
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 consumes an expected JSON.stringify overload error for a mixed replacer', t => {
+  const source = `function stringify(x: unknown, replacer: ((k: string, v: any) => any) | string[]) {
+    return JSON.stringify(x,
+      // @ts-expect-error
+      replacer, 2);
+  }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 reads nested indexed projections on a rest tuple', t => {
+  const source = `interface Item<T> { readonly types?: { issue: T } }
+    type Issue<T extends Item<{message: string}>> = NonNullable<T['types']>['issue'];
+    function f<T extends Item<{message: string}>>(xs: [Issue<T>, ...Issue<T>[]]) {
+      const ys: [Issue<T>, ...Issue<T>[]] = xs;
+      const text: string = ys[0].message;
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace('text: string', 'text: number'))('check', 1, '--v2', '--json').reports[0].code, 2322)
+})
+
+test('v2 checks a nested property after removing undefined from an indexed access', t => {
+  const source = `interface Item<T> { readonly types?: { issue: T } }
+    type Issue<T extends Item<{message: string}>> = NonNullable<T['types']>['issue'];
+    function f<T extends Item<{message: string}>>(x: {message: string}): Issue<T> { return x; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('x: {message: string}', 'x: {message: number}')
+  assert.equal(project(t, bad)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 preserves element types when iterating fixed and aliased tuples', t => {
+  for (const shape of ['[number, number]', 'readonly [number, number]', 'Wrap<number[]>', 'Wrap<readonly number[]>']) {
+    for (const valid of [true, false]) {
+      const source = `type Wrap<T> = T | Readonly<T>;
+        function visit(xs: ${shape}) {
+          for (const x of xs) { const y: ${valid ? 'number' : 'string'} = x; }
+        }`
+      const { reports } = project(t, source)('check', valid ? 0 : 1, '--v2', '--json')
+      assert.deepEqual(reports.map(r => r.code), valid ? [] : [2322])
+    }
+  }
+})
+
+test('v2 checks push against the uniform element of a rest tuple', t => {
+  const source = 'function append(xs: [number, ...number[]]) { xs.push(1); }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('push(1)', 'push(false)')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 does not use an unreachable mapped value as a dictionary element', t => {
+  const source = `interface Dictionary { [key: string]: number }
+    type Values<T extends Dictionary> = { [K in keyof T]: K extends keyof T ? never : T[K] }[keyof T];
+    const value: Values<Dictionary> = 1;`
+  const result = project(t, source)('check', 2, '--v2', '--json')
+  assert.equal(result.stats.Unsupported, 1)
+})
+
+test('v2 checks a method inherited from a generic spread', t => {
+  const source = `interface Model { run(n: number): number }
+    function copy<T extends Model>(source: T): Model {
+      return { ...source, run(n) { return n; } };
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = source.replace('return n;', 'return "wrong";')
+  const result = project(t, bad)('check', 1, '--v2', '--json')
+  assert.deepEqual(result.reports.map(r => r.code), [2322])
+})
+
+for (const [scope, kind, invalid] of [
+  ['exported', 'constant', false], ['local', 'type', false],
+  ['exported', 'function', true], ['exported', 'type', true],
+  ['local', 'constant', true], ['local', 'function', false]
+]) {
+  test(`v2 checks ${scope} namespace ${kind} (invalid=${invalid})`, t => {
+    const body = `namespace Kit {
+      type Private = number;
+      export type Item = Private;
+      export const version = { major: 4, patch: 7 as number } as const;
+      export function read(x: Item): number { return x; }
+    }`
+    const files = scope === 'local' ? {} : {
+      'src/lib.ts': 'export ' + body,
+      'src/barrel.ts': 'export * from "./lib.js";'
+    }
+    const prefix = scope === 'local' ? body : 'import { Kit } from "./barrel.js";'
+    const value = kind === 'function' ? 'Kit.read(1)' : kind === 'constant' ? 'Kit.version.patch' : 'item'
+    const source = prefix + ` const item: Kit.Item = 1; const result: ${invalid ? 'string' : 'number'} = ${value};`
+    const run = project(t, source, files)
+    assert.deepEqual(run('check', invalid ? 1 : 0, '--v2', '--json').reports.map(r => r.code), invalid ? [2322] : [])
+  })
+}
+
+test('v2 forwards both spaces through a namespace barrel', t => {
+  const run = project(t, 'import { api } from "./barrel.js"; const x: api.Item = api.make(); const bad: string = x.value;', {
+    'src/barrel.ts': 'export * as api from "./api.js";',
+    'src/api.ts': 'export interface Item { value: number } export function make(): Item { return {value: 1}; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a later interface default and narrows initialized constructor parameters', t => {
+  const run = project(t, `export interface Use<T = Later> { item: T }
+    export interface Later<T = string> { data: T }
+    class Doc {
+      args: string[];
+      constructor(args: string[] = [], flag: number = 0) { this.args = args; }
+    }
+    function read(x: Use): number { return x.item.data; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves fluent this through an abstract generic base', t => {
+  const source = `export abstract class Base<T = string> {
+      abstract read(): T;
+      chain(): this { return this; }
+    }
+    class Text extends Base<string> {
+      read(): string { return "ok"; }
+      size(): number { return 1; }
+    }`
+  const run = project(t, source + 'const wrong: string = new Text().chain().size();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, source + 'new Base<string>();')('check', 2, '--v2')
+})
+
+test('v2 checks merged generic namespaces and common interface ancestors', t => {
+  const run = project(t, `export interface Schema<T> { data: Schema.Data<T> }
+    export declare namespace Schema {
+      export interface Data<T> { value: T }
+      export interface Left<T> extends Data<T> { left: string }
+      export interface Right<T> extends Data<T> { right: number }
+    }
+    export interface Both<T> extends Schema.Left<T>, Schema.Right<T> {}
+    function read(x: Both<string>): number { return x.value; }`)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 expands finite template products and resolves computed literal keys', t => {
+  const run = project(t, 'type A = "x" | "y"; type B = "a" | "b"; type Tag = `${A}_${B}`; const key = "~tag"; type Row = { [key]: Tag }; const good: Row = { "~tag": "x_b" }; const bad: Tag = "x_c";')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 infers a map function expression and permits truthy filter callbacks', t => {
+  const run = project(t, 'const values: string[] = ["a"]; const out = values.filter(x => x).map(function (x) { return x.repeat(2); }); const bad: number = out[0];')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 instantiates an inherited generic property before checking the override', t => {
+  const source = `export interface Inner<T> { value: T }
+    export interface Derived<T> extends Inner<T> { name: string }
+    export interface Base<T> { data: Inner<T> }
+    export interface Child<T> extends Base<T> { data: Derived<T> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('data: Derived<T>', 'data?: Derived<T>'))('check', 2, '--v2')
+})
+
+test('v2 merges namespace blocks without publishing private aliases', t => {
+  const lib = `export namespace Kit { type Private = string; export type Name = Private; export const name = "a"; }
+    export namespace Kit { export function read(): Name { return name; } }`
+  const files = { 'src/kit.ts': lib }
+  const run = project(t, 'import { Kit } from "./kit.js"; const wrong: number = Kit.read();', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'import { Kit } from "./kit.js"; type Hidden = Kit.Private;', files)('check', 2, '--v2')
+})
+
+test('v2 publishes a value-only namespace and checks its body', t => {
+  const source = 'export namespace Kit { export function read(): string { return 1; } }'
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves generic interface defaults through a cyclic namespace import', t => {
+  const run = project(t, 'import type * as api from "./api.js"; export interface Item { field: api.Pair }', {
+    'src/api.ts': 'import type { Item } from "./main.js"; export interface Pair<T = string, U = T> { first: T; second: U; parent?: Item } export function read(x: Pair): number { return x.second; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 maps nonempty literal tuples to identity records in namespace calls', t => {
+  const source = `export namespace Kit {
+    export const tags = <T extends string, U extends [T, ...T[]]>(xs: U): { [K in U[number]]: K } => { throw 0; };
+  }
+  const tags: { a: "a"; b: "b" } = Kit.tags(["a", "b"]); const bad: number = tags.a;`
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 exports a literal record together with its keyof type', t => {
+  const files = { 'src/kinds.ts': 'export const Kind = { a: "a", b: "b" } as const; export type Kind = keyof typeof Kind;' }
+  const run = project(t, 'import { Kind } from "./kinds.js"; const ok: Kind = Kind.a; const wrong: Kind = "c";', files)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 binds exported intersections before cyclic imports use them', t => {
+  const run = project(t, 'import type { Issue } from "./issues.js"; export interface Item { issue: Issue }', {
+    'src/issues.ts': 'import type { Item } from "./main.js"; export type Issue = { parent?: Item } & { message: string };'
+  })
+  run('check', 0, '--v2')
+})
+
+test('v2 resolves a forward alias with an omitted type argument', t => {
+  project(t, 'export interface Result { value: Box } export type Box<T = string> = { item: T };')('check', 0, '--v2')
+})
+
+test('v2 preserves tuple key order in diagnostics for exported identity records', t => {
+  const run = project(t, 'import { Kind } from "./kinds.js"; const ok: Kind = Kind.a; const wrong: Kind = "c";', {
+    'src/kit.ts': 'export namespace Kit { export const tags = <T extends string, U extends [T, ...T[]]>(xs: U): { [K in U[number]]: K } => { throw 0; }; }',
+    'src/kinds.ts': 'import { Kit } from "./kit.js"; export const Kind = Kit.tags(["a", "b"]); export type Kind = keyof typeof Kind;'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message), [`Type '"c"' is not assignable to type '"a" | "b"'.`])
+})
+
+test('v2 preserves getter results alongside optional tuple elements', t => {
+  for (const [annotation, element, target] of [
+    ['', 'number?', 'number'],
+    [': number', 'value?: number', 'string'],
+    [': number', 'number?', 'string'],
+    ['', 'value?: number', 'string'],
+    [': number', 'value?: number', 'number']
+  ]) {
+    const run = project(t, [
+      `const args: [${element}] = [];`,
+      `class Box { value = 1; get current()${annotation} { return this.value; } }`,
+      `const result: ${target} = new Box().current;`
+    ].join('\n'))
+    const errors = target === 'string'
+    assert.deepEqual(run('check', +errors, '--v2', '--json').reports.map(r => [r.line, r.code]), errors ? [[3, 2322]] : [])
+  }
+})
+
+test('v2 checks paired accessors and object defaults on methods', t => {
+  const run = project(t, [
+    'interface Options { path: string[] }',
+    'class Box {',
+    '  value = 0;',
+    '  get current() { return this.value; }',
+    '  set current(input: number) { this.value = input; }',
+    '  read(options: Options = { path: [] }): number { return this.current; }',
+    '}',
+    'const bad: string = new Box().read();'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[8, 2322]])
+})
+
+test('v2 validates key subsets through Pick aliases and conditional guards', t => {
+  const run = project(t, [
+    'type Without<T, K extends keyof T> = Pick<T, Exclude<keyof T, K>>;',
+    'type Fields<T extends { key: string }> = { [P in keyof Without<T, "key">]: T[P] };',
+    'type Value<T> = "value" extends keyof T ? T["value"] : never;'
+  ].join('\n'))
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves forward string enum members without losing their identities', t => {
+  const run = project(t, [
+    'interface Item { kind: Kind.A }',
+    'enum Kind { A = "a", B = "b" }',
+    'const ok: Kind.A = Kind.A;',
+    'const label: string = Kind.B;',
+    'const wrong: Kind.A = Kind.B;'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 completes a local ReturnType alias after inferring the function result', t => {
+  const run = project(t, [
+    'function make() { return { value: 1 }; }',
+    'type Built = ReturnType<typeof make>;',
+    'const wrong: Built = { value: "x" };'
+  ].join('\n'))
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  assert.deepEqual(reports[0].related.map(r => [r.code, r.line, r.column]), [[6500, 1, 28]])
+})
+
+test('v2 checks anonymous default functions with nullable parameter defaults', t => {
+  const run = project(t, 'import make from "./make"; const wrong: string = make();', {
+    'src/make.ts': 'export default function (input: string | null = null): number { return 1; }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 reports the declared type for an invalid optional tuple element', t => {
+  const run = project(t, 'const args: [number?] = ["bad"];')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.message),
+    ["Type 'string' is not assignable to type 'number'."])
+})
+
+test('v2 resolves InstanceType for numeric typed array constructors', t => {
+  const run = project(t, 'const bytes: InstanceType<typeof Uint8Array> = new Uint8Array(4);')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 binds a type parameter inside its own generic constraint', t => {
+  const run = project(t, 'interface Box<T> { value: T } declare function read<T extends Box<T>>(x: T): T;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 resolves optional mapped callbacks with an indexed return', t => {
+  const run = project(t, 'declare function compute<T>(f: { [K in keyof T]?: (x: T) => T[K] }): T;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects missing types in recursive bounds and mapped callbacks', t => {
+  for (const source of [
+    'declare function read<T extends Missing<T>>(x: T): T;',
+    'declare function compute<T>(f: { [K in keyof T]?: (x: T) => Missing<K> }): T;'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks mixed string and number indexes in either order', t => {
+  for (const fields of ['[key: string]: string | number; [n: number]: string', '[n: number]: string; [key: string]: string | number']) {
+    const run = project(t, `type Table = { ${fields} }; const bad: Table[number] = 1;`)
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+  }
+  project(t, 'type Bad = { [key: string]: string; [n: number]: number };')('check', 2, '--v2')
+})
+
+test('v2 retains a nullable record after assigning an empty default', t => {
+  const run = project(t, 'interface Options<T> { flag?: boolean; item?: T } function run(options?: Options<any> | null) { const { flag } = (options ??= {}); return flag; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks the result of JSON.stringify with a null replacer and indentation', t => {
+  const run = project(t, 'const bad: number = JSON.stringify({ a: 1 }, null, 2);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+})
+
+test('v2 checks rest tuple prefixes against a readonly constraint', t => {
+  const source = 'interface List<T extends Readonly<[string, ...string[]]>> { items: T }'
+  project(t, source + ' type Valid = List<Readonly<[string, string, ...string[]]>>;')('check', 0, '--v2')
+  project(t, source + ' type Invalid = List<Readonly<[string, number, ...string[]]>>;')('check', 2, '--v2')
+})
+
+test('v2 checks generic application members against structural bounds', t => {
+  const declarations = `
+    interface Base { id: string }
+    interface Detail<T> extends Base { value: T }
+    interface Source<T = Detail<number>> { data: T }
+    interface Container<T extends { data: Base }> { item: T }
+  `
+  project(t, declarations + 'declare function wrap<T extends Source>(x: T): Container<T>;')('check', 0, '--v2')
+  project(t, declarations + 'type Invalid = Container<Source<{ id: number }>>;')('check', 2, '--v2')
+})
+
+test('v2 substitutes generic defaults in dependent members', t => {
+  const run = project(t, `
+    interface Pair<A, B> { first: A; second: B }
+    interface Box<T, U = Pair<T, string>> { value: U }
+    declare const box: Box<number>;
+    const bad: string = box.value.first;
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
+})
+
+test('v2 checks push with calls as both receiver and argument', t => {
+  const source = 'function list(): string[] { return []; } function value(): string { return "ok"; } list().push(value());'
+  assert.deepEqual(project(t, source.replace('string[]', 'number[]'))('check', 1, '--v2', '--json').reports.map(d => d.code), [2345])
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 accepts Set.has and WeakSet.has in conditions', t => {
+  for (const source of [
+    'function check(keys: string[], key: string) { const keySet = new Set(keys); if (keySet.has(key)) { keySet.delete(key); } }',
+    'const seen = new WeakSet<object>([Object.prototype, Error.prototype]); function check(proto: object) { if (!seen.has(proto)) { seen.add(proto); } }',
+  ]) {
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+})
+
+test('v2 checks a WeakSet initializer containing built-in prototypes', t => {
+  const run = project(t, 'const instances = new WeakSet<object>([Object.prototype, Error.prototype]); const contains = (value: object): boolean => instances.has(value);')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  project(t, 'const invalid = new WeakSet<string>(["a"]);')('check', 2, '--v2')
+})
+
+test('v2 follows input variance through generic record fields', t => {
+  const prefix = 'interface Payload<T> { value: T } interface Handler<T> { run(x: Payload<T>): void } '
+  project(t, prefix + 'interface Sink<in T> { handler: Handler<T> }')('check', 0, '--v2')
+  project(t, prefix + 'interface Bad<in T> { payload: Payload<T> }')('check', 2, '--v2')
+})
+
+test('v2 checks explicit receivers in contextual object methods', t => {
+  const source = 'interface Receiver { message: string } const obj: { get(): string } = { get(this: Receiver) { return this.message; } };'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.message', 'this.missing'))('check', 1, '--v2')
+})
+
+test('v2 infers never arrays in nested object fields', t => {
+  project(t, 'const obj = { issues: [] }; const xs: string[] = obj.issues;')('check', 0, '--v2')
+})
+
+test('v2 checks descriptor setter arity after removing the receiver', t => {
+  const source = 'Object.defineProperty({}, "x", { get() { return 1; }, set(this: object, value: unknown) {} });'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: unknown', 'a: number, b: number'))('check', 2, '--v2')
+})
+
+test('v2 substitutes projected keys inside Exclude bounds', t => {
+  const source = 'type Select<T extends { def: object }, K extends Exclude<keyof T["def"], "skip">> = K; interface Schema { def: { id: number; skip: string } } type Result = Select<Schema, "id">;'
+  project(t, source)('check', 0, '--v2')
+  for (const key of ['skip', 'missing'])
+    project(t, source.replace('"id"', JSON.stringify(key)))('check', 2, '--v2')
+})
+
+test('v2 retains a forwarding getter type in a generic constraint', t => {
+  const source = 'interface Data<T> { load: () => T } class Box<T extends object> { data!: Data<T>; get value() { return this.data.load(); } } type Wrap<T extends object> = T; type Value<B extends Box<{id: number}>> = Wrap<B["value"]>;'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks nested projections of a conditional rest argument', t => {
+  const source = 'type Input<T> = T extends { meta: { input: any } } ? T["meta"]["input"] : unknown; interface Box<T> { meta: { input: T } } type F<A extends Box<unknown[]>> = (...args: Input<A>) => void;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('unknown[]', 'number'))('check', 2, '--v2')
+})
+
+test('v2 validates every element of a union of excluded keys', t => {
+  const source = 'type Select<T, K extends Exclude<keyof T, "skip">> = K; interface Schema { id: number; name: string; skip: boolean } type Result = Select<Schema, "id" | "name">;'
+  project(t, source)('check', 0, '--v2')
+  for (const key of ['skip', 'missing'])
+    project(t, source.replace('"name"', JSON.stringify(key)))('check', 2, '--v2')
+})
+
+test('v2 validates both halves of remapped dictionary merges', t => {
+  const prefix = 'type Dict = { [k: string]: number }; type Merge<A extends object, B extends object> = keyof A & keyof B extends never ? A & B : { [K in keyof A as K extends keyof B ? never : K]: A[K] } & { [K in keyof B]: B[K] }; interface Box<T extends Dict> { data: T } '
+  project(t, prefix + 'type Good<X extends Dict, Y extends Dict> = Box<Merge<X, Y>>;')('check', 0, '--v2')
+  project(t, prefix + 'type Bad<X extends Dict, Y extends { [k: string]: string }> = Box<Merge<X, Y>>;')('check', 2, '--v2')
+})
+
+test('v2 checks annotated regexp exports in cycles before and after linking', t => {
+  for (const name of ['a', 'z']) {
+    const run = project(t, `import {pattern} from "./${name}"; export function read(): RegExp { return pattern; }`,
+      { [`src/${name}.ts`]: 'import "./main"; export const pattern: RegExp = /test/;' })
+    run('check', 0, '--v2')
+  }
+})
+
+test('v2 resolves key-constrained dictionary aliases in array bounds', t => {
+  const source = 'interface Holder<T> { data: T } type Dict = { [key: string]: number }; type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>; interface List<A extends readonly Entry<string>[]> { items: A } type View<K extends string, A extends readonly Entry<K>[]> = List<A>;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Entry<K>[]', 'Holder<{ bad: string }>[]'))('check', 2, '--v2')
+})
+
+test('v2 checks finite string record fields and rejects wrong values', t => {
+  const source = 'const record: Record<"a" | "b", number> = { a: 1, b: 2 }; const n: number = record.b;'
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('b: 2', 'b: "bad"'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 forwards a typed default import by name in a cycle', t => {
+  const run = project(t, 'import { read } from "./bridge"; export function f(): number { return read(); }', {
+    'src/bridge.ts': 'import read from "./impl"; export { read };',
+    'src/impl.ts': 'import "./main"; const read: () => number = () => 1; export default read;'
+  })
+  run('check', 0, '--v2')
+})
+
+test('v2 rejects hidden output positions under generic applications', t => {
+  for (const field of ['value: Promise<T>', 'value: Set<T>', '[key: number]: T']) {
+    project(t, `interface Data<T> { ${field} } interface Invalid<in T> { data: Data<T> }`)('check', 2, '--v2')
+  }
+})
+
+test('v2 rejects incompatible concrete callback inputs', t => {
+  const source = 'interface Sink<T> { put: (value: T) => void } type Use<T extends Sink<unknown>> = T; type Bad = Use<Sink<string>>;'
+  project(t, source)('check', 2, '--v2')
+  const inherited = source.replace('type Use', 'interface Child<T> extends Sink<T> {} type Use').replace('Use<Sink<string>>', 'Use<Child<string>>')
+  project(t, inherited)('check', 2, '--v2')
+  project(t, inherited.replace('Child<string>', 'Child<unknown>'))('check', 0, '--v2')
+})
+
+test('v2 rejects incompatible dictionary aliases in contravariant wrappers', t => {
+  const source = 'interface Holder<in T> { put: (value: T) => void } type Dict = { [key: string]: number }; type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>; interface List<A extends readonly Entry<string>[]> { items: A } type View<K extends string, A extends readonly Entry<K>[]> = List<A>;'
+  project(t, source)('check', 2, '--v2')
+})
+
+test('v2 keeps inferred default callbacks callable inside the implementation', t => {
+  const source = 'function apply<T>(x: T, map = (value: T) => value) { return map(x) }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows the same indexed read on the right of a disjunction', t => {
+  const source = `
+    interface Bounds { low?: number | bigint; high?: number | bigint }
+    function compare(b: Bounds, k: "low" | "high", value: number | bigint): boolean {
+      return b[k] === undefined || value > b[k]
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('> b[k]', '> b["high"]'))('check', 2, '--v2')
+})
+
+test('v2 checks optional option spreads with an explicit required field', t => {
+  const source = `
+    interface Options { value: string; label?: string }
+    function use(options: Options): string { return options.value }
+    function run(value: string, options?: Omit<Options, "value">): string {
+      return use({ ...options, value })
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('label?:', 'label:'))('check', 1, '--v2')
+})
+
+test('v2 retains a property after initializing it with nullish assignment', t => {
+  project(t, `
+    interface Options { items?: number[] }
+    function add(o: Options, x: number): void {
+      o.items ??= []
+      if (!o.items.includes(x)) o.items.push(x)
+    }`)('check', 0, '--v2')
+})
+
+test('v2 checks explicit array arguments on generic factory calls', t => {
+  const source = `
+    function create<T>(make: () => T): T { return make() }
+    function list<U>(): U[] { return create<U[]>(() => []) }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 reads the shared element type of independently instantiated arrays', t => {
+  project(t, `
+    interface Entry<T> { value: T; path: string[] }
+    function first(e: Entry<number> | Entry<string>): string { return e.path[0] }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks annotated map entries before dependent arrow functions', t => {
+  const source = `
+    const replacements: Map<string, string> = new Map([["a", "b"]])
+    const replace = (s: string): string => replacements.get(s) ?? s`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows optional fields in contextual conditional object spreads', t => {
+  project(t, `
+    interface Options { values?: string[] }
+    const update = (o: Options): Options =>
+      o.values && !o.values.includes("a") ? { ...o, values: [...o.values, "a"] } : o
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves closed record aliases through callback substitution', t => {
+  project(t, `
+    type Tree = { children?: Tree[]; [key: string]: unknown }
+    type Visit<T> = (tree: Tree, value: T) => void
+    function use(visit: Visit<string>): void {}
+    function pass(visit: Visit<string>): void { use(visit) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks required fields after spreading unknown dictionary entries', t => {
+  const source = `
+    interface Options { label: string; enabled?: boolean }
+    function use(o: Options): string { return o.label }
+    function run(options: Record<string, unknown>, label: string): string {
+      return use({ ...options, label })
+    }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks generic record fields in inferred overload returns', t => {
+  const source = `
+    type Result<T> = { items: T[]; ok: boolean }
+    function make<T>(x: T): Result<T>
+    function make<T>(x: T) { return { items: [x], ok: true } }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('ok: true', 'ok: 42'))('check', 2, '--v2')
+})
+
+test('v2 reads length and maps an array union with an empty tuple', t => {
+  project(t, `
+    function copy(xs: string[] | []): string[] {
+      if (xs.length) return xs.map(x => x)
+      return []
+    }`)('check', 0, '--v2')
+})
+
+test('v2 projects required argument fields from generic interfaces', t => {
+  const source = `
+    interface Box<T> { items: T[]; name: string }
+    function read(box: { name: string }): string { return box.name }
+    function run<T>(box: Box<T>): string { return read(box) }`
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('name: string }', 'name: number }'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 reads a common array field across conditional alias branches', t => {
+  const source = `
+    type Tree<T, U> = T extends string ? { values: U[] } : { values: U[]; extra?: T }
+    function append<T, U>(tree: Tree<T, U>, value: U): void { tree.values.push(value) }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('values: U[]; extra', 'other: U[]; extra'))('check', 2, '--v2')
+})
+
+test('v2 checks template alias arguments under an indexed conditional guard', t => {
+  const source = 'type FormatValue<T> = T extends undefined ? "" : T; type Strings<A extends unknown[]> = { [K in keyof A]: A[K] extends string ? `${FormatValue<A[K]>}` : never };'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extends string ?', 'extends object ?'))('check', 2, '--v2')
+})
+
+test('v2 retains the declared bound of a refined conditional key', t => {
+  const source = `
+    interface Box<T> { data: { id: T } }
+    interface Flag { flag: true }
+    type Value<T> = T extends { data: { id: any } } ? T["data"]["id"] : unknown
+    type Lookup<K extends Box<string>> = K extends Flag ? Partial<Record<Value<K>, boolean>> : Record<Value<K>, boolean>`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Box<string>', 'Box<object>'))('check', 2, '--v2')
+})
+
+test('v2 checks callable interfaces with distributive never inputs', t => {
+  const source = `
+    type Input<T> = T extends any ? { value: T } : never
+    interface Sink<T> { (input: Input<T>): string }
+    interface Base<T> { sink?: Sink<never> }
+    interface Derived<T> extends Base<T> { sink?: Sink<string>; data: T }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Sink<never>', 'Sink<number>'))('check', 2, '--v2')
+})
+
+test('v2 checks secondary generic bases and self-indexed constraints', t => {
+  const source = `
+    interface Root { id: string }
+    interface Pair<out A, out B> extends Root { a: A; b: B }
+    interface Extra { extra: number }
+    interface Both<T> extends Extra, Pair<T, number> {}
+    interface Parent<T> { pair: Pair<T, number> }
+    interface Good<A> extends Parent<A> { pair: Both<A> }
+    interface Wrap<A, B, T extends Pair<A, B>> { pair: T }
+    interface View<T extends Pair<unknown, unknown>> extends Wrap<T["a"], T["b"], T> {}`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Both<A>', 'Both<boolean>'))('check', 2, '--v2')
+})
+
+test('v2 resolves local inferred results before dependent functions', t => {
+  project(t, `
+    const empty: symbol[] = []
+    function normalize(xs: symbol[]) { return { keys: xs.length ? xs : empty } }
+    type Normalized = ReturnType<typeof normalize>
+    function count(input: Normalized) { return input.keys.length }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks arguments on optional methods of any receivers', t => {
+  const source = 'function run(o: any, key: string) { return o?.traits?.has(key) }'
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('has(key)', 'has(1 + true)'))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2365])
+})
+
+test('v2 declines stale property reads after replacing the receiver', t => {
+  project(t, `
+    interface Options { items?: number[] }
+    function count(o: Options) { o.items ??= []; o = {}; return o.items.length }
+  `)('check', 2, '--v2')
+})
+
+test('v2 resolves optional fields inherited through a flattened conditional alias', t => {
+  const source = `
+    type Identity<T> = T;
+    type Flat<T> = Identity<{ [P in keyof T]: T[P] }>;
+    type Nonempty<T> = keyof T extends never ? never : T;
+    type Options<T> = Flat<Partial<Nonempty<T>>>;
+    interface Config extends Options<{ count: number }> { name: string }
+    const value: Config = { name: "ok" };
+    const count: number | undefined = value.count;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('number | undefined', 'string'))('check', 1, '--v2')
+})
+
+test('v2 distributes contextual object aliases over tagged records', t => {
+  const source = `
+    type Result<T> = T extends any ? T & { note?: string } : never;
+    type Choice = { kind: "left", left: number } | { kind: "right", right: string };
+    const value: Result<Choice> = { kind: "left", left: 1 };`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('left: 1', 'left: false'))('check', 1, '--v2')
+})
+
+test('v2 checks dictionary bounds in derived generic holders', t => {
+  const source = `
+    type Dict = { [key: string]: number };
+    interface Base { name: string }
+    interface Holder<T extends Dict> extends Base { data: T; next(): Holder<T> }
+    type Entry<K extends string> = Holder<{ [P in K]: number } & Dict>;
+    interface List<A extends readonly Entry<string>[]> { items: A }
+    type View<K extends string, A extends readonly Entry<K>[]> = List<A>;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('data: T', 'put: (input: T) => void'))('check', 2, '--v2')
+})
+
+test('v2 keeps the second interface contribution to nested projected keys', t => {
+  const source = `
+    interface A { info: { def: { left: string } } }
+    interface B { info: { def: { right: string } } }
+    type PickKey<T extends A & B, K extends keyof T["info"]["def"]> = K;
+    type Use<T extends A & B> = PickKey<T, "left" | "right">;`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('"right"', '"missing"'))('check', 2, '--v2')
+})
+
+test('v2 uses secondary boolean literals when record tags coincide', t => {
+  const source = `
+    type Entry = { code: "x", inclusive?: true, values: number[] } | { code: "x", inclusive: false, values: [], indices: number[] };
+    type Input<T> = T extends any ? T & { data: unknown } : never;
+    const entry: Input<Entry> = { code: "x", data: 1, inclusive: false, values: [], indices: [1] };`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('indices: [1]', 'indices: ["bad"]'))('check', 1, '--v2')
+})
+
+test('v2 resolves constructor prototypes and verifies abstract calls', t => {
+  const source = `
+    abstract class Item {
+      abstract read(value: number): string;
+      constructor(input: number) {
+        const proto = new.target.prototype;
+        if (Object.setPrototypeOf) Object.setPrototypeOf(this, proto);
+      }
+      run(): string { return this.read(1); }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.read(1)', 'this.read(false)'))('check', 1, '--v2')
+})
+
+test('v2 checks an inferred getter against an implemented property', t => {
+  const source = `
+    interface Named { name: string }
+    class Entry implements Named {
+      value: string = "";
+      get name() {
+        if (!this.value) { this.value = "default"; }
+        return this.value;
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('name: string', 'name: number'))('check', 2, '--v2')
+})
+
+test('v2 checks the replacer and result of JSON.stringify in a getter', t => {
+  const source = `
+    function replace(key: string, value: any): any { return value; }
+    class Details {
+      get message(): string { return JSON.stringify({ id: 1 }, replace, 2); }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('key: string', 'key: number'))('check', 2, '--v2')
+})
+
+test('v2 narrows a tagged record through a switch and a nested in guard', t => {
+  const source = `
+    type InputEventRecord = { tag: "text"; value: string | { prefix: string } | { suffix: string } } |
+      { tag: "count"; count: number };
+    function render(event: InputEventRecord): string {
+      switch (event.tag) {
+        case "text":
+          if (typeof event.value === "object") {
+            if ("prefix" in event.value) return event.value.prefix;
+            return event.value.suffix;
+          }
+          return event.value;
+        case "count": return event.count.toString();
+        default: return "";
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('event.count.toString()', 'event.count'))('check', 1, '--v2')
+})
+
+test('v2 checks optional string dictionaries and finite required mapped keys', t => {
+  const source = `
+    type Key = "a" | "b";
+    type Label = { value: string };
+    const labels: { [k in "left" | "right"]: Label } = { left: { value: "L" }, right: { value: "R" } };
+    const names: { [k in Key | (string & {})]?: string } = { a: labels.left.value };
+    function lookupName(key: string): string { return names[key] ?? key; }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('a: labels.left.value', 'a: 42'))('check', 1, '--v2')
+})
+
+test('v2 checks each variant of a returned record with a union tag', t => {
+  const source = `
+    type Result = { state: "ok"; value: number } | { state: "dirty"; value: number } | { state: "stop" };
+    function result(state: "ok" | "dirty" | "stop", value: number): Result {
+      return { state, value };
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: number):', 'value: string):'))('check', 1, '--v2')
+})
+
+test('v2 removes a promised branch after a generic predicate returns false', t => {
+  const source = `
+    type Item<T> = { kind: "ok"; data: T } | { kind: "empty" };
+    type Later<T> = Promise<Item<T>>;
+    type Either<T> = Item<T> | Later<T>;
+    const isLater = <T>(value: Either<T>): value is Later<T> => value instanceof Promise;
+    function unwrap<T>(value: Either<T>): Item<T> {
+      if (isLater(value)) throw new Error("async");
+      return value;
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('if (isLater(value))', 'if (!isLater(value))'))('check', 2, '--v2')
+})
+
+test('v2 distributes a spread over an intersection of omitted variants', t => {
+  const source = `
+    type EventData = { tag: "ok"; path: string; value: number } | { tag: "error"; path: string; reason: string };
+    type Strip<T extends object> = T extends any ? Omit<T, "path"> : never;
+    type Input = Strip<EventData> & { path?: string };
+    function normalize(data: Input): EventData {
+      return { ...data, path: "root" };
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('path: "root"', 'path: 1'))('check', 1, '--v2')
+})
+
+test('v2 preserves readonly dictionary values and entry types', t => {
+  const source = `
+    type Dict = Readonly<Record<string, string | number>>
+    function values(d: Dict): (string | number)[] { return Object.values(d) }
+    function entries(d: Dict): [string, string | number][] { return Object.entries(d) }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('(string | number)[]', 'number[]'))('check', 1, '--v2')
+  project(t, source.replace('[string, string | number]', '[string, number]'))('check', 1, '--v2')
+})
+
+test('v2 infers a class parameter from a getter callback', t => {
+  const source = `
+    class Box<T> {
+      read: (() => T) | undefined;
+      cached: T | undefined;
+      constructor(getter: () => T) { this.read = getter; this.cached = undefined }
+      get value(): T { return this.read!() }
+    }
+    function make<T>(getter: () => T): { value: T } { return new Box(getter) }
+  `
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows filtered dictionary values with a typeof guard', t => {
+  const source = `
+    function numbers(d: Readonly<Record<string, string | number>>): number[] {
+      return Object.values(d).filter(v => typeof v === "number")
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('number[]', 'string[]'))('check', 1, '--v2')
+})
+
+test('v2 checks Number.EPSILON as a numeric constant', t => {
+  project(t, 'const tolerance: number = 4 * Number.EPSILON')('check', 0, '--v2')
+  project(t, 'const tolerance: string = Number.EPSILON')('check', 1, '--v2')
+})
+
+test('v2 infers a unique symbol for a described const sentinel', t => {
+  project(t, 'const key = Symbol("key"); const copy: typeof key = key')('check', 0, '--v2')
+})
+
+test('v2 binds inherited generic return arguments to the derived receiver', t => {
+  project(t, `
+    class Base {
+      wrap(): Wrap<this> { throw 1 }
+      twice(): Wrap<Wrap<this>> { return this.wrap().wrap() }
+    }
+    class Wrap<T> extends Base { item!: T }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks optional ErrorConstructor extensions', t => {
+  const source = 'let ctor: (ErrorConstructor & { limit?: number }) | null = "capture" in Error ? Error : null;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('limit?', 'limit'))('check', 2, '--v2')
+})
+
+test('v2 preserves generic defineProperty targets and checks keys', t => {
+  const source = 'function define<T, K extends keyof T>(obj: T, key: K): T { return Object.defineProperty(obj, key, { value: 1 }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('key: K', 'key: boolean'))('check', 2, '--v2')
+})
+
+test('v2 checks empty typed WeakSets and function prototypes', t => {
+  const source = 'function Item(this: any) {} Item.prototype = {}; const seen = new WeakSet<object>();'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('WeakSet<object>', 'WeakSet<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks assertions to unconstrained generic indexed values', t => {
+  const source = 'function read<T, K extends keyof T>(): T[K] { return undefined as T[K]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('T, K', 'T extends {x:number}, K').replace('extends keyof T', 'extends "x"'))('check', 2, '--v2')
+})
+
+test('v2 checks descriptor setter bodies with contextual values', t => {
+  const source = 'Object.defineProperty({}, "x", { set(value) { const n: number = value; } });'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('= value', '= "bad"'))('check', 1, '--v2')
+  project(t, 'const o = { set(value) {} };')('check', 2, '--v2')
+})
+
+test('v2 narrows the result of an aliased conjunction', t => {
+  const src = 'function f(opts?: { x: string }) { const seen = opts && new WeakSet<object>(); if (seen) seen.add({}); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('add({})', 'add(1)'))('check', 2, '--v2')
+})
+
+test('v2 checks assertions from Function to callable records', t => {
+  const source = 'interface Getter { (): number; raw: number } declare const fn: Function; const n: number = (fn as Getter).raw;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('(): number;', ''))('check', 2, '--v2')
+})
+
+test('v2 checks constructors of empty derived class expressions', t => {
+  const src = 'abstract class Base { constructor(...args: any[]) {} } const Derived: new () => any = class extends Base {};'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('...args: any[]', 'x: number'))('check', 2, '--v2')
+  project(t, src.replace('constructor', 'abstract run(): void; constructor'))('check', 2, '--v2')
+})
+
+test('v2 checks guarded optional constructors and well-known symbol keys', t => {
+  const source = 'function setup(o?: { Parent?: new () => any }) { Object.defineProperty({}, Symbol.hasInstance, { value: (x: any) => { if (o?.Parent && x instanceof o.Parent) return true; return false; } }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('new () => any', 'number'))('check', 2, '--v2')
+})
+
+test('v2 relates both parts of a callable alias assertion', t => {
+  const src = 'type Fn<T> = ((x: unknown) => T) & { code?: string }; function cast<T>(fn: Fn<T>) { return fn as Fn<unknown>; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('fn: Fn<T>', 'fn: Fn<number>').replace('as Fn<unknown>', 'as Fn<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks symbol index values across optional reads and writes', t => {
+  const src = 'declare const key: unique symbol; declare const r: Record<symbol, number> | undefined; const n: number | undefined = r?.[key]; if (r) r[key] = 1;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('= 1;', '= "bad";'))('check', 1, '--v2')
+})
+
+test('v2 instantiates callable intersections at generic call sites', t => {
+  const src = 'type Fn<T> = ((x: number) => T) & { code?: string }; function apply<T>(x: T, f: (x: number) => T): T { return f(1); } function use<T>(x: T, f: Fn<T>): T { apply(x, f); return f(1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('f: Fn<T>', 'f: Fn<string>'))('check', 2, '--v2')
+})
+
+test('v2 spreads map keys and selects the string overload', t => {
+  const src = 'declare function write(fn: () => void): void; declare function write(line: string): void; declare const map: Map<string, number>; const names = ["first", ...map.keys()]; write(names.join(","));'
+  project(t, src)('check', 0, '--v2')
+  project(t, 'declare const iter: Iterator<number>; const items = [...iter];')('check', 2, '--v2')
+})
+
+test('v2 checks promise method queries and dynamic binding', t => {
+  const src = 'function f(p: Promise<unknown>, fn: any) { if (typeof p.then === "function") fn.bind(p); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('p.then', 'p.missing'))('check', 2, '--v2')
+})
+
+test('v2 checks optional fields on generic callable intersections', t => {
+  const src = 'type Fn<T> = ((x: unknown) => T) & { code?: string }; function f<T>(fn: Fn<T>) { fn.code = "ok"; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('"ok"', '1'))('check', 1, '--v2')
+})
+
+test('v2 keeps the continuation reachable after a literal switch break', t => {
+  const src = 'function f(x: "a" | "b"): number { switch (x) { case "a": break; case "b": return 2; default: void (x satisfies never); throw new Error(); } return 1; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return 1', 'return "bad"'))('check', 1, '--v2')
+})
+
+test('v2 checks optional set membership and contextual method callbacks', t => {
+  const source = 'interface Doc { visit(fn: (d: Doc) => void): void; tags?: Set<string> } function run(doc: Doc) { doc.visit(d => { if (d.tags?.has("a") === true) return; }); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('has("a")', 'has(42)'))('check', 2, '--v2')
+})
+
+test('v2 resolves namespace constants in optional computed keys', t => {
+  const src = 'import * as ns from "./key"; declare const obj: { [ns.key]?: number } | undefined; const n: number | undefined = obj?.[ns.key];'
+  project(t, src, { 'src/key.ts': 'export const key = "field";' })('check', 0, '--v2')
+  project(t, src, { 'src/key.ts': 'export const key = "field" as string;' })('check', 2, '--v2')
+})
+
+test('v2 flattens a single array level with contextual elements', t => {
+  const src = 'declare const rows: { values: number[] }[]; const flat = rows.flatMap(row => row.values); const n: number = flat[0];'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('n: number', 'n: string'))('check', 1, '--v2')
+})
+
+test('v2 narrows a negated typeof disjunction on the same variable', t => {
+  const src = 'function key(x: unknown, y: unknown): string | symbol { if (!(typeof x === "string" || typeof x === "number" || typeof x === "symbol")) throw new Error(); return typeof x === "number" ? x.toString() : x; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('typeof x === "symbol"', 'typeof y === "symbol"'))('check', 2, '--v2')
+})
+
+test('v2 checks unannotated implementations of generic methods', t => {
+  const src = 'interface Ops { copy<T extends object>(value: T, extra: boolean): T } const ops: Ops = { copy(value) { return value; } };'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return value', 'return {}'))('check', 2, '--v2')
+})
+
+test('v2 narrows a for loop guard only within the loop', t => {
+  const src = 'function f(x: object | undefined, seen: Set<object>) { for (; x && !seen.has(x); x = undefined) { seen.add(x); } }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('} }', '} seen.add(x); }'))('check', 2, '--v2')
+})
+
+test('v2 checks the finalizer after a catch and preserves termination', t => {
+  const src = 'function f(): number { try { return 1; } catch (e) { throw e; } finally { const x: number = 1; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('x: number', 'x: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 contextually initializes an optional weak set', t => {
+  project(t, 'function f(s: {seen?: WeakSet<object>}, key: object) { s.seen ??= new WeakSet(); s.seen.add(key); }')('check', 0, '--v2')
+})
+
+test('v2 contextually checks tuple results of array map', t => {
+  const src = 'function f(keys: string[]) { const pairs: [string, number][] = keys.map(key => [key, 1]); return pairs; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('[key, 1]', '[key, key]'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves literal fallbacks and optional string search positions', t => {
+  const src = 'function f(s: string, pos?: number, mode?: "a" | "b") { const m: "a" | "b" = mode ?? "a"; return s.includes(m, pos); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('pos?: number', 'pos?: string'))('check', 2, '--v2')
+})
+
+test('v2 checks anonymous record fields against the string index type', t => {
+  const src = 'function f(r: { a: number; b: number }) { const map: Record<string, number> = r; return map; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('b: number', 'b: string'))('check', 2, '--v2')
+})
+
+test('v2 narrows array and optional numeric fields on their guarded paths', t => {
+  const src = 'interface Link { up?: Link; issues: Link | number | unknown[] } function f(link?: Link) { if (typeof link?.issues === "number") { const n: number = link.issues; } while (link && Array.isArray(link.issues)) { const a: unknown[] = link.issues; link = link.up; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('n: number', 'n: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 contextualizes tuple fields returned by an immediately invoked arrow', t => {
+  const src = 'const bounds: Record<"a" | "b", [number, number]> = (() => ({ a: [-1, 1], b: [0, 2] }))();'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('[0, 2]', '[0, "x"]'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 allows bivariant method inputs but checks their result type', t => {
+  const src = 'interface Handler { run(x: unknown): number } function f(run: (x: string) => number) { const h: Handler = { run }; return h; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=> number', '=> string'))('check', 2, '--v2')
+})
+
+test('v2 infers a generator with a single yield and constant object fields', t => {
+  const src = 'function f() { const opts = { off: null, start: -1 } as const; return function* () { yield opts.start; }; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('opts.start', 'opts.missing'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 writes optional properties against their declared types after narrowing', t => {
+  const src = 'function f(x: { ref?: string | null }) { if (x.ref === null) return; x.ref = null; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('x.ref = null', 'x.ref = 42'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 narrows a union by a disjunction of tags', t => {
+  const src = 'function f(x: { k: "a"; n: number } | { k: "b"; n: number } | { k: "c" }) { if (x.k === "a" || x.k === "b") { const n: number = x.n; } }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('const n: number', 'const n: string'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 provides the string key to a JSON replacer', t => {
+  const src = 'function f(x: unknown) { return JSON.stringify(x, (key, value) => { const k: string = key; return value; }); }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('k: string', 'k: number'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the last remaining discriminant before narrowing to never', t => {
+  const src = 'declare function done(x: never): void; function f(x: { kind: "a" } | { kind: "b" }) { if (x.kind === "a") return; else if (x.kind === "b") return; else done(x); }'
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 propagates optional calls through a required property', t => {
+  const src = 'function f(get?: () => { name: string }) { const name: string = get?.().name ?? "none"; }'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('const name: string', 'const name: number'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 instantiates nested constructor parameter types', t => {
+  const src = 'class Box<T> { constructor(readonly input: { value: T }) {} } const b = new Box<string>({ value: "ok" });'
+  project(t, src)('check', 0, '--v2')
+  assert.deepEqual(project(t, src.replace('"ok"', '1'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 narrows a unique symbol independently of undefined', t => {
+  const src = 'const pending: unique symbol = Symbol("pending"); function read(v: string | typeof pending | undefined): string { if (v === pending) return "wait"; if (v !== undefined) return v; return ""; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return v;', 'return 1;'))('check', 1, '--v2')
+})
+
+test('v2 preserves optionality when indexing a mapped callback table', t => {
+  const src = 'type Key = "a" | "b"; type Table = { [K in Key]?: (value: K) => number }; function read(table: Table, key: Key) { return table[key]; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('key: Key', 'key: "c"'))('check', 2, '--v2')
+})
+
+test('v2 permits fixed projections in bivariant method parameters', t => {
+  const src = 'interface View<out T extends { value: string }> { clone(value?: T["value"]): this; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('clone(value?: T["value"]): this', 'clone: (value?: T["value"]) => this'))('check', 2, '--v2')
+})
+
+test('v2 checks method predicates against the named parameter', t => {
+  const src = 'interface Guard { valid(value: unknown): value is string; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('unknown', 'number'))('check', 2, '--v2')
+})
+
+test('v2 resolves a type through a re-exported namespace', t => {
+  const files = { 'src/base.ts': 'export type Item = number;', 'src/index.ts': 'export * as group from "./base";' }
+  const src = 'import * as api from "./index"; export const value: api.group.Item = 1;'
+  project(t, src, files)('check', 0, '--v2')
+  project(t, src.replace('= 1', '= "bad"'), files)('check', 1, '--v2')
+})
+
+test('v2 infers a result through an inherited generic application', t => {
+  const src = 'interface Base<out T> { value: T } interface Derived<T> extends Base<T> { tag: string } declare function read<T, U>(x: Base<T>, y: U): T; function run(d: Derived<number>): number { return read(d, 1); }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('): number', '): string'))('check', 1, '--v2')
+})
+
+test('v2 retains literal equality narrowing alongside unique symbol guards', t => {
+  project(t, 'function read(v: string | true): string { if (v === true) return "wait"; return v; }')('check', 0, '--v2')
+})
+
+test('v2 checks keys intersected with the domain of an indexed shape', t => {
+  const src = `
+    type Mask<K extends PropertyKey> = { [P in K]?: true };
+    interface Obj<S extends Record<string, number> = Record<string, number>> { shape: S }
+    declare function pick<T extends Obj, M extends Mask<keyof T["shape"]>>(v: T, m: M): Pick<T["shape"], keyof T["shape"] & keyof M>;
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('keyof T["shape"] & ', ''))('check', 2, '--v2')
+})
+
+test('v2 compares quoted overrides with both inherited declarations', t => {
+  const src = 'interface Left { "x-y": string } interface Right { "x-y": number } interface Both extends Left, Right { "x-y": never }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('never', 'string'))('check', 2, '--v2')
+})
+
+test('v2 declines predicates on rest parameters and incompatible mapped overrides', t => {
+  project(t, 'interface Guard { valid(...xs: unknown[]): xs is string[] }')('check', 2, '--v2')
+  project(t, 'interface A<T, U> { x: Record<keyof T, number> } interface B<T, U> extends A<T, U> { x: Record<keyof U, number> }')('check', 2, '--v2')
+})
+
+test('v2 compares anonymous overload options with omitted optional fields', t => {
+  const source = `
+    function create<T extends string[]>(options: { items: T }): void
+    function create(options?: { items?: string[] | number; flag?: boolean }): void {}`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('items: T', 'items: boolean'))('check', 2, '--v2')
+})
+
+test('v2 rebinds inherited aliases of this before checking overrides', t => {
+  const source = `
+    interface Box<T> { value: T }
+    interface Extended<T> extends Box<T> { extra: number }
+    type BaseView<T> = Box<T>
+    type View<T> = Extended<T>
+    interface Base { view: BaseView<this> }
+    interface Child extends Base { view: View<this> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extends Box<T>', 'extends Box<number>'))('check', 2, '--v2')
+})
+
+test('v2 compares generic fluent methods with renamed parameters', t => {
+  const source = `
+    interface Base<T> { value: T; set<U>(x: U): Base<U> }
+    interface Child<T> extends Base<T> { set<V>(x: V): Child<V> }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Child<V>', 'Child<string>'))('check', 2, '--v2')
+})
+
+test('v2 checks optional mapped callbacks against the selected field', t => {
+  const source = `
+    interface Row { name: string; count: number }
+    declare function compute<T>(f: { [K in keyof T]?: (x: T) => T[K] }): T
+    const row = compute<Row>({ name: x => x.name })`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('name: x', 'missing: x'))('check', 2, '--v2')
+  project(t, source.replace('x.name', 'x.count'))('check', 1, '--v2')
+})
+
+test('v2 forwards an optional tuple after a fixed argument', t => {
+  const source = `
+    declare function send(prefix: string, n?: number): boolean
+    const forward: (n?: number) => boolean = (...args) => send("key", ...args)`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('forward: (n?: number)', 'forward: (n?: string)'))('check', 2, '--v2')
+})
+
+test('v2 preserves empty tuple and constrained array spreads', t => {
+  project(t, `
+    declare function empty(): number
+    function forward(...args: Parameters<typeof empty>) { return empty(...args) }`)('check', 0, '--v2')
+  project(t, `
+    function forward<T extends any[]>(fn: (...args: T) => number, ...args: T) {
+      return (fn as any)(...args)
+    }`)('check', 0, '--v2')
+})
+
+test('v2 applies a directive to both missing runtime references in a conditional', t => {
+  const source = "export const version = typeof Bun !== 'undefined' ? Bun.version : undefined"
+  for (const directive of ['expect-error', 'ignore']) {
+    const run = project(t, '// @ts-' + directive + '\n' + source + '\nexport const bad: number = "x"')
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  }
+})
+
+test('v2 checks string methods, function arity and numeric literal exclusions', t => {
+  const run = project(t, `
+    type Code = 101 | 200 | 204 | -1
+    type Body = Exclude<Code, 101 | 204>
+    export const status: Body = 200
+    export const last = (s: string) => s.concat('a').at(-1)
+    export const arity = (f: Function): number => f.length
+    export const bad: Body = 101
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves Node async storage through inherited compiler options', t => {
+  const files = {
+    'base.json': JSON.stringify({ compilerOptions: { strict: true, skipLibCheck: true, target: 'ES2022', types: ['node'] } }),
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />',
+    'node_modules/@types/node/async_hooks.d.ts': `declare module "async_hooks" {
+      class AsyncLocalStorage<T> {
+        getStore(): T | undefined;
+        run<R>(store: T, callback: () => R): R;
+      }
+    }
+    declare module "node:async_hooks" { export * from "async_hooks"; }`
+  }
+  const config = { extends: './base.json', compilerOptions: { noUnusedLocals: true } }
+  const source = `import { AsyncLocalStorage as Storage } from 'node:async_hooks'
+    const storage = new Storage<string>()
+    export const current: string | undefined = storage.getStore()
+    export const value: number = storage.run('ok', () => 1)`
+  project(t, source, files, config)('check', 0, '--v2')
+  project(t, source.replace('value: number', 'value: boolean'), files, config)('check', 1, '--v2')
+  delete files['node_modules/@types/node/index.d.ts']
+  project(t, source, files, config)('check', 2, '--v2')
+})
+
+test('v2 reports each missing Bun reference once without the directive', t => {
+  const run = project(t, "export const ok = typeof Bun !== 'undefined' ? Bun.version : undefined")
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.column]), [[2868, 26], [2868, 48]])
+})
+
+test('v2 checks reassignment inside a recursive let initializer and preserves unrelated diagnostics', t => {
+  const run = project(t, `
+    export let cached = (): boolean => {
+      // @ts-expect-error The optional runtime is not installed.
+      const version: string = typeof Bun !== 'undefined' ? Bun.version : undefined
+      const result = version.startsWith('1.')
+      cached = () => result
+      return result
+    }
+    export const bad: number = cached()
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks filtered mapped keys and const object values', t => {
+  project(t, `
+    type TextKeys<T> = { [K in keyof T as K extends symbol ? never : K]: T[K] }
+    export type Values<T> = { [K in keyof TextKeys<T>]: T[K] }
+    export const kinds = { '3d': 'image', text: 'text' } as const
+    export type Kind = (typeof kinds)[keyof typeof kinds]
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks response headers, string sets and loops with omitted conditions', t => {
+  project(t, `
+    const seen = new Set('abc')
+    export const read = (request: Request): string | null => {
+      for (let i = 0; ; i++) {
+        if (seen.has(request.url.charAt(i))) break
+      }
+      return request.headers.get('x-id')
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 rejects comments pretending to declare an ambient Node class', t => {
+  const files = {
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />',
+    'node_modules/@types/node/async_hooks.d.ts': `/*
+      declare module "async_hooks" {
+        class AsyncLocalStorage<T> {
+          getStore(): T | undefined;
+          run<R>(store: T, callback: () => R): R;
+        }
+      }
+      declare module "node:async_hooks" { export * from "async_hooks"; }
+    */`
+  }
+  const config = { compilerOptions: { strict: true, skipLibCheck: true, target: 'ES2022', types: ['node'] } }
+  project(t, `import { AsyncLocalStorage } from 'node:async_hooks'
+    export const store = new AsyncLocalStorage<string>()`, files, config)('check', 2, '--v2')
+})
+
+test('v2 checks binary body conversions and digest results', t => {
+  project(t, `
+    export const hash = (s: string): Promise<ArrayBuffer> => {
+      const data: ArrayBufferView | ArrayBuffer = new TextEncoder().encode(s)
+      return crypto.subtle.digest({ name: 'SHA-256' }, data as ArrayBuffer)
+    }
+    export const form = (input: ArrayBuffer, mime: string): Promise<FormData> => {
+      const response = new Response(input, { headers: { 'Content-Type': mime } })
+      return response.formData()
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 validates deferred keys and default type arguments after resolving aliases', t => {
+  const source = `
+    export type InputValue<T extends Input | Input['value']> = T
+    export type Input = { value?: string }
+    export type Result<T> = Response | Promise<T>
+    export type Handler<T extends Result<any> = Response> = () => T
+    export type Options<T extends Partial<Flags> = {}> = T
+    export type Flags = { all: boolean }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("Input['value']", "Input['missing']"))('check', 2, '--v2')
+  project(t, source.replace('= Response>', '= number>'))('check', 2, '--v2')
+})
+
+test('v2 retains array operations on an intersection with metadata', t => {
+  project(t, `
+    type Parts = (string | Promise<string>)[]
+    type BufferWithTags = Parts & { tags: string[] }
+    export const build = (items: unknown[]): number => {
+      const parts = [''] as BufferWithTags
+      for (const item of items.flat(Infinity)) {
+        const value = item as any
+        if (typeof value === 'number') {
+          (parts[0] as string) += value
+        } else {
+          parts.unshift('', value)
+        }
+      }
+      return parts.length
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks toString on a value narrowed from any to bigint', t => {
+  const run = project(t, `
+    export function stringify(value: any): string {
+      if (typeof value === 'bigint') return value.toString()
+      return ''
+    }
+    export const bad: number = stringify(1n)
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves global event types shadowed by exported aliases', t => {
+  project(t, `
+    export type Event = globalThis.Event
+    export type MouseEvent = globalThis.MouseEvent
+    export type DragEvent = globalThis.DragEvent
+    export type ComponentClass<_Props = {}, _State = {}> = unknown
+  `)('check', 0, '--v2')
+})
+
+test('v2 follows DocumentFragment ancestry and preserves numeric spread elements', t => {
+  const run = project(t, `
+    declare const fragment: DocumentFragment
+    const node: Node = fragment
+    const bytes = new Uint8Array([0xff, ...new TextEncoder().encode("key")])
+    const numbers: number[] = [...bytes]
+    const bad: string[] = numbers
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'declare const data: ArrayBuffer; const xs = [...data]')('check', 2, '--v2')
+})
+
+test('v2 resolves concrete interface tests against the global Function type', t => {
+  const run = project(t, `
+    interface Empty {}
+    interface Callable { (x: string): number }
+    type A = Empty extends Function ? number : string
+    type B = Callable extends Function ? number : string
+    const a: A = "ok"
+    const b: B = 1
+    const bad: A = 1
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 projects fetch request options from the DOM library', t => {
+  const run = project(t, `
+    interface Options extends Omit<RequestInit, "headers"> { headers?: HeadersInit }
+    declare const options: Options
+    const method: string | undefined = options.method
+    const bad: number = options.keepalive
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  project(t, 'declare const options: RequestInit', {}, { compilerOptions: { strict: true, lib: ['ES2022'] } })('check', 2, '--v2')
+})
+
+test('v2 links a generic class exported under a local alias in a type cycle', t => {
+  project(t, `
+    import type { Factory } from './factory'
+    class Product<T> { factory?: Factory<T> }
+    export { Product as Item }
+  `, { 'src/factory.ts': "import type { Item } from './main'; export interface Factory<T> { (): Item<T> }" })('check', 0, '--v2')
+})
+
+test('v2 checks optional class initializers and earlier constant references', t => {
+  project(t, 'const label = "ok"; export class Box { label: string = label; items?: string[] = [] }')('check', 0, '--v2')
+  project(t, 'export class Box { items?: string[] = [42] }')('check', 1, '--v2')
+})
+
+test('v2 clones request headers and spreads bytes into String.fromCharCode', t => {
+  project(t, `
+    declare const request: Request
+    const headers = new Headers(request.headers)
+    headers.delete("test")
+    const text: string = String.fromCharCode(...new Uint8Array(2))
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks generic implementations with trailing optional arguments', t => {
+  const source = `
+    interface Pool { run<T>(fn: () => T): Promise<T> }
+    function make(): Pool {
+      const run = async <U>(fn: () => U, extra?: Promise<U>): Promise<U> => fn()
+      return { run }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extra?:', 'extra:'))('check', 2, '--v2')
+})
+
+test('v2 combines required properties and optional indexed projections', t => {
+  project(t, `
+    type Keys = 'window' | 'priority'
+    type Options = Required<Omit<RequestInit, Keys>> & { [K in Keys]?: RequestInit[K] }
+    declare const options: Options
+    const method: string = options.method
+    const priority: RequestPriority | undefined = options.priority
+  `)('check', 0, '--v2')
+})
+
+test('v2 infers the second element of a required parameter tuple', t => {
+  project(t, `
+    type Fn = (value: string, props?: number) => void
+    type Props = [...Required<Parameters<Fn>>] extends [unknown, infer P] ? P : unknown
+    const props: Props = 42
+    const bad: Props = "x"
+  `)('check', 1, '--v2')
+})
+
+test('v2 checks a single assignment from a constructor options object', t => {
+  project(t, 'class Box<T> { #xs: T[] = []; constructor(init: {xs:T[]}) { this.#xs = init.xs } }')('check', 0, '--v2')
+})
+
+test('v2 narrows an optional promise after logical assignment', t => {
+  project(t, `
+    function ensure<T>(p?: Promise<T>, done?: (x:T) => void): Promise<T> {
+      p ||= new Promise<T>(r => (done = r))
+      return p
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks private methods and tuple arguments read from arrays', t => {
+  project(t, `
+    class Box { #read(): number { return 1 } }
+    interface Sink { put(x: string, y: number): void }
+    function send(s: Sink, rows: [string, number][]) { s.put(...rows[0]) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves key domains for nested generic projections and optional maps', t => {
+  project(t, `
+    interface Env { vars: Record<string, unknown> }
+    interface Read<E extends Env> { <K extends keyof E['vars']>(key: K): E['vars'][K] }
+    interface Fields { name: string; age: number }
+    type Flags = { [K in keyof Fields]?: {} }
+    const flags: Flags = { name: true }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks omitted timer delays and request properties', t => {
+  project(t, `
+    declare const request: Request
+    const method: string = request.method
+    const signal: AbortSignal = request.signal
+    setTimeout(() => method)
+  `)('check', 0, '--v2')
+  project(t, 'setTimeout(42)')('check', 2, '--v2')
+})
+
+test('v2 checks readable stream controllers and pipe options', t => {
+  project(t, `
+    declare const dest: WritableStream
+    const stream = new ReadableStream({
+      async pull(controller) {
+        controller.enqueue("x")
+        controller.close()
+      },
+      cancel: () => {}
+    })
+    dest.getWriter().releaseLock()
+    stream.pipeTo(dest, {preventClose: true, preventAbort: true})
+  `)('check', 0, '--v2')
+  project(t, 'new ReadableStream({ async pull(controller) { controller.missing() } })')('check', 2, '--v2')
+})
+
+test('v2 infers a callback result through optional promise arguments', t => {
+  project(t, `
+    function run<T>(fn: () => T, p?: Promise<T>, done?: (x: T) => void): Promise<T> {
+      p ||= new Promise<T>(r => (done = r))
+      setTimeout(() => run(fn, p, done))
+      return p
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks methods returning the same generic tuple alias', t => {
+  project(t, `
+    import type { Output, Provider } from "./provider"
+    class Box<T> {
+      get(key: string): Output<T> { throw 0 }
+      install(p: Provider<T>) { this.get = p.get.bind(p) }
+    }
+  `, { 'src/provider.ts': 'export type Output<T> = [[T, Record<string, number>][], string[]] | [[T, Record<string, string>][]]; export interface Provider<T> { get(key: string): Output<T> }' })('check', 0, '--v2')
+})
+
+test('v2 preserves template index domains when projecting their values', t => {
+  const source = 'type Table = { [name: `$${Lowercase<string>}`]: number }; type Value = Table[keyof Table]; '
+  project(t, source + 'const good: Value = 1')('check', 0, '--v2')
+  project(t, source + 'const bad: Value = "wrong"')('check', 1, '--v2')
+  project(t, source + 'type Bad = Table["other"]')('check', 2, '--v2')
+})
+
+test('v2 accepts generic response metadata and empty constructor options', t => {
+  project(t, `
+    type Metadata<T> = { data: T }
+    interface Send { <T>(value:T): Response & Metadata<T> }
+    type Options<T> = { value?: T } & ({ strict?: true } | { strict: false })
+    class Box<T> { constructor(options: Options<T> = {}) {} }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks abstract readonly properties in subclasses', t => {
+  const source = 'abstract class EventBase { abstract readonly request: Request; abstract wait(): void } '
+  project(t, source + 'class EventImpl extends EventBase { readonly request!: Request; wait(): void {} }')('check', 0, '--v2')
+  project(t, source + 'class Missing extends EventBase { wait(): void {} }')('check', 2, '--v2')
+})
+
+test('v2 preserves conditional results on generic call signatures', t => {
+  project(t, 'interface Convert { <T extends string | Promise<string>>(x:T): T extends string ? Response : Promise<Response> }')('check', 0, '--v2')
+})
+
+test('v2 treats unknown as the identity of intersections', t => {
+  project(t, 'type Props = unknown & { value: string }; const a: Props = {value: "ok"}')('check', 0, '--v2')
+  project(t, 'type Props = unknown & { value: string }; const a: Props = {value: 1}')('check', 1, '--v2')
+})
+
+test('v2 instantiates conditional callback aliases and File defaults', t => {
+  project(t, `
+    interface Empty {}
+    type Handler<T> = (x:T) => Empty extends Response ? Empty : Response
+    type Fields<T extends string | Blob = string | File> = { data:T }
+    declare const h: Handler<number>
+    declare const f: Fields
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks generic factories with explicit type arguments and no value arguments', t => {
+  const source = 'type Factory = new <T>() => { value: T }; declare const C: Factory; '
+  project(t, source + 'const n: number = new C<number>().value')('check', 0, '--v2')
+  project(t, source + 'const n: string = new C<number>().value')('check', 1, '--v2')
+  project(t, source + 'new C<number>(1)')('check', 2, '--v2')
+})
+
+test('v2 scopes inferred mapped values to the true branch', t => {
+  const source = 'type Value<T, K extends string> = T extends { [P in K]: infer R } ? R : never;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace(': never', ': R'))('check', 2, '--v2')
+  project(t, source.replace('? R', '? P'))('check', 2, '--v2')
+})
+
+test('v2 normalizes redundant string intersections', t => {
+  project(t, 'type Header = string & {}; type Table = Record<string & Header, string>; const t: Table = {key: "x"}')('check', 0, '--v2')
+})
+
+test('v2 limits union keys to shared properties', t => {
+  const source = 'type Options = { a: number; b?: string } | { b: string; c: number }; '
+  project(t, source + 'const key: keyof Options = "b"')('check', 0, '--v2')
+  project(t, source + 'const key: keyof Options = "a"')('check', 1, '--v2')
+})
+
+test('v2 resolves repeated alias applications in nested maps', t => {
+  project(t, `
+    type Wrap<T> = { props: T }
+    type Copy<T> = { [P in keyof Wrap<T>]: { [K in keyof Wrap<T>[P]]: Wrap<T>[P][K] } }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows a scalar wrapped as a singleton array', t => {
+  project(t, `
+    function wrap(value: string | Promise<string> | (string | Promise<string>)[]) {
+      if (!Array.isArray(value)) value = [value]
+      return value.length
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 projects common keys and filters literal keys', t => {
+  project(t, `
+    type Options = { a: string; b: number } | { a: string; b: number; c: boolean }
+    function read(o: Options, key: keyof Options): string | number { return o[key] }
+    type BodyMap = { json: any; text: string; bytes: Uint8Array }
+    type Read<K extends Exclude<keyof BodyMap, "json">> = BodyMap[K]
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks optional matches and slices of literal unions', t => {
+  project(t, `
+    declare const input: string | undefined
+    declare const choice: 'Strict' | 'Lax'
+    const tail: string = choice.slice(1)
+    if (input?.match(/x/)) { const text: string = input }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows optional receivers and fields after a guard returns', t => {
+  project(t, `
+    function read(o?: { values?: unknown[][] }) {
+      if (!o?.values) return
+      const row: unknown[] = o.values[0]
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks object bounds on conditional record intersections', t => {
+  project(t, `
+    interface Vars {}
+    interface Env { vars?: object }
+    interface Box<T extends Env> { data: T }
+    type Wrapped<T extends Env> = Box<T extends never ? { vars: Vars & Record<PropertyKey, any> } : T>
+    type Opt<T> = T extends true ? { key: string } & { required: true } : { key: string }
+    declare function accept(o?: { key: string }): void
+    function send<T>(v?: Opt<T>) { accept(v) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 retains readonly intersections and const tuple guards', t => {
+  project(t, `
+    interface Fields {}
+    class Container<T extends { data: object }> {
+      get value(): Readonly<Fields & (T extends never ? {} : T['data'])> { return {} as any }
+    }
+    function first(raw: readonly [string, number] | string | null) {
+      const input = raw
+      const array = Array.isArray(input)
+      const key: string = array ? input[0] : input || ''
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 distinguishes object unions from scalar spread arguments', t => {
+  project(t, `
+    class Box { name?: string = undefined }
+    function hasHeaders(r: Box | Request) { return 'headers' in r }
+  `)('check', 0, '--v2')
+  project(t, 'declare function one(n: number): void; one(...new Uint8Array(3))')('check', 2, '--v2')
+})
+
+test('v2 checks explicit fields alongside a spread string index', t => {
+  project(t, `
+    type HeadersMap = Record<'mime', 'text'> | Record<string, string | string[]>
+    function merge(mime: string, extra?: HeadersMap): HeadersMap {
+      return { mime, ...extra }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 accepts common keys of equivalent generic alias applications', t => {
+  project(t, `
+    type Result<K extends keyof Targets> = K
+    type Targets<A = string, B = number> = { a: A, b: B }
+    type Select<I, K extends keyof I & keyof Targets> = Result<K>
+  `)('check', 0, '--v2')
+})
+
+test('v2 resolves the qualified DOM response initializer', t => {
+  project(t, 'function make(init?: globalThis.ResponseInit): Response { return new Response(null, init) }')('check', 0, '--v2')
+})
+
+test('v2 verifies both branches of a recursive tuple intersection', t => {
+  const source = `
+    type Env = { value?: number }
+    type Wrap<T extends Env> = { env: T }
+    type Use<A extends Env, B extends Env> = Wrap<Fold<[A, B]>>
+    type Head<T> = T extends Env ? (Env extends T ? {} : T) : T
+    type Fold<T extends any[]> = T extends [infer H, ...infer R] ? Head<H> & Fold<R> : {}
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Fold<R> : {}', 'Fold<R> : { value: string }'))('check', 2, '--v2')
+})
+
+test('v2 resolves the DOM form entry alias and narrows Request', t => {
+  project(t, `
+    function get(entry: FormDataEntryValue, x: Request | string): string {
+      return x instanceof Request ? x.url : x
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks remapped values against nested template index constraints', t => {
+  const source = `
+    type Endpoint = { status: number }
+    type Schema = { [path: string]: { [method: \`get\${string}\`]: Endpoint } }
+    type Base<S extends Schema> = { schema: S }
+    type Use<S extends Schema> = Base<S | Remap<S>>
+    type Path<K extends string> = \`\${K}\`
+    type Remap<S extends Schema> = {
+      [P in keyof S as Path<P & string>]: [S[P]] extends [Record<string, Endpoint>]
+        ? { [M in keyof S[P]]: Copy<S[P][M]> } : never
+    }
+    type Copy<T extends Endpoint> = T extends unknown ? { status: T['status'] } : never
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("T['status']", 'string'))('check', 2, '--v2')
+})
+
+test('v2 evaluates conditional dictionary entries selected by boolean options', t => {
+  const source = `
+    type Values<T> = string | (T extends { all: true } ? string[] : never)
+    type Select<T> = { [K in keyof T]: string[] extends T[K] ? string | string[] : string } & {}
+    type Fields<T> = Select<Record<string, Values<T>>>
+    function read(fields: Fields<{ all: true }>, key: string): string | string[] {
+      return fields[key]
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks the signature selected by an overloaded callable assertion', t => {
+  const source = `
+    type Convert = { (s: string, count: number): string; (): string }
+    const convert: Convert = ((s: string | undefined, count: number): string => s || '') as Convert
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('count: number): string =>', 'count: number): number =>').replace("s || ''", 'count'))('check', 2, '--v2')
+})
+
+test('v2 retains map callback key and value order through optional calls', t => {
+  const source = `
+    function visit(data: Map<string, number> | undefined): void {
+      data?.forEach((value, key) => { const n: number = value; const s: string = key })
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('n: number', 'n: string'))('check', 1, '--v2')
+})
+
+test('v2 types nested readonly assignments only in a constructor', t => {
+  const source = `
+    class Field {
+      readonly name?: string
+      constructor(value?: string) {
+        if (value) { this.name = value }
+      }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('constructor', 'setName'))('check', 1, '--v2')
+})
+
+test('v2 handles logical assignment to a recursive generic dictionary', t => {
+  project(t, `
+    class Tree<T> {
+      #children: Record<string, Tree<T>> = Object.create(null)
+      child(key: string): Tree<T> {
+        return (this.#children[key] ||= new Tree())
+      }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 contextualizes a DOM headers callback and preserves optional string methods', t => {
+  project(t, `
+    function read(headers: Headers): string | undefined {
+      const result: Record<string, string> = {}
+      headers.forEach((value, key) => { result[key] = value })
+      return headers.get('type')?.split(';')[0].trim().toLowerCase()
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks a generic instantiation expression in a type query', t => {
+  const source = `
+    function pick<T extends string>(value: T): T { return value }
+    const fn: typeof pick<string> = pick
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('pick<string>', 'pick<number>'))('check', 2, '--v2')
+})
+
+test('v2 declines unsafe optional method receivers and constructor callbacks', t => {
+  project(t, 'function read(x?: { name?: string }) { return x?.name.trim() }')('check', 2, '--v2')
+  project(t, 'class Job {}\nqueueMicrotask(Job)')('check', 2, '--v2')
+})
+
+test('v2 captures later mutable numeric module bindings in functions', t => {
+  project(t, 'function bump(): void { version++ }\nlet version = 0')('check', 0, '--v2')
+})
+
+test('v2 checks the message of Error called without new', t => {
+  project(t, "function fail(): never { throw Error('missing') }")('check', 0, '--v2')
+  project(t, "function fail(): never { throw Error(42) }")('check', 2, '--v2')
+})
+
+test('v2 checks lazy initialization of an optional DOM property', t => {
+  project(t, `
+    class Page {
+      #response: Response | undefined
+      response(value: Response): Response { return (this.#response ||= value) }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 matches an instantiated constructor alias against an optional target', t => {
+  project(t, `
+    type Box<T> = { value: T }
+    type Factory = new <T>() => Box<T>
+    function create(factory: Factory): Box<string> | undefined {
+      let result: Box<string> | undefined
+      result = new factory<string>()
+      return result
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks right-fold callback types with an initial value', t => {
+  const source = 'function sum(xs: number[]): number { return xs.reduceRight((a, x) => a + x, 0) }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('a + x', "'wrong'"))('check', 2, '--v2')
+})
+
+test('v2 checks tuple assertions before assigning nullable aliases', t => {
+  const source = `
+    type Entry<T> = [T, number]
+    function save<T>(data: Record<string, Entry<T> | null>, value: T): void {
+      data['item'] = [value, 1] as Entry<T>
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value, 1', "value, 'bad'"))('check', 2, '--v2')
+})
+
+test('v2 uses tuple length to choose an unambiguous union member', t => {
+  project(t, `
+    type Entry<T> = [T, string] | [T]
+    function save<T>(data: Record<string, Entry<T>>, value: T): void {
+      data['item'] = [value, 'key']
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks hoisted local function bodies even after a return', t => {
+  for (const [async, after, bad] of [[true, true, false], [false, false, false], [false, true, true], [true, false, true]]) {
+    const type = async ? 'Promise<number>' : 'number'
+    const fn = `${async ? 'async ' : ''}function read(): ${type} { return ${bad ? '"wrong"' : '42'}; }`
+    const body = after ? `return read(); ${fn}` : `${fn} return read();`
+    const run = project(t, `function outer(): ${type} { ${body} }`)
+    assert.deepEqual(run('check', bad ? 1 : 0, '--v2', '--json').reports.map(d => d.code), bad ? [2322] : [])
+  }
+})
+
+test('v2 projects constructor parameters using class parameter constraints', t => {
+  const source = 'class Pair<T extends string> { constructor(x: T, y: number) {} } function read(args: ConstructorParameters<typeof Pair>): number { return args[1]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('args[1]', 'args[0]'))('check', 1, '--v2')
+})
+
+test('v2 checks response bodies and response metadata passed to a wrapper', t => {
+  const source = 'function wrap(body?: BodyInit | null, options?: globalThis.ResponseInit): Response { return new Response(body, options); } function copy(res: Response) { return wrap(res.body, res); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 resolves an inherited index through a namespace interface', t => {
+  const source = 'namespace N { export interface Base { value: string } } interface Derived extends N.Base {} type Value = Derived["value"]; const x: Value = "ok";'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 preserves dictionary rest bindings', t => {
+  project(t, 'function read(props: Record<string, any>) { const { x, ...rest } = props; return rest.y || x; }')('check', 0, '--v2')
+})
+
+test('v2 publishes typed array exports in a cycle', t => {
+  const source = 'import { read } from "./other"; export const values: string[] = []; export function get(): string { return read(); }'
+  project(t, source, { 'src/other.ts': 'import { values } from "./main"; export function read(): string { return values[0]; }' })('check', 0, '--v2')
+})
+
+test('v2 checks assertions across instantiations with an unknown argument', t => {
+  project(t, 'interface Store<T> { items: T[]; save: (value:T) => void } function erase<T>(s: Store<T>) { return s as Store<unknown>; }')('check', 0, '--v2')
+})
+
+test('v2 uses the constraint for return-only promise type parameters', t => {
+  project(t, 'declare function read<T extends string>(key: number): Promise<T>; const result = read(1);')('check', 0, '--v2')
+})
+
+test('v2 resolves a captured immutable binding without exposing it to eager reads', t => {
+  const source = 'function run() { const read = () => state.value; const state: {value: number} = {value: 1}; return read(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('() => ', ''))('check', 2, '--v2')
+})
+
+test('v2 checks header entries, cookie lists and append arguments', t => {
+  const source = 'function copy(h: Headers) { for (const [key, value] of h.entries()) h.append(key, value); for (const value of h.getSetCookie()) h.append("set-cookie", value); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks string literal assertions to branded strings', t => {
+  project(t, 'type Brand = string & { tag: true }; const value = "" as Brand;')('check', 0, '--v2')
+})
+
+test('v2 reads inherited DOM attributes by name', t => {
+  project(t, 'function read(e: HTMLElement): string | null { return e.getAttribute("rel"); }')('check', 0, '--v2')
+})
+
+test('v2 preserves a numeric literal under a finite generic constraint', t => {
+  const source = 'function respond<T extends string, U extends 200 | 404>(text: T, code: U): U { return code; } const result: 404 = respond("missing", 404);'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 keeps distinct accessor read and write types', t => {
+  const source = 'class Box { get current(): number { return 1; } set current(value: number | undefined) {} } const box = new Box(); box.current = undefined; const value: number = box.current;'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: number = box', 'value: string = box'))('check', 1, '--v2')
+})
+
+test('v2 checks a generic callback assertion against its unknown instantiation', t => {
+  const source = 'type Scope = <T>(fn?: () => T) => T; const scope = ((fn?: () => unknown) => { if (fn) return fn(); }) as Scope;'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 infers a callback input from a later generic argument', t => {
+  const source = 'function make<R,A>(create: (get: () => A) => R, arg: A): R { return create(() => arg); } const result: number = make(get => get(), 1);'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('result: number', 'result: string'))('check', 1, '--v2')
+})
+
+test('v2 distributes a string conditional across promise and string arguments', t => {
+  const source = 'declare function convert<T extends string | Promise<string>>(v: T): T extends string ? number : boolean; function run(v: string | Promise<string>): number | boolean { return convert(v); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 counts captured module state as read in a function initializer', t => {
+  const source = 'let pending = false; const read = (): boolean => !pending; export const result = read();'
+  project(t, source, {}, { compilerOptions: { strict: true, noUnusedLocals: true, target: 'ES2022', types: [] } })('check', 0, '--v2')
+})
+
+test('v2 checks the boolean bodyUsed flag', t => {
+  const source = 'function consumed(res: Response): boolean { return res.bodyUsed; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('boolean', 'string'))('check', 1, '--v2')
+})
+
+test('v2 exposes a typed function table through a module cycle', t => {
+  const source = 'import { read } from "./other"; export const api = { value: (x: string): string => x }; export function get(): string { return read(); }'
+  project(t, source, { 'src/other.ts': 'import { api } from "./main"; export function read(): string { return api.value("a"); }' })('check', 0, '--v2')
+})
+
+test('v2 preserves closed recursive union aliases through generic records', t => {
+  const source = 'type Child = string | Child[]; type Box<T> = { value: T; children: Child }; function read(b: Box<number>): Child { return b.children; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 updates numeric tuple positions only on writable tuples', t => {
+  const source = 'function bump(pair: [number, string]) { return pair[0]++; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('[number', 'readonly [number'))('check', 2, '--v2')
+})
+
+test('v2 iterates typed DOM query results and checks a labelled break', t => {
+  const source = 'function find(root: HTMLElement, tag: string) { const nodes: NodeListOf<HTMLElement> = root.querySelectorAll<HTMLElement>(tag); outer: for (const e of nodes) { if (e.getAttribute("id")) break outer; } }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 narrows an unconstrained type parameter in a promise guard', t => {
+  project(t, 'function run<T>(value: T) { if (value instanceof Promise) return value.finally(() => {}) as T; return value; }')('check', 0, '--v2')
+})
+
+test('v2 checks both alternatives of a tuple array push', t => {
+  const source = 'function save(a: [string, Record<string, number>][] | [string, Record<string, string>][], key: string) { a.push([key, {}]); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 accepts a named cleanup for finally', t => {
+  project(t, 'function done(): void {} function run(input: Promise<number>): Promise<number> { return input.finally(done); }')('check', 0, '--v2')
+})
+
+test('v2 writes select values and indices', t => {
+  const source = 'function update(el: HTMLSelectElement, value: string) { el.value = value; if (!el.multiple && el.selectedIndex === -1) el.selectedIndex = 0; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value: string', 'value: number'))('check', 1, '--v2')
+})
+
+test('v2 initializes an indexed any slot with an empty array', t => {
+  project(t, 'function init(a: any[], i: number) { return a[i] ||= []; }')('check', 0, '--v2')
+})
+
+test('v2 iterates generic dictionary aliases stored in tuples', t => {
+  project(t, 'type Dict<T> = Record<string, T>; function keys<T>(item: [Dict<T>]) { for (const k in item[0]) { return k; } }')('check', 0, '--v2')
+})
+
+test('v2 narrows unknown errors using the DOM exception constructor', t => {
+  const source = 'function invalid(e: unknown): boolean { return e instanceof DOMException && e.name === "InvalidCharacterError"; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 captures module dictionaries initialized without a prototype', t => {
+  const source = 'let cache: Record<string, HTMLElement> = Object.create(null); const read = (key: string) => cache[key];'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 slices union arrays without conflating element types', t => {
+  const source = 'function copy(items: number[] | string[]): number[] | string[] { return items.slice(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): number[] | string[]', '): boolean[]'))('check', 1, '--v2')
+})
+
+test('v2 checks ChildNode indexing and text creation against Node', t => {
+  const source = 'function nodeText(doc: Document, list: NodeListOf<ChildNode>): Node { return list.length ? list[0] : doc.createTextNode(\'\'); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): Node', '): number'))('check', 1, '--v2')
+})
+
+test('v2 preserves the selected optional tuple slot', t => {
+  const source = 'function first(pair: [string, number] | undefined): string | undefined { return pair?.[0]; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string | undefined', '): number | undefined'))('check', 1, '--v2')
+})
+
+test('v2 projects a computed literal key across record unions', t => {
+  const source = 'function value(obj: { key: number } | { key: string }, k: string): number | string { return obj[k as \'key\']; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): number | string', '): number'))('check', 1, '--v2')
+})
+
+test('v2 flattens a union of scalar and array elements by one level', t => {
+  const source = 'function flatten(path: string | string[]): string[] { return [path].flat(); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string[]', '): number[]'))('check', 1, '--v2')
+})
+
+test('v2 accepts non-boolean find predicates and preserves the result type', t => {
+  const source = 'function choose(items: string[]): string | undefined { return items.find(s => s.length); }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('): string | undefined', '): number | undefined'))('check', 1, '--v2')
+})
+
+test('v2 checks deletion against the declared optional property', t => {
+  const source = 'function remove(o: { active?: boolean }) { if (o.active) delete o.active; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 preserves const keys when spreading a readonly tuple', t => {
+  const source = 'function lookup(o: { a: string, b: string }) { const keys = [\'a\'] as const; const other = \'b\' as const; return [...keys, other].map(k => o[k]); }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 permits writes to let bindings in entry iteration', t => {
+  const source = 'function modify(o: Record<string, string>) { for (let [key, value] of Object.entries(o)) { key = key.trim(); o[key] = value; } }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 recognizes the ChildNode mixin on Element', t => {
+  const source = 'function view(x: Element): ChildNode { return x; }'
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks each member of a constrained union and the nullish fallback', t => {
+  const source = 'function statusCode<T extends 301 | 302>(status?: T): 301 | 302 | 303 { return status ?? 302; }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('?? 302', '?? 304'))('check', 1, '--v2')
+  project(t, source.replace('301 | 302 | 303', '302 | 303'))('check', 1, '--v2')
+})
+
+test('v2 distributes return types and calls across callback aliases', t => {
+  const source = `
+    type Fn<T> = (arg: T) => T
+    type Both = Fn<string> | Fn<number>
+    const result: ReturnType<Both> = 1`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('= 1', '= false'))('check', 1, '--v2')
+})
+
+test('v2 binds a contextual rest tuple after a fixed parameter', t => {
+  const source = `const f: (head: string, count: number, flag?: boolean) => number =
+    (head, ...tail) => { return tail[0] }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('tail[0]', 'head'))('check', 1, '--v2')
+})
+
+test('v2 projects optional element access over every key', t => {
+  const source = `function read(obj: { x: string, y: number } | undefined, key: 'x' | 'y'): string | number | undefined {
+    return obj?.[key]
+  }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'y'", "'missing'"))('check', 2, '--v2')
+})
+
+test('v2 preserves rest fields in an intersection with a discriminated union', t => {
+  project(t, `
+    type Options<T> = { value: T } & ({ strict?: true } | { strict: false })
+    function read<T>(options: Options<T>) {
+      const { strict, ...rest } = options
+      return rest.value
+    }`)('check', 0, '--v2')
+})
+
+test('v2 checks request cloning and response construction', t => {
+  const source = `
+    function copy(req: Request, init?: RequestInit): Request {
+      const cloned = req.clone()
+      return new Request(cloned, init)
+    }
+    async function respond(r: Promise<Response>, mime: string | null) {
+      const headers = new Response(null, { headers: mime ? { 'Content-Type': mime } : undefined })
+      return new Response(null, await r)
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('req.clone()', 'req.clone(42)'))('check', 2, '--v2')
+})
+
+test('v2 resolves literal indexed promise results before then callbacks', t => {
+  const source = `
+    type Parts = { raw: ArrayBuffer, label: string }
+    declare function get<K extends keyof Parts>(key: K): Promise<Parts[K]>
+    const text = get('raw').then(buffer => new TextDecoder().decode(buffer))`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("get('raw')", "get('label')"))('check', 2, '--v2')
+})
+
+test('v2 checks aliased rest callbacks against each overload', t => {
+  const source = `
+    class Payload<P extends string> {
+      name: string = ''
+    }
+    type Fn<P extends string> = (value: Payload<P>) => void
+    type Path<A extends string, B extends string> = A extends '' ? B : A
+    interface Register<A extends string> {
+      <T extends string>(...handlers: Fn<Path<A, T>>[]): void
+      <T extends string>(name: string, handler: Fn<T>): void
+    }
+    class Service<A extends string> {
+      register: Register<A> = (first: string | Fn<string>, ...handlers: Fn<string>[]) => {}
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('...handlers: Fn<string>[]', '...handlers: number[]'))('check', 2, '--v2')
+})
+
+test('v2 checks all observable fields of this against a specialized union arm', t => {
+  const source = `
+    type Options = { flag: boolean }
+    interface Consumer {
+      <O extends Partial<Options>, U extends string>(value: Box | number, opts?: O): Promise<U>
+      <U extends string>(value: Box | number, opts?: Partial<Options>): Promise<U>
+    }
+    declare const consume: Consumer
+    class Box<T extends string = 'a', I = {}> {
+      get<U extends string>(value: U): U
+      get(value: string) { return value }
+      value: string = 'a'
+      check(opts?: Partial<Options>): Promise<string> { return consume(this, opts) }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("value: string = 'a'", "value!: T"))('check', 2, '--v2')
+})
+
+test('v2 calls every member of a deferred callback union', t => {
+  const source = `
+    type Callback<T> = (value: T) => string
+    type Other<T> = (value: T) => number
+    type Action<T> = Callback<T> | Other<T>
+    function run<T>(fn: Action<T>, value: T) { return fn(value) }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('fn(value)', 'fn()'))('check', 2, '--v2')
+})
+
+test('v2 reads request metadata and checks indexed body methods', t => {
+  const source = `
+    function copy(req: Request) {
+      const init: RequestInit = { cache: req.cache, credentials: req.credentials, keepalive: req.keepalive }
+      return new Request(req.url, init)
+    }
+    function read<K extends 'blob' | 'formData'>(key: K, req: Request) { return req[key]() }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'blob'", "'bodyUsed'"))('check', 2, '--v2')
+})
+
+test('v2 keeps a fluent path parameter out of observable fields', t => {
+  const source = `
+    type Path<A extends string, B extends string> = A extends '' ? B : A
+    class Builder<P extends string> {
+      label: string = ''
+      next<Q extends string>(key: Q): Builder<Path<P, Q>> { return this }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("label: string = ''", 'label!: P'))('check', 2, '--v2')
+})
+
+test('v2 contextually checks named async functions and literal defaults', t => {
+  const source = `
+    type Handler = (value: number) => Promise<number>
+    function make({ offset = 1 }: { offset?: number }): Handler {
+      return async function add(value) { return value + offset }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value + offset', '"bad"'))('check', 1, '--v2')
+})
+
+test('v2 preserves optional calls and literal tuple element types', t => {
+  const source = `
+    const names = ['first', 'last'] as const
+    type Field = (typeof names)[number]
+    function build(base: string, field: Field, value?: string) {
+      const url = new URL('/path', base)
+      url.searchParams.append(field, value?.replace(/x/g, '') ?? '')
+      return url.href
+    }
+    const field: Field = 'first'`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("= 'first'", "= 'missing'"))('check', 1, '--v2')
+})
+
+test('v2 narrows a double negation before testing a string', t => {
+  project(t, 'const matches = (s: string | null): boolean => !!s && /a/.test(s)')('check', 0, '--v2')
+  project(t, 'const matches = (s: string | null): boolean => /a/.test(s)')('check', 1, '--v2')
+})
+
+test('v2 checks a generic implementation in a constructor fallback', t => {
+  const source = `
+    interface Store<T> { read(): T }
+    class Empty<T> implements Store<T> { read(): T { throw new Error() } }
+    class Chain<T> implements Store<T> {
+      constructor(init: { stores: Store<T>[] }) {}
+      read(): T { throw new Error() }
+    }
+    class Base<T> { store!: Store<T> }
+    class Derived<T> extends Base<T> {
+      constructor(options: { store?: Store<T> }) {
+        super()
+        this.store = options.store ?? new Chain({ stores: [new Empty()] })
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+})
+
+test('v2 checks an optional callback inside a conditional tuple', t => {
+  const source = `
+    type Read = (input: string | string[]) => string | string[]
+    function reader(skip: boolean): [Read | undefined, string] {
+      return skip ? [undefined, ''] : [(input) => input.slice(), 'copy']
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('input.slice()', '42'))('check', 1, '--v2')
+})
+
+test('stream instances are valid weak keys', t => {
+  project(t, 'const m:WeakMap<ReadableStream,string>=new WeakMap<ReadableStream,string>();')('check', 0, '--v2')
+  project(t, 'type Invalid=WeakMap<string,string>;')('check', 2, '--v2')
+})
+
+test('bigint shifts preserve the operand domain', t => {
+  const src = 'let x=1n; x <<= 8n; const y:bigint=(x >> 2n) | 1n;'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('8n', '8'))('check', 2, '--v2')
+})
+test('array conversions and insertions check their element types', t => {
+  const src = "const a='1.2'.split('.').map(Number); a.splice(0,1,3,4); a.fill(0);"
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('3,4', "3,'4'"))('check', 2, '--v2')
+})
+
+test('v2 checks annotated route callback patterns and stream pairs', t => {
+  const run = project(t, `
+    interface Route { path: string }
+    const routes: Route[] = [{ path: '/' }]
+    const paths: string[] = routes.map(({ path }: Route) => path)
+    routes.reduce((acc, { path }: Route) => { acc.push(path); return acc }, [] as string[])
+    function connect() {
+      const { readable, writable } = new TransformStream()
+      const input: ReadableStream = readable
+      const output: WritableStream = writable
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks message data and URL constructor unions', t => {
+  const run = project(t, `
+    type Incoming = Omit<MessageEvent, 'data'> & { readonly data: string }
+    const create = (data: string): Incoming => new MessageEvent('message', { data: data })
+    const copy = (url: string | URL | null): URL | null => url ? new URL(url) : null
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks optional overload parameters and indexed route alternatives', t => {
+  const run = project(t, `
+    interface Lookup {
+      (s: string): string
+      (s: string, key: string, prefix?: string): string | undefined
+    }
+    const lookup: Lookup = (s, key?, prefix?: string) => key ? prefix : s
+    const pattern = (p: readonly [string, string, RegExp | true] | '*'): RegExp =>
+      p[2] === true || p === '*' ? /./ : p[2]
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects an incompatible annotated callback pattern', t => {
+  const run = project(t, `
+    const routes = [{ path: '/' }]
+    routes.map(({ path }: { path: number }) => path)
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 discriminates callable tuple heads and retains spread overrides', t => {
+  const run = project(t, `
+    interface Options { secure?: boolean }
+    const secure = (opt?: Options): Options => ({ ...opt, secure: true })
+    const route = (...args: [() => string, Options] | [Options, string]): string => {
+      if (typeof args[0] === 'function') {
+        const [get] = args
+        return get()
+      }
+      return args[1]
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 narrows fixed tuple unions by length in both branches', t => {
+  const run = project(t, `
+    const read = (rows: [string[]] | [number[], string[]]): string =>
+      rows.length === 2 ? rows[1][rows[0][0]] : rows[0][0]
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 retains the class type and constructor query on type-only imports', t => {
+  const run = project(t, `
+    import type { Box } from './box'
+    type Read = (typeof Box.prototype)['read']
+    export const read = (box: Box): string => box.read()
+  `, { 'src/box.ts': 'export class Box { read(): string { return "ok" } }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks nested optional maps over numeric and string literal keys', t => {
+  const run = project(t, `
+    type Status = -1 | 200
+    type Format = 'text' | 'json'
+    type Responses = { [S in Status]?: { [F in Format]?: unknown } }
+    const responses: Responses = {}
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 string enum values must match the literal union', t => {
+  const run = project(t, `
+    enum Usage { Read = 'read', Other = 'other' }
+    type Access = 'read' | 'write'
+    const ok: Access = Usage.Read
+    const bad: Access = Usage.Other
+  `)
+  const { reports, stats } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 preserves string enum elements through Object.values', t => {
+  const run = project(t, `
+    enum Mode { Read = 'read', Write = 'write' }
+    const modes = Object.values(Mode)
+    const present: boolean = modes.includes(Mode.Read)
+    const wrong: number = modes[0]
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 checks named callbacks and typed generator expressions', t => {
+  const run = project(t, `
+    function apply(fn: (input: string) => unknown) { return fn('ok') }
+    const value = apply(function convert(input) { return input.toUpperCase() })
+    const items = function* <T>(item: T): Generator<T> { yield item }
+    const request: Request = new Request('https://example.org')
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 joins definite object assignments across try and catch', t => {
+  const run = project(t, `
+    function read(): { ok: boolean } {
+      let result: { ok: boolean } | undefined
+      try { result = { ok: true } } catch (error) { result = { ok: false } }
+      return result
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 declines an object return when only one try path assigns', t => {
+  const run = project(t, `
+    function read(): { ok: boolean } {
+      let result: { ok: boolean } | undefined
+      try { result = { ok: true } } catch (error) {}
+      return result
+    }
+  `)
+  const { stats } = run('check', 2, '--v2', '--json')
+  assert.equal(stats.Unsupported, 1)
+})
+
+test('v2 checks URLSearchParams callbacks and tuple forwarding', t => {
+  const run = project(t, `
+    const params = new URLSearchParams()
+    params.forEach((value, key) => { params.append(key, value) })
+    const connect = (...args: ConstructorParameters<typeof WebSocket>) => new WebSocket(...args)
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 checks an empty interface augmentation against a relative re-export', t => {
+  const run = project(t, `
+    import type { Fields } from './fields'
+    declare module './api' { interface Variables extends Fields {} }
+  `, {
+    'src/api.ts': "export type { Variables } from './context'",
+    'src/context.ts': 'export interface Variables {}',
+    'src/fields.ts': 'export interface Fields { id: string }'
+  })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 4)
+})
+
+test('v2 narrows a property for overload selection with a typeof equality guard', t => {
+  const run = project(t, `
+    interface ReadKey { (key: string): string; (): number }
+    declare const readKey: ReadKey
+    function read(options: { key: string | { name: string } }): string {
+      if (typeof options.key == 'string') return readKey(options.key)
+      return readKey(options.key.name)
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 checks bigint defaults and membership on conditional sets', t => {
+  const run = project(t, `
+    function has(x: { value?: bigint; flag?: boolean }, { list = [] }: { list?: string[] }) {
+      const a: Set<bigint> = new Set()
+      const b: Set<bigint> = new Set()
+      const flag = (x.flag ||= list.length > 0)
+      const value = (x.value ||= 1n)
+      return (flag ? a : b).has(value)
+    }
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 resolves nested literal keys on a forward generic alias', t => {
+  const run = project(t, `
+    type Box<T> = { inner: { value: T } }
+    type TextBox = Box<string>
+    type Value = TextBox['inner']['value']
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 rejects conflicting inherited fields in a module augmentation', t => {
+  const run = project(t, `
+    import type { Fields } from './fields'
+    declare module './api' { interface Variables extends Fields {} }
+  `, {
+    'src/api.ts': 'export interface Variables { id: number }',
+    'src/fields.ts': 'export interface Fields { id: string }'
+  })
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 declines an unresolved nested key on a forward generic alias', t => {
+  const run = project(t, `
+    type Box<T> = { inner: { value: T } }
+    type TextBox = Box<string>
+    type Value = TextBox['inner']['missing']
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 preserves a generic value through an overloaded initializer', t => {
+  const run = project(t, `
+    type State = { <T>(x: T | (() => T)): [T]; <T = undefined>(): [T | undefined] }
+    declare const state: State
+    function wrap<T>(x: T): T { const [v] = state(() => x); return v }
+    function wrong<T>(x: T): string { const [v] = state(() => x); return v }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 declines unproven compatibility of an exposed generic default', t => {
+  const run = project(t, `
+    class Box<A = any, B extends object = {}> { first!: A; value!: B }
+    declare const box: Box
+    function read<A = any, B extends object = {}>(): Box<A, B> { return box }
+  `)
+  assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows a correlated tuple value only on the present branch', t => {
+  const run = project(t, `
+    type Pair = [undefined] | [{ id: number }, { value: string }]
+    function read(pair: Pair): string {
+      const [key, item] = pair
+      if (key) return item.value
+      return item.value
+    }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[6, 18048]])
+})
+
+test('v2 eliminates the true literal after a truthy optional property guard', t => {
+  const run = project(t, `
+    function pick(opts?: { stream?: boolean | { id: number } }): number {
+      if (opts?.stream) {
+        if (opts.stream === true) return 0
+        const bad: string = opts.stream.id
+        return opts.stream.id
+      }
+      return 1
+    }
+  `)
+  const { reports } = run('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 accepts a Promise as an object', t => {
+  const run = project(t, `
+    declare const pending: Promise<number>
+    const result: object = pending
+  `)
+  assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
+})
+
+test('v2 checks ambient variables, forward Partial, Promise bases and guarded indexes', t => {
+  const run = project(t, `
+    export interface Subscription<T> extends Promise<T> { cancel(): void }
+    interface Source<T, E> { subscribe(observer: Partial<Observer<T, E>>): void }
+    export interface Observer<T, E> { next(value: T): void; error(value: E): void }
+    export type Values<T> = string extends keyof T ? T[string] : number extends keyof T ? T[number] : never
+  `, { 'src/env.d.ts': 'declare var runtime: { env: Record<string, string | undefined> }' })
+  assert.equal(run('check', 0, '--v2', '--json').stats.Independent, 2)
+})
+
+test('v2 narrows function-scoped variables after a false predicate exits', t => {
+  const run = project(t, `
+    function object(x: unknown): x is Record<string, unknown> { return typeof x === 'object' }
+    function check(x: unknown): boolean {
+      var ctor, proto
+      if (object(x) === false) return false
+      ctor = x.constructor
+      proto = ctor.prototype
+      if (object(proto) === false) return false
+      return proto.hasOwnProperty('key')
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks disposal hooks and reports readonly symbol writes', t => {
+  const run = project(t, `
+    Symbol.dispose ??= Symbol()
+    Symbol.asyncDispose ??= Symbol()
+    function wrap<T>(value: T) {
+      const it = value as T & Partial<Disposable>
+      const previous = it[Symbol.dispose]
+      it[Symbol.dispose] = () => { previous?.call(it) }
+    }
+  `, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2023', 'ESNext.Disposable'] } })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540, 2540])
+})
+
+test('v2 substitutes the inherited Promise result type', t => {
+  const run = project(t, `
+    export interface Subscription<T> extends Promise<T> { cancel(): void }
+    declare const pending: Subscription<number>
+    const valid: Promise<number> = pending
+    const invalid: Promise<string> = pending
+  `)
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 preserves numeric inverse keys and all names sharing a value', t => {
+  const source = `
+    type Names<V, T extends Record<PropertyKey, PropertyKey>> = { [K in keyof T]: V extends T[K] ? K : never }[keyof T]
+    type Inverse<T extends Record<PropertyKey, PropertyKey>> = { [V in T[keyof T]]: Names<V, T> }
+    const codes = { first: -1, second: -1, third: -2 } as const
+    const inverse: Inverse<typeof codes> = { [-1]: 'second', [-2]: 'third' }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'second'", "'third'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks branded literals, mixed index domains and async iterable inference', t => {
+  const source = `
+    type Brand = 'tag' & { brand: 'tag' }
+    type Json = string | { readonly [key: string | number]: Json; [key: symbol]: never }
+    type Transform<T> = T extends AsyncIterable<infer A, infer B, infer C> ? AsyncIterable<A, B, C> : T
+    type Exact = { a?: 0 | undefined } extends { a?: 0 } ? false : true
+    const exact: Exact = false
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('symbol]: never', 'symbol]: Missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 requires both branches to initialize a protected field', t => {
+  const source = `
+    class Box {
+      protected readonly value: string
+      protected constructor(input: string)
+      protected constructor(input: number)
+      protected constructor(input: string | number) {
+        if (typeof input === 'string') { this.value = input } else { this.value = 'default' }
+      }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const invalid of [source.replace("this.value = 'default'", ''), source + 'new Box(1)']) {
+    assert.equal(project(t, invalid)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks a closure capturing a later subscription and an async iterator', t => {
+  const source = `
+    interface Handle { stop(): void }
+    interface Source { listen(): Handle }
+    function observe(source: Source, signal: AbortSignal): AsyncIterableIterator<number> {
+      function cancel() { subscription.stop() }
+      const subscription = source.listen()
+      signal.addEventListener('abort', cancel, { once: true })
+      const iterator: AsyncIterableIterator<number> = {
+        [Symbol.asyncIterator]() { return iterator },
+        async next() { return { value: 1, done: false } }
+      }
+      return iterator
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 narrows the source of a destructured settlement tag', t => {
+  const source = `
+    function read<T>(input: PromiseSettledResult<T>): T {
+      const result = input
+      const { status } = result
+      if (status === 'fulfilled') { return result.value }
+      throw result.reason
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('result.value', 'result.missing'))('check', 1, '--v2', '--json').reports[0].code, 2339)
+})
+
+test('v2 checks DOM exception predicates, construction and form entry tuples', t => {
+  const source = `
+    function aborted(x: unknown): x is DOMException | Error { return x instanceof Error }
+    function read(data: FormData) {
+      for (const [key, value] of data.entries()) {
+        const entry: FormDataEntryValue = value
+        throw new DOMException(key, 'AbortError')
+      }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('DOMException(key', 'DOMException(42'))('check', 1, '--v2', '--json').reports[0].code, 2345)
+})
+
+test('v2 checks a guarded freeze and indexed Error subclass', t => {
+  const source = `
+    class Wrapped extends Error {
+      [key: string]: unknown
+      constructor(input: object) {
+        super('wrapped')
+        if (Object.freeze) Object.freeze(input)
+      }
+    }
+    function wrap(input: object): Error { return new Wrapped(input) }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 keeps generic keys in a recursive comparison after truthiness guards', t => {
+  const source = `
+    const equal = <T>(a: T, b: T): boolean => {
+      const objects = a && b && typeof a === 'object' && typeof b === 'object'
+      return !!objects && Object.entries(a).every(([k, v]) => equal(v, b[k as keyof T]))
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks recursive proxy traps and their arguments', t => {
+  const source = `
+    const empty = () => {}
+    function make(path: readonly string[], memo: Record<string, unknown>) {
+      const name = path.join('.')
+      memo[name] ??= new Proxy(empty, {
+        get(target, key) {
+          if (typeof key !== 'string') return undefined
+          return make([...path, key], memo)
+        }
+      })
+      return memo[name]
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('...path, key', '...path, missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks callbacks against the direct generic base of a factory result', t => {
+  const source = `
+    interface Sink<T, E> { next(value: T): void; error(error: E): void }
+    interface Stream<T, E> { subscribe(sink: Partial<Sink<T, E>>): void }
+    interface Extended<T, E> extends Stream<T, E> { close(): void }
+    declare function create<T, E>(cb: (sink: Sink<T, E>) => void): Extended<T, E>
+    function map<T, E>(input: Stream<T, E>): Stream<T, E> {
+      return create(sink => {
+        input.subscribe({ next(value) { sink.next(value) }, error(e) { sink.error(e) } })
+      })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('sink.next(value)', 'sink.next(missing)'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks string union separators and inherited Blob properties', t => {
+  const source = `
+    interface NamedBlob extends Blob { readonly name: string }
+    function normalize(file: NamedBlob, sep: '.' | '-' | '_'): string {
+      return file.name.split(sep).join('.') + file.size
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('file.size', 'missing'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 projects constructor methods and specialized inferred returns', t => {
+  const source = `
+    interface Bus { on(key: string, cb: (event: number) => void): void }
+    type Ctor = new (url: string) => Bus
+    type Listener<T extends Ctor> = Parameters<InstanceType<T>['on']>[1]
+    type Payload<T extends Ctor> = Parameters<Listener<T>>[0]
+    function box<T>(value: T) { return { value } }
+    type Box<T> = ReturnType<typeof box<T>>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'on'", "'missing'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows async iterator steps before enqueuing a stream chunk', t => {
+  const source = `
+    function stream<T>(input: AsyncIterable<T, void>): ReadableStream<T> {
+      const it = input[Symbol.asyncIterator]()
+      return new ReadableStream({
+        async cancel() { await it.return?.() },
+        async pull(controller) {
+          const step = await it.next()
+          if (step.done) { controller.close(); return }
+          controller.enqueue(step.value)
+        }
+      })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('step.value', '42'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks the disposal contract of an async iterator resource', t => {
+  const source = `
+    declare function acquire<T, R, N>(input: AsyncIterable<T, R, N>): AsyncIterator<T, R, N> & AsyncDisposable
+    async function* read<T>(input: AsyncIterable<T>): AsyncGenerator<T> {
+      await using it = acquire(input)
+      const step = await it.next()
+      if (step.done) return step.value
+      yield step.value
+    }
+  `
+  const config = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2023', 'ESNext.Disposable'], types: [] } }
+  assert.equal(project(t, source, {}, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace(' & AsyncDisposable', ''), {}, config)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 preserves literal brands and selected generic fields', t => {
+  const source = `
+    const marker = 'tag' as 'tag' & { brand: 'tag' }
+    interface Box<T> { value: T }
+    type Selected<T> = Pick<Box<T>, 'value'>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'value'", "'missing'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 resolves branded computed keys and constrained dictionary defaults', t => {
+  const source = `
+    const key = 'ready' as 'ready' & { brand: 'ready' }
+    type Flag = { [key]: true }
+    interface Dictionary { [key: string]: number }
+    type Options<T extends Dictionary = {}> = { values: T }
+    type Default = Options
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('[key]', '[missing]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 resolves declared object types before checking function signatures', t => {
+  const source = `export const codes: Record<number, string> = { 400: 'bad' } as const;
+    export function lookup(code: keyof typeof codes): string { return codes[code]; }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks numeric inverse values against the declared source names', t => {
+  const source = `
+    type Names<V, T extends Record<PropertyKey, PropertyKey>> = { [K in keyof T]: V extends T[K] ? K : never }[keyof T]
+    type Inverse<T extends Record<PropertyKey, PropertyKey>> = { [V in T[keyof T]]: Names<V, T> }
+    export const codes: Record<'bad' | 'missing', number> = { bad: 400, missing: 404 }
+    export const names: Inverse<typeof codes> = { 400: 'bad', 404: 'missing' } as const
+    export function lookup(code: keyof typeof names) { return names[code] }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const value of ["'other'", 'unknownName'])
+    assert.equal(project(t, source.replace("400: 'bad'", '400: ' + value))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 retains constraints on recursive generic method results', t => {
+  const source = `
+    interface Builder<T, B extends boolean> { add<U>(value: U): Builder<U, B> }
+    declare function create<T>(): Builder<T, false>
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('T, false', 'T, string'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 narrows a function-local registry symbol in a closure', t => {
+  const src = 'function memo(value: string) { const key = Symbol.for("memo"); let slot: string | typeof key = value; return (): string => { if (slot !== key) return slot; return value; }; }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return slot;', 'return 1;'))('check', 1, '--v2')
+})
+
+test('v2 checks a numeric limit on optional string splitting', t => {
+  const src = 'declare const s: string | undefined; const part: string | undefined = s?.split(";", 1)[0]?.trim();'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('string | undefined =', 'number | undefined ='))('check', 1, '--v2')
+})
+
+test('v2 partitions constrained arrays before mapping', t => {
+  const src = 'interface A { n: number } interface B { s: string } function f<T extends A | B | A[] | B[]>(x: T) { return Array.isArray(x) ? x.map(item => typeof item) : typeof x }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('typeof item', 'missing(item)'))('check', 2, '--v2')
+})
+
+test('v2 inherits optional fields from a generic omission', t => {
+  const src = 'interface Base<T> { value: T; drop: string } interface Options<T> extends Partial<Omit<Base<T>, "drop">> { drop: number } const x: Options<number> = { drop: 1 }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('drop: 1', 'drop: "bad"'))('check', 1, '--v2')
+})
+
+test('v2 projects every numeric key and narrows unknown status fields', t => {
+  const src = `
+    declare const codes: { "400": "bad"; "404": "missing" }
+    declare const key: 400 | 404
+    const label: "bad" | "missing" = codes[key]
+    function statusCode(data: Record<string, unknown>): number {
+      if (typeof data["status"] === "number") return data["status"]
+      return 200
+    }
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('label: "bad" | "missing"', 'label: "bad"'))('check', 1, '--v2')
+})
+
+test('v2 propagates optional access only through a required array field', t => {
+  const src = 'declare const info: { items: { n: number }[] } | undefined; const values: number[] | undefined = info?.items.map(item => item.n)'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('items:', 'items?:'))('check', 2, '--v2')
+})
+
+test('v2 distributes a conditional spread over record alternatives', t => {
+  const src = 'function merge(x: { a: string } | { b: number }, flag: boolean) { return { ...x, ...(flag && { ok: true }) } }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('ok: true', 'ok: missing()'))('check', 2, '--v2')
+})
+
+test('v2 checks each array alternative in a contextual spread', t => {
+  const src = 'declare const xs: string[] | number[]; declare function take(x: (string | number)[]): void; take([...xs])'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('number[]', 'boolean[]'))('check', 2, '--v2')
+})
+
+test('v2 contextualizes named async callbacks in array fields', t => {
+  const src = 'declare function take(x: Partial<{ fs: ((x: number) => Promise<number>)[] }>): void; take({ fs: [async function f(x) { return x }] })'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('return x', 'return missing(x)'))('check', 2, '--v2')
+})
+
+test('v2 tracks an immediate property assignment on a local arrow', t => {
+  const src = 'function make(n: number) { const f = () => n; f.value = n; return f.value }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('= n;', '= missing;'))('check', 2, '--v2')
+})
+
+test('v2 infers the promised result of an async thunk', t => {
+  const src = 'declare function run<T>(fn: () => Promise<T>): T; const x: number = run(async () => 1)'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('=> 1', '=> missing()'))('check', 2, '--v2')
+})
+
+test('v2 isolates nested generator yield annotations from outer inference', t => {
+  const src = 'async function* outer() { async function* inner(): AsyncGenerator<number> { yield 1 } yield 2 }'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('yield 1', 'yield "bad"'))('check', 1, '--v2')
+})
+
+test('v2 checks nonrecursive leaves of a recursive mapped index', t => {
+  const src = `
+    interface Tree { [key: string]: string | Tree }
+    type CopyTree<T extends Tree> = { [K in keyof T]: T[K] extends infer V ? V extends string ? V : V extends Tree ? CopyTree<V> : never : never }
+    type Checked<T extends Tree> = T
+    type Result<T extends Tree> = Checked<CopyTree<T>>
+  `
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('extends string ? V', 'extends string ? number'))('check', 2, '--v2')
+})
+
+test('v2 preserves optional chains and ambient global dictionaries', t => {
+  project(t, `
+    export function read(headers: Headers) {
+      const test = globalThis.settings?.env?.['MODE'] === 'test'
+      return test && headers.get('accept')?.split(',').some(s => s.trim() === 'json')
+    }`, { 'src/env.d.ts': 'declare var settings: { env: Record<string, string | undefined> };' })('check', 0, '--v2')
+})
+
+test('v2 checks annotated callbacks and discriminated tuple spreads', t => {
+  project(t, `
+    type Pair = [undefined, string] | [Error, undefined]
+    type Row = [...Pair, index: number]
+    function rows(xs: string[]) {
+      return xs.map((s, i): Row => { return [undefined, s, i] })
+    }`)('check', 0, '--v2')
+  project(t, 'function done() { return { done: true, value: undefined } as const }')('check', 0, '--v2')
+})
+
+test('v2 joins a guarded assertion with the undefined branch', t => {
+  project(t, `
+    function ensure(x: unknown): asserts x is string { if (typeof x !== 'string') throw new Error() }
+    function read(x: unknown): string | undefined {
+      if (x !== undefined) { ensure(x) }
+      return x
+    }`)('check', 0, '--v2')
+  project(t, 'function tag(x: unknown): "stop" { if (x === "stop") return x; throw new Error() }')('check', 0, '--v2')
+})
+
+test('v2 validates header rows and async iterator element types', t => {
+  project(t, 'const headers = new Headers([["vary", "accept"]])')('check', 0, '--v2')
+  project(t, 'const headers = new Headers([["vary", 1]])')('check', 2, '--v2')
+  project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<unknown> { return x }')('check', 0, '--v2')
+  project(t, 'function stream(x: AsyncIterableIterator<string>): AsyncIterable<number> { return x }')('check', 2, '--v2')
+})
+
+test('v2 checks conditional constructor arguments against the awaited callback result', t => {
+  const source = `
+    type Callback = (...args: any[]) => object | Promise<object>
+    type Unwrap<T> = T extends (...args: any[]) => infer R ? Awaited<R> : T
+    class Box<T extends object> {
+      change<U extends object | Callback>() { return new Box<U extends Callback ? Unwrap<U> : U>() }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Promise<object>', 'Promise<string>'))('check', 2, '--v2')
+})
+
+test('v2 keeps optional fields after destructuring a partial generic record', t => {
+  const source = `
+    interface Options<T> { items: T[]; label: string }
+    type Input = Options<number>
+    function read(o: Partial<Input>) { const { items = [], ...rest } = o; return rest.label }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Partial<Input>)', 'Partial<Input>): number'))('check', 1, '--v2')
+})
+
+test('v2 joins a cached promise only after replacing its unique symbol sentinel', t => {
+  const source = `
+    function once<T>(fn: () => Promise<T>): () => Promise<T> {
+      const empty = Symbol()
+      let value: Promise<T> | typeof empty = empty
+      return (): Promise<T> => {
+        if (value === empty) value = fn()
+        return value
+      }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value = fn()', 'value = empty'))('check', 2, '--v2')
+})
+
+test('v2 narrows indexed receivers and retains the generic spread source', t => {
+  const guard = `
+    function isRecord(x: unknown): x is Record<string, unknown> { return typeof x === 'object' && x !== null }
+    function valid(value: unknown) { return isRecord(value) && isRecord(value['item']) && 'code' in value['item'] }`
+  project(t, guard)('check', 0, '--v2')
+  project(t, guard.replace(" && isRecord(value['item'])", ''))('check', 2, '--v2')
+  const update = "function update<T extends { value: string }>(item: T): T { return { ...item, value: 'ok' } }"
+  project(t, update)('check', 0, '--v2')
+  project(t, update.replace('...item, ', ''))('check', 2, '--v2')
+})
+
+test('v2 checks readonly bigint result fields and constructor assignments', t => {
+  const source = `
+    class Result {
+      readonly count: bigint
+      readonly changed?: bigint
+      constructor(count: bigint, changed: bigint | undefined) {
+        this.count = count
+        this.changed = changed
+      }
+    }
+    class Maybe {
+      readonly count: bigint | undefined
+      constructor(count: bigint | undefined) { this.count = count }
+    }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.count = count', 'this.count = changed'))('check', 1, '--v2')
+})
+
+test('v2 infers optional booleans from destructured defaults', t => {
+  const source = 'function enabled({ flag = false } = {}): boolean { return flag }'
+  project(t, source + '\nenabled(); enabled({ flag: true })')('check', 0, '--v2')
+  project(t, source + '\nenabled({ flag: 1 })')('check', 1, '--v2')
+})
+
+test('v2 resolves an ambient class before its declaration', t => {
+  project(t, `
+    export interface Client { send(request: RequestData): void }
+    export declare class RequestData { pause(): void }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks a global typed array subclass with static signatures', t => {
+  project(t, 'export const value = 1', {
+    'src/bytes.d.ts': `declare class Bytes extends Uint8Array {
+      static isBytes(value: unknown): value is Bytes
+      static compare(a: Uint8Array, b: Uint8Array): number
+    }`
+  })('check', 0, '--v2')
+})
+
+test('v2 retains string key constraints inside conditional templates', t => {
+  project(t, 'export type Label<O,T> = { [K in keyof O & string]: K extends keyof T ? `field:${K}` : never }')('check', 0, '--v2')
+  project(t, 'export type Label<O,T> = { [K in keyof O]: K extends keyof T ? `field:${K}` : never }')('check', 2, '--v2')
+})
+
+test('v2 follows mapped keys through nested conditional aliases', t => {
+  project(t, `
+    type Filter<V,K> = V extends null ? never : K
+    type Keep<V,K> = V extends undefined ? never : Filter<V,K>
+    type Keys<T> = { [K in keyof T]: Keep<T[K],K> }[keyof T]
+    export type Fields<T> = { [K in Keys<T>]: T[K] }
+  `)('check', 0, '--v2')
+})
+
+test('v2 narrows object unions in array and string guards', t => {
+  project(t, `
+    function text(x: unknown): x is string { return typeof x === 'string' }
+    export function size(x: ArrayLike<unknown> | string | object): number {
+      if (Array.isArray(x) || text(x)) return x.length
+      return 0
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves generic readonly results and array elements', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    function list(value: unknown): value is readonly unknown[] { return Array.isArray(value) }
+    export function wrap<T>(value: T | ReadonlyArray<T>): ReadonlyArray<T> {
+      if (list(value)) return value
+      return freeze([value])
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 recognizes string dictionaries through tuple identity aliases', t => {
+  project(t, `
+    type Identity<T> = [T] extends [unknown] ? T : never
+    type Dict<K extends keyof any,V> = Identity<{ [P in K]: V }>
+    function read(x: Record<string, unknown>) { return x.key }
+    export function use(x: Dict<string,unknown>) { return read(x) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks detached Object prototype tags', t => {
+  project(t, 'const tag = Object.prototype.toString; export function name(x: unknown): string { return tag.call(x) }')('check', 0, '--v2')
+})
+
+test('v2 checks readonly factories and their method bodies', t => {
+  const source = `
+    interface NodeBase { readonly kind: 'item' | 'other' }
+    interface Item extends NodeBase { readonly kind: 'item'; readonly name: string }
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    type Factory = Readonly<{ is(x: NodeBase): x is Item; create(name: string): Readonly<Item> }>
+    export const factory: Factory = freeze<Factory>({
+      is(x): x is Item { return x.kind === 'item' },
+      create(name) { return freeze({ kind: 'item', name }) }
+    })
+    export const item: Item = factory.create('a')
+  `
+  project(t, source)('check', 0, '--v2')
+  const wrong = source.replace("kind: 'item', name", "kind: 'item', name: 42")
+  const { reports } = project(t, wrong)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks readonly object returns with optional spreads and defaults', t => {
+  project(t, `
+    interface Item { readonly name: string; readonly flag?: boolean }
+    type Maker = { create(name: string, flag?: boolean, opts?: { flag?: boolean }): Readonly<Item> }
+    export const maker: Maker = { create(name, flag = false, opts?) { return { name, flag, ...opts } } }
+  `)('check', 0, '--v2')
+})
+
+test('v2 preserves finite suffixes and numeric template spans', t => {
+  project(t, 'type Op = "a" | "b"; export type Label = `${Op}$` | `size(${number}, ${number})`')('check', 0, '--v2')
+})
+
+test('v2 checks spreads from readonly dictionaries', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    const first: Readonly<Record<'a' | 'b', true>> = freeze({ a: true, b: true })
+    const second: Readonly<Record<'d' | 'e', true>> = freeze({ d: true, e: true })
+    export const all: Readonly<Record<'a' | 'b' | 'c' | 'd' | 'e', true>> = freeze({ ...first, ...second, c: true })
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks readonly fields initialized by a generic call', t => {
+  project(t, `
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    interface Props { readonly names: readonly string[] }
+    export class Holder {
+      readonly #props: Props
+      constructor(props: Props) { this.#props = freeze(props) }
+      getNames(): readonly string[] { return this.#props.names }
+    }
+    export function empty(): readonly string[] { return freeze([]) }
+  `)('check', 0, '--v2')
+})
+
+test('v2 checks contextual overloads with a shared result', t => {
+  const source = `
+    type Maker = { make(x: string, n: number): string; make(x: number, n: number): string }
+    export const maker: Maker = { make(x, n) { return String(x) } }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('String(x)', 'n'))('check', 1, '--v2')
+})
+
+test('v2 checks correlated keys of a forward projection', t => {
+  const source = `
+    type Props = Omit<Item, 'id'>
+    interface Item { id: string; flag?: true; name?: string }
+    type Maker = Readonly<{ make<K extends keyof Props>(key: K, value: Required<Props>[K]): Readonly<Item> }>
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    export const maker: Maker = freeze<Maker>({
+      make(key, value) { return freeze({ id: 'a', [key]: value }) }
+    })
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('[key]: value', '[key]: 42'))('check', 2, '--v2')
+})
+
+test('v2 narrows a stable computed key and checks readonly generic updates', t => {
+  project(t, `
+    type Fields = { a?: string; b?: string }
+    function freeze<T>(value: T): Readonly<T> { return Object.freeze(value) }
+    function copy(s: string): string { return s }
+    type Maker = { update<T extends Fields>(x: T, a: string): Readonly<T> }
+    export const maker: Maker = { update(x, a) { return freeze({ ...x, a }) } }
+    export function read(x: Fields, first: boolean) {
+      const key = first ? 'a' : 'b'
+      return x[key] ? copy(x[key]) : ''
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 validates union predicates after cyclic imports resolve', t => {
+  const source = `
+    import type { B } from './b'
+    export interface A { kind: 'a' }
+    type Both = A | B
+    export type Factory = Readonly<{ is(x: { kind: string }): x is Both }>
+  `
+  const files = kind => ({ 'src/b.ts': `import type { A } from './main'; export interface B { kind: ${kind}; a?: A }` })
+  project(t, source, files("'b'"))('check', 0, '--v2')
+  project(t, source, files('number'))('check', 2, '--v2')
+})
+
+test('v2 checks explicit overload parameters and readonly array assertions', t => {
+  project(t, `
+    interface Item { name: string }
+    interface Result { items: Item[] }
+    type Maker = { make(x: Item[], flag?: boolean): Result; make(x: string[], flag?: boolean): Result }
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    export const maker: Maker = {
+      make(x: Item[] | string[], flag?: boolean): Result { return freeze({ items: freeze(x) as Item[] }) }
+    }
+  `)('check', 0, '--v2')
+})
+
+test('v2 queries exported string arrays and infers readonly array wrappers', t => {
+  const source = `
+    export const items = ["a", "b"]
+    type Item<T> = T extends ReadonlyArray<infer I> ? I : never
+    export type Name = Item<typeof items>
+    function wrap<T>(value: T | ReadonlyArray<T>): ReadonlyArray<T> { throw 0 }
+    function trim(value: string): string { return value.trim() }
+    function names(value: string | ReadonlyArray<string>): string[] { return wrap(value).map(trim) }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source + 'const bad: typeof items = [1]')('check', 1, '--v2')
+})
+
+test('v2 checks lazy record initialization and generic builder copies', t => {
+  const source = `
+    interface Props { value: number }
+    let cached: Props
+    function make(): Props { return { value: 1 } }
+    function get(): Props { return cached ||= make() }
+    class Builder<N extends string> {
+      readonly #props: Props
+      constructor(props: Props) { this.#props = props }
+      copy(): Builder<N> { return new Builder({ ...this.#props, value: 2 }) }
+    }
+    class Choice<T> {
+      readonly #value: string | number
+      constructor(value: string | number) { this.#value = value }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('||= make()', '||= missing()'))('check', 2, '--v2')
+})
+
+test('v2 narrows inherited union members and private fields through predicates', t => {
+  const source = `
+    interface Base { value: number }
+    interface Child<out T> extends Base { item: T }
+    function isBase(x: unknown): x is Base { throw 0 }
+    function parse(x: string | Child<number>): string {
+      if (isBase(x)) throw 0
+      return x.trim()
+    }
+    interface Left { kind: "left"; left: string }
+    interface Right { kind: "right"; right: string }
+    interface Guard { is(x: Left | Right): x is Left }
+    function guard(): Guard { throw 0 }
+    const check = guard()
+    class Path<T> {
+      readonly #node: Left | Right
+      constructor(node: Left | Right) { this.#node = node }
+      read(): string {
+        if (check.is(this.#node)) return this.#node.left
+        return this.#node.right
+      }
+    }
+    type ElementOf<O> = NonNullable<O>[keyof NonNullable<O> & number]
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('return this.#node.right', 'return this.#node.left'))('check', 1, '--v2')
+})
+
+test('v2 checks bound methods declared after a dispatch table', t => {
+  const source = `
+    function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+    export abstract class Visitor {
+      readonly #handlers: Record<'a', (x: string) => void> = freeze({ a: this.visit.bind(this) })
+      protected abstract visit(x: string): void
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('this.visit', 'this.missing'))('check', 2, '--v2')
+})
+
+test('v2 checks a readonly record keyed by discriminants', t => {
+  const source = `
+    type NodeKind = { kind: 'a' } | { kind: 'b' }
+    export const kinds: Readonly<Record<NodeKind['kind'], true>> = { a: true, b: true }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('b: true', 'b: false'))('check', 1, '--v2')
+})
+
+test('v2 resolves the required property selected by an inferred key', t => {
+  const source = `
+    interface Item { id: string; flag?: true; name?: string }
+    type Props = Omit<Item, 'id'>
+    type Factory = Readonly<{ make<K extends keyof Props>(key: K, value: Required<Props>[K]): Item }>
+    export function create(factory: Factory) { return factory.make('name', 'abc') }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace("'name', 'abc'", "'flag', 'abc'"))('check', 2, '--v2')
+})
+
+test('v2 checks every key in a mapped intersection on return', t => {
+  const source = `
+    type Complete<T> = T & { [K in keyof T]-?: unknown }
+    interface Item { kind: 'item'; name?: string }
+    export function copy(x: Item): Item {
+      return { kind: 'item', name: x.name } satisfies Complete<Item>
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace(', name: x.name', ''))('check', 1, '--v2')
+})
+
+test('v2 resolves protected overrides against the base method', t => {
+  const base = 'class Base { protected map(x: string): string { return x } }'
+  for (const modifier of ['protected override', 'protected', 'override']) {
+    const source = base + ` class Child extends Base { ${modifier} map(x: string): string { return super.map(x) } }`
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+  project(t, base.replace('protected', 'private') + ' class Child extends Base { map(x: string): string { return x } }')('check', 2, '--v2', '--json')
+})
+
+test('v2 checks super arguments and rejects instance fields on super', t => {
+  const child = ' class Child extends Base { run(): string { return super.map(1) } }'
+  const method = 'class Base { protected map(x: string): string { return x } }'
+  const field = 'class Base { protected map = (x: number): string => "ok" }'
+  assert.equal(project(t, method + child)('check', 1, '--v2', '--json').reports[0].code, 2345)
+  project(t, field + child)('check', 2, '--v2', '--json')
+})
+
+test('v2 preserves generic protected overrides and private guards', t => {
+  const source = `
+    interface Item { name: string }
+    class Base { protected visit<T extends Item>(x: T): T { return x } }
+    class Child extends Base {
+      protected override visit<T extends Item>(x: T): T { return super.visit(x) }
+      #isText(x: unknown): x is string { return typeof x === "string" }
+      size(x: unknown): number { if (this.#isText(x)) return x.length; return 0 }
+    }`
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 retains conditional template keys for nested indexed types', t => {
+  const source = 'type Lookup<D, K extends keyof D, S extends string> = S extends `${infer A}.${infer B}.${infer C}` ? `${A}.${B}` extends K ? C extends keyof D[`${A}.${B}`] ? D[`${A}.${B}`][C] : never : never : never'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks named WeakSet elements and distinct inherited private slots', t => {
+  const source = 'interface Item { id: number } class Base { #items = 1 } class Child extends Base { #items = new WeakSet<Item>() }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks a private callback stored by a generic constructor', t => {
+  const source = 'class Task<T> { readonly #run: () => Promise<T>; constructor(run: () => Promise<T>) { this.#run = run } async execute(): Promise<T> { return await this.#run() } }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks conditional class parameters and explicit any rest overloads', t => {
+  const source = 'class Choice<T> { take(x: unknown extends T ? string : T): void; take(...args: any): void {} }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 rechecks forward overload aliases and rejects incompatible signatures', t => {
+  const files = { 'src/types.ts': 'export type List<T> = T | readonly T[]' }
+  const source = "import type { List } from './types'; class Box<T> { take(x: readonly T[]): void; take(x: List<T>): void {} }"
+  assert.equal(project(t, source, files)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source, { 'src/types.ts': 'export type List<T> = { value: T }' })('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 rejects non-array rest types and incompatible generic overload results', t => {
+  for (const source of [
+    'function f(...args: number): void {}',
+    'class Box<T> { value: T } function f(): Box<string>; function f(): Box<number> { throw 1 }',
+  ]) assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 rejects an invalid forward key alias after constraint substitution', t => {
+  const source = 'type Query<D, K extends keyof D> = D[K]; class Builder<D, K extends keyof D> { use(x: Query<D, Keys<K>>): void {} } type Keys<K> = K | "missing"'
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks overloads against individual tuple union alternatives', t => {
+  const src = 'function f(x: string): void; function f(x: number, y: boolean): void; function f(...args: [string] | [number, boolean]): void {}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('y: boolean', 'y: string'))('check', 2, '--v2')
+})
+
+test('v2 recognizes covariant class parameters', t => {
+  project(t, 'class Box<out T> { get(x: T): T { return x } }')('check', 0, '--v2')
+})
+
+test('v2 preserves required arity after a default initializer', t => {
+  const src = 'function f(x: string = "x", y: number): string { return x } '
+  project(t, src + 'f(undefined, 1)')('check', 0, '--v2')
+  project(t, src + 'f("x")')('check', 1, '--v2')
+})
+
+test('v2 publishes a unique symbol asserted from never only once', t => {
+  project(t, 'export const key: unique symbol = {} as never')('check', 0, '--v2')
+})
+
+test('v2 retains intersections in generic method return arguments', t => {
+  project(t, 'interface Result<T> { value: T } class Query<O> { add<U>(x: O & U): Result<O & U> { return { value: x } } }')('check', 0, '--v2')
+})
+
+test('v2 checks keys of conditional mapped aliases in both branches', t => {
+  const source = 'type Box<D, K extends keyof D> = K; type Extend<D, A extends string> = string extends A ? D & { [P in A]: number } : { [P in keyof D | A]: number }; type Key<D, A extends string> = Box<Extend<D, A>, A>'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('keyof D | A', 'keyof D'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 exhausts the final string literal after an early return', t => {
+  const source = "function f(x: 'a' | 'b') { if (x === 'a') return; if (x === 'b') return; throw new Error(\x60${x satisfies never}\x60) }"
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace(" | 'b'", " | 'b' | 'c'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers an unused string parameter while checking constructor properties', t => {
+  const source = 'interface Props { name: string } class Box<N extends string> { readonly #props: Props; constructor(props: Props) { this.#props = props } } function make(name: string) { return new Box({ name }) }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks conditional overload results with corresponding branches', t => {
+  const source = 'type A<T> = T extends string ? number : boolean; type B<T> = T extends string ? number : boolean; interface Box<T> { value: T } class C<T> { f(): Box<A<T>>; f(): Box<B<T>> { throw 1 } }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('number : boolean; interface', 'number : string; interface'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 binds variant class parameters and compares recursive method results', t => {
+  const run = project(t, `
+    interface Chain<T> { next(): Chain<T>; value(): T }
+    class Builder<out T> implements Chain<T> {
+      next(): Builder<T> { return this }
+      value(): T { throw new Error() }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 matches generic callback overrides with fewer parameters', t => {
+  const run = project(t, `
+    abstract class Base { abstract run<T>(fn: () => Promise<T>, flag?: boolean): Promise<T> }
+    class Child extends Base { run<U>(fn: () => Promise<U>): Promise<U> { return fn() } }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects a changed callback result and an extra required method parameter', t => {
+  for (const source of [
+    'abstract class Base { abstract run<T>(): Promise<T> } class Child extends Base { run<U>(): Promise<string> { throw new Error() } }',
+    'interface Link { next(): Link } class Chain implements Link { next(n: number): Chain { return this } }'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 compares fluent generic results with a receiver-only type parameter', t => {
+  for (const result of ['U', 'number']) {
+    const run = project(t, `
+      interface Context<T> { read(): T }
+      interface Chain<T> { value(): T; next<R, A>(this: Context<R>, arg: A): Chain<A> }
+      class Builder<T> implements Chain<T> {
+        value(): T { throw new Error() }
+        next<U>(arg: U): Builder<${result}> { throw new Error() }
+      }`)
+    const ok = result === 'U'
+    assert.equal(run('check', ok ? 0 : 2, '--v2', '--json').stats.Unsupported, ok ? 0 : 1)
+  }
+})
+
+test('v2 checks generic callback receivers and explicit rest implementations', t => {
+  const run = project(t, `
+    interface Fluent<T> {
+      apply<R>(fn: (item: this) => R): R
+      add<K extends string>(key: K, value: T): Fluent<T>
+    }
+    class Builder<T> implements Fluent<T> {
+      apply<U>(fn: (item: this) => U): U { return fn(this) }
+      add(...args: any[]): Fluent<T> { throw new Error() }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects mismatched fluent callback and rest results', t => {
+  for (const source of [
+    'interface I { call<T>(f: (x: this) => T): T } class C implements I { call<U>(f: (x: this) => U): number { return 1 } }',
+    'interface I { add<T>(x: T): string } class C implements I { add(...args: any[]): number { return 1 } }'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 resolves forward partial omissions and contextual builder arguments', t => {
+  const run = project(t, `
+    type Patch = Omit<Partial<Props>, 'id'>
+    interface Props { id: string; active?: boolean }
+    function patch(p: Patch): Patch { return p }
+    class Builder<V extends string> {
+      readonly #props: Props
+      constructor(p: Props) { this.#props = p }
+      next(): Builder<V> { return new Builder({ ...this.#props, active: true }) }
+    }
+    function make<T extends string>(): Builder<T> { return new Builder({ id: "a", active: true }) }
+    const updated = patch({ active: true })
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks each union method and narrows string parameters', t => {
+  const source = `
+    interface Left { use(x: string): Left; value(): string }
+    interface Right { use(x: string): Right; value(): number }
+    function isText(x: unknown): x is string { return typeof x === 'string' }
+    function read<C extends string>(x: C | Left): string { return isText(x) ? x : x.value() }
+    function chain(x: Left | Right): string | number { return x.use('a').value() }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('Right { use(x: string)', 'Right { use(x: number)'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 maps string columns through a mapped key projection', t => {
+  const run = project(t, `
+    type Column<DB, K extends keyof DB> = { [P in K]: keyof DB[P] }[K] & string
+    function parse(column: Column<any, any>): number { return 1 }
+    function columns(xs: readonly string[]): number[] { return xs.map(parse) }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 narrows aliased string unions and checks empty list arguments', t => {
+  const source = `
+    interface NodeRef { read(): number }
+    type Column<DB, K extends keyof DB> = { [P in K]: keyof DB[P] }[K] & string
+    type Ref<DB, K extends keyof DB> = Column<DB, K> | NodeRef
+    function isText(x: unknown): x is string { return typeof x === 'string' }
+    function read(x: Ref<any, any>): number { return isText(x) ? 0 : x.read() }
+    function count(xs: Ref<any, any> | readonly Ref<any, any>[]): number { return 0 }
+    const size = count([])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('| NodeRef', '| NodeRef | boolean'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks boolean library guards and length-only array sources', t => {
+  const run = project(t, `
+    function isText(value: unknown): value is string { return typeof value === 'string' }
+    function read(xs: readonly unknown[], keys: Map<string, number>, text: string): unknown[] {
+      const sep = '.'
+      const values = Array.from({ length: keys.size })
+      if (xs.some(isText) && !keys.has(text) && text.includes(sep)) return text.split(sep)
+      return values
+    }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 keeps generic arguments inside array elements', t => {
+  const source = `
+    type Wrapped<T> = { read(): T } | readonly T[]
+    function take(value: string): void {}
+    function use(value: Wrapped<any>): void { take(value) }
+  `
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks literal union membership in templates and forwards optional error options', t => {
+  const source = [
+    "type Mode = 'read' | 'write'",
+    "export const message = \`mode \${'read' satisfies Mode}\`",
+    'export class Failure extends Error { constructor(options?: ErrorOptions) { super(message, options) } }'
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace("'read' satisfies", "'other' satisfies"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 follows readonly array item aliases through includes and record access', t => {
+  const source = `
+    export const levels = ['info', 'warn'] as const
+    type Item<T> = T extends ReadonlyArray<infer I> ? I : never
+    type Level = Item<typeof levels>
+    export function enabled(level: Level, mask: Readonly<Record<Level, boolean>>): boolean {
+      return levels.includes(level) && mask[level]
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('includes(level)', "includes('missing')")
+  assert.equal(project(t, invalid)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers a promise result from a contextual async consumer with options', t => {
+  const source = `
+    interface Client { id: number }
+    interface Options { timeout: number }
+    interface Provider {
+      run<T>(fn: (client: Client) => Promise<T>, options?: Options): Promise<T>
+    }
+    export async function use(provider: Provider, options?: Options): Promise<number> {
+      return await provider.run(async client => { return client.id }, options)
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  for (const [invalid, code] of [
+    [source.replace('client.id', 'client.missing'), 2339],
+    [source.replace('Promise<number>', 'Promise<string>'), 2322]
+  ]) {
+    const { reports } = project(t, invalid)('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [code])
+  }
+})
+
+test('v2 checks symbol fallbacks without the disposable library', t => {
+  const source = `
+    export {}
+    declare global {
+      interface AsyncDisposable {}
+      interface SymbolConstructor { readonly asyncDispose: unique symbol }
+    }
+    // @ts-ignore
+    Symbol.asyncDispose ??= Symbol('asyncDispose')
+    class Resource implements AsyncDisposable {}
+  `
+  const config = { compilerOptions: { strict: true, target: 'ES2023', lib: ['ES2023'] } }
+  assert.equal(project(t, source, {}, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const unsuppressed = project(t, source.replace('// @ts-ignore', ''), {}, config)
+  assert.deepEqual(unsuppressed('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 preserves the selected parameter of an open conditional assertion', t => {
+  const source = `
+    interface Failure<T> { error: T }
+    export function unwrap<W, R extends string>(x: unknown extends W ? R : Failure<W>): R {
+      return x as R
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks readonly generic results against the original application', t => {
+  const source = `
+    interface Props<T> { readonly node: T }
+    declare function freeze<T>(value: T): Readonly<T>
+    class Wrapper<N> {
+      readonly #props: Props<N>
+      constructor(props: Props<N>) { this.#props = freeze(props) }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks a generic factory with a constrained array argument', t => {
+  const source = `
+    class Box<A, B, T> { constructor(readonly name: string) {} }
+    type Ref<A, B> = A | B
+    export function make<A, B, C extends Ref<A, B>, T>(
+      column: C,
+    ): Box<A, B, T> {
+      const factory = <O>(name: string, args?: ReadonlyArray<Ref<A, B>>): Box<A, B, O> => { return new Box(name) }
+      return factory('avg', [column])
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('[column]', '[missing()]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks inherited async consumers with optional options', t => {
+  const source = `
+    interface Client { id: number }
+    interface Provider {
+      run<T>(fn: (client: Client) => Promise<T>, options?: { timeout: number }): Promise<T>
+    }
+    interface Executor extends Provider { name: string }
+    export async function query(e: Executor): Promise<number> {
+      return e.run(async client => { return client.id })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('client.id', 'client.missing')
+  assert.deepEqual(project(t, invalid)('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 checks attached methods as well as a generic call signature', t => {
+  const source = `
+    class Box<A, B, T> { constructor(readonly name: string) {} }
+    type Ref<A, B> = A | B
+    interface Factory<A, B> {
+      <T, C extends Ref<A, B> = Ref<A, B>>(name: string, args?: ReadonlyArray<C>): Box<A, B, T>
+      size(): number
+    }
+    export function make<A, B>(): Factory<A, B> {
+      const fn = <T>(name: string, args?: ReadonlyArray<Ref<A, B>>): Box<A, B, T> => { return new Box(name) }
+      return Object.assign(fn, { size(): number { return 1 } })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('size(): number { return 1 }', 'size(): string { return "one" }')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 retains index signatures and excludes string literals across predicates', t => {
+  const source = `
+    interface Named { name: string }
+    declare function dictionary(x: unknown): x is Record<string, unknown>
+    declare function named(x: unknown): x is Named
+    declare function stringValue(x: unknown): x is string
+    export function has(x: unknown) { return dictionary(x) && named(x) && stringValue(x.extra) }
+    export function pick(x: 'a' | 'b' | Named): Named {
+      if (stringValue(x)) return { name: x }
+      return x
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('dictionary(x) && ', '')
+  assert.deepEqual(project(t, invalid)('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 compares both branches of conditional async results', t => {
+  const source = `
+    type Row<T> = { value: T }
+    type Many<T> = T extends string ? T : Row<T>
+    type One<T> = T extends string ? T : Row<T> | undefined
+    export async function first<T>(items: Promise<Many<T>[]>): Promise<One<T>> {
+      const [item] = await items
+      return item
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('Row<T> | undefined', 'boolean | undefined')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks delegated array elements in async generators', t => {
+  const source = 'export async function* rows(xs: number[]): AsyncIterableIterator<number> { yield* xs }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('xs: number', 'xs: string')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks substitutions in generic template tags', t => {
+  const source = `
+    interface Box<T> { value: T }
+    declare function tag<T = unknown>(s: TemplateStringsArray, ...args: unknown[]): Box<T>
+    export function run(x: number): Box<string> { return tag\`id=\${x}\` }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const missing = source.replace('${x}', '${missing()}')
+  assert.equal(project(t, missing)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks the argument and result of a generic property constructor', t => {
+  const source = `
+    interface Cursor<T> { read(): T }
+    interface Options { cursor: new <T>(s: string) => Cursor<T> }
+    interface Client {
+      query<T>(s: string, args: unknown[]): Promise<T>
+      query<T>(c: Cursor<T>): Cursor<T>
+    }
+    export function read<T>(o: Options, db: Client): T {
+      return db.query(new o.cursor<T>('row')).read()
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace("'row'", '42')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 narrows numeric predicates through a guarded disjunction', t => {
+  const source = `
+    declare function num(x: unknown): x is number
+    declare function big(x: unknown): x is bigint
+    export function small(x: unknown): boolean {
+      if (big(x) || (num(x) && x % 1 === 0)) return x < 10
+      return false
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('return x < 10', 'return x.missing()')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers array-like elements without erasing the result', t => {
+  const source = `
+    function last<T>(xs: ArrayLike<T>): T | undefined { return xs[xs.length - 1] }
+    export function get(xs: readonly string[]): string | undefined { return last(xs) }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const bad = source.replace('readonly string[]', 'readonly number[]')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the explicit result parameter of a generic template tag', t => {
+  const source = `
+    interface Box<T> { value: T }
+    declare function tag<T = unknown>(s: TemplateStringsArray, ...args: unknown[]): Box<T>
+    export function read(): string { return tag<string>\`id\`.value }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const bad = source.replace('tag<string>', 'tag<number>')
+  assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 binds the receiver constraint of a three-parameter method', t => {
+  const source = `
+    interface Query<T> { join<A extends T, B, C>(a: A, b: B, c: C): A }
+    declare const q: Query<string>
+    const result: string = q.join('table', 1, true)
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks aliased table literals against the keys of the receiver', t => {
+  const source = [
+    'type Table<D> = keyof D & string',
+    'type Named<D> = `${Table<D>} as ${string}`',
+    'type Input<D, X> = Table<D> | Named<D> | X',
+    'interface Query<D> { from<T extends Input<D, never>>(table: T): T }',
+    'declare const q: Query<{ users: number }>',
+    "const picked: 'users as u' = q.from('users as u')"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replaceAll('users as u', 'missing as u'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks column arguments against the selected table', t => {
+  const source = `
+    type DB = { people: { name: string }, pets: { age: number } }
+    type Column<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    declare function pick(x: Column<DB, 'people'>): void
+    pick('name')
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source + "pick('age')\npick(42)")
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2345, 2345])
+})
+
+test('v2 preserves the selected column literal across overloads', t => {
+  const source = `
+    type DB = { people: { name: string, id: number } }
+    type Column<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    interface Query {
+      select<S extends Column<DB, 'people'>>(s: readonly S[]): S
+      select<S extends Column<DB, 'people'>>(s: S): S
+    }
+    declare const query: Query
+    const selected: 'name' = query.select('name')
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source.replace("selected: 'name'", "selected: 'id'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves literal columns in a readonly list overload', t => {
+  const source = `
+    type DB = { people: { name: string, id: number }, pets: { age: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type Choice<D, K extends keyof D> = Keys<D, K> | { expression: string }
+    interface Query {
+      select<S extends Choice<DB, 'people'>>(s: readonly S[]): S
+      select<S extends Choice<DB, 'people'>>(s: S): S
+    }
+    declare const query: Query
+    const result: 'name' | 'id' = query.select(['name', 'id'])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace("'id']", "'age']"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  const bad = project(t, source.replace("'name' | 'id'", "'id'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a remapped selection against the concrete row', t => {
+  const source = `
+    type DB = { people: { name: string, id: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type ReadCol<D, K extends keyof D, C> = K extends keyof D ? D[K][C & keyof D[K]] : never
+    type Parse<D, K extends keyof D, C extends string> = C extends Keys<D, K> ? ReadCol<D, K, C> : never
+    type ReadKey<D, K extends keyof D, C> = C extends string ? Parse<D, K, C> : never
+    type Plain<C extends string> = C extends \`\${string}.\${infer A}\` ? A : C
+    type Label<C> = C extends string ? Plain<C> : never
+    interface Box<T> { value: T }
+    type Flat<S> = S extends Box<infer V> ? V : S
+    type Unbox<T> = T extends Box<infer V> ? V : T
+    type SelectedRow<D, K extends keyof D, S> = [D] extends [unknown]
+      ? { [C in Flat<S> as Label<C>]: Unbox<ReadKey<D, K, C>> } : {}
+    type Drain<T> = [T] extends [unknown] ? T : never
+    type CopyRow<T> = Drain<{ [K in keyof T]: T[K] } & {}>
+    type Result<T> = T extends Box<string> | Box<number> ? T : CopyRow<T>
+    export interface Q<O> { execute(): Promise<Result<O>[]> }
+    export declare function select(): Q<SelectedRow<DB, 'people', 'name'>>
+  `
+  const main = `import { select } from "./lib.js"
+    async function query(): Promise<{ name: string }[]> { return await select().execute() }
+  `
+  assert.equal(project(t, main, { 'src/lib.ts': source })('check', 0, '--v2', '--json').stats.Independent, 2)
+  const bad = project(t, main.replace('Promise<{ name: string', 'Promise<{ name: number'), { 'src/lib.ts': source })
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks literal lists against a dependent reference bound', t => {
+  const source = `
+    type DB = { meta: { kind: 'table' | 'view', id: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type ReadCol<D, K extends keyof D, C> = K extends keyof D ? D[K][C & keyof D[K]] : never
+    type Parse<D, K extends keyof D, C extends string, F = unknown> = C extends Keys<D, K> ? ReadCol<D, K, C> : F
+    type Raw<D, K extends keyof D, C, F> = C extends string ? Parse<D, K, C> : F
+    interface Box<T> { value: T }
+    type Unbox<T> = T extends Box<infer V> ? V : T
+    type Ref<D, K extends keyof D, C, F = unknown> = Unbox<Raw<D, K, C, F>>
+    type Expr<D, K, V> = V | Box<V>
+    type Values<D, K, V> = Expr<D, K, V> | ReadonlyArray<Expr<D, K, V>>
+    type Operand<D, K extends keyof D, C> = Values<D, K, NoInfer<Ref<D, K, C>> | null>
+    interface Query<D, K extends keyof D> {
+      where<C extends Keys<D, K>, V extends Operand<D, K, C>>(c: C, op: string, v: V): void
+    }
+    declare const q: Query<DB, 'meta'>
+    q.where('kind', 'in', ['table', 'view'])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const invalid of ["['table', 'other']", "['table', 1]", '42']) {
+    const bad = project(t, source.replace("['table', 'view']", invalid))
+    assert.equal(bad('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
+
+test('v2 checks aliased table keys after omitting a receiver property', t => {
+  const source = [
+    'type Table<D> = keyof D & string',
+    'type Named<D> = `${Table<D>} as ${string}`',
+    'type Input<D, X> = Table<D> | Named<D> | X',
+    'interface Query<D> { join<T extends Input<D, never>, A, B>(table: T, a: A, b: B): T }',
+    "type WithPet<D> = D & { pets: string }",
+    "declare const q: Query<WithPet<Omit<{ users: number, hidden: string }, 'hidden'>>>",
+    "const picked: 'users as u' = q.join('users as u', 1, true)"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source.replace("picked: 'users as u'", "picked: 'users as x'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  assert.equal(project(t, source.replaceAll('users as u', 'hidden as u'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 requires a table key in both branches of a mapped receiver', t => {
+  const source = [
+    'type Table<D> = keyof D & string',
+    'type Named<D> = `${Table<D>} as ${string}`',
+    'type Input<D, X> = Table<D> | Named<D> | X',
+    'interface Query<D> { join<T extends Input<D, never>, A, B>(table: T, a: A, b: B): T }',
+    'type Fields<D, K extends string, R> = { [P in keyof D | K]: R }',
+    'type Extend<D, K extends string, R> = string extends K | keyof D ? D & { [P in K]: R } : Fields<D, K, R>',
+    "declare const q: Query<Extend<{ users: number }, 'pets', string>>",
+    "const picked: 'users as u' = q.join('users as u', 1, true)"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source.replace("picked: 'users as u'", "picked: 'users as x'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  const dropped = source.replace('P in keyof D | K', 'P in K')
+  assert.equal(project(t, dropped)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks join columns against their own table aliases', t => {
+  const source = [
+    'type Drain<T> = T',
+    'type Alias<D,E> = E extends string ? E extends `${string} as ${infer A}` ? A : E extends keyof D ? E : never : never',
+    'type Row<D,E,A> = E extends `${infer T} as ${infer X}` ? X extends A ? T extends keyof D ? D[T] : never : never : never',
+    'type From<D,E> = Drain<{[C in keyof D | Alias<D,E>]: C extends Alias<D,E> ? Row<D,E,C> : C extends keyof D ? D[C] : never}>',
+    'type Tables<D,B extends keyof D,E> = Drain<B | Alias<D,E>>',
+    'type Col<D,B extends keyof D> = {[T in B]: keyof D[T]}[B] & string',
+    'type Qualified<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D,E> = Drain<Col<From<D,E>,Tables<D,B,E>> | Qualified<From<D,E>,Tables<D,B,E>>>',
+    "type Table<D> = keyof D & string",
+    "type Named<D> = `${Table<D>} as ${string}`",
+    "type Input<D,B> = Table<D> | Named<D> | B",
+    'interface Query<D,B extends keyof D> { leftJoin<E extends Input<D,B>, L extends Ref<D,B,E>, R extends Ref<D,B,E>>(table:E,l:L,r:R): E }',
+    'declare const q: Query<{users:{uid:number}, pets:{pid:number}}, "users">',
+    "q.leftJoin('pets as p', 'p.pid', 'users.uid')"
+  ].join('\n')
+  for (const text of [source, source.replace('p.pid', 'pid')])
+    assert.equal(project(t, text)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const text of [source.replace('p.pid', 'x.pid'), source.replace('users.uid', 'users.pid')])
+    assert.deepEqual(project(t, text)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 checks both sides of references in a constrained join callback', t => {
+  const source = [
+    'type Drain<T> = T',
+    'type Alias<D,E> = E extends string ? E extends `${string} as ${infer A}` ? A : E extends keyof D ? E : never : never',
+    'type Row<D,E,A> = E extends `${infer T} as ${infer X}` ? X extends A ? T extends keyof D ? D[T] : never : never : never',
+    'type From<D,E> = Drain<{[C in keyof D | Alias<D,E>]: C extends Alias<D,E> ? Row<D,E,C> : C extends keyof D ? D[C] : never}>',
+    'type Tables<D,B extends keyof D,E> = Drain<B | Alias<D,E>>',
+    'type Col<D,B extends keyof D> = {[T in B]: keyof D[T]}[B] & string',
+    'type Qualified<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D,E> = Drain<Col<From<D,E>,Tables<D,B,E>> | Qualified<From<D,E>,Tables<D,B,E>>>',
+    "type Table<D> = keyof D & string",
+    "type Named<D> = `${Table<D>} as ${string}`",
+    "type Input<D,B> = Table<D> | Named<D> | B",
+    'type Column<D,B extends keyof D> = Col<D,B> | Qualified<D,B>',
+    'declare class Join<D,B extends keyof D> { onRef<L extends Column<D,B>, R extends Column<D,B>>(l:L, op:string, r:R): Join<D,B>; on<L extends Column<D,B>>(l:L, op:string, value:string): Join<D,B>; on(x:boolean): Join<D,B> }',
+    'type Callback<D,B extends keyof D,E> = (j:Join<From<D,E>,Tables<D,B,E>>) => Join<any,any>',
+    'interface Query<D,B extends keyof D> { start():Query<D,B>; leftJoin<E extends Input<D,B>, L extends Ref<D,B,E>, R extends Ref<D,B,E>>(table:E,l:L,r:R): Query<D,B>; leftJoin<E extends Input<D,B>, const F extends Callback<D,B,E>>(table:E,fn:F): Query<D,B> }',
+    'declare const q: Query<{users:{uid:number}, pets:{pid:number,name:string}}, "users">',
+    "const joined = q.start().leftJoin('pets as p', j => j.onRef('p.pid', '=', 'users.uid').on('p.name', '=', 'spot'))"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const key of ['p.pid', 'users.uid', 'p.name'])
+    assert.deepEqual(project(t, source.replace(key, 'p.uid'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const open = source.replace('{users:{uid:number}, pets:{pid:number,name:string}}', 'any')
+    .replace('p.pid', 'p.other').replace('op:string', "op:'=' | '!='")
+  assert.equal(project(t, open)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [open.replace("'p.other'", '123'), open.replace(", '=',", ", '>',")])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const qualified = open.replace('= Col<D,B> | Qualified<D,B>', '= Qualified<D,B>')
+  assert.equal(project(t, qualified)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.deepEqual(project(t, qualified.replace('p.other', 'bad.other'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const wrongReturn = open.replace(/j => .+$/, 'j => 123)')
+  assert.deepEqual(project(t, wrongReturn)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks qualified column aliases in constrained arrays', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Named<D,B extends keyof D> = `${Col<D,B>} as ${string}`',
+    'type Choice<D,B extends keyof D> = Named<D,B> | Col<D,B>',
+    'interface Query<D,B extends keyof D> { select<E extends Choice<D,B>>(xs:readonly E[]): E }',
+    'declare const q: Query<{users:{id:number}, pets:{name:string}}, "users" | "pets">',
+    "const result = q.select(['users.id as uid', 'pets.name as pet'])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of ['users.name', 'other.name', 'pets.none', 'pets.nameX'])
+    assert.deepEqual(project(t, source.replace('pets.name', bad))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const open = source.replace('{users:{id:number}, pets:{name:string}}', 'any').replace('pets.name', 'pets.other')
+  assert.equal(project(t, open)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [open.replace('pets.other', 'bad.other'), open.replace("'users.id as uid'", '123')])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 checks each column in a conditional query callback', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D> = Col<D,B> | "other"',
+    'interface Query<D,B extends keyof D,O> { start():Query<D,B,O>; where<R extends Ref<D,B>>(r:R,op:string,v:string): Query<D,B,O>; where(b:boolean):Query<D,B,O>; $if<X>(b:boolean,fn:(qb:this)=>Query<D,B,O>):Query<D,B,O> }',
+    'declare const q: Query<{users:{id:number,name:string}}, "users", {}>',
+    "const filtered = q.start().$if(true, qb => qb.where('users.id', '!=', '1').where('users.name', '!=', 'x'))"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const key of ['users.id', 'users.name'])
+    assert.deepEqual(project(t, source.replace(key, 'users.missing'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 checks callbacks mixed with column aliases', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Named<D,B extends keyof D> = `${Col<D,B>} as ${string}`',
+    'type Choice<D,B extends keyof D> = Named<D,B> | ((eb:{id:number})=>number)',
+    'interface Query<D,B extends keyof D> { start():Query<D,B>; select<E extends Choice<D,B>>(xs: readonly E[]): E; select<E extends Choice<D,B>>(x:E): E }',
+    'declare const q: Query<{users:{id:number}}, "users">',
+    "const result = q.start().select(['users.id as uid', eb => eb.id])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.deepEqual(project(t, source.replace('eb.id', '"bad"'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks set operands and ordered output keys', t => {
+  const source = [
+    'interface Expr<O> { readonly expressionType: O | undefined }',
+    'type Operand<O> = Expr<O> | ReadonlyArray<Expr<O>> | (() => Expr<O>)',
+    'type Order<O> = (keyof O & string) | Expr<unknown>',
+    'interface Query<O> extends Expr<O> { unionAll<E extends Operand<O>>(e:E):Query<O>; orderBy<K extends Order<O>>(key:K):Query<O>; execute():Promise<O[]> }',
+    'declare const lhs: Query<{id:number,name:string}>',
+    'declare const rhs: Query<{id:number,name:string}>',
+    "const rows: Promise<{id:number,name:string}[]> = lhs.unionAll(rhs).orderBy('name').orderBy('id').execute()"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [source.replace('rhs: Query<{id', 'rhs: Query<{other'), source.replace('rhs: Query<{id:number', 'rhs: Query<{id:string'), source.replace("'name'", "'missing'")])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const wrongResult = source.replace('rows: Promise<{id:number', 'rows: Promise<{id:string')
+  assert.deepEqual(project(t, wrongResult)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves literal names and contextual rows in named factories', t => {
+  const source = [
+    'type Factory<DB,N> = (db: DB) => {id:number}',
+    'type Expression<DB,N> = {id:number} | Factory<DB,N>',
+    'interface Creator<DB> { with<N extends string,E extends Expression<DB,N>>(name:N | (()=>N), expr:E):N }',
+    'declare function creator(): Creator<{id:number}>',
+    "const nameResult: 'items' = creator().with('items', db => db)"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace("nameResult: 'items'", "nameResult: number")
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 keeps undefined through optional split, find and replace', t => {
+  const source = [
+    'declare const sql: string',
+    "const column: string | undefined = sql?.split(/,/)?.find(s => s.toLowerCase().includes('key'))?.trimStart()?.split(/ +/)?.[0]?.replace(/x/g, '')"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace('string | undefined', 'string')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks an aliased table alongside an inherited expression', t => {
+  const source = [
+    'interface Expr<R,A> { row:R; alias:A }',
+    'interface Raw<R,A> extends Expr<R,A> { raw:true }',
+    "declare function raw():Raw<{cid:number},'p'>",
+    'type Name<D> = keyof D & string',
+    'type Named<D> = `${Name<D>} as ${string}`',
+    'type Factory<D,B extends keyof D> = (d:D)=>Expr<any,any>',
+    'type Other<D,B extends keyof D> = Expr<any,any> | Factory<D,B>',
+    'type Table<D,B extends keyof D> = Named<D> | Name<D> | Other<D,B>',
+    'type Tables<D,B extends keyof D> = Table<D,B> | ReadonlyArray<Table<D,B>>',
+    'type From<D,B extends keyof D,T extends Tables<D,B>> = [T] extends [keyof D] ? never : [T] extends [`${infer S} as ${infer A}`] ? never : T extends ReadonlyArray<infer I> ? D : never',
+    'interface Creator<D> { selectFrom<T extends Tables<D,never>>(tables:T): From<D,never,T> }',
+    'declare function creator():Creator<{items:{name:string}}>',
+    "const db: {items:{name:string}} = creator().selectFrom(['items as t', raw()])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace('items as t', 'other as t')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
 })
