@@ -368,43 +368,48 @@ static inline bool dv_scan_template_tail_range(
                        (*kind_out == DV_TOK_TPL_FULL || *kind_out == DV_TOK_TPL_HEAD)))
 {
   uint32_t i = pos;
+  bool ok = false;
   *next_pos_out = pos;
   *kind_out = DV_TOK_EOF;
   while (i < end)
-    _invariant(_live(i) && i >= pos && i <= end && src._length == end)
+    _invariant(_live(i) && _live(ok) && i >= pos && i <= end && src._length == end)
+    _invariant(ok ==> (*next_pos_out > pos && *next_pos_out <= end &&
+                       (*kind_out == DV_TOK_TPL_FULL || *kind_out == DV_TOK_TPL_HEAD)))
     _decreases(end - i)
   {
-    const uint8_t c = src[i];
-    if (c == '\\') {
-      if (i + 1U >= end) {
-        *next_pos_out = pos;
-        *kind_out = DV_TOK_EOF;
-        return false;
-      }
-      const uint8_t esc = src[i + 1U];
-      if (esc == 'x' || esc == 'u' || (esc >= '0' && esc <= '9')) {
-        *next_pos_out = pos;
-        *kind_out = DV_TOK_EOF;
-        return false;
-      }
-      i += 2U;
-      continue;
+    uint8_t c = src[i];
+    bool has_next = (i + 1U < end);
+    uint8_t next_c = 0U;
+    if (has_next) {
+      next_c = src[i + 1U];
     }
-    if (c == '`') {
+    uint32_t prev_i = i;
+    (void)prev_i;
+    if (c == '\\')
+      _ensures(i > prev_i && i <= end && src._length == end &&
+               (ok ==> (*next_pos_out > pos && *next_pos_out <= end &&
+                        (*kind_out == DV_TOK_TPL_FULL || *kind_out == DV_TOK_TPL_HEAD))))
+    {
+      if (!has_next || next_c == 'x' || next_c == 'u' || (next_c >= '0' && next_c <= '9')) {
+        i = end;
+      } else {
+        i += 2U;
+      }
+    } else if (c == '`') {
       *next_pos_out = i + 1U;
       *kind_out = DV_TOK_TPL_FULL;
-      return true;
-    }
-    if (c == '$' && i + 1U < end && src[i + 1U] == '{') {
+      ok = true;
+      i = end;
+    } else if (c == '$' && has_next && next_c == '{') {
       *next_pos_out = i + 2U;
       *kind_out = DV_TOK_TPL_HEAD;
-      return true;
+      ok = true;
+      i = end;
+    } else {
+      i++;
     }
-    i++;
   }
-  *next_pos_out = pos;
-  *kind_out = DV_TOK_EOF;
-  return false;
+  return ok;
 }
 
 static bool dv_scan_template_tail(dv_t *p, uint32_t start) {

@@ -684,13 +684,13 @@ static char *json_read_string(const char *s, size_t len, size_t *pos) {
 
 static void json_skip_string(_array const char *s, size_t len, size_t *pos)
   _requires(s._length == len && *pos <= len)
-  _ensures(*pos <= len)
+  _ensures(*pos >= _old(*pos) && *pos <= len)
 {
   size_t p = *pos;
   if (p >= len || s[p] != '"') return;
   p++;
   while (p < len && s[p] != '"')
-    _invariant(_live(p) && p <= len && s._length == len)
+    _invariant(_live(p) && p >= _old(*pos) && p <= len && s._length == len)
   {
     if (s[p] == '\\' && len - p > 1U) p += 2U;
     else p++;
@@ -723,8 +723,13 @@ static void json_skip_value(_array const char *s, size_t len, size_t *pos)
         p = *pos;
         continue;
       }
-      if (s[p] == open) depth++;
-      else if (s[p] == close) depth--;
+      if (s[p] == open)
+        _ensures(depth <= p + 1U && s._length == len)
+      {
+        depth++;
+      } else if (s[p] == close) {
+        depth--;
+      }
       p++;
     }
     *pos = p;

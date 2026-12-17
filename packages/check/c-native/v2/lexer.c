@@ -346,16 +346,27 @@ static uint32_t v2_scan_string(_array const char *s, uint32_t size, uint32_t i, 
       *terminated = true;
       return p + 1u;
     }
-    if (!tag_mode) {
-      if (c == 10u || c == 13u)
-        break;
-      if (c == 92u && v2_byte_at(s, size, p + 1u) != 0u) {
-        p++;
-        if ((unsigned char)s[p] == 13u && v2_byte_at(s, size, p + 1u) == 10u)
-          p++;
+    if (!tag_mode && (c == 10u || c == 13u))
+      break;
+    uint32_t step = 1u;
+    if (!tag_mode && c == 92u)
+      _ensures(step >= 1u && step <= size - p && s._length >= size)
+    {
+      unsigned b1 = v2_byte_at(s, size, p + 1u);
+      if (b1 != 0u)
+        _ensures(step >= 1u && step <= size - p && s._length >= size)
+      {
+        step = 2u;
+        if (b1 == 13u) {
+          unsigned b2 = v2_byte_at(s, size, p + 2u);
+          if (b2 == 10u)
+            step = 3u;
+        }
+      } else {
+        step = 1u;
       }
     }
-    p++;
+    p += step;
   }
   *terminated = false;
   return p;
