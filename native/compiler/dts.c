@@ -633,6 +633,83 @@ static inline uint32_t scan_ident_end(_array const uint8_t *src, uint32_t size, 
  * syntactically guaranteed-valid flat object literal ending with an explicit `;`.
  * On any non-flat, commented, escaped, or uncertain syntax, returns false with zero side effects
  * so the caller falls back cleanly to `scan_stmt_end_asi` + `verify_expr_1pass`. */
+/* Skip one flat object property value (single-line unescaped ASCII string, plain integer, or true/false/null).
+ * Returns the position after the value (> p && <= size), or 0 if not a supported flat literal. */
+static inline uint32_t dts_skip_flat_obj_value(_array const uint8_t *src, uint32_t size, uint32_t p)
+  _requires(src._length >= size && p < size && size <= 0x7fffffffU)
+  _ensures(return == 0U || (return > p && return <= size))
+{
+  uint8_t vc = src[p];
+  if (vc == '"' || vc == '\'') {
+    uint8_t q = vc;
+    p++;
+#if defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_NEON_SCAN)
+    uint8x16_t vq = vdupq_n_u8(q);
+    uint8x16_t vbs = vdupq_n_u8('\\');
+    uint8x16_t vnl = vdupq_n_u8('\n');
+    uint8x16_t vcr = vdupq_n_u8('\r');
+    while (size - p >= 16U) {
+      uint8x16_t v = vld1q_u8(src + p);
+      uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vbs)),
+                              vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)));
+      if (vmaxvq_u8(m) != 0) break;
+      p += 16U;
+    }
+#elif defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_SSE2_SCAN)
+    __m128i vq = _mm_set1_epi8((char)q);
+    __m128i vbs = _mm_set1_epi8('\\');
+    __m128i vnl = _mm_set1_epi8('\n');
+    __m128i vcr = _mm_set1_epi8('\r');
+    while (size - p >= 16U) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(src + p));
+      __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vbs)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)));
+      if (_mm_movemask_epi8(m) != 0) break;
+      p += 16U;
+    }
+#endif
+    while (p < size && src[p] != q && src[p] != '\\' && src[p] != '\n' && src[p] != '\r')
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
+    if (p >= size || src[p] != q) return 0U;
+    return p + 1U;
+  }
+  if (vc == '0') {
+    p++;
+    if (p < size && ((src[p] >= '0' && src[p] <= '9') || is_id_start(src[p]) || src[p] == '.')) return 0U;
+    return p;
+  }
+  if (vc >= '1' && vc <= '9') {
+    p++;
+    while (p < size && src[p] >= '0' && src[p] <= '9')
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
+    if (p < size && (is_id_start(src[p]) || src[p] == '.')) return 0U;
+    return p;
+  }
+  if (vc == 't' && size - p >= 4U && src[p + 1U] == 'r' && src[p + 2U] == 'u' && src[p + 3U] == 'e' &&
+      (p + 4U >= size || !is_id_part(src[p + 4U]))) {
+    return p + 4U;
+  }
+  if (vc == 'f' && size - p >= 5U && src[p + 1U] == 'a' && src[p + 2U] == 'l' && src[p + 3U] == 's' && src[p + 4U] == 'e' &&
+      (p + 5U >= size || !is_id_part(src[p + 5U]))) {
+    return p + 5U;
+  }
+  if (vc == 'n' && size - p >= 4U && src[p + 1U] == 'u' && src[p + 2U] == 'l' && src[p + 3U] == 'l' &&
+      (p + 4U >= size || !is_id_part(src[p + 4U]))) {
+    return p + 4U;
+  }
+  return 0U;
+}
+
 static inline bool dts_is_plain_flat_obj_semi(_array const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out)
   _requires(src._length >= size && p <= size && size <= 0x7fffffffU)
   _ensures(return ==> (*after_semi_out > p && *after_semi_out <= size && src[*after_semi_out - 1U] == 59))
@@ -646,8 +723,9 @@ static inline bool dts_is_plain_flat_obj_semi(_array const uint8_t *src, uint32_
   }
   if (p >= size || src[p] != '{') return false;
   p++;
+  uint32_t next_p = 0U;
   while (p < size)
-    _invariant(_live(p))
+    _invariant(_live(p) && _live(next_p))
     _invariant(p > _old(p) && p <= size)
     _decreases(size - p)
   {
@@ -694,69 +772,9 @@ static inline bool dts_is_plain_flat_obj_semi(_array const uint8_t *src, uint32_
     }
     if (p >= size) return false;
     /* Property value: plain integer, single-line unescaped ASCII string, or true/false/null */
-    uint8_t vc = src[p];
-    if (vc == '"' || vc == '\'') {
-      uint8_t q = vc;
-      p++;
-#if defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_NEON_SCAN)
-      uint8x16_t vq = vdupq_n_u8(q);
-      uint8x16_t vbs = vdupq_n_u8('\\');
-      uint8x16_t vnl = vdupq_n_u8('\n');
-      uint8x16_t vcr = vdupq_n_u8('\r');
-      while (size - p >= 16U) {
-        uint8x16_t v = vld1q_u8(src + p);
-        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vbs)),
-                                vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)));
-        if (vmaxvq_u8(m) != 0) break;
-        p += 16U;
-      }
-#elif defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_SSE2_SCAN)
-      __m128i vq = _mm_set1_epi8((char)q);
-      __m128i vbs = _mm_set1_epi8('\\');
-      __m128i vnl = _mm_set1_epi8('\n');
-      __m128i vcr = _mm_set1_epi8('\r');
-      while (size - p >= 16U) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(src + p));
-        __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vbs)),
-                                 _mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)));
-        if (_mm_movemask_epi8(m) != 0) break;
-        p += 16U;
-      }
-#endif
-      while (p < size && src[p] != q && src[p] != '\\' && src[p] != '\n' && src[p] != '\r')
-        _invariant(_live(p))
-        _invariant(p > _old(p) && p <= size)
-        _decreases(size - p)
-      {
-        p++;
-      }
-      if (p >= size || src[p] != q) return false;
-      p++;
-    } else if (vc == '0') {
-      p++;
-      if (p < size && ((src[p] >= '0' && src[p] <= '9') || is_id_start(src[p]) || src[p] == '.')) return false;
-    } else if (vc >= '1' && vc <= '9') {
-      p++;
-      while (p < size && src[p] >= '0' && src[p] <= '9')
-        _invariant(_live(p))
-        _invariant(p > _old(p) && p <= size)
-        _decreases(size - p)
-      {
-        p++;
-      }
-      if (p < size && (is_id_start(src[p]) || src[p] == '.')) return false;
-    } else if (vc == 't' && size - p >= 4U && src[p + 1U] == 'r' && src[p + 2U] == 'u' && src[p + 3U] == 'e' &&
-               (p + 4U >= size || !is_id_part(src[p + 4U]))) {
-      p += 4U;
-    } else if (vc == 'f' && size - p >= 5U && src[p + 1U] == 'a' && src[p + 2U] == 'l' && src[p + 3U] == 's' && src[p + 4U] == 'e' &&
-               (p + 5U >= size || !is_id_part(src[p + 5U]))) {
-      p += 5U;
-    } else if (vc == 'n' && size - p >= 4U && src[p + 1U] == 'u' && src[p + 2U] == 'l' && src[p + 3U] == 'l' &&
-               (p + 4U >= size || !is_id_part(src[p + 4U]))) {
-      p += 4U;
-    } else {
-      return false;
-    }
+    next_p = dts_skip_flat_obj_value(src, size, p);
+    if (next_p == 0U) return false;
+    p = next_p;
     while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r'))
       _invariant(_live(p))
       _invariant(p > _old(p) && p <= size)
@@ -798,8 +816,10 @@ static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_
 {
   if (brace_at >= size || src[brace_at] != '{') return false;
   uint32_t p = brace_at + 1U;
+  uint32_t ks = 0U, q = 0U, angle = 0U, bracket = 0U;
+  bool has_type_tok = false;
   while (p < size)
-    _invariant(_live(p))
+    _invariant(_live(p) && _live(ks) && _live(q) && _live(angle) && _live(bracket) && _live(has_type_tok))
     _invariant(p > brace_at && p <= size)
     _decreases(size - p)
   {
@@ -816,21 +836,27 @@ static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_
       return true;
     }
     if (!is_id_start(src[p])) return false;
-    const uint32_t ks = p;
+    ks = p;
     p = scan_ident_end(src, size, p);
     if (p >= size || src[p] >= 0x80U) return false;
     /* Optional `readonly` modifier before property name */
-    if (p - ks == 8U && (src[p] == ' ' || src[p] == '\t')) {
-      if (memcmp(src + ks, "readonly", 8U) == 0) {
-        uint32_t q = p;
+    if (p - ks == 8U && (src[p] == ' ' || src[p] == '\t'))
+      _ensures(p > brace_at && p <= size)
+    {
+      if (memcmp(src + ks, "readonly", 8U) == 0)
+        _ensures(p > brace_at && p <= size)
+      {
+        q = p;
         while (q < size && (src[q] == ' ' || src[q] == '\t'))
           _invariant(_live(q))
-          _invariant(q >= p && q <= size)
+          _invariant(q > brace_at && q <= size)
           _decreases(size - q)
         {
           q++;
         }
-        if (q < size && is_id_start(src[q])) {
+        if (q < size && is_id_start(src[q]))
+          _ensures(p > brace_at && p <= size)
+        {
           p = scan_ident_end(src, size, q);
           if (p >= size || src[p] >= 0x80U) return false;
         }
@@ -843,7 +869,9 @@ static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_
     {
       p++;
     }
-    if (p < size && src[p] == '?') {
+    if (p < size && src[p] == '?')
+      _ensures(p > brace_at && p <= size)
+    {
       p++;
       while (p < size && (src[p] == ' ' || src[p] == '\t'))
         _invariant(_live(p))
@@ -856,8 +884,9 @@ static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_
     if (p >= size || src[p] != ':') return false;
     p++;
     /* Scan flat type expression until top-level `;` (balanced `<...>` and `[...]`, no `{`, `(`, comments, quotes, newlines). */
-    uint32_t angle = 0, bracket = 0;
-    bool has_type_tok = false;
+    angle = 0U;
+    bracket = 0U;
+    has_type_tok = false;
     while (p < size)
       _invariant(_live(p) && _live(angle) && _live(bracket) && _live(has_type_tok))
       _invariant(p > brace_at && p <= size)
@@ -1433,14 +1462,14 @@ static dts_span_t trim_span(_array const uint8_t *src, uint32_t start, uint32_t 
 {
   while (start < end && is_ws(src[start]))
     _invariant(_live(start))
-    _invariant(start >= _old(start) && start <= end)
+    _invariant(start >= _old(start) && start <= end && end == _old(end) && end <= src._length)
     _decreases(end - start)
   {
     start++;
   }
   while (end > start && is_ws(src[end - 1U]))
     _invariant(_live(end))
-    _invariant(end >= start && end <= _old(end))
+    _invariant(start >= _old(start) && end >= start && end <= _old(end) && end <= src._length)
     _decreases(end - start)
   {
     end--;
@@ -1792,7 +1821,7 @@ static bool is_continuation_prev(_array const uint8_t *src, uint32_t pos_end)
     uint32_t bp = s;
     while (bp > 0U && is_ws(src[bp - 1U]))
       _invariant(_live(bp))
-      _invariant(bp <= s)
+      _invariant(bp <= s && s <= pos_end)
       _decreases(bp)
     {
       bp--;

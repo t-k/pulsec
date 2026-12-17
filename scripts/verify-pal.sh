@@ -250,7 +250,7 @@ register_kernel fast-strip "fast-strip.c#3" "native/compiler/fast-strip.c" fs_ra
 
 # Shard 5: dts-1 (dts #1-#2)
 register_kernel dts-1 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
-register_kernel dts-1 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
+register_kernel dts-1 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_skip_flat_obj_value dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
 
 # Shard 6: dts-2 (dts #3-#5)
 register_kernel dts-2 "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
