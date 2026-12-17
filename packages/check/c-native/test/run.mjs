@@ -11651,3 +11651,40 @@ test('v2 rejects mismatched fluent callback and rest results', t => {
     assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
   }
 })
+
+test('v2 resolves forward partial omissions and contextual builder arguments', t => {
+  const run = project(t, `
+    type Patch = Omit<Partial<Props>, 'id'>
+    interface Props { id: string; active?: boolean }
+    function patch(p: Patch): Patch { return p }
+    class Builder<V extends string> {
+      readonly #props: Props
+      constructor(p: Props) { this.#props = p }
+      next(): Builder<V> { return new Builder({ ...this.#props, active: true }) }
+    }
+    function make<T extends string>(): Builder<T> { return new Builder({ id: "a", active: true }) }
+    const updated = patch({ active: true })
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks each union method and narrows string parameters', t => {
+  const source = `
+    interface Left { use(x: string): Left; value(): string }
+    interface Right { use(x: string): Right; value(): number }
+    function isText(x: unknown): x is string { return typeof x === 'string' }
+    function read<C extends string>(x: C | Left): string { return isText(x) ? x : x.value() }
+    function chain(x: Left | Right): string | number { return x.use('a').value() }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('Right { use(x: string)', 'Right { use(x: number)'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 maps string columns through a mapped key projection', t => {
+  const run = project(t, `
+    type Column<DB, K extends keyof DB> = { [P in K]: keyof DB[P] }[K] & string
+    function parse(column: Column<any, any>): number { return 1 }
+    function columns(xs: readonly string[]): number[] { return xs.map(parse) }
+  `)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
