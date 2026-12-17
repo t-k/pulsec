@@ -11769,3 +11769,91 @@ test('v2 infers a promise result from a contextual async consumer with options',
     assert.deepEqual(reports.map(r => r.code), [code])
   }
 })
+
+test('v2 checks symbol fallbacks without the disposable library', t => {
+  const source = `
+    export {}
+    declare global {
+      interface AsyncDisposable {}
+      interface SymbolConstructor { readonly asyncDispose: unique symbol }
+    }
+    // @ts-ignore
+    Symbol.asyncDispose ??= Symbol('asyncDispose')
+    class Resource implements AsyncDisposable {}
+  `
+  const config = { compilerOptions: { strict: true, target: 'ES2023', lib: ['ES2023'] } }
+  assert.equal(project(t, source, {}, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const unsuppressed = project(t, source.replace('// @ts-ignore', ''), {}, config)
+  assert.deepEqual(unsuppressed('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 preserves the selected parameter of an open conditional assertion', t => {
+  const source = `
+    interface Failure<T> { error: T }
+    export function unwrap<W, R extends string>(x: unknown extends W ? R : Failure<W>): R {
+      return x as R
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks readonly generic results against the original application', t => {
+  const source = `
+    interface Props<T> { readonly node: T }
+    declare function freeze<T>(value: T): Readonly<T>
+    class Wrapper<N> {
+      readonly #props: Props<N>
+      constructor(props: Props<N>) { this.#props = freeze(props) }
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks a generic factory with a constrained array argument', t => {
+  const source = `
+    class Box<A, B, T> { constructor(readonly name: string) {} }
+    type Ref<A, B> = A | B
+    export function make<A, B, C extends Ref<A, B>, T>(
+      column: C,
+    ): Box<A, B, T> {
+      const factory = <O>(name: string, args?: ReadonlyArray<Ref<A, B>>): Box<A, B, O> => { return new Box(name) }
+      return factory('avg', [column])
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('[column]', '[missing()]'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 checks inherited async consumers with optional options', t => {
+  const source = `
+    interface Client { id: number }
+    interface Provider {
+      run<T>(fn: (client: Client) => Promise<T>, options?: { timeout: number }): Promise<T>
+    }
+    interface Executor extends Provider { name: string }
+    export async function query(e: Executor): Promise<number> {
+      return e.run(async client => { return client.id })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const invalid = source.replace('client.id', 'client.missing')
+  assert.deepEqual(project(t, invalid)('check', 1, '--v2', '--json').reports.map(r => r.code), [2339])
+})
+
+test('v2 checks attached methods as well as a generic call signature', t => {
+  const source = `
+    class Box<A, B, T> { constructor(readonly name: string) {} }
+    type Ref<A, B> = A | B
+    interface Factory<A, B> {
+      <T, C extends Ref<A, B> = Ref<A, B>>(name: string, args?: ReadonlyArray<C>): Box<A, B, T>
+      size(): number
+    }
+    export function make<A, B>(): Factory<A, B> {
+      const fn = <T>(name: string, args?: ReadonlyArray<Ref<A, B>>): Box<A, B, T> => { return new Box(name) }
+      return Object.assign(fn, { size(): number { return 1 } })
+    }
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  const wrong = source.replace('size(): number { return 1 }', 'size(): string { return "one" }')
+  assert.equal(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
