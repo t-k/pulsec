@@ -11518,3 +11518,27 @@ test('v2 checks a private callback stored by a generic constructor', t => {
   const source = 'class Task<T> { readonly #run: () => Promise<T>; constructor(run: () => Promise<T>) { this.#run = run } async execute(): Promise<T> { return await this.#run() } }'
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
 })
+
+test('v2 checks conditional class parameters and explicit any rest overloads', t => {
+  const source = 'class Choice<T> { take(x: unknown extends T ? string : T): void; take(...args: any): void {} }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 rechecks forward overload aliases and rejects incompatible signatures', t => {
+  const files = { 'src/types.ts': 'export type List<T> = T | readonly T[]' }
+  const source = "import type { List } from './types'; class Box<T> { take(x: readonly T[]): void; take(x: List<T>): void {} }"
+  assert.equal(project(t, source, files)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source, { 'src/types.ts': 'export type List<T> = { value: T }' })('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 rejects non-array rest types and incompatible generic overload results', t => {
+  for (const source of [
+    'function f(...args: number): void {}',
+    'class Box<T> { value: T } function f(): Box<string>; function f(): Box<number> { throw 1 }',
+  ]) assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 rejects an invalid forward key alias after constraint substitution', t => {
+  const source = 'type Query<D, K extends keyof D> = D[K]; class Builder<D, K extends keyof D> { use(x: Query<D, Keys<K>>): void {} } type Keys<K> = K | "missing"'
+  assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})

@@ -44,6 +44,7 @@ typedef struct Checker {
   NamespaceScope *scopes;
   uint32_t mapped_literal;
   PendingConstraint *return_queries, *alias_bases, *return_aliases, *inferred_bounds, *constraints, *instantiations, *projections, *input_checks, *predicate_checks;
+  PendingConstraint *overload_checks, *overload_results;
   TypeGraph graph;
   Project *project;
   Module *module;
@@ -4451,6 +4452,12 @@ static TypeId alias_reference(Checker *c, uint32_t i, TypeId id) {
       if (actual.kind == TYPE_DEFERRED && actual.parameter && expected.kind == TYPE_DEFERRED && expected.parameter &&
           c->graph.types[c->graph.types[expected.parameter].base].kind == TYPE_UNION &&
           result_bound(c, arg, expand_alias(c, constraint))) {
+        args[j] = arg;
+        continue;
+      }
+      if (actual.kind == TYPE_DEFERRED && actual.parameter && c->graph.types[actual.parameter].kind == TYPE_ALIAS &&
+          !c->graph.types[actual.parameter].base && expected.kind == TYPE_DEFERRED && constraint != TYPE_POISON) {
+        postpone_constraint(c, i, arg, constraint);
         args[j] = arg;
         continue;
       }
@@ -30353,6 +30360,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
       c->open += conditional;
       TypeId rest = annotation(c, child(c, param, 2));
       c->open -= conditional;
+      if (rest == TYPE_ANY)
+        rest = array_of(c, TYPE_ANY);
       V2Type shape = c->graph.types[bound(c, rest)];
       if (shape.kind == TYPE_DEFERRED && c->graph.types[shape.base].kind == TYPE_ARRAY)
         shape = c->graph.types[shape.base];
@@ -30462,7 +30471,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         type = local.functions->type;
         initial = true;
       }
-    } else if ((arity == 2 || (arity == 3 && !typed_default)) && sig->type_count &&
+    } else if ((arity == 2 || (arity == 3 && !typed_default)) &&
+               (sig->type_count || (kind == KConditionalType && c->self && c->graph.types[c->self].parameter_count)) &&
                (kind == KConditionalType || (kind == KIndexedAccessType && node(c, syntax).child_count == 2 &&
                 node(c, child(c, syntax, 0)).kind == KIndexedAccessType))) {
       c->open++;
@@ -30576,8 +30586,15 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         }
         if (iterable_overload(c, s, sig))
           continue;
-        if (sig->result && !overload_related(c, s->result, sig->result, 0))
-          return decline(c, i, "incompatible overload result");
+        if (sig->result && !overload_related(c, s->result, sig->result, 0)) {
+          /* Generic results can contain aliases declared later in the component. */
+          V2Type source = c->graph.types[s->result], target = c->graph.types[sig->result];
+          if (source.kind != TYPE_APPLICATION || target.kind != TYPE_APPLICATION || source.base != target.base)
+            return decline(c, i, "incompatible overload result");
+          PendingConstraint *check = NEW(c->graph.arena, PendingConstraint);
+          *check = (PendingConstraint){s->result, sig->result, i, c->overload_results};
+          c->overload_results = check;
+        }
         if (sig->rest && sig->count == 1 && c->graph.types[sig->parameters[0]].kind == TYPE_DEFERRED) {
           V2Type tuple = c->graph.types[sig->parameters[0]];
           if (tuple.literal && eq(tuple.literal, "rest tuple") && tuple.trailing_rest && tuple.aliasCount == 2 &&
@@ -30626,8 +30643,16 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
                 c->graph.types[sig->parameters[k]].kind == TYPE_ARRAY &&
                 overload_related(c, s->parameters[k], c->graph.types[sig->parameters[k]].base, 0)) &&
               !overload_related(c, s->parameters[k], sig->parameters[k], 0) &&
-              !overload_related(c, sig->parameters[k], s->parameters[k], 0))
-            return decline(c, child(c, i, 1 + sig->async + sig->generator + sig->type_count + k), "unsupported overload parameter relation");
+              !overload_related(c, sig->parameters[k], s->parameters[k], 0)) {
+            uint32_t param = child(c, i, 1 + sig->async + sig->generator + sig->type_count + k);
+            V2Type target = c->graph.types[sig->parameters[k]];
+            if (target.kind != TYPE_DEFERRED || !target.parameter ||
+                c->graph.types[target.parameter].kind != TYPE_ALIAS || c->graph.types[target.parameter].base)
+              return decline(c, param, "unsupported overload parameter relation");
+            PendingConstraint *check = NEW(c->graph.arena, PendingConstraint);
+            *check = (PendingConstraint){s->parameters[k], sig->parameters[k], param, c->overload_checks};
+            c->overload_checks = check;
+          }
       }
   }
   c->signatures[i] = sig;
@@ -35220,6 +35245,15 @@ static bool validate_pending(Checker *c, bool tracing) {
     if (v2_relate(&c->graph, p->argument, p->constraint) != REL_TRUE)
       return decline(c, p->syntax, "invalid predicate");
   c->predicate_checks = NULL;
+  for (PendingConstraint *p = c->overload_results; p; p = p->next)
+    if (!overload_related(c, p->argument, p->constraint, 0))
+      return decline(c, p->syntax, "incompatible overload result");
+  c->overload_results = NULL;
+  for (PendingConstraint *p = c->overload_checks; p; p = p->next)
+    if (!overload_related(c, p->argument, p->constraint, 0) &&
+        !overload_related(c, p->constraint, p->argument, 0))
+      return decline(c, p->syntax, "unsupported forward overload parameter relation");
+  c->overload_checks = NULL;
   for (PendingConstraint *p = c->input_checks; p; p = p->next)
     if (!input_positions(c, p->argument, p->constraint, VAR_OUT, 0))
       return decline(c, p->syntax, "invalid input variance");
