@@ -108,7 +108,7 @@ verify_kernel_bg() {
   # __capture_args(p) expands to __COUNTER__ under clang -E, stripping contract predicates.
   digest=$(
     {
-      printf 'v=4\npal=%s\nfstar=%s\nfstar_flags=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$FSTAR_FLAGS" "$label" "$fns"
+      printf 'v=5\npal=%s\nfstar=%s\nfstar_flags=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$FSTAR_FLAGS" "$label" "$fns"
       cat "$pp"
       cat "$src"
       if [ -f "$deps" ]; then

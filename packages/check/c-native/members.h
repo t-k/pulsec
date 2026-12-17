@@ -628,7 +628,7 @@ static Type filter_projection(Context *c, Type base, Token *keys, Token *end, bo
 
 static Type projected_member(Context *c, Type receiver, Token *key, unsigned depth) {
   IR *ir = c->ir;
-  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
+  if (depth >= 24 || members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return BAD;
   if (receiver == ANY)
     return ANY;
@@ -1174,7 +1174,7 @@ static bool absent_field(Context *c, Type value, Token *key, unsigned depth) {
 
 static Type present_arm(Context *c, Type type, Token *key, unsigned depth) {
   IR *ir = c->ir;
-  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
+  if (depth >= 24 || members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return BAD;
   if (ir->kinds[type] == PULSEC_TK_UNION) {
     Type a = present_arm(c, ir->elements[ir->a[type]], key, depth + 1);
@@ -1342,7 +1342,7 @@ static void discriminate(Context *c, Token *guard) {
 /* A spread prefix can be flattened slot by slot only when every
    alternative places the suffix at the same offset. */
 static int tuple_width(IR *ir, Type type, unsigned depth) {
-  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
+  if (depth >= 24 || members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return -1;
   if (is_fixed_tuple_kind(ir->kinds[type], ir->rest[type]))
     return (int)ir->b[type];

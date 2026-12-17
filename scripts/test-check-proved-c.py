@@ -87,15 +87,23 @@ class TestAntiSlackingGates(unittest.TestCase):
         errs = self._validate(src, {"proved_kernel"}, {"fake_wrap": "WRAPPER"})
         self.assertTrue(any("not evidenced" in e for e in errs), errs)
 
+    def test_pure_const_char_ptr_rejected_as_cstr(self):
+        src = """
+        static int path_is_abs(const char *p) { return p[0] == '/'; }
+        """
+        errs = self._validate(src, set(), {"path_is_abs": "CSTR"})
+        self.assertTrue(any("pure/PAL-provable" in e for e in errs), errs)
+
     def test_trivial_pal_contracts_rejected(self):
         src = """
         static int bad1(int x) _ensures(true) { return x; }
         static int bad2(int x) _ensures(return == return) { return x; }
         static int bad3(int x) _requires(false) { return x; }
+        static int bad4(int x) _ensures(1 == 1) { return x; }
         static int good(int x) _ensures(return == x) { return x; }
         """
-        errs = self._validate(src, {"bad1", "bad2", "bad3", "good"}, {})
-        self.assertEqual(len(errs), 3, errs)
+        errs = self._validate(src, {"bad1", "bad2", "bad3", "bad4", "good"}, {})
+        self.assertEqual(len(errs), 4, errs)
         self.assertFalse(any("good" in e for e in errs))
 
     def test_tsv_schema_rejects_bulk_duplicate_missing_ref(self):

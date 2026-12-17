@@ -23,14 +23,14 @@ static uint32_t v2_check_lines_next_cap(uint32_t cap)
   return cap ? 2u * cap : 256u;
 }
 
-static uint32_t v2_check_line_upper_bound(const uint32_t *starts, uint32_t count, uint32_t pos)
-  _requires(count <= 0x3fffffffu && _array(starts, count))
+static uint32_t v2_check_line_upper_bound(_array const uint32_t *starts, uint32_t count, uint32_t pos)
+  _requires(starts._length >= count && count <= 0x3fffffffu)
   _ensures(return <= count)
 {
   uint32_t lo = 0;
   uint32_t hi = count;
   while (lo < hi)
-    _invariant(lo <= hi && hi <= count)
+    _invariant(lo <= hi && hi <= count && starts._length >= count)
     _decreases(hi - lo)
   {
     uint32_t mid = lo + (hi - lo) / 2u;
@@ -287,7 +287,9 @@ static void push(Checker *c, Binding **list, const char *name, TypeId type, bool
   *list = b;
 }
 static void track(Checker *c, Binding *binding, uint32_t id, uint8_t kind) {
-  if (!v2_check_should_track(c->tracked != NULL, kind, c->project->unused_parameters,
+  if (!c->tracked)
+    return;
+  if (!v2_check_should_track(true, kind, c->project->unused_parameters,
                              binding->name[0] == '_', c->project->unused_locals,
                              c->in_function, c->module->is_module))
     return;
@@ -401,7 +403,8 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
     c->graph.library_lines = lines;
   }
   for (uint32_t j = lines->scanned; j < pos; j++) {
-    if (!v2_check_is_line_end((uint8_t)c->source[j], (uint8_t)c->source[j + 1]))
+    uint8_t ch = (uint8_t)c->source[j];
+    if (!v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)c->source[j + 1] : 0u))
       continue;
     if (lines->count == lines->capacity) {
       lines->capacity = v2_check_lines_next_cap(lines->capacity);
@@ -428,11 +431,13 @@ static V2Diag *location(Checker *c, uint32_t i) {
       start = c->last_start;
       line = c->last_line;
     }
-    for (uint32_t j = start; j < pos; j++)
-      if (v2_check_is_line_end((uint8_t)c->source[j], (uint8_t)c->source[j + 1])) {
+    for (uint32_t j = start; j < pos; j++) {
+      uint8_t ch = (uint8_t)c->source[j];
+      if (v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)c->source[j + 1] : 0u)) {
         line++;
         start = j + 1;
       }
+    }
     c->last_start = start;
     c->last_line = line;
   }

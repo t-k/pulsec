@@ -67,7 +67,7 @@ RE_SETJMP = re.compile(r"\b(setjmp|longjmp)\b")
 RE_CSTR = re.compile(
     r"\b(strlen|strnlen|strcmp|strncmp|strcasecmp|strncasecmp|strchr|strrchr|strstr|"
     r"strspn|strcspn|strtoul|strtol|strtod|snprintf|vsnprintf|sscanf|qsort|"
-    r"memcpy|memmove|memset|memcmp|memchr)\b|\bconst\s+char\s*\*"
+    r"memcpy|memmove|memset|memcmp|memchr)\b"
 )
 RE_PTR_GRAPH = re.compile(
     r"->|\*\*|\bvoid\s*\*|\*[A-Za-z_]\w*\s*\+\+|\(\s*[A-Za-z_]\w*\s*\*\s*\)"
@@ -83,6 +83,7 @@ C_KEYWORDS = {
 TRIVIAL_CONTRACT_PATTERNS = [
     (re.compile(r"\b_ensures\s*\(\s*(?:true|1)\s*\)"), "trivial _ensures(true/1)"),
     (re.compile(r"\b_ensures\s*\(\s*return\s*==\s*return\s*\)"), "tautological _ensures(return == return)"),
+    (re.compile(r"\b_ensures\s*\(\s*(\d+)\s*==\s*\1\s*\)"), "tautological _ensures(N == N)"),
     (re.compile(r"\b_requires\s*\(\s*(?:false|0)\s*\)"), "unsatisfiable _requires(false/0)"),
     (re.compile(r"\b_invariant\s*\(\s*(?:true|1)\s*\)"), "trivial _invariant(true/1)"),
 ]
