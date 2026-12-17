@@ -30,6 +30,7 @@ static inline uint32_t dts_batch_worker_count(uint32_t concurrency, size_t count
   return workers;
 }
 
+#if !defined(_WIN32) || defined(C2PULSE)
 static inline uint32_t dts_batch_lpt_bucket(uint32_t size)
   _ensures(return <= 2U)
   _ensures((return == 0U) == (size >= 32768U))
@@ -143,6 +144,7 @@ static inline void build_lpt_order(
   }
   *large_count_out = large_count;
 }
+#endif
 
 #ifndef C2PULSE
 static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
