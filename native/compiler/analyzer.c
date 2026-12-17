@@ -888,12 +888,24 @@ enum {
   AN_INIT_VALUE = 2,   /* the evaluated expression */
 };
 
+static inline bool an_in_init_flags(bool in_export_var, bool in_top_var, bool in_default_expr)
+  _ensures(return == (in_export_var || in_top_var || in_default_expr))
+{
+  return in_export_var || in_top_var || in_default_expr;
+}
+
 static inline bool an_in_init(const an_ctx_t *c) {
-  return c->in_export_var || c->in_top_var || c->in_default_expr;
+  return an_in_init_flags(c->in_export_var, c->in_top_var, c->in_default_expr);
+}
+
+static inline bool an_at_statement_depth_vals(uint32_t brace, uint32_t bracket, uint32_t paren)
+  _ensures(return == (brace == 0U && bracket == 0U && paren == 0U))
+{
+  return brace == 0U && paren == 0U && bracket == 0U;
 }
 
 static inline bool an_at_statement_depth(const an_ctx_t *c) {
-  return c->brace_depth == 0 && c->paren_depth == 0 && c->bracket_depth == 0;
+  return an_at_statement_depth_vals(c->brace_depth, c->bracket_depth, c->paren_depth);
 }
 
 /* True when the innermost open `?` of a conditional expression was seen at the current nesting, so
@@ -915,8 +927,15 @@ static bool an_ternary_open_here(an_ctx_t *c) {
 
 static bool an_word_before(const an_ctx_t *c, uint32_t end, const char *word, uint32_t word_len);
 
+static inline uint32_t an_nesting_sum(uint32_t brace, uint32_t bracket, uint32_t paren)
+  _requires(brace <= 0x3fffffffU && bracket <= 0x3fffffffU && paren <= 0x3fffffffU)
+  _ensures(return == brace + bracket + paren)
+{
+  return brace + bracket + paren;
+}
+
 static inline uint32_t an_nesting(const an_ctx_t *c) {
-  return c->brace_depth + c->bracket_depth + c->paren_depth;
+  return an_nesting_sum(c->brace_depth, c->bracket_depth, c->paren_depth);
 }
 
 /* True inside the default value of a binding pattern element (`{ a = <here> }`). Leaving the
@@ -1032,8 +1051,14 @@ static bool an_is_statement_keyword(_array const uint8_t *s, uint32_t len)
 
 /* Inside the body of a class. Its members follow the class rules of the main loop (`static`,
  * computed keys, decorators), the same for a class expression as for a class declaration. */
+static inline bool an_in_class_body_vals(uint32_t class_body_depth, uint32_t brace_depth)
+  _ensures(return == (class_body_depth > 0U && brace_depth >= class_body_depth))
+{
+  return class_body_depth > 0U && brace_depth >= class_body_depth;
+}
+
 static inline bool an_in_class_body(const an_ctx_t *c) {
-  return c->class_body_depth > 0 && c->brace_depth >= c->class_body_depth;
+  return an_in_class_body_vals(c->class_body_depth, c->brace_depth);
 }
 
 /* The evaluated part of an initializer: outside any function, arrow or class body it contains, and

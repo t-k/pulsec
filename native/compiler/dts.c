@@ -325,6 +325,34 @@ static bool set_is_exported_bytes(const dts_set_t *set, const uint8_t *bytes, ui
  * Lexical primitives using SIMD helpers from tmt_simd_scan.h + nibble-LUT SIMD
  * ============================================================================ */
 
+/* Pure scalar prescan: 0 = ASCII, 1 = non-ASCII without U+2028/U+2029, 3 = has U+2028/U+2029. */
+static inline uint8_t dts_prescan_scalar(_array const uint8_t *src, uint32_t size)
+  _requires(src._length >= size)
+  _ensures(return == 0U || return == 1U || return == 3U)
+  _ensures(size == 0U ==> return == 0U)
+  _ensures((return == 0U) == _forall(uint32_t j, j < size ==> src[j] < 0x80U))
+  _ensures(_forall(uint32_t j, j < size ==> src[j] != 0xE2U) ==> return != 3U)
+  _ensures(return != 3U ==> _forall(uint32_t j, (j < size && size - j >= 3U) ==> !(src[j] == 0xE2U && src[j + 1U] == 0x80U && (src[j + 2U] == 0xA8U || src[j + 2U] == 0xA9U))))
+{
+  uint8_t flags = 0U;
+  for (uint32_t i = 0U; i < size; i++)
+    _invariant(_live(i) && _live(flags))
+    _invariant(i <= size && src._length >= size)
+    _invariant(flags <= 1U)
+    _invariant((flags == 0U) == _forall(uint32_t j, j < i ==> src[j] < 0x80U))
+    _invariant(_forall(uint32_t j, (j < i && size - j >= 3U) ==> !(src[j] == 0xE2U && src[j + 1U] == 0x80U && (src[j + 2U] == 0xA8U || src[j + 2U] == 0xA9U))))
+    _decreases(size - i)
+  {
+    const uint8_t c = src[i];
+    if (c >= 0x80U) flags = 1U;
+    if (c == 0xE2U && size - i >= 3U && src[i + 1U] == 0x80U &&
+        (src[i + 2U] == 0xA8U || src[i + 2U] == 0xA9U)) {
+      return 3U;
+    }
+  }
+  return flags;
+}
+
 #ifdef TMT_DTS_USE_SIMD
 #if defined(__aarch64__)
 /* Exact 18-character structural classifier via NEON vqtbl1q_u8 nibble LUTs:
@@ -359,7 +387,7 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     if (vmaxvq_u8(hit) != 0) {
       for (uint32_t k = 0; k < 16U; k++) {
         const uint8_t c = src[i + k];
-        if (c == 0xe2U && i + k + 2U < size && src[i + k + 1U] == 0x80U &&
+        if (c == 0xe2U && size - (i + k) >= 3U && src[i + k + 1U] == 0x80U &&
             (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) {
           *is_ascii_out = false;
           return false;
@@ -368,15 +396,12 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     }
   }
   bool ascii = (vmaxvq_u8(any_non_ascii) < 0x80U);
-  for (; i < size; i++) {
-    const uint8_t c = src[i];
-    if (c >= 0x80U) ascii = false;
-    if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
-      *is_ascii_out = false;
-      return false;
-    }
+  const uint8_t tail_flags = dts_prescan_scalar(src + i, size - i);
+  if ((tail_flags & 2U) != 0U) {
+    *is_ascii_out = false;
+    return false;
   }
+  if ((tail_flags & 1U) != 0U) ascii = false;
   *is_ascii_out = ascii;
   return true;
 }
@@ -407,7 +432,7 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     if (_mm_movemask_epi8(hit) != 0) {
       for (uint32_t k = 0; k < 16U; k++) {
         const uint8_t c = src[i + k];
-        if (c == 0xe2U && i + k + 2U < size && src[i + k + 1U] == 0x80U &&
+        if (c == 0xe2U && size - (i + k) >= 3U && src[i + k + 1U] == 0x80U &&
             (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) {
           *is_ascii_out = false;
           return false;
@@ -416,32 +441,24 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     }
   }
   bool ascii = (_mm_movemask_epi8(any_hi) == 0);
-  for (; i < size; i++) {
-    const uint8_t c = src[i];
-    if (c >= 0x80U) ascii = false;
-    if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
-      *is_ascii_out = false;
-      return false;
-    }
+  const uint8_t tail_flags = dts_prescan_scalar(src + i, size - i);
+  if ((tail_flags & 2U) != 0U) {
+    *is_ascii_out = false;
+    return false;
   }
+  if ((tail_flags & 1U) != 0U) ascii = false;
   *is_ascii_out = ascii;
   return true;
 }
 #endif
 #else
 static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_out) {
-  bool ascii = true;
-  for (uint32_t i = 0; i < size; i++) {
-    const uint8_t c = src[i];
-    if (c >= 0x80U) ascii = false;
-    if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
-      *is_ascii_out = false;
-      return false;
-    }
+  const uint8_t flags = dts_prescan_scalar(src, size);
+  if ((flags & 2U) != 0U) {
+    *is_ascii_out = false;
+    return false;
   }
-  *is_ascii_out = ascii;
+  *is_ascii_out = ((flags & 1U) == 0U);
   return true;
 }
 #endif

@@ -2672,13 +2672,32 @@ static bool min_span_has_nl(_array const uint8_t *src, uint32_t len, uint32_t st
   return false;
 }
 
-static bool had_nl_between(const uint8_t *src, const min_tok_t *toks, uint32_t prev_i, uint32_t next_i) {
-  if ((toks[next_i].flags & MTF_HAD_NL) != 0U) return true;
-  for (uint32_t k = prev_i + 1U; k < next_i; k++) {
-    if ((toks[k].flags & MTF_HAD_NL) != 0U) return true;
-    if (toks[k].kind == MT_LEGAL_COMMENT) {
-      uint32_t s = toks[k].start, e = s + toks[k].len;
-      if (min_span_has_nl(src, e, s, e)) return true;
+static bool had_nl_between(_array const uint8_t *src, uint32_t src_len,
+                           _array const min_tok_t *toks, uint32_t count,
+                           uint32_t prev_i, uint32_t next_i)
+  _requires(src._length >= src_len && toks._length >= count && prev_i < next_i && next_i < count && src_len <= 0x7fffffffU)
+  _requires(_forall(uint32_t j, j < count ==> (toks[j].start <= src_len && toks[j].len <= src_len - toks[j].start)))
+  _ensures((toks[next_i].flags & MTF_HAD_NL) != 0 ==> return)
+  _ensures(prev_i + 1U == next_i ==> (return == ((toks[next_i].flags & MTF_HAD_NL) != 0)))
+  _ensures(return ==> ((toks[next_i].flags & MTF_HAD_NL) != 0 ||
+                       _exists(uint32_t j, j > prev_i && j < next_i &&
+                                           ((toks[j].flags & MTF_HAD_NL) != 0 || toks[j].kind == MT_LEGAL_COMMENT))))
+  _ensures(!return ==> (toks[next_i].flags & MTF_HAD_NL) == 0)
+{
+  if (next_i >= count) return false;
+  if ((toks[next_i].flags & MTF_HAD_NL) != 0) return true;
+  for (uint32_t k = prev_i + 1U; k < next_i; k++)
+    _invariant(_live(k))
+    _invariant(k > prev_i && k <= next_i && next_i < count && toks._length >= count && src._length >= src_len)
+    _decreases(next_i - k)
+  {
+    if ((toks[k].flags & MTF_HAD_NL) != 0) return true;
+    if (toks[k].kind == MT_LEGAL_COMMENT)
+      _ensures(k < count && toks._length >= count && src._length >= src_len)
+    {
+      uint32_t s = toks[k].start;
+      uint32_t e = s + toks[k].len;
+      if (min_span_has_nl(src, src_len, s, e)) return true;
     }
   }
   return false;
@@ -3504,7 +3523,7 @@ static min_fn_kind_t function_is_expression(const uint8_t *src, const min_tok_t 
              ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
 }
 
-static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
+static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min_tok_vec_t *tv,
                                        const tmt_minify_opts_t *opts, min_scope_ctx_t *sc) {
   memset(sc, 0, sizeof(*sc));
   int32_t root = scope_push(sc, -1, true);
@@ -4209,7 +4228,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                              (is_punct_ch(src, &toks[lpi], ')') && (toks[lpi].flags & MTF_DO_WHILE_END) != 0U) ||
                              (is_punct_ch(src, &toks[lpi], ':') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
                              (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
-                             (had_nl_between(src, toks, lpi, i) &&
+                             (had_nl_between(src, src_len, toks, n, lpi, i) &&
                               (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
                                 !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
                                (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
@@ -4226,7 +4245,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
            * reserved word never is, so `let` before one of them is an identifier (`let\nin\n({})`). */
           if (tok_eq(src, &toks[lni], "of", 2U)) {
             uint32_t lnni = next_code_idx(toks, n, lni);
-            if ((!is_for_lparen && (lnni >= n || had_nl_between(src, toks, lni, lnni) || is_punct_ch(src, &toks[lnni], '}'))) ||
+            if ((!is_for_lparen && (lnni >= n || had_nl_between(src, src_len, toks, n, lni, lnni) || is_punct_ch(src, &toks[lnni], '}'))) ||
                 (lnni < n && (is_punct_ch(src, &toks[lnni], '=') || is_punct_ch(src, &toks[lnni], ';') ||
                               is_punct_ch(src, &toks[lnni], ',') ||
                               (toks[lnni].kind == MT_IDENT &&
@@ -5531,7 +5550,7 @@ bool tmt_minify_js_mapped(const uint8_t *src, uint32_t len, const tmt_minify_opt
   bool need_scope = ((o->flags & TMT_MIN_IDENTIFIERS) != 0) || (o->define_count > 0);
   min_scope_ctx_t sc;
   if (need_scope) {
-    analyze_scopes_and_defines(src, &tv, o, &sc);
+    analyze_scopes_and_defines(src, len, &tv, o, &sc);
     if (sc.oom) {
       scope_ctx_free(&sc);
       free(tv.items);

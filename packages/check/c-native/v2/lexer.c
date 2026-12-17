@@ -9,7 +9,15 @@ static const char *const names[] = {
 #include "kinds.h"
 #undef V2_KIND
 };
-const char *v2_kind_name(V2AstKind k) { return names[k]; }
+static bool v2_kind_index_valid(uint32_t k, uint32_t count)
+  _ensures(return == (k < count))
+{
+  return k < count;
+}
+const char *v2_kind_name(V2AstKind k) {
+  uint32_t count = (uint32_t)(sizeof(names) / sizeof(names[0]));
+  return v2_kind_index_valid((uint32_t)k, count) ? names[k] : "<unknown>";
+}
 
 typedef struct {
   const char *text;
@@ -182,7 +190,7 @@ static uint32_t v2_utf16_count(_array const char *s, uint32_t n)
 uint32_t v2_utf16(const char *s, uint32_t n) { return v2_utf16_count(s, n); }
 static unsigned v2_byte_at(_array const char *s, uint32_t size, uint32_t i)
   _requires(s._length >= size)
-  _ensures((i >= size ==> return == 0u) && return <= 255u)
+  _ensures((i >= size ==> return == 0u) && (i < size ==> return == (unsigned)(unsigned char)s[i]) && return <= 255u)
 {
   return i < size ? (unsigned)(unsigned char)s[i] : 0u;
 }
