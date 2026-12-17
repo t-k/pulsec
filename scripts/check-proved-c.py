@@ -12,13 +12,15 @@ The legacy list only shrinks. A function that was proved, renamed, moved, or rem
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PAL_REGISTRIES = ("scripts/verify-pal.sh", "scripts/verify-check-core.sh")
+PAL_REGISTRY = "scripts/verify-pal.sh"
+FORMAL_WORKFLOW = ".github/workflows/formal.yml"
 EXCEPTIONS = "verification/unproved-c.tsv"
 LEGACY = "verification/unproved-c-legacy.txt"
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
@@ -106,6 +108,9 @@ def definitions(text, path):
 
 def functions(source, path="the source"):
     text = re.sub(COMMENTS, " ", source, flags=re.S)
+    # Strip C++ extern "C" wrapper guards (string literals are already replaced by spaces above).
+    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*extern[ \t]+\{[ \t]*\n[ \t]*#[ \t]*endif', "", text)
+    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*\}[ \t]*\n[ \t]*#[ \t]*endif', "", text)
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
@@ -164,20 +169,30 @@ def included(path, by_name):
     return seen
 
 
+def ci_pal_shards():
+    wf = ROOT / FORMAL_WORKFLOW
+    if not wf.is_file():
+        sys.exit(f"check-proved-c: missing {FORMAL_WORKFLOW}")
+    m = re.search(r"shard:\s*\[([^\]]+)\]", wf.read_text())
+    if not m:
+        sys.exit(f"check-proved-c: could not parse matrix.shard in {FORMAL_WORKFLOW}")
+    return {s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()}
+
+
 def proved(all_functions):
     found = set()
     by_name = header_index()
     inc_cache = {}
+    valid_shards = ci_pal_shards()
 
     def resolve_fn(hint_path, fn_name):
         if hint_path and (hint_path, fn_name) in all_functions:
             return {(hint_path, fn_name)}
-        # If hint_path is a basename (e.g. header label from verify-pal.sh)
+        # If hint_path is a basename (header wrapper label from verify-pal.sh)
         if hint_path and "/" not in hint_path:
             direct = {(p, fn_name) for p in by_name.get(hint_path, ()) if (p, fn_name) in all_functions}
             if direct:
                 return direct
-            # Follow includes from that header too
             matches = set()
             for p in by_name.get(hint_path, ()):
                 for h in included(p, by_name):
@@ -191,33 +206,24 @@ def proved(all_functions):
             places = {(h, fn_name) for h in inc_cache[hint_path]} & all_functions
             if places:
                 return places
-        # Fallback: unique match by function name across repository
-        anywhere = {(p, n) for p, n in all_functions if n == fn_name}
-        if len(anywhere) == 1:
-            return anywhere
-        sys.exit(f"check-proved-c: registered for PAL but not uniquely resolved: {hint_path}: {fn_name}")
+        sys.exit(f"check-proved-c: registered for PAL but not found in {hint_path} (or its headers): {fn_name}")
 
-    # 1. scripts/verify-pal.sh: register_kernel <shard> "<label>" "<src>" <fn1> ...
-    pal_sh = ROOT / "scripts/verify-pal.sh"
-    if pal_sh.is_file():
-        text = re.sub(r"(?m)(^|[ \t])#.*$", "", pal_sh.read_text().replace("\\\n", " "))
-        for label, src, rest in re.findall(
-            r'register_kernel\s+[A-Za-z0-9_-]+\s+"([^"]+)"\s+"([^"]+)"([^\n&;]+)', text
-        ):
-            hint = src if not src.startswith("$") else label.split("#", 1)[0]
-            for fn in rest.split():
-                found |= resolve_fn(hint, fn)
-
-    # 2. scripts/verify-check-core.sh: "$pal" ... --only-function <fn> ... <file.c> -o ...
-    core_sh = ROOT / "scripts/verify-check-core.sh"
-    if core_sh.is_file():
-        text = re.sub(r"(?m)(^|[ \t])#.*$", "", core_sh.read_text().replace("\\\n", " "))
-        for block in re.findall(r'"\$pal"[^\n]+', text):
-            fns = re.findall(r"--only-function\s+([A-Za-z_]\w*)", block)
-            c_files = re.findall(r"\b((?:native|packages)/[^\s\"']+\.c)\b", block)
-            hint = c_files[0] if c_files else ""
-            for fn in fns:
-                found |= resolve_fn(hint, fn)
+    # Single CI-executed source of truth: scripts/verify-pal.sh
+    pal_sh = ROOT / PAL_REGISTRY
+    if not pal_sh.is_file():
+        sys.exit(f"check-proved-c: missing {PAL_REGISTRY}")
+    text = re.sub(r"(?m)(^|[ \t])#.*$", "", pal_sh.read_text().replace("\\\n", " "))
+    for shard, label, src, rest in re.findall(
+        r'register_kernel\s+([A-Za-z0-9_-]+)\s+"([^"]+)"\s+"([^"]+)"([^\n&;]+)', text
+    ):
+        if shard not in valid_shards:
+            sys.exit(
+                f"check-proved-c: unknown PAL shard '{shard}' for '{label}' "
+                f"(not in {FORMAL_WORKFLOW} matrix.shard: {sorted(valid_shards)})"
+            )
+        hint = src if not src.startswith("$") else label.split("#", 1)[0]
+        for fn in rest.split():
+            found |= resolve_fn(hint, fn)
 
     return found
 
@@ -343,6 +349,8 @@ def main():
         legacy = kept
 
     before = legacy_before()
+    if before is None and os.environ.get("CI") == "true":
+        sys.exit("check-proved-c: cannot verify legacy monotonicity in CI without git history (use fetch-depth: 0)")
     failed = listed("no PAL contract and no reason in " + EXCEPTIONS, open_functions - legacy - exceptions.keys())
     failed |= listed("proved or gone, run with --prune", legacy - open_functions)
     failed |= listed("the exception is proved or gone", exceptions.keys() - open_functions)

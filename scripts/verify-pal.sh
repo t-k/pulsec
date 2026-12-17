@@ -71,6 +71,7 @@ scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 INC="-Inative -Inative/compiler -Inative/runtime -Inative/check -Inative/check/generated -Ipackages/check/c-native -Ipackages/check/c-native/v2"
+FSTAR_FLAGS="--report_assumes error --z3rlimit 30 --warn_error -241-247-271-288"
 FSTAR_VER=$("$fstar" --version 2>/dev/null | head -n 1 || echo unknown)
 PAL_ID=$(sha256_file "$pal" 2>/dev/null || echo unknown)
 PAL_JOBS=${PAL_JOBS:-4}
@@ -104,7 +105,7 @@ verify_kernel_bg() {
 
   digest=$(
     {
-      printf 'v=2\npal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
+      printf 'v=3\npal=%s\nfstar=%s\nfstar_flags=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$FSTAR_FLAGS" "$label" "$fns"
       cat "$pp"
     } | sha256_stdin
   )
@@ -134,7 +135,8 @@ verify_kernel_bg() {
       verified=0
       for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
         if [ -f "$fst" ]; then
-          "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+          # shellcheck disable=SC2086
+          "$fstar" $FSTAR_FLAGS \
             --include "$pal_root/pulse" --include "$out" \
             --cache_checked_modules --cache_dir "$mod_cache" "$fst" || exit $?
           verified=1
@@ -202,6 +204,13 @@ register_kernel() {
 register_kernel lint "matcher.c#1" "packages/lint/native/matcher.c" first_rule scan_count scan_fill single_count
 register_kernel lint "matcher.c#2" "packages/lint/native/matcher.c" rule_matches single_fill prepare_fill_flag find_kind_end
 register_kernel lint "matcher.c#3" "packages/lint/native/matcher.c" prepare indexed_count indexed_fill
+
+# Shard 2: check-core (native/check 16/16 = 100%)
+register_kernel check-core "type-flow.c" "native/check/type-flow.c" pulsec_check_join_batch pulsec_check_join_env_batch pulsec_check_widen_captured_batch
+register_kernel check-core "type-ir.c" "native/check/type-ir.c" pulsec_check_is_subtype
+register_kernel check-core "stmt-check.c" "native/check/stmt-check.c" pulsec_check_stmt_caps pulsec_check_stmts
+register_kernel check-core "type-ops.c" "native/check/type-ops.c" pulsec_check_type_ops_caps pulsec_check_lookup_prop pulsec_check_call pulsec_check_binary_op pulsec_check_index
+register_kernel check-core "v2-snapshot.c" "native/check/v2-snapshot.c" pulsec_v2_validate_header pulsec_v2_validate_layout pulsec_v2_validate_counts pulsec_v2_mask128_contains pulsec_v2_mask128_subset
 
 # Shard 2: runtime-compiler
 register_kernel runtime-compiler "tmt_simd_scan.h#1" "$scratch/tmt_simd_scan_pal.c" tmt_simd_scan tmt_comment_run tmt_ascii_line_count tmt_ascii_line_run tmt_map_blank_count tmt_map_blank_run tmt_map_word_count tmt_map_word_run

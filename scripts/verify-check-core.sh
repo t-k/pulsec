@@ -131,13 +131,19 @@ done
   --only-function pulsec_check_stmts \
   native/check/stmt-check.c -o "$work/pal_stmt"
 for pal_fn in pulsec_check_stmt_caps pulsec_check_stmts; do
+  verified=0
   for fst in "$work/pal_stmt/Func_${pal_fn}.fst" "$work/pal_stmt/FuncImpl_${pal_fn}.fst"; do
     if [ -f "$fst" ]; then
       "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
         --include "$pal_root/pulse" --include "$work/pal_stmt" \
         --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+      verified=1
     fi
   done
+  if [ "$verified" -eq 0 ]; then
+    echo "ERROR: no generated .fst found for $pal_fn in $work/pal_stmt" >&2
+    exit 1
+  fi
 done
 
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
@@ -148,13 +154,19 @@ done
   --only-function pulsec_check_index \
   native/check/type-ops.c -o "$work/pal_ops"
 for pal_fn in pulsec_check_type_ops_caps pulsec_check_lookup_prop pulsec_check_call pulsec_check_binary_op pulsec_check_index; do
+  verified=0
   for fst in "$work/pal_ops/Func_${pal_fn}.fst" "$work/pal_ops/FuncImpl_${pal_fn}.fst"; do
     if [ -f "$fst" ]; then
       "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
         --include "$pal_root/pulse" --include "$work/pal_ops" \
         --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+      verified=1
     fi
   done
+  if [ "$verified" -eq 0 ]; then
+    echo "ERROR: no generated .fst found for $pal_fn in $work/pal_ops" >&2
+    exit 1
+  fi
 done
 
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
@@ -165,13 +177,19 @@ done
   --only-function pulsec_v2_mask128_subset \
   native/check/v2-snapshot.c -o "$work/pal_snap"
 for pal_fn in pulsec_v2_validate_header pulsec_v2_validate_layout pulsec_v2_validate_counts pulsec_v2_mask128_contains pulsec_v2_mask128_subset; do
+  verified=0
   for fst in "$work/pal_snap/Func_${pal_fn}.fst" "$work/pal_snap/FuncImpl_${pal_fn}.fst"; do
     if [ -f "$fst" ]; then
       "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
         --include "$pal_root/pulse" --include "$work/pal_snap" \
         --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+      verified=1
     fi
   done
+  if [ "$verified" -eq 0 ]; then
+    echo "ERROR: no generated .fst found for $pal_fn in $work/pal_snap" >&2
+    exit 1
+  fi
 done
 
 # Model checking: prefer targeted-model-checking (tmc) when available, falling back to cbmc.
