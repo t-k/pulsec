@@ -16,9 +16,14 @@
  * Hashing & Safe Buffer / Vector Utilities
  * ------------------------------------------------------------------------- */
 
-static inline uint64_t bnd_fnv1a(const uint8_t *p, size_t n) {
+static inline uint64_t bnd_fnv1a(_array const uint8_t *p, size_t n)
+  _requires(p._length == n)
+  _ensures(return != 0ULL)
+{
   uint64_t h = 14695981039346656037ULL;
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = 0; i < n; i++)
+    _invariant(_live(i) && _live(h) && i <= n && p._length == n)
+  {
     h ^= (uint64_t)p[i];
     h *= 1099511628211ULL;
   }
