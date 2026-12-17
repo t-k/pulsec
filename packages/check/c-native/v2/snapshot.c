@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "pal.h"
 #include "v2-snapshot.h"
 #include <string.h>
 #include <strings.h>
@@ -29,8 +30,57 @@ uint32_t v2_checksum(const void *data, size_t size) {
   return lanes[0] + 31 * (lanes[1] + 31 * (lanes[2] + 31 * lanes[3]));
 }
 
+static bool v2_valid_string_offset(_array const char *strings, uint32_t str_count, uint32_t i)
+  _requires(strings._length >= str_count)
+  _ensures(return == (i < str_count && (i == 0u || strings[i - 1u] == 0)))
+{
+  return i < str_count && (i == 0u || strings[i - 1u] == 0);
+}
+
+static bool v2_file_range_valid(uint32_t file_first, uint32_t file_count, uint32_t expected_node, uint32_t total_nodes)
+  _ensures(return == (file_first == expected_node && file_count > 0u &&
+                      expected_node <= total_nodes && file_count <= total_nodes - expected_node))
+{
+  return file_first == expected_node && file_count > 0u &&
+         expected_node <= total_nodes && file_count <= total_nodes - expected_node;
+}
+
+static bool v2_node_span_valid(uint32_t pos, uint32_t end, uint32_t atom_start, uint32_t atom_len, size_t source_size)
+  _ensures(return == (pos <= end && (size_t)end <= source_size &&
+                      (size_t)atom_start <= source_size &&
+                      (size_t)atom_len <= source_size - (size_t)atom_start))
+{
+  return pos <= end && (size_t)end <= source_size &&
+         (size_t)atom_start <= source_size &&
+         (size_t)atom_len <= source_size - (size_t)atom_start;
+}
+
+static bool v2_child_order_valid(uint32_t k, uint32_t first, uint32_t node, uint32_t j, uint32_t prev)
+  _ensures(return == (k >= first && k < node && (j == 0u || k > prev)))
+{
+  return k >= first && k < node && (j == 0u || k > prev);
+}
+
+static bool v2_decl_in_file_valid(uint32_t decl_file, uint32_t file_count, uint32_t decl_node,
+                                  uint32_t file_first, uint32_t file_node_count, uint32_t spaces)
+  _ensures(return == (decl_file < file_count && decl_node >= file_first &&
+                      decl_node - file_first < file_node_count &&
+                      spaces >= 1u && spaces <= 7u))
+{
+  return decl_file < file_count && decl_node >= file_first &&
+         decl_node - file_first < file_node_count &&
+         spaces >= 1u && spaces <= 7u;
+}
+
+static uint32_t v2_bucket_index(uint32_t hash, uint32_t bucket_count)
+  _requires(bucket_count > 0u)
+  _ensures(return < bucket_count && return == hash % bucket_count)
+{
+  return hash % bucket_count;
+}
+
 static bool valid_string(const V2Snapshot *s, uint32_t i) {
-  return i < s->header->section[STRINGS].count && (!i || !s->strings[i - 1]);
+  return v2_valid_string_offset(s->strings, s->header->section[STRINGS].count, i);
 }
 
 static bool contains(const uint64_t mask[2], uint32_t id) {
@@ -69,8 +119,8 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
   uint32_t node = 0, edge = 0;
   for (uint32_t i = 0; i < COUNT(FILES); i++) {
     V2File f = s.files[i];
-    if (!valid_string(&s, f.name) || !valid_string(&s, f.source) || f.first != node ||
-        !f.count || f.count > COUNT(NODES) - node || !contains(f.mask, i))
+    if (!valid_string(&s, f.name) || !valid_string(&s, f.source) ||
+        !v2_file_range_valid(f.first, f.count, node, COUNT(NODES)) || !contains(f.mask, i))
       return false;
     for (uint32_t j = 0; j < 128; j++)
       if (contains(f.mask, j) &&
@@ -82,14 +132,14 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
     for (; node <= root; node++) {
       V2AstNode n = s.nodes[node];
       V2Atom a = s.atoms[node];
-      if (n.pos > n.end || n.end > size || a.start > size || a.length > size - a.start ||
+      if (!v2_node_span_valid(n.pos, n.end, a.start, a.length, size) ||
           n.kind > KSourceFile || n.first_child != edge || n.child_count > COUNT(CHILDREN) - edge ||
           (node == root ? n.parent != V2_NONE || n.kind != KSourceFile : n.parent <= node || n.parent > root))
         return false;
       uint32_t prev = 0;
       for (uint32_t j = 0; j < n.child_count; j++) {
         uint32_t k = s.children[edge++];
-        if (k < f.first || k >= node || (j && k <= prev) || s.nodes[k].parent != node)
+        if (!v2_child_order_valid(k, f.first, node, j, prev) || s.nodes[k].parent != node)
           return false;
         prev = k;
       }
@@ -103,15 +153,16 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
       if (j >= COUNT(SYMBOLS) || ++symbols > COUNT(SYMBOLS))
         return false;
       V2Symbol sym = s.symbols[j];
-      if (!valid_string(&s, sym.name) || v2_hash_name(s.strings + sym.name) % COUNT(GLOBALS) != i ||
+      if (!valid_string(&s, sym.name) || v2_bucket_index(v2_hash_name(s.strings + sym.name), COUNT(GLOBALS)) != i ||
           sym.first_decl == V2_NONE || (sym.next != V2_NONE && sym.next >= j))
         return false;
       for (uint32_t k = sym.first_decl; k != V2_NONE; k = s.decls[k].next) {
         if (k >= COUNT(DECLARATIONS) || ++decls > COUNT(DECLARATIONS))
           return false;
         V2Declaration d = s.decls[k];
-        if (d.file >= COUNT(FILES) || d.node - s.files[d.file].first >= s.files[d.file].count ||
-            !d.spaces || d.spaces > 7 || (d.next != V2_NONE && d.next >= k))
+        if (d.file >= COUNT(FILES) ||
+            !v2_decl_in_file_valid(d.file, COUNT(FILES), d.node, s.files[d.file].first, s.files[d.file].count, d.spaces) ||
+            (d.next != V2_NONE && d.next >= k))
           return false;
       }
     }
@@ -139,7 +190,7 @@ bool v2_activate(const V2Snapshot *s, const char *name, uint64_t active[2]) {
 }
 
 const V2Symbol *v2_lookup(const V2Snapshot *s, const char *name) {
-  uint32_t bucket = v2_hash_name(name) % s->header->section[GLOBALS].count;
+  uint32_t bucket = v2_bucket_index(v2_hash_name(name), s->header->section[GLOBALS].count);
   for (uint32_t i = s->globals[bucket]; i != V2_NONE; i = s->symbols[i].next)
     if (!strcmp(s->strings + s->symbols[i].name, name))
       return s->symbols + i;

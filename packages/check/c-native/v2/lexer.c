@@ -1,4 +1,5 @@
 #include "ast.h"
+#include "pal.h"
 #include "unicode.h"
 #include <string.h>
 #include <ctype.h>
@@ -160,77 +161,342 @@ static const Spelling punctuation[] = {
     {"#", KHashToken},
     {"=", KEqualsToken},
 };
-uint32_t v2_utf16(const char *s, uint32_t n) {
+static uint32_t v2_utf16_count(_array const char *s, uint32_t n)
+  _requires(s._length >= n && n <= 0x7fffffffu)
+  _ensures(return <= n * 2u && (n == 0u ==> return == 0u))
+{
   uint32_t units = 0;
-  for (uint32_t i = 0; i < n; i++) {
+  uint32_t i = 0;
+  while (i < n)
+    _invariant(_live(i) && _live(units))
+    _invariant(i <= n && units <= i * 2u && s._length >= n)
+    _decreases(n - i)
+  {
     unsigned c = (unsigned char)s[i];
-    if ((c & 192) != 128)
-      units += 1 + (c >= 240);
+    if ((c & 192u) != 128u)
+      units += 1u + (c >= 240u ? 1u : 0u);
+    i++;
   }
   return units;
 }
-static unsigned at(const V2LexerState *l, uint32_t i) { return i < l->size ? (unsigned char)l->s[i] : 0; }
-static unsigned rune(V2LexerState *l, uint32_t i, unsigned *width) {
-  unsigned c = at(l, i);
-  *width = 1;
-  if (c < 128)
+uint32_t v2_utf16(const char *s, uint32_t n) { return v2_utf16_count(s, n); }
+static unsigned v2_byte_at(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size)
+  _ensures((i >= size ==> return == 0u) && return <= 255u)
+{
+  return i < size ? (unsigned)(unsigned char)s[i] : 0u;
+}
+static unsigned at(const V2LexerState *l, uint32_t i) { return v2_byte_at(l->s, l->size, i); }
+static unsigned v2_utf8_decode(_array const char *s, uint32_t size, uint32_t i, _out unsigned *width)
+  _requires(s._length >= size)
+  _ensures(*width >= 1u && *width <= 4u &&
+           (i < size ==> *width <= size - i) &&
+           (i >= size ==> (return == 0u && *width == 1u)) &&
+           return <= 0x10ffffu &&
+           !(return >= 0xd800u && return <= 0xdfffu))
+{
+  unsigned c = v2_byte_at(s, size, i);
+  *width = 1u;
+  if (c < 128u)
     return c;
-  if (c < 194 || c > 244)
-    return 0xfffd;
-  unsigned n = c < 224 ? 2 : c < 240 ? 3 : 4;
-  unsigned value = c & (127 >> n);
-  for (unsigned j = 1; j < n; j++) {
-    unsigned b = at(l, i + j);
-    if ((b & 192) != 128)
-      return 0xfffd;
-    value = value * 64 + (b & 63);
+  if (c < 194u || c > 244u)
+    return 0xfffdu;
+  unsigned n = c < 224u ? 2u : c < 240u ? 3u : 4u;
+  if (size - i < n)
+    return 0xfffdu;
+  unsigned value = c & (127u >> n);
+  unsigned j = 1u;
+  while (j < n)
+    _invariant(_live(j) && _live(value))
+    _invariant(j >= 1u && j <= n && n <= 4u && i < size && n <= size - i && s._length >= size)
+    _decreases(n - j)
+  {
+    unsigned b = v2_byte_at(s, size, i + j);
+    if ((b & 192u) != 128u)
+      return 0xfffdu;
+    value = value * 64u + (b & 63u);
+    j++;
   }
-  if ((n == 3 && value < 2048) || (n == 4 && value < 65536) || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
-    return 0xfffd;
+  if ((n == 3u && value < 2048u) || (n == 4u && value < 65536u) || value > 0x10ffffu || (value >= 0xd800u && value <= 0xdfffu))
+    return 0xfffdu;
   *width = n;
   return value;
 }
-static bool line(unsigned c) { return c == 10 || c == 13 || c == 0x2028 || c == 0x2029; }
-static bool space(unsigned c) {
-  return line(c) || c == 32 || c == 9 || c == 11 || c == 12 || c == 160 || c == 0xfeff || c == 0x1680 ||
-         (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000;
+static unsigned rune(V2LexerState *l, uint32_t i, unsigned *width) {
+  return v2_utf8_decode(l->s, l->size, i, width);
 }
-static bool ident(unsigned c) { return c == '_' || c == '$' || isalnum(c & 255) || c >= 128; }
+static bool line(unsigned c)
+  _ensures(return == (c == 10u || c == 13u || c == 0x2028u || c == 0x2029u))
+{
+  return c == 10u || c == 13u || c == 0x2028u || c == 0x2029u;
+}
+static bool space(unsigned c)
+  _ensures(return == (c == 10u || c == 13u || c == 0x2028u || c == 0x2029u ||
+                      c == 32u || c == 9u || c == 11u || c == 12u || c == 160u ||
+                      c == 0xfeffu || c == 0x1680u || (c >= 0x2000u && c <= 0x200au) ||
+                      c == 0x202fu || c == 0x205fu || c == 0x3000u))
+{
+  return line(c) || c == 32u || c == 9u || c == 11u || c == 12u || c == 160u || c == 0xfeffu || c == 0x1680u ||
+         (c >= 0x2000u && c <= 0x200au) || c == 0x202fu || c == 0x205fu || c == 0x3000u;
+}
+static bool v2_is_digit(unsigned c)
+  _ensures(return == (c >= 48u && c <= 57u))
+{
+  return c >= '0' && c <= '9';
+}
+static bool v2_is_hex_digit(unsigned c)
+  _ensures(return == ((c >= 48u && c <= 57u) || (c >= 65u && c <= 70u) || (c >= 97u && c <= 102u)))
+{
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+}
+static unsigned v2_hex_value(unsigned c)
+  _requires((c >= 48u && c <= 57u) || (c >= 65u && c <= 70u) || (c >= 97u && c <= 102u))
+  _ensures(return < 16u)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10u;
+  return c - 'a' + 10u;
+}
+static bool ident(unsigned c)
+  _ensures(return == (c == 95u || c == 36u ||
+                      (c >= 48u && c <= 57u) ||
+                      (c >= 65u && c <= 90u) ||
+                      (c >= 97u && c <= 122u) ||
+                      c >= 128u))
+{
+  return c == '_' || c == '$' ||
+         (c >= '0' && c <= '9') ||
+         (c >= 'A' && c <= 'Z') ||
+         (c >= 'a' && c <= 'z') ||
+         c >= 128u;
+}
 static bool identifier_char(unsigned code, bool first) {
-  if (code < 128)
-    return code == '$' || code == '_' || isalpha(code) || (!first && isdigit(code));
-  size_t lo = 0, hi = sizeof identifier_bounds / sizeof *identifier_bounds;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if ((identifier_bounds[mid] >> 2) <= code)
-      lo = mid + 1;
-    else
-      hi = mid;
+  return v2_unicode_is_id_char(identifier_bounds, sizeof identifier_bounds / sizeof *identifier_bounds, code, first);
+}
+static uint32_t v2_scan_jsx_text(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size &&
+           (return < size ==> ((unsigned char)s[return] == 60u || (unsigned char)s[return] == 123u)))
+{
+  uint32_t p = i;
+  while (p < size && (unsigned char)s[p] != '<' && (unsigned char)s[p] != '{')
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    p++;
   }
-  return lo && (identifier_bounds[lo - 1] & 3) >= (first ? 2u : 1u);
+  return p;
+}
+static uint32_t v2_scan_line_comment(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size)
+{
+  uint32_t p = i;
+  while (p < size)
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    unsigned w = 1u;
+    unsigned c = v2_utf8_decode(s, size, p, &w);
+    if (line(c))
+      break;
+    p += w;
+  }
+  return p;
+}
+static uint32_t v2_scan_block_comment(_array const char *s, uint32_t size, uint32_t i, _out bool *saw_newline)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size)
+{
+  uint32_t p = i;
+  bool nl = false;
+  while (p < size)
+    _invariant(_live(p) && _live(nl))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    if ((unsigned char)s[p] == '*' && v2_byte_at(s, size, p + 1u) == '/')
+      break;
+    unsigned w = 1u;
+    unsigned c = v2_utf8_decode(s, size, p, &w);
+    if (line(c))
+      nl = true;
+    p += w;
+  }
+  *saw_newline = nl;
+  return p;
+}
+static uint32_t v2_scan_string(_array const char *s, uint32_t size, uint32_t i, unsigned quote, bool tag_mode, _out bool *terminated)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size && (*terminated ==> return > i))
+{
+  uint32_t p = i;
+  while (p < size)
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    unsigned c = (unsigned char)s[p];
+    if (c == quote) {
+      *terminated = true;
+      return p + 1u;
+    }
+    if (!tag_mode) {
+      if (c == 10u || c == 13u)
+        break;
+      if (c == 92u && v2_byte_at(s, size, p + 1u) != 0u) {
+        p++;
+        if ((unsigned char)s[p] == 13u && v2_byte_at(s, size, p + 1u) == 10u)
+          p++;
+      }
+    }
+    p++;
+  }
+  *terminated = false;
+  return p;
+}
+static uint32_t v2_scan_template(_array const char *s, uint32_t size, uint32_t i, _out uint32_t *status)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size && *status <= 2u &&
+           (*status == 0u ==> return == size) &&
+           (*status == 1u ==> return > i) &&
+           (*status == 2u ==> return >= i + 2u))
+{
+  uint32_t p = i;
+  while (p < size)
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    unsigned c = (unsigned char)s[p];
+    if (c == 96u) {
+      *status = 1u;
+      return p + 1u;
+    }
+    if (c == 36u && v2_byte_at(s, size, p + 1u) == 123u) {
+      *status = 2u;
+      return p + 2u;
+    }
+    if (c == 92u && v2_byte_at(s, size, p + 1u) != 0u)
+      p++;
+    p++;
+  }
+  *status = 0u;
+  return p;
+}
+static uint32_t v2_scan_dec_digits(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size)
+{
+  uint32_t p = i;
+  while (p < size && (v2_is_digit((unsigned char)s[p]) || (unsigned char)s[p] == '_'))
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
+  return p;
+}
+static uint32_t v2_scan_hex_digits(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size)
+{
+  uint32_t p = i;
+  while (p < size && (v2_is_hex_digit((unsigned char)s[p]) || (unsigned char)s[p] == '_'))
+    _invariant(_live(p))
+    _invariant(p >= i && p <= size && s._length >= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
+  return p;
+}
+static uint32_t v2_scan_exponent(_array const char *s, uint32_t size, uint32_t i)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size)
+{
+  if (i >= size || ((unsigned char)s[i] != 'e' && (unsigned char)s[i] != 'E'))
+    return i;
+  uint32_t q = i + 1u;
+  if (q < size && ((unsigned char)s[q] == '-' || (unsigned char)s[q] == '+'))
+    return v2_scan_dec_digits(s, size, q + 1u);
+  return v2_scan_dec_digits(s, size, q);
+}
+static uint32_t v2_scan_number(_array const char *s, uint32_t size, uint32_t i, _out bool *is_bigint)
+  _requires(s._length >= size && i <= size)
+  _ensures(return >= i && return <= size && (*is_bigint ==> return > i))
+{
+  if (size - i >= 2u && (unsigned char)s[i] == '0') {
+    unsigned c1 = (unsigned char)s[i + 1u];
+    if (c1 == 'x' || c1 == 'X' || c1 == 'b' || c1 == 'B' || c1 == 'o' || c1 == 'O') {
+      uint32_t hp = v2_scan_hex_digits(s, size, i + 2u);
+      if (hp < size && (unsigned char)s[hp] == 'n') {
+        *is_bigint = true;
+        return hp + 1u;
+      }
+      *is_bigint = false;
+      return hp;
+    }
+  }
+  uint32_t p1 = v2_scan_dec_digits(s, size, i);
+  uint32_t p2 = (p1 < size && (unsigned char)s[p1] == '.') ? v2_scan_dec_digits(s, size, p1 + 1u) : p1;
+  uint32_t p3 = v2_scan_exponent(s, size, p2);
+  if (p3 < size && (unsigned char)s[p3] == 'n') {
+    *is_bigint = true;
+    return p3 + 1u;
+  }
+  *is_bigint = false;
+  return p3;
+}
+static V2AstKind v2_scan_greater(_array const char *s, uint32_t size, uint32_t start, _out uint32_t *out_end)
+  _requires(s._length >= size && start < size)
+  _ensures(*out_end >= start + 1u && *out_end <= size && *out_end - start <= 4u)
+{
+  uint32_t p = start + 1u;
+  if (p < size && (unsigned char)s[p] == '>') {
+    p++;
+    if (p < size && (unsigned char)s[p] == '>') {
+      p++;
+      if (p < size && (unsigned char)s[p] == '=') {
+        *out_end = p + 1u;
+        return KGreaterThanGreaterThanGreaterThanEqualsToken;
+      }
+      *out_end = p;
+      return KGreaterThanGreaterThanGreaterThanToken;
+    }
+    if (p < size && (unsigned char)s[p] == '=') {
+      *out_end = p + 1u;
+      return KGreaterThanGreaterThanEqualsToken;
+    }
+    *out_end = p;
+    return KGreaterThanGreaterThanToken;
+  }
+  if (p < size && (unsigned char)s[p] == '=') {
+    *out_end = p + 1u;
+    return KGreaterThanEqualsToken;
+  }
+  *out_end = p;
+  return KGreaterThanToken;
 }
 #define C at(l, i)
 #define N at(l, i + 1)
 void v2_template(V2LexerState *l) {
-  uint32_t i = l->start + 1;
   bool head = l->s[l->start] == 96;
-  l->kind = head ? KNoSubstitutionTemplateLiteral : KTemplateTail;
-  while (i < l->size) {
-    if (C == 96) {
-      l->end = i + 1;
-      return;
-    }
-    if (C == '$' && N == '{') {
-      l->kind = head ? KTemplateHead : KTemplateMiddle;
-      l->end = i + 2;
-      return;
-    }
-    if (C == '\\' && N)
-      i++;
-    i++;
+  uint32_t status = 0;
+  l->end = v2_scan_template(l->s, l->size, l->start + 1u, &status);
+  if (status == 1u) {
+    l->kind = head ? KNoSubstitutionTemplateLiteral : KTemplateTail;
+  } else if (status == 2u) {
+    l->kind = head ? KTemplateHead : KTemplateMiddle;
+  } else {
+    l->kind = head ? KNoSubstitutionTemplateLiteral : KTemplateTail;
+    l->invalid = true;
   }
-  l->end = i;
-  l->invalid = true;
 }
 void v2_regex(V2LexerState *l) {
   uint32_t i = l->start + 1;
@@ -257,17 +523,9 @@ void v2_regex(V2LexerState *l) {
   l->invalid = true;
 }
 void v2_greater(V2LexerState *l) {
-  uint32_t i = l->start + 1;
-  if (C == '>') {
-    i++;
-    if (C == '>') {
-      i++;
-      l->kind = C == '=' ? KGreaterThanGreaterThanGreaterThanEqualsToken : KGreaterThanGreaterThanGreaterThanToken;
-    } else
-      l->kind = C == '=' ? KGreaterThanGreaterThanEqualsToken : KGreaterThanGreaterThanToken;
-  } else
-    l->kind = C == '=' ? KGreaterThanEqualsToken : KGreaterThanToken;
-  l->end = i + (C == '=');
+  uint32_t end = 0;
+  l->kind = v2_scan_greater(l->s, l->size, l->start, &end);
+  l->end = end;
 }
 void v2_next(V2LexerState *l) {
   uint32_t i = l->pos = l->end;
@@ -276,10 +534,8 @@ void v2_next(V2LexerState *l) {
   unsigned w, c;
   if (mode == V2Text && i < l->size && C != '<' && C != '{') {
     l->start = i;
-    while (i < l->size && C != '<' && C != '{')
-      i++;
     l->kind = KJsxText;
-    l->end = i;
+    l->end = v2_scan_jsx_text(l->s, l->size, i);
     return;
   }
   while (i < l->size) {
@@ -290,19 +546,15 @@ void v2_next(V2LexerState *l) {
       continue;
     }
     if ((C == '/' && N == '/') || (!i && C == '#' && N == '!')) {
-      i += 2;
-      while (i < l->size && !line(rune(l, i, &w)))
-        i += w;
+      i = v2_scan_line_comment(l->s, l->size, i + 2u);
       continue;
     }
     if (C == '/' && N == '*') {
       i += 2;
       l->doc |= C == '*' && N != '/';
-      while (i < l->size && !(C == '*' && N == '/')) {
-        c = rune(l, i, &w);
-        l->newline |= line(c);
-        i += w;
-      }
+      bool saw_nl = false;
+      i = v2_scan_block_comment(l->s, l->size, i, &saw_nl);
+      l->newline |= saw_nl;
       if (i == l->size) {
         l->invalid = true;
         break;
@@ -321,49 +573,14 @@ void v2_next(V2LexerState *l) {
     return;
   } else if (c == '"' || c == 39) {
     l->kind = KStringLiteral;
-    i++;
-    while (i < l->size && C != c) {
-      if (mode != V2Tag) {
-        if (C == 10 || C == 13)
-          break;
-        if (C == '\\' && N) {
-          i++;
-          if (C == 13 && N == 10)
-            i++;
-        }
-      }
-      i++;
-    }
-    if (C == c)
-      i++;
-    else
+    bool terminated = false;
+    i = v2_scan_string(l->s, l->size, i + 1u, c, mode == V2Tag, &terminated);
+    if (!terminated)
       l->invalid = true;
-  } else if (isdigit(c) || (c == '.' && isdigit(N))) {
-    l->kind = KNumericLiteral;
-    if (c == '0' && N && strchr("xXbBoO", N)) {
-      i += 2;
-      while (isxdigit(C) || C == '_')
-        i++;
-    } else {
-      while (isdigit(C) || C == '_')
-        i++;
-      if (C == '.') {
-        i++;
-        while (isdigit(C) || C == '_')
-          i++;
-      }
-      if (C == 'e' || C == 'E') {
-        i++;
-        if (C == '-' || C == '+')
-          i++;
-        while (isdigit(C) || C == '_')
-          i++;
-      }
-    }
-    if (C == 'n') {
-      i++;
-      l->kind = KBigIntLiteral;
-    }
+  } else if (v2_is_digit(c) || (c == '.' && v2_is_digit(N))) {
+    bool is_bigint = false;
+    i = v2_scan_number(l->s, l->size, i, &is_bigint);
+    l->kind = is_bigint ? KBigIntLiteral : KNumericLiteral;
   } else if (ident(c) || c == '#' || c == '\\') {
     l->kind = c == '#' ? KPrivateIdentifier : KIdentifier;
     if (c == '#')
@@ -376,9 +593,9 @@ void v2_next(V2LexerState *l) {
         if (braced)
           i++;
         uint32_t begin = i, code = 0;
-        while (isxdigit(C) && (braced || i - begin < 4)) {
+        while (v2_is_hex_digit(C) && (braced || i - begin < 4)) {
           if (code <= 0x10ffff)
-            code = code * 16 + (isdigit(C) ? C - '0' : (unsigned)tolower(C) - 'a' + 10);
+            code = code * 16 + v2_hex_value(C);
           i++;
         }
         if (!identifier_char(code, begin == first + 2 + braced))
