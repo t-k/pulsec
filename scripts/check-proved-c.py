@@ -502,7 +502,7 @@ def analyze_file_blockers(path, bodies, contracts, proved_names):
                 b.add("CSTR")
             if RE_PTR_GRAPH.search(body):
                 b.add("PTR_GRAPH")
-            if RE_STUB.search(inner) or path.endswith("/fuzz.c") or path == "fuzz.c":
+            if RE_STUB.search(inner) or path.endswith(("/fuzz.c", "/pal.h")) or path in ("fuzz.c", "pal.h"):
                 b.add("STUB")
             # External (non-file, non-PAL-proved) call implies external impure dependency
             ext_calls = callees - file_fns - proved_names
