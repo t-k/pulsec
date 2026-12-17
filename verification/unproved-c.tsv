@@ -1,3 +1,4 @@
 # Handwritten C functions that cannot carry a PAL contract (e.g. N-API FFI, OS/pthread syscalls,
 # dynamic allocator wrappers) with the reason and alternative verification (ASan+UBSan, TMC/CBMC, fuzzing).
 # Format: <repo-relative-path>\t<space-separated function names>\t<reason and alternative check (>=20 chars)>
+packages/lint/native/matcher.c	words match NAPI_MODULE_INIT	Node-API FFI boundary wrappers calling napi_get_typedarray_info/napi_create_arraybuffer/napi_create_function; all computational kernels are PAL-proved and FFI boundary is tested by packages/lint/test/native.test.mjs and simd.test.mjs.

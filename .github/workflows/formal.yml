@@ -102,7 +102,7 @@ jobs:
         uses: actions/cache@v5.0.3
         with:
           path: build/pal-proof
-          key: pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/source-map.h', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/fast-strip.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'scripts/verify-pal.sh') }}
+          key: pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/source-map.h', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/fast-strip.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'native/runtime/tmt_simd_scan.h', 'packages/lint/native/matcher.c', 'packages/check/c-native/*.c', 'packages/check/c-native/*.h', 'packages/check/c-native/v2/*.c', 'packages/check/c-native/v2/*.h', 'scripts/verify-pal.sh') }}
           restore-keys: |
             pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-
       - name: Verify C kernels with PAL (source-map.h, dts.c, dts-verify.h, fast-strip.c)
