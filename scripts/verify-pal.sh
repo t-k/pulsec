@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
       shift
       target_shard=${1:-}
       if [ -z "$target_shard" ]; then
-        echo "--shard requires a shard name (all|lint|runtime-compiler|c-native|c-native-v2)" >&2
+        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|runtime-compiler-2|c-native|c-native-v2)" >&2
         exit 1
       fi
       ;;
@@ -172,6 +172,7 @@ verify_kernel_bg() {
 printf '#include "source-map.h"\n' > "$scratch/source_map_pal.c"
 printf '#include "dts-verify.h"\n' > "$scratch/dts_verify_pal.c"
 printf '#include "bundler-internal.h"\n' > "$scratch/bundler_pal.c"
+printf '#include "bundler-internal.h"\ntypedef struct { bnd_mod_t *mods; uint32_t mod_count; } bnd_graph_t;\n#include "bundler-split-order.h"\n' > "$scratch/bundler_split_order_pal.c"
 printf '#include "tmt_simd_scan.h"\n' > "$scratch/tmt_simd_scan_pal.c"
 printf '#include "cache.h"\n' > "$scratch/c_native_cache_pal.c"
 printf '#include "json.h"\n' > "$scratch/c_native_json_pal.c"
@@ -212,22 +213,31 @@ register_kernel check-core "stmt-check.c" "native/check/stmt-check.c" pulsec_che
 register_kernel check-core "type-ops.c" "native/check/type-ops.c" pulsec_check_type_ops_caps pulsec_check_lookup_prop pulsec_check_call pulsec_check_binary_op pulsec_check_index
 register_kernel check-core "v2-snapshot.c" "native/check/v2-snapshot.c" pulsec_v2_validate_header pulsec_v2_validate_layout pulsec_v2_validate_counts pulsec_v2_mask128_contains pulsec_v2_mask128_subset
 
-# Shard 2: runtime-compiler
-register_kernel runtime-compiler "tmt_simd_scan.h#1" "$scratch/tmt_simd_scan_pal.c" tmt_simd_scan tmt_comment_run tmt_ascii_line_count tmt_ascii_line_run tmt_map_blank_count tmt_map_blank_run tmt_map_word_count tmt_map_word_run
-register_kernel runtime-compiler "tmt_simd_scan.h#2" "$scratch/tmt_simd_scan_pal.c" tmt_ident_run tmt_template_run tmt_hspace_run tmt_space_run tmt_jsx_quote_run tmt_jsx_text_run tmt_erase_type_run tmt_projection_width
-register_kernel runtime-compiler "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws dv_init dv_save dv_restore dv_is_id_start dv_is_id_cont dv_classify_kw dv_is_punc dv_is_kw dv_is_binding_id dv_starts_gt dv_is_binary_op
-register_kernel runtime-compiler "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
-register_kernel runtime-compiler "minifier.c#2" "native/compiler/minifier.c" tmpl_closes_subst tmpl_opens_subst fnv1a_bytes min_hex_val min_encode_utf8 mix_scope_name prev_code_idx next_code_idx is_assign_or_update_punct
-register_kernel runtime-compiler "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before
-register_kernel runtime-compiler "analyzer.c#2" "native/compiler/analyzer.c" an_span_has_line_break an_is_assignment_eq an_skip_ws_and_comments_back an_utf8_encode_cp an_hash_bytes an_eff_max
-register_kernel runtime-compiler "lowering.c#1" "native/compiler/lowering.c" space enum_safe enum_int32 span_at_or_after jsx_blank jsx_newline jsx_space_width
-register_kernel runtime-compiler "lowering.c#2" "native/compiler/lowering.c" pragma_space opens_namespace namespace_record enum_record encloses name_hash legacy_record
-register_kernel runtime-compiler "dts.c" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
-register_kernel runtime-compiler "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator tmt_map_word tmt_map_blank tmt_map_build_ascii_lines tmt_map_seek_ascii
-register_kernel runtime-compiler "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words bnd_ts_next_wq_cap bnd_ts_mark_live_bit bnd_fnv1a
-register_kernel runtime-compiler "fast-strip.c" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex
-register_kernel runtime-compiler "addon.c#1" "native/compiler/addon.c" ordered contains_comment_marker ascii_buffer ascii_prefix ascii_text spells_helper_letter ascii_star_barrel copy_and_check_ascii
-register_kernel runtime-compiler "addon.c#2" "native/compiler/addon.c" tmt_utf8_step utf8_decode4 widen_utf8 valid_utf8
+# Shard 3: runtime-compiler-1 (runtime + addon + compiler helpers/analyzer/lowering)
+register_kernel runtime-compiler-1 "tmt_simd_scan.h#1" "$scratch/tmt_simd_scan_pal.c" tmt_simd_scan tmt_comment_run tmt_ascii_line_count tmt_ascii_line_run tmt_map_blank_count tmt_map_blank_run tmt_map_word_count tmt_map_word_run
+register_kernel runtime-compiler-1 "tmt_simd_scan.h#2" "$scratch/tmt_simd_scan_pal.c" tmt_ident_run tmt_template_run tmt_hspace_run tmt_space_run tmt_jsx_quote_run tmt_jsx_text_run tmt_erase_type_run tmt_projection_width
+register_kernel runtime-compiler-1 "addon.c#1" "native/compiler/addon.c" ordered contains_comment_marker ascii_buffer ascii_prefix ascii_text spells_helper_letter ascii_star_barrel copy_and_check_ascii
+register_kernel runtime-compiler-1 "addon.c#2" "native/compiler/addon.c" tmt_utf8_step utf8_decode4 widen_utf8 valid_utf8
+register_kernel runtime-compiler-1 "fuzz.c" "native/compiler/fuzz.c" tmt_valid_javascript_module tmt_valid_javascript_module_latin1 fuzz_projection_byte_ok
+register_kernel runtime-compiler-1 "dts-batch.c" "native/compiler/dts-batch.c" dts_batch_worker_count dts_batch_lpt_bucket dts_batch_sort_large_bucket build_lpt_order
+register_kernel runtime-compiler-1 "bundler-split-order.h" "$scratch/bundler_split_order_pal.c" bnd_split_is_static_req bnd_split_find_ext_import_stmt bnd_split_imp_next_cap bnd_split_evt_cap bnd_split_chunk_cap
+register_kernel runtime-compiler-1 "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words bnd_ts_next_wq_cap bnd_ts_mark_live_bit bnd_fnv1a bnd_u64_set_probe_has
+register_kernel runtime-compiler-1 "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator tmt_map_word tmt_map_blank tmt_map_build_ascii_lines tmt_map_seek_ascii tmt_map_next_capacity tmt_map_vlq_zigzag tmt_map_mark_next_cap tmt_map_mark_slot
+register_kernel runtime-compiler-1 "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws dv_init dv_save dv_restore dv_is_id_start dv_is_id_cont dv_classify_kw dv_is_punc dv_is_kw dv_is_binding_id dv_starts_gt dv_is_binary_op dv_scan_template_tail_range dv_is_eval_or_arguments
+register_kernel runtime-compiler-1 "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before
+register_kernel runtime-compiler-1 "analyzer.c#2" "native/compiler/analyzer.c" an_span_has_line_break an_is_assignment_eq an_skip_ws_and_comments_back an_utf8_encode_cp an_hash_bytes an_eff_max
+register_kernel runtime-compiler-1 "lowering.c#1" "native/compiler/lowering.c" space enum_safe enum_int32 span_at_or_after jsx_blank jsx_newline jsx_space_width
+register_kernel runtime-compiler-1 "lowering.c#2" "native/compiler/lowering.c" pragma_space opens_namespace namespace_record enum_record encloses name_hash legacy_record
+
+# Shard 4: runtime-compiler-2 (fast-strip + dts + minifier)
+register_kernel runtime-compiler-2 "fast-strip.c#1" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex classify_kw is_id_start is_id_cont fs_valid_utf8
+register_kernel runtime-compiler-2 "fast-strip.c#2" "native/compiler/fast-strip.c" tok_is_kw tok_is_punc save_mark restore_mark is_ts_reserved_type_name tok_starts_gt
+register_kernel runtime-compiler-2 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
+register_kernel runtime-compiler-2 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
+register_kernel runtime-compiler-2 "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
+register_kernel runtime-compiler-2 "minifier.c#2" "native/compiler/minifier.c" tmpl_closes_subst tmpl_opens_subst fnv1a_bytes min_hex_val min_encode_utf8 mix_scope_name prev_code_idx next_code_idx is_assign_or_update_punct
+register_kernel runtime-compiler-2 "minifier.c#3" "native/compiler/minifier.c" is_ascii_ident_start is_ascii_ident_cont is_ident_cont_byte is_digit is_ws_non_nl tok_eq is_regex_preceding_keyword is_restricted_keyword is_js_never_binding is_js_reserved is_control_header_kw
+register_kernel runtime-compiler-2 "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
 
 # Shard 3: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress
@@ -239,17 +249,18 @@ register_kernel c-native "legacy_engine.c#1" "packages/check/c-native/legacy_eng
 register_kernel c-native "legacy_engine.c#2" "packages/check/c-native/legacy_engine.c" template_depth_exhausted is_string_or_number_bound is_string_template_leaf is_template_string_part is_nominal_with_tag readonly_flag_incompatible optional_override_incompatible bounded_depth_exceeded is_dom_event_nominal
 register_kernel c-native "legacy_engine.c#3" "packages/check/c-native/legacy_engine.c" is_readonly_flag is_number_array_kind is_pair_tuple_kind is_typed_array_arg_compatible flow_union_budget_exhausted flow_branch_depth_exhausted is_optional_flag make_member_flags is_record_pair
 register_kernel c-native "legacy_engine.c#4" "packages/check/c-native/legacy_engine.c" is_array_or_tuple_kind source_entry_bucket is_promise_nominal is_iterator_nominal tuple_elements_fit tuple_rest_element_index is_union_or_intersection_kind acyclic_bound_stop positions_skip is_string_literal_type
+register_kernel c-native "legacy_engine.c#5" "packages/check/c-native/legacy_engine.c" mapped_flags
 register_kernel c-native "json.h" "$scratch/c_native_json_pal.c" json_escape_kind json_is_line_sep_bytes json_line_sep_digit
 register_kernel c-native "check.h" "$scratch/c_native_check_pal.c" type_bucket_n
 
-# Shard 4: c-native-v2
-register_kernel c-native-v2 "lexer.c" "packages/check/c-native/v2/lexer.c" v2_utf16_count v2_byte_at v2_utf8_decode line space v2_is_digit v2_is_hex_digit v2_hex_value ident v2_scan_jsx_text v2_scan_line_comment v2_scan_block_comment v2_scan_string v2_scan_template v2_scan_dec_digits v2_scan_hex_digits v2_scan_exponent v2_scan_number v2_scan_greater
-register_kernel c-native-v2 "v2/parser.c" "packages/check/c-native/v2/parser.c" v2_parse_depth_ok v2_parse_mode_can_push v2_parse_mode_can_pop v2_parse_next_capacity v2_parse_atom_len v2_parse_low_flags v2_parse_high_flags v2_parse_is_word_kind v2_parse_is_assign_op v2_parse_is_literal_prop_name v2_parse_is_deprecated_boundary v2_parse_has_deprecated_tag v2_parse_is_modifier_follower_kind
-register_kernel c-native-v2 "v2/relate.c" "packages/check/c-native/v2/relate.c" v2_relate_slot_index v2_relate_app_depth_ok v2_relate_pair_in_bounds v2_relate_normalize_primitive v2_relate_any_result v2_relate_is_trivial_true v2_relate_same_projection_fields v2_relate_overflow_kind v2_relate_is_primitive_boxed_source v2_relate_is_non_record_target v2_relate_finalize_cached
+# Shard 6: c-native-v2
+register_kernel c-native-v2 "lexer.c" "packages/check/c-native/v2/lexer.c" v2_utf16_count v2_byte_at v2_utf8_decode line space v2_is_digit v2_is_hex_digit v2_hex_value ident v2_scan_jsx_text v2_scan_line_comment v2_scan_block_comment v2_scan_string v2_scan_template v2_scan_dec_digits v2_scan_hex_digits v2_scan_exponent v2_scan_number v2_scan_greater v2_scan_regex
+register_kernel c-native-v2 "v2/parser.c" "packages/check/c-native/v2/parser.c" v2_parse_depth_ok v2_parse_mode_can_push v2_parse_mode_can_pop v2_parse_next_capacity v2_parse_atom_len v2_parse_low_flags v2_parse_high_flags v2_parse_is_word_kind v2_parse_is_assign_op v2_parse_is_literal_prop_name v2_parse_is_deprecated_boundary v2_parse_has_deprecated_tag v2_parse_is_modifier_follower_kind word
+register_kernel c-native-v2 "v2/relate.c" "packages/check/c-native/v2/relate.c" v2_relate_slot_index v2_relate_app_depth_ok v2_relate_pair_in_bounds v2_relate_normalize_primitive v2_relate_any_result v2_relate_is_trivial_true v2_relate_same_projection_fields v2_relate_overflow_kind v2_relate_is_primitive_boxed_source v2_relate_is_non_record_target v2_relate_finalize_cached incomplete
 register_kernel c-native-v2 "v2/binder.c" "packages/check/c-native/v2/binder.c" v2_hash_name_len v2_bind_depth_ok v2_bind_is_container_kind v2_bind_is_alias_kind v2_bind_is_export_alias_kind v2_bind_var_flags v2_bind_decl_flags v2_bind_decl_spaces v2_bind_local_export_flags v2_bind_has_utf8_bom
 register_kernel c-native-v2 "v2/gen_lib_snapshot.c" "packages/check/c-native/v2/gen_lib_snapshot.c" v2_gen_argc_valid v2_gen_append_fits v2_gen_next_capacity v2_gen_align8 v2_gen_mask_word v2_gen_mask_bit v2_gen_relocate_parent v2_gen_section_fits
 register_kernel c-native-v2 "v2/v2.c" "packages/check/c-native/v2/v2.c" v2_combine_node_flags v2_scope_bucket v2_is_module_indicator_kind v2_target_full_name_fits v2_compare_u32_order v2_scc_depth_ok v2_scc_min_low v2_is_top_level_parent
-register_kernel c-native-v2 "snapshot.c" "packages/check/c-native/v2/snapshot.c" v2_valid_string_offset v2_file_range_valid v2_node_span_valid v2_child_order_valid v2_decl_in_file_valid v2_bucket_index
+register_kernel c-native-v2 "snapshot.c" "packages/check/c-native/v2/snapshot.c" v2_valid_string_offset v2_file_range_valid v2_node_span_valid v2_child_order_valid v2_decl_in_file_valid v2_bucket_index contains
 register_kernel c-native-v2 "types.c" "packages/check/c-native/v2/types.c" v2_next_type_capacity v2_compare_type_ids union_bucket v2_union_add_count v2_find_type_id v2_instance_slot
 register_kernel c-native-v2 "v2/check.c#jsx" "packages/check/c-native/v2/check.c" v2_jsx_is_factory_ident_char v2_jsx_is_ascii_space v2_jsx_is_intrinsic_tag_name v2_jsx_is_attr_value_kind v2_jsx_is_tag_kind v2_jsx_is_blank_multiline_text
 register_kernel c-native-v2 "v2/diag.c" "packages/check/c-native/v2/diag.c" v2_diag_category_index v2_diag_indent_steps v2_diag_has_nonzero_u32 v2_diag_has_code v2_diag_needs_comma
@@ -260,7 +271,7 @@ for pid in $PIDS; do
 done
 
 if [ "$COUNT" -eq 0 ]; then
-  echo "Unknown --shard '$target_shard' (supported: all|lint|runtime-compiler|c-native|c-native-v2)" >&2
+  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|runtime-compiler-2|c-native|c-native-v2)" >&2
   exit 1
 fi
 

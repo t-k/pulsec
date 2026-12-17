@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [lint, check-core, runtime-compiler, c-native, c-native-v2]
+        shard: [lint, check-core, runtime-compiler-1, runtime-compiler-2, c-native, c-native-v2]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
