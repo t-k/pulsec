@@ -16365,7 +16365,60 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
       V2Type param = c->graph.types[map[k].parameter];
       if (!map[k].argument)
         map[k].argument = param.default_type ? param.default_type : param.base;
-      TypeId constraint = (s->receiver || count == 1) && s->type_count == 1 && s->constraint ? s->constraint : param.base;
+      TypeId constraint = !k && (s->receiver || (count == 1 && s->type_count == 1)) && s->constraint ? s->constraint : param.base;
+      /* Preserve literal inference for a template whose prefix is a key of the receiver. */
+      if (!k && !explicit_count && count && s->count && (count == 1 || count == s->type_count) &&
+          map[0].argument == TYPE_STRING && s->parameters[0] == map[0].parameter &&
+          node(c, child(c, i, 1)).kind == KStringLiteral && c->graph.types[constraint].kind == TYPE_DEFERRED &&
+          c->graph.types[constraint].aliasCount && (c->graph.types[constraint].aliasTypeArguments[0] == TYPE_ANY ||
+          c->graph.types[c->graph.types[constraint].aliasTypeArguments[0]].kind == TYPE_RECORD)) {
+        const char *value = literal_key(c, args[0]);
+        TypeId choices = value ? expand_alias(c, constraint) : TYPE_POISON;
+        bool matched = false;
+        for (unsigned level = 0; level < 3 && !matched && c->graph.types[choices].kind == TYPE_UNION; level++) {
+          V2Type options = c->graph.types[choices];
+          for (uint32_t j = 0; j < options.count && !matched; j++) {
+            V2Type ref = c->graph.types[options.members[j]], alias = c->graph.types[ref.parameter];
+            V2Type pattern = c->graph.types[alias.base];
+            if (ref.aliasCount != 1 || alias.kind != TYPE_ALIAS || !alias.parameter || !pattern.binder ||
+                pattern.binder->kind != KTemplateLiteralType || pattern.aliasCount != 2 ||
+                pattern.aliasTypeArguments[1] != TYPE_STRING || !pattern.literal || strncmp(pattern.literal, "`${", 3))
+              continue;
+            const char *end = strchr(pattern.literal, '}');
+            if (!end || strchr(pattern.literal, '\\'))
+              continue;
+            const char *separator = end + 1;
+            size_t width = strcspn(separator, "$`");
+            if (!width || !eq(separator + width, "${string}`"))
+              continue;
+            V2Type prefix = c->graph.types[pattern.aliasTypeArguments[0]], key = c->graph.types[prefix.parameter];
+            V2Type body = c->graph.types[key.base], record = c->graph.types[ref.aliasTypeArguments[0]];
+            if (prefix.kind != TYPE_DEFERRED || prefix.aliasCount != 1 || prefix.aliasTypeArguments[0] != alias.parameter ||
+                key.kind != TYPE_ALIAS || !key.parameter ||
+                !body.intersection || body.aliasCount != 2 || body.aliasTypeArguments[1] != TYPE_STRING ||
+                !keys_of(c, body.aliasTypeArguments[0], key.parameter))
+              continue;
+            if (record.kind == TYPE_ANY)
+              for (const char *at = value; *at && !matched; at++)
+                matched = !strncmp(at, separator, width);
+            if (record.kind != TYPE_RECORD)
+              continue;
+            for (Property *p = record.properties; p; p = p->next)
+              if (!p->owner && !strncmp(value, p->name, strlen(p->name)) && !strncmp(value + strlen(p->name), separator, width)) {
+                matched = true;
+                break;
+              }
+          }
+          if (!matched)
+            choices = expand_union_members(c, choices, false);
+        }
+        if (matched) {
+          map[0].argument = string_type(c, TYPE_LITERAL, value);
+          if (map[0].argument == TYPE_POISON)
+            return TYPE_POISON;
+          continue;
+        }
+      }
       if (s->type_count == 1 && count == 1 && s->count == 1 && s->parameters[0] == map[0].parameter &&
           node(c, child(c, i, 1)).kind == KStringLiteral && !explicit_count && !s->overload &&
           c->graph.types[constraint].kind == TYPE_DEFERRED && c->graph.types[constraint].aliasCount == 2 &&
@@ -16378,7 +16431,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         }
       }
       /* Rebind dependent bounds with the same receiver arguments as the first constraint. */
-      if (s->type_count == 2 && s->constraint) {
+      if ((s->type_count == 2 || s->type_count == 3) && s->constraint) {
         V2Type first = c->graph.types[c->graph.types[s->type_params[0]].base], applied = c->graph.types[s->constraint];
         V2Type owner = c->graph.types[s->receiver];
         if (first.kind == TYPE_DEFERRED && first.parameter && first.parameter == applied.parameter &&
@@ -16387,8 +16440,11 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             (!s->receiver || (owner.parameter_count >= 2 && !memcmp(first.aliasTypeArguments, owner.parameters, 2 * sizeof(TypeId))))) {
           TypeMapper outer = {first.aliasTypeArguments[0], applied.aliasTypeArguments[0]};
           TypeMapper inner = {first.aliasTypeArguments[1], applied.aliasTypeArguments[1], &outer};
-          constraint = k ? v2_instantiate(&c->graph, param.base, (TypeMapper){map[0].parameter, map[0].argument, &inner}) :
-              s->constraint;
+          TypeMapper prior = {map[0].parameter, map[0].argument, &inner};
+          if (k == 2)
+            constraint = v2_instantiate(&c->graph, param.base, (TypeMapper){map[1].parameter, map[1].argument, &prior});
+          else
+            constraint = k ? v2_instantiate(&c->graph, param.base, prior) : s->constraint;
           if (constraint == TYPE_POISON)
             return TYPE_POISON;
         }

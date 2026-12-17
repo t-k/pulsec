@@ -11959,3 +11959,25 @@ test('v2 checks the explicit result parameter of a generic template tag', t => {
   const bad = source.replace('tag<string>', 'tag<number>')
   assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 binds the receiver constraint of a three-parameter method', t => {
+  const source = `
+    interface Query<T> { join<A extends T, B, C>(a: A, b: B, c: C): A }
+    declare const q: Query<string>
+    const result: string = q.join('table', 1, true)
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('v2 checks aliased table literals against the keys of the receiver', t => {
+  const source = [
+    'type Table<D> = keyof D & string',
+    'type Named<D> = `${Table<D>} as ${string}`',
+    'type Input<D, X> = Table<D> | Named<D> | X',
+    'interface Query<D> { from<T extends Input<D, never>>(table: T): T }',
+    'declare const q: Query<{ users: number }>',
+    "const picked: 'users as u' = q.from('users as u')"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replaceAll('users as u', 'missing as u'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
