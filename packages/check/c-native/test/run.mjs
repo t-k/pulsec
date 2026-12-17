@@ -12081,3 +12081,19 @@ test('v2 checks literal lists against a dependent reference bound', t => {
     assert.equal(bad('check', 2, '--v2', '--json').stats.Unsupported, 1)
   }
 })
+
+test('v2 checks aliased table keys after omitting a receiver property', t => {
+  const source = [
+    'type Table<D> = keyof D & string',
+    'type Named<D> = `${Table<D>} as ${string}`',
+    'type Input<D, X> = Table<D> | Named<D> | X',
+    'interface Query<D> { join<T extends Input<D, never>, A, B>(table: T, a: A, b: B): T }',
+    "type WithPet<D> = D & { pets: string }",
+    "declare const q: Query<WithPet<Omit<{ users: number, hidden: string }, 'hidden'>>>",
+    "const picked: 'users as u' = q.join('users as u', 1, true)"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const bad = project(t, source.replace("picked: 'users as u'", "picked: 'users as x'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  assert.equal(project(t, source.replaceAll('users as u', 'hidden as u'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})

@@ -16544,7 +16544,8 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           map[0].argument == TYPE_STRING && s->parameters[0] == map[0].parameter &&
           node(c, child(c, i, 1)).kind == KStringLiteral && c->graph.types[constraint].kind == TYPE_DEFERRED &&
           c->graph.types[constraint].aliasCount && (c->graph.types[constraint].aliasTypeArguments[0] == TYPE_ANY ||
-          c->graph.types[c->graph.types[constraint].aliasTypeArguments[0]].kind == TYPE_RECORD)) {
+          c->graph.types[c->graph.types[constraint].aliasTypeArguments[0]].kind == TYPE_RECORD ||
+          (s->type_count == 3 && c->graph.types[c->graph.types[constraint].aliasTypeArguments[0]].kind == TYPE_DEFERRED))) {
         const char *value = literal_key(c, args[0]);
         TypeId choices = value ? expand_alias(c, constraint) : TYPE_POISON;
         bool scalar = (s->type_count == 1 && count == 1 && s->required == 1) || dependent;
@@ -16588,6 +16589,22 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                 !body.intersection || body.aliasCount != 2 || body.aliasTypeArguments[1] != TYPE_STRING ||
                 !keys_of(c, body.aliasTypeArguments[0], key.parameter))
               continue;
+            /* キーの検査に限り、D & { ... }形式の別名を具体化する。 */
+            if (record.kind == TYPE_DEFERRED && record.aliasCount == 1 && s->type_count == 3) {
+              V2Type decl = c->graph.types[record.parameter], shape = c->graph.types[decl.base];
+              if (decl.kind == TYPE_ALIAS && decl.parameter && shape.intersection && shape.aliasCount == 2 &&
+                  shape.aliasTypeArguments[0] == decl.parameter && c->graph.types[shape.aliasTypeArguments[1]].kind == TYPE_RECORD &&
+                  c->graph.types[record.aliasTypeArguments[0]].kind == TYPE_RECORD) {
+                TypeMapper binding = {decl.parameter, record.aliasTypeArguments[0]};
+                TypeId instance = v2_instantiate(&c->graph, decl.base, binding);
+                if (instance == TYPE_POISON)
+                  return TYPE_POISON;
+                instance = concrete_record(c, instance, 0);
+                if (instance == TYPE_POISON)
+                  return TYPE_POISON;
+                record = c->graph.types[instance];
+              }
+            }
             if (record.kind == TYPE_ANY)
               for (const char *at = value; *at && !matched; at++)
                 matched = !strncmp(at, separator, width);
