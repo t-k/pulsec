@@ -83,7 +83,10 @@ static bool valid_string(const V2Snapshot *s, uint32_t i) {
   return v2_valid_string_offset(s->strings, s->header->section[STRINGS].count, i);
 }
 
-static bool contains(const uint64_t mask[2], uint32_t id) {
+static bool contains(_array const uint64_t *mask, uint32_t id)
+  _requires(mask._length >= 2u)
+  _ensures(id >= 128u ==> !return)
+{
   return pulsec_v2_mask128_contains(mask[0], mask[1], id);
 }
 

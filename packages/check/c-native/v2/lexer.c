@@ -483,6 +483,52 @@ static V2AstKind v2_scan_greater(_array const char *s, uint32_t size, uint32_t s
   *out_end = p;
   return KGreaterThanToken;
 }
+static uint32_t v2_scan_regex(_array const char *s, uint32_t size, uint32_t start, _out bool *terminated)
+  _requires(s._length >= size && start <= size)
+  _ensures(return >= start && return <= size && (*terminated ==> return > start))
+{
+  uint32_t i = start;
+  bool set = false;
+  while (i < size)
+    _invariant(_live(i) && _live(set))
+    _invariant(i >= start && i <= size && s._length >= size)
+    _decreases(size - i)
+  {
+    unsigned w = 1u;
+    unsigned c_rune = v2_utf8_decode(s, size, i, &w);
+    if (line(c_rune))
+      break;
+    unsigned c = (unsigned char)s[i];
+    if (c == '/' && !set) {
+      i++;
+      while (i < size)
+        _invariant(_live(i))
+        _invariant(i > start && i <= size && s._length >= size)
+        _decreases(size - i)
+      {
+        unsigned fc = (unsigned char)s[i];
+        if (!ident(fc))
+          break;
+        unsigned fw = 1u;
+        unsigned fr = v2_utf8_decode(s, size, i, &fw);
+        if (space(fr))
+          break;
+        i += fw;
+      }
+      *terminated = true;
+      return i;
+    }
+    if (c == '[')
+      set = true;
+    if (c == ']')
+      set = false;
+    if (c == '\\' && v2_byte_at(s, size, i + 1u) != 0u)
+      i++;
+    i++;
+  }
+  *terminated = false;
+  return i;
+}
 #define C at(l, i)
 #define N at(l, i + 1)
 void v2_template(V2LexerState *l) {
@@ -499,28 +545,11 @@ void v2_template(V2LexerState *l) {
   }
 }
 void v2_regex(V2LexerState *l) {
-  uint32_t i = l->start + 1;
-  bool set = false;
-  unsigned w;
   l->kind = KRegularExpressionLiteral;
-  while (i < l->size && !line(rune(l, i, &w))) {
-    if (C == '/' && !set) {
-      i++;
-      while (i < l->size && ident(C) && !space(rune(l, i, &w)))
-        i += w;
-      l->end = i;
-      return;
-    }
-    if (C == '[')
-      set = true;
-    if (C == ']')
-      set = false;
-    if (C == '\\' && N)
-      i++;
-    i++;
-  }
-  l->end = i;
-  l->invalid = true;
+  bool terminated = false;
+  l->end = v2_scan_regex(l->s, l->size, l->start + 1u, &terminated);
+  if (!terminated)
+    l->invalid = true;
 }
 void v2_greater(V2LexerState *l) {
   uint32_t end = 0;
