@@ -12138,3 +12138,28 @@ test('v2 checks join columns against their own table aliases', t => {
   for (const text of [source.replace('p.pid', 'x.pid'), source.replace('users.uid', 'users.pid')])
     assert.deepEqual(project(t, text)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
 })
+
+test('v2 checks both sides of references in a constrained join callback', t => {
+  const source = [
+    'type Drain<T> = T',
+    'type Alias<D,E> = E extends string ? E extends `${string} as ${infer A}` ? A : E extends keyof D ? E : never : never',
+    'type Row<D,E,A> = E extends `${infer T} as ${infer X}` ? X extends A ? T extends keyof D ? D[T] : never : never : never',
+    'type From<D,E> = Drain<{[C in keyof D | Alias<D,E>]: C extends Alias<D,E> ? Row<D,E,C> : C extends keyof D ? D[C] : never}>',
+    'type Tables<D,B extends keyof D,E> = Drain<B | Alias<D,E>>',
+    'type Col<D,B extends keyof D> = {[T in B]: keyof D[T]}[B] & string',
+    'type Qualified<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D,E> = Drain<Col<From<D,E>,Tables<D,B,E>> | Qualified<From<D,E>,Tables<D,B,E>>>',
+    "type Table<D> = keyof D & string",
+    "type Named<D> = `${Table<D>} as ${string}`",
+    "type Input<D,B> = Table<D> | Named<D> | B",
+    'type Column<D,B extends keyof D> = Col<D,B> | Qualified<D,B>',
+    'declare class Join<D,B extends keyof D> { onRef<L extends Column<D,B>, R extends Column<D,B>>(l:L, op:string, r:R): Join<D,B>; on<L extends Column<D,B>>(l:L, op:string, value:string): Join<D,B>; on(x:boolean): Join<D,B> }',
+    'type Callback<D,B extends keyof D,E> = (j:Join<From<D,E>,Tables<D,B,E>>) => Join<any,any>',
+    'interface Query<D,B extends keyof D> { start():Query<D,B>; leftJoin<E extends Input<D,B>, L extends Ref<D,B,E>, R extends Ref<D,B,E>>(table:E,l:L,r:R): Query<D,B>; leftJoin<E extends Input<D,B>, const F extends Callback<D,B,E>>(table:E,fn:F): Query<D,B> }',
+    'declare const q: Query<{users:{uid:number}, pets:{pid:number,name:string}}, "users">',
+    "const joined = q.start().leftJoin('pets as p', j => j.onRef('p.pid', '=', 'users.uid').on('p.name', '=', 'spot'))"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const key of ['p.pid', 'users.uid', 'p.name'])
+    assert.deepEqual(project(t, source.replace(key, 'p.uid'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
