@@ -1,4 +1,5 @@
 #include "lowering.h"
+#include "pal.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -119,7 +120,9 @@ static bool trivia(lowering *lower) {
   return true;
 }
 
-static bool space(uint8_t byte) { return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'; }
+static bool space(uint8_t byte)
+  _ensures(return <==> (byte == 32 || byte == 9 || byte == 10 || byte == 13))
+{ return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'; }
 
 static void tag_space(lowering *lower) {
   while (space(peek(lower))) lower->at++;
@@ -306,12 +309,16 @@ typedef struct {
 
 enum { enum_safe_limit_shift = 53, enum_depth = 48 };
 
-static bool enum_safe(int64_t value) {
+static bool enum_safe(int64_t value)
+  _ensures(return <==> (value >= -9007199254740991LL && value <= 9007199254740991LL))
+{
   const int64_t limit = (INT64_C(1) << enum_safe_limit_shift) - 1;
   return value >= -limit && value <= limit;
 }
 
-static int32_t enum_int32(int64_t value) { return (int32_t)(uint32_t)(uint64_t)value; }
+static int32_t enum_int32(int64_t value)
+  _ensures((value >= -2147483648LL && value <= 2147483647LL) ==> (int64_t)return == value)
+{ return (int32_t)(uint32_t)(uint64_t)value; }
 
 static bool enum_literal(lowering *lower, int64_t *value, bool *decimal) {
   const uint8_t *source = lower->input.source;
@@ -847,9 +854,17 @@ static bool js_atom(lowering *lower) {
 static bool jsx_element(lowering *lower, uint32_t depth);
 
 #ifndef TMT_DIRECT
-static size_t span_at_or_after(const TmtGrammar_span *spans, size_t count, uint32_t first) {
+static size_t span_at_or_after(_array const TmtGrammar_span *spans, size_t count, uint32_t first)
+  _requires(spans._length >= count)
+  _ensures(return <= count)
+  _ensures(count == 0 ==> return == 0)
+{
   size_t lo = 0, hi = count;
-  while (lo < hi) {
+  while (lo < hi)
+    _invariant(_live(lo) && _live(hi))
+    _invariant(lo <= hi && hi <= count)
+    _decreases(hi - lo)
+  {
     const size_t middle = lo + (hi - lo) / 2;
     if (spans[middle].first < first) lo = middle + 1;
     else hi = middle;
@@ -942,7 +957,9 @@ static bool jsx_property_value(lowering *lower, uint32_t depth, uint32_t name_en
   return consume(lower, '{') && jsx_value(lower, depth) && !lower->output.failed;
 }
 
-static bool jsx_blank(char byte) { return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n'; }
+static bool jsx_blank(char byte)
+  _ensures(return <==> (byte == 32 || byte == 9 || byte == 13 || byte == 10))
+{ return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n'; }
 
 /*
  * A spread of an object literal, {...{ a: 1 }}. TypeScript writes the members of the literal among the other
@@ -1083,9 +1100,14 @@ static void put_jsx_key(lowering *lower, const jsx_props *props) {
   }
 }
 
-static bool jsx_newline(uint8_t byte) { return byte == '\r' || byte == '\n'; }
+static bool jsx_newline(uint8_t byte)
+  _ensures(return <==> (byte == 13 || byte == 10))
+{ return byte == '\r' || byte == '\n'; }
 
-static uint32_t jsx_space_width(const uint8_t *bytes, uint32_t remaining) {
+static uint32_t jsx_space_width(_array const uint8_t *bytes, uint32_t remaining)
+  _requires(bytes._length >= remaining && remaining >= 1U)
+  _ensures(return <= 3U && return <= remaining)
+{
   if (*bytes == ' ' || *bytes == '\t' || *bytes == '\v' || *bytes == '\f') return 1;
   if (remaining >= 2 && bytes[0] == 0xc2 && (bytes[1] == 0x85 || bytes[1] == 0xa0)) return 2;
   if (remaining < 3) return 0;
@@ -1399,7 +1421,9 @@ static bool pragma_text(const uint8_t *text, uint32_t available, const char *wor
  * accepts the plain case only and reports every other @jsx text as unsupported, so that the
  * TypeScript emitter decides it.
  */
-static bool pragma_space(uint8_t byte) {
+static bool pragma_space(uint8_t byte)
+  _ensures(return <==> (byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12))
+{
   return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\v' || byte == '\f';
 }
 
@@ -2210,13 +2234,21 @@ static bool assertion_exposes_statement(TmtPulseMemory_tape input, TmtGrammar_sp
 
 /* An enum at module level or inside a block. */
 /* A record whose text is replaced: an enum at module level or inside a block, or the head of an export assignment. */
-static bool opens_namespace(uint32_t kind) { return kind == namespace_head || kind == namespace_head_merged; }
+static bool opens_namespace(uint32_t kind)
+  _ensures(return <==> (kind == namespace_head || kind == namespace_head_merged))
+{ return kind == namespace_head || kind == namespace_head_merged; }
 
-static bool namespace_record(uint32_t kind) {
+static bool namespace_record(uint32_t kind)
+  _ensures(return <==> ((kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged))
+{
   return (kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged;
 }
 
-static bool enum_record(uint32_t kind) {
+static bool enum_record(uint32_t kind)
+  _ensures(return <==> (kind == runtime_enum || kind == local_enum || kind == export_assignment ||
+                        (kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged ||
+                        kind == import_require || kind == import_alias))
+{
   return kind == runtime_enum || kind == local_enum || kind == export_assignment || namespace_record(kind) ||
     kind == import_require || kind == import_alias;
 }
@@ -2351,7 +2383,9 @@ typedef struct {
   bool field, separate;
 } parameter_insertion;
 
-static bool encloses(TmtGrammar_span outer, TmtGrammar_span inner) {
+static bool encloses(TmtGrammar_span outer, TmtGrammar_span inner)
+  _ensures(return <==> (outer.first <= inner.first && inner.last <= outer.last))
+{
   return outer.first <= inner.first && inner.last <= outer.last;
 }
 
@@ -2442,7 +2476,6 @@ static bool emit_recorded_enum(lowering *lower, TmtGrammar_span span, uint32_t k
 typedef struct namespace_scope namespace_scope;
 static bool emit_namespace_record(lowering *lower, uint32_t records, uint32_t index, namespace_scope *scope);
 static void namespace_bytes(lowering *lower, namespace_scope *scope, uint32_t first, uint32_t last);
-static bool namespace_record(uint32_t kind);
 static bool inside_namespace(const namespace_scope *scope);
 static namespace_scope *new_namespace_scope(uint8_t *original, bool module);
 static bool close_namespace_scope(namespace_scope *scope);
@@ -2752,9 +2785,18 @@ static uint32_t reference_count(const namespace_scope *scope, TmtPulseMemory_tap
 static bool walk_siblings(namespace_scope *scope, TmtPulseMemory_tape input, uint32_t self, TmtGrammar_span name,
   uint32_t body_first, uint32_t body_last, TmtGrammar_span wanted);
 
-static uint32_t name_hash(const uint8_t *bytes, uint32_t width) {
+static uint32_t name_hash(_array const uint8_t *bytes, uint32_t width)
+  _requires(bytes._length >= width)
+  _ensures(width == 0U ==> return == 2166136261U)
+{
   uint32_t hash = UINT32_C(2166136261);
-  for (uint32_t index = 0; index < width; index++) hash = (hash ^ bytes[index]) * UINT32_C(16777619);
+  for (uint32_t index = 0; index < width; index++)
+    _invariant(_live(index) && _live(hash))
+    _invariant(index <= width && (index == 0U ==> hash == 2166136261U))
+    _decreases(width - index)
+  {
+    hash = (hash ^ bytes[index]) * UINT32_C(16777619);
+  }
   return hash;
 }
 
@@ -3496,7 +3538,11 @@ enum_only:
  */
 /* Kind 21 is a class member that is erased whole; a class rewritten as an expression must lose it in the source. */
 /* Kind 36, the `export` of a declaration in a namespace body, tells the lowering that a namespace takes the class. */
-static bool legacy_record(uint32_t kind) {
+static bool legacy_record(uint32_t kind)
+  _ensures(return <==> ((kind >= 50 && kind <= 56) || kind == 60 || kind == 64 || kind == 65 || kind == 21 || kind == namespace_declaration ||
+                        kind == type_arguments || kind == class_implements || kind == 59 || kind == type_annotation || kind == type_assertion ||
+                        kind == erased_local_type || kind == arrow_result || kind == terminated_class_field || kind == prefix_assertion))
+{
   /*
    * The spans that are types and are erased (annotations, assertions, type arguments and parameters, implements
    * clauses, local type declarations): the lowering looks for a class's name in what is left.

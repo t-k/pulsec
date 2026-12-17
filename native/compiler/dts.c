@@ -1,4 +1,5 @@
 #include "dts.h"
+#include "pal.h"
 #if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__)))
 #define TMT_DTS_USE_SIMD 1
 #endif
@@ -144,9 +145,16 @@ typedef struct {
   uint32_t stack_hashes[32];
 } dts_set_t;
 
-static uint32_t fnv1a(const uint8_t *s, uint32_t len) {
+static uint32_t fnv1a(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures(return != 0U)
+{
   uint32_t h = 2166136261U;
-  for (uint32_t i = 0; i < len; i++) {
+  for (uint32_t i = 0; i < len; i++)
+    _invariant(_live(i) && _live(h))
+    _invariant(i <= len)
+    _decreases(len - i)
+  {
     h ^= s[i];
     h *= 16777619U;
   }
@@ -488,18 +496,39 @@ static inline bool dts_is_primitive_type_kw(const uint8_t *s, uint32_t len) {
 }
 
 /* Matches `[spaces] (0 | [1-9][0-9]*) [spaces] ';'` without allocating or invoking the full expr verifier. */
-static inline bool dts_is_plain_int_semi(const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out) {
-  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+static inline bool dts_is_plain_int_semi(_array const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out)
+  _requires(src._length >= size && p <= size && size <= 0x7fffffffU)
+  _ensures(return ==> (*after_semi_out > p && *after_semi_out <= size && src[*after_semi_out - 1U] == 59))
+{
+  while (p < size && (src[p] == ' ' || src[p] == '\t'))
+    _invariant(_live(p))
+    _invariant(p >= _old(p) && p <= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
   if (p >= size) return false;
   if (src[p] == '0') {
     p++;
   } else if (src[p] >= '1' && src[p] <= '9') {
     p++;
-    while (p < size && src[p] >= '0' && src[p] <= '9') p++;
+    while (p < size && src[p] >= '0' && src[p] <= '9')
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
   } else {
     return false;
   }
-  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+  while (p < size && (src[p] == ' ' || src[p] == '\t'))
+    _invariant(_live(p))
+    _invariant(p > _old(p) && p <= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
   if (p >= size || src[p] != ';') return false;
   *after_semi_out = p + 1U;
   return true;
@@ -513,7 +542,9 @@ static inline bool is_id_part(uint8_t c) {
   return (tmt_id_lut[c] & 2U) != 0;
 }
 
-static inline bool is_ws(uint8_t c) {
+static inline bool is_ws(uint8_t c)
+  _ensures(return <==> (c == 32 || c == 9 || c == 10 || c == 13))
+{
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
@@ -695,7 +726,11 @@ static inline bool dts_scan_and_validate_flat_interface_body(const uint8_t *src,
   }
 }
 
-static inline uint32_t skip_ws(const uint8_t *src, uint32_t size, uint32_t pos) {
+static inline uint32_t skip_ws(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos <= size && size <= 0x7fffffffU)
+  _ensures(return >= pos && return <= size)
+  _ensures(return < size ==> !(src[return] == 32 || src[return] == 9 || src[return] == 10 || src[return] == 13))
+{
   /* 90%+ of whitespace runs are 0..2 spaces; scalar fast path avoids NEON load penalty. */
   if (pos >= size || !is_ws(src[pos])) return pos;
   pos++;
@@ -711,7 +746,13 @@ static inline uint32_t skip_ws(const uint8_t *src, uint32_t size, uint32_t pos) 
     if (run < 16U) break;
   }
 #endif
-  while (pos < size && is_ws(src[pos])) pos++;
+  while (pos < size && is_ws(src[pos]))
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= size)
+    _decreases(size - pos)
+  {
+    pos++;
+  }
   return pos;
 }
 
@@ -741,10 +782,19 @@ static inline bool skip_block_comment(const uint8_t *src, uint32_t size, uint32_
 
 /* Returns true only for TypeScript triple-slash directives (`/// <reference ... />`, `/// <amd-...>`).
  * Decorative comment banners like `/////////` are ordinary line comments. */
-static inline bool is_triple_slash_directive(const uint8_t *src, uint32_t size, uint32_t pos) {
+static inline bool is_triple_slash_directive(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos <= size && size <= 0x7fffffffU)
+  _ensures(return ==> (pos + 3U < size && src[pos + 2U] == 47))
+{
   if (pos + 3U >= size || src[pos + 2U] != '/') return false;
   uint32_t p = pos + 3U;
-  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+  while (p < size && (src[p] == ' ' || src[p] == '\t'))
+    _invariant(_live(p))
+    _invariant(p >= pos + 3U && p <= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
   return p < size && src[p] == '<';
 }
 
@@ -781,9 +831,16 @@ static inline bool match_kw(const uint8_t *src, uint32_t size, uint32_t pos, con
 }
 
 /* Skips a single- or double-quoted string literal. Returns -1 on error/unterminated/unescaped newline. */
-static int64_t skip_string(const uint8_t *src, uint32_t size, uint32_t pos) {
+static int64_t skip_string(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos < size && size <= 0x7fffffffU)
+  _ensures(return == -1 || (return > (int64_t)pos && return <= (int64_t)size))
+{
   const uint8_t q = src[pos++];
-  while (pos < size) {
+  while (pos < size)
+    _invariant(_live(pos))
+    _invariant(pos > _old(pos) && pos <= size)
+    _decreases(size - pos)
+  {
 #ifdef TMT_DTS_USE_SIMD
     if (size - pos >= 16U) {
       const unsigned run = tmt_simd_scan(src + pos, q, '\\');
@@ -877,10 +934,17 @@ static bool slash_allows_regex(const uint8_t *src, uint32_t slash_pos) {
          prev == '|' || prev == '^' || prev == '<' || prev == '>' || prev == '=';
 }
 
-static int64_t skip_regex_literal(const uint8_t *src, uint32_t size, uint32_t pos) {
+static int64_t skip_regex_literal(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos < size && size <= 0x7fffffffU)
+  _ensures(return == -1 || (return > (int64_t)pos && return <= (int64_t)size))
+{
   uint32_t i = pos + 1U;
   bool in_class = false;
-  while (i < size) {
+  while (i < size)
+    _invariant(_live(i) && _live(in_class))
+    _invariant(i > pos && i <= size)
+    _decreases(size - i)
+  {
     const uint8_t c = src[i];
     if (c == '\n' || c == '\r') return -1;
     if (c == '\\') {
@@ -892,7 +956,13 @@ static int64_t skip_regex_literal(const uint8_t *src, uint32_t size, uint32_t po
     if (c == ']') { in_class = false; i++; continue; }
     if (c == '/' && !in_class) {
       i++;
-      while (i < size && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z'))) i++;
+      while (i < size && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')))
+        _invariant(_live(i))
+        _invariant(i > pos && i <= size)
+        _decreases(size - i)
+      {
+        i++;
+      }
       return (int64_t)i;
     }
     i++;
@@ -1032,9 +1102,16 @@ static int64_t skip_balanced_code(const uint8_t *src, uint32_t size, uint32_t po
 }
 
 /* Skips a template literal without `${...}` interpolations. Declines on `${`. */
-static int64_t skip_simple_template(const uint8_t *src, uint32_t size, uint32_t pos) {
+static int64_t skip_simple_template(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos < size && size <= 0x7fffffffU)
+  _ensures(return == -1 || (return > (int64_t)pos && return <= (int64_t)size))
+{
   pos++; /* skip opening '`' */
-  while (pos < size) {
+  while (pos < size)
+    _invariant(_live(pos))
+    _invariant(pos > _old(pos) && pos <= size)
+    _decreases(size - pos)
+  {
 #ifdef TMT_DTS_USE_SIMD
     if (size - pos >= 16U) {
       const unsigned run = tmt_template_run(src + pos);
@@ -1056,9 +1133,24 @@ static int64_t skip_simple_template(const uint8_t *src, uint32_t size, uint32_t 
   return -1;
 }
 
-static dts_span_t trim_span(const uint8_t *src, uint32_t start, uint32_t end) {
-  while (start < end && is_ws(src[start])) start++;
-  while (end > start && is_ws(src[end - 1U])) end--;
+static dts_span_t trim_span(_array const uint8_t *src, uint32_t start, uint32_t end)
+  _requires(src._length >= end && start <= end)
+  _ensures(return.start >= start && return.start + return.len <= end)
+{
+  while (start < end && is_ws(src[start]))
+    _invariant(_live(start))
+    _invariant(start >= _old(start) && start <= end)
+    _decreases(end - start)
+  {
+    start++;
+  }
+  while (end > start && is_ws(src[end - 1U]))
+    _invariant(_live(end))
+    _invariant(end >= start && end <= _old(end))
+    _decreases(end - start)
+  {
+    end--;
+  }
   dts_span_t s = { start, end - start };
   return s;
 }

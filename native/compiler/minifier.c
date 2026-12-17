@@ -107,7 +107,9 @@ static inline bool is_ascii_ident_cont(uint8_t c)  { return (MIN_LUT[c] & 2U) !=
 static inline bool is_ident_cont_byte(uint8_t c)   { return (MIN_LUT[c] & 2U) != 0 || c >= 0x80U; }
 static inline bool is_digit(uint8_t c)             { return (MIN_LUT[c] & 8U) != 0; }
 static inline bool is_ws_non_nl(uint8_t c)         { return (MIN_LUT[c] & 4U) != 0; }
-static inline bool is_nl(uint8_t c)                { return c == '\n' || c == '\r'; }
+static inline bool is_nl(uint8_t c)
+  _ensures(return <==> (c == 10 || c == 13))
+{ return c == '\n' || c == '\r'; }
 
 /* Fast inline buffer append/push when capacity is already reserved (common hot path). */
 static inline bool min_buf_push_fast(tmt_min_buf_t *b, uint8_t ch) {
@@ -127,12 +129,19 @@ static inline bool min_buf_append_fast(tmt_min_buf_t *b, const uint8_t *src, siz
   return tmt_min_buf_append(b, src, n);
 }
 
-static inline bool is_utf8_ls_ps(const uint8_t *src, uint32_t len, uint32_t pos) {
+static inline bool is_utf8_ls_ps(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return <==> (pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
+                        (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)))
+{
   return pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
          (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U);
 }
 
-static inline bool is_utf8_bom(const uint8_t *src, uint32_t len, uint32_t pos) {
+static inline bool is_utf8_bom(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return <==> (pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU))
+{
   return pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU;
 }
 
@@ -216,7 +225,10 @@ scalar_tail:
 }
 
 /* Fast SIMD scan for string literal body (stops at quote, backslash, or newline). */
-static inline uint32_t scan_string_end(const uint8_t *src, uint32_t len, uint32_t pos, uint8_t quote) {
+static inline uint32_t scan_string_end(_array const uint8_t *src, uint32_t len, uint32_t pos, uint8_t quote)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
 #if defined(MIN_USE_NEON)
   uint8x16_t vq = vdupq_n_u8(quote);
   uint8x16_t vbs = vdupq_n_u8('\\');
@@ -242,7 +254,11 @@ static inline uint32_t scan_string_end(const uint8_t *src, uint32_t len, uint32_
     pos += 16U;
   }
 #endif
-  while (pos < len) {
+  while (pos < len)
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
     uint8_t c = src[pos];
     if (c == quote) return pos + 1U;
     if (c == '\\') {
@@ -260,7 +276,13 @@ static inline uint32_t scan_string_end(const uint8_t *src, uint32_t len, uint32_
 }
 
 /* Scan `//` line comment ending at `\n`, `\r`, U+2028 (LS), or U+2029 (PS). */
-static inline uint32_t scan_line_comment_end(const uint8_t *src, uint32_t len, uint32_t pos) {
+static inline uint32_t scan_line_comment_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+  _ensures(return < len ==> (src[return] == 10 || src[return] == 13 ||
+                             (return + 2U < len && src[return] == 0xE2U && src[return + 1U] == 0x80U &&
+                              (src[return + 2U] == 0xA8U || src[return + 2U] == 0xA9U))))
+{
 #if defined(MIN_USE_NEON)
   uint8x16_t vnl = vdupq_n_u8('\n');
   uint8x16_t vcr = vdupq_n_u8('\r');
@@ -283,7 +305,11 @@ static inline uint32_t scan_line_comment_end(const uint8_t *src, uint32_t len, u
     pos += 16U;
   }
 #endif
-  while (pos < len) {
+  while (pos < len)
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
     uint8_t c = src[pos];
     if (c == '\n' || c == '\r' || is_utf8_ls_ps(src, len, pos)) return pos;
     pos++;
@@ -421,7 +447,9 @@ static inline bool tok_eq(const uint8_t *src, const min_tok_t *t, const char *s,
          (slen <= 1U || memcmp(src + t->start + 1U, s + 1U, slen - 1U) == 0);
 }
 
-static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t ch) {
+static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t ch)
+  _ensures(return <==> (t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch))
+{
   (void)src;
   return t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch;
 }
@@ -429,7 +457,10 @@ static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t c
 /* `++` / `--` written after its operand. The tokenizer decides this from what precedes the operator on the
  * same line; a `++` that follows a line break, or anything but a value, is a prefix one whose operand is
  * still to come. */
-static inline bool is_postfix_update(const min_tok_t *t) {
+static inline bool is_postfix_update(const min_tok_t *t)
+  _ensures(return <==> (t->kind == MT_PUNCT && t->len == 2U && (t->first_ch == 43 || t->first_ch == 45) &&
+                        (t->flags & MTF_EXPR_VALUE) != 0U))
+{
   return t->kind == MT_PUNCT && t->len == 2U && (t->first_ch == '+' || t->first_ch == '-') &&
          (t->flags & MTF_EXPR_VALUE) != 0U;
 }
@@ -437,11 +468,18 @@ static inline bool is_postfix_update(const min_tok_t *t) {
 /* A template chunk that starts with `}` closes a substitution and one that ends in `${` opens one. The
  * scans below that look for a `,` or the end of an expression at bracket depth 0 count a substitution as
  * a bracket pair, so that `${a, b}` does not end the expression. */
-static inline bool tmpl_closes_subst(const uint8_t *src, const min_tok_t *t) {
+static inline bool tmpl_closes_subst(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return <==> (t->kind == MT_TEMPLATE && t->len > 0U && src[t->start] == 125))
+{
   return t->kind == MT_TEMPLATE && t->len > 0U && src[t->start] == '}';
 }
 
-static inline bool tmpl_opens_subst(const uint8_t *src, const min_tok_t *t) {
+static inline bool tmpl_opens_subst(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return <==> (t->kind == MT_TEMPLATE && t->len >= 2U && src[t->start + t->len - 2U] == 36 &&
+                        src[t->start + t->len - 1U] == 123))
+{
   return t->kind == MT_TEMPLATE && t->len >= 2U && src[t->start + t->len - 2U] == '$' &&
          src[t->start + t->len - 1U] == '{';
 }
@@ -1733,9 +1771,16 @@ cleanup:
  * Pass 2: O(N) Hash-Indexed Scope Analysis, Define Matching & Mangling
  * ------------------------------------------------------------------------- */
 
-static uint64_t fnv1a_bytes(const uint8_t *p, uint32_t n) {
+static uint64_t fnv1a_bytes(_array const uint8_t *p, uint32_t n)
+  _requires(p._length >= n)
+  _ensures(return != 0ULL)
+{
   uint64_t h = 14695981039346656037ULL;
-  for (uint32_t i = 0; i < n; i++) {
+  for (uint32_t i = 0; i < n; i++)
+    _invariant(_live(i) && _live(h))
+    _invariant(i <= n)
+    _decreases(n - i)
+  {
     h ^= (uint64_t)p[i];
     h *= 1099511628211ULL;
   }
@@ -1861,14 +1906,27 @@ static void scope_ctx_free(min_scope_ctx_t *sc) {
   free(sc->define_hits);
 }
 
-static inline int min_hex_val(uint8_t c) {
+static inline int min_hex_val(uint8_t c)
+  _ensures(return >= -1 && return <= 15)
+  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
+  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
   if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
   return -1;
 }
 
-static uint32_t min_encode_utf8(uint32_t cp, uint8_t out[4]) {
+static uint32_t min_encode_utf8(uint32_t cp, _array uint8_t out[4])
+  _requires(out._length >= 4 && cp <= 0x10FFFFU)
+  _ensures(return >= 1U && return <= 4U)
+  _ensures((cp <= 0x7FU) ==> (return == 1U && out[0] == (uint8_t)cp))
+  _ensures((cp > 0x7FU && cp <= 0x7FFU) ==> return == 2U)
+  _ensures((cp > 0x7FFU && cp <= 0xFFFFU) ==> return == 3U)
+  _ensures((cp > 0xFFFFU) ==> return == 4U)
+{
   if (cp <= 0x7FU) {
     out[0] = (uint8_t)cp;
     return 1U;
@@ -1991,7 +2049,9 @@ static inline const uint8_t *min_sym_name_ptr(const min_scope_ctx_t *sc, const u
   return sym->name_in_pool ? (sc->esc_pool + sym->name_start) : (src + sym->name_start);
 }
 
-static inline uint64_t mix_scope_name(int32_t scope_id, uint64_t name_hash) {
+static inline uint64_t mix_scope_name(int32_t scope_id, uint64_t name_hash)
+  _ensures(return != 0ULL)
+{
   uint64_t k = ((uint64_t)(uint32_t)scope_id * 0x9E3779B97F4A7C15ULL) ^ name_hash;
   return k ? k : 1ULL;
 }
@@ -2259,8 +2319,15 @@ static bool had_nl_between(const uint8_t *src, const min_tok_t *toks, uint32_t p
   return false;
 }
 
-static uint32_t prev_code_idx(const min_tok_t *toks, uint32_t i) {
-  while (i > 0) {
+static uint32_t prev_code_idx(_array const min_tok_t *toks, uint32_t i)
+  _requires(toks._length >= i)
+  _ensures(return == UINT32_MAX || (return < i && toks[return].kind != MT_LEGAL_COMMENT && toks[return].kind != MT_SHEBANG))
+{
+  while (i > 0)
+    _invariant(_live(i))
+    _invariant(i <= _old(i))
+    _decreases(i)
+  {
     i--;
     if (toks[i].kind != MT_LEGAL_COMMENT && toks[i].kind != MT_SHEBANG) return i;
   }
@@ -2535,14 +2602,26 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
   return true;
 }
 
-static uint32_t next_code_idx(const min_tok_t *toks, uint32_t n, uint32_t i) {
-  while (++i < n) {
+static uint32_t next_code_idx(_array const min_tok_t *toks, uint32_t n, uint32_t i)
+  _requires(toks._length >= n && i < n)
+  _ensures(return > i && return <= n)
+  _ensures(return < n ==> (toks[return].kind != MT_LEGAL_COMMENT && toks[return].kind != MT_SHEBANG))
+{
+  while (++i < n)
+    _invariant(_live(i))
+    _invariant(i >= _old(i) && i < n)
+    _decreases(n - i)
+  {
     if (toks[i].kind != MT_LEGAL_COMMENT && toks[i].kind != MT_SHEBANG) return i;
   }
   return n;
 }
 
-static bool is_assign_or_update_punct(const uint8_t *src, const min_tok_t *t) {
+static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start && t->len >= 1U)
+  _ensures(t->kind != MT_PUNCT ==> !return)
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> (return <==> src[t->start] == 61))
+{
   if (t->kind != MT_PUNCT) return false;
   uint8_t c = src[t->start];
   if (t->len == 1U && c == '=') return true;
