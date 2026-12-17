@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Refuse new handwritten C in pulsec that carries no formal proof.
+"""Refuse new handwritten C in pulsec that carries no formal proof, and enforce
+strict mechanical validation on every PAL exception and PAL contract.
 
 Every handwritten C function in native/ and packages/ (excluding generated/, test/, bench/, vendor/) is one of:
 
-  proved     registered in scripts/verify-pal.sh or scripts/verify-check-core.sh (PAL + F*/Pulse)
-  excepted   listed in verification/unproved-c.tsv with the reason it has no contract and what checks it instead
+  proved     registered in scripts/verify-pal.sh (PAL + F*/Pulse, verified in CI)
+  excepted   listed 1-function-per-row in verification/unproved-c.tsv with a mechanically
+             verified blocker tag, existing check_ref, and concrete reason
   legacy     listed in verification/unproved-c-legacy.txt: pre-existing before this gate
 
 The legacy list only shrinks. A function that was proved, renamed, moved, or removed leaves it with --prune.
@@ -28,6 +30,62 @@ DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
+
+ALLOWED_BLOCKERS = {
+    "ALLOC",
+    "FFI",
+    "IO",
+    "CONCURRENCY",
+    "SIMD",
+    "SETJMP",
+    "CSTR",
+    "RECURSION",
+    "PTR_GRAPH",
+    "WRAPPER",
+    "STUB",
+    "PAL_LIMIT",
+}
+
+RE_ALLOC = re.compile(r"\b(malloc|calloc|realloc|free|alloc_zero|NEW)\b")
+RE_FFI = re.compile(
+    r"\b(napi_\w+|NAPI_\w+|v8_\w+|TmtPulse\w+|Pulsec\w+|tmt_valid_javascript_module\w*)\b"
+)
+RE_IO = re.compile(
+    r"\b(fopen|fclose|fread|fwrite|fprintf|printf|fputs|fputc|puts|open|read|write|close|"
+    r"stat|fstat|lstat|realpath|getcwd|getenv|exit|abort|dlopen|dlsym|CreateFile\w*|"
+    r"ReadFile|GetFileAttributes\w*)\b"
+)
+RE_CONCURRENCY = re.compile(
+    r"\b(pthread_\w+|_beginthreadex|WaitForSingleObject|CreateThread|Interlocked\w*|"
+    r"_Thread_local|__thread|_Atomic|atomic_\w+|atexit)\b"
+)
+RE_SIMD = re.compile(
+    r"\b(vld1q_\w+|vst1q_\w+|vceqq_\w+|vdupq_\w+|vorrq_\w+|vandq_\w+|vmovmask\w*|"
+    r"_mm_\w+|_mm256_\w+|uint8x16_t|__m128i|__m256i|dts_simd_\w+)\b"
+)
+RE_SETJMP = re.compile(r"\b(setjmp|longjmp)\b")
+RE_CSTR = re.compile(
+    r"\b(strlen|strnlen|strcmp|strncmp|strcasecmp|strncasecmp|strchr|strrchr|strstr|"
+    r"strspn|strcspn|strtoul|strtol|strtod|snprintf|vsnprintf|sscanf|qsort|"
+    r"memcpy|memmove|memset|memcmp|memchr)\b|\bconst\s+char\s*\*"
+)
+RE_PTR_GRAPH = re.compile(
+    r"->|\*\*|\bvoid\s*\*|\*[A-Za-z_]\w*\s*\+\+|\(\s*[A-Za-z_]\w*\s*\*\s*\)"
+)
+RE_STUB = re.compile(r"\b__builtin_trap\b")
+RE_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+C_KEYWORDS = {
+    "if", "for", "while", "switch", "return", "sizeof", "typeof", "_Alignof",
+    "defined", "__builtin_expect", "static", "inline", "const", "struct",
+    "enum", "union", "typedef", "extern", "volatile", "restrict",
+}
+
+TRIVIAL_CONTRACT_PATTERNS = [
+    (re.compile(r"\b_ensures\s*\(\s*(?:true|1)\s*\)"), "trivial _ensures(true/1)"),
+    (re.compile(r"\b_ensures\s*\(\s*return\s*==\s*return\s*\)"), "tautological _ensures(return == return)"),
+    (re.compile(r"\b_requires\s*\(\s*(?:false|0)\s*\)"), "unsatisfiable _requires(false/0)"),
+    (re.compile(r"\b_invariant\s*\(\s*(?:true|1)\s*\)"), "trivial _invariant(true/1)"),
+]
 
 
 def conditionals(text):
@@ -70,22 +128,37 @@ def branch(text, chosen, inner=None):
     return "\n".join(kept)
 
 
-def definitions(text, path):
+def strip_comments_and_extern_c(source):
+    text = re.sub(COMMENTS, " ", source, flags=re.S)
+    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*extern[ \t]+\{[ \t]*\n[ \t]*#[ \t]*endif', "", text)
+    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*\}[ \t]*\n[ \t]*#[ \t]*endif', "", text)
+    return text
+
+
+def definitions_with_bodies(text, path):
     braces = parens = groups = 0
     name, candidate, found, assigned, previous = None, None, [], False, ""
+    start_pos = 0
+    sig_start = 0
+    bodies = {}
     for token in re.finditer(r"[A-Za-z_]\w*|[{}();=*]", text):
         word = token[0]
         if word == "{":
             if braces == 0 and parens == 0 and name and not assigned:
                 found.append(name)
+                start_pos = token.start()
             braces += 1
         elif word == "}":
             braces -= 1
             if braces < 0:
                 sys.exit(f"check-proved-c: the braces of {path} do not match")
+            if braces == 0 and name and not assigned and start_pos:
+                bodies.setdefault(name, text[sig_start:token.end()])
+                start_pos = 0
         if braces or word in "{};":
             if not braces:
                 name, candidate, groups, assigned = None, None, 0, False
+                sig_start = token.end()
         elif word == "(":
             if name is None and candidate not in NOT_A_NAME and (parens == 0 or (parens == 1 and candidate)):
                 name = candidate
@@ -103,30 +176,43 @@ def definitions(text, path):
         previous = word
     if braces:
         sys.exit(f"check-proved-c: the braces of {path} do not match")
-    return found
+    return found, bodies
 
 
-def functions(source, path="the source"):
-    text = re.sub(COMMENTS, " ", source, flags=re.S)
-    # Strip C++ extern "C" wrapper guards (string literals are already replaced by spaces above).
-    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*extern[ \t]+\{[ \t]*\n[ \t]*#[ \t]*endif', "", text)
-    text = re.sub(r'#[ \t]*ifdef[ \t]+__cplusplus[^\n]*\n[ \t]*\}[ \t]*\n[ \t]*#[ \t]*endif', "", text)
+def definitions(text, path):
+    return definitions_with_bodies(text, path)[0]
+
+
+def functions_and_bodies(source, path="the source"):
+    text = strip_comments_and_extern_c(source)
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
     found = []
+    bodies = {}
     for view in views:
-        found += [name for name in definitions(branch(text, *view), path) if name not in found]
-    return found
+        v_found, v_bodies = definitions_with_bodies(branch(text, *view), path)
+        for name in v_found:
+            if name not in found:
+                found.append(name)
+        for k, v in v_bodies.items():
+            if k not in bodies or len(v) > len(bodies[k]):
+                bodies[k] = v
+    return found, bodies
 
 
-def scan_files(include_generated=False):
+def functions(source, path="the source"):
+    return functions_and_bodies(source, path)[0]
+
+
+def scan_files(include_generated=False, root=ROOT):
     files = subprocess.check_output(
         ["git", "ls-files", "-co", "--exclude-standard", "native", "packages"],
-        cwd=ROOT,
+        cwd=root,
         text=True,
     )
     out = set()
+    bodies_by_file = {}
     for path in files.splitlines():
         if not path.endswith((".c", ".h")):
             continue
@@ -135,19 +221,24 @@ def scan_files(include_generated=False):
         is_gen = "/generated/" in path
         if is_gen != include_generated:
             continue
-        full = ROOT / path
+        full = root / path
         if not full.is_file():
             continue
-        for name in functions(full.read_text(errors="replace"), path):
+        fns, fbodies = functions_and_bodies(full.read_text(errors="replace"), path)
+        if not include_generated:
+            bodies_by_file[path] = fbodies
+        for name in fns:
             out.add((path, name))
-    return out
+    if include_generated:
+        return out
+    return out, bodies_by_file
 
 
-def header_index():
+def header_index(root=ROOT):
     by_name = {}
     files = subprocess.check_output(
         ["git", "ls-files", "-co", "--exclude-standard", "native", "packages"],
-        cwd=ROOT,
+        cwd=root,
         text=True,
     )
     for p in files.splitlines():
@@ -156,11 +247,11 @@ def header_index():
     return by_name
 
 
-def included(path, by_name):
+def included(path, by_name, root=ROOT):
     seen, waiting = set(), [path]
     while waiting:
         cur = waiting.pop()
-        file = ROOT / cur
+        file = root / cur
         for name in INCLUDE.findall(file.read_text(errors="replace")) if file.is_file() else ():
             for header in by_name.get(name, ()):
                 if header not in seen:
@@ -169,8 +260,8 @@ def included(path, by_name):
     return seen
 
 
-def ci_pal_shards():
-    wf = ROOT / FORMAL_WORKFLOW
+def ci_pal_shards(root=ROOT):
+    wf = root / FORMAL_WORKFLOW
     if not wf.is_file():
         sys.exit(f"check-proved-c: missing {FORMAL_WORKFLOW}")
     m = re.search(r"shard:\s*\[([^\]]+)\]", wf.read_text())
@@ -179,44 +270,39 @@ def ci_pal_shards():
     return {s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()}
 
 
-def proved(all_functions):
+def parse_pal_registry_text(pal_text, all_functions, by_name, valid_shards, root=ROOT, strict_shards=True):
     found = set()
-    by_name = header_index()
     inc_cache = {}
-    valid_shards = ci_pal_shards()
 
     def resolve_fn(hint_path, fn_name):
         if hint_path and (hint_path, fn_name) in all_functions:
             return {(hint_path, fn_name)}
-        # If hint_path is a basename (header wrapper label from verify-pal.sh)
         if hint_path and "/" not in hint_path:
             direct = {(p, fn_name) for p in by_name.get(hint_path, ()) if (p, fn_name) in all_functions}
             if direct:
                 return direct
             matches = set()
             for p in by_name.get(hint_path, ()):
-                for h in included(p, by_name):
+                for h in included(p, by_name, root=root):
                     if (h, fn_name) in all_functions:
                         matches.add((h, fn_name))
             if matches:
                 return matches
-        if hint_path and (ROOT / hint_path).is_file():
+        if hint_path and (root / hint_path).is_file():
             if hint_path not in inc_cache:
-                inc_cache[hint_path] = included(hint_path, by_name)
+                inc_cache[hint_path] = included(hint_path, by_name, root=root)
             places = {(h, fn_name) for h in inc_cache[hint_path]} & all_functions
             if places:
                 return places
-        sys.exit(f"check-proved-c: registered for PAL but not found in {hint_path} (or its headers): {fn_name}")
+        if strict_shards:
+            sys.exit(f"check-proved-c: registered for PAL but not found in {hint_path} (or its headers): {fn_name}")
+        return set()
 
-    # Single CI-executed source of truth: scripts/verify-pal.sh
-    pal_sh = ROOT / PAL_REGISTRY
-    if not pal_sh.is_file():
-        sys.exit(f"check-proved-c: missing {PAL_REGISTRY}")
-    text = re.sub(r"(?m)(^|[ \t])#.*$", "", pal_sh.read_text().replace("\\\n", " "))
+    text = re.sub(r"(?m)(^|[ \t])#.*$", "", pal_text.replace("\\\n", " "))
     for shard, label, src, rest in re.findall(
         r'register_kernel\s+([A-Za-z0-9_-]+)\s+"([^"]+)"\s+"([^"]+)"([^\n&;]+)', text
     ):
-        if shard not in valid_shards:
+        if strict_shards and shard not in valid_shards:
             sys.exit(
                 f"check-proved-c: unknown PAL shard '{shard}' for '{label}' "
                 f"(not in {FORMAL_WORKFLOW} matrix.shard: {sorted(valid_shards)})"
@@ -224,17 +310,25 @@ def proved(all_functions):
         hint = src if not src.startswith("$") else label.split("#", 1)[0]
         for fn in rest.split():
             found |= resolve_fn(hint, fn)
-
     return found
+
+
+def proved(all_functions, root=ROOT):
+    pal_sh = root / PAL_REGISTRY
+    if not pal_sh.is_file():
+        sys.exit(f"check-proved-c: missing {PAL_REGISTRY}")
+    by_name = header_index(root=root)
+    valid_shards = ci_pal_shards(root=root)
+    return parse_pal_registry_text(pal_sh.read_text(), all_functions, by_name, valid_shards, root=root)
 
 
 def read_legacy(text):
     return {tuple(line.split("\t")) for line in text.splitlines() if line and not line.startswith("#")}
 
 
-def legacy_before():
+def base_commit_ref(root=ROOT):
     def git(*command):
-        return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, text=True)
+        return subprocess.run(["git", *command], cwd=root, capture_output=True, text=True)
 
     for ref in ("main", "origin/main"):
         base = git("merge-base", "HEAD", ref)
@@ -248,23 +342,251 @@ def legacy_before():
         if parent.returncode != 0:
             return None
         commit = parent.stdout.strip()
-    shown = git("show", f"{commit}:{LEGACY}")
+    return commit
+
+
+def legacy_before(root=ROOT):
+    commit = base_commit_ref(root=root)
+    if not commit:
+        return None
+    shown = subprocess.run(["git", "show", f"{commit}:{LEGACY}"], cwd=root, capture_output=True, text=True)
     return None if shown.returncode else read_legacy(shown.stdout)
 
 
-def read_exceptions():
-    path_obj = ROOT / EXCEPTIONS
+def proved_before(all_functions, root=ROOT):
+    commit = base_commit_ref(root=root)
+    if not commit:
+        return None
+    shown = subprocess.run(["git", "show", f"{commit}:{PAL_REGISTRY}"], cwd=root, capture_output=True, text=True)
+    if shown.returncode:
+        return None
+    by_name = header_index(root=root)
+    return parse_pal_registry_text(shown.stdout, all_functions, by_name, set(), root=root, strict_shards=False)
+
+
+def read_exceptions(root=ROOT):
+    """Parse strict 5-column, 1-function-per-row verification/unproved-c.tsv:
+       path<TAB>function<TAB>blocker<TAB>check_ref<TAB>reason
+    """
+    path_obj = root / EXCEPTIONS
     if not path_obj.is_file():
         return {}
     rows = {}
+    errors = []
     for number, line in enumerate(path_obj.read_text().splitlines(), 1):
         if not line or line.startswith("#"):
             continue
-        path, names, reason = (line.split("\t") + ["", ""])[:3]
-        if len(reason.strip()) < 20:
-            sys.exit(f"{EXCEPTIONS}:{number}: say why there is no contract and what checks the function instead")
-        rows.update({(path, name): reason for name in names.split()})
+        cols = line.split("\t")
+        if len(cols) != 5:
+            errors.append(
+                f"{EXCEPTIONS}:{number}: expected 5 tab-separated columns "
+                f"(path, function, blocker, check_ref, reason), got {len(cols)}"
+            )
+            continue
+        path, fn_name, blocker, check_ref, reason = [c.strip() for c in cols]
+        if not fn_name or any(ch.isspace() for ch in fn_name):
+            errors.append(
+                f"{EXCEPTIONS}:{number}: 1-function-per-row required (bulk multi-function rows are forbidden): '{fn_name}'"
+            )
+            continue
+        if blocker not in ALLOWED_BLOCKERS:
+            errors.append(
+                f"{EXCEPTIONS}:{number}: unknown blocker '{blocker}' for {path}:{fn_name} "
+                f"(allowed: {', '.join(sorted(ALLOWED_BLOCKERS))})"
+            )
+            continue
+        if not check_ref:
+            errors.append(f"{EXCEPTIONS}:{number}: missing check_ref for {path}:{fn_name}")
+            continue
+        for ref_item in [r.strip() for r in check_ref.split(";") if r.strip()]:
+            ref_path = ref_item.split("#", 1)[0].strip()
+            if not (root / ref_path).exists():
+                errors.append(
+                    f"{EXCEPTIONS}:{number}: check_ref path '{ref_path}' does not exist in repo (for {path}:{fn_name})"
+                )
+        if len(reason) < 20:
+            errors.append(
+                f"{EXCEPTIONS}:{number}: reason too short (<20 chars) for {path}:{fn_name}"
+            )
+            continue
+        key = (path, fn_name)
+        if key in rows:
+            errors.append(f"{EXCEPTIONS}:{number}: duplicate exception entry for {path}:{fn_name}")
+            continue
+        rows[key] = {
+            "blocker": blocker,
+            "check_ref": check_ref,
+            "reason": reason,
+            "line": number,
+        }
+    if errors:
+        for e in errors:
+            print(f"check-proved-c: {e}", file=sys.stderr)
+        sys.exit(1)
     return rows
+
+
+def tarjan_scc(nodes, edges):
+    """Return set of nodes participating in any cycle (self-loop or SCC size >= 2)."""
+    index_counter = [0]
+    stack = []
+    on_stack = set()
+    index = {}
+    lowlink = {}
+    in_cycle = set()
+
+    def strongconnect(v):
+        index[v] = lowlink[v] = index_counter[0]
+        index_counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in edges.get(v, ()):
+            if w not in nodes:
+                continue
+            if w not in index:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], index[w])
+        if lowlink[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) >= 2:
+                in_cycle.update(comp)
+            elif v in edges.get(v, ()):
+                in_cycle.add(v)
+
+    old_limit = sys.getrecursionlimit()
+    if len(nodes) + 100 > old_limit:
+        sys.setrecursionlimit(len(nodes) + 200)
+    try:
+        for v in sorted(nodes):
+            if v not in index:
+                strongconnect(v)
+    finally:
+        sys.setrecursionlimit(old_limit)
+    return in_cycle
+
+
+def analyze_file_blockers(path, bodies, contracts, proved_names):
+    """Compute direct and transitive blockers + purity for every function in a file."""
+    direct = {}
+    calls = {}
+    file_fns = set(bodies.keys())
+
+    for fn, body in bodies.items():
+        bidx = body.find("{")
+        inner = body[bidx:] if bidx >= 0 else body
+        callees = {m.group(1) for m in RE_CALL.finditer(inner)} - C_KEYWORDS
+        calls[fn] = callees
+        b = set()
+        if (path, fn) not in contracts:
+            if RE_ALLOC.search(inner):
+                b.add("ALLOC")
+            if RE_FFI.search(body):
+                b.add("FFI")
+            if RE_IO.search(inner):
+                b.add("IO")
+            if RE_CONCURRENCY.search(body):
+                b.add("CONCURRENCY")
+            if RE_SIMD.search(body):
+                b.add("SIMD")
+            if RE_SETJMP.search(inner):
+                b.add("SETJMP")
+            if RE_CSTR.search(body):
+                b.add("CSTR")
+            if RE_PTR_GRAPH.search(body):
+                b.add("PTR_GRAPH")
+            if RE_STUB.search(inner) or path.endswith("/fuzz.c") or path == "fuzz.c":
+                b.add("STUB")
+            # External (non-file, non-PAL-proved) call implies external impure dependency
+            ext_calls = callees - file_fns - proved_names
+            if ext_calls:
+                b.add("PTR_GRAPH")
+        direct[fn] = b
+
+    # Detect recursion (self-loops and mutual recursion SCCs) among unproved functions
+    unproved_nodes = {fn for fn in file_fns if (path, fn) not in contracts}
+    cyclic = tarjan_scc(unproved_nodes, calls)
+    for fn in cyclic:
+        direct[fn].add("RECURSION")
+
+    # Transitive propagation of blockers along call edges (excluding PAL-proved callees)
+    propagated = {fn: set(b) for fn, b in direct.items()}
+    changed = True
+    while changed:
+        changed = False
+        for fn in unproved_nodes:
+            for callee in calls.get(fn, ()):
+                if callee in unproved_nodes and callee != fn:
+                    before_len = len(propagated[fn])
+                    propagated[fn] |= propagated[callee]
+                    if len(propagated[fn]) != before_len:
+                        changed = True
+
+    # Wrapper eligibility: <= 25 lines and directly calls a PAL-proved function
+    for fn in unproved_nodes:
+        body = bodies[fn]
+        lines = body.count("\n") + 1
+        if lines <= 25 and (calls.get(fn, set()) & proved_names):
+            propagated[fn].add("WRAPPER")
+
+    return direct, propagated, calls
+
+
+def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions):
+    """Mechanically validate:
+    1. No PAL-registered function has a trivial/vacuous contract.
+    2. Every excepted function's claimed blocker tag is evidenced in its C body/call graph.
+    3. Pure scalar/array kernels (no blockers & no impure callees) are rejected unless WRAPPER/STUB/PAL_LIMIT.
+    """
+    errors = []
+    proved_names = {fn for _, fn in contracts}
+
+    # 1. Check PAL contract quality
+    for path, fn in sorted(contracts):
+        body = bodies_by_file.get(path, {}).get(fn, "")
+        if not body:
+            continue
+        for pat, desc in TRIVIAL_CONTRACT_PATTERNS:
+            if pat.search(body):
+                errors.append(f"trivial PAL contract ({desc}) in {path}: {fn}")
+
+    # 2. Check every excepted function against its actual C body & file call graph
+    by_file = {}
+    for (p, fn), meta in exceptions.items():
+        by_file.setdefault(p, []).append((fn, meta))
+
+    for p, items in sorted(by_file.items()):
+        bodies = bodies_by_file.get(p, {})
+        direct, propagated, _calls = analyze_file_blockers(p, bodies, contracts, proved_names)
+        for fn, meta in sorted(items):
+            blocker = meta["blocker"]
+            line_no = meta["line"]
+            if fn not in bodies:
+                continue
+            evidenced = propagated.get(fn, set())
+            impure_blockers = evidenced - {"WRAPPER", "STUB"}
+            # Pure-kernel rejection: if zero real impure blockers exist, refuse non-WRAPPER/STUB/PAL_LIMIT
+            if not impure_blockers and blocker not in ("WRAPPER", "STUB", "PAL_LIMIT"):
+                errors.append(
+                    f"{EXCEPTIONS}:{line_no}: pure/PAL-provable function cannot be excepted as {blocker}: "
+                    f"{p}: {fn} (prove it with PAL, or if genuinely blocked by PAL tooling use PAL_LIMIT)"
+                )
+                continue
+            if blocker != "PAL_LIMIT" and blocker not in evidenced:
+                ev_str = ",".join(sorted(evidenced)) if evidenced else "NONE (appears pure!)"
+                errors.append(
+                    f"{EXCEPTIONS}:{line_no}: claimed blocker '{blocker}' is not evidenced in {p}: {fn} "
+                    f"(detected: {ev_str})"
+                )
+
+    return errors
 
 
 def listed(title, rows):
@@ -284,8 +606,8 @@ def area_of(path, is_gen=False):
     return f"packages/{parts[1]}/{parts[2]}"
 
 
-def print_stats(all_functions, contracts, exceptions, legacy):
-    gen_functions = scan_files(include_generated=True)
+def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
+    gen_functions = scan_files(include_generated=True, root=root)
     buckets = {}
     for p, n in gen_functions:
         a = area_of(p, True)
@@ -311,7 +633,9 @@ def print_stats(all_functions, contracts, exceptions, legacy):
     all_rate = (100.0 * tot_pr / tot_all) if tot_all else 0.0
     print(f"{'TOTAL (incl. F*/KaRaMeL generated)':42s} {tot_all:6d} {tot_pr:6d} {all_rate:6.2f}%")
     print(f"{'HANDWRITTEN C ONLY (PAL-proved)':42s} {len(all_functions):6d} {len(contracts):6d} {hw_rate:6.2f}%")
-    print(f"(excepted: {len(exceptions)}, legacy remaining: {len(legacy)})")
+    by_blocker = Counter(meta["blocker"] for meta in exceptions.values())
+    b_summary = ", ".join(f"{k}:{v}" for k, v in by_blocker.most_common())
+    print(f"(excepted: {len(exceptions)} [{b_summary}], legacy remaining: {len(legacy)})")
 
 
 def main():
@@ -321,7 +645,7 @@ def main():
     parser.add_argument("--stats", action="store_true", help="print area-by-area proved-C statistics")
     args = parser.parse_args()
 
-    all_functions = scan_files(include_generated=False)
+    all_functions, bodies_by_file = scan_files(include_generated=False)
     exceptions = read_exceptions()
     contracts = proved(all_functions)
     open_functions = all_functions - contracts
@@ -355,6 +679,19 @@ def main():
     failed |= listed("proved or gone, run with --prune", legacy - open_functions)
     failed |= listed("the exception is proved or gone", exceptions.keys() - open_functions)
     failed |= before is not None and listed("added to the legacy list, which only shrinks", legacy - before)
+
+    # Check PAL-proved -> excepted regressions against base commit
+    prev_proved = proved_before(all_functions)
+    if prev_proved is not None:
+        regressed = (prev_proved & exceptions.keys()) - contracts
+        failed |= listed("regressed from PAL-proved to excepted", regressed)
+
+    # Mechanical body/blocker/contract validation
+    mech_errors = validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions)
+    for err in mech_errors:
+        print(f"check-proved-c: {err}", file=sys.stderr)
+        failed = True
+
     if failed:
         sys.exit(1)
 
