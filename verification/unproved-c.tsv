@@ -1,0 +1,3 @@
+# Handwritten C functions that cannot carry a PAL contract (e.g. N-API FFI, OS/pthread syscalls,
+# dynamic allocator wrappers) with the reason and alternative verification (ASan+UBSan, TMC/CBMC, fuzzing).
+# Format: <repo-relative-path>\t<space-separated function names>\t<reason and alternative check (>=20 chars)>

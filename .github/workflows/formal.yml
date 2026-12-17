@@ -111,6 +111,8 @@ jobs:
           export PAL_ROOT="$HOME/.local/share/pal-${PAL_COMMIT}"
           export PAL_EXE="$PAL_ROOT/target/release/pal"
           sh scripts/verify-pal.sh
+      - name: Check proved-C gate (no new unproved handwritten C)
+        run: python3 scripts/check-proved-c.py --stats
 
   cbmc-z3-tla:
     name: CBMC, Z3 SMT & TLA+
