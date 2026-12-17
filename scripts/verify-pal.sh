@@ -69,7 +69,7 @@ verify_kernel_bg() {
   src=$3
   shift 3
   fns="$*"
-  safe_label=$(printf '%s' "$label" | tr './-#' '____')
+  safe_label=$(printf '%s' "$label" | tr './#-' '____')
   logf="$scratch/${idx}_${safe_label}.log"
   rcf="$scratch/${idx}_${safe_label}.rc"
   mod_cache="$cache/fstar_${safe_label}"
