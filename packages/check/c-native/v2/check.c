@@ -16589,6 +16589,25 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                 !body.intersection || body.aliasCount != 2 || body.aliasTypeArguments[1] != TYPE_STRING ||
                 !keys_of(c, body.aliasTypeArguments[0], key.parameter))
               continue;
+            /* 条件型の両方の枝が元のキーを保持する場合だけ、接頭辞の照合に元の型を使う。 */
+            if (record.kind == TYPE_DEFERRED && record.aliasCount == 3 && s->type_count == 3) {
+              V2Type decl = c->graph.types[record.parameter], test = c->graph.types[decl.base];
+              if (decl.kind == TYPE_ALIAS && decl.parameters && decl.aliasCount == 3 &&
+                  test.conditional && test.aliasCount == 4) {
+                V2Type yes = c->graph.types[test.aliasTypeArguments[2]], no = c->graph.types[test.aliasTypeArguments[3]];
+                V2Type mapped = c->graph.types[no.parameter], fields = c->graph.types[mapped.base];
+                if (yes.intersection && yes.aliasCount == 2 && yes.aliasTypeArguments[0] == decl.parameters[0] &&
+                    no.kind == TYPE_DEFERRED && no.aliasCount == 3 && no.aliasTypeArguments[0] == decl.parameters[0] &&
+                    mapped.kind == TYPE_ALIAS && mapped.parameters && mapped.aliasCount == 3 &&
+                    fields.base == TYPE_OBJECT && fields.aliasCount == 2 && !fields.parameter && !fields.conditional &&
+                    !fields.intersection && (!fields.literal || eq(fields.literal, "parameter map"))) {
+                  V2Type index = c->graph.types[fields.aliasTypeArguments[0]], range = c->graph.types[index.base];
+                  if (index.kind == TYPE_PARAMETER && range.kind == TYPE_UNION && range.count == 2 &&
+                      (keys_of(c, range.members[0], mapped.parameters[0]) || keys_of(c, range.members[1], mapped.parameters[0])))
+                    record = c->graph.types[record.aliasTypeArguments[0]];
+                }
+              }
+            }
             /* キーの検査に限り、D & { ... }形式の別名を具体化する。 */
             if (record.kind == TYPE_DEFERRED && record.aliasCount == 1 && s->type_count == 3) {
               V2Type decl = c->graph.types[record.parameter], shape = c->graph.types[decl.base];
