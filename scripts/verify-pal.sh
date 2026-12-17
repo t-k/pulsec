@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
       shift
       target_shard=${1:-}
       if [ -z "$target_shard" ]; then
-        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|fast-strip-dts|minifier|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|fast-strip|dts|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
         exit 1
       fi
       ;;
@@ -243,25 +243,29 @@ register_kernel runtime-compiler-1 "bundler-internal.h" "$scratch/bundler_pal.c"
 register_kernel runtime-compiler-1 "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator tmt_map_word tmt_map_blank tmt_map_build_ascii_lines tmt_map_seek_ascii tmt_map_next_capacity tmt_map_vlq_zigzag tmt_map_vlq_encode_digits tmt_map_mark_next_cap tmt_map_mark_slot tmt_map_select_mark_slot
 register_kernel runtime-compiler-1 "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws dv_init dv_save dv_restore dv_is_id_start dv_is_id_cont dv_classify_kw dv_is_punc dv_is_kw dv_is_binding_id dv_starts_gt dv_is_binary_op dv_scan_template_tail_range dv_is_eval_or_arguments
 
-# Shard 4: fast-strip-dts (fast-strip + dts #1-#5)
-register_kernel fast-strip-dts "fast-strip.c#1" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex classify_kw is_id_start is_id_cont fs_valid_utf8
-register_kernel fast-strip-dts "fast-strip.c#2" "native/compiler/fast-strip.c" tok_is_kw tok_is_punc save_mark restore_mark is_ts_reserved_type_name tok_starts_gt
-register_kernel fast-strip-dts "fast-strip.c#3" "native/compiler/fast-strip.c" fs_radix_step parse_int_literal enum_outer_namespace
-register_kernel fast-strip-dts "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
-register_kernel fast-strip-dts "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
-register_kernel fast-strip-dts "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
-register_kernel fast-strip-dts "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
-register_kernel fast-strip-dts "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
+# Shard 4: fast-strip (fast-strip + dts #1-#2)
+register_kernel fast-strip "fast-strip.c#1" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex classify_kw is_id_start is_id_cont fs_valid_utf8
+register_kernel fast-strip "fast-strip.c#2" "native/compiler/fast-strip.c" tok_is_kw tok_is_punc save_mark restore_mark is_ts_reserved_type_name tok_starts_gt
+register_kernel fast-strip "fast-strip.c#3" "native/compiler/fast-strip.c" fs_radix_step parse_int_literal enum_outer_namespace
+register_kernel fast-strip "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
+register_kernel fast-strip "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
 
-# Shard 5: minifier (minifier #1-#8)
-register_kernel minifier "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
-register_kernel minifier "minifier.c#2" "native/compiler/minifier.c" tmpl_closes_subst tmpl_opens_subst fnv1a_bytes min_hex_val min_encode_utf8 mix_scope_name prev_code_idx next_code_idx is_assign_or_update_punct
-register_kernel minifier "minifier.c#3" "native/compiler/minifier.c" is_ascii_ident_start is_ascii_ident_cont is_ident_cont_byte is_digit is_ws_non_nl tok_eq is_regex_preceding_keyword is_restricted_keyword is_js_never_binding is_js_reserved is_control_header_kw
-register_kernel minifier "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
-register_kernel minifier "minifier.c#5" "native/compiler/minifier.c" min_uni_ws_len is_ident_start_at min_scan_ascii_ident_end min_scan_ident_escape_end scan_ident_end is_legal_comment min_scan_digits_end scan_number_end min_u64_set_probe_has min_span_has_nl
-register_kernel minifier "minifier.c#6" "native/compiler/minifier.c" range_has_hoisted_decl is_heritage_extends concise_arrow_is_async define_value_needs_parens is_keep_names_fn_init min_pairs_next_cap prev_requires_statement min_is_unbraceable_blocked_kw is_single_stmt_unbraceable min_is_lf_at min_advance_utf16_pos
-register_kernel minifier "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
-register_kernel minifier "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
+# Shard 5: dts (dts #3-#5)
+register_kernel dts "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
+register_kernel dts "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
+register_kernel dts "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
+
+# Shard 6: minifier-1 (minifier #1-#4)
+register_kernel minifier-1 "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
+register_kernel minifier-1 "minifier.c#2" "native/compiler/minifier.c" tmpl_closes_subst tmpl_opens_subst fnv1a_bytes min_hex_val min_encode_utf8 mix_scope_name prev_code_idx next_code_idx is_assign_or_update_punct
+register_kernel minifier-1 "minifier.c#3" "native/compiler/minifier.c" is_ascii_ident_start is_ascii_ident_cont is_ident_cont_byte is_digit is_ws_non_nl tok_eq is_regex_preceding_keyword is_restricted_keyword is_js_never_binding is_js_reserved is_control_header_kw
+register_kernel minifier-1 "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
+
+# Shard 7: minifier-2 (minifier #5-#8)
+register_kernel minifier-2 "minifier.c#5" "native/compiler/minifier.c" min_uni_ws_len is_ident_start_at min_scan_ascii_ident_end min_scan_ident_escape_end scan_ident_end is_legal_comment min_scan_digits_end scan_number_end min_u64_set_probe_has min_span_has_nl
+register_kernel minifier-2 "minifier.c#6" "native/compiler/minifier.c" range_has_hoisted_decl is_heritage_extends concise_arrow_is_async define_value_needs_parens is_keep_names_fn_init min_pairs_next_cap prev_requires_statement min_is_unbraceable_blocked_kw is_single_stmt_unbraceable min_is_lf_at min_advance_utf16_pos
+register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
+register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
 
 # Shard 6: analyzer-lowering (analyzer + lowering)
 register_kernel analyzer-lowering "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before
@@ -327,7 +331,7 @@ for pid in $PIDS; do
 done
 
 if [ "$COUNT" -eq 0 ]; then
-  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|fast-strip-dts|minifier|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|fast-strip|dts|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
   exit 1
 fi
 
