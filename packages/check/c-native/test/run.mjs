@@ -12009,3 +12009,75 @@ test('v2 preserves the selected column literal across overloads', t => {
   const bad = project(t, source.replace("selected: 'name'", "selected: 'id'"))
   assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 preserves literal columns in a readonly list overload', t => {
+  const source = `
+    type DB = { people: { name: string, id: number }, pets: { age: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type Choice<D, K extends keyof D> = Keys<D, K> | { expression: string }
+    interface Query {
+      select<S extends Choice<DB, 'people'>>(s: readonly S[]): S
+      select<S extends Choice<DB, 'people'>>(s: S): S
+    }
+    declare const query: Query
+    const result: 'name' | 'id' = query.select(['name', 'id'])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.equal(project(t, source.replace("'id']", "'age']"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  const bad = project(t, source.replace("'name' | 'id'", "'id'"))
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 resolves a remapped selection against the concrete row', t => {
+  const source = `
+    type DB = { people: { name: string, id: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type ReadCol<D, K extends keyof D, C> = K extends keyof D ? D[K][C & keyof D[K]] : never
+    type Parse<D, K extends keyof D, C extends string> = C extends Keys<D, K> ? ReadCol<D, K, C> : never
+    type ReadKey<D, K extends keyof D, C> = C extends string ? Parse<D, K, C> : never
+    type Plain<C extends string> = C extends \`\${string}.\${infer A}\` ? A : C
+    type Label<C> = C extends string ? Plain<C> : never
+    interface Box<T> { value: T }
+    type Flat<S> = S extends Box<infer V> ? V : S
+    type Unbox<T> = T extends Box<infer V> ? V : T
+    type SelectedRow<D, K extends keyof D, S> = [D] extends [unknown]
+      ? { [C in Flat<S> as Label<C>]: Unbox<ReadKey<D, K, C>> } : {}
+    type Drain<T> = [T] extends [unknown] ? T : never
+    type CopyRow<T> = Drain<{ [K in keyof T]: T[K] } & {}>
+    type Result<T> = T extends Box<string> | Box<number> ? T : CopyRow<T>
+    export interface Q<O> { execute(): Promise<Result<O>[]> }
+    export declare function select(): Q<SelectedRow<DB, 'people', 'name'>>
+  `
+  const main = `import { select } from "./lib.js"
+    async function query(): Promise<{ name: string }[]> { return await select().execute() }
+  `
+  assert.equal(project(t, main, { 'src/lib.ts': source })('check', 0, '--v2', '--json').stats.Independent, 2)
+  const bad = project(t, main.replace('Promise<{ name: string', 'Promise<{ name: number'), { 'src/lib.ts': source })
+  assert.deepEqual(bad('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks literal lists against a dependent reference bound', t => {
+  const source = `
+    type DB = { meta: { kind: 'table' | 'view', id: number } }
+    type Keys<D, K extends keyof D> = { [P in K]: keyof D[P] }[K] & string
+    type ReadCol<D, K extends keyof D, C> = K extends keyof D ? D[K][C & keyof D[K]] : never
+    type Parse<D, K extends keyof D, C extends string, F = unknown> = C extends Keys<D, K> ? ReadCol<D, K, C> : F
+    type Raw<D, K extends keyof D, C, F> = C extends string ? Parse<D, K, C> : F
+    interface Box<T> { value: T }
+    type Unbox<T> = T extends Box<infer V> ? V : T
+    type Ref<D, K extends keyof D, C, F = unknown> = Unbox<Raw<D, K, C, F>>
+    type Expr<D, K, V> = V | Box<V>
+    type Values<D, K, V> = Expr<D, K, V> | ReadonlyArray<Expr<D, K, V>>
+    type Operand<D, K extends keyof D, C> = Values<D, K, NoInfer<Ref<D, K, C>> | null>
+    interface Query<D, K extends keyof D> {
+      where<C extends Keys<D, K>, V extends Operand<D, K, C>>(c: C, op: string, v: V): void
+    }
+    declare const q: Query<DB, 'meta'>
+    q.where('kind', 'in', ['table', 'view'])
+  `
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const invalid of ["['table', 'other']", "['table', 1]", '42']) {
+    const bad = project(t, source.replace("['table', 'view']", invalid))
+    assert.equal(bad('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
