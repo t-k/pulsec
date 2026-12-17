@@ -1710,21 +1710,49 @@ static bool dictionary_output(Checker *c, TypeId id, TypeId formal) {
 }
 
 /* A parameter in a function input or key query is not a simple output. */
-static bool output_positions(Checker *c, uint32_t i, const char *name, bool input, unsigned depth) {
+static bool output_positions(Checker *c, uint32_t i, const char *name, bool input, unsigned depth, unsigned *variance) {
   V2AstNode n = node(c, i);
   if (depth > 128)
     return false;
   if (input && n.kind == KIdentifier && eq(text(c, i), name))
     return false;
+  /* Constructors and method bodies do not contribute to instance variance. */
+  if (n.kind == KConstructor || n.kind == KBlock)
+    return true;
+  /* A generic method may test its own formal in a conditional result. */
+  if (n.kind == KConditionalType && !input) {
+    uint32_t owner = n.parent;
+    while (owner != V2_NONE && node(c, owner).kind == KConditionalType)
+      owner = node(c, owner).parent;
+    if (owner != V2_NONE && node(c, owner).kind == KMethodDeclaration && n.child_count == 4 &&
+        node(c, owner).child_count > 1 && node(c, child(c, owner, 1)).kind == KTypeParameter) {
+      const char *formal = text(c, child(c, child(c, owner, 1), 0));
+      bool dependent = false;
+      for (uint32_t k = 0; k < 2; k++) {
+        uint32_t side = child(c, i, k);
+        dependent |= node(c, side).kind == KTypeReference && node(c, side).child_count == 1 &&
+                     eq(text(c, child(c, side, 0)), formal);
+      }
+      if (!dependent || !variance)
+        return false;
+      /* A conditional test cannot prove covariance. Require both directions. */
+      *variance = VAR_BOTH;
+      for (uint32_t k = 0; k < n.child_count; k++)
+        if (!output_positions(c, child(c, i, k), name, false, depth + 1, variance))
+          return false;
+      return true;
+    }
+  }
   /* A fixed property read is covariant in its receiver. */
   bool fixed = n.kind == KIndexedAccessType && n.child_count == 2 &&
       node(c, child(c, i, 1)).kind == KLiteralType;
   /* Method parameters are bivariant. Keep checking nested function inputs. */
-  bool method = n.kind == KParameter && n.parent != V2_NONE && node(c, n.parent).kind == KMethodSignature;
+  bool method = n.kind == KParameter && n.parent != V2_NONE &&
+      (node(c, n.parent).kind == KMethodSignature || node(c, n.parent).kind == KMethodDeclaration);
   input |= (n.kind == KParameter && !method) || n.kind == KTypeOperator || n.kind == KConditionalType ||
            (n.kind == KIndexedAccessType && !fixed) || n.kind == KMappedType;
   for (uint32_t k = 0; k < n.child_count; k++)
-    if (!output_positions(c, child(c, i, k), name, input, depth + 1))
+    if (!output_positions(c, child(c, i, k), name, input, depth + 1, variance))
       return false;
   return true;
 }
@@ -1748,7 +1776,7 @@ static bool readonly_output(Checker *c, uint32_t i, uint32_t start, const char *
       seen = true;
       continue;
     }
-    if (!output_positions(c, m, name, true, 0))
+    if (!output_positions(c, m, name, true, 0, NULL))
       return false;
   }
   return seen;
@@ -1766,7 +1794,8 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
   V2AstNode n = node(c, i);
   uint32_t first = n.child_count && node(c, child(c, i, 0)).kind == KConstKeyword;
   unsigned variance = VAR_DEFAULT;
-  if (!first && n.parent != V2_NONE && node(c, n.parent).kind == KInterfaceDeclaration) {
+  if (!first && n.parent != V2_NONE &&
+      (node(c, n.parent).kind == KInterfaceDeclaration || node(c, n.parent).kind == KClassDeclaration)) {
     if (first < n.child_count && node(c, child(c, i, first)).kind == KInKeyword) {
       variance = VAR_IN;
       first++;
@@ -1776,7 +1805,7 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
       first++;
     }
     if (variance == VAR_OUT && first < n.child_count &&
-        !output_positions(c, n.parent, text(c, child(c, i, first)), false, 0)) {
+        !output_positions(c, n.parent, text(c, child(c, i, first)), false, 0, &variance)) {
       bool ignored = false;
       for (Directive *d = c->module->directives; d; d = d->next)
         if (!d->expect && d->target == location(c, i)->line)
@@ -3026,6 +3055,8 @@ static bool mapped_index_fits(Checker *c, TypeId value, TypeId alias, TypeId rec
   return satisfies_constraint(c, value, index, depth + 1);
 }
 
+static bool keys_of(Checker *c, TypeId id, TypeId owner);
+
 static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned depth) {
   /* A cyclic expansion is not evidence that the constraint holds. */
   for (ConstraintFrame *f = c->active_constraints; f; f = f->parent)
@@ -3048,6 +3079,9 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   if (relation == REL_TRUE)
     return true;
   V2Type bound_type = c->graph.types[constraint];
+  /* The two-parameter signature fast path stores K extends keyof T as a link to T. */
+  if (t.kind == TYPE_PARAMETER && t.base == TYPE_UNKNOWN && t.parameter && keys_of(c, constraint, t.parameter))
+    return true;
   /* T extends F ? Unwrap<T> : T keeps T on the false branch. When
      Unwrap infers the return type, F bounds the awaited true branch. */
   if (constraint == TYPE_OBJECT && t.conditional && t.aliasCount == 4 &&
@@ -30345,6 +30379,7 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
       }
     }
   }
+  bool seen_optional = false;
   while (j < count && node(c, child(c, i, j)).kind == KParameter) {
     uint32_t param = child(c, i, j++);
     uint32_t arity = node(c, param).child_count;
@@ -30490,10 +30525,13 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
       type = pair(c, type, TYPE_UNDEFINED);
       if (type == TYPE_POISON)
         return false;
-    } else if (arity == 3)
+    } else if (arity == 3) {
+      seen_optional = true;
       type = pair(c, type, TYPE_UNDEFINED);
-    else if (sig->required++ != sig->count)
+    } else if (seen_optional)
       return false;
+    else
+      sig->required = sig->count + 1;
     if (type == TYPE_POISON)
       return false;
     sig->parameters[sig->count++] = type;
@@ -30531,6 +30569,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
     sig->result = asserts ? TYPE_VOID : TYPE_BOOLEAN;
   } else if (j < count && (node(c, child(c, i, j)).kind == KConditionalType ||
              (node(c, child(c, i, j)).kind == KTypeReference && (!sig->implementation || find(c->functions, name) ||
+              (c->self && node(c, i).kind == KMethodDeclaration && node(c, child(c, i, j)).child_count > 1 &&
+               node(c, child(c, child(c, i, j), node(c, child(c, i, j)).child_count - 1)).kind == KIntersectionType) ||
               (c->self && node(c, child(c, i, j)).child_count && find(c->types, text(c, child(c, child(c, i, j), 0))) &&
                find(c->types, text(c, child(c, child(c, i, j), 0)))->type == c->self))) ||
              (node(c, child(c, i, j)).kind == KFunctionType && (!sig->implementation ||
@@ -30611,6 +30651,22 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
             }
             continue;
           }
+        }
+        if (sig->rest && sig->count == 1 && !s->rest && c->graph.types[sig->parameters[0]].kind == TYPE_UNION) {
+          V2Type choices = c->graph.types[sig->parameters[0]];
+          bool matched = false;
+          for (uint32_t j = 0; j < choices.count && !matched; j++) {
+            V2Type tuple = c->graph.types[choices.display[j]];
+            if (tuple.kind != TYPE_TUPLE || tuple.trailing_rest || s->count > tuple.count ||
+                s->required < tuple.count - tuple.optional_count)
+              continue;
+            matched = true;
+            for (uint32_t k = 0; k < s->count && matched; k++)
+              matched = overload_related(c, s->parameters[k], tuple.members[k], 0);
+          }
+          if (!matched)
+            return decline(c, i, "incompatible tuple union overload");
+          continue;
         }
         if (sig->rest && sig->count == 1 && c->graph.types[sig->parameters[0]].kind == TYPE_TUPLE) {
           V2Type tuple = c->graph.types[sig->parameters[0]];
@@ -30701,7 +30757,9 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
       if (eq(key, b->name))
         return false;
     TypeId type = sig->parameters[k];
-    if (k >= sig->required && !sig->rest) {
+    /* Defaults before a required parameter still narrow the local binding. */
+    if ((k >= sig->required && !sig->rest) ||
+        (k < sig->required && node(c, param).child_count == 3 && node(c, child(c, param, 1)).kind != KQuestionToken)) {
       uint32_t value = child(c, param, node(c, param).child_count - 1);
       uint16_t kind = node(c, value).kind;
       if ((node(c, param).child_count == 3 || (node(c, param).child_count == 2 && (kind == KIdentifier || kind == KPropertyAccessExpression))) &&
@@ -33197,7 +33255,7 @@ static bool declare_values(Checker *c) {
             node(c, child(c, d, 1)).child_count == 1 && find(c->types, text(c, child(c, d, 1)))) ||
            node(c, child(c, d, 1)).kind == KBooleanKeyword ||
            (node(c, child(c, d, 1)).kind == KArrayType && node(c, child(c, d, 2)).kind == KArrayLiteralExpression) ||
-           node(c, child(c, d, 2)).kind == KAsExpression)) ||
+           (!c->checked[d] && node(c, child(c, d, 2)).kind == KAsExpression))) ||
          ((node(c, list).flags & 2) && node(c, child(c, d, 2)).kind == KRegularExpressionLiteral &&
           node(c, child(c, d, 1)).kind == KTypeReference && eq(text(c, child(c, d, 1)), "RegExp")) ||
          ((node(c, child(c, d, 1)).kind == KFunctionType || node(c, child(c, d, 1)).kind == KTypeLiteral) && (node(c, list).flags & 2) &&

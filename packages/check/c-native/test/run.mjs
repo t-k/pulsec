@@ -11542,3 +11542,27 @@ test('v2 rejects an invalid forward key alias after constraint substitution', t 
   const source = 'type Query<D, K extends keyof D> = D[K]; class Builder<D, K extends keyof D> { use(x: Query<D, Keys<K>>): void {} } type Keys<K> = K | "missing"'
   assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks overloads against individual tuple union alternatives', t => {
+  const src = 'function f(x: string): void; function f(x: number, y: boolean): void; function f(...args: [string] | [number, boolean]): void {}'
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('y: boolean', 'y: string'))('check', 2, '--v2')
+})
+
+test('v2 recognizes covariant class parameters', t => {
+  project(t, 'class Box<out T> { get(x: T): T { return x } }')('check', 0, '--v2')
+})
+
+test('v2 preserves required arity after a default initializer', t => {
+  const src = 'function f(x: string = "x", y: number): string { return x } '
+  project(t, src + 'f(undefined, 1)')('check', 0, '--v2')
+  project(t, src + 'f("x")')('check', 1, '--v2')
+})
+
+test('v2 publishes a unique symbol asserted from never only once', t => {
+  project(t, 'export const key: unique symbol = {} as never')('check', 0, '--v2')
+})
+
+test('v2 retains intersections in generic method return arguments', t => {
+  project(t, 'interface Result<T> { value: T } class Query<O> { add<U>(x: O & U): Result<O & U> { return { value: x } } }')('check', 0, '--v2')
+})
