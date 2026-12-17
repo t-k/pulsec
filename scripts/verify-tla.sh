@@ -58,10 +58,14 @@ run_one_tlc() {
   spec=$4
   check_deadlock=$5
 
+  case "$cfg" in */*) cfg_path="$cfg" ;; *) cfg_path="verification/tla/$cfg" ;; esac
+  case "$spec" in */*) spec_path="$spec" ;; *) spec_path="verification/tla/$spec" ;; esac
+  cfg_label=$(basename "$cfg_path")
+
   digest=$(
     {
-      printf 'name=%s\ncfg=%s\nspec=%s\ndeadlock=%s\n' "$name" "$cfg" "$spec" "$check_deadlock"
-      cat "verification/tla/$cfg" "verification/tla/$spec"
+      printf 'name=%s\ncfg=%s\nspec=%s\ndeadlock=%s\n' "$name" "$cfg_path" "$spec_path" "$check_deadlock"
+      cat "$cfg_path" "$spec_path"
     } | sha256_stdin
   )
   short_dig=$(printf '%.12s' "$digest")
@@ -74,7 +78,7 @@ run_one_tlc() {
   fi
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[tlc %02d/22] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
+    printf '[tlc %02d] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg_label}${dl_tag})" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -92,10 +96,10 @@ run_one_tlc() {
   # shellcheck disable=SC2086
   if [ -n "$tla_jar" ]; then
     java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >"${logf}.raw" 2>&1 && status=0 || status=$?
+      -config "$cfg_path" "$spec_path" >"${logf}.raw" 2>&1 && status=0 || status=$?
   else
     "$tla" -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >"${logf}.raw" 2>&1 && status=0 || status=$?
+      -config "$cfg_path" "$spec_path" >"${logf}.raw" 2>&1 && status=0 || status=$?
   fi
 
   if [ "$status" -eq 0 ]; then
@@ -103,12 +107,12 @@ run_one_tlc() {
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${name}_"*.ok
     printf 'ok\n' >"$stamp"
-    printf '[tlc %02d/22] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
+    printf '[tlc %02d] %-44s OK (%ss)\n' "$idx" "${name} (${cfg_label}${dl_tag})" "$dt" >"$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
     {
-      printf '[tlc %02d/22] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
+      printf '[tlc %02d] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg_label}${dl_tag})" "$status"
       tail -n 40 "${logf}.raw"
     } >"$logf"
     rm -f "${logf}.raw"
@@ -166,6 +170,17 @@ schedule_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.t
 schedule_tlc "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla" 1
 schedule_tlc "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla" 1
 schedule_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "BundlerLazyDynamicImportNs.tla" 0
+schedule_tlc "CNativeAstRollback" "packages/check/c-native/test/AstRollback.cfg" "packages/check/c-native/test/AstRollback.tla" 0
+schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/CoinductiveCache.cfg" "packages/check/c-native/test/CoinductiveCache.tla" 0
+schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0
+schedule_tlc "CNativeFresh" "packages/check/c-native/test/Fresh.cfg" "packages/check/c-native/test/Fresh.tla" 0
+schedule_tlc "CNativeGuard" "packages/check/c-native/test/Guard.cfg" "packages/check/c-native/test/Guard.tla" 0
+schedule_tlc "CNativeHeritage" "packages/check/c-native/test/Heritage.cfg" "packages/check/c-native/test/Heritage.tla" 0
+schedule_tlc "CNativeImports" "packages/check/c-native/test/Imports.cfg" "packages/check/c-native/test/Imports.tla" 0
+schedule_tlc "CNativeJSX" "packages/check/c-native/test/JSX.cfg" "packages/check/c-native/test/JSX.tla" 0
+schedule_tlc "CNativePool" "packages/check/c-native/test/Pool.cfg" "packages/check/c-native/test/Pool.tla" 0
+schedule_tlc "CNativeTag" "packages/check/c-native/test/Tag.cfg" "packages/check/c-native/test/Tag.tla" 0
+schedule_tlc "CNativeVariants" "packages/check/c-native/test/Variants.cfg" "packages/check/c-native/test/Variants.tla" 0
 
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid

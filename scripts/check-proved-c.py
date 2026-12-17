@@ -405,7 +405,10 @@ def registered_tla_files(root=ROOT):
     sh = root / "scripts/verify-tla.sh"
     if not sh.is_file():
         return set()
-    return {f"verification/tla/{m}" for m in re.findall(r'schedule_tlc\s+"[^"]+"\s+"[^"]+"\s+"([^"]+\.tla)"', sh.read_text())}
+    return {
+        m if "/" in m else f"verification/tla/{m}"
+        for m in re.findall(r'schedule_tlc\s+"[^"]+"\s+"[^"]+"\s+"([^"]+\.tla)"', sh.read_text())
+    }
 
 
 def has_formal_alt_check_ref(check_ref, cbmc_files, tla_files):
