@@ -79,12 +79,35 @@ static void advance(Lexer *l, unsigned end) {
   }
 }
 
+static bool is_line_break_byte(uint8_t c)
+  _ensures(return == (c == 10 || c == 13))
+{
+  return c == '\n' || c == '\r';
+}
+
 static bool is_unicode_prop_char(uint8_t c)
   _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
                       (c >= 48 && c <= 57) || c == 95))
 {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
          (c >= '0' && c <= '9') || c == '_';
+}
+
+static size_t scan_unicode_prop_end(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> !((s[return] >= 65 && s[return] <= 90) ||
+                              (s[return] >= 97 && s[return] <= 122) ||
+                              (s[return] >= 48 && s[return] <= 57) || s[return] == 95))
+{
+  size_t i = at;
+  while (i < len && is_unicode_prop_char(s[i]))
+    _invariant(at <= i && i <= len && s._length == len)
+    _decreases(len - i)
+  {
+    i++;
+  }
+  return i;
 }
 /* A property escape is a single regex atom. Validate the property name
    before retrying the compiler recognizer on a same-length literal view. */
@@ -101,7 +124,7 @@ static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
     memcpy(l->view, s, l->m->size);
   }
   unsigned i = at;
-  for (; i < l->m->size && s[i] != '\n' && s[i] != '\r'; i++) {
+  for (; i < l->m->size && !is_line_break_byte((uint8_t)s[i]); i++) {
     if (s[i] == '/' && !in_class)
       break;
     if (s[i] == '[')
@@ -114,9 +137,7 @@ static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
     if ((s[i] != 'p' && s[i] != 'P') || s[i + 1] != '{')
       continue;
     unsigned name = i + 2;
-    i = name;
-    while (is_unicode_prop_char((unsigned char)s[i]))
-      i++;
+    i = (unsigned)scan_unicode_prop_end((const uint8_t *)s, l->m->size, name);
     if (s[i] != '}' || (in_class && (s[start - 1] == '-' || s[i + 1] == '-')))
       return failed;
     unsigned p = 0;
@@ -183,14 +204,33 @@ static bool is_jsx_name_char(uint8_t c)
          c == ':' || c == '$' || c == '-';
 }
 
+static size_t scan_jsx_name_end(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+{
+  size_t i = at;
+  while (i < len && is_jsx_name_char(s[i]))
+    _invariant(at <= i && i <= len && s._length == len)
+    _decreases(len - i)
+  {
+    i++;
+  }
+  return i;
+}
+
+static bool nesting_depth_exceeded(unsigned depth)
+  _ensures(return == (depth > 128u))
+{
+  return depth > 128u;
+}
+
 static bool jsx_element(Lexer *l, Token ***parts, unsigned depth) {
   Module *m = l->m;
   const char *s = m->source;
-  if (depth > 128)
+  if (nesting_depth_exceeded(depth))
     return false;
-  unsigned name = l->pos + 1, at = name;
-  while (is_jsx_name_char((unsigned char)s[at]))
-    at++;
+  unsigned name = l->pos + 1;
+  unsigned at = (unsigned)scan_jsx_name_end((const uint8_t *)s, m->size, name);
   unsigned len = at - name;
   if (!len && s[at] != '>')
     return false;
@@ -257,6 +297,22 @@ static size_t skip_hspace(_array const uint8_t *s, size_t len, size_t at)
   return i;
 }
 
+static bool is_comment_start(_array const uint8_t *s, size_t end, size_t at)
+  _requires(s._length == end)
+  _ensures(return ==> (at < end && end - at >= 2 && s[at] == 47 && (s[at + 1] == 47 || s[at + 1] == 42)))
+  _ensures((at >= end || end - at < 2) ==> !return)
+{
+  return at < end && end - at >= 2 && s[at] == '/' && (s[at + 1] == '/' || s[at + 1] == '*');
+}
+
+static bool is_block_comment_close(_array const uint8_t *s, size_t end, size_t at)
+  _requires(s._length == end)
+  _ensures(return ==> (at < end && end - at >= 2 && s[at] == 42 && s[at + 1] == 47))
+  _ensures((at >= end || end - at < 2) ==> !return)
+{
+  return at < end && end - at >= 2 && s[at] == '*' && s[at + 1] == '/';
+}
+
 /* Scan only parser-confirmed trivia. A later directive wins over an
    earlier one, and only blank lines and line comments can intervene. */
 static void directive_trivia(Lexer *l, unsigned end) {
@@ -265,7 +321,7 @@ static void directive_trivia(Lexer *l, unsigned end) {
 
   while (l->pos < end && !m->syntax_error) {
     unsigned start = l->pos;
-    if (s[start] != '/' || start + 1 >= end || (s[start + 1] != '/' && s[start + 1] != '*')) {
+    if (!is_comment_start((const uint8_t *)s, end, start)) {
       advance(l, start + 1);
       continue;
     }
@@ -276,7 +332,7 @@ static void directive_trivia(Lexer *l, unsigned end) {
       if (l->pending && l->line > l->pending->at.line)
         l->pending = NULL;
       advance(l, body);
-      while (l->pos < end && !(s[l->pos] == '*' && s[l->pos + 1] == '/')) {
+      while (l->pos < end && !is_block_comment_close((const uint8_t *)s, end, l->pos)) {
         advance(l, l->pos + 1);
         if (l->column == 1)
           body = l->pos;
@@ -291,7 +347,7 @@ static void directive_trivia(Lexer *l, unsigned end) {
     } else {
       if (body < end && s[body] == '/')
         body++;
-      while (l->pos < end && l->line == at.line && s[l->pos] != '\n' && s[l->pos] != '\r')
+      while (l->pos < end && l->line == at.line && !is_line_break_byte((uint8_t)s[l->pos]))
         advance(l, l->pos + 1);
       if (l->line != at.line)
         m->unsupported = true;
@@ -358,7 +414,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
   Module *m = l->m;
   Token *head = NULL, **tail = &head, *prev = NULL, *prev2 = NULL;
   const char *s = m->source;
-  if (depth > 128)
+  if (nesting_depth_exceeded(depth))
     m->syntax_error = true;
   while (!m->syntax_error && l->pos < m->size) {
     TmtPulseParser_cursor trivia = TmtPulseParser_trivia(l->tape, l->pos);

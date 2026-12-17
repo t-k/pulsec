@@ -346,8 +346,14 @@ static Type open_signature(Context *c, Token *start, Token *end, bool method) {
   return id;
 }
 
+static bool is_nominal_with_tag(uint8_t kind, uint32_t nominal_id, uint32_t tag)
+  _ensures(return == (kind == PULSEC_TK_NOMINAL && nominal_id == tag))
+{
+  return kind == PULSEC_TK_NOMINAL && nominal_id == tag;
+}
+
 static bool tagged(IR *ir, Type type, unsigned tag) {
-  return ir->kinds[type] == PULSEC_TK_NOMINAL && ir->a[type] == tag;
+  return is_nominal_with_tag(ir->kinds[type], ir->a[type], tag);
 }
 
 static Type signature_alias(Context *c, Token *name) {
@@ -540,6 +546,12 @@ typedef struct FactoryBound {
 
 static bool pending_bound(IR *, Type, Type);
 
+static bool readonly_flag_incompatible(uint8_t value_flags, uint8_t target_flags)
+  _ensures(return == (((value_flags & PULSEC_FLAG_READONLY) != 0) && ((target_flags & PULSEC_FLAG_READONLY) == 0)))
+{
+  return ((value_flags & PULSEC_FLAG_READONLY) != 0) && ((target_flags & PULSEC_FLAG_READONLY) == 0);
+}
+
 static bool field_override(Context *c, Type value, Type target) {
   IR *ir = c->ir;
   Type upper = ir->projected_bound[value];
@@ -549,7 +561,7 @@ static bool field_override(Context *c, Type value, Type target) {
     Type tuple = without_undefined(ir, target);
     if (ir->kinds[tuple] != PULSEC_TK_TUPLE || !ir->rest[tuple] || ir->b[tuple] != ir->b[value] ||
         ir->optional[tuple] != ir->optional[value] ||
-        ((ir->flags[value] & PULSEC_FLAG_READONLY) && !(ir->flags[tuple] & PULSEC_FLAG_READONLY)))
+        readonly_flag_incompatible(ir->flags[value], ir->flags[tuple]))
       return false;
     for (unsigned i = 0; i < ir->b[value]; i++) {
       Type item = ir->elements[ir->a[value] + i], bound = ir->projected_bound[item];
@@ -578,9 +590,27 @@ static bool field_override(Context *c, Type value, Type target) {
   return true;
 }
 
+static bool optional_override_incompatible(uint8_t prior_flags, uint8_t next_flags)
+  _ensures(return == (((prior_flags & PULSEC_FLAG_OPTIONAL) == 0) && ((next_flags & PULSEC_FLAG_OPTIONAL) != 0)))
+{
+  return ((prior_flags & PULSEC_FLAG_OPTIONAL) == 0) && ((next_flags & PULSEC_FLAG_OPTIONAL) != 0);
+}
+
+static bool bounded_depth_exceeded(unsigned depth)
+  _ensures(return == (depth >= 32u))
+{
+  return depth >= 32u;
+}
+
+static bool is_dom_event_nominal(uint8_t kind, uint32_t nominal_id)
+  _ensures(return == (kind == PULSEC_TK_NOMINAL && nominal_id >= DOM_EVENT_TYPE && nominal_id < DOM_EVENT_REST))
+{
+  return kind == PULSEC_TK_NOMINAL && nominal_id >= DOM_EVENT_TYPE && nominal_id < DOM_EVENT_REST;
+}
+
 static bool event_type(IR *ir, Type id) {
   return (ir->event_fields[id] && !ir->omitted_event[id]) ||
-         (ir->kinds[id] == PULSEC_TK_NOMINAL && ir->a[id] >= DOM_EVENT_TYPE && ir->a[id] < DOM_EVENT_REST);
+         is_dom_event_nominal(ir->kinds[id], ir->a[id]);
 }
 
 static bool event_remainder(IR *ir, Type id) {
@@ -606,7 +636,7 @@ static Type error_record(Context *c, bool options) {
 
 static bool collect_base_fields(Context *c, Type part, Field **fields, unsigned depth) {
   IR *ir = c->ir;
-  if (!part || depth >= 32 || ++ir->visits > ir->visit_limit || ir->polymorphic[part] || ir->incomplete[part])
+  if (!part || bounded_depth_exceeded(depth) || ++ir->visits > ir->visit_limit || ir->polymorphic[part] || ir->incomplete[part])
     return false;
   if (ir->kinds[part] == PULSEC_TK_INTERSECTION)
     return collect_base_fields(c, ir->elements[ir->a[part]], fields, depth + 1) &&
@@ -697,7 +727,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
       while (prior && !eq(prior->key, ir->key_names[i]))
         prior = prior->next;
       if (prior) {
-        if (base != body || (!(prior->flags & PULSEC_FLAG_OPTIONAL) && (ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL)) ||
+        if (base != body || optional_override_incompatible(prior->flags, ir->prop_flags[i]) ||
             !field_override(c, ir->props[i], prior->value))
           return decline(c);
         prior->value = ir->props[i];

@@ -16,13 +16,37 @@ static Type number_template(Context *c, Type prefix, Type suffix, bool space) {
   return id;
 }
 
+static bool template_depth_exhausted(unsigned depth, unsigned visits, unsigned visit_limit)
+  _ensures(return == (depth >= 48u || visits > visit_limit))
+{
+  return depth >= 48u || visits > visit_limit;
+}
+
+static bool is_string_or_number_bound(Type bound)
+  _ensures(return == (bound == NUMBER_TYPE || bound == STR))
+{
+  return bound == NUMBER_TYPE || bound == STR;
+}
+
+static bool is_string_template_leaf(uint8_t kind, Type type_param_bound, Type id)
+  _ensures(return == (id == STR || (kind == PULSEC_TK_TYPE_PARAM && (type_param_bound == STR || type_param_bound == NUMBER_TYPE))))
+{
+  return id == STR || (kind == PULSEC_TK_TYPE_PARAM && (type_param_bound == STR || type_param_bound == NUMBER_TYPE));
+}
+
+static bool is_template_string_part(bool is_string, uint8_t kind, Type type_param_bound, Type id)
+  _ensures(return == (is_string || id == STR || (kind == PULSEC_TK_TYPE_PARAM && type_param_bound == STR)))
+{
+  return is_string || id == STR || (kind == PULSEC_TK_TYPE_PARAM && type_param_bound == STR);
+}
+
 static Type string_template(Context *c, Type item, const char *prefix, const char *suffix, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+  if (template_depth_exhausted(depth, ++ir->visits, ir->visit_limit))
     return decline(c);
   if (item == NEVER)
     return NEVER;
-  if (ir->projected_bound[item] == NUMBER_TYPE || ir->projected_bound[item] == STR) {
+  if (is_string_or_number_bound(ir->projected_bound[item])) {
     Type result = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
     if (result)
       ir->deferred[result] = ir->strings[result] = true;
@@ -37,7 +61,7 @@ static Type string_template(Context *c, Type item, const char *prefix, const cha
     Token text = {.text = format(c->scratch, "'%s%s%s'", prefix, ir->names[item], suffix)};
     return literal_type(c, &text, NULL);
   }
-  if (item == STR || (ir->kinds[item] == PULSEC_TK_TYPE_PARAM && (ir->b[item] == STR || ir->b[item] == NUMBER_TYPE))) {
+  if (is_string_template_leaf(ir->kinds[item], ir->b[item], item)) {
     Type id = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
     if (id)
       ir->strings[id] = true;
@@ -84,8 +108,8 @@ static Type template_type(Context *c, Token *t, bool declaration, Type expected)
           (int)(second->start - t->start - start), t->text + start, ir->names[tail])};
       return literal_type(c, &text, NULL);
     }
-    if ((ir->strings[initial] || initial == STR || (ir->kinds[initial] == PULSEC_TK_TYPE_PARAM && ir->b[initial] == STR)) &&
-        (ir->strings[tail] || tail == STR || (ir->kinds[tail] == PULSEC_TK_TYPE_PARAM && ir->b[tail] == STR))) {
+    if (is_template_string_part(ir->strings[initial], ir->kinds[initial], ir->b[initial], initial) &&
+        is_template_string_part(ir->strings[tail], ir->kinds[tail], ir->b[tail], tail)) {
       Type id = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
       if (id)
         ir->deferred[id] = ir->strings[id] = true;

@@ -103,11 +103,22 @@ static void pulsec_sha256_transform(PulsecSha256 *ctx, const uint8_t block[64]) 
   pulsec_sha256_compress(ctx->state, block, w, k);
 }
 
+static inline void pulsec_sha256_init_state(_array uint32_t *state)
+  _requires(state._length == 8)
+  _ensures(state._length == 8 &&
+           state[0] == 0x6a09e667u && state[1] == 0xbb67ae85u &&
+           state[2] == 0x3c6ef372u && state[3] == 0xa54ff53au &&
+           state[4] == 0x510e527fu && state[5] == 0x9b05688cu &&
+           state[6] == 0x1f83d9abu && state[7] == 0x5be0cd19u)
+{
+  state[0] = 0x6a09e667u; state[1] = 0xbb67ae85u;
+  state[2] = 0x3c6ef372u; state[3] = 0xa54ff53au;
+  state[4] = 0x510e527fu; state[5] = 0x9b05688cu;
+  state[6] = 0x1f83d9abu; state[7] = 0x5be0cd19u;
+}
+
 static void pulsec_sha256_init(PulsecSha256 *ctx) {
-  ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
-  ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
-  ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
-  ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+  pulsec_sha256_init_state(ctx->state);
   ctx->bitlen = 0;
   ctx->len = 0;
 }
@@ -144,6 +155,46 @@ static void pulsec_sha256_str(PulsecSha256 *ctx, const char *s) {
   pulsec_sha256_update(ctx, s, n);
 }
 
+static inline void pulsec_sha256_put_be64(_array uint8_t *buf, size_t off, uint64_t v)
+  _requires(off <= buf._length && buf._length - off >= 8)
+  _ensures(buf._length == _old(buf._length))
+  _ensures(buf[off + 0] == (uint8_t)(v / 72057594037927936ULL))
+  _ensures(buf[off + 1] == (uint8_t)((v / 281474976710656ULL) % 256ULL))
+  _ensures(buf[off + 2] == (uint8_t)((v / 1099511627776ULL) % 256ULL))
+  _ensures(buf[off + 3] == (uint8_t)((v / 4294967296ULL) % 256ULL))
+  _ensures(buf[off + 4] == (uint8_t)((v / 16777216ULL) % 256ULL))
+  _ensures(buf[off + 5] == (uint8_t)((v / 65536ULL) % 256ULL))
+  _ensures(buf[off + 6] == (uint8_t)((v / 256ULL) % 256ULL))
+  _ensures(buf[off + 7] == (uint8_t)(v % 256ULL))
+{
+  buf[off + 0] = (uint8_t)(v / 72057594037927936ULL);
+  buf[off + 1] = (uint8_t)((v / 281474976710656ULL) % 256ULL);
+  buf[off + 2] = (uint8_t)((v / 1099511627776ULL) % 256ULL);
+  buf[off + 3] = (uint8_t)((v / 4294967296ULL) % 256ULL);
+  buf[off + 4] = (uint8_t)((v / 16777216ULL) % 256ULL);
+  buf[off + 5] = (uint8_t)((v / 65536ULL) % 256ULL);
+  buf[off + 6] = (uint8_t)((v / 256ULL) % 256ULL);
+  buf[off + 7] = (uint8_t)(v % 256ULL);
+}
+
+static inline void pulsec_sha256_encode_digest(_array const uint32_t *state, _array uint8_t *out)
+  _requires(state._length == 8 && out._length == 32)
+  _ensures(out._length == 32)
+{
+  size_t i = 0;
+  while (i < 8)
+    _invariant(i <= 8 && state._length == 8 && out._length == 32)
+    _decreases(8 - i)
+  {
+    uint32_t s = state[i];
+    out[i * 4]     = (uint8_t)(s / 16777216u);
+    out[i * 4 + 1] = (uint8_t)((s / 65536u) % 256u);
+    out[i * 4 + 2] = (uint8_t)((s / 256u) % 256u);
+    out[i * 4 + 3] = (uint8_t)(s % 256u);
+    i++;
+  }
+}
+
 static void pulsec_sha256_final(PulsecSha256 *ctx, uint8_t out[32]) {
   uint64_t total_bits = ctx->bitlen + (uint64_t)ctx->len * 8u;
   ctx->buf[ctx->len++] = 0x80u;
@@ -155,15 +206,9 @@ static void pulsec_sha256_final(PulsecSha256 *ctx, uint8_t out[32]) {
   } else {
     memset(ctx->buf + ctx->len, 0, pulsec_sha256_pad_zeros(ctx->len));
   }
-  for (int i = 0; i < 8; i++)
-    ctx->buf[56 + i] = (uint8_t)(total_bits >> (56 - i * 8));
+  pulsec_sha256_put_be64(ctx->buf, 56, total_bits);
   pulsec_sha256_transform(ctx, ctx->buf);
-  for (int i = 0; i < 8; i++) {
-    out[i * 4]     = (uint8_t)(ctx->state[i] >> 24);
-    out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-    out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-    out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
-  }
+  pulsec_sha256_encode_digest(ctx->state, out);
 }
 
 static inline char pulsec_hex_digit(uint8_t nibble)
@@ -343,10 +388,16 @@ static bool pulsec_cache_read(const char *cache_dir, const uint8_t key[32],
   return true;
 }
 
+static inline bool pulsec_cache_write_valid(int status, size_t plen)
+  _ensures(return == (status >= 0 && status <= 1 && plen <= 16777216))
+{
+  return status >= 0 && status <= 1 && plen <= PULSEC_CACHE_MAX_PAYLOAD;
+}
+
 static bool pulsec_cache_write(const char *cache_dir, const uint8_t key[32],
                                int status, uint64_t independent, uint64_t diags,
                                const char *payload, size_t plen) {
-  if (!cache_dir || !*cache_dir || status < 0 || status > 1 || plen > PULSEC_CACHE_MAX_PAYLOAD)
+  if (!cache_dir || !*cache_dir || !pulsec_cache_write_valid(status, plen))
     return false;
   pulsec_mkdir_p(cache_dir);
   char hex[65];

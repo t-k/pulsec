@@ -250,9 +250,27 @@ static void track_parameters(Context *inner, Token *params) {
   }
 }
 
+static bool ir_has_type_room(uint32_t count)
+  _ensures(return == (count < LIMIT))
+{
+  return count < LIMIT;
+}
+
+static bool ir_has_element_room(uint32_t ne, uint32_t needed)
+  _ensures(return == (ne <= LIMIT && needed <= LIMIT - ne))
+{
+  return ne <= LIMIT && needed <= LIMIT - ne;
+}
+
+static bool is_string_literal_mask(uint8_t kind, uint64_t mask)
+  _ensures(return == (kind == PULSEC_TK_LITERAL && mask == 32ULL))
+{
+  return kind == PULSEC_TK_LITERAL && mask == 32ULL;
+}
+
 static Type make(Context *c, uint8_t kind, const char *name, uint32_t a, uint32_t b, uint64_t mask) {
   IR *ir = c->ir;
-  if (ir->count >= LIMIT)
+  if (!ir_has_type_room(ir->count))
     return decline(c);
   Type id = ir->count++;
   ir->kinds[id] = kind;
@@ -260,7 +278,7 @@ static Type make(Context *c, uint8_t kind, const char *name, uint32_t a, uint32_
   ir->b[id] = b;
   ir->masks[id] = mask;
   ir->names[id] = name;
-  if (kind == PULSEC_TK_LITERAL && mask == 32)
+  if (is_string_literal_mask(kind, mask))
     ir->strings[id] = ir->literals[id] = true;
   if (kind == PULSEC_TK_UNION) {
     Type left = ir->elements[a], right = ir->elements[a + 1];
@@ -287,7 +305,7 @@ static Type pair(Context *c, Type a, Type b, bool intersection) {
   if (a == b)
     return a;
   IR *ir = c->ir;
-  if (ir->ne > LIMIT - 2)
+  if (!ir_has_element_room(ir->ne, 2u))
     return decline(c);
   uint32_t start = ir->ne;
   ir->elements[ir->ne++] = a;
@@ -299,7 +317,7 @@ static Type callable(Context *c, Type ret, Type *args, unsigned count) {
   IR *ir = c->ir;
   if (!ret)
     return BAD;
-  if (count >= LIMIT - ir->ne)
+  if (count >= LIMIT || !ir_has_element_room(ir->ne, count + 1u))
     return decline(c);
   uint32_t start = ir->ne;
   for (unsigned i = 0; i < count; i++) {
@@ -339,6 +357,12 @@ static Type property(IR *ir, Type id, const char *key) {
    thenable bit and the array-of-thenables bit for shared union DAGs. */
 enum { COMPUTED = 1, THENABLE = 2, COLLECTION = 4, UNKNOWN_THEN = 8, UNKNOWN_ITEMS = 16, INCOMPLETE = UNKNOWN_THEN | UNKNOWN_ITEMS };
 
+static bool is_nullish_type(Type id)
+  _ensures(return == (id == NULL_TYPE || id == UNDEFINED))
+{
+  return id == NULL_TYPE || id == UNDEFINED;
+}
+
 static bool maybe_callable_param(IR *ir, Type id, unsigned depth) {
   if (!id || depth > 16)
     return false;
@@ -349,7 +373,7 @@ static bool maybe_callable_param(IR *ir, Type id, unsigned depth) {
   bool found = false;
   for (unsigned i = 0; i < ir->b[id]; i++) {
     Type arm = ir->elements[ir->a[id] + i];
-    if (arm == NULL_TYPE || arm == UNDEFINED)
+    if (is_nullish_type(arm))
       continue;
     if (!maybe_callable_param(ir, arm, depth + 1))
       return false;
@@ -371,6 +395,26 @@ static bool all_callable_handler(IR *ir, Type id, unsigned depth) {
   return true;
 }
 
+static unsigned nominal_promise_flags(uint32_t nominal_id)
+  _ensures((nominal_id == PROMISE || nominal_id == PROMISE_LIKE) ==> return == (COMPUTED | THENABLE))
+  _ensures((nominal_id == OPAQUE || nominal_id == PROJECTION) ==> return == (COMPUTED | INCOMPLETE))
+  _ensures((nominal_id != PROMISE && nominal_id != PROMISE_LIKE && nominal_id != OPAQUE && nominal_id != PROJECTION) ==> return == COMPUTED)
+{
+  if (nominal_id == PROMISE || nominal_id == PROMISE_LIKE)
+    return COMPUTED | THENABLE;
+  if (nominal_id == OPAQUE || nominal_id == PROJECTION)
+    return COMPUTED | INCOMPLETE;
+  return COMPUTED;
+}
+
+static unsigned merge_collection_promise_flags(unsigned base_flags, unsigned child_flags)
+  _ensures(return == (base_flags | ((child_flags & 8u) != 0u ? 16u : 0u) |
+                      ((child_flags & 2u) != 0u ? 4u : 0u)))
+{
+  return base_flags | ((child_flags & 8u) != 0u ? 16u : 0u) |
+         ((child_flags & 2u) != 0u ? 4u : 0u);
+}
+
 static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
   if (ir->incomplete[id])
     return INCOMPLETE;
@@ -381,10 +425,7 @@ static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
   unsigned flags = COMPUTED;
   switch (ir->kinds[id]) {
   case PULSEC_TK_NOMINAL:
-    if (ir->a[id] == PROMISE || ir->a[id] == PROMISE_LIKE)
-      flags |= THENABLE;
-    if (ir->a[id] == OPAQUE || ir->a[id] == PROJECTION)
-      flags |= INCOMPLETE;
+    flags = nominal_promise_flags(ir->a[id]);
     break;
   case PULSEC_TK_RECORD: {
     Type method = property(ir, id, "then");
@@ -406,10 +447,7 @@ static unsigned promise_flags(IR *ir, Type id, unsigned depth) {
       unsigned child = promise_flags(ir, item, depth + 1);
       if (array || ir->kinds[id] == PULSEC_TK_TUPLE) {
         /* Only immediate thenables make an array a floating collection. */
-        if (child & UNKNOWN_THEN)
-          flags |= UNKNOWN_ITEMS;
-        if (child & THENABLE)
-          flags |= COLLECTION;
+        flags = merge_collection_promise_flags(flags, child);
       } else
         flags |= child;
     }
@@ -4730,7 +4768,9 @@ static bool indexed_refinement(Context *c, Type fields, Type target, unsigned de
   return true;
 }
 
-static bool numeric_value(Type type) {
+static bool numeric_value(Type type)
+  _ensures(return == (type == NUMBER_TYPE || type == BIGINT))
+{
   return type == NUMBER_TYPE || type == BIGINT;
 }
 

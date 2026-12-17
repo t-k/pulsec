@@ -1,6 +1,40 @@
+static bool flow_union_budget_exhausted(unsigned depth, unsigned visits)
+  _ensures(return == (depth >= 64u || visits > 8192u))
+{
+  return depth >= 64u || visits > 8192u;
+}
+
+static bool flow_branch_depth_exhausted(unsigned depth, unsigned visits, unsigned visit_limit)
+  _ensures(return == (depth >= 24u || visits > visit_limit))
+{
+  return depth >= 24u || visits > visit_limit;
+}
+
+static bool is_optional_flag(uint8_t flags)
+  _ensures(return == ((flags & PULSEC_FLAG_OPTIONAL) != 0))
+{
+  return (flags & PULSEC_FLAG_OPTIONAL) != 0;
+}
+
+static unsigned make_member_flags(bool is_readonly, bool is_optional)
+  _ensures(return <= 3u)
+  _ensures((!is_readonly && !is_optional) ==> return == 0u)
+  _ensures((is_readonly && !is_optional) ==> return == PULSEC_FLAG_READONLY)
+  _ensures((!is_readonly && is_optional) ==> return == PULSEC_FLAG_OPTIONAL)
+  _ensures((is_readonly && is_optional) ==> return == PULSEC_FLAG_READONLY + PULSEC_FLAG_OPTIONAL)
+{
+  return (is_readonly ? PULSEC_FLAG_READONLY : 0u) + (is_optional ? PULSEC_FLAG_OPTIONAL : 0u);
+}
+
+static bool is_record_pair(uint8_t kind_a, uint8_t kind_b)
+  _ensures(return == (kind_a == PULSEC_TK_RECORD && kind_b == PULSEC_TK_RECORD))
+{
+  return kind_a == PULSEC_TK_RECORD && kind_b == PULSEC_TK_RECORD;
+}
+
 /* Check finite literal exhaustiveness without widening the default arm. */
 static bool covered(IR *ir, Type type, Type *cases, unsigned count, unsigned depth) {
-  if (depth >= 64 || ++ir->visits > 8192)
+  if (flow_union_budget_exhausted(depth, ++ir->visits))
     return false;
   if (ir->kinds[type] == PULSEC_TK_UNION)
     return covered(ir, ir->elements[ir->a[type]], cases, count, depth + 1) &&
@@ -124,8 +158,7 @@ static bool compatible_signature(IR *ir, Type sig, Type impl) {
 static bool bounded_implementation(Context *c, Type sig, Type impl) {
   IR *ir = c->ir;
   FunctionSlots *slots = ir->slots[sig];
-  if (!slots || ir->generic[impl] || ir->kinds[returns(ir, sig)] != PULSEC_TK_RECORD ||
-      ir->kinds[returns(ir, impl)] != PULSEC_TK_RECORD)
+  if (!slots || ir->generic[impl] || !is_record_pair(ir->kinds[returns(ir, sig)], ir->kinds[returns(ir, impl)]))
     return false;
   Context local = *c;
   local.origin = slots->owner;
@@ -200,7 +233,7 @@ static bool error_stack_hook(Context *c, Token *t) {
   Type source = expression(c, t->child, t->child->next);
   Type shape = annotation(c, t->child->next->next, NULL);
   if (!tagged(ir, source, ERROR_CTOR) || ir->kinds[shape] != PULSEC_TK_RECORD ||
-      ir->b[shape] != 1 || !(ir->prop_flags[ir->a[shape]] & PULSEC_FLAG_OPTIONAL))
+      ir->b[shape] != 1 || !is_optional_flag(ir->prop_flags[ir->a[shape]]))
     return false;
   Type fn = property(ir, shape, "captureStackTrace");
   if (returns(ir, fn) != VOID || ir->b[fn] != 2 || ir->constructor[fn] || ir->generic[fn] || ir->rest[fn] ||
@@ -566,7 +599,7 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
         return decline(c);
       key = key->next;
     }
-    unsigned flags = readonly ? PULSEC_FLAG_READONLY : 0;
+    unsigned flags = make_member_flags(readonly, false);
     if ((declared && override) || ((readonly || declared) && (is(key->next, "(") || is(key->next, "<"))))
       return decline(c);
     if (key->kind != WORD || is(key, "constructor") || key->text[0] == '#')
@@ -639,8 +672,7 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       next = block->next;
     } else {
       bool definite = is(params, "!"), optional = is(params, "?");
-      if (optional)
-        flags |= PULSEC_FLAG_OPTIONAL;
+      flags = make_member_flags(readonly, optional);
       if (optional || definite)
         params = params->next;
       Token *stop = statement_end(key, NULL), *init = type_delimiter(params, stop, "=");
@@ -990,7 +1022,7 @@ static bool stable_receiver(Token *t, Token *end, Token *name, Token *field, uns
 /* A record literal rules out primitives and arrays. Keep the declared
    record type so its methods cannot be replaced by initializer types. */
 static bool select_record(IR *ir, Type type, Type *selected, unsigned depth) {
-  if (depth >= 24 || ++ir->visits > ir->visit_limit)
+  if (flow_branch_depth_exhausted(depth, ++ir->visits, ir->visit_limit))
     return false;
   if (ir->kinds[type] == PULSEC_TK_UNION)
     return select_record(ir, ir->elements[ir->a[type]], selected, depth + 1) &&
