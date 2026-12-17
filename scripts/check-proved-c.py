@@ -386,21 +386,36 @@ def proved_before(all_functions, root=ROOT):
     return parse_pal_registry_text(shown.stdout, all_functions, by_name, set(), root=root, strict_shards=False)
 
 
-FORMAL_ALT_CHECK_REF_PREFIXES = (
-    "verification/cbmc/",
-    "scripts/verify-cbmc.sh",
+FORMAL_ALT_EXACT_REFS = {
     "scripts/verify-smt.sh",
-    "scripts/verify-tla.sh",
     "native/compiler/fuzz.c",
-)
+}
 
 BLOCKERS_REQUIRING_FORMAL_ALT = {"ALLOC"}
 
 
-def has_formal_alt_check_ref(check_ref):
+def registered_cbmc_files(root=ROOT):
+    sh = root / "scripts/verify-cbmc.sh"
+    if not sh.is_file():
+        return set()
+    return set(re.findall(r'"(verification/cbmc/[^"]+\.c)"', sh.read_text()))
+
+
+def registered_tla_files(root=ROOT):
+    sh = root / "scripts/verify-tla.sh"
+    if not sh.is_file():
+        return set()
+    return {f"verification/tla/{m}" for m in re.findall(r'schedule_tlc\s+"[^"]+"\s+"[^"]+"\s+"([^"]+\.tla)"', sh.read_text())}
+
+
+def has_formal_alt_check_ref(check_ref, cbmc_files, tla_files):
     for ref_item in [r.strip() for r in check_ref.split(";") if r.strip()]:
         ref_path = ref_item.split("#", 1)[0].strip()
-        if ref_path.endswith(".tla") or ref_path.startswith(FORMAL_ALT_CHECK_REF_PREFIXES):
+        if ref_path in FORMAL_ALT_EXACT_REFS:
+            return True
+        if ref_path in cbmc_files:
+            return True
+        if ref_path in tla_files:
             return True
     return False
 
@@ -412,6 +427,8 @@ def read_exceptions(root=ROOT):
     path_obj = root / EXCEPTIONS
     if not path_obj.is_file():
         return {}
+    cbmc_files = registered_cbmc_files(root=root)
+    tla_files = registered_tla_files(root=root)
     rows = {}
     errors = []
     for number, line in enumerate(path_obj.read_text().splitlines(), 1):
@@ -449,10 +466,10 @@ def read_exceptions(root=ROOT):
                 errors.append(
                     f"{EXCEPTIONS}:{number}: check_ref '{ref_path}' is not an approved verification harness/test target (for {path}:{fn_name})"
                 )
-        if blocker in BLOCKERS_REQUIRING_FORMAL_ALT and not has_formal_alt_check_ref(check_ref):
+        if blocker in BLOCKERS_REQUIRING_FORMAL_ALT and not has_formal_alt_check_ref(check_ref, cbmc_files, tla_files):
             errors.append(
-                f"{EXCEPTIONS}:{number}: blocker '{blocker}' for {path}:{fn_name} requires at least one formal-alternative check_ref "
-                f"(TMC/CBMC verification/cbmc/*.c, Z3 SMT scripts/verify-smt.sh, TLA+ *.tla, or Fuzz native/compiler/fuzz.c); got '{check_ref}'"
+                f"{EXCEPTIONS}:{number}: blocker '{blocker}' for {path}:{fn_name} requires at least one CI-registered formal-alternative check_ref "
+                f"(registered verification/cbmc/*.c, registered verification/tla/*.tla, scripts/verify-smt.sh, or native/compiler/fuzz.c); got '{check_ref}'"
             )
             continue
         if len(reason) < 20:
@@ -708,12 +725,33 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
     by_blocker = Counter(meta["blocker"] for meta in exceptions.values())
     b_summary = ", ".join(f"{k}:{v}" for k, v in by_blocker.most_common())
     print(f"(excepted: {len(exceptions)} [{b_summary}], legacy remaining: {len(legacy)})")
-    # Formal alternative verification breakdown (TMC/CBMC, Z3 SMT, TLA+, Fuzzing vs dynamic tests)
-    tmc_cnt = sum(1 for m in exceptions.values() if "verification/cbmc/" in m["check_ref"])
-    smt_cnt = sum(1 for m in exceptions.values() if "verify-smt.sh" in m["check_ref"])
-    tla_cnt = sum(1 for m in exceptions.values() if ".tla" in m["check_ref"])
-    fuzz_cnt = sum(1 for m in exceptions.values() if "fuzz.c" in m["check_ref"])
-    print(f"(formal-alt refs on excepted: TMC/CBMC:{tmc_cnt}, Z3-SMT:{smt_cnt}, TLA+:{tla_cnt}, Fuzz:{fuzz_cnt})")
+    # Formal alternative verification breakdown (only counting CI-registered harnesses/specs)
+    cbmc_files = registered_cbmc_files(root=root)
+    tla_files = registered_tla_files(root=root)
+    cbmc_texts = {f: (root / f).read_text(errors="replace") for f in cbmc_files if (root / f).is_file()}
+    tmc_cnt = 0
+    tmc_direct = 0
+    smt_cnt = 0
+    tla_cnt = 0
+    fuzz_cnt = 0
+    for (_, fn_name), m in exceptions.items():
+        refs = [r.strip().split("#", 1)[0].strip() for r in m["check_ref"].split(";") if r.strip()]
+        matched_cbmc = [r for r in refs if r in cbmc_files]
+        if matched_cbmc:
+            tmc_cnt += 1
+            fn_pat = re.compile(rf"\b{re.escape(fn_name)}\b")
+            if any(fn_pat.search(cbmc_texts.get(r, "")) for r in matched_cbmc):
+                tmc_direct += 1
+        if "scripts/verify-smt.sh" in refs:
+            smt_cnt += 1
+        if any(r in tla_files for r in refs):
+            tla_cnt += 1
+        if "native/compiler/fuzz.c" in refs:
+            fuzz_cnt += 1
+    print(
+        f"(registered formal-alt refs on excepted: TMC/CBMC:{tmc_cnt} (direct fn-in-harness:{tmc_direct}), "
+        f"Z3-SMT:{smt_cnt}, TLA+:{tla_cnt}, Fuzz:{fuzz_cnt})"
+    )
 
 
 def main():

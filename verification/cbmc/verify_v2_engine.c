@@ -397,7 +397,7 @@ void proof_v2_relate_cache_bounds(void) {
   assert(v2_relate_normalize_primitive(100u, TYPE_STRING) == TYPE_STRING);
   assert(v2_relate_normalize_primitive(100u, TYPE_LITERAL) == 100u);
 
-  /* Exercise the exact 256-slot RelationEntry cache transition protocol from v2_relate(). */
+  /* Bounded model of the 256-slot RelationEntry cache transition protocol calling real v2_relate_* helpers. */
   RelationEntry cache[256] = {0};
   TypeId a = nondet_uint32();
   TypeId b = nondet_uint32();
@@ -445,9 +445,10 @@ void proof_v2_relate_cache_bounds(void) {
 #elif defined(VERIFY_V2_CHECK)
 
 /*
- * Verify both:
- *  - project.c's alloc_align_size / alloc_chunk_cap / alloc_zero / release
- *  - v2/check.c's library_line growth & v2_check_line_upper_bound binary search
+ * Bounded model of:
+ *  - project.c's alloc_align_size / alloc_chunk_cap / alloc_zero / release (real project.c is directly
+ *    included and verified in verification/cbmc/verify_c_native_core.c; here 128B chunks keep SSA compact)
+ *  - v2/check.c's library_line growth & v2_check_line_upper_bound binary search (v2/check.c is 40K+ lines)
  */
 #include "v2/types.h"
 #include "v2/diag.h"
@@ -519,9 +520,10 @@ void release(Arena *a) {
 #undef fatal
 
 /*
- * Exact library_line core from packages/check/c-native/v2/check.c (lines 11-43, 495-529).
- * v2/check.c is 40,606 lines (~2.2 MB), so including the whole file exceeds CBMC's parse budget;
- * this models the exact line-index allocator and binary-search core directly.
+ * Bounded model of the library_line core from packages/check/c-native/v2/check.c.
+ * v2/check.c is 40K+ lines (~2.2 MB), so including the whole file exceeds CBMC's parse budget;
+ * the pure helpers (v2_check_is_line_end, v2_check_lines_next_cap, v2_check_line_upper_bound)
+ * are directly PAL-proved in v2/check.c, and this harness models the line-index growth protocol.
  */
 static bool v2_check_is_line_end(uint8_t ch, uint8_t next)
   _ensures(return == (ch == '\n' || (ch == '\r' && next != '\n')))

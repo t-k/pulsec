@@ -6,10 +6,10 @@
  *      cap >= used + add) and ensure_arena_cap's exact realloc lifecycle (no-op when
  *      sufficient, growth preserving written prefix, and OOM preserving old pointer
  *      and capacity).
- *   2. proof_addon_binding_table: verifies addon_binding_hash_slot bounds for
- *      production declaration_slots (1024) and new_binding's exact linear-probing
- *      insertion, duplicate detection across distinct offsets, collision probing,
- *      and memory safety under load factor <= 0.5.
+ *   2. proof_addon_binding_table: verifies real addon_binding_hash_slot bounds
+ *      for production declaration_slots (1024) and a bounded linear-probing model
+ *      of new_binding (insertion, 1-byte duplicate detection across distinct
+ *      offsets, collision probing, and memory safety under load factor <= 0.5).
  */
 
 #define TMT_SCALAR_SCANS 1
@@ -39,9 +39,11 @@ extern uint8_t nondet_uint8(void);
 extern uint32_t nondet_uint32(void);
 extern size_t nondet_size_t(void);
 
-/* Exact ensure_arena_cap logic from native/compiler/addon.c (lines 1679-1688),
- * parameterized by max_cap so we verify both full SIZE_MAX arithmetic and
- * bounded realloc() lifecycles without 512 KiB SAT blowup. */
+/* Bounded C model of ensure_arena_cap from native/compiler/addon.c (which is
+ * guarded by #ifndef C2PULSE for N-API builds). Calls the real included
+ * addon_arena_next_cap() from addon.c and parameterizes max_cap so we verify
+ * both full SIZE_MAX arithmetic and bounded realloc() lifecycles without
+ * 512 KiB SAT blowup. */
 static bool addon_ensure_arena_cap_impl(
   uint8_t **arena_io,
   size_t *cap_io,
@@ -59,8 +61,9 @@ static bool addon_ensure_arena_cap_impl(
   return true;
 }
 
-/* Exact new_binding logic from native/compiler/addon.c (lines 93-103),
- * parameterized by slots (matching 512/1024 = 0.5 max load factor). */
+/* Bounded C model of new_binding from native/compiler/addon.c (guarded by
+ * #ifndef C2PULSE). Calls the real included addon_binding_hash_slot() from
+ * addon.c and parameterizes slots (matching 512/1024 = 0.5 max load factor). */
 static bool addon_new_binding_impl(
   const uint8_t *source,
   TmtGrammar_span name,

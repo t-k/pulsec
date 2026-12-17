@@ -125,7 +125,7 @@ jobs:
   cbmc-z3-tla:
     name: CBMC, Z3 SMT & TLA+
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -141,7 +141,7 @@ jobs:
             build/cbmc-cache
             build/smt-cache
             build/tla-cache
-          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/addon.c', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'packages/check/c-native/**') }}
+          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/addon.c', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'native/compiler/bundler.c', 'native/compiler/bundler-parse.c', 'native/runtime/**', 'packages/check/c-native/**') }}
           restore-keys: |
             formal-results-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned TLA+ tools (v1.8.0)

@@ -168,16 +168,39 @@ class TestAntiSlackingGates(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cpc.read_exceptions(root=root)
 
-            # ALLOC row with only a non-formal verification script -> rejected
-            (root / "scripts/verify-real.sh").write_text("#!/bin/sh\n")
+            # ALLOC row with bare scripts/verify-cbmc.sh -> rejected
+            (root / "scripts/verify-cbmc.sh").write_text(
+                'schedule_proof "k" "l" "verification/cbmc/verify_alloc.c" "" ""\n'
+            )
+            (root / "scripts/verify-tla.sh").write_text(
+                'schedule_tlc "Spec" "Spec.cfg" "Spec.tla" 0\n'
+            )
             (root / "verification/unproved-c.tsv").write_text(
-                "native/a.c\tfn1\tALLOC\tscripts/verify-real.sh#target\treason long enough to pass\n"
+                "native/a.c\tfn1\tALLOC\tscripts/verify-cbmc.sh\treason long enough to pass\n"
             )
             with self.assertRaises(SystemExit):
                 cpc.read_exceptions(root=root)
 
-            # Valid ALLOC row with TMC/CBMC formal-alternative harness -> accepted
+            # ALLOC row with unregistered CBMC file -> rejected
             (root / "verification/cbmc").mkdir()
+            (root / "verification/cbmc/orphan.c").write_text("void proof(void) {}\n")
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tALLOC\tverification/cbmc/orphan.c\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
+
+            # ALLOC row with unregistered .tla outside verify-tla.sh -> rejected
+            (root / "verification/tla").mkdir()
+            (root / "verification/tla/Unregistered.tla").write_text("---- MODULE Unregistered ----\n====\n")
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tALLOC\tverification/tla/Unregistered.tla\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
+
+            # Valid ALLOC row with CI-registered TMC/CBMC harness -> accepted
+            (root / "scripts/verify-real.sh").write_text("#!/bin/sh\n")
             (root / "verification/cbmc/verify_alloc.c").write_text("void proof(void) {}\n")
             (root / "verification/unproved-c.tsv").write_text(
                 "native/a.c\tfn1\tALLOC\tverification/cbmc/verify_alloc.c; scripts/verify-real.sh#target\treason long enough to pass\n"

@@ -327,7 +327,7 @@ schedule_proof "v2_types_union_cap" "v2/types.c (type-table cap/saturation, unio
 schedule_proof "v2_relate_cache_bounds" "v2/relate.c (coinductive cache slot, pair bounds & finalization)" \
   "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_RELATE" "--function proof_v2_relate_cache_bounds --unwind 4 --object-bits 12"
 
-schedule_proof "v2_check_lines_arena" "v2/check.c + project.c (library_line growth/bsearch & alloc_zero)" \
+schedule_proof "v2_check_lines_arena" "v2/check.c (bounded model: library_line growth/bsearch & arena)" \
   "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_CHECK" "--function proof_v2_check_lines_and_arena --unwind 5 --object-bits 12"
 
 while [ "$ACTIVE" -gt 0 ]; do

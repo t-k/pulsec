@@ -282,7 +282,7 @@ register_kernel bundler-1 "bundler-parse.c#5" "native/compiler/bundler-parse.c" 
 register_kernel bundler-1 "bundler-parse.c#6" "native/compiler/bundler-parse.c" bnd_kw_begins_expression
 register_kernel bundler-1 "bundler-parse.c#7" "native/compiler/bundler-parse.c" find_close bnd_is_stmt_decl_start bnd_is_asi_stmt_kw bnd_is_asi_prev_cont bnd_find_import_stmt_end find_stmt_end_flat
 
-# Shard 7: bundler-2 (bundler.c)
+# Shard 8: bundler-2 (bundler.c)
 register_kernel bundler-2 "bundler.c#1" "native/compiler/bundler.c" bnd_ident_byte json_skip_ws json_hex_val json_skip_string json_skip_value bnd_kn_id_byte
 register_kernel bundler-2 "bundler.c#2" "native/compiler/bundler.c" bnd_is_id_start_byte bnd_is_id_byte bnd_skip_regex_literal bnd_uni_ws_len_at bnd_cjs_body_end
 register_kernel bundler-2 "bundler.c#3" "native/compiler/bundler.c" bnd_uni_ws_len bnd_skip_ws_and_comments bnd_is_call_ref bnd_cjs_skip_trivia
@@ -290,7 +290,7 @@ register_kernel bundler-2 "bundler.c#4" "native/compiler/bundler.c" advance_line
 register_kernel bundler-2 "bundler.c#5" "native/compiler/bundler.c" bnd_path_is_abs_n bnd_is_relative_spec_n bnd_is_simple_ident_n bnd_path_is_typescript_n bnd_id_end bnd_is_block_prefix_kw
 register_kernel bundler-2 "bundler.c#6" "native/compiler/bundler.c" bnd_is_regex_prefix_kw bnd_is_builtin_reserved_n bnd_is_js_reserved_n bnd_is_reserved_binding_word bnd_global_name_is_valid_n
 
-# Shard 7: c-native
+# Shard 9: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress
 register_kernel c-native "cache.h#2" "$scratch/c_native_cache_pal.c" pulsec_hex_digit pulsec_hex32 pulsec_cache_header_valid pulsec_put_u32 pulsec_get_u32 pulsec_put_u64 pulsec_get_u64 pulsec_sha256_init_state pulsec_sha256_u64_bytes pulsec_sha256_put_be64 pulsec_sha256_encode_digest pulsec_cache_write_valid
 register_kernel c-native "project.c" "packages/check/c-native/project.c" alloc_align_size alloc_chunk_cap ends_bytes path_parent_len has_utf8_bom is_jsx_ident_start is_jsx_ident_cont ascii_tolower is_es202x_range path_hash_bucket worker_thread_count is_control_byte is_json_escape_byte json_close_delim next_file_capacity is_relative_or_abs_spec discover_span_valid
@@ -304,7 +304,7 @@ register_kernel c-native "legacy_engine.c#5" "packages/check/c-native/legacy_eng
 register_kernel c-native "json.h" "$scratch/c_native_json_pal.c" json_escape_kind json_is_line_sep_bytes json_line_sep_digit
 register_kernel c-native "check.h" "$scratch/c_native_check_pal.c" type_bucket_n
 
-# Shard 8: c-native-v2
+# Shard 10: c-native-v2
 register_kernel c-native-v2 "lexer.c" "packages/check/c-native/v2/lexer.c" v2_utf16_count v2_byte_at v2_utf8_decode line space v2_is_digit v2_is_hex_digit v2_hex_value ident v2_scan_jsx_text v2_scan_line_comment v2_scan_block_comment v2_scan_string v2_scan_template v2_scan_dec_digits v2_scan_hex_digits v2_scan_exponent v2_scan_number v2_scan_greater v2_scan_regex
 register_kernel c-native-v2 "v2/parser.c" "packages/check/c-native/v2/parser.c" v2_parse_depth_ok v2_parse_mode_can_push v2_parse_mode_can_pop v2_parse_next_capacity v2_parse_atom_len v2_parse_low_flags v2_parse_high_flags v2_parse_is_word_kind v2_parse_is_assign_op v2_parse_is_literal_prop_name v2_parse_is_deprecated_boundary v2_parse_has_deprecated_tag v2_parse_is_modifier_follower_kind v2_parse_made_progress v2_parse_precedence word
 register_kernel c-native-v2 "v2/relate.c" "packages/check/c-native/v2/relate.c" v2_relate_slot_index v2_relate_app_depth_ok v2_relate_pair_in_bounds v2_relate_normalize_primitive v2_relate_any_result v2_relate_is_trivial_true v2_relate_same_projection_fields v2_relate_overflow_kind v2_relate_is_primitive_boxed_source v2_relate_is_non_record_target v2_relate_finalize_cached incomplete
