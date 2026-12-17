@@ -226,6 +226,58 @@ class TestAntiSlackingGates(unittest.TestCase):
     def test_legacy_no_ensures_allowlist_is_empty(self):
         self.assertEqual(cpc.LEGACY_NO_ENSURES_ALLOWLIST, set())
 
+    def test_pal_limit_restricted_to_allowlist(self):
+        src = "static int add1(int x) { return x + 1; }\n"
+        errs = self._validate(src, set(), {"add1": "PAL_LIMIT"})
+        self.assertTrue(any("PAL_LIMIT_ALLOWLIST" in e for e in errs), errs)
+
+    def test_wrapper_rejects_loops_and_cross_file_proved(self):
+        src = """
+        static int proved_kernel(int x) _ensures(return == x + 1) { return x + 1; }
+        static int loop_wrap(int n) {
+            int s = 0;
+            for (int i = 0; i < n; i++) s += proved_kernel(i);
+            return s;
+        }
+        """
+        errs = self._validate(src, {"proved_kernel"}, {"loop_wrap": "WRAPPER"})
+        self.assertTrue(any("not evidenced" in e for e in errs), errs)
+
+    def test_stub_rejects_arbitrary_function_in_fuzz_c(self):
+        src = """
+        static int fake_stub(int x) {
+            if (x > 0) return x + 1;
+            return 0;
+        }
+        """
+        errs = self._validate(src, set(), {"fake_stub": "STUB"}, path="native/compiler/fuzz.c")
+        self.assertTrue(any("not evidenced" in e for e in errs), errs)
+
+    def test_extra_trivial_contract_patterns_rejected(self):
+        src = """
+        static int t1(int x) _ensures((true)) { return x; }
+        static int t2(int x) _ensures(x == x) { return x; }
+        static unsigned t3(unsigned x) _ensures(return <= UINT32_MAX) { return x; }
+        """
+        errs = self._validate(src, {"t1", "t2", "t3"}, {})
+        self.assertEqual(len(errs), 3, errs)
+
+    def test_semicolon_only_and_directory_check_ref_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "verification").mkdir()
+            (root / "test").mkdir()
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tIO\t;\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tIO\ttest\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
+
 
 if __name__ == "__main__":
     unittest.main()

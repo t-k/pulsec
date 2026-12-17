@@ -2317,21 +2317,31 @@ static uint32_t blank_unicode_scalar(_array uint8_t *output, _array const uint8_
   return 3U;
 }
 
-static bool blank_lines(uint8_t *output, const uint8_t *source, uint32_t width, bool unicode) {
-  for (uint32_t at = 0U; at < width;) {
+static bool blank_lines(_array uint8_t *output, _array const uint8_t *source, uint32_t width, bool unicode)
+  _requires(output._length >= width && source._length >= width)
+  _ensures(width == 0U ==> return)
+{
+  uint32_t at = 0U;
+  uint8_t byte = 0U;
+  uint32_t step = 0U;
+  while (at < width)
+    _invariant(_live(at) && _live(byte) && _live(step))
+    _invariant(at <= width && output._length == _old(output._length) && source._length >= width)
+    _decreases(width - at)
+  {
 #ifdef TMT_SIMD_COMPILER
     if (width - at >= 16U && tmt_erase_type_run(output + at, source + at)) {
       at += 16U;
       continue;
     }
 #endif
-    const uint8_t byte = source[at];
+    byte = source[at];
     if (byte < 128U) {
       output[at] = byte == '\n' || byte == '\r' ? byte : ' ';
       at++;
     } else {
       if (!unicode) return false;
-      const uint32_t step = blank_unicode_scalar(output, source, at, width);
+      step = blank_unicode_scalar(output, source, at, width);
       if (step == 0U) return false;
       at += step;
     }
