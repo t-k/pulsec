@@ -8,6 +8,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static uint32_t script_name_bucket(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return < 512u)
+  _ensures(n == 0 ==> return == 0u)
+{
+  uint32_t h = 0u;
+  size_t i = 0;
+  while (i < n)
+    _invariant(i <= n && s._length == n && (i == 0 ==> h == 0u))
+    _decreases(n - i)
+  {
+    h = h * 31u + (uint32_t)s[i];
+    i++;
+  }
+  return h % 512u;
+}
+
 /* Global declarations in scripts share a scope across files. Detect
    overlaps before checking bodies, including type/value collisions. */
 static void script_conflicts(Project *p) {
@@ -27,10 +44,7 @@ static void script_conflicts(Project *p) {
           !eq(t->text, "interface"))
         continue;
       const char *name = t->next->text;
-      uint32_t h = 0;
-      for (const char *s = name; *s; s++)
-        h = h * 31u + (unsigned char)*s;
-      Global **slot = &names[h % 512];
+      Global **slot = &names[script_name_bucket((const uint8_t *)name, strlen(name))];
       for (Global *g = *slot; g; g = g->next)
         if (g->owner != m && eq(g->name, name)) {
           m->unsupported = true;
@@ -86,6 +100,14 @@ static void report(FILE *out, bool json, const char *file, const Report *r) {
 #ifndef PULSEC_CACHE_VERSION
 #define PULSEC_CACHE_VERSION "pulsec-c-cache-2"
 #endif
+static uint64_t pack_module_cache_flags(bool root, bool tsx, bool declaration, bool unsupported, bool unresolved)
+  _ensures(return < 32ULL)
+  _ensures((!root && !tsx && !declaration && !unsupported && !unresolved) ==> return == 0ULL)
+{
+  return (root ? 1ULL : 0ULL) + (tsx ? 2ULL : 0ULL) + (declaration ? 4ULL : 0ULL) +
+         (unsupported ? 8ULL : 0ULL) + (unresolved ? 16ULL : 0ULL);
+}
+
 static void compute_cache_key(const Project *p, uint8_t key[32]) {
   PulsecSha256 ctx;
   pulsec_sha256_init(&ctx);
@@ -116,8 +138,7 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
   for (size_t i = 0; i < p->count; i++) {
     const Module *m = p->files[i];
     pulsec_sha256_str(&ctx, m->path);
-    uint64_t mf = ((uint64_t)m->root << 0) | ((uint64_t)m->tsx << 1) | ((uint64_t)m->declaration << 2) |
-                  ((uint64_t)m->unsupported << 3) | ((uint64_t)m->unresolved << 4);
+    uint64_t mf = pack_module_cache_flags(m->root, m->tsx, m->declaration, m->unsupported, m->unresolved);
     pulsec_sha256_u64(&ctx, mf);
     pulsec_sha256_u64(&ctx, (uint64_t)m->size);
     if (m->source && m->size > 0)
@@ -163,6 +184,27 @@ static void emit_stats(const Project *p, int status, size_t independent, size_t 
   fputs("}\n", stderr);
 }
 
+static int compute_exit_status(size_t unsupported, size_t count)
+  _ensures(return == 0 || return == 1 || return == 2)
+  _ensures(unsupported > 0 ==> return == 2)
+  _ensures((unsupported == 0 && count > 0) ==> return == 1)
+  _ensures((unsupported == 0 && count == 0) ==> return == 0)
+{
+  return unsupported ? 2 : count ? 1 : 0;
+}
+
+static bool cache_capture_eligible(bool has_dir, bool has_key, int error, bool unsupported_config)
+  _ensures(return == (has_dir && has_key && error == 0 && !unsupported_config))
+{
+  return has_dir && has_key && !error && !unsupported_config;
+}
+
+static bool cache_write_eligible(bool stream_ok, size_t unsupported, int status)
+  _ensures(return == (stream_ok && unsupported == 0 && status <= 1))
+{
+  return stream_ok && unsupported == 0 && status <= 1;
+}
+
 static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cache_key,
                      Summary *silent, const Summary *shadow) {
   size_t unsupported = 0, independent = 0, count = 0;
@@ -170,7 +212,7 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
   char *buf = NULL;
   size_t buf_len = 0;
   FILE *out = stdout;
-  bool capture = cache_dir && *cache_dir && cache_key && !p->error && !p->unsupported_config;
+  bool capture = cache_capture_eligible(cache_dir && *cache_dir, cache_key != NULL, p->error, p->unsupported_config);
   if (capture) {
     out = open_memstream(&buf, &buf_len);
     if (!out) {
@@ -204,7 +246,7 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
       count++;
     }
   }
-  int status = unsupported ? 2 : count ? 1 : 0;
+  int status = compute_exit_status(unsupported, count);
   if (silent) {
     *silent = (Summary){status, independent, unsupported, count};
     return status;
@@ -216,7 +258,7 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     if (buf) {
       if (buf_len > 0)
         (void)fwrite(buf, 1, buf_len, stdout);
-      if (stream_ok && unsupported == 0 && status <= 1)
+      if (cache_write_eligible(stream_ok, unsupported, status))
         (void)pulsec_cache_write(cache_dir, cache_key, status, (uint64_t)independent, (uint64_t)count, buf, buf_len);
       free(buf);
     }

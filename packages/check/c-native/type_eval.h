@@ -37,6 +37,14 @@ static bool pending_bound(IR *ir, Type value, Type bound) {
   return false;
 }
 
+static unsigned tuple_rest_element_index(unsigned i, unsigned prefix)
+  _ensures(return <= prefix && return <= i)
+  _ensures(i < prefix ==> return == i)
+  _ensures(i >= prefix ==> return == prefix)
+{
+  return i < prefix ? i : prefix;
+}
+
 static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (depth >= 48 || ++ir->visits > ir->visit_limit)
     return false;
@@ -93,7 +101,7 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
       return false;
     for (unsigned i = 0; i < ir->b[value]; i++)
       if (!satisfies_bound_at(ir, ir->elements[ir->a[value] + i],
-                              ir->elements[ir->a[bound] + (i < prefix ? i : prefix)], depth + 1))
+                              ir->elements[ir->a[bound] + tuple_rest_element_index(i, prefix)], depth + 1))
         return false;
     return true;
   }
@@ -102,6 +110,30 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
     return satisfies_bound_at(ir, ir->elements[ir->a[value]], bound, depth + 1) &&
            satisfies_bound_at(ir, ir->elements[ir->a[value] + 1], bound, depth + 1);
   return false;
+}
+
+static bool is_union_or_intersection_kind(uint8_t kind)
+  _ensures(return == (kind == PULSEC_TK_UNION || kind == PULSEC_TK_INTERSECTION))
+{
+  return kind == PULSEC_TK_UNION || kind == PULSEC_TK_INTERSECTION;
+}
+
+static bool acyclic_bound_stop(Type root, Type current, uint32_t count, unsigned depth, unsigned visits, unsigned visit_limit)
+  _ensures(return == (current == 0u || current >= count || current == root || depth >= 64u || visits > visit_limit))
+{
+  return current == 0u || current >= count || current == root || depth >= 64u || visits > visit_limit;
+}
+
+static bool positions_skip(Type id, uint8_t seen_mask, unsigned side)
+  _ensures(return == (id < FIRST_LOCAL || (((unsigned)seen_mask) & side) != 0u))
+{
+  return id < FIRST_LOCAL || (((unsigned)seen_mask) & side) != 0u;
+}
+
+static bool is_string_literal_type(uint8_t kind, bool is_string)
+  _ensures(return == (kind == PULSEC_TK_LITERAL && is_string))
+{
+  return kind == PULSEC_TK_LITERAL && is_string;
 }
 
 static bool satisfies_bound(IR *ir, Type value, Type bound) {
@@ -113,11 +145,11 @@ static bool satisfies_bound(IR *ir, Type value, Type bound) {
 static bool acyclic_bound(IR *ir, Type root, Type current, unsigned depth) {
   if (current == PULSEC_INVALID_ID)
     return true;
-  if (!current || current >= ir->count || current == root || depth >= 64 || ++ir->visits > ir->visit_limit)
+  if (acyclic_bound_stop(root, current, ir->count, depth, ++ir->visits, ir->visit_limit))
     return false;
   if (ir->kinds[current] == PULSEC_TK_TYPE_PARAM)
     return acyclic_bound(ir, root, ir->b[current], depth + 1);
-  if (ir->kinds[current] == PULSEC_TK_UNION || ir->kinds[current] == PULSEC_TK_INTERSECTION)
+  if (is_union_or_intersection_kind(ir->kinds[current]))
     return acyclic_bound(ir, root, ir->elements[ir->a[current]], depth + 1) &&
            acyclic_bound(ir, root, ir->elements[ir->a[current] + 1], depth + 1);
   return true;
@@ -130,7 +162,7 @@ enum { INPUT = 1, OUTPUT = 2, CONST_PARAM = 4 };
 static unsigned positions(IR *ir, Type id, Type slot, unsigned side, uint8_t *seen, unsigned depth) {
   if (id == slot)
     return side;
-  if (id < FIRST_LOCAL || (seen[id] & side))
+  if (positions_skip(id, seen[id], side))
     return 0;
   if (depth >= 64 || ++ir->visits > ir->visit_limit)
     return 4;
@@ -777,7 +809,7 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   Type root = ir->mapped_from[base];
   if (root && ir->kinds[root] == PULSEC_TK_TYPE_PARAM && tagged(ir, key, KEY_TYPE) && ir->masks[key] == root)
     return symbolic_index(c);
-  if (ir->indexed_fields[base] && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key]) {
+  if (ir->indexed_fields[base] && is_string_literal_type(ir->kinds[key], ir->strings[key])) {
     Type fields = ir->indexed_fields[base];
     if (!property(ir, fields, ir->names[key]))
       return dictionary_item(ir, base);

@@ -46,6 +46,30 @@ static Type construct(Context *c, Token *name, Token *args) {
   return unmodeled(c);
 }
 
+static bool is_readonly_flag(uint8_t flags)
+  _ensures(return == ((flags & PULSEC_FLAG_READONLY) != 0))
+{
+  return (flags & PULSEC_FLAG_READONLY) != 0;
+}
+
+static bool is_number_array_kind(uint8_t kind, Type elem)
+  _ensures(return == (kind == PULSEC_TK_ARRAY && elem == NUMBER_TYPE))
+{
+  return kind == PULSEC_TK_ARRAY && elem == NUMBER_TYPE;
+}
+
+static bool is_pair_tuple_kind(uint8_t kind, uint32_t arity)
+  _ensures(return == (kind == PULSEC_TK_TUPLE && arity == 2u))
+{
+  return kind == PULSEC_TK_TUPLE && arity == 2u;
+}
+
+static bool is_typed_array_arg_compatible(Type arg, uint8_t arg_kind, Type arg_elem)
+  _ensures(return == (arg == BYTES || (arg_kind == PULSEC_TK_ARRAY && arg_elem == NUMBER_TYPE)))
+{
+  return arg == BYTES || is_number_array_kind(arg_kind, arg_elem);
+}
+
 static Type math_call(Context *c, Token *key, Token *args) {
   bool variadic = is(key, "max") || is(key, "min") || is(key, "hypot");
   bool unary = is(key, "abs") || is(key, "floor") || is(key, "ceil") || is(key, "round") ||
@@ -74,7 +98,7 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       is(args->child, "(") && is(args->child->next, "=>")) {
     IR *ir = c->ir;
     bool sort = is(key, "sort");
-    if ((sort && (ir->flags[self] & PULSEC_FLAG_READONLY)) || more(find(args->child, NULL, ","), NULL))
+    if ((sort && is_readonly_flag(ir->flags[self])) || more(find(args->child, NULL, ","), NULL))
       return decline(c);
     Type inputs[] = {ir->a[self], ir->a[self]};
     Context callback = *c;
@@ -233,7 +257,7 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     Type item = (Type)ir->masks[self], index = item;
     bool map = tagged(ir, self, MAP);
     if (map) {
-      if (ir->kinds[item] != PULSEC_TK_TUPLE || ir->b[item] != 2)
+      if (!is_pair_tuple_kind(ir->kinds[item], ir->b[item]))
         return decline(c);
       index = ir->elements[ir->a[item]];
       item = ir->elements[ir->a[item] + 1];
@@ -255,11 +279,11 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
   }
   if (c->ir->kinds[self] == PULSEC_TK_ARRAY) {
     Type item = c->ir->a[self];
-    if (!c->project->lint && is(key, "reverse") && !n && !(c->ir->flags[self] & PULSEC_FLAG_READONLY))
+    if (!c->project->lint && is(key, "reverse") && !n && !is_readonly_flag(c->ir->flags[self]))
       return self;
     if (is(key, "concat") && n == 1 && c->ir->kinds[v[0]] == PULSEC_TK_ARRAY && c->ir->a[v[0]] == item)
       return container(c, 0, item);
-    if (is(key, "push") && !(c->ir->flags[self] & PULSEC_FLAG_READONLY)) {
+    if (is(key, "push") && !is_readonly_flag(c->ir->flags[self])) {
       for (unsigned i = 0; i < n; i++)
         if (!collection_argument(c->ir, v[i], item))
           return decline(c);
@@ -287,7 +311,7 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     return BOOLEAN;
   if (self == BYTES) {
     if (is(key, "set") && (n == 1 || (n == 2 && v[1] == NUMBER_TYPE)) &&
-        (v[0] == BYTES || (c->ir->kinds[v[0]] == PULSEC_TK_ARRAY && c->ir->a[v[0]] == NUMBER_TYPE)))
+        is_typed_array_arg_compatible(v[0], c->ir->kinds[v[0]], c->ir->a[v[0]]))
       return VOID;
     for (unsigned i = 0; i < n; i++)
       if (v[i] != NUMBER_TYPE)

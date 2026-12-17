@@ -135,10 +135,16 @@ static Type union_member(Context *c, Type receiver, Token *key) {
   return value;
 }
 
+static bool is_array_or_tuple_kind(uint8_t kind)
+  _ensures(return == (kind == PULSEC_TK_ARRAY || kind == PULSEC_TK_TUPLE))
+{
+  return kind == PULSEC_TK_ARRAY || kind == PULSEC_TK_TUPLE;
+}
+
 /* Return false for ambiguous receiver shapes. In particular, a method
    named push or set on an opaque object need not be a library method. */
 static bool array_type(IR *ir, Type id) {
-  return ir->kinds[id] == PULSEC_TK_ARRAY || ir->kinds[id] == PULSEC_TK_TUPLE;
+  return is_array_or_tuple_kind(ir->kinds[id]);
 }
 
 static Type lint_call_result(Context *c, Type id, unsigned depth) {
@@ -390,8 +396,14 @@ typedef struct SourceEntry {
   struct SourceEntry *parent, *next;
 } SourceEntry;
 
+static unsigned source_entry_bucket(uint64_t module_addr_shifted, unsigned name_bucket)
+  _ensures(return < 256u)
+{
+  return ((unsigned)(module_addr_shifted ^ (uint64_t)name_bucket)) % 256u;
+}
+
 static SourceEntry *source_entry(Context *c, Module *m, Token *name, bool allow_type, SourceEntry *parent) {
-  unsigned hash = ((uintptr_t)m >> 4 ^ type_bucket(name->text)) % 256;
+  unsigned hash = source_entry_bucket((uint64_t)((uintptr_t)m >> 4), type_bucket(name->text));
   SourceEntry **bucket = &c->ir->sources[hash];
   for (SourceEntry *e = *bucket; e; e = e->next)
     if (e->module == m && e->allow_type == allow_type && is(e->name, name->text))
@@ -508,6 +520,12 @@ static Module *check_source(Context *c, Module *module, Token **name, bool allow
   return e->owner;
 }
 
+static bool is_promise_nominal(uint8_t kind, uint32_t nominal_id)
+  _ensures(return == (kind == PULSEC_TK_NOMINAL && (nominal_id == PROMISE || nominal_id == PROMISE_LIKE)))
+{
+  return kind == PULSEC_TK_NOMINAL && (nominal_id == PROMISE || nominal_id == PROMISE_LIKE);
+}
+
 static Type awaited(Context *c, Type value, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 48 || ++ir->visits > ir->visit_limit)
@@ -517,7 +535,7 @@ static Type awaited(Context *c, Type value, unsigned depth) {
     Type right = awaited(c, ir->elements[ir->a[value] + 1], depth + 1);
     return pair(c, left, right, false);
   }
-  if (ir->kinds[value] == PULSEC_TK_NOMINAL && (ir->a[value] == PROMISE || ir->a[value] == PROMISE_LIKE))
+  if (is_promise_nominal(ir->kinds[value], ir->a[value]))
     return awaited(c, (Type)ir->masks[value], depth + 1);
   /* An open slot can itself be a thenable. */
   if (!c->project->lint && ir->kinds[value] == PULSEC_TK_TYPE_PARAM) {
@@ -633,13 +651,19 @@ static void stream_parameter(Context *c, Token *object, Type controller, Token *
   }
 }
 
+static bool is_iterator_nominal(uint8_t kind, uint32_t nominal_id)
+  _ensures(return == (kind == PULSEC_TK_NOMINAL && nominal_id == ITERATOR))
+{
+  return kind == PULSEC_TK_NOMINAL && nominal_id == ITERATOR;
+}
+
 static Type iteration_element(Context *c, Type source, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 32 || ++ir->visits > ir->visit_limit)
     return BAD;
   if (source == ANY)
     return ANY;
-  if (ir->kinds[source] == PULSEC_TK_NOMINAL && ir->a[source] == ITERATOR)
+  if (is_iterator_nominal(ir->kinds[source], ir->a[source]))
     return (Type)ir->masks[source];
   if (ir->kinds[source] == PULSEC_TK_ARRAY)
     return ir->a[source];
@@ -715,6 +739,12 @@ static Type web_factory(Context *c, Token *params) {
   return lexical_declaration(&module, ctor) ? BAD : callable(c, web_object(c, ctor), NULL, 0);
 }
 
+static bool tuple_elements_fit(uint32_t count, uint32_t ne)
+  _ensures(return == (ne <= LIMIT && count <= LIMIT - ne))
+{
+  return ne <= LIMIT && count <= LIMIT - ne;
+}
+
 /* Tuple slots are evaluated before publication. A missing slot must not
    borrow the promise classification of another element. */
 static Type tuple_values(Context *c, Token *array, bool unwrap) {
@@ -735,7 +765,7 @@ static Type tuple_values(Context *c, Token *array, bool unwrap) {
     p = comma->next;
   }
   IR *ir = c->ir;
-  if (count > LIMIT - ir->ne)
+  if (!tuple_elements_fit(count, ir->ne))
     return decline(c);
   unsigned start = ir->ne;
   for (unsigned i = 0; i < count; i++)

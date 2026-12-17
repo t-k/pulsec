@@ -210,6 +210,27 @@ static char peek(Reader *r) {
       return *r->s;
   }
 }
+static bool is_control_byte(uint8_t c)
+  _ensures(return == (c < 32))
+{
+  return c < 32;
+}
+static bool is_json_escape_byte(uint8_t c)
+  _ensures(return == (c == 47 || c == 92 || c == 34))
+{
+  return c == '/' || c == '\\' || c == '"';
+}
+static uint8_t json_close_delim(uint8_t open)
+  _ensures(open == 91 ==> return == 93)
+  _ensures(open == 123 ==> return == 125)
+  _ensures((open != 91 && open != 123) ==> return == 0)
+{
+  if (open == '[')
+    return ']';
+  if (open == '{')
+    return '}';
+  return 0;
+}
 static char *string(Reader *r) {
   if (peek(r) != '"') {
     r->bad = true;
@@ -219,7 +240,7 @@ static char *string(Reader *r) {
   while (*r->s && *r->s != '"') {
     if (*r->s == '\\' && r->s[1])
       r->s++;
-    if ((unsigned char)*r->s < 32)
+    if (is_control_byte((uint8_t)*r->s))
       r->bad = true;
     r->s++;
   }
@@ -231,7 +252,7 @@ static char *string(Reader *r) {
   while (start < r->s) {
     if (*start == '\\') {
       start++;
-      if (!strchr("/\\\"", *start))
+      if (!is_json_escape_byte((uint8_t)*start))
         r->bad = true;
     }
     *out++ = *start++;
@@ -250,7 +271,7 @@ static Json *json(Reader *r, int depth) {
     j->value = string(r);
   else if (c == '[' || c == '{') {
     r->s++;
-    char end = c == '[' ? ']' : '}';
+    char end = (char)json_close_delim((uint8_t)c);
     Json **tail = &j->child;
     while (!r->bad && peek(r) != end) {
       char *key = NULL;
@@ -656,6 +677,15 @@ Module *augmentation_target(const Project *p, Arena *scratch, const Module *from
   return NULL;
 }
 
+static size_t next_file_capacity(size_t cap)
+  _requires(cap <= 1073741824)
+  _ensures(return >= 32 && return > cap)
+  _ensures(cap < 16 ==> return == 32)
+  _ensures(cap >= 16 ==> return == cap * 2)
+{
+  return cap < 16 ? 32 : cap * 2;
+}
+
 static Module *add_canonical(Project *p, const char *real, bool root) {
   Module **slot = path_slot(p, real);
   for (Module *file = *slot; file; file = file->hash_next)
@@ -664,7 +694,7 @@ static Module *add_canonical(Project *p, const char *real, bool root) {
       return file;
     }
   if (p->count == p->capacity) {
-    p->capacity = p->capacity ? p->capacity * 2 : 32;
+    p->capacity = next_file_capacity(p->capacity);
     Module **files = alloc_zero(&p->arena, p->capacity * sizeof(Module *));
     if (p->count)
       memcpy(files, p->files, p->count * sizeof(Module *));
@@ -769,11 +799,17 @@ static int root_order(const void *a, const void *b) {
   bool dx = strchr(x, '/') != NULL, dy = strchr(y, '/') != NULL;
   return dx == dy ? strcmp(x, y) : dx ? 1 : -1;
 }
+static bool is_relative_or_abs_spec(uint8_t first)
+  _ensures(return == (first == 46 || first == 47))
+{
+  return first == '.' || first == '/';
+}
+
 /* The importer directory is canonical. Reuse a loaded module only for
    the first candidate. Later extensions still require filesystem probes. */
 static Module *first_candidate(Project *p, const char *dir, const char *spec) {
   Arena *a = &p->arena;
-  if (*spec != '.' && *spec != '/')
+  if (!is_relative_or_abs_spec((uint8_t)*spec))
     return NULL;
   while (!strncmp(spec, "../", 3)) {
     dir = parent(a, dir);
@@ -869,7 +905,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
 #endif
   Json *mapping = get(config->paths, edge->spec);
   const char *capture = NULL;
-  if (!mapping && config->paths && config->paths->kind == '{' && edge->spec[0] != '.' && edge->spec[0] != '/') {
+  if (!mapping && config->paths && config->paths->kind == '{' && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
     size_t length = strlen(edge->spec), best = 0;
     for (Json *pattern = config->paths->child; pattern; pattern = pattern->next) {
       const char *star = strchr(pattern->key, '*');
@@ -921,6 +957,12 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   }
 }
 
+static bool discover_span_valid(uint32_t start, uint32_t end, size_t size)
+  _ensures(return == (start < end && (size_t)end <= size))
+{
+  return start < end && (size_t)end <= size;
+}
+
 /* Each discovery job owns its module and arena. The caller alone resolves
    edges and extends the file list after the workers have joined. */
 static void discover(const Project *p, Module *m) {
@@ -946,7 +988,7 @@ static void discover(const Project *p, Module *m) {
     if (p->check_v2 && kind == TMT_AN_REC_DYNAMIC_IMPORT && (r[0] >> 8 & TMT_AN_FLAG_DYNAMIC) &&
         r[3] == TMT_AN_NONE && r[4] == TMT_AN_NONE)
       continue;
-    if (r[3] >= r[4] || r[4] > m->size) {
+    if (!discover_span_valid(r[3], r[4], m->size)) {
       m->unresolved = true;
       continue;
     }
