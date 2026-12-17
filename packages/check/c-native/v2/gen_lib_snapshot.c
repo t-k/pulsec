@@ -61,8 +61,7 @@ static uint32_t v2_gen_relocate_parent(uint32_t parent, uint32_t base)
   return parent != V2_NONE ? parent + base : V2_NONE;
 }
 
-static bool v2_gen_section_fits(size_t aligned_offset, uint32_t count, uint32_t stride)
-  _requires(aligned_offset <= UINT32_MAX)
+static bool v2_gen_section_fits(uint32_t aligned_offset, uint32_t count, uint32_t stride)
   _ensures(return == ((uint64_t)count * (uint64_t)stride <= (uint64_t)UINT32_MAX - (uint64_t)aligned_offset))
 {
   uint64_t bytes = (uint64_t)count * (uint64_t)stride;
@@ -191,7 +190,7 @@ int main(int argc, char **argv) {
     require(size <= UINT32_MAX - 7u, "image too large");
     size = v2_gen_align8(size);
     h.section[i] = (V2Section){size, buffers[i].count};
-    require(v2_gen_section_fits(size, buffers[i].count, v2_stride[i]), "image too large");
+    require(v2_gen_section_fits((uint32_t)size, buffers[i].count, v2_stride[i]), "image too large");
     size += (size_t)buffers[i].count * v2_stride[i];
   }
   h.size = size;
