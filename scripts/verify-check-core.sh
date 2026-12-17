@@ -128,33 +128,51 @@ done
   "$work/pal_ir/FuncImpl_pulsec_check_is_subtype.fst"
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
   --only-function pulsec_check_stmt_caps \
+  --only-function pulsec_check_stmts \
   native/check/stmt-check.c -o "$work/pal_stmt"
-for fst in "$work/pal_stmt/Func_pulsec_check_stmt_caps.fst" "$work/pal_stmt/FuncImpl_pulsec_check_stmt_caps.fst"; do
-  if [ -f "$fst" ]; then
-    "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
-      --include "$pal_root/pulse" --include "$work/pal_stmt" \
-      --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
-  fi
+for pal_fn in pulsec_check_stmt_caps pulsec_check_stmts; do
+  for fst in "$work/pal_stmt/Func_${pal_fn}.fst" "$work/pal_stmt/FuncImpl_${pal_fn}.fst"; do
+    if [ -f "$fst" ]; then
+      "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+        --include "$pal_root/pulse" --include "$work/pal_stmt" \
+        --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+    fi
+  done
 done
 
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
   --only-function pulsec_check_type_ops_caps \
+  --only-function pulsec_check_lookup_prop \
+  --only-function pulsec_check_call \
+  --only-function pulsec_check_binary_op \
+  --only-function pulsec_check_index \
   native/check/type-ops.c -o "$work/pal_ops"
-for fst in "$work/pal_ops/Func_pulsec_check_type_ops_caps.fst" "$work/pal_ops/FuncImpl_pulsec_check_type_ops_caps.fst"; do
-  if [ -f "$fst" ]; then
-    "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
-      --include "$pal_root/pulse" --include "$work/pal_ops" \
-      --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
-  fi
+for pal_fn in pulsec_check_type_ops_caps pulsec_check_lookup_prop pulsec_check_call pulsec_check_binary_op pulsec_check_index; do
+  for fst in "$work/pal_ops/Func_${pal_fn}.fst" "$work/pal_ops/FuncImpl_${pal_fn}.fst"; do
+    if [ -f "$fst" ]; then
+      "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+        --include "$pal_root/pulse" --include "$work/pal_ops" \
+        --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+    fi
+  done
 done
 
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
+  --only-function pulsec_v2_validate_header \
   --only-function pulsec_v2_validate_layout \
+  --only-function pulsec_v2_validate_counts \
+  --only-function pulsec_v2_mask128_contains \
+  --only-function pulsec_v2_mask128_subset \
   native/check/v2-snapshot.c -o "$work/pal_snap"
-"$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
-  --include "$pal_root/pulse" --include "$work/pal_snap" \
-  --cache_checked_modules --cache_dir "$work/pal_cache" \
-  "$work/pal_snap/FuncImpl_pulsec_v2_validate_layout.fst"
+for pal_fn in pulsec_v2_validate_header pulsec_v2_validate_layout pulsec_v2_validate_counts pulsec_v2_mask128_contains pulsec_v2_mask128_subset; do
+  for fst in "$work/pal_snap/Func_${pal_fn}.fst" "$work/pal_snap/FuncImpl_${pal_fn}.fst"; do
+    if [ -f "$fst" ]; then
+      "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+        --include "$pal_root/pulse" --include "$work/pal_snap" \
+        --cache_checked_modules --cache_dir "$work/pal_cache" "$fst"
+    fi
+  done
+done
 
 # Model checking: prefer targeted-model-checking (tmc) when available, falling back to cbmc.
 tmc=${TMC_EXE:-$(command -v tmc 2>/dev/null || true)}

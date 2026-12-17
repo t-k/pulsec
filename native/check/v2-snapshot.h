@@ -19,7 +19,17 @@ bool pulsec_v2_validate_header(
   uint32_t reserved,
   uint32_t header_size,
   uint32_t length
-);
+)
+  _ensures(return == (
+    magic == 0x324c5350U &&
+    endian == 0x01020304U &&
+    version == 1U &&
+    alignment == 8U &&
+    size == length &&
+    reserved == 0U &&
+    length >= header_size &&
+    header_size > 0U
+  ));
 
 bool pulsec_v2_validate_layout(
   _array const uint32_t *offsets,
@@ -40,16 +50,26 @@ bool pulsec_v2_validate_counts(
   uint32_t atoms_count,
   uint32_t nodes_count,
   uint32_t high_flags_count
-);
+)
+  _ensures(return == (
+    strings_count > 0U &&
+    files_count > 0U &&
+    files_count <= 128U &&
+    globals_count > 0U &&
+    atoms_count == nodes_count &&
+    high_flags_count == nodes_count
+  ));
 
-bool pulsec_v2_mask128_contains(uint64_t lo, uint64_t hi, uint32_t id);
+bool pulsec_v2_mask128_contains(uint64_t lo, uint64_t hi, uint32_t id)
+  _ensures(id >= 128U ==> !return);
 
 bool pulsec_v2_mask128_subset(
   uint64_t sub_lo,
   uint64_t sub_hi,
   uint64_t sup_lo,
   uint64_t sup_hi
-);
+)
+  _ensures(return == (((sub_lo & sup_lo) == sub_lo) && ((sub_hi & sup_hi) == sub_hi)));
 
 #ifdef __cplusplus
 }
