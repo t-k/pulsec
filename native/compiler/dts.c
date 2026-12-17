@@ -467,8 +467,11 @@ static inline uint32_t dts_skip_struct_run(const uint8_t *src, uint32_t i, uint3
 #endif
 
 /* Module-mode strict binding identifier check (rejects JS reserved & strict-mode reserved words). */
-static inline bool dts_is_valid_binding_ident(const uint8_t *src, uint32_t start, uint32_t len) {
-  if (len == 0) return false;
+static inline bool dts_is_valid_binding_ident(_array const uint8_t *src, uint32_t start, uint32_t len)
+  _requires(start <= src._length && len <= src._length - start)
+  _ensures(len == 0U ==> !return)
+{
+  if (len == 0U) return false;
   const uint8_t kw = dv_classify_kw(src + start, len);
   if (dv_kw_reserved[kw]) return false;
   if (kw == DV_KW_AWAIT || kw == DV_KW_LET || kw == DV_KW_STATIC ||
@@ -482,7 +485,10 @@ static inline bool dts_is_valid_binding_ident(const uint8_t *src, uint32_t start
   return true;
 }
 
-static inline bool dts_is_primitive_type_kw(const uint8_t *s, uint32_t len) {
+static inline bool dts_is_primitive_type_kw(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures((len < 3U || len > 9U || len == 8U) ==> !return)
+{
   switch (len) {
     case 3U: return memcmp(s, "any", 3) == 0;
     case 4U: return memcmp(s, "void", 4) == 0 || memcmp(s, "null", 4) == 0;
@@ -534,11 +540,15 @@ static inline bool dts_is_plain_int_semi(_array const uint8_t *src, uint32_t siz
   return true;
 }
 
-static inline bool is_id_start(uint8_t c) {
+static inline bool is_id_start(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 1U) != 0U))
+{
   return (tmt_id_lut[c] & 1U) != 0;
 }
 
-static inline bool is_id_part(uint8_t c) {
+static inline bool is_id_part(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 2U) != 0U))
+{
   return (tmt_id_lut[c] & 2U) != 0;
 }
 
@@ -548,12 +558,23 @@ static inline bool is_ws(uint8_t c)
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t size, uint32_t pos) {
+static inline uint32_t scan_ident_end(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos <= size)
+  _ensures(return >= pos && return <= size)
+  _ensures((pos < size && (tmt_id_lut[src[pos]] & 1U) != 0U) ==> return > pos)
+  _ensures((pos == size || (tmt_id_lut[src[pos]] & 1U) == 0U) ==> return == pos)
+{
   if (pos >= size || !is_id_start(src[pos])) return pos;
   pos++;
   /* Most TypeScript identifiers are <= 12 bytes; avoid NEON setup overhead on short identifiers. */
   const uint32_t fast_lim = (size - pos < 12U) ? size : pos + 12U;
-  while (pos < fast_lim && is_id_part(src[pos])) pos++;
+  while (pos < fast_lim && is_id_part(src[pos]))
+    _invariant(_live(pos))
+    _invariant(pos > _old(pos) && pos <= fast_lim && fast_lim <= size)
+    _decreases(fast_lim - pos)
+  {
+    pos++;
+  }
   if (pos < fast_lim) return pos;
 #ifdef TMT_DTS_USE_SIMD
   while (size - pos >= 16U) {
@@ -562,7 +583,13 @@ static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t size, uint32_
     if (run < 16U) return pos;
   }
 #endif
-  while (pos < size && is_id_part(src[pos])) pos++;
+  while (pos < size && is_id_part(src[pos]))
+    _invariant(_live(pos))
+    _invariant(pos > _old(pos) && pos <= size)
+    _decreases(size - pos)
+  {
+    pos++;
+  }
   return pos;
 }
 
@@ -572,16 +599,41 @@ static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t size, uint32_
  * syntactically guaranteed-valid flat object literal ending with an explicit `;`.
  * On any non-flat, commented, escaped, or uncertain syntax, returns false with zero side effects
  * so the caller falls back cleanly to `scan_stmt_end_asi` + `verify_expr_1pass`. */
-static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out) {
-  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+static inline bool dts_is_plain_flat_obj_semi(_array const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out)
+  _requires(src._length >= size && p <= size && size <= 0x7fffffffU)
+  _ensures(return ==> (*after_semi_out > p && *after_semi_out <= size && src[*after_semi_out - 1U] == 59))
+{
+  while (p < size && (src[p] == ' ' || src[p] == '\t'))
+    _invariant(_live(p))
+    _invariant(p >= _old(p) && p <= size)
+    _decreases(size - p)
+  {
+    p++;
+  }
   if (p >= size || src[p] != '{') return false;
   p++;
-  for (;;) {
-    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r')) p++;
+  while (p < size)
+    _invariant(_live(p))
+    _invariant(p > _old(p) && p <= size)
+    _decreases(size - p)
+  {
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r'))
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p >= size) return false;
     if (src[p] == '}') {
       p++;
-      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t'))
+        _invariant(_live(p))
+        _invariant(p > _old(p) && p <= size)
+        _decreases(size - p)
+      {
+        p++;
+      }
       if (p >= size || src[p] != ';') return false;
       *after_semi_out = p + 1U;
       return true;
@@ -590,10 +642,22 @@ static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size,
     if (!is_id_start(src[p])) return false;
     p = scan_ident_end(src, size, p);
     if (p >= size || src[p] >= 0x80U) return false;
-    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    while (p < size && (src[p] == ' ' || src[p] == '\t'))
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p >= size || src[p] != ':') return false;
     p++;
-    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    while (p < size && (src[p] == ' ' || src[p] == '\t'))
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p >= size) return false;
     /* Property value: plain integer, single-line unescaped ASCII string, or true/false/null */
     uint8_t vc = src[p];
@@ -625,7 +689,13 @@ static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size,
         p += 16U;
       }
 #endif
-      while (p < size && src[p] != q && src[p] != '\\' && src[p] != '\n' && src[p] != '\r') p++;
+      while (p < size && src[p] != q && src[p] != '\\' && src[p] != '\n' && src[p] != '\r')
+        _invariant(_live(p))
+        _invariant(p > _old(p) && p <= size)
+        _decreases(size - p)
+      {
+        p++;
+      }
       if (p >= size || src[p] != q) return false;
       p++;
     } else if (vc == '0') {
@@ -633,7 +703,13 @@ static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size,
       if (p < size && ((src[p] >= '0' && src[p] <= '9') || is_id_start(src[p]) || src[p] == '.')) return false;
     } else if (vc >= '1' && vc <= '9') {
       p++;
-      while (p < size && src[p] >= '0' && src[p] <= '9') p++;
+      while (p < size && src[p] >= '0' && src[p] <= '9')
+        _invariant(_live(p))
+        _invariant(p > _old(p) && p <= size)
+        _decreases(size - p)
+      {
+        p++;
+      }
       if (p < size && (is_id_start(src[p]) || src[p] == '.')) return false;
     } else if (vc == 't' && size - p >= 4U && memcmp(src + p, "true", 4U) == 0 &&
                (p + 4U >= size || !is_id_part(src[p + 4U]))) {
@@ -647,7 +723,13 @@ static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size,
     } else {
       return false;
     }
-    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r')) p++;
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r'))
+      _invariant(_live(p))
+      _invariant(p > _old(p) && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p >= size) return false;
     if (src[p] == ',') {
       p++;
@@ -655,25 +737,45 @@ static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size,
     }
     if (src[p] == '}') {
       p++;
-      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t'))
+        _invariant(_live(p))
+        _invariant(p > _old(p) && p <= size)
+        _decreases(size - p)
+      {
+        p++;
+      }
       if (p >= size || src[p] != ';') return false;
       *after_semi_out = p + 1U;
       return true;
     }
     return false;
   }
+  return false;
 }
 
 /* Single-pass scanner+validator for flat interface bodies `{ prop?: Type; ... }`.
  * Eliminates scanning the interface body twice (`skip_balanced` + `validate_type_body_annotated`).
  * Returns false on any nested `{`/`(`, comment, string, ASI newline, or unannotated member so the
  * caller falls back cleanly to the general two-step path. */
-static inline bool dts_scan_and_validate_flat_interface_body(const uint8_t *src, uint32_t size,
-                                                             uint32_t brace_at, uint32_t *body_end_out) {
+static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_t *src, uint32_t size,
+                                                             uint32_t brace_at, uint32_t *body_end_out)
+  _requires(src._length >= size && brace_at <= size && size <= 0x7fffffffU)
+  _ensures(return ==> (*body_end_out > brace_at && *body_end_out <= size && src[*body_end_out - 1U] == 125))
+{
   if (brace_at >= size || src[brace_at] != '{') return false;
   uint32_t p = brace_at + 1U;
-  for (;;) {
-    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r' || src[p] == ';')) p++;
+  while (p < size)
+    _invariant(_live(p))
+    _invariant(p > brace_at && p <= size)
+    _decreases(size - p)
+  {
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r' || src[p] == ';'))
+      _invariant(_live(p))
+      _invariant(p > brace_at && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p >= size) return false;
     if (src[p] == '}') {
       *body_end_out = p + 1U;
@@ -686,23 +788,45 @@ static inline bool dts_scan_and_validate_flat_interface_body(const uint8_t *src,
     /* Optional `readonly` modifier before property name */
     if (p - ks == 8U && memcmp(src + ks, "readonly", 8U) == 0 && (src[p] == ' ' || src[p] == '\t')) {
       uint32_t q = p;
-      while (q < size && (src[q] == ' ' || src[q] == '\t')) q++;
+      while (q < size && (src[q] == ' ' || src[q] == '\t'))
+        _invariant(_live(q))
+        _invariant(q >= p && q <= size)
+        _decreases(size - q)
+      {
+        q++;
+      }
       if (q < size && is_id_start(src[q])) {
         p = scan_ident_end(src, size, q);
         if (p >= size || src[p] >= 0x80U) return false;
       }
     }
-    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    while (p < size && (src[p] == ' ' || src[p] == '\t'))
+      _invariant(_live(p))
+      _invariant(p > brace_at && p <= size)
+      _decreases(size - p)
+    {
+      p++;
+    }
     if (p < size && src[p] == '?') {
       p++;
-      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t'))
+        _invariant(_live(p))
+        _invariant(p > brace_at && p <= size)
+        _decreases(size - p)
+      {
+        p++;
+      }
     }
     if (p >= size || src[p] != ':') return false;
     p++;
     /* Scan flat type expression until top-level `;` (balanced `<...>` and `[...]`, no `{`, `(`, comments, quotes, newlines). */
     uint32_t angle = 0, bracket = 0;
     bool has_type_tok = false;
-    while (p < size) {
+    while (p < size)
+      _invariant(_live(p) && _live(angle) && _live(bracket) && _live(has_type_tok))
+      _invariant(p > brace_at && p <= size)
+      _decreases(size - p)
+    {
       uint8_t c = src[p];
       if (c == ';') {
         if (angle != 0 || bracket != 0 || !has_type_tok) return false;
@@ -724,6 +848,7 @@ static inline bool dts_scan_and_validate_flat_interface_body(const uint8_t *src,
       p++;
     }
   }
+  return false;
 }
 
 static inline uint32_t skip_ws(_array const uint8_t *src, uint32_t size, uint32_t pos)
@@ -823,7 +948,10 @@ static inline int64_t skip_trivia(const uint8_t *src, uint32_t size, uint32_t po
   return (int64_t)pos;
 }
 
-static inline bool match_kw(const uint8_t *src, uint32_t size, uint32_t pos, const char *kw, uint32_t kw_len) {
+static inline bool match_kw(_array const uint8_t *src, uint32_t size, uint32_t pos, _array const char *kw, uint32_t kw_len)
+  _requires(src._length >= size && pos <= size && kw_len > 0U && kw._length >= kw_len)
+  _ensures(return ==> (size - pos >= kw_len && src[pos] == (uint8_t)kw[0]))
+{
   if (size - pos < kw_len || src[pos] != (uint8_t)kw[0]) return false;
   if (kw_len > 1U && memcmp(src + pos + 1U, kw + 1U, kw_len - 1U) != 0) return false;
   if (pos + kw_len < size && (is_id_part(src[pos + kw_len]) || src[pos + kw_len] >= 0x80U)) return false;
@@ -1406,8 +1534,11 @@ static int64_t scan_stmt_end(const uint8_t *src, uint32_t size, uint32_t pos, bo
   return -1;
 }
 
-static bool is_continuation_prev(const uint8_t *src, uint32_t pos_end) {
-  if (pos_end == 0) return true;
+static bool is_continuation_prev(_array const uint8_t *src, uint32_t pos_end)
+  _requires(src._length >= pos_end)
+  _ensures(pos_end == 0U ==> return)
+{
+  if (pos_end == 0U) return true;
   const uint8_t c = src[pos_end - 1U];
   if (c == '+' && pos_end >= 2U && src[pos_end - 2U] == '+') return false;
   if (c == '-' && pos_end >= 2U && src[pos_end - 2U] == '-') return false;
@@ -1424,36 +1555,50 @@ static bool is_continuation_prev(const uint8_t *src, uint32_t pos_end) {
   if (c == '>' && pos_end >= 2U && src[pos_end - 2U] == '=') return true;
   if (is_id_part(c)) {
     uint32_t s = pos_end;
-    while (s > 0 && is_id_part(src[s - 1U])) s--;
+    while (s > 0U && is_id_part(src[s - 1U]))
+      _invariant(_live(s))
+      _invariant(s <= pos_end)
+      _decreases(s)
+    {
+      s--;
+    }
     /* Member access like `Bar.type` or `o.from` is not a statement-continuing keyword. */
     uint32_t bp = s;
-    while (bp > 0 && is_ws(src[bp - 1U])) bp--;
-    if (bp > 0 && src[bp - 1U] == '.') return false;
+    while (bp > 0U && is_ws(src[bp - 1U]))
+      _invariant(_live(bp))
+      _invariant(bp <= s)
+      _decreases(bp)
+    {
+      bp--;
+    }
+    if (bp > 0U && src[bp - 1U] == '.') return false;
     const uint32_t len = pos_end - s;
-    const uint8_t *w = src + s;
-    if (len == 5U && memcmp(w, "const", 5) == 0) {
+    if (len == 5U && memcmp(src + s, "const", 5) == 0) {
       if (bp >= 2U && memcmp(src + bp - 2U, "as", 2) == 0 && (bp == 2U || !is_id_part(src[bp - 3U]))) {
         return false;
       }
       return true;
     }
-    if ((len == 7U && memcmp(w, "extends", 7) == 0) ||
-        (len == 2U && (memcmp(w, "as", 2) == 0 || memcmp(w, "in", 2) == 0)) ||
-        (len == 9U && memcmp(w, "satisfies", 9) == 0) ||
-        (len == 6U && (memcmp(w, "typeof", 6) == 0 || memcmp(w, "export", 6) == 0 || memcmp(w, "import", 6) == 0)) ||
-        (len == 5U && (memcmp(w, "keyof", 5) == 0 || memcmp(w, "infer", 5) == 0 || memcmp(w, "await", 5) == 0)) ||
-        (len == 8U && memcmp(w, "readonly", 8) == 0) ||
-        (len == 7U && memcmp(w, "declare", 7) == 0) ||
-        (len == 6U && memcmp(w, "return", 6) == 0) ||
-        (len == 4U && (memcmp(w, "type", 4) == 0 || memcmp(w, "from", 4) == 0)) ||
-        (len == 3U && (memcmp(w, "let", 3) == 0 || memcmp(w, "var", 3) == 0 || memcmp(w, "new", 3) == 0))) {
+    if ((len == 7U && memcmp(src + s, "extends", 7) == 0) ||
+        (len == 2U && (memcmp(src + s, "as", 2) == 0 || memcmp(src + s, "in", 2) == 0)) ||
+        (len == 9U && memcmp(src + s, "satisfies", 9) == 0) ||
+        (len == 6U && (memcmp(src + s, "typeof", 6) == 0 || memcmp(src + s, "export", 6) == 0 || memcmp(src + s, "import", 6) == 0)) ||
+        (len == 5U && (memcmp(src + s, "keyof", 5) == 0 || memcmp(src + s, "infer", 5) == 0 || memcmp(src + s, "await", 5) == 0)) ||
+        (len == 8U && memcmp(src + s, "readonly", 8) == 0) ||
+        (len == 7U && memcmp(src + s, "declare", 7) == 0) ||
+        (len == 6U && memcmp(src + s, "return", 6) == 0) ||
+        (len == 4U && (memcmp(src + s, "type", 4) == 0 || memcmp(src + s, "from", 4) == 0)) ||
+        (len == 3U && (memcmp(src + s, "let", 3) == 0 || memcmp(src + s, "var", 3) == 0 || memcmp(src + s, "new", 3) == 0))) {
       return true;
     }
   }
   return false;
 }
 
-static bool is_continuation_next(const uint8_t *src, uint32_t size, uint32_t pos) {
+static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos <= size)
+  _ensures(pos >= size ==> !return)
+{
   if (pos >= size) return false;
   const uint8_t c = src[pos];
   if (c == '|' || c == '&' || c == '?' || c == ':' || c == '.' || c == '=' ||

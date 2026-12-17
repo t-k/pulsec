@@ -88,9 +88,14 @@ static const uint8_t kw_asi_stmt_start[KW_COUNT] = {
   [KW_CLASS] = 1, [KW_ENUM] = 1, [KW_NAMESPACE] = 1, [KW_ABSTRACT] = 1, [KW_USING] = 1,
 };
 
-static inline uint8_t classify_kw(const uint8_t *s, uint32_t len) {
+static inline uint8_t classify_kw(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures(return < KW_COUNT)
+  _ensures((len < 2U || len > 11U) ==> return == KW_NONE)
+{
+  if (len < 2U || len > 11U) return KW_NONE;
   const uint8_t c = s[0];
-  if (len < 2 || len > 11 || c < 'a' || c > 'y') return KW_NONE;
+  if (c < 'a' || c > 'y') return KW_NONE;
   switch (len) {
     case 2:
       if (c == 'a' && s[1] == 's') return KW_AS;
@@ -116,102 +121,102 @@ static inline uint8_t classify_kw(const uint8_t *s, uint32_t len) {
       }
     case 4:
       switch (c) {
-        case 'c': return !memcmp(s + 1, "ase", 3) ? KW_CASE : KW_NONE;
+        case 'c': return !memcmp(s, "case", 4) ? KW_CASE : KW_NONE;
         case 'e':
-          if (!memcmp(s + 1, "lse", 3)) return KW_ELSE;
-          if (!memcmp(s + 1, "num", 3)) return KW_ENUM;
+          if (!memcmp(s, "else", 4)) return KW_ELSE;
+          if (!memcmp(s, "enum", 4)) return KW_ENUM;
           return KW_NONE;
-        case 'f': return !memcmp(s + 1, "rom", 3) ? KW_FROM : KW_NONE;
-        case 'n': return !memcmp(s + 1, "ull", 3) ? KW_NULL : KW_NONE;
+        case 'f': return !memcmp(s, "from", 4) ? KW_FROM : KW_NONE;
+        case 'n': return !memcmp(s, "null", 4) ? KW_NULL : KW_NONE;
         case 't':
-          if (!memcmp(s + 1, "ype", 3)) return KW_TYPE;
-          if (!memcmp(s + 1, "his", 3)) return KW_THIS;
-          if (!memcmp(s + 1, "rue", 3)) return KW_TRUE;
+          if (!memcmp(s, "type", 4)) return KW_TYPE;
+          if (!memcmp(s, "this", 4)) return KW_THIS;
+          if (!memcmp(s, "true", 4)) return KW_TRUE;
           return KW_NONE;
-        case 'v': return !memcmp(s + 1, "oid", 3) ? KW_VOID : KW_NONE;
-        case 'w': return !memcmp(s + 1, "ith", 3) ? KW_WITH : KW_NONE;
+        case 'v': return !memcmp(s, "void", 4) ? KW_VOID : KW_NONE;
+        case 'w': return !memcmp(s, "with", 4) ? KW_WITH : KW_NONE;
         default: return KW_NONE;
       }
     case 5:
       switch (c) {
         case 'a':
-          if (!memcmp(s + 1, "sync", 4)) return KW_ASYNC;
-          if (!memcmp(s + 1, "wait", 4)) return KW_AWAIT;
+          if (!memcmp(s, "async", 5)) return KW_ASYNC;
+          if (!memcmp(s, "await", 5)) return KW_AWAIT;
           return KW_NONE;
-        case 'b': return !memcmp(s + 1, "reak", 4) ? KW_BREAK : KW_NONE;
+        case 'b': return !memcmp(s, "break", 5) ? KW_BREAK : KW_NONE;
         case 'c':
-          if (!memcmp(s + 1, "onst", 4)) return KW_CONST;
-          if (!memcmp(s + 1, "lass", 4)) return KW_CLASS;
-          if (!memcmp(s + 1, "atch", 4)) return KW_CATCH;
+          if (!memcmp(s, "const", 5)) return KW_CONST;
+          if (!memcmp(s, "class", 5)) return KW_CLASS;
+          if (!memcmp(s, "catch", 5)) return KW_CATCH;
           return KW_NONE;
-        case 'f': return !memcmp(s + 1, "alse", 4) ? KW_FALSE : KW_NONE;
-        case 'i': return !memcmp(s + 1, "nfer", 4) ? KW_INFER : KW_NONE;
-        case 'k': return !memcmp(s + 1, "eyof", 4) ? KW_KEYOF : KW_NONE;
-        case 's': return !memcmp(s + 1, "uper", 4) ? KW_SUPER : KW_NONE;
-        case 't': return !memcmp(s + 1, "hrow", 4) ? KW_THROW : KW_NONE;
-        case 'u': return !memcmp(s + 1, "sing", 4) ? KW_USING : KW_NONE;
-        case 'w': return !memcmp(s + 1, "hile", 4) ? KW_WHILE : KW_NONE;
-        case 'y': return !memcmp(s + 1, "ield", 4) ? KW_YIELD : KW_NONE;
+        case 'f': return !memcmp(s, "false", 5) ? KW_FALSE : KW_NONE;
+        case 'i': return !memcmp(s, "infer", 5) ? KW_INFER : KW_NONE;
+        case 'k': return !memcmp(s, "keyof", 5) ? KW_KEYOF : KW_NONE;
+        case 's': return !memcmp(s, "super", 5) ? KW_SUPER : KW_NONE;
+        case 't': return !memcmp(s, "throw", 5) ? KW_THROW : KW_NONE;
+        case 'u': return !memcmp(s, "using", 5) ? KW_USING : KW_NONE;
+        case 'w': return !memcmp(s, "while", 5) ? KW_WHILE : KW_NONE;
+        case 'y': return !memcmp(s, "yield", 5) ? KW_YIELD : KW_NONE;
         default: return KW_NONE;
       }
     case 6:
       switch (c) {
-        case 'a': return !memcmp(s + 1, "ssert", 5) ? KW_ASSERT : KW_NONE;
-        case 'd': return !memcmp(s + 1, "elete", 5) ? KW_DELETE : KW_NONE;
-        case 'e': return !memcmp(s + 1, "xport", 5) ? KW_EXPORT : KW_NONE;
-        case 'i': return !memcmp(s + 1, "mport", 5) ? KW_IMPORT : KW_NONE;
-        case 'm': return !memcmp(s + 1, "odule", 5) ? KW_MODULE : KW_NONE;
-        case 'p': return !memcmp(s + 1, "ublic", 5) ? KW_PUBLIC : KW_NONE;
-        case 'r': return !memcmp(s + 1, "eturn", 5) ? KW_RETURN : KW_NONE;
+        case 'a': return !memcmp(s, "assert", 6) ? KW_ASSERT : KW_NONE;
+        case 'd': return !memcmp(s, "delete", 6) ? KW_DELETE : KW_NONE;
+        case 'e': return !memcmp(s, "export", 6) ? KW_EXPORT : KW_NONE;
+        case 'i': return !memcmp(s, "import", 6) ? KW_IMPORT : KW_NONE;
+        case 'm': return !memcmp(s, "module", 6) ? KW_MODULE : KW_NONE;
+        case 'p': return !memcmp(s, "public", 6) ? KW_PUBLIC : KW_NONE;
+        case 'r': return !memcmp(s, "return", 6) ? KW_RETURN : KW_NONE;
         case 's':
-          if (!memcmp(s + 1, "tatic", 5)) return KW_STATIC;
-          if (!memcmp(s + 1, "witch", 5)) return KW_SWITCH;
+          if (!memcmp(s, "static", 6)) return KW_STATIC;
+          if (!memcmp(s, "switch", 6)) return KW_SWITCH;
           return KW_NONE;
-        case 't': return !memcmp(s + 1, "ypeof", 5) ? KW_TYPEOF : KW_NONE;
-        case 'u': return !memcmp(s + 1, "nique", 5) ? KW_UNIQUE : KW_NONE;
+        case 't': return !memcmp(s, "typeof", 6) ? KW_TYPEOF : KW_NONE;
+        case 'u': return !memcmp(s, "unique", 6) ? KW_UNIQUE : KW_NONE;
         default: return KW_NONE;
       }
     case 7:
       switch (c) {
-        case 'a': return !memcmp(s + 1, "sserts", 6) ? KW_ASSERTS : KW_NONE;
+        case 'a': return !memcmp(s, "asserts", 7) ? KW_ASSERTS : KW_NONE;
         case 'd':
-          if (!memcmp(s + 1, "eclare", 6)) return KW_DECLARE;
-          if (!memcmp(s + 1, "efault", 6)) return KW_DEFAULT;
+          if (!memcmp(s, "declare", 7)) return KW_DECLARE;
+          if (!memcmp(s, "default", 7)) return KW_DEFAULT;
           return KW_NONE;
-        case 'e': return !memcmp(s + 1, "xtends", 6) ? KW_EXTENDS : KW_NONE;
-        case 'f': return !memcmp(s + 1, "inally", 6) ? KW_FINALLY : KW_NONE;
-        case 'p': return !memcmp(s + 1, "rivate", 6) ? KW_PRIVATE : KW_NONE;
+        case 'e': return !memcmp(s, "extends", 7) ? KW_EXTENDS : KW_NONE;
+        case 'f': return !memcmp(s, "finally", 7) ? KW_FINALLY : KW_NONE;
+        case 'p': return !memcmp(s, "private", 7) ? KW_PRIVATE : KW_NONE;
         default: return KW_NONE;
       }
     case 8:
       switch (c) {
         case 'a':
-          if (!memcmp(s + 1, "bstract", 7)) return KW_ABSTRACT;
-          if (!memcmp(s + 1, "ccessor", 7)) return KW_ACCESSOR;
+          if (!memcmp(s, "abstract", 8)) return KW_ABSTRACT;
+          if (!memcmp(s, "accessor", 8)) return KW_ACCESSOR;
           return KW_NONE;
-        case 'c': return !memcmp(s + 1, "ontinue", 7) ? KW_CONTINUE : KW_NONE;
-        case 'd': return !memcmp(s + 1, "ebugger", 7) ? KW_DEBUGGER : KW_NONE;
-        case 'f': return !memcmp(s + 1, "unction", 7) ? KW_FUNCTION : KW_NONE;
-        case 'o': return !memcmp(s + 1, "verride", 7) ? KW_OVERRIDE : KW_NONE;
-        case 'r': return !memcmp(s + 1, "eadonly", 7) ? KW_READONLY : KW_NONE;
+        case 'c': return !memcmp(s, "continue", 8) ? KW_CONTINUE : KW_NONE;
+        case 'd': return !memcmp(s, "debugger", 8) ? KW_DEBUGGER : KW_NONE;
+        case 'f': return !memcmp(s, "function", 8) ? KW_FUNCTION : KW_NONE;
+        case 'o': return !memcmp(s, "override", 8) ? KW_OVERRIDE : KW_NONE;
+        case 'r': return !memcmp(s, "readonly", 8) ? KW_READONLY : KW_NONE;
         default: return KW_NONE;
       }
     case 9:
       switch (c) {
-        case 'i': return !memcmp(s + 1, "nterface", 8) ? KW_INTERFACE : KW_NONE;
-        case 'n': return !memcmp(s + 1, "amespace", 8) ? KW_NAMESPACE : KW_NONE;
-        case 'p': return !memcmp(s + 1, "rotected", 8) ? KW_PROTECTED : KW_NONE;
-        case 's': return !memcmp(s + 1, "atisfies", 8) ? KW_SATISFIES : KW_NONE;
+        case 'i': return !memcmp(s, "interface", 9) ? KW_INTERFACE : KW_NONE;
+        case 'n': return !memcmp(s, "namespace", 9) ? KW_NAMESPACE : KW_NONE;
+        case 'p': return !memcmp(s, "protected", 9) ? KW_PROTECTED : KW_NONE;
+        case 's': return !memcmp(s, "satisfies", 9) ? KW_SATISFIES : KW_NONE;
         default: return KW_NONE;
       }
     case 10:
       if (c == 'i') {
-        if (!memcmp(s + 1, "mplements", 9)) return KW_IMPLEMENTS;
-        if (!memcmp(s + 1, "nstanceof", 9)) return KW_INSTANCEOF;
+        if (!memcmp(s, "implements", 10)) return KW_IMPLEMENTS;
+        if (!memcmp(s, "instanceof", 10)) return KW_INSTANCEOF;
       }
       return KW_NONE;
     case 11:
-      return (c == 'c' && !memcmp(s + 1, "onstructor", 10)) ? KW_CONSTRUCTOR : KW_NONE;
+      return (c == 'c' && !memcmp(s, "constructor", 11)) ? KW_CONSTRUCTOR : KW_NONE;
     default:
       return KW_NONE;
   }
@@ -412,17 +417,25 @@ static bool lb_flush_to(fs_t *p, uint32_t up_to) {
   return true;
 }
 
-static inline bool is_id_start(uint8_t c) { return (tmt_id_lut[c] & 1U) != 0U; }
-static inline bool is_id_cont(uint8_t c) { return (tmt_id_lut[c] & 2U) != 0U; }
+static inline bool is_id_start(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 1U) != 0U))
+{ return (tmt_id_lut[c] & 1U) != 0U; }
+static inline bool is_id_cont(uint8_t c)
+  _ensures(return == ((tmt_id_lut[c] & 2U) != 0U))
+{ return (tmt_id_lut[c] & 2U) != 0U; }
 static inline bool is_hex(uint8_t c)
   _ensures(return <==> ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
-static inline bool tok_is_kw(const fs_t *p, uint8_t kw) {
+static inline bool tok_is_kw(const fs_t *p, uint8_t kw)
+  _ensures(return == (p->tok.kw == kw))
+{
   return p->tok.kw == kw;
 }
 
-static inline bool tok_is_punc(const fs_t *p, uint8_t ch) {
+static inline bool tok_is_punc(const fs_t *p, uint8_t ch)
+  _ensures(return == (p->tok.kind == TOK_PUNC && p->tok.ch == ch))
+{
   return p->tok.kind == TOK_PUNC && p->tok.ch == ch;
 }
 
@@ -929,11 +942,20 @@ typedef struct {
   tok_t tok;
 } fs_mark_t;
 
-static inline fs_mark_t save_mark(const fs_t *p) {
+static inline fs_mark_t save_mark(const fs_t *p)
+  _ensures(return.pos == p->pos && return.prev_end == p->prev_end &&
+           return.allow_regex == p->allow_regex && return.depth == p->depth &&
+           return.type_obj_depth == p->type_obj_depth && return.tpl_depth == p->tpl_depth)
+{
   return (fs_mark_t){ p->pos, p->prev_end, p->allow_regex, p->depth, p->type_obj_depth, p->tpl_depth, p->tok };
 }
 
-static inline void restore_mark(fs_t *p, fs_mark_t m) {
+static inline void restore_mark(fs_t *p, fs_mark_t m)
+  _ensures(p->pos == m.pos && p->prev_end == m.prev_end &&
+           p->allow_regex == m.allow_regex && p->depth == m.depth &&
+           p->type_obj_depth == m.type_obj_depth && p->tpl_depth == m.tpl_depth &&
+           p->failed == false)
+{
   p->pos = m.pos;
   p->prev_end = m.prev_end;
   p->allow_regex = m.allow_regex;
@@ -951,7 +973,10 @@ static bool parse_type_args(fs_t *p, uint32_t depth);
 static bool parse_type_params(fs_t *p, uint32_t depth);
 static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class, bool allow_mapped);
 
-static inline bool is_ts_reserved_type_name(const fs_t *p) {
+static inline bool is_ts_reserved_type_name(const fs_t *p)
+  _requires(p->tok.kw < KW_COUNT)
+  _ensures(return == (p->tok.kind != TOK_ID || kw_reserved_type_name[p->tok.kw] != 0U))
+{
   return p->tok.kind != TOK_ID || kw_reserved_type_name[p->tok.kw] != 0;
 }
 
@@ -1015,7 +1040,10 @@ static bool consume_gt(fs_t *p) {
   return false;
 }
 
-static inline bool tok_starts_gt(const fs_t *p) {
+static inline bool tok_starts_gt(const fs_t *p)
+  _ensures(return == ((p->tok.kind == TOK_PUNC && p->tok.ch == '>') ||
+                      (p->tok.kind == TOK_OP2 && p->tok.ch == '>')))
+{
   return tok_is_punc(p, '>') || (p->tok.kind == TOK_OP2 && p->tok.ch == '>');
 }
 
@@ -4722,9 +4750,17 @@ next_iter:;
 /* Whole-input UTF-8 check. Lowering paths drop or rewrite source ranges without going through
  * blank_span, so rejecting malformed UTF-8 once here keeps every fast-strip mode consistent;
  * pure-ASCII 8-byte words are skipped without decoding. */
-static bool fs_valid_utf8(const uint8_t *src, uint32_t size) {
+static bool fs_valid_utf8(_array const uint8_t *src, uint32_t size)
+  _requires(src._length == size)
+  _ensures(size == 0U ==> return)
+{
   uint32_t i = 0;
-  while (i < size) {
+  while (i < size)
+    _invariant(_live(i))
+    _invariant(i <= size)
+    _decreases(size - i)
+  {
+#ifndef C2PULSE
     while (size - i >= 8U) {
       uint64_t word;
       memcpy(&word, src + i, sizeof(word));
@@ -4732,6 +4768,7 @@ static bool fs_valid_utf8(const uint8_t *src, uint32_t size) {
       i += 8U;
     }
     if (i >= size) break;
+#endif
     if (src[i] < 0x80U) { i++; continue; }
     const size_t width = tmt_utf8_step(src, size, i);
     if (width == 0) return false;
