@@ -3200,13 +3200,18 @@ static bool ensure_resolved_exports(bnd_graph_t *g, uint32_t mid, uint8_t *star_
 }
 
 /* Byte length of a non-ASCII white space / line terminator at `p` (0 if none); `*is_nl` is set for U+2028/U+2029. */
-static inline uint32_t bnd_uni_ws_len(const uint8_t *js, uint32_t limit, uint32_t p, bool *is_nl) {
+static inline uint32_t bnd_uni_ws_len(_array const uint8_t *js, uint32_t limit, uint32_t p, _nullable bool *is_nl)
+  _requires(js._length == limit && p < limit)
+  _ensures(return == 0U || return == 2U || return == 3U)
+  _ensures(return <= limit - p)
+  _ensures((js[p] < 0xC2U) ==> return == 0U)
+{
   uint8_t c = js[p];
-  if (c == 0xC2U && p + 1U < limit && js[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && p + 2U < limit && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && p + 2U < limit && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && p + 2U < limit && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && p + 2U < limit) {
+  if (c == 0xC2U && limit - p > 1U && js[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && limit - p > 2U && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && limit - p > 2U && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && limit - p > 2U && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && limit - p > 2U) {
     if (js[p + 1U] == 0x80U) {
       uint8_t t = js[p + 2U];
       if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
@@ -3218,42 +3223,64 @@ static inline uint32_t bnd_uni_ws_len(const uint8_t *js, uint32_t limit, uint32_
   return 0U;
 }
 
-static inline uint32_t bnd_skip_ws_and_comments(const uint8_t *js, uint32_t js_len, uint32_t p) {
-  while (p < js_len) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') { p++; continue; }
-    if (c >= 0x80U) {
+static inline uint32_t bnd_skip_ws_and_comments(_array const uint8_t *js, uint32_t js_len, uint32_t p)
+  _requires(js._length == js_len && p <= js_len)
+  _ensures(return >= p && return <= js_len)
+  _ensures((return < js_len) ==> (js[return] != 32 && js[return] != 9 && js[return] != 13 && js[return] != 10 && js[return] != 11 && js[return] != 12))
+{
+  while (p < js_len)
+    _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+    _decreases(js_len - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n' || js[p] == '\v' || js[p] == '\f') {
+      p++;
+    } else if (js[p] >= 0x80U) {
       uint32_t wl = bnd_uni_ws_len(js, js_len, p, NULL);
-      if (wl > 0U) { p += wl; continue; }
-    }
-    if (c == '/' && p + 1U < js_len && js[p + 1U] == '/') {
+      if (wl > 0U) p += wl;
+      else return p;
+    } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < js_len && js[p] != '\n' && js[p] != '\r') {
-        if (js[p] == 0xE2U && p + 2U < js_len && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
+      while (p < js_len && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+        _decreases(js_len - p)
+      {
+        if (js[p] == 0xE2U && js_len - p > 2U && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
         p++;
       }
-      continue;
+    } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '*') {
+      p += 2U;
+      while (js_len - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+        _decreases(js_len - p)
+      {
+        p++;
+      }
+      if (js_len - p > 1U) p += 2U;
+    } else {
+      return p;
     }
-    if (c == '/' && p + 1U < js_len && js[p + 1U] == '*') {
-      p += 2U; while (p + 1U < js_len && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      if (p + 1U < js_len) p += 2U;
-      continue;
-    }
-    break;
   }
   return p;
 }
 
-static inline bool bnd_is_call_ref(const uint8_t *js, uint32_t js_len, uint32_t ref_end, uint32_t ref_flags) {
+static inline bool bnd_is_call_ref(_array const uint8_t *js, uint32_t js_len, uint32_t ref_end, uint32_t ref_flags)
+  _requires(js._length == js_len && ref_end <= js_len)
+  _ensures((ref_end >= js_len) ==> !return)
+{
   if (!js) return false;
   uint32_t op = bnd_skip_ws_and_comments(js, js_len, ref_end);
   if (ref_flags & BND_REF_PREV_LPAREN) {
-    while (op < js_len && js[op] == ')') op = bnd_skip_ws_and_comments(js, js_len, op + 1U);
+    while (op < js_len && js[op] == ')')
+      _invariant(_live(op) && op >= ref_end && op <= js_len && js._length == js_len)
+      _decreases(js_len - op)
+    {
+      op = bnd_skip_ws_and_comments(js, js_len, op + 1U);
+    }
   }
   if (op >= js_len) return false;
   if (js[op] == '`') return true; /* `new f`x`` still calls tag `f` with `this === undefined` */
   if (ref_flags & BND_REF_PREV_NEW) return false;
-  return js[op] == '(' || (op + 1U < js_len && js[op] == '?' && js[op + 1U] == '.');
+  return js[op] == '(' || (js_len - op > 1U && js[op] == '?' && js[op + 1U] == '.');
 }
 
 static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags);
@@ -4007,19 +4034,34 @@ static int cmp_patch(const void *a, const void *b) {
 
 /* Advance 0-based (line, UTF-16 column) monotonically from `*pos` to `target` in O(N) total time
  * across a module (handles LF, CRLF, standalone CR & UTF-16 surrogate pairs). */
-static void advance_line_and_utf16_col(const uint8_t *buf, uint32_t *pos, uint32_t target,
-                                       uint32_t *line, uint32_t *col) {
+static void advance_line_and_utf16_col(_array const uint8_t *buf, uint32_t *pos, uint32_t target,
+                                       uint32_t *line, uint32_t *col)
+  _requires(buf._length >= target && *pos <= target && (int64_t)target - (int64_t)*pos <= 0x3fffffffLL && *line <= 0x7fffffffU && *col <= 0x7fffffffU)
+  _ensures(*pos == target)
+  _ensures(*line >= _old(*line) && (int64_t)*line <= (int64_t)_old(*line) + ((int64_t)target - (int64_t)_old(*pos)))
+  _ensures((int64_t)*col <= (int64_t)_old(*col) + 2LL * ((int64_t)target - (int64_t)_old(*pos)))
+{
   uint32_t i = *pos;
   uint32_t l = *line;
   uint32_t c = *col;
-  while (i < target) {
+  while (i < target)
+    _invariant(_live(i) && _live(l) && _live(c))
+    _invariant(i >= _old(*pos) && i <= target)
+    _invariant(l >= _old(*line) && (int64_t)l <= (int64_t)_old(*line) + ((int64_t)i - (int64_t)_old(*pos)))
+    _invariant((int64_t)c <= (int64_t)_old(*col) + 2LL * ((int64_t)i - (int64_t)_old(*pos)))
+    _decreases(target - i)
+  {
     uint8_t b = buf[i];
-    if (b == '\n') { l++; c = 0; i++; }
-    else if (b == '\r') { l++; c = 0; i += (i + 1U < target && buf[i + 1U] == '\n') ? 2U : 1U; }
-    else if (b < 0x80U) { c++; i++; }
-    else if ((b & 0xC0U) == 0x80U) { i++; }
-    else if (b >= 0xF0U) { c += 2U; i++; }
-    else { c++; i++; }
+    if (b == '\n') { l += 1U; c = 0U; i += 1U; }
+    else if (b == '\r' && target - i > 1U && buf[i + 1U] == '\n') { l += 1U; c = 0U; i += 2U; }
+    else if (b == '\r') { l += 1U; c = 0U; i += 1U; }
+    else {
+      uint32_t dc = 1U;
+      if (b >= 0xF0U) dc = 2U;
+      else if (b >= 0x80U && b < 0xC0U) dc = 0U;
+      c += dc;
+      i += 1U;
+    }
   }
   *pos = i;
   *line = l;
@@ -4087,8 +4129,39 @@ static void mod_js_off_to_orig_lc(const bnd_mod_t *m, uint32_t js_off,
 
 static void mod_push_sm_anchor(bnd_mod_t *m, uint32_t eline, uint32_t ecol,
                                uint32_t oline, uint32_t ocol, uint8_t is_patch);
-static void advance_emit_line_col(const uint8_t *buf, size_t *pos, size_t target,
-                                  uint32_t *line, uint32_t *col);
+static void advance_emit_line_col(_array const uint8_t *buf, size_t *pos, size_t target,
+                                  uint32_t *line, uint32_t *col)
+  _requires(buf._length >= target && *pos <= target && target <= 0x7fffffffU && (int64_t)target - (int64_t)*pos <= 0x3fffffffLL && *line <= 0x7fffffffU && *col <= 0x7fffffffU)
+  _ensures(*pos == target)
+  _ensures(*line >= _old(*line) && (int64_t)*line <= (int64_t)_old(*line) + ((int64_t)target - (int64_t)_old(*pos)))
+  _ensures((int64_t)*col <= (int64_t)_old(*col) + 2LL * ((int64_t)target - (int64_t)_old(*pos)))
+{
+  size_t i = *pos;
+  uint32_t l = *line;
+  uint32_t c = *col;
+  while (i < target)
+    _invariant(_live(i) && _live(l) && _live(c))
+    _invariant(i >= _old(*pos) && i <= target)
+    _invariant(l >= _old(*line) && (int64_t)l <= (int64_t)_old(*line) + ((int64_t)i - (int64_t)_old(*pos)))
+    _invariant((int64_t)c <= (int64_t)_old(*col) + 2LL * ((int64_t)i - (int64_t)_old(*pos)))
+    _decreases(target - i)
+  {
+    uint8_t b = buf[i];
+    if (b == '\n') { l += 1U; c = 0U; }
+    else if (b == '\r' && target - i > 1U && buf[i + 1U] == '\n') { l += 1U; c = 0U; i += 1U; }
+    else if (b == '\r') { l += 1U; c = 0U; }
+    else {
+      uint32_t dc = 1U;
+      if (b >= 0xF0U) dc = 2U;
+      else if (b >= 0x80U && b < 0xC0U) dc = 0U;
+      c += dc;
+    }
+    i += 1U;
+  }
+  *pos = i;
+  *line = l;
+  *col = c;
+}
 
 /* Push intra-line column anchors for every TS/TSX lowering run intersecting `[js_start, js_end)` so
  * columns inside lowered `enum`, parameter properties, and JSX expressions map to exact UTF-16 columns in `raw_src`. */
@@ -4161,25 +4234,6 @@ static void mod_push_sm_anchor(bnd_mod_t *m, uint32_t eline, uint32_t ecol,
     m->emitted_anchor_cap = nc;
   }
   m->emitted_anchors[m->emitted_anchor_count++] = (bnd_sm_anchor_t){ eline, ecol, oline, ocol, is_patch };
-}
-
-static void advance_emit_line_col(const uint8_t *buf, size_t *pos, size_t target,
-                                  uint32_t *line, uint32_t *col) {
-  size_t i = *pos;
-  uint32_t l = *line;
-  uint32_t c = *col;
-  while (i < target) {
-    uint8_t b = buf[i];
-    if (b == '\n') { l++; c = 0; i++; }
-    else if (b == '\r') { l++; c = 0; i += (i + 1U < target && buf[i + 1U] == '\n') ? 2U : 1U; }
-    else if (b < 0x80U) { c++; i++; }
-    else if ((b & 0xC0U) == 0x80U) { i++; }
-    else if (b >= 0xF0U) { c += 2U; i++; }
-    else { c++; i++; }
-  }
-  *pos = i;
-  *line = l;
-  *col = c;
 }
 
 static const char *find_mod_export_name_for_decl(const bnd_mod_t *m, int32_t decl_idx) {
@@ -4396,22 +4450,37 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
   free(tmp_entries);
 }
 
-static size_t bnd_cjs_skip_trivia(const uint8_t *js, size_t jl, size_t p) {
-  while (p < jl) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
-    if (c == '/' && p + 1U < jl && js[p + 1U] == '/') {
+static size_t bnd_cjs_skip_trivia(_array const uint8_t *js, size_t jl, size_t p)
+  _requires(js._length == jl && p <= jl)
+  _ensures(return >= p && return <= jl)
+  _ensures((return < jl) ==> (js[return] != 32 && js[return] != 9 && js[return] != 13 && js[return] != 10))
+{
+  while (p < jl)
+    _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+    _decreases(jl - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n') {
+      p++;
+    } else if (js[p] == '/' && jl - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < jl && js[p] != '\n' && js[p] != '\r') p++;
-      continue;
-    }
-    if (c == '/' && p + 1U < jl && js[p + 1U] == '*') {
+      while (p < jl && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+        _decreases(jl - p)
+      {
+        p++;
+      }
+    } else if (js[p] == '/' && jl - p > 1U && js[p + 1U] == '*') {
       p += 2U;
-      while (p + 1U < jl && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      p = (p + 1U < jl) ? p + 2U : jl;
-      continue;
+      while (jl - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+        _decreases(jl - p)
+      {
+        p++;
+      }
+      p = (jl - p > 1U) ? p + 2U : jl;
+    } else {
+      return p;
     }
-    break;
   }
   return p;
 }
@@ -8371,18 +8440,38 @@ static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, uint
  * ------------------------------------------------------------------------- */
 
 /* Skips white space and comments from `p`. */
-static uint32_t bnd_kn_skip_ws(const uint8_t *js, uint32_t p, uint32_t end) {
-  while (p < end) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') { p++; continue; }
-    if (c == '/' && p + 1U < end && js[p + 1U] == '/') { p += 2U; while (p < end && js[p] != '\n' && js[p] != '\r') p++; continue; }
-    if (c == '/' && p + 1U < end && js[p + 1U] == '*') {
+static uint32_t bnd_kn_skip_ws(_array const uint8_t *js, uint32_t p, uint32_t end)
+  _requires(js._length >= end && p <= end)
+  _ensures(return >= p && return <= end)
+  _ensures((return < end) ==> (js[return] != 32 && js[return] != 9 && js[return] != 10 && js[return] != 13 && js[return] != 12 && js[return] != 11))
+  _ensures((end - p > 1U && js[p] == 47 && (js[p + 1U] == 47 || js[p + 1U] == 42)) ==> return > p)
+{
+  while (p < end)
+    _invariant(_live(p) && p >= _old(p) && p <= end && js._length >= end)
+    _decreases(end - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\n' || js[p] == '\r' || js[p] == '\f' || js[p] == '\v') {
+      p++;
+    } else if (js[p] == '/' && end - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p + 1U < end && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      p = (p + 1U < end) ? p + 2U : end;
-      continue;
+      while (p < end && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        p++;
+      }
+    } else if (js[p] == '/' && end - p > 1U && js[p + 1U] == '*') {
+      p += 2U;
+      while (end - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        p++;
+      }
+      p = (end - p > 1U) ? p + 2U : end;
+    } else {
+      return p;
     }
-    break;
   }
   return p;
 }
@@ -8401,24 +8490,39 @@ static bool bnd_kn_word_at(const uint8_t *js, uint32_t p, uint32_t end, const ch
 
 /* From an opening bracket at `p`, the index after its closing bracket (strings, templates and comments skipped),
  * or `end`. */
-static uint32_t bnd_kn_skip_group(const uint8_t *js, uint32_t p, uint32_t end) {
+static uint32_t bnd_kn_skip_group(_array const uint8_t *js, uint32_t p, uint32_t end)
+  _requires(js._length >= end && p <= end)
+  _ensures(return >= p && return <= end)
+  _ensures((p < end) ==> return > p)
+{
   uint32_t depth = 0;
-  while (p < end) {
-    uint8_t c = js[p];
-    if (c == '"' || c == '\'' || c == '`') {
-      uint8_t q = c;
+  while (p < end)
+    _invariant(_live(p) && _live(depth) && p >= _old(p) && p <= end && js._length >= end)
+    _decreases(end - p)
+  {
+    if (js[p] == '"' || js[p] == '\'' || js[p] == '`') {
+      uint8_t q = js[p];
       p++;
-      while (p < end && js[p] != q) { if (js[p] == '\\') p++; p++; }
+      while (p < end && js[p] != q)
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        if (js[p] == '\\' && end - p > 1U) p++;
+        p++;
+      }
+      if (p < end) p++;
+    } else if (js[p] == '/' && end - p > 1U && (js[p + 1U] == '/' || js[p + 1U] == '*')) {
+      p = bnd_kn_skip_ws(js, p, end);
+    } else if (js[p] == '(' || js[p] == '[' || js[p] == '{') {
+      depth++;
       p++;
-      continue;
-    }
-    if (c == '/' && p + 1U < end && (js[p + 1U] == '/' || js[p + 1U] == '*')) { p = bnd_kn_skip_ws(js, p, end); continue; }
-    if (c == '(' || c == '[' || c == '{') depth++;
-    else if (c == ')' || c == ']' || c == '}') {
+    } else if (js[p] == ')' || js[p] == ']' || js[p] == '}') {
       if (depth == 0U) return end;
       if (--depth == 0U) return p + 1U;
+      p++;
+    } else {
+      p++;
     }
-    p++;
   }
   return end;
 }

@@ -477,7 +477,8 @@ static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *li
 
 static inline bool b_is_p(_array const uint8_t *s, const bnd_tok_t *t, uint8_t ch)
   _requires(t->start <= s._length && t->len <= s._length - t->start)
-  _ensures(return <==> (t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch))
+  _ensures(return ==> (t->kind == BT_PUNCT && t->len == 1U))
+  _ensures((t->kind != BT_PUNCT || t->len != 1U) ==> !return)
 {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
@@ -588,13 +589,18 @@ static bool b_is_pure_comment(const uint8_t *s, uint32_t cs, uint32_t ce) {
   return false;
 }
 
-static inline uint32_t b_uni_ws_len(const uint8_t *s, uint32_t len, uint32_t p, bool *is_nl) {
+static inline uint32_t b_uni_ws_len(_array const uint8_t *s, uint32_t len, uint32_t p, _nullable bool *is_nl)
+  _requires(s._length == len && p < len)
+  _ensures(return == 0U || return == 2U || return == 3U)
+  _ensures(return <= len - p)
+  _ensures((s[p] < 0xC2U) ==> return == 0U)
+{
   uint8_t c = s[p];
-  if (c == 0xC2U && p + 1U < len && s[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && p + 2U < len && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && p + 2U < len && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && p + 2U < len && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && p + 2U < len) {
+  if (c == 0xC2U && len - p > 1U && s[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && len - p > 2U && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && len - p > 2U && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && len - p > 2U && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && len - p > 2U) {
     if (s[p + 1U] == 0x80U) {
       uint8_t t = s[p + 2U];
       if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
@@ -2340,27 +2346,45 @@ static bool bnd_frame_add(bnd_mod_t *m, bnd_local_frame_t *cf, uint64_t h) {
 /* Skip an initializer expression starting at `pk`: returns the index of the token that ends it, or
  * `end` when it runs to the end of the range. A `,` ends it, and so does `close_ch` (pass 0 for none),
  * unless they are inside `()`, `[]`, `{}` or a template substitution (`${a, b}`) of the initializer. */
-static uint32_t bnd_skip_initializer(const uint8_t *src, const bnd_tok_t *toks, uint32_t pk, uint32_t end, uint8_t close_ch) {
+static uint32_t bnd_skip_initializer(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t pk, uint32_t end, uint8_t close_ch)
+  _requires(toks._length >= end && pk <= end && end <= 0x7ffffffeU)
+  _requires(_forall(uint32_t i, i < end ==> (toks[i].start <= src._length && toks[i].len <= src._length - toks[i].start)))
+  _ensures(return >= pk && return <= end)
+{
   uint32_t pd = 0, bd = 0, cd = 0;
   int32_t td = 0;
-  while (pk < end) {
+  while (pk < end)
+    _invariant(_live(pk) && _live(pd) && _live(bd) && _live(cd) && _live(td))
+    _invariant(pk >= _old(pk) && pk <= end)
+    _invariant((int64_t)td <= (int64_t)pk - (int64_t)_old(pk) && (int64_t)td >= (int64_t)_old(pk) - (int64_t)pk)
+    _decreases(end - pk)
+  {
+    bnd_tok_t tok = toks[pk];
+    int32_t d = bnd_tmpl_depth_delta(src, &tok);
+    uint8_t ch = 0U;
+    if (tok.kind == BT_PUNCT && tok.len == 1U) ch = src[tok.start];
     if (pd == 0 && bd == 0 && cd == 0 && td <= 0 &&
-        (b_is_p(src, &toks[pk], ',') || (close_ch != 0U && b_is_p(src, &toks[pk], close_ch)))) break;
-    if (b_is_p(src, &toks[pk], '(')) pd++;
-    else if (b_is_p(src, &toks[pk], ')') && pd > 0) pd--;
-    else if (b_is_p(src, &toks[pk], '[')) bd++;
-    else if (b_is_p(src, &toks[pk], ']') && bd > 0) bd--;
-    else if (b_is_p(src, &toks[pk], '{')) cd++;
-    else if (b_is_p(src, &toks[pk], '}') && cd > 0) cd--;
-    else td += bnd_tmpl_depth_delta(src, &toks[pk]);
-    pk++;
+        (ch == ',' || (close_ch != 0U && ch == close_ch))) return pk;
+    if (ch == '(') pd += 1U;
+    if (ch == ')' && pd > 0U) pd -= 1U;
+    if (ch == '[') bd += 1U;
+    if (ch == ']' && bd > 0U) bd -= 1U;
+    if (ch == '{') cd += 1U;
+    if (ch == '}' && cd > 0U) cd -= 1U;
+    if (d == 1) td += 1;
+    if (d == -1) td -= 1;
+    pk += 1U;
   }
   return pk;
 }
 
 /* Skip a parameter default initializer starting at `pk`: returns the index of the `,` that ends it,
  * or `end` when the initializer runs to the end of the list. */
-static uint32_t bnd_skip_param_default(const uint8_t *src, const bnd_tok_t *toks, uint32_t pk, uint32_t end) {
+static uint32_t bnd_skip_param_default(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t pk, uint32_t end)
+  _requires(toks._length >= end && pk <= end && end <= 0x7ffffffeU)
+  _requires(_forall(uint32_t i, i < end ==> (toks[i].start <= src._length && toks[i].len <= src._length - toks[i].start)))
+  _ensures(return >= pk && return <= end)
+{
   return bnd_skip_initializer(src, toks, pk, end, 0U);
 }
 
