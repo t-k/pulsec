@@ -72,7 +72,7 @@ typedef struct Checker {
   Binding *scope, *block_exit;
   bool trace, forwarding, forward_alias;
   unsigned annotation_depth;
-  struct ConstraintFrame *active_constraints;
+  struct ConstraintFrame *active_constraints, *active_methods;
   uint32_t last_line, last_start;
   bool in_function, terminated, async, switch_break;
   PendingArrow *arrows;
@@ -30480,6 +30480,43 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   return false;
 }
 
+/* Compare a method under the contract's binder. A method can ignore trailing arguments. */
+static bool generic_method_match(Checker *c, Signature *s, Signature *need) {
+  if (s->type_count != 1 || need->type_count != 1 || !s->type_params || !need->type_params ||
+      !s->result || !need->result || s->rest || need->rest ||
+      s->predicate || need->predicate || s->this_type || need->this_type ||
+      s->required > need->required || s->count > need->count)
+    return false;
+  TypeMapper rename = {s->type_params[0], need->type_params[0]};
+  TypeId a = c->graph.types[s->type_params[0]].base, b = c->graph.types[need->type_params[0]].base;
+  if (a == TYPE_POISON || b == TYPE_POISON || a != b)
+    return false;
+  for (uint32_t k = 0; k < s->count; k++)
+    if (v2_relate(&c->graph, need->parameters[k], v2_instantiate(&c->graph, s->parameters[k], rename)) != REL_TRUE)
+      return false;
+  return v2_relate(&c->graph, v2_instantiate(&c->graph, s->result, rename), need->result) == REL_TRUE;
+}
+
+/* Recursive fluent results can refer back to a pair being checked. */
+static bool method_record_result(Checker *c, TypeId source, TypeId target) {
+  V2Type a = c->graph.types[source], b = c->graph.types[target];
+  if (a.kind != TYPE_RECORD || b.kind != TYPE_RECORD || a.incomplete || b.incomplete ||
+      !b.properties || b.construct || b.number_index || b.signature || b.base)
+    return false;
+  unsigned depth = 0;
+  for (ConstraintFrame *f = c->active_methods; f; f = f->parent) {
+    if (f->argument == source && f->constraint == target)
+      return true;
+    if (++depth >= 8)
+      return false;
+  }
+  ConstraintFrame frame = {source, target, c->active_methods};
+  c->active_methods = &frame;
+  bool result = implements_methods(c, source, target);
+  c->active_methods = frame.parent;
+  return result;
+}
+
 static bool implements_methods(Checker *c, TypeId source, TypeId target) {
   if (c->graph.types[target].kind == TYPE_APPLICATION) {
     target = concrete_record(c, target, 0);
@@ -30525,12 +30562,37 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
             found = true;
           continue;
         }
-        if (s->type_count != need->type_count || s->count != need->count || s->required > need->required ||
-            (!(s->result == source && need->result == target) && !overload_related(c, s->result, need->result, 0)) ||
+        if (generic_method_match(c, s, need)) {
+          found = true;
+          break;
+        }
+        V2Type ret = c->graph.types[s->result];
+        bool self = s->result == source;
+        if (ret.kind == TYPE_APPLICATION && ret.base == source && ret.count == actual.parameter_count) {
+          self = true;
+          for (uint32_t k = 0; k < ret.count; k++)
+            self &= ret.members[k] == actual.parameters[k];
+        }
+        V2Type wanted = c->graph.types[need->result];
+        /* A type argument can be absent from the result's structural members. */
+        bool specialized = false;
+        if (!s->type_count && need->type_count == 1 && need->type_params && !need->this_type && !need->predicate &&
+            ret.kind == TYPE_APPLICATION && wanted.kind == TYPE_APPLICATION && ret.base == wanted.base &&
+            ret.count == wanted.count) {
+          TypeId left = concrete_record(c, s->result, 0);
+          TypeId right = concrete_record(c, need->result, 0);
+          specialized = left > TYPE_POISON && right > TYPE_POISON && v2_relate(&c->graph, left, right) == REL_TRUE;
+          for (uint32_t k = 0; specialized && k < need->count; k++)
+            specialized = independent_type(c, need->parameters[k], need->type_params[0], 0);
+        }
+        if ((!specialized && s->type_count != need->type_count) || s->required > need->required ||
+            (s->count != need->count && (s->rest || need->rest)) ||
+            (!specialized && !(self && need->result == target) && !overload_related(c, s->result, need->result, 0) &&
+             !method_record_result(c, s->result, need->result)) ||
             (need->predicate && (!s->predicate || !overload_related(c, s->predicate, need->predicate, 0))))
           continue;
         bool match = true;
-        for (uint32_t k = 0; k < need->count; k++)
+        for (uint32_t k = 0; k < s->count && k < need->count; k++)
           match &= overload_related(c, need->parameters[k], s->parameters[k], 0);
         found |= match;
       }
@@ -34423,7 +34485,8 @@ static bool check_statement(Checker *c, uint32_t i) {
     V2Type cls = c->graph.types[c->self];
     Binding *saved = c->types;
     for (uint32_t k = 0; k < cls.parameter_count; k++)
-      push(c, &c->types, text(c, child(c, child(c, i, j++), 0)), cls.parameters[k], false);
+      push(c, &c->types, c->graph.types[cls.parameters[k]].literal, cls.parameters[k], false);
+    j += cls.parameter_count;
     for (uint32_t k = j; k < n.child_count; k++) {
       uint32_t m = child(c, i, k);
       V2AstNode field = node(c, m);
@@ -34583,13 +34646,16 @@ static bool check_statement(Checker *c, uint32_t i) {
       if (node(c, m).kind == KMethodDeclaration && c->signatures[m] && c->signatures[m]->overridden) {
         Signature *sig = c->signatures[m];
         Signature *base = c->graph.types[sig->overridden].signature;
+        if (!sig->overload && !base->overload && generic_method_match(c, sig, base))
+          continue;
         bool identity = sig->type_count == 1 && base->type_count == 1 && sig->parameter && base->parameter &&
             sig->constraint == base->constraint && sig->count && base->count &&
             sig->parameters[0] == sig->parameter && base->parameters[0] == base->parameter &&
             sig->result == sig->parameter && base->result == base->parameter;
         if (((sig->generic || base->generic) && !identity) || sig->rest || base->rest || sig->overload || base->overload ||
             sig->required > base->count || (!identity && base->result != TYPE_VOID &&
-            v2_relate(&c->graph, sig->result, base->result) != REL_TRUE))
+            v2_relate(&c->graph, sig->result, base->result) != REL_TRUE &&
+            !(sig->result == c->self && base->result > TYPE_POISON && cls.heritage == base->result)))
           return decline(c, m, "unsupported inferred override");
         /* Method parameters are bivariant. */
         for (uint32_t k = identity ? 1 : 0; k < sig->count && k < base->count; k++) {

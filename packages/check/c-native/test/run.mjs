@@ -11589,3 +11589,29 @@ test('v2 checks conditional overload results with corresponding branches', t => 
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
   assert.equal(project(t, source.replace('number : boolean; interface', 'number : string; interface'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 binds variant class parameters and compares recursive method results', t => {
+  const run = project(t, `
+    interface Chain<T> { next(): Chain<T>; value(): T }
+    class Builder<out T> implements Chain<T> {
+      next(): Builder<T> { return this }
+      value(): T { throw new Error() }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 matches generic callback overrides with fewer parameters', t => {
+  const run = project(t, `
+    abstract class Base { abstract run<T>(fn: () => Promise<T>, flag?: boolean): Promise<T> }
+    class Child extends Base { run<U>(fn: () => Promise<U>): Promise<U> { return fn() } }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects a changed callback result and an extra required method parameter', t => {
+  for (const source of [
+    'abstract class Base { abstract run<T>(): Promise<T> } class Child extends Base { run<U>(): Promise<string> { throw new Error() } }',
+    'interface Link { next(): Link } class Chain implements Link { next(n: number): Chain { return this } }'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
