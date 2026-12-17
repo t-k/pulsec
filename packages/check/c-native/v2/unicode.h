@@ -1,3 +1,9 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+
 /* Unicode 17.0 identifier ranges, generated from ECMAScript ID_Start and ID_Continue.
    Each boundary encodes (code point << 2) | class: 0 invalid, 1 continue, 2 start. */
 static const uint32_t identifier_bounds[] = {
@@ -149,3 +155,58 @@ static const uint32_t identifier_bounds[] = {
   0xae082, 0xb3ab8, 0xb3ac2, 0xbaf84, 0xbafc2, 0xbb978, 0xbe002, 0xbe878, 0xc0002, 0xc4d2c, 0xc4d42, 0xcd1e8,
   0x380401, 0x3807c0,
 };
+
+static inline bool v2_ascii_id_char(unsigned code, bool first)
+  _ensures(return == (code == 36u || code == 95u ||
+                      (code >= 65u && code <= 90u) ||
+                      (code >= 97u && code <= 122u) ||
+                      (!first && code >= 48u && code <= 57u)))
+{
+  return code == '$' || code == '_' ||
+         (code >= 'A' && code <= 'Z') ||
+         (code >= 'a' && code <= 'z') ||
+         (!first && code >= '0' && code <= '9');
+}
+
+static inline size_t v2_unicode_upper_bound(_array const uint32_t *bounds, size_t n, uint32_t code)
+  _requires(bounds._length >= n)
+  _ensures(return <= n && (n == 0 ==> return == 0))
+{
+  size_t lo = 0, hi = n;
+  while (lo < hi)
+    _invariant(_live(lo) && _live(hi))
+    _invariant(lo <= hi && hi <= n && bounds._length >= n)
+    _decreases(hi - lo)
+  {
+    size_t mid = lo + (hi - lo) / 2;
+    if ((bounds[mid] >> 2) <= code)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static inline uint32_t v2_unicode_id_class(_array const uint32_t *bounds, size_t n, uint32_t code)
+  _requires(bounds._length >= n)
+  _ensures(return <= 3u && (n == 0 ==> return == 0u))
+{
+  size_t lo = v2_unicode_upper_bound(bounds, n, code);
+  if (lo == 0)
+    return 0u;
+  return bounds[lo - 1] % 4u;
+}
+
+static inline bool v2_unicode_is_id_char(_array const uint32_t *bounds, size_t n, unsigned code, bool first)
+  _requires(bounds._length >= n)
+  _ensures((code < 128u ==> return == (code == 36u || code == 95u ||
+                                       (code >= 65u && code <= 90u) ||
+                                       (code >= 97u && code <= 122u) ||
+                                       (!first && code >= 48u && code <= 57u))) &&
+           (code >= 128u && n == 0 ==> !return))
+{
+  if (code < 128u)
+    return v2_ascii_id_char(code, first);
+  uint32_t cls = v2_unicode_id_class(bounds, n, (uint32_t)code);
+  return cls >= (first ? 2u : 1u);
+}

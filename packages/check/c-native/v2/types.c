@@ -1,4 +1,5 @@
 #include "types.h"
+#include "pal.h"
 #include <stdlib.h>
 
 /* 型グラフのコピー間で未変更のページを共有する。 */
@@ -12,17 +13,26 @@ struct Instantiated {
   Instantiated *next;
 };
 
+static uint32_t v2_next_type_capacity(uint32_t cap)
+  _ensures((cap >= 1048576u ==> return == 0u) &&
+           (cap < 1048576u ==> (return > cap && return <= 1048576u)))
+{
+  if (cap >= (1u << 20))
+    return 0u;
+  /* 古い配列もアリーナに残るため、大きなグラフでは再コピーの回数を抑える。 */
+  if (cap >= (1u << 17))
+    return 1u << 20;
+  if (cap >= 8192u)
+    return cap * 8u;
+  return cap ? cap * 2u : 64u;
+}
+
 TypeId v2_type(TypeGraph *g, V2Type t) {
   if (g->count == g->capacity) {
-    if (g->capacity >= (1u << 20))
+    uint32_t next_cap = v2_next_type_capacity(g->capacity);
+    if (!next_cap)
       return TYPE_POISON;
-    /* 古い配列もアリーナに残るため、大きなグラフでは再コピーの回数を抑える。 */
-    if (g->capacity >= (1u << 17))
-      g->capacity = 1u << 20;
-    else if (g->capacity >= 8192)
-      g->capacity *= 8;
-    else
-      g->capacity = g->capacity ? g->capacity * 2 : 64;
+    g->capacity = next_cap;
     V2Type *types = alloc_zero(g->arena, g->capacity * sizeof *types);
     if (g->count)
       memcpy(types, g->types, g->count * sizeof *types);
@@ -38,9 +48,18 @@ void v2_types_init(TypeGraph *g, Arena *arena) {
     v2_type(g, (V2Type){.kind = i});
 }
 
+static int v2_compare_type_ids(TypeId x, TypeId y)
+  _ensures((x < y ==> return == -1) && (x == y ==> return == 0) && (x > y ==> return == 1))
+{
+  if (x < y)
+    return -1;
+  if (x > y)
+    return 1;
+  return 0;
+}
+
 static int compare_ids(const void *a, const void *b) {
-  TypeId x = *(const TypeId *)a, y = *(const TypeId *)b;
-  return (x > y) - (x < y);
+  return v2_compare_type_ids(*(const TypeId *)a, *(const TypeId *)b);
 }
 
 enum { UNION_BUCKETS = 65536 };
@@ -54,11 +73,53 @@ struct UnionIndex {
   UnionEntry *buckets[UNION_BUCKETS];
 };
 
-static unsigned union_bucket(const TypeId *members, uint32_t count) {
+static unsigned union_bucket(_array const TypeId *members, uint32_t count)
+  _requires(members._length >= count)
+  _ensures(return < 65536u)
+{
   uint32_t hash = count;
-  for (uint32_t i = 0; i < count; i++)
+  uint32_t i = 0;
+  while (i < count)
+    _invariant(_live(i) && _live(hash))
+    _invariant(i <= count && members._length >= count)
+    _decreases(count - i)
+  {
     hash = hash * 16777619u ^ members[i];
+    i++;
+  }
   return hash % UNION_BUCKETS;
+}
+
+static size_t v2_union_add_count(size_t total, uint32_t add)
+  _requires(total <= 4096u)
+  _ensures(return <= 4097u &&
+           (return <= 4096u ==> (return == total + (size_t)add && return >= total)))
+{
+  if (add > 4096u || total > 4096u - (size_t)add)
+    return 4097u;
+  return total + (size_t)add;
+}
+
+static uint32_t v2_find_type_id(_array const TypeId *arr, uint32_t n, TypeId id)
+  _requires(arr._length >= n)
+  _ensures(return <= n && (return < n ==> arr[return] == id))
+{
+  uint32_t k = 0;
+  while (k < n && arr[k] != id)
+    _invariant(_live(k))
+    _invariant(k <= n && arr._length >= n)
+    _decreases(n - k)
+  {
+    k++;
+  }
+  return k;
+}
+
+static void v2_instance_slot(unsigned hash, _out unsigned *out_page, _out unsigned *out_slot)
+  _ensures(*out_page < 128u && *out_slot < 512u)
+{
+  *out_page = (hash / INSTANCE_SLOTS) % INSTANCE_PAGES;
+  *out_slot = hash % INSTANCE_SLOTS;
 }
 
 /* Forward aliases can become unions after their slots were indexed. */
@@ -81,7 +142,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
       return TYPE_POISON;
     any |= input[i] == TYPE_ANY;
     V2Type t = g->types[input[i]];
-    total += t.kind == TYPE_UNION ? t.count : 1;
+    total = v2_union_add_count(total, t.kind == TYPE_UNION ? t.count : 1u);
     if (total > 4096)
       return TYPE_POISON;
   }
@@ -100,10 +161,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
         return TYPE_UNKNOWN;
       if (id == TYPE_NEVER)
         continue;
-      uint32_t k = 0;
-      while (k < n && display[k] != id)
-        k++;
-      if (k == n)
+      if (v2_find_type_id(display, n, id) == n)
         display[n++] = id;
     }
   }
@@ -112,9 +170,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
     V2Type part = g->types[display[i]];
     bool redundant = false;
     if (part.kind == TYPE_LITERAL || part.kind == TYPE_TEMPLATE)
-      for (uint32_t j = 0; j < n; j++)
-        if (display[j] == part.base)
-          redundant = true;
+      redundant = v2_find_type_id(display, n, part.base) < n;
     if (!redundant)
       display[kept++] = display[i];
   }
@@ -615,7 +671,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
   for (const TypeMapper *m = &mapper; m; m = m->next)
     hash = (hash ^ m->argument) * 2654435761u;
   hash ^= source;
-  unsigned page = (hash / INSTANCE_SLOTS) % INSTANCE_PAGES, slot = hash % INSTANCE_SLOTS;
+  unsigned page = 0, slot = 0;
+  v2_instance_slot(hash, &page, &slot);
   Instantiated *head = pending[page] ? pending[page]->slots[slot] : NULL;
   for (Instantiated *i = head; i; i = i->next)
     if (i->source == source && same_mapper(&i->mapper, &mapper)) {
