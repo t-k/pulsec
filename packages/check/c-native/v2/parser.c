@@ -1,7 +1,110 @@
 #include "ast.h"
+#include "pal.h"
 #include <string.h>
 #include <stdlib.h>
 #include <setjmp.h>
+
+static bool v2_parse_depth_ok(uint32_t depth)
+  _ensures(return == (depth <= 220u))
+{
+  return depth <= 220u;
+}
+
+static bool v2_parse_mode_can_push(uint32_t level, uint32_t max_modes)
+  _ensures(return == (max_modes > 0u && level < max_modes - 1u))
+{
+  return max_modes > 0u && level < max_modes - 1u;
+}
+
+static bool v2_parse_mode_can_pop(uint32_t level)
+  _ensures(return == (level > 0u))
+{
+  return level > 0u;
+}
+
+static uint32_t v2_parse_next_capacity(uint32_t cap)
+  _ensures((cap >= 1073741824u ==> return == 0u) &&
+           (cap < 1073741824u ==> (return > cap && return <= 2147483648u &&
+                                   (cap == 0u ==> return == 256u) &&
+                                   (cap > 0u ==> return == cap * 2u))))
+{
+  if (cap >= (1u << 30))
+    return 0u;
+  return cap ? cap * 2u : 256u;
+}
+
+static uint32_t v2_parse_atom_len(uint32_t start, uint32_t pos)
+  _ensures((pos >= start ==> return == pos - start) &&
+           (pos < start ==> return == 0u))
+{
+  return pos >= start ? pos - start : 0u;
+}
+
+static uint16_t v2_parse_low_flags(uint32_t flags)
+  _ensures(return == (uint16_t)(flags & 65535u))
+{
+  return (uint16_t)(flags & 65535u);
+}
+
+static uint16_t v2_parse_high_flags(uint32_t flags)
+  _ensures(return == (uint16_t)(flags >> 16u))
+{
+  return (uint16_t)(flags >> 16u);
+}
+
+static bool v2_parse_is_word_kind(uint16_t k)
+  _ensures(return == (k == KIdentifier || k == KPrivateIdentifier ||
+                      (k >= KBreakKeyword && k <= KDeferKeyword)))
+{
+  return k == KIdentifier || k == KPrivateIdentifier ||
+         (k >= KBreakKeyword && k <= KDeferKeyword);
+}
+
+static bool v2_parse_is_assign_op(uint16_t k)
+  _ensures(return == (k >= KEqualsToken && k <= KCaretEqualsToken))
+{
+  return k >= KEqualsToken && k <= KCaretEqualsToken;
+}
+
+static bool v2_parse_is_literal_prop_name(uint16_t k)
+  _ensures(return == (k == KStringLiteral || k == KNumericLiteral || k == KBigIntLiteral))
+{
+  return k == KStringLiteral || k == KNumericLiteral || k == KBigIntLiteral;
+}
+
+static bool v2_parse_is_deprecated_boundary(uint8_t ch)
+  _ensures(return == (ch == 32u || ch == 13u || ch == 9u || ch == 10u || ch == 42u))
+{
+  return ch == ' ' || ch == '\r' || ch == '\t' || ch == '\n' || ch == '*';
+}
+
+static bool v2_parse_has_deprecated_tag(_array const uint8_t *s, uint32_t pos, uint32_t start)
+  _requires(s._length >= start && pos <= start)
+  _ensures((start - pos < 12u) ==> !return)
+{
+  uint32_t i = pos;
+  while (start - i >= 12u)
+    _invariant(_live(i))
+    _invariant(i >= pos && i <= start && s._length >= start)
+    _decreases(start - i)
+  {
+    if (s[i] == '@' && s[i + 1u] == 'd' && s[i + 2u] == 'e' && s[i + 3u] == 'p' &&
+        s[i + 4u] == 'r' && s[i + 5u] == 'e' && s[i + 6u] == 'c' && s[i + 7u] == 'a' &&
+        s[i + 8u] == 't' && s[i + 9u] == 'e' && s[i + 10u] == 'd' &&
+        v2_parse_is_deprecated_boundary(s[i + 11u]))
+      return true;
+    i++;
+  }
+  return false;
+}
+
+static bool v2_parse_is_modifier_follower_kind(uint16_t k)
+  _ensures(return == (k == KIdentifier || k == KPrivateIdentifier ||
+                      (k >= KBreakKeyword && k <= KDeferKeyword) ||
+                      k == KStringLiteral || k == KNumericLiteral))
+{
+  return v2_parse_is_word_kind(k) || k == KStringLiteral || k == KNumericLiteral;
+}
 
 enum {
   Optional = 32,
@@ -52,7 +155,7 @@ static void fail(Parser *p) {
 }
 /* Bound native stack use independently of source size and node count. */
 static void enter(Parser *p) {
-  if (++p->state.depth > 220)
+  if (!v2_parse_depth_ok(++p->state.depth))
     fail(p);
 }
 static void leave(Parser *p) { p->state.depth--; }
@@ -77,12 +180,12 @@ static void restore(Parser *p, Checkpoint c) {
   a->error_offset = c.offset;
 }
 static void push_mode(Parser *p, V2Mode mode) {
-  if (L.level + 1 >= sizeof L.modes)
+  if (!v2_parse_mode_can_push(L.level, (uint32_t)(sizeof L.modes)))
     fail(p);
   L.modes[++L.level] = mode;
 }
 static void pop_mode(Parser *p) {
-  if (!L.level)
+  if (!v2_parse_mode_can_pop(L.level))
     fail(p);
   L.level--;
 }
@@ -97,9 +200,10 @@ static void *grow(Parser *p, void *ptr, size_t size) {
 static void reduce(Parser *p, Mark m, V2AstKind k, uint32_t flags) {
   V2Ast *a = p->a;
   if (a->nodes_len == p->capacity) {
-    if (p->capacity >= 1u << 30)
+    uint32_t next_cap = v2_parse_next_capacity(p->capacity);
+    if (!next_cap)
       fail(p);
-    p->capacity = p->capacity ? p->capacity * 2 : 256;
+    p->capacity = next_cap;
 #define GROW(x) x = grow(p, x, sizeof *x)
     GROW(a->nodes);
     GROW(a->children);
@@ -110,9 +214,9 @@ static void reduce(Parser *p, Mark m, V2AstKind k, uint32_t flags) {
   }
   uint32_t i = a->nodes_len++, count = p->top - m.top;
   flags |= ctx;
-  a->nodes[i] = (V2AstNode){m.pos, L.pos, UINT32_MAX, a->children_len, count, k, (uint16_t)flags};
-  a->high_flags[i] = flags >> 16;
-  a->atoms[i] = (V2Atom){m.start, L.pos >= m.start ? L.pos - m.start : 0};
+  a->nodes[i] = (V2AstNode){m.pos, L.pos, UINT32_MAX, a->children_len, count, k, v2_parse_low_flags(flags)};
+  a->high_flags[i] = v2_parse_high_flags(flags);
+  a->atoms[i] = (V2Atom){m.start, v2_parse_atom_len(m.start, L.pos)};
   for (uint32_t j = m.top; j < p->top; j++) {
     uint32_t child = p->stack[j];
     a->children[a->children_len++] = child;
@@ -123,12 +227,8 @@ static void reduce(Parser *p, Mark m, V2AstKind k, uint32_t flags) {
 }
 static void decl(Parser *p, Mark m, V2AstKind k) {
   uint32_t flags = m.doc ? Doc : 0;
-  if (m.doc)
-    for (uint32_t i = m.pos; i + 11 <= m.start; i++)
-      if (!memcmp(L.s + i, "@deprecated", 11) && i + 11 < m.start && strchr(" \r\t\n*", L.s[i + 11])) {
-        flags |= 1 << 26;
-        break;
-      }
+  if (m.doc && m.pos <= m.start && v2_parse_has_deprecated_tag((const uint8_t *)L.s, m.pos, m.start))
+    flags |= 1 << 26;
   reduce(p, m, k, flags);
 }
 static bool matches(const V2LexerState *l, const char *t) {
@@ -159,7 +259,7 @@ static bool follows(Parser *p, const char *t) {
   return matches(&l, t);
 }
 static bool word(V2AstKind k) {
-  return k == KIdentifier || k == KPrivateIdentifier || (k >= KBreakKeyword && k <= KDeferKeyword);
+  return v2_parse_is_word_kind((uint16_t)k);
 }
 static void emit(Parser *p, V2AstKind k) {
   Mark m = mark();
@@ -196,7 +296,7 @@ static void name(Parser *p) {
     expr(p, 1);
     need("]");
     done(m, ComputedPropertyName);
-  } else if (tok == KStringLiteral || tok == KNumericLiteral || tok == KBigIntLiteral)
+  } else if (v2_parse_is_literal_prop_name((uint16_t)tok))
     leaf(p);
   else
     id(p);
@@ -539,7 +639,7 @@ static uint32_t modifiers(Parser *p) {
           is("readonly") || is("override") || is("declare") || is("async")))
       break;
     V2LexerState l = peek(p);
-    if (!(word(l.kind) || l.kind == KStringLiteral || l.kind == KNumericLiteral || matches(&l, "[") ||
+    if (!(v2_parse_is_modifier_follower_kind((uint16_t)l.kind) || matches(&l, "[") ||
           matches(&l, "*") || matches(&l, "{") || matches(&l, "<")))
       break;
     if (is("async"))
@@ -808,7 +908,7 @@ static void jsx(Parser *p) {
 static int precedence(Parser *p) {
   if (is(","))
     return 1;
-  if (tok >= KEqualsToken && tok <= KCaretEqualsToken)
+  if (v2_parse_is_assign_op((uint16_t)tok))
     return 2;
   if (is("?"))
     return 3;
