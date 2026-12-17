@@ -312,7 +312,7 @@ enum { enum_safe_limit_shift = 53, enum_depth = 48 };
 static bool enum_safe(int64_t value)
   _ensures(return == (value >= -9007199254740991LL && value <= 9007199254740991LL))
 {
-  const int64_t limit = (INT64_C(1) << enum_safe_limit_shift) - 1;
+  const int64_t limit = 9007199254740992LL - 1LL;
   return value >= -limit && value <= limit;
 }
 
@@ -516,20 +516,22 @@ static bool enum_apply(uint8_t operator, uint32_t width, int64_t left, int64_t r
             right >= -9007199254740991LL && right <= 9007199254740991LL)
   _ensures(return ==> (*value >= -9007199254740991LL && *value <= 9007199254740991LL))
 {
-  const uint32_t count = (uint32_t)enum_int32(right) & 31U;
+  const uint32_t count = (uint32_t)enum_int32(right) % 32U;
   switch (operator) {
     case '|': *value = (int64_t)(enum_int32(left) | enum_int32(right)); return true;
     case '^': *value = (int64_t)(enum_int32(left) ^ enum_int32(right)); return true;
     case '&': *value = (int64_t)(enum_int32(left) & enum_int32(right)); return true;
     case '<': *value = (int64_t)(int32_t)((uint32_t)enum_int32(left) << count); return true;
-    case '>':
-      if (width == 3) *value = (int64_t)((uint32_t)enum_int32(left) >> count);
-      else {
-        /* An arithmetic shift of a negative value, written without relying on the compiler's choice. */
-        const int32_t operand = enum_int32(left);
-        *value = (int64_t)(operand < 0 ? ~(~operand >> count) : operand >> count);
+    case '>': {
+      const int32_t operand = enum_int32(left);
+      if (width == 3) {
+        *value = (int64_t)((uint32_t)operand >> count);
+        return true;
       }
+      /* An arithmetic shift of a negative value, written without relying on the compiler's choice. */
+      *value = (int64_t)(operand < 0 ? ~(~operand >> count) : operand >> count);
       return true;
+    }
     case '+': *value = left + right; return enum_safe(*value);
     case '-': *value = left - right; return enum_safe(*value);
     case '*':
@@ -1530,21 +1532,21 @@ static bool pragma_hidden(_array const uint8_t *source, uint32_t comment, uint32
       continue;
     }
     while (end < limit && !pragma_space(source[end]))
-      _invariant(_live(end) && end >= at + 1U && end <= limit)
+      _invariant(_live(end) && at >= comment && at < pragma && end >= at + 1U && end <= limit)
       _decreases(limit - end)
     {
       end++;
     }
     uint32_t text = end;
     while (text < limit && pragma_space(source[text]))
-      _invariant(_live(text) && text >= end && text <= limit)
+      _invariant(_live(text) && at >= comment && at < pragma && end >= at + 1U && text >= end && text <= limit)
       _decreases(limit - text)
     {
       text++;
     }
     if (text > end && text < limit) {
       while (text < limit && source[text] != '\n' && source[text] != '\r')
-        _invariant(_live(text) && text >= end && text <= limit)
+        _invariant(_live(text) && at >= comment && at < pragma && end >= at + 1U && text >= end && text <= limit)
         _decreases(limit - text)
       {
         text++;
@@ -2021,7 +2023,7 @@ static bool assertion_keyword_value(_array const uint8_t *code, uint32_t size, u
 {
   if (dotted_property(code, first)) return true;
   while (end < size && space(code[end]))
-    _invariant(_live(end) && end <= size)
+    _invariant(_live(end) && end >= _old(end) && end <= size)
     _decreases(size - end)
   {
     end++;
@@ -2037,7 +2039,7 @@ static bool value_keyword(_array const uint8_t *code, uint32_t size, uint32_t fi
   if (dotted_property(code, first)) return true;
   if (first > 0U && end < size && (code[end] == '"' || code[end] == '\'') && code[first - 1U] == code[end]) end++;
   while (end < size && space(code[end]))
-    _invariant(_live(end) && end <= size)
+    _invariant(_live(end) && end >= _old(end) && end <= size)
     _decreases(size - end)
   {
     end++;
@@ -3981,11 +3983,11 @@ static bool plain_triple_slash_line(_array const uint8_t *line, uint32_t width)
   _ensures((width > 0U && line[0] == 60 && width < 11U) ==> !return)
 {
   bool has_lt = false;
-  for (uint32_t i = 0U; i < width; i++)
-    _invariant(_live(i) && _live(has_lt) && i <= width && (i > 0U && line[0] == 60 ==> has_lt))
+  for (uint32_t i = 0U; i < width && !has_lt; i++)
+    _invariant(_live(i) && _live(has_lt) && i <= width && (has_lt ==> i > 0U) && (i > 0U && line[0] == 60 ==> has_lt))
     _decreases(width - i)
   {
-    if (line[i] == '<') { has_lt = true; break; }
+    if (line[i] == '<') has_lt = true;
   }
   if (!has_lt) return true;
   uint32_t at = 0U;

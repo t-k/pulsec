@@ -185,7 +185,7 @@ static inline uint32_t an_hex_digit(uint8_t c)
  * U+10FFFF), or 0. Spans keep the escape as written; consumers decode the name. */
 static inline uint32_t an_ident_escape_len(_array const uint8_t *src, uint32_t pos, uint32_t len)
   _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
-  _ensures(return == 0U || (return >= 5U && pos + return <= len))
+  _ensures(return == 0U || (return >= 5U && return <= len - pos))
 {
   if (pos + 2U >= len || src[pos] != '\\' || src[pos + 1U] != 'u') return 0;
   uint32_t p = pos + 2U;
@@ -207,7 +207,7 @@ static inline uint32_t an_ident_escape_len(_array const uint8_t *src, uint32_t p
     _invariant(i <= 4U)
     _decreases(4U - i)
   {
-    if (an_hex_digit(src[p + i]) >= 16U) return 0;
+    if (an_hex_digit(src[pos + 2U + i]) >= 16U) return 0;
   }
   return 6U;
 }
@@ -3803,27 +3803,27 @@ static bool an_angle_closes_type(_array const uint8_t *src, uint32_t end)
   _ensures(end == 0U ==> !return)
   _ensures((end > 0U && src[end - 1U] != 62) ==> !return)
 {
+  if (end == 0U || src[end - 1U] != '>') return false;
   uint32_t p = end;
   uint32_t angle = 0U;
   uint32_t steps = 0U;
-  while (p > 0U && steps < 512U)
-    _invariant(_live(p) && _live(angle) && _live(steps) && p <= end && steps <= 512U && angle <= steps)
-    _invariant((steps == 0U && end > 0U && src[end - 1U] != 62) ==> p == end)
+  bool done = false;
+  while (p > 0U && steps < 512U && !done)
+    _invariant(_live(p) && _live(angle) && _live(steps) && _live(done) && p <= end && steps <= 512U && angle <= steps)
     _decreases(512U - steps)
   {
-    steps++;
+    steps = steps + 1U;
     uint8_t b = src[p - 1U];
     if (b == '>') {
-      angle++;
-      p--;
-    } else if (b == '<') {
-      if (angle == 0U) return false;
-      angle--;
-      p--;
-      if (angle == 0U) break;
+      angle = angle + 1U;
+      p = p - 1U;
+    } else if (b == '<' && angle > 0U) {
+      angle = angle - 1U;
+      p = p - 1U;
+      done = (angle == 0U);
     } else if (angle > 0U && (an_is_ws(b) || b == ',' || b == '.' || b == '[' || b == ']' || b == '|' || b == '&' ||
                              (b < 0x80U && (tmt_id_lut[b] & 2U) != 0))) {
-      p--;
+      p = p - 1U;
     } else {
       return false;
     }
@@ -3832,7 +3832,7 @@ static bool an_angle_closes_type(_array const uint8_t *src, uint32_t end)
   /* The generic type's name, a dotted chain */
   uint32_t name_end = p;
   while (p > 0U && src[p - 1U] < 0x80U && ((tmt_id_lut[src[p - 1U]] & 2U) != 0 || src[p - 1U] == '.'))
-    _invariant(_live(p) && p <= name_end)
+    _invariant(_live(p) && p <= name_end && name_end <= end)
     _decreases(p)
   {
     p--;
