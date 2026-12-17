@@ -262,6 +262,18 @@ static bool ir_has_element_room(uint32_t ne, uint32_t needed)
   return ne <= LIMIT && needed <= LIMIT - ne;
 }
 
+static bool ir_has_prop_room(uint32_t np, uint32_t needed)
+  _ensures(return == (np <= LIMIT && needed <= LIMIT - np))
+{
+  return np <= LIMIT && needed <= LIMIT - np;
+}
+
+static bool is_unique_symbol_nominal(uint8_t kind, uint32_t nominal_id)
+  _ensures(return == (kind == PULSEC_TK_NOMINAL && nominal_id >= LIMIT))
+{
+  return kind == PULSEC_TK_NOMINAL && nominal_id >= LIMIT;
+}
+
 static bool is_string_literal_mask(uint8_t kind, uint64_t mask)
   _ensures(return == (kind == PULSEC_TK_LITERAL && mask == 32ULL))
 {
@@ -553,7 +565,7 @@ static bool argument_fits(IR *ir, Token *arg, Type value, Type expected) {
 static bool optional_return(Context *c, Type from, Type to) {
   IR *ir = c->ir;
   if (ir->kinds[from] != PULSEC_TK_RECORD || ir->kinds[to] != PULSEC_TK_RECORD ||
-      ir->b[to] > LIMIT - ir->np || ir->incomplete[from] || ir->incomplete[to])
+      !ir_has_prop_room(ir->np, ir->b[to]) || ir->incomplete[from] || ir->incomplete[to])
     return false;
   unsigned first = ir->a[to], end = first + ir->b[to], start = ir->np;
   unsigned i = first;
@@ -622,7 +634,7 @@ static Type fields_record(Context *c, Field *fields, const char *name) {
   IR *ir = c->ir;
   unsigned start = ir->np;
   for (Field *f = fields; f; f = f->next) {
-    if (ir->np >= LIMIT)
+    if (!ir_has_prop_room(ir->np, 1))
       return decline(c);
     unsigned i = ir->np++;
     ir->key_names[i] = f->key;
@@ -682,7 +694,7 @@ static Type selected_record(Context *, Token *, Type, Type, Type);
 
 static Type string_dictionary(Context *c, Type value) {
   IR *ir = c->ir;
-  if (!value || ir->np >= LIMIT)
+  if (!value || !ir_has_prop_room(ir->np, 1))
     return unmodeled(c);
   unsigned i = ir->np++;
   ir->keys[i] = PULSEC_KEY_INDEX_STRING;
@@ -776,7 +788,7 @@ static Type module_signature(Context *, Token *);
 /* Invalid UTF-8 separates symbol identities from every source string. */
 static const char *symbol_field(Context *c, Type id) {
   IR *ir = c->ir;
-  if (ir->kinds[id] != PULSEC_TK_NOMINAL || ir->a[id] < LIMIT || !ir->receiver_target[id] ||
+  if (!is_unique_symbol_nominal(ir->kinds[id], ir->a[id]) || !ir->receiver_target[id] ||
       !eq(ir->names[id], "unique symbol"))
     return NULL;
   return format(c->scratch, "\xffsymbol%u", id);
@@ -6377,7 +6389,7 @@ static Type deferred_record(Context *c, Token *head) {
 static Type registry_symbol_type(Context *c, Token *declaration) {
   IR *ir = c->ir;
   for (Type i = FIRST_LOCAL; i < ir->count; i++)
-    if (ir->kinds[i] == PULSEC_TK_NOMINAL && ir->a[i] >= LIMIT && ir->receiver_target[i] == declaration)
+    if (is_unique_symbol_nominal(ir->kinds[i], ir->a[i]) && ir->receiver_target[i] == declaration)
       return i;
   Type id = make(c, PULSEC_TK_NOMINAL, "unique symbol", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   if (id)

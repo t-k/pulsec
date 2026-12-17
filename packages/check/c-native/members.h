@@ -6,6 +6,51 @@ typedef struct {
   Binding *env;
 } Projection;
 
+static bool members_depth_exceeded(uint32_t depth, uint32_t visits, uint32_t visit_limit)
+  _ensures(return == (depth >= 24u || visits > visit_limit))
+{
+  return depth >= 24u || visits > visit_limit;
+}
+
+static bool is_fixed_tuple_kind(uint8_t kind, bool has_rest)
+  _ensures(return == (kind == PULSEC_TK_TUPLE && !has_rest))
+{
+  return kind == PULSEC_TK_TUPLE && !has_rest;
+}
+
+static uint32_t tuple_slot_resolved_index(uint32_t index, uint32_t count, bool has_rest)
+  _ensures(return <= count)
+  _ensures((has_rest && count > 0u && index >= count - 1u) ==> return == count - 1u)
+  _ensures((!(has_rest && count > 0u && index >= count - 1u) && index >= count) ==> return == count)
+  _ensures((!(has_rest && count > 0u && index >= count - 1u) && index < count) ==> return == index)
+{
+  if (has_rest && count > 0u && index >= count - 1u)
+    return count - 1u;
+  if (index >= count)
+    return count;
+  return index;
+}
+
+static bool is_map_tuple_pair(uint32_t nominal_id, uint8_t left_kind, uint8_t right_kind)
+  _ensures(return == (nominal_id == MAP && left_kind == PULSEC_TK_TUPLE && right_kind == PULSEC_TK_TUPLE))
+{
+  return nominal_id == MAP && left_kind == PULSEC_TK_TUPLE && right_kind == PULSEC_TK_TUPLE;
+}
+
+static bool is_array_pair(uint8_t left_kind, uint8_t right_kind)
+  _ensures(return == (left_kind == PULSEC_TK_ARRAY && right_kind == PULSEC_TK_ARRAY))
+{
+  return left_kind == PULSEC_TK_ARRAY && right_kind == PULSEC_TK_ARRAY;
+}
+
+static bool is_same_collection_nominal(uint8_t kind_a, uint32_t nom_a, uint8_t kind_b, uint32_t nom_b)
+  _ensures(return == (kind_a == PULSEC_TK_NOMINAL && kind_b == PULSEC_TK_NOMINAL && nom_a == nom_b &&
+                      (nom_a == MAP || nom_a == SET)))
+{
+  return kind_a == PULSEC_TK_NOMINAL && kind_b == PULSEC_TK_NOMINAL && nom_a == nom_b &&
+         (nom_a == MAP || nom_a == SET);
+}
+
 static Module *namespace_module(Module *owner, Token *name, bool type) {
   for (TokenRef *r = owner->imports; r; r = r->next) {
     Token *t = r->token;
@@ -541,9 +586,9 @@ static Type merge_collection(Context *c, Type a, Type b) {
   Type left = (Type)ir->masks[a], right = (Type)ir->masks[b];
   if (left == right)
     return a;
-  if (ir->a[a] == MAP && ir->kinds[left] == PULSEC_TK_TUPLE && ir->kinds[right] == PULSEC_TK_TUPLE) {
+  if (is_map_tuple_pair(ir->a[a], ir->kinds[left], ir->kinds[right])) {
     Type x = ir->elements[ir->a[left] + 1], y = ir->elements[ir->a[right] + 1];
-    Type value = ir->kinds[x] == PULSEC_TK_ARRAY && ir->kinds[y] == PULSEC_TK_ARRAY
+    Type value = is_array_pair(ir->kinds[x], ir->kinds[y])
                    ? container(c, 0, pair(c, ir->a[x], ir->a[y], false)) : pair(c, x, y, false);
     if (!value || ir->ne > LIMIT - 2)
       return BAD;
@@ -583,7 +628,7 @@ static Type filter_projection(Context *c, Type base, Token *keys, Token *end, bo
 
 static Type projected_member(Context *c, Type receiver, Token *key, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 24 || ++ir->visits > ir->visit_limit)
+  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return BAD;
   if (receiver == ANY)
     return ANY;
@@ -617,12 +662,10 @@ static Type projected_member(Context *c, Type receiver, Token *key, unsigned dep
     if (ir->kinds[left] == PULSEC_TK_UNION && ir->kinds[right] == PULSEC_TK_UNION &&
         ir->elements[ir->a[left] + 1] == UNDEFINED && ir->elements[ir->a[right] + 1] == UNDEFINED) {
       Type a = ir->elements[ir->a[left]], b = ir->elements[ir->a[right]];
-      if (ir->kinds[a] == PULSEC_TK_NOMINAL && ir->kinds[b] == PULSEC_TK_NOMINAL && ir->a[a] == ir->a[b] &&
-          (ir->a[a] == MAP || ir->a[a] == SET))
+      if (is_same_collection_nominal(ir->kinds[a], ir->a[a], ir->kinds[b], ir->a[b]))
         return pair(c, merge_collection(c, a, b), UNDEFINED, false);
     }
-    if (left && right && ir->kinds[left] == PULSEC_TK_NOMINAL && ir->kinds[right] == PULSEC_TK_NOMINAL &&
-        ir->a[left] == ir->a[right] && (ir->a[left] == MAP || ir->a[left] == SET))
+    if (left && right && is_same_collection_nominal(ir->kinds[left], ir->a[left], ir->kinds[right], ir->a[right]))
       return merge_collection(c, left, right);
     if (array_type(ir, left) && array_type(ir, right) && ir->kinds[left] == PULSEC_TK_ARRAY && ir->kinds[right] == PULSEC_TK_ARRAY)
       return container(c, 0, pair(c, ir->a[left], ir->a[right], false));
@@ -1131,7 +1174,7 @@ static bool absent_field(Context *c, Type value, Token *key, unsigned depth) {
 
 static Type present_arm(Context *c, Type type, Token *key, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 24 || ++ir->visits > ir->visit_limit)
+  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return BAD;
   if (ir->kinds[type] == PULSEC_TK_UNION) {
     Type a = present_arm(c, ir->elements[ir->a[type]], key, depth + 1);
@@ -1299,9 +1342,9 @@ static void discriminate(Context *c, Token *guard) {
 /* A spread prefix can be flattened slot by slot only when every
    alternative places the suffix at the same offset. */
 static int tuple_width(IR *ir, Type type, unsigned depth) {
-  if (depth >= 24 || ++ir->visits > ir->visit_limit)
+  if (members_depth_exceeded(depth, ++ir->visits, ir->visit_limit))
     return -1;
-  if (ir->kinds[type] == PULSEC_TK_TUPLE && !ir->rest[type])
+  if (is_fixed_tuple_kind(ir->kinds[type], ir->rest[type]))
     return (int)ir->b[type];
   if (ir->kinds[type] != PULSEC_TK_UNION)
     return -1;
@@ -1364,11 +1407,10 @@ static Type tuple_slot(Context *c, Type type, unsigned index, unsigned depth) {
   }
   if (ir->kinds[type] != PULSEC_TK_TUPLE)
     return BAD;
-  if (ir->rest[type] && ir->b[type] && index >= ir->b[type] - 1)
-    return ir->elements[ir->a[type] + ir->b[type] - 1];
-  if (index >= ir->b[type])
+  uint32_t slot = tuple_slot_resolved_index(index, ir->b[type], ir->rest[type]);
+  if (slot >= ir->b[type])
     return UNDEFINED;
-  return ir->elements[ir->a[type] + index];
+  return ir->elements[ir->a[type] + slot];
 }
 
 /* Recognize the result of a keyed registry accessor. Only a literal

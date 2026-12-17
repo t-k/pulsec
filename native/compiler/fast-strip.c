@@ -2029,48 +2029,109 @@ typedef struct {
 
 static const int64_t FS_MAX_SAFE_INT = INT64_C(9007199254740991);
 
-static bool parse_int_literal(const uint8_t *s, uint32_t len, int64_t *out) {
-  if (!len || s[len - 1] == 'n' || s[len - 1] == '_') return false;
+static inline bool fs_radix_step(uint64_t v, uint64_t base, uint64_t d, _out uint64_t *next_out)
+  _requires(v <= 9007199254740991ULL && (base == 2ULL || base == 8ULL || base == 10ULL || base == 16ULL))
+  _ensures(return ==> (d < base && *next_out <= 9007199254740991ULL && *next_out == v * base + d))
+  _ensures(!return ==> *next_out == 0ULL)
+{
+  if (d >= base) {
+    *next_out = 0ULL;
+    return false;
+  }
+  if (base == 16ULL) {
+    if (v > (9007199254740991ULL - d) / 16ULL) {
+      *next_out = 0ULL;
+      return false;
+    }
+    *next_out = v * 16ULL + d;
+    return true;
+  }
+  if (base == 10ULL) {
+    if (v > (9007199254740991ULL - d) / 10ULL) {
+      *next_out = 0ULL;
+      return false;
+    }
+    *next_out = v * 10ULL + d;
+    return true;
+  }
+  if (base == 8ULL) {
+    if (v > (9007199254740991ULL - d) / 8ULL) {
+      *next_out = 0ULL;
+      return false;
+    }
+    *next_out = v * 8ULL + d;
+    return true;
+  }
+  if (v > (9007199254740991ULL - d) / 2ULL) {
+    *next_out = 0ULL;
+    return false;
+  }
+  *next_out = v * 2ULL + d;
+  return true;
+}
+
+static bool parse_int_literal(_array const uint8_t *s, uint32_t len, int64_t *out)
+  _requires(s._length >= len && len <= 0x7fffffffU)
+  _ensures(return ==> (len > 0U && *out >= 0 && *out <= 9007199254740991LL))
+  _ensures(!return ==> *out == _old(*out))
+{
+  if (len == 0U || s[len - 1U] == 'n' || s[len - 1U] == '_') return false;
   uint64_t v = 0;
-  if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B' || s[1] == 'o' || s[1] == 'O')) {
-    if (len < 3 || s[2] == '_') return false;
-    const uint8_t base_ch = s[1] | 32;
-    const uint64_t base = base_ch == 'x' ? 16 : base_ch == 'b' ? 2 : 8;
+  if (len >= 2U && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B' || s[1] == 'o' || s[1] == 'O')) {
+    if (len < 3U || s[2] == '_') return false;
+    const uint64_t base = (s[1] == 'x' || s[1] == 'X') ? 16ULL : (s[1] == 'b' || s[1] == 'B') ? 2ULL : 8ULL;
     uint32_t digits = 0;
     bool prev_sep = false;
-    for (uint32_t i = 2; i < len; i++) {
+    uint32_t i = 2U;
+    while (i < len)
+      _invariant(_live(i) && _live(v) && _live(digits) && _live(prev_sep))
+      _invariant(i >= 2U && i <= len && len <= s._length && v <= 9007199254740991ULL && digits <= i && *out == _old(*out))
+      _invariant(base == 2ULL || base == 8ULL || base == 16ULL)
+      _decreases(len - i)
+    {
       const uint8_t c = s[i];
       if (c == '_') {
         if (prev_sep) return false;
         prev_sep = true;
+        i++;
         continue;
       }
       prev_sep = false;
-      uint64_t d;
+      uint64_t d = 0;
       if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
       else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
       else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
       else return false;
-      if (d >= base || v > ((uint64_t)FS_MAX_SAFE_INT - d) / base) return false;
-      v = v * base + d;
+      uint64_t next_v = 0;
+      if (!fs_radix_step(v, base, d, &next_v)) return false;
+      v = next_v;
       digits++;
+      i++;
     }
-    if (!digits || prev_sep) return false;
+    if (digits == 0U || prev_sep) return false;
   } else {
-    if (s[0] == '_' || (len > 1 && s[0] == '0')) return false;
+    if (s[0] == '_' || (len > 1U && s[0] == '0')) return false;
     bool prev_sep = false;
-    for (uint32_t i = 0; i < len; i++) {
+    uint32_t i = 0;
+    while (i < len)
+      _invariant(_live(i) && _live(v) && _live(prev_sep))
+      _invariant(i <= len && len <= s._length && v <= 9007199254740991ULL && *out == _old(*out))
+      _decreases(len - i)
+    {
       const uint8_t c = s[i];
       if (c == '_') {
         if (prev_sep) return false;
         prev_sep = true;
+        i++;
         continue;
       }
       prev_sep = false;
       if (c < '0' || c > '9') return false; /* Reject floats / exponents */
       const uint64_t d = (uint64_t)(c - '0');
-      if (v > ((uint64_t)FS_MAX_SAFE_INT - d) / 10) return false;
-      v = v * 10 + d;
+      uint64_t next_v = 0;
+      if (!fs_radix_step(v, 10ULL, d, &next_v)) return false;
+      v = next_v;
+      i++;
     }
     if (prev_sep) return false;
   }
@@ -2214,7 +2275,11 @@ static bool same_enum_qualifier(const fs_t *p, fs_enum_qualifier_t qualifier, ui
          memcmp(p->src + qualifier.start, p->src + start, len) == 0;
 }
 
-static uint32_t enum_outer_namespace(const fs_scopes_t *sc) {
+static uint32_t enum_outer_namespace(const fs_scopes_t *sc)
+  _requires(sc->ns_depth == 0U || sc->ns_stack[0].name_start < 0xffffffffU)
+  _ensures(sc->ns_depth == 0U ==> return == 0U)
+  _ensures(sc->ns_depth > 0U ==> return == sc->ns_stack[0].name_start + 1U && return > 0U)
+{
   return sc->ns_depth ? sc->ns_stack[0].name_start + 1U : 0U;
 }
 

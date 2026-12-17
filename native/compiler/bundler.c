@@ -466,7 +466,9 @@ static inline bool buf_cstr(tmt_min_buf_t *b, const char *s) {
   return s ? tmt_min_buf_append(b, (const uint8_t *)s, strlen(s)) : true;
 }
 
-static inline bool bnd_ident_byte(uint8_t c) {
+static inline bool bnd_ident_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+{
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80;
 }
 
@@ -559,12 +561,27 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   return NULL;
 }
 
-static bool json_skip_ws(const char *s, size_t len, size_t *pos) {
-  while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\n' || s[*pos] == '\r')) (*pos)++;
-  return *pos < len;
+static bool json_skip_ws(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len && (return <==> (*pos < len)))
+{
+  size_t p = *pos;
+  while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
+  }
+  *pos = p;
+  return p < len;
 }
 
-static int json_hex_val(char c) {
+static int json_hex_val(char c)
+  _ensures(return >= -1 && return <= 15)
+  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
+  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
@@ -643,42 +660,61 @@ static char *json_read_string(const char *s, size_t len, size_t *pos) {
   return (char *)out.data;
 }
 
-static void json_skip_string(const char *s, size_t len, size_t *pos) {
-  if (*pos >= len || s[*pos] != '"') return;
-  (*pos)++;
-  while (*pos < len && s[*pos] != '"') {
-    if (s[*pos] == '\\' && *pos + 1U < len) (*pos) += 2U;
-    else (*pos)++;
+static void json_skip_string(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len)
+{
+  size_t p = *pos;
+  if (p >= len || s[p] != '"') return;
+  p++;
+  while (p < len && s[p] != '"')
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    if (s[p] == '\\' && len - p > 1U) p += 2U;
+    else p++;
   }
-  if (*pos < len && s[*pos] == '"') (*pos)++;
+  if (p < len && s[p] == '"') p++;
+  *pos = p;
 }
 
-static void json_skip_value(const char *s, size_t len, size_t *pos) {
+static void json_skip_value(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len)
+{
   if (!json_skip_ws(s, len, pos)) return;
-  char c = s[*pos];
+  size_t p = *pos;
+  char c = s[p];
   if (c == '"') {
     json_skip_string(s, len, pos);
     return;
   }
   if (c == '{' || c == '[') {
     char open = c, close = (c == '{') ? '}' : ']';
-    int depth = 1;
-    (*pos)++;
-    while (*pos < len && depth > 0) {
-      if (s[*pos] == '"') {
+    size_t depth = 1U;
+    p++;
+    while (p < len && depth > 0U)
+      _invariant(_live(p) && _live(depth) && p <= len && depth <= p && s._length == len)
+    {
+      if (s[p] == '"') {
+        *pos = p;
         json_skip_string(s, len, pos);
+        p = *pos;
         continue;
       }
-      if (s[*pos] == open) depth++;
-      else if (s[*pos] == close) depth--;
-      (*pos)++;
+      if (s[p] == open) depth++;
+      else if (s[p] == close) depth--;
+      p++;
     }
+    *pos = p;
     return;
   }
-  while (*pos < len && s[*pos] != ',' && s[*pos] != '}' && s[*pos] != ']' &&
-         s[*pos] != ' ' && s[*pos] != '\t' && s[*pos] != '\n' && s[*pos] != '\r') {
-    (*pos)++;
+  while (p < len && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
+         s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r')
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
   }
+  *pos = p;
 }
 
 static bool is_env_condition_key(const char *key) {
@@ -3164,13 +3200,18 @@ static bool ensure_resolved_exports(bnd_graph_t *g, uint32_t mid, uint8_t *star_
 }
 
 /* Byte length of a non-ASCII white space / line terminator at `p` (0 if none); `*is_nl` is set for U+2028/U+2029. */
-static inline uint32_t bnd_uni_ws_len(const uint8_t *js, uint32_t limit, uint32_t p, bool *is_nl) {
+static inline uint32_t bnd_uni_ws_len(_array const uint8_t *js, uint32_t limit, uint32_t p, _nullable bool *is_nl)
+  _requires(js._length == limit && p < limit)
+  _ensures(return == 0U || return == 2U || return == 3U)
+  _ensures(return <= limit - p)
+  _ensures((js[p] < 0xC2U) ==> return == 0U)
+{
   uint8_t c = js[p];
-  if (c == 0xC2U && p + 1U < limit && js[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && p + 2U < limit && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && p + 2U < limit && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && p + 2U < limit && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && p + 2U < limit) {
+  if (c == 0xC2U && limit - p > 1U && js[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && limit - p > 2U && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && limit - p > 2U && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && limit - p > 2U && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && limit - p > 2U) {
     if (js[p + 1U] == 0x80U) {
       uint8_t t = js[p + 2U];
       if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
@@ -3182,42 +3223,64 @@ static inline uint32_t bnd_uni_ws_len(const uint8_t *js, uint32_t limit, uint32_
   return 0U;
 }
 
-static inline uint32_t bnd_skip_ws_and_comments(const uint8_t *js, uint32_t js_len, uint32_t p) {
-  while (p < js_len) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') { p++; continue; }
-    if (c >= 0x80U) {
+static inline uint32_t bnd_skip_ws_and_comments(_array const uint8_t *js, uint32_t js_len, uint32_t p)
+  _requires(js._length == js_len && p <= js_len)
+  _ensures(return >= p && return <= js_len)
+  _ensures((return < js_len) ==> (js[return] != 32 && js[return] != 9 && js[return] != 13 && js[return] != 10 && js[return] != 11 && js[return] != 12))
+{
+  while (p < js_len)
+    _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+    _decreases(js_len - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n' || js[p] == '\v' || js[p] == '\f') {
+      p++;
+    } else if (js[p] >= 0x80U) {
       uint32_t wl = bnd_uni_ws_len(js, js_len, p, NULL);
-      if (wl > 0U) { p += wl; continue; }
-    }
-    if (c == '/' && p + 1U < js_len && js[p + 1U] == '/') {
+      if (wl > 0U) p += wl;
+      else return p;
+    } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < js_len && js[p] != '\n' && js[p] != '\r') {
-        if (js[p] == 0xE2U && p + 2U < js_len && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
+      while (p < js_len && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+        _decreases(js_len - p)
+      {
+        if (js[p] == 0xE2U && js_len - p > 2U && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
         p++;
       }
-      continue;
+    } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '*') {
+      p += 2U;
+      while (js_len - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
+        _decreases(js_len - p)
+      {
+        p++;
+      }
+      if (js_len - p > 1U) p += 2U;
+    } else {
+      return p;
     }
-    if (c == '/' && p + 1U < js_len && js[p + 1U] == '*') {
-      p += 2U; while (p + 1U < js_len && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      if (p + 1U < js_len) p += 2U;
-      continue;
-    }
-    break;
   }
   return p;
 }
 
-static inline bool bnd_is_call_ref(const uint8_t *js, uint32_t js_len, uint32_t ref_end, uint32_t ref_flags) {
+static inline bool bnd_is_call_ref(_array const uint8_t *js, uint32_t js_len, uint32_t ref_end, uint32_t ref_flags)
+  _requires(js._length == js_len && ref_end <= js_len)
+  _ensures((ref_end >= js_len) ==> !return)
+{
   if (!js) return false;
   uint32_t op = bnd_skip_ws_and_comments(js, js_len, ref_end);
   if (ref_flags & BND_REF_PREV_LPAREN) {
-    while (op < js_len && js[op] == ')') op = bnd_skip_ws_and_comments(js, js_len, op + 1U);
+    while (op < js_len && js[op] == ')')
+      _invariant(_live(op) && op >= ref_end && op <= js_len && js._length == js_len)
+      _decreases(js_len - op)
+    {
+      op = bnd_skip_ws_and_comments(js, js_len, op + 1U);
+    }
   }
   if (op >= js_len) return false;
   if (js[op] == '`') return true; /* `new f`x`` still calls tag `f` with `this === undefined` */
   if (ref_flags & BND_REF_PREV_NEW) return false;
-  return js[op] == '(' || (op + 1U < js_len && js[op] == '?' && js[op + 1U] == '.');
+  return js[op] == '(' || (js_len - op > 1U && js[op] == '?' && js[op + 1U] == '.');
 }
 
 static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags);
@@ -3288,10 +3351,47 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
   return true;
 }
 
-static inline bool bnd_is_id_start_byte(uint8_t c);
+/* Identifier bytes for the lightweight expression scanners: ASCII word characters, `\uXXXX` escapes and every
+ * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
+ * `bnd_uni_ws_len`. */
+static inline bool bnd_is_id_start_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
+}
+
+static inline bool bnd_is_id_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+{
+  return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
+}
+
+static uint32_t bnd_skip_regex_literal(_array const uint8_t *js, uint32_t limit, uint32_t p)
+  _requires(js._length == limit && p < limit)
+  _ensures(return > p && return <= limit)
+{
+  uint32_t i = p + 1U; /* skip opening `/` */
+  bool in_cc = false;
+  while (i < limit)
+    _invariant(_live(i) && _live(in_cc) && p < i && i <= limit && js._length == limit)
+  {
+    if (js[i] == '\\' && limit - i > 1U) { i += 2U; continue; }
+    if (js[i] == '[') in_cc = true;
+    else if (js[i] == ']') in_cc = false;
+    else if (js[i] == '/' && !in_cc) { i++; break; }
+    else if (js[i] == '\n' || js[i] == '\r') break;
+    i++;
+  }
+  while (i < limit && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z')))
+    _invariant(_live(i) && p < i && i <= limit && js._length == limit)
+  {
+    i++;
+  }
+  return i;
+}
+
 static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit);
 static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l);
-static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p);
 
 static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   if (!m->js || decl_idx >= m->decl_count) return true;
@@ -3934,19 +4034,34 @@ static int cmp_patch(const void *a, const void *b) {
 
 /* Advance 0-based (line, UTF-16 column) monotonically from `*pos` to `target` in O(N) total time
  * across a module (handles LF, CRLF, standalone CR & UTF-16 surrogate pairs). */
-static void advance_line_and_utf16_col(const uint8_t *buf, uint32_t *pos, uint32_t target,
-                                       uint32_t *line, uint32_t *col) {
+static void advance_line_and_utf16_col(_array const uint8_t *buf, uint32_t *pos, uint32_t target,
+                                       uint32_t *line, uint32_t *col)
+  _requires(buf._length >= target && *pos <= target && (int64_t)target - (int64_t)*pos <= 0x3fffffffLL && *line <= 0x7fffffffU && *col <= 0x7fffffffU)
+  _ensures(*pos == target)
+  _ensures(*line >= _old(*line) && (int64_t)*line <= (int64_t)_old(*line) + ((int64_t)target - (int64_t)_old(*pos)))
+  _ensures((int64_t)*col <= (int64_t)_old(*col) + 2LL * ((int64_t)target - (int64_t)_old(*pos)))
+{
   uint32_t i = *pos;
   uint32_t l = *line;
   uint32_t c = *col;
-  while (i < target) {
+  while (i < target)
+    _invariant(_live(i) && _live(l) && _live(c))
+    _invariant(i >= _old(*pos) && i <= target)
+    _invariant(l >= _old(*line) && (int64_t)l <= (int64_t)_old(*line) + ((int64_t)i - (int64_t)_old(*pos)))
+    _invariant((int64_t)c <= (int64_t)_old(*col) + 2LL * ((int64_t)i - (int64_t)_old(*pos)))
+    _decreases(target - i)
+  {
     uint8_t b = buf[i];
-    if (b == '\n') { l++; c = 0; i++; }
-    else if (b == '\r') { l++; c = 0; i += (i + 1U < target && buf[i + 1U] == '\n') ? 2U : 1U; }
-    else if (b < 0x80U) { c++; i++; }
-    else if ((b & 0xC0U) == 0x80U) { i++; }
-    else if (b >= 0xF0U) { c += 2U; i++; }
-    else { c++; i++; }
+    if (b == '\n') { l += 1U; c = 0U; i += 1U; }
+    else if (b == '\r' && target - i > 1U && buf[i + 1U] == '\n') { l += 1U; c = 0U; i += 2U; }
+    else if (b == '\r') { l += 1U; c = 0U; i += 1U; }
+    else {
+      uint32_t dc = 1U;
+      if (b >= 0xF0U) dc = 2U;
+      else if (b >= 0x80U && b < 0xC0U) dc = 0U;
+      c += dc;
+      i += 1U;
+    }
   }
   *pos = i;
   *line = l;
@@ -4014,8 +4129,39 @@ static void mod_js_off_to_orig_lc(const bnd_mod_t *m, uint32_t js_off,
 
 static void mod_push_sm_anchor(bnd_mod_t *m, uint32_t eline, uint32_t ecol,
                                uint32_t oline, uint32_t ocol, uint8_t is_patch);
-static void advance_emit_line_col(const uint8_t *buf, size_t *pos, size_t target,
-                                  uint32_t *line, uint32_t *col);
+static void advance_emit_line_col(_array const uint8_t *buf, size_t *pos, size_t target,
+                                  uint32_t *line, uint32_t *col)
+  _requires(buf._length >= target && *pos <= target && target <= 0x7fffffffU && (int64_t)target - (int64_t)*pos <= 0x3fffffffLL && *line <= 0x7fffffffU && *col <= 0x7fffffffU)
+  _ensures(*pos == target)
+  _ensures(*line >= _old(*line) && (int64_t)*line <= (int64_t)_old(*line) + ((int64_t)target - (int64_t)_old(*pos)))
+  _ensures((int64_t)*col <= (int64_t)_old(*col) + 2LL * ((int64_t)target - (int64_t)_old(*pos)))
+{
+  size_t i = *pos;
+  uint32_t l = *line;
+  uint32_t c = *col;
+  while (i < target)
+    _invariant(_live(i) && _live(l) && _live(c))
+    _invariant(i >= _old(*pos) && i <= target)
+    _invariant(l >= _old(*line) && (int64_t)l <= (int64_t)_old(*line) + ((int64_t)i - (int64_t)_old(*pos)))
+    _invariant((int64_t)c <= (int64_t)_old(*col) + 2LL * ((int64_t)i - (int64_t)_old(*pos)))
+    _decreases(target - i)
+  {
+    uint8_t b = buf[i];
+    if (b == '\n') { l += 1U; c = 0U; }
+    else if (b == '\r' && target - i > 1U && buf[i + 1U] == '\n') { l += 1U; c = 0U; i += 1U; }
+    else if (b == '\r') { l += 1U; c = 0U; }
+    else {
+      uint32_t dc = 1U;
+      if (b >= 0xF0U) dc = 2U;
+      else if (b >= 0x80U && b < 0xC0U) dc = 0U;
+      c += dc;
+    }
+    i += 1U;
+  }
+  *pos = i;
+  *line = l;
+  *col = c;
+}
 
 /* Push intra-line column anchors for every TS/TSX lowering run intersecting `[js_start, js_end)` so
  * columns inside lowered `enum`, parameter properties, and JSX expressions map to exact UTF-16 columns in `raw_src`. */
@@ -4088,25 +4234,6 @@ static void mod_push_sm_anchor(bnd_mod_t *m, uint32_t eline, uint32_t ecol,
     m->emitted_anchor_cap = nc;
   }
   m->emitted_anchors[m->emitted_anchor_count++] = (bnd_sm_anchor_t){ eline, ecol, oline, ocol, is_patch };
-}
-
-static void advance_emit_line_col(const uint8_t *buf, size_t *pos, size_t target,
-                                  uint32_t *line, uint32_t *col) {
-  size_t i = *pos;
-  uint32_t l = *line;
-  uint32_t c = *col;
-  while (i < target) {
-    uint8_t b = buf[i];
-    if (b == '\n') { l++; c = 0; i++; }
-    else if (b == '\r') { l++; c = 0; i += (i + 1U < target && buf[i + 1U] == '\n') ? 2U : 1U; }
-    else if (b < 0x80U) { c++; i++; }
-    else if ((b & 0xC0U) == 0x80U) { i++; }
-    else if (b >= 0xF0U) { c += 2U; i++; }
-    else { c++; i++; }
-  }
-  *pos = i;
-  *line = l;
-  *col = c;
 }
 
 static const char *find_mod_export_name_for_decl(const bnd_mod_t *m, int32_t decl_idx) {
@@ -4323,22 +4450,37 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
   free(tmp_entries);
 }
 
-static size_t bnd_cjs_skip_trivia(const uint8_t *js, size_t jl, size_t p) {
-  while (p < jl) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
-    if (c == '/' && p + 1U < jl && js[p + 1U] == '/') {
+static size_t bnd_cjs_skip_trivia(_array const uint8_t *js, size_t jl, size_t p)
+  _requires(js._length == jl && p <= jl)
+  _ensures(return >= p && return <= jl)
+  _ensures((return < jl) ==> (js[return] != 32 && js[return] != 9 && js[return] != 13 && js[return] != 10))
+{
+  while (p < jl)
+    _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+    _decreases(jl - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n') {
+      p++;
+    } else if (js[p] == '/' && jl - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < jl && js[p] != '\n' && js[p] != '\r') p++;
-      continue;
-    }
-    if (c == '/' && p + 1U < jl && js[p + 1U] == '*') {
+      while (p < jl && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+        _decreases(jl - p)
+      {
+        p++;
+      }
+    } else if (js[p] == '/' && jl - p > 1U && js[p + 1U] == '*') {
       p += 2U;
-      while (p + 1U < jl && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      p = (p + 1U < jl) ? p + 2U : jl;
-      continue;
+      while (jl - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
+        _decreases(jl - p)
+      {
+        p++;
+      }
+      p = (jl - p > 1U) ? p + 2U : jl;
+    } else {
+      return p;
     }
-    break;
   }
   return p;
 }
@@ -6913,17 +7055,6 @@ static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
          (l == 10U && memcmp(js + s, "instanceof", 10U) == 0);
 }
 
-/* Identifier bytes for the lightweight expression scanners: ASCII word characters, `\uXXXX` escapes and every
- * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
- * `bnd_uni_ws_len`. */
-static inline bool bnd_is_id_start_byte(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
-}
-
-static inline bool bnd_is_id_byte(uint8_t c) {
-  return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
-}
-
 /* End of the identifier starting at `p`, including `\u{...}` code point escapes */
 static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit) {
   while (p < limit) {
@@ -6945,21 +7076,6 @@ static inline bool bnd_is_block_prefix_kw(const uint8_t *js, uint32_t s, uint32_
   return (l == 4U && memcmp(js + s, "else", 4U) == 0) || (l == 2U && memcmp(js + s, "do", 2U) == 0) ||
          (l == 3U && memcmp(js + s, "try", 3U) == 0) || (l == 7U && memcmp(js + s, "finally", 7U) == 0) ||
          (l == 5U && memcmp(js + s, "class", 5U) == 0);
-}
-
-static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p) {
-  p++; /* skip opening `/` */
-  bool in_cc = false;
-  while (p < limit) {
-    if (js[p] == '\\' && p + 1U < limit) { p += 2U; continue; }
-    if (js[p] == '[') in_cc = true;
-    else if (js[p] == ']') in_cc = false;
-    else if (js[p] == '/' && !in_cc) { p++; break; }
-    else if (js[p] == '\n' || js[p] == '\r') break;
-    p++;
-  }
-  while (p < limit && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z'))) p++;
-  return p;
 }
 
 /* Skip balanced delimiters (`()`, `[]`, `{}`) starting at `pos` inside `[0, limit)`.
@@ -7505,13 +7621,17 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
   return false;
 }
 
-static uint32_t bnd_uni_ws_len_at(const uint8_t *s, uint32_t len, uint32_t p) {
+static uint32_t bnd_uni_ws_len_at(_array const uint8_t *s, uint32_t len, uint32_t p)
+  _requires(s._length == len && p < len)
+  _ensures(return == 0U || return == 2U || return == 3U)
+  _ensures(return <= len - p)
+{
   uint8_t c = s[p];
-  if (c == 0xC2U && p + 1U < len && s[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && p + 2U < len && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && p + 2U < len && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && p + 2U < len && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && p + 2U < len) {
+  if (c == 0xC2U && len - p > 1U && s[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && len - p > 2U && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && len - p > 2U && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && len - p > 2U && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && len - p > 2U) {
     if (s[p + 1U] == 0x80U) {
       uint8_t t = s[p + 2U];
       if ((t >= 0x80U && t <= 0x8AU) || t == 0xA8U || t == 0xA9U || t == 0xAFU) return 3U;
@@ -8320,23 +8440,45 @@ static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, uint
  * ------------------------------------------------------------------------- */
 
 /* Skips white space and comments from `p`. */
-static uint32_t bnd_kn_skip_ws(const uint8_t *js, uint32_t p, uint32_t end) {
-  while (p < end) {
-    uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') { p++; continue; }
-    if (c == '/' && p + 1U < end && js[p + 1U] == '/') { p += 2U; while (p < end && js[p] != '\n' && js[p] != '\r') p++; continue; }
-    if (c == '/' && p + 1U < end && js[p + 1U] == '*') {
+static uint32_t bnd_kn_skip_ws(_array const uint8_t *js, uint32_t p, uint32_t end)
+  _requires(js._length >= end && p <= end)
+  _ensures(return >= p && return <= end)
+  _ensures((return < end) ==> (js[return] != 32 && js[return] != 9 && js[return] != 10 && js[return] != 13 && js[return] != 12 && js[return] != 11))
+  _ensures((end - p > 1U && js[p] == 47 && (js[p + 1U] == 47 || js[p + 1U] == 42)) ==> return > p)
+{
+  while (p < end)
+    _invariant(_live(p) && p >= _old(p) && p <= end && js._length >= end)
+    _decreases(end - p)
+  {
+    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\n' || js[p] == '\r' || js[p] == '\f' || js[p] == '\v') {
+      p++;
+    } else if (js[p] == '/' && end - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p + 1U < end && !(js[p] == '*' && js[p + 1U] == '/')) p++;
-      p = (p + 1U < end) ? p + 2U : end;
-      continue;
+      while (p < end && js[p] != '\n' && js[p] != '\r')
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        p++;
+      }
+    } else if (js[p] == '/' && end - p > 1U && js[p + 1U] == '*') {
+      p += 2U;
+      while (end - p > 1U && !(js[p] == '*' && js[p + 1U] == '/'))
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        p++;
+      }
+      p = (end - p > 1U) ? p + 2U : end;
+    } else {
+      return p;
     }
-    break;
   }
   return p;
 }
 
-static inline bool bnd_kn_id_byte(uint8_t c) {
+static inline bool bnd_kn_id_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+{
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80U;
 }
 
@@ -8348,24 +8490,39 @@ static bool bnd_kn_word_at(const uint8_t *js, uint32_t p, uint32_t end, const ch
 
 /* From an opening bracket at `p`, the index after its closing bracket (strings, templates and comments skipped),
  * or `end`. */
-static uint32_t bnd_kn_skip_group(const uint8_t *js, uint32_t p, uint32_t end) {
+static uint32_t bnd_kn_skip_group(_array const uint8_t *js, uint32_t p, uint32_t end)
+  _requires(js._length >= end && p <= end)
+  _ensures(return >= p && return <= end)
+  _ensures((p < end) ==> return > p)
+{
   uint32_t depth = 0;
-  while (p < end) {
-    uint8_t c = js[p];
-    if (c == '"' || c == '\'' || c == '`') {
-      uint8_t q = c;
+  while (p < end)
+    _invariant(_live(p) && _live(depth) && p >= _old(p) && p <= end && js._length >= end)
+    _decreases(end - p)
+  {
+    if (js[p] == '"' || js[p] == '\'' || js[p] == '`') {
+      uint8_t q = js[p];
       p++;
-      while (p < end && js[p] != q) { if (js[p] == '\\') p++; p++; }
+      while (p < end && js[p] != q)
+        _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
+        _decreases(end - p)
+      {
+        if (js[p] == '\\' && end - p > 1U) p++;
+        p++;
+      }
+      if (p < end) p++;
+    } else if (js[p] == '/' && end - p > 1U && (js[p + 1U] == '/' || js[p + 1U] == '*')) {
+      p = bnd_kn_skip_ws(js, p, end);
+    } else if (js[p] == '(' || js[p] == '[' || js[p] == '{') {
+      depth++;
       p++;
-      continue;
-    }
-    if (c == '/' && p + 1U < end && (js[p + 1U] == '/' || js[p + 1U] == '*')) { p = bnd_kn_skip_ws(js, p, end); continue; }
-    if (c == '(' || c == '[' || c == '{') depth++;
-    else if (c == ')' || c == ']' || c == '}') {
+    } else if (js[p] == ')' || js[p] == ']' || js[p] == '}') {
       if (depth == 0U) return end;
       if (--depth == 0U) return p + 1U;
+      p++;
+    } else {
+      p++;
     }
-    p++;
   }
   return end;
 }
@@ -9827,13 +9984,20 @@ static const char *COMMONJS_HELPER =
   "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, sv, sa, s, nv, dSet = 0, dVal, esmExSet = 0, esmEx, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = nv = dVal = esmEx = void 0; loaded = snapped = dSet = esmExSet = 0; throw e; } } return mod.exports; }, getEx = () => { if (esmExSet) return esmEx; var m = run(); if (loaded) { esmEx = m; esmExSet = 1; } return m; }, snap = (ex) => { snapped = 1; if (names && ex === init && typeof _gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = _gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = _gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } }, gd = () => { if (!dSet) { var m = getEx(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; if (loaded) dSet = 1; } return dVal; }, gm = () => { if (s) return s; var m = getEx(), ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; return s = ns; }; return (mode, key) => { if (mode === 3) return loaded; if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2) return gm(); if (mode === 5) { var ns = gm(); if (!loaded) return ns[key]; if (!nv) nv = { __proto__: null }; return key in nv ? nv[key] : (nv[key] = ns[key]); } var m = getEx(); if (loaded && !snapped && !s) snap(m); return m; }; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, _hop = Object.prototype.hasOwnProperty; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1)) { var hs = sv && k in sv, d = hs ? 0 : _gopd(mod, k); if (hs || d) Object.defineProperty(res, k, hs || _hop.call(d, 'value') ? ((v) => ({ __proto__: null, get: () => { var d2, ok = 1; try { d2 = _gopd(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && _hop.call(d2, 'value') && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: hs ? !(sa && sa[k] === 2) : d.enumerable }))(hs ? sv[k] : d.value) : { __proto__: null, get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default' && !(k in res)) Object.defineProperty(res, k, { __proto__: null, get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { __proto__: null, get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
-static size_t bnd_cjs_body_end(const uint8_t *ed, size_t el, size_t hdr_end) {
-  if (el < hdr_end + 5U || ed[el - 1U] != '\n') return el;
+static size_t bnd_cjs_body_end(_array const uint8_t *ed, size_t el, size_t hdr_end)
+  _requires(ed._length == el && hdr_end <= el)
+  _ensures(return >= hdr_end && return <= el)
+{
+  if (el - hdr_end < 5U || ed[el - 1U] != '\n') return el;
   size_t p = el - 1U;
-  while (p > hdr_end && ed[p - 1U] != '\n') p--;
-  if (p > hdr_end && ed[p - 1U] == '\n' && p + 3U <= el - 1U &&
-      ed[p] == '}' && (memcmp(ed + p, "});", 3U) == 0 || (p + 4U <= el - 1U && memcmp(ed + p, "}, [", 4U) == 0))) {
-    return p;
+  while (p > hdr_end && ed[p - 1U] != '\n')
+    _invariant(_live(p) && hdr_end <= p && p <= el - 1U && ed._length == el)
+  {
+    p--;
+  }
+  if (p > hdr_end && ed[p - 1U] == '\n' && (el - 1U) - p >= 3U && ed[p] == '}') {
+    if (ed[p + 1U] == ')' && ed[p + 2U] == ';') return p;
+    if ((el - 1U) - p >= 4U && ed[p + 1U] == ',' && ed[p + 2U] == ' ' && ed[p + 3U] == '[') return p;
   }
   return el;
 }

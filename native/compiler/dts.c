@@ -881,10 +881,18 @@ static inline uint32_t skip_ws(_array const uint8_t *src, uint32_t size, uint32_
   return pos;
 }
 
-static inline bool skip_block_comment(const uint8_t *src, uint32_t size, uint32_t *pos_io, bool *has_nl_out) {
+static inline bool skip_block_comment(_array const uint8_t *src, uint32_t size, uint32_t *pos_io, _out bool *has_nl_out)
+  _requires(src._length >= size && *pos_io + 2U <= size && size <= 0x7fffffffU)
+  _ensures(return ==> (*pos_io >= _old(*pos_io) + 4U && *pos_io <= size && src[*pos_io - 2U] == 42 && src[*pos_io - 1U] == 47))
+  _ensures(!return ==> (*pos_io == _old(*pos_io) && !*has_nl_out))
+{
   uint32_t pos = *pos_io + 2U;
   bool has_nl = false;
-  while (pos + 1U < size) {
+  while (pos + 1U < size)
+    _invariant(_live(pos) && _live(has_nl))
+    _invariant(pos >= *pos_io + 2U && pos <= size && size <= src._length)
+    _decreases(size - pos)
+  {
 #ifdef TMT_DTS_USE_SIMD
     if (size - pos >= 17U) {
       const unsigned run = tmt_comment_run(src + pos, has_nl);
@@ -892,16 +900,20 @@ static inline bool skip_block_comment(const uint8_t *src, uint32_t size, uint32_
       if (run == 16U) continue;
     }
 #endif
-    if (pos + 1U >= size) return false;
+    if (pos + 1U >= size) {
+      *has_nl_out = false;
+      return false;
+    }
     const uint8_t c = src[pos];
     if (c == '*' && src[pos + 1U] == '/') {
       *pos_io = pos + 2U;
-      if (has_nl_out) *has_nl_out = has_nl;
+      *has_nl_out = has_nl;
       return true;
     }
     if (c == '\n' || c == '\r') has_nl = true;
     pos++;
   }
+  *has_nl_out = false;
   return false;
 }
 
@@ -924,22 +936,41 @@ static inline bool is_triple_slash_directive(_array const uint8_t *src, uint32_t
 }
 
 /* Skips whitespace and comments; returns -1 on unterminated block comment or triple-slash directive. */
-static inline int64_t skip_trivia(const uint8_t *src, uint32_t size, uint32_t pos) {
+static inline int64_t skip_trivia(_array const uint8_t *src, uint32_t size, uint32_t pos)
+  _requires(src._length >= size && pos <= size && size <= 0x7fffffffU)
+  _ensures(return == -1 || (return >= (int64_t)pos && return <= (int64_t)size))
+  _ensures(pos == size ==> return == (int64_t)size)
+  _ensures((pos < size && src[pos] != 32 && src[pos] != 9 && src[pos] != 10 && src[pos] != 13 && src[pos] != 47) ==> return == (int64_t)pos)
+{
   if (pos >= size) return (int64_t)pos;
   uint8_t c = src[pos];
   if (!is_ws(c) && c != '/') return (int64_t)pos;
-  while (pos < size) {
+  while (pos < size)
+    _invariant(_live(pos))
+    _invariant(pos >= _old(pos) && pos <= size && size <= src._length)
+    _decreases(size - pos)
+  {
+#ifdef C2PULSE
+    const uint32_t iter_start = pos;
+#endif
     pos = skip_ws(src, size, pos);
     if (pos >= size) break;
     if (src[pos] == '/' && pos + 1U < size) {
       if (src[pos + 1U] == '/') {
         if (is_triple_slash_directive(src, size, pos)) return -1;
         pos += 2U;
-        while (pos < size && src[pos] != '\n' && src[pos] != '\r') pos++;
+        while (pos < size && src[pos] != '\n' && src[pos] != '\r')
+          _invariant(_live(pos))
+          _invariant(pos > iter_start && pos >= _old(pos) && pos <= size && size <= src._length)
+          _decreases(size - pos)
+        {
+          pos++;
+        }
         continue;
       }
       if (src[pos + 1U] == '*') {
-        if (!skip_block_comment(src, size, &pos, NULL)) return -1;
+        bool ignored_nl = false;
+        if (!skip_block_comment(src, size, &pos, &ignored_nl)) return -1;
         continue;
       }
     }
@@ -1197,7 +1228,7 @@ static int64_t skip_balanced_code(const uint8_t *src, uint32_t size, uint32_t po
       }
       if (src[i + 1U] == '*') {
         uint32_t next = i;
-        if (!skip_block_comment(src, size, &next, NULL)) return -1;
+        if (!skip_block_comment(src, size, &next, &(bool){false})) return -1;
         i = next;
         continue;
       }
@@ -1283,31 +1314,72 @@ static dts_span_t trim_span(_array const uint8_t *src, uint32_t start, uint32_t 
   return s;
 }
 
-static bool span_contains_line_comment(const uint8_t *src, dts_span_t s) {
-  /* Only unsafe if the last line of the trimmed span contains a `//` line comment
-   * outside string/template literals, which would swallow the trailing `;`. */
-  uint32_t line_start = s.len;
-  while (line_start > 0 && src[s.start + line_start - 1U] != '\n' && src[s.start + line_start - 1U] != '\r') {
+static inline uint32_t dts_span_last_line_start(_array const uint8_t *src, uint32_t start, uint32_t len)
+  _requires(len <= 0x7fffffffU && start <= 0x7fffffffU - len && src._length >= start + len)
+  _ensures(return >= start && return <= start + len)
+  _ensures(return > start ==> (src[return - 1U] == 10 || src[return - 1U] == 13))
+{
+  uint32_t line_start = len;
+  while (line_start > 0U && src[start + line_start - 1U] != '\n' && src[start + line_start - 1U] != '\r')
+    _invariant(_live(line_start))
+    _invariant(line_start <= len && start + len <= src._length)
+    _decreases(line_start)
+  {
     line_start--;
   }
-  const uint32_t end = s.start + s.len;
-  uint32_t i = s.start + line_start;
-  while (i + 1U < end) {
+  return start + line_start;
+}
+
+/* Scans [i..end) for a `//` line comment (returns 1), an unterminated string (returns 1),
+ * a template literal opening '`' (sets *tpl_pos_out and returns 2), or clean end (returns 0). */
+static inline uint8_t dts_scan_line_for_comment_or_template(_array const uint8_t *src, uint32_t i, uint32_t end, _out uint32_t *tpl_pos_out)
+  _requires(src._length >= end && i <= end && end <= 0x7fffffffU)
+  _ensures(return <= 2U)
+  _ensures(return == 2U ==> (*tpl_pos_out >= i && *tpl_pos_out + 1U < end && src[*tpl_pos_out] == 96))
+  _ensures(return != 2U ==> *tpl_pos_out == end)
+{
+  while (i + 1U < end)
+    _invariant(_live(i))
+    _invariant(i >= _old(i) && i <= end && end <= src._length)
+    _decreases(end - i)
+  {
     const uint8_t c = src[i];
     if (c == '\'' || c == '"') {
       const int64_t se = skip_string(src, end, i);
-      if (se < 0) return true;
+      if (se < 0) {
+        *tpl_pos_out = end;
+        return 1U;
+      }
       i = (uint32_t)se;
       continue;
     }
     if (c == '`') {
-      const int64_t te = skip_template_code(src, end, i, 0);
-      if (te < 0) return true;
-      i = (uint32_t)te;
-      continue;
+      *tpl_pos_out = i;
+      return 2U;
     }
-    if (c == '/' && src[i + 1U] == '/') return true;
+    if (c == '/' && src[i + 1U] == '/') {
+      *tpl_pos_out = end;
+      return 1U;
+    }
     i++;
+  }
+  *tpl_pos_out = end;
+  return 0U;
+}
+
+static bool span_contains_line_comment(const uint8_t *src, dts_span_t s) {
+  /* Only unsafe if the last line of the trimmed span contains a `//` line comment
+   * outside string/template literals, which would swallow the trailing `;`. */
+  const uint32_t end = s.start + s.len;
+  uint32_t i = dts_span_last_line_start(src, s.start, s.len);
+  while (i + 1U < end) {
+    uint32_t tpl_pos = end;
+    const uint8_t r = dts_scan_line_for_comment_or_template(src, i, end, &tpl_pos);
+    if (r == 0U) return false;
+    if (r == 1U) return true;
+    const int64_t te = skip_template_code(src, end, tpl_pos, 0);
+    if (te < 0) return true;
+    i = (uint32_t)te;
   }
   return false;
 }
@@ -1391,7 +1463,7 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
       }
       if (src[i + 1U] == '*') {
         uint32_t next = i;
-        if (!skip_block_comment(src, size, &next, NULL)) return -1;
+        if (!skip_block_comment(src, size, &next, &(bool){false})) return -1;
         i = next;
         continue;
       }
@@ -1821,7 +1893,10 @@ static int64_t scan_stmt_end_asi(
  * Parameter list formatter (functions, methods, constructors)
  * ============================================================================ */
 
-static int64_t find_top_comma(const uint8_t *src, uint32_t pos, uint32_t lim);
+static int64_t find_top_comma(_array const uint8_t *src, uint32_t pos, uint32_t lim)
+  _requires(src._length >= lim && pos <= lim && lim <= 0x7fffffffU)
+  _ensures(return == -1 || (return >= (int64_t)pos && return <= (int64_t)lim))
+  _ensures((return >= 0 && return < (int64_t)lim) ==> src[(uint32_t)return] == 44);
 static bool find_top_as_type(const uint8_t *src, uint32_t start, uint32_t end, dts_span_t *type_out);
 static int64_t scan_arrow_ret_end(const uint8_t *src, uint32_t end, uint32_t pos);
 static bool validate_type_expr_annotated(const uint8_t *src, uint32_t start, uint32_t end);
@@ -1886,7 +1961,7 @@ static bool format_params(
         }
         if (src[i + 1U] == '*') {
           uint32_t next = i;
-          if (!skip_block_comment(src, lim, &next, NULL)) { ok = false; break; }
+          if (!skip_block_comment(src, lim, &next, &(bool){false})) { ok = false; break; }
           i = next - 1U;
           continue;
         }
@@ -2233,7 +2308,13 @@ static bool format_params(
  * Enum body validation (explicit literal initializers only)
  * ============================================================================ */
 
-static bool parse_enum_int(const uint8_t *src, uint32_t lim, uint32_t *pos_io, int64_t *val_out) {
+static bool parse_enum_int(_array const uint8_t *src, uint32_t lim, uint32_t *pos_io, int64_t *val_out)
+  _requires(src._length >= lim && *pos_io <= lim && lim <= 0x7fffffffU)
+  _ensures(return ==> (*pos_io > _old(*pos_io) && *pos_io <= lim &&
+                       *val_out >= -999999999999LL &&
+                       *val_out <= 281474976710655LL))
+  _ensures(!return ==> (*pos_io == _old(*pos_io) && *val_out == _old(*val_out)))
+{
   uint32_t p = *pos_io;
   if (p >= lim) return false;
   bool neg = false;
@@ -2248,31 +2329,45 @@ static bool parse_enum_int(const uint8_t *src, uint32_t lim, uint32_t *pos_io, i
     p += 2U;
     if (p >= lim) return false;
     uint32_t digits = 0;
-    while (p < lim) {
+    while (p < lim)
+      _invariant(_live(p) && _live(v) && _live(digits))
+      _invariant(p >= *pos_io + 2U && p <= lim && lim <= src._length)
+      _invariant(digits <= 12U && v >= 0 && v <= 281474976710655LL)
+      _invariant(*pos_io == _old(*pos_io) && *val_out == _old(*val_out))
+      _decreases(lim - p)
+    {
       const uint8_t c = src[p];
-      int d = -1;
-      if (c >= '0' && c <= '9') d = c - '0';
-      else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
-      else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+      int64_t d = -1;
+      if (c >= '0' && c <= '9') d = (int64_t)(c - '0');
+      else if (c >= 'a' && c <= 'f') d = 10 + (int64_t)(c - 'a');
+      else if (c >= 'A' && c <= 'F') d = 10 + (int64_t)(c - 'A');
       else break;
-      if (digits >= 12U) return false;
-      v = (v << 4) | d;
+      if (digits >= 12U || v > 17592186044415LL) return false;
+      v = v * 16 + d;
       digits++;
       p++;
     }
-    if (digits == 0) return false;
+    if (digits == 0U) return false;
   } else if (src[p] == '0') {
     p++;
     if (p < lim && src[p] >= '0' && src[p] <= '9') return false;
     v = 0;
   } else if (src[p] >= '1' && src[p] <= '9') {
     uint32_t digits = 0;
-    while (p < lim && src[p] >= '0' && src[p] <= '9') {
-      if (digits >= 12U) return false;
-      v = v * 10 + (src[p] - '0');
+    while (p < lim && src[p] >= '0' && src[p] <= '9')
+      _invariant(_live(p) && _live(v) && _live(digits))
+      _invariant(p >= *pos_io && p <= lim && lim <= src._length)
+      _invariant(digits <= 12U && v >= 0 && v <= 999999999999LL)
+      _invariant(digits > 0U ==> p > *pos_io)
+      _invariant(*pos_io == _old(*pos_io) && *val_out == _old(*val_out))
+      _decreases(lim - p)
+    {
+      if (digits >= 12U || v > 99999999999LL) return false;
+      v = v * 10 + (int64_t)(src[p] - '0');
       digits++;
       p++;
     }
+    if (digits == 0U) return false;
     if (neg) v = -v;
   } else {
     return false;
@@ -2549,7 +2644,7 @@ static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start
         }
         if (src[i + 1U] == '*') {
           uint32_t next = i;
-          if (!skip_block_comment(src, body_end, &next, NULL)) return false;
+          if (!skip_block_comment(src, body_end, &next, &(bool){false})) return false;
           i = next;
           continue;
         }
@@ -2692,7 +2787,7 @@ static bool validate_type_expr_annotated(const uint8_t *src, uint32_t start, uin
       }
       if (src[i + 1U] == '*') {
         uint32_t next = i;
-        if (!skip_block_comment(src, end, &next, NULL)) return false;
+        if (!skip_block_comment(src, end, &next, &(bool){false})) return false;
         i = next - 1U;
         continue;
       }
@@ -2873,31 +2968,57 @@ static bool verify_simple_type(const uint8_t *src, uint32_t start, uint32_t end,
 }
 
 /* Finds the next top-level comma (depth 0 for (), {}, []) in [pos..lim) using SIMD structural skip. */
-static int64_t find_top_comma(const uint8_t *src, uint32_t pos, uint32_t lim) {
+static int64_t find_top_comma(_array const uint8_t *src, uint32_t pos, uint32_t lim)
+  _requires(src._length >= lim && pos <= lim && lim <= 0x7fffffffU)
+  _ensures(return == -1 || (return >= (int64_t)pos && return <= (int64_t)lim))
+  _ensures((return >= 0 && return < (int64_t)lim) ==> src[(uint32_t)return] == 44)
+{
   uint32_t dp = 0, db = 0, dk = 0;
   uint32_t ep = pos;
-  while (ep < lim) {
+  while (ep < lim)
+    _invariant(_live(ep) && _live(dp) && _live(db) && _live(dk))
+    _invariant(ep >= pos && ep <= lim && lim <= src._length)
+    _invariant(dp <= ep - pos && db <= ep - pos && dk <= ep - pos)
+    _decreases(lim - ep)
+  {
 #ifdef TMT_DTS_USE_SIMD
     ep = dts_skip_struct_run(src, ep, lim);
     if (ep >= lim) break;
 #endif
+#ifdef C2PULSE
+    const uint32_t prev_ep = ep;
+#endif
     const uint8_t ec = src[ep];
-    if (ec == ',' && dp == 0 && db == 0 && dk == 0) return (int64_t)ep;
-    if (ec == '"' || ec == '\'') {
+    if (ec == ',' && dp == 0U && db == 0U && dk == 0U) return (int64_t)ep;
+    if (ec == '"' || ec == '\'')
+      _ensures(ep > prev_ep && ep <= lim && dp <= ep - pos && db <= ep - pos && dk <= ep - pos && lim <= src._length)
+    {
       const int64_t se = skip_string(src, lim, ep);
       if (se < 0) return -1;
       ep = (uint32_t)se;
-      continue;
+    } else {
+      if (ec == '(')
+        _ensures(dp <= ep + 1U - pos && db <= ep + 1U - pos && dk <= ep + 1U - pos && lim <= src._length)
+      {
+        dp = dp + 1U;
+      } else if (ec == ')') {
+        if (dp == 0U) return -1;
+        dp = dp - 1U;
+      } else if (ec == '{') {
+        db = db + 1U;
+      } else if (ec == '}') {
+        if (db == 0U) return -1;
+        db = db - 1U;
+      } else if (ec == '[') {
+        dk = dk + 1U;
+      } else if (ec == ']') {
+        if (dk == 0U) return -1;
+        dk = dk - 1U;
+      }
+      ep = ep + 1U;
     }
-    if (ec == '(') dp++;
-    else if (ec == ')') { if (!dp) return -1; dp--; }
-    else if (ec == '{') db++;
-    else if (ec == '}') { if (!db) return -1; db--; }
-    else if (ec == '[') dk++;
-    else if (ec == ']') { if (!dk) return -1; dk--; }
-    ep++;
   }
-  return (dp == 0 && db == 0 && dk == 0) ? (int64_t)lim : -1;
+  return (dp == 0U && db == 0U && dk == 0U) ? (int64_t)lim : -1;
 }
 
 static bool verify_simple_expr(const uint8_t *src, uint32_t start, uint32_t end, uint32_t depth, bool allow_await);
@@ -3181,14 +3302,25 @@ static int64_t scan_and_verify_block(
 
 /* Soundness check for top-level ASI boundary: allow only EOF or a line break
  * followed by an unambiguous top-level declaration starter or `;`. */
-static bool is_safe_toplevel_asi_next(const uint8_t *src, uint32_t size, uint32_t end) {
+static bool is_safe_toplevel_asi_next(_array const uint8_t *src, uint32_t size, uint32_t end)
+  _requires(src._length >= size && end <= size && size <= 0x7fffffffU)
+  _ensures(end == size ==> return)
+  _ensures((end < size && src[end] != 32 && src[end] != 9 && src[end] != 10 && src[end] != 13 && src[end] != 47) ==> !return)
+{
   const int64_t next64 = skip_trivia(src, size, end);
   if (next64 < 0) return false;
   const uint32_t next = (uint32_t)next64;
   if (next >= size) return true;
+  if (next == end) return false;
   bool has_nl = false;
-  for (uint32_t i = end; i < next; i++) {
+  uint32_t i = end;
+  while (i < next)
+    _invariant(_live(i) && _live(has_nl))
+    _invariant(i >= end && i <= next && next < size && size <= src._length)
+    _decreases(next - i)
+  {
     if (src[i] == '\n' || src[i] == '\r') { has_nl = true; break; }
+    i++;
   }
   if (!has_nl) return false;
   return src[next] == ';' ||
@@ -3234,7 +3366,7 @@ static bool infer_single_return_type(
     const uint8_t c = src[i];
     if (c == '/' && i + 1U < lim) {
       if (src[i + 1U] == '/') { i += 2U; while (i < lim && src[i] != '\n' && src[i] != '\r') i++; continue; }
-      if (src[i + 1U] == '*') { uint32_t nx = i; if (!skip_block_comment(src, lim, &nx, NULL)) return false; i = nx; continue; }
+      if (src[i + 1U] == '*') { uint32_t nx = i; if (!skip_block_comment(src, lim, &nx, &(bool){false})) return false; i = nx; continue; }
     }
     if (c == '/') {
       if (slash_allows_regex(src, i)) {
@@ -3259,7 +3391,7 @@ static bool infer_single_return_type(
         const uint8_t kc = src[k];
         if (kc == '/' && k + 1U < klim) {
           if (src[k + 1U] == '/') { k += 2U; while (k < klim && src[k] != '\n' && src[k] != '\r') k++; continue; }
-          if (src[k + 1U] == '*') { uint32_t nx = k; if (!skip_block_comment(src, klim, &nx, NULL)) return false; k = nx; continue; }
+          if (src[k + 1U] == '*') { uint32_t nx = k; if (!skip_block_comment(src, klim, &nx, &(bool){false})) return false; k = nx; continue; }
         }
         if (kc == '"' || kc == '\'') { const int64_t se = skip_string(src, klim, k); if (se < 0) return false; k = (uint32_t)se; continue; }
         if (kc == '`') { const int64_t te = skip_template_code(src, klim, k, 0); if (te < 0) return false; k = (uint32_t)te; continue; }
@@ -4431,7 +4563,7 @@ static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t
       if (body[i + 1U] == '*') {
         t->has_comment = true;
         uint32_t next = i;
-        if (!skip_block_comment(body, len, &next, NULL)) { t->ok = false; return; }
+        if (!skip_block_comment(body, len, &next, &(bool){false})) { t->ok = false; return; }
         i = next;
         continue;
       }
@@ -4601,7 +4733,7 @@ static bool parse_import_stmt(
           }
           if (src[comma + 1U] == '*') {
             uint32_t next = comma;
-            if (!skip_block_comment(src, ilim, &next, NULL)) return false;
+            if (!skip_block_comment(src, ilim, &next, &(bool){false})) return false;
             comma = next;
             continue;
           }
@@ -4787,7 +4919,7 @@ static int64_t scan_arrow_ret_end(const uint8_t *src, uint32_t end, uint32_t pos
       }
       if (src[i + 1U] == '*') {
         uint32_t next = i;
-        if (!skip_block_comment(src, end, &next, NULL)) return -1;
+        if (!skip_block_comment(src, end, &next, &(bool){false})) return -1;
         i = next;
         continue;
       }
@@ -4886,7 +5018,7 @@ static bool find_top_as_type(const uint8_t *src, uint32_t start, uint32_t end, d
       }
       if (src[i + 1U] == '*') {
         uint32_t next = i;
-        if (!skip_block_comment(src, end, &next, NULL)) return false;
+        if (!skip_block_comment(src, end, &next, &(bool){false})) return false;
         i = next;
         continue;
       }
@@ -5117,7 +5249,7 @@ static bool emit_object_literal_type(
         if (c == ',' && paren == 0 && brace == 0 && bracket == 0) break;
         if (c == '/' && i + 1U < lim) {
           if (src[i + 1U] == '/') { i += 2U; while (i < lim && src[i] != '\n' && src[i] != '\r') i++; continue; }
-          if (src[i + 1U] == '*') { uint32_t nx = i; if (!skip_block_comment(src, lim, &nx, NULL)) return false; i = nx; continue; }
+          if (src[i + 1U] == '*') { uint32_t nx = i; if (!skip_block_comment(src, lim, &nx, &(bool){false})) return false; i = nx; continue; }
         }
         if (c == '"' || c == '\'') { const int64_t se = skip_string(src, lim, i); if (se < 0) return false; i = (uint32_t)se; continue; }
         if (c == '`') { const int64_t te = skip_template_code(src, lim, i, 0); if (te < 0) return false; i = (uint32_t)te; continue; }
