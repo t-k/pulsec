@@ -762,19 +762,49 @@ static bool spells_helper_letter(_array const uint8_t *text, size_t size)
   }
   return false;
 }
+
+static bool addon_contains_ascii_ci(_array const uint8_t *text, size_t size, _array const uint8_t *needle, size_t width, bool fold)
+  _requires(size <= text._length && width > 0 && width <= needle._length)
+  _ensures(size < width ==> !return)
+  _ensures(return ==> size >= width)
+{
+  if (size < width) return false;
+  const size_t limit = size - width + 1;
+  size_t at = 0;
+  while (at < limit)
+    _invariant(_live(at) && at <= limit && limit == size - width + 1 && size >= width && size <= text._length && width > 0 && width <= needle._length)
+    _decreases(limit - at)
+  {
+#ifndef TMT_SCALAR_SCANS
+    const uint8_t *found = memchr(text + at, needle[0], limit - at);
+    if (!found) return false;
+    at = (size_t)(found - text);
+#else
+    if (text[at] != needle[0]) {
+      at++;
+      continue;
+    }
+#endif
+    size_t match = 1;
+    while (match < width)
+      _invariant(_live(match) && match >= 1 && match <= width && at < limit && limit == size - width + 1 && size <= text._length && width <= needle._length)
+      _decreases(width - match)
+    {
+      const uint8_t ch = fold ? (uint8_t)(text[at + match] | 0x20U) : text[at + match];
+      if (ch != needle[match]) break;
+      match++;
+    }
+    if (match == width) return true;
+    at++;
+  }
+  return false;
+}
 #ifndef C2PULSE
 
 static bool contains(const uint8_t *text, size_t size, const char *needle, bool fold) {
   const size_t width = strlen(needle);
-  for (size_t at = 0; size - at >= width && size >= width; at++) {
-    const uint8_t *found = memchr(text + at, needle[0], size - at - width + 1);
-    if (!found) return false;
-    at = (size_t)(found - text);
-    size_t match = 1;
-    while (match < width && (fold ? (text[at + match] | 0x20) : text[at + match]) == (uint8_t)needle[match]) match++;
-    if (match == width) return true;
-  }
-  return false;
+  if (width == 0) return false;
+  return addon_contains_ascii_ci(text, size, (const uint8_t *)needle, width, fold);
 }
 
 enum { emit_tsx = 1, emit_esm = 2, emit_classic = 4, emit_mapped = 16, emit_explain_engine = 32 };
@@ -1601,17 +1631,42 @@ static bool copy_and_check_ascii(_array uint8_t *dst, _array const uint8_t *src,
   return all_ascii;
 #endif
 }
+
+static inline bool addon_arena_next_cap(size_t used, size_t add, size_t cap, size_t max_cap, _out size_t *next_cap)
+  _requires(used <= max_cap && cap <= max_cap && max_cap >= 262144U)
+  _ensures(return == (add <= max_cap - used))
+  _ensures(return ==> (*next_cap >= used + add && *next_cap >= cap && *next_cap <= max_cap))
+  _ensures(!return ==> *next_cap == cap)
+{
+  if (add > max_cap - used) {
+    *next_cap = cap;
+    return false;
+  }
+  const size_t need = used + add;
+  if (need <= cap) {
+    *next_cap = cap;
+    return true;
+  }
+  size_t next = (cap == 0) ? 262144U : cap;
+  while (next < need)
+    _invariant(_live(next) && _live(need) && need == used + add && need <= max_cap && next > 0 && next >= cap && next <= max_cap)
+    _decreases(next < need ? need - next : 0)
+  {
+    if (next > max_cap / 2U) {
+      next = need;
+    } else {
+      next *= 2U;
+    }
+  }
+  *next_cap = next;
+  return true;
+}
 #ifndef C2PULSE
 
 static bool ensure_arena_cap(uint8_t **arena_io, size_t *cap_io, size_t used, size_t add) {
-  if (add > ((size_t)-1) - used) return false;
-  const size_t need = used + add;
-  if (need <= *cap_io) return true;
-  size_t next = (*cap_io == 0) ? 262144U : *cap_io;
-  while (next < need) {
-    if (next > ((size_t)-1) / 2U) { next = need; break; }
-    next *= 2U;
-  }
+  size_t next = 0;
+  if (!addon_arena_next_cap(used, add, *cap_io, (size_t)-1, &next)) return false;
+  if (next <= *cap_io) return true;
   uint8_t *nb = (uint8_t *)realloc(*arena_io, next);
   if (!nb) return false;
   *arena_io = nb;
