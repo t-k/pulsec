@@ -466,7 +466,9 @@ static inline bool buf_cstr(tmt_min_buf_t *b, const char *s) {
   return s ? tmt_min_buf_append(b, (const uint8_t *)s, strlen(s)) : true;
 }
 
-static inline bool bnd_ident_byte(uint8_t c) {
+static inline bool bnd_ident_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+{
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80;
 }
 
@@ -559,12 +561,27 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   return NULL;
 }
 
-static bool json_skip_ws(const char *s, size_t len, size_t *pos) {
-  while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\n' || s[*pos] == '\r')) (*pos)++;
-  return *pos < len;
+static bool json_skip_ws(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len && (return <==> (*pos < len)))
+{
+  size_t p = *pos;
+  while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
+  }
+  *pos = p;
+  return p < len;
 }
 
-static int json_hex_val(char c) {
+static int json_hex_val(char c)
+  _ensures(return >= -1 && return <= 15)
+  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
+  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
@@ -643,42 +660,61 @@ static char *json_read_string(const char *s, size_t len, size_t *pos) {
   return (char *)out.data;
 }
 
-static void json_skip_string(const char *s, size_t len, size_t *pos) {
-  if (*pos >= len || s[*pos] != '"') return;
-  (*pos)++;
-  while (*pos < len && s[*pos] != '"') {
-    if (s[*pos] == '\\' && *pos + 1U < len) (*pos) += 2U;
-    else (*pos)++;
+static void json_skip_string(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len)
+{
+  size_t p = *pos;
+  if (p >= len || s[p] != '"') return;
+  p++;
+  while (p < len && s[p] != '"')
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    if (s[p] == '\\' && len - p > 1U) p += 2U;
+    else p++;
   }
-  if (*pos < len && s[*pos] == '"') (*pos)++;
+  if (p < len && s[p] == '"') p++;
+  *pos = p;
 }
 
-static void json_skip_value(const char *s, size_t len, size_t *pos) {
+static void json_skip_value(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len)
+{
   if (!json_skip_ws(s, len, pos)) return;
-  char c = s[*pos];
+  size_t p = *pos;
+  char c = s[p];
   if (c == '"') {
     json_skip_string(s, len, pos);
     return;
   }
   if (c == '{' || c == '[') {
     char open = c, close = (c == '{') ? '}' : ']';
-    int depth = 1;
-    (*pos)++;
-    while (*pos < len && depth > 0) {
-      if (s[*pos] == '"') {
+    size_t depth = 1U;
+    p++;
+    while (p < len && depth > 0U)
+      _invariant(_live(p) && _live(depth) && p <= len && depth <= p && s._length == len)
+    {
+      if (s[p] == '"') {
+        *pos = p;
         json_skip_string(s, len, pos);
+        p = *pos;
         continue;
       }
-      if (s[*pos] == open) depth++;
-      else if (s[*pos] == close) depth--;
-      (*pos)++;
+      if (s[p] == open) depth++;
+      else if (s[p] == close) depth--;
+      p++;
     }
+    *pos = p;
     return;
   }
-  while (*pos < len && s[*pos] != ',' && s[*pos] != '}' && s[*pos] != ']' &&
-         s[*pos] != ' ' && s[*pos] != '\t' && s[*pos] != '\n' && s[*pos] != '\r') {
-    (*pos)++;
+  while (p < len && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
+         s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r')
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
   }
+  *pos = p;
 }
 
 static bool is_env_condition_key(const char *key) {
@@ -3288,10 +3324,47 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
   return true;
 }
 
-static inline bool bnd_is_id_start_byte(uint8_t c);
+/* Identifier bytes for the lightweight expression scanners: ASCII word characters, `\uXXXX` escapes and every
+ * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
+ * `bnd_uni_ws_len`. */
+static inline bool bnd_is_id_start_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
+}
+
+static inline bool bnd_is_id_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c == 92 || c >= 0x80U))
+{
+  return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
+}
+
+static uint32_t bnd_skip_regex_literal(_array const uint8_t *js, uint32_t limit, uint32_t p)
+  _requires(js._length == limit && p < limit)
+  _ensures(return > p && return <= limit)
+{
+  uint32_t i = p + 1U; /* skip opening `/` */
+  bool in_cc = false;
+  while (i < limit)
+    _invariant(_live(i) && _live(in_cc) && p < i && i <= limit && js._length == limit)
+  {
+    if (js[i] == '\\' && limit - i > 1U) { i += 2U; continue; }
+    if (js[i] == '[') in_cc = true;
+    else if (js[i] == ']') in_cc = false;
+    else if (js[i] == '/' && !in_cc) { i++; break; }
+    else if (js[i] == '\n' || js[i] == '\r') break;
+    i++;
+  }
+  while (i < limit && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z')))
+    _invariant(_live(i) && p < i && i <= limit && js._length == limit)
+  {
+    i++;
+  }
+  return i;
+}
+
 static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit);
 static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l);
-static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p);
 
 static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   if (!m->js || decl_idx >= m->decl_count) return true;
@@ -6913,17 +6986,6 @@ static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
          (l == 10U && memcmp(js + s, "instanceof", 10U) == 0);
 }
 
-/* Identifier bytes for the lightweight expression scanners: ASCII word characters, `\uXXXX` escapes and every
- * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
- * `bnd_uni_ws_len`. */
-static inline bool bnd_is_id_start_byte(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
-}
-
-static inline bool bnd_is_id_byte(uint8_t c) {
-  return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
-}
-
 /* End of the identifier starting at `p`, including `\u{...}` code point escapes */
 static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit) {
   while (p < limit) {
@@ -6945,21 +7007,6 @@ static inline bool bnd_is_block_prefix_kw(const uint8_t *js, uint32_t s, uint32_
   return (l == 4U && memcmp(js + s, "else", 4U) == 0) || (l == 2U && memcmp(js + s, "do", 2U) == 0) ||
          (l == 3U && memcmp(js + s, "try", 3U) == 0) || (l == 7U && memcmp(js + s, "finally", 7U) == 0) ||
          (l == 5U && memcmp(js + s, "class", 5U) == 0);
-}
-
-static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p) {
-  p++; /* skip opening `/` */
-  bool in_cc = false;
-  while (p < limit) {
-    if (js[p] == '\\' && p + 1U < limit) { p += 2U; continue; }
-    if (js[p] == '[') in_cc = true;
-    else if (js[p] == ']') in_cc = false;
-    else if (js[p] == '/' && !in_cc) { p++; break; }
-    else if (js[p] == '\n' || js[p] == '\r') break;
-    p++;
-  }
-  while (p < limit && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z'))) p++;
-  return p;
 }
 
 /* Skip balanced delimiters (`()`, `[]`, `{}`) starting at `pos` inside `[0, limit)`.
@@ -7505,13 +7552,17 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
   return false;
 }
 
-static uint32_t bnd_uni_ws_len_at(const uint8_t *s, uint32_t len, uint32_t p) {
+static uint32_t bnd_uni_ws_len_at(_array const uint8_t *s, uint32_t len, uint32_t p)
+  _requires(s._length == len && p < len)
+  _ensures(return == 0U || return == 2U || return == 3U)
+  _ensures(return <= len - p)
+{
   uint8_t c = s[p];
-  if (c == 0xC2U && p + 1U < len && s[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && p + 2U < len && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && p + 2U < len && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && p + 2U < len && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && p + 2U < len) {
+  if (c == 0xC2U && len - p > 1U && s[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && len - p > 2U && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && len - p > 2U && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && len - p > 2U && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && len - p > 2U) {
     if (s[p + 1U] == 0x80U) {
       uint8_t t = s[p + 2U];
       if ((t >= 0x80U && t <= 0x8AU) || t == 0xA8U || t == 0xA9U || t == 0xAFU) return 3U;
@@ -8336,7 +8387,9 @@ static uint32_t bnd_kn_skip_ws(const uint8_t *js, uint32_t p, uint32_t end) {
   return p;
 }
 
-static inline bool bnd_kn_id_byte(uint8_t c) {
+static inline bool bnd_kn_id_byte(uint8_t c)
+  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+{
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80U;
 }
 
@@ -9827,13 +9880,20 @@ static const char *COMMONJS_HELPER =
   "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, sv, sa, s, nv, dSet = 0, dVal, esmExSet = 0, esmEx, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = nv = dVal = esmEx = void 0; loaded = snapped = dSet = esmExSet = 0; throw e; } } return mod.exports; }, getEx = () => { if (esmExSet) return esmEx; var m = run(); if (loaded) { esmEx = m; esmExSet = 1; } return m; }, snap = (ex) => { snapped = 1; if (names && ex === init && typeof _gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = _gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = _gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } }, gd = () => { if (!dSet) { var m = getEx(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; if (loaded) dSet = 1; } return dVal; }, gm = () => { if (s) return s; var m = getEx(), ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; return s = ns; }; return (mode, key) => { if (mode === 3) return loaded; if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2) return gm(); if (mode === 5) { var ns = gm(); if (!loaded) return ns[key]; if (!nv) nv = { __proto__: null }; return key in nv ? nv[key] : (nv[key] = ns[key]); } var m = getEx(); if (loaded && !snapped && !s) snap(m); return m; }; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, _hop = Object.prototype.hasOwnProperty; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1)) { var hs = sv && k in sv, d = hs ? 0 : _gopd(mod, k); if (hs || d) Object.defineProperty(res, k, hs || _hop.call(d, 'value') ? ((v) => ({ __proto__: null, get: () => { var d2, ok = 1; try { d2 = _gopd(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && _hop.call(d2, 'value') && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: hs ? !(sa && sa[k] === 2) : d.enumerable }))(hs ? sv[k] : d.value) : { __proto__: null, get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default' && !(k in res)) Object.defineProperty(res, k, { __proto__: null, get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { __proto__: null, get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
-static size_t bnd_cjs_body_end(const uint8_t *ed, size_t el, size_t hdr_end) {
-  if (el < hdr_end + 5U || ed[el - 1U] != '\n') return el;
+static size_t bnd_cjs_body_end(_array const uint8_t *ed, size_t el, size_t hdr_end)
+  _requires(ed._length == el && hdr_end <= el)
+  _ensures(return >= hdr_end && return <= el)
+{
+  if (el - hdr_end < 5U || ed[el - 1U] != '\n') return el;
   size_t p = el - 1U;
-  while (p > hdr_end && ed[p - 1U] != '\n') p--;
-  if (p > hdr_end && ed[p - 1U] == '\n' && p + 3U <= el - 1U &&
-      ed[p] == '}' && (memcmp(ed + p, "});", 3U) == 0 || (p + 4U <= el - 1U && memcmp(ed + p, "}, [", 4U) == 0))) {
-    return p;
+  while (p > hdr_end && ed[p - 1U] != '\n')
+    _invariant(_live(p) && hdr_end <= p && p <= el - 1U && ed._length == el)
+  {
+    p--;
+  }
+  if (p > hdr_end && ed[p - 1U] == '\n' && (el - 1U) - p >= 3U && ed[p] == '}') {
+    if (ed[p + 1U] == ')' && ed[p + 2U] == ';') return p;
+    if ((el - 1U) - p >= 4U && ed[p + 1U] == ',' && ed[p + 2U] == ' ' && ed[p + 3U] == '[') return p;
   }
   return el;
 }

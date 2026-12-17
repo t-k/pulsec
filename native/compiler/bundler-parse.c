@@ -459,11 +459,15 @@ typedef struct {
   uint16_t flags;
 } bnd_tok_t;
 
-static inline bool b_is_id_start(uint8_t c) {
+static inline bool b_is_id_start(uint8_t c)
+  _ensures(return <==> ((tmt_id_lut[c] & 1U) != 0 || c >= 0x80U))
+{
   return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
 }
 
-static inline bool b_is_id_cont(uint8_t c) {
+static inline bool b_is_id_cont(uint8_t c)
+  _ensures(return <==> ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
+{
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
 
@@ -471,7 +475,10 @@ static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *li
   return t->len == len && memcmp(s + t->start, lit, len) == 0;
 }
 
-static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
+static inline bool b_is_p(_array const uint8_t *s, const bnd_tok_t *t, uint8_t ch)
+  _requires(t->start <= s._length && t->len <= s._length - t->start)
+  _ensures(return <==> (t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch))
+{
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
@@ -561,11 +568,15 @@ static bool b_is_regex_kw(const uint8_t *s, uint32_t st, uint32_t len) {
   }
 }
 
-static bool b_is_ctrl_kw(const uint8_t *s, uint32_t st, uint32_t len) {
-  return (len == 2 && memcmp(s + st, "if", 2) == 0) ||
-         (len == 3 && memcmp(s + st, "for", 3) == 0) ||
-         (len == 5 && memcmp(s + st, "while", 5) == 0) ||
-         (len == 4 && memcmp(s + st, "with", 4) == 0);
+static bool b_is_ctrl_kw(_array const uint8_t *s, uint32_t st, uint32_t len)
+  _requires(st <= s._length && len <= s._length - st)
+  _ensures(return ==> (len == 2U || len == 3U || len == 4U || len == 5U))
+{
+  if (len == 2U) return s[st] == 'i' && s[st + 1U] == 'f';
+  if (len == 3U) return s[st] == 'f' && s[st + 1U] == 'o' && s[st + 2U] == 'r';
+  if (len == 4U) return s[st] == 'w' && s[st + 1U] == 'i' && s[st + 2U] == 't' && s[st + 3U] == 'h';
+  if (len == 5U) return s[st] == 'w' && s[st + 1U] == 'h' && s[st + 2U] == 'i' && s[st + 3U] == 'l' && s[st + 4U] == 'e';
+  return false;
 }
 
 static bool b_is_pure_comment(const uint8_t *s, uint32_t cs, uint32_t ce) {
@@ -1237,7 +1248,12 @@ fail:
  * a statement of an ES module: `arguments` is an ordinary free identifier there, but a SyntaxError in the class
  * contexts used for that question, and no other token of the statement depends on its spelling. Strings,
  * templates, comments and regular expressions are left alone. Returns false when out of memory. */
-static uint32_t b_base36_digit(uint8_t c) {
+static uint32_t b_base36_digit(uint8_t c)
+  _ensures(return <= 36U)
+  _ensures((c >= 48 && c <= 57) ==> return == (uint32_t)(c - 48))
+  _ensures((c >= 97 && c <= 122) ==> return == (uint32_t)(c - 97) + 10U)
+  _ensures((return == 36U) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)))
+{
   if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
   if (c >= 'a' && c <= 'z') return (uint32_t)(c - 'a') + 10U;
   return 36U;
@@ -1291,14 +1307,28 @@ bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len) {
   return true;
 }
 
-static int bnd_hex_val(uint8_t c) {
+static int bnd_hex_val(uint8_t c)
+  _ensures(return >= -1 && return <= 15)
+  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
+  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
   if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
   return -1;
 }
 
-static size_t bnd_encode_utf8(uint32_t cp, char out[4]) {
+static size_t bnd_encode_utf8(uint32_t cp, _array char out[4])
+  _requires(out._length >= 4U)
+  _ensures(return <= 4U)
+  _ensures((cp <= 0x7FU) ==> return == 1U)
+  _ensures((cp > 0x7FU && cp <= 0x7FFU) ==> return == 2U)
+  _ensures((cp > 0x7FFU && cp <= 0xFFFFU) ==> return == 3U)
+  _ensures((cp > 0xFFFFU && cp <= 0x10FFFFU) ==> return == 4U)
+  _ensures((cp > 0x10FFFFU) ==> return == 0U)
+{
   if (cp <= 0x7FU) { out[0] = (char)cp; return 1U; }
   if (cp <= 0x7FFU) {
     out[0] = (char)(0xC0U | (cp >> 6));
@@ -1654,12 +1684,15 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
 /* Find top-level statement end token index (inclusive). */
 /* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
  * substitution and a chunk starting with `}` closes one. */
-static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
+static inline int32_t bnd_tmpl_depth_delta(_array const uint8_t *src, const bnd_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return >= -1 && return <= 1)
+  _ensures((t->kind != BT_TEMPLATE || t->len == 0U) ==> return == 0)
+{
   if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
-  int32_t d = 0;
-  if (src[t->start] == '}') d--;
-  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
-  return d;
+  int32_t open_d = (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') ? 1 : 0;
+  int32_t close_d = (src[t->start] == '}') ? 1 : 0;
+  return open_d - close_d;
 }
 
 /* After the `}` that ends an operand (`prev`), the token `cur` on a new line can only start a statement: no
@@ -2149,12 +2182,18 @@ static bool b_is_keyword_like(const uint8_t *w, uint32_t len) {
 
 /* Decode `\uXXXX` / `\u{X...}` at `js[p]` into UTF-8. Returns the number of source bytes consumed (0 if it is
  * not a well-formed identifier escape) and stores the encoded bytes in `out` (`*out_len` <= 4). */
-static uint32_t b_decode_ident_escape(const uint8_t *js, uint32_t p, uint32_t len, uint8_t *out, uint32_t *out_len) {
-  if (p + 2U >= len || js[p] != '\\' || js[p + 1U] != 'u') return 0U;
+static uint32_t b_decode_ident_escape(_array const uint8_t *js, uint32_t p, uint32_t len, _array uint8_t *out, uint32_t *out_len)
+  _requires(js._length == len && out._length >= 4U && p <= len)
+  _ensures(return <= len - p)
+  _ensures(return == 0U || (*out_len >= 1U && *out_len <= 4U))
+{
+  if (len - p <= 2U || js[p] != '\\' || js[p + 1U] != 'u') return 0U;
   uint32_t q = p + 2U, cpt = 0U, digits = 0U;
   bool braced = js[q] == '{';
   if (braced) q++;
-  while (q < len) {
+  while (q < len)
+    _invariant(_live(q) && _live(cpt) && _live(digits) && p + 2U <= q && q <= len && cpt <= 0x10FFFFU && js._length == len && out._length >= 4U)
+  {
     uint8_t c = js[q];
     uint32_t v;
     if (c >= '0' && c <= '9') v = (uint32_t)(c - '0');
@@ -2162,7 +2201,7 @@ static uint32_t b_decode_ident_escape(const uint8_t *js, uint32_t p, uint32_t le
     else if (c >= 'A' && c <= 'F') v = (uint32_t)(c - 'A') + 10U;
     else break;
     cpt = (cpt << 4) | v;
-    digits++;
+    if (digits < 8U) digits++;
     q++;
     if (cpt > 0x10FFFFU) return 0U;
     if (!braced && digits == 4U) break;
@@ -4387,7 +4426,10 @@ static inline bool cjs_tok_is(const uint8_t *src, const bnd_tok_t *toks, uint32_
          (toks[i].kind == BT_PUNCT || toks[i].kind == BT_IDENT);
 }
 
-static inline bool cjs_tok_kind(const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind) {
+static inline bool cjs_tok_kind(_array const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind)
+  _requires(toks._length >= n)
+  _ensures(return <==> (i < n && toks[i].kind == kind))
+{
   return i < n && toks[i].kind == kind;
 }
 
@@ -4469,7 +4511,11 @@ static bool cjs_scan_object_literal(const uint8_t *src, const bnd_tok_t *toks, u
   }
 }
 
-static bool cjs_tok_is_assign_op(const uint8_t *src, const bnd_tok_t *t) {
+static bool cjs_tok_is_assign_op(_array const uint8_t *src, const bnd_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return ==> (t->kind == BT_PUNCT && t->len >= 1U && src[t->start + t->len - 1U] == 61))
+  _ensures((t->kind == BT_PUNCT && t->len == 1U && src[t->start] == 61) ==> return)
+{
   if (t->kind != BT_PUNCT || t->len == 0U || src[t->start + t->len - 1U] != '=') return false;
   if (t->len == 1U) return true;
   /* `==`, `===`, `!=`, `!==`, `<=`, `>=` compare; `=>` does not end in `=`. */
