@@ -26662,7 +26662,7 @@ static TypeId synth(Checker *c, uint32_t i) {
     if (n.kind == KAsExpression && value == TYPE_EXCEPTION && c->graph.types[target].kind == TYPE_RECORD &&
         (c->graph.types[target].heritage == value || (c->graph.types[target].intersection && c->graph.types[target].base == value)))
       return target;
-    if (n.kind == KAsExpression && v2_direct_base(&c->graph, target, value))
+    if (n.kind == KAsExpression && v2_direct_base(&c->graph, target, value, 0))
       return target;
     if (n.kind == KAsExpression && compatible_assertion(c, value, target))
       return target;
@@ -30517,6 +30517,237 @@ static bool method_record_result(Checker *c, TypeId source, TypeId target) {
   return result;
 }
 
+/* Compare symbolic applications without expanding recursive interfaces.
+   The callback receiver is the current implements pair. */
+static bool same_bound_type(Checker *c, TypeId left, TypeId right, TypeMapper rename, unsigned depth) {
+  if (depth >= 24 || left <= TYPE_POISON || right <= TYPE_POISON)
+    return false;
+  if (left == rename.parameter)
+    return right == rename.argument;
+  if (left == right)
+    return true;
+  V2Type a = c->graph.types[left], b = c->graph.types[right];
+  if (a.incomplete || b.incomplete)
+    return false;
+  if (a.application)
+    a = c->graph.types[a.application];
+  if (b.application)
+    b = c->graph.types[b.application];
+  if (a.kind != b.kind)
+    return false;
+  if (a.kind == TYPE_APPLICATION && a.base == b.base && a.count == b.count) {
+    for (unsigned k = 0; k < a.count; k++)
+      if (!same_bound_type(c, a.members[k], b.members[k], rename, depth + 1))
+        return false;
+    return true;
+  }
+  if (a.kind != TYPE_DEFERRED || a.parameter != b.parameter || !a.aliasCount || a.aliasCount != b.aliasCount ||
+      a.intersection != b.intersection || a.conditional != b.conditional ||
+      !(a.intersection || (a.literal && b.literal && eq(a.literal, b.literal))))
+    return false;
+  for (unsigned k = 0; k < a.aliasCount; k++)
+    if (!same_bound_type(c, a.aliasTypeArguments[k], b.aliasTypeArguments[k], rename, depth + 1))
+      return false;
+  return true;
+}
+
+/* A fluent family may vary an output argument that is unobservable
+   through the interface. Check inputs and non-recursive results separately. */
+static bool fluent_family(Checker *c, TypeId source, TypeId target, Signature *s, Signature *need) {
+  V2Type cls = c->graph.types[source], contract = c->graph.types[target];
+  V2Type a = c->graph.types[s->result], b = c->graph.types[need->result];
+  if (a.kind != TYPE_APPLICATION || a.base != source || a.count != cls.parameter_count || !a.count ||
+      !contract.application || b.incomplete || !cls.parameters || cls.incomplete)
+    return false;
+  V2Type app = c->graph.types[contract.application];
+  if (app.kind != TYPE_APPLICATION || !app.count)
+    return false;
+  TypeId output = cls.parameters[a.count - 1];
+  for (unsigned k = 0; k + 1 < a.count; k++)
+    if (a.members[k] != cls.parameters[k])
+      return false;
+  if (a.members[a.count - 1] <= TYPE_POISON || !input_positions(c, target, output, VAR_BOTH, 0))
+    return false;
+  if (b.application)
+    b = c->graph.types[b.application];
+  V2Type parent = c->graph.types[c->graph.types[app.base].heritage];
+  if (b.kind == TYPE_APPLICATION) {
+    if (b.base != app.base && b.base != parent.base)
+      return false;
+    if (b.count != app.count)
+      return false;
+    for (unsigned k = 0; k < b.count; k++)
+      if (b.members[k] <= TYPE_POISON || (app.members[k] != output && b.members[k] != app.members[k]))
+        return false;
+  } else if (b.kind != TYPE_RECORD || !b.properties || !v2_direct_base(&c->graph, target, need->result, output))
+    return false;
+  for (Property *p = contract.properties; p; p = p->next) {
+    Property *q = member(cls, p->name);
+    if (!q || !c->graph.types[p->type].signature || !c->graph.types[q->type].signature)
+      return false;
+    for (Signature *m = c->graph.types[q->type].signature; m; m = m->overload) {
+      if (m->implementation && m->overload)
+        continue;
+      for (unsigned k = 0; k < m->count; k++)
+        if (!independent_type(c, m->parameters[k], output, 0))
+          return false;
+      if (m->result <= TYPE_POISON)
+        return false;
+      V2Type ret = c->graph.types[m->result];
+      if (!(ret.kind == TYPE_APPLICATION && ret.base == source) &&
+          !input_positions(c, m->result, output, VAR_BOTH, 0) &&
+          !(ret.kind == TYPE_APPLICATION && ret.count == 1 && c->graph.types[ret.base].parameter_count == 1 &&
+            input_positions(c, ret.base, c->graph.types[ret.base].parameters[0], VAR_BOTH, 0)))
+        return false;
+    }
+  }
+  return true;
+}
+
+/* Compare a fluent result under the method binder. A recursive call may
+   change the output argument, but must preserve every observable member. */
+static bool fluent_match(Checker *c, TypeId source, TypeId target, Signature *s, Signature *need, bool overloaded) {
+  if (s->result <= TYPE_POISON || need->result <= TYPE_POISON || s->predicate || need->predicate ||
+      s->this_type == TYPE_POISON || need->this_type == TYPE_POISON ||
+      (need->type_count && !need->type_params) || (s->type_count && !s->type_params))
+    return false;
+  for (unsigned k = 0; k < need->count; k++)
+    if (need->parameters[k] <= TYPE_POISON)
+      return false;
+  for (unsigned k = 0; k < s->count; k++)
+    if (s->parameters[k] <= TYPE_POISON)
+      return false;
+  for (unsigned k = 0; k < need->type_count; k++)
+    if (need->type_params[k] <= TYPE_POISON || c->graph.types[need->type_params[k]].base == TYPE_POISON)
+      return false;
+  for (unsigned k = 0; k < s->type_count; k++)
+    if (s->type_params[k] <= TYPE_POISON || c->graph.types[s->type_params[k]].base == TYPE_POISON)
+      return false;
+  if (s->rest && s->count == 1 && !s->type_count && !s->this_type &&
+      c->graph.types[s->parameters[0]].kind == TYPE_ARRAY &&
+      c->graph.types[s->parameters[0]].base == TYPE_ANY && (s->result == TYPE_ANY || v2_same_application(&c->graph, s->result, need->result, 0)))
+    return true;
+  if (s->rest || need->rest || s->required > need->required || s->count > need->count)
+    return false;
+  V2Type a = c->graph.types[s->result], b = c->graph.types[need->result];
+  if (!s->type_count && !s->this_type && need->type_count && v2_same_application(&c->graph, s->result, need->result, 0)) {
+    for (unsigned k = 0; k < s->count; k++)
+      if (!overload_related(c, need->parameters[k], s->parameters[k], 0) &&
+          !same_method_type(c, bound(c, need->parameters[k]), s->parameters[k], 0))
+        return false;
+    return true;
+  }
+  if (!s->type_count && !s->this_type && s->result == TYPE_ANY && !b.incomplete) {
+    for (unsigned k = 0; k < s->count; k++)
+      if (!overload_related(c, need->parameters[k], s->parameters[k], 0))
+        return false;
+    return true;
+  }
+  if (s->type_count == 1 && need->type_count == 1 && !s->this_type && !need->this_type &&
+      s->count && s->count == need->count && s->required == need->required) {
+    TypeMapper rename = {s->type_params[0], need->type_params[0]};
+    bool match = c->graph.types[rename.parameter].base == TYPE_UNKNOWN &&
+        c->graph.types[rename.argument].base == TYPE_UNKNOWN && same_bound_type(c, s->result, need->result, rename, 0);
+    for (unsigned k = 0; match && k < s->count; k++) {
+      if (same_bound_type(c, s->parameters[k], need->parameters[k], rename, 0))
+        continue;
+      Signature *x = c->graph.types[s->parameters[k]].signature;
+      Signature *y = c->graph.types[need->parameters[k]].signature;
+      match = x && y && x->count == 1 && y->count == 1 && x->required == y->required &&
+          !x->overload && !y->overload && !x->generic && !y->generic && !x->rest && !y->rest &&
+          !x->this_type && !y->this_type && !x->predicate && !y->predicate &&
+          x->parameters[0] == source && y->parameters[0] == target && same_bound_type(c, x->result, y->result, rename, 0);
+    }
+    if (match)
+      return true;
+  }
+  if (a.kind != TYPE_APPLICATION || a.incomplete || b.incomplete || !a.count)
+    return false;
+  if (b.application)
+    b = c->graph.types[b.application];
+  if (a.base == source && s->type_count <= 2 && need->type_count <= 2 &&
+      (!s->this_type || s->type_count) && (!need->this_type || need->type_count) &&
+      (int)s->type_count - !!s->this_type == (int)need->type_count - !!need->this_type) {
+    bool match = true;
+    if (s->this_type && need->this_type) {
+      TypeMapper receiver = {s->type_params[0], need->type_params[0]};
+      match = same_bound_type(c, s->this_type, need->this_type, receiver, 0);
+    }
+    for (unsigned k = 0; k < s->count; k++) {
+      TypeId input = s->parameters[k];
+      if (s->type_count && need->type_count)
+        input = v2_instantiate(&c->graph, input, (TypeMapper){s->type_params[s->type_count - 1], need->type_params[need->type_count - 1]});
+      match &= overload_related(c, need->parameters[k], input, 0);
+    }
+    if (match && fluent_family(c, source, target, s, need))
+      return true;
+  }
+  /* In the erased signature, the first key ranges over all keys of
+     the receiver. The union therefore covers the keyof test. */
+  if (!s->type_count && !s->count && !s->this_type && need->this_type && need->count >= 2 &&
+      need->type_count == need->count + 1 && b.conditional && b.aliasCount == 4 &&
+      b.aliasTypeArguments[3] > TYPE_POISON && erased_application(c, s->result, b.aliasTypeArguments[2], 0)) {
+    V2Type keys = c->graph.types[b.aliasTypeArguments[0]], options = c->graph.types[b.aliasTypeArguments[1]];
+    if (keys.kind != TYPE_DEFERRED || !keys.literal || !eq(keys.literal, "keyof") || keys.aliasCount != 1 ||
+        keys.aliasTypeArguments[0] != need->type_params[0] || options.kind != TYPE_UNION || options.count != need->count ||
+        !same_bound_type(c, c->graph.types[need->type_params[1]].base, b.aliasTypeArguments[0], (TypeMapper){0}, 0))
+      return false;
+    for (unsigned k = 0; k < need->count; k++)
+      if (need->parameters[k] != need->type_params[k + 1] || options.display[k] != need->parameters[k])
+        return false;
+    return true;
+  }
+  if (s->this_type || !need->type_count)
+    return false;
+  if (!s->type_count && !need->this_type && need->type_count == 1 &&
+      b.kind == TYPE_APPLICATION && a.base == b.base && a.count == b.count) {
+    for (unsigned k = 0; k < s->count; k++)
+      if (!overload_related(c, need->parameters[k], s->parameters[k], 0))
+        return false;
+    for (unsigned k = 0; k < a.count; k++) {
+      TypeId arg = b.members[k];
+      if (arg <= TYPE_POISON || a.members[k] <= TYPE_POISON)
+        return false;
+      /* An overloaded contract can use one implementation taking the
+         union of the overload inputs and returning their common bound. */
+      if (overloaded && arg == need->type_params[0] && s->count == 1 && need->count == 1 &&
+          c->graph.types[s->parameters[0]].kind == TYPE_UNION) {
+        TypeId constraint = c->graph.types[arg].base;
+        if (constraint <= TYPE_POISON || constraint == TYPE_UNKNOWN ||
+            v2_relate(&c->graph, constraint, s->parameters[0]) != REL_TRUE)
+          return false;
+        arg = constraint;
+      }
+      if (a.members[k] != TYPE_ANY && a.members[k] != arg)
+        return false;
+    }
+    return true;
+  }
+  if (s->type_count != 1 || !s->type_params || need->type_count != (need->this_type ? 2u : 1u))
+    return false;
+  TypeId from = s->type_params[0], to = need->type_params[need->type_count - 1];
+  if (c->graph.types[from].base == TYPE_POISON || c->graph.types[from].base != c->graph.types[to].base)
+    return false;
+  TypeMapper rename = {from, to};
+  for (unsigned k = 0; k < s->count; k++) {
+    TypeId input = v2_instantiate(&c->graph, s->parameters[k], rename);
+    if (!overload_related(c, need->parameters[k], input, 0))
+      return false;
+  }
+  if (a.base == source) {
+    V2Type app = c->graph.types[c->graph.types[target].application];
+    if (app.kind != TYPE_APPLICATION || b.kind != TYPE_APPLICATION || b.base != app.base ||
+        a.count != 1 || b.count != 1 || app.count != 1 || c->graph.types[source].parameter_count != 1 ||
+        app.members[0] != c->graph.types[source].parameters[0])
+      return false;
+    return a.members[0] == from && b.members[0] == to;
+  }
+  TypeId left = concrete_record(c, v2_instantiate(&c->graph, s->result, rename), 0);
+  TypeId right = concrete_record(c, need->result, 0);
+  return left > TYPE_POISON && right > TYPE_POISON &&
+      (v2_relate(&c->graph, left, right) == REL_TRUE || method_record_result(c, left, right));
+}
+
 static bool implements_methods(Checker *c, TypeId source, TypeId target) {
   if (c->graph.types[target].kind == TYPE_APPLICATION) {
     target = concrete_record(c, target, 0);
@@ -30562,7 +30793,7 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
             found = true;
           continue;
         }
-        if (generic_method_match(c, s, need)) {
+        if (generic_method_match(c, s, need) || fluent_match(c, source, target, s, need, c->graph.types[p->type].signature->overload != NULL)) {
           found = true;
           break;
         }

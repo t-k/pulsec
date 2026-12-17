@@ -91,7 +91,7 @@ void v2_types_init(TypeGraph *, Arena *);
 TypeId v2_type(TypeGraph *, V2Type);
 void v2_index_union(TypeGraph *, TypeId);
 TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
-bool v2_direct_base(TypeGraph *, TypeId, TypeId);
+bool v2_direct_base(TypeGraph *, TypeId, TypeId, TypeId);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
 bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);
 Relation v2_relate(TypeGraph *, TypeId, TypeId);

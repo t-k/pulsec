@@ -745,7 +745,7 @@ static TypeId mapped_argument(const Instantiated *instance, TypeId id) {
   return id;
 }
 
-bool v2_direct_base(TypeGraph *g, TypeId derived, TypeId base) {
+bool v2_direct_base(TypeGraph *g, TypeId derived, TypeId base, TypeId phantom) {
   V2Type d = g->types[derived], b = g->types[base], app = g->types[d.heritage];
   if (d.kind != TYPE_RECORD || b.kind != TYPE_RECORD || !d.instance || !b.instance ||
       d.incomplete || b.incomplete || app.kind != TYPE_APPLICATION || !app.count)
@@ -756,7 +756,8 @@ bool v2_direct_base(TypeGraph *g, TypeId derived, TypeId base) {
     return false;
   for (uint32_t i = 0; i < app.count; i++) {
     TypeId actual = mapped_argument(b.instance, mapped_argument(inner, decl.parameters[i]));
-    if (actual == TYPE_POISON || actual != mapped_argument(d.instance, app.members[i]))
+    TypeId expected = mapped_argument(d.instance, app.members[i]);
+    if (actual == TYPE_POISON || expected == TYPE_POISON || (actual != expected && (!phantom || expected != phantom)))
       return false;
   }
   return true;

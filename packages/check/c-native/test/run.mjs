@@ -11615,3 +11615,39 @@ test('v2 rejects a changed callback result and an extra required method paramete
     assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
   }
 })
+
+test('v2 compares fluent generic results with a receiver-only type parameter', t => {
+  for (const result of ['U', 'number']) {
+    const run = project(t, `
+      interface Context<T> { read(): T }
+      interface Chain<T> { value(): T; next<R, A>(this: Context<R>, arg: A): Chain<A> }
+      class Builder<T> implements Chain<T> {
+        value(): T { throw new Error() }
+        next<U>(arg: U): Builder<${result}> { throw new Error() }
+      }`)
+    const ok = result === 'U'
+    assert.equal(run('check', ok ? 0 : 2, '--v2', '--json').stats.Unsupported, ok ? 0 : 1)
+  }
+})
+
+test('v2 checks generic callback receivers and explicit rest implementations', t => {
+  const run = project(t, `
+    interface Fluent<T> {
+      apply<R>(fn: (item: this) => R): R
+      add<K extends string>(key: K, value: T): Fluent<T>
+    }
+    class Builder<T> implements Fluent<T> {
+      apply<U>(fn: (item: this) => U): U { return fn(this) }
+      add(...args: any[]): Fluent<T> { throw new Error() }
+    }`)
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects mismatched fluent callback and rest results', t => {
+  for (const source of [
+    'interface I { call<T>(f: (x: this) => T): T } class C implements I { call<U>(f: (x: this) => U): number { return 1 } }',
+    'interface I { add<T>(x: T): string } class C implements I { add(...args: any[]): number { return 1 } }'
+  ]) {
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+  }
+})
