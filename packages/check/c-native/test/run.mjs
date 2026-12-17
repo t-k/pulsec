@@ -12163,3 +12163,43 @@ test('v2 checks both sides of references in a constrained join callback', t => {
   for (const key of ['p.pid', 'users.uid', 'p.name'])
     assert.deepEqual(project(t, source.replace(key, 'p.uid'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
 })
+
+test('v2 checks qualified column aliases in constrained arrays', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Named<D,B extends keyof D> = `${Col<D,B>} as ${string}`',
+    'type Choice<D,B extends keyof D> = Named<D,B> | Col<D,B>',
+    'interface Query<D,B extends keyof D> { select<E extends Choice<D,B>>(xs:readonly E[]): E }',
+    'declare const q: Query<{users:{id:number}, pets:{name:string}}, "users" | "pets">',
+    "const result = q.select(['users.id as uid', 'pets.name as pet'])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of ['users.name', 'other.name', 'pets.none', 'pets.nameX'])
+    assert.deepEqual(project(t, source.replace('pets.name', bad))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 checks each column in a conditional query callback', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Ref<D,B extends keyof D> = Col<D,B> | "other"',
+    'interface Query<D,B extends keyof D,O> { start():Query<D,B,O>; where<R extends Ref<D,B>>(r:R,op:string,v:string): Query<D,B,O>; where(b:boolean):Query<D,B,O>; $if<X>(b:boolean,fn:(qb:this)=>Query<D,B,O>):Query<D,B,O> }',
+    'declare const q: Query<{users:{id:number,name:string}}, "users", {}>',
+    "const filtered = q.start().$if(true, qb => qb.where('users.id', '!=', '1').where('users.name', '!=', 'x'))"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const key of ['users.id', 'users.name'])
+    assert.deepEqual(project(t, source.replace(key, 'users.missing'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 checks callbacks mixed with column aliases', t => {
+  const source = [
+    'type Col<D,B extends keyof D> = {[T in B]: `${T & string}.${keyof D[T] & string}`}[B]',
+    'type Named<D,B extends keyof D> = `${Col<D,B>} as ${string}`',
+    'type Choice<D,B extends keyof D> = Named<D,B> | ((eb:{id:number})=>number)',
+    'interface Query<D,B extends keyof D> { start():Query<D,B>; select<E extends Choice<D,B>>(xs: readonly E[]): E; select<E extends Choice<D,B>>(x:E): E }',
+    'declare const q: Query<{users:{id:number}}, "users">',
+    "const result = q.start().select(['users.id as uid', eb => eb.id])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.deepEqual(project(t, source.replace('eb.id', '"bad"'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
