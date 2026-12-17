@@ -48,7 +48,7 @@ ALLOWED_BLOCKERS = {
 
 RE_ALLOC = re.compile(r"\b(malloc|calloc|realloc|free|alloc_zero|NEW)\b")
 RE_FFI = re.compile(
-    r"\b(napi_\w+|NAPI_\w+|v8_\w+|TmtPulse\w+|Pulsec\w+|tmt_valid_javascript_module\w*)\b"
+    r"\b(napi_\w+|NAPI_\w+|v8_\w+|TmtPulse\w+|Pulsec\w+|tmt_valid_javascript_module\w*|validate_emission)\b"
 )
 RE_IO = re.compile(
     r"\b(fopen|fclose|fread|fwrite|fprintf|printf|fputs|fputc|puts|open|read|write|close|"
@@ -78,7 +78,33 @@ C_KEYWORDS = {
     "if", "for", "while", "switch", "return", "sizeof", "typeof", "_Alignof",
     "defined", "__builtin_expect", "static", "inline", "const", "struct",
     "enum", "union", "typedef", "extern", "volatile", "restrict",
+    "UINT64_C", "UINT32_C", "INT64_C", "INT32_C", "UINT16_C", "UINT8_C",
+    "offsetof", "__builtin_clz", "__builtin_ctz", "__builtin_clzll",
+    "__builtin_ctzll", "__builtin_popcount",
 }
+
+RE_FUNC_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\s*\(([^)]*)\)([^\n]*(?:\\\n[^\n]*)*)", re.M)
+
+# Pre-existing non-void PAL-registered functions without an explicit _ensures clause.
+# This allowlist may ONLY shrink; no new non-void PAL function may omit _ensures.
+LEGACY_NO_ENSURES_ALLOWLIST = {
+    ("native/check/v2-snapshot.c", "pulsec_v2_validate_layout"),
+    ("native/compiler/addon.c", "valid_utf8"),
+    ("native/compiler/dts.c", "tmt_dts_valid_utf8"),
+    ("native/runtime/tmt_simd_scan.h", "tmt_ascii_line_run"),
+    ("native/runtime/tmt_simd_scan.h", "tmt_projection_width"),
+}
+
+APPROVED_CHECK_REF_PREFIXES = (
+    "verification/cbmc/",
+    "scripts/verify-",
+    "native/compiler/fuzz.c",
+    "packages/check/c-native/build.mjs",
+    "packages/check/c-native/test/",
+    "packages/check/test/",
+    "packages/lint/test/",
+    "test/",
+)
 
 TRIVIAL_CONTRACT_PATTERNS = [
     (re.compile(r"\b_ensures\s*\(\s*(?:true|1)\s*\)"), "trivial _ensures(true/1)"),
@@ -86,6 +112,7 @@ TRIVIAL_CONTRACT_PATTERNS = [
     (re.compile(r"\b_ensures\s*\(\s*(\d+)\s*==\s*\1\s*\)"), "tautological _ensures(N == N)"),
     (re.compile(r"\b_requires\s*\(\s*(?:false|0)\s*\)"), "unsatisfiable _requires(false/0)"),
     (re.compile(r"\b_invariant\s*\(\s*(?:true|1)\s*\)"), "trivial _invariant(true/1)"),
+    (re.compile(r"\b_(?:requires|ensures|invariant)\s*\([^)]*<==>"), "unsupported <==> in PAL contract (use ==)"),
 ]
 
 
@@ -405,6 +432,10 @@ def read_exceptions(root=ROOT):
                 errors.append(
                     f"{EXCEPTIONS}:{number}: check_ref path '{ref_path}' does not exist in repo (for {path}:{fn_name})"
                 )
+            elif not (ref_path.endswith(".tla") or ref_path.startswith(APPROVED_CHECK_REF_PREFIXES)):
+                errors.append(
+                    f"{EXCEPTIONS}:{number}: check_ref '{ref_path}' is not an approved verification harness/test target (for {path}:{fn_name})"
+                )
         if len(reason) < 20:
             errors.append(
                 f"{EXCEPTIONS}:{number}: reason too short (<20 chars) for {path}:{fn_name}"
@@ -474,16 +505,31 @@ def tarjan_scc(nodes, edges):
     return in_cycle
 
 
-def analyze_file_blockers(path, bodies, contracts, proved_names):
+def collect_pure_macros(source):
+    """Collect function-like #define macros whose expansion has no impure blockers."""
+    pure = set()
+    for m in RE_FUNC_MACRO.finditer(source):
+        name, body = m.group(1), m.group(3)
+        if not (
+            RE_ALLOC.search(body) or RE_FFI.search(body) or RE_IO.search(body)
+            or RE_CONCURRENCY.search(body) or RE_SIMD.search(body)
+            or RE_SETJMP.search(body) or RE_CSTR.search(body) or RE_PTR_GRAPH.search(body)
+        ):
+            pure.add(name)
+    return pure
+
+
+def analyze_file_blockers(path, bodies, contracts, proved_names, pure_macros=None):
     """Compute direct and transitive blockers + purity for every function in a file."""
     direct = {}
     calls = {}
     file_fns = set(bodies.keys())
+    ignored = C_KEYWORDS | (pure_macros or set())
 
     for fn, body in bodies.items():
         bidx = body.find("{")
         inner = body[bidx:] if bidx >= 0 else body
-        callees = {m.group(1) for m in RE_CALL.finditer(inner)} - C_KEYWORDS
+        callees = {m.group(1) for m in RE_CALL.finditer(inner)} - ignored
         calls[fn] = callees
         b = set()
         if (path, fn) not in contracts:
@@ -540,9 +586,9 @@ def analyze_file_blockers(path, bodies, contracts, proved_names):
     return direct, propagated, calls
 
 
-def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions):
+def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions, pure_macros_by_file=None):
     """Mechanically validate:
-    1. No PAL-registered function has a trivial/vacuous contract.
+    1. No PAL-registered function has a trivial/vacuous contract or missing _ensures (for non-void).
     2. Every excepted function's claimed blocker tag is evidenced in its C body/call graph.
     3. Pure scalar/array kernels (no blockers & no impure callees) are rejected unless WRAPPER/STUB/PAL_LIMIT.
     """
@@ -554,9 +600,14 @@ def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, 
         body = bodies_by_file.get(path, {}).get(fn, "")
         if not body:
             continue
+        bidx = body.find("{")
+        hdr = body[:bidx] if bidx >= 0 else body
         for pat, desc in TRIVIAL_CONTRACT_PATTERNS:
             if pat.search(body):
-                errors.append(f"trivial PAL contract ({desc}) in {path}: {fn}")
+                errors.append(f"trivial/invalid PAL contract ({desc}) in {path}: {fn}")
+        if (path, fn) not in LEGACY_NO_ENSURES_ALLOWLIST:
+            if not re.search(r"\bvoid\s+" + re.escape(fn) + r"\s*\(", hdr) and "_ensures" not in hdr:
+                errors.append(f"non-void PAL function missing _ensures clause in {path}: {fn}")
 
     # 2. Check every excepted function against its actual C body & file call graph
     by_file = {}
@@ -565,7 +616,8 @@ def validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, 
 
     for p, items in sorted(by_file.items()):
         bodies = bodies_by_file.get(p, {})
-        direct, propagated, _calls = analyze_file_blockers(p, bodies, contracts, proved_names)
+        pmac = (pure_macros_by_file or {}).get(p, set())
+        direct, propagated, _calls = analyze_file_blockers(p, bodies, contracts, proved_names, pure_macros=pmac)
         for fn, meta in sorted(items):
             blocker = meta["blocker"]
             line_no = meta["line"]
@@ -637,6 +689,12 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
     by_blocker = Counter(meta["blocker"] for meta in exceptions.values())
     b_summary = ", ".join(f"{k}:{v}" for k, v in by_blocker.most_common())
     print(f"(excepted: {len(exceptions)} [{b_summary}], legacy remaining: {len(legacy)})")
+    # Formal alternative verification breakdown (TMC/CBMC, Z3 SMT, TLA+, Fuzzing vs dynamic tests)
+    tmc_cnt = sum(1 for m in exceptions.values() if "verification/cbmc/" in m["check_ref"])
+    smt_cnt = sum(1 for m in exceptions.values() if "verify-smt.sh" in m["check_ref"])
+    tla_cnt = sum(1 for m in exceptions.values() if ".tla" in m["check_ref"])
+    fuzz_cnt = sum(1 for m in exceptions.values() if "fuzz.c" in m["check_ref"])
+    print(f"(formal-alt refs on excepted: TMC/CBMC:{tmc_cnt}, Z3-SMT:{smt_cnt}, TLA+:{tla_cnt}, Fuzz:{fuzz_cnt})")
 
 
 def main():
@@ -687,8 +745,19 @@ def main():
         regressed = (prev_proved & exceptions.keys()) - contracts
         failed |= listed("regressed from PAL-proved to excepted", regressed)
 
-    # Mechanical body/blocker/contract validation
-    mech_errors = validate_exceptions_and_contracts(all_functions, bodies_by_file, contracts, exceptions)
+    # Mechanical body/blocker/contract validation (collect pure #define macros per file + included headers)
+    by_name = header_index()
+    pure_macros_by_file = {}
+    for p in bodies_by_file:
+        src_p = (ROOT / p).read_text(errors="replace") if (ROOT / p).is_file() else ""
+        pm = collect_pure_macros(src_p)
+        for h in included(p, by_name):
+            if (ROOT / h).is_file():
+                pm |= collect_pure_macros((ROOT / h).read_text(errors="replace"))
+        pure_macros_by_file[p] = pm
+    mech_errors = validate_exceptions_and_contracts(
+        all_functions, bodies_by_file, contracts, exceptions, pure_macros_by_file=pure_macros_by_file
+    )
     for err in mech_errors:
         print(f"check-proved-c: {err}", file=sys.stderr)
         failed = True

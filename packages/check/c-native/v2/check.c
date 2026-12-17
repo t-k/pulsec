@@ -115,19 +115,19 @@ static bool v2_check_variance_parent_ok(uint16_t parent_kind)
   return parent_kind == KInterfaceDeclaration || parent_kind == KClassDeclaration;
 }
 
-static unsigned v2_check_combine_variance(bool has_in, bool has_out)
-  _ensures(((has_in && has_out) ==> return == VAR_BOTH) &&
-           ((has_in && !has_out) ==> return == VAR_IN) &&
-           ((!has_in && has_out) ==> return == VAR_OUT) &&
-           ((!has_in && !has_out) ==> return == VAR_DEFAULT))
+static uint32_t v2_check_combine_variance(bool has_in, bool has_out)
+  _ensures(((has_in && has_out) ==> return == 3u) &&
+           ((has_in && !has_out) ==> return == 1u) &&
+           ((!has_in && has_out) ==> return == 2u) &&
+           ((!has_in && !has_out) ==> return == 0u))
 {
   if (has_in && has_out)
-    return VAR_BOTH;
+    return 3u;
   if (has_in)
-    return VAR_IN;
+    return 1u;
   if (has_out)
-    return VAR_OUT;
-  return VAR_DEFAULT;
+    return 2u;
+  return 0u;
 }
 
 static bool v2_check_is_ref_base_kind(uint16_t kind)

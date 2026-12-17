@@ -582,7 +582,7 @@ static inline bool is_id_part(uint8_t c)
 }
 
 static inline bool is_ws(uint8_t c)
-  _ensures(return <==> (c == 32 || c == 9 || c == 10 || c == 13))
+  _ensures(return == (c == 32 || c == 9 || c == 10 || c == 13))
 {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
@@ -740,13 +740,13 @@ static inline bool dts_is_plain_flat_obj_semi(_array const uint8_t *src, uint32_
         p++;
       }
       if (p < size && (is_id_start(src[p]) || src[p] == '.')) return false;
-    } else if (vc == 't' && size - p >= 4U && memcmp(src + p, "true", 4U) == 0 &&
+    } else if (vc == 't' && size - p >= 4U && src[p + 1U] == 'r' && src[p + 2U] == 'u' && src[p + 3U] == 'e' &&
                (p + 4U >= size || !is_id_part(src[p + 4U]))) {
       p += 4U;
-    } else if (vc == 'f' && size - p >= 5U && memcmp(src + p, "false", 5U) == 0 &&
+    } else if (vc == 'f' && size - p >= 5U && src[p + 1U] == 'a' && src[p + 2U] == 'l' && src[p + 3U] == 's' && src[p + 4U] == 'e' &&
                (p + 5U >= size || !is_id_part(src[p + 5U]))) {
       p += 5U;
-    } else if (vc == 'n' && size - p >= 4U && memcmp(src + p, "null", 4U) == 0 &&
+    } else if (vc == 'n' && size - p >= 4U && src[p + 1U] == 'u' && src[p + 2U] == 'l' && src[p + 3U] == 'l' &&
                (p + 4U >= size || !is_id_part(src[p + 4U]))) {
       p += 4U;
     } else {
@@ -815,18 +815,20 @@ static inline bool dts_scan_and_validate_flat_interface_body(_array const uint8_
     p = scan_ident_end(src, size, p);
     if (p >= size || src[p] >= 0x80U) return false;
     /* Optional `readonly` modifier before property name */
-    if (p - ks == 8U && memcmp(src + ks, "readonly", 8U) == 0 && (src[p] == ' ' || src[p] == '\t')) {
-      uint32_t q = p;
-      while (q < size && (src[q] == ' ' || src[q] == '\t'))
-        _invariant(_live(q))
-        _invariant(q >= p && q <= size)
-        _decreases(size - q)
-      {
-        q++;
-      }
-      if (q < size && is_id_start(src[q])) {
-        p = scan_ident_end(src, size, q);
-        if (p >= size || src[p] >= 0x80U) return false;
+    if (p - ks == 8U && (src[p] == ' ' || src[p] == '\t')) {
+      if (memcmp(src + ks, "readonly", 8U) == 0) {
+        uint32_t q = p;
+        while (q < size && (src[q] == ' ' || src[q] == '\t'))
+          _invariant(_live(q))
+          _invariant(q >= p && q <= size)
+          _decreases(size - q)
+        {
+          q++;
+        }
+        if (q < size && is_id_start(src[q])) {
+          p = scan_ident_end(src, size, q);
+          if (p >= size || src[p] >= 0x80U) return false;
+        }
       }
     }
     while (p < size && (src[p] == ' ' || src[p] == '\t'))
@@ -917,6 +919,7 @@ static inline bool skip_block_comment(_array const uint8_t *src, uint32_t size, 
 {
   uint32_t pos = *pos_io + 2U;
   bool has_nl = false;
+  *has_nl_out = false;
   while (pos + 1U < size)
     _invariant(_live(pos) && _live(has_nl))
     _invariant(pos >= *pos_io + 2U && pos <= size && size <= src._length)
@@ -1402,6 +1405,7 @@ static inline uint8_t dts_scan_line_for_comment_or_template(_array const uint8_t
   _ensures(return == 2U ==> (*tpl_pos_out >= i && *tpl_pos_out + 1U < end && src[*tpl_pos_out] == 96))
   _ensures(return != 2U ==> *tpl_pos_out == end)
 {
+  *tpl_pos_out = end;
   while (i + 1U < end)
     _invariant(_live(i))
     _invariant(i >= _old(i) && i <= end && end <= src._length)
@@ -1725,23 +1729,55 @@ static bool is_continuation_prev(_array const uint8_t *src, uint32_t pos_end)
     }
     if (bp > 0U && src[bp - 1U] == '.') return false;
     const uint32_t len = pos_end - s;
-    if (len == 5U && memcmp(src + s, "const", 5) == 0) {
-      if (bp >= 2U && memcmp(src + bp - 2U, "as", 2) == 0 && (bp == 2U || !is_id_part(src[bp - 3U]))) {
-        return false;
+    if (len == 5U) {
+      if (memcmp(src + s, "const", 5) == 0) {
+        if (bp >= 2U) {
+          if (memcmp(src + bp - 2U, "as", 2) == 0) {
+            if (bp == 2U || !is_id_part(src[bp - 3U])) return false;
+          }
+        }
+        return true;
       }
-      return true;
+      if (memcmp(src + s, "keyof", 5) == 0) return true;
+      if (memcmp(src + s, "infer", 5) == 0) return true;
+      if (memcmp(src + s, "await", 5) == 0) return true;
+      return false;
     }
-    if ((len == 7U && memcmp(src + s, "extends", 7) == 0) ||
-        (len == 2U && (memcmp(src + s, "as", 2) == 0 || memcmp(src + s, "in", 2) == 0)) ||
-        (len == 9U && memcmp(src + s, "satisfies", 9) == 0) ||
-        (len == 6U && (memcmp(src + s, "typeof", 6) == 0 || memcmp(src + s, "export", 6) == 0 || memcmp(src + s, "import", 6) == 0)) ||
-        (len == 5U && (memcmp(src + s, "keyof", 5) == 0 || memcmp(src + s, "infer", 5) == 0 || memcmp(src + s, "await", 5) == 0)) ||
-        (len == 8U && memcmp(src + s, "readonly", 8) == 0) ||
-        (len == 7U && memcmp(src + s, "declare", 7) == 0) ||
-        (len == 6U && memcmp(src + s, "return", 6) == 0) ||
-        (len == 4U && (memcmp(src + s, "type", 4) == 0 || memcmp(src + s, "from", 4) == 0)) ||
-        (len == 3U && (memcmp(src + s, "let", 3) == 0 || memcmp(src + s, "var", 3) == 0 || memcmp(src + s, "new", 3) == 0))) {
-      return true;
+    if (len == 2U) {
+      if (memcmp(src + s, "as", 2) == 0) return true;
+      if (memcmp(src + s, "in", 2) == 0) return true;
+      return false;
+    }
+    if (len == 3U) {
+      if (memcmp(src + s, "let", 3) == 0) return true;
+      if (memcmp(src + s, "var", 3) == 0) return true;
+      if (memcmp(src + s, "new", 3) == 0) return true;
+      return false;
+    }
+    if (len == 4U) {
+      if (memcmp(src + s, "type", 4) == 0) return true;
+      if (memcmp(src + s, "from", 4) == 0) return true;
+      return false;
+    }
+    if (len == 6U) {
+      if (memcmp(src + s, "typeof", 6) == 0) return true;
+      if (memcmp(src + s, "export", 6) == 0) return true;
+      if (memcmp(src + s, "import", 6) == 0) return true;
+      if (memcmp(src + s, "return", 6) == 0) return true;
+      return false;
+    }
+    if (len == 7U) {
+      if (memcmp(src + s, "extends", 7) == 0) return true;
+      if (memcmp(src + s, "declare", 7) == 0) return true;
+      return false;
+    }
+    if (len == 8U) {
+      if (memcmp(src + s, "readonly", 8) == 0) return true;
+      return false;
+    }
+    if (len == 9U) {
+      if (memcmp(src + s, "satisfies", 9) == 0) return true;
+      return false;
     }
   }
   return false;

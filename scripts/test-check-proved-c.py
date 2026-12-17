@@ -79,7 +79,7 @@ class TestAntiSlackingGates(unittest.TestCase):
 
     def test_wrapper_validation(self):
         src = """
-        static int proved_kernel(int x) { return x + 1; }
+        static int proved_kernel(int x) _ensures(return == x + 1) { return x + 1; }
         static int thin_wrap(int x) { return proved_kernel(x); }
         static int fake_wrap(int x) { return x * 2; }
         """
@@ -94,11 +94,44 @@ class TestAntiSlackingGates(unittest.TestCase):
         errs = self._validate(src, set(), {"path_is_abs": "CSTR"})
         self.assertTrue(any("pure/PAL-provable" in e for e in errs), errs)
 
+    def test_pure_macro_call_rejected_as_ptr_graph(self):
+        src = """
+        #define MY_MAX(a, b) ((a) > (b) ? (a) : (b))
+        static int clamp_hi(int x, int y) { return MY_MAX(x, y); }
+        """
+        pm = cpc.collect_pure_macros(src)
+        fns, bodies = cpc.functions_and_bodies(src, "native/compiler/sample.c")
+        all_fns = {("native/compiler/sample.c", f) for f in fns}
+        exc = {
+            ("native/compiler/sample.c", "clamp_hi"): {
+                "blocker": "PTR_GRAPH",
+                "check_ref": "scripts/verify-pal.sh",
+                "reason": "test reason with enough length",
+                "line": 1,
+            }
+        }
+        errs = cpc.validate_exceptions_and_contracts(
+            all_fns, {"native/compiler/sample.c": bodies}, set(), exc,
+            pure_macros_by_file={"native/compiler/sample.c": pm},
+        )
+        self.assertTrue(any("pure/PAL-provable" in e for e in errs), errs)
+
+    def test_missing_ensures_and_unsupported_iff_rejected(self):
+        src = """
+        static int no_ens(int x) _requires(x > 0) { return x + 1; }
+        static int bad_iff(int x) _ensures(return <==> (x > 0)) { return x > 0; }
+        static void ok_void(int x) _requires(x > 0) { (void)x; }
+        """
+        errs = self._validate(src, {"no_ens", "bad_iff", "ok_void"}, {})
+        self.assertTrue(any("missing _ensures" in e for e in errs), errs)
+        self.assertTrue(any("<==>" in e for e in errs), errs)
+        self.assertFalse(any("ok_void" in e for e in errs), errs)
+
     def test_trivial_pal_contracts_rejected(self):
         src = """
         static int bad1(int x) _ensures(true) { return x; }
         static int bad2(int x) _ensures(return == return) { return x; }
-        static int bad3(int x) _requires(false) { return x; }
+        static int bad3(int x) _requires(false) _ensures(return == x) { return x; }
         static int bad4(int x) _ensures(1 == 1) { return x; }
         static int good(int x) _ensures(return == x) { return x; }
         """
@@ -135,12 +168,21 @@ class TestAntiSlackingGates(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cpc.read_exceptions(root=root)
 
-            # Valid row -> accepted
+            # Valid row -> accepted (approved verification prefix)
+            (root / "scripts/verify-real.sh").write_text("#!/bin/sh\n")
             (root / "verification/unproved-c.tsv").write_text(
-                "native/a.c\tfn1\tALLOC\tscripts/real.sh#target\treason long enough to pass\n"
+                "native/a.c\tfn1\tALLOC\tscripts/verify-real.sh#target\treason long enough to pass\n"
             )
             rows = cpc.read_exceptions(root=root)
             self.assertIn(("native/a.c", "fn1"), rows)
+
+            # Unapproved non-verification file (e.g. package.json) -> rejected
+            (root / "package.json").write_text("{}\n")
+            (root / "verification/unproved-c.tsv").write_text(
+                "native/a.c\tfn1\tALLOC\tpackage.json\treason long enough to pass\n"
+            )
+            with self.assertRaises(SystemExit):
+                cpc.read_exceptions(root=root)
 
 
 if __name__ == "__main__":

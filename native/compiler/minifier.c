@@ -118,7 +118,7 @@ static inline bool is_ws_non_nl(uint8_t c)
   _ensures(return == ((MIN_LUT[c] & 4U) != 0U))
 { return (MIN_LUT[c] & 4U) != 0; }
 static inline bool is_nl(uint8_t c)
-  _ensures(return <==> (c == 10 || c == 13))
+  _ensures(return == (c == 10 || c == 13))
 { return c == '\n' || c == '\r'; }
 
 /* Fast inline buffer append/push when capacity is already reserved (common hot path). */
@@ -141,7 +141,7 @@ static inline bool min_buf_append_fast(tmt_min_buf_t *b, const uint8_t *src, siz
 
 static inline bool is_utf8_ls_ps(_array const uint8_t *src, uint32_t len, uint32_t pos)
   _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
-  _ensures(return <==> (pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
+  _ensures(return == (pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
                         (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)))
 {
   return pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
@@ -150,7 +150,7 @@ static inline bool is_utf8_ls_ps(_array const uint8_t *src, uint32_t len, uint32
 
 static inline bool is_utf8_bom(_array const uint8_t *src, uint32_t len, uint32_t pos)
   _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
-  _ensures(return <==> (pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU))
+  _ensures(return == (pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU))
 {
   return pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU;
 }
@@ -435,7 +435,9 @@ static bool is_legal_comment(_array const uint8_t *src, uint32_t start, uint32_t
   {
     if (src[i] == '@') {
       if (memcmp(src + i, "@license", 8U) == 0) return true;
-      if (i + 9U <= end && memcmp(src + i, "@preserve", 9U) == 0) return true;
+      if (i + 9U <= end) {
+        if (memcmp(src + i, "@preserve", 9U) == 0) return true;
+      }
     }
     i++;
   }
@@ -519,7 +521,7 @@ static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t c
  * same line; a `++` that follows a line break, or anything but a value, is a prefix one whose operand is
  * still to come. */
 static inline bool is_postfix_update(const min_tok_t *t)
-  _ensures(return <==> (t->kind == MT_PUNCT && t->len == 2U && (t->first_ch == 43 || t->first_ch == 45) &&
+  _ensures(return == (t->kind == MT_PUNCT && t->len == 2U && (t->first_ch == 43 || t->first_ch == 45) &&
                         (t->flags & MTF_EXPR_VALUE) != 0U))
 {
   return t->kind == MT_PUNCT && t->len == 2U && (t->first_ch == '+' || t->first_ch == '-') &&
@@ -531,14 +533,14 @@ static inline bool is_postfix_update(const min_tok_t *t)
  * a bracket pair, so that `${a, b}` does not end the expression. */
 static inline bool tmpl_closes_subst(_array const uint8_t *src, const min_tok_t *t)
   _requires(t->start <= src._length && t->len <= src._length - t->start)
-  _ensures(return <==> (t->kind == MT_TEMPLATE && t->len > 0U && src[t->start] == 125))
+  _ensures(return == (t->kind == MT_TEMPLATE && t->len > 0U && src[t->start] == 125))
 {
   return t->kind == MT_TEMPLATE && t->len > 0U && src[t->start] == '}';
 }
 
 static inline bool tmpl_opens_subst(_array const uint8_t *src, const min_tok_t *t)
   _requires(t->start <= src._length && t->len <= src._length - t->start)
-  _ensures(return <==> (t->kind == MT_TEMPLATE && t->len >= 2U && src[t->start + t->len - 2U] == 36 &&
+  _ensures(return == (t->kind == MT_TEMPLATE && t->len >= 2U && src[t->start + t->len - 2U] == 36 &&
                         src[t->start + t->len - 1U] == 123))
 {
   return t->kind == MT_TEMPLATE && t->len >= 2U && src[t->start + t->len - 2U] == '$' &&
@@ -550,16 +552,38 @@ static bool is_regex_preceding_keyword(_array const uint8_t *src, uint32_t s, ui
   _ensures((len < 2U || len == 9U || len > 10U) ==> !return)
 {
   switch (len) {
-    case 2: return memcmp(src + s, "in", 2) == 0 || memcmp(src + s, "do", 2) == 0;
-    case 3: return memcmp(src + s, "new", 3) == 0;
-    case 4: return memcmp(src + s, "case", 4) == 0 || memcmp(src + s, "else", 4) == 0 || memcmp(src + s, "void", 4) == 0;
-    case 5: return memcmp(src + s, "throw", 5) == 0 || memcmp(src + s, "yield", 5) == 0 || memcmp(src + s, "await", 5) == 0;
-    case 6: return memcmp(src + s, "return", 6) == 0 || memcmp(src + s, "typeof", 6) == 0 ||
-                   memcmp(src + s, "delete", 6) == 0 || memcmp(src + s, "export", 6) == 0;
-    case 7: return memcmp(src + s, "default", 7) == 0 || memcmp(src + s, "extends", 7) == 0;
-    case 8: return memcmp(src + s, "debugger", 8) == 0;
-    case 10: return memcmp(src + s, "instanceof", 10) == 0;
-    default: return false;
+    case 2:
+      if (memcmp(src + s, "in", 2) == 0) return true;
+      if (memcmp(src + s, "do", 2) == 0) return true;
+      return false;
+    case 3:
+      return memcmp(src + s, "new", 3) == 0;
+    case 4:
+      if (memcmp(src + s, "case", 4) == 0) return true;
+      if (memcmp(src + s, "else", 4) == 0) return true;
+      if (memcmp(src + s, "void", 4) == 0) return true;
+      return false;
+    case 5:
+      if (memcmp(src + s, "throw", 5) == 0) return true;
+      if (memcmp(src + s, "yield", 5) == 0) return true;
+      if (memcmp(src + s, "await", 5) == 0) return true;
+      return false;
+    case 6:
+      if (memcmp(src + s, "return", 6) == 0) return true;
+      if (memcmp(src + s, "typeof", 6) == 0) return true;
+      if (memcmp(src + s, "delete", 6) == 0) return true;
+      if (memcmp(src + s, "export", 6) == 0) return true;
+      return false;
+    case 7:
+      if (memcmp(src + s, "default", 7) == 0) return true;
+      if (memcmp(src + s, "extends", 7) == 0) return true;
+      return false;
+    case 8:
+      return memcmp(src + s, "debugger", 8) == 0;
+    case 10:
+      return memcmp(src + s, "instanceof", 10) == 0;
+    default:
+      return false;
   }
 }
 
@@ -570,12 +594,21 @@ static bool is_restricted_keyword(_array const uint8_t *src, uint32_t s, uint32_
   _ensures((len != 5U && len != 6U && len != 8U) ==> !return)
 {
   switch (len) {
-    case 5: return memcmp(src + s, "throw", 5) == 0 || memcmp(src + s, "break", 5) == 0 ||
-                   memcmp(src + s, "yield", 5) == 0 || memcmp(src + s, "async", 5) == 0 ||
-                   memcmp(src + s, "await", 5) == 0;
-    case 6: return memcmp(src + s, "return", 6) == 0;
-    case 8: return memcmp(src + s, "continue", 8) == 0 || memcmp(src + s, "debugger", 8) == 0;
-    default: return false;
+    case 5:
+      if (memcmp(src + s, "throw", 5) == 0) return true;
+      if (memcmp(src + s, "break", 5) == 0) return true;
+      if (memcmp(src + s, "yield", 5) == 0) return true;
+      if (memcmp(src + s, "async", 5) == 0) return true;
+      if (memcmp(src + s, "await", 5) == 0) return true;
+      return false;
+    case 6:
+      return memcmp(src + s, "return", 6) == 0;
+    case 8:
+      if (memcmp(src + s, "continue", 8) == 0) return true;
+      if (memcmp(src + s, "debugger", 8) == 0) return true;
+      return false;
+    default:
+      return false;
   }
 }
 
@@ -596,36 +629,45 @@ static inline bool is_js_never_binding(_array const uint8_t *s, uint32_t len)
              (s[0] == 'n' && s[1] == 'e' && s[2] == 'w') ||
              (s[0] == 't' && s[1] == 'r' && s[2] == 'y');
     case 4:
-      return (s[0] == 't' && (memcmp(s, "this", 4) == 0 || memcmp(s, "true", 4) == 0)) ||
-             (s[0] == 'n' && memcmp(s, "null", 4) == 0) ||
-             (s[0] == 'e' && (memcmp(s, "else", 4) == 0 || memcmp(s, "enum", 4) == 0)) ||
-             (s[0] == 'c' && memcmp(s, "case", 4) == 0) ||
-             (s[0] == 'v' && memcmp(s, "void", 4) == 0) ||
-             (s[0] == 'w' && memcmp(s, "with", 4) == 0);
+      if (memcmp(s, "this", 4) == 0) return true;
+      if (memcmp(s, "true", 4) == 0) return true;
+      if (memcmp(s, "null", 4) == 0) return true;
+      if (memcmp(s, "else", 4) == 0) return true;
+      if (memcmp(s, "enum", 4) == 0) return true;
+      if (memcmp(s, "case", 4) == 0) return true;
+      if (memcmp(s, "void", 4) == 0) return true;
+      if (memcmp(s, "with", 4) == 0) return true;
+      return false;
     case 5:
-      return (s[0] == 'c' && (memcmp(s, "const", 5) == 0 || memcmp(s, "class", 5) == 0 || memcmp(s, "catch", 5) == 0)) ||
-             (s[0] == 'f' && memcmp(s, "false", 5) == 0) ||
-             (s[0] == 'w' && memcmp(s, "while", 5) == 0) ||
-             (s[0] == 'b' && memcmp(s, "break", 5) == 0) ||
-             (s[0] == 't' && memcmp(s, "throw", 5) == 0) ||
-             (s[0] == 's' && memcmp(s, "super", 5) == 0);
+      if (memcmp(s, "const", 5) == 0) return true;
+      if (memcmp(s, "class", 5) == 0) return true;
+      if (memcmp(s, "catch", 5) == 0) return true;
+      if (memcmp(s, "false", 5) == 0) return true;
+      if (memcmp(s, "while", 5) == 0) return true;
+      if (memcmp(s, "break", 5) == 0) return true;
+      if (memcmp(s, "throw", 5) == 0) return true;
+      if (memcmp(s, "super", 5) == 0) return true;
+      return false;
     case 6:
-      return (s[0] == 'r' && memcmp(s, "return", 6) == 0) ||
-             (s[0] == 't' && memcmp(s, "typeof", 6) == 0) ||
-             (s[0] == 'e' && memcmp(s, "export", 6) == 0) ||
-             (s[0] == 'i' && memcmp(s, "import", 6) == 0) ||
-             (s[0] == 's' && memcmp(s, "switch", 6) == 0) ||
-             (s[0] == 'd' && memcmp(s, "delete", 6) == 0);
+      if (memcmp(s, "return", 6) == 0) return true;
+      if (memcmp(s, "typeof", 6) == 0) return true;
+      if (memcmp(s, "export", 6) == 0) return true;
+      if (memcmp(s, "import", 6) == 0) return true;
+      if (memcmp(s, "switch", 6) == 0) return true;
+      if (memcmp(s, "delete", 6) == 0) return true;
+      return false;
     case 7:
-      return (s[0] == 'd' && memcmp(s, "default", 7) == 0) ||
-             (s[0] == 'e' && memcmp(s, "extends", 7) == 0) ||
-             (s[0] == 'f' && memcmp(s, "finally", 7) == 0);
+      if (memcmp(s, "default", 7) == 0) return true;
+      if (memcmp(s, "extends", 7) == 0) return true;
+      if (memcmp(s, "finally", 7) == 0) return true;
+      return false;
     case 8:
-      return (s[0] == 'f' && memcmp(s, "function", 8) == 0) ||
-             (s[0] == 'c' && memcmp(s, "continue", 8) == 0) ||
-             (s[0] == 'd' && memcmp(s, "debugger", 8) == 0);
+      if (memcmp(s, "function", 8) == 0) return true;
+      if (memcmp(s, "continue", 8) == 0) return true;
+      if (memcmp(s, "debugger", 8) == 0) return true;
+      return false;
     case 10:
-      return s[0] == 'i' && memcmp(s, "instanceof", 10) == 0;
+      return memcmp(s, "instanceof", 10) == 0;
     default:
       return false;
   }
@@ -637,34 +679,75 @@ static bool is_js_reserved(_array const char *s, uint32_t len)
 {
   switch (len) {
     case 2:
-      return memcmp(s, "do", 2) == 0 || memcmp(s, "if", 2) == 0 || memcmp(s, "in", 2) == 0 ||
-             memcmp(s, "of", 2) == 0;
+      if (memcmp(s, "do", 2) == 0) return true;
+      if (memcmp(s, "if", 2) == 0) return true;
+      if (memcmp(s, "in", 2) == 0) return true;
+      if (memcmp(s, "of", 2) == 0) return true;
+      return false;
     case 3:
-      return memcmp(s, "for", 3) == 0 || memcmp(s, "let", 3) == 0 || memcmp(s, "new", 3) == 0 ||
-             memcmp(s, "try", 3) == 0 || memcmp(s, "var", 3) == 0 || memcmp(s, "get", 3) == 0 ||
-             memcmp(s, "set", 3) == 0;
+      if (memcmp(s, "for", 3) == 0) return true;
+      if (memcmp(s, "let", 3) == 0) return true;
+      if (memcmp(s, "new", 3) == 0) return true;
+      if (memcmp(s, "try", 3) == 0) return true;
+      if (memcmp(s, "var", 3) == 0) return true;
+      if (memcmp(s, "get", 3) == 0) return true;
+      if (memcmp(s, "set", 3) == 0) return true;
+      return false;
     case 4:
-      return memcmp(s, "case", 4) == 0 || memcmp(s, "else", 4) == 0 || memcmp(s, "enum", 4) == 0 ||
-             memcmp(s, "eval", 4) == 0 || memcmp(s, "null", 4) == 0 || memcmp(s, "this", 4) == 0 ||
-             memcmp(s, "true", 4) == 0 || memcmp(s, "void", 4) == 0 || memcmp(s, "with", 4) == 0;
+      if (memcmp(s, "case", 4) == 0) return true;
+      if (memcmp(s, "else", 4) == 0) return true;
+      if (memcmp(s, "enum", 4) == 0) return true;
+      if (memcmp(s, "eval", 4) == 0) return true;
+      if (memcmp(s, "null", 4) == 0) return true;
+      if (memcmp(s, "this", 4) == 0) return true;
+      if (memcmp(s, "true", 4) == 0) return true;
+      if (memcmp(s, "void", 4) == 0) return true;
+      if (memcmp(s, "with", 4) == 0) return true;
+      return false;
     case 5:
-      return memcmp(s, "async", 5) == 0 || memcmp(s, "await", 5) == 0 || memcmp(s, "break", 5) == 0 ||
-             memcmp(s, "catch", 5) == 0 || memcmp(s, "class", 5) == 0 || memcmp(s, "const", 5) == 0 ||
-             memcmp(s, "false", 5) == 0 || memcmp(s, "super", 5) == 0 || memcmp(s, "throw", 5) == 0 ||
-             memcmp(s, "while", 5) == 0 || memcmp(s, "yield", 5) == 0;
+      if (memcmp(s, "async", 5) == 0) return true;
+      if (memcmp(s, "await", 5) == 0) return true;
+      if (memcmp(s, "break", 5) == 0) return true;
+      if (memcmp(s, "catch", 5) == 0) return true;
+      if (memcmp(s, "class", 5) == 0) return true;
+      if (memcmp(s, "const", 5) == 0) return true;
+      if (memcmp(s, "false", 5) == 0) return true;
+      if (memcmp(s, "super", 5) == 0) return true;
+      if (memcmp(s, "throw", 5) == 0) return true;
+      if (memcmp(s, "while", 5) == 0) return true;
+      if (memcmp(s, "yield", 5) == 0) return true;
+      return false;
     case 6:
-      return memcmp(s, "delete", 6) == 0 || memcmp(s, "export", 6) == 0 || memcmp(s, "import", 6) == 0 ||
-             memcmp(s, "public", 6) == 0 || memcmp(s, "return", 6) == 0 || memcmp(s, "static", 6) == 0 ||
-             memcmp(s, "switch", 6) == 0 || memcmp(s, "typeof", 6) == 0;
+      if (memcmp(s, "delete", 6) == 0) return true;
+      if (memcmp(s, "export", 6) == 0) return true;
+      if (memcmp(s, "import", 6) == 0) return true;
+      if (memcmp(s, "public", 6) == 0) return true;
+      if (memcmp(s, "return", 6) == 0) return true;
+      if (memcmp(s, "static", 6) == 0) return true;
+      if (memcmp(s, "switch", 6) == 0) return true;
+      if (memcmp(s, "typeof", 6) == 0) return true;
+      return false;
     case 7:
-      return memcmp(s, "default", 7) == 0 || memcmp(s, "extends", 7) == 0 || memcmp(s, "finally", 7) == 0 ||
-             memcmp(s, "package", 7) == 0 || memcmp(s, "private", 7) == 0;
+      if (memcmp(s, "default", 7) == 0) return true;
+      if (memcmp(s, "extends", 7) == 0) return true;
+      if (memcmp(s, "finally", 7) == 0) return true;
+      if (memcmp(s, "package", 7) == 0) return true;
+      if (memcmp(s, "private", 7) == 0) return true;
+      return false;
     case 8:
-      return memcmp(s, "continue", 8) == 0 || memcmp(s, "debugger", 8) == 0 || memcmp(s, "function", 8) == 0;
+      if (memcmp(s, "continue", 8) == 0) return true;
+      if (memcmp(s, "debugger", 8) == 0) return true;
+      if (memcmp(s, "function", 8) == 0) return true;
+      return false;
     case 9:
-      return memcmp(s, "arguments", 9) == 0 || memcmp(s, "interface", 9) == 0 || memcmp(s, "protected", 9) == 0;
+      if (memcmp(s, "arguments", 9) == 0) return true;
+      if (memcmp(s, "interface", 9) == 0) return true;
+      if (memcmp(s, "protected", 9) == 0) return true;
+      return false;
     case 10:
-      return memcmp(s, "implements", 10) == 0 || memcmp(s, "instanceof", 10) == 0;
+      if (memcmp(s, "implements", 10) == 0) return true;
+      if (memcmp(s, "instanceof", 10) == 0) return true;
+      return false;
     default:
       return false;
   }
@@ -744,10 +827,11 @@ static bool is_control_header_kw(_array const uint8_t *src, uint32_t s, uint32_t
   _requires(s <= src._length && len <= src._length - s)
   _ensures((len < 2U || len > 5U) ==> !return)
 {
-  return (len == 2U && memcmp(src + s, "if", 2) == 0) ||
-         (len == 3U && memcmp(src + s, "for", 3) == 0) ||
-         (len == 5U && memcmp(src + s, "while", 5) == 0) ||
-         (len == 4U && memcmp(src + s, "with", 4) == 0);
+  if (len == 2U) return memcmp(src + s, "if", 2) == 0;
+  if (len == 3U) return memcmp(src + s, "for", 3) == 0;
+  if (len == 4U) return memcmp(src + s, "with", 4) == 0;
+  if (len == 5U) return memcmp(src + s, "while", 5) == 0;
+  return false;
 }
 
 static uint32_t scan_regex_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
@@ -2150,7 +2234,7 @@ static inline int min_hex_val(uint8_t c)
   _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
   _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
   _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
-  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+  _ensures((return == -1) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 {
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -2962,7 +3046,7 @@ static uint32_t next_code_idx(_array const min_tok_t *toks, uint32_t n, uint32_t
 static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t *t)
   _requires(t->start <= src._length && t->len <= src._length - t->start && t->len >= 1U)
   _ensures(t->kind != MT_PUNCT ==> !return)
-  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> (return <==> src[t->start] == 61))
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> (return == src[t->start] == 61))
 {
   if (t->kind != MT_PUNCT) return false;
   uint8_t c = src[t->start];
@@ -4633,7 +4717,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
                                        uint16_t prev_kind, bool prev_num_has_dot,
                                        uint16_t next_kind)
-  _ensures(return <==> (
+  _ensures(return == (
     (prev_kind == MT_REGEX && next_kind == MT_IDENT) ||
     (((MIN_LUT[prev_ch] & 2U) != 0U || prev_ch >= 0x80U) && ((MIN_LUT[next_ch] & 2U) != 0U || next_ch >= 0x80U)) ||
     (next_ch == 92 && next_kind == MT_IDENT && ((MIN_LUT[prev_ch] & 2U) != 0U || prev_ch >= 0x80U)) ||

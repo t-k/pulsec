@@ -460,13 +460,13 @@ typedef struct {
 } bnd_tok_t;
 
 static inline bool b_is_id_start(uint8_t c)
-  _ensures(return <==> ((tmt_id_lut[c] & 1U) != 0 || c >= 0x80U))
+  _ensures(return == ((tmt_id_lut[c] & 1U) != 0 || c >= 0x80U))
 {
   return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
 }
 
 static inline bool b_is_id_cont(uint8_t c)
-  _ensures(return <==> ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
+  _ensures(return == ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
 {
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
@@ -1301,7 +1301,7 @@ static uint32_t b_base36_digit(uint8_t c)
   _ensures(return <= 36U)
   _ensures((c >= 48 && c <= 57) ==> return == (uint32_t)(c - 48))
   _ensures((c >= 97 && c <= 122) ==> return == (uint32_t)(c - 97) + 10U)
-  _ensures((return == 36U) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)))
+  _ensures((return == 36U) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)))
 {
   if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
   if (c >= 'a' && c <= 'z') return (uint32_t)(c - 'a') + 10U;
@@ -1361,7 +1361,7 @@ static int bnd_hex_val(uint8_t c)
   _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
   _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
   _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
-  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+  _ensures((return == -1) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 {
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -2371,9 +2371,10 @@ static uint32_t b_decode_ident_escape(_array const uint8_t *js, uint32_t p, uint
   if (braced) q++;
   while (q < len)
     _invariant(_live(q) && _live(cpt) && _live(digits) && p + 2U <= q && q <= len && cpt <= 0x10FFFFU && js._length == len && out._length >= 4U)
+    _decreases(len - q)
   {
     uint8_t c = js[q];
-    uint32_t v;
+    uint32_t v = 0U;
     if (c >= '0' && c <= '9') v = (uint32_t)(c - '0');
     else if (c >= 'a' && c <= 'f') v = (uint32_t)(c - 'a') + 10U;
     else if (c >= 'A' && c <= 'F') v = (uint32_t)(c - 'A') + 10U;
@@ -4696,7 +4697,7 @@ static inline bool cjs_tok_is(const uint8_t *src, const bnd_tok_t *toks, uint32_
 
 static inline bool cjs_tok_kind(_array const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind)
   _requires(toks._length >= n)
-  _ensures(return <==> (i < n && toks[i].kind == kind))
+  _ensures(return == (i < n && toks[i].kind == kind))
 {
   return i < n && toks[i].kind == kind;
 }

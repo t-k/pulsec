@@ -489,7 +489,7 @@ static inline bool buf_cstr(tmt_min_buf_t *b, const char *s) {
 }
 
 static inline bool bnd_ident_byte(uint8_t c)
-  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+  _ensures(return == ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
 {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80;
 }
@@ -585,7 +585,7 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
 
 static bool json_skip_ws(_array const char *s, size_t len, size_t *pos)
   _requires(s._length == len && *pos <= len)
-  _ensures(*pos <= len && (return <==> (*pos < len)))
+  _ensures(*pos <= len && (return == (*pos < len)))
 {
   size_t p = *pos;
   while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
@@ -602,7 +602,7 @@ static int json_hex_val(char c)
   _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
   _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
   _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
-  _ensures((return == -1) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+  _ensures((return == -1) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -8665,7 +8665,7 @@ static uint32_t bnd_kn_skip_ws(_array const uint8_t *js, uint32_t p, uint32_t en
 }
 
 static inline bool bnd_kn_id_byte(uint8_t c)
-  _ensures(return <==> ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
+  _ensures(return == ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 0x80U))
 {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80U;
 }
