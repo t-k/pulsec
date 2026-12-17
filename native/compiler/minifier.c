@@ -102,11 +102,21 @@ static const uint8_t MIN_LUT[256] = {
   ['s'] = 3, ['t'] = 3, ['u'] = 3, ['v'] = 3, ['w'] = 3, ['x'] = 3, ['y'] = 3, ['z'] = 3,
 };
 
-static inline bool is_ascii_ident_start(uint8_t c) { return (MIN_LUT[c] & 1U) != 0; }
-static inline bool is_ascii_ident_cont(uint8_t c)  { return (MIN_LUT[c] & 2U) != 0; }
-static inline bool is_ident_cont_byte(uint8_t c)   { return (MIN_LUT[c] & 2U) != 0 || c >= 0x80U; }
-static inline bool is_digit(uint8_t c)             { return (MIN_LUT[c] & 8U) != 0; }
-static inline bool is_ws_non_nl(uint8_t c)         { return (MIN_LUT[c] & 4U) != 0; }
+static inline bool is_ascii_ident_start(uint8_t c)
+  _ensures(return == ((MIN_LUT[c] & 1U) != 0U))
+{ return (MIN_LUT[c] & 1U) != 0; }
+static inline bool is_ascii_ident_cont(uint8_t c)
+  _ensures(return == ((MIN_LUT[c] & 2U) != 0U))
+{ return (MIN_LUT[c] & 2U) != 0; }
+static inline bool is_ident_cont_byte(uint8_t c)
+  _ensures(return == ((MIN_LUT[c] & 2U) != 0U || c >= 0x80U))
+{ return (MIN_LUT[c] & 2U) != 0 || c >= 0x80U; }
+static inline bool is_digit(uint8_t c)
+  _ensures(return == ((MIN_LUT[c] & 8U) != 0U))
+{ return (MIN_LUT[c] & 8U) != 0; }
+static inline bool is_ws_non_nl(uint8_t c)
+  _ensures(return == ((MIN_LUT[c] & 4U) != 0U))
+{ return (MIN_LUT[c] & 4U) != 0; }
 static inline bool is_nl(uint8_t c)
   _ensures(return <==> (c == 10 || c == 13))
 { return c == '\n' || c == '\r'; }
@@ -442,7 +452,10 @@ typedef struct {
 /* `sym_id` of a free name that must be emitted as written (see the `undefined` rewrite). */
 #define MIN_SYM_KEEP_FREE (-2)
 
-static inline bool tok_eq(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
+static inline bool tok_eq(_array const uint8_t *src, const min_tok_t *t, _array const char *s, uint32_t slen)
+  _requires(slen > 0U && s._length >= slen && t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return ==> (t->len == slen && t->first_ch == (uint8_t)s[0]))
+{
   return t->len == slen && t->first_ch == (uint8_t)s[0] &&
          (slen <= 1U || memcmp(src + t->start + 1U, s + 1U, slen - 1U) == 0);
 }
@@ -484,7 +497,10 @@ static inline bool tmpl_opens_subst(_array const uint8_t *src, const min_tok_t *
          src[t->start + t->len - 1U] == '{';
 }
 
-static bool is_regex_preceding_keyword(const uint8_t *src, uint32_t s, uint32_t len) {
+static bool is_regex_preceding_keyword(_array const uint8_t *src, uint32_t s, uint32_t len)
+  _requires(s <= src._length && len <= src._length - s)
+  _ensures((len < 2U || len == 9U || len > 10U) ==> !return)
+{
   switch (len) {
     case 2: return memcmp(src + s, "in", 2) == 0 || memcmp(src + s, "do", 2) == 0;
     case 3: return memcmp(src + s, "new", 3) == 0;
@@ -501,7 +517,10 @@ static bool is_regex_preceding_keyword(const uint8_t *src, uint32_t s, uint32_t 
 
 /* Words after which a line break of the source is kept. `await` is here because it is a plain identifier
  * outside async functions and modules (`await\n function f() {}` is two statements). */
-static bool is_restricted_keyword(const uint8_t *src, uint32_t s, uint32_t len) {
+static bool is_restricted_keyword(_array const uint8_t *src, uint32_t s, uint32_t len)
+  _requires(s <= src._length && len <= src._length - s)
+  _ensures((len != 5U && len != 6U && len != 8U) ==> !return)
+{
   switch (len) {
     case 5: return memcmp(src + s, "throw", 5) == 0 || memcmp(src + s, "break", 5) == 0 ||
                    memcmp(src + s, "yield", 5) == 0 || memcmp(src + s, "async", 5) == 0 ||
@@ -515,7 +534,10 @@ static bool is_restricted_keyword(const uint8_t *src, uint32_t s, uint32_t len) 
 /* Hard ECMAScript keywords that can NEVER be local variable bindings (even in sloppy mode).
  * Excludes contextual keywords (`let`, `of`, `get`, `set`, `async`, `await`, `yield`, `static`,
  * `public`, `private`, `protected`, `package`, `interface`, `implements`, `eval`, `arguments`). */
-static inline bool is_js_never_binding(const uint8_t *s, uint32_t len) {
+static inline bool is_js_never_binding(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures((len < 2U || len == 9U || len > 10U) ==> !return)
+{
   switch (len) {
     case 2:
       return (s[0] == 'i' && (s[1] == 'f' || s[1] == 'n')) ||
@@ -561,7 +583,10 @@ static inline bool is_js_never_binding(const uint8_t *s, uint32_t len) {
   }
 }
 
-static bool is_js_reserved(const char *s, uint32_t len) {
+static bool is_js_reserved(_array const char *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures((len < 2U || len > 10U) ==> !return)
+{
   switch (len) {
     case 2:
       return memcmp(s, "do", 2) == 0 || memcmp(s, "if", 2) == 0 || memcmp(s, "in", 2) == 0 ||
@@ -613,16 +638,26 @@ static bool is_always_reserved_word(const uint8_t *src, uint32_t s, uint32_t len
   return false;
 }
 
-static bool is_control_header_kw(const uint8_t *src, uint32_t s, uint32_t len) {
-  return (len == 2 && memcmp(src + s, "if", 2) == 0) ||
-         (len == 3 && memcmp(src + s, "for", 3) == 0) ||
-         (len == 5 && memcmp(src + s, "while", 5) == 0) ||
-         (len == 4 && memcmp(src + s, "with", 4) == 0);
+static bool is_control_header_kw(_array const uint8_t *src, uint32_t s, uint32_t len)
+  _requires(s <= src._length && len <= src._length - s)
+  _ensures((len < 2U || len > 5U) ==> !return)
+{
+  return (len == 2U && memcmp(src + s, "if", 2) == 0) ||
+         (len == 3U && memcmp(src + s, "for", 3) == 0) ||
+         (len == 5U && memcmp(src + s, "while", 5) == 0) ||
+         (len == 4U && memcmp(src + s, "with", 4) == 0);
 }
 
-static uint32_t scan_regex_end(const uint8_t *src, uint32_t len, uint32_t pos) {
+static uint32_t scan_regex_end(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return >= pos && return <= len)
+{
   bool in_class = false;
-  while (pos < len) {
+  while (pos < len)
+    _invariant(_live(pos) && _live(in_class))
+    _invariant(pos >= _old(pos) && pos <= len)
+    _decreases(len - pos)
+  {
     uint8_t c = src[pos];
     if (c == '\\') {
       if (pos + 2U < len && src[pos + 1U] == '\r' && src[pos + 2U] == '\n') {
@@ -644,7 +679,13 @@ static uint32_t scan_regex_end(const uint8_t *src, uint32_t len, uint32_t pos) {
     }
     if (c == '/' && !in_class) {
       pos++;
-      while (pos < len && is_ascii_ident_cont(src[pos])) pos++;
+      while (pos < len && is_ascii_ident_cont(src[pos]))
+        _invariant(_live(pos))
+        _invariant(pos > _old(pos) && pos <= len)
+        _decreases(len - pos)
+      {
+        pos++;
+      }
       return pos;
     }
     if (c == '\n' || c == '\r') return pos;
@@ -684,7 +725,10 @@ static uint32_t scan_number_end(const uint8_t *src, uint32_t len, uint32_t pos, 
   return pos;
 }
 
-static uint32_t scan_punct_len(const uint8_t *src, uint32_t len, uint32_t pos) {
+static uint32_t scan_punct_len(_array const uint8_t *src, uint32_t len, uint32_t pos)
+  _requires(src._length >= len && pos < len && len <= 0x7fffffffU)
+  _ensures(return >= 1U && return <= 4U && pos + return <= len)
+{
   uint8_t c = src[pos];
   uint8_t n1 = (pos + 1U < len) ? src[pos + 1U] : 0;
   uint8_t n2 = (pos + 2U < len) ? src[pos + 2U] : 0;
@@ -977,7 +1021,10 @@ static bool token_starts_class_expr(const uint8_t *src, const min_tok_vec_t *out
 #define MIN_BRACE_CLASS_EXPR 2U
 #define MIN_BRACE_CLASS_DECL 3U
 
-static inline bool tok_is_plain_word(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
+static inline bool tok_is_plain_word(_array const uint8_t *src, const min_tok_t *t, _array const char *s, uint32_t slen)
+  _requires(slen > 0U && s._length >= slen && t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return ==> (t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) == 0U && t->len == slen))
+{
   return t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) == 0U && tok_eq(src, t, s, slen);
 }
 
@@ -1060,7 +1107,10 @@ static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, b
 }
 
 /* `await` or `yield` where the tokenizer found it to be an operator (elsewhere it is a plain name). */
-static inline bool is_operator_await_yield(const uint8_t *src, const min_tok_t *t) {
+static inline bool is_operator_await_yield(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return ==> (t->kind == MT_IDENT && (t->flags & MTF_KEYWORD) != 0U && t->len == 5U))
+{
   return t->kind == MT_IDENT && (t->flags & MTF_KEYWORD) != 0U &&
          (tok_eq(src, t, "await", 5U) || tok_eq(src, t, "yield", 5U));
 }
@@ -2261,18 +2311,24 @@ static int32_t scope_lookup_bytes(const min_scope_ctx_t *sc, const uint8_t *src,
   return -1;
 }
 
-static uint32_t encode_mangled_name(uint32_t ordinal, char out[16]) {
+static uint32_t encode_mangled_name(uint32_t ordinal, _array char *out)
+  _requires(out._length >= 16U)
+  _ensures(return >= 1U && return <= 15U && out[return] == 0)
+{
   static const char FIRST[] = "etnrisoadclumfpgbhvywkxqjzETNRISOADCLUMFPGBHVYWKXQJZ_$";
   static const char REST[]  = "etnrisoadclumfpgbhvywkxqjz0123456789ETNRISOADCLUMFPGBHVYWKXQJZ_$";
   const uint32_t nfirst = 54U;
-  const uint32_t nrest = 64U;
   uint32_t len = 0;
   out[len++] = FIRST[ordinal % nfirst];
   ordinal /= nfirst;
-  while (ordinal > 0 && len < 15U) {
+  while (ordinal > 0U && len < 15U)
+    _invariant(_live(ordinal) && _live(len))
+    _invariant(len >= 1U && len <= 15U)
+    _decreases(15U - len)
+  {
     ordinal--;
-    out[len++] = REST[ordinal % nrest];
-    ordinal /= nrest;
+    out[len++] = REST[ordinal % 64U];
+    ordinal /= 64U;
   }
   out[len] = '\0';
   return len;
@@ -2289,15 +2345,22 @@ static bool range_has_hoisted_decl(const uint8_t *src, const min_tok_t *toks, ui
   return false;
 }
 
-static uint32_t find_matching_delim(const uint8_t *src, const min_tok_t *toks, uint32_t count,
-                                    uint32_t open_idx, uint8_t open_ch, uint8_t close_ch) {
+static uint32_t find_matching_delim(const uint8_t *src, _array const min_tok_t *toks, uint32_t count,
+                                    uint32_t open_idx, uint8_t open_ch, uint8_t close_ch)
+  _requires(toks._length >= count && open_idx <= count && count <= 0x7fffffffU)
+  _ensures(return >= open_idx && return <= count)
+{
   uint32_t depth = 0;
-  for (uint32_t i = open_idx; i < count; i++) {
+  for (uint32_t i = open_idx; i < count; i++)
+    _invariant(_live(i) && _live(depth))
+    _invariant(i >= open_idx && i <= count && depth <= i - open_idx)
+    _decreases(count - i)
+  {
     if (is_punct_ch(src, &toks[i], open_ch)) depth++;
     else if (is_punct_ch(src, &toks[i], close_ch)) {
-      if (depth == 0) return count;
+      if (depth == 0U) return count;
       depth--;
-      if (depth == 0) return i;
+      if (depth == 0U) return i;
     }
   }
   return count;
@@ -2336,7 +2399,10 @@ static uint32_t prev_code_idx(_array const min_tok_t *toks, uint32_t i)
 
 /* `class`, `function` or `extends` used as a keyword (not as a property or member name): the head of a
  * class or function whose body has not started yet. */
-static bool is_header_keyword(const uint8_t *src, const min_tok_t *t) {
+static bool is_header_keyword(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(return ==> (t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) == 0U))
+{
   if (t->kind != MT_IDENT || (t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) return false;
   return tok_eq(src, t, "class", 5U) || tok_eq(src, t, "function", 8U) || tok_eq(src, t, "extends", 7U);
 }
@@ -2442,17 +2508,31 @@ static bool concise_arrow_is_async(const uint8_t *src, const min_tok_t *toks, ui
 }
 
 /* The opening token that matches toks[close], or UINT32_MAX. */
-static uint32_t find_open_delimiter_back(const uint8_t *src, const min_tok_t *toks, uint32_t close, uint8_t left, uint8_t right) {
+static uint32_t find_open_delimiter_back(const uint8_t *src, _array const min_tok_t *toks, uint32_t close, uint8_t left, uint8_t right)
+  _requires(close < toks._length && close < 0x7fffffffU)
+  _ensures(return == UINT32_MAX || return <= close)
+{
   uint32_t depth = 0U;
-  for (uint32_t p = close + 1U; p-- > 0U;) {
+  for (uint32_t p = close + 1U; p > 0U;)
+    _invariant(_live(p) && _live(depth))
+    _invariant(p <= close + 1U && depth <= (close + 1U) - p)
+    _decreases(p)
+  {
+    p--;
     if (is_punct_ch(src, &toks[p], right)) depth++;
-    else if (is_punct_ch(src, &toks[p], left) && --depth == 0U) return p;
+    else if (is_punct_ch(src, &toks[p], left) && depth > 0U) {
+      depth--;
+      if (depth == 0U) return p;
+    }
   }
   return UINT32_MAX;
 }
 
 /* True when `toks[a]` is an `async` modifier (not a property name). */
-static bool is_async_kw(const uint8_t *src, const min_tok_t *toks, uint32_t a) {
+static bool is_async_kw(_array const uint8_t *src, _array const min_tok_t *toks, uint32_t a)
+  _requires(a == UINT32_MAX || (a < toks._length && toks[a].start <= src._length && toks[a].len <= src._length - toks[a].start))
+  _ensures(a == UINT32_MAX ==> !return)
+{
   return a != UINT32_MAX && toks[a].kind == MT_IDENT && (toks[a].flags & MTF_PROP_ACCESS) == 0U &&
          tok_eq(src, &toks[a], "async", 5U);
 }
@@ -4267,7 +4347,18 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
 static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
                                        uint16_t prev_kind, bool prev_num_has_dot,
-                                       uint16_t next_kind) {
+                                       uint16_t next_kind)
+  _ensures(return <==> (
+    (prev_kind == MT_REGEX && next_kind == MT_IDENT) ||
+    (((MIN_LUT[prev_ch] & 2U) != 0U || prev_ch >= 0x80U) && ((MIN_LUT[next_ch] & 2U) != 0U || next_ch >= 0x80U)) ||
+    (next_ch == 92 && next_kind == MT_IDENT && ((MIN_LUT[prev_ch] & 2U) != 0U || prev_ch >= 0x80U)) ||
+    (prev_ch == 125 && prev_kind == MT_IDENT && (((MIN_LUT[next_ch] & 2U) != 0U || next_ch >= 0x80U) || next_ch == 92)) ||
+    (prev_kind == MT_NUMBER && !prev_num_has_dot && next_ch == 46) ||
+    (prev_ch == 43 && next_ch == 43) ||
+    (prev_ch == 45 && next_ch == 45) ||
+    (prev_ch == 47 && (next_ch == 47 || next_ch == 42)) ||
+    (prev_ch == 60 && next_ch == 33)))
+{
   if (prev_kind == MT_REGEX && next_kind == MT_IDENT) return true;
   if (is_ident_cont_byte(prev_ch) && is_ident_cont_byte(next_ch)) return true;
   /* An escaped identifier start (`\u0061`) glued to a word would extend it: `return \u0061` != `return\u0061` */

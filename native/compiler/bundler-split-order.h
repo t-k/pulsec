@@ -68,23 +68,35 @@ static inline bool bnd_split_scratch_init(bnd_split_scratch_t *sc, uint32_t mod_
   return true;
 }
 
-static inline bool bnd_split_is_static_req(const bnd_req_t *rq) {
+static inline bool bnd_split_is_static_req(const bnd_req_t *rq)
+  _ensures(return == (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT))
+{
   return rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT;
+}
+
+static inline int32_t bnd_split_find_ext_import_stmt(_array const bnd_stmt_t *stmts, uint32_t stmt_count, uint32_t req_start)
+  _requires(stmts._length == stmt_count && stmt_count <= 0x7FFFFFFFU)
+  _ensures(return >= -1 && return < (int32_t)stmt_count)
+  _ensures(return >= 0 ==> (stmts[return].start == req_start && stmts[return].is_live &&
+                            stmts[return].kind == BND_STMT_IMPORT && stmts[return].is_external_import))
+{
+  /* Statements are stored in source order: binary search for the one starting at the request */
+  uint32_t lo = 0, hi = stmt_count;
+  while (lo < hi)
+    _invariant(_live(lo) && _live(hi) && lo <= hi && hi <= stmt_count && stmts._length == stmt_count)
+  {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (stmts[mid].start < req_start) lo = mid + 1U;
+    else hi = mid;
+  }
+  if (lo < stmt_count && stmts[lo].start == req_start && stmts[lo].is_live &&
+      stmts[lo].kind == BND_STMT_IMPORT && stmts[lo].is_external_import) return (int32_t)lo;
+  return -1;
 }
 
 /* Live external `import` statement that the emitter hoists for request `ri` of module `m`, or -1. */
 static inline int32_t bnd_split_ext_import_stmt(const bnd_mod_t *m, uint32_t ri) {
-  const bnd_req_t *rq = &m->reqs[ri];
-  /* Statements are stored in source order: binary search for the one starting at the request */
-  uint32_t lo = 0, hi = m->stmt_count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2U;
-    if (m->stmts[mid].start < rq->start) lo = mid + 1U;
-    else hi = mid;
-  }
-  if (lo < m->stmt_count && m->stmts[lo].start == rq->start && m->stmts[lo].is_live &&
-      m->stmts[lo].kind == BND_STMT_IMPORT && m->stmts[lo].is_external_import) return (int32_t)lo;
-  return -1;
+  return bnd_split_find_ext_import_stmt(m->stmts, m->stmt_count, m->reqs[ri].start);
 }
 
 /* An ESM `import` of a CommonJS module normally runs the wrapper at the start of the importer's body, which is
@@ -116,9 +128,18 @@ static inline bool bnd_cjs_import_needs_stub(const bnd_graph_t *g, const bnd_mod
   return false;
 }
 
+static inline uint32_t bnd_split_imp_next_cap(uint32_t cap)
+  _requires(cap <= 0x40000000U)
+  _ensures(return >= 8U && return > cap)
+{
+  if (cap < 4U) return 8U;
+  return cap * 2U;
+}
+
 static inline bool bnd_split_imp_push(bnd_split_imp_list_t *l, uint8_t kind, uint32_t id, uint32_t idx, uint32_t req) {
   if (l->len >= l->cap) {
-    uint32_t nc = l->cap ? l->cap * 2U : 8U;
+    if (l->cap > 0x40000000U) return false;
+    uint32_t nc = bnd_split_imp_next_cap(l->cap);
     bnd_split_imp_t *na = (bnd_split_imp_t *)realloc(l->items, (size_t)nc * sizeof(bnd_split_imp_t));
     if (!na) return false;
     l->items = na;
@@ -203,6 +224,20 @@ static inline bool bnd_split_collect_imports(const bnd_graph_t *g, const bnd_chu
 
 /* Upper bound for module / request / chunk counts handled by the planner (keeps 32-bit size arithmetic exact) */
 #define BND_SPLIT_MAX_ITEMS 0x0FFFFFFFU
+
+static inline uint32_t bnd_split_evt_cap(uint32_t mod_count, uint32_t total_reqs)
+  _requires(mod_count <= BND_SPLIT_MAX_ITEMS && total_reqs <= BND_SPLIT_MAX_ITEMS)
+  _ensures(return == mod_count * 2U + total_reqs + 8U && return >= 8U)
+{
+  return mod_count * 2U + total_reqs + 8U;
+}
+
+static inline uint32_t bnd_split_chunk_cap(uint32_t cplan_count, uint32_t mod_count)
+  _requires(cplan_count <= BND_SPLIT_MAX_ITEMS && mod_count <= BND_SPLIT_MAX_ITEMS)
+  _ensures(return == cplan_count + 2U * mod_count + 4U && return >= 4U)
+{
+  return cplan_count + 2U * mod_count + 4U;
+}
 
 #define BND_EVT_BODY 0ULL
 #define BND_EVT_CJS (1ULL << 62)
@@ -290,7 +325,7 @@ static inline bool bnd_split_model_init(bnd_split_model_t *md, const bnd_graph_t
   }
   free(keys);
   free(vals);
-  md->evt_cap = n * 2U + total + 8U;
+  md->evt_cap = bnd_split_evt_cap(n, total);
   md->lists = (bnd_split_imp_list_t *)calloc((size_t)chunk_cap + 1U, sizeof(bnd_split_imp_list_t));
   md->ext_stamp = (uint32_t *)calloc((size_t)md->ext_count + 1U, sizeof(uint32_t));
   md->cjs_stamp = (uint32_t *)calloc((size_t)n + 1U, sizeof(uint32_t));
@@ -800,7 +835,7 @@ static inline bool bnd_split_plan_order(const bnd_graph_t *g, bnd_chunk_plan_t *
                                         int32_t *mod_to_chunk, int32_t *stub_of_mod) {
   uint32_t n = g->mod_count;
   if (n > BND_SPLIT_MAX_ITEMS || *cplan_count_io > BND_SPLIT_MAX_ITEMS) return false;
-  uint32_t chunk_cap = *cplan_count_io + 2U * n + 4U;
+  uint32_t chunk_cap = bnd_split_chunk_cap(*cplan_count_io, n);
   bnd_chunk_plan_t *grown = (bnd_chunk_plan_t *)realloc(*cplans_io, (size_t)chunk_cap * sizeof(bnd_chunk_plan_t));
   if (!grown) return false;
   memset(&grown[*cplan_count_io], 0, (size_t)(chunk_cap - *cplan_count_io) * sizeof(bnd_chunk_plan_t));

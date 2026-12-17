@@ -276,34 +276,58 @@ static inline bool dv_is_kw(const dv_t *p, uint8_t kw)
   return p->tok.kind == DV_TOK_ID && p->tok.kw == kw;
 }
 
-static bool dv_scan_template_tail(dv_t *p, uint32_t start) {
-  uint32_t i = p->pos;
-  const uint32_t end = p->end;
-  const uint8_t *src = p->src;
-  while (i < end) {
+static inline bool dv_scan_template_tail_range(
+  _array const uint8_t *src, uint32_t end, uint32_t pos,
+  _out uint32_t *next_pos_out, _out uint8_t *kind_out)
+  _requires(src._length == end && pos <= end)
+  _ensures(return ==> (*next_pos_out > pos && *next_pos_out <= end &&
+                       (*kind_out == DV_TOK_TPL_FULL || *kind_out == DV_TOK_TPL_HEAD)))
+{
+  uint32_t i = pos;
+  while (i < end)
+    _invariant(_live(i) && i >= pos && i <= end && src._length == end)
+  {
     const uint8_t c = src[i];
     if (c == '\\') {
-      if (i + 1U >= end) return false;
+      if (i + 1U >= end) {
+        *next_pos_out = pos;
+        *kind_out = DV_TOK_EOF;
+        return false;
+      }
       const uint8_t esc = src[i + 1U];
-      if (esc == 'x' || esc == 'u' || (esc >= '0' && esc <= '9')) return false;
+      if (esc == 'x' || esc == 'u' || (esc >= '0' && esc <= '9')) {
+        *next_pos_out = pos;
+        *kind_out = DV_TOK_EOF;
+        return false;
+      }
       i += 2U;
       continue;
     }
     if (c == '`') {
-      p->pos = i + 1U;
-      p->tok = (dv_tok_t){ DV_TOK_TPL_FULL, '`', DV_KW_NONE, false, start, p->pos };
-      p->allow_regex = false;
+      *next_pos_out = i + 1U;
+      *kind_out = DV_TOK_TPL_FULL;
       return true;
     }
     if (c == '$' && i + 1U < end && src[i + 1U] == '{') {
-      p->pos = i + 2U;
-      p->tok = (dv_tok_t){ DV_TOK_TPL_HEAD, '`', DV_KW_NONE, false, start, p->pos };
-      p->allow_regex = true;
+      *next_pos_out = i + 2U;
+      *kind_out = DV_TOK_TPL_HEAD;
       return true;
     }
     i++;
   }
+  *next_pos_out = pos;
+  *kind_out = DV_TOK_EOF;
   return false;
+}
+
+static bool dv_scan_template_tail(dv_t *p, uint32_t start) {
+  uint32_t next_pos = 0U;
+  uint8_t kind = DV_TOK_EOF;
+  if (!dv_scan_template_tail_range(p->src, p->end, p->pos, &next_pos, &kind)) return false;
+  p->pos = next_pos;
+  p->tok = (dv_tok_t){ kind, '`', DV_KW_NONE, false, start, p->pos };
+  p->allow_regex = (kind == DV_TOK_TPL_HEAD);
+  return true;
 }
 
 static bool dv_next_slow(dv_t *p, uint32_t i, bool nl) {
@@ -777,14 +801,26 @@ static inline bool dv_is_binding_id(const dv_t *p)
   return true;
 }
 
+static inline bool dv_is_eval_or_arguments(_array const uint8_t *src, uint32_t end, uint32_t start, uint32_t tok_end)
+  _requires(src._length == end && start <= tok_end && tok_end <= end)
+  _ensures((tok_end - start != 4U && tok_end - start != 9U) ==> return == false)
+{
+  (void)end;
+  const uint32_t len = tok_end - start;
+  if (len == 4U) {
+    return src[start] == 'e' && src[start + 1U] == 'v' && src[start + 2U] == 'a' && src[start + 3U] == 'l';
+  }
+  if (len == 9U) {
+    return src[start] == 'a' && src[start + 1U] == 'r' && src[start + 2U] == 'g' &&
+           src[start + 3U] == 'u' && src[start + 4U] == 'm' && src[start + 5U] == 'e' &&
+           src[start + 6U] == 'n' && src[start + 7U] == 't' && src[start + 8U] == 's';
+  }
+  return false;
+}
+
 static inline bool dv_is_strict_binding_id(const dv_t *p) {
   if (!dv_is_binding_id(p)) return false;
-  const uint32_t len = p->tok.end - p->tok.start;
-  if ((len == 4U && memcmp(p->src + p->tok.start, "eval", 4) == 0) ||
-      (len == 9U && memcmp(p->src + p->tok.start, "arguments", 9) == 0)) {
-    return false;
-  }
-  return true;
+  return !dv_is_eval_or_arguments(p->src, p->end, p->tok.start, p->tok.end);
 }
 
 static inline bool dv_consume_gt(dv_t *p) {

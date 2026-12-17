@@ -97,7 +97,9 @@ struct Pair { TypeId from, to; const Pair *previous; };
 
 /* Unknown operations are not coinductive assumptions. Only an active
    structural pair can discharge a Maybe when the root unwinds. */
-static Relation incomplete(bool *unknown) {
+static Relation incomplete(_out bool *unknown)
+  _ensures(*unknown == true && return == REL_MAYBE)
+{
   *unknown = true;
   return REL_MAYBE;
 }

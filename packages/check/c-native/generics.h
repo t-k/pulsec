@@ -424,16 +424,19 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   return alias;
 }
 
-static uint8_t mapped_flags(GenericAlias *alias, uint8_t flags) {
-  if (alias->readonly < 0)
-    flags &= ~PULSEC_FLAG_READONLY;
-  if (alias->readonly > 0)
-    flags |= PULSEC_FLAG_READONLY;
-  if (alias->optional < 0)
-    flags &= ~PULSEC_FLAG_OPTIONAL;
-  if (alias->optional > 0)
-    flags |= PULSEC_FLAG_OPTIONAL;
-  return flags;
+static uint8_t mapped_flags(int readonly, int optional, uint8_t flags)
+  _ensures(readonly < 0 ==> (return % 2u) == 0u)
+  _ensures(readonly > 0 ==> (return % 2u) == 1u)
+  _ensures(readonly == 0 ==> (return % 2u) == (flags % 2u))
+  _ensures(optional < 0 ==> ((return / 2u) % 2u) == 0u)
+  _ensures(optional > 0 ==> ((return / 2u) % 2u) == 1u)
+  _ensures(optional == 0 ==> ((return / 2u) % 2u) == ((flags / 2u) % 2u))
+  _ensures((return / 4u) == (flags / 4u))
+{
+  uint8_t ro = readonly < 0 ? 0u : readonly > 0 ? 1u : (uint8_t)(flags % 2u);
+  uint8_t opt = optional < 0 ? 0u : optional > 0 ? 1u : (uint8_t)((flags / 2u) % 2u);
+  uint8_t high = (uint8_t)(flags / 4u);
+  return (uint8_t)(high * 4u + opt * 2u + ro);
 }
 
 static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned depth) {
@@ -459,7 +462,7 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
       Type item = instantiate(c, alias, ir->a[input], depth + 1);
       Type array = container(c, 0, item);
       if (array)
-        ir->flags[array] = mapped_flags(alias, ir->flags[input]);
+        ir->flags[array] = mapped_flags(alias->readonly, alias->optional, ir->flags[input]);
       return array;
     }
     /* Structural interface records need not have a string index signature. */
@@ -487,7 +490,7 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
           if (eq(prev->key, ir->names[renamed]))
             return decline(c);
         Field *field = NEW(c->scratch, Field);
-        *field = (Field){ir->names[renamed], ir->props[i], mapped_flags(alias, ir->prop_flags[i]), fields};
+        *field = (Field){ir->names[renamed], ir->props[i], mapped_flags(alias->readonly, alias->optional, ir->prop_flags[i]), fields};
         fields = field;
       }
       return fields_record(c, fields, alias->name->text);
@@ -502,7 +505,7 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
       ir->props[j] = alias->recurse ? instantiate(c, alias, ir->props[i], depth + 1) : ir->props[i];
       if (!ir->props[j])
         return decline(c);
-      ir->prop_flags[j] = mapped_flags(alias, ir->prop_flags[i]);
+      ir->prop_flags[j] = mapped_flags(alias->readonly, alias->optional, ir->prop_flags[i]);
     }
     return make(c, PULSEC_TK_RECORD, alias->name->text, first, count, 0);
   }

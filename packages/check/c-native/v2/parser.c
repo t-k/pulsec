@@ -258,8 +258,12 @@ static bool follows(Parser *p, const char *t) {
   V2LexerState l = peek(p);
   return matches(&l, t);
 }
-static bool word(V2AstKind k) {
-  return v2_parse_is_word_kind((uint16_t)k);
+static bool word(V2AstKind k)
+  _ensures(return == (k == KIdentifier || k == KPrivateIdentifier ||
+                      (k >= KBreakKeyword && k <= KDeferKeyword)))
+{
+  return k == KIdentifier || k == KPrivateIdentifier ||
+         (k >= KBreakKeyword && k <= KDeferKeyword);
 }
 static void emit(Parser *p, V2AstKind k) {
   Mark m = mark();
