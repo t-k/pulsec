@@ -197,12 +197,12 @@ def proved(all_functions):
             return anywhere
         sys.exit(f"check-proved-c: registered for PAL but not uniquely resolved: {hint_path}: {fn_name}")
 
-    # 1. scripts/verify-pal.sh: verify_kernel_bg or spawn_kernel <idx> "<label>" "<src>" <fn1> ...
+    # 1. scripts/verify-pal.sh: register_kernel <shard> "<label>" "<src>" <fn1> ...
     pal_sh = ROOT / "scripts/verify-pal.sh"
     if pal_sh.is_file():
         text = re.sub(r"(?m)(^|[ \t])#.*$", "", pal_sh.read_text().replace("\\\n", " "))
         for label, src, rest in re.findall(
-            r'(?:verify_kernel_bg|spawn_kernel)\s+\d+\s+"([^"]+)"\s+"([^"]+)"([^\n&;]+)', text
+            r'register_kernel\s+[A-Za-z0-9_-]+\s+"([^"]+)"\s+"([^"]+)"([^\n&;]+)', text
         ):
             hint = src if not src.startswith("$") else label.split("#", 1)[0]
             for fn in rest.split():

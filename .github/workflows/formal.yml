@@ -54,9 +54,13 @@ jobs:
           sh scripts/verify-compiler.sh
 
   c-with-pal:
-    name: C with PAL (Unbounded F* / Pulse C Kernels)
+    name: C with PAL (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lint, runtime-compiler, c-native, c-native-v2]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -98,20 +102,21 @@ jobs:
           export PATH="/usr/lib/llvm-20/bin:$PATH"
           (cd "$pal_dir" && cargo build --release)
           rm -rf "$pal_dir/.git" "$pal_dir/target/release/deps" "$pal_dir/target/release/build" "$pal_dir/target/release/incremental"
-      - name: Cache PAL proof artifacts
+      - name: Cache PAL proof artifacts (${{ matrix.shard }})
         uses: actions/cache@v5.0.3
         with:
           path: build/pal-proof
-          key: pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/source-map.h', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/fast-strip.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'native/runtime/tmt_simd_scan.h', 'packages/lint/native/matcher.c', 'packages/check/c-native/*.c', 'packages/check/c-native/*.h', 'packages/check/c-native/v2/*.c', 'packages/check/c-native/v2/*.h', 'scripts/verify-pal.sh') }}
+          key: pal-proof-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/*.c', 'native/compiler/*.h', 'native/runtime/tmt_simd_scan.h', 'packages/lint/native/matcher.c', 'packages/check/c-native/*.c', 'packages/check/c-native/*.h', 'packages/check/c-native/v2/*.c', 'packages/check/c-native/v2/*.h', 'scripts/verify-pal.sh') }}
           restore-keys: |
-            pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-
-      - name: Verify C kernels with PAL (source-map.h, dts.c, dts-verify.h, fast-strip.c)
+            pal-proof-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-
+      - name: Verify C kernels with PAL (${{ matrix.shard }})
         run: |
           export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:/usr/lib/llvm-20/bin:$PATH"
           export PAL_ROOT="$HOME/.local/share/pal-${PAL_COMMIT}"
           export PAL_EXE="$PAL_ROOT/target/release/pal"
-          sh scripts/verify-pal.sh
+          sh scripts/verify-pal.sh --shard "${{ matrix.shard }}"
       - name: Check proved-C gate (no new unproved handwritten C)
+        if: matrix.shard == 'lint'
         run: python3 scripts/check-proved-c.py --stats
 
   cbmc-z3-tla:
