@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [lint, check-core, runtime-compiler-1, fast-strip, dts, minifier-1, minifier-2, analyzer-lowering, bundler-1, bundler-2, c-native, c-native-v2]
+        shard: [lint, check-core, runtime-compiler-1, fast-strip, dts-1, dts-2, minifier-1, minifier-2, analyzer-lowering, bundler-1, bundler-2, c-native, c-native-v2]
     steps:
       - uses: actions/checkout@v7.0.1
         with:

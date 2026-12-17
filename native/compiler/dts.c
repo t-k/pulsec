@@ -927,7 +927,7 @@ static inline bool skip_block_comment(_array const uint8_t *src, uint32_t size, 
   *has_nl_out = false;
   while (pos + 1U < size)
     _invariant(_live(pos) && _live(has_nl))
-    _invariant(pos >= *pos_io + 2U && pos <= size && size <= src._length)
+    _invariant(pos >= _old(*pos_io) + 2U && *pos_io == _old(*pos_io) && pos <= size && size <= src._length)
     _decreases(size - pos)
   {
 #ifdef TMT_DTS_USE_SIMD

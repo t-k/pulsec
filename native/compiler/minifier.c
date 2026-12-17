@@ -2638,8 +2638,11 @@ static uint32_t find_matching_delim(const uint8_t *src, _array const min_tok_t *
     _invariant(i >= open_idx && i <= count && depth <= i - open_idx)
     _decreases(count - i)
   {
-    if (is_punct_ch(src, &toks[i], open_ch)) depth++;
-    else if (is_punct_ch(src, &toks[i], close_ch)) {
+    if (is_punct_ch(src, &toks[i], open_ch))
+      _ensures(depth <= i - open_idx + 1U)
+    {
+      depth++;
+    } else if (is_punct_ch(src, &toks[i], close_ch)) {
       if (depth == 0U) return count;
       depth--;
       if (depth == 0U) return i;
@@ -3052,7 +3055,7 @@ static uint32_t next_code_idx(_array const min_tok_t *toks, uint32_t n, uint32_t
 static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t *t)
   _requires(t->start <= src._length && t->len <= src._length - t->start && t->len >= 1U)
   _ensures(t->kind != MT_PUNCT ==> !return)
-  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> (return == src[t->start] == 61))
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> (return == (src[t->start] == 61)))
 {
   if (t->kind != MT_PUNCT) return false;
   uint8_t c = src[t->start];

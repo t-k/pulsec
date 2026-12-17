@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
       shift
       target_shard=${1:-}
       if [ -z "$target_shard" ]; then
-        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|fast-strip|dts|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
         exit 1
       fi
       ;;
@@ -243,17 +243,19 @@ register_kernel runtime-compiler-1 "bundler-internal.h" "$scratch/bundler_pal.c"
 register_kernel runtime-compiler-1 "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator tmt_map_word tmt_map_blank tmt_map_build_ascii_lines tmt_map_seek_ascii tmt_map_next_capacity tmt_map_vlq_zigzag tmt_map_vlq_encode_digits tmt_map_mark_next_cap tmt_map_mark_slot tmt_map_select_mark_slot
 register_kernel runtime-compiler-1 "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws dv_init dv_save dv_restore dv_is_id_start dv_is_id_cont dv_classify_kw dv_is_punc dv_is_kw dv_is_binding_id dv_starts_gt dv_is_binary_op dv_scan_template_tail_range dv_is_eval_or_arguments
 
-# Shard 4: fast-strip (fast-strip + dts #1-#2)
+# Shard 4: fast-strip (fast-strip #1-#3)
 register_kernel fast-strip "fast-strip.c#1" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex classify_kw is_id_start is_id_cont fs_valid_utf8
 register_kernel fast-strip "fast-strip.c#2" "native/compiler/fast-strip.c" tok_is_kw tok_is_punc save_mark restore_mark is_ts_reserved_type_name tok_starts_gt
 register_kernel fast-strip "fast-strip.c#3" "native/compiler/fast-strip.c" fs_radix_step parse_int_literal enum_outer_namespace
-register_kernel fast-strip "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
-register_kernel fast-strip "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
 
-# Shard 5: dts (dts #3-#5)
-register_kernel dts "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
-register_kernel dts "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
-register_kernel dts "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
+# Shard 5: dts-1 (dts #1-#2)
+register_kernel dts-1 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
+register_kernel dts-1 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
+
+# Shard 6: dts-2 (dts #3-#5)
+register_kernel dts-2 "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
+register_kernel dts-2 "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
+register_kernel dts-2 "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
 
 # Shard 6: minifier-1 (minifier #1-#4)
 register_kernel minifier-1 "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
@@ -331,7 +333,7 @@ for pid in $PIDS; do
 done
 
 if [ "$COUNT" -eq 0 ]; then
-  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|fast-strip|dts|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
   exit 1
 fi
 
