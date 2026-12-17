@@ -1,3 +1,15 @@
+#ifdef C2PULSE
+#include "pal.h"
+#include "utf8.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct TmtGrammar_span_s {
+  uint32_t first;
+  uint32_t last;
+} TmtGrammar_span;
+#else
 #include <node_api.h>
 #ifdef TMT_V8_VALIDATOR
 #include <node_version.h>
@@ -25,17 +37,36 @@
 #include "fast-strip.h"
 #include "lowering.h"
 #include "source-map.h"
+#include "utf8.h"
+
+#ifndef _requires
+#define _array
+#define _requires(...)
+#define _ensures(...)
+#define _invariant(...)
+#define _decreases(...)
+#define _old(x) (x)
+#define _forall(...) 1
+#define _live(x) 1
+#endif
 
 #define NAPI(call) do { if ((call) != napi_ok) goto error; } while (0)
+#endif
 enum { source_limit = 1048576, binding_capacity = 6975 };
 
-static bool ordered(TmtGrammar_span span, uint32_t size, uint32_t *previous) {
+static bool ordered(TmtGrammar_span span, uint32_t size, uint32_t *previous)
+  _ensures(return ==> (span.first <= span.last && span.last <= size))
+  _ensures(return ==> (span.first == span.last ? *previous == _old(*previous) : (span.first >= _old(*previous) && *previous == span.last)))
+  _ensures(!return ==> *previous == _old(*previous))
+  _ensures(_old(*previous) <= *previous)
+{
   if (span.first == span.last) return span.last <= size;
   if (span.first < *previous || span.first > span.last || span.last > size) return false;
   *previous = span.last;
   return true;
 }
 
+#ifndef C2PULSE
 static bool blank_edits(uint8_t *output, uint32_t size, TmtPulseCompiler_edit_plan plan) {
   return TmtPulseCompiler_blank_range(output, size, plan.binding.first, plan.binding.last) &&
     TmtPulseCompiler_blank_range(output, size, plan.parameter.first, plan.parameter.last) &&
@@ -77,7 +108,9 @@ static bool blank_declarations(TmtPulseMemory_tape input, uint8_t *output, TmtPu
   return false;
 }
 
+#endif /* !C2PULSE */
 #ifndef TMT_DIRECT
+#ifndef C2PULSE
 /* The restricted export plan. Returns false when the plan declines, and sets failed on allocation failure. */
 static bool direct_plan(uint8_t *source, size_t size, uint8_t **output, bool *failed) {
   *output = NULL;
@@ -109,12 +142,24 @@ static bool direct_plan(uint8_t *source, size_t size, uint8_t **output, bool *fa
   return false;
 }
 
-static bool contains_comment_marker(const uint8_t *source, uint32_t size) {
-  for (uint32_t index = 0; index + 1 < size; index++) {
-    if (source[index] == '/' && (source[index + 1] == '/' || source[index + 1] == '*')) return true;
+#endif /* !C2PULSE */
+static bool contains_comment_marker(_array const uint8_t *source, uint32_t size)
+  _requires(size <= source._length)
+  _ensures(!return ==> _forall(uint32_t k, (size > 1U && k < size - 1U) ==> !(source[k] == 47 && (source[k + 1U] == 47 || source[k + 1U] == 42))))
+{
+  const uint32_t limit = size > 1U ? size - 1U : 0U;
+  uint32_t index = 0U;
+  while (index < limit)
+    _invariant(_live(index) && index <= limit && size <= source._length && (size > 1U ? limit == size - 1U : limit == 0U))
+    _invariant(_forall(uint32_t k, k < index ==> !(source[k] == 47 && (source[k + 1U] == 47 || source[k + 1U] == 42))))
+    _decreases(limit - index)
+  {
+    if (source[index] == '/' && (source[index + 1U] == '/' || source[index + 1U] == '*')) return true;
+    index++;
   }
   return false;
 }
+#ifndef C2PULSE
 
 static uint8_t *copy_type_only_trivia(TmtPulseMemory_tape input, bool esm, size_t *length) {
   enum { capacity = 512 };
@@ -225,17 +270,24 @@ error:
   return NULL;
 }
 
-#endif
+#endif /* !C2PULSE */
+#endif /* !TMT_DIRECT */
 
+#ifndef C2PULSE
 static bool unshared_buffer(napi_env env, napi_value value) {
   napi_value backing;
   bool ordinary;
   return napi_get_typedarray_info(env, value, NULL, NULL, NULL, &backing, NULL) == napi_ok &&
     napi_is_arraybuffer(env, backing, &ordinary) == napi_ok && ordinary;
 }
+#endif
 
-#ifdef TMT_DIRECT
-static bool ascii_buffer(const uint8_t *source, size_t size) {
+#if defined(TMT_DIRECT) || defined(C2PULSE)
+static bool ascii_buffer(_array const uint8_t *source, size_t size)
+  _requires(size <= source._length)
+  _ensures(return ==> _forall(size_t k, k < size ==> source[k] < 128))
+{
+#ifndef TMT_SCALAR_SCANS
   while (size >= 8) {
     uint64_t word;
     memcpy(&word, source, sizeof(word));
@@ -248,7 +300,22 @@ static bool ascii_buffer(const uint8_t *source, size_t size) {
     size--;
   }
   return true;
+#else
+  size_t i = 0;
+  while (i < size)
+    _invariant(_live(i) && i <= size && size <= source._length)
+    _invariant(_forall(size_t k, k < i ==> source[k] < 128))
+    _decreases(size - i)
+  {
+    if (source[i] >= 128) return false;
+    i++;
+  }
+  return true;
+#endif
 }
+#endif
+
+#if defined(TMT_DIRECT) && !defined(C2PULSE)
 
 static napi_value compile_direct(napi_env env, napi_callback_info info, bool ascii_export) {
   napi_value arg, result;
@@ -313,59 +380,106 @@ static napi_value compile_ascii_export(napi_env env, napi_callback_info info) {
 #endif
 
 /* Length of the leading ASCII run, tested 32 bytes at a time. */
-static size_t ascii_prefix(const uint8_t *text, size_t size) {
+static size_t ascii_prefix(_array const uint8_t *text, size_t size)
+  _requires(size <= text._length)
+  _ensures(return <= size)
+  _ensures(_forall(size_t k, k < return ==> text[k] < 128))
+  _ensures(return < size ==> text[return] >= 128)
+{
   size_t at = 0;
+#ifndef TMT_SCALAR_SCANS
   for (; size - at >= 32; at += 32) {
     uint64_t words[4];
     memcpy(words, text + at, sizeof(words));
     if ((words[0] | words[1] | words[2] | words[3]) & UINT64_C(0x8080808080808080)) break;
   }
-  while (at < size && text[at] < 0x80) at++;
+#endif
+  while (at < size && text[at] < 0x80)
+    _invariant(_live(at) && at <= size && size <= text._length)
+    _invariant(_forall(size_t k, k < at ==> text[k] < 128))
+    _decreases(size - at)
+  {
+    at++;
+  }
   return at;
 }
 
-static bool ascii_text(const char *text, size_t size) {
-  return ascii_prefix((const uint8_t *)text, size) == size;
+static bool ascii_text(_array const uint8_t *text, size_t size)
+  _requires(size <= text._length)
+  _ensures(return ==> _forall(size_t k, k < size ==> text[k] < 128))
+{
+  return ascii_prefix(text, size) == size;
+}
+
+static inline uint32_t utf8_decode4(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)
+  _ensures(return <= 2097151U)
+{
+  return ((uint32_t)(b0 % 8U) * 262144U) +
+         ((uint32_t)(b1 % 64U) * 4096U) +
+         ((uint32_t)(b2 % 64U) * 64U) +
+         (uint32_t)(b3 % 64U);
 }
 
 /*
- * Widens well-formed UTF-8 whose ASCII runs dominate. Returns the number of code units, or
- * SIZE_MAX for a sequence this decoder does not accept.
+ * Widens well-formed UTF-8 whose ASCII runs dominate. Returns true and stores the number of
+ * UTF-16 code units in `*out_units`, or returns false for a sequence this decoder does not accept.
  */
-static size_t widen_utf8(const uint8_t *text, size_t size, uint16_t *wide) {
+static bool widen_utf8(_array const uint8_t *text, size_t size, _array uint16_t *wide, size_t *out_units)
+  _requires(text._length == size && size <= wide._length)
+  _ensures(wide._length == _old(wide._length))
+  _ensures(return ==> *out_units <= size)
+{
   size_t at = 0, units = 0;
-  while (at < size) {
+  while (at < size)
+    _invariant(_live(at) && _live(units) && units <= at && at <= size && text._length == size && size <= wide._length && wide._length == _old(wide._length))
+    _decreases(size - at)
+  {
+#ifndef TMT_SCALAR_SCANS
     const size_t run = ascii_prefix(text + at, size - at);
     for (size_t index = 0; index < run; index++) wide[units + index] = text[at + index];
     at += run;
     units += run;
     if (at == size) break;
-    const uint8_t lead = text[at];
-    const size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
-    if (!width || size - at < width) return SIZE_MAX;
-    uint32_t scalar = lead & (0xffU >> (width + 1));
-    for (size_t tail = 1; tail < width; tail++) {
-      if ((text[at + tail] & 0xc0) != 0x80) return SIZE_MAX;
-      scalar = (scalar << 6) | (text[at + tail] & 0x3fU);
+#endif
+    const size_t step = tmt_utf8_step(text, size, at);
+    if (step == 0) return false;
+    if (step == 1)
+      _ensures(units <= at + step && wide._length == _old(wide._length) && text._length == size)
+    {
+      wide[units] = (uint16_t)text[at];
+      units++;
+    } else if (step == 2) {
+      wide[units] = (uint16_t)(((uint32_t)(text[at] % 32U) * 64U) + (uint32_t)(text[at + 1] % 64U));
+      units++;
+    } else if (step == 3) {
+      wide[units] = (uint16_t)(((uint32_t)(text[at] % 16U) * 4096U) +
+                               ((uint32_t)(text[at + 1] % 64U) * 64U) +
+                               (uint32_t)(text[at + 2] % 64U));
+      units++;
+    } else if (step == 4) {
+      const uint32_t scalar = utf8_decode4(text[at], text[at + 1], text[at + 2], text[at + 3]);
+      const uint32_t adj = scalar - 65536U;
+      wide[units] = (uint16_t)(55296U + (adj / 1024U));
+      units++;
+      wide[units] = (uint16_t)(56320U + (adj % 1024U));
+      units++;
+    } else {
+      return false;
     }
-    const uint32_t least = width == 2 ? 0x80 : width == 3 ? 0x800 : 0x10000;
-    if (scalar < least || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) return SIZE_MAX;
-    if (scalar < 0x10000) wide[units++] = (uint16_t)scalar;
-    else {
-      wide[units++] = (uint16_t)(0xd800 + ((scalar - 0x10000) >> 10));
-      wide[units++] = (uint16_t)(0xdc00 + ((scalar - 0x10000) & 0x3ff));
-    }
-    at += width;
+    at += step;
   }
-  return units;
+  *out_units = units;
+  return true;
 }
 
+#ifndef C2PULSE
 /* ASCII output needs no UTF-8 decoding, and other output is widened here in one pass. */
 static napi_status create_source_string(napi_env env, const char *text, size_t size, napi_value *result) {
-  if (ascii_text(text, size)) return napi_create_string_latin1(env, text, size, result);
+  if (ascii_text((const uint8_t *)text, size)) return napi_create_string_latin1(env, text, size, result);
   uint16_t *wide = malloc(size * sizeof(*wide));
-  const size_t units = wide ? widen_utf8((const uint8_t *)text, size, wide) : SIZE_MAX;
-  const napi_status created = units == SIZE_MAX ? napi_create_string_utf8(env, text, size, result) :
+  size_t units = 0;
+  const bool widened = wide && widen_utf8((const uint8_t *)text, size, wide, &units);
+  const napi_status created = !widened ? napi_create_string_utf8(env, text, size, result) :
     napi_create_string_utf16(env, (const char16_t *)wide, units, result);
   free(wide);
   return created;
@@ -407,7 +521,9 @@ error:
   return NULL;
 }
 
+#endif /* !C2PULSE */
 #ifndef TMT_DIRECT
+#ifndef C2PULSE
 static napi_value emit_annotated_module(napi_env env, napi_callback_info info) {
   napi_value args[4], result;
   size_t argc = 4, size, length;
@@ -581,25 +697,25 @@ error:
 }
 #endif
 
+#endif /* !C2PULSE */
 /* Well-formed UTF-8 as defined by the Unicode standard, table 3-7. */
-static bool valid_utf8(const uint8_t *text, size_t size) {
+static bool valid_utf8(_array const uint8_t *text, size_t size)
+  _requires(text._length == size)
+{
   size_t at = 0;
-  while (at < size) {
-    const uint8_t lead = text[at];
-    if (lead < 0x80) {
+  while (at < size)
+    _invariant(_live(at) && at <= size && text._length == size)
+    _decreases(size - at)
+  {
+#ifndef TMT_SCALAR_SCANS
+    if (text[at] < 0x80) {
       at += ascii_prefix(text + at, size - at);
       continue;
     }
-    const size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
-    if (!width || size - at < width) return false;
-    const uint8_t second = text[at + 1];
-    const uint8_t low = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80;
-    const uint8_t high = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf;
-    if (second < low || second > high) return false;
-    for (size_t tail = 2; tail < width; tail++) {
-      if ((text[at + tail] & 0xc0) != 0x80) return false;
-    }
-    at += width;
+#endif
+    const size_t step = tmt_utf8_step(text, size, at);
+    if (step == 0) return false;
+    at += step;
   }
   return true;
 }
@@ -609,20 +725,44 @@ static bool valid_utf8(const uint8_t *text, size_t size) {
  * such a name without the text: \u005f, \u0074 and \u006d are its letters, and the braced form can pad them.
  * Other escapes, as in 'Loading\u2026', cannot.
  */
-static bool spells_helper_letter(const uint8_t *text, size_t size) {
-  for (size_t at = 0; at + 2 < size; at++) {
+static bool spells_helper_letter(_array const uint8_t *text, size_t size)
+  _requires(size <= text._length)
+  _ensures(size < 3 ==> !return)
+{
+  if (size < 3) return false;
+  const size_t limit = size - 2;
+  size_t at = 0;
+  while (at < limit)
+    _invariant(_live(at) && at <= limit && limit == size - 2 && size >= 3 && size <= text._length)
+    _decreases(limit - at)
+  {
+#ifndef TMT_SCALAR_SCANS
     /* Backslashes are rare, so the search for the next one does the work. */
-    const uint8_t *found = memchr(text + at, '\\', size - at - 2);
+    const uint8_t *found = memchr(text + at, '\\', limit - at);
     if (!found) return false;
     at = (size_t)(found - text);
-    if (text[at + 1] != 'u') continue;
+#else
+    if (text[at] != '\\') {
+      at++;
+      continue;
+    }
+#endif
+    if (text[at + 1] != 'u') {
+      at++;
+      continue;
+    }
     if (text[at + 2] == '{') return true;
-    if (size - at < 6 || text[at + 2] != '0' || text[at + 3] != '0') continue;
+    if (size - at < 6 || text[at + 2] != '0' || text[at + 3] != '0') {
+      at++;
+      continue;
+    }
     const uint8_t high = text[at + 4], low = text[at + 5] | 0x20;
     if ((high == '5' && low == 'f') || (high == '7' && low == '4') || (high == '6' && low == 'd')) return true;
+    at++;
   }
   return false;
 }
+#ifndef C2PULSE
 
 static bool contains(const uint8_t *text, size_t size, const char *needle, bool fold) {
   const size_t width = strlen(needle);
@@ -799,26 +939,49 @@ static char *emit_multifile_mts(void *ws, uint8_t *source, uint32_t width, size_
 }
 #endif
 
+#endif /* !C2PULSE */
 /* Recognize an ASCII barrel consisting only of explicit star re-exports.
  * The entire input is checked before reusing it as JavaScript. */
-static bool ascii_star_barrel(const uint8_t *source, size_t size) {
-  static const char prefix[] = "export * from ";
+static bool ascii_star_barrel(_array const uint8_t *source, size_t size)
+  _requires(size <= source._length)
+  _ensures(return ==> size >= 16U)
+{
   size_t pos = 0;
-  do {
-    if (size - pos < sizeof(prefix) || memcmp(source + pos, prefix, sizeof(prefix) - 1U) != 0) return false;
-    pos += sizeof(prefix) - 1U;
-    const uint8_t quote = source[pos++];
+  if (size == 0) return false;
+  while (pos < size)
+    _invariant(_live(pos) && pos <= size && size <= source._length && (pos > 0 ==> size >= 16U))
+    _decreases(size - pos)
+  {
+    if (size - pos < 15U ||
+        source[pos] != 'e' || source[pos + 1U] != 'x' || source[pos + 2U] != 'p' ||
+        source[pos + 3U] != 'o' || source[pos + 4U] != 'r' || source[pos + 5U] != 't' ||
+        source[pos + 6U] != ' ' || source[pos + 7U] != '*' || source[pos + 8U] != ' ' ||
+        source[pos + 9U] != 'f' || source[pos + 10U] != 'r' || source[pos + 11U] != 'o' ||
+        source[pos + 12U] != 'm' || source[pos + 13U] != ' ') return false;
+    pos += 14U;
+    const uint8_t quote = source[pos];
+    pos++;
     if (quote != '\'' && quote != '"') return false;
-    while (pos < size && source[pos] != quote) {
-      const uint8_t byte = source[pos++];
+    while (pos < size && source[pos] != quote)
+      _invariant(_live(pos) && pos <= size && size <= source._length && pos >= 15U)
+      _decreases(size - pos)
+    {
+      const uint8_t byte = source[pos];
+      pos++;
       if (byte < 32 || byte >= 127 || byte == '\\') return false;
     }
     if (size - pos < 2U || source[pos + 1U] != ';') return false;
     pos += 2U;
-    while (pos < size && (source[pos] == '\n' || source[pos] == '\r')) pos++;
-  } while (pos < size);
+    while (pos < size && (source[pos] == '\n' || source[pos] == '\r'))
+      _invariant(_live(pos) && pos <= size && size <= source._length && pos >= 17U)
+      _decreases(size - pos)
+    {
+      pos++;
+    }
+  }
   return true;
 }
+#ifndef C2PULSE
 
 /*
  * The default-option TypeScript route in one call. The steps and their order mirror compile() in
@@ -878,7 +1041,7 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
       goto decline;
     }
     /* Lone surrogates are converted to U+FFFD (EF BF BD) by N-API; decline so JS checks isWellFormed(). */
-    input_ascii = ascii_text((const char *)state->utf8_buf, size);
+    input_ascii = ascii_text(state->utf8_buf, size);
     if (!input_ascii && contains(state->utf8_buf, size, "\xef\xbf\xbd", false)) goto decline;
     source = state->utf8_buf;
   } else {
@@ -1360,9 +1523,15 @@ error:
 /* Extracts JS arrays (sources, tsxFlags) into tmt_dts_batch_item_t array on the main thread.
  * Pass 1 reads all JS elements first (in case getters run JS and detach/resize ArrayBuffers).
  * Pass 2 extracts raw pointers/lengths with zero JS execution so borrowed views stay valid. */
+#endif /* !C2PULSE */
 /* Fused SIMD copy + pure-ASCII check: copies `len` bytes from `src` to `dst` at memcpy speed
  * while testing whether every byte is < 0x80 (guarantees valid UTF-8 and zero U+2028/U+2029). */
-static bool copy_and_check_ascii(uint8_t *dst, const uint8_t *src, size_t len) {
+static bool copy_and_check_ascii(_array uint8_t *dst, _array const uint8_t *src, size_t len)
+  _requires(len <= dst._length && len <= src._length)
+  _ensures(dst._length == _old(dst._length))
+  _ensures(_forall(size_t k, k < len ==> dst[k] == src[k]))
+  _ensures(return ==> _forall(size_t k, k < len ==> src[k] < 128))
+{
 #if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64))
   uint8x16_t acc = vdupq_n_u8(0);
   size_t i = 0;
@@ -1416,10 +1585,23 @@ static bool copy_and_check_ascii(uint8_t *dst, const uint8_t *src, size_t len) {
   }
   return (_mm_movemask_epi8(acc) == 0) && (tail_or < 0x80U);
 #else
-  memcpy(dst, src, len);
-  return false;
+  size_t i = 0;
+  bool all_ascii = true;
+  while (i < len)
+    _invariant(_live(i) && _live(all_ascii) && i <= len && len <= dst._length && len <= src._length && dst._length == _old(dst._length))
+    _invariant(_forall(size_t k, k < i ==> dst[k] == src[k]))
+    _invariant(all_ascii ==> _forall(size_t k, k < i ==> src[k] < 128))
+    _decreases(len - i)
+  {
+    const uint8_t c = src[i];
+    dst[i] = c;
+    if (c >= 128) all_ascii = false;
+    i++;
+  }
+  return all_ascii;
 #endif
 }
+#ifndef C2PULSE
 
 static bool ensure_arena_cap(uint8_t **arena_io, size_t *cap_io, size_t used, size_t add) {
   if (add > ((size_t)-1) - used) return false;
@@ -2034,8 +2216,10 @@ error:
   return NULL;
 }
 
-#endif
+#endif /* !C2PULSE */
+#endif /* !TMT_DIRECT */
 
+#ifndef C2PULSE
 static napi_value leading_triple_slash(napi_env env, napi_callback_info info) {
   napi_value arg, result;
   size_t argc = 1, size;
@@ -3281,3 +3465,4 @@ error:
 }
 
 NAPI_MODULE(NODE_GYP_MODULE_NAME, init)
+#endif /* !C2PULSE */
