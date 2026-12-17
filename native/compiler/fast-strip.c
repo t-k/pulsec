@@ -414,7 +414,9 @@ static bool lb_flush_to(fs_t *p, uint32_t up_to) {
 
 static inline bool is_id_start(uint8_t c) { return (tmt_id_lut[c] & 1U) != 0U; }
 static inline bool is_id_cont(uint8_t c) { return (tmt_id_lut[c] & 2U) != 0U; }
-static inline bool is_hex(uint8_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static inline bool is_hex(uint8_t c)
+  _ensures(return <==> ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{ return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
 static inline bool tok_is_kw(const fs_t *p, uint8_t kw) {
   return p->tok.kw == kw;

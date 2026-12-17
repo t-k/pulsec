@@ -1,4 +1,5 @@
 #include "analyzer.h"
+#include "pal.h"
 #include "tmt_simd_scan.h"
 
 #include <errno.h>
@@ -109,14 +110,21 @@ static inline uint32_t an_push_rec(
  * Character classification & SIMD fast-skip helpers
  * ------------------------------------------------------------------------- */
 
-static inline bool an_is_ws(uint8_t c) {
+static inline bool an_is_ws(uint8_t c)
+  _ensures(return <==> (c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11))
+{
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
 /* Returns the byte length of the ECMAScript WhiteSpace or LineTerminator at src[pos], or 0: TAB, VT,
  * FF, SP, LF, CR, ZWNBSP (U+FEFF), LS/PS (U+2028/U+2029) and every Zs character (U+00A0, U+1680,
  * U+2000..U+200A, U+202F, U+205F, U+3000). */
-static inline uint32_t an_utf8_ws_len(const uint8_t *src, uint32_t pos, uint32_t len) {
+static inline uint32_t an_utf8_ws_len(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && len <= 0x7fffffffU)
+  _ensures(return <= 3U)
+  _ensures(pos >= len ==> return == 0U)
+  _ensures(pos < len ==> pos + return <= len)
+{
   if (pos >= len) return 0;
   uint8_t b = src[pos];
   if (b < 0x80U) return an_is_ws(b) ? 1U : 0U;
@@ -152,7 +160,13 @@ static inline bool an_is_id_cont_at(const uint8_t *src, uint32_t pos, uint32_t l
   return an_utf8_ws_len(src, pos, len) == 0U;
 }
 
-static inline uint32_t an_hex_digit(uint8_t c) {
+static inline uint32_t an_hex_digit(uint8_t c)
+  _ensures(return <= 16U)
+  _ensures((c >= 48 && c <= 57) ==> return == (uint32_t)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (uint32_t)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (uint32_t)(c - 55))
+  _ensures((return == 16U) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
   if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
   if (c >= 'a' && c <= 'f') return (uint32_t)(c - 'a' + 10);
   if (c >= 'A' && c <= 'F') return (uint32_t)(c - 'A' + 10);
@@ -161,19 +175,30 @@ static inline uint32_t an_hex_digit(uint8_t c) {
 
 /* Byte length of a Unicode escape in an identifier at src[pos] (`\u0061` or `\u{61}` up to
  * U+10FFFF), or 0. Spans keep the escape as written; consumers decode the name. */
-static inline uint32_t an_ident_escape_len(const uint8_t *src, uint32_t pos, uint32_t len) {
+static inline uint32_t an_ident_escape_len(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(return == 0U || (return >= 5U && pos + return <= len))
+{
   if (pos + 2U >= len || src[pos] != '\\' || src[pos + 1U] != 'u') return 0;
   uint32_t p = pos + 2U;
   if (src[p] == '{') {
     uint32_t value = 0, digits = 0;
-    for (p++; p < len && an_hex_digit(src[p]) < 16U; p++, digits++) {
+    for (p++; p < len && an_hex_digit(src[p]) < 16U; p++, digits++)
+      _invariant(_live(p) && _live(value) && _live(digits))
+      _invariant(p >= pos + 3U && p <= len && digits == p - (pos + 3U) && value <= 0x10FFFFU)
+      _decreases(len - p)
+    {
       value = value * 16U + an_hex_digit(src[p]);
       if (value > 0x10FFFFU) return 0;
     }
     return digits > 0 && p < len && src[p] == '}' ? p + 1U - pos : 0;
   }
   if (pos + 6U > len) return 0;
-  for (uint32_t i = 0; i < 4U; i++) {
+  for (uint32_t i = 0; i < 4U; i++)
+    _invariant(_live(i))
+    _invariant(i <= 4U)
+    _decreases(4U - i)
+  {
     if (an_hex_digit(src[p + i]) >= 16U) return 0;
   }
   return 6U;
@@ -185,7 +210,10 @@ static inline bool an_is_id_cont(uint8_t c) {
 
 /* Byte length of the white space character (ASCII, NBSP, U+2028/U+2029, other Unicode spaces) that
  * ends just before `p`, or 0. */
-static inline uint32_t an_ws_len_back(const uint8_t *src, uint32_t p) {
+static inline uint32_t an_ws_len_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(return <= 3U && return <= p && (p == 0U ==> return == 0U))
+{
   if (p == 0) return 0;
   if (an_is_ws(src[p - 1U])) return 1U;
   if (src[p - 1U] < 0x80U) return 0;
@@ -195,18 +223,36 @@ static inline uint32_t an_ws_len_back(const uint8_t *src, uint32_t p) {
 }
 
 /* Skips white space backward from `p`, Unicode white space included. */
-static inline uint32_t an_skip_ws_back(const uint8_t *src, uint32_t p) {
+static inline uint32_t an_skip_ws_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(return <= p)
+{
   uint32_t n;
-  while ((n = an_ws_len_back(src, p)) > 0) p -= n;
+  while ((n = an_ws_len_back(src, p)) > 0)
+    _invariant(_live(p) && _live(n))
+    _invariant(p <= _old(p))
+    _decreases(p)
+  {
+    p -= n;
+  }
   return p;
 }
 
 /* True when a braced escape (`\u{61}`) ends just before `p`. A `\u0061` escape ends in a hex digit,
  * which reads as an identifier byte anyway. */
-static inline bool an_braced_escape_before(const uint8_t *src, uint32_t p) {
+static inline bool an_braced_escape_before(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(return ==> (p >= 5U && src[p - 1U] == 125))
+{
   if (p < 5U || src[p - 1U] != '}') return false;
   uint32_t q = p - 1U;
-  while (q > 3U && an_hex_digit(src[q - 1U]) < 16U) q--;
+  while (q > 3U && an_hex_digit(src[q - 1U]) < 16U)
+    _invariant(_live(q))
+    _invariant(q >= 3U && q <= p - 1U)
+    _decreases(q)
+  {
+    q--;
+  }
   return q < p - 1U && src[q - 1U] == '{' && src[q - 2U] == 'u' && src[q - 3U] == '\\';
 }
 
@@ -866,7 +912,9 @@ static inline void an_reset_deferred(an_ctx_t *c) {
   c->arrow_params_depth = 0;
 }
 
-static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p);
+static uint32_t an_skip_ws_and_comments_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(return <= p);
 static void an_scope_bind_raw(an_ctx_t *c, an_scope_t *sc, uint32_t s, uint32_t e, uint8_t bind_kind, uint16_t shape);
 static bool an_cjs_is_shadowed(an_ctx_t *c, uint8_t bit);
 static void an_record_cjs_cand(an_ctx_t *c, uint32_t rec_idx, uint8_t bit);
@@ -1353,8 +1401,15 @@ static void an_skip_balanced(an_ctx_t *c, uint8_t open_ch, uint8_t close_ch) {
  * Statement ends and TypeScript type spans inside top-level initializers
  * ------------------------------------------------------------------------- */
 
-static bool an_span_has_line_break(const uint8_t *src, uint32_t start, uint32_t end) {
-  for (uint32_t p = start; p < end; p++) {
+static bool an_span_has_line_break(_array const uint8_t *src, uint32_t start, uint32_t end)
+  _requires(src._length >= end && start <= end && end <= 0x7fffffffU)
+  _ensures(start == end ==> !return)
+{
+  for (uint32_t p = start; p < end; p++)
+    _invariant(_live(p))
+    _invariant(p >= start && p <= end)
+    _decreases(end - p)
+  {
     uint8_t b = src[p];
     if (b == '\n' || b == '\r') return true;
     if (b == 0xE2U && p + 2U < end && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) {
@@ -1899,7 +1954,11 @@ static bool an_word_before(const an_ctx_t *c, uint32_t end, const char *word, ui
 
 /* True for the `=` of an assignment operator (`=`, `+=`, `>>=`, `??=`, ...) at `p`, as opposed to
  * a comparison (`==`, `!=`, `<=`, `>=`) or an arrow. */
-static bool an_is_assignment_eq(const uint8_t *s, uint32_t p, uint32_t len) {
+static bool an_is_assignment_eq(_array const uint8_t *s, uint32_t p, uint32_t len)
+  _requires(s._length >= len && p < len && len <= 0x7fffffffU)
+  _ensures((p + 1U < len && (s[p + 1U] == 61 || s[p + 1U] == 62)) ==> !return)
+  _ensures((p == 0U && !(p + 1U < len && (s[p + 1U] == 61 || s[p + 1U] == 62))) ==> return)
+{
   if (p + 1U < len && (s[p + 1U] == '=' || s[p + 1U] == '>')) return false;
   if (p == 0) return true;
   uint8_t prev = s[p - 1U];
@@ -3303,8 +3362,6 @@ static void an_begin_cjs_export_value(an_ctx_t *c, bool starts_statement, uint32
   an_begin_eval_span(c, AN_SPAN_CJS_VALUE, c->pos, 0);
 }
 
-static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p);
-
 static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module) {
   uint32_t save = c->pos;
   /* `module` / `exports` that starts a statement without being an export assignment is an
@@ -3635,12 +3692,25 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
 }
 
 /* Skip whitespace and block comments backward from `p`. */
-static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p) {
-  for (;;) {
+static uint32_t an_skip_ws_and_comments_back(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(return <= p)
+{
+  for (;;)
+    _invariant(_live(p))
+    _invariant(p <= _old(p))
+    _decreases(p)
+  {
     p = an_skip_ws_back(src, p);
     if (p >= 2U && src[p - 1U] == '/' && src[p - 2U] == '*') {
       p -= 2U;
-      while (p >= 2U && !(src[p - 2U] == '/' && src[p - 1U] == '*')) p--;
+      while (p >= 2U && !(src[p - 2U] == '/' && src[p - 1U] == '*'))
+        _invariant(_live(p))
+        _invariant(p <= _old(p))
+        _decreases(p)
+      {
+        p--;
+      }
       if (p >= 2U) p -= 2U;
       else p = 0;
       continue;
@@ -3793,7 +3863,15 @@ static void an_skip_jsx_child_text(an_ctx_t *ctx) {
  * Canonical Escape Decoding, Lexical Scopes & Arena AST Parser / Evaluator
  * ------------------------------------------------------------------------- */
 
-static inline uint32_t an_utf8_encode_cp(uint32_t cp, uint8_t *dst) {
+static inline uint32_t an_utf8_encode_cp(uint32_t cp, _array uint8_t *dst)
+  _requires(dst._length >= 4)
+  _ensures(return >= 1U && return <= 4U)
+  _ensures((cp <= 0x7FU) ==> (return == 1U && dst[0] == (uint8_t)cp))
+  _ensures((cp > 0x7FU && cp <= 0x7FFU) ==> return == 2U)
+  _ensures((cp > 0x7FFU && cp <= 0xFFFFU) ==> return == 3U)
+  _ensures((cp > 0xFFFFU && cp <= 0x10FFFFU) ==> return == 4U)
+  _ensures((cp > 0x10FFFFU) ==> (return == 1U && dst[0] == 63))
+{
   if (cp <= 0x7FU) {
     dst[0] = (uint8_t)cp;
     return 1U;
@@ -3955,9 +4033,16 @@ static inline bool an_is_hook_key(an_str_t s) {
          (s.len == 8U && memcmp(s.ptr, "toString", 8U) == 0);
 }
 
-static inline uint32_t an_hash_bytes(const uint8_t *p, uint32_t len) {
+static inline uint32_t an_hash_bytes(_array const uint8_t *p, uint32_t len)
+  _requires(p._length >= len)
+  _ensures(return != 0U)
+{
   uint32_t h = 2166136261U;
-  for (uint32_t i = 0; i < len; i++) {
+  for (uint32_t i = 0; i < len; i++)
+    _invariant(_live(i) && _live(h))
+    _invariant(i <= len)
+    _decreases(len - i)
+  {
     h ^= p[i];
     h *= 16777619U;
   }
@@ -4573,7 +4658,9 @@ enum {
   AN_PREC_POSTFIX = 17,
 };
 
-static inline uint8_t an_eff_max(uint8_t a, uint8_t b) {
+static inline uint8_t an_eff_max(uint8_t a, uint8_t b)
+  _ensures(return >= a && return >= b && (return == a || return == b))
+{
   return a >= b ? a : b;
 }
 
