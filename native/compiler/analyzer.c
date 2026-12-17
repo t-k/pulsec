@@ -146,14 +146,22 @@ static inline uint32_t an_utf8_ws_len(_array const uint8_t *src, uint32_t pos, u
   return 0U;
 }
 
-static inline bool an_is_id_start_at(const uint8_t *src, uint32_t pos, uint32_t len) {
+static inline bool an_is_id_start_at(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && len <= 0x7fffffffU)
+  _ensures(pos >= len ==> !return)
+  _ensures((pos < len && src[pos] < 0x80U) ==> (return <==> ((tmt_id_lut[src[pos]] & 1U) != 0)))
+{
   if (pos >= len) return false;
   uint8_t c = src[pos];
   if (c < 0x80U) return (tmt_id_lut[c] & 1U) != 0;
   return an_utf8_ws_len(src, pos, len) == 0U;
 }
 
-static inline bool an_is_id_cont_at(const uint8_t *src, uint32_t pos, uint32_t len) {
+static inline bool an_is_id_cont_at(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && len <= 0x7fffffffU)
+  _ensures(pos >= len ==> !return)
+  _ensures((pos < len && src[pos] < 0x80U) ==> (return <==> ((tmt_id_lut[src[pos]] & 2U) != 0)))
+{
   if (pos >= len) return false;
   uint8_t c = src[pos];
   if (c < 0x80U) return (tmt_id_lut[c] & 2U) != 0;
@@ -204,7 +212,9 @@ static inline uint32_t an_ident_escape_len(_array const uint8_t *src, uint32_t p
   return 6U;
 }
 
-static inline bool an_is_id_cont(uint8_t c) {
+static inline bool an_is_id_cont(uint8_t c)
+  _ensures(return <==> ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
+{
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
 
@@ -257,26 +267,41 @@ static inline bool an_braced_escape_before(_array const uint8_t *src, uint32_t p
 }
 
 /* True when the byte before `p` belongs to an identifier: not the last byte of Unicode white space. */
-static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
-  return p > 0 && ((an_is_id_cont(src[p - 1U]) && an_ws_len_back(src, p) == 0) || an_braced_escape_before(src, p));
+static inline bool an_id_byte_before(_array const uint8_t *src, uint32_t p)
+  _requires(src._length >= p && p <= 0x7fffffffU)
+  _ensures(p == 0U ==> !return)
+{
+  return p > 0U && ((an_is_id_cont(src[p - 1U]) && an_ws_len_back(src, p) == 0U) || an_braced_escape_before(src, p));
 }
 
 /* An identifier starts at src[pos]: an ID_Start character or a Unicode escape. Every scan that reads
  * identifiers goes through these, so `\u0061` is never cut into `\` and `u0061`. */
-static inline bool an_at_id_start(const uint8_t *src, uint32_t pos, uint32_t len) {
-  return an_is_id_start_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0;
+static inline bool an_at_id_start(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(pos == len ==> !return)
+{
+  return an_is_id_start_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0U;
 }
 
 /* An identifier continues at src[pos]: an ID_Continue character or a Unicode escape. */
-static inline bool an_at_id_part(const uint8_t *src, uint32_t pos, uint32_t len) {
-  return an_is_id_cont_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0;
+static inline bool an_at_id_part(_array const uint8_t *src, uint32_t pos, uint32_t len)
+  _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
+  _ensures(pos == len ==> !return)
+{
+  return an_is_id_cont_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0U;
 }
 
 /* Offset after the identifier characters and escapes from `p`, at most `limit`. */
-static inline uint32_t an_skip_id_parts(const uint8_t *src, uint32_t p, uint32_t limit, uint32_t len) {
-  while (p < limit) {
+static inline uint32_t an_skip_id_parts(_array const uint8_t *src, uint32_t p, uint32_t limit, uint32_t len)
+  _requires(src._length >= len && p <= limit && limit <= len && len <= 0x7fffffffU)
+  _ensures(return >= p && return <= limit)
+{
+  while (p < limit)
+    _invariant(_live(p) && p >= _old(p) && p <= limit)
+    _decreases(limit - p)
+  {
     uint32_t n = an_is_id_cont_at(src, p, len) ? 1U : an_ident_escape_len(src, p, len);
-    if (n == 0 || p + n > limit) break;
+    if (n == 0U || p + n > limit) break;
     p += n;
   }
   return p;
@@ -962,15 +987,30 @@ static inline void an_begin_expression_statement(an_ctx_t *c) {
 }
 
 /* A word that starts a statement which is not an expression statement. */
-static bool an_is_statement_keyword(const uint8_t *s, uint32_t len) {
-  static const char *const words[] = {
-    "if", "for", "while", "do", "switch", "try", "with", "throw", "return", "break", "continue",
-    "debugger", "else", "catch", "finally", "case", "default", "import", "export",
-  };
-  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-    if (strlen(words[i]) == len && memcmp(s, words[i], len) == 0) return true;
+static bool an_is_statement_keyword(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures((len < 2U || len > 8U) ==> !return)
+{
+  switch (len) {
+    case 2:
+      return memcmp(s, "if", 2) == 0 || memcmp(s, "do", 2) == 0;
+    case 3:
+      return memcmp(s, "for", 3) == 0 || memcmp(s, "try", 3) == 0;
+    case 4:
+      return memcmp(s, "with", 4) == 0 || memcmp(s, "else", 4) == 0 || memcmp(s, "case", 4) == 0;
+    case 5:
+      return memcmp(s, "while", 5) == 0 || memcmp(s, "throw", 5) == 0 ||
+             memcmp(s, "break", 5) == 0 || memcmp(s, "catch", 5) == 0;
+    case 6:
+      return memcmp(s, "switch", 6) == 0 || memcmp(s, "return", 6) == 0 ||
+             memcmp(s, "import", 6) == 0 || memcmp(s, "export", 6) == 0;
+    case 7:
+      return memcmp(s, "finally", 7) == 0 || memcmp(s, "default", 7) == 0;
+    case 8:
+      return memcmp(s, "continue", 8) == 0 || memcmp(s, "debugger", 8) == 0;
+    default:
+      return false;
   }
-  return false;
 }
 
 /* Inside the body of a class. Its members follow the class rules of the main loop (`static`,
@@ -2410,7 +2450,10 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
  * the main loop scan it like the pattern of a declaration that is not exported.
  * ------------------------------------------------------------------------- */
 
-static uint8_t an_classify_ident(const uint8_t *s, uint32_t len);
+static uint8_t an_classify_ident(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures(return == PREV_EXPR_END || return == PREV_CTRL_KW || return == PREV_KEYWORD_DIV || return == PREV_DECL_KW)
+  _ensures((len < 2U || len > 10U || len == 9U) ==> return == PREV_EXPR_END);
 /* Kinds of delimiters whose closing token changes how the next slash is read. */
 enum { AN_GROUP, AN_CONTROL_HEAD, AN_FUNCTION_PARAMS, AN_BLOCK, AN_OBJECT, AN_CLASS_BODY, AN_CONDITIONAL };
 
@@ -3491,7 +3534,11 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
 }
 
 /* Classify an identifier for regex-vs-division and declaration context. */
-static uint8_t an_classify_ident(const uint8_t *s, uint32_t len) {
+static uint8_t an_classify_ident(_array const uint8_t *s, uint32_t len)
+  _requires(s._length >= len)
+  _ensures(return == PREV_EXPR_END || return == PREV_CTRL_KW || return == PREV_KEYWORD_DIV || return == PREV_DECL_KW)
+  _ensures((len < 2U || len > 10U || len == 9U) ==> return == PREV_EXPR_END)
+{
   switch (len) {
     case 2:
       if (memcmp(s, "if", 2) == 0) return PREV_CTRL_KW;
@@ -3724,40 +3771,50 @@ static uint32_t an_skip_ws_and_comments_back(_array const uint8_t *src, uint32_t
  * `:`, `extends` or `implements` (`): Map<A, Set<B>> {`), as opposed to a comparison or a shift
  * (`a > {}`, `a >> {}`). Only names, `,`, `.`, `[]`, `|`, `&` and white space may stand between the
  * angle brackets. */
-static bool an_angle_closes_type(const uint8_t *src, uint32_t end) {
+static bool an_angle_closes_type(_array const uint8_t *src, uint32_t end)
+  _requires(src._length >= end && end <= 0x7fffffffU)
+  _ensures(end == 0U ==> !return)
+  _ensures((end > 0U && src[end - 1U] != 62) ==> !return)
+{
   uint32_t p = end;
-  uint32_t angle = 0;
-  uint32_t steps = 0;
-  while (p > 0 && steps < 512U) {
+  uint32_t angle = 0U;
+  uint32_t steps = 0U;
+  while (p > 0U && steps < 512U)
+    _invariant(_live(p) && _live(angle) && _live(steps) && p <= end && steps <= 512U && angle <= steps)
+    _invariant((steps == 0U && end > 0U && src[end - 1U] != 62) ==> p == end)
+    _decreases(512U - steps)
+  {
     steps++;
     uint8_t b = src[p - 1U];
     if (b == '>') {
       angle++;
       p--;
     } else if (b == '<') {
-      if (angle == 0) return false;
+      if (angle == 0U) return false;
       angle--;
       p--;
-      if (angle == 0) break;
-    } else if (angle > 0 && (an_is_ws(b) || b == ',' || b == '.' || b == '[' || b == ']' || b == '|' || b == '&' ||
+      if (angle == 0U) break;
+    } else if (angle > 0U && (an_is_ws(b) || b == ',' || b == '.' || b == '[' || b == ']' || b == '|' || b == '&' ||
                              (b < 0x80U && (tmt_id_lut[b] & 2U) != 0))) {
       p--;
     } else {
       return false;
     }
   }
-  if (angle != 0 || p == 0) return false;
+  if (angle != 0U || p == 0U) return false;
   /* The generic type's name, a dotted chain */
   uint32_t name_end = p;
-  while (p > 0 && src[p - 1U] < 0x80U && ((tmt_id_lut[src[p - 1U]] & 2U) != 0 || src[p - 1U] == '.')) p--;
+  while (p > 0U && src[p - 1U] < 0x80U && ((tmt_id_lut[src[p - 1U]] & 2U) != 0 || src[p - 1U] == '.'))
+    _invariant(_live(p) && p <= name_end)
+    _decreases(p)
+  {
+    p--;
+  }
   if (p == name_end) return false;
   uint32_t k = an_skip_ws_back(src, p);
-  if (k > 0 && src[k - 1U] == ':') return true;
-  static const char *const words[] = {"extends", "implements"};
-  for (size_t i = 0; i < 2; i++) {
-    uint32_t wl = (uint32_t)strlen(words[i]);
-    if (k >= wl && memcmp(src + k - wl, words[i], wl) == 0 && !an_id_byte_before(src, k - wl)) return true;
-  }
+  if (k > 0U && src[k - 1U] == ':') return true;
+  if (k >= 7U && memcmp(src + k - 7U, "extends", 7) == 0 && !an_id_byte_before(src, k - 7U)) return true;
+  if (k >= 10U && memcmp(src + k - 10U, "implements", 10) == 0 && !an_id_byte_before(src, k - 10U)) return true;
   return false;
 }
 

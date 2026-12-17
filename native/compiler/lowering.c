@@ -349,17 +349,42 @@ static bool enum_literal(lowering *lower, int64_t *value, bool *decimal) {
 }
 
 /* A member may be named like a literal or an operator word, which a bare reference would not reach. */
-static bool enum_reserved(const uint8_t *word, uint32_t width) {
-  static const char *const words[] = { "true", "false", "null", "this", "undefined", "NaN", "Infinity", "void", "typeof",
-    "new", "delete", "await", "yield", "super", "in", "instanceof", "function", "class", "async", "import",
-    /* The remaining reserved words are syntax errors as a bare reference. */
-    "break", "case", "catch", "const", "continue", "debugger", "default", "do", "else", "enum", "export", "extends",
-    "finally", "for", "if", "return", "switch", "throw", "try", "var", "while", "with", "let", "static", "implements",
-    "interface", "package", "private", "protected", "public" };
-  for (size_t index = 0; index < sizeof(words) / sizeof(*words); index++) {
-    if (strlen(words[index]) == width && !memcmp(word, words[index], width)) return true;
+static bool enum_reserved(_array const uint8_t *word, uint32_t width)
+  _requires(word._length >= width)
+  _ensures((width < 2U || width > 10U) ==> !return)
+{
+  switch (width) {
+    case 2:
+      return !memcmp(word, "in", 2) || !memcmp(word, "do", 2) || !memcmp(word, "if", 2);
+    case 3:
+      return !memcmp(word, "NaN", 3) || !memcmp(word, "new", 3) || !memcmp(word, "for", 3) ||
+        !memcmp(word, "try", 3) || !memcmp(word, "var", 3) || !memcmp(word, "let", 3);
+    case 4:
+      return !memcmp(word, "true", 4) || !memcmp(word, "null", 4) || !memcmp(word, "this", 4) ||
+        !memcmp(word, "void", 4) || !memcmp(word, "case", 4) || !memcmp(word, "else", 4) ||
+        !memcmp(word, "enum", 4) || !memcmp(word, "with", 4);
+    case 5:
+      return !memcmp(word, "false", 5) || !memcmp(word, "await", 5) || !memcmp(word, "yield", 5) ||
+        !memcmp(word, "super", 5) || !memcmp(word, "class", 5) || !memcmp(word, "async", 5) ||
+        !memcmp(word, "break", 5) || !memcmp(word, "catch", 5) || !memcmp(word, "const", 5) ||
+        !memcmp(word, "throw", 5) || !memcmp(word, "while", 5);
+    case 6:
+      return !memcmp(word, "typeof", 6) || !memcmp(word, "delete", 6) || !memcmp(word, "import", 6) ||
+        !memcmp(word, "export", 6) || !memcmp(word, "return", 6) || !memcmp(word, "switch", 6) ||
+        !memcmp(word, "static", 6) || !memcmp(word, "public", 6);
+    case 7:
+      return !memcmp(word, "default", 7) || !memcmp(word, "extends", 7) || !memcmp(word, "finally", 7) ||
+        !memcmp(word, "package", 7) || !memcmp(word, "private", 7);
+    case 8:
+      return !memcmp(word, "Infinity", 8) || !memcmp(word, "function", 8) ||
+        !memcmp(word, "continue", 8) || !memcmp(word, "debugger", 8);
+    case 9:
+      return !memcmp(word, "undefined", 9) || !memcmp(word, "interface", 9) || !memcmp(word, "protected", 9);
+    case 10:
+      return !memcmp(word, "instanceof", 10) || !memcmp(word, "implements", 10);
+    default:
+      return false;
   }
-  return false;
 }
 
 static bool enum_reference(lowering *lower, const enum_scope *scope, int64_t *value) {
@@ -446,19 +471,23 @@ static unsigned enum_operator(const lowering *lower, uint32_t *width) {
   }
 }
 
-static bool enum_apply(uint8_t operator, uint32_t width, int64_t left, int64_t right, int64_t *value) {
-  const uint32_t count = (uint32_t)enum_int32(right) & 31;
+static bool enum_apply(uint8_t operator, uint32_t width, int64_t left, int64_t right, int64_t *value)
+  _requires(left >= -9007199254740991LL && left <= 9007199254740991LL &&
+            right >= -9007199254740991LL && right <= 9007199254740991LL)
+  _ensures(return ==> (*value >= -9007199254740991LL && *value <= 9007199254740991LL))
+{
+  const uint32_t count = (uint32_t)enum_int32(right) & 31U;
   switch (operator) {
-    case '|': *value = enum_int32(left) | enum_int32(right); return true;
-    case '^': *value = enum_int32(left) ^ enum_int32(right); return true;
-    case '&': *value = enum_int32(left) & enum_int32(right); return true;
-    case '<': *value = (int32_t)((uint32_t)enum_int32(left) << count); return true;
+    case '|': *value = (int64_t)(enum_int32(left) | enum_int32(right)); return true;
+    case '^': *value = (int64_t)(enum_int32(left) ^ enum_int32(right)); return true;
+    case '&': *value = (int64_t)(enum_int32(left) & enum_int32(right)); return true;
+    case '<': *value = (int64_t)(int32_t)((uint32_t)enum_int32(left) << count); return true;
     case '>':
-      if (width == 3) *value = (uint32_t)enum_int32(left) >> count;
+      if (width == 3) *value = (int64_t)((uint32_t)enum_int32(left) >> count);
       else {
         /* An arithmetic shift of a negative value, written without relying on the compiler's choice. */
         const int32_t operand = enum_int32(left);
-        *value = operand < 0 ? ~(~operand >> count) : operand >> count;
+        *value = (int64_t)(operand < 0 ? ~(~operand >> count) : operand >> count);
       }
       return true;
     case '+': *value = left + right; return enum_safe(*value);
@@ -466,7 +495,7 @@ static bool enum_apply(uint8_t operator, uint32_t width, int64_t left, int64_t r
     case '*':
       /* Both operands are below 2^53, so a product that leaves the 64-bit range is caught by the division. */
       if (left == 0 || right == 0) { *value = 0; return left >= 0 && right >= 0; }
-      if ((left < 0 ? -left : left) > ((INT64_C(1) << enum_safe_limit_shift) - 1) / (right < 0 ? -right : right)) return false;
+      if ((left < 0 ? -left : left) > 9007199254740991LL / (right < 0 ? -right : right)) return false;
       *value = left * right;
       return true;
     case '/':
@@ -1433,24 +1462,53 @@ static bool pragma_space(uint8_t byte)
  * that follows. A pragma inside the text of an earlier match is therefore not seen. Non-ASCII text
  * before the pragma is not followed here and counts as hiding it.
  */
-static bool pragma_hidden(const uint8_t *source, uint32_t comment, uint32_t pragma, uint32_t limit) {
-  for (uint32_t index = comment; index < pragma; index++) {
-    if (source[index] >= 0x80) return true;
+static bool pragma_hidden(_array const uint8_t *source, uint32_t comment, uint32_t pragma, uint32_t limit)
+  _requires(source._length >= limit && comment <= pragma && pragma <= limit && limit <= 0x7fffffffU)
+  _ensures(comment == pragma ==> !return)
+{
+  for (uint32_t index = comment; index < pragma; index++)
+    _invariant(_live(index) && index >= comment && index <= pragma)
+    _decreases(pragma - index)
+  {
+    if (source[index] >= 0x80U) return true;
   }
   uint32_t at = comment;
-  while (at < pragma) {
-    const uint8_t *tag = memchr(source + at, '@', pragma - at);
-    if (!tag) return false;
-    uint32_t end = (uint32_t)(tag - source) + 1;
+  while (at < pragma)
+    _invariant(_live(at) && at >= comment && at <= pragma)
+    _decreases(pragma - at)
+  {
+    while (at < pragma && source[at] != '@')
+      _invariant(_live(at) && at >= comment && at <= pragma)
+      _decreases(pragma - at)
+    {
+      at++;
+    }
+    if (at >= pragma) return false;
+    uint32_t end = at + 1U;
     if (end >= limit || pragma_space(source[end])) {
       at = end;
       continue;
     }
-    while (end < limit && !pragma_space(source[end])) end++;
+    while (end < limit && !pragma_space(source[end]))
+      _invariant(_live(end) && end >= at + 1U && end <= limit)
+      _decreases(limit - end)
+    {
+      end++;
+    }
     uint32_t text = end;
-    while (text < limit && pragma_space(source[text])) text++;
+    while (text < limit && pragma_space(source[text]))
+      _invariant(_live(text) && text >= end && text <= limit)
+      _decreases(limit - text)
+    {
+      text++;
+    }
     if (text > end && text < limit) {
-      while (text < limit && source[text] != '\n' && source[text] != '\r') text++;
+      while (text < limit && source[text] != '\n' && source[text] != '\r')
+        _invariant(_live(text) && text >= end && text <= limit)
+        _decreases(limit - text)
+      {
+        text++;
+      }
       end = text;
     }
     if (pragma < end) return true;
@@ -1906,26 +1964,53 @@ static bool comparison_angle(TmtPulseMemory_tape input, uint32_t at, bool certai
   return true;
 }
 
-static bool dotted_property(const uint8_t *code, uint32_t first) {
-  return first && code[first - 1] == '.' && (first == 1 || code[first - 2] != '.');
+#endif /* TMT_AUDIT_V8 */
+
+#if defined(TMT_AUDIT_V8) || defined(C2PULSE)
+static bool dotted_property(_array const uint8_t *code, uint32_t first)
+  _requires(code._length >= first)
+  _ensures(return <==> (first > 0U && code[first - 1U] == 46 && (first == 1U || code[first - 2U] != 46)))
+{
+  return first > 0U && code[first - 1U] == '.' && (first == 1U || code[first - 2U] != '.');
 }
 
-static bool assertion_keyword_value(const uint8_t *code, uint32_t size, uint32_t first, uint32_t end) {
+static bool assertion_keyword_value(_array const uint8_t *code, uint32_t size, uint32_t first, uint32_t end)
+  _requires(code._length >= size && first <= size && end <= size)
+  _ensures((first > 0U && code[first - 1U] == 46 && (first == 1U || code[first - 2U] != 46)) ==> return)
+  _ensures((first == 0U && end == size) ==> !return)
+{
   if (dotted_property(code, first)) return true;
-  while (end < size && space(code[end])) end++;
+  while (end < size && space(code[end]))
+    _invariant(_live(end) && end <= size)
+    _decreases(size - end)
+  {
+    end++;
+  }
   return end < size && code[end] == ':';
 }
 
-static bool value_keyword(const uint8_t *code, uint32_t size, uint32_t first, uint32_t end) {
+static bool value_keyword(_array const uint8_t *code, uint32_t size, uint32_t first, uint32_t end)
+  _requires(code._length >= size && first <= size && end <= size)
+  _ensures((first > 0U && code[first - 1U] == 46 && (first == 1U || code[first - 2U] != 46)) ==> return)
+  _ensures((first == 0U && end == size) ==> !return)
+{
   if (dotted_property(code, first)) return true;
-  if (first && end < size && (code[end] == '"' || code[end] == '\'') && code[first - 1] == code[end]) end++;
-  while (end < size && space(code[end])) end++;
+  if (first > 0U && end < size && (code[end] == '"' || code[end] == '\'') && code[first - 1U] == code[end]) end++;
+  while (end < size && space(code[end]))
+    _invariant(_live(end) && end <= size)
+    _decreases(size - end)
+  {
+    end++;
+  }
   if (end == size) return false;
   const uint8_t byte = code[end];
   return byte == ':' || byte == '=' || byte == ',' || byte == ';' || byte == ')' || byte == '}' || byte == '.' || byte == ']' || byte == '?' || byte == '(' ||
-    (byte == '!' && size - end >= 2 && code[end + 1] == '=') ||
-    ((byte == '&' || byte == '|') && size - end >= 2 && code[end + 1] == byte);
+    (byte == '!' && size - end >= 2U && code[end + 1U] == '=') ||
+    ((byte == '&' || byte == '|') && size - end >= 2U && code[end + 1U] == byte);
 }
+#endif /* TMT_AUDIT_V8 || C2PULSE */
+
+#ifdef TMT_AUDIT_V8
 
 /* Some TypeScript constructs can also be valid JavaScript with a different meaning. */
 static bool unambiguous_javascript(TmtPulseMemory_tape input, uint8_t *code, uint32_t records) {
@@ -2122,42 +2207,90 @@ static bool blank_class_modifiers(TmtPulseMemory_tape input, TmtGrammar_span spa
   return true;
 }
 
-static unsigned blank_unicode_scalar(uint8_t *output, const uint8_t *source, uint32_t remaining) {
-  const uint8_t leading = source[0];
-  if (leading < 0xc2 || leading > 0xf4) return 0;
-  const unsigned width = leading < 0xe0 ? 2 : leading < 0xf0 ? 3 : 4;
-  if (width > remaining) return 0;
-  for (unsigned i = 1; i < width; i++) {
-    if ((source[i] & 0xc0) != 0x80) return 0;
+static uint32_t blank_unicode_width(_array const uint8_t *source, uint32_t at, uint32_t width)
+  _requires(source._length >= width && at < width)
+  _ensures(return == 0U || (return >= 2U && return <= 4U && return <= width - at))
+  _ensures((source[at] < 0xc2U || source[at] > 0xf4U) ==> return == 0U)
+{
+  const uint32_t remaining = width - at;
+  const uint8_t b0 = source[at];
+  if (b0 < 0xc2U || b0 > 0xf4U) return 0U;
+  if (b0 < 0xe0U) {
+    if (remaining < 2U) return 0U;
+    const uint8_t b1 = source[at + 1U];
+    return (b1 >= 0x80U && b1 < 0xc0U) ? 2U : 0U;
   }
-  if ((leading == 0xe0 && source[1] < 0xa0) || (leading == 0xed && source[1] >= 0xa0) ||
-      (leading == 0xf0 && source[1] < 0x90) || (leading == 0xf4 && source[1] >= 0x90)) return 0;
+  if (b0 < 0xf0U) {
+    if (remaining < 3U) return 0U;
+    const uint8_t b1 = source[at + 1U];
+    const uint8_t b2 = source[at + 2U];
+    if (b1 < 0x80U || b1 >= 0xc0U || b2 < 0x80U || b2 >= 0xc0U) return 0U;
+    if (b0 == 0xe0U && b1 < 0xa0U) return 0U;
+    if (b0 == 0xedU && b1 >= 0xa0U) return 0U;
+    return 3U;
+  }
+  if (remaining < 4U) return 0U;
+  const uint8_t b1 = source[at + 1U];
+  const uint8_t b2 = source[at + 2U];
+  const uint8_t b3 = source[at + 3U];
+  if (b1 < 0x80U || b1 >= 0xc0U || b2 < 0x80U || b2 >= 0xc0U || b3 < 0x80U || b3 >= 0xc0U) return 0U;
+  if (b0 == 0xf0U && b1 < 0x90U) return 0U;
+  if (b0 == 0xf4U && b1 >= 0x90U) return 0U;
+  return 4U;
+}
 
+static uint32_t blank_unicode_scalar(_array uint8_t *output, _array const uint8_t *source, uint32_t at, uint32_t width)
+  _requires(output._length >= width && source._length >= width && at < width)
+  _ensures(output._length == _old(output._length))
+  _ensures(return == 0U || (return >= 2U && return <= 4U && return <= width - at))
+  _ensures((source[at] < 0xc2U || source[at] > 0xf4U) ==> return == 0U)
+{
+  const uint32_t step = blank_unicode_width(source, at, width);
+  if (step == 0U) return 0U;
   /* Match Node's eraser while retaining both byte and UTF-16 offsets. */
-  if (width == 2) memcpy(output, "\xc2\xa0", 2);
-  else if (width == 4) memcpy(output, " \xef\xbb\xbf", 4);
-  else if (leading == 0xe2 && source[1] == 0x80 && (source[2] == 0xa8 || source[2] == 0xa9)) {
-    memcpy(output, source, 3);
-  } else memcpy(output, "\xe2\x80\x82", 3);
-  return width;
+  if (step == 2U) {
+    output[at] = 0xc2U;
+    output[at + 1U] = 0xa0U;
+    return 2U;
+  }
+  if (step == 4U) {
+    output[at] = ' ';
+    output[at + 1U] = 0xefU;
+    output[at + 2U] = 0xbbU;
+    output[at + 3U] = 0xbfU;
+    return 4U;
+  }
+  const uint8_t s0 = source[at];
+  const uint8_t s1 = source[at + 1U];
+  const uint8_t s2 = source[at + 2U];
+  if (s0 == 0xe2U && s1 == 0x80U && (s2 == 0xa8U || s2 == 0xa9U)) {
+    output[at] = s0;
+    output[at + 1U] = s1;
+    output[at + 2U] = s2;
+    return 3U;
+  }
+  output[at] = 0xe2U;
+  output[at + 1U] = 0x80U;
+  output[at + 2U] = 0x82U;
+  return 3U;
 }
 
 static bool blank_lines(uint8_t *output, const uint8_t *source, uint32_t width, bool unicode) {
-  for (uint32_t at = 0; at < width;) {
+  for (uint32_t at = 0U; at < width;) {
 #ifdef TMT_SIMD_COMPILER
-    if (width - at >= 16 && tmt_erase_type_run(output + at, source + at)) {
-      at += 16;
+    if (width - at >= 16U && tmt_erase_type_run(output + at, source + at)) {
+      at += 16U;
       continue;
     }
 #endif
     const uint8_t byte = source[at];
-    if (byte < 128) {
+    if (byte < 128U) {
       output[at] = byte == '\n' || byte == '\r' ? byte : ' ';
       at++;
     } else {
       if (!unicode) return false;
-      const unsigned step = blank_unicode_scalar(output + at, source + at, width - at);
-      if (!step) return false;
+      const uint32_t step = blank_unicode_scalar(output, source, at, width);
+      if (step == 0U) return false;
       at += step;
     }
   }
@@ -3802,35 +3935,79 @@ bool tmt_plain_script(uint8_t *source, uint32_t size) {
 #endif
 
 /* One line after its three slashes: a note without markup, or a reference with one known attribute and a quoted value. */
-static bool plain_triple_slash_line(const uint8_t *line, uint32_t width) {
-  uint32_t at = 0;
-  if (!memchr(line, '<', width)) return true;
-  while (at < width && line[at] == ' ') at++;
-  if (width - at < 11 || memcmp(line + at, "<reference ", 11)) return false;
-  at += 11;
-  while (at < width && line[at] == ' ') at++;
-  static const char *const names[] = { "types", "path", "lib" };
-  uint32_t name = 0;
-  for (; name < 3; name++) {
-    const uint32_t length = (uint32_t)strlen(names[name]);
-    if (width - at >= length && !memcmp(line + at, names[name], length)) { at += length; break; }
+static bool plain_triple_slash_line(_array const uint8_t *line, uint32_t width)
+  _requires(line._length >= width && width <= 0x7fffffffU)
+  _ensures(width == 0U ==> return)
+  _ensures((width > 0U && line[0] == 60 && width < 11U) ==> !return)
+{
+  bool has_lt = false;
+  for (uint32_t i = 0U; i < width; i++)
+    _invariant(_live(i) && _live(has_lt) && i <= width && (i > 0U && line[0] == 60 ==> has_lt))
+    _decreases(width - i)
+  {
+    if (line[i] == '<') { has_lt = true; break; }
   }
-  if (name == 3) return false;
+  if (!has_lt) return true;
+  uint32_t at = 0U;
+  while (at < width && line[at] == ' ')
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
+  if (width - at < 11U || memcmp(line + at, "<reference ", 11) != 0) return false;
+  at += 11U;
+  while (at < width && line[at] == ' ')
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
+  if (width - at >= 5U && memcmp(line + at, "types", 5) == 0) at += 5U;
+  else if (width - at >= 4U && memcmp(line + at, "path", 4) == 0) at += 4U;
+  else if (width - at >= 3U && memcmp(line + at, "lib", 3) == 0) at += 3U;
+  else return false;
   /* TypeScript allows spaces around the equals sign. */
-  while (at < width && line[at] == ' ') at++;
+  while (at < width && line[at] == ' ')
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
   if (at >= width || line[at] != '=') return false;
   at++;
-  while (at < width && line[at] == ' ') at++;
+  while (at < width && line[at] == ' ')
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
   if (at >= width || (line[at] != '"' && line[at] != '\'')) return false;
-  const uint8_t quote = line[at++];
+  const uint8_t quote = line[at];
+  at++;
   const uint32_t value = at;
-  while (at < width && line[at] != quote && line[at] != '<' && line[at] != '>' && line[at] >= 32 && line[at] < 127) at++;
+  while (at < width && line[at] != quote && line[at] != '<' && line[at] != '>' && line[at] >= 32U && line[at] < 127U)
+    _invariant(_live(at) && at >= value && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
   if (at == value || at >= width || line[at] != quote) return false;
   at++;
-  while (at < width && line[at] == ' ') at++;
-  if (width - at < 2 || line[at] != '/' || line[at + 1] != '>') return false;
-  at += 2;
-  while (at < width && (line[at] == ' ' || line[at] == '\t')) at++;
+  while (at < width && line[at] == ' ')
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
+  if (width - at < 2U || line[at] != '/' || line[at + 1U] != '>') return false;
+  at += 2U;
+  while (at < width && (line[at] == ' ' || line[at] == '\t'))
+    _invariant(_live(at) && at <= width)
+    _decreases(width - at)
+  {
+    at++;
+  }
   return at == width;
 }
 
