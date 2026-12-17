@@ -11566,3 +11566,26 @@ test('v2 publishes a unique symbol asserted from never only once', t => {
 test('v2 retains intersections in generic method return arguments', t => {
   project(t, 'interface Result<T> { value: T } class Query<O> { add<U>(x: O & U): Result<O & U> { return { value: x } } }')('check', 0, '--v2')
 })
+
+test('v2 checks keys of conditional mapped aliases in both branches', t => {
+  const source = 'type Box<D, K extends keyof D> = K; type Extend<D, A extends string> = string extends A ? D & { [P in A]: number } : { [P in keyof D | A]: number }; type Key<D, A extends string> = Box<Extend<D, A>, A>'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('keyof D | A', 'keyof D'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 exhausts the final string literal after an early return', t => {
+  const source = "function f(x: 'a' | 'b') { if (x === 'a') return; if (x === 'b') return; throw new Error(\x60${x satisfies never}\x60) }"
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace(" | 'b'", " | 'b' | 'c'"))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 infers an unused string parameter while checking constructor properties', t => {
+  const source = 'interface Props { name: string } class Box<N extends string> { readonly #props: Props; constructor(props: Props) { this.#props = props } } function make(name: string) { return new Box({ name }) }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks conditional overload results with corresponding branches', t => {
+  const source = 'type A<T> = T extends string ? number : boolean; type B<T> = T extends string ? number : boolean; interface Box<T> { value: T } class C<T> { f(): Box<A<T>>; f(): Box<B<T>> { throw 1 } }'
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  assert.equal(project(t, source.replace('number : boolean; interface', 'number : string; interface'))('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
