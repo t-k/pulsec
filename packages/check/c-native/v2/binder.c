@@ -116,6 +116,34 @@ static bool v2_bind_has_utf8_bom(_array const uint8_t *s, size_t len)
   return len >= 3u && s[0] == 0xefu && s[1] == 0xbbu && s[2] == 0xbfu;
 }
 
+static uint32_t v2_bind_export_assign_flags(uint32_t child_count, uint16_t first_child_kind)
+  _ensures(((child_count != 0u && first_child_kind == KIdentifier) ==> return == 2097152u) &&
+           (!(child_count != 0u && first_child_kind == KIdentifier) ==> return == 4u))
+{
+  return (child_count != 0u && first_child_kind == KIdentifier) ? 2097152u : 4u;
+}
+
+static bool v2_bind_is_module_augmentation(uint32_t child_count, uint16_t k0, uint16_t k1)
+  _ensures(return == (child_count == 3u && k0 == KDeclareKeyword && k1 == KStringLiteral))
+{
+  return child_count == 3u && k0 == KDeclareKeyword && k1 == KStringLiteral;
+}
+
+static bool v2_bind_is_global_name(_array const uint8_t *s, size_t len)
+  _requires(s._length >= len)
+  _ensures(return == (len == 6u && s[0] == 103u && s[1] == 108u && s[2] == 111u &&
+                      s[3] == 98u && s[4] == 97u && s[5] == 108u))
+{
+  return len == 6u && s[0] == 'g' && s[1] == 'l' && s[2] == 'o' &&
+         s[3] == 'b' && s[4] == 'a' && s[5] == 'l';
+}
+
+static bool v2_bind_needs_local_export(bool exported, uint32_t flags, uint32_t id)
+  _ensures(return == (exported && flags != 2097152u && id != 4294967295u))
+{
+  return exported && flags != 2097152u && id != UINT32_MAX;
+}
+
 uint32_t v2_hash_name(const char *s) {
   return v2_hash_name_len((const uint8_t *)s, strlen(s));
 }
@@ -155,9 +183,11 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     flags = 2097152;
     spaces = 7;
   } else switch (n.kind) {
-  case KExportAssignment:
+  case KExportAssignment: {
+    uint16_t first_kind = n.child_count ? a->nodes[kids[0]].kind : 0;
     return b->declare(b->data, (V2Binding){"default", 7, i,
-      n.child_count && a->nodes[kids[0]].kind == KIdentifier ? 2097152 : 4, SYM_VALUE, true});
+      v2_bind_export_assign_flags(n.child_count, first_kind), SYM_VALUE, true});
+  }
   case KVariableDeclaration:
     flags = v2_bind_var_flags(a->nodes[n.parent].flags);
     spaces = SYM_VALUE;
@@ -177,12 +207,13 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     spaces = 7;
     break;
   case KModuleDeclaration:
-    if (n.child_count == 3 && a->nodes[kids[0]].kind == KDeclareKeyword && a->nodes[kids[1]].kind == KStringLiteral)
+    if (n.child_count == 3 && v2_bind_is_module_augmentation(n.child_count, a->nodes[kids[0]].kind, a->nodes[kids[1]].kind))
       return true; /* Module augmentations introduce no local binding. */
     flags = v2_bind_decl_flags(n.kind);
     spaces = v2_bind_decl_spaces(n.kind);
-    if (id != UINT32_MAX && a->atoms[id].length == 6 &&
-        !memcmp(b->source + a->atoms[id].start, "global", 6) && n.child_count)
+    if (id != UINT32_MAX &&
+        v2_bind_is_global_name((const uint8_t *)(b->source + a->atoms[id].start), a->atoms[id].length) &&
+        n.child_count)
       return bind_node(b, kids[n.child_count - 1], false, depth + 1);
     break;
   default: return true;
@@ -191,7 +222,7 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     return false;
   V2Atom atom = id == UINT32_MAX ? (V2Atom){0} : a->atoms[id];
   V2Binding binding = {b->source + atom.start, atom.length, i, flags, spaces, exported};
-  if (exported && flags != 2097152 && id != UINT32_MAX) {
+  if (v2_bind_needs_local_export(exported, flags, id)) {
     V2Binding local = binding;
     local.exported = false;
     local.flags = v2_bind_local_export_flags(spaces);
