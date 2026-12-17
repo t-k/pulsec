@@ -197,15 +197,10 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
-      - uses: actions/setup-go@v6.0.0
-        with:
-          go-version-file: packages/check/native/go.mod
-          cache: false
-      - name: Build pulsec-native and pure C11 pulsec-check-c
+      - name: Build pure C11 pulsec-check-c
         run: |
-          (cd packages/check/native && node build.mjs)
           (cd packages/check/c-native && node build.mjs)
-      - name: Install competitor linters in isolated temp directory
+      - name: Install competitor engines in isolated temp directory
         shell: bash
         run: |
           bench_tmp=$(mktemp -d)
@@ -213,14 +208,15 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript >/dev/null
+            npm install --no-audit --no-fund @typescript/native-preview @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript >/dev/null
           )
       - name: Run @pulsec/check & type-aware lint benchmarks (vs tsgo, Biome, oxlint --type-aware, ESLint)
         shell: bash
         run: |
           node packages/check/bench/bench-ci.mjs \
-            --binary packages/check/build/pulsec-native \
+            --binary packages/check/build/pulsec-check-c \
             --lint-binary packages/check/build/pulsec-check-c \
+            --tsgo "$CHECK_BENCH_TMP/node_modules/.bin/tsgo" \
             --competitors-dir "$CHECK_BENCH_TMP" \
             --fixtures-dir "$CHECK_BENCH_TMP/fixtures" \
             --rounds 5 \

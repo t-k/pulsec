@@ -54,14 +54,6 @@ jobs:
       - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
-      - name: Test native project diagnostics and lint rules
-        if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
-        working-directory: packages/check/native
-        run: |
-          go test -mod=readonly ./...
-          node build.mjs --test
-          node build.mjs
-          ../build/pulsec-native --help
       - name: Test pure C11 type-aware lint and check engine (release + ASan/UBSan)
         if: (matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15') && matrix.node == '24'
         working-directory: packages/check/c-native

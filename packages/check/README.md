@@ -1,6 +1,6 @@
 # @pulsec/check
 
-TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and `pulsec-check` CLI use the TypeScript 5.9.3 or 6.x compiler API, and the package includes an optional native Go + F\*/Pulse C11 runner (`pulsec-native`) for cold project checking and type-aware linting.
+TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and `pulsec-check` CLI use the TypeScript 5.9.3 or 6.x compiler API, and the package includes a pure C11 + F\*/Pulse native runner (`pulsec-check-c`, zero Go dependencies) for cold project checking and type-aware linting.
 
 ## Install
 
@@ -10,33 +10,20 @@ npm install --save-dev @pulsec/check typescript
 
 ## Native CLI
 
-Build once with Go 1.26 or newer. The build downloads pinned Go modules and prints the executable path. Run the executable directly to avoid Node startup.
-
-The build stages the pinned compiler sources in a temporary directory and compiles two Pulsec adapters against its private APIs. The module cache stays unmodified by the adapters. Run `node build.mjs --test` from `packages/check/native` to test this build. Plain `go test .` tests the build without adapters. Both builds use separate cache keys.
-
-To run both suites concurrently on a Unix test host, use the following commands from `packages/check/native` in an isolated workspace with the Go dependencies available. The two binaries use separate test directories. Wait for both to finish before measuring performance.
-
-```sh
-set -eu
-node build.mjs --test-binary
-CGO_ENABLED=0 go test -mod=readonly -c -o ../build/plain.test .
-printf '%s\n' plain plan | xargs -P2 -n1 sh -ec '../build/"$1".test -test.v' _
-```
-
-In a 5-CPU, 4-GiB Linux arm64 VM, running the same two binaries concurrently reduced wall time from 86.32s to 54.62s. Both suites produced identical per-test outcomes across the two runs.
+Build once with a C11 compiler (`cc`/`clang`). The build compiles the standalone pure C11 executable (`packages/check/build/pulsec-check-c`) with zero Go dependencies and no Node.js startup overhead.
 
 ```sh
 npm run build:native --workspace @pulsec/check
-packages/check/build/pulsec-native check -p tsconfig.json --json
-packages/check/build/pulsec-native check -p . --cache-dir ../pulsec-cache
-packages/check/build/pulsec-native lint -p . --rule no-floating-promises
+packages/check/build/pulsec-check-c check -p tsconfig.json --json
+packages/check/build/pulsec-check-c check -p . --cache-dir ../pulsec-cache
+packages/check/build/pulsec-check-c lint -p . --rule no-floating-promises
 ```
 
-The native command analyzes a single tsconfig with emit disabled. It uses the parser, binder and compiler services from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. Pulsec maintains the adapters. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
+The native command analyzes a single tsconfig with emit disabled. Unsupported syntax or unverified type constructs decline safely with exit code 2 rather than silently widening to `any`. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
 
 ### Verified type operations
 
-The F\*/Pulse models in `proof/fstar/` (`PulsecTypeSets.fst`, `PulsecTypeFlow.fst`, `PulsecTypeIR.fst`, `PulsecTypeOps.fst`, `PulsecStmtCheck.fst`) formally verify 64-bit type-set operations, branch-reachability flow joins, type IR encoding, type operations, and statement checking, extracted to C11 via KaRaMeL. The C-with-PAL boundaries in `native/check/` (`type-flow.{c,h}`, `type-ir.{c,h}`, `type-ops.{c,h}`, `stmt-check.{c,h}`) enforce buffer capacity guards and non-aliasing before invoking the extracted Pulse loops. Run `scripts/verify-check-core.sh` at the repository root to verify the F\*/Pulse modules, reproduce the KaRaMeL-generated C and synced `packages/check/native/csrc/` copies, check the C-with-PAL contracts, run the model-checking harnesses, and execute the PICT test tables under ASan+UBSan. The native CLI statically links this verified C11 kernel via CGO (`packages/check/native/check_core_cgo.go`).
+The F\*/Pulse models in `proof/fstar/` (`PulsecTypeSets.fst`, `PulsecTypeFlow.fst`, `PulsecTypeIR.fst`, `PulsecTypeOps.fst`, `PulsecStmtCheck.fst`, `PulsecV2Snapshot.fst`) formally verify 64-bit type-set operations, branch-reachability flow joins, type IR encoding, type operations, statement checking, and stdlib snapshot layout validation, extracted to C11 via KaRaMeL. The C-with-PAL boundaries in `native/check/` (`type-flow.{c,h}`, `type-ir.{c,h}`, `type-ops.{c,h}`, `stmt-check.{c,h}`, `v2-snapshot.{c,h}`) enforce buffer capacity guards and non-aliasing before invoking the extracted Pulse loops. Run `scripts/verify-check-core.sh` at the repository root to verify the F\*/Pulse modules, reproduce the KaRaMeL-generated C, check the C-with-PAL contracts, run the model-checking harnesses, and execute the PICT test tables under ASan+UBSan. `pulsec-check-c` statically links this verified C11 kernel directly.
 
 ### Independent type inference
 

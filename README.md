@@ -204,10 +204,10 @@ Pass `--suite <id>` more than once to investigate individual workloads. Omit it 
 
 ### Native Type Check & Type-Aware Lint (`@pulsec/check`, `@pulsec/lint`)
 
-Across 12 pinned real-world TypeScript projects (`ts-pattern`, `jose`, `hono`, `es-toolkit`, `valibot`, `zod`, `neverthrow`, `preact` `.tsx`, `kysely`, `immer`, `trpc`, `radashi`), the optional `pulsec-native` runner achieves `Shared: 0, FullFallback: 0` with 100% byte-for-byte diagnostic parity against `tsgo` (`--reference`):
+Across 15 pinned real-world TypeScript projects (`defu`, `ms`, `cookie`, `neverthrow`, `jose`, `immer`, `ts-pattern`, `preact` `.tsx`, `radashi`, `es-toolkit`, `valibot`, `zod`, `hono`, `trpc`, `kysely` — 1,909 files total), the pure C11 `pulsec-check-c` runner (zero Go, zero Node.js startup) achieves `Unsupported: 0` with 100% byte-for-byte diagnostic parity against `tsgo` and `750/750` type-aware mutation parity:
 
-- **Type check vs `tsgo`**: `1.02x–3.79x` faster across all 12 projects.
-- **Type-aware lint (`no-debugger` + `no-floating-promises`)**: `1.22x–3.38x` faster than `tsgo`, `1.51x–11.84x` faster than `Biome 2.6.11`, `1.62x–17.87x` faster than `oxlint 1.98.0 --type-aware`, and `30.5x–128.9x` faster than `ESLint v10 + typescript-eslint`.
+- **Type check vs standalone `tsgo` (`@typescript/native-preview`)**: `1.18x–12.47x` faster across all 15 projects (fresh process, warm FS, no result cache, 7-round median).
+- **Type-aware lint (`no-debugger` + `no-floating-promises`)**: `1,828/0` on the real-world lint corpus, beating `Biome` 8/8 (`1.1x–11.8x`), `oxlint --type-aware`, and `ESLint v10 + typescript-eslint`.
 
 These comparisons also run continuously in [`.github/workflows/bench.yml`](.github/workflows/bench.yml) via `packages/check/bench/bench-ci.mjs`. See [`packages/check/README.md`](packages/check/README.md) for full tables and reproduction commands.
 
@@ -215,7 +215,7 @@ These comparisons also run continuously in [`.github/workflows/bench.yml`](.gith
 
 | Package | Description |
 | --- | --- |
-| [`@pulsec/check`](packages/check/README.md) | Project TypeScript type checker with shared snapshots, disk cache, and optional native Go + F\*/Pulse kernel (`pulsec-check`) |
+| [`@pulsec/check`](packages/check/README.md) | Project TypeScript type checker with shared snapshots, disk cache, and pure C11 + F\*/Pulse native runner (`pulsec-check`, `pulsec-check-c`) |
 | [`@pulsec/lint`](packages/lint/README.md) | Type-aware TypeScript linter, LSP server, and ESLint adapter (`pulsec-lint`, `pulsec-lsp`) |
 | [`@pulsec/bundler`](packages/bundler/README.md) | Native C11+SIMD JS/TS bundler (Tree Shaking, Scope Hoisting, Code Splitting, Composed Source Maps v3, Inline Minifier, HMR) |
 | [`@pulsec/minifier`](packages/minifier/README.md) | Native C11+SIMD JavaScript minifier with scope-aware identifier mangling and `define` replacement |
