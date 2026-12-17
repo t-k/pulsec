@@ -8502,6 +8502,21 @@ test('v2 substitutes generic defaults in dependent members', t => {
   assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(d => d.code), [2322])
 })
 
+test('v2 checks push with calls as both receiver and argument', t => {
+  const source = 'function list(): string[] { return []; } function value(): string { return "ok"; } list().push(value());'
+  assert.deepEqual(project(t, source.replace('string[]', 'number[]'))('check', 1, '--v2', '--json').reports.map(d => d.code), [2345])
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 accepts Set.has and WeakSet.has in conditions', t => {
+  for (const source of [
+    'function check(keys: string[], key: string) { const keySet = new Set(keys); if (keySet.has(key)) { keySet.delete(key); } }',
+    'const seen = new WeakSet<object>([Object.prototype, Error.prototype]); function check(proto: object) { if (!seen.has(proto)) { seen.add(proto); } }',
+  ]) {
+    assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+  }
+})
+
 test('v2 checks a WeakSet initializer containing built-in prototypes', t => {
   const run = project(t, 'const instances = new WeakSet<object>([Object.prototype, Error.prototype]); const contains = (value: object): boolean => instances.has(value);')
   assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
@@ -12162,6 +12177,16 @@ test('v2 checks both sides of references in a constrained join callback', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
   for (const key of ['p.pid', 'users.uid', 'p.name'])
     assert.deepEqual(project(t, source.replace(key, 'p.uid'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const open = source.replace('{users:{uid:number}, pets:{pid:number,name:string}}', 'any')
+    .replace('p.pid', 'p.other').replace('op:string', "op:'=' | '!='")
+  assert.equal(project(t, open)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [open.replace("'p.other'", '123'), open.replace(", '=',", ", '>',")])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const qualified = open.replace('= Col<D,B> | Qualified<D,B>', '= Qualified<D,B>')
+  assert.equal(project(t, qualified)('check', 0, '--v2', '--json').stats.Independent, 1)
+  assert.deepEqual(project(t, qualified.replace('p.other', 'bad.other'))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const wrongReturn = open.replace(/j => .+$/, 'j => 123)')
+  assert.deepEqual(project(t, wrongReturn)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
 
 test('v2 checks qualified column aliases in constrained arrays', t => {
@@ -12176,6 +12201,10 @@ test('v2 checks qualified column aliases in constrained arrays', t => {
   assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
   for (const bad of ['users.name', 'other.name', 'pets.none', 'pets.nameX'])
     assert.deepEqual(project(t, source.replace('pets.name', bad))('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+  const open = source.replace('{users:{id:number}, pets:{name:string}}', 'any').replace('pets.name', 'pets.other')
+  assert.equal(project(t, open)('check', 0, '--v2', '--json').stats.Independent, 1)
+  for (const bad of [open.replace('pets.other', 'bad.other'), open.replace("'users.id as uid'", '123')])
+    assert.deepEqual(project(t, bad)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
 })
 
 test('v2 checks each column in a conditional query callback', t => {
