@@ -100,7 +100,7 @@ A separate literal-data grammar accepts comments, omitted final semicolons, nest
 
 ### Benchmarks & Real-World Coverage
 
-`pulsec-check-c` requires `"strict": true` in `tsconfig.json` (projects without `strict: true` or using unsupported compiler options decline safely with exit code 2; use the JavaScript `pulsec-check` CLI for non-strict projects).
+`pulsec-check-c check` requires `"strict": true` in `tsconfig.json` (projects without `strict: true` or using unsupported compiler options decline safely with exit code 2; use the JavaScript `pulsec-check` CLI for non-strict projects, while `pulsec-check-c lint` runs on its own lint path).
 
 Across 15 pinned real-world TypeScript projects (1,909 files total), pure C11 Check v2 achieves `Unsupported: 0`, 100% byte-for-byte diagnostic parity against `tsgo`, `750/750` type-aware mutation parity, and beats standalone `tsgo` (`@typescript/native-preview`) on all 15 projects (fresh process, warm FS, no result cache, 7-round median):
 
