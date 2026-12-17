@@ -12220,3 +12220,47 @@ test('v2 checks set operands and ordered output keys', t => {
   const wrongResult = source.replace('rows: Promise<{id:number', 'rows: Promise<{id:string')
   assert.deepEqual(project(t, wrongResult)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 preserves literal names and contextual rows in named factories', t => {
+  const source = [
+    'type Factory<DB,N> = (db: DB) => {id:number}',
+    'type Expression<DB,N> = {id:number} | Factory<DB,N>',
+    'interface Creator<DB> { with<N extends string,E extends Expression<DB,N>>(name:N | (()=>N), expr:E):N }',
+    'declare function creator(): Creator<{id:number}>',
+    "const nameResult: 'items' = creator().with('items', db => db)"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace("nameResult: 'items'", "nameResult: number")
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 keeps undefined through optional split, find and replace', t => {
+  const source = [
+    'declare const sql: string',
+    "const column: string | undefined = sql?.split(/,/)?.find(s => s.toLowerCase().includes('key'))?.trimStart()?.split(/ +/)?.[0]?.replace(/x/g, '')"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace('string | undefined', 'string')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks an aliased table alongside an inherited expression', t => {
+  const source = [
+    'interface Expr<R,A> { row:R; alias:A }',
+    'interface Raw<R,A> extends Expr<R,A> { raw:true }',
+    "declare function raw():Raw<{cid:number},'p'>",
+    'type Name<D> = keyof D & string',
+    'type Named<D> = `${Name<D>} as ${string}`',
+    'type Factory<D,B extends keyof D> = (d:D)=>Expr<any,any>',
+    'type Other<D,B extends keyof D> = Expr<any,any> | Factory<D,B>',
+    'type Table<D,B extends keyof D> = Named<D> | Name<D> | Other<D,B>',
+    'type Tables<D,B extends keyof D> = Table<D,B> | ReadonlyArray<Table<D,B>>',
+    'type From<D,B extends keyof D,T extends Tables<D,B>> = [T] extends [keyof D] ? never : [T] extends [`${infer S} as ${infer A}`] ? never : T extends ReadonlyArray<infer I> ? D : never',
+    'interface Creator<D> { selectFrom<T extends Tables<D,never>>(tables:T): From<D,never,T> }',
+    'declare function creator():Creator<{items:{name:string}}>',
+    "const db: {items:{name:string}} = creator().selectFrom(['items as t', raw()])"
+  ].join('\n')
+  assert.equal(project(t, source)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const wrong = source.replace('items as t', 'other as t')
+  assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})

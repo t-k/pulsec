@@ -13,7 +13,7 @@ typedef enum {
 } V2TypeKind;
 typedef struct Signature Signature;
 struct Signature {
-  TypeId *parameters, result, overridden, this_type, parameter, constraint, key_parameter, predicate;
+  TypeId *parameters, result, overridden, this_type, parameter, constraint, second_constraint, key_parameter, predicate;
   uint32_t count, required;
   Signature *overload;
   struct V2Diag *origin;

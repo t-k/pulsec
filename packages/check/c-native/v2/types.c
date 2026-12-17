@@ -702,6 +702,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
       if (sig->constraint == TYPE_POISON)
         return TYPE_POISON;
     }
+    if (sig->type_count == 2 && sig->type_params && sig->constraint == TYPE_STRING && sig->count == 2 &&
+        sig->parameters[1] == sig->type_params[1] && g->types[sig->parameters[0]].kind == TYPE_UNION) {
+      TypeId domain = sig->second_constraint ? sig->second_constraint : g->types[sig->type_params[1]].base;
+      sig->second_constraint = substitute(g, domain, mapper, pending, depth + 1);
+      if (sig->second_constraint == TYPE_POISON)
+        return TYPE_POISON;
+    }
     if (sig->this_type) {
       sig->this_type = substitute(g, sig->this_type, mapper, pending, depth + 1);
       if (sig->this_type == TYPE_POISON)
