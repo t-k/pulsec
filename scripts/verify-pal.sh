@@ -249,7 +249,7 @@ register_kernel fast-strip "fast-strip.c#2" "native/compiler/fast-strip.c" tok_i
 register_kernel fast-strip "fast-strip.c#3" "native/compiler/fast-strip.c" fs_radix_step parse_int_literal enum_outer_namespace
 
 # Shard 5: dts-1 (dts #1-#2)
-register_kernel dts-1 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
+register_kernel dts-1 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_prescan_scalar dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
 register_kernel dts-1 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part dts_is_primitive_type_kw dts_is_valid_binding_ident scan_ident_end match_kw dts_skip_flat_obj_value dts_is_plain_flat_obj_semi dts_scan_and_validate_flat_interface_body is_continuation_prev is_continuation_next
 
 # Shard 6: dts-2 (dts #3-#5)
@@ -264,13 +264,13 @@ register_kernel minifier-1 "minifier.c#3" "native/compiler/minifier.c" is_ascii_
 register_kernel minifier-1 "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
 
 # Shard 7: minifier-2 (minifier #5-#8)
-register_kernel minifier-2 "minifier.c#5" "native/compiler/minifier.c" min_uni_ws_len is_ident_start_at min_scan_ascii_ident_end min_scan_ident_escape_end scan_ident_end is_legal_comment min_scan_digits_end scan_number_end min_u64_set_probe_has min_span_has_nl
+register_kernel minifier-2 "minifier.c#5" "native/compiler/minifier.c" min_uni_ws_len is_ident_start_at min_scan_ascii_ident_end min_scan_ident_escape_end scan_ident_end is_legal_comment min_scan_digits_end scan_number_end min_u64_set_probe_has min_span_has_nl had_nl_between
 register_kernel minifier-2 "minifier.c#6" "native/compiler/minifier.c" range_has_hoisted_decl is_heritage_extends concise_arrow_is_async define_value_needs_parens is_keep_names_fn_init min_pairs_next_cap prev_requires_statement min_is_unbraceable_blocked_kw is_single_stmt_unbraceable min_is_lf_at min_advance_utf16_pos
 register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
 register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
 
 # Shard 6: analyzer-lowering (analyzer + lowering)
-register_kernel analyzer-lowering "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before
+register_kernel analyzer-lowering "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before an_in_init_flags an_at_statement_depth_vals an_nesting_sum an_in_class_body_vals
 register_kernel analyzer-lowering "analyzer.c#2" "native/compiler/analyzer.c" an_span_has_line_break an_is_assignment_eq an_skip_ws_and_comments_back an_utf8_encode_cp an_hash_bytes an_eff_max
 register_kernel analyzer-lowering "analyzer.c#3" "native/compiler/analyzer.c" an_is_id_start_at an_is_id_cont_at an_is_id_cont an_id_byte_before an_at_id_start an_at_id_part an_skip_id_parts
 register_kernel analyzer-lowering "analyzer.c#4" "native/compiler/analyzer.c" an_is_statement_keyword an_classify_ident an_angle_closes_type
@@ -313,7 +313,7 @@ register_kernel c-native "json.h" "$scratch/c_native_json_pal.c" json_escape_kin
 register_kernel c-native "check.h" "$scratch/c_native_check_pal.c" type_bucket_n
 
 # Shard 10: c-native-v2
-register_kernel c-native-v2 "lexer.c" "packages/check/c-native/v2/lexer.c" v2_utf16_count v2_byte_at v2_utf8_decode line space v2_is_digit v2_is_hex_digit v2_hex_value ident v2_scan_jsx_text v2_scan_line_comment v2_scan_block_comment v2_scan_string v2_scan_template v2_scan_dec_digits v2_scan_hex_digits v2_scan_exponent v2_scan_number v2_scan_greater v2_scan_regex
+register_kernel c-native-v2 "lexer.c" "packages/check/c-native/v2/lexer.c" v2_kind_index_valid v2_utf16_count v2_byte_at v2_utf8_decode line space v2_is_digit v2_is_hex_digit v2_hex_value ident v2_scan_jsx_text v2_scan_line_comment v2_scan_block_comment v2_scan_string v2_scan_template v2_scan_dec_digits v2_scan_hex_digits v2_scan_exponent v2_scan_number v2_scan_greater v2_scan_regex
 register_kernel c-native-v2 "v2/parser.c" "packages/check/c-native/v2/parser.c" v2_parse_depth_ok v2_parse_mode_can_push v2_parse_mode_can_pop v2_parse_next_capacity v2_parse_atom_len v2_parse_low_flags v2_parse_high_flags v2_parse_is_word_kind v2_parse_is_assign_op v2_parse_is_literal_prop_name v2_parse_is_deprecated_boundary v2_parse_has_deprecated_tag v2_parse_is_modifier_follower_kind v2_parse_made_progress v2_parse_precedence word
 register_kernel c-native-v2 "v2/relate.c" "packages/check/c-native/v2/relate.c" v2_relate_slot_index v2_relate_app_depth_ok v2_relate_pair_in_bounds v2_relate_normalize_primitive v2_relate_any_result v2_relate_is_trivial_true v2_relate_same_projection_fields v2_relate_overflow_kind v2_relate_is_primitive_boxed_source v2_relate_is_non_record_target v2_relate_finalize_cached incomplete
 register_kernel c-native-v2 "v2/binder.c" "packages/check/c-native/v2/binder.c" v2_hash_name_len v2_bind_depth_ok v2_bind_is_container_kind v2_bind_is_alias_kind v2_bind_is_export_alias_kind v2_bind_var_flags v2_bind_decl_flags v2_bind_decl_spaces v2_bind_local_export_flags v2_bind_has_utf8_bom v2_bind_export_assign_flags v2_bind_is_module_augmentation v2_bind_is_global_name v2_bind_needs_local_export

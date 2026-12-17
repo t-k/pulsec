@@ -330,6 +330,9 @@ schedule_proof "v2_relate_cache_bounds" "v2/relate.c (coinductive cache slot, pa
 schedule_proof "v2_check_lines_arena" "v2/check.c (bounded model: library_line growth/bsearch & arena)" \
   "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_CHECK" "--function proof_v2_check_lines_and_arena --unwind 5 --object-bits 12"
 
+schedule_proof "dts_batch_free" "dts-batch.c (tmt_dts_batch_free_items ownership, NULL & double-free)" \
+  "verification/cbmc/verify_dts_batch_free.c" "$INC_STD" "--function proof_dts_batch_free_items --unwind 5 --object-bits 12"
+
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid
 done
