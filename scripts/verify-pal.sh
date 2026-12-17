@@ -70,7 +70,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-INC="-Inative -Inative/compiler -Inative/runtime -Inative/check -Inative/check/generated -Ipackages/check/c-native -Ipackages/check/c-native/v2"
+INC="-Inative -Inative/compiler -Inative/compiler/generated -Inative/runtime -Inative/check -Inative/check/generated -Ipackages/check/c-native -Ipackages/check/c-native/v2"
 FSTAR_FLAGS="--report_assumes error --z3rlimit 30 --warn_error -241-247-271-288"
 FSTAR_VER=$("$fstar" --version 2>/dev/null | head -n 1 || echo unknown)
 PAL_ID=$(sha256_file "$pal" 2>/dev/null || echo unknown)
@@ -113,10 +113,10 @@ verify_kernel_bg() {
       cat "$src"
       if [ -f "$deps" ]; then
         tr '\\\n' '  ' <"$deps" | sed 's/^[^:]*://' | tr ' ' '\n' | sort -u | while IFS= read -r dep; do
-          case "$dep" in
-            ""|/*) ;;
-            *) [ -f "$dep" ] && { printf '\n--- %s ---\n' "$dep"; cat "$dep"; } ;;
-          esac
+          if [ -n "$dep" ] && [ "${dep#/}" = "$dep" ] && [ -f "$dep" ]; then
+            printf '\n--- %s ---\n' "$dep"
+            cat "$dep"
+          fi
         done
       fi
     } | sha256_stdin

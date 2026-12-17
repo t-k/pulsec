@@ -121,20 +121,30 @@ static inline uint8_t classify_kw(_array const uint8_t *s, uint32_t len)
       }
     case 4:
       switch (c) {
-        case 'c': return !memcmp(s, "case", 4) ? KW_CASE : KW_NONE;
+        case 'c':
+          if (memcmp(s, "case", 4) == 0) return KW_CASE;
+          return KW_NONE;
         case 'e':
           if (!memcmp(s, "else", 4)) return KW_ELSE;
           if (!memcmp(s, "enum", 4)) return KW_ENUM;
           return KW_NONE;
-        case 'f': return !memcmp(s, "from", 4) ? KW_FROM : KW_NONE;
-        case 'n': return !memcmp(s, "null", 4) ? KW_NULL : KW_NONE;
+        case 'f':
+          if (memcmp(s, "from", 4) == 0) return KW_FROM;
+          return KW_NONE;
+        case 'n':
+          if (memcmp(s, "null", 4) == 0) return KW_NULL;
+          return KW_NONE;
         case 't':
           if (!memcmp(s, "type", 4)) return KW_TYPE;
           if (!memcmp(s, "this", 4)) return KW_THIS;
           if (!memcmp(s, "true", 4)) return KW_TRUE;
           return KW_NONE;
-        case 'v': return !memcmp(s, "void", 4) ? KW_VOID : KW_NONE;
-        case 'w': return !memcmp(s, "with", 4) ? KW_WITH : KW_NONE;
+        case 'v':
+          if (memcmp(s, "void", 4) == 0) return KW_VOID;
+          return KW_NONE;
+        case 'w':
+          if (memcmp(s, "with", 4) == 0) return KW_WITH;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 5:
@@ -143,49 +153,93 @@ static inline uint8_t classify_kw(_array const uint8_t *s, uint32_t len)
           if (!memcmp(s, "async", 5)) return KW_ASYNC;
           if (!memcmp(s, "await", 5)) return KW_AWAIT;
           return KW_NONE;
-        case 'b': return !memcmp(s, "break", 5) ? KW_BREAK : KW_NONE;
+        case 'b':
+          if (memcmp(s, "break", 5) == 0) return KW_BREAK;
+          return KW_NONE;
         case 'c':
           if (!memcmp(s, "const", 5)) return KW_CONST;
           if (!memcmp(s, "class", 5)) return KW_CLASS;
           if (!memcmp(s, "catch", 5)) return KW_CATCH;
           return KW_NONE;
-        case 'f': return !memcmp(s, "false", 5) ? KW_FALSE : KW_NONE;
-        case 'i': return !memcmp(s, "infer", 5) ? KW_INFER : KW_NONE;
-        case 'k': return !memcmp(s, "keyof", 5) ? KW_KEYOF : KW_NONE;
-        case 's': return !memcmp(s, "super", 5) ? KW_SUPER : KW_NONE;
-        case 't': return !memcmp(s, "throw", 5) ? KW_THROW : KW_NONE;
-        case 'u': return !memcmp(s, "using", 5) ? KW_USING : KW_NONE;
-        case 'w': return !memcmp(s, "while", 5) ? KW_WHILE : KW_NONE;
-        case 'y': return !memcmp(s, "yield", 5) ? KW_YIELD : KW_NONE;
+        case 'f':
+          if (memcmp(s, "false", 5) == 0) return KW_FALSE;
+          return KW_NONE;
+        case 'i':
+          if (memcmp(s, "infer", 5) == 0) return KW_INFER;
+          return KW_NONE;
+        case 'k':
+          if (memcmp(s, "keyof", 5) == 0) return KW_KEYOF;
+          return KW_NONE;
+        case 's':
+          if (memcmp(s, "super", 5) == 0) return KW_SUPER;
+          return KW_NONE;
+        case 't':
+          if (memcmp(s, "throw", 5) == 0) return KW_THROW;
+          return KW_NONE;
+        case 'u':
+          if (memcmp(s, "using", 5) == 0) return KW_USING;
+          return KW_NONE;
+        case 'w':
+          if (memcmp(s, "while", 5) == 0) return KW_WHILE;
+          return KW_NONE;
+        case 'y':
+          if (memcmp(s, "yield", 5) == 0) return KW_YIELD;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 6:
       switch (c) {
-        case 'a': return !memcmp(s, "assert", 6) ? KW_ASSERT : KW_NONE;
-        case 'd': return !memcmp(s, "delete", 6) ? KW_DELETE : KW_NONE;
-        case 'e': return !memcmp(s, "export", 6) ? KW_EXPORT : KW_NONE;
-        case 'i': return !memcmp(s, "import", 6) ? KW_IMPORT : KW_NONE;
-        case 'm': return !memcmp(s, "module", 6) ? KW_MODULE : KW_NONE;
-        case 'p': return !memcmp(s, "public", 6) ? KW_PUBLIC : KW_NONE;
-        case 'r': return !memcmp(s, "return", 6) ? KW_RETURN : KW_NONE;
+        case 'a':
+          if (memcmp(s, "assert", 6) == 0) return KW_ASSERT;
+          return KW_NONE;
+        case 'd':
+          if (memcmp(s, "delete", 6) == 0) return KW_DELETE;
+          return KW_NONE;
+        case 'e':
+          if (memcmp(s, "export", 6) == 0) return KW_EXPORT;
+          return KW_NONE;
+        case 'i':
+          if (memcmp(s, "import", 6) == 0) return KW_IMPORT;
+          return KW_NONE;
+        case 'm':
+          if (memcmp(s, "module", 6) == 0) return KW_MODULE;
+          return KW_NONE;
+        case 'p':
+          if (memcmp(s, "public", 6) == 0) return KW_PUBLIC;
+          return KW_NONE;
+        case 'r':
+          if (memcmp(s, "return", 6) == 0) return KW_RETURN;
+          return KW_NONE;
         case 's':
           if (!memcmp(s, "static", 6)) return KW_STATIC;
           if (!memcmp(s, "switch", 6)) return KW_SWITCH;
           return KW_NONE;
-        case 't': return !memcmp(s, "typeof", 6) ? KW_TYPEOF : KW_NONE;
-        case 'u': return !memcmp(s, "unique", 6) ? KW_UNIQUE : KW_NONE;
+        case 't':
+          if (memcmp(s, "typeof", 6) == 0) return KW_TYPEOF;
+          return KW_NONE;
+        case 'u':
+          if (memcmp(s, "unique", 6) == 0) return KW_UNIQUE;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 7:
       switch (c) {
-        case 'a': return !memcmp(s, "asserts", 7) ? KW_ASSERTS : KW_NONE;
+        case 'a':
+          if (memcmp(s, "asserts", 7) == 0) return KW_ASSERTS;
+          return KW_NONE;
         case 'd':
           if (!memcmp(s, "declare", 7)) return KW_DECLARE;
           if (!memcmp(s, "default", 7)) return KW_DEFAULT;
           return KW_NONE;
-        case 'e': return !memcmp(s, "extends", 7) ? KW_EXTENDS : KW_NONE;
-        case 'f': return !memcmp(s, "finally", 7) ? KW_FINALLY : KW_NONE;
-        case 'p': return !memcmp(s, "private", 7) ? KW_PRIVATE : KW_NONE;
+        case 'e':
+          if (memcmp(s, "extends", 7) == 0) return KW_EXTENDS;
+          return KW_NONE;
+        case 'f':
+          if (memcmp(s, "finally", 7) == 0) return KW_FINALLY;
+          return KW_NONE;
+        case 'p':
+          if (memcmp(s, "private", 7) == 0) return KW_PRIVATE;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 8:
@@ -194,19 +248,37 @@ static inline uint8_t classify_kw(_array const uint8_t *s, uint32_t len)
           if (!memcmp(s, "abstract", 8)) return KW_ABSTRACT;
           if (!memcmp(s, "accessor", 8)) return KW_ACCESSOR;
           return KW_NONE;
-        case 'c': return !memcmp(s, "continue", 8) ? KW_CONTINUE : KW_NONE;
-        case 'd': return !memcmp(s, "debugger", 8) ? KW_DEBUGGER : KW_NONE;
-        case 'f': return !memcmp(s, "function", 8) ? KW_FUNCTION : KW_NONE;
-        case 'o': return !memcmp(s, "override", 8) ? KW_OVERRIDE : KW_NONE;
-        case 'r': return !memcmp(s, "readonly", 8) ? KW_READONLY : KW_NONE;
+        case 'c':
+          if (memcmp(s, "continue", 8) == 0) return KW_CONTINUE;
+          return KW_NONE;
+        case 'd':
+          if (memcmp(s, "debugger", 8) == 0) return KW_DEBUGGER;
+          return KW_NONE;
+        case 'f':
+          if (memcmp(s, "function", 8) == 0) return KW_FUNCTION;
+          return KW_NONE;
+        case 'o':
+          if (memcmp(s, "override", 8) == 0) return KW_OVERRIDE;
+          return KW_NONE;
+        case 'r':
+          if (memcmp(s, "readonly", 8) == 0) return KW_READONLY;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 9:
       switch (c) {
-        case 'i': return !memcmp(s, "interface", 9) ? KW_INTERFACE : KW_NONE;
-        case 'n': return !memcmp(s, "namespace", 9) ? KW_NAMESPACE : KW_NONE;
-        case 'p': return !memcmp(s, "protected", 9) ? KW_PROTECTED : KW_NONE;
-        case 's': return !memcmp(s, "satisfies", 9) ? KW_SATISFIES : KW_NONE;
+        case 'i':
+          if (memcmp(s, "interface", 9) == 0) return KW_INTERFACE;
+          return KW_NONE;
+        case 'n':
+          if (memcmp(s, "namespace", 9) == 0) return KW_NAMESPACE;
+          return KW_NONE;
+        case 'p':
+          if (memcmp(s, "protected", 9) == 0) return KW_PROTECTED;
+          return KW_NONE;
+        case 's':
+          if (memcmp(s, "satisfies", 9) == 0) return KW_SATISFIES;
+          return KW_NONE;
         default: return KW_NONE;
       }
     case 10:
@@ -216,7 +288,10 @@ static inline uint8_t classify_kw(_array const uint8_t *s, uint32_t len)
       }
       return KW_NONE;
     case 11:
-      return (c == 'c' && !memcmp(s, "constructor", 11)) ? KW_CONSTRUCTOR : KW_NONE;
+      if (c == 'c') {
+        if (memcmp(s, "constructor", 11) == 0) return KW_CONSTRUCTOR;
+      }
+      return KW_NONE;
     default:
       return KW_NONE;
   }
@@ -424,7 +499,7 @@ static inline bool is_id_cont(uint8_t c)
   _ensures(return == ((tmt_id_lut[c] & 2U) != 0U))
 { return (tmt_id_lut[c] & 2U) != 0U; }
 static inline bool is_hex(uint8_t c)
-  _ensures(return <==> ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+  _ensures(return == ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
 static inline bool tok_is_kw(const fs_t *p, uint8_t kw)

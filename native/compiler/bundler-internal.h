@@ -90,9 +90,9 @@ static inline uint32_t bnd_ts_next_wq_cap(uint32_t cur_cap)
 }
 
 /* Tree Shaking monotonic statement live-bit mark (unbounded FStar/Pulse memory-safety & monotonicity proof) */
-static inline bool bnd_ts_mark_live_bit(uint8_t *live_flags, uint32_t len, uint32_t idx)
-  _requires(idx < len)
-  _ensures(live_flags[idx] == 1U)
+static inline bool bnd_ts_mark_live_bit(_array uint8_t *live_flags, uint32_t len, uint32_t idx)
+  _requires(live_flags._length >= len && idx < len)
+  _ensures(live_flags._length == _old(live_flags._length) && live_flags[idx] == 1U)
 {
   if (idx >= len) return false;
   uint8_t prev = live_flags[idx];

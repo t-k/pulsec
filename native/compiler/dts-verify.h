@@ -193,64 +193,148 @@ static inline uint8_t dv_classify_kw(_array const uint8_t *s, uint32_t len)
       return DV_KW_NONE;
     case 4:
       switch (s[0]) {
-        case 'c': return !memcmp(s, "case", 4) ? DV_KW_CASE : DV_KW_NONE;
-        case 'e': return !memcmp(s, "else", 4) ? DV_KW_ELSE : !memcmp(s, "enum", 4) ? DV_KW_ENUM : DV_KW_NONE;
-        case 'n': return !memcmp(s, "null", 4) ? DV_KW_NULL : DV_KW_NONE;
-        case 't': return !memcmp(s, "this", 4) ? DV_KW_THIS : !memcmp(s, "true", 4) ? DV_KW_TRUE : !memcmp(s, "type", 4) ? DV_KW_TYPE : DV_KW_NONE;
-        case 'v': return !memcmp(s, "void", 4) ? DV_KW_VOID : DV_KW_NONE;
-        case 'w': return !memcmp(s, "with", 4) ? DV_KW_WITH : DV_KW_NONE;
+        case 'c':
+          if (memcmp(s, "case", 4) == 0) return DV_KW_CASE;
+          return DV_KW_NONE;
+        case 'e':
+          if (memcmp(s, "else", 4) == 0) return DV_KW_ELSE;
+          if (memcmp(s, "enum", 4) == 0) return DV_KW_ENUM;
+          return DV_KW_NONE;
+        case 'n':
+          if (memcmp(s, "null", 4) == 0) return DV_KW_NULL;
+          return DV_KW_NONE;
+        case 't':
+          if (memcmp(s, "this", 4) == 0) return DV_KW_THIS;
+          if (memcmp(s, "true", 4) == 0) return DV_KW_TRUE;
+          if (memcmp(s, "type", 4) == 0) return DV_KW_TYPE;
+          return DV_KW_NONE;
+        case 'v':
+          if (memcmp(s, "void", 4) == 0) return DV_KW_VOID;
+          return DV_KW_NONE;
+        case 'w':
+          if (memcmp(s, "with", 4) == 0) return DV_KW_WITH;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 5:
       switch (s[0]) {
-        case 'a': return !memcmp(s, "async", 5) ? DV_KW_ASYNC : !memcmp(s, "await", 5) ? DV_KW_AWAIT : DV_KW_NONE;
-        case 'b': return !memcmp(s, "break", 5) ? DV_KW_BREAK : DV_KW_NONE;
-        case 'c': return !memcmp(s, "catch", 5) ? DV_KW_CATCH : !memcmp(s, "class", 5) ? DV_KW_CLASS : !memcmp(s, "const", 5) ? DV_KW_CONST : DV_KW_NONE;
-        case 'f': return !memcmp(s, "false", 5) ? DV_KW_FALSE : DV_KW_NONE;
-        case 'i': return !memcmp(s, "infer", 5) ? DV_KW_INFER : DV_KW_NONE;
-        case 'k': return !memcmp(s, "keyof", 5) ? DV_KW_KEYOF : DV_KW_NONE;
-        case 's': return !memcmp(s, "super", 5) ? DV_KW_SUPER : DV_KW_NONE;
-        case 't': return !memcmp(s, "throw", 5) ? DV_KW_THROW : DV_KW_NONE;
-        case 'w': return !memcmp(s, "while", 5) ? DV_KW_WHILE : DV_KW_NONE;
-        case 'y': return !memcmp(s, "yield", 5) ? DV_KW_YIELD : DV_KW_NONE;
+        case 'a':
+          if (memcmp(s, "async", 5) == 0) return DV_KW_ASYNC;
+          if (memcmp(s, "await", 5) == 0) return DV_KW_AWAIT;
+          return DV_KW_NONE;
+        case 'b':
+          if (memcmp(s, "break", 5) == 0) return DV_KW_BREAK;
+          return DV_KW_NONE;
+        case 'c':
+          if (memcmp(s, "catch", 5) == 0) return DV_KW_CATCH;
+          if (memcmp(s, "class", 5) == 0) return DV_KW_CLASS;
+          if (memcmp(s, "const", 5) == 0) return DV_KW_CONST;
+          return DV_KW_NONE;
+        case 'f':
+          if (memcmp(s, "false", 5) == 0) return DV_KW_FALSE;
+          return DV_KW_NONE;
+        case 'i':
+          if (memcmp(s, "infer", 5) == 0) return DV_KW_INFER;
+          return DV_KW_NONE;
+        case 'k':
+          if (memcmp(s, "keyof", 5) == 0) return DV_KW_KEYOF;
+          return DV_KW_NONE;
+        case 's':
+          if (memcmp(s, "super", 5) == 0) return DV_KW_SUPER;
+          return DV_KW_NONE;
+        case 't':
+          if (memcmp(s, "throw", 5) == 0) return DV_KW_THROW;
+          return DV_KW_NONE;
+        case 'w':
+          if (memcmp(s, "while", 5) == 0) return DV_KW_WHILE;
+          return DV_KW_NONE;
+        case 'y':
+          if (memcmp(s, "yield", 5) == 0) return DV_KW_YIELD;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 6:
       switch (s[0]) {
-        case 'd': return !memcmp(s, "delete", 6) ? DV_KW_DELETE : DV_KW_NONE;
-        case 'e': return !memcmp(s, "export", 6) ? DV_KW_EXPORT : DV_KW_NONE;
-        case 'i': return !memcmp(s, "import", 6) ? DV_KW_IMPORT : DV_KW_NONE;
-        case 'p': return !memcmp(s, "public", 6) ? DV_KW_PUBLIC : DV_KW_NONE;
-        case 'r': return !memcmp(s, "return", 6) ? DV_KW_RETURN : DV_KW_NONE;
-        case 's': return !memcmp(s, "static", 6) ? DV_KW_STATIC : !memcmp(s, "switch", 6) ? DV_KW_SWITCH : DV_KW_NONE;
-        case 't': return !memcmp(s, "typeof", 6) ? DV_KW_TYPEOF : DV_KW_NONE;
-        case 'u': return !memcmp(s, "unique", 6) ? DV_KW_UNIQUE : DV_KW_NONE;
+        case 'd':
+          if (memcmp(s, "delete", 6) == 0) return DV_KW_DELETE;
+          return DV_KW_NONE;
+        case 'e':
+          if (memcmp(s, "export", 6) == 0) return DV_KW_EXPORT;
+          return DV_KW_NONE;
+        case 'i':
+          if (memcmp(s, "import", 6) == 0) return DV_KW_IMPORT;
+          return DV_KW_NONE;
+        case 'p':
+          if (memcmp(s, "public", 6) == 0) return DV_KW_PUBLIC;
+          return DV_KW_NONE;
+        case 'r':
+          if (memcmp(s, "return", 6) == 0) return DV_KW_RETURN;
+          return DV_KW_NONE;
+        case 's':
+          if (memcmp(s, "static", 6) == 0) return DV_KW_STATIC;
+          if (memcmp(s, "switch", 6) == 0) return DV_KW_SWITCH;
+          return DV_KW_NONE;
+        case 't':
+          if (memcmp(s, "typeof", 6) == 0) return DV_KW_TYPEOF;
+          return DV_KW_NONE;
+        case 'u':
+          if (memcmp(s, "unique", 6) == 0) return DV_KW_UNIQUE;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 7:
       switch (s[0]) {
-        case 'd': return !memcmp(s, "declare", 7) ? DV_KW_DECLARE : !memcmp(s, "default", 7) ? DV_KW_DEFAULT : DV_KW_NONE;
-        case 'e': return !memcmp(s, "extends", 7) ? DV_KW_EXTENDS : DV_KW_NONE;
-        case 'f': return !memcmp(s, "finally", 7) ? DV_KW_FINALLY : DV_KW_NONE;
-        case 'p': return !memcmp(s, "private", 7) ? DV_KW_PRIVATE : DV_KW_NONE;
+        case 'd':
+          if (memcmp(s, "declare", 7) == 0) return DV_KW_DECLARE;
+          if (memcmp(s, "default", 7) == 0) return DV_KW_DEFAULT;
+          return DV_KW_NONE;
+        case 'e':
+          if (memcmp(s, "extends", 7) == 0) return DV_KW_EXTENDS;
+          return DV_KW_NONE;
+        case 'f':
+          if (memcmp(s, "finally", 7) == 0) return DV_KW_FINALLY;
+          return DV_KW_NONE;
+        case 'p':
+          if (memcmp(s, "private", 7) == 0) return DV_KW_PRIVATE;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 8:
       switch (s[0]) {
-        case 'a': return !memcmp(s, "abstract", 8) ? DV_KW_ABSTRACT : DV_KW_NONE;
-        case 'c': return !memcmp(s, "continue", 8) ? DV_KW_CONTINUE : DV_KW_NONE;
-        case 'd': return !memcmp(s, "debugger", 8) ? DV_KW_DEBUGGER : DV_KW_NONE;
-        case 'f': return !memcmp(s, "function", 8) ? DV_KW_FUNCTION : DV_KW_NONE;
-        case 'o': return !memcmp(s, "override", 8) ? DV_KW_OVERRIDE : DV_KW_NONE;
-        case 'r': return !memcmp(s, "readonly", 8) ? DV_KW_READONLY : DV_KW_NONE;
+        case 'a':
+          if (memcmp(s, "abstract", 8) == 0) return DV_KW_ABSTRACT;
+          return DV_KW_NONE;
+        case 'c':
+          if (memcmp(s, "continue", 8) == 0) return DV_KW_CONTINUE;
+          return DV_KW_NONE;
+        case 'd':
+          if (memcmp(s, "debugger", 8) == 0) return DV_KW_DEBUGGER;
+          return DV_KW_NONE;
+        case 'f':
+          if (memcmp(s, "function", 8) == 0) return DV_KW_FUNCTION;
+          return DV_KW_NONE;
+        case 'o':
+          if (memcmp(s, "override", 8) == 0) return DV_KW_OVERRIDE;
+          return DV_KW_NONE;
+        case 'r':
+          if (memcmp(s, "readonly", 8) == 0) return DV_KW_READONLY;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 9:
       switch (s[0]) {
-        case 'i': return !memcmp(s, "interface", 9) ? DV_KW_INTERFACE : DV_KW_NONE;
-        case 'n': return !memcmp(s, "namespace", 9) ? DV_KW_NAMESPACE : DV_KW_NONE;
-        case 'p': return !memcmp(s, "protected", 9) ? DV_KW_PROTECTED : DV_KW_NONE;
-        case 's': return !memcmp(s, "satisfies", 9) ? DV_KW_SATISFIES : DV_KW_NONE;
+        case 'i':
+          if (memcmp(s, "interface", 9) == 0) return DV_KW_INTERFACE;
+          return DV_KW_NONE;
+        case 'n':
+          if (memcmp(s, "namespace", 9) == 0) return DV_KW_NAMESPACE;
+          return DV_KW_NONE;
+        case 'p':
+          if (memcmp(s, "protected", 9) == 0) return DV_KW_PROTECTED;
+          return DV_KW_NONE;
+        case 's':
+          if (memcmp(s, "satisfies", 9) == 0) return DV_KW_SATISFIES;
+          return DV_KW_NONE;
         default: return DV_KW_NONE;
       }
     case 10:
@@ -284,6 +368,8 @@ static inline bool dv_scan_template_tail_range(
                        (*kind_out == DV_TOK_TPL_FULL || *kind_out == DV_TOK_TPL_HEAD)))
 {
   uint32_t i = pos;
+  *next_pos_out = pos;
+  *kind_out = DV_TOK_EOF;
   while (i < end)
     _invariant(_live(i) && i >= pos && i <= end && src._length == end)
     _decreases(end - i)

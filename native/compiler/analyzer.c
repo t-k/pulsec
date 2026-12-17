@@ -111,7 +111,7 @@ static inline uint32_t an_push_rec(
  * ------------------------------------------------------------------------- */
 
 static inline bool an_is_ws(uint8_t c)
-  _ensures(return <==> (c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11))
+  _ensures(return == (c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11))
 {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
@@ -149,7 +149,7 @@ static inline uint32_t an_utf8_ws_len(_array const uint8_t *src, uint32_t pos, u
 static inline bool an_is_id_start_at(_array const uint8_t *src, uint32_t pos, uint32_t len)
   _requires(src._length >= len && len <= 0x7fffffffU)
   _ensures(pos >= len ==> !return)
-  _ensures((pos < len && src[pos] < 0x80U) ==> (return <==> ((tmt_id_lut[src[pos]] & 1U) != 0)))
+  _ensures((pos < len && src[pos] < 0x80U) ==> (return == ((tmt_id_lut[src[pos]] & 1U) != 0)))
 {
   if (pos >= len) return false;
   uint8_t c = src[pos];
@@ -160,7 +160,7 @@ static inline bool an_is_id_start_at(_array const uint8_t *src, uint32_t pos, ui
 static inline bool an_is_id_cont_at(_array const uint8_t *src, uint32_t pos, uint32_t len)
   _requires(src._length >= len && len <= 0x7fffffffU)
   _ensures(pos >= len ==> !return)
-  _ensures((pos < len && src[pos] < 0x80U) ==> (return <==> ((tmt_id_lut[src[pos]] & 2U) != 0)))
+  _ensures((pos < len && src[pos] < 0x80U) ==> (return == ((tmt_id_lut[src[pos]] & 2U) != 0)))
 {
   if (pos >= len) return false;
   uint8_t c = src[pos];
@@ -173,7 +173,7 @@ static inline uint32_t an_hex_digit(uint8_t c)
   _ensures((c >= 48 && c <= 57) ==> return == (uint32_t)(c - 48))
   _ensures((c >= 97 && c <= 102) ==> return == (uint32_t)(c - 87))
   _ensures((c >= 65 && c <= 70) ==> return == (uint32_t)(c - 55))
-  _ensures((return == 16U) <==> !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+  _ensures((return == 16U) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 {
   if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
   if (c >= 'a' && c <= 'f') return (uint32_t)(c - 'a' + 10);
@@ -213,7 +213,7 @@ static inline uint32_t an_ident_escape_len(_array const uint8_t *src, uint32_t p
 }
 
 static inline bool an_is_id_cont(uint8_t c)
-  _ensures(return <==> ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
+  _ensures(return == ((tmt_id_lut[c] & 2U) != 0 || c >= 0x80U))
 {
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
@@ -237,7 +237,7 @@ static inline uint32_t an_skip_ws_back(_array const uint8_t *src, uint32_t p)
   _requires(src._length >= p && p <= 0x7fffffffU)
   _ensures(return <= p)
 {
-  uint32_t n;
+  uint32_t n = 0U;
   while ((n = an_ws_len_back(src, p)) > 0)
     _invariant(_live(p) && _live(n))
     _invariant(p <= _old(p))
@@ -993,21 +993,38 @@ static bool an_is_statement_keyword(_array const uint8_t *s, uint32_t len)
 {
   switch (len) {
     case 2:
-      return memcmp(s, "if", 2) == 0 || memcmp(s, "do", 2) == 0;
+      if (memcmp(s, "if", 2) == 0) return true;
+      if (memcmp(s, "do", 2) == 0) return true;
+      return false;
     case 3:
-      return memcmp(s, "for", 3) == 0 || memcmp(s, "try", 3) == 0;
+      if (memcmp(s, "for", 3) == 0) return true;
+      if (memcmp(s, "try", 3) == 0) return true;
+      return false;
     case 4:
-      return memcmp(s, "with", 4) == 0 || memcmp(s, "else", 4) == 0 || memcmp(s, "case", 4) == 0;
+      if (memcmp(s, "with", 4) == 0) return true;
+      if (memcmp(s, "else", 4) == 0) return true;
+      if (memcmp(s, "case", 4) == 0) return true;
+      return false;
     case 5:
-      return memcmp(s, "while", 5) == 0 || memcmp(s, "throw", 5) == 0 ||
-             memcmp(s, "break", 5) == 0 || memcmp(s, "catch", 5) == 0;
+      if (memcmp(s, "while", 5) == 0) return true;
+      if (memcmp(s, "throw", 5) == 0) return true;
+      if (memcmp(s, "break", 5) == 0) return true;
+      if (memcmp(s, "catch", 5) == 0) return true;
+      return false;
     case 6:
-      return memcmp(s, "switch", 6) == 0 || memcmp(s, "return", 6) == 0 ||
-             memcmp(s, "import", 6) == 0 || memcmp(s, "export", 6) == 0;
+      if (memcmp(s, "switch", 6) == 0) return true;
+      if (memcmp(s, "return", 6) == 0) return true;
+      if (memcmp(s, "import", 6) == 0) return true;
+      if (memcmp(s, "export", 6) == 0) return true;
+      return false;
     case 7:
-      return memcmp(s, "finally", 7) == 0 || memcmp(s, "default", 7) == 0;
+      if (memcmp(s, "finally", 7) == 0) return true;
+      if (memcmp(s, "default", 7) == 0) return true;
+      return false;
     case 8:
-      return memcmp(s, "continue", 8) == 0 || memcmp(s, "debugger", 8) == 0;
+      if (memcmp(s, "continue", 8) == 0) return true;
+      if (memcmp(s, "debugger", 8) == 0) return true;
+      return false;
     default:
       return false;
   }
@@ -3542,24 +3559,34 @@ static uint8_t an_classify_ident(_array const uint8_t *s, uint32_t len)
   switch (len) {
     case 2:
       if (memcmp(s, "if", 2) == 0) return PREV_CTRL_KW;
-      if (memcmp(s, "in", 2) == 0 || memcmp(s, "of", 2) == 0 || memcmp(s, "do", 2) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "in", 2) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "of", 2) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "do", 2) == 0) return PREV_KEYWORD_DIV;
       return PREV_EXPR_END;
     case 3:
       if (memcmp(s, "for", 3) == 0) return PREV_CTRL_KW;
       if (memcmp(s, "new", 3) == 0) return PREV_KEYWORD_DIV;
-      if (memcmp(s, "var", 3) == 0 || memcmp(s, "let", 3) == 0) return PREV_DECL_KW;
+      if (memcmp(s, "var", 3) == 0) return PREV_DECL_KW;
+      if (memcmp(s, "let", 3) == 0) return PREV_DECL_KW;
       return PREV_EXPR_END;
     case 4:
       if (memcmp(s, "with", 4) == 0) return PREV_CTRL_KW;
-      if (memcmp(s, "case", 4) == 0 || memcmp(s, "else", 4) == 0 || memcmp(s, "void", 4) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "case", 4) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "else", 4) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "void", 4) == 0) return PREV_KEYWORD_DIV;
       return PREV_EXPR_END;
     case 5:
       if (memcmp(s, "while", 5) == 0) return PREV_CTRL_KW;
-      if (memcmp(s, "throw", 5) == 0 || memcmp(s, "yield", 5) == 0 || memcmp(s, "await", 5) == 0) return PREV_KEYWORD_DIV;
-      if (memcmp(s, "const", 5) == 0 || memcmp(s, "class", 5) == 0) return PREV_DECL_KW;
+      if (memcmp(s, "throw", 5) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "yield", 5) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "await", 5) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "const", 5) == 0) return PREV_DECL_KW;
+      if (memcmp(s, "class", 5) == 0) return PREV_DECL_KW;
       return PREV_EXPR_END;
     case 6:
-      if (memcmp(s, "return", 6) == 0 || memcmp(s, "typeof", 6) == 0 || memcmp(s, "delete", 6) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "return", 6) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "typeof", 6) == 0) return PREV_KEYWORD_DIV;
+      if (memcmp(s, "delete", 6) == 0) return PREV_KEYWORD_DIV;
       return PREV_EXPR_END;
     case 7:
       if (memcmp(s, "extends", 7) == 0) return PREV_KEYWORD_DIV;
@@ -3813,8 +3840,16 @@ static bool an_angle_closes_type(_array const uint8_t *src, uint32_t end)
   if (p == name_end) return false;
   uint32_t k = an_skip_ws_back(src, p);
   if (k > 0U && src[k - 1U] == ':') return true;
-  if (k >= 7U && memcmp(src + k - 7U, "extends", 7) == 0 && !an_id_byte_before(src, k - 7U)) return true;
-  if (k >= 10U && memcmp(src + k - 10U, "implements", 10) == 0 && !an_id_byte_before(src, k - 10U)) return true;
+  if (k >= 7U) {
+    if (memcmp(src + k - 7U, "extends", 7) == 0) {
+      if (!an_id_byte_before(src, k - 7U)) return true;
+    }
+  }
+  if (k >= 10U) {
+    if (memcmp(src + k - 10U, "implements", 10) == 0) {
+      if (!an_id_byte_before(src, k - 10U)) return true;
+    }
+  }
   return false;
 }
 

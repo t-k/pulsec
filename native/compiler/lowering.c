@@ -121,7 +121,7 @@ static bool trivia(lowering *lower) {
 }
 
 static bool space(uint8_t byte)
-  _ensures(return <==> (byte == 32 || byte == 9 || byte == 10 || byte == 13))
+  _ensures(return == (byte == 32 || byte == 9 || byte == 10 || byte == 13))
 { return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'; }
 
 static void tag_space(lowering *lower) {
@@ -310,7 +310,7 @@ typedef struct {
 enum { enum_safe_limit_shift = 53, enum_depth = 48 };
 
 static bool enum_safe(int64_t value)
-  _ensures(return <==> (value >= -9007199254740991LL && value <= 9007199254740991LL))
+  _ensures(return == (value >= -9007199254740991LL && value <= 9007199254740991LL))
 {
   const int64_t limit = (INT64_C(1) << enum_safe_limit_shift) - 1;
   return value >= -limit && value <= limit;
@@ -355,33 +355,73 @@ static bool enum_reserved(_array const uint8_t *word, uint32_t width)
 {
   switch (width) {
     case 2:
-      return !memcmp(word, "in", 2) || !memcmp(word, "do", 2) || !memcmp(word, "if", 2);
+      if (memcmp(word, "in", 2) == 0) return true;
+      if (memcmp(word, "do", 2) == 0) return true;
+      if (memcmp(word, "if", 2) == 0) return true;
+      return false;
     case 3:
-      return !memcmp(word, "NaN", 3) || !memcmp(word, "new", 3) || !memcmp(word, "for", 3) ||
-        !memcmp(word, "try", 3) || !memcmp(word, "var", 3) || !memcmp(word, "let", 3);
+      if (memcmp(word, "NaN", 3) == 0) return true;
+      if (memcmp(word, "new", 3) == 0) return true;
+      if (memcmp(word, "for", 3) == 0) return true;
+      if (memcmp(word, "try", 3) == 0) return true;
+      if (memcmp(word, "var", 3) == 0) return true;
+      if (memcmp(word, "let", 3) == 0) return true;
+      return false;
     case 4:
-      return !memcmp(word, "true", 4) || !memcmp(word, "null", 4) || !memcmp(word, "this", 4) ||
-        !memcmp(word, "void", 4) || !memcmp(word, "case", 4) || !memcmp(word, "else", 4) ||
-        !memcmp(word, "enum", 4) || !memcmp(word, "with", 4);
+      if (memcmp(word, "true", 4) == 0) return true;
+      if (memcmp(word, "null", 4) == 0) return true;
+      if (memcmp(word, "this", 4) == 0) return true;
+      if (memcmp(word, "void", 4) == 0) return true;
+      if (memcmp(word, "case", 4) == 0) return true;
+      if (memcmp(word, "else", 4) == 0) return true;
+      if (memcmp(word, "enum", 4) == 0) return true;
+      if (memcmp(word, "with", 4) == 0) return true;
+      return false;
     case 5:
-      return !memcmp(word, "false", 5) || !memcmp(word, "await", 5) || !memcmp(word, "yield", 5) ||
-        !memcmp(word, "super", 5) || !memcmp(word, "class", 5) || !memcmp(word, "async", 5) ||
-        !memcmp(word, "break", 5) || !memcmp(word, "catch", 5) || !memcmp(word, "const", 5) ||
-        !memcmp(word, "throw", 5) || !memcmp(word, "while", 5);
+      if (memcmp(word, "false", 5) == 0) return true;
+      if (memcmp(word, "await", 5) == 0) return true;
+      if (memcmp(word, "yield", 5) == 0) return true;
+      if (memcmp(word, "super", 5) == 0) return true;
+      if (memcmp(word, "class", 5) == 0) return true;
+      if (memcmp(word, "async", 5) == 0) return true;
+      if (memcmp(word, "break", 5) == 0) return true;
+      if (memcmp(word, "catch", 5) == 0) return true;
+      if (memcmp(word, "const", 5) == 0) return true;
+      if (memcmp(word, "throw", 5) == 0) return true;
+      if (memcmp(word, "while", 5) == 0) return true;
+      return false;
     case 6:
-      return !memcmp(word, "typeof", 6) || !memcmp(word, "delete", 6) || !memcmp(word, "import", 6) ||
-        !memcmp(word, "export", 6) || !memcmp(word, "return", 6) || !memcmp(word, "switch", 6) ||
-        !memcmp(word, "static", 6) || !memcmp(word, "public", 6);
+      if (memcmp(word, "typeof", 6) == 0) return true;
+      if (memcmp(word, "delete", 6) == 0) return true;
+      if (memcmp(word, "import", 6) == 0) return true;
+      if (memcmp(word, "export", 6) == 0) return true;
+      if (memcmp(word, "return", 6) == 0) return true;
+      if (memcmp(word, "switch", 6) == 0) return true;
+      if (memcmp(word, "static", 6) == 0) return true;
+      if (memcmp(word, "public", 6) == 0) return true;
+      return false;
     case 7:
-      return !memcmp(word, "default", 7) || !memcmp(word, "extends", 7) || !memcmp(word, "finally", 7) ||
-        !memcmp(word, "package", 7) || !memcmp(word, "private", 7);
+      if (memcmp(word, "default", 7) == 0) return true;
+      if (memcmp(word, "extends", 7) == 0) return true;
+      if (memcmp(word, "finally", 7) == 0) return true;
+      if (memcmp(word, "package", 7) == 0) return true;
+      if (memcmp(word, "private", 7) == 0) return true;
+      return false;
     case 8:
-      return !memcmp(word, "Infinity", 8) || !memcmp(word, "function", 8) ||
-        !memcmp(word, "continue", 8) || !memcmp(word, "debugger", 8);
+      if (memcmp(word, "Infinity", 8) == 0) return true;
+      if (memcmp(word, "function", 8) == 0) return true;
+      if (memcmp(word, "continue", 8) == 0) return true;
+      if (memcmp(word, "debugger", 8) == 0) return true;
+      return false;
     case 9:
-      return !memcmp(word, "undefined", 9) || !memcmp(word, "interface", 9) || !memcmp(word, "protected", 9);
+      if (memcmp(word, "undefined", 9) == 0) return true;
+      if (memcmp(word, "interface", 9) == 0) return true;
+      if (memcmp(word, "protected", 9) == 0) return true;
+      return false;
     case 10:
-      return !memcmp(word, "instanceof", 10) || !memcmp(word, "implements", 10);
+      if (memcmp(word, "instanceof", 10) == 0) return true;
+      if (memcmp(word, "implements", 10) == 0) return true;
+      return false;
     default:
       return false;
   }
@@ -987,7 +1027,7 @@ static bool jsx_property_value(lowering *lower, uint32_t depth, uint32_t name_en
 }
 
 static bool jsx_blank(char byte)
-  _ensures(return <==> (byte == 32 || byte == 9 || byte == 13 || byte == 10))
+  _ensures(return == (byte == 32 || byte == 9 || byte == 13 || byte == 10))
 { return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n'; }
 
 /*
@@ -1130,7 +1170,7 @@ static void put_jsx_key(lowering *lower, const jsx_props *props) {
 }
 
 static bool jsx_newline(uint8_t byte)
-  _ensures(return <==> (byte == 13 || byte == 10))
+  _ensures(return == (byte == 13 || byte == 10))
 { return byte == '\r' || byte == '\n'; }
 
 static uint32_t jsx_space_width(_array const uint8_t *bytes, uint32_t remaining)
@@ -1451,7 +1491,7 @@ static bool pragma_text(const uint8_t *text, uint32_t available, const char *wor
  * TypeScript emitter decides it.
  */
 static bool pragma_space(uint8_t byte)
-  _ensures(return <==> (byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12))
+  _ensures(return == (byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12))
 {
   return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\v' || byte == '\f';
 }
@@ -1969,7 +2009,7 @@ static bool comparison_angle(TmtPulseMemory_tape input, uint32_t at, bool certai
 #if defined(TMT_AUDIT_V8) || defined(C2PULSE)
 static bool dotted_property(_array const uint8_t *code, uint32_t first)
   _requires(code._length >= first)
-  _ensures(return <==> (first > 0U && code[first - 1U] == 46 && (first == 1U || code[first - 2U] != 46)))
+  _ensures(return == (first > 0U && code[first - 1U] == 46 && (first == 1U || code[first - 2U] != 46)))
 {
   return first > 0U && code[first - 1U] == '.' && (first == 1U || code[first - 2U] != '.');
 }
@@ -2368,17 +2408,17 @@ static bool assertion_exposes_statement(TmtPulseMemory_tape input, TmtGrammar_sp
 /* An enum at module level or inside a block. */
 /* A record whose text is replaced: an enum at module level or inside a block, or the head of an export assignment. */
 static bool opens_namespace(uint32_t kind)
-  _ensures(return <==> (kind == namespace_head || kind == namespace_head_merged))
+  _ensures(return == (kind == namespace_head || kind == namespace_head_merged))
 { return kind == namespace_head || kind == namespace_head_merged; }
 
 static bool namespace_record(uint32_t kind)
-  _ensures(return <==> ((kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged))
+  _ensures(return == ((kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged))
 {
   return (kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged;
 }
 
 static bool enum_record(uint32_t kind)
-  _ensures(return <==> (kind == runtime_enum || kind == local_enum || kind == export_assignment ||
+  _ensures(return == (kind == runtime_enum || kind == local_enum || kind == export_assignment ||
                         (kind >= namespace_head && kind <= namespace_enum) || kind == namespace_bare_variable || kind == namespace_head_merged ||
                         kind == import_require || kind == import_alias))
 {
@@ -2517,7 +2557,7 @@ typedef struct {
 } parameter_insertion;
 
 static bool encloses(TmtGrammar_span outer, TmtGrammar_span inner)
-  _ensures(return <==> (outer.first <= inner.first && inner.last <= outer.last))
+  _ensures(return == (outer.first <= inner.first && inner.last <= outer.last))
 {
   return outer.first <= inner.first && inner.last <= outer.last;
 }
@@ -3672,7 +3712,7 @@ enum_only:
 /* Kind 21 is a class member that is erased whole; a class rewritten as an expression must lose it in the source. */
 /* Kind 36, the `export` of a declaration in a namespace body, tells the lowering that a namespace takes the class. */
 static bool legacy_record(uint32_t kind)
-  _ensures(return <==> ((kind >= 50 && kind <= 56) || kind == 60 || kind == 64 || kind == 65 || kind == 21 || kind == namespace_declaration ||
+  _ensures(return == ((kind >= 50 && kind <= 56) || kind == 60 || kind == 64 || kind == 65 || kind == 21 || kind == namespace_declaration ||
                         kind == type_arguments || kind == class_implements || kind == 59 || kind == type_annotation || kind == type_assertion ||
                         kind == erased_local_type || kind == arrow_result || kind == terminated_class_field || kind == prefix_assertion))
 {
@@ -3955,7 +3995,8 @@ static bool plain_triple_slash_line(_array const uint8_t *line, uint32_t width)
   {
     at++;
   }
-  if (width - at < 11U || memcmp(line + at, "<reference ", 11) != 0) return false;
+  if (width - at < 11U) return false;
+  if (memcmp(line + at, "<reference ", 11) != 0) return false;
   at += 11U;
   while (at < width && line[at] == ' ')
     _invariant(_live(at) && at <= width)
@@ -3963,10 +4004,18 @@ static bool plain_triple_slash_line(_array const uint8_t *line, uint32_t width)
   {
     at++;
   }
-  if (width - at >= 5U && memcmp(line + at, "types", 5) == 0) at += 5U;
-  else if (width - at >= 4U && memcmp(line + at, "path", 4) == 0) at += 4U;
-  else if (width - at >= 3U && memcmp(line + at, "lib", 3) == 0) at += 3U;
-  else return false;
+  uint32_t attr_len = 0U;
+  if (width - at >= 5U) {
+    if (memcmp(line + at, "types", 5) == 0) attr_len = 5U;
+  }
+  if (attr_len == 0U && width - at >= 4U) {
+    if (memcmp(line + at, "path", 4) == 0) attr_len = 4U;
+  }
+  if (attr_len == 0U && width - at >= 3U) {
+    if (memcmp(line + at, "lib", 3) == 0) attr_len = 3U;
+  }
+  if (attr_len == 0U) return false;
+  at += attr_len;
   /* TypeScript allows spaces around the equals sign. */
   while (at < width && line[at] == ' ')
     _invariant(_live(at) && at <= width)

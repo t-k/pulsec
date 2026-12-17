@@ -335,6 +335,7 @@ static uint32_t v2_scan_string(_array const char *s, uint32_t size, uint32_t i, 
   _ensures(return >= i && return <= size && (*terminated ==> return > i))
 {
   uint32_t p = i;
+  *terminated = false;
   while (p < size)
     _invariant(_live(p))
     _invariant(p >= i && p <= size && s._length >= size)
@@ -367,6 +368,7 @@ static uint32_t v2_scan_template(_array const char *s, uint32_t size, uint32_t i
            (*status == 2u ==> return >= i + 2u))
 {
   uint32_t p = i;
+  *status = 0u;
   while (p < size)
     _invariant(_live(p))
     _invariant(p >= i && p <= size && s._length >= size)
@@ -489,6 +491,7 @@ static uint32_t v2_scan_regex(_array const char *s, uint32_t size, uint32_t star
 {
   uint32_t i = start;
   bool set = false;
+  *terminated = false;
   while (i < size)
     _invariant(_live(i) && _live(set))
     _invariant(i >= start && i <= size && s._length >= size)
