@@ -19,17 +19,13 @@
 #include "lowering.h"
 #include "source-map.h"
 
-bool tmt_valid_javascript_module(const char *code, size_t length)
-  _ensures(return == true)
-{
+bool tmt_valid_javascript_module(const char *code, size_t length) {
   (void)code;
   (void)length;
   return true;
 }
 
-bool tmt_valid_javascript_module_latin1(const char *code, size_t length)
-  _ensures(return == true)
-{
+bool tmt_valid_javascript_module_latin1(const char *code, size_t length) {
   (void)code;
   (void)length;
   return true;

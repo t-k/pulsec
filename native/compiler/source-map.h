@@ -61,8 +61,8 @@ static inline bool tmt_map_reserve(tmt_map_writer *map, size_t extra) {
 static inline uint64_t tmt_map_vlq_zigzag(int64_t value)
   _requires(value >= -4294967295LL && value <= 4294967295LL)
   _ensures(return <= 8589934591ULL)
-  _ensures((value < 0) ==> (return % 2ULL == 1ULL))
-  _ensures((value >= 0) ==> (return % 2ULL == 0ULL))
+  _ensures((value >= 0) ==> (return == (uint64_t)value * 2ULL && return % 2ULL == 0ULL))
+  _ensures((value < 0) ==> (return == ((uint64_t)(-(value + 1)) + 1ULL) * 2ULL + 1ULL && return % 2ULL == 1ULL))
 {
   if (value < 0) {
     return ((uint64_t)(-(value + 1)) + 1ULL) * 2ULL + 1ULL;
@@ -144,7 +144,9 @@ static inline size_t tmt_map_mark_slot(size_t count, uint32_t target)
 static inline bool tmt_map_mark(tmt_map_source *cursor) {
   if ((cursor->at.offset >> 12) < cursor->count) return true;
   if (cursor->count == cursor->capacity) {
-    const size_t capacity = tmt_map_mark_next_cap(cursor->capacity, SIZE_MAX / sizeof(tmt_map_point));
+    const size_t max_cap = SIZE_MAX / sizeof(tmt_map_point);
+    if (cursor->capacity > max_cap / 2) return false;
+    const size_t capacity = tmt_map_mark_next_cap(cursor->capacity, max_cap);
     tmt_map_point *grown = realloc(cursor->marks, capacity * sizeof(*grown));
     if (!grown) return false;
     cursor->marks = grown;

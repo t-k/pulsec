@@ -286,6 +286,7 @@ static inline bool dv_scan_template_tail_range(
   uint32_t i = pos;
   while (i < end)
     _invariant(_live(i) && i >= pos && i <= end && src._length == end)
+    _decreases(end - i)
   {
     const uint8_t c = src[i];
     if (c == '\\') {
@@ -803,7 +804,11 @@ static inline bool dv_is_binding_id(const dv_t *p)
 
 static inline bool dv_is_eval_or_arguments(_array const uint8_t *src, uint32_t end, uint32_t start, uint32_t tok_end)
   _requires(src._length == end && start <= tok_end && tok_end <= end)
-  _ensures((tok_end - start != 4U && tok_end - start != 9U) ==> return == false)
+  _ensures(return == (
+    (tok_end - start == 4U && src[start] == 'e' && src[start + 1U] == 'v' && src[start + 2U] == 'a' && src[start + 3U] == 'l') ||
+    (tok_end - start == 9U && src[start] == 'a' && src[start + 1U] == 'r' && src[start + 2U] == 'g' &&
+     src[start + 3U] == 'u' && src[start + 4U] == 'm' && src[start + 5U] == 'e' &&
+     src[start + 6U] == 'n' && src[start + 7U] == 't' && src[start + 8U] == 's')))
 {
   (void)end;
   const uint32_t len = tok_end - start;

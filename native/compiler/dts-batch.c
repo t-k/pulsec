@@ -49,16 +49,18 @@ static inline void dts_batch_sort_large_bucket(
   _requires(items._length == count && order._length == count && large_count <= count)
   _requires(_forall(uint32_t k, k < large_count ==> order[k] < count))
   _ensures(items._length == count && order._length == count)
+  _ensures(_forall(uint32_t k, k < large_count ==> order[k] < count))
 {
   /* Order the large bucket descending so the largest file starts immediately on slot 0.
    * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
   if (large_count > 1U && large_count <= 64U)
-    _ensures(items._length == count && order._length == count)
+    _ensures(items._length == count && order._length == count && _forall(uint32_t k, k < large_count ==> order[k] < count))
   {
     for (uint32_t a = 1U; a < large_count; a++)
       _invariant(_live(a))
       _invariant(a <= large_count && large_count <= count && items._length == count && order._length == count)
       _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+      _decreases(large_count - a)
     {
       const uint32_t key = order[a];
       const uint32_t ksz = items[key].size;
@@ -67,6 +69,7 @@ static inline void dts_batch_sort_large_bucket(
         _invariant(_live(b))
         _invariant(b <= a && a < large_count && large_count <= count && items._length == count && order._length == count)
         _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+        _decreases(b)
       {
         order[b] = order[b - 1U];
         b--;
@@ -81,6 +84,7 @@ static inline void dts_batch_sort_large_bucket(
       _invariant(_live(a) && _live(max_pos) && _live(max_sz))
       _invariant(a <= large_count && max_pos < large_count && large_count <= count && items._length == count && order._length == count)
       _invariant(_forall(uint32_t k, k < large_count ==> order[k] < count))
+      _decreases(large_count - a)
     {
       if (items[order[a]].size > max_sz) {
         max_sz = items[order[a]].size;
@@ -108,6 +112,7 @@ static inline void build_lpt_order(
     _invariant(_live(i0) && _live(out_i))
     _invariant(i0 <= count && out_i <= i0 && items._length == count && order._length == count)
     _invariant(_forall(uint32_t k, k < out_i ==> order[k] < count))
+    _decreases(count - i0)
   {
     if (dts_batch_lpt_bucket(items[i0].size) == 0U) {
       order[out_i] = i0;
@@ -119,6 +124,7 @@ static inline void build_lpt_order(
   for (uint32_t i1 = 0U; i1 < count; i1++)
     _invariant(_live(i1) && _live(out_i) && _live(large_count))
     _invariant(i1 <= count && out_i <= count && large_count <= count && items._length == count && order._length == count)
+    _decreases(count - i1)
   {
     if (dts_batch_lpt_bucket(items[i1].size) == 1U && out_i < count) {
       order[out_i] = i1;
@@ -128,6 +134,7 @@ static inline void build_lpt_order(
   for (uint32_t i2 = 0U; i2 < count; i2++)
     _invariant(_live(i2) && _live(out_i) && _live(large_count))
     _invariant(i2 <= count && out_i <= count && large_count <= count && items._length == count && order._length == count)
+    _decreases(count - i2)
   {
     if (dts_batch_lpt_bucket(items[i2].size) == 2U && out_i < count) {
       order[out_i] = i2;

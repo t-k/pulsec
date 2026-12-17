@@ -157,6 +157,7 @@ static inline bool bnd_u64_set_probe_has(_array const uint64_t *keys, uint32_t c
   for (uint32_t probe = 0; probe < cap; probe++)
     _invariant(_live(probe) && _live(idx) && _live(key))
     _invariant(probe <= cap && idx < cap && key == (h ? h : 1ULL) && keys._length == cap)
+    _decreases(cap - probe)
   {
     const uint64_t cur = keys[idx];
     if (cur == key) return true;

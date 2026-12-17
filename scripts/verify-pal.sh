@@ -89,27 +89,39 @@ verify_kernel_bg() {
   mkdir -p "$mod_cache"
 
   pp="$scratch/${idx}_${safe_label}.pp"
+  deps="$scratch/${idx}_${safe_label}.d"
   pp_status=0
   # shellcheck disable=SC2086
-  "$cc_pre" -E -P $INC -DC2PULSE -DTMT_SCALAR_SCANS "$src" >"$pp" 2>"${logf}.pp_err" || pp_status=$?
+  "$cc_pre" -E -P -MMD -MF "$deps" $INC -DC2PULSE -DTMT_SCALAR_SCANS "$src" >"$pp" 2>"${logf}.pp_err" || pp_status=$?
   if [ "$pp_status" -ne 0 ]; then
     {
       printf '[pal %2d] %-24s FAILED (preprocess exit=%d)\n' "$idx" "$label" "$pp_status"
       cat "${logf}.pp_err"
     } >"$logf"
-    rm -f "$pp" "${logf}.pp_err"
+    rm -f "$pp" "$deps" "${logf}.pp_err"
     echo "$pp_status" >"$rcf"
     return 0
   fi
   rm -f "${logf}.pp_err"
 
+  # Hash both preprocessed output AND raw source/header files because pal.h's
+  # __capture_args(p) expands to __COUNTER__ under clang -E, stripping contract predicates.
   digest=$(
     {
-      printf 'v=3\npal=%s\nfstar=%s\nfstar_flags=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$FSTAR_FLAGS" "$label" "$fns"
+      printf 'v=4\npal=%s\nfstar=%s\nfstar_flags=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$FSTAR_FLAGS" "$label" "$fns"
       cat "$pp"
+      cat "$src"
+      if [ -f "$deps" ]; then
+        tr '\\\n' '  ' <"$deps" | sed 's/^[^:]*://' | tr ' ' '\n' | sort -u | while IFS= read -r dep; do
+          case "$dep" in
+            ""|/*) ;;
+            *) [ -f "$dep" ] && { printf '\n--- %s ---\n' "$dep"; cat "$dep"; } ;;
+          esac
+        done
+      fi
     } | sha256_stdin
   )
-  rm -f "$pp"
+  rm -f "$pp" "$deps"
   short_dig=$(printf '%.12s' "$digest")
   stamp="$cache/${safe_label}_${digest}.ok"
 
@@ -218,7 +230,7 @@ register_kernel runtime-compiler-1 "tmt_simd_scan.h#1" "$scratch/tmt_simd_scan_p
 register_kernel runtime-compiler-1 "tmt_simd_scan.h#2" "$scratch/tmt_simd_scan_pal.c" tmt_ident_run tmt_template_run tmt_hspace_run tmt_space_run tmt_jsx_quote_run tmt_jsx_text_run tmt_erase_type_run tmt_projection_width
 register_kernel runtime-compiler-1 "addon.c#1" "native/compiler/addon.c" ordered contains_comment_marker ascii_buffer ascii_prefix ascii_text spells_helper_letter ascii_star_barrel copy_and_check_ascii
 register_kernel runtime-compiler-1 "addon.c#2" "native/compiler/addon.c" tmt_utf8_step utf8_decode4 widen_utf8 valid_utf8
-register_kernel runtime-compiler-1 "fuzz.c" "native/compiler/fuzz.c" tmt_valid_javascript_module tmt_valid_javascript_module_latin1 fuzz_projection_byte_ok
+register_kernel runtime-compiler-1 "fuzz.c" "native/compiler/fuzz.c" fuzz_projection_byte_ok
 register_kernel runtime-compiler-1 "dts-batch.c" "native/compiler/dts-batch.c" dts_batch_worker_count dts_batch_lpt_bucket dts_batch_sort_large_bucket build_lpt_order
 register_kernel runtime-compiler-1 "bundler-split-order.h" "$scratch/bundler_split_order_pal.c" bnd_split_is_static_req bnd_split_find_ext_import_stmt bnd_split_imp_next_cap bnd_split_evt_cap bnd_split_chunk_cap
 register_kernel runtime-compiler-1 "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words bnd_ts_next_wq_cap bnd_ts_mark_live_bit bnd_fnv1a bnd_u64_set_probe_has
@@ -239,7 +251,7 @@ register_kernel runtime-compiler-2 "minifier.c#2" "native/compiler/minifier.c" t
 register_kernel runtime-compiler-2 "minifier.c#3" "native/compiler/minifier.c" is_ascii_ident_start is_ascii_ident_cont is_ident_cont_byte is_digit is_ws_non_nl tok_eq is_regex_preceding_keyword is_restricted_keyword is_js_never_binding is_js_reserved is_control_header_kw
 register_kernel runtime-compiler-2 "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
 
-# Shard 3: c-native
+# Shard 5: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress
 register_kernel c-native "cache.h#2" "$scratch/c_native_cache_pal.c" pulsec_hex_digit pulsec_hex32 pulsec_cache_header_valid pulsec_put_u32 pulsec_get_u32 pulsec_put_u64 pulsec_get_u64 pulsec_sha256_init_state pulsec_sha256_put_be64 pulsec_sha256_encode_digest pulsec_cache_write_valid
 register_kernel c-native "project.c" "packages/check/c-native/project.c" alloc_align_size alloc_chunk_cap ends_bytes path_parent_len has_utf8_bom is_jsx_ident_start is_jsx_ident_cont ascii_tolower is_es202x_range path_hash_bucket worker_thread_count is_control_byte is_json_escape_byte json_close_delim next_file_capacity is_relative_or_abs_spec discover_span_valid

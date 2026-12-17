@@ -61,7 +61,9 @@ bool pulsec_v2_validate_counts(
   ));
 
 bool pulsec_v2_mask128_contains(uint64_t lo, uint64_t hi, uint32_t id)
-  _ensures(id >= 128U ==> !return);
+  _ensures((id >= 128U ==> !return) &&
+           (id < 64U ==> return == (((lo >> id) & 1ULL) != 0ULL)) &&
+           (id >= 64U && id < 128U ==> return == (((hi >> (id - 64U)) & 1ULL) != 0ULL)));
 
 bool pulsec_v2_mask128_subset(
   uint64_t sub_lo,

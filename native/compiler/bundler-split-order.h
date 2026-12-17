@@ -84,6 +84,7 @@ static inline int32_t bnd_split_find_ext_import_stmt(_array const bnd_stmt_t *st
   uint32_t lo = 0, hi = stmt_count;
   while (lo < hi)
     _invariant(_live(lo) && _live(hi) && lo <= hi && hi <= stmt_count && stmts._length == stmt_count)
+    _decreases(hi - lo)
   {
     uint32_t mid = lo + (hi - lo) / 2U;
     if (stmts[mid].start < req_start) lo = mid + 1U;
