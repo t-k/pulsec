@@ -98,7 +98,8 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->isolated << 12) | ((uint64_t)p->implicit_returns << 13) | ((uint64_t)p->implicit_override << 14) |
       ((uint64_t)p->consistent_case << 15) | ((uint64_t)p->object_has_own << 16) | ((uint64_t)p->bigint_literals << 17) |
       ((uint64_t)p->iterator_helpers << 18) | ((uint64_t)p->erasable << 19) | ((uint64_t)p->reject_unreachable << 20) |
-      ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22) | ((uint64_t)p->segmenter << 23);
+      ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22) | ((uint64_t)p->segmenter << 23) |
+      ((uint64_t)p->check_v2 << 24);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_u64(&ctx, (uint64_t)p->count);
@@ -218,7 +219,7 @@ int emit(const Project *p) {
   return emit_impl(p, NULL, NULL, NULL, NULL);
 }
 static int usage(int code) {
-  fputs("pulsec-native "
+  fputs("pulsec-check-c "
 #ifdef PULSEC_LINT_ONLY
         "lint "
 #else
@@ -305,7 +306,7 @@ int main(int argc, char **argv) {
     release_project(&p);
     return result;
   }
-  if (mode == LEGACY && env && eq(env, "1"))
+  if (mode == LEGACY && (!p.lint || (env && eq(env, "1"))))
     mode = V2;
   p.check_v2 = mode == V2;
   if (mode == SHADOW) {
@@ -323,7 +324,7 @@ int main(int argc, char **argv) {
   int status;
   if (load_project(&p, project)) {
     uint8_t cache_key[32];
-    bool use_cache = mode == LEGACY && cache_dir && *cache_dir && !p.unsupported_config;
+    bool use_cache = mode != SHADOW && cache_dir && *cache_dir && !p.unsupported_config;
     bool hit = false;
     if (use_cache) {
       compute_cache_key(&p, cache_key);

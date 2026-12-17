@@ -17,7 +17,7 @@ function projectDirectory(t, source, files = {}, config = {}) {
   }
   return dir
 }
-function project(t, ...inputs) {
+function cliProject(t, ...inputs) {
   const dir = projectDirectory(t, ...inputs)
   return (mode, status, ...args) => {
     const result = spawnSync(bin, [mode, '-p', dir, ...args], {
@@ -31,11 +31,12 @@ function project(t, ...inputs) {
     return { reports, stats, file: join(dir, 'src/main.ts'), output: result.stdout }
   }
 }
+const project = cliProject
 const rows = readFileSync(join(import.meta.dirname, 'cli.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
 for (const row of rows) {
   const [mode, input, format] = row.split('\t')
   test(row, t => {
-    const source = { clean: 'const x: number = 42;', error: 'const x: number = "no"; debugger;', unsupported: 'const x = "unterminated' }[input]
+    const source = { clean: 'const x: number = 42;', error: mode === 'lint' ? 'const x: number = "no"; debugger;' : 'const x: number = "no";', unsupported: 'const x = "unterminated' }[input]
     const status = { clean: 0, error: 1, unsupported: 2 }[input]
     const { file, output, stats } = project(t, source)(mode, status, ...(format === 'json' ? ['--json'] : []))
     assert.equal(stats.Unsupported, Number(status === 2))
@@ -48,6 +49,22 @@ for (const row of rows) {
     assert.equal(output, format === 'json' ? JSON.stringify(status ? [report] : []) + '\n' : status ? text : '')
   })
 }
+test('default check reports unresolved types like explicit v2', t => {
+  const run = project(t, 'const x: Missing = 1;')
+  const actual = run('check', 1, '--json')
+  assert.deepEqual(actual.reports.map(r => r.code), [2304])
+  assert.equal(actual.output, run('check', 1, '--v2', '--json').output)
+})
+
+{
+  // Shadow mode exposes the legacy check results asserted by this suite.
+  function project(t, ...inputs) {
+    const run = cliProject(t, ...inputs)
+    return (mode, status, ...args) => mode === 'check'
+      ? run(mode, status, '--v2-shadow', ...args)
+      : run(mode, status, ...args)
+  }
+
 test('JSONC inheritance, exclusion, relative and package edges', t => {
   const run = project(t, 'import { n } from "../lib.js"; import { task } from "pkg"; const x: string = n; task();', {
     'base.json': '{/*test*/"include":["src"],"exclude":["**/*.spec.ts"],}',
@@ -4056,7 +4073,7 @@ test('generic method overload declarations retain every signature', t => {
 test('persistent cache-dir reuses verified results, invalidates edits, ignores tampering, and never caches unsupported', t => {
   const cacheDir = mkdtempSync(join(root, 'cache-'))
   t.after(() => rmSync(cacheDir, { recursive: true, force: true }))
-  const run = project(t, 'export const n: number = 42;')
+  const run = cliProject(t, 'export const n: number = 42;')
   const cold = run('check', 0, '--json', '--cache-dir', cacheDir)
   assert.equal(cold.stats.Reused, 0)
   assert.equal(cold.stats.Independent, 1)
@@ -4087,7 +4104,7 @@ test('persistent cache-dir reuses verified results, invalidates edits, ignores t
   assert.equal(errWarm.output, errCold.output)
 
   // Unsupported results must never be cached.
-  const unsup = project(t, 'const x: Missing = 1;')
+  const unsup = cliProject(t, 'const x = "unfinished')
   const u1 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
   assert.equal(u1.stats.Reused, 0)
   const u2 = unsup('check', 2, '--json', '--cache-dir', cacheDir)
@@ -6428,6 +6445,8 @@ test('constrained rest inference keeps failed bounds on the false branch', t => 
     project(t, 'type Mixed<T> = T extends ['+items+'] ? R : string;')('check', 2)
 })
 
+}
+
 const modes = readFileSync(join(import.meta.dirname, 'modes.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
 for (const row of modes) {
   test('execution contract ' + row, t => {
@@ -6455,13 +6474,15 @@ for (const row of modes) {
     const unsupported = Number(input === 'unsupported')
     assert.equal(actual.status, baseline.status)
     assert.equal(actual.stdout, baseline.stdout)
-    if (mode !== 'legacy') {
+    if (mode === 'shadow') {
       assert.equal(actual.stats.Reused, 0)
       if (cache === 'cold') assert.ok(!existsSync(path))
     }
-    if (mode === 'v2' || mode === 'env') {
+    if (mode !== 'shadow') {
+      const reused = cache === 'warm' && !unsupported ? 2 : 0
+      assert.equal(actual.stats.Reused, reused)
       assert.equal(actual.stats.Unsupported, unsupported)
-      assert.equal(actual.stats.Independent, 2 - unsupported)
+      assert.equal(actual.stats.Independent, 2 - unsupported - reused)
       assert.equal(actual.stats.Diagnostics, Number(input === 'error'))
     }
     if (mode === 'shadow') {

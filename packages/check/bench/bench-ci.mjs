@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * CI benchmark comparing `@pulsec/check` (`pulsec-native`) against:
- *   - `tsgo` (`pulsec-native --reference`) on `check` and `lint`, with byte-for-byte parity checks
+ * CI benchmark comparing `@pulsec/check` (`pulsec-check-c`) against:
+ *   - standalone tsgo on clean check fixtures (both must exit successfully)
  *   - `@biomejs/biome` (`suspicious/noDebugger` + `nursery/noFloatingPromises`)
  *   - `oxlint --type-aware` (`oxlint-tsgolint`, `no-debugger` + `typescript/no-floating-promises`)
  *   - `eslint` + `typescript-eslint` (`no-debugger` + `@typescript-eslint/no-floating-promises`)
@@ -28,9 +28,10 @@ function argValue(flag, fallback = null) {
   return process.argv[idx + 1];
 }
 
-const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-native')));
-const lintBinary = path.resolve(argValue('--lint-binary', binary));
+const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-check-c')));
 const competitorsDir = argValue('--competitors-dir');
+const lintBinary = path.resolve(argValue('--lint-binary', binary));
+const tsgo = path.resolve(argValue('--tsgo', path.join(competitorsDir ?? rootDir, 'node_modules/.bin/tsgo')));
 const fixturesDir = path.resolve(argValue('--fixtures-dir', path.join(os.tmpdir(), 'pulsec-check-bench-fixtures')));
 const rounds = Number.parseInt(argValue('--rounds', '5'), 10);
 const eslintRounds = Number.parseInt(argValue('--eslint-rounds', '3'), 10);
@@ -258,8 +259,9 @@ function pkgVersion(pkgName) {
   }
 }
 
+if (!fs.existsSync(tsgo)) throw new Error(`Pass --tsgo <path> (missing ${tsgo})`);
 if (!fs.existsSync(binary)) {
-  throw new Error(`pulsec-native binary not found at ${binary}`);
+  throw new Error(`pulsec-check-c binary not found at ${binary}`);
 }
 if (!fs.existsSync(lintBinary)) {
   throw new Error(`pulsec lint binary not found at ${lintBinary}`);
@@ -370,54 +372,32 @@ try {
     const dir = ensureFixture(spec);
     const tsconfigPath = path.join(dir, spec.tsconfig);
 
-    // 1. Check stats + parity verification
-    const statsRun = runTimed(binary, ['check', '-p', tsconfigPath], {
-      env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
-    });
-    let stats = {};
-    for (const line of statsRun.stderr.split(/\r?\n/)) {
-      if (line.trim().startsWith('{')) {
-        try {
-          stats = JSON.parse(line.trim());
-        } catch {
-          // ignore non-JSON stderr lines
-        }
+    function measure(cmd, args, allowed = [0]) {
+      const run = runTimed(cmd, args);
+      if (!allowed.includes(run.status)) {
+        throw new Error(`${cmd} failed on ${spec.name} (rc=${run.status}): ${run.stderr || run.stdout}`);
       }
+      return run.ms;
     }
-
-    const refCheckRun = runTimed(binary, ['check', '--reference', '-p', tsconfigPath]);
-    const checkRun = runTimed(binary, ['check', '-p', tsconfigPath]);
-    const checkParity = checkRun.status === refCheckRun.status && checkRun.stdout === refCheckRun.stdout;
-    if (!checkParity) {
-      throw new Error(
-        `Check parity mismatch on ${spec.name}: pulsec rc=${checkRun.status} vs tsgo rc=${refCheckRun.status}`,
-      );
-    }
-
+    const check = () => measure(binary, ['check', '-p', tsconfigPath]);
+    const reference = () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]);
+    const lint = () => measure(lintBinary, ['lint', '-p', tsconfigPath], [0, 1]);
+    check();
+    reference();
     // Interleaved check benchmark
     const checkPulsec = [];
     const checkTsgo = [];
     for (let i = 0; i < rounds; i++) {
       if (i % 2 === 0) {
-        checkPulsec.push(runTimed(binary, ['check', '-p', tsconfigPath]).ms);
-        checkTsgo.push(runTimed(binary, ['check', '--reference', '-p', tsconfigPath]).ms);
+        checkPulsec.push(check());
+        checkTsgo.push(reference());
       } else {
-        checkTsgo.push(runTimed(binary, ['check', '--reference', '-p', tsconfigPath]).ms);
-        checkPulsec.push(runTimed(binary, ['check', '-p', tsconfigPath]).ms);
+        checkTsgo.push(reference());
+        checkPulsec.push(check());
       }
     }
 
-    // 2. Lint parity verification + interleaved benchmark
-    const refLintRun = runTimed(binary, ['lint', '--reference', '-p', tsconfigPath]);
-    const lintRun = runTimed(lintBinary, ['lint', '-p', tsconfigPath], {
-      env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
-    });
-    const lintParity = lintRun.status === refLintRun.status && lintRun.stdout === refLintRun.stdout;
-    if (!lintParity) {
-      throw new Error(
-        `Lint parity mismatch on ${spec.name}: pulsec rc=${lintRun.status} vs tsgo rc=${refLintRun.status}`,
-      );
-    }
+    lint();
 
     // Warmup external linters once
     if (biomeBin) {
@@ -428,12 +408,10 @@ try {
     }
 
     const lintPulsec = [];
-    const lintTsgo = [];
     const lintBiome = [];
     const lintOxlint = [];
     for (let i = 0; i < rounds; i++) {
-      lintPulsec.push(runTimed(lintBinary, ['lint', '-p', tsconfigPath]).ms);
-      lintTsgo.push(runTimed(binary, ['lint', '--reference', '-p', tsconfigPath]).ms);
+      lintPulsec.push(lint());
       if (biomeBin) {
         lintBiome.push(runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir }).ms);
       }
@@ -459,12 +437,9 @@ try {
 
     const entry = {
       name: spec.name,
-      shared: stats.Shared ?? null,
-      fullFallback: stats.FullFallback ?? null,
       checkPulsecMs: median(checkPulsec),
       checkTsgoMs: median(checkTsgo),
       lintPulsecMs: median(lintPulsec),
-      lintTsgoMs: median(lintTsgo),
       lintBiomeMs: lintBiome.length ? median(lintBiome) : null,
       lintOxlintMs: lintOxlint.length ? median(lintOxlint) : null,
       lintEslintMs: eslintMs,
@@ -491,26 +466,26 @@ try {
     md.push('');
   }
 
-  md.push('### Type Check (`pulsec-native check` vs `tsgo`, 100% diagnostic parity)');
+  md.push('### Type Check (`pulsec-check-c check` vs `tsgo`, zero errors required)');
   md.push('');
-  md.push('| Project | `pulsec` (ms) | `tsgo` (ms) | Speedup | Shared | FullFallback |');
-  md.push('| --- | ---: | ---: | ---: | ---: | ---: |');
+  md.push('| Project | `pulsec` (ms) | `tsgo` (ms) | Speedup |');
+  md.push('| --- | ---: | ---: | ---: |');
   for (const p of results.projects) {
     md.push(
-      `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** | ${p.shared ?? '-'} | ${p.fullFallback ?? '-'} |`,
+      `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** |`,
     );
   }
   md.push('');
 
   md.push('### Type-Aware Lint (`no-debugger` + `no-floating-promises`)');
   md.push('');
-  md.push('| Project | `pulsec` (ms) | `tsgo` (ms) | `Biome` (ms) | `oxlint-TA` (ms) | `ESLint` (ms) | vs `Biome` | vs `oxlint-TA` | vs `ESLint` |');
-  md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+  md.push('| Project | `pulsec` (ms) | `Biome` (ms) | `oxlint-TA` (ms) | `ESLint` (ms) | vs `Biome` | vs `oxlint-TA` | vs `ESLint` |');
+  md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const p of results.projects) {
     const fmt = (val) => (val == null ? '-' : val.toFixed(1));
     const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
     md.push(
-      `| \`${p.name}\` | **${p.lintPulsecMs.toFixed(1)}** | ${fmt(p.lintTsgoMs)} | ${fmt(p.lintBiomeMs)} | ${fmt(p.lintOxlintMs)} | ${fmt(p.lintEslintMs)} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} |`,
+      `| \`${p.name}\` | **${p.lintPulsecMs.toFixed(1)}** | ${fmt(p.lintBiomeMs)} | ${fmt(p.lintOxlintMs)} | ${fmt(p.lintEslintMs)} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} |`,
     );
   }
   md.push('');

@@ -278,7 +278,7 @@ pgs_verify_bin="$pgs_root/bin/pgs-verify"
 if [ -x "$pgs_cc_bin" ] && [ -x "$pgs_verify_bin" ] && [ "${PULSEC_DISABLE_PGS:-0}" != "1" ]; then
   "$pgs_verify_bin" --cache-dir "$work/pgs-cache" -I native/runtime -I native/compiler -I native/check -I "$work" \
     native/check/type-flow.c native/check/type-ir.c native/check/stmt-check.c \
-    -o "$work/pgs.cert.json"
+    -o "$work/pgs.cert.json" -- -std=c11
   "$pgs_cc_bin" --pgs-cert="$work/pgs.cert.json" -std=c11 -Werror -Wall -Wextra \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
     -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
@@ -315,9 +315,8 @@ else
   "$work/test_stmt_check_pict" verification/pict/stmt_check.tsv
 fi
 
-csrc=packages/check/native/csrc
 case "${1:-}" in
-  --update) mkdir -p "$out" "$csrc" ;;
+  --update) mkdir -p "$out" ;;
   '') ;;
   *) echo 'Usage: scripts/verify-check-core.sh [--update]' >&2; exit 2 ;;
 esac
@@ -325,35 +324,7 @@ for file in Custard.c Custard.h PulsecTypeIR.c PulsecTypeIR.h PulsecTypeOps.c Pu
   sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$work/$file" >"$work/stable"
   if [ "${1:-}" = '--update' ]; then
     cp "$work/stable" "$out/$file"
-    case "$file" in
-      PulsecV2Snapshot.*) ;;
-      *) cp "$work/stable" "$csrc/$file" ;;
-    esac
   else
     diff -u "$out/$file" "$work/stable"
-    case "$file" in
-      PulsecV2Snapshot.*) ;;
-      *) diff -u "$csrc/$file" "$work/stable" ;;
-    esac
-  fi
-done
-for pair in \
-  "native/check/type-flow.c:type-flow.c" \
-  "native/check/type-flow.h:type-flow.h" \
-  "native/check/type-ir.c:type-ir.c" \
-  "native/check/type-ir.h:type-ir.h" \
-  "native/check/type-ops.c:type-ops.c" \
-  "native/check/type-ops.h:type-ops.h" \
-  "native/check/stmt-check.c:stmt-check.c" \
-  "native/check/stmt-check.h:stmt-check.h" \
-  "native/runtime/tmt_krml_runtime.h:tmt_krml_runtime.h" \
-  "native/compiler/pal.h:pal.h"
-do
-  src=${pair%%:*}
-  dst="$csrc/${pair#*:}"
-  if [ "${1:-}" = '--update' ]; then
-    cp "$src" "$dst"
-  else
-    diff -u "$src" "$dst"
   fi
 done
