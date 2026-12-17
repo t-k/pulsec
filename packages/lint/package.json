@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/lint",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Type-aware TypeScript lint rules with shared traversal and batch matching",
   "license": "Apache-2.0",
   "repository": {
@@ -49,6 +49,6 @@
     }
   },
   "dependencies": {
-    "@pulsec/check": "^0.1.0"
+    "@pulsec/check": "^0.2.0"
   }
 }
