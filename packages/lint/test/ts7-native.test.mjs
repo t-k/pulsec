@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { scanDebuggerStatements } from '../src/native-lint.mjs'
 import { applyFixes } from '../src/fix.mjs'
@@ -10,6 +11,8 @@ import { applyFixes } from '../src/fix.mjs'
 const cli = resolve(import.meta.dirname, '../bin/pulsec-lint.mjs')
 const enginePath = resolve(import.meta.dirname, '../src/engine.mjs')
 const projectPath = resolve(import.meta.dirname, '../src/project.mjs')
+const nativeCheckBin = resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
+const hasNativeBin = existsSync(nativeCheckBin)
 
 function makeFakeTs7Project(t, files = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'pulsec-lint-ts7-'))
@@ -81,7 +84,7 @@ test('scanDebuggerStatements handles comments, strings, templates, regexes, prop
   assert.equal(tmplDiags[0].start, tmpl.indexOf('debugger;'))
 })
 
-test('TS 7.x project: pulsec-lint uses pulsec-check-c for built-in rules with --tsconfig and filters target files', (t) => {
+test('TS 7.x project: pulsec-lint uses pulsec-check-c for built-in rules with --tsconfig and filters target files', { skip: !hasNativeBin ? 'pulsec-check-c binary not built' : false }, (t) => {
   const cwd = makeFakeTs7Project(t, {
     'src/bad.ts': 'debugger;\nPromise.resolve(1);\n',
     'src/clean.ts': 'export const ok: number = 1;\n',
@@ -193,8 +196,8 @@ test('TS 7.x project: programmatic lintText, lintFiles, and createProject work w
   })
   const script = `
     import assert from 'node:assert/strict';
-    import { lintText, lintFiles, noDebugger } from ${JSON.stringify(enginePath)};
-    import { createProject } from ${JSON.stringify(projectPath)};
+    import { lintText, lintFiles, noDebugger } from ${JSON.stringify(pathToFileURL(enginePath).href)};
+    import { createProject } from ${JSON.stringify(pathToFileURL(projectPath).href)};
 
     const t = lintText('debugger;', { rules: [noDebugger] });
     assert.equal(t.length, 1);
@@ -204,9 +207,11 @@ test('TS 7.x project: programmatic lintText, lintFiles, and createProject work w
     assert.equal(syn.length, 1);
     assert.equal(syn[0].ruleId, 'no-debugger');
 
-    const proj = createProject({ tsconfig: 'tsconfig.json' });
-    const typed = proj.lint(['src/a.ts']);
-    assert.deepEqual(typed.map((d) => d.ruleId).sort(), ['no-debugger', 'no-floating-promises']);
+    if (${JSON.stringify(hasNativeBin)}) {
+      const proj = createProject({ tsconfig: 'tsconfig.json' });
+      const typed = proj.lint(['src/a.ts']);
+      assert.deepEqual(typed.map((d) => d.ruleId).sort(), ['no-debugger', 'no-floating-promises']);
+    }
     console.log('OK');
   `
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {

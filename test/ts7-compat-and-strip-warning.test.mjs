@@ -97,13 +97,15 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
     assert.equal(checkFail.status, 2);
     assert.match(checkFail.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/);
 
-    // 6. pulsec-lint succeeds on TS 7.0.2 via pulsec-check-c (with --tsconfig) and syntax-only mode (without --tsconfig / --syntax),
+    // 6. pulsec-lint succeeds on TS 7.0.2 via pulsec-check-c (with --tsconfig, when built) and syntax-only mode (without --tsconfig / --syntax),
     //    and fails cleanly with TS 7.0.2 message (exit 2) when native lint-c is disabled for type-aware --tsconfig runs.
-    const lintNativeOk = spawnSync(process.execPath, [lintBin, '--tsconfig', 'tsconfig.json', 'src'], {
-      cwd: tmp,
-      encoding: 'utf8',
-    });
-    assert.equal(lintNativeOk.status, 0, lintNativeOk.stderr);
+    if (fs.existsSync(path.join(repoRoot, 'packages/check/build/pulsec-check-c'))) {
+      const lintNativeOk = spawnSync(process.execPath, [lintBin, '--tsconfig', 'tsconfig.json', 'src'], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      assert.equal(lintNativeOk.status, 0, lintNativeOk.stderr);
+    }
 
     const lintSyntaxOk = spawnSync(process.execPath, [lintBin, '--syntax', 'src'], {
       cwd: tmp,
