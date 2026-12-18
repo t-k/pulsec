@@ -288,6 +288,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (has_s && has_n && has_sym)
       return REL_TRUE;
   }
+  if (b->kind == TYPE_DEFERRED && b->literal && eq(b->literal, "keyof") && b->aliasCount == 1 &&
+      g->types[b->aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
+      g->types[g->types[b->aliasTypeArguments[0]].base].kind == TYPE_RECORD &&
+      g->types[g->types[b->aliasTypeArguments[0]].base].all_keys &&
+      (from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_SYMBOL ||
+       (a->kind == TYPE_LITERAL && (a->base == TYPE_STRING || a->base == TYPE_NUMBER))))
+    return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
       eq(a->literal, "Omit") && eq(b->literal, "Omit") && a->aliasCount == 2 && b->aliasCount == 2 &&
       !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, 2 * sizeof(TypeId)))
@@ -347,13 +354,30 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
       !a->literal && !b->literal &&
-      g->types[a->parameter].kind == TYPE_PARAMETER &&
-      (g->types[a->parameter].parameter == a->base ||
+      ((g->types[a->parameter].kind == TYPE_PARAMETER && g->types[a->parameter].parameter == a->base) ||
        (g->types[a->base].kind == TYPE_PARAMETER && g->types[g->types[a->base].base].kind == TYPE_RECORD &&
-        g->types[g->types[a->base].base].all_keys)) &&
+        g->types[g->types[a->base].base].all_keys &&
+        (g->types[a->parameter].kind == TYPE_PARAMETER || g->types[a->parameter].kind == TYPE_UNION))) &&
       g->types[b->parameter].literal && eq(g->types[b->parameter].literal, "keyof") &&
       g->types[b->parameter].aliasCount == 1 && g->types[b->parameter].aliasTypeArguments[0] == b->base)
     return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
+      !a->literal && !b->literal &&
+      g->types[a->base].kind == TYPE_PARAMETER && g->types[g->types[a->base].base].kind == TYPE_RECORD &&
+      g->types[g->types[a->base].base].all_keys &&
+      ((g->types[a->parameter].literal && eq(g->types[a->parameter].literal, "keyof") &&
+        g->types[a->parameter].aliasCount == 1 && g->types[a->parameter].aliasTypeArguments[0] == a->base) ||
+       (g->types[a->parameter].kind == TYPE_PARAMETER && g->types[a->parameter].parameter == a->base)) &&
+      g->types[b->parameter].kind == TYPE_UNION && g->types[b->parameter].count >= 3) {
+    bool has_s = false, has_n = false, has_sym = false;
+    for (uint32_t k = 0; k < g->types[b->parameter].count; k++) {
+      has_s |= g->types[b->parameter].members[k] == TYPE_STRING;
+      has_n |= g->types[b->parameter].members[k] == TYPE_NUMBER;
+      has_sym |= g->types[b->parameter].members[k] == TYPE_SYMBOL;
+    }
+    if (has_s && has_n && has_sym)
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_INDEXED && same_projection(a, b))
     return REL_TRUE;
   /* Preserve the exact projection before falling back to its constraint. */

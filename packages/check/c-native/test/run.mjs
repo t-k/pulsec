@@ -12436,3 +12436,18 @@ test('v2 does not accept PropertyKey indexing or cross-parameter keyof on Record
   project(t, 'function f<T extends Record<string, unknown>, K extends string | number | symbol>(t: T, k: K): T[K] { return t[k]; }')('check', 2, '--v2')
   project(t, 'function g<T extends Record<string, unknown>, E extends Record<string, unknown>>(t: T, k: keyof E): T[keyof E] { return t[k]; }')('check', 2, '--v2')
 })
+
+test('v2 relates Record<string | symbol, unknown> indexed by keyof across generic handler casts', t => {
+  const source = `type EventType = string | symbol;
+type Handler<T = unknown> = (event: T) => void;
+type WildcardHandler<T = Record<string, unknown>> = (type: keyof T, event: T[keyof T]) => void;
+type EventHandlerList<T = unknown> = Array<Handler<T>>;
+export function wrap<Events extends Record<EventType, unknown>>() {
+  type GenericEventHandler = Handler<Events[keyof Events]> | WildcardHandler<Events>;
+  return function on<Key extends keyof Events>(_type: Key, handler: GenericEventHandler) {
+    const list = [handler] as EventHandlerList<Events[keyof Events]>;
+    return list;
+  };
+}`
+  project(t, source)('check', 0, '--v2')
+})
