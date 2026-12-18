@@ -97,13 +97,36 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
     assert.equal(checkFail.status, 2);
     assert.match(checkFail.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/);
 
-    // 6. pulsec-lint fails cleanly with TS 7.0.2 message (exit 2)
+    // 6. pulsec-lint succeeds on TS 7.0.2 via pulsec-check-c (with --tsconfig) and syntax-only mode (without --tsconfig / --syntax),
+    //    and fails cleanly with TS 7.0.2 message (exit 2) when native lint-c is disabled for type-aware --tsconfig runs.
+    const lintNativeOk = spawnSync(process.execPath, [lintBin, '--tsconfig', 'tsconfig.json', 'src'], {
+      cwd: tmp,
+      encoding: 'utf8',
+    });
+    assert.equal(lintNativeOk.status, 0, lintNativeOk.stderr);
+
+    const lintSyntaxOk = spawnSync(process.execPath, [lintBin, '--syntax', 'src'], {
+      cwd: tmp,
+      env: { ...process.env, PULSEC_LINT_NO_NATIVE: '1' },
+      encoding: 'utf8',
+    });
+    assert.equal(lintSyntaxOk.status, 0, lintSyntaxOk.stderr);
+
+    const lintNoTsconfigOk = spawnSync(process.execPath, [lintBin, 'src'], {
+      cwd: tmp,
+      env: { ...process.env, PULSEC_LINT_NO_NATIVE: '1' },
+      encoding: 'utf8',
+    });
+    assert.equal(lintNoTsconfigOk.status, 0, lintNoTsconfigOk.stderr);
+
     const lintFail = spawnSync(process.execPath, [lintBin, '--tsconfig', 'tsconfig.json', 'src'], {
       cwd: tmp,
+      env: { ...process.env, PULSEC_LINT_NO_NATIVE: '1' },
       encoding: 'utf8',
     });
     assert.equal(lintFail.status, 2);
     assert.match(lintFail.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/);
+    assert.match(lintFail.stderr, /pulsec-check-c/);
 
     // 7. Setting PULSEC_TS_PATH recovers pulsec-check, pulsec-lint, and pulsec doctor
     const envWithTs6 = { ...process.env, PULSEC_TS_PATH: realTsEntry };

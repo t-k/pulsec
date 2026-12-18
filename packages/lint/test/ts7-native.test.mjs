@@ -1,0 +1,218 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { scanDebuggerStatements } from '../src/native-lint.mjs'
+import { applyFixes } from '../src/fix.mjs'
+
+const cli = resolve(import.meta.dirname, '../bin/pulsec-lint.mjs')
+const enginePath = resolve(import.meta.dirname, '../src/engine.mjs')
+const projectPath = resolve(import.meta.dirname, '../src/project.mjs')
+
+function makeFakeTs7Project(t, files = {}) {
+  const tmp = mkdtempSync(join(tmpdir(), 'pulsec-lint-ts7-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const ts7Dir = join(tmp, 'node_modules', 'typescript')
+  mkdirSync(join(ts7Dir, 'lib'), { recursive: true })
+  writeFileSync(
+    join(ts7Dir, 'package.json'),
+    JSON.stringify({ name: 'typescript', version: '7.0.2', main: 'index.js' }),
+  )
+  writeFileSync(join(ts7Dir, 'index.js'), 'module.exports = { version: "7.0.2" };\n')
+  mkdirSync(join(tmp, 'src'), { recursive: true })
+  writeFileSync(
+    join(tmp, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true, noEmit: true, types: [] },
+      include: ['src'],
+    }),
+  )
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(tmp, rel)
+    mkdirSync(join(full, '..'), { recursive: true })
+    writeFileSync(full, content)
+  }
+  return tmp
+}
+
+test('scanDebuggerStatements handles comments, strings, templates, regexes, property names, BOM and UTF-16 offsets', () => {
+  const ignored = [
+    '// debugger;',
+    '/* debugger; */',
+    'const s1 = "debugger";',
+    "const s2 = 'debugger';",
+    'const s3 = `debugger`;',
+    'const r = /debugger/;',
+    'const o = { debugger: 1 };',
+    'const m = { debugger() {} };',
+    'const x = o.debugger + o?.debugger;',
+    'const debuggerMode = 1;',
+  ].join('\n')
+  assert.deepEqual(scanDebuggerStatements('a.ts', ignored), [])
+
+  const bom = '\ufeffif (true) debugger;'
+  const bomDiags = scanDebuggerStatements('bom.ts', bom)
+  assert.equal(bomDiags.length, 1)
+  assert.equal(bomDiags[0].start, 11)
+  assert.equal(bomDiags[0].line, 1)
+  assert.equal(bomDiags[0].column, 12)
+  assert.equal(applyFixes(bom, bomDiags), '\ufeffif (true) ;')
+
+  const shebang = '\ufeff#!/usr/bin/env node\ndebugger;'
+  const shDiags = scanDebuggerStatements('sh.ts', shebang)
+  assert.equal(shDiags.length, 1)
+  assert.equal(shDiags[0].line, 2)
+  assert.equal(shDiags[0].column, 1)
+  assert.equal(shDiags[0].start, shebang.indexOf('debugger'))
+
+  const emoji = '"😀";debugger;debugger'
+  const emojiDiags = scanDebuggerStatements('e.ts', emoji)
+  assert.deepEqual(
+    emojiDiags.map((d) => d.start),
+    [5, 14],
+  )
+  assert.equal(applyFixes(emoji, emojiDiags), '"😀";;;')
+
+  const tmpl = 'const t = `before ${(() => { debugger; })()} debugger`;'
+  const tmplDiags = scanDebuggerStatements('t.ts', tmpl)
+  assert.equal(tmplDiags.length, 1)
+  assert.equal(tmplDiags[0].start, tmpl.indexOf('debugger;'))
+})
+
+test('TS 7.x project: pulsec-lint uses pulsec-check-c for built-in rules with --tsconfig and filters target files', (t) => {
+  const cwd = makeFakeTs7Project(t, {
+    'src/bad.ts': 'debugger;\nPromise.resolve(1);\n',
+    'src/clean.ts': 'export const ok: number = 1;\n',
+  })
+
+  // Both rules via pulsec-check-c
+  const all = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', '--json', 'src'], {
+    cwd,
+    encoding: 'utf8',
+  })
+  assert.equal(all.status, 1, all.stderr)
+  const allDiags = JSON.parse(all.stdout)
+  assert.deepEqual(
+    allDiags.map((d) => d.ruleId).sort(),
+    ['no-debugger', 'no-floating-promises'],
+  )
+  assert.ok(allDiags.every((d) => d.fileName.endsWith('src/bad.ts')))
+
+  // --syntax with --tsconfig passes --rule no-debugger to pulsec-check-c
+  const syn = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', '--syntax', '--json', 'src'], {
+    cwd,
+    encoding: 'utf8',
+  })
+  assert.equal(syn.status, 1, syn.stderr)
+  const synDiags = JSON.parse(syn.stdout)
+  assert.deepEqual(
+    synDiags.map((d) => d.ruleId),
+    ['no-debugger'],
+  )
+
+  // Targeting only clean file filters out diagnostics from src/bad.ts
+  const clean = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', '--json', 'src/clean.ts'], {
+    cwd,
+    encoding: 'utf8',
+  })
+  assert.equal(clean.status, 0, clean.stderr)
+  assert.deepEqual(JSON.parse(clean.stdout), [])
+})
+
+test('TS 7.x project: syntax-only mode and --fix work without TS 6 or pulsec-check-c', (t) => {
+  const cwd = makeFakeTs7Project(t, {
+    'src/a.ts': '\ufeffconst x = 1;\ndebugger;\n',
+  })
+  const env = { ...process.env, PULSEC_LINT_NO_NATIVE: '1' }
+
+  const syn = spawnSync(process.execPath, [cli, '--syntax', '--json', 'src'], { cwd, env, encoding: 'utf8' })
+  assert.equal(syn.status, 1, syn.stderr)
+  const diags = JSON.parse(syn.stdout)
+  assert.equal(diags.length, 1)
+  assert.equal(diags[0].ruleId, 'no-debugger')
+  assert.equal(diags[0].line, 2)
+  assert.equal(diags[0].column, 1)
+
+  // No --tsconfig, no --syntax: falls back cleanly to syntax-only on TS 7
+  const noTsconfig = spawnSync(process.execPath, [cli, '--json', 'src'], { cwd, env, encoding: 'utf8' })
+  assert.equal(noTsconfig.status, 1, noTsconfig.stderr)
+  assert.equal(JSON.parse(noTsconfig.stdout)[0].ruleId, 'no-debugger')
+
+  // --syntax --fix edits file in place without TS 6
+  const fixed = spawnSync(process.execPath, [cli, '--syntax', '--fix', 'src'], { cwd, env, encoding: 'utf8' })
+  assert.equal(fixed.status, 0, fixed.stderr)
+  assert.equal(readFileSync(join(cwd, 'src/a.ts'), 'utf8'), '\ufeffconst x = 1;\n;\n')
+})
+
+test('TS 7.x project: declined (exit 2) or absent PULSEC_CHECK_C_BIN falls through cleanly', (t) => {
+  const cwd = makeFakeTs7Project(t, {
+    'src/a.ts': 'debugger;\nPromise.resolve(1);\n',
+  })
+  const fakeDecline = join(cwd, 'fake-decline.sh')
+  writeFileSync(fakeDecline, '#!/bin/sh\nexit 2\n')
+  chmodSync(fakeDecline, 0o755)
+
+  // Exit 2 on type-aware --tsconfig falls through to JS engine -> structured TS 7 error
+  const declinedTyped = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', 'src'], {
+    cwd,
+    env: { ...process.env, PULSEC_CHECK_C_BIN: fakeDecline },
+    encoding: 'utf8',
+  })
+  assert.equal(declinedTyped.status, 2)
+  assert.match(declinedTyped.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/)
+  assert.match(declinedTyped.stderr, /pulsec-check-c/)
+
+  // Exit 2 on --syntax --tsconfig falls through to JS syntax-only scanner and succeeds
+  const declinedSyntax = spawnSync(
+    process.execPath,
+    [cli, '--tsconfig', 'tsconfig.json', '--syntax', '--json', 'src'],
+    {
+      cwd,
+      env: { ...process.env, PULSEC_CHECK_C_BIN: fakeDecline },
+      encoding: 'utf8',
+    },
+  )
+  assert.equal(declinedSyntax.status, 1, declinedSyntax.stderr)
+  assert.equal(JSON.parse(declinedSyntax.stdout)[0].ruleId, 'no-debugger')
+
+  // Absent binary falls through identically
+  const missingBin = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', 'src'], {
+    cwd,
+    env: { ...process.env, PULSEC_CHECK_C_BIN: join(cwd, 'does-not-exist') },
+    encoding: 'utf8',
+  })
+  assert.equal(missingBin.status, 2)
+  assert.match(missingBin.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/)
+})
+
+test('TS 7.x project: programmatic lintText, lintFiles, and createProject work without TS 6', (t) => {
+  const cwd = makeFakeTs7Project(t, {
+    'src/a.ts': 'debugger;\nPromise.resolve(1);\n',
+  })
+  const script = `
+    import assert from 'node:assert/strict';
+    import { lintText, lintFiles, noDebugger } from ${JSON.stringify(enginePath)};
+    import { createProject } from ${JSON.stringify(projectPath)};
+
+    const t = lintText('debugger;', { rules: [noDebugger] });
+    assert.equal(t.length, 1);
+    assert.equal(t[0].ruleId, 'no-debugger');
+
+    const syn = lintFiles(['src/a.ts'], { rules: [noDebugger] });
+    assert.equal(syn.length, 1);
+    assert.equal(syn[0].ruleId, 'no-debugger');
+
+    const proj = createProject({ tsconfig: 'tsconfig.json' });
+    const typed = proj.lint(['src/a.ts']);
+    assert.deepEqual(typed.map((d) => d.ruleId).sort(), ['no-debugger', 'no-floating-promises']);
+    console.log('OK');
+  `
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd,
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout.trim(), 'OK')
+})

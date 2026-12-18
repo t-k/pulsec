@@ -2,7 +2,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createSession, checkSession } from '@pulsec/check/runtime'
-import { lintFiles, noDebugger, noFloatingPromises, recommended } from './engine.mjs'
+import {
+  lintFiles,
+  noDebugger,
+  noFloatingPromises,
+  recommended,
+  builtinRuleNames,
+} from './engine.mjs'
+import { tryNativeLintC, isTsUnavailableError, withNativeLintHint } from './native-lint.mjs'
 
 const digest = (value) => createHash('sha256').update(value).digest('hex')
 const builtins = new Set([noDebugger, noFloatingPromises])
@@ -47,13 +54,30 @@ export function createProject(options = {}) {
     const files = [...new Set(input.map((file) => resolve(file)))]
     if (!files.length) return []
     const mode = [schema, options.assumeValid, options.cacheKey, rules.map((rule) => rule.name)]
-    if (typed)
-      return session.run(
-        files,
-        mode,
-        (program) => lintFiles(files, { ...options, rules, program }),
-        cacheable,
-      )
+    if (typed) {
+      try {
+        return session.run(
+          files,
+          mode,
+          (program) => lintFiles(files, { ...options, rules, program }),
+          cacheable,
+        )
+      } catch (error) {
+        if (isTsUnavailableError(error)) {
+          const names = builtinRuleNames(rules)
+          if (names && options.tsconfig && !options.fix) {
+            const native = tryNativeLintC(files, {
+              ...options,
+              builtinRuleNames: names,
+              ts7FallbackOnly: true,
+            })
+            if (native !== null) return native
+          }
+          throw withNativeLintHint(error)
+        }
+        throw error
+      }
+    }
     const settings = digest(JSON.stringify([mode, process.cwd(), files]))
     const sources = new Map()
     const signature = files

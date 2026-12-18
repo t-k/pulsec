@@ -2203,6 +2203,7 @@ typedef struct {
 
 typedef struct {
   int32_t parent;
+  int32_t collision_child; /* immediate body scope that cannot redeclare this scope's bindings (default-param body, catch body) */
   bool is_function;
   bool is_default_body;
   bool deopt;
@@ -2441,6 +2442,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   }
   int32_t id = (int32_t)sc->scope_count++;
   sc->scopes[id].parent = parent;
+  sc->scopes[id].collision_child = -1;
   sc->scopes[id].is_function = is_function;
   sc->scopes[id].is_default_body = false;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
@@ -3842,7 +3844,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                 }
                 if (has_default_param) {
                   int32_t bs = scope_push(sc, fn_scope, true);
-                  if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                  if (bs >= 0) {
+                    sc->scopes[bs].is_default_body = true;
+                    sc->scopes[fn_scope].collision_child = bs;
+                  }
                   fn_body_scope[after_p] = bs;
                 } else {
                   fn_body_scope[after_p] = fn_scope;
@@ -3932,7 +3937,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             if (body < n && is_punct_ch(src, &toks[body], '{')) {
               if (has_default_param) {
                 int32_t bs = scope_push(sc, arrow_scope, true);
-                if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                if (bs >= 0) {
+                  sc->scopes[bs].is_default_body = true;
+                  sc->scopes[arrow_scope].collision_child = bs;
+                }
                 fn_body_scope[body] = bs;
               } else {
                 fn_body_scope[body] = arrow_scope;
@@ -4210,7 +4218,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
               }
               if (has_default_param) {
                 int32_t bs = scope_push(sc, fn_scope, true);
-                if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                if (bs >= 0) {
+                  sc->scopes[bs].is_default_body = true;
+                  sc->scopes[fn_scope].collision_child = bs;
+                }
                 fn_body_scope[after_p] = bs;
               } else {
                 fn_body_scope[after_p] = fn_scope;
@@ -4430,6 +4441,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
               scope_declare_destruct_pinned(sc, src, toks, n, p1 + 1U, p2, cs, false);
             }
             int32_t cbs = scope_push(sc, cs, false);
+            if (cbs >= 0) sc->scopes[cs].collision_child = cbs;
             fn_body_scope[lb] = (cbs >= 0) ? cbs : cs;
           }
         }
@@ -4729,6 +4741,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       for (uint32_t sid = 0; sid < sc->scope_count && !sc->oom; sid++) {
         /* `used_mask` already holds exactly the fast_tab names of outer symbols live in `sid` (or its descendants). */
         uint64_t used = sc->scopes[sid].used_mask;
+        int32_t cchild = sc->scopes[sid].collision_child;
         sc->scopes[sid].next_ord = 0U;
         /* Frequency-order symbols in every scope with >= 2 bindings so hottest locals get `e`, `t`, `n`, ... */
         uint32_t sc_cnt = 0;
@@ -4764,6 +4777,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             used |= bmask;
             memcpy(sym->mangled, fast_tab[bit].name, (size_t)fast_tab[bit].len + 1U);
             sym->mangled_len = fast_tab[bit].len;
+            if (cchild >= 0) sc->scopes[cchild].used_mask |= bmask;
             for (int32_t e = sym_ref_head[idx]; e >= 0; e = ref_next[e]) {
               int32_t p = ref_sid[e];
               while (p > (int32_t)sid && scope_mark[p] != idx) {
@@ -4787,6 +4801,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             /* Live outer slow-table names were already propagated into `used_mangled` for `sid`. */
             if (u64_set_has(&sc->used_mangled, mix_scope_name((int32_t)sid, ch))) continue;
             if (!u64_set_insert(&sc->used_mangled, mix_scope_name((int32_t)sid, ch))) {
+              sc->oom = true;
+              break;
+            }
+            if (cchild >= 0 && !u64_set_insert(&sc->used_mangled, mix_scope_name(cchild, ch))) {
               sc->oom = true;
               break;
             }

@@ -350,7 +350,9 @@ static char *value(Json *obj, const char *key) {
 typedef struct {
   Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
-  bool classic_jsx, factory, fragment, explicit_lib;
+  const char *unsupported_opts;
+  size_t unsupported_opt_count;
+  bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
   bool relative = spec[0] == '.' || spec[0] == '/';
@@ -467,7 +469,11 @@ static bool supported_option(Json *j) {
     return false;
   }
   if (eq(j->key, "jsx"))
-    return j->kind == '"' && !strcasecmp(j->value, "react");
+    return j->kind == '"' &&
+           (!strcasecmp(j->value, "react") || !strcasecmp(j->value, "preserve") ||
+            !strcasecmp(j->value, "react-jsx") || !strcasecmp(j->value, "react-jsxdev"));
+  if (eq(j->key, "jsxImportSource"))
+    return j->kind == '"';
   if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory"))
     return j->kind == '"' && is_valid_jsx_factory_bytes((const uint8_t *)j->value, strlen(j->value));
   if (eq(j->key, "types") || eq(j->key, "lib"))
@@ -573,7 +579,11 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *skip = get(opts, "skipLibCheck");
   if (skip)
     p->skip_lib_check = skip->kind == 't';
-  c->classic_jsx |= get(opts, "jsx") != NULL;
+  Json *jsx = get(opts, "jsx");
+  if (jsx && jsx->kind == '"') {
+    c->has_jsx = true;
+    c->classic_jsx = !strcasecmp(jsx->value, "react") || !strcasecmp(jsx->value, "preserve");
+  }
   if (value(opts, "jsxFactory"))
     p->jsx_factory = value(opts, "jsxFactory");
   if (value(opts, "jsxFragmentFactory"))
@@ -670,28 +680,23 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     c->base = dir;
   }
   for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
-    if (!p->lint &&
-        (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't'))) {
+    bool bad_opt = (!p->lint && (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't'))) ||
+                   (eq(j->key, "allowJs") && j->kind == 't');
+    if (bad_opt) {
       p->unsupported_config = true;
-      if (!p->unsupported_reason) {
-        const char *val = j->kind == '"' ? format(a, "\"%s\"", j->value)
-                        : j->kind == 't' ? "true"
-                        : j->kind == 'f' ? "false"
-                        : j->kind == '[' ? "[...]"
-                        : j->kind == '{' ? "{...}" : "invalid";
-        p->unsupported_reason = format(a, "unsupported compilerOptions.%s=%s", j->key, val);
-      }
-    }
-    if (eq(j->key, "allowJs") && j->kind == 't') {
-      p->unsupported_config = true;
-      if (!p->unsupported_reason)
-        p->unsupported_reason = "unsupported compilerOptions.allowJs=true";
+      const char *val = j->kind == '"' ? format(a, "\"%s\"", j->value)
+                      : j->kind == 't' ? "true"
+                      : j->kind == 'f' ? "false"
+                      : j->kind == '[' ? "[...]"
+                      : j->kind == '{' ? "{...}" : "invalid";
+      const char *entry = format(a, "%s=%s", j->key, val);
+      c->unsupported_opts = c->unsupported_opts ? format(a, "%s, %s", c->unsupported_opts, entry) : entry;
+      c->unsupported_opt_count++;
     }
   }
   if (get(obj, "references")) {
     p->unsupported_config = true;
-    if (!p->unsupported_reason)
-      p->unsupported_reason = "unsupported tsconfig references";
+    c->has_references = true;
   }
   return true;
 }
@@ -1040,11 +1045,19 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   if (edge->target && p->consistent_case) {
     edge->target->incoming++;
     if (edge->case_path && (config->include || config->files || config->paths ||
-        (config->module && !strcasecmp(config->module, "nodenext"))))
+        (config->module && !strcasecmp(config->module, "nodenext")))) {
       m->unsupported = true;
+      if (!m->unsupported_reason)
+        m->unsupported_reason = "case-mismatched import";
+    }
   }
-  if (!edge->target)
+  if (!edge->target) {
     m->unresolved = true;
+    if (!m->unresolved_spec) {
+      m->unresolved_spec = edge->spec;
+      m->unresolved_offset = edge->start;
+    }
+  }
   else if (p->floating && !edge->target->imported) {
     /* Queue each target once, including cycles and repeated imports. */
     edge->target->imported = true;
@@ -1178,6 +1191,14 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  if (c.unsupported_opt_count == 1)
+    p->unsupported_reason = format(a, "unsupported compilerOptions.%s", c.unsupported_opts);
+  else if (c.unsupported_opt_count > 1)
+    p->unsupported_reason = format(a, "unsupported compilerOptions: %s", c.unsupported_opts);
+  if (c.has_references)
+    p->unsupported_reason = p->unsupported_reason
+                                ? format(a, "%s; unsupported tsconfig references", p->unsupported_reason)
+                                : "unsupported tsconfig references";
   p->explicit_types = c.types != NULL;
   if (!p->lint && c.types && c.types->child) {
 #ifndef PULSEC_LINT_ONLY
@@ -1204,8 +1225,13 @@ bool load_project(Project *p, const char *path) {
   if (p->verbatim && ((!c.module && !c.target) || (c.module &&
       (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16")))))
     p->unsupported_config = true;
-  if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx)))
+  if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx))) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported jsxFactory/jsxFragmentFactory combination";
+  }
+  if (c.has_jsx && !p->jsx_factory)
+    p->jsx_factory = "";
   for (Json *j = c.files ? c.files->child : NULL; j; j = j->next)
     if (!add(p, j->value, true, NULL))
       return false;
@@ -1252,15 +1278,21 @@ bool load_project(Project *p, const char *path) {
         const char *pkg = join(a, dir, "package.json");
         if (regular(pkg) || eq(dir, "/")) {
           const char *kind = value(read_json(a, pkg), "type");
-          if (!kind || !eq(kind, "module"))
+          if (!kind || !eq(kind, "module")) {
             m->unsupported = true;
+            if (!m->unsupported_reason)
+              m->unsupported_reason = "non-ESM package under nodenext";
+          }
           break;
         }
         dir = parent(a, dir);
       }
     }
-    if (p->verbatim && ends(m->path, ".cts"))
+    if (p->verbatim && ends(m->path, ".cts")) {
       m->unsupported = true;
+      if (!m->unsupported_reason)
+        m->unsupported_reason = "CommonJS .cts under verbatimModuleSyntax";
+    }
     if (!m->root)
       discover(p, m);
     if (!m->source) {
@@ -1295,8 +1327,11 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || !edge->reexport)
         resolve_edge(p, &c, m, edge);
-      if (node_esm && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts"))))
+      if (node_esm && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts")))) {
         m->unsupported = true;
+        if (!m->unsupported_reason)
+          m->unsupported_reason = "unsupported nodenext import specifier";
+      }
       edge->next = m->edges;
       m->edges = edge;
     }

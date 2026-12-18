@@ -6,6 +6,12 @@ import { strict as assert } from 'node:assert'
 import { applyFixes } from './fix.mjs'
 import { typeQueries, isFloatingPromise } from './types.mjs'
 import { compileMatcher } from './native.mjs'
+import {
+  scanDebuggerStatements,
+  tryNativeLintC,
+  isTsUnavailableError,
+  withNativeLintHint,
+} from './native-lint.mjs'
 export { applyFixes }
 
 function kindOf(name) {
@@ -182,16 +188,37 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
     return finish()
   }
 }
+export function builtinRuleNames(rules = recommended) {
+  const names = []
+  for (const r of rules) {
+    if (r === noDebugger) names.push('no-debugger')
+    else if (r === noFloatingPromises) names.push('no-floating-promises')
+    else return null
+  }
+  return [...new Set(names)]
+}
 export function lintText(text, options = {}) {
   const path = resolve(options.fileName ?? 'input.ts')
-  return runner(programFor([path], options, text), options.rules, undefined, options)(path, text)
+  const rules = options.rules ?? recommended
+  try {
+    return runner(programFor([path], options, text), rules, undefined, options)(path, text)
+  } catch (error) {
+    if (isTsUnavailableError(error)) {
+      if (rules.every((r) => r === noDebugger)) {
+        return rules.length ? scanDebuggerStatements(path, text) : []
+      }
+      throw withNativeLintHint(error)
+    }
+    throw error
+  }
 }
 export function lintFiles(files, options = {}) {
   let paths = [...new Set(files.map((f) => resolve(f)))]
+  const rules = options.rules ?? recommended
   if (
     options.assumeValid &&
-    options.rules?.length === 1 &&
-    options.rules[0] === noDebugger &&
+    rules.length === 1 &&
+    rules[0] === noDebugger &&
     !options.program
   ) {
     paths = paths.filter((file) =>
@@ -199,8 +226,29 @@ export function lintFiles(files, options = {}) {
     )
   }
   if (!paths.length) return []
-  const run = runner(programFor(paths, options), options.rules, options.readFile, options)
-  return paths.flatMap((path) => run(path))
+  try {
+    const run = runner(programFor(paths, options), rules, options.readFile, options)
+    return paths.flatMap((path) => run(path))
+  } catch (error) {
+    if (isTsUnavailableError(error)) {
+      if (rules.every((r) => r === noDebugger)) {
+        if (!rules.length) return []
+        const readFile = options.readFile ?? ((file) => readFileSync(file, 'utf8'))
+        return paths.flatMap((path) => scanDebuggerStatements(path, readFile(path)))
+      }
+      const names = builtinRuleNames(rules)
+      if (names && options.tsconfig && !options.program) {
+        const native = tryNativeLintC(paths, {
+          ...options,
+          builtinRuleNames: names,
+          ts7FallbackOnly: true,
+        })
+        if (native !== null) return native
+      }
+      throw withNativeLintHint(error)
+    }
+    throw error
+  }
 }
 export class RuleTester {
   constructor(options = {}) {

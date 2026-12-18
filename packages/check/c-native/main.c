@@ -48,7 +48,11 @@ static void script_conflicts(Project *p) {
       for (Global *g = *slot; g; g = g->next)
         if (g->owner != m && eq(g->name, name)) {
           m->unsupported = true;
+          if (!m->unsupported_reason)
+            m->unsupported_reason = format(&p->arena, "conflicting global script binding '%s'", name);
           g->owner->unsupported = true;
+          if (!g->owner->unsupported_reason)
+            g->owner->unsupported_reason = format(&p->arena, "conflicting global script binding '%s'", name);
         }
       Global *g = NEW(&p->arena, Global);
       *g = (Global){m, name, *slot};
@@ -59,9 +63,42 @@ static void script_conflicts(Project *p) {
 void run(Project *p) {
   /* Publish immutable token trees before following import edges. */
   run_phase(p, PARSE);
+  for (size_t i = 0; i < p->count; i++) {
+    Module *m = p->files[i];
+    if (m->unsupported && !m->syntax_error && !m->unsupported_reason)
+      m->unsupported_reason = "unsupported syntax in parser";
+  }
   if (!p->lint)
     script_conflicts(p);
   run_phase(p, CHECK);
+  for (size_t i = 0; i < p->count; i++) {
+    Module *m = p->files[i];
+    if (!m->unsupported || m->syntax_error || m->unsupported_reason)
+      continue;
+    if (m->unresolved && m->unresolved_spec) {
+      unsigned line = 1, col = 1;
+      if (m->source && m->unresolved_offset <= m->size) {
+        for (size_t k = 0; k < m->unresolved_offset; k++) {
+          if (m->source[k] == '\n') {
+            line++;
+            col = 1;
+          } else {
+            col++;
+          }
+        }
+      }
+      m->unsupported_reason = format(&p->arena, "%s:%u:%u unresolved import '%s'",
+                                     m->path, line, col, m->unresolved_spec);
+    } else if (m->unresolved) {
+      m->unsupported_reason = "unresolved import";
+    } else if (p->lint && p->floating) {
+      m->unsupported_reason = "unresolved or unmodeled expression in no-floating-promises";
+    } else if (p->lint) {
+      m->unsupported_reason = "unsupported lint syntax";
+    } else {
+      m->unsupported_reason = "unsupported expression or type";
+    }
+  }
 }
 static void quoted(FILE *out, const char *s) {
   fputc('"', out);
@@ -232,9 +269,8 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     if (p->lint && !m->root)
       continue;
     if (m->unsupported || m->syntax_error || p->unsupported_config) {
-      if (!silent && !statistics) {
-        const char *reason = p->unsupported_config && p->unsupported_reason ? p->unsupported_reason
-                           : m->unsupported_reason ? m->unsupported_reason
+      if (!silent && !statistics && !p->unsupported_config) {
+        const char *reason = m->unsupported_reason ? m->unsupported_reason
                            : m->syntax_error ? "parse failed" : NULL;
         if (reason)
           fprintf(stderr, "%s: unsupported %s (%s)\n", m->path, p->lint ? "lint" : "check", reason);
@@ -252,6 +288,16 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
       }
       count++;
     }
+  }
+  if (!silent && !statistics && p->unsupported_config && unsupported > 0) {
+    if (p->unsupported_reason)
+      fprintf(stderr, "unsupported %s (%s; %zu %s skipped)\n",
+              p->lint ? "lint" : "check", p->unsupported_reason, unsupported,
+              unsupported == 1 ? "file" : "files");
+    else
+      fprintf(stderr, "unsupported %s (unsupported tsconfig; %zu %s skipped)\n",
+              p->lint ? "lint" : "check", unsupported,
+              unsupported == 1 ? "file" : "files");
   }
   int status = compute_exit_status(unsupported, count);
   if (silent) {

@@ -3,7 +3,9 @@ import { parseArgs } from 'node:util'
 import { readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs'
 import { resolve, join, relative } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { createProject, applyFixes, loadConfig, noDebugger } from '../src/index.mjs'
+import { createProject, applyFixes, loadConfig, noDebugger, recommended } from '../src/index.mjs'
+import { builtinRuleNames } from '../src/engine.mjs'
+import { tryNativeLintC, isTsUnavailableError } from '../src/native-lint.mjs'
 
 function list(path) {
   if (!statSync(path).isDirectory()) return [resolve(path)]
@@ -83,9 +85,29 @@ async function main() {
   }
   if (v.watch) return project.watch(targets, print)
   const files = targets()
+  if (!v.fix && options.tsconfig) {
+    const names = builtinRuleNames(options.rules ?? recommended)
+    if (names) {
+      const nativeResults = tryNativeLintC(files, { ...options, builtinRuleNames: names })
+      if (nativeResults !== null) {
+        print(nativeResults)
+        return
+      }
+    }
+  }
+  function runWithFallback(activeProject) {
+    try {
+      return activeProject.lint(files)
+    } catch (error) {
+      if (!v.tsconfig && !v.config && !v.syntax && isTsUnavailableError(error)) {
+        return createProject({ ...options, rules: [noDebugger] }).lint(files)
+      }
+      throw error
+    }
+  }
   if (v.fix) {
     const originals = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]))
-    const results = project.lint(files)
+    const results = runWithFallback(project)
     const edits = Map.groupBy(
       results.filter((d) => d.fix),
       (d) => d.fileName,
@@ -97,7 +119,7 @@ async function main() {
       writeFileSync(file, text)
     }
   }
-  print(project.lint(files))
+  print(runWithFallback(project))
 }
 main().catch((error) => {
   console.error(error.message)

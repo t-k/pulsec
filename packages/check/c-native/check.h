@@ -88,6 +88,8 @@ struct Module {
   unsigned incoming;
   bool root, tsx, declaration, is_module, syntax_error, unresolved, unsupported;
   const char *unsupported_reason;
+  const char *unresolved_spec;
+  unsigned unresolved_offset;
   Token *tokens;
   Edge *edges;
   Export *exports, *stars;

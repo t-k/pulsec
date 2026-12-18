@@ -27,11 +27,17 @@ npm install pulsec
 
 The matching package is an optional dependency that your package manager selects. Each one carries V8-accelerated binaries for Node.js 22, 24 and 26 alongside ABI-independent Node-API binaries (`compiler.node` and `compiler-napi.node`). On newer Node.js releases whose ABI is not yet prebuilt, `pulsec` automatically runs natively through the ABI-independent Node-API binaries without requiring a local C/C++ compiler. On any other system without a matching platform package, the install script compiles the addons from source with your local C11/C++20 toolchain (on Windows, clang with the MSVC libraries, and the headers and import library of your Node.js release are downloaded); `PULSEC_BUILD_FROM_SOURCE=1` asks for that build everywhere, and a build from source takes precedence over a prebuilt package.
 
-`typescript` is an optional peer dependency (`>=5.9.3 <7`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed (or resolves to TypeScript 7.x without the JS compiler API), `pulsec` returns a structured `TYPESCRIPT_REQUIRED` / `TYPESCRIPT_UNSUPPORTED_VERSION` diagnostic instead of throwing an internal error.
+`typescript` is an optional peer dependency (`>=5.9.3 <8`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed (or resolves to TypeScript 7.x without the JS compiler API), `pulsec` returns a structured `TYPESCRIPT_REQUIRED` / `TYPESCRIPT_UNSUPPORTED_VERSION` diagnostic instead of throwing an internal error.
 
 ### Using pulsec alongside TypeScript 7
 
-TypeScript 7.x (`tsgo` / native preview) does not ship the JavaScript compiler API (`transpileModule`, `transpileDeclaration`, `getParsedCommandLineOfConfigFile`, `sys`) required by `@pulsec/check`, `@pulsec/lint` (type-aware rules), `pulsec doctor`, and `pulsec`'s TypeScript fallback paths. To use `pulsec` in a project that uses TypeScript 7:
+`pulsec`, `@pulsec/check`, and `@pulsec/lint` all accept `typescript` `>=5.9.3 <8` in `peerDependencies` and run natively on TypeScript 7.x projects without requiring TypeScript 6 for common workflows:
+
+- **`pulsec` (compile / emit):** Compiles standard TypeScript, TSX, JSX, and `isolatedDeclarations` `.d.ts` natively without loading TypeScript.
+- **`@pulsec/check`:** Automatically delegates to `pulsec-check-c` when built, and falls back to TypeScript 7's native `tsc` binary.
+- **`@pulsec/lint`:** Automatically uses `pulsec-check-c` for built-in rules (`no-debugger`, `no-floating-promises`) with `--tsconfig`, and runs syntax-only rules without needing the TypeScript 6 JS API.
+
+For features that still require the TypeScript 5.9.3–6.x JavaScript compiler API (custom type-aware lint rules, `pulsec doctor`, or TypeScript fallback paths when `pulsec-check-c` declines or is absent):
 
 1. **Recommended — add a `typescript-6` alias (zero config):** Keep `"typescript": "^7.0.0"` as your primary dependency and add `"typescript-6": "npm:typescript@6.0.3"` to `devDependencies`. When `typescript` resolves to 7.x, `pulsec`, `@pulsec/check`, `@pulsec/lint`, `@pulsec/dts`, and `@pulsec/vite` automatically detect and load `typescript-6` from `node_modules`.
 2. **Environment variable (`PULSEC_TS_PATH`):** Point `PULSEC_TS_PATH` to any TypeScript 5.9.3–6.x package name, package directory, or `lib/typescript.js` file (for example `PULSEC_TS_PATH=typescript-6` or `PULSEC_TS_PATH=/path/to/typescript/lib/typescript.js`).

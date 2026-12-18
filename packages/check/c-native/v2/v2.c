@@ -236,15 +236,22 @@ static bool add_binding(void *data, V2Binding binding) {
                                    sym->spaces, binding.spaces)) {
     /* Cross-file merges need a single checked body before either file can complete. */
     sym->first->owner->unsupported = true;
+    if (!sym->first->owner->unsupported_reason)
+      sym->first->owner->unsupported_reason = format(arena, "cross-file global merge conflict on '%s'", name);
     u->module->unsupported = true;
+    if (!u->module->unsupported_reason)
+      u->module->unsupported_reason = format(arena, "cross-file global merge conflict on '%s'", name);
   }
   /* Global interface extensions are checked with the module declarations. */
   bool extension = u->module->is_module && scope == &program->global &&
       u->ast.nodes[binding.node].kind == KInterfaceDeclaration && eq(name, "SymbolConstructor");
   if (v2_frozen_space_conflict(extension, sym->frozen != NULL,
                                sym->frozen ? v2_spaces(&program->lib, sym->frozen, program->p->active_libs) : 0u,
-                               binding.spaces))
+                               binding.spaces)) {
     u->module->unsupported = true;
+    if (!u->module->unsupported_reason)
+      u->module->unsupported_reason = format(arena, "global lib symbol conflict on '%s'", name);
+  }
   sym->flags |= binding.flags;
   sym->spaces |= binding.spaces;
   Decl *d = NEW(arena, Decl);
@@ -337,6 +344,8 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
     return;
   if (!v2_scc_depth_ok(depth)) {
     m->unsupported = true;
+    if (!m->unsupported_reason)
+      m->unsupported_reason = "dependency graph depth limit exceeded";
     return;
   }
   u->order = u->low = ++t->order;
@@ -399,8 +408,15 @@ void v2_run_project(Project *p) {
   Unit *units = alloc_zero(&p->arena, (p->count + 1) * sizeof *units);
   for (size_t i = 0; i < p->count; i++) {
     Module *m = p->files[i];
-    if (!ready || !bind_unit(&units[i], &program, m))
+    if (!ready) {
       m->unsupported = true;
+      if (!m->unsupported_reason)
+        m->unsupported_reason = "lib activation failed";
+    } else if (!bind_unit(&units[i], &program, m)) {
+      m->unsupported = true;
+      if (!m->unsupported_reason)
+        m->unsupported_reason = units[i].ast.diag_len ? "parse failed" : "binding failed";
+    }
   }
   TypeGraph graph;
   v2_types_init(&graph, &p->arena);

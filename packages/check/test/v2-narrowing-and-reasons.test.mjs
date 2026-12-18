@@ -117,3 +117,68 @@ test('v2 handles async ternary return, narrowed function-union reassignment, and
   const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
   assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 });
+
+test('v2 accepts jsx: "preserve" and jsxImportSource, checks .tsx logic, and soundly declines untyped JSX elements', { skip: skipIfNoBin }, (t) => {
+  const jsxConfig = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'solid-js' },
+    include: ['*.ts', '*.tsx'],
+  };
+  const okDir = makeTempProject(t, jsxConfig, {
+    'util.ts': 'export const add = (a: number, b: number): number => a + b;\n',
+    'view.tsx': 'import { add } from "./util";\nexport const total: number = add(1, 2);\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  const badDir = makeTempProject(t, jsxConfig, {
+    'bad.tsx': 'export const wrong: number = "not-a-number";\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  assert.match(badRes.stdout, /TS2322/);
+
+  const jsxElemDir = makeTempProject(t, jsxConfig, {
+    'elem.tsx': 'export const view = <div>hello</div>;\n',
+  });
+  const jsxElemRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(jsxElemDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(jsxElemRes.status, 2, `expected exit 2, got ${jsxElemRes.status}\nstdout: ${jsxElemRes.stdout}\nstderr: ${jsxElemRes.stderr}`);
+  assert.match(jsxElemRes.stderr, /unsupported check \(/);
+});
+
+test('v2 collects all unsupported compilerOptions and prints project-level decline once', { skip: skipIfNoBin }, (t) => {
+  const dir = makeTempProject(t, {
+    ...baseConfig,
+    compilerOptions: {
+      ...baseConfig.compilerOptions,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+    },
+  }, {
+    'a.ts': 'export const a: number = 1;\n',
+    'b.ts': 'export const b: number = 2;\n',
+    'c.ts': 'export const c: number = 3;\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  const lines = res.stderr.trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, `expected single project-level decline line, got ${lines.length}:\n${res.stderr}`);
+  assert.match(lines[0], /unsupported compilerOptions: noUncheckedIndexedAccess=true, exactOptionalPropertyTypes=true/);
+  assert.match(lines[0], /3 files skipped/);
+});
+
+test('pulsec-check-c lint reports decline reason on unsupported files', { skip: skipIfNoBin }, (t) => {
+  const opaqueDir = makeTempProject(t, baseConfig, {
+    'a.ts': 'opaque();\n',
+  });
+  const opaqueRes = spawnSync(checkBin, ['lint', '-p', path.join(opaqueDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(opaqueRes.status, 2);
+  assert.match(opaqueRes.stderr, /a\.ts: unsupported lint \(.+\)/);
+
+  const unresolvedDir = makeTempProject(t, baseConfig, {
+    'b.ts': 'import { task } from "missing-pkg";\ntask();\n',
+  });
+  const unresolvedRes = spawnSync(checkBin, ['lint', '-p', path.join(unresolvedDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(unresolvedRes.status, 2);
+  assert.match(unresolvedRes.stderr, /b\.ts: unsupported lint \(.*unresolved import 'missing-pkg'\)/);
+});
