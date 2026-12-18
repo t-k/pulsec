@@ -176,7 +176,7 @@ jobs:
         working-directory: packages/check/c-native
         run: node build.mjs
       - name: Cache pinned corpus fixtures
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: .corpus-smoke-fixtures
           key: corpus-smoke-v1-${{ hashFiles('scripts/corpus-smoke.mjs') }}
