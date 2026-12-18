@@ -1014,6 +1014,13 @@ static Type record(Context *c, Token *token, bool literal) {
       continue;
     }
     if (literal && c->project->lint && is(name, "...")) {
+      if (fields) {
+        Type flushed = fields_record(c, fields, "object");
+        if (!flushed)
+          return unmodeled(c);
+        lint_spread = lint_spread ? pair(c, flushed, lint_spread, true) : flushed;
+        fields = NULL;
+      }
       Token *comma = find(t, NULL, ",");
       Type part = expression(c, t, comma);
       if (!part)
@@ -1221,9 +1228,11 @@ static Type record(Context *c, Token *token, bool literal) {
     if (!it->field->value)
       return decline(c);
   }
-  Type result = fields_record(c, fields, "object");
+  Type result = fields ? fields_record(c, fields, "object") : BAD;
   if (c->project->lint && lint_spread)
-    return result ? pair(c, lint_spread, result, true) : lint_spread;
+    return result ? pair(c, result, lint_spread, true) : lint_spread;
+  if (!result)
+    result = fields_record(c, fields, "object");
   if (!trailing_index || !result)
     return result;
   Type indexed = pair(c, result, string_dictionary(c, UNKNOWN), true);

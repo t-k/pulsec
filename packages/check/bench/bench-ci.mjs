@@ -458,6 +458,7 @@ const FIXTURES = [
     repo: 'https://github.com/pmndrs/zustand.git',
     sha: 'e76346b36c1e29e4de747996748fda3b22cda6d9',
     tsconfig: 'tsconfig.pulsec.json',
+    lintTsconfig: 'tsconfig.lint.json',
     extraFiles: {
       'tsconfig.pulsec.json': JSON.stringify({
         files: [
@@ -476,6 +477,10 @@ const FIXTURES = [
           skipLibCheck: true,
           types: [],
         },
+      }, null, 2),
+      'tsconfig.lint.json': JSON.stringify({
+        extends: './tsconfig.pulsec.json',
+        files: ['src/vanilla.ts'],
       }, null, 2),
     },
     lintTarget: 'src/vanilla.ts',

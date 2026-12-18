@@ -12740,3 +12740,23 @@ export const impl: Impl = (baseOptions) => (set, get) => {
   assert.equal(floating.stats.Unsupported, 0)
   assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('v2 and lint soundness regressions from zustand review: index signature, overload as/rest/Parameters, infer result, module augmentation constraints, lint spread & keyof branch', t => {
+  project(t, 'declare const x: { [k: string]: number; present: number }; export const y: { present: number; missing: number } = x;')('check', 2, '--v2')
+  project(t, 'declare const x: { [k: string]: string; present: number }; export const y: { present: number; opt?: number } = x;')('check', 2, '--v2')
+  project(t, 'export const f = ((x) => (s: string) => s) as { (x: string): (n: number) => number; (x: number): (b: boolean) => boolean; };')('check', 2, '--v2')
+  project(t, 'export const f: { (x: string): void; (x: number): void } = (...args) => { args[0].toFixed(); };')('check', 2, '--v2')
+  project(t, 'type C<S> = S extends { get: () => infer T; ok: () => string } ? T : never; export const x: C<{ get: () => number; ok: () => boolean }> = 1;')('check', 1, '--v2')
+  project(t, 'function f(x: string): void; function f<T extends number>(x: T): void; function f(x: unknown): void {} export const a: Parameters<typeof f> = ["wrong"];')('check', 2, '--v2')
+  project(t, 'interface F { (x: string): void; (x: number): void } export const p: Parameters<F> = ["a"];')('check', 1, '--v2')
+  const augFiles = {
+    'src/a.ts': 'export interface R<T extends string> {}\n',
+    'src/b.ts': 'import "./a";\ndeclare module "./a" { interface R<T extends number> { value: T } }\n',
+  }
+  project(t, 'import "./b"; export const ok = 1;', augFiles)('check', 2, '--v2')
+  const spread1 = project(t, 'const x = { ...{ run: () => 0 }, run: () => Promise.resolve(1) }; x.run();')('lint', 1, '--json')
+  assert.deepEqual(spread1.reports.map(r => r.ruleId), ['no-floating-promises'])
+  project(t, 'const x = { run: () => Promise.resolve(1), ...{ run: () => 0 } }; x.run();')('lint', 0)
+  const keyofLint = project(t, 'type C<T, K> = K extends keyof T ? Promise<number> : void; declare function f(): C<{ x: number }, "x">; f();')('lint', 1, '--json')
+  assert.deepEqual(keyofLint.reports.map(r => r.ruleId), ['no-floating-promises'])
+})

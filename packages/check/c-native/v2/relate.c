@@ -589,7 +589,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool indexed = a->base == TYPE_UNKNOWN && (b->base == TYPE_UNKNOWN ||
         (a->fresh && a->properties && !b->base));
     indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
-    bool source_indexed = a->base && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
+    bool source_indexed = a->base == TYPE_ANY && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
     indexed |= source_indexed;
     if ((!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
       return incomplete(unknown);
@@ -599,13 +599,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       Property *q = a->properties;
       while (q && !eq(p->name, q->name))
         q = q->next;
-      if (!q && p->optional)
-        continue;
-      if (!q && source_indexed) {
-        Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
-        if (r != REL_TRUE)
-          return r;
-        common = true;
+      if (!q && p->optional) {
+        if (source_indexed) {
+          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          if (r != REL_TRUE)
+            return r;
+        }
         continue;
       }
       if (!q || p->owner != q->owner || (q->optional && !p->optional))

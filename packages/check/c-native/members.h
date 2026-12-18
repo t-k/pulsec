@@ -483,8 +483,13 @@ static Type resolve_type_in(Context *c, Module *owner, Token *name, Token *args,
             Token ktok = {.kind = WORD, .text = kname};
             prop = projected_member(&local, owner_b->type, &ktok, 0);
           }
-          if (prop)
-            return prop;
+          if (prop) {
+            if (is(question->next, rhs->next->next->next->text) && is(question->next->next, "[") &&
+                is(question->next->next->child, rhs->text) && !more(question->next->next->child->next, NULL) &&
+                question->next->next->next == colon)
+              return prop;
+            return annotation(&local, question->next, colon);
+          }
           return annotation(&local, colon->next, stop);
         }
       }
