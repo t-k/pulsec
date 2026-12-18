@@ -1,5 +1,12 @@
 import { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset } from './compiler.mjs'
-import { detectTs7Native, collectTs7Probes, runTs7Tsc, resolveTsconfigPath } from './ts7-native.mjs'
+import {
+  detectTs7Native,
+  collectTs7Probes,
+  probesMatch,
+  runTs7Tsc,
+  runTs7TscDetailed,
+  resolveTsconfigPath,
+} from './ts7-native.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { hash, randomUUID } from 'node:crypto'
 import {
@@ -231,13 +238,29 @@ export function createSession(options = {}) {
         }
       }
       stats.misses++
-      const results = runTs7Tsc(files, options, ts7)
+      const pre = collectTs7Probes(files, options, ts7, [])
+      const runStartMs = Date.now()
+      const { diagnostics: results, listedFiles } = runTs7TscDetailed(files, options, ts7)
       const extraFiles = results.map((d) => d.fileName).filter(Boolean)
-      const probes = collectTs7Probes(files, options, ts7, extraFiles)
-      state = { base, probes, memory: new Map() }
-      if (cacheable) {
-        state.memory.set(key, structuredClone(results))
-        if (path) save(path, key, { probes, results })
+      const post = collectTs7Probes(files, options, ts7, extraFiles, process.cwd(), listedFiles)
+      const preTargets = new Set(pre.probes.map(([k, t]) => k + '\0' + t))
+      let listedStable = true
+      for (const f of listedFiles) {
+        const resolvedFile = resolve(f)
+        if (!preTargets.has('readFile\0' + resolvedFile)) {
+          const st = statSync(resolvedFile, { throwIfNoEntry: false })
+          if (!st || Math.floor(st.mtimeMs) > runStartMs) {
+            listedStable = false
+            break
+          }
+        }
+      }
+      const canCache = cacheable && post.complete && listedStable && probesMatch(pre.probes, post.probes)
+      if (canCache) {
+        state = { base, probes: post.probes, memory: new Map([[key, structuredClone(results)]]) }
+        if (path) save(path, key, { probes: post.probes, results })
+      } else {
+        state = undefined
       }
       return structuredClone(results)
     }

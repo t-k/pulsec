@@ -22,16 +22,36 @@ function makeFakeTs7Project(t, { version = '7.1.2', tsconfig, files = {}, tscScr
     JSON.stringify({ name: 'typescript', version, bin: { tsc: 'bin/tsc' } }),
   )
 
-  const countFile = join(dir, '.tsc-invocations.json')
+  const countDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-count-')))
+  t.after(() => rmSync(countDir, { recursive: true, force: true }))
+  const countFile = join(countDir, '.tsc-invocations.json')
   const defaultScript = `#!/usr/bin/env node
 const fs = require('node:fs');
+const path = require('node:path');
 const countFile = ${JSON.stringify(countFile)};
 let calls = [];
 try { calls = JSON.parse(fs.readFileSync(countFile, 'utf8')); } catch {}
 calls.push(process.argv.slice(2));
 fs.writeFileSync(countFile, JSON.stringify(calls));
 const mode = process.env.FAKE_TSC_MODE || 'clean';
+function emitListFiles() {
+  if (!process.argv.includes('--listFiles') || process.env.FAKE_TSC_NO_LIST === '1') return;
+  const extra = (process.env.FAKE_TSC_EXTRA_FILES || '').split(',').filter(Boolean);
+  const root = ${JSON.stringify(dir)};
+  const srcDir = path.join(root, 'src');
+  if (fs.existsSync(srcDir)) {
+    for (const f of fs.readdirSync(srcDir)) {
+      const full = path.join(srcDir, f);
+      if (fs.statSync(full).isFile()) process.stdout.write(full + '\\n');
+    }
+  }
+  for (const rel of extra) {
+    const full = path.resolve(root, rel);
+    if (fs.existsSync(full)) process.stdout.write(full + '\\n');
+  }
+}
 if (mode === 'clean') {
+  emitListFiles();
   process.exit(0);
 }
 if (mode === 'errors') {
@@ -42,12 +62,14 @@ if (mode === 'errors') {
     "src/a.ts(3,1): warning TS6133: 'unused' is declared but its value is never read.\\n" +
     "error TS18003: No inputs were found in config file 'extra.json'.\\n"
   );
+  emitListFiles();
   process.exit(2);
 }
 if (mode === 'fatal') {
   process.stderr.write('fatal: simulated native tsc crash\\n');
   process.exit(1);
 }
+emitListFiles();
 process.exit(0);
 `
   const tscBin = join(binDir, 'tsc')
@@ -149,7 +171,7 @@ test('CLI clean TS 7 project falls through from pulsec-check-c (exit 2) to nativ
   assert.deepEqual(JSON.parse(res.stdout), [])
   const calls = getInvocations()
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].slice(0, 4), ['--noEmit', '--pretty', 'false', '-p'])
+  assert.deepEqual(calls[0].slice(0, 5), ['--noEmit', '--pretty', 'false', '--listFiles', '-p'])
 })
 
 test('CLI parses TS 7 errors, multi-line chains, and global diagnostics in text and --json formats', (t) => {
@@ -316,11 +338,14 @@ test('Programmatic API (checkFiles and createProject) supports TS 7 native tsc a
   const tsconfig = join(dir, 'tsconfig.json')
   const cacheDir = join(dir, '.prog-cache')
   const prevMode = process.env.FAKE_TSC_MODE
+  const prevCwd = process.cwd()
   t.after(() => {
+    process.chdir(prevCwd)
     if (prevMode === undefined) delete process.env.FAKE_TSC_MODE
     else process.env.FAKE_TSC_MODE = prevMode
   })
 
+  process.chdir(dir)
   process.env.FAKE_TSC_MODE = 'errors'
   const oneShot = checkFiles([], { tsconfig })
   assert.equal(oneShot.length, 3)
@@ -356,4 +381,80 @@ test('Programmatic API (checkFiles and createProject) supports TS 7 native tsc a
   assert.deepEqual(fileOnly, [])
   const lastCall = getInvocations().at(-1)
   assert.ok(lastCall.includes(resolve(dir, 'src', 'a.ts')))
+})
+
+test('TS 7 cache invalidates on transitive dep, node_modules .d.ts, and tsc binary replacement, and skips caching without --listFiles', (t) => {
+  const { dir, tscBin, getInvocations } = makeFakeTs7Project(t, {
+    files: {
+      'src/a.ts': "import { b } from './b';\nexport const x = b;\n",
+      'src/b.ts': 'export const b: number = 1;\n',
+      'node_modules/dep/index.d.ts': 'export declare const dep: number;\n',
+    },
+  })
+  const cacheDir = join(dir, '.cache')
+  const prevExtra = process.env.FAKE_TSC_EXTRA_FILES
+  const prevNoList = process.env.FAKE_TSC_NO_LIST
+  const prevMode = process.env.FAKE_TSC_MODE
+  const prevCwd = process.cwd()
+  t.after(() => {
+    process.chdir(prevCwd)
+    if (prevExtra === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+    else process.env.FAKE_TSC_EXTRA_FILES = prevExtra
+    if (prevNoList === undefined) delete process.env.FAKE_TSC_NO_LIST
+    else process.env.FAKE_TSC_NO_LIST = prevNoList
+    if (prevMode === undefined) delete process.env.FAKE_TSC_MODE
+    else process.env.FAKE_TSC_MODE = prevMode
+  })
+
+  process.chdir(dir)
+  process.env.FAKE_TSC_MODE = 'clean'
+  process.env.FAKE_TSC_EXTRA_FILES = 'node_modules/dep/index.d.ts'
+
+  // 1. Explicit file check with transitive b.ts and node_modules/dep/index.d.ts
+  const proj = createProject({ cacheDir })
+  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 1)
+  // Warm hit
+  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 1)
+
+  // Editing transitive import b.ts invalidates cache
+  writeFileSync(join(dir, 'src', 'b.ts'), 'export const b: string = "changed";\n')
+  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 2)
+
+  // Editing node_modules/dep/index.d.ts invalidates cache
+  writeFileSync(join(dir, 'node_modules', 'dep', 'index.d.ts'), 'export declare const dep: string;\n')
+  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 3)
+
+  // Replacing tsc binary at same path & version invalidates cache
+  const origTsc = readFileSync(tscBin, 'utf8')
+  writeFileSync(tscBin, origTsc + '\n// updated binary\n')
+  chmodSync(tscBin, 0o755)
+  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 4)
+
+  // When tsc does not emit --listFiles, results are not cached
+  process.env.FAKE_TSC_NO_LIST = '1'
+  const projNoList = createProject({ cacheDir: join(dir, '.cache-nolist') })
+  assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
+  assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
+  assert.equal(getInvocations().length, 6)
+})
+
+test('CLI skips automatic pulsec-check-c when PULSEC_TS_PATH is explicitly set', (t) => {
+  const { dir } = makeFakeTs7Project(t, {
+    tsconfig: {
+      compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', noEmit: true, types: [] },
+      include: ['src'],
+    },
+    files: { 'src/a.ts': 'export const ok: number = 1;\n' },
+  })
+  const res = spawnSync(process.execPath, [checkCli, '-p', 'tsconfig.json'], {
+    cwd: dir,
+    env: { ...process.env, PULSEC_TS_PATH: join(dir, 'nonexistent-ts.js') },
+    encoding: 'utf8',
+  })
+  assert.notEqual(res.status, 0, 'explicit invalid PULSEC_TS_PATH must not be bypassed by pulsec-check-c')
 })

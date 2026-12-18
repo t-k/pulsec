@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
@@ -84,19 +85,28 @@ function findTs7InRoot(startDir) {
   return null
 }
 
+function isWithinDir(target, baseDir) {
+  const relTarget = resolve(target)
+  const relBase = resolve(baseDir)
+  return relTarget === relBase || relTarget.startsWith(relBase + sep)
+}
+
 export function detectTs7Native(options = {}, files = [], cwd = process.cwd()) {
   if (process.env.PULSEC_TS_PATH) return null
+  const trustExternal = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC === '1'
+  const resolvedCwd = resolve(cwd)
   const roots = []
   if (options.tsconfig) {
     const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)
     const cfgDir = isDirectory(resolve(cwd, options.tsconfig)) ? resolve(cwd, options.tsconfig) : dirname(cfgPath)
-    roots.push(cfgDir)
+    if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) roots.push(cfgDir)
   }
   if (Array.isArray(files) && files.length > 0) {
     const fileDir = dirname(resolve(cwd, files[0]))
-    if (!roots.includes(fileDir)) roots.push(fileDir)
+    if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !roots.includes(fileDir)) {
+      roots.push(fileDir)
+    }
   }
-  const resolvedCwd = resolve(cwd)
   if (!roots.includes(resolvedCwd)) roots.push(resolvedCwd)
 
   for (const root of roots) {
@@ -168,6 +178,16 @@ function resolveExtendsPath(fromFile, spec) {
     if (isDirectory(cand) && isFile(join(cand, 'tsconfig.json'))) return join(cand, 'tsconfig.json')
     return cand
   }
+  try {
+    const req = createRequire(fromFile)
+    for (const candidate of [spec, spec.endsWith('.json') ? null : spec + '.json', spec + '/tsconfig.json']) {
+      if (!candidate) continue
+      try {
+        const resolved = req.resolve(candidate)
+        if (isFile(resolved)) return resolved
+      } catch {}
+    }
+  } catch {}
   return null
 }
 
@@ -209,13 +229,21 @@ function probeEntries(probes, seen, dirPath) {
   }
 }
 
-export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd = process.cwd()) {
+export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd = process.cwd(), listedFiles = null) {
   const probes = []
   const seen = new Set()
   const excludedCacheDir = options.cacheDir ? resolve(cwd, options.cacheDir) : null
+  let complete = true
 
   if (ts7?.packageJsonPath) {
     probeReadFile(probes, seen, ts7.packageJsonPath)
+  }
+  if (ts7?.tscPath) {
+    probeReadFile(probes, seen, ts7.tscPath)
+    try {
+      const realTsc = realpathSync.native(ts7.tscPath)
+      if (realTsc !== ts7.tscPath) probeReadFile(probes, seen, realTsc)
+    } catch {}
   }
 
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
@@ -233,6 +261,7 @@ export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd 
         for (const ext of list) {
           const target = resolveExtendsPath(cfg, ext)
           if (target) configQueue.push(target)
+          else complete = false
         }
       }
     }
@@ -274,11 +303,32 @@ export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd 
     }
   }
 
+  if (Array.isArray(listedFiles)) {
+    if (listedFiles.length === 0) {
+      complete = false
+    } else {
+      for (const f of listedFiles) {
+        if (f) probeReadFile(probes, seen, resolve(cwd, f))
+      }
+    }
+  }
+
   for (const extra of extraFiles) {
     if (extra) probeReadFile(probes, seen, resolve(cwd, extra))
   }
 
-  return probes
+  return { probes, complete }
+}
+
+export function probesMatch(beforeProbes, afterProbes) {
+  const afterMap = new Map()
+  for (const [kind, target, value] of afterProbes) {
+    afterMap.set(kind + '\0' + target, value)
+  }
+  for (const [kind, target, value] of beforeProbes) {
+    if (afterMap.get(kind + '\0' + target) !== value) return false
+  }
+  return true
 }
 
 function computeUtf16Start(fileCache, fileName, line, column) {
@@ -374,13 +424,35 @@ function spawnTsc(tscPath, args, cwd) {
   return res
 }
 
-export function runTs7Tsc(files, options = {}, ts7, cwd = process.cwd()) {
+function extractListedFiles(output, cwd = process.cwd()) {
+  const listed = []
+  const lines = String(output || '').split(/\r?\n/)
+  let inDiag = false
+  for (const line of lines) {
+    if (!line.trim()) {
+      inDiag = false
+      continue
+    }
+    if (FILE_DIAG_RE.test(line) || GLOBAL_DIAG_RE.test(line)) {
+      inDiag = true
+      continue
+    }
+    if (inDiag && /^\s+/.test(line)) continue
+    inDiag = false
+    const trimmed = line.trim()
+    const candidate = isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed)
+    if (isFile(candidate)) listed.push(candidate)
+  }
+  return listed
+}
+
+export function runTs7TscDetailed(files, options = {}, ts7, cwd = process.cwd()) {
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
   if (tsconfigPath && !isFile(tsconfigPath)) {
     throw new Error(`Cannot find tsconfig file: ${tsconfigPath}`)
   }
 
-  const args = ['--noEmit', '--pretty', 'false']
+  const args = ['--noEmit', '--pretty', 'false', '--listFiles']
   if (tsconfigPath) {
     args.push('-p', tsconfigPath)
   } else {
@@ -413,11 +485,16 @@ export function runTs7Tsc(files, options = {}, ts7, cwd = process.cwd()) {
     throw new Error(`TypeScript ${ts7.version} tsc failed: ${detail}`)
   }
 
-  return diagnostics
+  const listedFiles = extractListedFiles(res.stdout, cwd)
+  return { diagnostics, listedFiles }
+}
+
+export function runTs7Tsc(files, options = {}, ts7, cwd = process.cwd()) {
+  return runTs7TscDetailed(files, options, ts7, cwd).diagnostics
 }
 
 export function tryNativeCheckC(options = {}, cwd = process.cwd()) {
-  if (process.env.PULSEC_CHECK_NO_NATIVE === '1') return null
+  if (process.env.PULSEC_CHECK_NO_NATIVE === '1' || process.env.PULSEC_TS_PATH) return null
   if (!options.tsconfig) return null
   const binPath =
     process.env.PULSEC_CHECK_C_BIN || resolve(import.meta.dirname, '../build/pulsec-check-c')

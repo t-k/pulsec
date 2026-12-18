@@ -1792,7 +1792,14 @@ static TypeId await_type(Checker *c, TypeId id, TypeId *path, unsigned depth) {
     TypeId *parts = alloc_zero(c->graph.arena, t.count * sizeof *parts);
     for (uint32_t j = 0; j < t.count; j++)
       parts[j] = await_type(c, t.display[j], path, depth);
-    return v2_union(&c->graph, parts, t.count);
+    TypeId merged = v2_union(&c->graph, parts, t.count);
+    if (merged != TYPE_POISON)
+      return merged;
+    TypeId result = TYPE_NEVER;
+    for (unsigned j = 0; j < t.count; j++)
+      if ((result = pair(c, result, parts[j])) == TYPE_POISON)
+        return TYPE_POISON;
+    return result;
   }
   if (t.kind == TYPE_RECORD && c->graph.types[t.heritage].kind == TYPE_PROMISE && !member(t, "then"))
     return await_type(c, t.heritage, path, depth);
@@ -6410,7 +6417,14 @@ static TypeId projection_domain(Checker *c, TypeId source, TypeId key, unsigned 
       if (parts[j] == TYPE_POISON)
         return TYPE_POISON;
     }
-    return v2_union(&c->graph, parts, t.count);
+    TypeId merged = v2_union(&c->graph, parts, t.count);
+    if (merged != TYPE_POISON)
+      return merged;
+    TypeId result = TYPE_NEVER;
+    for (unsigned j = 0; j < t.count; j++)
+      if ((result = pair(c, result, parts[j])) == TYPE_POISON)
+        return TYPE_POISON;
+    return result;
   }
   if (t.kind == TYPE_DEFERRED) {
     /* A property present in an intersection constituent gives an upper
@@ -12308,28 +12322,21 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       return TYPE_POISON;
     const char *name = NULL;
     TypeId yes = TYPE_POISON, no = TYPE_POISON;
-    if (!guard(c, test, &name, &yes, &no))
-      return TYPE_POISON;
+    bool has_guard = guard(c, test, &name, &yes, &no);
     Binding *saved = c->values;
-    if (name)
+    if (has_guard && name)
       narrow_binding(c, name, yes);
-    if (!narrow_conjunction(c, test, 0)) {
-      c->values = saved;
-      return TYPE_POISON;
-    }
+    narrow_conjunction(c, test, 0);
     TypeId left_res = check_expr(c, child(c, i, 2), want, at);
     c->values = saved;
     if (left_res == TYPE_POISON)
       return TYPE_POISON;
-    if (name)
+    if (has_guard && name)
       narrow_binding(c, name, no);
-    if (!narrow_disjunction_false(c, test, 0)) {
-      c->values = saved;
-      return TYPE_POISON;
-    }
+    narrow_disjunction_false(c, test, 0);
     TypeId right_res = check_expr(c, child(c, i, 4), want, at);
     c->values = saved;
-    return right_res == TYPE_POISON ? TYPE_POISON : want;
+    return right_res == TYPE_POISON ? TYPE_POISON : pair(c, left_res, right_res);
   }
   if (n.kind == KConditionalExpression && target.kind == TYPE_RECORD && n.child_count == 5 &&
       node(c, child(c, i, 2)).kind == KObjectLiteralExpression) {
@@ -17104,7 +17111,14 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
         return TYPE_POISON;
       parts[j] = part;
     }
-    return v2_union(&c->graph, parts, t.count);
+    TypeId merged = v2_union(&c->graph, parts, t.count);
+    if (merged != TYPE_POISON)
+      return merged;
+    TypeId result = TYPE_NEVER;
+    for (unsigned j = 0; j < t.count; j++)
+      if ((result = pair(c, result, parts[j])) == TYPE_POISON)
+        return TYPE_POISON;
+    return result;
   }
   if (t.kind == TYPE_INDEXED && !t.excluded && !t.literal) {
     TypeId owner = PROJECT(t.base);
@@ -17128,7 +17142,16 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
         return TYPE_POISON;
       parts[j] = p->type;
     }
-    return set_count == 1 ? parts[0] : v2_union(&c->graph, parts, set_count);
+    if (set_count == 1)
+      return parts[0];
+    TypeId merged = v2_union(&c->graph, parts, set_count);
+    if (merged != TYPE_POISON)
+      return merged;
+    TypeId result = TYPE_NEVER;
+    for (unsigned j = 0; j < set_count; j++)
+      if ((result = pair(c, result, parts[j])) == TYPE_POISON)
+        return TYPE_POISON;
+    return result;
   }
   if (t.kind == TYPE_APPLICATION && (t.count == 2 || t.count == 3)) {
     TypeMapper bindings[3];
@@ -17170,7 +17193,14 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
           return TYPE_POISON;
         parts[j] = part;
       }
-      return v2_union(&c->graph, parts, subject.count);
+      TypeId merged = v2_union(&c->graph, parts, subject.count);
+      if (merged != TYPE_POISON)
+        return merged;
+      TypeId result = TYPE_NEVER;
+      for (unsigned j = 0; j < subject.count; j++)
+        if ((result = pair(c, result, parts[j])) == TYPE_POISON)
+          return TYPE_POISON;
+      return result;
     }
     if (subject.kind == TYPE_APPLICATION && subject.count == 2 && subject.members[0] != TYPE_POISON &&
         c->graph.types[subject.members[0]].kind == TYPE_RECORD && literal_key(c, subject.members[1])) {
@@ -41024,7 +41054,7 @@ static bool check_statement(Checker *c, uint32_t i) {
         (node(c, expression).kind == KConditionalExpression && node(c, expression).child_count == 5 &&
          ((c->graph.types[expected].kind == TYPE_TUPLE && node(c, child(c, expression, 2)).kind == KArrayLiteralExpression &&
            node(c, child(c, expression, 4)).kind == KArrayLiteralExpression) ||
-          c->graph.types[expected].kind == TYPE_UNION)) ||
+          (!c->async && c->graph.types[expected].kind == TYPE_UNION))) ||
         (node(c, expression).kind == KCallExpression && c->graph.types[expected].kind == TYPE_ARRAY &&
          c->graph.types[c->graph.types[expected].base].kind == TYPE_TUPLE) ||
         (node(c, expression).kind == KStringLiteral &&
