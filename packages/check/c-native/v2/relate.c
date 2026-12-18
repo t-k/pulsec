@@ -324,7 +324,19 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   /* A parameter satisfies its whole constraint even when it satisfies
      no individual arm of that constraint for all substitutions. */
+  if (a->kind == TYPE_PARAMETER && a->parameter && b->kind == TYPE_DEFERRED && b->literal &&
+      eq(b->literal, "keyof") && b->aliasCount == 1 && b->aliasTypeArguments[0] == a->parameter &&
+      g->types[a->base].kind == TYPE_UNION)
+    return REL_TRUE;
   if (a->kind == TYPE_PARAMETER && a->base == to)
+    return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
+      !a->literal && !b->literal && g->types[a->parameter].kind == TYPE_PARAMETER &&
+      g->types[a->parameter].base == b->parameter && g->types[b->parameter].kind == TYPE_UNION)
+    return REL_TRUE;
+  if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
+      !a->literal && !b->literal && g->types[b->parameter].literal && eq(g->types[b->parameter].literal, "keyof") &&
+      g->types[b->parameter].aliasCount == 1 && g->types[b->parameter].aliasTypeArguments[0] == b->base)
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && same_projection(a, b))
     return REL_TRUE;

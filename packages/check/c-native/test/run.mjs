@@ -12359,3 +12359,65 @@ test('Date.UTC uses the active date overloads', t => {
   const { reports } = project(t, src, {}, config)('check', 1, '--v2', '--json')
   assert.deepEqual(reports.map(r => r.code), [2345])
 })
+
+for (const [name, source] of [
+  ['named default function', 'export default function identity<T>(x: T): T { return x }\nconst value: string = identity("ok");'],
+  ['match binding defaults', 'function parse(input: string) { const [, part = ""] = input.match(/(.*)/) || [];\nconst value: string = part; }'],
+]) {
+  test('v2 preserves types through ' + name, t => {
+    for (const bad of [false, true]) {
+      const run = project(t, bad ? source.replace('value: string', 'value: number') : source)
+      const { reports, stats } = run('check', Number(bad), '--v2', '--json')
+      assert.equal(stats.Unsupported + stats.Shared + stats.FullFallback, 0)
+      assert.deepEqual(reports.map(r => r.code), bad ? [2322] : [])
+      assert.equal(run('lint', 0, '--json').stats.TypedLint, 1)
+    }
+  })
+}
+
+test('v2 keeps the return type of an unchecked string helper across imports', t => {
+  const files = { 'src/helper.ts': `// @ts-nocheck
+export function format(value) {
+  return (function (input) {
+    let prefix = "";
+    return prefix + input;
+  })(value);
+}` }
+  for (const bad of [false, true]) {
+    const source = `import { format } from "./helper"; const result: ${bad ? 'number' : 'string'} = format(1);`
+    const { reports, stats } = project(t, source, files)('check', Number(bad), '--v2', '--json')
+    assert.equal(stats.Independent, 2)
+    assert.deepEqual(reports.map(r => r.code), bad ? [2322] : [])
+  }
+})
+
+
+test('v2 checks the implementation of conditional event overloads', t => {
+  const source = `interface Emitter<E extends Record<string | symbol, unknown>> {
+  emit<K extends keyof E>(key: K, value: E[K]): void;
+  emit<K extends keyof E>(key: undefined extends E[K] ? K : never): void;
+}
+export default function make<E extends Record<string | symbol, unknown>>(): Emitter<E> {
+  return {
+    emit<K extends keyof E>(key: K, value?: E[K]) {
+      const copy: K = key;
+    }
+  };
+}`
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('copy: K', 'copy: number'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.line, r.column, r.code]), [[8, 13, 2322]])
+  assert.match(reports[0].message, /string \| number \| symbol/)
+})
+
+test('v2 checks code containing a non-directive nocheck comment', t => {
+  const source = 'const a = 1; // @ts-nocheck\nconst b: string = a;'
+  const { reports } = project(t, source)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('lint still visits a promise guarded by a comparison', t => {
+  const source = 'function run(a: number, b: number) { a < b && ++a > 1 && Promise.resolve(1); }'
+  const { reports } = project(t, source)('lint', 1, '--json')
+  assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
+})

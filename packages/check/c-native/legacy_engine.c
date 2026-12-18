@@ -6230,6 +6230,14 @@ static bool floating(Context *c, Token *t, Token *end) {
     }
   }
   Token *tail = last(t, end);
+  /* A comparison returns boolean. The right operand of && is checked separately. */
+  if (is(end, "&&")) {
+    for (Token *op = t; more(op, end); op = op->next)
+      if ((is(op, "<") || is(op, ">") || is(op, ">=") || is(op, "<=")) &&
+          more(op->next, end) && (op->next->kind == WORD || op->next->kind == NUMBER) &&
+          (op->next == tail || (op->next->next == tail && is(tail, "("))))
+        return false;
+  }
   Type type = BAD;
   if (c->generator && is(t, "yield") && is(t->next, "*")) {
     Type source = expression(c, t->next->next, end);

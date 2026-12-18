@@ -675,6 +675,11 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
         }
       }
     }
+    /* Disambiguate a comparison from type arguments in the parser view only. */
+    if (lint && previous && previous->kind == WORD && eq(t->text, "<") && n->kind == WORD && eq(n->next->text, "&&")) {
+      view[t->start] = '>';
+      changed = true;
+    }
     if (lint && top && eq(t->text, "export") && eq(n->text, "namespace"))
       memset(view + t->start, ' ', 6);
     if (eq(t->text, "type") && eq(n->text, "infer") && eq(n->next->text, "<")) {
