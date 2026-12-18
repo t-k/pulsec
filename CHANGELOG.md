@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-19
+
+### Added
+
+- **TypeScript 7.x Support in `@pulsec/lint@0.4.1`**: `pulsec-lint` now automatically runs `pulsec-check-c lint` first for built-in rules (`no-debugger`, `no-floating-promises`) when available, and runs syntax-only `no-debugger` via a pure-JS lexer scanner without requiring TypeScript 6 JS API.
+- **`jsx: "preserve"` & `jsxImportSource` in `pulsec-check-c` (`@pulsec/check@0.4.1`)**: Accepted `jsx: "preserve"` and `jsxImportSource` for type checking, consolidated multiple unsupported `compilerOptions` into a single project-level decline summary (instead of repeating per file), and added per-file decline reasons/locations to `pulsec-check-c lint`.
+- **CI Test Quality Gates & Embedded NUL-Byte Regression Suite**: Added `scripts/check-test-companion.mjs`, `scripts/check-diff-coverage.mjs`, 1-pass 19-project `Check Corpus Smoke` CI job (`scripts/corpus-smoke.mjs`), fast `.githooks/pre-commit`, and `test/nul-byte-safety.test.mjs` covering all native C engines.
+
+### Changed
+
+- Updated `peerDependencies.typescript` in `pulsec` and `@pulsec/lint` from `">=5.9.3 <7"` to `">=5.9.3 <8"` so TypeScript 7.x installs cleanly without unmet-peer warnings (matching `@pulsec/check`).
+- Upgrade the companion packages together with `pulsec` 0.9.1 (`@pulsec/minifier` 0.2.1, `@pulsec/check` 0.4.1, `@pulsec/lint` 0.4.1, `@pulsec/bundler` 0.3.1, `@pulsec/analyzer` 0.4.1, `@pulsec/dts` 0.2.5, `@pulsec/vite` 0.3.5, `@pulsec/vitest` 0.3.5, `@pulsec/node` 0.1.8).
+
+### Fixed
+
+- **Critical (`@pulsec/minifier@0.2.1`)**: Fixed identifier mangling collision in `native/compiler/minifier.c` where unused parameters in functions/arrows/methods with default parameters (e.g. Solid 1.9's `createComputation(fn, init, pure, state = STALE, options)`) or unused `catch` parameters could share a mangled name with top-level `let`/`const`/`class`/`var` declarations in the immediate body, emitting `SyntaxError: Identifier '...' has already been declared` or aliasing uninitialized `var` bindings. Added a 1,500-case randomized syntax & runtime equivalence property test (`packages/minifier/test/default-param-scope-collision.test.mjs`).
+
 ## [0.9.0] - 2026-12-18
 
 ### Added
