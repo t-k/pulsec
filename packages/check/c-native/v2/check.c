@@ -29022,6 +29022,9 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       expected && node(c, alternate).kind == KConditionalExpression ? conditional(c, alternate, expected) :
       c->graph.types[a].kind == TYPE_ARRAY && node(c, alternate).kind == KArrayLiteralExpression &&
       !node(c, alternate).child_count ? array_of(c, TYPE_NEVER) :
+      expected && node(c, alternate).kind == KArrayLiteralExpression &&
+      (c->graph.types[expected].kind == TYPE_TUPLE || c->graph.types[expected].kind == TYPE_UNION) ?
+      check_expr(c, alternate, expected, alternate) :
       expected && node(c, alternate).kind == KCallExpression ? check_expr(c, alternate, expected, alternate) : synth_expr(c, alternate);
   c->values = saved;
   if (node(c, alternate).kind == KPropertyAccessExpression && node(c, alternate).child_count == 3 &&
@@ -35198,7 +35201,27 @@ static bool check_result_arms(Checker *c, TypeId id, TypeId target, const TypeMa
             break;
           limit = test.aliasTypeArguments[3];
         }
-        if (limit != c->graph.types[alias.parameters[k]].base)
+        TypeId param_base = c->graph.types[alias.parameters[k]].base;
+        bool covers = limit == param_base || v2_relate(&c->graph, param_base, limit) == REL_TRUE;
+        if (!covers && c->graph.types[limit].kind == TYPE_UNION) {
+          V2Type lu = c->graph.types[limit];
+          for (uint32_t m = 0; !covers && m < lu.count; m++) {
+            TypeId mem = lu.members[m];
+            for (unsigned n = 0; n < 16; n++) {
+              V2Type test = c->graph.types[mem];
+              if (!test.conditional || test.aliasCount != 4 ||
+                  (test.aliasTypeArguments[0] != TYPE_ANY && !(arm.aliasTypeArguments[0] == TYPE_ANY &&
+                   c->graph.types[test.aliasTypeArguments[0]].binder &&
+                   c->graph.types[test.aliasTypeArguments[0]].binder == c->graph.types[alias.parameters[0]].binder)) ||
+                  !excludes_symbol(c, test.aliasTypeArguments[1], 0))
+                break;
+              mem = test.aliasTypeArguments[3];
+            }
+            mem = expand_alias(c, mem);
+            covers = mem == param_base || v2_relate(&c->graph, param_base, mem) == REL_TRUE;
+          }
+        }
+        if (!covers)
           fits = false;
       }
       if (fits) {
