@@ -100,6 +100,7 @@ struct V2Entry {
   const char *name;
   TypeId value, type;
   V2Entry *next;
+  TypeId keyof_target;
 };
 typedef struct {
   enum { V2_UNCHECKED, V2_CHECKING, V2_DECLARED, V2_CHECKED } state;

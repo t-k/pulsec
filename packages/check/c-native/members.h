@@ -385,6 +385,8 @@ static Type common_class(Context *c, Token *start, Token *end, unsigned depth) {
   return projection(&local, local.origin, x->decl);
 }
 
+static Type projected_member(Context *, Type, Token *, unsigned);
+
 static Type resolve_type_in(Context *c, Module *owner, Token *name, Token *args, Token *end) {
   if (c->depth > 40 || name->kind != WORD)
     return BAD;
@@ -467,6 +469,37 @@ static Type resolve_type_in(Context *c, Module *owner, Token *name, Token *args,
     if (is(rhs, name->text))
       return BAD;
     if (more(type_delimiter(rhs, stop, "extends"), stop)) {
+      /* K extends keyof T ? T[K] : F in lint mode. */
+      if (c->project->lint && input && is(rhs->next, "extends") && is(rhs->next->next, "keyof") &&
+          rhs->next->next->next->kind == WORD) {
+        Token *question = type_delimiter(rhs->next->next->next->next, stop, "?");
+        Token *colon = is(question, "?") ? type_delimiter(question->next, stop, ":") : stop;
+        Binding *owner_b = lookup(&local, rhs->next->next->next->text, true);
+        if (is(question, "?") && is(colon, ":") && owner_b &&
+            c->ir->kinds[input->type] == PULSEC_TK_LITERAL && c->ir->names[input->type]) {
+          const char *kname = c->ir->names[input->type];
+          Type prop = property(c->ir, owner_b->type, kname);
+          if (!prop && c->ir->projections[owner_b->type]) {
+            Token ktok = {.kind = WORD, .text = kname};
+            prop = projected_member(&local, owner_b->type, &ktok, 0);
+          }
+          if (prop)
+            return prop;
+          return annotation(&local, colon->next, stop);
+        }
+      }
+      /* number extends Ms['length' & keyof Ms] ? S : Ms extends [] ? S : ... in lint mode. */
+      if (c->project->lint && is(rhs, "number") && is(rhs->next, "extends")) {
+        Token *question = type_delimiter(rhs->next->next, stop, "?");
+        Token *colon = is(question, "?") ? type_delimiter(question->next, stop, ":") : stop;
+        if (is(question, "?") && is(colon, ":") && colon->next->kind == WORD &&
+            is(colon->next->next, "extends") && is(colon->next->next->next, "[") &&
+            !more(colon->next->next->next->child, NULL) && is(colon->next->next->next->next, "?")) {
+          Binding *ms = lookup(&local, colon->next->text, true);
+          if (ms && c->ir->kinds[ms->type] == PULSEC_TK_TUPLE && !c->ir->b[ms->type])
+            return annotation(&local, question->next, colon);
+        }
+      }
       /* A declared class is always assignable to itself. Match the
          declaration, not the spelling of a potentially shadowed name. */
       if (input && is(rhs->next, "extends") && c->ir->projections[input->type]) {

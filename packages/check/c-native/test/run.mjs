@@ -12476,6 +12476,8 @@ test('v2 preserves keyof provenance on Array<keyof T> and rejects cross-paramete
 
 test('v2 relates primitive symbol to boxed Symbol one-way only', t => {
   project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export function g(s: symbol): string { return f(s); }')('check', 0, '--v2')
+  project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export const sym: unique symbol = Symbol(); export const out = f(sym);')('check', 0, '--v2')
+  project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export function g(s: string): string { return f(s); }')('check', 1, '--v2')
   project(t, 'function f(x: symbol): symbol { return x; } export function g(s: Symbol): symbol { return f(s); }')('check', 2, '--v2')
 })
 
@@ -12490,6 +12492,8 @@ export function roundtrip(v: TA, ctor: TAC, bctor: BTAC) {
   return [items.length, a.constructor.name, b.constructor.name];
 }`
   project(t, src)('check', 0, '--v2')
+  project(t, 'export const ok: Int8ArrayConstructor = Int8Array;')('check', 0, '--v2')
+  project(t, 'export const bad: Int8ArrayConstructor = Uint8Array;')('check', 2, '--v2')
 })
 
 test('v2 narrows array-or-record unions with isArray, tagged tuple switches, and Record<string, T> inference', t => {
@@ -12598,4 +12602,141 @@ export function f(a: readonly string[] | { k: number }): number {
   if (isArr(a)) return 0;
   return a.k;
 }`)('check', 2, '--v2')
+})
+
+test('v2 evaluates Get<T, K, F> and Mutate<S, []> conditionals with callable intersections and rejects mismatches', t => {
+  const source = `interface Api<T> {
+  setState: { _(p: T, r?: false): void; _(s: T, r: true): void }['_'];
+  getState: () => T;
+}
+type Get<T, K, F> = K extends keyof T ? T[K] : F;
+type Mutate<S, Ms> = number extends Ms['length' & keyof Ms] ? S : Ms extends [] ? S : never;
+type Creator<T, Mis extends [string, unknown][] = [], Mos extends [string, unknown][] = [], U = T> = ((
+  setState: Get<Mutate<Api<T>, Mis>, 'setState', never>,
+  getState: Get<Mutate<Api<T>, Mis>, 'getState', never>,
+  store: Mutate<Api<T>, Mis>,
+) => U) & { $$tags?: Mos };
+const c: Creator<number> = (set, get, api) => {
+  set(get(), true);
+  return api.getState();
+};
+export function check(fn: Creator<number>) {
+  type R = ReturnType<typeof fn>;
+  const ok: R = 1;
+  return ok;
+}`
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('const ok: R = 1;', 'const ok: R = "bad";'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('v2 propagates declare module interface augmentations into exported keyof aliases and rejects unknown keys', t => {
+  const files = {
+    'src/core.ts': `export interface Registry<S, A> {}
+export type RegistryKey = keyof Registry<unknown, unknown>;`,
+    'src/ext.ts': `import type { RegistryKey } from './core.ts';
+declare module './core' {
+  interface Registry<S, A> {
+    ['pkg/ext']: S & { extra: A };
+  }
+}
+export type ExtEntry = [RegistryKey, number];
+export const key: RegistryKey = 'pkg/ext';`,
+  }
+  const config = { compilerOptions: { strict: true, target: 'ES2022', allowImportingTsExtensions: true, noEmit: true, types: [] } }
+  project(t, "import { key } from './ext.ts'; export const k = key;", files, config)('check', 0, '--v2')
+  const badFiles = { ...files, 'src/ext.ts': files['src/ext.ts'].replace("= 'pkg/ext'", "= 'pkg/missing'") }
+  const res = project(t, "import { key } from './ext.ts'; export const k = key;", badFiles, config)('check', 1, '--v2', '--json')
+  assert.deepEqual(res.reports.map(r => r.code), [2322])
+})
+
+test('v2 checks overloaded callable as-assertions and reports TS2352 on non-overlapping types', t => {
+  const source = `type Impl = <T>(fn: () => T) => { value: T };
+type Factory = {
+  <T>(fn: () => T): { value: T };
+  <T>(): (fn: () => T) => { value: T };
+};
+const impl: Impl = (fn) => ({ value: fn() });
+export const make = ((fn) => (fn ? impl(fn) : impl)) as Factory;`
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('(fn ? impl(fn) : impl)', '123'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2352])
+})
+
+test('v2 narrows PromiseLike with type predicates, contextual thenables, and try/catch definite assignment', t => {
+  const source = `const isPromiseLike = (v: unknown): v is PromiseLike<unknown> =>
+  typeof (v as PromiseLike<unknown>)?.then === 'function';
+const toSync = <V>(value: V): PromiseLike<V> => ({
+  then(onFulfilled) {
+    return onFulfilled ? toThenable(onFulfilled)(value) : (this as PromiseLike<any>);
+  },
+});
+const toThenable =
+  <R, I>(fn: (input: I) => R | PromiseLike<R>) =>
+  (input: I): PromiseLike<R> => {
+    const result = fn(input);
+    return isPromiseLike(result) ? result : toSync(result as R);
+  };
+export function run(get: () => string | PromiseLike<string>): PromiseLike<number> | undefined {
+  let raw: string | PromiseLike<string>;
+  try {
+    raw = get();
+  } catch {
+    return;
+  }
+  if (isPromiseLike(raw)) {
+    return raw.then((s) => s.length);
+  }
+  return toSync(raw.length);
+}`
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('return toSync(raw.length);', 'const bad: string = raw.length; return toSync(raw.length);'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+  project(t, source.replace('return toSync(raw.length);', 'return toSync("wrong");'))('check', 2, '--v2')
+})
+
+test('v2 supports window.localStorage Storage, JSON.parse unknown reviver, and intersection property assignment', t => {
+  const source = `interface Box { a: number }
+interface Extra { tag: string }
+interface StorageLike { getItem: (k: string) => string | null; setItem: (k: string, v: string) => void; removeItem: (k: string) => void }
+export function init(box: Box, reviver?: (k: string, v: unknown) => unknown): StorageLike {
+  const s: StorageLike = window.localStorage;
+  const parsed = JSON.parse('{"a":1}', reviver) as Box;
+  (box as Box & Extra).tag = String(parsed.a);
+  return s;
+}`
+  const config = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } }
+  project(t, source, {}, config)('check', 0, '--v2')
+  const bad = project(t, source.replace('String(parsed.a)', 'parsed.a'), {}, config)('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('lint checks curried generic arrows, overloaded bivariance wrappers, object spreads, and multi-type-arg calls', t => {
+  const clean = `interface Storage<S, R = unknown> { removeItem: (k: string) => R }
+interface Opts<S> { storage?: Storage<S, unknown> | undefined; onDone?: (s: S) => ((s?: S) => void) | void }
+function makeStorage<S, R = unknown>(get: () => unknown): Storage<S, unknown> | undefined { return undefined; }
+type SetInternal<T> = {
+  _(p: T, r?: false): void;
+  _(s: T, r: true): void;
+}['_'];
+type Impl = <T>(opts: Opts<T>) => (set: SetInternal<T>, get: () => T) => T;
+const toThenable = <R, I>(fn: (i: I) => R | PromiseLike<R>) => (i: I): PromiseLike<R> => Promise.resolve(fn(i));
+export const impl: Impl = (baseOptions) => (set, get) => {
+  type S = ReturnType<typeof get>;
+  let options = { storage: makeStorage<S, void>(() => ({})), ...baseOptions };
+  let storage = options.storage;
+  storage?.removeItem('k');
+  const cb = options.onDone?.(get()) || undefined;
+  cb?.(get());
+  set(get(), true);
+  void toThenable((x: string) => x)('ok');
+  return get();
+};`
+  const ok = project(t, clean)('lint', 0, '--json')
+  assert.equal(ok.stats.TypedLint, 1)
+  assert.equal(ok.stats.Unsupported, 0)
+  const floating = project(t, clean.replace("void toThenable((x: string) => x)('ok');", "toThenable((x: string) => x)('ok');"))('lint', 1, '--json')
+  assert.equal(floating.stats.TypedLint, 1)
+  assert.equal(floating.stats.Unsupported, 0)
+  assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
 })

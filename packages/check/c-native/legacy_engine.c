@@ -975,6 +975,7 @@ static Type record(Context *c, Token *token, bool literal) {
   SelfIndex *indices = NULL;
   Field *fields = NULL, *previous_method = NULL;
   Field *spread = NULL;
+  Type lint_spread = BAD;
   bool trailing_index = false;
   for (Token *t = token->child; more(t, NULL);) {
     if (!literal && !c->project->lint && fields && is(t, "[") && t->child->kind == WORD &&
@@ -1010,6 +1011,15 @@ static Type record(Context *c, Token *token, bool literal) {
       if (name == token->child)
         spread = fields;
       t = t->next->next;
+      continue;
+    }
+    if (literal && c->project->lint && is(name, "...")) {
+      Token *comma = find(t, NULL, ",");
+      Type part = expression(c, t, comma);
+      if (!part)
+        return unmodeled(c);
+      lint_spread = lint_spread ? pair(c, part, lint_spread, true) : part;
+      t = is(comma, ",") ? comma->next : NULL;
       continue;
     }
     bool readonly = !literal && is(name, "readonly") && (c->project->lint || t->kind == WORD || t->kind == STRING);
@@ -1107,8 +1117,11 @@ static Type record(Context *c, Token *token, bool literal) {
           (is(end->next, ":") || is(end->next, "?") || is(end->next, "(") || is(end->next, "<") || is(end, "readonly") ||
            (!c->project->lint && is(end, "get") && end->next->kind == WORD && is(end->next->next, "("))))
         break;
-      if (!literal && is(end, "<"))
-        end = type_delimiter(end->next, NULL, ">");
+      if (is(end, "<")) {
+        Token *close = type_delimiter(end->next, NULL, ">");
+        if (!literal || (is(close, ">") && is(close->next, "(")))
+          end = close;
+      }
       previous = end;
       end = end->next;
     }
@@ -1209,6 +1222,8 @@ static Type record(Context *c, Token *token, bool literal) {
       return decline(c);
   }
   Type result = fields_record(c, fields, "object");
+  if (c->project->lint && lint_spread)
+    return result ? pair(c, lint_spread, result, true) : lint_spread;
   if (!trailing_index || !result)
     return result;
   Type indexed = pair(c, result, string_dictionary(c, UNKNOWN), true);
@@ -1687,8 +1702,28 @@ static Type read_type(Context *c, Token *t, Token *end) {
     Token *index = t->next->child;
     if (index->kind == STRING && !more(index->next, NULL)) {
       Type key = literal_type(c, index, NULL);
-      if (key)
-        return property(c->ir, record(c, t, false), c->ir->names[key]);
+      const char *kname = key && c->ir->kinds[key] == PULSEC_TK_LITERAL ? c->ir->names[key] : NULL;
+      if (kname) {
+        Type prop = property(c->ir, record(c, t, false), kname);
+        if (prop)
+          return prop;
+        Type ret = BAD;
+        for (Token *m = t->child; more(m, NULL);) {
+          if (is(m, kname) && is(m->next, "(") && is(m->next->next, ":")) {
+            Token *rstart = m->next->next->next;
+            Token *rstop = field_end(rstart);
+            Type r = annotation(c, rstart, rstop);
+            if (!r)
+              return BAD;
+            ret = ret ? pair(c, ret, r, false) : r;
+            m = is(rstop, ";") || is(rstop, ",") ? rstop->next : rstop;
+            continue;
+          }
+          m = m->next;
+        }
+        if (ret)
+          return callable(c, ret, NULL, 0);
+      }
     }
   }
   if (c->project->lint && is(t, "keyof") && is(t->next->next, "extends") && is(t->next->next->next, "never")) {
@@ -1738,6 +1773,20 @@ static Type read_type(Context *c, Token *t, Token *end) {
       if (id)
         c->ir->optional[id] = is(arg->next, "?");
       return id;
+    }
+  }
+  if (c->project->lint && is(t, "<")) {
+    Token *close = type_delimiter(t->next, end, ">");
+    if (is(close, ">") && is(close->next, "(") && is(close->next->next, "=>") && more(close->next->next->next, end)) {
+      Context sig = *c;
+      Type slot = make(c, PULSEC_TK_NOMINAL, "type argument", OPAQUE, PULSEC_INVALID_ID, 0);
+      for (Token *p = t->next; more(p, close);) {
+        Token *comma = type_delimiter(p, close, ",");
+        if (p->kind == WORD)
+          bind(&sig, p, slot, true, false);
+        p = is(comma, ",") ? comma->next : close;
+      }
+      return function(&sig, close->next, close->next->next->next, end, false, true);
     }
   }
   if (c->project->lint && is(t, "new") && is(t->next, "(") && !more(t->next->child, NULL) &&
@@ -1936,6 +1985,10 @@ static Type read_type(Context *c, Token *t, Token *end) {
         if (left == UNKNOWN || right == UNKNOWN)
           return UNKNOWN;
       }
+      if (c->project->lint && is(n, "&") && left && right &&
+          c->ir->kinds[left] == PULSEC_TK_FUNCTION && c->ir->kinds[right] == PULSEC_TK_RECORD &&
+          !property(c->ir, right, "then"))
+        return left;
       return pair(c, left, right, is(n, "&"));
     }
   }
@@ -2390,6 +2443,23 @@ static Type read_type(Context *c, Token *t, Token *end) {
         lookup(c, c->key_right->name, true) == c->key_right)
       index = c->guarded_key;
     return indexed_value(c, base, index, 0);
+  }
+  if (c->project->lint && is(tail, "[") && tail->child->kind == STRING && !more(tail->child->next, NULL)) {
+    Type lit = literal_type(c, tail->child, NULL);
+    const char *kname = lit && c->ir->kinds[lit] == PULSEC_TK_LITERAL ? c->ir->names[lit] : NULL;
+    if (kname) {
+      Type base = annotation(c, t, tail);
+      if (base) {
+        Type prop = property(c->ir, base, kname);
+        if (!prop && (c->ir->projections[base] || c->ir->kinds[base] == PULSEC_TK_INTERSECTION ||
+                      c->ir->kinds[base] == PULSEC_TK_UNION)) {
+          Token ktok = {.kind = WORD, .text = kname};
+          prop = projected_member(c, base, &ktok, 0);
+        }
+        if (prop)
+          return prop;
+      }
+    }
   }
   if (is(tail, "[") && tail->child->kind == END) {
     if (!c->project->lint && is(t, "readonly")) {
@@ -5095,6 +5165,27 @@ static Type expr(Context *c, Token *t, Token *end) {
     return make(c, PULSEC_TK_NOMINAL, "generator function", FUNCTION_VALUE, PULSEC_INVALID_ID, 0);
   if (!c->project->lint && is(t, "<"))
     return checked_arrow(c, t, end, false);
+  if (c->project->lint && is(params, "<") && params->next->kind == WORD) {
+    Token *close = type_delimiter(params->next, end, ">");
+    if (is(close, ">") && is(close->next, "(") && is(close->next->next, "=>") &&
+        is(close->next->next->next, "(") && is(close->next->next->next->next, ":")) {
+      Token *inner_params = close->next->next->next;
+      Token *inner_arrow = type_delimiter(inner_params->next->next, end, "=>");
+      if (is(inner_arrow, "=>")) {
+        Context sig = *c;
+        Type slot = make(c, PULSEC_TK_NOMINAL, "type argument", OPAQUE, PULSEC_INVALID_ID, 0);
+        for (Token *p = params->next; more(p, close);) {
+          Token *comma = type_delimiter(p, close, ",");
+          if (p->kind == WORD)
+            bind(&sig, p, slot, true, false);
+          p = is(comma, ",") ? comma->next : close;
+        }
+        Type inner = function(&sig, inner_params, inner_params->next->next, inner_arrow, false, true);
+        if (inner)
+          return callable(c, inner, NULL, 0);
+      }
+    }
+  }
   Token *list = c->project->lint ? generic_arrow(params, end) : NULL;
   if (list) {
     /* nested_call checks the body with the declared parameter. At a call
@@ -5584,7 +5675,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         at = close->next->next;
         continue;
       }
-      if (c->project->lint && is(close, ">") && is(close->next, "(") && ir->owner[v] && !ir->generic[v]) {
+      if (c->project->lint && is(close, ">") && is(close->next, "(") &&
+          ((ir->owner[v] && !ir->generic[v]) || (returns(ir, v) && !ir->generic[v] && returns(ir, v) != PARAM))) {
         at = close->next;
         continue;
       }
@@ -5644,9 +5736,15 @@ static Type expr(Context *c, Token *t, Token *end) {
         at->next->kind == WORD && is(at->next->next, "(") && at->next->next->next == end)
       return UNDEFINED;
     if (c->project->lint && is(at, "?.") && is(at->next, "(")) {
-      if (ir->kinds[v] == PULSEC_TK_UNION) {
+      v = without_undefined(ir, v);
+      while (ir->kinds[v] == PULSEC_TK_UNION) {
         Type a = ir->elements[ir->a[v]], b = ir->elements[ir->a[v] + 1];
-        v = a == VOID ? b : b == VOID ? a : v;
+        if (a == VOID || a == UNDEFINED || a == NULL_TYPE)
+          v = b;
+        else if (b == VOID || b == UNDEFINED || b == NULL_TYPE)
+          v = a;
+        else
+          break;
       }
       v = call(c, without_undefined(ir, v), at->next);
       at = at->next->next;
@@ -7626,6 +7724,24 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
       if (generic && c->project->lint) {
         if (dependent)
           bind(&local, key, annotation(&local, key->next->next, stop), true, false);
+      }
+    } else if (c->project->lint && is(stop, ">")) {
+      local.scope = local.env;
+      for (Token *tp = param; more(tp, stop);) {
+        Token *tp_comma = type_delimiter(tp, stop, ",");
+        if (tp->kind == WORD) {
+          Type slot = make(c, PULSEC_TK_NOMINAL, "type argument", OPAQUE, PULSEC_INVALID_ID, 0);
+          if (is(tp->next, "extends")) {
+            Token *eq = type_delimiter(tp->next->next, tp_comma, "=");
+            Type bound = annotation(&local, tp->next->next, eq);
+            if (bound == OBJECT)
+              slot = make(c, PULSEC_TK_NOMINAL, "object parameter", OPEN_OBJECT, PULSEC_INVALID_ID, 0);
+            else if (array_type(c->ir, bound) || returns(c->ir, bound) || thenable(c->ir, bound, 0))
+              slot = bound;
+          }
+          bind(&local, tp, slot, true, false);
+        }
+        tp = is(tp_comma, ",") ? tp_comma->next : stop;
       }
     } else
       unmodeled(c);

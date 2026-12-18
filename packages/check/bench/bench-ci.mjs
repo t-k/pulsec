@@ -453,6 +453,34 @@ const FIXTURES = [
     lintTarget: 'src',
     eslint: false,
   },
+  {
+    name: 'zustand',
+    repo: 'https://github.com/pmndrs/zustand.git',
+    sha: 'e76346b36c1e29e4de747996748fda3b22cda6d9',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        files: [
+          'src/vanilla.ts',
+          'src/middleware/combine.ts',
+          'src/middleware/persist.ts',
+          'src/middleware/subscribeWithSelector.ts',
+        ],
+        compilerOptions: {
+          target: 'ES2022',
+          lib: ['ES2022', 'DOM'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+      }, null, 2),
+    },
+    lintTarget: 'src/vanilla.ts',
+    eslint: false,
+  },
 ];
 
 function median(values) {

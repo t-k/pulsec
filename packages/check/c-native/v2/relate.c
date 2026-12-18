@@ -343,6 +343,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return incomplete(unknown);
     return REL_TRUE;
   }
+  if (a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete && a->aliasCount) {
+    for (uint32_t k = 0; k < a->aliasCount; k++) {
+      bool ignored = false;
+      if (relate(g, a->aliasTypeArguments[k], to, &current, depth + 1, &ignored) == REL_TRUE)
+        return REL_TRUE;
+    }
+  }
   /* A parameter satisfies its whole constraint even when it satisfies
      no individual arm of that constraint for all substitutions. */
   if (a->kind == TYPE_PARAMETER && a->parameter && b->kind == TYPE_DEFERRED && b->literal &&
@@ -582,6 +589,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool indexed = a->base == TYPE_UNKNOWN && (b->base == TYPE_UNKNOWN ||
         (a->fresh && a->properties && !b->base));
     indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
+    bool source_indexed = a->base && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
+    indexed |= source_indexed;
     if ((!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
       return incomplete(unknown);
     bool common = false;
@@ -592,6 +601,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         q = q->next;
       if (!q && p->optional)
         continue;
+      if (!q && source_indexed) {
+        Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+        if (r != REL_TRUE)
+          return r;
+        common = true;
+        continue;
+      }
       if (!q || p->owner != q->owner || (q->optional && !p->optional))
         return REL_FALSE;
       common = true;
