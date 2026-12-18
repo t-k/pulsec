@@ -28210,8 +28210,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     Binding *b = find(c->values, text(c, left));
     if (!b && c->in_function && !find(c->functions, text(c, left)))
       b = find(c->module_literals, text(c, left));
-    if (b && b->writable && !plus && b->type == TYPE_UNDEFINED && !b->assignment_type && b->declaration &&
-        node(c, right).kind == KCallExpression) {
+    if (b && b->writable && !plus && b->type == TYPE_UNDEFINED && !b->assignment_type && b->declaration) {
       uint32_t decl = node(c, b->declaration - 1).parent;
       if (node(c, decl).kind == KVariableDeclaration && node(c, decl).child_count == 2 &&
           eq(text(c, child(c, decl, 1)), "undefined")) {

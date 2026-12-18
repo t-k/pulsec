@@ -216,7 +216,7 @@ jobs:
       - name: Build pure C11 pulsec-check-c
         shell: bash
         run: |
-          (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/ts7/node_modules/typescript/lib" node build.mjs)
+          (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/node_modules/typescript/lib" node build.mjs)
       - name: Run @pulsec/check & type-aware lint benchmarks (vs tsc 7.x, Biome, oxlint --type-aware, ESLint)
         shell: bash
         run: |

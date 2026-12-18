@@ -71,6 +71,7 @@ if (!lintOnly) {
   if (!existsSync(lib)) throw new Error('Install TypeScript or set PULSEC_TS_LIB to its lib directory')
   const version = JSON.parse(readFileSync(resolve(lib, '../package.json'))).version
   const inputs = readdirSync(lib).filter(f => /^lib\..+\.d\.ts$/.test(f)).sort()
+  if (inputs.length === 0) throw new Error(`No lib.*.d.ts files found in ${lib}`)
   const dir = mkdtempSync(resolve(here, 'build/snapshot-'))
   process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
   const generator = resolve(dir, 'gen_lib_snapshot')
