@@ -1,4 +1,5 @@
 import { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset } from './compiler.mjs'
+import { detectTs7Native, collectTs7Probes, runTs7Tsc, resolveTsconfigPath } from './ts7-native.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { hash, randomUUID } from 'node:crypto'
 import {
@@ -192,8 +193,55 @@ export function createSession(options = {}) {
   const stats = { hits: 0, misses: 0, programs: 0, reusedFiles: 0 }
   function run(input, mode, evaluate, cacheable = true, overlay) {
     if (overlay) cacheable = false
-    const { version, path: compilerPath } = compilerInfo()
     const files = [...new Set(input.map((f) => resolve(f)))]
+    const ts7 =
+      !overlay && mode === 'check' && !(options.tsconfig && files.length > 0)
+        ? detectTs7Native(options, files)
+        : null
+    if (ts7) {
+      const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
+      const base = keyOf([
+        'check-ts7-1',
+        ts7.version,
+        ts7.tscPath,
+        process.platform,
+        process.cwd(),
+        tsconfigResolved,
+        files,
+      ])
+      const key = keyOf([base, mode])
+      let path
+      if (cacheable && options.cacheDir) {
+        try {
+          mkdirSync(options.cacheDir, { recursive: true })
+          path = join(options.cacheDir, '.pulsec-' + key + '.snapshot')
+        } catch {}
+      }
+      const current = state?.base === base && valid(state.probes)
+      if (current && cacheable && state.memory.has(key)) {
+        stats.hits++
+        return structuredClone(state.memory.get(key))
+      }
+      if (path && !current) {
+        const record = load(path, key)
+        if (record) {
+          stats.hits++
+          state = { base, probes: record.probes, memory: new Map([[key, structuredClone(record.results)]]) }
+          return structuredClone(record.results)
+        }
+      }
+      stats.misses++
+      const results = runTs7Tsc(files, options, ts7)
+      const extraFiles = results.map((d) => d.fileName).filter(Boolean)
+      const probes = collectTs7Probes(files, options, ts7, extraFiles)
+      state = { base, probes, memory: new Map() }
+      if (cacheable) {
+        state.memory.set(key, structuredClone(results))
+        if (path) save(path, key, { probes, results })
+      }
+      return structuredClone(results)
+    }
+    const { version, path: compilerPath } = compilerInfo()
     const base = keyOf([
       'check-2',
       version,
@@ -314,6 +362,8 @@ export function checkOverlay(options, path, text) {
 
 export function checkOnce(files, options) {
   if (!files.length && !options.tsconfig) throw new Error('Specify input files or a tsconfig')
+  const ts7 = !(options.tsconfig && files.length > 0) ? detectTs7Native(options, files) : null
+  if (ts7) return runTs7Tsc(files, options, ts7)
   return diagnostics(() => {
     const config = parseProject(files, options)
     return evaluate(ts.createProgram(config))

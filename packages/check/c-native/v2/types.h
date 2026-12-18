@@ -39,6 +39,7 @@ typedef struct TypeMapper TypeMapper;
 struct TypeMapper {
   TypeId parameter, argument;
   const TypeMapper *next;
+  uint32_t arg_uid;
 };
 typedef struct Instantiated Instantiated;
 typedef struct InterfaceBase {
@@ -63,6 +64,7 @@ typedef struct {
   TypeId *parameters;
   uint32_t parameter_count;
   uint32_t count, optional_count;
+  uint32_t uid;
   Signature *signature;
   Property *properties;
   struct V2Entry *namespace_entries;
@@ -76,6 +78,7 @@ typedef struct {
   struct NameIndex *names;
   struct LibraryLines *library_lines;
   struct RelationEntry *relations;
+  uint32_t *next_uid;
   bool comparison_overflow;
 } TypeGraph;
 typedef enum { REL_FALSE, REL_TRUE, REL_MAYBE } Relation;

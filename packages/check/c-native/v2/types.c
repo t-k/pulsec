@@ -9,9 +9,20 @@ struct InstancePage {
 };
 struct Instantiated {
   TypeId source, result;
+  uint32_t source_uid, result_uid;
   TypeMapper mapper;
   Instantiated *next;
 };
+typedef struct InstanceUndo {
+  unsigned page, slot;
+  Instantiated *entry;
+  struct InstanceUndo *prev;
+} InstanceUndo;
+typedef struct {
+  InstanceUndo *head;
+  unsigned used;
+  InstanceUndo inline_buf[64];
+} InstanceTx;
 
 static uint32_t v2_next_type_capacity(uint32_t cap)
   _ensures((cap >= 1048576u ==> return == 0u) &&
@@ -38,12 +49,14 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
       memcpy(types, g->types, g->count * sizeof *types);
     g->types = types;
   }
+  if (g->next_uid)
+    t.uid = ++(*g->next_uid);
   g->types[g->count] = t;
   return g->count++;
 }
 
 void v2_types_init(TypeGraph *g, Arena *arena) {
-  *g = (TypeGraph){.arena = arena};
+  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t)};
   for (unsigned i = 0; i < TYPE_LITERAL; i++)
     v2_type(g, (V2Type){.kind = i});
 }
@@ -150,7 +163,8 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
     return TYPE_ANY;
   if (!total)
     return TYPE_NEVER;
-  TypeId *display = alloc_zero(g->arena, total * sizeof *display);
+  TypeId display_buf[128], members_buf[128];
+  TypeId *display = total <= 128 ? display_buf : alloc_zero(g->arena, total * sizeof *display);
   uint32_t n = 0;
   for (uint32_t i = 0; i < count; i++) {
     V2Type t = g->types[input[i]];
@@ -177,9 +191,21 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   n = kept;
   if (n < 2)
     return n ? display[0] : TYPE_NEVER;
-  TypeId *members = alloc_zero(g->arena, n * sizeof *members);
+  TypeId *members = n <= 128 ? members_buf : alloc_zero(g->arena, n * sizeof *members);
   memcpy(members, display, n * sizeof *members);
-  qsort(members, n, sizeof *members, compare_ids);
+  if (n <= 32) {
+    for (uint32_t i = 1; i < n; i++) {
+      TypeId key = members[i];
+      uint32_t j = i;
+      while (j > 0 && members[j - 1] > key) {
+        members[j] = members[j - 1];
+        j--;
+      }
+      members[j] = key;
+    }
+  } else {
+    qsort(members, n, sizeof *members, compare_ids);
+  }
   /* Preserve the earliest matching slot, including aliases completed in
      place. Forward declarations may enter the index out of order. */
   if (!g->unions || g->unions->indexed > g->count)
@@ -200,11 +226,22 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   }
   if (match)
     return match;
+  if (display == display_buf) {
+    TypeId *d = alloc_zero(g->arena, n * sizeof *d);
+    memcpy(d, display_buf, n * sizeof *d);
+    display = d;
+  }
+  if (members == members_buf) {
+    TypeId *m = alloc_zero(g->arena, n * sizeof *m);
+    memcpy(m, members_buf, n * sizeof *m);
+    members = m;
+  }
   return v2_type(g, (V2Type){.kind = TYPE_UNION, .members = members, .display = display, .count = n});
 }
 
-static bool same_mapper(const TypeMapper *a, const TypeMapper *b) {
-  while (a && b && a->parameter == b->parameter && a->argument == b->argument) {
+static bool same_mapper(const TypeGraph *g, const TypeMapper *a, const TypeMapper *b) {
+  while (a && b && a->parameter == b->parameter && a->argument == b->argument &&
+         b->argument < g->count && a->arg_uid == g->types[b->argument].uid) {
     a = a->next;
     b = b->next;
   }
@@ -225,36 +262,64 @@ static bool closed_application(TypeGraph *g, TypeId id, unsigned depth) {
 
 /* Install record placeholders in the local substitution before following
    their properties. Publish only after the entire substitution succeeds. */
-static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct InstancePage **pending, unsigned depth) {
+static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, InstanceTx *pending, unsigned depth) {
   if (depth >= 128 || source >= g->count || source == TYPE_POISON)
     return TYPE_POISON;
   for (const TypeMapper *m = &mapper; m; m = m->next)
     if (source == m->parameter)
       return m->argument;
-  V2Type t = g->types[source];
+  if (source < TYPE_LITERAL)
+    return source;
+  const V2Type *tp = &g->types[source];
+  if (tp->kind == TYPE_LITERAL || tp->kind == TYPE_ENUM || tp->kind == TYPE_UNIQUE || tp->kind == TYPE_LIB)
+    return source;
+  /* A non-generic forward alias has no free parameters to substitute.
+     Keep its slot so completion in the owning module updates this use. */
+  if (tp->incomplete && tp->kind == TYPE_DEFERRED && !tp->aliasCount && !tp->parameter)
+    return source;
+  /* Substitution cannot change the element of a primitive array. */
+  if (tp->kind == TYPE_ARRAY && tp->base < TYPE_LITERAL)
+    return source;
+  /* A reserved formal not captured by the mapper keeps its identity.
+     The owning declaration will complete its bound and default. */
+  if (tp->incomplete && tp->kind == TYPE_PARAMETER)
+    return source;
+  /* A closed top-level alias has no free parameters. Copies may introduce new ones. */
+  if ((tp->kind == TYPE_RECORD || tp->kind == TYPE_UNION) && tp->closed_alias == source)
+    return source;
+  /* Preserve the identity of named interfaces without type parameters. */
+  if (tp->kind == TYPE_RECORD && tp->literal && !tp->projected_keys && !tp->parameter && !tp->parameter_count)
+    return source;
+  if (tp->incomplete)
+    return TYPE_POISON;
+  if (tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
+      tp->kind == TYPE_FUNCTION || tp->kind == TYPE_TUPLE || tp->kind == TYPE_COLLECTION ||
+      (tp->kind == TYPE_RECORD && !tp->application)) {
+    unsigned hash = 0;
+    for (const TypeMapper *m = &mapper; m; m = m->next)
+      hash = (hash ^ m->argument) * 2654435761u;
+    hash ^= source;
+    unsigned page = 0, slot = 0;
+    v2_instance_slot(hash, &page, &slot);
+    uint32_t source_uid = tp->uid;
+    Instantiated *head = (g->instances && g->instances[page]) ? g->instances[page]->slots[slot] : NULL;
+    for (Instantiated *i = head; i; i = i->next)
+      if (i->source == source && i->source_uid == source_uid &&
+          same_mapper(g, &i->mapper, &mapper) &&
+          (i->result == TYPE_POISON || (i->result < g->count && g->types[i->result].uid == i->result_uid))) {
+        if (i->result == TYPE_POISON && tp->kind == TYPE_UNION) {
+          i->result = v2_type(g, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
+          if (i->result != TYPE_POISON)
+            i->result_uid = g->types[i->result].uid;
+        }
+        return i->result;
+      }
+  }
+  V2Type t = *tp;
   if (t.kind == TYPE_PARAMETER && t.parameter && g->types[t.base].kind == TYPE_RECORD)
     for (const TypeMapper *m = &mapper; m; m = m->next)
       if (m->parameter == t.parameter && g->types[m->argument].kind == TYPE_RECORD)
         return m->argument;
-  /* A non-generic forward alias has no free parameters to substitute.
-     Keep its slot so completion in the owning module updates this use. */
-  if (t.incomplete && t.kind == TYPE_DEFERRED && !t.aliasCount && !t.parameter)
-    return source;
-  /* Substitution cannot change the element of a primitive array. */
-  if (t.kind == TYPE_ARRAY && t.base < TYPE_LITERAL)
-    return source;
-  /* A reserved formal not captured by the mapper keeps its identity.
-     The owning declaration will complete its bound and default. */
-  if (t.incomplete && t.kind == TYPE_PARAMETER)
-    return source;
-  /* A closed top-level alias has no free parameters. Copies may introduce new ones. */
-  if ((t.kind == TYPE_RECORD || t.kind == TYPE_UNION) && t.closed_alias == source)
-    return source;
-  /* Preserve the identity of named interfaces without type parameters. */
-  if (t.kind == TYPE_RECORD && t.literal && !t.projected_keys && !t.parameter && !t.parameter_count)
-    return source;
-  if (t.incomplete)
-    return TYPE_POISON;
   /* An interface instantiated with primitive arguments is closed under further substitution. */
   if (t.kind == TYPE_RECORD && t.application) {
     V2Type app = g->types[t.application];
@@ -673,32 +738,41 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
   hash ^= source;
   unsigned page = 0, slot = 0;
   v2_instance_slot(hash, &page, &slot);
-  Instantiated *head = pending[page] ? pending[page]->slots[slot] : NULL;
+  uint32_t source_uid = t.uid;
+  Instantiated *head = (g->instances && g->instances[page]) ? g->instances[page]->slots[slot] : NULL;
   for (Instantiated *i = head; i; i = i->next)
-    if (i->source == source && same_mapper(&i->mapper, &mapper)) {
+    if (i->source == source && i->source_uid == source_uid &&
+        same_mapper(g, &i->mapper, &mapper) &&
+        (i->result == TYPE_POISON || (i->result < g->count && g->types[i->result].uid == i->result_uid))) {
       /* Allocate a back edge only for recursive unions. Keep the slot out
          of the union index until its substituted members are known. */
-      if (i->result == TYPE_POISON && t.kind == TYPE_UNION)
+      if (i->result == TYPE_POISON && t.kind == TYPE_UNION) {
         i->result = v2_type(g, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
+        if (i->result != TYPE_POISON)
+          i->result_uid = g->types[i->result].uid;
+      }
       return i->result;
     }
   Instantiated *entry = NEW(g->arena, Instantiated);
-  *entry = (Instantiated){source, TYPE_POISON, mapper, head};
+  *entry = (Instantiated){source, TYPE_POISON, source_uid, 0, mapper, head};
   /* Callers may build mapper chains on the stack or refine them later. */
   TypeMapper *owned = &entry->mapper;
+  owned->arg_uid = owned->argument < g->count ? g->types[owned->argument].uid : 0;
   for (const TypeMapper *link = mapper.next; link; link = link->next) {
     TypeMapper *copy = NEW(g->arena, TypeMapper);
     *copy = *link;
+    copy->arg_uid = copy->argument < g->count ? g->types[copy->argument].uid : 0;
     owned->next = copy;
     owned = copy;
   }
-  if (!pending[page] || (g->instances && pending[page] == g->instances[page])) {
-    struct InstancePage *copy = NEW(g->arena, struct InstancePage);
-    if (pending[page])
-      *copy = *pending[page];
-    pending[page] = copy;
-  }
-  pending[page]->slots[slot] = entry;
+  if (!g->instances)
+    g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
+  if (!g->instances[page])
+    g->instances[page] = NEW(g->arena, struct InstancePage);
+  g->instances[page]->slots[slot] = entry;
+  InstanceUndo *undo = pending->used < 64 ? &pending->inline_buf[pending->used++] : NEW(g->arena, InstanceUndo);
+  *undo = (InstanceUndo){page, slot, entry, pending->head};
+  pending->head = undo;
   if (t.kind == TYPE_UNION) {
     TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++)
@@ -708,8 +782,12 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
       goto fail;
     if (entry->result == TYPE_POISON)
       entry->result = result;
-    else
+    else {
+      uint32_t uid = g->types[entry->result].uid;
       g->types[entry->result] = g->types[result];
+      g->types[entry->result].uid = uid;
+    }
+    entry->result_uid = g->types[entry->result].uid;
     return entry->result;
   }
   if (t.kind == TYPE_RECORD)
@@ -718,6 +796,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
   entry->result = v2_type(g, t);
   if (entry->result == TYPE_POISON)
     goto fail;
+  entry->result_uid = g->types[entry->result].uid;
   if (t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
     TypeId *items = alloc_zero(g->arena, (t.count + 1) * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++) {
@@ -809,10 +888,11 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, struct 
     *link = sig;
     link = &sig->overload;
   }
+  t.uid = entry->result_uid;
   g->types[entry->result] = t;
   return entry->result;
 fail:
-  for (Instantiated **pp = &pending[page]->slots[slot]; *pp; pp = &(*pp)->next)
+  for (Instantiated **pp = &g->instances[page]->slots[slot]; *pp; pp = &(*pp)->next)
     if (*pp == entry) {
       *pp = entry->next;
       break;
@@ -824,13 +904,18 @@ TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
   if (mapper.argument >= g->count || mapper.argument == TYPE_POISON || mapper.parameter == TYPE_POISON)
     return TYPE_POISON;
   /* A failed substitution must not publish provisional recursive entries. */
-  struct InstancePage *pending[INSTANCE_PAGES] = {0};
-  if (g->instances)
-    memcpy(pending, g->instances, sizeof pending);
-  TypeId result = substitute(g, source, mapper, pending, 0);
-  if (result != TYPE_POISON && (!g->instances || memcmp(pending, g->instances, sizeof pending))) {
-    g->instances = alloc_zero(g->arena, sizeof pending);
-    memcpy(g->instances, pending, sizeof pending);
+  InstanceTx tx;
+  tx.head = NULL;
+  tx.used = 0;
+  TypeId result = substitute(g, source, mapper, &tx, 0);
+  if (result == TYPE_POISON && g->instances) {
+    for (InstanceUndo *u = tx.head; u; u = u->prev) {
+      for (Instantiated **pp = &g->instances[u->page]->slots[u->slot]; *pp; pp = &(*pp)->next)
+        if (*pp == u->entry) {
+          *pp = u->entry->next;
+          break;
+        }
+    }
   }
   return result;
 }

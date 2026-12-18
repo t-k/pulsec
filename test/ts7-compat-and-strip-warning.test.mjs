@@ -88,9 +88,10 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
     assert.notEqual(doctorFail.status, 0);
     assert.match(doctorFail.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/);
 
-    // 5. pulsec-check fails cleanly with TS 7.0.2 message (exit 2)
+    // 5. pulsec-check fails cleanly with TS 7.0.2 message (exit 2) when native check-c is disabled
     const checkFail = spawnSync(process.execPath, [checkBin, '-p', 'tsconfig.json'], {
       cwd: tmp,
+      env: { ...process.env, PULSEC_CHECK_NO_NATIVE: '1' },
       encoding: 'utf8',
     });
     assert.equal(checkFail.status, 2);

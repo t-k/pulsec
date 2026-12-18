@@ -2,6 +2,7 @@
 import { parseArgs } from 'node:util'
 import { relative } from 'node:path'
 import { checkFiles, createProject } from '../src/index.mjs'
+import { tryNativeCheckC } from '../src/ts7-native.mjs'
 try {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -23,7 +24,13 @@ try {
     const project = values.watch ? createProject(options) : null
     let last
     function check() {
-      const results = project ? project.check(positionals) : checkFiles(positionals, options)
+      const nativeResults = !project && !positionals.length ? tryNativeCheckC(options) : null
+      const results =
+        nativeResults !== null
+          ? nativeResults
+          : project
+            ? project.check(positionals)
+            : checkFiles(positionals, options)
       const json = JSON.stringify(results)
       if (json === last) return
       last = json

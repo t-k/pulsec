@@ -17094,18 +17094,22 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
   if (t.kind == TYPE_RECORD && !t.incomplete && !t.base && !t.number_index && !t.heritage && !t.other_bases)
     return id;
   if (t.kind == TYPE_UNION) {
-    TypeId result = TYPE_NEVER;
+    if (!t.count)
+      return TYPE_NEVER;
+    TypeId parts_buf[64];
+    TypeId *parts = t.count <= 64 ? parts_buf : alloc_zero(c->graph.arena, t.count * sizeof *parts);
     for (unsigned j = 0; j < t.count; j++) {
       TypeId part = PROJECT(t.members[j]);
-      if (part == TYPE_POISON || (result = pair(c, result, part)) == TYPE_POISON)
+      if (part == TYPE_POISON)
         return TYPE_POISON;
+      parts[j] = part;
     }
-    return result;
+    return v2_union(&c->graph, parts, t.count);
   }
   if (t.kind == TYPE_INDEXED && !t.excluded && !t.literal) {
     TypeId owner = PROJECT(t.base);
     V2Type obj = c->graph.types[owner];
-    TypeId indices = PROJECT(t.parameter), result = TYPE_NEVER;
+    TypeId indices = PROJECT(t.parameter);
     V2Type set = c->graph.types[indices];
     if (owner == TYPE_ANY || (obj.kind == TYPE_RECORD && obj.all_keys && obj.base == TYPE_ANY && !obj.properties && !obj.incomplete && !obj.number_index)) {
       if (indices <= TYPE_POISON || indices == TYPE_NEVER || v2_relate(&c->graph, indices, keys(c)) != REL_TRUE)
@@ -17114,13 +17118,17 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
     }
     if (obj.kind != TYPE_RECORD || obj.incomplete || obj.base || obj.number_index || obj.heritage || obj.other_bases)
       return TYPE_POISON;
-    for (unsigned j = 0; j < (set.kind == TYPE_UNION ? set.count : 1); j++) {
+    unsigned set_count = set.kind == TYPE_UNION ? set.count : 1;
+    TypeId parts_buf[64];
+    TypeId *parts = set_count <= 64 ? parts_buf : alloc_zero(c->graph.arena, set_count * sizeof *parts);
+    for (unsigned j = 0; j < set_count; j++) {
       const char *key = literal_key(c, set.kind == TYPE_UNION ? set.members[j] : indices);
       Property *p = key ? member(obj, key) : NULL;
-      if (!p || p->owner || p->optional || p->type == TYPE_POISON || (result = pair(c, result, p->type)) == TYPE_POISON)
+      if (!p || p->owner || p->optional || p->type == TYPE_POISON)
         return TYPE_POISON;
+      parts[j] = p->type;
     }
-    return result;
+    return set_count == 1 ? parts[0] : v2_union(&c->graph, parts, set_count);
   }
   if (t.kind == TYPE_APPLICATION && (t.count == 2 || t.count == 3)) {
     TypeMapper bindings[3];
@@ -17151,14 +17159,18 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
     TypeId left = PROJECT(a[0]);
     V2Type subject = c->graph.types[left], pattern = c->graph.types[a[1]];
     if (subject.kind == TYPE_UNION && c->graph.types[a[0]].kind == TYPE_PARAMETER) {
-      TypeId result = TYPE_NEVER;
+      if (!subject.count)
+        return TYPE_NEVER;
+      TypeId parts_buf[64];
+      TypeId *parts = subject.count <= 64 ? parts_buf : alloc_zero(c->graph.arena, subject.count * sizeof *parts);
       for (unsigned j = 0; j < subject.count; j++) {
         TypeMapper binding = {a[0], subject.members[j], env};
         TypeId part = finite_projection(c, id, &binding, depth + 1, budget);
-        if (part == TYPE_POISON || (result = pair(c, result, part)) == TYPE_POISON)
+        if (part == TYPE_POISON)
           return TYPE_POISON;
+        parts[j] = part;
       }
-      return result;
+      return v2_union(&c->graph, parts, subject.count);
     }
     if (subject.kind == TYPE_APPLICATION && subject.count == 2 && subject.members[0] != TYPE_POISON &&
         c->graph.types[subject.members[0]].kind == TYPE_RECORD && literal_key(c, subject.members[1])) {
@@ -17201,9 +17213,25 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
       TypeId x = pat.aliasTypeArguments[0], y = pat.aliasTypeArguments[1];
       V2Type first = c->graph.types[x], last = c->graph.types[y];
       if (!last.inferred || !last.literal || last.base != TYPE_STRING ||
-          (x != TYPE_STRING && (!first.inferred || !first.literal || first.base != TYPE_STRING)) ||
-          !eq(pat.literal, format(c->graph.arena, "`${%s} as ${infer %s}`",
-              x == TYPE_STRING ? "string" : format(c->graph.arena, "infer %s", first.literal), last.literal)))
+          (x != TYPE_STRING && (!first.inferred || !first.literal || first.base != TYPE_STRING)))
+        return TYPE_POISON;
+      const char *p = pat.literal;
+      if (strncmp(p, "`${", 3) != 0)
+        return TYPE_POISON;
+      p += 3;
+      if (x == TYPE_STRING) {
+        if (strncmp(p, "string", 6) != 0)
+          return TYPE_POISON;
+        p += 6;
+      } else {
+        size_t flen = strlen(first.literal);
+        if (strncmp(p, "infer ", 6) != 0 || strncmp(p + 6, first.literal, flen) != 0)
+          return TYPE_POISON;
+        p += 6 + flen;
+      }
+      size_t llen = strlen(last.literal);
+      if (strncmp(p, "} as ${infer ", 13) != 0 || strncmp(p + 13, last.literal, llen) != 0 ||
+          p[13 + llen] != '}' || p[14 + llen] != '`' || p[15 + llen] != '\0')
         return TYPE_POISON;
       const char *sep = strstr(value, " as ");
       if (!sep)
@@ -17236,12 +17264,23 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
       return keys(c);
     if (obj.kind != TYPE_RECORD || obj.incomplete || obj.base || obj.number_index || obj.heritage || obj.other_bases)
       return TYPE_POISON;
-    TypeId result = TYPE_NEVER;
+    unsigned prop_count = 0;
+    for (Property *p = obj.properties; p; p = p->next)
+      prop_count++;
+    if (!prop_count)
+      return TYPE_NEVER;
+    TypeId parts_buf[64];
+    TypeId *parts = prop_count <= 64 ? parts_buf : alloc_zero(c->graph.arena, prop_count * sizeof *parts);
+    unsigned pi = 0;
     for (Property *p = obj.properties; p; p = p->next) {
-      if (p->owner || !p->name || (result = pair(c, result, string_type(c, TYPE_LITERAL, p->name))) == TYPE_POISON)
+      if (p->owner || !p->name)
         return TYPE_POISON;
+      TypeId lit = string_type(c, TYPE_LITERAL, p->name);
+      if (lit == TYPE_POISON)
+        return TYPE_POISON;
+      parts[pi++] = lit;
     }
-    return result;
+    return prop_count == 1 ? parts[0] : v2_union(&c->graph, parts, prop_count);
   }
   if (t.aliasCount != 2)
     return TYPE_POISON;
@@ -17286,8 +17325,11 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
   V2Type set = c->graph.types[domain];
   bool open = mapped && domain == keys(c);
   Property *props = NULL;
-  TypeId result = TYPE_NEVER;
-  for (unsigned j = 0; domain != TYPE_NEVER && j < (set.kind == TYPE_UNION ? set.count : 1); j++) {
+  unsigned set_count = domain == TYPE_NEVER ? 0 : (set.kind == TYPE_UNION ? set.count : 1);
+  TypeId parts_buf[64];
+  TypeId *parts = (!mapped && set_count > 64) ? alloc_zero(c->graph.arena, set_count * sizeof *parts) : parts_buf;
+  size_t prefix_len = !mapped ? strlen(prefix) : 0;
+  for (unsigned j = 0; j < set_count; j++) {
     TypeId key = set.kind == TYPE_UNION ? set.members[j] : domain;
     const char *name = literal_key(c, key);
     if (!name && !open)
@@ -17306,15 +17348,38 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
       *p = (Property){.name = name, .type = field, .next = props};
       props = p;
     } else {
-      result = pair(c, result, string_type(c, TYPE_LITERAL, format(c->graph.arena, "%s.%s", prefix, name)));
-      if (result == TYPE_POISON)
+      size_t name_len = strlen(name);
+      size_t total_len = prefix_len + 1 + name_len;
+      char stack_buf[256];
+      TypeId lit;
+      if (total_len < sizeof stack_buf) {
+        memcpy(stack_buf, prefix, prefix_len);
+        stack_buf[prefix_len] = '.';
+        memcpy(stack_buf + prefix_len + 1, name, name_len + 1);
+        lit = interned_type(&c->graph, TYPE_LITERAL, stack_buf);
+        if (!lit) {
+          char *heap_s = alloc_zero(c->graph.arena, total_len + 1);
+          memcpy(heap_s, stack_buf, total_len + 1);
+          lit = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .base = TYPE_STRING, .literal = heap_s});
+        }
+      } else {
+        char *heap_s = alloc_zero(c->graph.arena, total_len + 1);
+        memcpy(heap_s, prefix, prefix_len);
+        heap_s[prefix_len] = '.';
+        memcpy(heap_s + prefix_len + 1, name, name_len + 1);
+        lit = string_type(c, TYPE_LITERAL, heap_s);
+      }
+      if (lit == TYPE_POISON)
         return TYPE_POISON;
+      parts[j] = lit;
     }
   }
 #undef PROJECT
   if (open)
     return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .base = TYPE_ANY, .all_keys = true});
-  return mapped ? v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = props}) : result;
+  if (mapped)
+    return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = props});
+  return set_count == 0 ? TYPE_NEVER : (set_count == 1 ? parts[0] : v2_union(&c->graph, parts, set_count));
 }
 
 static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expected) {

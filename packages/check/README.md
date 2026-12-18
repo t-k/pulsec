@@ -1,6 +1,6 @@
 # @pulsec/check
 
-TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and `pulsec-check` CLI use the TypeScript 5.9.3 or 6.x compiler API, and the package includes a pure C11 + F\*/Pulse native runner (`pulsec-check-c`, zero Go dependencies) for cold project checking and type-aware linting.
+TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The `pulsec-check` CLI automatically tries the pure C11 + F\*/Pulse native runner (`pulsec-check-c`, zero Go dependencies) first when built and eligible, then falls back to native TypeScript 7.x `tsc` (with `@pulsec/check`'s persistent incremental cache on top) when `typescript@7.x` is installed, or to the TypeScript 5.9.3–6.x JavaScript compiler API.
 
 ## Install
 
@@ -143,6 +143,8 @@ npx pulsec-check -p tsconfig.json --watch
 With no project or files, the CLI checks tsconfig.json in the working directory. A project can be a config path or its directory. Explicit files are added to the configured root set. With only file paths, the defaults include strict checking, ESNext target, NodeNext resolution, JS support, preserved JSX and no automatic ambient type packages. Checking never emits JS, declarations or build info. It checks one program and consumes referenced projects through their declarations. Build referenced projects separately if needed.
 
 JSON diagnostics have numeric TypeScript codes, categories and flattened messages. When present, paths are absolute, lines and columns are one-based and start offsets are zero-based UTF-16 positions in TypeScript's BOM-free view. The CLI exits with 0 on success, 1 on compiler errors or 2 on invocation or runtime failure. Watch polls every 300ms and prints changed diagnostic sets.
+
+For single-project invocations without `--watch` or positional files, `pulsec-check` tries `pulsec-check-c` first when present and cleanly falls through on exit code 2. When the project has `typescript@7.x` installed (with a `tsc` binary and without `PULSEC_TS_PATH` override, in-memory overlays, or `getProgram()`), uncached checks delegate to native `tsc --noEmit --pretty false` while preserving `--cache-dir` / `cacheDir` incremental replay so warm runs avoid spawning `tsc`.
 
 ## API
 

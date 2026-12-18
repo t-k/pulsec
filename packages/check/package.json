@@ -37,6 +37,6 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "peerDependencies": {
-    "typescript": ">=5.9.3 <7"
+    "typescript": ">=5.9.3 <8"
   }
 }
