@@ -12421,3 +12421,18 @@ test('lint still visits a promise guarded by a comparison', t => {
   const { reports } = project(t, source)('lint', 1, '--json')
   assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('v2 declines unchecked modules with a bare early return', t => {
+  const files = { 'src/helper.ts': '// @ts-nocheck\nexport function f(x) { if (x) return; return "a"; }\n' }
+  project(t, 'import { f } from "./helper"; const s: string = f(1);', files)('check', 2, '--v2')
+})
+
+test('v2 declines unchecked IIFE modules with a bare early return', t => {
+  const files = { 'src/helper.ts': '// @ts-nocheck\nexport function f(x) { return (function () { if (x) return; return "a"; })(); }\n' }
+  project(t, 'import { f } from "./helper"; const s: string = f(1);', files)('check', 2, '--v2')
+})
+
+test('v2 does not accept PropertyKey indexing or cross-parameter keyof on Record<string, unknown>', t => {
+  project(t, 'function f<T extends Record<string, unknown>, K extends string | number | symbol>(t: T, k: K): T[K] { return t[k]; }')('check', 2, '--v2')
+  project(t, 'function g<T extends Record<string, unknown>, E extends Record<string, unknown>>(t: T, k: keyof E): T[keyof E] { return t[k]; }')('check', 2, '--v2')
+})

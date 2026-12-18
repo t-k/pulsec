@@ -277,6 +277,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       eq(a->literal, "keyof") && eq(b->literal, "keyof") && a->aliasCount == 1 && b->aliasCount == 1 &&
       a->aliasTypeArguments[0] == b->aliasTypeArguments[0])
     return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "keyof") && a->aliasCount == 1 &&
+      b->kind == TYPE_UNION && b->count >= 3) {
+    bool has_s = false, has_n = false, has_sym = false;
+    for (uint32_t k = 0; k < b->count; k++) {
+      has_s |= b->members[k] == TYPE_STRING;
+      has_n |= b->members[k] == TYPE_NUMBER;
+      has_sym |= b->members[k] == TYPE_SYMBOL;
+    }
+    if (has_s && has_n && has_sym)
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
       eq(a->literal, "Omit") && eq(b->literal, "Omit") && a->aliasCount == 2 && b->aliasCount == 2 &&
       !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, 2 * sizeof(TypeId)))
@@ -335,7 +346,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       g->types[a->parameter].base == b->parameter && g->types[b->parameter].kind == TYPE_UNION)
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
-      !a->literal && !b->literal && g->types[b->parameter].literal && eq(g->types[b->parameter].literal, "keyof") &&
+      !a->literal && !b->literal &&
+      g->types[a->parameter].kind == TYPE_PARAMETER &&
+      (g->types[a->parameter].parameter == a->base ||
+       (g->types[a->base].kind == TYPE_PARAMETER && g->types[g->types[a->base].base].kind == TYPE_RECORD &&
+        g->types[g->types[a->base].base].all_keys)) &&
+      g->types[b->parameter].literal && eq(g->types[b->parameter].literal, "keyof") &&
       g->types[b->parameter].aliasCount == 1 && g->types[b->parameter].aliasTypeArguments[0] == b->base)
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && same_projection(a, b))

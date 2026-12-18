@@ -5946,7 +5946,7 @@ static TypeId generic_type(Checker *c, uint32_t i) {
   if (eq(name, "Record") && a == TYPE_NEVER)
     return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD});
   if (eq(name, "Record") && (a == TYPE_ANY || a == TYPE_STRING || a == keys(c) || a == pair(c, TYPE_STRING, TYPE_NUMBER) || a == pair(c, TYPE_STRING, TYPE_SYMBOL))) {
-    V2Type record = {.kind = TYPE_RECORD, .base = b, .all_keys = a == keys(c)};
+    V2Type record = {.kind = TYPE_RECORD, .base = b, .all_keys = (a == keys(c) || a == pair(c, TYPE_STRING, TYPE_SYMBOL))};
     uint32_t index = child(c, i, 1);
     if (node(c, index).kind == KIndexedAccessType && node(c, index).child_count == 2 &&
         node(c, child(c, index, 1)).kind == KNumberKeyword && node(c, child(c, index, 0)).kind == KTypeReference) {
@@ -7080,7 +7080,8 @@ static TypeId lower_type(Checker *c, uint32_t i) {
     V2Type table = c->graph.types[source];
     if (table.kind == TYPE_PARAMETER && c->graph.types[subscript].kind == TYPE_PARAMETER &&
         c->graph.types[table.base].kind == TYPE_RECORD &&
-        c->graph.types[table.base].base == TYPE_UNKNOWN && (bound(c, subscript) == keys(c) || key_subset(c, subscript, source, 0)))
+        c->graph.types[table.base].base == TYPE_UNKNOWN &&
+        ((c->graph.types[table.base].all_keys && bound(c, subscript) == keys(c)) || key_subset(c, subscript, source, 0)))
       return v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED, .base = source, .parameter = subscript});
     if (c->open && table.kind == TYPE_DEFERRED && table.literal && eq(table.literal, "InstanceType") &&
         table.aliasCount == 1 && c->graph.types[subscript].kind == TYPE_LITERAL && c->graph.types[subscript].base == TYPE_STRING) {
@@ -7099,8 +7100,14 @@ static TypeId lower_type(Checker *c, uint32_t i) {
           return v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED, .base = source, .parameter = subscript});
       }
     }
-    if ((!c->open || node(c, index).kind == KTypeOperator) && table.kind == TYPE_PARAMETER && subscript == keys(c) &&
-        c->graph.types[table.base].kind == TYPE_RECORD && c->graph.types[table.base].base == TYPE_UNKNOWN)
+    bool same_keyof = node(c, index).kind == KTypeOperator && node(c, index).child_count == 1 &&
+        node(c, child(c, index, 0)).kind == KTypeReference &&
+        node(c, receiver).kind == KTypeReference &&
+        eq(text(c, child(c, index, 0)), text(c, receiver));
+    if ((!c->open || same_keyof) && (node(c, index).kind != KTypeOperator || same_keyof) &&
+        table.kind == TYPE_PARAMETER && subscript == keys(c) &&
+        c->graph.types[table.base].kind == TYPE_RECORD && c->graph.types[table.base].base == TYPE_UNKNOWN &&
+        c->graph.types[table.base].all_keys)
       return v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED, .base = source, .parameter = subscript});
     if (c->open && table.kind == TYPE_PARAMETER && c->graph.types[subscript].kind == TYPE_PARAMETER &&
         c->graph.types[subscript].base == TYPE_UNKNOWN && !c->graph.types[subscript].parameter &&
@@ -7575,7 +7582,25 @@ static TypeId lower_type(Checker *c, uint32_t i) {
       }
       return result;
     }
-    if (obj.kind != TYPE_RECORD || !obj.base || v2_relate(&c->graph, key, keys(c)) != REL_TRUE)
+    if (obj.kind != TYPE_RECORD || !obj.base)
+      return TYPE_POISON;
+    bool own_key = same_keyof;
+    if (!own_key && c->graph.types[subscript].kind == TYPE_PARAMETER) {
+      if (c->graph.types[subscript].parameter == source)
+        own_key = true;
+      else if (c->graph.types[subscript].binder &&
+               c->graph.types[subscript].binder->parent != V2_NONE &&
+               node(c, c->graph.types[subscript].binder->parent).kind == KMappedType &&
+               c->graph.types[subscript].binder->child_count == 2) {
+        uint32_t op = c->ast->children[c->graph.types[subscript].binder->first_child + 1];
+        if (node(c, op).kind == KTypeOperator && node(c, op).child_count == 1 &&
+            !strncmp(text(c, op), "keyof", 5) &&
+            eq(text(c, child(c, op, 0)), text(c, receiver)))
+          own_key = true;
+      }
+    }
+    TypeId domain = (obj.all_keys || own_key) ? keys(c) : pair(c, TYPE_STRING, TYPE_NUMBER);
+    if (v2_relate(&c->graph, key, domain) != REL_TRUE)
       return TYPE_POISON;
     return obj.base;
   }
@@ -9451,12 +9476,20 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
     got = resolve_context(c, got);
   if (got == TYPE_POISON || want == TYPE_POISON)
     return TYPE_POISON;
-  if (!argument && c->graph.types[got].kind == TYPE_PARAMETER && c->graph.types[got].parameter &&
-      c->graph.types[got].base == keys(c) && (want == TYPE_STRING || want == TYPE_NUMBER || want == TYPE_SYMBOL)) {
-    const char *to = want == TYPE_SYMBOL ? "symbol" : display(c, want);
-    return diagnostic(c, at, 2322, format(c->graph.arena,
-        "Type 'string | number | symbol' is not assignable to type '%s'.\n  Type '%s' is not assignable to type '%s'.",
-        to, want == TYPE_STRING ? "number" : "string", to));
+  if (!argument && c->graph.types[got].kind == TYPE_PARAMETER &&
+      (want == TYPE_STRING || want == TYPE_NUMBER || want == TYPE_SYMBOL)) {
+    V2Type kb = c->graph.types[c->graph.types[got].base];
+    bool all_key_param = (c->graph.types[got].parameter && c->graph.types[got].base == keys(c)) ||
+        (kb.kind == TYPE_DEFERRED && kb.literal && eq(kb.literal, "keyof") && kb.aliasCount == 1 &&
+         c->graph.types[kb.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
+         c->graph.types[c->graph.types[kb.aliasTypeArguments[0]].base].kind == TYPE_RECORD &&
+         c->graph.types[c->graph.types[kb.aliasTypeArguments[0]].base].all_keys);
+    if (all_key_param) {
+      const char *to = want == TYPE_SYMBOL ? "symbol" : display(c, want);
+      return diagnostic(c, at, 2322, format(c->graph.arena,
+          "Type 'string | number | symbol' is not assignable to type '%s'.\n  Type '%s' is not assignable to type '%s'.",
+          to, want == TYPE_STRING ? "number" : "string", to));
+    }
   }
   /* 同じ型構築子で宣言側の末尾がO & unknownなら、実引数のOと照合する。 */
   V2Type actual_app = c->graph.types[c->graph.types[got].application];
@@ -11324,7 +11357,13 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
         if (expected == impl->parameter && !k && (v2_relate(&local.graph, input, impl->constraint) == REL_TRUE ||
             (arm->type_count == 1 && input == arm->type_params[0] && v2_relate(&local.graph, arm->constraint, impl->constraint) == REL_TRUE)))
           continue;
-        if (arm->type_count == 1 && impl->type_count == 1 && arm->constraint == impl->constraint) {
+        if (arm->type_count == 1 && impl->type_count == 1 &&
+            (arm->constraint == impl->constraint ||
+             (v2_relate(&local.graph, arm->constraint, impl->constraint) == REL_TRUE &&
+              v2_relate(&local.graph, impl->constraint, arm->constraint) == REL_TRUE) ||
+             (local.graph.types[arm->constraint].literal && eq(local.graph.types[arm->constraint].literal, "keyof") &&
+              local.graph.types[arm->constraint].aliasCount == 1 &&
+              impl->constraint == keys(&local)))) {
           input = v2_instantiate(&local.graph, input, (TypeMapper){arm->type_params[0], impl->parameter});
           if (input == TYPE_POISON)
             return false;
@@ -35376,9 +35415,23 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
       uint32_t length = node(c, block).child_count;
       if (!length || node(c, block).kind != KBlock)
         return false;
-      for (uint32_t k = 0; k + 1 < length; k++)
-        if (returns_value(c, child(c, block, k)))
-          return false;
+      for (uint32_t k = 0; k + 1 < length; k++) {
+        uint32_t stack[64];
+        uint32_t sp = 1;
+        stack[0] = child(c, block, k);
+        while (sp) {
+          uint32_t cur = stack[--sp];
+          V2AstNode cn = node(c, cur);
+          if (cn.kind == KReturnStatement)
+            return false;
+          if (v2_check_is_return_barrier(cn.kind))
+            continue;
+          if (cn.child_count > 64 - sp)
+            return false;
+          for (uint32_t h = 0; h < cn.child_count; h++)
+            stack[sp++] = child(c, cur, h);
+        }
+      }
       uint32_t last = child(c, block, length - 1);
       if (node(c, last).kind != KReturnStatement || node(c, last).child_count != 1)
         return false;
@@ -40270,22 +40323,22 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   /* Only leading single-line pragmas apply. An ordinary string or a
      comment after the first token must never disable body checking. */
   if (strstr(c.source, "@ts-nocheck")) {
-    const char *p = c.source;
+    const char *cursor = c.source;
     for (;;) {
-      p += strspn(p, " \t\r\n");
-      if (!strncmp(p, "/*", 2)) {
-        const char *end = strstr(p + 2, "*/");
+      cursor += strspn(cursor, " \t\r\n");
+      if (!strncmp(cursor, "/*", 2)) {
+        const char *end = strstr(cursor + 2, "*/");
         if (!end)
           return false;
-        p = end + 2;
-      } else if (!strncmp(p, "//", 2)) {
-        p += 2;
-        p += strspn(p, " \t");
-        if (!strncmp(p, "@ts-nocheck", 11) && (!p[11] || strchr(" \t\r\n", p[11])))
+        cursor = end + 2;
+      } else if (!strncmp(cursor, "//", 2)) {
+        cursor += 2;
+        cursor += strspn(cursor, " \t");
+        if (!strncmp(cursor, "@ts-nocheck", 11) && (!cursor[11] || strchr(" \t\r\n", cursor[11])))
           c.no_check = true;
-        if (!strncmp(p, "@ts-check", 9) && (!p[9] || strchr(" \t\r\n", p[9])))
+        if (!strncmp(cursor, "@ts-check", 9) && (!cursor[9] || strchr(" \t\r\n", cursor[9])))
           c.no_check = false;
-        p += strcspn(p, "\r\n");
+        cursor += strcspn(cursor, "\r\n");
       } else
         break;
     }
