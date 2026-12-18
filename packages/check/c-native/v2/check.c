@@ -12304,12 +12304,18 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     return conditional(c, i, flat_want) == TYPE_POISON ? TYPE_POISON : want;
   }
   bool union_has_record_or_literal = false;
-  if (n.kind == KConditionalExpression && target.kind == TYPE_UNION) {
-    for (uint32_t j = 0; j < target.count; j++) {
-      V2TypeKind mk = c->graph.types[target.members[j]].kind;
-      if (mk == TYPE_RECORD || mk == TYPE_LITERAL) {
-        union_has_record_or_literal = true;
-        break;
+  if (n.kind == KConditionalExpression && target.kind == TYPE_UNION && n.child_count == 5) {
+    uint16_t lk = node(c, child(c, i, 2)).kind, rk = node(c, child(c, i, 4)).kind;
+    bool has_contextual_branch = lk == KObjectLiteralExpression || rk == KObjectLiteralExpression ||
+        lk == KStringLiteral || rk == KStringLiteral ||
+        lk == KConditionalExpression || rk == KConditionalExpression;
+    if (has_contextual_branch) {
+      for (uint32_t j = 0; j < target.count; j++) {
+        V2TypeKind mk = c->graph.types[target.members[j]].kind;
+        if (mk == TYPE_RECORD || mk == TYPE_LITERAL) {
+          union_has_record_or_literal = true;
+          break;
+        }
       }
     }
   }
