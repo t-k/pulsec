@@ -3740,6 +3740,7 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return container(c, 0, iteration_element(c, source, 0));
     }
     Type element = BAD;
+    bool had_unknown = false;
     for (Token *a = t->child; more(a, NULL);) {
       Token *comma = find(a, NULL, ",");
       bool spread = is(a, "...");
@@ -3754,14 +3755,19 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
         v = c->ir->a[v];
       }
       if (!v) {
-        if (c->project->lint)
+        if (c->project->lint) {
+          had_unknown = true;
           v = UNKNOWN;
-        else
+        } else
           return unmodeled(c);
       }
+      if (had_unknown && c->project->lint && (promise_flags(c->ir, v, 0) & (THENABLE | COLLECTION)))
+        return unmodeled(c);
       element = element ? pair(c, element, v, false) : v;
       a = comma->next;
     }
+    if (had_unknown && element && c->project->lint && (promise_flags(c->ir, element, 0) & (THENABLE | COLLECTION)))
+      return unmodeled(c);
     if (!element && c->project->lint)
       return container(c, 0, NEVER);
     return element ? container(c, 0, element) : unmodeled(c);

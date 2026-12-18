@@ -12569,3 +12569,33 @@ export function f(t: Tag): number {
 }`)('lint', 1, '--json')
   assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('v2 Opus soundness regressions: uncontextual generic call, trailing empty tuple switch, labeled for(;;), readonly array isArray', t => {
+  project(t, `declare function make<T>(): T;
+interface Foo { a: string }
+export function g(): Foo {
+  const x = make();
+  void x.a;
+  return { a: 'ok' };
+}`)('check', 2, '--v2')
+  project(t, `type Tag = ['a', string] | ['b', number];
+export function f(t: Tag): string {
+  switch (t[0]) {
+    case 'a': return t[1];
+    case 'b':
+  }
+}`)('check', 1, '--v2')
+  project(t, `export function f(xs: number[]): number {
+  outer: for (;;) {
+    for (const x of xs) {
+      if (x > 0) break outer;
+    }
+    return 1;
+  }
+}`)('check', 1, '--v2')
+  project(t, `const isArr = (x: any): x is any[] => Array.isArray(x);
+export function f(a: readonly string[] | { k: number }): number {
+  if (isArr(a)) return 0;
+  return a.k;
+}`)('check', 2, '--v2')
+})
