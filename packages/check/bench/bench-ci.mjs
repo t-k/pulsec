@@ -31,7 +31,7 @@ function argValue(flag, fallback = null) {
 const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-check-c')));
 const competitorsDir = argValue('--competitors-dir');
 const lintBinary = path.resolve(argValue('--lint-binary', binary));
-const tsgo = path.resolve(argValue('--tsgo', path.join(competitorsDir ?? rootDir, 'node_modules/.bin/tsgo')));
+const tsgo = path.resolve(argValue('--tsgo', path.join(competitorsDir ?? rootDir, 'node_modules/.bin/tsc')));
 const fixturesDir = path.resolve(argValue('--fixtures-dir', path.join(os.tmpdir(), 'pulsec-check-bench-fixtures')));
 const rounds = Number.parseInt(argValue('--rounds', '5'), 10);
 const eslintRounds = Number.parseInt(argValue('--eslint-rounds', '3'), 10);
@@ -638,6 +638,7 @@ const results = {
     rounds,
     eslintRounds,
     versions: {
+      typescript: pkgVersion('typescript'),
       biome: pkgVersion('@biomejs/biome'),
       oxlint: pkgVersion('oxlint'),
       'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),
@@ -751,9 +752,10 @@ try {
     md.push('');
   }
 
-  md.push('### Type Check (`pulsec-check-c check` vs `tsgo`, zero errors required)');
+  const tsLabel = v.typescript ? `tsc ${v.typescript}` : 'tsgo';
+  md.push(`### Type Check (\`pulsec-check-c check\` vs \`${tsLabel}\`, zero errors required)`);
   md.push('');
-  md.push('| Project | `pulsec` (ms) | `tsgo` (ms) | Speedup |');
+  md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | Speedup |`);
   md.push('| --- | ---: | ---: | ---: |');
   for (const p of results.projects) {
     md.push(

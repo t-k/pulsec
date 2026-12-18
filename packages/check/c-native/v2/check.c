@@ -13882,7 +13882,12 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
         node(c, child(c, i, first)).child_count >= 1 &&
         eq(text(c, child(c, ret, 0)), text(c, child(c, child(c, i, first), 0)))) {
       TypeId pred = annotation(c, child(c, ret, 1));
-      if (pred == TYPE_POISON || (sig->predicate && v2_relate(&c->graph, pred, sig->predicate) != REL_TRUE))
+      TypeId param_type = sig->count ? sig->parameters[0] : TYPE_POISON;
+      if (node(c, child(c, i, first)).child_count == 2)
+        param_type = annotation(c, child(c, child(c, i, first), 1));
+      if (pred == TYPE_POISON || param_type == TYPE_POISON ||
+          v2_relate(&c->graph, pred, param_type) != REL_TRUE ||
+          (sig->predicate && v2_relate(&c->graph, pred, sig->predicate) != REL_TRUE))
         return TYPE_POISON;
       result = TYPE_BOOLEAN;
     } else
@@ -34009,6 +34014,8 @@ static bool switch_statement(Checker *c, uint32_t i) {
           for (; k < cn.child_count; k++)
             if (!statement(c, child(c, clause, k)))
               return false;
+          if (j + 1 < node(c, block).child_count && !c->terminated)
+            return false;
           all_terminated &= c->terminated;
           c->values = before;
           group = TYPE_NEVER;
@@ -38926,12 +38933,26 @@ static bool bodies(Checker *c) {
         Checker local = *c;
         const char *saved_decline = c->modules[c->index].decline;
         Report *saved_reports = *c->tail;
+        uint32_t mcount = node(c, i).child_count;
+        TypeId *saved_results = alloc_zero(c->graph.arena, mcount * sizeof *saved_results);
+        for (uint32_t h = 0; h < mcount; h++) {
+          uint32_t m = child(c, i, h);
+          if (c->signatures[m])
+            saved_results[h] = c->signatures[m]->result;
+        }
         if (statement(&local, i)) {
           *c = local;
           c->checked[i] = true;
         } else {
+          c->graph = local.graph;
+          c->graph.relations = NULL;
           c->modules[c->index].decline = saved_decline;
           *c->tail = saved_reports;
+          for (uint32_t h = 0; h < mcount; h++) {
+            uint32_t m = child(c, i, h);
+            if (c->signatures[m])
+              c->signatures[m]->result = saved_results[h];
+          }
         }
       }
     }
@@ -38947,11 +38968,17 @@ static bool bodies(Checker *c) {
             *c = local;
             c->checked[d] = true;
           } else {
+            c->graph = local.graph;
+            c->graph.relations = NULL;
             c->modules[c->index].decline = saved_decline;
             *c->tail = saved_reports;
             const_blocked = true;
           }
         }
+      } else if (node(c, list).kind == KVariableDeclarationList) {
+        for (uint32_t h = 0; h < node(c, list).child_count; h++)
+          if (!c->checked[child(c, list, h)])
+            const_blocked = true;
       }
     }
     if (node(c, i).kind == KVariableStatement && node(c, i).child_count == 2) {
@@ -41331,21 +41358,28 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
         Checker snapshot = *c;
         bool *saved_checked = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_checked);
         memcpy(saved_checked, c->checked, c->ast->nodes_len * sizeof *saved_checked);
+        TypeId *saved_sig_results = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_sig_results);
+        for (uint32_t n = 0; n < c->ast->nodes_len; n++)
+          if (c->signatures[n])
+            saved_sig_results[n] = c->signatures[n]->result;
         Report *saved_reports = *c->tail;
         const char *saved_decline = c->modules[c->index].decline;
-        TypeGraph saved_graph = *graph;
         c->graph = *graph;
         if (bodies(c)) {
           *graph = c->graph;
           done[k] = true;
           progressed = true;
         } else {
+          *graph = c->graph;
+          graph->relations = NULL;
           *c = snapshot;
+          c->graph = *graph;
           memcpy(c->checked, saved_checked, c->ast->nodes_len * sizeof *saved_checked);
+          for (uint32_t n = 0; n < c->ast->nodes_len; n++)
+            if (c->signatures[n])
+              c->signatures[n]->result = saved_sig_results[n];
           *c->tail = saved_reports;
           c->modules[c->index].decline = saved_decline;
-          *graph = saved_graph;
-          graph->relations = NULL;
         }
       }
     }

@@ -12553,3 +12553,19 @@ export class Sub extends Base { run() { super.bad(); } }`
   const { reports } = project(t, badSrc, files)('lint', 1, '--json')
   assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('v2 and lint soundness regressions: tuple switch fallthrough, let-before-const TDZ, contextual predicate, Map|Set values()', t => {
+  project(t, `type Tag = ['a', string] | ['b', number];
+export function f(t: Tag): number {
+  switch (t[0]) {
+    case 'a': void 0;
+    case 'b': return t[1];
+  }
+}`)('check', 2, '--v2')
+  project(t, 'let copy = later; const later = 1; export const out = copy;')('check', 2, '--v2')
+  project(t, 'export const f: (x: number) => boolean = (x): x is string => { void x; return true; };')('check', 2, '--v2')
+  const { reports } = project(t, `export function run(v: Map<string, Promise<void>> | Set<Promise<void>>) {
+  for (const p of v.values()) { p; }
+}`)('lint', 1, '--json')
+  assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
+})

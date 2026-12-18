@@ -6095,14 +6095,31 @@ static Type expr(Context *c, Token *t, Token *end) {
         }
       }
       if (c->project->lint && ir->kinds[v] == PULSEC_TK_UNION &&
-          (is(key, "keys") || is(key, "values") || is(key, "entries"))) {
+          (is(key, "keys") || is(key, "values"))) {
+        Type elem = BAD;
         bool all_ms = ir->b[v] > 0;
         for (unsigned k = 0; all_ms && k < ir->b[v]; k++) {
           Type arm = ir->elements[ir->a[v] + k];
-          all_ms = ir->kinds[arm] == PULSEC_TK_NOMINAL && (ir->a[arm] == MAP || ir->a[arm] == SET);
+          if (ir->kinds[arm] != PULSEC_TK_NOMINAL || (ir->a[arm] != MAP && ir->a[arm] != SET)) {
+            all_ms = false;
+            break;
+          }
+          Type item = BAD;
+          if (ir->a[arm] == SET)
+            item = (Type)ir->masks[arm];
+          else {
+            Type tuple = (Type)ir->masks[arm];
+            if (ir->kinds[tuple] == PULSEC_TK_TUPLE && ir->b[tuple] >= 2)
+              item = ir->elements[ir->a[tuple] + (is(key, "values") ? 1 : 0)];
+          }
+          if (!item) {
+            all_ms = false;
+            break;
+          }
+          elem = elem ? pair(c, elem, item, false) : item;
         }
-        if (all_ms) {
-          v = make(c, PULSEC_TK_NOMINAL, "Iterator", ITERATOR, PULSEC_INVALID_ID, UNKNOWN);
+        if (all_ms && elem) {
+          v = make(c, PULSEC_TK_NOMINAL, "Iterator", ITERATOR, PULSEC_INVALID_ID, elem);
           at = at->next;
           continue;
         }
@@ -6112,8 +6129,11 @@ static Type expr(Context *c, Token *t, Token *end) {
           v = BOOLEAN;
         else if (is(key, "forEach") || is(key, "clear"))
           v = VOID;
-        else if (is(key, "keys") || is(key, "entries"))
-          v = make(c, PULSEC_TK_NOMINAL, "Iterator", ITERATOR, PULSEC_INVALID_ID, UNKNOWN);
+        else if (is(key, "keys")) {
+          Type item = ir->a[v] == SET ? (Type)ir->masks[v] :
+              (ir->kinds[(Type)ir->masks[v]] == PULSEC_TK_TUPLE ? ir->elements[ir->a[(Type)ir->masks[v]]] : BAD);
+          v = item ? make(c, PULSEC_TK_NOMINAL, "Iterator", ITERATOR, PULSEC_INVALID_ID, item) : BAD;
+        }
         else if (is(key, "values") && ir->a[v] == SET && ir->masks[v] != UNKNOWN)
           v = make(c, PULSEC_TK_NOMINAL, "Iterator", ITERATOR, PULSEC_INVALID_ID, ir->masks[v]);
         else if ((is(key, "get") || (is(key, "values") && is(ir->generic[v], "Map"))) && ir->a[v] == MAP) {
