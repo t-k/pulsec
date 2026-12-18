@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast sub-second pre-commit gate:
+# 1. Verify production changes have companion test/verification changes.
+# 2. If any C/C-header file is staged, run the proved-C inventory check.
+# Bypass for non-behavioral refactors: SKIP_TEST_CHECK=1 git commit ...
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if [[ "${SKIP_TEST_CHECK:-0}" != "1" ]]; then
+  node scripts/check-test-companion.mjs --staged
+fi
+
+if git diff --cached --name-only -- '*.c' '*.h' | grep -q .; then
+  python3 scripts/check-proved-c.py
+fi
