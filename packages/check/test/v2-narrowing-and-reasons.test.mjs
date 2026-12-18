@@ -93,3 +93,27 @@ test('v2 reports offending filename and byte offset on raw NUL byte in source', 
   assert.equal(res.status, 2);
   assert.match(res.stderr, /nul\.ts: raw NUL byte at offset 19/);
 });
+
+test('v2 handles async ternary return, narrowed function-union reassignment, and instanceof call ternary (hono & superjson regressions)', { skip: skipIfNoBin }, (t) => {
+  const dir = makeTempProject(t, baseConfig, {
+    'regressions.ts': [
+      '// 1. hono/body-limit: async function returning conditional Promise<Response | void>',
+      'export async function asyncTernary(flag: boolean, onError: () => Promise<Response> | Response, next: () => Promise<void>): Promise<Response | void> {',
+      '  return flag ? onError() : next();',
+      '}',
+      '// 2. hono/jsx-renderer: reassigning narrowed conditional preserves narrower union & non-guard typeof property access',
+      'type Opts = { docType?: string | boolean };',
+      'export function narrowReassign(opts?: Opts | (() => Opts)): string | boolean | undefined {',
+      '  opts = typeof opts === "function" ? opts() : opts;',
+      '  return typeof opts?.docType === "string" ? opts.docType : opts?.docType === false ? "" : "<!DOCTYPE html>";',
+      '}',
+      '// 3. superjson/plainer: arrow with union return type returning instanceof call ternary',
+      'class Pending { value = 1; }',
+      'type Tree = Record<string, number> | undefined;',
+      'function materialize(_p: Pending, out: Record<string, number>): Record<string, number> { return out; }',
+      'export const toRecord = (a: Tree | Pending): Tree => (a instanceof Pending ? materialize(a, {}) : a);',
+    ].join('\n') + '\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+});

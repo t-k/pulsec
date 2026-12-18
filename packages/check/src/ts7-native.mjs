@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
@@ -404,24 +404,41 @@ export function parseTscDiagnostics(output, cwd = process.cwd()) {
   return results
 }
 
+function isNodeScript(filePath) {
+  let fd
+  try {
+    fd = openSync(filePath, 'r')
+    const buf = Buffer.alloc(128)
+    const n = readSync(fd, buf, 0, buf.length, 0)
+    const head = buf.subarray(0, n).toString('utf8')
+    const firstLine = head.split(/\r?\n/, 1)[0] || ''
+    return firstLine.startsWith('#!') && /\bnode\b/.test(firstLine)
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
 function spawnTsc(tscPath, args, cwd) {
-  let res = spawnSync(tscPath, args, {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  })
-  if (
-    res.error &&
-    (res.error.code === 'EACCES' || res.error.code === 'ENOEXEC') &&
-    /\.[cm]?js$/i.test(tscPath)
-  ) {
-    res = spawnSync(process.execPath, [tscPath, ...args], {
+  if (/\.[cm]?js$/i.test(tscPath) || isNodeScript(tscPath)) {
+    return spawnSync(process.execPath, [tscPath, ...args], {
       cwd,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
     })
   }
-  return res
+  const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(tscPath)
+  return spawnSync(tscPath, args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    shell: useShell,
+  })
 }
 
 function extractListedFiles(output, cwd = process.cwd()) {
