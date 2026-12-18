@@ -172,6 +172,8 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '24'
+      - name: Install dependencies (for TypeScript lib.*.d.ts)
+        run: npm ci --prefer-offline --ignore-scripts
       - name: Build pulsec-check-c
         working-directory: packages/check/c-native
         run: node build.mjs
