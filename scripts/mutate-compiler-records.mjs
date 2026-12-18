@@ -274,7 +274,7 @@ if (import.meta.main) {
           }
           results.push(row);
           console.error(JSON.stringify(row));
-          run().then(done);
+          void run().then(done);
         });
       });
       await Promise.all(Array.from({ length: Number(values.jobs) }, run));
