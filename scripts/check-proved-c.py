@@ -752,8 +752,14 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
     print(f"{'TOTAL (incl. F*/KaRaMeL generated)':42s} {tot_all:6d} {tot_pr:6d} {all_rate:6.2f}%")
     print(f"{'HANDWRITTEN C ONLY (PAL-proved)':42s} {len(all_functions):6d} {len(contracts):6d} {hw_rate:6.2f}%")
     by_blocker = Counter(meta["blocker"] for meta in exceptions.values())
+    perm_tcb_blockers = {"FFI", "IO", "STUB", "WRAPPER"}
+    perm_tcb = sum(v for k, v in by_blocker.items() if k in perm_tcb_blockers)
+    reducible_debt = len(exceptions) - perm_tcb
     b_summary = ", ".join(f"{k}:{v}" for k, v in by_blocker.most_common())
-    print(f"(excepted: {len(exceptions)} [{b_summary}], legacy remaining: {len(legacy)})")
+    print(
+        f"(excepted: {len(exceptions)} [permanent TCB: {perm_tcb}, reducible verification debt: {reducible_debt}; {b_summary}], "
+        f"legacy remaining: {len(legacy)})"
+    )
     # Formal alternative verification breakdown (only counting CI-registered harnesses/specs)
     cbmc_files = registered_cbmc_files(root=root)
     tla_files = registered_tla_files(root=root)
@@ -868,11 +874,21 @@ def main():
     if args.stats:
         print_stats(all_functions, contracts, exceptions, legacy)
     else:
+        gen_functions = scan_files(include_generated=True)
+        tot_all = len(all_functions) + len(gen_functions)
+        tot_pr = len(contracts) + len(gen_functions)
+        hw_rate = (100.0 * len(contracts) / len(all_functions)) if all_functions else 0.0
+        all_rate = (100.0 * tot_pr / tot_all) if tot_all else 0.0
+        perm_tcb_blockers = {"FFI", "IO", "STUB", "WRAPPER"}
+        perm_tcb = sum(1 for m in exceptions.values() if m["blocker"] in perm_tcb_blockers)
+        reducible_debt = len(exceptions) - perm_tcb
         per_part = Counter(area_of(path, False) for path, _ in legacy)
+        legacy_detail = f" ({', '.join(f'{k} {v}' for k, v in per_part.most_common(4))})" if per_part else ""
         print(
-            f"check-proved-c: {len(all_functions)} handwritten C functions, {len(contracts)} PAL-proved, "
-            f"{len(exceptions)} excepted, {len(legacy)} legacy "
-            f"({', '.join(f'{k} {v}' for k, v in per_part.most_common(4))})"
+            f"check-proved-c: {len(all_functions)} handwritten C functions, {len(contracts)} PAL-proved ({hw_rate:.1f}%), "
+            f"{len(gen_functions)} F*/KaRaMeL-extracted (total proved {tot_pr}/{tot_all} = {all_rate:.1f}%), "
+            f"{len(exceptions)} excepted (TCB {perm_tcb} / reducible debt {reducible_debt}), "
+            f"{len(legacy)} legacy{legacy_detail}"
         )
 
 

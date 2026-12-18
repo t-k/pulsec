@@ -22,7 +22,7 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-dts": "./bin/pulsec-dts.mjs"
+    "pulsec-dts": "bin/pulsec-dts.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",

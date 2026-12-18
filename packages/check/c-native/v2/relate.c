@@ -591,7 +591,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
     bool source_indexed = a->base == TYPE_ANY && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
     indexed |= source_indexed;
-    if ((!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
+    if (a->incomplete || b->incomplete || (!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
       return incomplete(unknown);
     bool common = false;
     Relation result = REL_TRUE;

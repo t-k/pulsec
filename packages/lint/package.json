@@ -22,8 +22,8 @@
     "./lsp": "./bin/pulsec-lsp.mjs"
   },
   "bin": {
-    "pulsec-lint": "./bin/pulsec-lint.mjs",
-    "pulsec-lsp": "./bin/pulsec-lsp.mjs"
+    "pulsec-lint": "bin/pulsec-lint.mjs",
+    "pulsec-lsp": "bin/pulsec-lsp.mjs"
   },
   "files": [
     "bin/",

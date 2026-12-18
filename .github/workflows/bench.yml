@@ -207,17 +207,23 @@ jobs:
             npm init -y >/dev/null
             npm install --no-audit --no-fund @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript >/dev/null
           )
+          mkdir -p "$bench_tmp/ts7"
+          (
+            cd "$bench_tmp/ts7"
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund typescript@latest >/dev/null
+          )
       - name: Build pure C11 pulsec-check-c
         shell: bash
         run: |
-          (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/node_modules/typescript/lib" node build.mjs)
+          (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/ts7/node_modules/typescript/lib" node build.mjs)
       - name: Run @pulsec/check & type-aware lint benchmarks (vs tsc 7.x, Biome, oxlint --type-aware, ESLint)
         shell: bash
         run: |
           node packages/check/bench/bench-ci.mjs \
             --binary packages/check/build/pulsec-check-c \
             --lint-binary packages/check/build/pulsec-check-c \
-            --tsgo "$CHECK_BENCH_TMP/node_modules/.bin/tsc" \
+            --tsgo "$CHECK_BENCH_TMP/ts7/node_modules/.bin/tsc" \
             --competitors-dir "$CHECK_BENCH_TMP" \
             --fixtures-dir "$CHECK_BENCH_TMP/fixtures" \
             --rounds 5 \

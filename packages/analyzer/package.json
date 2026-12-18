@@ -25,7 +25,7 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-analyze": "./bin/pulsec-analyze.mjs"
+    "pulsec-analyze": "bin/pulsec-analyze.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",

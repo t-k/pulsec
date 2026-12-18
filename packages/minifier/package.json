@@ -22,7 +22,7 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-minify": "./bin/pulsec-minify.mjs"
+    "pulsec-minify": "bin/pulsec-minify.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",

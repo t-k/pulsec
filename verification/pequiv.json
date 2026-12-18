@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "suite": "pulsec-equiv",
+  "base_dir": "..",
+  "builds": {
+    "simd_neon": {
+      "kind": "source",
+      "source": "verification/pequiv/simd_scan_harness.c",
+      "include_dirs": ["native/runtime"],
+      "target": "arm64-apple-macos14"
+    },
+    "simd_sse2": {
+      "kind": "source",
+      "source": "verification/pequiv/simd_scan_harness.c",
+      "include_dirs": ["native/runtime"],
+      "target": "x86_64-apple-macos14"
+    },
+    "simd_scalar_arm64": {
+      "kind": "source",
+      "source": "verification/pequiv/simd_scan_harness.c",
+      "include_dirs": ["native/runtime"],
+      "defines": ["TMT_SCALAR_SCANS"],
+      "target": "arm64-apple-macos14"
+    },
+    "simd_scalar_x86": {
+      "kind": "source",
+      "source": "verification/pequiv/simd_scan_harness.c",
+      "include_dirs": ["native/runtime"],
+      "defines": ["TMT_SCALAR_SCANS"],
+      "target": "x86_64-apple-macos14"
+    },
+    "custard_orig_arm64": {
+      "kind": "source",
+      "source": "verification/pequiv/custard_patch_harness.c",
+      "include_dirs": ["build/pequiv-gen", "native/compiler/generated", "native/runtime"],
+      "target": "arm64-apple-macos14"
+    },
+    "custard_patched_arm64": {
+      "kind": "source",
+      "source": "verification/pequiv/custard_patch_harness.c",
+      "include_dirs": ["build/pequiv-gen", "native/compiler/generated", "native/runtime"],
+      "defines": ["PULSEC_PEQUIV_PATCHED"],
+      "target": "arm64-apple-macos14"
+    },
+    "mut_simd_template_neon": {
+      "kind": "header",
+      "header": "native/runtime/tmt_simd_scan.h",
+      "fn": "tmt_template_run",
+      "target": "arm64-apple-macos14",
+      "mutate": {
+        "find": "vceqq_u8(b, vdupq_n_u8('$'))",
+        "replace": "vceqq_u8(b, vdupq_n_u8('@'))"
+      }
+    }
+  },
+  "checks": [
+    {"name": "tmt_simd_scan neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_simd_scan"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_simd_scan"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_simd_scan sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_simd_scan"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_simd_scan"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_comment_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_comment_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_comment_run"}, "bytes": 17, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "tmt_comment_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_comment_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_comment_run"}, "bytes": 17, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "tmt_ascii_line_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_ascii_line_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_ascii_line_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_ascii_line_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_ascii_line_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_ascii_line_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_ascii_line_count neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_ascii_line_count"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_ascii_line_count"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_ascii_line_count sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_ascii_line_count"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_ascii_line_count"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_map_blank_count neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_map_blank_count"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_map_blank_count"}, "bytes": 32, "expect": "Equal (checked)"},
+    {"name": "tmt_map_blank_count sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_map_blank_count"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_map_blank_count"}, "bytes": 32, "expect": "Equal (checked)"},
+    {"name": "tmt_map_word_count neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_map_word_count"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_map_word_count"}, "bytes": 32, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "tmt_map_word_count sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_map_word_count"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_map_word_count"}, "bytes": 32, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "tmt_ident_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_ident_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_ident_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_ident_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_ident_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_ident_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_template_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_template_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_template_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_template_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_template_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_template_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_hspace_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_hspace_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_hspace_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_hspace_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_hspace_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_hspace_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_space_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_space_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_space_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_space_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_space_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_space_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_quote_run(plain) neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_jsx_quote_run_plain"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_jsx_quote_run_plain"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_quote_run(plain) sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_jsx_quote_run_plain"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_jsx_quote_run_plain"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_quote_run(decode) neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_jsx_quote_run_decode"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_jsx_quote_run_decode"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_quote_run(decode) sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_jsx_quote_run_decode"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_jsx_quote_run_decode"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_text_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_jsx_text_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_jsx_text_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_jsx_text_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_jsx_text_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_jsx_text_run"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "tmt_erase_type_run neon=scalar", "mode": "checked", "a": {"build": "simd_neon", "fn": "pequiv_tmt_erase_type_run"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_erase_type_run"}, "bytes": 16, "out_param": 0, "out_bytes": 16, "out_init": "symbolic", "expect": "Equal (checked)"},
+    {"name": "tmt_erase_type_run sse2=scalar", "mode": "checked", "a": {"build": "simd_sse2", "fn": "pequiv_tmt_erase_type_run"}, "b": {"build": "simd_scalar_x86", "fn": "pequiv_tmt_erase_type_run"}, "bytes": 16, "out_param": 0, "out_bytes": 16, "out_init": "symbolic", "expect": "Equal (checked)"},
+    {"name": "custard_patch word(0..7) orig=patched", "mode": "checked", "a": {"build": "custard_orig_arm64", "fn": "pequiv_custard_word8"}, "b": {"build": "custard_patched_arm64", "fn": "pequiv_custard_word8"}, "bytes": 8, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "custard_patch word(8) orig=patched", "mode": "checked", "a": {"build": "custard_orig_arm64", "fn": "pequiv_custard_word_full8"}, "b": {"build": "custard_patched_arm64", "fn": "pequiv_custard_word_full8"}, "bytes": 8, "fuel": 256, "expect": "Equal (checked)"},
+    {"name": "mutant tmt_template_run neon != scalar", "mode": "checked", "a": {"build": "mut_simd_template_neon"}, "b": {"build": "simd_scalar_arm64", "fn": "pequiv_tmt_template_run"}, "bytes": 16, "expect": "NotEqual (replayed)"}
+  ]
+}

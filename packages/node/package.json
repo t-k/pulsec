@@ -20,7 +20,7 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-node": "./bin/pulsec-node.mjs"
+    "pulsec-node": "bin/pulsec-node.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",

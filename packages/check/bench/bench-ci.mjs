@@ -664,6 +664,15 @@ const biomeBin = binPath('biome');
 const oxlintBin = binPath('oxlint');
 const eslintBin = binPath('eslint');
 
+function tsgoVersion() {
+  const pkgPath = path.resolve(path.dirname(tsgo), '..', 'typescript', 'package.json');
+  try {
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+  } catch {
+    return pkgVersion('typescript');
+  }
+}
+
 const results = {
   meta: {
     platform: `${process.platform}-${process.arch}`,
@@ -671,7 +680,7 @@ const results = {
     rounds,
     eslintRounds,
     versions: {
-      typescript: pkgVersion('typescript'),
+      typescript: tsgoVersion(),
       biome: pkgVersion('@biomejs/biome'),
       oxlint: pkgVersion('oxlint'),
       'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),

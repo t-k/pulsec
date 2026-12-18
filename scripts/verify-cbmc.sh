@@ -257,10 +257,35 @@ schedule_proof() {
 
 INC_STD="-Inative/compiler -Inative/runtime"
 INC_LOW="-Inative/compiler -Inative/compiler/generated -Inative/runtime"
+INC_CUSTARD="-Ibuild/cbmc-gen -Inative/compiler/generated -Inative/runtime"
 INC_CHECK="-Ipackages/check/c-native -Inative/compiler -Inative/runtime"
 INC_V2="-Ipackages/check/c-native -Ipackages/check/c-native/v2 -Inative/compiler"
 
+# Refresh dual Custard.c / Custard.simd.c slice for patch-equivalence proofs.
+node scripts/slice-custard-patches.mjs . build/cbmc-gen
+
 # Schedule heaviest proofs first (LPT order) to minimize parallel makespan.
+schedule_proof "custard_trivia_from" "Custard.simd.c (trivia_from ASCII fast-path == unmodified Custard.c)" \
+  "verification/cbmc/verify_custard_patches.c" "$INC_CUSTARD" "--function proof_custard_trivia_from --unwind 5 --object-bits 12"
+
+schedule_proof "custard_patches_core" "Custard.simd.c (LUT/word/same_bytes/clear_marks/name_seen == Custard.c)" \
+  "verification/cbmc/verify_custard_patches.c" "$INC_CUSTARD" "--function proof_custard_patches_core --unwind 9 --object-bits 12"
+
+schedule_proof "custard_scan_class" "Custard.simd.c (scan_class 17B window == unmodified Custard.c)" \
+  "verification/cbmc/verify_custard_patches.c" "$INC_CUSTARD" "--function proof_custard_scan_class --unwind 19 --object-bits 12"
+
+schedule_proof "v2_soundness_types" "v2/types.c (TYPE_POISON/OOB non-absorption in v2_union & v2_instantiate)" \
+  "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_TYPES" "--function proof_v2_soundness_types --unwind 3 --object-bits 12"
+
+# Full 15-way recursive relate() soundness proofs run in ~1s under TMC's LLVM+Z3 engine
+# (plain CBMC MiniSAT2 takes >15m on 15-way recursion; opt in via PULSEC_CBMC_FULL=1).
+if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
+  schedule_proof "v2_soundness_relate" "v2/relate.c (TYPE_POISON/OOB fail-closed & cache non-pollution)" \
+    "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate --unwind 3 --object-bits 12"
+
+  schedule_proof "v2_soundness_relate_struct" "v2/relate.c (Array<POISON>, incomplete record & coinductive cycle)" \
+    "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate_struct --unwind 3 --object-bits 12"
+fi
 schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
 

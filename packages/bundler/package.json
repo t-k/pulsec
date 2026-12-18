@@ -25,7 +25,7 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-bundle": "./bin/pulsec-bundle.mjs"
+    "pulsec-bundle": "bin/pulsec-bundle.mjs"
   },
   "main": "./src/index.cjs",
   "module": "./src/index.mjs",
