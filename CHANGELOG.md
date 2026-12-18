@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+
+- **TypeScript 7.x Native `tsc` Fallback & Automatic `pulsec-check-c` Acceleration (`@pulsec/check@0.4.0`)**:
+  - `pulsec-check` CLI now automatically tries the pure C11 `pulsec-check-c` engine first when built (disabled via `PULSEC_CHECK_NO_NATIVE=1` or explicit `PULSEC_TS_PATH`), falling through cleanly on exit code 2 (declined).
+  - When `pulsec-check-c` is absent or declines and TypeScript 7.x is installed (`node_modules/typescript`), `@pulsec/check` delegates uncached checks directly to the native `tsc 7 --noEmit --pretty false --listFiles` binary while layering `@pulsec/check`'s SHA-256 incremental disk & memory cache (`--cache-dir`, tracking transitive imports, `node_modules` `.d.ts`, `extends` chains, and the `tsc` binary itself with TOCTOU protection) on top.
+  - Updated `@pulsec/check` `peerDependencies` to `"typescript": ">=5.9.3 <8"`.
+- **TypeScript 7.x Compatibility & Clear Diagnostics Across the Family (`pulsec`, `@pulsec/dts`, `@pulsec/lint`)**: Added `PULSEC_TS_PATH` override, automatic `typescript-6` npm alias discovery, and structured `TYPESCRIPT_UNSUPPORTED_VERSION` errors whenever a TS 5.9.3–6.x JS compiler API is required while TypeScript 7.x is installed.
+- **Explicit Decline Diagnostics & `resolveJsonModule` in `pulsec-check-c`**: Reports exact unsupported `tsconfig` option name/value, offending filename and byte offset on raw NUL bytes, and v2 decline locations; added `resolveJsonModule` support.
+- **Expanded Formal Verification (`pulse-equiv` v0.10.0 + 30 CBMC/TMC Proofs)**: Added `verification/pequiv.json` (**33/33** F\*-verified LRAT LLVM IR equivalence proofs covering SIMD vs scalar scanners and Custard patches) and expanded `scripts/verify-cbmc.sh` from 24 to **30** CBMC/TMC proofs (including `verify_custard_patches.c` and `verify_v2_soundness.c`), plus function-level TCB vs reducible-debt accounting in `scripts/check-proved-c.py` and `VERIFICATION.md`.
+
+### Changed
+
+- **30% Faster Generic Instantiation & Finite Projection in `pulsec-check-c` (`kysely` `1.48x–1.58x` faster than TypeScript 7.1.2)**: Replaced per-miss 4KB `InstancePage` CoW copies with in-place pages + transactional undo log + `V2Type.uid` validation, added stack buffers + insertion sort in `v2_union`, and batched quadratic `pair()` loops + eliminated `vsnprintf` in `finite_projection`.
+- **Smaller & Faster `@pulsec/minifier@0.2.0`**: Added scope-based 1-character local identifier reuse, `var`/`let`/`const` declaration merging, and unnecessary newline removal (`-16.3%` raw bundle size, `1.38x` faster on real Solid/Vite bundles).
+- **Strict CLI & Missing-Entry Error Semantics (`@pulsec/analyzer@0.4.0`, `@pulsec/bundler@0.3.0`)**:
+  - `pulsec-analyze` now exits with code `2` when an explicit entry point is missing or `--affected` matches no files, and reports module counts.
+  - `pulsec-bundle` now rejects unknown CLI options with exit code `2` and supports `--help`.
+  - `@pulsec/bundler` now honors `tsconfig.json` `jsx` / `jsxImportSource` settings and rejects unsupported `.css` / asset imports with clear errors instead of emitting broken JS.
+- Upgrade the companion packages together with `pulsec` 0.9.0 (`@pulsec/check` 0.4.0, `@pulsec/lint` 0.4.0, `@pulsec/analyzer` 0.4.0, `@pulsec/bundler` 0.3.0, `@pulsec/minifier` 0.2.0, `@pulsec/dts` 0.2.4, `@pulsec/vite` 0.3.4, `@pulsec/vitest` 0.3.4, `@pulsec/node` 0.1.7).
+
+### Fixed
+
+- Fixed literal equality narrowing (`v === "a" ? v : null`, disjunctions, type predicates, nullable object literals), `for (let i = ...)` lexical scoping, `let x = undefined` evolving-`any` false positives, and `a->incomplete || b->incomplete` soundness in `pulsec-check-c`.
+- Fixed `pulsec-lint` aborting when a target file is outside `--tsconfig` (now falls back cleanly to syntax-only rules).
+- Fixed `jsx: 'preserve'` with `@` characters unnecessarily falling back to TypeScript, suppressed `node:module` `stripTypeScriptTypes` `ExperimentalWarning` (reported via `details.stripTypeScriptTypes`), and fixed TSX `&` entity decoding and empty/type-only `.tsx` handling in `@pulsec/bundler`.
+- Fixed `package.json` `bin` paths via `npm pkg fix` and ensured `src/ts-loader.cjs` and `src/strip-ts-types.cjs` are included in published tarballs.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added
