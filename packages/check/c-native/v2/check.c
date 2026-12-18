@@ -22020,6 +22020,28 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
     }
     return TYPE_POISON;
   }
+  if (argc && argc <= 7 && node(c, target).kind == KPropertyAccessExpression &&
+      node(c, target).child_count == 2 && builtin(c, child(c, target, 0), "Date") &&
+      eq(text(c, child(c, target, 1)), "UTC") && lib_member(c, "DateConstructor", "UTC")) {
+    bool modern = active_library(c, "es2017.date");
+    if (!modern && argc < 2)
+      return TYPE_POISON;
+    TypeId optional = pair(c, TYPE_NUMBER, TYPE_UNDEFINED);
+    for (uint32_t k = 1; k <= argc; k++) {
+      uint32_t component = child(c, i, k);
+      TypeId value = synth_expr(c, component);
+      TypeId expected = k == 1 || (k == 2 && !modern) ? TYPE_NUMBER : optional;
+      if (value == TYPE_POISON)
+        return TYPE_POISON;
+      if (modern && argc >= 2 && v2_relate(&c->graph, value, expected) == REL_FALSE) {
+        diagnostic(c, component, 2769, "No overload matches this call.");
+        return TYPE_NUMBER;
+      }
+      if (check_type(c, component, value, expected, true) == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    return TYPE_NUMBER;
+  }
   if (argc > 2 && !(argc == 3 && node(c, target).kind == KPropertyAccessExpression &&
       node(c, target).child_count == 2 && builtin(c, child(c, target, 0), "Object") &&
       eq(text(c, child(c, target, 1)), "assign")))
@@ -24422,7 +24444,10 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if (base == TYPE_REGEXP && !argc && eq(name, "toString"))
     return TYPE_STRING;
   if (base == TYPE_DATE && !argc) {
-    if (eq(name, "valueOf") || eq(name, "getUTCFullYear") || eq(name, "getTime"))
+    if (eq(name, "valueOf") || eq(name, "getTime") || eq(name, "getUTCFullYear") ||
+        eq(name, "getUTCMonth") || eq(name, "getUTCDate") || eq(name, "getUTCDay") ||
+        eq(name, "getUTCHours") || eq(name, "getUTCMinutes") || eq(name, "getUTCSeconds") ||
+        eq(name, "getUTCMilliseconds"))
       return TYPE_NUMBER;
     if (eq(name, "toUTCString") || eq(name, "toISOString") || (eq(name, "toJSON") && lib_member(c, "Date", name)))
       return TYPE_STRING;

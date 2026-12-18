@@ -12330,3 +12330,32 @@ test('v2 checks an aliased table alongside an inherited expression', t => {
   const wrong = source.replace('items as t', 'other as t')
   assert.deepEqual(project(t, wrong)('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
 })
+
+test('v2 checks numeric Date UTC getters', t => {
+  for (const part of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {
+    const source = `const n: number = new Date().getUTC${part}();`
+    project(t, source)('check', 0, '--v2')
+    const { reports } = project(t, source.replace('number', 'string'))('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+})
+
+test('v2 checks every Date.UTC component', t => {
+  for (let count = 1; count <= 7; count++) {
+    const args = Array(count).fill('1')
+    const source = values => `const n: number = Date.UTC(${values.join(', ')});`
+    project(t, source(args))('check', 0, '--v2')
+    for (let i = 0; i < count; i++) {
+      const { reports } = project(t, source(args.with(i, '"bad"')))('check', 1, '--v2', '--json')
+      assert.deepEqual(reports.map(r => r.code), [count === 1 ? 2345 : 2769])
+    }
+  }
+})
+
+test('Date.UTC uses the active date overloads', t => {
+  const src = 'const n: number = Date.UTC(2025, undefined);'
+  project(t, src)('check', 0, '--v2')
+  const config = { compilerOptions: { strict: true, lib: ['ES5'], types: [] } }
+  const { reports } = project(t, src, {}, config)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2345])
+})
