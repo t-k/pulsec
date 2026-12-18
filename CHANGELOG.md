@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+### Added
+
+- **100% Proved-C Accounting & Zero-Admit Formal Verification Gate (`scripts/check-proved-c.py`, `verification/unproved-c.tsv`)**: Expanded C-with-PAL formal verification to **588 PAL-proved C functions** (0 admits) alongside **641 F\*/Pulse/KaRaMeL-extracted functions**, **24 CBMC/TMC bounded model-checking proofs**, and **33 TLA+ models** (0 legacy unproved functions across all 2,326 handwritten C functions), enforced by CI in `.github/workflows/formal.yml`.
+- **19 Real-World TypeScript Projects in Pure C11 Check v2 & Lint (`@pulsec/check@0.3.0`, `@pulsec/lint@0.3.0`)**: Added `mitt`, `ufo`, `superjson`, and `zustand` to the pinned real-world CI benchmark suite (19 projects total), achieving `Unsupported: 0` and 100% diagnostic parity on all 19 projects (`6.40x–85.10x` faster than `tsc 6.0.3`, `1.24x–20.61x` faster than `Biome 2.6.11` 19/19 wins, `1.64x–43.61x` faster than `oxlint 1.98.0 --type-aware` 19/19 wins, and `43.76x–399.40x` faster than `ESLint 10.17.0 + typescript-eslint 8.76.0` on `ubuntu-24.04`).
+- **Expanded TypeScript Typing & Lint Coverage in `pulsec-check-c`**: Added support for `Date.UTC` overloads and UTC getters, `TypedArrayConstructor` unions and `InstanceType`, `declare module` interface augmentations propagating into exported `keyof` aliases, curried generic arrows, overloaded callable `as`-assertions (`TS2352`), `PromiseLike` type-predicate narrowing, `window.localStorage` (`Storage`), `JSON.parse` revivers, `Get<T, K, F>` / `Mutate<S, []>` conditional evaluation, and object spread / `keyof` lint patterns.
+
+### Changed
+
+- Hardened external benchmark fixture cloning (`packages/check/bench/bench-ci.mjs`) to disable git hooks/fsmonitor and strip agent harness directories (`.git/hooks`, `.claude`, `.codex`, `.cursor`, `.husky`, `AGENTS.md`, `CLAUDE.md`) automatically.
+- Upgrade the companion packages together with `pulsec` 0.8.0 (`@pulsec/check` 0.3.0, `@pulsec/lint` 0.3.0, and the rest of the `@pulsec/*` workspace).
+
+### Fixed
+
+- Resolved 20+ soundness and edge-case findings in `pulsec-check-c` identified by cross-model reviews (including index signature assignability, overloaded rest-parameter and `Parameters<T>` selection, conditional `infer` result checking, `let`-before-`const` TDZ handling, tuple switch fallthrough, readonly array `Array.isArray` narrowing, `c->expected` leakage across constructors/functions/async property arrows, and distributed conditional union bounds).
+- Fixed stale documentation in `README.md` that still referenced the removed Go/CGO runner.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

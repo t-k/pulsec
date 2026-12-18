@@ -8,7 +8,7 @@
 
 Fast native TypeScript, TSX, and JavaScript compiler for Node.js, with a handwritten C11/SIMD fast path checked by V8 and a fallback parser written in F\*/Pulse (proved memory-safe and terminating, extracted to C11 via KaRaMeL).
 
-The [`@pulsec/check`](packages/check/README.md) type checker and [`@pulsec/lint`](packages/lint/README.md) type-aware linter share TypeScript programs, validated project snapshots, and an optional native Go/CGO runner with an F\*/Pulse verified type-checking kernel.
+The [`@pulsec/check`](packages/check/README.md) type checker and [`@pulsec/lint`](packages/lint/README.md) type-aware linter share TypeScript programs, validated project snapshots, and a standalone pure C11 native runner (`pulsec-check-c`, zero Go dependencies) linked with an F\*/Pulse verified type-checking kernel.
 
 ## Install
 
@@ -204,10 +204,10 @@ Pass `--suite <id>` more than once to investigate individual workloads. Omit it 
 
 ### Native Type Check & Type-Aware Lint (`@pulsec/check`, `@pulsec/lint`)
 
-Across 15 pinned real-world TypeScript projects (`defu`, `ms`, `cookie`, `neverthrow`, `jose`, `immer`, `ts-pattern`, `preact` `.tsx`, `radashi`, `es-toolkit`, `valibot`, `zod`, `hono`, `trpc`, `kysely` — 1,909 files total), the pure C11 `pulsec-check-c` runner (zero Go, zero Node.js startup) achieves `Unsupported: 0` with 100% byte-for-byte diagnostic parity against `tsgo` and `750/750` type-aware mutation parity:
+Across 19 pinned real-world TypeScript projects (`mitt`, `ufo`, `ts-pattern`, `jose`, `es-toolkit`, `zod`, `neverthrow`, `kysely`, `immer`, `radashi`, `defu`, `ms`, `cookie`, `preact` `.tsx`, `valibot`, `hono`, `trpc`, `superjson`, `zustand`), the pure C11 `pulsec-check-c` runner (zero Go, zero Node.js startup) achieves `Unsupported: 0` with 100% diagnostic parity (fresh process, warm FS, no result cache, 5-round median on GitHub Actions `ubuntu-24.04` x64):
 
-- **Type check vs standalone `tsgo` (`@typescript/native-preview`)**: `1.18x–12.47x` faster across all 15 projects (fresh process, warm FS, no result cache, 7-round median).
-- **Type-aware lint (`no-debugger` + `no-floating-promises`)**: `1,828/0` on the real-world lint corpus, beating `Biome` 8/8 (`1.1x–11.8x`), `oxlint --type-aware`, and `ESLint v10 + typescript-eslint`.
+- **Type check vs `tsc 6.0.3`**: **19/19 wins**, `6.40x–85.10x` faster (`6.37x–65.15x` on `macos-15` ARM64).
+- **Type-aware lint (`no-debugger` + `no-floating-promises`)**: **19/19 wins** vs `Biome 2.6.11` (`1.24x–20.61x`), **19/19 wins** vs `oxlint 1.98.0 --type-aware` (`oxlint-tsgolint@7.1.2000`, `1.64x–43.61x`), and **4/4 wins** vs `ESLint 10.17.0 + typescript-eslint 8.76.0` (`43.76x–399.40x`).
 
 These comparisons also run continuously in [`.github/workflows/bench.yml`](.github/workflows/bench.yml) via `packages/check/bench/bench-ci.mjs`. See [`packages/check/README.md`](packages/check/README.md) for full tables and reproduction commands.
 

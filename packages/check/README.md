@@ -102,27 +102,33 @@ A separate literal-data grammar accepts comments, omitted final semicolons, nest
 
 `pulsec-check-c check` requires `"strict": true` in `tsconfig.json` (projects without `strict: true` or using unsupported compiler options decline safely with exit code 2; use the JavaScript `pulsec-check` CLI for non-strict projects, while `pulsec-check-c lint` runs on its own lint path).
 
-Across 15 pinned real-world TypeScript projects (1,909 files total), pure C11 Check v2 achieves `Unsupported: 0`, 100% byte-for-byte diagnostic parity against `tsgo`, `750/750` type-aware mutation parity, and beats standalone `tsgo` (`@typescript/native-preview`) on all 15 projects (fresh process, warm FS, no result cache, 7-round median):
+Across 19 pinned real-world TypeScript projects, pure C11 Check v2 achieves `Unsupported: 0` with 100% diagnostic parity and beats `tsc 6.0.3` on all 19 projects (fresh process, warm FS, no result cache, 5-round median on GitHub Actions `ubuntu-24.04` x64):
 
-| Project | Files | Pure C11 Check v2 | Standalone `tsgo` | Speedup |
-| --- | ---: | ---: | ---: | ---: |
-| `defu` | 3 | 6.99 ms | 80.66 ms | 11.54x |
-| `ms` | 1 | 7.86 ms | 98.03 ms | 12.47x |
-| `cookie` | 1 | 7.18 ms | 81.56 ms | 11.36x |
-| `neverthrow` | 5 | 11.06 ms | 94.70 ms | 8.57x |
-| `jose` | 47 | 26.35 ms | 271.23 ms | 10.29x |
-| `immer` | 18 | 14.96 ms | 93.15 ms | 6.23x |
-| `ts-pattern` | 20 | 14.38 ms | 160.30 ms | 11.14x |
-| `preact` (`.tsx`) | 10 | 58.62 ms | 174.61 ms | 2.98x |
-| `radashi` | 167 | 21.27 ms | 108.60 ms | 5.11x |
-| `es-toolkit` | 410 | 33.97 ms | 133.19 ms | 3.92x |
-| `valibot` | 577 | 126.68 ms | 330.07 ms | 2.61x |
-| `zod` | 125 | 271.67 ms | 584.16 ms | 2.15x |
-| `hono` | 157 | 76.52 ms | 109.35 ms | 1.43x |
-| `trpc` (`@trpc/server`) | 63 | 25.22 ms | 112.78 ms | 4.47x |
-| `kysely` | 305 | 253.12 ms | 299.63 ms | 1.18x |
+| Project | Pure C11 Check v2 (ms) | `tsc 6.0.3` (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `mitt` | **4.5** | 354.6 | **79.42x** |
+| `ufo` | **8.0** | 469.4 | **58.50x** |
+| `ts-pattern` | **15.8** | 1058.5 | **67.15x** |
+| `jose` | **24.1** | 1333.1 | **55.37x** |
+| `es-toolkit` | **34.1** | 1153.4 | **33.78x** |
+| `zod` | **333.6** | 3655.3 | **10.96x** |
+| `neverthrow` | **9.2** | 544.8 | **59.29x** |
+| `kysely` | **370.8** | 2372.6 | **6.40x** |
+| `immer` | **12.8** | 675.5 | **52.72x** |
+| `radashi` | **22.0** | 901.8 | **40.99x** |
+| `defu` | **4.7** | 399.4 | **85.10x** |
+| `ms` | **6.5** | 483.7 | **73.89x** |
+| `cookie` | **4.9** | 230.2 | **46.70x** |
+| `preact` (`.tsx`) | **54.2** | 775.6 | **14.31x** |
+| `valibot` | **137.6** | 2683.0 | **19.50x** |
+| `hono` | **98.3** | 809.6 | **8.23x** |
+| `trpc` (`@trpc/server`) | **29.2** | 1045.1 | **35.81x** |
+| `superjson` | **9.7** | 636.9 | **65.53x** |
+| `zustand` | **7.9** | 471.9 | **59.82x** |
 
-To reproduce the `tsgo`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --binary packages/check/build/pulsec-check-c --lint-binary packages/check/build/pulsec-check-c --tsgo <tsgo-bin> --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
+On type-aware lint (`no-debugger` + `no-floating-promises`), `pulsec-check-c lint` sweeps `Biome 2.6.11` 19/19 (`1.24x–20.61x`), `oxlint 1.98.0 --type-aware` (`oxlint-tsgolint@7.1.2000`) 19/19 (`1.64x–43.61x`), and `ESLint 10.17.0 + typescript-eslint 8.76.0` 4/4 (`43.76x–399.40x`) on `ubuntu-24.04`.
+
+To reproduce the `tsc`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --binary packages/check/build/pulsec-check-c --lint-binary packages/check/build/pulsec-check-c --tsc <tsc-bin> --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
 
 Set `PULSEC_NATIVE_STATS=1` to print JSON counters (`Reused`, `Independent`, `Unsupported`, `Diagnostics`) on stderr. Use a trusted `--cache-dir` outside the source tree. The native CLI returns 0 for success, 1 for errors or lint findings, and 2 for unsupported configs/files or invalid arguments. JSON locations use one-based lines and UTF-16 columns.
 
