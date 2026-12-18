@@ -773,7 +773,7 @@ function stripUncached(source, file) {
         message: "'#!' can only be used at the start of a file", start: 1, end: 3,
       }]);
     }
-    const code = (_stripFn ??= require('node:module').stripTypeScriptTypes)(source);
+    const code = (_stripFn ??= require('./strip-ts-types.cjs').stripTypeScriptTypes)(source);
     if (source.includes('`') && source.includes('!') && markedOptionalTag(source, code)) {
       return fail('node-strip', [{
         file, code: 'AMBIGUOUS_TYPE_ERASURE', severity: 'error',
@@ -804,7 +804,8 @@ function stripUncached(source, file) {
         const decided = transformCompatibility(source, {
           file, target: 'esnext', outputModule: 'preserve', jsx: 'preserve', sourceMap: false, verifyExports: false,
         });
-        if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') {
+        const decidedCode = decided.diagnostics[0]?.code;
+        if (decidedCode !== 'TYPESCRIPT_REQUIRED' && decidedCode !== 'TYPESCRIPT_UNSUPPORTED_VERSION') {
           if (decided.code === null) return fail('node-strip', decided.diagnostics);
         } else if (verdict === 'definite') {
           return fail('node-strip', [{
@@ -1203,7 +1204,7 @@ function eraseModule(addon, source, file, format, parameterProperty) {
       /^(?:\s*x\s*)?TypeScript parameter property is not supported/.test(diagnostic.message) && transformAllowed())) {
     if (hasSplitDeclare(work)) return null;
     try {
-      const code = require('node:module').stripTypeScriptTypes(work, { mode: 'transform' });
+      const code = (_stripFn ??= require('./strip-ts-types.cjs').stripTypeScriptTypes)(work, { mode: 'transform' });
       result = { backend: 'node-transform', code, sourceMap: null, diagnostics: [] };
     } catch (error) {
       if (error.code === 'ERR_INVALID_ARG_VALUE') _nodeTransformSupported = false;
@@ -1576,6 +1577,7 @@ function compile(input, options = {}, declinedNative = false) {
   const format = outputFormat(file, module);
   const typed = /\.(?:m?ts|tsx)$/i.test(file);
   const jsxFile = /\.[jt]sx$/i.test(file);
+  const preserveJsx = jsxFile && jsx === 'preserve';
   // Honor explicit `useDefineForClassFields` when it differs from ES2022+ native class-field semantics.
   if (useDefineForClassFields !== undefined && mode === 'transform') {
     const preEs2022 = target === 'es5' || target === 'es6' || target === 'es2015' || target === 'es2016' ||
@@ -1604,7 +1606,8 @@ function compile(input, options = {}, declinedNative = false) {
       const decided = transformCompatibility(text, {
         file, target, outputModule: format, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata,
       });
-      if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED' || verdict === 'definite') return decided;
+      const decidedCode = decided.diagnostics[0]?.code;
+      if ((decidedCode !== 'TYPESCRIPT_REQUIRED' && decidedCode !== 'TYPESCRIPT_UNSUPPORTED_VERSION') || verdict === 'definite') return decided;
     }
   }
   // CommonJS output of a module: the module is compiled as such, and its imports and exports are then
@@ -1742,10 +1745,22 @@ function compile(input, options = {}, declinedNative = false) {
   if (targetYears.has(target) && mode === 'transform' && !experimentalDecorators) {
     const year = targetYears.get(target);
     const stable = snapshot(input);
-    const allowStage3 = year >= 2022 && year < 2024 && !sourceMap && jsx !== 'preserve';
+    const allowStage3 = year >= 2022 && year < 2024 && !sourceMap && !preserveJsx;
     if (writtenAsNewest(stable, jsxFile, year, allowStage3)) {
       const raw = year < 2024 ? (Buffer.isBuffer(stable) ? stable.latin1Slice() : String(stable)) : '';
-      const needsStage3 = year >= 2022 && year < 2024 && raw.includes('@');
+      let needsStage3 = false;
+      if (allowStage3 && raw.includes('@')) {
+        const bytes = Buffer.isBuffer(stable) ? stable : Buffer.from(stable);
+        const addon = bytes.length <= 1048576 ? loadModuleAddon() : null;
+        const records = addon?.legacyDecoratorRecords?.(bytes, false, jsxFile);
+        if (!records) {
+          needsStage3 = true;
+        } else {
+          for (let index = 0; index < records.length; index += 5) {
+            if (records[index] === 50) { needsStage3 = true; break; }
+          }
+        }
+      }
       const needsOlder = year < 2021 && (/(?<![\w$])(?:\d[\w.]*_|\.\d[\d_]*_)/.test(raw) || (year < 2019 && /\bcatch\b(?!\s*\()/.test(raw)));
       const needsDown = year < 2022 && (
         /\bclass\b/.test(raw) ||
@@ -1754,7 +1769,7 @@ function compile(input, options = {}, declinedNative = false) {
         (year < 2016 && /(?<!^[ \t]*\/\**)\*\*/m.test(raw))
       );
       if (!needsStage3 && !needsOlder && !needsDown) return compile(stable, { ...options, target: 'esnext' });
-      if (jsx !== 'preserve' && (!needsDown || !sourceMap) && (!needsStage3 || !sourceMap)) {
+      if (!preserveJsx && (!needsDown || !sourceMap) && (!needsStage3 || !sourceMap)) {
         const result = compile(stable, { ...options, target: 'esnext' });
         if ((result.backend === 'pulse' || result.backend === 'javascript') && result.code !== null && result.diagnostics.length === 0 &&
             (!sourceMap || result.sourceMap)) {
@@ -1819,7 +1834,7 @@ function compile(input, options = {}, declinedNative = false) {
       }
       // With a map: the rewritten text is compiled with a map of its own, which is led on to the source. Text
       // that the rewriting wrote is marked as generated.
-      if (sourceMap && mode === 'transform' && format !== 'cjs' && target === 'esnext' && jsx !== 'preserve') {
+      if (sourceMap && mode === 'transform' && format !== 'cjs' && target === 'esnext' && !preserveJsx) {
         const bytes = Buffer.from(text);
         const addon = bytes.length <= 1048576 ? loadModuleAddon() : null;
         const spans = [];
@@ -1875,7 +1890,7 @@ function compile(input, options = {}, declinedNative = false) {
           }
         }
       }
-    } else if (jsx !== 'preserve') {
+    } else {
       let declinedMapped = declinedNative;
       if (!declinedMapped) {
         // The entry calls the same function, so both callers publish the same result.

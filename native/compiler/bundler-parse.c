@@ -267,6 +267,7 @@ static int bnd_ts_full_strip(bnd_mod_t *m, bool want_sm, bool accept_script, boo
   if (m->raw_len > 1048576U) return 0;
   void *ws = tmt_workspace_alloc();
   if (!ws) return -1;
+  (void)tmt_workspace_out_buf(ws, (size_t)m->raw_len + 64U);
   bool checked = false, complete = false, script = false, owned_out = false;
   tmt_parameter_route prop = TMT_PARAMETER_NONE;
   tmt_run_log runs = { NULL, 0, 0, false };
@@ -303,7 +304,7 @@ static int bnd_ts_full_strip(bnd_mod_t *m, bool want_sm, bool accept_script, boo
   return res;
 }
 
-static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
+static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_t *opts) {
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
     m->has_esm = true;
@@ -323,7 +324,19 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   }
 
   bool is_tsx = ends_with_ci(m->path, ".tsx") || ends_with_ci(m->path, ".jsx");
+  bool is_typed_tsx = ends_with_ci(m->path, ".tsx");
   bool is_ts = is_tsx || ends_with_ci(m->path, ".ts") || ends_with_ci(m->path, ".mts") || ends_with_ci(m->path, ".cts");
+
+  if (is_tsx && opts && opts->jsx_error && opts->jsx_error[0]) {
+    size_t need = strlen(m->path) + strlen(opts->jsx_error) + 4U;
+    char *msg = (char *)malloc(need);
+    if (msg) {
+      snprintf(msg, need, "%s: %s", m->path, opts->jsx_error);
+      m->parse_error = msg;
+    }
+    m->parse_failed = true;
+    return false;
+  }
 
   if (!is_ts || m->raw_len == 0) {
     /* Pure JS: take an immutable owned copy of raw_src */
@@ -336,6 +349,11 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     return true;
   }
 
+  const bool is_classic_jsx = is_tsx && opts && opts->jsx_mode == TMT_BND_JSX_CLASSIC;
+  const char *jsx_src = (is_tsx && opts && opts->jsx_import_source && opts->jsx_import_source[0])
+    ? opts->jsx_import_source : NULL;
+  const bool custom_jsx_src = (jsx_src != NULL && strcmp(jsx_src, "react") != 0);
+
   /* Run fast-strip into local worker scratch and copy out to immutable `m->js` (Astra Must Fix #1). */
   size_t scratch_cap = (size_t)m->raw_len + 64U;
   char *out_buf = (char *)malloc(scratch_cap);
@@ -347,9 +365,12 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   size_t out_len = 0;
   bool edited = false;
 
-  char *emitted = is_tsx
-    ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
-    : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
+  char *emitted = NULL;
+  if (!is_classic_jsx) {
+    emitted = is_tsx
+      ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
+      : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
+  }
 
   /* Without `import` or `export`, a TypeScript file is a script (as TypeScript emits it and Node runs it), but the fast
    * path ends it with `export {};` to make it a module. Ask the full compiler, and keep a script a script. An `.mts`
@@ -371,33 +392,66 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     }
   }
   if (emitted && !lower_buf.failed) {
-    /* Zero-copy ownership transfer when emitted points to out_buf or lower_buf.data! */
-    if (emitted == out_buf && out_len < scratch_cap) {
-      out_buf[out_len] = '\0';
-      m->js = (uint8_t *)out_buf;
-      out_buf = NULL;
-    } else if (emitted == lower_buf.data && lower_buf.data && out_len < lower_buf.cap) {
-      lower_buf.data[out_len] = '\0';
-      m->js = (uint8_t *)lower_buf.data;
-      lower_buf.data = NULL;
-    } else {
-      uint8_t *owned = (uint8_t *)malloc(out_len + 1U);
-      if (!owned) {
-        free(out_buf);
-        free(lower_buf.data);
-        free(lower_buf.runs);
-        return false;
+    int64_t jsx_run_shift = 0;
+    bool rewrote_jsx_src = false;
+    if (is_tsx && custom_jsx_src && out_len >= 37U && memcmp(emitted, "import {", 8U) == 0) {
+      size_t scan_lim = out_len < 128U ? out_len : 128U;
+      const char *nl = (const char *)memchr(emitted, '\n', scan_lim);
+      static const char react_tail[] = " } from \"react/jsx-runtime\";";
+      const size_t rt_len = sizeof(react_tail) - 1U;
+      if (nl && (size_t)(nl - emitted) >= rt_len &&
+          memcmp(nl - rt_len, react_tail, rt_len) == 0) {
+        size_t pkg_pos = (size_t)(nl - emitted) - 19U; /* "react" before "/jsx-runtime\";" */
+        size_t jsx_src_len = strlen(jsx_src);
+        size_t new_len = out_len - 5U + jsx_src_len;
+        uint8_t *owned = (uint8_t *)malloc(new_len + 1U);
+        if (!owned) {
+          free(out_buf);
+          free(lower_buf.data);
+          free(lower_buf.runs);
+          return false;
+        }
+        memcpy(owned, emitted, pkg_pos);
+        memcpy(owned + pkg_pos, jsx_src, jsx_src_len);
+        memcpy(owned + pkg_pos + jsx_src_len, emitted + pkg_pos + 5U, out_len - (pkg_pos + 5U));
+        owned[new_len] = '\0';
+        m->js = owned;
+        m->js_len = (uint32_t)new_len;
+        jsx_run_shift = (int64_t)jsx_src_len - 5;
+        rewrote_jsx_src = true;
       }
-      if (out_len > 0) memcpy(owned, emitted, out_len);
-      owned[out_len] = '\0';
-      m->js = owned;
     }
-    m->js_len = (uint32_t)out_len;
+    if (!rewrote_jsx_src) {
+      /* Zero-copy ownership transfer when emitted points to out_buf or lower_buf.data! */
+      if (emitted == out_buf && out_len < scratch_cap) {
+        out_buf[out_len] = '\0';
+        m->js = (uint8_t *)out_buf;
+        out_buf = NULL;
+      } else if (emitted == lower_buf.data && lower_buf.data && out_len < lower_buf.cap) {
+        lower_buf.data[out_len] = '\0';
+        m->js = (uint8_t *)lower_buf.data;
+        lower_buf.data = NULL;
+      } else {
+        uint8_t *owned = (uint8_t *)malloc(out_len + 1U);
+        if (!owned) {
+          free(out_buf);
+          free(lower_buf.data);
+          free(lower_buf.runs);
+          return false;
+        }
+        if (out_len > 0) memcpy(owned, emitted, out_len);
+        owned[out_len] = '\0';
+        m->js = owned;
+      }
+      m->js_len = (uint32_t)out_len;
+    }
     if (want_sm && lower_buf.run_count > 0 && lower_buf.runs) {
       bnd_ts_run_t *runs = (bnd_ts_run_t *)malloc((size_t)lower_buf.run_count * sizeof(bnd_ts_run_t));
       if (runs) {
         for (uint32_t ri = 0; ri < lower_buf.run_count; ri++) {
-          runs[ri] = (bnd_ts_run_t){ lower_buf.runs[ri].out, lower_buf.runs[ri].src, lower_buf.runs[ri].length };
+          int64_t adj_out = (int64_t)lower_buf.runs[ri].out + jsx_run_shift;
+          uint32_t out_off = adj_out > 0 ? (uint32_t)adj_out : 0U;
+          runs[ri] = (bnd_ts_run_t){ out_off, lower_buf.runs[ri].src, lower_buf.runs[ri].length };
         }
         m->ts_runs = runs;
         m->ts_run_count = lower_buf.run_count;
@@ -409,14 +463,263 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     return true;
   }
 
+  uint32_t err_pos = lower_buf.error_pos <= m->raw_len ? lower_buf.error_pos : m->raw_len;
   free(out_buf);
   free(lower_buf.data);
   free(lower_buf.runs);
 
   if (is_tsx) {
+    /* A file containing only whitespace and comments is valid empty TSX/JSX. */
+    {
+      uint32_t ci = 0U;
+      bool trivia_only = true;
+      while (ci < m->raw_len) {
+        uint8_t ch = m->raw_src[ci];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { ci++; continue; }
+        if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '/') {
+          ci += 2U;
+          while (ci < m->raw_len && m->raw_src[ci] != '\n' && m->raw_src[ci] != '\r') ci++;
+          continue;
+        }
+        if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '*') {
+          ci += 2U;
+          bool closed = false;
+          while (ci + 1U < m->raw_len) {
+            if (m->raw_src[ci] == '*' && m->raw_src[ci + 1U] == '/') { ci += 2U; closed = true; break; }
+            ci++;
+          }
+          if (!closed) { trivia_only = false; break; }
+          continue;
+        }
+        trivia_only = false;
+        break;
+      }
+      if (trivia_only) {
+        uint8_t *copy = (uint8_t *)malloc((size_t)m->raw_len + 1U);
+        if (!copy) return false;
+        memcpy(copy, m->raw_src, m->raw_len);
+        copy[m->raw_len] = '\0';
+        m->js = copy;
+        m->js_len = m->raw_len;
+        return true;
+      }
+    }
+    /* Fallback to the full native JSX/TSX lowerer (handles HTML entities, multiline attrs,
+     * classic mode, empty/type-only TSX, non-module scripts, directives, etc.). */
+    if (m->raw_len <= 1048576U) {
+      void *ws = tmt_workspace_alloc();
+      if (!ws) return false;
+      uint8_t *lower_in = m->raw_src;
+      uint32_t lower_in_len = m->raw_len;
+      uint8_t *prefixed = NULL;
+      uint32_t prefix_len = 0U;
+      uint32_t prefix_at = 0U;
+      if (custom_jsx_src && !is_classic_jsx) {
+        uint32_t pf = 0U, pl = 0U;
+        bool has_pragma = (memchr(m->raw_src, '@', m->raw_len) != NULL &&
+          tmt_jsx_pragma(m->raw_src, m->raw_len, &pf, &pl) != TMT_JSX_PRAGMA_ABSENT);
+        size_t slen = strlen(jsx_src);
+        if (!has_pragma && slen <= 128U) {
+          char pragma_buf[192];
+          int plen = snprintf(pragma_buf, sizeof(pragma_buf), "/** @jsxImportSource %s */\n", jsx_src);
+          if (plen > 0 && (size_t)plen < sizeof(pragma_buf) && m->raw_len + (uint32_t)plen <= 1048576U) {
+            if (m->raw_len >= 2U && m->raw_src[0] == '#' && m->raw_src[1] == '!') {
+              const uint8_t *nl = (const uint8_t *)memchr(m->raw_src, '\n', m->raw_len);
+              prefix_at = nl ? (uint32_t)(nl - m->raw_src) + 1U : m->raw_len;
+            }
+            prefixed = (uint8_t *)malloc((size_t)m->raw_len + (size_t)plen + 1U);
+            if (!prefixed) {
+              tmt_workspace_free(ws);
+              return false;
+            }
+            if (prefix_at > 0U) memcpy(prefixed, m->raw_src, prefix_at);
+            memcpy(prefixed + prefix_at, pragma_buf, (size_t)plen);
+            if (prefix_at < m->raw_len) memcpy(prefixed + prefix_at + plen, m->raw_src + prefix_at, m->raw_len - prefix_at);
+            lower_in = prefixed;
+            lower_in_len = m->raw_len + (uint32_t)plen;
+            prefixed[lower_in_len] = '\0';
+            prefix_len = (uint32_t)plen;
+          }
+        }
+      }
+      tmt_run_log runs = { NULL, 0, 0, false };
+      size_t fb_len = 0;
+      bool complete = false;
+      char *fb = tmt_lower_runtime_ws(ws, lower_in, lower_in_len, true, is_typed_tsx,
+        is_classic_jsx ? 1U : 0U, true, &fb_len, &complete, want_sm ? &runs : NULL);
+      if (fb && (complete || !is_typed_tsx)) {
+        uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
+        if (owned) {
+          if (fb_len > 0) memcpy(owned, fb, fb_len);
+          owned[fb_len] = '\0';
+          m->js = owned;
+          m->js_len = (uint32_t)fb_len;
+          if (complete && want_sm && !runs.failed && runs.count > 0 && runs.items) {
+            bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
+            if (cr) {
+              uint32_t cr_count = 0U;
+              for (size_t ri = 0; ri < runs.count; ri++) {
+                uint32_t rsrc = runs.items[ri].src;
+                if (prefix_len > 0U) {
+                  if (rsrc >= prefix_at && rsrc < prefix_at + prefix_len) continue;
+                  if (rsrc >= prefix_at + prefix_len) rsrc -= prefix_len;
+                }
+                cr[cr_count++] = (bnd_ts_run_t){ runs.items[ri].out, rsrc, runs.items[ri].length };
+              }
+              m->ts_runs = cr;
+              m->ts_run_count = cr_count;
+            }
+          }
+          free(runs.items);
+          free(fb);
+          free(prefixed);
+          tmt_workspace_free(ws);
+          return true;
+        }
+        free(runs.items);
+        free(fb);
+        free(prefixed);
+        tmt_workspace_free(ws);
+        return false;
+      }
+      if (fb && !complete && is_typed_tsx) {
+        /* JSX was lowered (or absent, e.g. type-only / non-module TSX); strip remaining TS types. */
+        free(runs.items);
+        runs = (tmt_run_log){ NULL, 0, 0, false };
+        bool ts_ok = false;
+        if (fb_len == 0U) {
+          uint8_t *empty_js = (uint8_t *)malloc(1U);
+          if (empty_js) {
+            empty_js[0] = '\0';
+            m->js = empty_js;
+            m->js_len = 0U;
+            ts_ok = true;
+          }
+        } else if (fb_len <= 1048576U) {
+          /* First try fast-strip in module mode (handles type-only modules like `import type {A} from "x";`). */
+          char *ts_scratch = (char *)malloc(fb_len + 64U);
+          if (ts_scratch) {
+            fs_lower_buf_t ts_lb;
+            memset(&ts_lb, 0, sizeof(ts_lb));
+            size_t ts_out_len = 0;
+            bool ts_edited = false;
+            char *ts_emitted = tmt_fast_strip_module_ex((const uint8_t *)fb, (uint32_t)fb_len, 0, true,
+              ts_scratch, &ts_out_len, &ts_edited, &ts_lb);
+            if (ts_emitted && !ts_lb.failed) {
+              uint8_t *owned = (uint8_t *)malloc(ts_out_len + 1U);
+              if (owned) {
+                if (ts_out_len > 0) memcpy(owned, ts_emitted, ts_out_len);
+                owned[ts_out_len] = '\0';
+                m->js = owned;
+                m->js_len = (uint32_t)ts_out_len;
+                ts_ok = true;
+              }
+            }
+            free(ts_scratch);
+            free(ts_lb.data);
+            free(ts_lb.runs);
+          }
+          if (!ts_ok) {
+            (void)tmt_workspace_out_buf(ws, fb_len + 64U);
+            for (int attempt = 0; attempt < 2 && !ts_ok; attempt++) {
+              bool accept_script = (attempt == 0 && !m->has_esm);
+              bool script_only = accept_script;
+              if (attempt == 0 && m->has_esm) continue;
+              bool checked = false, ts_complete = false, script = false, owned_out = false;
+              tmt_parameter_route prop = TMT_PARAMETER_NONE;
+              size_t ts_len = 0;
+              char *ts_fb = tmt_emit_annotated_module_ws(ws, (uint8_t *)fb, (uint32_t)fb_len,
+                TMT_ENUMS_UNKNOWN, !script_only, accept_script, &ts_len, &checked, &ts_complete,
+                &script, &prop, NULL, &owned_out, UINT32_MAX);
+              if (ts_fb && ts_complete && (!script || accept_script) && (script || !script_only)) {
+                uint8_t *owned = (uint8_t *)malloc(ts_len + 1U);
+                if (owned) {
+                  if (ts_len > 0) memcpy(owned, ts_fb, ts_len);
+                  owned[ts_len] = '\0';
+                  m->js = owned;
+                  m->js_len = (uint32_t)ts_len;
+                  ts_ok = true;
+                }
+              }
+              if (owned_out) free(ts_fb);
+            }
+          }
+          if (!ts_ok) {
+            char *blanked = (char *)malloc(fb_len + 1U);
+            if (blanked) {
+              if (tmt_blank_type_only_chunk_ws(ws, (uint8_t *)fb, (uint32_t)fb_len, blanked, false)) {
+                blanked[fb_len] = '\0';
+                m->js = (uint8_t *)blanked;
+                m->js_len = (uint32_t)fb_len;
+                ts_ok = true;
+              } else {
+                free(blanked);
+              }
+            }
+          }
+        }
+        free(fb);
+        free(prefixed);
+        tmt_workspace_free(ws);
+        if (ts_ok) return true;
+      } else {
+        free(runs.items);
+        free(fb);
+        free(prefixed);
+        tmt_workspace_free(ws);
+      }
+    }
+    uint32_t line = 1U, col = 1U;
+    for (uint32_t i = 0; i < err_pos; i++) {
+      if (m->raw_src[i] == '\n') { line++; col = 1U; }
+      else col++;
+    }
+    size_t need = strlen(m->path) + 80U;
+    char *msg = (char *)malloc(need);
+    if (msg) {
+      snprintf(msg, need, "%s:%u:%u: Unsupported TSX/JSX syntax", m->path, line, col);
+      m->parse_error = msg;
+    } else {
+      m->parse_error = bnd_strdup("Unsupported TSX/JSX syntax");
+    }
     m->parse_failed = true;
-    m->parse_error = bnd_strdup("Unsupported TSX/JSX syntax in fast-strip path");
     return false;
+  }
+
+  /* A file containing only whitespace and comments is valid empty TypeScript. */
+  {
+    uint32_t ci = 0U;
+    bool trivia_only = true;
+    while (ci < m->raw_len) {
+      uint8_t ch = m->raw_src[ci];
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { ci++; continue; }
+      if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '/') {
+        ci += 2U;
+        while (ci < m->raw_len && m->raw_src[ci] != '\n' && m->raw_src[ci] != '\r') ci++;
+        continue;
+      }
+      if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '*') {
+        ci += 2U;
+        bool closed = false;
+        while (ci + 1U < m->raw_len) {
+          if (m->raw_src[ci] == '*' && m->raw_src[ci + 1U] == '/') { ci += 2U; closed = true; break; }
+          ci++;
+        }
+        if (!closed) { trivia_only = false; break; }
+        continue;
+      }
+      trivia_only = false;
+      break;
+    }
+    if (trivia_only) {
+      uint8_t *copy = (uint8_t *)malloc((size_t)m->raw_len + 1U);
+      if (!copy) return false;
+      memcpy(copy, m->raw_src, m->raw_len);
+      copy[m->raw_len] = '\0';
+      m->js = copy;
+      m->js_len = m->raw_len;
+      return true;
+    }
   }
 
   /* Fallback to the full native TypeScript compiler. A script stays a script (see `may_be_script`). */
@@ -425,8 +728,20 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   if (fr == 0) fr = bnd_ts_full_strip(m, want_sm, false, false);
   if (fr != 0) return fr > 0;
 
+  uint32_t line = 1U, col = 1U;
+  for (uint32_t i = 0; i < err_pos; i++) {
+    if (m->raw_src[i] == '\n') { line++; col = 1U; }
+    else col++;
+  }
+  size_t need = strlen(m->path) + 96U;
+  char *msg = (char *)malloc(need);
+  if (msg) {
+    snprintf(msg, need, "%s:%u:%u: Unsupported TypeScript syntax in bundler native compiler", m->path, line, col);
+    m->parse_error = msg;
+  } else {
+    m->parse_error = bnd_strdup("Unsupported TypeScript syntax in bundler native compiler");
+  }
   m->parse_failed = true;
-  m->parse_error = bnd_strdup("Unsupported TypeScript syntax in bundler native compiler");
   return false;
 }
 
@@ -3438,8 +3753,8 @@ static void bnd_prescan_block_decls(
   }
 }
 
-bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
-  if (!strip_to_owned_js(m, want_sm)) {
+bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_t *opts) {
+  if (!strip_to_owned_js(m, want_sm, opts)) {
     m->parse_failed = true;
     /* Every failure but an allocation failure sets its own message. */
     if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory stripping module source");

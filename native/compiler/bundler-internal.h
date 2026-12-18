@@ -440,7 +440,7 @@ typedef struct {
 } bnd_mod_t;
 
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */
-bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm);
+bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_t *opts);
 bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len);
 
 /* The export names that Node's CommonJS lexer (cjs-module-lexer) finds in a CommonJS module, read the same way:

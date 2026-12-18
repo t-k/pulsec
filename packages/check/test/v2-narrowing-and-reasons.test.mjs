@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const checkBin = path.join(rootDir, 'packages/check/build/pulsec-check-c');
+
+function makeTempProject(t, tsconfig, files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-check-v2-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify(tsconfig, null, 2));
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  }
+  return dir;
+}
+
+const baseConfig = {
+  compilerOptions: {
+    strict: true,
+    target: 'ES2022',
+    module: 'ESNext',
+    moduleResolution: 'bundler',
+    noEmit: true,
+    lib: ['ES2023', 'DOM'],
+    types: [],
+  },
+  include: ['*.ts'],
+};
+
+test('v2 narrows literal equality, disjunction, type predicates, and nullable object literals', (t) => {
+  const dir = makeTempProject(t, {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, resolveJsonModule: true },
+  }, {
+    'a.ts': [
+      'export const one = (v: string | null): "a" | null => (v === "a" ? v : null);',
+      'export const two = (v: string | null): "a" | "b" => (v === "a" || v === "b" ? v : "a");',
+      'function isP(v: string | null): v is "a" | "b" { return v === "a" || v === "b"; }',
+      'export const three = (v: string | null): "a" | "b" => (isP(v) ? v : "a");',
+      'export const four = (cond: boolean, goKeys: Record<string, string>, k: string): { kind: "go"; href: string } | null => {',
+      '  const href = cond ? goKeys[k] : undefined;',
+      '  return href === undefined ? null : { kind: "go", href };',
+      '};',
+      'export function five(xs: number[]): number {',
+      '  let split = undefined;',
+      '  let i = -1;',
+      '  if (xs.length > 0) split = i;',
+      '  for (let i = 0; i < xs.length; i++) {',
+      '    if (split !== undefined) return split + i;',
+      '  }',
+      '  return i;',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+});
+
+test('v2 still reports TS2322 when narrowed literal does not match target', (t) => {
+  const dir = makeTempProject(t, baseConfig, {
+    'bad.ts': 'export const bad = (v: string | null): "a" | null => (v === "b" ? v : null);\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 1, `expected exit 1, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+  assert.match(res.stdout, /TS2322/);
+});
+
+test('v2 reports exact unsupported tsconfig option name and value', (t) => {
+  const dir = makeTempProject(t, {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, noUncheckedIndexedAccess: true },
+  }, {
+    'a.ts': 'export const x: number = 1;\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /unsupported compilerOptions\.noUncheckedIndexedAccess=true/);
+});
+
+test('v2 reports offending filename and byte offset on raw NUL byte in source', (t) => {
+  const dir = makeTempProject(t, baseConfig, {
+    'nul.ts': Buffer.from('export const a = /[\x00]/;\n'),
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /nul\.ts: raw NUL byte at offset 19/);
+});

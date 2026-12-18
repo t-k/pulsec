@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -45,4 +45,47 @@ test('watch rescans directory membership', { timeout: 10000 }, async (t) => {
   assert.equal(JSON.parse((await lines.next()).value)[0].ruleId, 'no-debugger')
   rmSync(file)
   assert.equal((await lines.next()).value, '[]')
+})
+
+test('CLI: files outside tsconfig include do not abort run and use syntax-only rules', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pulsec-lint-outside-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  mkdirSync(join(cwd, 'src'), { recursive: true })
+  mkdirSync(join(cwd, 'scripts'), { recursive: true })
+  writeFileSync(
+    join(cwd, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true, noEmit: true },
+      include: ['src'],
+    }),
+  )
+  writeFileSync(
+    join(cwd, 'src', 'app.ts'),
+    'async function run() { return 1; }\nrun();\n',
+  )
+  writeFileSync(
+    join(cwd, 'scripts', 'helper.mjs'),
+    'async function s() { return 1; }\ns();\ndebugger;\n',
+  )
+  const result = spawnSync(
+    process.execPath,
+    [cli, '--tsconfig', 'tsconfig.json', '--json', 'src', 'scripts'],
+    { cwd, encoding: 'utf8' },
+  )
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /helper\.mjs/)
+  assert.match(result.stderr, /outside tsconfig include/i)
+  const diags = JSON.parse(result.stdout)
+  assert.ok(
+    diags.some((d) => d.fileName.endsWith('app.ts') && d.ruleId === 'no-floating-promises'),
+    `expected no-floating-promises in src/app.ts, got ${JSON.stringify(diags)}`,
+  )
+  assert.ok(
+    diags.some((d) => d.fileName.endsWith('helper.mjs') && d.ruleId === 'no-debugger'),
+    `expected no-debugger in scripts/helper.mjs, got ${JSON.stringify(diags)}`,
+  )
+  assert.ok(
+    !diags.some((d) => d.fileName.endsWith('helper.mjs') && d.ruleId === 'no-floating-promises'),
+    `out-of-program file should only run syntax rules, got ${JSON.stringify(diags)}`,
+  )
 })

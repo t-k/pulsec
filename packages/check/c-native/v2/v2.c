@@ -405,15 +405,23 @@ void v2_run_project(Project *p) {
   TypeGraph graph;
   v2_types_init(&graph, &p->arena);
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
-  if (tracing)
-    for (size_t i = 0; i < p->count; i++)
-      modules[i].decline = "";
+  for (size_t i = 0; i < p->count; i++)
+    modules[i].decline = "";
   Traversal traversal = {&program, units, modules, &graph, alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
       check_unit(&traversal, i, 0);
   for (size_t i = 0; i < p->count; i++)
     check_unit(&traversal, i, 0);
+  for (size_t i = 0; i < p->count; i++) {
+    if (!p->files[i]->unsupported)
+      continue;
+    if (*modules[i].decline)
+      p->files[i]->unsupported_reason = modules[i].decline;
+    else if (!p->files[i]->unsupported_reason)
+      p->files[i]->unsupported_reason = units[i].ast.diag_len ? "parse failed"
+                                      : modules[i].checker ? "component failed" : "module preparation failed";
+  }
   if (tracing) {
     for (size_t i = 0; i < p->count; i++) {
       if (!p->files[i]->unsupported)

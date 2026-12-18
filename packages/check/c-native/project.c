@@ -480,7 +480,8 @@ static bool supported_option(Json *j) {
       "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
-      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite", "allowImportingTsExtensions", NULL};
+      "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
+      "allowImportingTsExtensions", "resolveJsonModule", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
@@ -670,13 +671,28 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   }
   for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
     if (!p->lint &&
-        (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't')))
+        (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't'))) {
       p->unsupported_config = true;
-    if (eq(j->key, "allowJs") && j->kind == 't')
+      if (!p->unsupported_reason) {
+        const char *val = j->kind == '"' ? format(a, "\"%s\"", j->value)
+                        : j->kind == 't' ? "true"
+                        : j->kind == 'f' ? "false"
+                        : j->kind == '[' ? "[...]"
+                        : j->kind == '{' ? "{...}" : "invalid";
+        p->unsupported_reason = format(a, "unsupported compilerOptions.%s=%s", j->key, val);
+      }
+    }
+    if (eq(j->key, "allowJs") && j->kind == 't') {
       p->unsupported_config = true;
+      if (!p->unsupported_reason)
+        p->unsupported_reason = "unsupported compilerOptions.allowJs=true";
+    }
   }
-  if (get(obj, "references"))
+  if (get(obj, "references")) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported tsconfig references";
+  }
   return true;
 }
 static bool match(const char *pat, const char *path) {
@@ -1247,8 +1263,29 @@ bool load_project(Project *p, const char *path) {
       m->unsupported = true;
     if (!m->root)
       discover(p, m);
-    if (!m->source)
+    if (!m->source) {
+      if (!p->load_error) {
+        FILE *f = fopen(m->path, "rb");
+        if (!f) {
+          p->load_error = format(a, "%s: unreadable file", m->path);
+        } else {
+          struct stat st;
+          if (!stat(m->path, &st) && S_ISREG(st.st_mode) && is_valid_file_size((int64_t)st.st_size)) {
+            size_t n = (size_t)st.st_size;
+            char *buf = alloc_zero(a, n + 1);
+            if (fread(buf, 1, n, f) == n) {
+              void *nul = memchr(buf, 0, n);
+              if (nul)
+                p->load_error = format(a, "%s: raw NUL byte at offset %zu", m->path, (size_t)((char *)nul - buf));
+            }
+          }
+          fclose(f);
+          if (!p->load_error)
+            p->load_error = format(a, "%s: unreadable or oversized file", m->path);
+        }
+      }
       return false;
+    }
     /* Resolve direct dependencies in source order, then publish the
        previous reverse order used by member and re-export lookups. */
     Edge *edges = m->edges;

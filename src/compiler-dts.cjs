@@ -5,19 +5,8 @@
 // for single-pass native emission without JS regex scanning or UTF-8/UTF-16 round-trips.
 
 const { types: utilTypes } = require('node:util');
+const { tryLoadTypeScript } = require('./ts-loader.cjs');
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-let tsModule;
-function loadTypeScript() {
-  if (tsModule !== undefined) return tsModule;
-  try {
-    tsModule = require('typescript');
-    return tsModule;
-  } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') throw error;
-    return null;
-  }
-}
 
 let nativeEmitFn;
 function loadNativeEmit() {
@@ -62,21 +51,22 @@ function decodeSource(input, file) {
 }
 
 function fallbackTypeScript(source, file) {
-  const ts = loadTypeScript();
-  if (ts === null) {
+  const loaded = tryLoadTypeScript();
+  if (!loaded.ts) {
     return {
       backend: 'typescript',
       code: null,
       diagnostics: [{
         file,
-        code: 'TYPESCRIPT_REQUIRED',
+        code: loaded.error?.code || 'TYPESCRIPT_REQUIRED',
         severity: 'error',
-        message: 'This declaration requires the optional peer dependency "typescript". Install it with: npm install typescript',
+        message: loaded.error?.message || 'This declaration requires the optional peer dependency "typescript". Install it with: npm install typescript',
         start: 0,
         end: 0,
       }],
     };
   }
+  const ts = loaded.ts;
   let out;
   try {
     out = ts.transpileDeclaration(source, {

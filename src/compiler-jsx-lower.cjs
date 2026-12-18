@@ -344,7 +344,7 @@ function lowerJsxToAutomatic(source) {
     if (d !== 0) { failed = true; return n; }
     const rawArgs = source.slice(pos, i);
     try {
-      require('node:module').stripTypeScriptTypes(`type __tmt_ta__ = __F__${rawArgs};`);
+      require('./strip-ts-types.cjs').stripTypeScriptTypes(`type __tmt_ta__ = __F__${rawArgs};`);
     } catch {
       failed = true;
       return n;

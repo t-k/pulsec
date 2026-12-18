@@ -9,7 +9,7 @@ let environment;
 function cacheKey(input, options) {
   if (!environment) {
     let ts = null;
-    try { ts = require('typescript/package.json').version; } catch {}
+    try { ts = require('./ts-loader.cjs').getTypeScriptVersion(); } catch {}
     environment = [1, require('../package.json').version, process.version, process.platform, process.arch, ts];
   }
   const hash = createHash('sha256');

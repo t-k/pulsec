@@ -1742,7 +1742,7 @@ static int32_t ext_exp_load_file(ext_exp_cache_t *c, bnd_resolver_t *r, char *re
   m->raw_src = fdata;
   m->raw_len = flen;
   if (resolver_check_pkg_type_module(r, m->path)) m->has_esm = true;
-  if (!bnd_parse_and_strip_module(m, false)) m->parse_failed = true;
+  if (!bnd_parse_and_strip_module(m, false, NULL)) m->parse_failed = true;
   if (!m->parse_failed && !m->is_cjs && m->export_count > 0U) {
     uint32_t hcap = 16U;
     while (hcap < m->export_count * 2U) hcap <<= 1U;
@@ -2540,7 +2540,7 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
     m->parse_error = bnd_strdup(g->resolver.count > 0 || errno == ENOMEM ? "Out of memory reading module file" : "Failed to read module file");
     return;
   }
-  if (!bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0)) {
+  if (!bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, g->opts)) {
     m->parse_failed = true;
     if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory while parsing module");
   }
@@ -10696,6 +10696,42 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       graph_free(&g);
       return false;
     }
+    {
+      const char *slash = strrchr(probed, '/');
+      const char *bslash = strrchr(probed, '\\');
+      const char *base = slash > bslash ? slash + 1 : (bslash ? bslash + 1 : probed);
+      const char *dot = strrchr(base, '.');
+      if (dot && dot != base) {
+        static const char *const SUP_EXTS[] = { ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".json" };
+        bool ok_ext = false;
+        size_t dlen = strlen(dot);
+        for (size_t ei = 0; ei < sizeof(SUP_EXTS) / sizeof(SUP_EXTS[0]); ei++) {
+          if (strlen(SUP_EXTS[ei]) == dlen) {
+            bool eq = true;
+            for (size_t ci = 0; ci < dlen; ci++) {
+              unsigned char dc = (unsigned char)dot[ci];
+              if (dc >= 'A' && dc <= 'Z') dc = (unsigned char)(dc + 32U);
+              if (dc != (unsigned char)SUP_EXTS[ei][ci]) { eq = false; break; }
+            }
+            if (eq) { ok_ext = true; break; }
+          }
+        }
+        if (!ok_ext) {
+          size_t need = strlen(probed) + 128U;
+          char *err = (char *)malloc(need);
+          if (err) {
+            snprintf(err, need, "Unsupported entry asset '%s': bundler only supports JS/TS/JSX/TSX/JSON modules", probed);
+            out->error_message = err;
+          } else {
+            out->error_message = bnd_strdup("Unsupported entry asset");
+          }
+          free(probed);
+          free(entry_mods);
+          graph_free(&g);
+          return false;
+        }
+      }
+    }
     int32_t mid = graph_intern_mod(&g, probed);
     free(probed);
     if (mid < 0) { free(entry_mods); out->error_message = bnd_strdup("Out of memory"); graph_free(&g); return false; }
@@ -10713,7 +10749,23 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
     for (uint32_t mid = processed; mid < batch_end; mid++) {
       if (g.mods[mid].parse_failed) {
-        out->error_message = bnd_strdup(g.mods[mid].parse_error ? g.mods[mid].parse_error : "Module parse error");
+        const char *perr = g.mods[mid].parse_error ? g.mods[mid].parse_error : "Module parse error";
+        const char *mpath = g.mods[mid].path ? g.mods[mid].path : "";
+        size_t mplen = strlen(mpath);
+        if (mplen > 0 && strncmp(perr, mpath, mplen) == 0 && (perr[mplen] == ':' || perr[mplen] == ' ')) {
+          out->error_message = bnd_strdup(perr);
+        } else if (mplen > 0) {
+          size_t need = mplen + strlen(perr) + 4U;
+          char *msg = (char *)malloc(need);
+          if (msg) {
+            snprintf(msg, need, "%s: %s", mpath, perr);
+            out->error_message = msg;
+          } else {
+            out->error_message = bnd_strdup(perr);
+          }
+        } else {
+          out->error_message = bnd_strdup(perr);
+        }
         free(entry_mods);
         graph_free(&g);
         return false;
@@ -10744,6 +10796,41 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
         g.mods[mid].reqs[r].is_external = is_ext;
         if (resolved) {
+          const char *slash = strrchr(resolved, '/');
+          const char *bslash = strrchr(resolved, '\\');
+          const char *base = slash > bslash ? slash + 1 : (bslash ? bslash + 1 : resolved);
+          const char *dot = strrchr(base, '.');
+          if (dot && dot != base) {
+            static const char *const SUP_EXTS[] = { ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".json" };
+            bool ok_ext = false;
+            size_t dlen = strlen(dot);
+            for (size_t ei = 0; ei < sizeof(SUP_EXTS) / sizeof(SUP_EXTS[0]); ei++) {
+              if (strlen(SUP_EXTS[ei]) == dlen) {
+                bool eq = true;
+                for (size_t ci = 0; ci < dlen; ci++) {
+                  unsigned char dc = (unsigned char)dot[ci];
+              if (dc >= 'A' && dc <= 'Z') dc = (unsigned char)(dc + 32U);
+              if (dc != (unsigned char)SUP_EXTS[ei][ci]) { eq = false; break; }
+                }
+                if (eq) { ok_ext = true; break; }
+              }
+            }
+            if (!ok_ext) {
+              size_t need = strlen(spec) + strlen(resolved) + strlen(from_path) + 128U;
+              char *err = (char *)malloc(need);
+              if (err) {
+                snprintf(err, need, "Unsupported asset import '%s' (%s) imported from '%s'; mark it as external or transform it before bundling",
+                  spec, resolved, from_path);
+                out->error_message = err;
+              } else {
+                out->error_message = bnd_strdup("Unsupported asset import");
+              }
+              free(resolved);
+              free(entry_mods);
+              graph_free(&g);
+              return false;
+            }
+          }
           int32_t tmid = graph_intern_mod(&g, resolved);
           free(resolved);
           if (tmid < 0) {

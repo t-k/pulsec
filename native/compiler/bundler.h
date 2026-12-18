@@ -21,6 +21,11 @@ typedef enum {
   TMT_BND_FMT_IIFE = 2,
 } tmt_bnd_format_t;
 
+typedef enum {
+  TMT_BND_JSX_AUTOMATIC = 0,
+  TMT_BND_JSX_CLASSIC   = 1,
+} tmt_bnd_jsx_mode_t;
+
 enum {
   TMT_BND_OPT_TREESHAKE      = 1U << 0,
   TMT_BND_OPT_MINIFY         = 1U << 1,
@@ -53,6 +58,9 @@ typedef struct {
   tmt_bnd_format_t format;
   uint32_t flags;
   uint32_t concurrency;
+  tmt_bnd_jsx_mode_t jsx_mode;
+  const char *jsx_import_source; /* NULL => "react" */
+  const char *jsx_error;         /* non-NULL => fail with this message if any .tsx/.jsx module is processed */
 } tmt_bnd_options_t;
 
 typedef struct {

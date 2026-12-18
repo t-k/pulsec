@@ -58,7 +58,7 @@ function programFor(files, options, text) {
   return ts.createProgram({ ...config, host: stripBom(host) })
 }
 
-function runner(program, rules = recommended, readFile = (path) => readFileSync(path, 'utf8')) {
+function runner(program, rules = recommended, readFile = (path) => readFileSync(path, 'utf8'), options = {}) {
   const errors = program?.getConfigFileParsingDiagnostics() ?? []
   if (errors.length) throw new Error(errors.map(flatten).join('\n'))
   compiler()
@@ -75,12 +75,28 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
   )
   const checker = program?.getTypeChecker()
   const query = checker && typeQueries(checker)
+  let syntaxRun
+  const onOutsideProgram =
+    options.onOutsideProgram ??
+    ((file) => {
+      console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
+    })
   return (fileName, text) => {
     const raw = program ? text : (text ?? readFile(fileName))
     const source = program
       ? program.getSourceFile(fileName)
       : ts.createSourceFile(fileName, raw.replace(/^\uFEFF/, ''), ts.ScriptTarget.Latest, true)
-    if (!source) throw new Error('Missing file in program: ' + fileName)
+    if (!source) {
+      const fallbackText = text ?? readFile(fileName)
+      onOutsideProgram(fileName)
+      syntaxRun ??= runner(
+        undefined,
+        rules.filter((r) => r.typed === false),
+        readFile,
+        options,
+      )
+      return syntaxRun(fileName, fallbackText)
+    }
     const offset = raw !== undefined ? Number(raw.charCodeAt(0) === 0xfeff) : sourceOffset(source)
     if (text !== undefined && source.text !== text.slice(offset))
       throw new Error('Program text mismatch: ' + fileName)
@@ -168,7 +184,7 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
 }
 export function lintText(text, options = {}) {
   const path = resolve(options.fileName ?? 'input.ts')
-  return runner(programFor([path], options, text), options.rules)(path, text)
+  return runner(programFor([path], options, text), options.rules, undefined, options)(path, text)
 }
 export function lintFiles(files, options = {}) {
   let paths = [...new Set(files.map((f) => resolve(f)))]
@@ -183,7 +199,7 @@ export function lintFiles(files, options = {}) {
     )
   }
   if (!paths.length) return []
-  const run = runner(programFor(paths, options), options.rules, options.readFile)
+  const run = runner(programFor(paths, options), options.rules, options.readFile, options)
   return paths.flatMap((path) => run(path))
 }
 export class RuleTester {

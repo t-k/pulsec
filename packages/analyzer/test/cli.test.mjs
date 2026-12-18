@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { buildDependencyGraph } from '../src/index.mjs';
 
 const binPath = fileURLToPath(new URL('../bin/pulsec-analyze.mjs', import.meta.url));
 
@@ -45,7 +46,78 @@ test('CLI: --json, --cycles, --unused, --affected', () => {
     fs.writeFileSync(path.join(tmp, 'b.ts'), `import { used } from './a.js'; export const b = used;\n`);
     const cycFail = spawnSync(process.execPath, [binPath, '--cycles', '--json', entry], { encoding: 'utf8' });
     assert.equal(cycFail.status, 1);
-    assert.equal(JSON.parse(cycFail.stdout).cycles.length, 1);
+    const cycFailParsed = JSON.parse(cycFail.stdout);
+    assert.equal(cycFailParsed.cycles.length, 1);
+    assert.equal(cycFailParsed.analyzedModules, 3);
+
+    // Non-JSON --cycles and --unused include analyzed module count
+    const cycText = spawnSync(process.execPath, [binPath, '--cycles', entry], { encoding: 'utf8' });
+    assert.equal(cycText.status, 1);
+    assert.match(cycText.stderr, /analyzed 3 modules/);
+
+    const unusedText = spawnSync(process.execPath, [binPath, '--unused', entry], { encoding: 'utf8' });
+    assert.equal(unusedText.status, 0);
+    assert.match(unusedText.stdout, /analyzed 3 modules/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI & buildDependencyGraph: missing entry or --affected target exits 2 and names path', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-analyze-missing-'));
+  try {
+    const validEntry = path.join(tmp, 'entry.ts');
+    const missingEntry = path.join(tmp, 'nope.tsx');
+    const missingAffected = path.join(tmp, 'nope-affected.ts');
+    fs.writeFileSync(validEntry, `export const ok = 1;\n`);
+
+    // buildDependencyGraph throws on missing disk entry
+    assert.throws(
+      () => buildDependencyGraph({ entries: [missingEntry] }),
+      (err) => err.code === 'ANALYZER_MISSING_ENTRY' && err.message.includes(missingEntry),
+    );
+
+    // buildDependencyGraph throws on missing virtual entry
+    assert.throws(
+      () => buildDependencyGraph({ entries: ['missing.ts'], files: { 'other.ts': 'export const x = 1;' } }),
+      (err) => err.code === 'ANALYZER_MISSING_ENTRY' && err.message.includes('missing.ts'),
+    );
+
+    // CLI default mode with missing entry -> exit 2
+    const defRes = spawnSync(process.execPath, [binPath, missingEntry], { encoding: 'utf8' });
+    assert.equal(defRes.status, 2);
+    assert.ok(defRes.stderr.includes('nope.tsx'), defRes.stderr);
+
+    // CLI --cycles with missing entry -> exit 2
+    const cycRes = spawnSync(process.execPath, [binPath, '--cycles', missingEntry], { encoding: 'utf8' });
+    assert.equal(cycRes.status, 2);
+    assert.ok(cycRes.stderr.includes('nope.tsx'), cycRes.stderr);
+
+    // CLI --unused with missing entry -> exit 2
+    const unusedRes = spawnSync(process.execPath, [binPath, '--unused', missingEntry], { encoding: 'utf8' });
+    assert.equal(unusedRes.status, 2);
+    assert.ok(unusedRes.stderr.includes('nope.tsx'), unusedRes.stderr);
+
+    // CLI --affected with missing target -> exit 2
+    const affRes = spawnSync(process.execPath, [binPath, '--affected', missingAffected, validEntry], { encoding: 'utf8' });
+    assert.equal(affRes.status, 2);
+    assert.ok(affRes.stderr.includes('nope-affected.ts'), affRes.stderr);
+
+    // CLI --cycles / --unused with clean entry include module count
+    const cleanCyc = spawnSync(process.execPath, [binPath, '--cycles', validEntry], { encoding: 'utf8' });
+    assert.equal(cleanCyc.status, 0);
+    assert.match(cleanCyc.stdout, /analyzed 1 modules/);
+
+    const cleanUnused = spawnSync(process.execPath, [binPath, '--unused', validEntry], { encoding: 'utf8' });
+    assert.equal(cleanUnused.status, 0);
+    assert.match(cleanUnused.stdout, /analyzed 1 modules/);
+
+    // CLI --help documents exit codes for --cycles and --unused
+    const helpRes = spawnSync(process.execPath, [binPath, '--help'], { encoding: 'utf8' });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--cycles/);
+    assert.match(helpRes.stdout, /--unused/);
+    assert.match(helpRes.stdout, /Exit codes:/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

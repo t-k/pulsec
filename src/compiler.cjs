@@ -185,6 +185,8 @@ function compile(input, options) {
     : input;
 
   const meta = wantDetails ? { engine: null } : null;
+  const stripCounter = wantDetails ? require('./strip-ts-types.cjs').getStripTypeScriptTypesCount : null;
+  const stripBefore = stripCounter ? stripCounter() : 0;
   const result = compileCore(sourceInput, options, meta);
   const file = hasOpts && typeof options.file === 'string' ? options.file : 'input.ts';
   const usedFallback = result.backend !== 'pulse' && result.backend !== 'javascript' && result.backend !== 'input';
@@ -252,6 +254,7 @@ function compile(input, options) {
       engine: meta.engine ?? defaultEngineForBackend(result.backend),
       validator: ranValidator ? 'fstar-pulse' : 'none',
       fallback: usedFallback,
+      stripTypeScriptTypes: stripCounter() > stripBefore,
     };
   }
 
@@ -271,7 +274,9 @@ function compileCore(input, options, meta) {
         options.useDefineForClassFields === undefined) {
       const name = options.file;
       const jsx = options.jsx;
-      if ((name === undefined || typeof name === 'string') && (jsx === undefined || jsx === 'automatic' || jsx === 'classic')) {
+      if ((name === undefined || typeof name === 'string') &&
+          (jsx === undefined || jsx === 'automatic' || jsx === 'classic' ||
+           (jsx === 'preserve' && !/\.[jt]sx$/i.test(name ?? file)))) {
         defaults = true;
         if (name !== undefined) file = name;
         if (jsx === 'classic') flags = classic;

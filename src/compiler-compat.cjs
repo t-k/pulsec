@@ -1,5 +1,7 @@
 'use strict';
 
+const { tryLoadTypeScript } = require('./ts-loader.cjs');
+
 const extensions = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 
 function invalidModuleSyntax(ts, file, diagnostics) {
@@ -33,17 +35,15 @@ function commonJsError(code, file) {
 }
 
 function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false, useDefineForClassFields = undefined, verifyExports = true }, verifyRuntimeExports, fail) {
-  let ts;
-  try {
-    ts = require('typescript');
-  } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+  const loaded = tryLoadTypeScript();
+  if (!loaded.ts) {
     return fail('typescript', [{
-      file, code: 'TYPESCRIPT_REQUIRED', severity: 'error',
-      message: 'This input requires the optional peer dependency "typescript". Install it with: npm install typescript',
+      file, code: loaded.error?.code || 'TYPESCRIPT_REQUIRED', severity: 'error',
+      message: loaded.error?.message || 'This input requires the optional peer dependency "typescript". Install it with: npm install typescript',
       start: 0, end: 0,
     }]);
   }
+  const ts = loaded.ts;
   const scriptTarget = target === 'esnext' ? ts.ScriptTarget.ESNext :
     ts.ScriptTarget[target === 'es6' ? 'ES2015' : target.toUpperCase()];
   if (scriptTarget === undefined) {
@@ -127,13 +127,9 @@ function hasSplitDeclare(source, code) {
   if (!offsets.size) return false;
 
   // Raw matches can be inside erased comments or template-literal types.
-  let ts;
-  try {
-    ts = require('typescript');
-  } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') throw error;
-    return true;
-  }
+  const loaded = tryLoadTypeScript();
+  if (!loaded.ts) return true;
+  const ts = loaded.ts;
   const tree = ts.createSourceFile('context.ts', source, ts.ScriptTarget.ESNext, false, ts.ScriptKind.TS);
   function check(node) {
     if (ts.isExpressionStatement(node) && ts.isIdentifier(node.expression) &&

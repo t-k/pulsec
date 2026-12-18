@@ -54,24 +54,72 @@ mkdirSync(resolve(here, 'build'), { recursive: true })
 sources.push(native + '/compiler/analyzer.c', native + '/compiler/generated/Custard.c')
 const cc = process.env.CC || (process.platform === 'darwin' ? '/usr/bin/clang' : 'clang')
 if (!lintOnly) {
-  let lib = resolve(process.env.PULSEC_TS_LIB || resolve(here, '../../../node_modules/typescript/lib'))
-  if (!process.env.PULSEC_TS_LIB && !existsSync(lib)) {
+  const req = createRequire(import.meta.url)
+  const listLibDts = (dir) => (existsSync(dir) ? readdirSync(dir).filter(f => /^lib\..+\.d\.ts$/.test(f)).sort() : [])
+  const readTsVersion = (dir) => {
+    for (const candidate of [resolve(dir, '../package.json'), resolve(dir, 'package.json')]) {
+      try {
+        const pkg = JSON.parse(readFileSync(candidate, 'utf8'))
+        if (typeof pkg?.version === 'string' && pkg.version) return pkg.version
+      } catch {
+        // try next
+      }
+    }
+    return 'unknown'
+  }
+  const libDirFromTsPath = (tsPath) => {
+    const abs = resolve(tsPath)
+    if (existsSync(resolve(abs, 'lib'))) return resolve(abs, 'lib')
+    if (existsSync(abs) && listLibDts(abs).length > 0) return abs
+    if (existsSync(dirname(abs)) && listLibDts(dirname(abs)).length > 0) return dirname(abs)
     try {
-      const req = createRequire(import.meta.url)
-      lib = resolve(dirname(req.resolve('typescript/package.json')), 'lib')
+      const resolved = req.resolve(tsPath, { paths: [process.cwd(), here] })
+      const parent = dirname(resolved)
+      if (existsSync(resolve(parent, 'lib'))) return resolve(parent, 'lib')
+      return parent
     } catch {
-      // fall through to git-common-dir check
+      return abs
     }
   }
-  if (!process.env.PULSEC_TS_LIB && !existsSync(lib)) {
-    // A linked worktree may share the dependency installation of its main checkout.
-    const git = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: here, encoding: 'utf8' })
-    if (git.status === 0) lib = resolve(dirname(git.stdout.trim()), 'node_modules/typescript/lib')
+
+  let lib = null
+  if (process.env.PULSEC_TS_LIB) {
+    lib = resolve(process.env.PULSEC_TS_LIB)
+  } else if (process.env.PULSEC_TS_PATH) {
+    lib = libDirFromTsPath(process.env.PULSEC_TS_PATH)
+  } else {
+    lib = resolve(here, '../../../node_modules/typescript/lib')
+    if (!existsSync(lib)) {
+      try {
+        lib = resolve(dirname(req.resolve('typescript/package.json', { paths: [process.cwd(), here] })), 'lib')
+      } catch {
+        // fall through to git-common-dir check
+      }
+    }
+    if (!existsSync(lib)) {
+      // A linked worktree may share the dependency installation of its main checkout.
+      const git = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: here, encoding: 'utf8' })
+      if (git.status === 0) lib = resolve(dirname(git.stdout.trim()), 'node_modules/typescript/lib')
+    }
+    if (!existsSync(lib) || listLibDts(lib).length === 0) {
+      try {
+        const aliasLib = resolve(dirname(req.resolve('typescript-6/package.json', { paths: [process.cwd(), here] })), 'lib')
+        if (listLibDts(aliasLib).length > 0) lib = aliasLib
+      } catch {
+        // keep original lib for error reporting
+      }
+    }
   }
-  if (!existsSync(lib)) throw new Error('Install TypeScript or set PULSEC_TS_LIB to its lib directory')
-  const version = JSON.parse(readFileSync(resolve(lib, '../package.json'))).version
-  const inputs = readdirSync(lib).filter(f => /^lib\..+\.d\.ts$/.test(f)).sort()
-  if (inputs.length === 0) throw new Error(`No lib.*.d.ts files found in ${lib}`)
+  if (!existsSync(lib)) {
+    throw new Error('Install TypeScript 5.9.3-6.x or set PULSEC_TS_LIB / PULSEC_TS_PATH to its lib directory')
+  }
+  const version = readTsVersion(lib)
+  const inputs = listLibDts(lib)
+  if (inputs.length === 0) {
+    throw new Error(
+      `No lib.*.d.ts files found in ${lib} (detected TypeScript ${version}). TypeScript 5.9.3-6.x is required; set PULSEC_TS_LIB, PULSEC_TS_PATH, or add "typescript-6": "npm:typescript@6.0.3".`
+    )
+  }
   const dir = mkdtempSync(resolve(here, 'build/snapshot-'))
   process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
   const generator = resolve(dir, 'gen_lib_snapshot')

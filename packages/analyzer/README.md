@@ -55,6 +55,12 @@ npx pulsec-analyze --unused src/index.ts
 npx pulsec-analyze --affected src/math.ts src/index.ts
 ```
 
+### Exit codes
+
+- `0`: Analysis succeeded. With `--cycles`, no circular dependencies were found. With `--unused`, reports unused exports (informational; always exits `0`).
+- `1`: Circular dependencies were found with `--cycles`, or no entry arguments were provided.
+- `2`: Invalid CLI options, or an entry or `--affected` target file does not exist or cannot be read.
+
 ## License
 
 Apache-2.0

@@ -1,4 +1,5 @@
 #include "fast-strip.h"
+#include "jsx-entities.h"
 #include "pal.h"
 #include "tmt_simd_scan.h"
 #include "utf8.h"
@@ -2612,6 +2613,92 @@ static bool jsx_append_escaped(fs_lower_buf_t *dst, size_t hint, const uint8_t *
       const char esc[2] = { '\\', (char)c };
       if (!buf_append(dst, hint, esc, 2)) return false;
       seg = i + 1;
+    } else if (c == '&') {
+      /* Decode HTML4 named entities, &apos;, and numeric entities (&#123; / &#x1f;).
+       * Unrecognized '&' (e.g. Tailwind "[&>svg]:size-4") stays literal. */
+      size_t end = i + 1;
+      uint32_t value = 0;
+      bool matched = false;
+      if (end < len && s[end] == '#') {
+        end++;
+        const bool hex = (end < len && s[end] == 'x');
+        if (hex) end++;
+        const size_t first = end;
+        bool overflow = false;
+        while (end < len) {
+          const uint8_t b = s[end];
+          uint32_t digit;
+          if (b >= '0' && b <= '9') digit = (uint32_t)(b - '0');
+          else if (hex && b >= 'a' && b <= 'f') digit = (uint32_t)(b - 'a' + 10);
+          else if (hex && b >= 'A' && b <= 'F') digit = (uint32_t)(b - 'A' + 10);
+          else break;
+          value = value * (hex ? 16U : 10U) + digit;
+          if (value > 0x10ffffU) { overflow = true; break; }
+          end++;
+        }
+        if (!overflow && end > first && end < len && s[end] == ';') matched = true;
+      } else {
+        char name[10];
+        size_t nlen = 0;
+        while (end < len && nlen < sizeof(name) - 1 && is_id_cont(s[end])) {
+          name[nlen++] = (char)s[end++];
+        }
+        if (nlen > 0 && end < len && s[end] == ';') {
+          name[nlen] = '\0';
+          size_t lo = 0, hi = sizeof(jsx_entities) / sizeof(jsx_entities[0]);
+          while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const int cmp = strcmp(name, jsx_entities[mid].name);
+            if (cmp < 0) hi = mid;
+            else if (cmp > 0) lo = mid + 1;
+            else {
+              value = jsx_entities[mid].value;
+              matched = true;
+              break;
+            }
+          }
+        }
+      }
+      if (matched) {
+        if (i > seg && !buf_append(dst, hint, s + seg, i - seg)) return false;
+        char esc[16];
+        size_t elen = 0;
+        if (value == '"' || value == '\\') {
+          esc[0] = '\\';
+          esc[1] = (char)value;
+          elen = 2;
+        } else if (value >= 0x20U && value < 0x7fU) {
+          esc[0] = (char)value;
+          elen = 1;
+        } else if (value <= 0xffffU) {
+          static const char hex_digits[] = "0123456789abcdef";
+          esc[0] = '\\';
+          esc[1] = 'u';
+          esc[2] = hex_digits[(value >> 12) & 0xfU];
+          esc[3] = hex_digits[(value >> 8) & 0xfU];
+          esc[4] = hex_digits[(value >> 4) & 0xfU];
+          esc[5] = hex_digits[value & 0xfU];
+          elen = 6;
+        } else {
+          static const char hex_digits[] = "0123456789abcdef";
+          esc[0] = '\\';
+          esc[1] = 'u';
+          esc[2] = '{';
+          elen = 3;
+          char tmp[8];
+          size_t tlen = 0;
+          uint32_t v = value;
+          while (v > 0 && tlen < sizeof(tmp)) {
+            tmp[tlen++] = hex_digits[v & 0xfU];
+            v >>= 4;
+          }
+          while (tlen > 0) esc[elen++] = tmp[--tlen];
+          esc[elen++] = '}';
+        }
+        if (!buf_append(dst, hint, esc, elen)) return false;
+        i = end; /* loop will increment past ';' */
+        seg = end + 1;
+      }
     }
   }
   if (len > seg && !buf_append(dst, hint, s + seg, len - seg)) return false;
@@ -2627,7 +2714,7 @@ static int emit_jsx_text(fs_t *p, fs_lower_buf_t *dst) {
   while (p->pos < size) {
     const uint8_t c = src[p->pos];
     if (c == '<' || c == '{') break;
-    if (c == '>' || c == '}' || c == '&') return -1;
+    if (c == '>' || c == '}') return -1;
     if (c == '\n' || c == '\r') has_nl = true;
     p->pos++;
   }
@@ -2883,7 +2970,7 @@ static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_de
             const uint32_t sstart = p->pos;
             while (p->pos < size && src[p->pos] != q) {
               const uint8_t ch = src[p->pos];
-              if (ch == '&' || ch == '\n' || ch == '\r') goto fail;
+              if (ch == '\n' || ch == '\r') goto fail;
               p->pos++;
             }
             if (p->pos >= size) goto fail;
@@ -5000,7 +5087,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
     .tpl_depth = 0,
   };
 
-  if (!next_tok(&p)) return NULL;
+  if (!next_tok(&p)) { if (lower_buf) lower_buf->error_pos = p.pos <= size ? p.pos : size; return NULL; }
   if (p.tok.kind == TOK_EOF) return NULL;
   /* Decline leading directive prologues in JSX mode so import injection never precedes `'use client'`/`'use strict'` */
   if (jsx && p.tok.kind == TOK_STR) return NULL;
@@ -5011,7 +5098,10 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   const bool parsed = fast_strip_body(&p, esm, false, 0, 0, 0) && !matches_declared_enum_qualifier(&p);
   free_enum_qualifiers(&scopes.enum_qualifier_refs);
   free_enum_qualifiers(&scopes.nested_enum_bindings);
-  if (!parsed || p.erasure_failed) return NULL;
+  if (!parsed || p.erasure_failed) {
+    if (lower_buf) lower_buf->error_pos = p.tok.start <= size ? p.tok.start : (p.pos <= size ? p.pos : size);
+    return NULL;
+  }
   if (!esm && !p.has_runtime_mod) return NULL;
   if (!p.has_runtime_stmt) {
     /* Type-only `.mts` module: emit `export {};\n` directly when comment-free;

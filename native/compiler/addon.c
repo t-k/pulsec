@@ -3128,6 +3128,8 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   char **owned_entries = NULL;
   char *owned_cwd = NULL;
   char *owned_global = NULL;
+  char *owned_jsx_src = NULL;
+  char *owned_jsx_err = NULL;
   char **owned_exts = NULL;
   tmt_bnd_vfile_t *vfiles = NULL;
   char **owned_vpaths = NULL;
@@ -3205,6 +3207,41 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
       napi_get_named_property(env, cfg, "concurrency", &v) == napi_ok) {
     uint32_t c = 4U;
     if (napi_get_value_uint32(env, v, &c) == napi_ok && c > 0) opts.concurrency = c;
+  }
+
+  /* jsxMode: number (0=automatic, 1=classic) */
+  if (napi_has_named_property(env, cfg, "jsxMode", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "jsxMode", &v) == napi_ok) {
+    uint32_t jm = 0U;
+    if (napi_get_value_uint32(env, v, &jm) == napi_ok) opts.jsx_mode = (tmt_bnd_jsx_mode_t)jm;
+  }
+
+  /* jsxImportSource: string */
+  if (napi_has_named_property(env, cfg, "jsxImportSource", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "jsxImportSource", &v) == napi_ok) {
+    napi_valuetype vt;
+    if (napi_typeof(env, v, &vt) == napi_ok && vt == napi_string) {
+      size_t sl = 0;
+      napi_get_value_string_utf8(env, v, NULL, 0, &sl);
+      owned_jsx_src = (char *)malloc(sl + 1U);
+      if (!owned_jsx_src) goto oom;
+      napi_get_value_string_utf8(env, v, owned_jsx_src, sl + 1U, &sl);
+      opts.jsx_import_source = owned_jsx_src;
+    }
+  }
+
+  /* jsxError: string */
+  if (napi_has_named_property(env, cfg, "jsxError", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "jsxError", &v) == napi_ok) {
+    napi_valuetype vt;
+    if (napi_typeof(env, v, &vt) == napi_ok && vt == napi_string) {
+      size_t sl = 0;
+      napi_get_value_string_utf8(env, v, NULL, 0, &sl);
+      owned_jsx_err = (char *)malloc(sl + 1U);
+      if (!owned_jsx_err) goto oom;
+      napi_get_value_string_utf8(env, v, owned_jsx_err, sl + 1U, &sl);
+      opts.jsx_error = owned_jsx_err;
+    }
   }
 
   /* external: string[] */
@@ -3341,6 +3378,8 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   free(owned_entries);
   free(owned_cwd);
   free(owned_global);
+  free(owned_jsx_src);
+  free(owned_jsx_err);
   for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]);
   free(owned_exts);
   for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]);
@@ -3421,6 +3460,8 @@ oom:
   if (owned_entries) { for (uint32_t i = 0; i < opts.entry_count; i++) free(owned_entries[i]); free(owned_entries); }
   free(owned_cwd);
   free(owned_global);
+  free(owned_jsx_src);
+  free(owned_jsx_err);
   if (owned_exts) { for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]); free(owned_exts); }
   if (owned_def_strs) { for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]); free(owned_def_strs); }
   free(defs);

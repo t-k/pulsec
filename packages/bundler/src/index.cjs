@@ -18,6 +18,234 @@ function loadNativeBundler() {
 const native = loadNativeBundler();
 const { FORMAT, FLAG } = native;
 
+const JSX_MODE = {
+  AUTOMATIC: 0,
+  CLASSIC: 1,
+};
+
+function stripJsonc(raw) {
+  let out = '';
+  let i = 0;
+  const n = raw.length;
+  let inStr = false;
+  while (i < n) {
+    const ch = raw[i];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += raw[++i];
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < n && raw[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  // Remove trailing commas before `}` or `]` outside strings.
+  let cleaned = '';
+  inStr = false;
+  for (let j = 0; j < out.length; j++) {
+    const ch = out[j];
+    if (inStr) {
+      cleaned += ch;
+      if (ch === '\\' && j + 1 < out.length) cleaned += out[++j];
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k])) k++;
+      if (out[k] === '}' || out[k] === ']') continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function readVirtualOrDisk(filePath, vfiles) {
+  if (vfiles) {
+    const posix = filePath.split(path.sep).join('/');
+    if (Object.prototype.hasOwnProperty.call(vfiles, posix)) {
+      const val = vfiles[posix];
+      return typeof val === 'string' ? val : Buffer.from(val).toString('utf8');
+    }
+    if (Object.prototype.hasOwnProperty.call(vfiles, filePath)) {
+      const val = vfiles[filePath];
+      return typeof val === 'string' ? val : Buffer.from(val).toString('utf8');
+    }
+    return null;
+  }
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function existsVirtualOrDisk(filePath, vfiles) {
+  if (vfiles) {
+    const posix = filePath.split(path.sep).join('/');
+    return Object.prototype.hasOwnProperty.call(vfiles, posix) || Object.prototype.hasOwnProperty.call(vfiles, filePath);
+  }
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveTsconfigExtends(fromDir, spec, vfiles) {
+  if (typeof spec !== 'string' || !spec) return null;
+  if (spec.startsWith('.') || path.isAbsolute(spec)) {
+    const base = path.isAbsolute(spec) ? spec : path.resolve(fromDir, spec);
+    const candidates = base.endsWith('.json') ? [base] : [base, `${base}.json`, path.join(base, 'tsconfig.json')];
+    for (const c of candidates) {
+      if (existsVirtualOrDisk(c, vfiles)) return c;
+    }
+    return null;
+  }
+  if (vfiles) return null;
+  const pkgs = spec.endsWith('.json') ? [spec] : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
+  let cur = fromDir;
+  for (;;) {
+    for (const p of pkgs) {
+      const cand = path.join(cur, 'node_modules', p);
+      if (existsVirtualOrDisk(cand, null)) return cand;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function readTsconfigCompilerOptions(configPath, ancestors, vfiles) {
+  const key = vfiles ? configPath : (() => { try { return fs.realpathSync(configPath); } catch { return configPath; } })();
+  if (ancestors.has(key)) return {};
+  ancestors.add(key);
+  try {
+    const raw = readVirtualOrDisk(key, vfiles);
+    if (raw === null) return {};
+    const parsed = JSON.parse(stripJsonc(raw));
+    if (!parsed || typeof parsed !== 'object') return {};
+    const merged = {};
+    if (parsed.extends) {
+      const specs = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
+      for (const s of specs) {
+        const nextPath = resolveTsconfigExtends(path.dirname(key), s, vfiles);
+        if (nextPath) Object.assign(merged, readTsconfigCompilerOptions(nextPath, ancestors, vfiles));
+      }
+    }
+    if (parsed.compilerOptions && typeof parsed.compilerOptions === 'object') {
+      Object.assign(merged, parsed.compilerOptions);
+    }
+    return merged;
+  } catch {
+    return {};
+  } finally {
+    ancestors.delete(key);
+  }
+}
+
+function findNearestTsconfig(startDir, vfiles) {
+  let cur = startDir;
+  for (;;) {
+    const cand = path.join(cur, 'tsconfig.json');
+    if (existsVirtualOrDisk(cand, vfiles)) return cand;
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function isUnsupportedJsxImportSource(src) {
+  const norm = src.trim().toLowerCase();
+  return norm === 'solid-js' || norm.startsWith('solid-js/') || norm === 'vue' || norm.startsWith('@vue/');
+}
+
+function resolveJsxConfig(options, cwd, entries) {
+  const vfiles = options.files && typeof options.files === 'object' ? options.files : null;
+  let tsconfigPath = null;
+  let tc = {};
+  if (typeof options.tsconfig === 'string') {
+    tsconfigPath = path.isAbsolute(options.tsconfig) ? options.tsconfig : path.resolve(cwd, options.tsconfig);
+    tc = readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles);
+  } else if (options.tsconfig !== false) {
+    const firstEntry = entries[0];
+    const resolvedEntry = path.isAbsolute(firstEntry) ? firstEntry : path.resolve(cwd, firstEntry);
+    tsconfigPath = findNearestTsconfig(path.dirname(resolvedEntry), vfiles);
+    if (tsconfigPath) {
+      tc = readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles);
+    }
+  }
+
+  const explicitJsx = options.jsx !== undefined;
+  const explicitImportSource = options.jsxImportSource !== undefined;
+  const rawJsx = explicitJsx ? options.jsx : tc.jsx;
+  const rawImportSource = explicitImportSource ? options.jsxImportSource : tc.jsxImportSource;
+  const sourceNote = !explicitJsx && !explicitImportSource && tsconfigPath ? ` (from ${tsconfigPath})` : '';
+
+  let jsxMode = JSX_MODE.AUTOMATIC;
+  let jsxImportSource;
+  let jsxError = null;
+
+  if (typeof rawImportSource === 'string' && rawImportSource.trim().length > 0) {
+    jsxImportSource = rawImportSource.trim();
+    if (isUnsupportedJsxImportSource(jsxImportSource)) {
+      jsxError = `Unsupported jsxImportSource "${jsxImportSource}"${sourceNote}; pulsec-bundle does not support custom compiler JSX runtimes (e.g. Solid/Vue)`;
+    }
+  }
+
+  if (rawJsx !== undefined && rawJsx !== null && rawJsx !== '') {
+    if (typeof rawJsx !== 'string') {
+      throw new Error(`Unsupported jsx option: ${String(rawJsx)}`);
+    }
+    const norm = rawJsx.trim().toLowerCase();
+    if (norm === 'automatic' || norm === 'react-jsx') {
+      jsxMode = JSX_MODE.AUTOMATIC;
+    } else if (norm === 'classic' || norm === 'react') {
+      jsxMode = JSX_MODE.CLASSIC;
+    } else if (norm === 'preserve' || norm === 'react-native' || norm === 'react-jsxdev') {
+      if (!jsxError) {
+        const extra = jsxImportSource ? ` with jsxImportSource "${jsxImportSource}"` : '';
+        jsxError = `Unsupported jsx mode "${rawJsx}"${extra}${sourceNote}; configure jsx: "automatic" or pre-compile JSX before bundling`;
+      }
+    } else {
+      throw new Error(`Unsupported jsx option: ${rawJsx}`);
+    }
+  }
+
+  if (jsxError && (explicitJsx || explicitImportSource)) {
+    throw new Error(jsxError);
+  }
+
+  return { jsxMode, jsxImportSource, jsxError };
+}
+
 function defaultConcurrency(override) {
   if (typeof override === 'number' && override >= 1) return Math.floor(override);
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
@@ -56,6 +284,11 @@ function buildNativeConfig(options = {}) {
     flags,
     concurrency: defaultConcurrency(options.concurrency),
   };
+
+  const jsxCfg = resolveJsxConfig(options, cfg.cwd, cfg.entries);
+  if (jsxCfg.jsxMode !== JSX_MODE.AUTOMATIC) cfg.jsxMode = jsxCfg.jsxMode;
+  if (jsxCfg.jsxImportSource) cfg.jsxImportSource = jsxCfg.jsxImportSource;
+  if (jsxCfg.jsxError) cfg.jsxError = jsxCfg.jsxError;
 
   if (typeof options.globalName === 'string' && options.globalName.length > 0) {
     cfg.globalName = options.globalName;

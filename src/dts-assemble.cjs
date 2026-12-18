@@ -957,13 +957,9 @@ function bindDeclarationModuleUncached(ts, source) {
 }
 
 function globalReferences(source, candidates, cache) {
-  let ts;
-  try {
-    ts = require('typescript');
-  } catch (err) {
-    if (err.code !== 'MODULE_NOT_FOUND') throw err;
-    return null;
-  }
+  const loaded = require('./ts-loader.cjs').tryLoadTypeScript();
+  if (!loaded.ts) return null;
+  const ts = loaded.ts;
   const found = new Set();
   const bound = bindDeclarationModule(ts, source, cache);
   if (!bound) return found;
@@ -1002,24 +998,22 @@ function renameDeclarations(file, source, decls, renames, diagnostics, cache) {
   const fail = (message, start = 0, end = start) => {
     diagnostics.push({ file, code: 'UNSAFE_DECLARATION_RENAME', severity: 'error', message, start, end });
   };
-  let ts;
-  try {
-    ts = require('typescript');
-  } catch (err) {
-    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+  const loaded = require('./ts-loader.cjs').tryLoadTypeScript();
+  if (!loaded.ts) {
     for (const d of decls) {
       const prefix = readDtsExportPrefix(d.raw);
       const head = readDtsDeclarationHead(d.raw, prefix?.end ?? 0);
       const end = head?.name === d.name ? head.nameEnd : 0;
       const body = decodeIdentifierEscapes(d.raw.slice(end));
       if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
-        fail('Install TypeScript to resolve declaration names across nested scopes', d.start);
+        fail(loaded.error?.message || 'Install TypeScript 5.9.3-6.x to resolve declaration names across nested scopes', d.start);
         return;
       }
       if (end && renames.has(d.name)) d.raw = d.raw.slice(0, head.nameStart) + renames.get(d.name) + d.raw.slice(end);
     }
     return;
   }
+  const ts = loaded.ts;
   const bound = bindDeclarationModule(ts, source, cache);
   if (!bound) {
     fail('Cannot resolve names in a declaration module with syntax errors');

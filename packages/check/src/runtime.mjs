@@ -1,4 +1,4 @@
-import { ts, compiler, compilerHost, stripBom, sourceOffset } from './compiler.mjs'
+import { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset } from './compiler.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { hash, randomUUID } from 'node:crypto'
 import {
@@ -11,13 +11,9 @@ import {
   renameSync,
   rmSync,
 } from 'node:fs'
-import { createRequire } from 'node:module'
-export { ts, compiler, compilerHost, stripBom, sourceOffset }
-const require = createRequire(import.meta.url)
+export { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset }
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
-const version = require('typescript/package.json').version
-const compilerPath = require.resolve('typescript')
 
 function entries(path) {
   const files = [],
@@ -196,6 +192,7 @@ export function createSession(options = {}) {
   const stats = { hits: 0, misses: 0, programs: 0, reusedFiles: 0 }
   function run(input, mode, evaluate, cacheable = true, overlay) {
     if (overlay) cacheable = false
+    const { version, path: compilerPath } = compilerInfo()
     const files = [...new Set(input.map((f) => resolve(f)))]
     const base = keyOf([
       'check-2',

@@ -87,6 +87,7 @@ struct Module {
   bool imported;
   unsigned incoming;
   bool root, tsx, declaration, is_module, syntax_error, unresolved, unsupported;
+  const char *unsupported_reason;
   Token *tokens;
   Edge *edges;
   Export *exports, *stars;
@@ -112,6 +113,8 @@ typedef struct {
   bool check_v2, explicit_types, node_types;
   int error;
   const char *message;
+  const char *load_error;
+  const char *unsupported_reason;
 } Project;
 
 bool load_project(Project *, const char *);

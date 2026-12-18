@@ -1627,6 +1627,20 @@ function buildDependencyGraph(options = {}) {
 
   if (entries.length > 0) {
     _discoverFrontier(graph, entries);
+    if (options.allowMissingEntries !== true) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const node = graph.nodes.get(entry);
+        if (!node || node.error) {
+          const reason = node && node.error ? node.error : 'File not found';
+          const err = new Error(`Entry file not found or unreadable: ${rawEntries[i]} (${reason})`);
+          err.code = 'ANALYZER_MISSING_ENTRY';
+          err.entry = rawEntries[i];
+          err.resolvedEntry = entry;
+          throw err;
+        }
+      }
+    }
   }
   return graph;
 }

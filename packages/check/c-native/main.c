@@ -232,8 +232,14 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     if (p->lint && !m->root)
       continue;
     if (m->unsupported || m->syntax_error || p->unsupported_config) {
-      if (!silent && !statistics)
-        fprintf(stderr, "%s: unsupported %s\n", m->path, p->lint ? "lint" : "check");
+      if (!silent && !statistics) {
+        const char *reason = p->unsupported_config && p->unsupported_reason ? p->unsupported_reason
+                           : m->unsupported_reason ? m->unsupported_reason : NULL;
+        if (reason)
+          fprintf(stderr, "%s: unsupported %s (%s)\n", m->path, p->lint ? "lint" : "check", reason);
+        else
+          fprintf(stderr, "%s: unsupported %s\n", m->path, p->lint ? "lint" : "check");
+      }
       unsupported++;
     } else
       independent++;
@@ -408,7 +414,10 @@ int main(int argc, char **argv) {
   } else if (p.error)
     status = emit_impl(&p, NULL, NULL, NULL, shadow);
   else {
-    fprintf(stderr, "Unsupported or unreadable project: %s\n", project);
+    if (p.load_error)
+      fprintf(stderr, "Unsupported or unreadable project: %s (%s)\n", project, p.load_error);
+    else
+      fprintf(stderr, "Unsupported or unreadable project: %s\n", project);
     status = 2;
     if (shadow && stats_enabled())
       emit_stats(&p, status, 0, 0, 0, shadow);

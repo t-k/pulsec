@@ -21,6 +21,7 @@ typedef struct {
   bool record_runs;
   bool type_only;
   bool failed;
+  uint32_t error_pos;
 } fs_lower_buf_t;
 
 /*

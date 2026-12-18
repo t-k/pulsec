@@ -3,11 +3,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { compile } = require('./compiler.cjs');
+const { loadTypeScript } = require('./ts-loader.cjs');
 
 function readConfig(file) {
-  let ts;
-  try { ts = require('typescript'); }
-  catch { throw new Error('Reading tsconfig requires the optional typescript peer. Alternatively pass files explicitly.'); }
+  const { ts } = loadTypeScript();
   const format = d => ts.flattenDiagnosticMessageText(d.messageText, '\n');
   const config = ts.getParsedCommandLineOfConfigFile(file, {}, {
     ...ts.sys, onUnRecoverableConfigFileDiagnostic(d) { throw new Error(format(d)); },

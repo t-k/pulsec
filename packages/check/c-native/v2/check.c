@@ -11849,6 +11849,7 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
 
 static void narrow_binding(Checker *, const char *, TypeId);
 static bool narrow_conjunction(Checker *, uint32_t, unsigned);
+static bool narrow_disjunction_false(Checker *, uint32_t, unsigned);
 static TypeId contextual_call(Checker *, uint32_t, TypeId);
 
 static bool guard(Checker *, uint32_t, const char **, TypeId *, TypeId *);
@@ -12288,16 +12289,47 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     }
     return conditional(c, i, flat_want) == TYPE_POISON ? TYPE_POISON : want;
   }
+  bool union_has_record_or_literal = false;
+  if (n.kind == KConditionalExpression && target.kind == TYPE_UNION) {
+    for (uint32_t j = 0; j < target.count; j++) {
+      V2TypeKind mk = c->graph.types[target.members[j]].kind;
+      if (mk == TYPE_RECORD || mk == TYPE_LITERAL) {
+        union_has_record_or_literal = true;
+        break;
+      }
+    }
+  }
   if (n.kind == KConditionalExpression && (target.kind == TYPE_TUPLE ||
       (target.kind == TYPE_UNION && node(c, child(c, i, 2)).kind == KArrayLiteralExpression &&
        node(c, child(c, i, 4)).kind == KArrayLiteralExpression) ||
-      (target.kind == TYPE_UNION && c->graph.types[target.members[0]].kind == TYPE_RECORD) ||
-      (target.kind == TYPE_UNION && c->graph.types[target.members[0]].kind == TYPE_LITERAL)) && n.child_count == 5) {
-    if (synth_expr(c, child(c, i, 0)) == TYPE_POISON ||
-        check_expr(c, child(c, i, 2), want, at) == TYPE_POISON ||
-        check_expr(c, child(c, i, 4), want, at) == TYPE_POISON)
+      union_has_record_or_literal) && n.child_count == 5) {
+    uint32_t test = child(c, i, 0);
+    if (synth_expr(c, test) == TYPE_POISON)
       return TYPE_POISON;
-    return want;
+    const char *name = NULL;
+    TypeId yes = TYPE_POISON, no = TYPE_POISON;
+    if (!guard(c, test, &name, &yes, &no))
+      return TYPE_POISON;
+    Binding *saved = c->values;
+    if (name)
+      narrow_binding(c, name, yes);
+    if (!narrow_conjunction(c, test, 0)) {
+      c->values = saved;
+      return TYPE_POISON;
+    }
+    TypeId left_res = check_expr(c, child(c, i, 2), want, at);
+    c->values = saved;
+    if (left_res == TYPE_POISON)
+      return TYPE_POISON;
+    if (name)
+      narrow_binding(c, name, no);
+    if (!narrow_disjunction_false(c, test, 0)) {
+      c->values = saved;
+      return TYPE_POISON;
+    }
+    TypeId right_res = check_expr(c, child(c, i, 4), want, at);
+    c->values = saved;
+    return right_res == TYPE_POISON ? TYPE_POISON : want;
   }
   if (n.kind == KConditionalExpression && target.kind == TYPE_RECORD && n.child_count == 5 &&
       node(c, child(c, i, 2)).kind == KObjectLiteralExpression) {
@@ -12358,6 +12390,11 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   }
   if (n.kind == KParenthesizedExpression && n.child_count == 1)
     return check_expr(c, child(c, i, 0), want, at);
+  if (n.kind == KObjectLiteralExpression && target.kind == TYPE_UNION) {
+    TypeId non_null = without(c, without(c, want, TYPE_NULL), TYPE_UNDEFINED);
+    if (non_null != want && c->graph.types[non_null].kind == TYPE_RECORD)
+      return check_expr(c, i, non_null, at);
+  }
   if (n.kind == KStringLiteral && (target.kind == TYPE_UNION || target.kind == TYPE_LITERAL)) {
     const char *value = slice(c, i, 1, 1);
     if (value) {
@@ -33765,7 +33802,8 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
           }
         }
       }
-      if (b && b->type == TYPE_STRING) {
+      if (b && (b->type == TYPE_STRING ||
+          (c->graph.types[b->type].kind == TYPE_UNION && without(c, b->type, TYPE_STRING) != b->type))) {
         *name = subject;
         *yes = narrowed;
         *no = b->type;
@@ -34320,11 +34358,13 @@ static bool loop(Checker *c, uint32_t i) {
   bool counted = n.kind == KForStatement;
   if (counted && n.child_count == 2 && node(c, child(c, i, 0)).kind == KVariableDeclarationList &&
       node(c, child(c, i, 1)).kind == KBlock) {
-    Binding *saved = c->values;
+    Binding *saved = c->values, *saved_scope = c->scope;
+    c->scope = c->values;
     c->loops++;
     bool ok = statement(c, child(c, i, 0)) && statement(c, child(c, i, 1));
     c->loops--;
     c->values = saved;
+    c->scope = saved_scope;
     c->terminated = false;
     return ok;
   }
@@ -34355,19 +34395,26 @@ static bool loop(Checker *c, uint32_t i) {
   }
   if (n.child_count != (counted ? 4 - omitted_init - omitted_update - omitted_condition : 2))
     return false;
-  Binding *saved = c->values;
+  Binding *saved = c->values, *saved_scope = c->scope;
   if (counted) {
+    c->scope = c->values;
     uint32_t init = child(c, i, 0);
     if (!omitted_init && node(c, init).kind == KBinaryExpression && node(c, init).child_count == 3 &&
         node(c, child(c, init, 1)).kind == KEqualsToken && node(c, child(c, init, 0)).kind == KIdentifier) {
       Binding *counter = find(c->values, text(c, child(c, init, 0)));
       TypeId initial = synth_expr(c, init);
-      if (initial == TYPE_POISON)
+      if (initial == TYPE_POISON) {
+        c->values = saved;
+        c->scope = saved_scope;
         return false;
+      }
       if (counter && counter->type == TYPE_ANY && counter->declaration && widen(c, initial) == TYPE_NUMBER)
         narrow_binding(c, counter->name, TYPE_NUMBER);
-    } else if (!omitted_init && !(node(c, init).kind == KVariableDeclarationList ? statement(c, init) : synth_expr(c, init) != TYPE_POISON))
+    } else if (!omitted_init && !(node(c, init).kind == KVariableDeclarationList ? statement(c, init) : synth_expr(c, init) != TYPE_POISON)) {
+      c->values = saved;
+      c->scope = saved_scope;
       return false;
+    }
   }
   uint32_t condition = child(c, i, n.kind == KWhileStatement ? 0 : 1 - omitted_init);
   uint32_t body = child(c, i, counted ? n.child_count - 1 : n.kind == KWhileStatement ? 1 : 0);
@@ -34380,6 +34427,7 @@ static bool loop(Checker *c, uint32_t i) {
   c->loops--;
   c->terminated = ok && (omitted_condition || node(c, condition).kind == KTrueKeyword) && !breaks_loop(c, body);
   c->values = saved;
+  c->scope = saved_scope;
   return ok;
 }
 
@@ -40909,8 +40957,9 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     contextual_return = contextual_return ||
         (node(c, expression).kind == KConditionalExpression && node(c, expression).child_count == 5 &&
-         c->graph.types[expected].kind == TYPE_TUPLE && node(c, child(c, expression, 2)).kind == KArrayLiteralExpression &&
-         node(c, child(c, expression, 4)).kind == KArrayLiteralExpression) ||
+         ((c->graph.types[expected].kind == TYPE_TUPLE && node(c, child(c, expression, 2)).kind == KArrayLiteralExpression &&
+           node(c, child(c, expression, 4)).kind == KArrayLiteralExpression) ||
+          c->graph.types[expected].kind == TYPE_UNION)) ||
         (node(c, expression).kind == KCallExpression && c->graph.types[expected].kind == TYPE_ARRAY &&
          c->graph.types[c->graph.types[expected].base].kind == TYPE_TUPLE) ||
         (node(c, expression).kind == KStringLiteral &&

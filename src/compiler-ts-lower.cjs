@@ -1,6 +1,6 @@
 'use strict';
 
-const { stripTypeScriptTypes } = require('node:module');
+const { stripTypeScriptTypes } = require('./strip-ts-types.cjs');
 
 const RESERVED_NS = new Set([
   'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete',
