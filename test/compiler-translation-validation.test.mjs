@@ -159,6 +159,7 @@ test('Strict execution modes (fallback: none, certification: required) and optio
     engine: 'native-fast-strip',
     validator: 'fstar-pulse',
     fallback: false,
+    stripTypeScriptTypes: false,
   });
 
   const jsDetailed = compile(Buffer.from('export const x = 1;\n'), { file: 'a.mjs', details: true });
@@ -167,6 +168,7 @@ test('Strict execution modes (fallback: none, certification: required) and optio
     engine: 'native-javascript',
     validator: 'none',
     fallback: false,
+    stripTypeScriptTypes: false,
   });
 
   // certification: 'required' succeeds on certified subset

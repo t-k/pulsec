@@ -52,6 +52,7 @@ export interface CompileDetails {
   engine: CompileEngine;
   validator: 'fstar-pulse' | 'none';
   fallback: boolean;
+  stripTypeScriptTypes: boolean;
   /** Present only when a disk cache lookup was attempted. */
   cache?: 'hit' | 'miss';
 }
