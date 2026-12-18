@@ -54,6 +54,38 @@ function createTsError(code, message, extra) {
   return err;
 }
 
+function tryRequireSpecifier(specifier, searchPaths) {
+  const cwd = searchPaths[0];
+  // If running from an external consumer project that has its own node_modules/<specifier>,
+  // inspect that installation first so a workspace TS 6 does not mask a project's TS 7.
+  if (cwd && path.resolve(cwd, 'src') !== __dirname && fs.existsSync(path.join(cwd, 'node_modules', specifier))) {
+    const cand = tryResolveCandidate(specifier, [cwd]);
+    if (cand) return loadAndInspect(cand.path, cand.pkgOnly);
+  }
+  // Call require(specifier) directly so Node.js module hooks (e.g. registerHooks)
+  // see the bare specifier instead of a pre-resolved absolute file path.
+  try {
+    const mod = require(specifier);
+    let resolvedPath = specifier;
+    try {
+      resolvedPath = require.resolve(specifier);
+    } catch {
+      // ignore if hook-provided module cannot be resolved via require.resolve
+    }
+    const version = (typeof mod?.version === 'string' && mod.version) || readPackageVersion(resolvedPath) || 'unknown';
+    const valid = hasJsCompilerApi(mod) && isSupportedVersion(version === 'unknown' ? null : version);
+    return { ts: mod, version, path: resolvedPath, valid };
+  } catch (err) {
+    if (err && err.code === 'MODULE_NOT_FOUND') return null;
+    if (err && (err.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' || err.code === 'ERR_MODULE_NOT_FOUND')) {
+      const cand = tryResolveCandidate(specifier, searchPaths);
+      if (cand) return loadAndInspect(cand.path, cand.pkgOnly);
+      return null;
+    }
+    throw err;
+  }
+}
+
 function tryResolveCandidate(specifier, searchPaths) {
   try {
     return { path: require.resolve(specifier, { paths: searchPaths }), pkgOnly: false };
@@ -155,20 +187,18 @@ function resolveTypeScript() {
     }
   } else {
     let invalidPrimary = null;
-    const primaryCand = tryResolveCandidate('typescript', searchPaths);
-    if (primaryCand) {
-      const info = loadAndInspect(primaryCand.path, primaryCand.pkgOnly);
-      if (info.valid) {
-        result = { ts: info.ts, version: info.version, path: info.path, error: null };
+    const primaryInfo = tryRequireSpecifier('typescript', searchPaths);
+    if (primaryInfo) {
+      if (primaryInfo.valid) {
+        result = { ts: primaryInfo.ts, version: primaryInfo.version, path: primaryInfo.path, error: null };
       } else {
-        invalidPrimary = info;
+        invalidPrimary = primaryInfo;
       }
     }
 
     if (!result) {
-      const aliasCand = tryResolveCandidate('typescript-6', searchPaths);
-      if (aliasCand) {
-        const aliasInfo = loadAndInspect(aliasCand.path, aliasCand.pkgOnly);
+      const aliasInfo = tryRequireSpecifier('typescript-6', searchPaths);
+      if (aliasInfo) {
         if (aliasInfo.valid) {
           result = { ts: aliasInfo.ts, version: aliasInfo.version, path: aliasInfo.path, error: null };
         } else if (!invalidPrimary) {
