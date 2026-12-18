@@ -211,6 +211,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && a->signature == b->signature &&
       (b->base == from || a->base == to))
     return REL_TRUE;
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->literal && b->literal && eq(a->literal, b->literal) &&
+      a->signature && b->signature && a->signature->result == b->signature->result)
+    return REL_TRUE;
   if (v2_relate_overflow_kind(a->kind, b->kind, depth)) {
     g->comparison_overflow = true;
     return incomplete(unknown);
@@ -535,7 +538,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
         eq(a->literal, "Uint8ClampedArray") || eq(a->literal, "Uint16Array") || eq(a->literal, "Uint32Array") ||
         eq(a->literal, "Int8Array") || eq(a->literal, "Int16Array") || eq(a->literal, "Int32Array") ||
-        eq(a->literal, "Float32Array") || eq(a->literal, "Float64Array")))
+        eq(a->literal, "Float32Array") || eq(a->literal, "Float64Array") ||
+        eq(a->literal, "BigInt64Array") || eq(a->literal, "BigUint64Array")))
       return REL_TRUE;
     if (eq(a->literal, b->literal))
       return REL_TRUE;
@@ -544,6 +548,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return incomplete(unknown);
   }
   if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
+    return REL_TRUE;
+  if ((from == TYPE_SYMBOL || a->kind == TYPE_UNIQUE) && b->kind == TYPE_LIB && eq(b->literal, "Symbol"))
     return REL_TRUE;
   if (a->kind == TYPE_ENUM && a->enum_value && b->kind == TYPE_LITERAL && b->base == TYPE_STRING)
     return eq(a->enum_value, b->literal) ? REL_TRUE : REL_FALSE;

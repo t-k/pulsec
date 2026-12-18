@@ -97,7 +97,9 @@ let validate_counts
 
 let mask128_contains (lo hi : U64.t) (id : U32.t)
   : r:bool{
-      U32.v id >= 128 ==> r == false
+      (U32.v id >= 128 ==> r == false) /\
+      (U32.v id < 64 ==> (r <==> U64.v (U64.logand (U64.shift_right lo id) 1uL) = 1)) /\
+      (64 <= U32.v id /\ U32.v id < 128 ==> (r <==> U64.v (U64.logand (U64.shift_right hi (U32.sub id 64ul)) 1uL) = 1))
     } =
   if U32.gte id 128ul then false
   else if U32.lt id 64ul then

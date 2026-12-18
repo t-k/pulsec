@@ -12451,3 +12451,105 @@ export function wrap<Events extends Record<EventType, unknown>>() {
 }`
   project(t, source)('check', 0, '--v2')
 })
+
+test('v2 preserves keyof provenance on Array<keyof T> and rejects cross-parameter keyof', t => {
+  const ok = `export function pick<T extends Record<PropertyKey, unknown>>(obj: T) {
+  const keys = Object.keys(obj) as Array<keyof T>;
+  type V = T[(typeof keys)[number]];
+  const values: V[] = [];
+  return values;
+}`
+  const badCross = `export function pick<T extends Record<string, unknown>, E extends Record<PropertyKey, unknown>>(_obj: T, keys: Array<keyof E>) {
+  type V = T[(typeof keys)[number]];
+  const values: V[] = [];
+  return values;
+}`
+  const badPropKey = `export function pick<T extends Record<string, unknown>>(_obj: T, keys: PropertyKey[]) {
+  type V = T[(typeof keys)[number]];
+  const values: V[] = [];
+  return values;
+}`
+  project(t, ok)('check', 0, '--v2')
+  project(t, badCross)('check', 2, '--v2')
+  project(t, badPropKey)('check', 2, '--v2')
+})
+
+test('v2 relates primitive symbol to boxed Symbol one-way only', t => {
+  project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export function g(s: symbol): string { return f(s); }')('check', 0, '--v2')
+  project(t, 'function f(x: symbol): symbol { return x; } export function g(s: Symbol): symbol { return f(s); }')('check', 2, '--v2')
+})
+
+test('v2 supports TypedArrayConstructor unions, InstanceType, spread, and new ctor(values)', t => {
+  const src = `type TAC = Int8ArrayConstructor | Uint8ArrayConstructor;
+type BTAC = BigInt64ArrayConstructor | BigUint64ArrayConstructor;
+type TA = InstanceType<TAC | BTAC>;
+export function roundtrip(v: TA, ctor: TAC, bctor: BTAC) {
+  const items = [...v];
+  const a = new ctor([1, 2]);
+  const b = new bctor([1n, 2n]);
+  return [items.length, a.constructor.name, b.constructor.name];
+}`
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 narrows array-or-record unions with isArray, tagged tuple switches, and Record<string, T> inference', t => {
+  const src = `type Ann = [string[]] | [string[], Record<string, string[]>] | Record<string, string[]>;
+type Tag = ['symbol', string] | ['class', number];
+const isArr = (x: any): x is any[] => Array.isArray(x);
+function forEach<T>(rec: Record<string, T>, run: (v: T, k: string) => void) {
+  for (const k of Object.keys(rec)) run(rec[k], k);
+}
+export function handle(a: Ann, t: Tag): string | number {
+  if (isArr(a)) {
+    const [root, other] = a;
+    if (other) forEach(other, (v, k) => { void v.length; void k; });
+    void root.length;
+  } else {
+    forEach(a, (v, k) => { void v.length; void k; });
+  }
+  switch (t[0]) {
+    case 'symbol': return t[1];
+    case 'class': return t[1];
+  }
+}`
+  project(t, src)('check', 0, '--v2')
+})
+
+test('v2 expands fresh spread literals into generic interfaces and nested union tuple conditionals', t => {
+  const src = `interface CT<I, O> { name: string; isApplicable: (v: any) => v is I; serialize: (v: I) => O; deserialize: (v: O) => I; }
+class Reg { register<I, O>(_t: CT<I, O>) {} }
+export function regCustom<I, O>(reg: Reg, t: Omit<CT<I, O>, 'name'>, name: string) {
+  reg.register({ name, ...t });
+}
+type Leaf<T> = [T];
+type Inner<T> = [T, Record<string, Tree<T>>];
+type Tree<T> = Inner<T> | Leaf<T>;
+type Pending = { kind: 'p' };
+type Annotations = Tree<string> | Pending | undefined;
+export function pickAnn(inner: Pending | undefined, tag: string | undefined): Annotations {
+  const a: Annotations = inner
+    ? tag
+      ? [tag, {}]
+      : inner
+    : tag
+    ? [tag]
+    : undefined;
+  return a;
+}`
+  project(t, src)('check', 0, '--v2')
+})
+
+test('lint handles default class imports, super calls, predicate object types, and Map|Set keys', t => {
+  const files = {
+    'src/base.ts': 'export default class Base { readonly items: string[] = []; ok(): void {} async bad(): Promise<void> {} }\n',
+  }
+  const okSrc = `import Base from './base.js';
+export class Sub extends Base { run() { super.ok(); this.items.map(x => [x]).forEach(y => { void y; }); } }
+export const isObj = (x: any): x is { [k: string]: any } => { return typeof x === 'object' && x !== null; };
+export function walk(v: Map<string, number> | Set<string>) { const it = v.keys(); it.next(); }`
+  project(t, okSrc, files)('lint', 0)
+  const badSrc = `import Base from './base.js';
+export class Sub extends Base { run() { super.bad(); } }`
+  const { reports } = project(t, badSrc, files)('lint', 1, '--json')
+  assert.deepEqual(reports.map(r => r.ruleId), ['no-floating-promises'])
+})

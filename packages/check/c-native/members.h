@@ -946,7 +946,8 @@ static Type argument_context(Context *c, Token *start, Token *args, Token *actua
     return BAD;
   Context local = *c;
   local.origin = owner;
-  local.env = local.scope = NULL;
+  if (owner != c->origin)
+    local.env = local.scope = NULL;
   if (generic) {
     Type inferred = BAD;
     Projection *p = c->ir->projections[result];
@@ -1405,6 +1406,8 @@ static Type tuple_slot(Context *c, Type type, unsigned index, unsigned depth) {
     Type b = tuple_slot(c, ir->elements[ir->a[type] + 1], index, depth + 1);
     return pair(c, a, b, false);
   }
+  if (ir->kinds[type] == PULSEC_TK_ARRAY)
+    return ir->a[type];
   if (ir->kinds[type] != PULSEC_TK_TUPLE)
     return BAD;
   uint32_t slot = tuple_slot_resolved_index(index, ir->b[type], ir->rest[type]);

@@ -425,6 +425,34 @@ const FIXTURES = [
     lintTarget: 'packages/server/src',
     eslint: false,
   },
+  {
+    name: 'superjson',
+    repo: 'https://github.com/flightcontrolhq/superjson.git',
+    sha: '84d65e855e723f230d496e993611415d383ae9ab',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        include: ['src'],
+        exclude: ['**/*.spec.ts', '**/*.test.ts'],
+        compilerOptions: {
+          target: 'ES2020',
+          module: 'node16',
+          moduleResolution: 'node16',
+          lib: ['esnext', 'dom'],
+          types: [],
+          strict: true,
+          noUnusedLocals: true,
+          noUnusedParameters: true,
+          noImplicitReturns: true,
+          esModuleInterop: true,
+          skipLibCheck: true,
+          noEmit: true,
+        },
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
 ];
 
 function median(values) {
