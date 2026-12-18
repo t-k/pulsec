@@ -204,7 +204,7 @@ test('CLI parses TS 7 errors, multi-line chains, and global diagnostics in text 
     encoding: 'utf8',
   })
   assert.equal(textRes.status, 1, textRes.stderr)
-  assert.match(textRes.stdout, /src\/a\.ts:2:7 error TS2322/)
+  assert.match(textRes.stdout, /src[\\/]a\.ts:2:7 error TS2322/)
   assert.match(textRes.stdout, /error TS18003 No inputs were found/)
 })
 
@@ -339,48 +339,48 @@ test('Programmatic API (checkFiles and createProject) supports TS 7 native tsc a
   const cacheDir = join(dir, '.prog-cache')
   const prevMode = process.env.FAKE_TSC_MODE
   const prevCwd = process.cwd()
-  t.after(() => {
+  process.chdir(dir)
+  try {
+    process.env.FAKE_TSC_MODE = 'errors'
+    const oneShot = checkFiles([], { tsconfig })
+    assert.equal(oneShot.length, 3)
+    assert.equal(oneShot[0].code, 2322)
+    assert.equal(getInvocations().length, 1)
+
+    // createProject with cacheDir: miss -> in-memory hit -> disk hit on fresh project
+    const project = createProject({ tsconfig, cacheDir })
+    const first = project.check()
+    assert.equal(first.length, 3)
+    assert.equal(project.stats.misses, 1)
+    assert.equal(project.stats.hits, 0)
+    assert.equal(project.stats.programs, 0)
+    assert.equal(getInvocations().length, 2)
+
+    // Mutating returned array does not corrupt cached results
+    first[0].code = 0
+    const second = project.check()
+    assert.equal(second[0].code, 2322)
+    assert.equal(project.stats.hits, 1)
+    assert.equal(getInvocations().length, 2)
+
+    const fresh = createProject({ tsconfig, cacheDir })
+    const third = fresh.check()
+    assert.equal(third[0].code, 2322)
+    assert.equal(fresh.stats.hits, 1)
+    assert.equal(fresh.stats.misses, 0)
+    assert.equal(getInvocations().length, 2)
+
+    // Explicit file list without tsconfig
+    process.env.FAKE_TSC_MODE = 'clean'
+    const fileOnly = checkFiles([join(dir, 'src', 'a.ts')])
+    assert.deepEqual(fileOnly, [])
+    const lastCall = getInvocations().at(-1)
+    assert.ok(lastCall.includes(resolve(dir, 'src', 'a.ts')))
+  } finally {
     process.chdir(prevCwd)
     if (prevMode === undefined) delete process.env.FAKE_TSC_MODE
     else process.env.FAKE_TSC_MODE = prevMode
-  })
-
-  process.chdir(dir)
-  process.env.FAKE_TSC_MODE = 'errors'
-  const oneShot = checkFiles([], { tsconfig })
-  assert.equal(oneShot.length, 3)
-  assert.equal(oneShot[0].code, 2322)
-  assert.equal(getInvocations().length, 1)
-
-  // createProject with cacheDir: miss -> in-memory hit -> disk hit on fresh project
-  const project = createProject({ tsconfig, cacheDir })
-  const first = project.check()
-  assert.equal(first.length, 3)
-  assert.equal(project.stats.misses, 1)
-  assert.equal(project.stats.hits, 0)
-  assert.equal(project.stats.programs, 0)
-  assert.equal(getInvocations().length, 2)
-
-  // Mutating returned array does not corrupt cached results
-  first[0].code = 0
-  const second = project.check()
-  assert.equal(second[0].code, 2322)
-  assert.equal(project.stats.hits, 1)
-  assert.equal(getInvocations().length, 2)
-
-  const fresh = createProject({ tsconfig, cacheDir })
-  const third = fresh.check()
-  assert.equal(third[0].code, 2322)
-  assert.equal(fresh.stats.hits, 1)
-  assert.equal(fresh.stats.misses, 0)
-  assert.equal(getInvocations().length, 2)
-
-  // Explicit file list without tsconfig
-  process.env.FAKE_TSC_MODE = 'clean'
-  const fileOnly = checkFiles([join(dir, 'src', 'a.ts')])
-  assert.deepEqual(fileOnly, [])
-  const lastCall = getInvocations().at(-1)
-  assert.ok(lastCall.includes(resolve(dir, 'src', 'a.ts')))
+  }
 })
 
 test('TS 7 cache invalidates on transitive dep, node_modules .d.ts, and tsc binary replacement, and skips caching without --listFiles', (t) => {
@@ -396,7 +396,43 @@ test('TS 7 cache invalidates on transitive dep, node_modules .d.ts, and tsc bina
   const prevNoList = process.env.FAKE_TSC_NO_LIST
   const prevMode = process.env.FAKE_TSC_MODE
   const prevCwd = process.cwd()
-  t.after(() => {
+  process.chdir(dir)
+  try {
+    process.env.FAKE_TSC_MODE = 'clean'
+    process.env.FAKE_TSC_EXTRA_FILES = 'node_modules/dep/index.d.ts'
+
+    // 1. Explicit file check with transitive b.ts and node_modules/dep/index.d.ts
+    const proj = createProject({ cacheDir })
+    assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 1)
+    // Warm hit
+    assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 1)
+
+    // Editing transitive import b.ts invalidates cache
+    writeFileSync(join(dir, 'src', 'b.ts'), 'export const b: string = "changed";\n')
+    assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 2)
+
+    // Editing node_modules/dep/index.d.ts invalidates cache
+    writeFileSync(join(dir, 'node_modules', 'dep', 'index.d.ts'), 'export declare const dep: string;\n')
+    assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 3)
+
+    // Replacing tsc binary at same path & version invalidates cache
+    const origTsc = readFileSync(tscBin, 'utf8')
+    writeFileSync(tscBin, origTsc + '\n// updated binary\n')
+    chmodSync(tscBin, 0o755)
+    assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 4)
+
+    // When tsc does not emit --listFiles, results are not cached
+    process.env.FAKE_TSC_NO_LIST = '1'
+    const projNoList = createProject({ cacheDir: join(dir, '.cache-nolist') })
+    assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
+    assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
+    assert.equal(getInvocations().length, 6)
+  } finally {
     process.chdir(prevCwd)
     if (prevExtra === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
     else process.env.FAKE_TSC_EXTRA_FILES = prevExtra
@@ -404,43 +440,7 @@ test('TS 7 cache invalidates on transitive dep, node_modules .d.ts, and tsc bina
     else process.env.FAKE_TSC_NO_LIST = prevNoList
     if (prevMode === undefined) delete process.env.FAKE_TSC_MODE
     else process.env.FAKE_TSC_MODE = prevMode
-  })
-
-  process.chdir(dir)
-  process.env.FAKE_TSC_MODE = 'clean'
-  process.env.FAKE_TSC_EXTRA_FILES = 'node_modules/dep/index.d.ts'
-
-  // 1. Explicit file check with transitive b.ts and node_modules/dep/index.d.ts
-  const proj = createProject({ cacheDir })
-  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 1)
-  // Warm hit
-  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 1)
-
-  // Editing transitive import b.ts invalidates cache
-  writeFileSync(join(dir, 'src', 'b.ts'), 'export const b: string = "changed";\n')
-  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 2)
-
-  // Editing node_modules/dep/index.d.ts invalidates cache
-  writeFileSync(join(dir, 'node_modules', 'dep', 'index.d.ts'), 'export declare const dep: string;\n')
-  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 3)
-
-  // Replacing tsc binary at same path & version invalidates cache
-  const origTsc = readFileSync(tscBin, 'utf8')
-  writeFileSync(tscBin, origTsc + '\n// updated binary\n')
-  chmodSync(tscBin, 0o755)
-  assert.deepEqual(proj.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 4)
-
-  // When tsc does not emit --listFiles, results are not cached
-  process.env.FAKE_TSC_NO_LIST = '1'
-  const projNoList = createProject({ cacheDir: join(dir, '.cache-nolist') })
-  assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
-  assert.deepEqual(projNoList.check([join(dir, 'src', 'a.ts')]), [])
-  assert.equal(getInvocations().length, 6)
+  }
 })
 
 test('CLI skips automatic pulsec-check-c when PULSEC_TS_PATH is explicitly set', (t) => {
