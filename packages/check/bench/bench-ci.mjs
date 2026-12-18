@@ -40,6 +40,53 @@ const jsonPath = argValue('--json');
 
 const FIXTURES = [
   {
+    name: 'mitt',
+    repo: 'https://github.com/developit/mitt.git',
+    sha: '6b41670516ed8e8b738612f60491995470aa63b3',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2020',
+          lib: ['ES2020', 'DOM'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
+    name: 'ufo',
+    repo: 'https://github.com/unjs/ufo.git',
+    sha: 'f06c800d0c59f2a4a1b9ba65eb6cb61a84419be6',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          lib: ['ES2022', 'DOM'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+        exclude: ['src/**/*.test.ts', 'src/**/*.spec.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
+  {
     name: 'ts-pattern',
     repo: 'https://github.com/gvergnaud/ts-pattern.git',
     sha: '05e20b6698228090ed3d86039db75a81eca2a673',
