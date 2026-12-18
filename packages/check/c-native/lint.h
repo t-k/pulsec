@@ -153,9 +153,9 @@ static Type lint_call_result(Context *c, Type id, unsigned depth) {
     return BAD;
   if (ir->kinds[id] == PULSEC_TK_UNION) {
     Type a = ir->elements[ir->a[id]], b = ir->elements[ir->a[id] + 1];
-    if (a == NULL_TYPE || a == UNDEFINED)
+    if (a == NULL_TYPE || a == UNDEFINED || a == NEVER)
       return lint_call_result(c, b, depth + 1);
-    if (b == NULL_TYPE || b == UNDEFINED)
+    if (b == NULL_TYPE || b == UNDEFINED || b == NEVER)
       return lint_call_result(c, a, depth + 1);
     Type left = lint_call_result(c, a, depth + 1);
     Type right = lint_call_result(c, b, depth + 1);

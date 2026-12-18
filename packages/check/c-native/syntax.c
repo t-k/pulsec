@@ -648,6 +648,34 @@ static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape t
         continue;
       }
     }
+    if (top && lint && eq(t->text, "export") && eq(n->text, "default") && eq(n->next->text, "interface")) {
+      Token *body = type_delimiter(n->next->next, NULL, "{");
+      if (eq(body->text, "{") && body->child) {
+        Token *end = body->child;
+        while (end->kind != END)
+          end = end->next;
+        memset(view + t->start, ' ', end->start - t->start);
+        view[t->start] = ';';
+        changed = true;
+        t = body;
+        continue;
+      }
+      memset(view + n->start, ' ', 7);
+      changed = true;
+    }
+    if (lint && t->text[0] == '#' && view[t->start] == '#' && (t->start > 0 || view[t->start + 1] != '!')) {
+      view[t->start] = '$';
+      changed = true;
+    }
+    if (lint && t->kind == TEMPLATE && view[t->start] == '`') {
+      size_t tlen = strlen(t->text);
+      for (size_t k = 1; k + 2 < tlen; k++)
+        if (view[t->start + k] == '.' && view[t->start + k + 1] == '#' &&
+            (isalpha((unsigned char)view[t->start + k + 2]) || view[t->start + k + 2] == '_')) {
+          view[t->start + k + 1] = '$';
+          changed = true;
+        }
+    }
     if (!lint) {
       /* Parse a labelled block as an identifier statement followed by
          the original block. The checker verifies the label separately. */

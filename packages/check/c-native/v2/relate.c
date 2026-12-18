@@ -214,6 +214,28 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->literal && b->literal && eq(a->literal, b->literal) &&
       a->signature && b->signature && a->signature->result == b->signature->result)
     return REL_TRUE;
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
+      !b->properties && !a->signature->abstract && !a->signature->generic && !b->signature->generic &&
+      !a->signature->overload && !b->signature->overload && !a->signature->rest && !b->signature->rest &&
+      a->signature->count == 0 && b->signature->count == 0)
+    return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
+  if (a->kind == TYPE_CLASS && b->kind == TYPE_RECORD && !b->incomplete && !b->base &&
+      !b->number_index && !b->signature && !b->construct && b->properties) {
+    bool ok = true;
+    for (Property *p = b->properties; ok && p; p = p->next) {
+      if (p->owner) { ok = false; break; }
+      if (eq(p->name, "name") && relate(g, TYPE_STRING, p->type, &current, depth + 1, unknown) == REL_TRUE)
+        continue;
+      if (eq(p->name, "length") && relate(g, TYPE_NUMBER, p->type, &current, depth + 1, unknown) == REL_TRUE)
+        continue;
+      Property *own = NULL;
+      for (Property *q = a->properties; q; q = q->next)
+        if (eq(q->name, p->name)) { own = q; break; }
+      ok = own && !own->owner && relate(g, own->type, p->type, &current, depth + 1, unknown) == REL_TRUE;
+    }
+    if (ok)
+      return REL_TRUE;
+  }
   if (v2_relate_overflow_kind(a->kind, b->kind, depth)) {
     g->comparison_overflow = true;
     return incomplete(unknown);
@@ -350,6 +372,27 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return REL_TRUE;
     }
   }
+  if (b->kind == TYPE_DEFERRED && b->literal && (eq(b->literal, "Partial") || eq(b->literal, "Readonly")) && b->aliasCount == 1 &&
+      relate(g, from, b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
+  if (b->kind == TYPE_DEFERRED && b->intersection && !b->incomplete && b->aliasCount == 2 &&
+      g->types[b->aliasTypeArguments[1]].kind == TYPE_RECORD && !g->types[b->aliasTypeArguments[1]].incomplete &&
+      !g->types[b->aliasTypeArguments[1]].base && !g->types[b->aliasTypeArguments[1]].signature &&
+      !g->types[b->aliasTypeArguments[1]].construct && !g->types[b->aliasTypeArguments[1]].number_index) {
+    bool all_opt = true;
+    for (Property *p = g->types[b->aliasTypeArguments[1]].properties; all_opt && p; p = p->next)
+      all_opt = !p->owner && p->optional;
+    if (all_opt && relate(g, from, b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
+      return REL_TRUE;
+  }
+  if (b->kind == TYPE_RECORD && b->intersection && b->base && !b->incomplete &&
+      !b->signature && !b->construct && !b->number_index) {
+    bool all_opt = true;
+    for (Property *p = b->properties; all_opt && p; p = p->next)
+      all_opt = !p->owner && p->optional;
+    if (all_opt && relate(g, from, b->base, &current, depth + 1, unknown) == REL_TRUE)
+      return REL_TRUE;
+  }
   /* A parameter satisfies its whole constraint even when it satisfies
      no individual arm of that constraint for all substitutions. */
   if (a->kind == TYPE_PARAMETER && a->parameter && b->kind == TYPE_DEFERRED && b->literal &&
@@ -358,6 +401,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_TRUE;
   if (a->kind == TYPE_PARAMETER && a->base == to)
     return REL_TRUE;
+  if (a->kind == TYPE_ARRAY && a->base == TYPE_NEVER && b->kind == TYPE_INDEXED && !b->excluded &&
+      g->types[b->base].kind == TYPE_RECORD && !g->types[b->base].incomplete &&
+      !g->types[b->base].base && g->types[b->base].properties) {
+    bool all_arr = true;
+    for (Property *p = g->types[b->base].properties; all_arr && p; p = p->next)
+      all_arr = !p->owner && g->types[p->type].kind == TYPE_ARRAY;
+    if (all_arr)
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->base == b->base && !b->excluded &&
       !a->literal && !b->literal && g->types[a->parameter].kind == TYPE_PARAMETER &&
       g->types[a->parameter].base == b->parameter && g->types[b->parameter].kind == TYPE_UNION)
@@ -499,6 +551,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     return REL_TRUE;
   }
+  if (a->kind == TYPE_RECORD && a->heritage && a->heritage == to)
+    return REL_TRUE;
   if (a->kind == TYPE_RECORD && a->heritage == TYPE_EXCEPTION && to == TYPE_EXCEPTION)
     return REL_TRUE;
   if (a->kind == TYPE_RECORD && g->types[a->heritage].kind == TYPE_PROMISE &&
@@ -589,7 +643,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool indexed = a->base == TYPE_UNKNOWN && (b->base == TYPE_UNKNOWN ||
         (a->fresh && a->properties && !b->base));
     indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
-    bool source_indexed = a->base == TYPE_ANY && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
+    bool source_indexed = a->base && a->base != TYPE_UNKNOWN && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
     indexed |= source_indexed;
     if (a->incomplete || b->incomplete || (!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
       return incomplete(unknown);
@@ -627,6 +681,14 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           return REL_FALSE;
       }
     return result;
+  }
+  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && !b->signature && b->properties &&
+      !b->base && !b->construct && !b->number_index) {
+    bool all_opt = true;
+    for (Property *p = b->properties; all_opt && p; p = p->next)
+      all_opt = p->optional && !p->owner;
+    if (all_opt)
+      return REL_TRUE;
   }
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
       !b->base && !b->construct && !b->number_index) {

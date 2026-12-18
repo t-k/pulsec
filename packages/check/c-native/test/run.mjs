@@ -12760,3 +12760,119 @@ test('v2 and lint soundness regressions from zustand review: index signature, ov
   const keyofLint = project(t, 'type C<T, K> = K extends keyof T ? Promise<number> : void; declare function f(): C<{ x: number }, "x">; f();')('lint', 1, '--json')
   assert.deepEqual(keyofLint.reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('v2 checks Readonly/Partial/Mutable mapped types, Object.freeze, Object.fromEntries(Map), and optional intersections', t => {
+  const source = `
+    type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+    interface Api { (x: string): number; readonly version: number; }
+    declare const api: Api;
+    const m: Mutable<Api> = { version: 1 };
+    m.version = 2;
+    const obj = { a: 1, b: 'x' };
+    const frozen = Object.freeze(obj);
+    const ro: Readonly<{ a: number; b: string }> = frozen;
+    const map = new Map<string, number>([['k', 1]]);
+    const rec: { [k: string]: number } = Object.fromEntries(map);
+    type Marked = { a: number } & { tag?: string };
+    const plain: { a: number } = { a: 1 };
+    const marked: Marked = plain;
+    export { m, ro, rec, marked };
+  `
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('m.version = 2;', 'm.version = "bad";'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('v2 checks break narrowing in infinite loops, terminating catch narrowing, optional chain guards, and generic predicates', t => {
+  const source = `
+    function loopNarrow(get: () => string | undefined): string {
+      let result: string | undefined;
+      for (;;) {
+        const next = get();
+        if (next !== undefined) {
+          result = next;
+          break;
+        }
+      }
+      return result;
+    }
+    function tryNarrow(get: () => number): number {
+      let val: number | undefined;
+      try {
+        val = get();
+      } catch {
+        throw new Error('fail');
+      }
+      return val;
+    }
+    function optGuard(x: { label?: string } | undefined): number {
+      if (x?.label) return x.label.length;
+      return 0;
+    }
+    interface Tagged<T = unknown> { tag: string; payload: T }
+    function isTagged<T = unknown>(v: unknown): v is Tagged<T> {
+      return typeof v === 'object' && v !== null && 'tag' in v;
+    }
+    function usePred(v: unknown): string {
+      return isTagged(v) ? v.tag : '';
+    }
+    export { loopNarrow, tryNarrow, optGuard, usePred };
+  `
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('return result;', 'const n: number = result; return result;'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('v2 checks MessageChannel/MessagePort and Request/Response destructuring', t => {
+  const domConfig = { compilerOptions: { target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, types: [] } }
+  const source = `
+    type PortWithUnref = MessagePort & { unref?: () => void };
+    export function setup() {
+      const ch = new MessageChannel();
+      const p1 = ch.port1 as PortWithUnref;
+      const p2 = ch.port2 as PortWithUnref;
+      if (typeof p1.unref === 'function') p1.unref();
+      p1.onmessage = () => { p2.postMessage(null); };
+      p2.postMessage('hi');
+    }
+    export function inspect(req: Request, res: Response): [string, boolean] {
+      const { url, method } = req;
+      const { ok } = res;
+      return [url + method, ok];
+    }
+  `
+  project(t, source, {}, domConfig)('check', 0, '--v2')
+  const bad = project(t, source.replace('return [url + method, ok];', 'return [ok, url];'), {}, domConfig)('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322, 2322])
+})
+
+test('lint checks EventTarget subclasses, Set<() => void> iteration, Date.UTC/setUTCFullYear, URLSearchParams intersections, and multi-declarator const/let', t => {
+  const domConfig = { compilerOptions: { target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, types: [] } }
+  const clean = `
+    const sym: unique symbol = Symbol('s');
+    type MarkedParams = URLSearchParams & { [sym]?: Set<string> };
+    type PortWithUnref = MessagePort & { unref?: () => void };
+    export class Emitter extends EventTarget {
+      #cbs = new Set<() => void>();
+      fire() {
+        this.dispatchEvent(new Event('x'));
+        for (const cb of this.#cbs) cb();
+      }
+    }
+    export function helpers(ch: MessageChannel) {
+      const d = new Date(Date.UTC(2025, 0, 1));
+      d.setUTCFullYear(2026);
+      const p: MarkedParams = new URLSearchParams();
+      p.delete('a');
+      const p1 = ch.port1 as PortWithUnref, p2 = ch.port2 as PortWithUnref;
+      p1.postMessage(null);
+      p2.postMessage(null);
+    }
+  `
+  const ok = project(t, clean, {}, domConfig)('lint', 0, '--json')
+  assert.equal(ok.stats.TypedLint, 1)
+  assert.equal(ok.stats.Unsupported, 0)
+  const floating = project(t, clean.replace('Set<() => void>()', 'Set<() => Promise<void>>()'), {}, domConfig)('lint', 1, '--json')
+  assert.equal(floating.stats.Unsupported, 0)
+  assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
+})
