@@ -449,7 +449,10 @@ function ensureFixture(spec) {
   if (!fs.existsSync(path.join(dir, 'package.json'))) {
     fs.mkdirSync(dir, { recursive: true });
     const runGit = (args) => {
-      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
+        cwd: dir,
+        encoding: 'utf8',
+      });
       if (r.status !== 0) {
         throw new Error(`git ${args.join(' ')} failed for ${spec.name}: ${r.stderr || r.stdout}`);
       }
@@ -458,6 +461,9 @@ function ensureFixture(spec) {
     runGit(['remote', 'add', 'origin', spec.repo]);
     runGit(['fetch', '--depth', '1', '-q', 'origin', spec.sha]);
     runGit(['checkout', '-q', '--detach', 'FETCH_HEAD']);
+    for (const rel of ['.git/hooks', '.claude', '.codex', '.cursor', '.husky', 'AGENTS.md', 'CLAUDE.md']) {
+      fs.rmSync(path.join(dir, rel), { recursive: true, force: true });
+    }
   }
   if (spec.extraFiles) {
     for (const [rel, content] of Object.entries(spec.extraFiles)) {
