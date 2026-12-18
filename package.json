@@ -116,6 +116,8 @@
     "src/minifier.cjs",
     "src/bundler.mjs",
     "src/bundler.cjs",
+    "src/ts-loader.cjs",
+    "src/strip-ts-types.cjs",
     "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",
