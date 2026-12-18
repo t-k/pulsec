@@ -234,7 +234,8 @@ static int emit_impl(const Project *p, const char *cache_dir, const uint8_t *cac
     if (m->unsupported || m->syntax_error || p->unsupported_config) {
       if (!silent && !statistics) {
         const char *reason = p->unsupported_config && p->unsupported_reason ? p->unsupported_reason
-                           : m->unsupported_reason ? m->unsupported_reason : NULL;
+                           : m->unsupported_reason ? m->unsupported_reason
+                           : m->syntax_error ? "parse failed" : NULL;
         if (reason)
           fprintf(stderr, "%s: unsupported %s (%s)\n", m->path, p->lint ? "lint" : "check", reason);
         else

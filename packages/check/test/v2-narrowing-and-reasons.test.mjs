@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const checkBin = path.join(rootDir, 'packages/check/build/pulsec-check-c');
+const skipIfNoBin = !fs.existsSync(checkBin) ? 'pulsec-check-c binary not built' : false;
 
 function makeTempProject(t, tsconfig, files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-check-v2-'));
@@ -34,7 +35,7 @@ const baseConfig = {
   include: ['*.ts'],
 };
 
-test('v2 narrows literal equality, disjunction, type predicates, and nullable object literals', (t) => {
+test('v2 narrows literal equality, disjunction, type predicates, and nullable object literals', { skip: skipIfNoBin }, (t) => {
   const dir = makeTempProject(t, {
     ...baseConfig,
     compilerOptions: { ...baseConfig.compilerOptions, resolveJsonModule: true },
@@ -63,7 +64,7 @@ test('v2 narrows literal equality, disjunction, type predicates, and nullable ob
   assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 });
 
-test('v2 still reports TS2322 when narrowed literal does not match target', (t) => {
+test('v2 still reports TS2322 when narrowed literal does not match target', { skip: skipIfNoBin }, (t) => {
   const dir = makeTempProject(t, baseConfig, {
     'bad.ts': 'export const bad = (v: string | null): "a" | null => (v === "b" ? v : null);\n',
   });
@@ -72,7 +73,7 @@ test('v2 still reports TS2322 when narrowed literal does not match target', (t) 
   assert.match(res.stdout, /TS2322/);
 });
 
-test('v2 reports exact unsupported tsconfig option name and value', (t) => {
+test('v2 reports exact unsupported tsconfig option name and value', { skip: skipIfNoBin }, (t) => {
   const dir = makeTempProject(t, {
     ...baseConfig,
     compilerOptions: { ...baseConfig.compilerOptions, noUncheckedIndexedAccess: true },
@@ -84,7 +85,7 @@ test('v2 reports exact unsupported tsconfig option name and value', (t) => {
   assert.match(res.stderr, /unsupported compilerOptions\.noUncheckedIndexedAccess=true/);
 });
 
-test('v2 reports offending filename and byte offset on raw NUL byte in source', (t) => {
+test('v2 reports offending filename and byte offset on raw NUL byte in source', { skip: skipIfNoBin }, (t) => {
   const dir = makeTempProject(t, baseConfig, {
     'nul.ts': Buffer.from('export const a = /[\x00]/;\n'),
   });
