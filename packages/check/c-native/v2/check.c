@@ -13895,8 +13895,14 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         for (uint32_t k = 0; valid && k < a->count; k++)
           valid = accepts_argument(c, b->parameters[k], a->parameters[k], 0);
       }
-      if (valid && (mapped || (n.child_count == 2 && node(c, child(c, i, 1)).kind == KShorthandPropertyAssignment &&
-          member(target, text(c, child(c, i, 1))))))
+      bool all_known = n.child_count >= 2;
+      for (uint32_t k = 1; all_known && k < n.child_count; k++) {
+        uint32_t fk = child(c, i, k);
+        uint16_t fkind = node(c, fk).kind;
+        all_known = (fkind == KShorthandPropertyAssignment || fkind == KPropertyAssignment) &&
+            node(c, fk).child_count && member(target, text(c, child(c, fk, 0)));
+      }
+      if (valid && (mapped || all_known))
         return want;
     }
     V2Type choices = c->graph.types[value];

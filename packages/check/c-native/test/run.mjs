@@ -15216,6 +15216,22 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ajax.ts object spread with extra source keys and multiple trailing explicit overrides', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Cfg { url: string; headers?: Readonly<Record<string, any>>; queryParams?: string; }
+    interface Req { url: string; headers: Readonly<Record<string, any>>; }
+    export function f(cfg: Cfg, url: string, headers: Record<string, any>): Readonly<Req> {
+      return { ...cfg, url, headers };
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong type on trailing override must still fail
+  project(t, src.replace('url: string, headers:', 'url: number, headers:'), {}, cfg)('check', 2)
+  // Negative: unknown explicit trailing property must still fail
+  project(t, src.replace('{ ...cfg, url, headers }', '{ ...cfg, url, headers, bogus: 1 }'), {}, cfg)('check', 2)
+})
+
 test('wave2 TestScheduler static field write and groupBy overload callback return relation', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const staticWrite = `
