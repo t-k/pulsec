@@ -14945,6 +14945,37 @@ test('wave2 pipe contextual operator inference with conditional branches and gen
   project(t, src.replace('export function elementAt<T, D = T>(index: number, defaultValue?: D): Op<T, T | D>', 'export function elementAt<T, D = T>(index: number, defaultValue?: D): Op<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 mapped rest-tuple spread with array and arrRemove supertype on generic application record', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const zipSrc = `
+    class O<T> { value!: T; subscribe(o: any) {} }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    declare function zipStatic<A extends readonly unknown[]>(...sources: [...InT<A>]): O<A>;
+    export function f<T, R>(source: O<T>, sub: any, ...sources: Array<In<any> | ((...values: Array<any>) => R)>) {
+      zipStatic(source as In<any>, ...(sources as Array<In<any>>)).subscribe(sub);
+    }
+  `
+  project(t, zipSrc, {}, cfg)('check', 0)
+  // Negative: spreading incompatible array into mapped rest tuple must fail
+  project(t, zipSrc.replace('...(sources as Array<In<any>>)', '...([1, 2] as number[])'), {}, cfg)('check', 2)
+
+  const wtSrc = `
+    class Sub { unsubscribe() {} }
+    class Subj<T> { value!: T; complete() {} }
+    declare function arrRemove<T>(arr: T[] | undefined | null, item: T): void;
+    export function f<T>() {
+      let recs: WindowRecord<T>[] | null = [];
+      const close = (record: { window: Subj<T>; subs: Sub }) => { arrRemove(recs, record); };
+      void close;
+    }
+    interface WindowRecord<T> { seen: number; window: Subj<T>; subs: Sub; }
+  `
+  project(t, wtSrc, {}, cfg)('check', 0)
+  // Negative: unrelated record passed to arrRemove must fail
+  project(t, wtSrc.replace('record: { window: Subj<T>; subs: Sub }', 'record: { wrong: number }'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

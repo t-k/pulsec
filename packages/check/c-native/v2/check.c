@@ -18181,7 +18181,7 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
             c->graph.types[m->argument].kind == TYPE_UNION ||
             c->graph.types[m->argument].intersection) &&
            (satisfies_constraint(c, actual, m->argument, 0) ||
-            (c->graph.types[m->argument].kind == TYPE_APPLICATION &&
+            ((c->graph.types[m->argument].kind == TYPE_APPLICATION || c->graph.types[m->argument].application) &&
              concrete_record(c, m->argument, 0) > TYPE_POISON &&
              (v2_relate(&c->graph, actual, concrete_record(c, m->argument, 0)) == REL_TRUE ||
               (!c->graph.types[actual].incomplete &&
@@ -20599,6 +20599,16 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                     V2Type inner_a0 = c->graph.types[sp.aliasTypeArguments[0]];
                     elems[k] = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
                         .base = inner_a0.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+                  } else if (sp.kind == TYPE_ARRAY && sp.base > TYPE_POISON) {
+                    TypeMapper pmap = {probe, 0, NULL};
+                    if (sp.base == TYPE_ANY)
+                      elems[k] = TYPE_ANY;
+                    else if (infer_argument(c, &pmap, formal_elem, sp.base, 0) && pmap.argument > TYPE_POISON)
+                      elems[k] = pmap.argument;
+                    else if (infer_argument(c, &pmap, v2_type(&c->graph, pitem), sp.base, 0) && pmap.argument > TYPE_POISON)
+                      elems[k] = pmap.argument;
+                    else
+                      ok = false;
                   } else {
                     ok = false;
                   }
