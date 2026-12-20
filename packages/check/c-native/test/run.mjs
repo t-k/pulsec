@@ -15216,6 +15216,46 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ajax.ts optional-chain document.cookie match/pop and TestScheduler string spread, static this, and Map.set contextual object', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const cookieSrc = `export function f() { return document?.cookie.match(/x/)?.pop() ?? ''; }`
+  project(t, cookieSrc, {}, cfg)('check', 0)
+  // Negative: invalid match argument after optional chain must still fail
+  project(t, cookieSrc.replace('/x/', '42'), {}, cfg)('check', 2)
+  // String spread in array literal
+  const strSpread = `export function parse(s: string) { const chars = [...s]; return chars.length; }`
+  project(t, strSpread, {}, cfg)('check', 0)
+  project(t, strSpread.replace('s: string', 's: number'), {}, cfg)('check', 2)
+  // Static method arrow reading static field via this and private static via class name
+  const staticSrc = `
+    export class TS {
+      static factor = 10;
+      private static secret = new TS();
+      static create() { return TS.secret; }
+      static calc(n: number) {
+        const adv = (c: number) => c * this.factor;
+        return adv(n);
+      }
+    }
+  `
+  project(t, staticSrc, {}, cfg)('check', 0)
+  // Negative: external access to private static field must still emit TS2341
+  const staticBad = project(t, staticSrc + `\nexport const bad = TS.secret;`, {}, cfg)('check', 2, '--json')
+  assert.equal(staticBad.reports[0].code, 2341)
+  // Map.set contextual object literal
+  const mapSrc = `
+    type Entry = { due: number; handler: () => void; type: 'immediate' | 'timeout'; };
+    export function run() {
+      const m = new Map<number, Entry>();
+      m.set(1, { due: 0, handler: () => {}, type: 'immediate' });
+    }
+  `
+  project(t, mapSrc, {}, cfg)('check', 0)
+  // Negative: invalid literal union member in Map.set object literal must fail
+  const mapBad = project(t, mapSrc.replace("'immediate'", "'bogus'"), {}, cfg)('check', 1, '--json')
+  assert.equal(mapBad.reports[0].code, 2322)
+})
+
 test('wave2 ajax.ts hasOwnProperty on Readonly<Record> and TestScheduler instanceof on unbounded type parameter', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const hop = `
