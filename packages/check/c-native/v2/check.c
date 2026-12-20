@@ -177,6 +177,19 @@ static bool v2_check_needs_super_barrier(uint16_t kind)
   return kind == KFunctionDeclaration || kind == KFunctionExpression || kind == KClassDeclaration;
 }
 
+_Static_assert(VAR_DEFAULT == 0 && VAR_OUT == 2, "guarded variance encoding");
+/* Only a positive, guarded occurrence may use the enclosing result bound.
+   An undecided relation cannot discharge either direction. */
+static bool v2_check_guarded_child(uint32_t variance, uint32_t alias, uint32_t child_alias,
+                                   uint32_t arity, uint32_t relation)
+  _ensures(return == ((variance == 0u || variance == 2u) &&
+                      alias > TYPE_POISON && child_alias == alias && arity == 1u &&
+                      relation == REL_TRUE))
+{
+  return (variance == 0u || variance == 2u) &&
+         alias > TYPE_POISON && child_alias == alias && arity == 1u && relation == REL_TRUE;
+}
+
 static bool v2_check_lib_mask_subset(uint64_t req0, uint64_t req1,
                                      uint64_t active0, uint64_t active1)
   _ensures(return == (((req0 & ~active0) == 0u) && ((req1 & ~active1) == 0u)))
@@ -2010,60 +2023,94 @@ static TypeId bound(Checker *c, TypeId id) {
   return TYPE_POISON;
 }
 
+typedef struct PositionFrame {
+  TypeId id, param;
+  unsigned position;
+  const struct PositionFrame *parent;
+} PositionFrame;
+
 /* Check negative positions in interface fields, following a generic
    alias through its formal parameter once the alias body is available. */
-static bool input_positions(Checker *c, TypeId id, TypeId param, unsigned position, unsigned depth) {
+static bool input_positions(Checker *c, const PositionFrame *parent, TypeId id, TypeId param, unsigned position, unsigned depth) {
   if (id == param)
     return position == VAR_IN;
+  /* Recurring at the same polarity creates no additional obligation.
+     Other fields and occurrences at the opposite polarity still matter. */
+  for (const PositionFrame *f = parent; f; f = f->parent)
+    if (f->id == id && f->param == param && f->position == position)
+      return true;
+  PositionFrame frame = {id, param, position, parent};
   if (depth >= 64)
     return false;
   V2Type t = c->graph.types[id];
   if (t.kind == TYPE_RECORD && t.application)
-    return input_positions(c, t.application, param, position, depth + 1);
+    return input_positions(c, &frame, t.application, param, position, depth + 1);
   /* A named, non-generic declaration has no free interface formals.
      Its fields may recursively reference the declaration itself. */
-  if (t.kind == TYPE_RECORD && t.literal && !t.parameter && !t.parameter_count && !t.projected_keys)
+  if (t.kind == TYPE_RECORD && (t.literal || t.closed_alias == id) && !t.parameter &&
+      !t.parameter_count && !t.projected_keys)
     return !t.incomplete;
   unsigned inverse = position == VAR_BOTH ? VAR_BOTH : position == VAR_IN ? VAR_OUT : VAR_IN;
   if (t.kind == TYPE_FUNCTION && t.signature) {
     for (Signature *sig = t.signature; sig; sig = sig->overload) {
-      if (sig->this_type && !input_positions(c, sig->this_type, param, inverse, depth + 1))
+      if (sig->this_type && !input_positions(c, &frame, sig->this_type, param, inverse, depth + 1))
         return false;
       for (uint32_t k = 0; k < sig->count; k++)
-        if (!input_positions(c, sig->parameters[k], param, inverse, depth + 1))
+        if (!input_positions(c, &frame, sig->parameters[k], param, inverse, depth + 1))
           return false;
-      if (!input_positions(c, sig->result, param, position, depth + 1))
+      if (!input_positions(c, &frame, sig->result, param, position, depth + 1))
         return false;
     }
   } else if (t.kind == TYPE_UNION || t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
     for (uint32_t k = 0; k < t.count; k++)
-      if (!input_positions(c, t.members[k], param, position, depth + 1))
+      if (!input_positions(c, &frame, t.members[k], param, position, depth + 1))
         return false;
   } else if (t.kind == TYPE_ARRAY || t.kind == TYPE_PROMISE)
-    return input_positions(c, t.base, param, position, depth + 1);
+    return input_positions(c, &frame, t.base, param, position, depth + 1);
   else if (t.kind == TYPE_RECORD) {
-    if (t.signature || t.construct || (t.number_index && !input_positions(c, t.number_index, param, position, depth + 1)) ||
-        (t.base && !input_positions(c, t.base, param, position, depth + 1)))
+    if (t.signature || t.construct || (t.number_index && !input_positions(c, &frame, t.number_index, param, position, depth + 1)) ||
+        (t.base && !input_positions(c, &frame, t.base, param, position, depth + 1)))
       return false;
-    for (Property *p = t.properties; p; p = p->next)
-      if (!input_positions(c, p->type, param, position, depth + 1))
+    for (Property *p = t.properties; p; p = p->next) {
+      if (!input_positions(c, &frame, p->type, param, position, depth + 1))
         return false;
+    }
   } else if (t.kind == TYPE_DEFERRED) {
     V2Type alias = c->graph.types[t.parameter];
     if (t.intersection && t.aliasCount) {
       for (uint32_t k = 0; k < t.aliasCount; k++)
-        if (!input_positions(c, t.aliasTypeArguments[k], param, position, depth + 1))
+        if (!input_positions(c, &frame, t.aliasTypeArguments[k], param, position, depth + 1))
           return false;
       return true;
     }
     if (t.literal && eq(t.literal, "Partial") && t.aliasCount == 1)
-      return input_positions(c, t.aliasTypeArguments[0], param, VAR_BOTH, depth + 1);
+      return input_positions(c, &frame, t.aliasTypeArguments[0], param, VAR_BOTH, depth + 1);
     if (alias.kind != TYPE_ALIAS || !alias.base || !alias.parameters || t.aliasCount != alias.aliasCount)
       return false;
+    V2Type body = c->graph.types[alias.base];
+    /* A distributive wrapper over primitives preserves output positions
+       when its other alternative passes the original value through. */
+    if (body.conditional && body.aliasCount == 4 && t.aliasCount == 1 &&
+        body.aliasTypeArguments[0] == alias.parameter && body.aliasTypeArguments[3] == alias.parameter &&
+        position == VAR_IN) {
+      V2Type pattern = c->graph.types[body.aliasTypeArguments[1]];
+      bool primitives = pattern.kind == TYPE_UNION;
+      for (uint32_t j = 0; primitives && j < pattern.count; j++)
+        primitives = pattern.members[j] == TYPE_BOOLEAN || pattern.members[j] == TYPE_NUMBER ||
+                     pattern.members[j] == TYPE_BIGINT || pattern.members[j] == TYPE_STRING ||
+                     pattern.members[j] == TYPE_NULL || pattern.members[j] == TYPE_UNDEFINED;
+      V2Type wrap = c->graph.types[body.aliasTypeArguments[2]];
+      if (primitives && wrap.kind == TYPE_APPLICATION && wrap.count == 1 &&
+          c->graph.types[wrap.members[0]].base == body.aliasTypeArguments[1] &&
+          c->graph.types[wrap.members[0]].kind == TYPE_PARAMETER &&
+          c->graph.types[wrap.members[0]].parameter == alias.parameter &&
+          input_positions(c, &frame, body.aliasTypeArguments[2], wrap.members[0], position, depth + 1))
+        return input_positions(c, &frame, t.aliasTypeArguments[0], param, position, depth + 1);
+    }
     for (uint32_t k = 0; k < t.aliasCount; k++) {
       TypeId arg = t.aliasTypeArguments[k];
-      if (arg == param ? !input_positions(c, alias.base, alias.parameters[k], position, depth + 1) :
-          !input_positions(c, arg, param, VAR_BOTH, depth + 1))
+      if (arg == param ? !input_positions(c, &frame, alias.base, alias.parameters[k], position, depth + 1) :
+          !input_positions(c, &frame, arg, param, VAR_BOTH, depth + 1))
         return false;
     }
   } else if (t.kind == TYPE_APPLICATION) {
@@ -2073,14 +2120,14 @@ static bool input_positions(Checker *c, TypeId id, TypeId param, unsigned positi
     for (uint32_t k = 0; k < t.count; k++) {
       TypeId arg = t.members[k];
       if (arg == param) {
-        if (!input_positions(c, t.base, owner.parameters[k], position, depth + 1))
+        if (!input_positions(c, &frame, t.base, owner.parameters[k], position, depth + 1))
           return false;
-      } else if (!input_positions(c, arg, param, VAR_BOTH, depth + 1))
+      } else if (!input_positions(c, &frame, arg, param, VAR_BOTH, depth + 1))
         return false;
     }
   } else if (t.kind == TYPE_INDEXED)
-    return input_positions(c, t.base, param, VAR_BOTH, depth + 1) &&
-           input_positions(c, t.parameter, param, VAR_BOTH, depth + 1);
+    return input_positions(c, &frame, t.base, param, VAR_BOTH, depth + 1) &&
+           input_positions(c, &frame, t.parameter, param, VAR_BOTH, depth + 1);
   return true;
 }
 
@@ -2088,12 +2135,12 @@ static bool input_positions(Checker *c, TypeId id, TypeId param, unsigned positi
    parameter lists independently of the recursive result. */
 static bool dictionary_output(Checker *c, TypeId id, TypeId formal) {
   V2Type owner = c->graph.types[id];
-  if (input_positions(c, id, formal, VAR_IN, 0))
+  if (input_positions(c, NULL, id, formal, VAR_IN, 0))
     return true;
   if (!owner.heritage || owner.incomplete || owner.base || owner.number_index || owner.signature || owner.construct)
     return false;
   for (Property *p = owner.properties; p; p = p->next) {
-    if (input_positions(c, p->type, formal, VAR_IN, 0))
+    if (input_positions(c, NULL, p->type, formal, VAR_IN, 0))
       continue;
     V2Type field = c->graph.types[p->type];
     if (field.kind != TYPE_FUNCTION || !field.signature)
@@ -2103,11 +2150,11 @@ static bool dictionary_output(Checker *c, TypeId id, TypeId formal) {
       if (!sig->implementation && !sig->origin && !field.signature->overload &&
           !(result.kind == TYPE_APPLICATION && result.base == id && result.count == 1 && result.members[0] == formal))
         return false;
-      if (sig->this_type && !input_positions(c, sig->this_type, formal, VAR_OUT, 0))
+      if (sig->this_type && !input_positions(c, NULL, sig->this_type, formal, VAR_OUT, 0))
         return false;
       for (uint32_t k = 0; k < sig->count; k++) {
         TypeId arg = sig->parameters[k];
-        if (!input_positions(c, arg, formal, VAR_OUT, 0))
+        if (!input_positions(c, NULL, arg, formal, VAR_OUT, 0))
           return false;
       }
     }
@@ -3787,6 +3834,68 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   if (t.kind == TYPE_DEFERRED && t.parameter && t.aliasCount == 1 &&
       c->graph.types[t.parameter].kind == TYPE_ALIAS && c->graph.types[t.parameter].parameter &&
       c->graph.types[c->graph.types[t.parameter].base].conditional) {
+    /* A recursive conditional can change its input at each step. Prove the
+       bound for the open definition, checking every constructor argument.
+       In a positive recursive position the same bound applies to any input. */
+    if (bound_type.kind == TYPE_UNION) {
+      /* The final alternative may give a tighter invariant than the
+         caller's bound. Other constructors need not accept every value
+         allowed by this particular caller. */
+      TypeId branch = c->graph.types[t.parameter].base, fallback = branch;
+      unsigned levels = 0;
+      while (levels < 32 && c->graph.types[fallback].conditional && c->graph.types[fallback].aliasCount == 4) {
+        fallback = c->graph.types[fallback].aliasTypeArguments[3];
+        levels++;
+      }
+      V2Type invariant = c->graph.types[fallback];
+      bool guarded = false;
+      /* The invariant must be closed over the changing input. A union
+         built before the formal cannot mention the formal itself. */
+      bool proved = invariant.kind == TYPE_UNION && fallback < c->graph.types[t.parameter].parameter &&
+                    v2_relate(&c->graph, fallback, constraint) == REL_TRUE;
+      for (unsigned level = 0; proved && level < levels; level++) {
+        V2Type choice = c->graph.types[branch];
+        TypeId then_id = choice.aliasTypeArguments[2];
+        V2Type then = c->graph.types[then_id];
+        bool fits = v2_relate(&c->graph, then_id, fallback) == REL_TRUE;
+        for (uint32_t j = 0; !fits && then.kind == TYPE_APPLICATION && j < invariant.count; j++) {
+          V2Type target = c->graph.types[invariant.members[j]];
+          if (target.kind == TYPE_RECORD && target.application && !target.fresh && !target.incomplete)
+            target = c->graph.types[target.application];
+          V2Type owner = c->graph.types[then.base];
+          if (target.kind != TYPE_APPLICATION || target.base != then.base || target.count != then.count ||
+              then.count != owner.parameter_count || owner.incomplete || !owner.parameters)
+            continue;
+          bool recursive = false;
+          fits = true;
+          for (uint32_t k = 0; fits && k < then.count; k++) {
+            V2Type input = c->graph.types[then.members[k]];
+            unsigned variance = c->graph.types[owner.parameters[k]].variance;
+            if (variance == VAR_DEFAULT && then.members[k] != target.members[k]) {
+              /* Method parameters are bivariant, function properties are not. */
+              for (Property *p = owner.properties; p; p = p->next)
+                if (!p->instance_method && !input_positions(c, NULL, p->type, owner.parameters[k], VAR_IN, 0)) {
+                  variance = VAR_BOTH;
+                  break;
+                }
+            }
+            if (input.kind == TYPE_DEFERRED && input.parameter == t.parameter) {
+              fits = v2_check_guarded_child(variance, t.parameter, input.parameter, input.aliasCount,
+                                            v2_relate(&c->graph, fallback, target.members[k]));
+              recursive = true;
+            } else {
+              fits = (variance == VAR_IN || v2_relate(&c->graph, then.members[k], target.members[k]) == REL_TRUE) &&
+                     (!(variance & VAR_IN) || v2_relate(&c->graph, target.members[k], then.members[k]) == REL_TRUE);
+            }
+          }
+          guarded |= fits && recursive;
+        }
+        proved = fits;
+        branch = choice.aliasTypeArguments[3];
+      }
+      if (proved && guarded)
+        return true;
+    }
     TypeId inst = v2_instantiate(&c->graph, c->graph.types[t.parameter].base,
         (TypeMapper){c->graph.types[t.parameter].parameter, t.aliasTypeArguments[0]});
     if (inst != TYPE_POISON && inst != arg && satisfies_constraint(c, inst, constraint, depth + 1))
@@ -10305,7 +10414,7 @@ static bool independent_type(Checker *c, TypeId id, TypeId param, unsigned depth
   }
   if (t.kind == TYPE_PROMISE || t.kind == TYPE_ARRAY)
     return independent_type(c, t.base, param, depth + 1);
-  return input_positions(c, id, param, VAR_BOTH, depth);
+  return input_positions(c, NULL, id, param, VAR_BOTH, depth);
 }
 
 /* Follow a parameter through callback aliases and class members. A method
@@ -40663,6 +40772,11 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (v2_relate(&c->graph, a, b) == REL_TRUE)
     return true;
   V2Type x = c->graph.types[a], y = c->graph.types[b];
+  if (x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount == 1 && y.kind == TYPE_UNION &&
+      c->graph.types[x.parameter].kind == TYPE_ALIAS &&
+      c->graph.types[c->graph.types[x.parameter].base].conditional &&
+      satisfies_constraint(c, a, b, depth + 1))
+    return true;
   if (y.kind == TYPE_UNION && depth < 12) {
     for (uint32_t m = 0; m < y.count; m++)
       if (overload_related(c, a, y.members[m], depth + 1))
@@ -41148,7 +41262,7 @@ static bool fluent_family(Checker *c, TypeId source, TypeId target, Signature *s
   for (unsigned k = 0; k + 1 < a.count; k++)
     if (a.members[k] != cls.parameters[k])
       return false;
-  if (a.members[a.count - 1] <= TYPE_POISON || !input_positions(c, target, output, VAR_BOTH, 0))
+  if (a.members[a.count - 1] <= TYPE_POISON || !input_positions(c, NULL, target, output, VAR_BOTH, 0))
     return false;
   if (b.application)
     b = c->graph.types[b.application];
@@ -41177,9 +41291,9 @@ static bool fluent_family(Checker *c, TypeId source, TypeId target, Signature *s
         return false;
       V2Type ret = c->graph.types[m->result];
       if (!(ret.kind == TYPE_APPLICATION && ret.base == source) &&
-          !input_positions(c, m->result, output, VAR_BOTH, 0) &&
+          !input_positions(c, NULL, m->result, output, VAR_BOTH, 0) &&
           !(ret.kind == TYPE_APPLICATION && ret.count == 1 && c->graph.types[ret.base].parameter_count == 1 &&
-            input_positions(c, ret.base, c->graph.types[ret.base].parameters[0], VAR_BOTH, 0)))
+            input_positions(c, NULL, ret.base, c->graph.types[ret.base].parameters[0], VAR_BOTH, 0)))
         return false;
     }
   }
@@ -42616,6 +42730,11 @@ static bool link_module(Checker *c, uint32_t i) {
       return decline(c, item, "unresolved module binding");
     bool only = types || (!def && type_only(c, item));
     TypeId value = only ? 0 : e->value;
+    if (importing && value && c->graph.types[value].fresh && c->graph.types[value].base == TYPE_STRING) {
+      const char *key = literal_key(c, value);
+      if (key)
+        value = string_type(c, TYPE_LITERAL, key);
+    }
     if (importing && only && !e->type && e->value) {
       if (!linked) {
         /* A type-only value import is usable in typeof, never as a value. */
@@ -42635,6 +42754,13 @@ static bool link_module(Checker *c, uint32_t i) {
       diagnostic(c, item, 1484, format(c->graph.arena,
           "'%s' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.", alias));
     if (linked) {
+      /* During cyclic linking, the instance type can arrive before the
+         constructor. Keep type-only uses valid without binding a value. */
+      if (only && e->type && e->value && c->graph.types[e->value].kind == TYPE_CLASS) {
+        Binding *local = find(c->types, alias);
+        if (local && local->type == e->type)
+          local->query = e->value;
+      }
       if (value && !find(c->values, alias)) {
         push(c, &c->values, alias, value, false);
         track(c, c->values, def ? list : child(c, item, count - 1), LOCAL_VALUE);
@@ -48012,7 +48138,7 @@ static bool validate_pending(Checker *c, bool tracing) {
       return decline(c, p->syntax, "unsupported forward overload parameter relation");
   c->overload_checks = NULL;
   for (PendingConstraint *p = c->input_checks; p; p = p->next)
-    if (!input_positions(c, p->argument, p->constraint, VAR_OUT, 0))
+    if (!input_positions(c, NULL, p->argument, p->constraint, VAR_OUT, 0))
       return decline(c, p->syntax, "invalid input variance");
   c->input_checks = NULL;
   for (PendingConstraint *p = c->projections; p; p = p->next) {

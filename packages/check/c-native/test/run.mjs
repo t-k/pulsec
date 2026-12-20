@@ -13001,3 +13001,47 @@ test('v2 maps the legacy esnext.asynciterable name to the active ES2018 library'
     project(t, src.replace('esnext.asynciterable', 'esnext.baditerable'), {}, active)('check', 2, '--v2')
   }
 })
+
+test('v2 checks all branches of a recursive conditional against a union bound', t => {
+  const source = `
+    export class Leaf<T = unknown> { value!: T }
+    export class Branch<T extends Tree = Tree> { children!: T[] }
+    export type Tree = Leaf | Branch
+    export type Shape<T> = T extends number ? Leaf<T>
+      : T extends Array<any> ? Branch<Shape<T[number]>>
+      : Tree
+    export type Wrap<T> = Branch<Shape<T>>
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace(': Tree\n', ': string\n'))('check', 2, '--v2')
+  const overload = source + `
+    export class Factory {
+      create<T>(value: T): Shape<T>
+      create(value: unknown): Tree { return new Leaf() }
+    }
+  `
+  project(t, overload)('check', 0, '--v2')
+  project(t, overload.replace('Leaf<T>\n', 'string\n'))('check', 2, '--v2')
+  const sink = source.replace('children!: T[]', 'accept!: (value: T) => void')
+  project(t, sink)('check', 2, '--v2')
+})
+
+test('v2 resolves typeof on a class imported only as a type in a cycle', t => {
+  const files = { 'src/other.ts': `import type { Box } from './main'
+    export class Other { static readonly tag = 'a'; box!: Box }` }
+  const source = `import type { Other } from './other'
+    export class Box { other!: Other }
+    export function read(ctor: typeof Other): string { return ctor.tag }`
+  project(t, source, files)('check', 0, '--v2')
+  project(t, source + '\nexport const bad = new Other()', files)('check', 2, '--v2')
+})
+
+test('v2 compares the content of exported literal constants across modules', t => {
+  const files = { 'src/values.ts': `export const MODE = 'flow'
+    export function fold(mode: 'flow' | 'block' = 'flow') { return mode }` }
+  const source = "import { MODE, fold } from './values'; export function run() { return fold(MODE) }"
+  project(t, source, files)('check', 0, '--v2')
+  const invalid = { 'src/values.ts': files['src/values.ts'].replace("= 'flow'", "= 'other'") }
+  const { reports } = project(t, source, invalid)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2345])
+})
