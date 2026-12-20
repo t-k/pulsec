@@ -18135,6 +18135,13 @@ static TypeId expand_alias(Checker *c, TypeId id) {
 static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId actual, unsigned depth) {
   if (actual == TYPE_POISON || formal == TYPE_POISON || depth > 32)
     return false;
+  if (actual == TYPE_ANY && c->graph.types[formal].kind == TYPE_UNION) {
+    V2Type fu = c->graph.types[formal];
+    for (uint32_t k = 0; k < fu.count; k++)
+      if (c->graph.types[fu.members[k]].kind == TYPE_PARAMETER &&
+          infer_argument(c, map, fu.members[k], TYPE_ANY, depth + 1))
+        return true;
+  }
   for (TypeMapper *m = map; m; m = m->next ? m + 1 : NULL) {
     if (m->parameter == formal) {
       if (!m->argument || m->argument == TYPE_NEVER) {
@@ -20643,6 +20650,29 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         }
         if (all_bound)
           return instantiate_call_result(c, s->result, map[0]);
+      }
+      if (spread > TYPE_POISON && c->graph.types[spread].kind == TYPE_ARRAY &&
+          c->graph.types[spread].base == TYPE_ANY && s->type_count >= 1) {
+        TypeMapper *map = alloc_zero(c->graph.arena, s->type_count * sizeof *map);
+        for (uint32_t k = 0; k < s->type_count; k++) {
+          TypeId tp = s->type_params[k];
+          TypeId arg = c->graph.types[bound(c, tp)].kind == TYPE_ARRAY ? spread : 0;
+          map[k] = (TypeMapper){tp, arg, k + 1 < s->type_count ? &map[k + 1] : NULL};
+        }
+        if (expected > TYPE_POISON && expected != TYPE_UNKNOWN && expected != TYPE_ANY) {
+          TypeId ra = c->graph.types[s->result].application ? c->graph.types[s->result].application : s->result;
+          TypeId ea = c->graph.types[expected].application ? c->graph.types[expected].application : expected;
+          if (c->graph.types[ra].kind == TYPE_APPLICATION && c->graph.types[ea].kind == TYPE_APPLICATION &&
+              c->graph.types[ra].base == c->graph.types[ea].base && c->graph.types[ra].count == c->graph.types[ea].count)
+            for (uint32_t k = 0; k < c->graph.types[ra].count; k++)
+              for (uint32_t m = 0; m < s->type_count; m++)
+                if (!map[m].argument && c->graph.types[ra].members[k] == map[m].parameter)
+                  map[m].argument = c->graph.types[ea].members[k];
+        }
+        for (uint32_t k = 0; k < s->type_count; k++)
+          if (!map[k].argument)
+            map[k].argument = c->graph.types[map[k].parameter].base ? c->graph.types[map[k].parameter].base : TYPE_UNKNOWN;
+        return instantiate_call_result(c, s->result, map[0]);
       }
     }
     if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
@@ -44800,6 +44830,18 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
               if (s->type_params[tp] != sig->type_params[tp] && sb == tb) {
                 ren[rn] = (TypeMapper){s->type_params[tp], sig->type_params[tp], rn ? &ren[rn - 1] : NULL};
                 rn++;
+              } else if (s->type_params[tp] != sig->type_params[tp] && c->graph.types[s->type_params[tp]].literal) {
+                const char *sn = c->graph.types[s->type_params[tp]].literal;
+                for (uint32_t tp2 = 0; tp2 < sig->type_count; tp2++) {
+                  if (c->graph.types[sig->type_params[tp2]].literal &&
+                      eq(sn, c->graph.types[sig->type_params[tp2]].literal) &&
+                      (sb == c->graph.types[sig->type_params[tp2]].base ||
+                       v2_relate(&c->graph, sb, c->graph.types[sig->type_params[tp2]].base) == REL_TRUE)) {
+                    ren[rn] = (TypeMapper){s->type_params[tp], sig->type_params[tp2], rn ? &ren[rn - 1] : NULL};
+                    rn++;
+                    break;
+                  }
+                }
               }
             }
             if (rn)

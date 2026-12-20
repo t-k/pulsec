@@ -14842,6 +14842,42 @@ test('wave2 raceWith explicit union type arg over spread mapped rest tuple', t =
   project(t, rwSrc.replace('raceInit<T | A[number]>([source, ...otherSources])', 'raceInit<number>([source, ...otherSources])'), {}, cfg)('check', 2)
 })
 
+test('wave2 any[] spread into rest tuple and name-matched subtype-bound overload alpha-renaming', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const raceSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    type Op<T, R> = (s: O<T>) => O<R>;
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    declare function raceWith<T, A extends readonly unknown[]>(...otherSources: [...InT<A>]): Op<T, T | A[number]>;
+    export function race<T, A extends readonly unknown[]>(...otherSources: [...InT<A>]): Op<T, T | A[number]>;
+    export function race<T>(...args: any[]): Op<T, unknown> {
+      return raceWith(...argsOrArgArray(args));
+    }
+  `
+  project(t, raceSrc, {}, cfg)('check', 0)
+  // Negative: incompatible explicit return type on spread any[] must not pass
+  project(t, raceSrc.replace('export function race<T>(...args: any[]): Op<T, unknown>', 'export function race<T>(...args: any[]): number'), {}, cfg)('check', 2)
+
+  const ovSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type Op<T, R> = (s: O<T>) => O<R>;
+    export interface Cfg<T, O2 extends In<any>, M> {
+      each?: number;
+      with?: (info: { meta: M }) => O2;
+    }
+    export function timeout<T, O2 extends In<unknown> = O<T>, M = unknown>(config: Cfg<T, O2, M>): Op<T, T>;
+    export function timeout<T, O2 extends In<any> = O<any>, M = any>(config: Cfg<T, O2, M>): Op<T, any> {
+      return (s) => s;
+    }
+  `
+  project(t, ovSrc, {}, cfg)('check', 0)
+  // Negative: incompatible overload bound (string is not assignable to In<any>) must fail
+  project(t, ovSrc.replace('O2 extends In<unknown> = O<T>', 'O2 extends string = string'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
