@@ -18737,6 +18737,31 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         return false;
     return true;
   }
+  if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && !x.signature->overload && y.signature->overload && depth < 16) {
+    uint32_t mcount = 0;
+    for (TypeMapper *m = map; m; m = m->next ? m + 1 : NULL)
+      mcount++;
+    TypeId *saved = mcount ? alloc_zero(c->graph.arena, mcount * sizeof *saved) : NULL;
+    for (uint32_t mi = 0; mi < mcount; mi++)
+      saved[mi] = map[mi].argument;
+    for (Signature *ys = y.signature->implementation && y.signature->overload ? y.signature->overload : y.signature;
+         ys; ys = ys->overload) {
+      if (ys->implementation && ys->overload)
+        continue;
+      if (ys->count == 0 && x.signature->count > 0)
+        continue;
+      for (uint32_t mi = 0; mi < mcount; mi++)
+        map[mi].argument = saved[mi];
+      Signature *copy = NEW(c->graph.arena, Signature);
+      *copy = *ys;
+      copy->overload = NULL;
+      TypeId yid = v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = copy});
+      if (yid > TYPE_POISON && infer_argument(c, map, formal, yid, depth + 1))
+        return true;
+    }
+    for (uint32_t mi = 0; mi < mcount; mi++)
+      map[mi].argument = saved[mi];
+  }
   if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && !x.signature->overload && !y.signature->overload &&
       (x.signature->count == y.signature->count || (x.signature->count > y.signature->count &&
        !x.signature->rest && !y.signature->rest && y.signature->required <= x.signature->required))) {
@@ -19220,6 +19245,20 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     }
     if (ok)
       return true;
+  }
+  if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && x.signature && y.signature &&
+      x.signature->overload && !y.signature->overload && depth < 16) {
+    for (Signature *xs = x.signature->implementation && x.signature->overload ? x.signature->overload : x.signature;
+         xs; xs = xs->overload) {
+      if (xs->implementation && xs->overload)
+        continue;
+      Signature *copy = NEW(c->graph.arena, Signature);
+      *copy = *xs;
+      copy->overload = NULL;
+      TypeId xid = v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = copy});
+      if (xid > TYPE_POISON && accepts_argument(c, xid, target, depth + 1))
+        return true;
+    }
   }
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION) {
     TypeId sx = concrete_record(c, source, 0);
@@ -20871,6 +20910,54 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             map[k].argument = c->graph.types[map[k].parameter].base ? c->graph.types[map[k].parameter].base : TYPE_UNKNOWN;
         return instantiate_call_result(c, s->result, map[0]);
       }
+      if (spread > TYPE_POISON && c->graph.types[spread].kind == TYPE_ARRAY &&
+          c->graph.types[s->parameters[0]].aliasCount == 1 &&
+          c->graph.types[s->parameters[0]].all_spreads &&
+          c->graph.types[s->parameters[0]].trailing_rest &&
+          s->type_count >= 1) {
+        V2Type a0 = c->graph.types[c->graph.types[s->parameters[0]].aliasTypeArguments[0]];
+        V2Type al = a0.kind == TYPE_DEFERRED && a0.parameter && a0.aliasCount == 1 ? c->graph.types[a0.parameter] : (V2Type){0};
+        V2Type body = al.kind == TYPE_ALIAS && al.base ? c->graph.types[al.base] : (V2Type){0};
+        if (body.kind == TYPE_DEFERRED && body.aliasCount == 2 && body.literal &&
+            eq(body.literal, "mapped projection") && body.aliasTypeArguments[1] > TYPE_POISON &&
+            c->graph.types[body.aliasTypeArguments[1]].kind == TYPE_DEFERRED &&
+            c->graph.types[body.aliasTypeArguments[1]].parameter &&
+            c->graph.types[body.aliasTypeArguments[1]].aliasCount == 1) {
+          TypeId probe = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+          TypeId *parg = alloc_zero(c->graph.arena, sizeof(TypeId));
+          parg[0] = probe;
+          V2Type pitem = c->graph.types[body.aliasTypeArguments[1]];
+          pitem.aliasTypeArguments = parg;
+          TypeId pitem_t = v2_type(&c->graph, pitem);
+          TypeId formal_elem = expand_alias(c, pitem_t);
+          TypeMapper pmap = {probe, 0, NULL};
+          bool matched = (formal_elem > TYPE_POISON && infer_argument(c, &pmap, formal_elem, c->graph.types[spread].base, 0) && pmap.argument > TYPE_POISON) ||
+                         (infer_argument(c, &pmap, pitem_t, c->graph.types[spread].base, 0) && pmap.argument > TYPE_POISON);
+          if (matched) {
+            TypeId inferred_arr = v2_type(&c->graph, (V2Type){.kind = TYPE_ARRAY, .base = pmap.argument});
+            TypeMapper *map = alloc_zero(c->graph.arena, s->type_count * sizeof *map);
+            for (uint32_t k = 0; k < s->type_count; k++) {
+              TypeId tp = s->type_params[k];
+              TypeId arg = tp == a0.aliasTypeArguments[0] ? inferred_arr : 0;
+              map[k] = (TypeMapper){tp, arg, k + 1 < s->type_count ? &map[k + 1] : NULL};
+            }
+            if (expected > TYPE_POISON && expected != TYPE_UNKNOWN && expected != TYPE_ANY) {
+              TypeId ra = c->graph.types[s->result].application ? c->graph.types[s->result].application : s->result;
+              TypeId ea = c->graph.types[expected].application ? c->graph.types[expected].application : expected;
+              if (c->graph.types[ra].kind == TYPE_APPLICATION && c->graph.types[ea].kind == TYPE_APPLICATION &&
+                  c->graph.types[ra].base == c->graph.types[ea].base && c->graph.types[ra].count == c->graph.types[ea].count)
+                for (uint32_t k = 0; k < c->graph.types[ra].count; k++)
+                  for (uint32_t m = 0; m < s->type_count; m++)
+                    if (!map[m].argument && c->graph.types[ra].members[k] == map[m].parameter)
+                      map[m].argument = c->graph.types[ea].members[k];
+            }
+            for (uint32_t k = 0; k < s->type_count; k++)
+              if (!map[k].argument)
+                map[k].argument = c->graph.types[map[k].parameter].base ? c->graph.types[map[k].parameter].base : TYPE_UNKNOWN;
+            return instantiate_call_result(c, s->result, map[0]);
+          }
+        }
+      }
     }
     if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
         node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
@@ -20881,7 +20968,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           satisfies_constraint(c, spread, bound(c, s->parameters[0]), 0))
         return instantiate_call_result(c, s->result, (TypeMapper){s->type_params[0], spread});
     }
-    if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
+    if (s->rest && s->count == 1 && s->type_count >= 1 && count == 1 && l.kind != KLessThanToken &&
         node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
         c->graph.types[s->parameters[0]].kind == TYPE_ARRAY) {
       TypeId spread = synth_expr(c, child(c, child(c, i, 1), 0));
@@ -20904,10 +20991,23 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             actual_e = a_rem;
           }
         }
-        TypeMapper map = {s->type_params[0], 0, NULL};
-        if (infer_argument(c, &map, formal_e, actual_e, 0) && map.argument > TYPE_POISON &&
-            satisfies_constraint(c, map.argument, c->graph.types[s->type_params[0]].base, 0))
-          return instantiate_call_result(c, s->result, map);
+        TypeMapper *map = alloc_zero(c->graph.arena, s->type_count * sizeof *map);
+        for (uint32_t k = 0; k < s->type_count; k++)
+          map[k] = (TypeMapper){s->type_params[k], 0, k + 1 < s->type_count ? &map[k + 1] : NULL};
+        bool ok = infer_argument(c, map, formal_e, actual_e, 0) || accepts_argument(c, actual_e, formal_e, 0);
+        if (ok) {
+          bool all_ok = true;
+          for (uint32_t k = 0; all_ok && k < s->type_count; k++) {
+            if (!map[k].argument)
+              map[k].argument = c->graph.types[map[k].parameter].default_type ?
+                  c->graph.types[map[k].parameter].default_type :
+                  (c->graph.types[map[k].parameter].base ? c->graph.types[map[k].parameter].base : TYPE_UNKNOWN);
+            if (map[k].argument == TYPE_POISON || !satisfies_constraint(c, map[k].argument, c->graph.types[map[k].parameter].base, 0))
+              all_ok = false;
+          }
+          if (all_ok)
+            return instantiate_call_result(c, s->result, map[0]);
+        }
       }
     }
     if (s->rest && s->count == 1 && s->type_count && s->parameters[0] == s->type_params[s->type_count - 1]) {

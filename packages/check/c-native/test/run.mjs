@@ -15216,6 +15216,40 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 combineLatestAll overloaded function argument and non-any array spread into rest tuple / multi-param rest', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const ovArg = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Op<T, R> = (s: O<T>) => O<R>;
+    declare function joinAll<T, R>(joinFn: (sources: In<T>[]) => O<T>, project?: (...args: any[]) => R): Op<In<T>, R>;
+    declare function combine<T>(sources: In<T>[]): O<T>;
+    declare function combine<T, R>(sources: In<T>[], project: (v: T) => R): O<R>;
+    export function combineAll<R>(project?: (...values: any[]) => R) {
+      return joinAll(combine, project);
+    }
+  `
+  project(t, ovArg, {}, cfg)('check', 0)
+  // Negative: incompatible overloaded function argument must still fail
+  const ovArgBad = ovArg
+    .replace('declare function combine<T>(sources: In<T>[]): O<T>;', 'declare function combine(x: number): O<string>;')
+    .replace('declare function combine<T, R>(sources: In<T>[], project: (v: T) => R): O<R>;', 'declare function combine(x: boolean): O<boolean>;')
+  project(t, ovArgBad, {}, cfg)('check', 2)
+  // Multi-type-param rest array spread (operators/combineLatest-style)
+  const spreadSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Op<T, R> = (s: O<T>) => O<R>;
+    declare function cl<T, R>(...args: (In<any> | ((...v: any[]) => R))[]): Op<T, unknown>;
+    export function wrap<T, R>(args: Array<In<any>>): Op<T, unknown> {
+      return cl(...args);
+    }
+  `
+  project(t, spreadSrc, {}, cfg)('check', 0)
+  // Negative: incompatible array element spread into rest parameter must still fail
+  project(t, spreadSrc.replace('args: Array<In<any>>', 'args: number[]'), {}, cfg)('check', 2)
+})
+
 test('wave2 publishBehavior/publishLast nominal heritage with generic method and private field via .instance', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `
