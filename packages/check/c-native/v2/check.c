@@ -43607,6 +43607,18 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       return true;
   }
   V2Type ym = y.kind == TYPE_RECORD && y.application ? c->graph.types[y.application] : y;
+  V2Type xm = x.kind == TYPE_RECORD && x.application ? c->graph.types[x.application] : x;
+  if (xm.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && xm.base == ym.base && xm.count == ym.count && depth < 16) {
+    bool all_ok = true;
+    for (uint32_t j = 0; all_ok && j < xm.count; j++) {
+      if (ym.members[j] == TYPE_UNKNOWN || ym.members[j] == TYPE_ANY ||
+          overload_related(c, xm.members[j], ym.members[j], depth + 1))
+        continue;
+      all_ok = false;
+    }
+    if (all_ok)
+      return true;
+  }
   if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base != ym.base &&
       c->graph.types[ym.base].kind == TYPE_RECORD && c->graph.types[ym.base].heritage &&
       !c->graph.types[ym.base].properties &&
@@ -45392,7 +45404,8 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
     } else
       sig->result = c->async ? promise(c, inferred) : inferred;
     for (Signature *s = sig->overload; s; s = s->overload)
-      if (!overload_related(c, s->result, sig->result, 0))
+      if (!overload_related(c, s->result, sig->result, 0) &&
+          v2_relate(&c->graph, sig->result, s->result) != REL_TRUE)
         return decline(c, i, "unsupported overload return relation");
     if (sig->result == TYPE_POISON)
       return false;

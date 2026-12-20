@@ -15216,6 +15216,42 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 pairs.ts overload return relation with unwrapped record applications and strict reverse v2_relate', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> { value!: T; }
+    declare function from2(): O<[string, any]>;
+    export function pairs<T>(arr: readonly T[], s?: any): O<[string, T]>;
+    export function pairs(n: number | bigint | boolean | ((...a: any[]) => any) | symbol, s?: any): O<[never, never]>;
+    export function pairs(obj: any, s?: any) {
+      return from2();
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Adjacent positive: reverse v2_relate allows narrower implementation return than overload return
+  const narrowImpl = `
+    class O<T> { value!: T; }
+    declare function narrow(): O<string>;
+    export function f(x: number): O<string | number>;
+    export function f(x: any) { return narrow(); }
+  `
+  project(t, narrowImpl, {}, cfg)('check', 0)
+  // Negative: incompatible tuple element type in overload return must still fail
+  project(t, src.replace('O<[never, never]>', 'O<[boolean, boolean]>'), {}, cfg)('check', 2)
+  // Negative: incompatible non-tuple generic argument must still fail
+  project(t, narrowImpl.replace('O<string | number>', 'O<number>'), {}, cfg)('check', 2)
+  // Negative: conditional overload return type mismatch must not be falsely accepted
+  const condBad = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    declare function from<I extends In<any>>(x: I, s?: any): O<Val<I>>;
+    export function pairs(n: number): O<[boolean, boolean]>;
+    export function pairs(obj: any, s?: any) { return from(Object.entries(obj), s as any); }
+  `
+  project(t, condBad, {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
