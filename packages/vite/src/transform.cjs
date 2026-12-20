@@ -402,7 +402,9 @@ function createPulsecTransform(options = {}) {
     experimentalDecorators: options.experimentalDecorators,
     emitDecoratorMetadata: options.emitDecoratorMetadata,
   };
-  const explicitTarget = options.target !== undefined;
+  // Solid JSX lowering requires ESNext output; Vite/Rolldown handles final target downleveling.
+  // Default to 'esnext' instead of inheriting tsconfig target unless the caller explicitly sets `options.target`.
+  const explicitTarget = options.target !== undefined || options.jsx === 'solid';
   const explicitJsx = options.jsx !== undefined;
   const explicitExpDec = options.experimentalDecorators !== undefined;
   const explicitEmitMeta = options.emitDecoratorMetadata !== undefined;

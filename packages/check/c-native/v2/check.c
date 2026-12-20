@@ -364,7 +364,7 @@ typedef struct Checker {
   unsigned annotation_depth;
   struct ConstraintFrame *active_constraints, *active_methods;
   uint32_t last_line, last_start;
-  bool in_function, terminated, async, switch_break;
+  bool in_function, terminated, async, switch_break, break_targets_switch;
   PendingArrow *arrows;
   Signature *inferring_signature;
   struct Checker *inference_owner;
@@ -35933,10 +35933,13 @@ static bool loop(Checker *c, uint32_t i) {
   if (counted && n.child_count == 2 && node(c, child(c, i, 0)).kind == KVariableDeclarationList &&
       node(c, child(c, i, 1)).kind == KBlock) {
     Binding *saved = c->values, *saved_scope = c->scope;
+    bool outer_break_targets_switch = c->break_targets_switch;
     c->scope = c->values;
     c->loops++;
+    c->break_targets_switch = false;
     bool ok = statement(c, child(c, i, 0)) && statement(c, child(c, i, 1));
     c->loops--;
+    c->break_targets_switch = outer_break_targets_switch;
     c->values = saved;
     c->scope = saved_scope;
     c->terminated = false;
@@ -35953,12 +35956,15 @@ static bool loop(Checker *c, uint32_t i) {
     TypeId *btypes = nvals ? alloc_zero(c->graph.arena, nvals * sizeof *btypes) : NULL;
     for (size_t k = 0; k < nvals; k++)
       btypes[k] = TYPE_NEVER;
+    bool outer_break_targets_switch = c->break_targets_switch;
     c->break_saved = saved_vals;
     c->break_types = btypes;
     c->break_count = nvals;
     c->loops++;
+    c->break_targets_switch = false;
     bool ok = statement(c, child(c, i, 0));
     c->loops--;
+    c->break_targets_switch = outer_break_targets_switch;
     c->break_saved = outer_break_saved;
     c->break_types = outer_break_types;
     c->break_count = outer_break_count;
@@ -36014,13 +36020,16 @@ static bool loop(Checker *c, uint32_t i) {
   }
   uint32_t condition = child(c, i, n.kind == KWhileStatement ? 0 : 1 - omitted_init);
   uint32_t body = child(c, i, counted ? n.child_count - 1 : n.kind == KWhileStatement ? 1 : 0);
+  bool outer_break_targets_switch = c->break_targets_switch;
   c->loops++;
+  c->break_targets_switch = false;
   TypeId test = omitted_condition ? TYPE_BOOLEAN : synth_expr(c, condition);
   bool ok = test != TYPE_POISON && test != TYPE_VOID &&
       (omitted_condition || n.kind == KDoStatement || narrow_conjunction(c, condition, 0)) && statement(c, body);
   if (ok && counted && !omitted_update)
     ok = synth_expr(c, child(c, i, n.child_count - 2)) != TYPE_POISON;
   c->loops--;
+  c->break_targets_switch = outer_break_targets_switch;
   c->terminated = ok && (omitted_condition || node(c, condition).kind == KTrueKeyword) && !breaks_loop(c, body);
   c->values = saved;
   c->scope = saved_scope;
@@ -36107,7 +36116,7 @@ static bool try_statement(Checker *c, uint32_t i) {
 
 static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   Binding *saved = c->values;
-  bool outer_break = c->switch_break, fallback = false, exits = true;
+  bool outer_break = c->switch_break, outer_break_targets_switch = c->break_targets_switch, fallback = false, exits = true;
   uint32_t test = child(c, node(c, block).parent, 0);
   const char *operand = NULL;
   unsigned covered = 0;
@@ -36141,6 +36150,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     remaining = variants_id;
   c->switch_break = false;
   c->switches++;
+  c->break_targets_switch = true;
   for (uint32_t j = 0; j < node(c, block).child_count; j++) {
     uint32_t clause = child(c, block, j);
     V2AstNode n = node(c, clause);
@@ -36230,10 +36240,15 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     if (n.child_count > (uint32_t)(n.kind == KCaseClause) && !c->terminated) {
       if (operand && j + 1 < node(c, block).child_count)
         return false;
-      exits = false;
+      if (j + 1 < node(c, block).child_count) {
+        if (c->project->no_fallthrough)
+          diagnostic(c, clause, 7029, "Fallthrough case in switch.");
+      } else
+        exits = false;
     }
   }
   c->switches--;
+  c->break_targets_switch = outer_break_targets_switch;
   c->values = saved;
   c->terminated = (fallback || covered == 0xff) && exits && c->terminated && !c->switch_break;
   c->switch_break = outer_break;
@@ -36265,7 +36280,9 @@ static bool switch_statement(Checker *c, uint32_t i) {
     V2Type variants = c->graph.types[b->type];
     Binding *saved = c->values;
     TypeId group = TYPE_NEVER;
+    bool outer_break_targets_switch = c->break_targets_switch;
     c->switches++;
+    c->break_targets_switch = true;
     for (uint32_t k = 0; k < node(c, block).child_count; k++) {
       uint32_t clause = child(c, block, k);
       if (node(c, clause).kind != KCaseClause)
@@ -36293,6 +36310,7 @@ static bool switch_statement(Checker *c, uint32_t i) {
       group = TYPE_NEVER;
     }
     c->switches--;
+    c->break_targets_switch = outer_break_targets_switch;
     return true;
   }
   if (subject.kind == TYPE_UNION && v2_relate(&c->graph, remaining, TYPE_STRING) == REL_TRUE &&
@@ -36320,9 +36338,10 @@ static bool switch_statement(Checker *c, uint32_t i) {
       }
       if (all_tuples) {
         Binding *before = c->values;
-        bool fallback = false, outer_break = c->switch_break, all_terminated = true;
+        bool fallback = false, outer_break = c->switch_break, outer_break_targets_switch = c->break_targets_switch, all_terminated = true;
         c->switch_break = false;
         c->switches++;
+        c->break_targets_switch = true;
         TypeId group = TYPE_NEVER, rest = b->type;
         for (uint32_t j = 0; j < node(c, block).child_count; j++) {
           uint32_t clause = child(c, block, j);
@@ -36368,6 +36387,7 @@ static bool switch_statement(Checker *c, uint32_t i) {
           group = TYPE_NEVER;
         }
         c->switches--;
+        c->break_targets_switch = outer_break_targets_switch;
         c->terminated = (fallback || rest == TYPE_NEVER) && all_terminated && !c->switch_break;
         c->switch_break = outer_break;
         return true;
@@ -36377,9 +36397,10 @@ static bool switch_statement(Checker *c, uint32_t i) {
   if (remaining == TYPE_POISON || node(c, id).kind != KIdentifier)
     return false;
   Binding *before = c->values;
-  bool fallback = false, outer_break = c->switch_break;
+  bool fallback = false, outer_break = c->switch_break, outer_break_targets_switch = c->break_targets_switch;
   c->switch_break = false;
   c->switches++;
+  c->break_targets_switch = true;
   TypeId group = TYPE_NEVER;
   for (uint32_t j = 0; j < node(c, block).child_count; j++) {
     uint32_t clause = child(c, block, j);
@@ -36446,6 +36467,7 @@ static bool switch_statement(Checker *c, uint32_t i) {
   if ((!fallback && remaining != TYPE_NEVER) || group != TYPE_NEVER)
     return false;
   c->switches--;
+  c->break_targets_switch = outer_break_targets_switch;
   c->terminated = c->terminated && !c->switch_break;
   c->switch_break = outer_break;
   return true;
@@ -38462,7 +38484,7 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
     return false;
   if (c->in_function) {
     Checker local = *c;
-    local.in_function = local.terminated = local.async = false;
+    local.in_function = local.terminated = local.async = local.switch_break = local.break_targets_switch = false;
     local.loops = local.switches = local.yielded = local.infer_yields = 0;
     if (node(c, i).kind == KFunctionDeclaration)
       local.self = 0;
@@ -42607,9 +42629,9 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     if (n.child_count || (!c->loops && !(c->switches && n.kind == KBreakStatement)))
       return false;
-    if (n.kind == KBreakStatement && c->switches)
+    if (n.kind == KBreakStatement && c->break_targets_switch)
       c->switch_break = true;
-    if (n.kind == KBreakStatement && !c->switches && c->break_saved && c->break_types) {
+    if (n.kind == KBreakStatement && !c->break_targets_switch && c->break_saved && c->break_types) {
       size_t k = 0;
       for (Binding *b = c->break_saved; b && k < c->break_count; b = b->next, k++) {
         Binding *cur = find(c->values, b->name);
@@ -42674,9 +42696,12 @@ static bool check_statement(Checker *c, uint32_t i) {
         track(c, c->values, id, LOCAL_VALUE);
       } else
         narrow_binding(c, target->name, item);
+      bool outer_break_targets_switch = c->break_targets_switch;
       c->loops++;
+      c->break_targets_switch = false;
       bool ok = statement(c, child(c, i, 3));
       c->loops--;
+      c->break_targets_switch = outer_break_targets_switch;
       c->terminated = false;
       c->values = saved;
       return ok;
@@ -42809,9 +42834,12 @@ static bool check_statement(Checker *c, uint32_t i) {
         return false;
     } else if (node(c, pattern).kind != KArrayBindingPattern || !bind_tuple(c, pattern, item, (node(c, list).flags & 1) != 0))
       return decline(c, pattern, "unsupported iteration binding");
+    bool outer_break_targets_switch = c->break_targets_switch;
     c->loops++;
+    c->break_targets_switch = false;
     bool ok = statement(c, child(c, i, 2));
     c->loops--;
+    c->break_targets_switch = outer_break_targets_switch;
     c->terminated = false;
     c->values = saved;
     return ok;

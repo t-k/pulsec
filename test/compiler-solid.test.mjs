@@ -264,3 +264,70 @@ test('Bundler accepts case-insensitive jsxImportSource "solid-js" with jsx: "sol
   });
   assert.match(res.code, /solid-js\/web/);
 });
+
+test('Solid reports actionable SOLID_JSX_UNSUPPORTED message when target is not esnext', () => {
+  const result = compile('export default <div>Hi</div>', { file: 'app.tsx', jsx: 'solid', target: 'es2022' });
+  assert.equal(result.code, null);
+  assert.equal(result.diagnostics[0].code, 'SOLID_JSX_UNSUPPORTED');
+  assert.match(result.diagnostics[0].message, /target: "esnext"/);
+  assert.match(result.diagnostics[0].message, /es2022/);
+});
+
+test('Solid allows await/yield inside nested functions, strings, templates, comments, regexes, and property names', () => {
+  const allowed = [
+    'export default <button onClick={async () => { await f(); }} />',
+    'export default <button onClick={async (e) => await f(e)} />',
+    'export default <button onClick={async e => await f(e)} />',
+    'export default <button onClick={async <T,>(e: T): Promise<void> => await f(e)} />',
+    'export default <button onClick={async () => ok ? await a() : await b()} />',
+    'export default <button onClick={async function() { await f(); }} />',
+    'export default <button onClick={async function handle(e: any): Promise<void> { await f(e); }} />',
+    'export default <button onClick={function* () { yield 1; }} />',
+    'export default <button onClick={async function* () { yield await f(); }} />',
+    'export default <Comp handlers={{ async click() { await f(); }, *gen() { yield 1; }, async *both() { yield await f(); }, async [k](e: any): Promise<void> { await f(e); } }} />',
+    'export default <button testId={"await-idle"} alt={\'yield-idle\'} esc={"say \\"await\\" now"} />',
+    'export default <Header actions={<AsyncButton testId="await-idle" />} />',
+    'export default <Header actions={<div>await something</div>} />',
+    'export default <button title={`await ${x} yield`} />',
+    'export default <div title={/* await yield */ x} />',
+    'export default <div title={// await\n x} />',
+    'export default <div data-ok={/await|yield/.test(x)} data-cls={/[/]await/.test(x)} />',
+    'export default <div a={obj.await} b={obj?.yield} c={{ await: 1, yield: 2 }} />',
+    'export default <button onClick={async () => c ? .5 : await y} />',
+  ];
+  for (const source of allowed) {
+    const res = solid(source, 'nested-async.tsx');
+    assert.match(res.code, /solid-js\/web/, source);
+  }
+});
+
+test('Solid still rejects direct await/yield suspension in synchronous JSX accessors', () => {
+  const rejected = [
+    'export const f = async () => <div>{await x}</div>',
+    'export function* f() { return <div>{yield x}</div>; }',
+    'export const f = async () => <div>{cond ? await a : b}</div>',
+    'export function* f() { return <div>{cond ? yield : b}</div>; }',
+    'export const f = async () => <div>{cond ? async () => await a() : await b()}</div>',
+    'export const f = async () => <div title={`val ${await x}`} />',
+    'export const f = async () => <div title={`a ${`b ${await x}`}`} />',
+    'export const f = async () => <div>{fn(await x)}</div>',
+    'export const f = async () => <div>{fn(async () => await g(), await y)}</div>',
+    'export const f = async () => <div>{<Comp x={await y} />}</div>',
+    'export const f = async () => <button onClick={async () => <Comp x={await y} />} />',
+    'export const f = async () => <button onClick={async () => { await g(); }} data-x={await y} />',
+    'export const f = async () => <div {...await x} />',
+    'export const f = async () => <div>{[...await x]}</div>',
+    'export const f = async () => <div>{a / await x}</div>',
+    'export const f = async () => <div>{{ [await k]: 1 }}</div>',
+    'export const f = async () => <div>{(async () => { await g(); }, await y)}</div>',
+    'export const f = async () => <div>{i++ / await x / y}</div>',
+    'export function* f() { return <div>{i-- / yield x / y}</div>; }',
+    'export const f = async () => <div>{of / await x / y}</div>',
+    'export const f = async () => <div>{// note\u2028await p\n}</div>',
+  ];
+  for (const source of rejected) {
+    const res = compile(source, { file: 'direct-suspend.tsx', jsx: 'solid' });
+    assert.equal(res.code, null, `expected rejection for: ${source}`);
+    assert.equal(res.diagnostics[0]?.code, 'SOLID_JSX_UNSUPPORTED', `expected SOLID_JSX_UNSUPPORTED for: ${source}`);
+  }
+});

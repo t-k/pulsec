@@ -483,7 +483,7 @@ static bool supported_option(Json *j) {
   if (eq(j->key, "paths"))
     return j->kind == '{';
   const char *bools[] = {
-      "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
+      "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode", "noFallthroughCasesInSwitch",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
@@ -596,9 +596,11 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (!p->lint) {
     if (value(opts, "rootDir")) {
       char canonical[PATH_MAX];
-      if (!realpath(join(a, dir, value(opts, "rootDir")), canonical) || !directory(canonical))
+      if (!realpath(join(a, dir, value(opts, "rootDir")), canonical) || !directory(canonical)) {
         p->unsupported_config = true;
-      else
+        if (!p->unsupported_reason)
+          p->unsupported_reason = "unsupported compilerOptions.rootDir";
+      } else
         p->root_dir = format(a, "%s%s", canonical, eq(canonical, "/") ? "" : "/");
     }
     if (value(opts, "moduleResolution"))
@@ -620,8 +622,9 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     if (value(opts, "target"))
       c->target = value(opts, "target");
     const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
-                          "forceConsistentCasingInFileNames"};
-    bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case};
+                          "forceConsistentCasingInFileNames", "noFallthroughCasesInSwitch"};
+    bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case,
+                     &p->no_fallthrough};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
       Json *option = get(opts, keys[i]);
       if (option)
@@ -1207,8 +1210,16 @@ bool load_project(Project *p, const char *path) {
       p->node_types = node_declarations(a, parent(a, real));
     }
 #endif
-    if (!p->node_types)
+    if (!p->node_types) {
       p->unsupported_config = true;
+      const char *reason = "unsupported compilerOptions.types";
+      p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
+    }
+  }
+  if (!p->lint && p->no_fallthrough && !p->check_v2) {
+    p->unsupported_config = true;
+    const char *reason = "unsupported compilerOptions.noFallthroughCasesInSwitch=true";
+    p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
   }
   p->target = c.target;
   if (!c.explicit_lib && c.target)
@@ -1220,11 +1231,17 @@ bool load_project(Project *p, const char *path) {
   }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
-  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))
+  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext")) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported module/moduleResolution combination";
+  }
   if (p->verbatim && ((!c.module && !c.target) || (c.module &&
-      (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16")))))
+      (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16"))))) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported verbatimModuleSyntax/module combination";
+  }
   if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx))) {
     p->unsupported_config = true;
     if (!p->unsupported_reason)

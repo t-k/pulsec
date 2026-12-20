@@ -78,6 +78,17 @@ function detectCustomJsxSource(config, tsconfigOption) {
   return false;
 }
 
+function getSolidResolveConditions(userConfig, env, isVitest) {
+  if (env && env.isSsrBuild) return null;
+  const isDev = env?.mode !== 'production' && (isVitest || env?.command === 'serve' || env?.mode === 'test');
+  if (Array.isArray(userConfig?.resolve?.conditions)) {
+    const desired = isDev ? ['browser', 'development'] : ['browser'];
+    const missing = desired.filter(c => !userConfig.resolve.conditions.includes(c));
+    return missing.length > 0 ? missing : null;
+  }
+  return ['module', 'browser', isDev ? 'development' : 'production'];
+}
+
 /**
  * Vite plugin for ultra-fast TypeScript, TSX, and JSX transformation powered by pulsec.
  * Supports Vite 5-7 (`esbuild`) and Vite 8+ (`oxc` / Rolldown) natively.
@@ -89,12 +100,15 @@ function pulsec(options = {}) {
     : options.disableEsbuild;
   const includeNodeModules = Boolean(options.includeNodeModules);
   const tsconfigOption = options.tsconfig !== undefined ? options.tsconfig : true;
+  const effectiveTarget = options.target !== undefined
+    ? options.target
+    : (options.jsx === 'solid' ? 'esnext' : undefined);
 
   const plugin = {
     name: 'pulsec:vite',
     enforce: 'pre',
 
-    config(userConfig) {
+    config(userConfig, env) {
       clearTsconfigCache();
       if (userConfig && userConfig.root) {
         engine.setProjectRoot(nodePath.resolve(userConfig.root));
@@ -103,25 +117,36 @@ function pulsec(options = {}) {
       if (delegateJsx) {
         engine.setDelegateJsx(true);
       }
-      if (disableBuiltin === false) return undefined;
-      if (userConfig && (userConfig.oxc === false || userConfig.esbuild === false)) return undefined;
+
+      const solidConditions = options.jsx === 'solid'
+        ? getSolidResolveConditions(userConfig, env, false)
+        : null;
+      const withSolidResolve = patch => {
+        if (!solidConditions) return patch;
+        return patch
+          ? { ...patch, resolve: { conditions: solidConditions } }
+          : { resolve: { conditions: solidConditions } };
+      };
+
+      if (disableBuiltin === false) return withSolidResolve(undefined);
+      if (userConfig && (userConfig.oxc === false || userConfig.esbuild === false)) return withSolidResolve(undefined);
 
       const vite8Runtime = isVite8Runtime(this, userConfig);
       const useOxc = isVite8OrLater(this, userConfig);
       if (disableBuiltin === true) {
         if (vite8Runtime) {
-          return userConfig && userConfig.esbuild !== undefined
+          return withSolidResolve(userConfig && userConfig.esbuild !== undefined
             ? { oxc: false, esbuild: false }
-            : { oxc: false };
+            : { oxc: false });
         }
-        return { esbuild: false };
+        return withSolidResolve({ esbuild: false });
       }
-      if (options.exclude || options.include) return undefined;
+      if (options.exclude || options.include) return withSolidResolve(undefined);
 
       // If root or nested tsconfig requires delegating classes or unsupported legacy targets,
       // keep the built-in transpiler active so delegated `.ts` files are never left untransformed.
-      if (hasIncompatibleProjectTsconfig(userConfig && userConfig.root, tsconfigOption, options.target)) {
-        return undefined;
+      if (hasIncompatibleProjectTsconfig(userConfig && userConfig.root, tsconfigOption, effectiveTarget)) {
+        return withSolidResolve(undefined);
       }
 
       // Only exclude .tsx/.jsx from built-in transpiler when user explicitly pins `options.jsx`;
@@ -132,10 +157,10 @@ function pulsec(options = {}) {
         : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);
       if (useOxc) {
         const existing = userConfig && userConfig.oxc && typeof userConfig.oxc === 'object' ? userConfig.oxc.exclude : undefined;
-        return { oxc: { exclude: mergeExclude(existing, pattern) } };
+        return withSolidResolve({ oxc: { exclude: mergeExclude(existing, pattern) } });
       }
       const existing = userConfig && userConfig.esbuild && typeof userConfig.esbuild === 'object' ? userConfig.esbuild.exclude : undefined;
-      return { esbuild: { exclude: mergeExclude(existing, pattern) } };
+      return withSolidResolve({ esbuild: { exclude: mergeExclude(existing, pattern) } });
     },
 
     configResolved(config) {

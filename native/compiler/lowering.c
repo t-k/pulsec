@@ -968,14 +968,528 @@ static bool jsx_value(lowering *lower, uint32_t depth) {
     const TmtGrammar_span span = lower->expressions[index];
     if (span.first != lower->at || span.last <= lower->at || span.last >= lower->input.size) return false;
     if (lower->solid) {
-      /* These containers become synchronous accessors. Conservatively decline suspension tokens,
-         including ambiguous occurrences inside nested functions. */
+      /* These containers become synchronous accessors. Scan lexically and track nested function
+         boundaries so await/yield inside nested functions, strings, templates, comments, regexes,
+         property accesses, and object keys are allowed, while direct suspension at top level is
+         rejected. */
       const uint8_t *src = lower->input.source;
-      for (uint32_t pos = span.first; span.last - pos >= 5; pos++) {
-        if ((src[pos] == 'a' || src[pos] == 'y') &&
-            (pos == span.first || !TmtGrammar_identifier_continue(src[pos - 1])) &&
-            (pos + 5 == span.last || !TmtGrammar_identifier_continue(src[pos + 5])) &&
-            (!memcmp(src + pos, "await", 5) || !memcmp(src + pos, "yield", 5))) return false;
+      enum {
+        sframe_root = 0,
+        sframe_brace = 1,
+        sframe_fn_block = 2,
+        sframe_paren = 3,
+        sframe_bracket = 4,
+        sframe_template = 5,
+        sframe_arrow = 6
+      };
+      enum {
+        stok_none = 0,
+        stok_op = 1,
+        stok_expr = 2,
+        stok_dot = 3
+      };
+      struct {
+        uint8_t kind;
+        bool is_fn_params;
+        bool can_method;
+        bool expect_fn_params;
+        bool expect_fn_body;
+        uint32_t ternary_depth;
+      } stack[128];
+      size_t sp = 1;
+      stack[0].kind = sframe_root;
+      stack[0].is_fn_params = false;
+      stack[0].can_method = false;
+      stack[0].expect_fn_params = false;
+      stack[0].expect_fn_body = false;
+      stack[0].ternary_depth = 0;
+
+      uint32_t fn_depth = 0;
+      uint8_t prev_tok = stok_none;
+      bool saw_newline = false;
+      bool in_template_raw = false;
+      size_t jsx_idx = span_at_or_after(lower->jsx_spans, lower->jsx_count, span.first);
+      uint32_t pos = span.first;
+
+      while (pos < span.last) {
+        if (in_template_raw) {
+          in_template_raw = false;
+          saw_newline = false;
+          while (pos < span.last) {
+            const uint8_t tc = src[pos];
+            if (tc == '\\') {
+              pos += (pos + 1 < span.last) ? 2u : 1u;
+            } else if (tc == '`') {
+              pos++;
+              prev_tok = stok_expr;
+              break;
+            } else if (tc == '$' && pos + 1 < span.last && src[pos + 1] == '{') {
+              pos += 2;
+              if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+              stack[sp].kind = sframe_template;
+              stack[sp].is_fn_params = false;
+              stack[sp].can_method = false;
+              stack[sp].expect_fn_params = false;
+              stack[sp].expect_fn_body = false;
+              stack[sp].ternary_depth = 0;
+              sp++;
+              prev_tok = stok_op;
+              break;
+            } else {
+              pos++;
+            }
+          }
+          continue;
+        }
+
+        /* Skip nested JSX element spans; source_jsx() lowers them and checks their own { ... }. */
+        while (jsx_idx < lower->jsx_count && lower->jsx_spans[jsx_idx].first < pos) jsx_idx++;
+        if (jsx_idx < lower->jsx_count &&
+            lower->jsx_spans[jsx_idx].first == pos &&
+            lower->jsx_spans[jsx_idx].last > pos &&
+            lower->jsx_spans[jsx_idx].last <= span.last) {
+          pos = lower->jsx_spans[jsx_idx].last;
+          prev_tok = stok_expr;
+          saw_newline = false;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        const uint8_t ch = src[pos];
+
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f') {
+          if (ch == '\r' || ch == '\n') saw_newline = true;
+          pos++;
+          continue;
+        }
+
+        if (ch == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+            (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9)) {
+          saw_newline = true;
+          pos += 3;
+          continue;
+        }
+
+        if (ch == '/') {
+          if (pos + 1 < span.last && src[pos + 1] == '/') {
+            pos += 2;
+            while (pos < span.last && src[pos] != '\n' && src[pos] != '\r' &&
+                   !(src[pos] == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                     (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) pos++;
+            continue;
+          }
+          if (pos + 1 < span.last && src[pos + 1] == '*') {
+            pos += 2;
+            while (pos + 1 < span.last && !(src[pos] == '*' && src[pos + 1] == '/')) {
+              if (src[pos] == '\n' || src[pos] == '\r' ||
+                  (src[pos] == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                   (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) {
+                saw_newline = true;
+              }
+              pos++;
+            }
+            pos = (pos + 1 < span.last) ? (pos + 2) : span.last;
+            continue;
+          }
+          saw_newline = false;
+          if (prev_tok == stok_none || prev_tok == stok_op) {
+            pos++;
+            bool in_class = false;
+            while (pos < span.last) {
+              const uint8_t rc = src[pos];
+              if (rc == '\\') {
+                pos += (pos + 1 < span.last) ? 2u : 1u;
+              } else if (rc == '[') {
+                in_class = true;
+                pos++;
+              } else if (rc == ']') {
+                in_class = false;
+                pos++;
+              } else if (rc == '/' && !in_class) {
+                pos++;
+                break;
+              } else if (rc == '\n' || rc == '\r' ||
+                         (rc == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                          (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) {
+                break;
+              } else {
+                pos++;
+              }
+            }
+            while (pos < span.last && TmtGrammar_identifier_continue(src[pos])) pos++;
+            prev_tok = stok_expr;
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp - 1].expect_fn_body = false;
+            continue;
+          }
+          pos++;
+          prev_tok = stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        const bool had_newline = saw_newline;
+        saw_newline = false;
+
+        if (ch == '\'' || ch == '"') {
+          pos++;
+          while (pos < span.last) {
+            const uint8_t sc = src[pos];
+            if (sc == '\\') pos += (pos + 1 < span.last) ? 2u : 1u;
+            else if (sc == ch) { pos++; break; }
+            else pos++;
+          }
+          prev_tok = stok_expr;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '`') {
+          pos++;
+          in_template_raw = true;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '=' && pos + 1 < span.last && src[pos + 1] == '>') {
+          pos += 2;
+          uint32_t look = pos;
+          while (look < span.last) {
+            const uint8_t lc = src[look];
+            if (lc == ' ' || lc == '\t' || lc == '\r' || lc == '\n' || lc == '\v' || lc == '\f') {
+              look++;
+            } else if (lc == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                       (src[look + 2] == 0xA8 || src[look + 2] == 0xA9)) {
+              look += 3;
+            } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '/') {
+              look += 2;
+              while (look < span.last && src[look] != '\n' && src[look] != '\r' &&
+                     !(src[look] == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                       (src[look + 2] == 0xA8 || src[look + 2] == 0xA9))) look++;
+            } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '*') {
+              look += 2;
+              while (look + 1 < span.last && !(src[look] == '*' && src[look + 1] == '/')) look++;
+              look = (look + 1 < span.last) ? (look + 2) : span.last;
+            } else {
+              break;
+            }
+          }
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].is_fn_params = false;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          if (look < span.last && src[look] == '{') {
+            pos = look + 1;
+            stack[sp].kind = sframe_fn_block;
+          } else {
+            stack[sp].kind = sframe_arrow;
+          }
+          sp++;
+          fn_depth++;
+          prev_tok = stok_op;
+          continue;
+        }
+
+        if (TmtGrammar_identifier_start(ch)) {
+          const uint32_t id_start = pos;
+          pos++;
+          while (pos < span.last && TmtGrammar_identifier_continue(src[pos])) pos++;
+          const uint32_t id_len = pos - id_start;
+          const bool was_dot = (prev_tok == stok_dot);
+
+          if (!was_dot && id_len == 5 &&
+              (!memcmp(src + id_start, "await", 5) || !memcmp(src + id_start, "yield", 5))) {
+            bool is_prop_or_method = false;
+            if (stack[sp - 1].can_method) {
+              uint32_t look = pos;
+              while (look < span.last) {
+                const uint8_t lc = src[look];
+                if (lc == ' ' || lc == '\t' || lc == '\r' || lc == '\n' || lc == '\v' || lc == '\f') {
+                  look++;
+                } else if (lc == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                           (src[look + 2] == 0xA8 || src[look + 2] == 0xA9)) {
+                  look += 3;
+                } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '/') {
+                  look += 2;
+                  while (look < span.last && src[look] != '\n' && src[look] != '\r' &&
+                         !(src[look] == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                           (src[look + 2] == 0xA8 || src[look + 2] == 0xA9))) look++;
+                } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '*') {
+                  look += 2;
+                  while (look + 1 < span.last && !(src[look] == '*' && src[look + 1] == '/')) look++;
+                  look = (look + 1 < span.last) ? (look + 2) : span.last;
+                } else {
+                  break;
+                }
+              }
+              if (look < span.last && (src[look] == ':' || src[look] == '(')) {
+                is_prop_or_method = true;
+              }
+            }
+            if (!is_prop_or_method && fn_depth == 0) return false;
+            prev_tok = is_prop_or_method ? stok_expr : stok_op;
+            continue;
+          }
+
+          if (!was_dot && id_len == 8 && !memcmp(src + id_start, "function", 8)) {
+            bool is_obj_key = false;
+            if (stack[sp - 1].can_method) {
+              uint32_t look = pos;
+              while (look < span.last && (src[look] == ' ' || src[look] == '\t' || src[look] == '\r' || src[look] == '\n')) look++;
+              if (look < span.last && src[look] == ':') is_obj_key = true;
+            }
+            if (!is_obj_key) {
+              stack[sp - 1].expect_fn_params = true;
+              stack[sp - 1].expect_fn_body = false;
+              stack[sp - 1].can_method = false;
+            }
+            prev_tok = stok_op;
+            continue;
+          }
+
+          if (!was_dot &&
+              ((id_len == 2 && !memcmp(src + id_start, "if", 2)) ||
+               (id_len == 3 && !memcmp(src + id_start, "for", 3)) ||
+               (id_len == 4 && !memcmp(src + id_start, "with", 4)) ||
+               (id_len == 5 && (!memcmp(src + id_start, "while", 5) || !memcmp(src + id_start, "catch", 5))) ||
+               (id_len == 6 && !memcmp(src + id_start, "switch", 6)))) {
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp - 1].expect_fn_body = false;
+            prev_tok = stok_op;
+            continue;
+          }
+
+          bool kw_expects_expr = false;
+          if (!was_dot) {
+            if ((id_len == 2 && (!memcmp(src + id_start, "in", 2) || !memcmp(src + id_start, "do", 2))) ||
+                (id_len == 3 && !memcmp(src + id_start, "new", 3)) ||
+                (id_len == 4 && (!memcmp(src + id_start, "void", 4) || !memcmp(src + id_start, "case", 4) || !memcmp(src + id_start, "else", 4))) ||
+                (id_len == 5 && !memcmp(src + id_start, "throw", 5)) ||
+                (id_len == 6 && (!memcmp(src + id_start, "return", 6) || !memcmp(src + id_start, "typeof", 6) || !memcmp(src + id_start, "delete", 6))) ||
+                (id_len == 10 && !memcmp(src + id_start, "instanceof", 10))) {
+              kw_expects_expr = true;
+            }
+          }
+          prev_tok = kw_expects_expr ? stok_op : stok_expr;
+          continue;
+        }
+
+        if (TmtGrammar_decimal_digit(ch)) {
+          pos++;
+          while (pos < span.last && (TmtGrammar_identifier_continue(src[pos]) || src[pos] == '.')) pos++;
+          prev_tok = stok_expr;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '(') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          const bool fn_params = !stack[sp - 1].expect_fn_body &&
+              (stack[sp - 1].expect_fn_params || stack[sp - 1].can_method);
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].can_method = false;
+          stack[sp].kind = sframe_paren;
+          stack[sp].is_fn_params = fn_params;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == ')') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1 && stack[sp - 1].kind == sframe_paren) {
+            const bool was_fn_params = stack[sp - 1].is_fn_params;
+            sp--;
+            if (was_fn_params) stack[sp - 1].expect_fn_body = true;
+          }
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == '[') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].kind = sframe_bracket;
+          stack[sp].is_fn_params = false;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == ']') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1 && stack[sp - 1].kind == sframe_bracket) sp--;
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == '{') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].is_fn_params = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          if (stack[sp - 1].expect_fn_body) {
+            stack[sp - 1].expect_fn_body = false;
+            stack[sp].kind = sframe_fn_block;
+            stack[sp].can_method = false;
+            fn_depth++;
+          } else {
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp].kind = sframe_brace;
+            stack[sp].can_method = true;
+          }
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '}') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1) {
+            const uint8_t top = stack[sp - 1].kind;
+            if (top == sframe_template) {
+              sp--;
+              pos++;
+              in_template_raw = true;
+              continue;
+            }
+            if (top == sframe_fn_block) {
+              sp--;
+              fn_depth--;
+              if (stack[sp - 1].kind == sframe_brace) stack[sp - 1].can_method = true;
+            } else if (top == sframe_brace) {
+              sp--;
+            }
+          }
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == ',' || ch == ';') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          stack[sp - 1].can_method = (stack[sp - 1].kind == sframe_brace);
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '?') {
+          if (pos + 1 < span.last && src[pos + 1] == '.' &&
+              !(pos + 2 < span.last && src[pos + 2] >= '0' && src[pos + 2] <= '9')) {
+            pos += 2;
+            prev_tok = stok_dot;
+          } else if (pos + 1 < span.last && src[pos + 1] == '?') {
+            pos += 2;
+            prev_tok = stok_op;
+          } else {
+            if (stack[sp - 1].kind == sframe_arrow) stack[sp - 1].ternary_depth++;
+            pos++;
+            prev_tok = stok_op;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == ':') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow && stack[sp - 1].ternary_depth == 0) {
+            sp--;
+            fn_depth--;
+          }
+          if (stack[sp - 1].kind == sframe_arrow && stack[sp - 1].ternary_depth > 0) {
+            stack[sp - 1].ternary_depth--;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '.') {
+          if (pos + 2 < span.last && src[pos + 1] == '.' && src[pos + 2] == '.') {
+            pos += 3;
+            prev_tok = stok_op;
+          } else {
+            pos++;
+            prev_tok = stok_dot;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '*' || ch == '<' || ch == '>') {
+          pos++;
+          prev_tok = stok_op;
+          continue;
+        }
+
+        if (ch == '|' || ch == '&') {
+          pos++;
+          prev_tok = stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          continue;
+        }
+
+        if ((ch == '+' || ch == '-') && pos + 1 < span.last && src[pos + 1] == ch) {
+          pos += 2;
+          prev_tok = (prev_tok == stok_expr && !had_newline) ? stok_expr : stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        pos++;
+        prev_tok = stok_op;
+        stack[sp - 1].can_method = false;
+        stack[sp - 1].expect_fn_params = false;
+        stack[sp - 1].expect_fn_body = false;
       }
     }
     put(&lower->output, "(");

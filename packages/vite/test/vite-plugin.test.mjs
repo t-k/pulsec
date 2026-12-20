@@ -648,3 +648,89 @@ test('Vite keeps regex after a prefix update beginning on a new line in strip mo
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vite Solid mode configures browser resolve.conditions and defaults target to esnext', () => {
+  const solidPlugin = pulsec({ jsx: 'solid' });
+
+  // Omitted resolve.conditions: preserve Vite's default client conditions alongside Solid's browser condition.
+  // Serve / dev mode gets ['module', 'browser', 'development'].
+  const serveCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'development' });
+  assert.deepEqual(serveCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+
+  // Vitest / test mode gets ['module', 'browser', 'development'].
+  const testCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'test' });
+  assert.deepEqual(testCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+
+  // Serve with mode: 'production' gets ['module', 'browser', 'production'].
+  const serveProdCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'production' });
+  assert.deepEqual(serveProdCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+
+  // Client build gets ['module', 'browser', 'production'].
+  const buildCfg = solidPlugin.config({ root: emptyRoot }, { command: 'build', mode: 'production', isSsrBuild: false });
+  assert.deepEqual(buildCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+
+  // SSR build does not add resolve.conditions override.
+  const ssrCfg = solidPlugin.config({ root: emptyRoot }, { command: 'build', mode: 'production', isSsrBuild: true });
+  assert.equal(ssrCfg.resolve, undefined);
+
+  // Existing resolve.conditions array: appends only missing Solid conditions without duplicates.
+  const partialDup = solidPlugin.config(
+    { root: emptyRoot, resolve: { conditions: ['browser'] } },
+    { command: 'serve', mode: 'development' },
+  );
+  assert.deepEqual(partialDup.resolve, { conditions: ['development'] });
+
+  const fullDup = solidPlugin.config(
+    { root: emptyRoot, resolve: { conditions: ['browser', 'development'] } },
+    { command: 'serve', mode: 'development' },
+  );
+  assert.equal(fullDup.resolve, undefined);
+
+  const buildExisting = solidPlugin.config(
+    { root: emptyRoot, resolve: { conditions: ['custom'] } },
+    { command: 'build', mode: 'production', isSsrBuild: false },
+  );
+  assert.deepEqual(buildExisting.resolve, { conditions: ['browser'] });
+
+  const buildFullDup = solidPlugin.config(
+    { root: emptyRoot, resolve: { conditions: ['browser'] } },
+    { command: 'build', mode: 'production', isSsrBuild: false },
+  );
+  assert.equal(buildFullDup.resolve, undefined);
+
+  // Still contributes resolve.conditions even when built-in transform patch is skipped.
+  const noDisablePatch = pulsec({ jsx: 'solid', disableBuiltinTransform: false });
+  assert.deepEqual(
+    noDisablePatch.config({ root: emptyRoot }, { command: 'serve' }),
+    { resolve: { conditions: ['module', 'browser', 'development'] } },
+  );
+
+  // Non-solid modes do not touch resolve.conditions.
+  for (const opts of [{}, { jsx: 'automatic' }, { jsx: 'preserve' }]) {
+    const cfg = pulsec(opts).config({ root: emptyRoot }, { command: 'serve' });
+    assert.equal(cfg && cfg.resolve, undefined);
+  }
+
+  // Defaults target to esnext when tsconfig.json specifies target: "ES2022".
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-solid-target-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'ES2022', jsx: 'preserve', jsxImportSource: 'solid-js' },
+    }));
+    const p = pulsec({ jsx: 'solid' });
+    p.config({ root: tmp }, { command: 'serve' });
+    const out = p.transform('export const App = () => <main>Hello</main>;\n', path.join(tmp, 'App.tsx'));
+    assert.ok(out);
+    assert.match(out.code, /solid-js\/web/);
+
+    // Explicit target: 'es2022' is respected and reports the clear SOLID_JSX_UNSUPPORTED error.
+    const explicitBad = pulsec({ jsx: 'solid', target: 'es2022' });
+    explicitBad.config({ root: tmp }, { command: 'serve' });
+    assert.throws(
+      () => explicitBad.transform('export const App = () => <main>Hello</main>;\n', path.join(tmp, 'App.tsx')),
+      /SOLID_JSX_UNSUPPORTED.*target: "esnext"/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

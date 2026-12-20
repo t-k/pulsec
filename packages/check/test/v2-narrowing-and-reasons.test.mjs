@@ -182,3 +182,185 @@ test('pulsec-check-c lint reports decline reason on unsupported files', { skip: 
   assert.equal(unresolvedRes.status, 2);
   assert.match(unresolvedRes.stderr, /b\.ts: unsupported lint \(.*unresolved import 'missing-pkg'\)/);
 });
+
+test('PULSEC_NATIVE_STATS=1 with --json includes DeclineReasons on stderr for config and file declines', { skip: skipIfNoBin }, (t) => {
+  const cfgDir = makeTempProject(t, {
+    ...baseConfig,
+    compilerOptions: {
+      ...baseConfig.compilerOptions,
+      noUncheckedIndexedAccess: true,
+      types: ['vite/client', 'node'],
+    },
+  }, {
+    'a.ts': 'export const a: number = 1;\n',
+  });
+  const cfgRes = spawnSync(checkBin, ['check', '-p', path.join(cfgDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(cfgRes.status, 2);
+  assert.deepEqual(JSON.parse(cfgRes.stdout), []);
+  const cfgStats = JSON.parse(cfgRes.stderr);
+  assert.equal(cfgStats.Unsupported, 1);
+  assert.ok(Array.isArray(cfgStats.DeclineReasons) && cfgStats.DeclineReasons.length === 1);
+  assert.match(cfgStats.DeclineReasons[0], /noUncheckedIndexedAccess=true/);
+  assert.match(cfgStats.DeclineReasons[0], /unsupported compilerOptions\.types/);
+
+  const fileDir = makeTempProject(t, {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'solid-js' },
+    include: ['*.tsx'],
+  }, {
+    'elem.tsx': 'export const view = <div>hello</div>;\n',
+  });
+  const fileRes = spawnSync(checkBin, ['check', '-p', path.join(fileDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(fileRes.status, 2);
+  const fileStats = JSON.parse(fileRes.stderr);
+  assert.equal(fileStats.Unsupported, 1);
+  assert.ok(Array.isArray(fileStats.DeclineReasons) && fileStats.DeclineReasons.length === 1);
+  assert.match(fileStats.DeclineReasons[0], /elem\.tsx:1:21/);
+
+  const cleanDir = makeTempProject(t, baseConfig, {
+    'ok.ts': 'export const ok: number = 1;\n',
+  });
+  const cleanRes = spawnSync(checkBin, ['check', '-p', path.join(cleanDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(cleanRes.status, 0);
+  const cleanStats = JSON.parse(cleanRes.stderr);
+  assert.equal(cleanStats.Unsupported, 0);
+  assert.equal(cleanStats.DeclineReasons, undefined);
+});
+
+test('v2 enforces noFallthroughCasesInSwitch (TS7029) soundly', { skip: skipIfNoBin }, (t) => {
+  const switchConfig = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, noFallthroughCasesInSwitch: true },
+  };
+  const okDir = makeTempProject(t, switchConfig, {
+    'ok.ts': [
+      'export function good(x: number, b: boolean): number {',
+      '  let y = 0;',
+      '  switch (x) {',
+      '    case 1:',
+      '    case 2:',
+      '      return 1;',
+      '    case 3:',
+      '      if (b) return 2;',
+      '      else throw new Error("e");',
+      '    case 4: {',
+      '      break;',
+      '    }',
+      '    default:',
+      '      y = 3;',
+      '  }',
+      '  for (let i = 0; i < 2; i++) {',
+      '    switch (x) {',
+      '      case 1: continue;',
+      '      case 2: y = 2;',
+      '    }',
+      '  }',
+      '  return y;',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  const badDir = makeTempProject(t, switchConfig, {
+    'bad.ts': [
+      'export function bad(x: number, b: boolean): number {',
+      '  let y = 0;',
+      '  switch (x) {',
+      '    case 1:',
+      '      y = 1;',
+      '    case 2:',
+      '      if (b) return 2;',
+      '    case 3:;',
+      '    case 4: {}',
+      '    default:',
+      '      return y;',
+      '  }',
+      '}',
+      'export function defaultFirst(x: number): number {',
+      '  let y = 0;',
+      '  switch (x) {',
+      '    default:',
+      '      y = 1;',
+      '    case 1:',
+      '      return y;',
+      '  }',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  const diags = JSON.parse(badRes.stdout);
+  assert.deepEqual(
+    diags.map((d) => [d.line, d.column, d.code, d.message]),
+    [
+      [4, 5, 7029, 'Fallthrough case in switch.'],
+      [6, 5, 7029, 'Fallthrough case in switch.'],
+      [8, 5, 7029, 'Fallthrough case in switch.'],
+      [9, 5, 7029, 'Fallthrough case in switch.'],
+      [17, 5, 7029, 'Fallthrough case in switch.'],
+    ],
+  );
+
+  const offDir = makeTempProject(t, baseConfig, {
+    'off.ts': [
+      'export function allowed(x: number): number {',
+      '  let y = 0;',
+      '  switch (x) {',
+      '    case 1:',
+      '      y = 1;',
+      '    case 2:',
+      '      return y + 2;',
+      '    default:',
+      '      return y;',
+      '  }',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const offRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(offDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
+});
+
+test('v2 does not treat loop break inside nested switch as switch break (no spurious TS7029/TS2366)', { skip: skipIfNoBin }, (t) => {
+  const switchConfig = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, noFallthroughCasesInSwitch: true },
+  };
+  const dir = makeTempProject(t, switchConfig, {
+    'nested.ts': [
+      'export function loopBreakInNestedSwitch(x: number, y: number, xs: number[]): number {',
+      '  switch (x) {',
+      '    case 1:',
+      '      switch (y) {',
+      '        case 10:',
+      '          for (const n of xs) {',
+      '            if (n > 0) break;',
+      '          }',
+      '          return 10;',
+      '        default:',
+      '          return 20;',
+      '      }',
+      '    case 2:',
+      '      for (let i = 0; i < xs.length; i++) {',
+      '        if (xs[i] === 0) break;',
+      '      }',
+      '      return 2;',
+      '    default:',
+      '      return 3;',
+      '  }',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+  assert.deepEqual(JSON.parse(res.stdout), []);
+});

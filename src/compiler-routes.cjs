@@ -1579,8 +1579,13 @@ function compile(input, options = {}, declinedNative = false) {
   const jsxFile = /\.[jt]sx$/i.test(file);
   if (jsx === 'solid' && jsxFile) {
     const text = compilerSource(input);
-    if (text === null || text.includes('\0') ||
-        target !== 'esnext' || format === 'cjs' || experimentalDecorators || useDefineForClassFields === false) {
+    if (text === null || text.includes('\0')) {
+      return inputError(file, 'SOLID_JSX_UNSUPPORTED', 'Solid DOM requires ESNext module input without conflicting helpers or unsupported syntax');
+    }
+    if (target !== 'esnext') {
+      return inputError(file, 'SOLID_JSX_UNSUPPORTED', `jsx: "solid" requires target: "esnext" (received target: "${target}")`);
+    }
+    if (format === 'cjs' || experimentalDecorators || useDefineForClassFields === false) {
       return inputError(file, 'SOLID_JSX_UNSUPPORTED', 'Solid DOM requires ESNext module input without conflicting helpers or unsupported syntax');
     }
     const addon = loadModuleAddon();

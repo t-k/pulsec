@@ -46,3 +46,69 @@ test('@pulsec/vitest optimizes for Vitest Node/SSR runner with esbuild exclude a
     fs.rmSync(emptyRoot, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vitest Solid mode configures browser resolve.conditions and defaults target to esnext', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vitest-solid-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'ES2022', jsx: 'preserve', jsxImportSource: 'solid-js' },
+    }));
+
+    // Non-solid mode must not touch resolve.conditions.
+    const nonSolidCfg = pulsecVitest().config({ root: tmp }, { command: 'serve', mode: 'test' });
+    assert.equal(nonSolidCfg && nonSolidCfg.resolve, undefined);
+
+    // Omitted resolve.conditions: preserve Vite's default client conditions alongside Solid's browser condition.
+    const solidPlugin = pulsecVitest({ jsx: 'solid' });
+    const defaultCfg = solidPlugin.config({ root: tmp });
+    assert.deepEqual(defaultCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+
+    const serveCfg = solidPlugin.config({ root: tmp }, { command: 'serve', mode: 'test' });
+    assert.deepEqual(serveCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+
+    // Serve with mode: 'production' and client build get ['module', 'browser', 'production'].
+    const serveProdCfg = solidPlugin.config({ root: tmp }, { command: 'serve', mode: 'production' });
+    assert.deepEqual(serveProdCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+
+    const buildCfg = solidPlugin.config({ root: tmp }, { command: 'build', mode: 'production', isSsrBuild: false });
+    assert.deepEqual(buildCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+
+    // SSR build does not add resolve.conditions override.
+    const ssrCfg = solidPlugin.config({ root: tmp }, { command: 'build', isSsrBuild: true });
+    assert.equal(ssrCfg.resolve, undefined);
+
+    // Existing resolve.conditions array: appends only missing Solid conditions without duplicates.
+    const dedupCfg = solidPlugin.config(
+      { root: tmp, resolve: { conditions: ['browser'] } },
+      { command: 'serve', mode: 'test' },
+    );
+    assert.deepEqual(dedupCfg.resolve, { conditions: ['development'] });
+
+    const fullDupCfg = solidPlugin.config(
+      { root: tmp, resolve: { conditions: ['browser', 'development'] } },
+      { command: 'serve', mode: 'test' },
+    );
+    assert.equal(fullDupCfg.resolve, undefined);
+
+    const prodExistingCfg = solidPlugin.config(
+      { root: tmp, resolve: { conditions: ['custom'] } },
+      { command: 'build', mode: 'production', isSsrBuild: false },
+    );
+    assert.deepEqual(prodExistingCfg.resolve, { conditions: ['browser'] });
+
+    // Succeeds against tsconfig target: "ES2022" without needing explicit target: "esnext".
+    const out = solidPlugin.transform('export const App = () => <section>Ok</section>;\n', path.join(tmp, 'App.tsx'));
+    assert.ok(out);
+    assert.match(out.code, /solid-js\/web/);
+
+    // Explicit target: 'es2022' is respected and fails with actionable target message.
+    const badTarget = pulsecVitest({ jsx: 'solid', target: 'es2022' });
+    badTarget.config({ root: tmp }, { command: 'serve', mode: 'test' });
+    assert.throws(
+      () => badTarget.transform('export const App = () => <section>Ok</section>;\n', path.join(tmp, 'App.tsx')),
+      /SOLID_JSX_UNSUPPORTED.*target: "esnext"/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
