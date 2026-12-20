@@ -575,7 +575,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   /* Optional callback fields are unions with undefined. A function
      cannot match that arm, and a closed non-callable object cannot
      match the callable alternative of an overload parameter. */
-  if (a->kind == TYPE_FUNCTION && (to == TYPE_UNDEFINED || to == TYPE_NULL))
+  if ((a->kind == TYPE_FUNCTION && (to == TYPE_UNDEFINED || to == TYPE_NULL)) ||
+      (b->kind == TYPE_FUNCTION && (from == TYPE_UNDEFINED || from == TYPE_NULL)))
     return REL_FALSE;
   if (a->kind == TYPE_RECORD && b->kind == TYPE_FUNCTION && !a->incomplete &&
       !a->signature && !a->construct && !a->heritage && !a->other_bases &&

@@ -9172,7 +9172,8 @@ test('v2 flattens a single array level with contextual elements', t => {
 test('v2 narrows a negated typeof disjunction on the same variable', t => {
   const src = 'function key(x: unknown, y: unknown): string | symbol { if (!(typeof x === "string" || typeof x === "number" || typeof x === "symbol")) throw new Error(); return typeof x === "number" ? x.toString() : x; }'
   project(t, src)('check', 0, '--v2')
-  project(t, src.replace('typeof x === "symbol"', 'typeof y === "symbol"'))('check', 2, '--v2')
+  const { reports } = project(t, src.replace('typeof x === "symbol"', 'typeof y === "symbol"'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.column]), [[2322, 202]])
 })
 
 test('v2 checks unannotated implementations of generic methods', t => {
@@ -12480,7 +12481,9 @@ test('v2 relates primitive symbol to boxed Symbol one-way only', t => {
   project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export function g(s: symbol): string { return f(s); }')('check', 0, '--v2')
   project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export const sym: unique symbol = Symbol(); export const out = f(sym);')('check', 0, '--v2')
   project(t, 'function f(x: Symbol): string { return x.description ?? ""; } export function g(s: string): string { return f(s); }')('check', 1, '--v2')
-  project(t, 'function f(x: symbol): symbol { return x; } export function g(s: Symbol): symbol { return f(s); }')('check', 2, '--v2')
+  const { reports } = project(t, 'function f(x: symbol): symbol { return x; } export function g(s: Symbol): symbol { return f(s); }')('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.column]), [[2345, 93]])
+  assert.match(reports[0].message, /'Symbol' is a wrapper object/)
 })
 
 test('v2 supports TypedArrayConstructor unions, InstanceType, spread, and new ctor(values)', t => {
@@ -13406,4 +13409,36 @@ test('v2 keeps DOM-only XMLHttpRequest members out of worker projects', t => {
   const source = 'const request = new XMLHttpRequest(); const kind: XMLHttpRequestResponseType = request.responseType'
   project(t, source, {}, config)('check', 0, '--v2')
   project(t, source + '; request.responseXML', {}, config)('check', 2, '--v2')
+})
+
+test('v2 resolves a static factory initializer after declaring the instance and constructor', t => {
+  const source = `
+    export class State {
+      public static EMPTY = (() => {
+        const empty = new State()
+        empty.closed = true
+        return empty
+      })()
+      public closed = false
+      constructor(private notify?: () => void) {}
+      run(): void { if (this.notify) this.notify() }
+    }
+    const state: State = State.EMPTY
+    const flag: boolean = State.EMPTY.closed
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('closed = true', 'closed = 1'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  project(t, source.replace('new State()', 'new State(missing)'))('check', 2, '--v2')
+})
+
+test('v2 excludes void and undefined while retaining functions returning void', t => {
+  const source = `
+    type Logic = number | (() => void) | void | undefined
+    type Active = Exclude<Logic, void>
+    export const a: Active = 1
+    export const b: Active = () => {}
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('a: Active = 1', 'a: Active = undefined'))('check', 1, '--v2')
 })
