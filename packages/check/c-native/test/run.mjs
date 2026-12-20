@@ -14345,3 +14345,25 @@ test('wave2 overloaded union call, object destructure assign with defaults, arrR
   // Negative: unrelated item type passed to arrRemove
   project(t, src.replace('arrRemove(recs, r)', 'arrRemove(recs, 123)'), {}, cfg)('check', 2)
 })
+
+test('wave2 mergeInternals void callback return and scanInternals undefined|true && arrow', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Sub<T> {}
+    class Obs<T> { subscribe(o?: Partial<{ next(v: T): void }> | ((v: T) => void)): Sub<T> { return new Sub(); } }
+    function mk<T>(d: Sub<any>, onNext?: (v: T) => void, onDone?: () => void): Sub<T> { return new Sub(); }
+    export function mergeNext<T>(src: Obs<T>, sub: Sub<any>, cond: boolean, buf: T[]) {
+      const doIt = (v: T) => {};
+      const outerNext = (v: T) => (cond ? doIt(v) : buf.push(v));
+      src.subscribe(mk(sub, outerNext, () => {}));
+    }
+    export function scanDone<T>(src: Obs<T>, sub: Sub<any>, emitDone?: undefined | true) {
+      src.subscribe(mk(sub, (v) => {}, emitDone && (() => {})));
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong callback parameter type on void-returning callback
+  project(t, src.replace('const outerNext = (v: T)', 'const outerNext = (v: string)'), {}, cfg)('check', 2)
+  // Negative: incompatible RHS type for && on onDone?: () => void
+  project(t, src.replace('emitDone && (() => {})', 'emitDone && 123'), {}, cfg)('check', 2)
+})

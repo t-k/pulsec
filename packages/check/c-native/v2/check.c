@@ -18387,7 +18387,8 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
     if (x.signature->this_type && y.signature->this_type &&
         !infer_argument(c, map, x.signature->this_type, y.signature->this_type, depth + 1))
       return false;
-    return infer_argument(c, map, x.signature->result, y.signature->result, depth + 1);
+    return x.signature->result == TYPE_VOID ||
+        infer_argument(c, map, x.signature->result, y.signature->result, depth + 1);
   }
   if (x.kind == TYPE_RECORD && x.parameter && x.base && actual == TYPE_OBJECT &&
       c->graph.types[x.parameter].kind == TYPE_PARAMETER && bound(c, x.parameter) == keys(c) &&
@@ -38266,6 +38267,11 @@ static TypeId synth(Checker *c, uint32_t i) {
       TypeId falsy = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = "false", .base = TYPE_BOOLEAN});
       return pair(c, falsy, b);
     }
+    if (op == KAmpersandAmpersandToken && c->graph.types[a].kind == TYPE_UNION &&
+        without(c, a, TYPE_UNDEFINED) != a &&
+        c->graph.types[without(c, a, TYPE_UNDEFINED)].kind == TYPE_LITERAL &&
+        eq(c->graph.types[without(c, a, TYPE_UNDEFINED)].literal, "true"))
+      return pair(c, TYPE_UNDEFINED, b);
     if (op == KAmpersandAmpersandToken && b == TYPE_ANY)
       return TYPE_ANY;
     if (op == KAmpersandAmpersandToken && c->graph.types[a].kind == TYPE_UNION) {
