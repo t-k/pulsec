@@ -151,7 +151,7 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `mode` | `'transform' \| 'strip'` | `'transform'` | `'transform'` lowers TypeScript syntax (JSX, enums, namespaces, parameter properties) and diagnoses unbound runtime exports; `'strip'` erases types in place following Node.js `stripTypeScriptTypes` semantics without binding resolution (re-export types explicitly with `export type { T }`). Where `'strip'` uses Node's own erasure (backend `node-strip`), the padding written over multi-byte characters and the `ERR_*` diagnostic codes are those of the running Node.js release. |
 | `target` | `'es6' \| 'es2015' \| ... \| 'es2025' \| 'esnext'` | `'esnext'` | ECMAScript output target. |
 | `module` | `'preserve' \| 'esm' \| 'cjs'` | `'preserve'` | Output module format. |
-| `jsx` | `'automatic' \| 'classic' \| 'preserve'` | `'automatic'` | JSX emit mode. |
+| `jsx` | `'automatic' \| 'classic' \| 'preserve' \| 'solid'` | `'automatic'` | JSX emit mode. |
 | `sourceMap` | `boolean` | `false` | Emit a V3 source map object when `true`. |
 | `experimentalDecorators` | `boolean` | `false` | Enable legacy TypeScript experimental decorators. |
 | `emitDecoratorMetadata` | `boolean` | `false` | Emit design-time decorator metadata. |
@@ -161,6 +161,23 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `certification` | `'none'\| 'optional'\| 'required'` | `'none'` | Check final output against the erasure validator. The shorthand `certify: true` selects optional checks. |
 | `validation` | `'strict'` | Disabled | Equivalent to `certification: 'required'`. Returns no code if the validator cannot certify the result. |
 | `useDefineForClassFields` | `boolean` | Target-dependent | Override TypeScript class field semantics in transform mode. Class transforms that differ from native ES2022 field semantics require the optional `typescript` peer. |
+
+### Solid DOM JSX
+
+Use `jsx: 'solid'` for client-side JSX or TSX targeting ESNext modules. The C11 lowerer emits calls to `solid-js/web`. Install `solid-js` in the application and resolve its browser exports.
+
+```js
+import { compile } from 'pulsec';
+
+const result = compile(
+  'export const Counter = (p: { count: () => number }) => <button>{p.count()}</button>',
+  { file: 'Counter.tsx', jsx: 'solid', sourceMap: true },
+);
+```
+
+The CLI accepts `--jsx solid`. The Vite plugin and bundler accept the same explicit `jsx` option. A tsconfig with `jsxImportSource: "solid-js"` alone continues to delegate JSX in Vite.
+
+The transform supports HTML and nested SVG elements, fragments, components, reactive props and children, spreads, event handlers, callback and identifier refs. It caches template factories per module. It targets browser rendering only. Keep using your Solid compiler for SSR, hydration, custom directives or `class:` bindings. The compiler reports `SOLID_JSX_UNSUPPORTED` for unsupported input, including reserved `_pSolid` helper names, Unicode escape sequences and suspension tokens in JSX expressions.
 
 ### `emitDeclaration(input, options?)`
 

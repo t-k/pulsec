@@ -47,7 +47,7 @@ const extensions = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const declarations = /\.d\.[cm]?ts$/i;
 const targets = new Set(['es6', 'esnext', ...Array.from({ length: 11 }, (_, index) => 'es' + (2015 + index))]);
 const modules = new Set(['preserve', 'esm', 'cjs']);
-const jsxModes = new Set(['automatic', 'classic', 'preserve']);
+const jsxModes = new Set(['automatic', 'classic', 'preserve', 'solid']);
 
 function fail(backend, diagnostics) {
   return { backend, code: null, sourceMap: null, diagnostics };
@@ -1577,6 +1577,22 @@ function compile(input, options = {}, declinedNative = false) {
   const format = outputFormat(file, module);
   const typed = /\.(?:m?ts|tsx)$/i.test(file);
   const jsxFile = /\.[jt]sx$/i.test(file);
+  if (jsx === 'solid' && jsxFile) {
+    const text = compilerSource(input);
+    if (text === null || text.includes('\0') ||
+        target !== 'esnext' || format === 'cjs' || experimentalDecorators || useDefineForClassFields === false) {
+      return inputError(file, 'SOLID_JSX_UNSUPPORTED', 'Solid DOM requires ESNext module input without conflicting helpers or unsupported syntax');
+    }
+    const addon = loadModuleAddon();
+    const result = addon?.lower(Buffer.from(text), true, typed, 3, true, sourceMap);
+    const code = sourceMap ? result?.[0] : result?.code;
+    if (typeof code !== 'string' || (sourceMap && !Array.isArray(result))) {
+      return inputError(file, 'SOLID_JSX_UNSUPPORTED', 'Cannot lower this JSX module to Solid DOM');
+    }
+    if (activeMeta) activeMeta.engine = 'native-pulse';
+    return { backend: 'pulse', code, diagnostics: [],
+      sourceMap: sourceMap ? require('./compiler-maps.cjs').sourceMapObject(file, result[1], text) : null };
+  }
   const preserveJsx = jsxFile && jsx === 'preserve';
   // Honor explicit `useDefineForClassFields` when it differs from ES2022+ native class-field semantics.
   if (useDefineForClassFields !== undefined && mode === 'transform') {

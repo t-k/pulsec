@@ -237,3 +237,15 @@ test('bundler rejects .css and unsupported asset imports with importing and impo
   });
   assert.match(extRes.code, /import\s+["']\.\/s\.css["']/);
 });
+
+test('explicit Solid bundling uses web helpers for JSX and TSX', () => {
+  for (const ext of ['jsx', 'tsx']) {
+    const entry = '/v/app.' + ext;
+    const result = bundle({
+      entry, files: { [entry]: 'export const App = () => <div>Hello</div>;' },
+      jsx: 'solid', jsxImportSource: 'solid-js', external: ['*'], format: 'esm', resolveNodeModules: false,
+    });
+    assert.match(result.code, /solid-js\/web/);
+    assert.doesNotMatch(result.code, /jsx-runtime|React\.createElement/);
+  }
+});

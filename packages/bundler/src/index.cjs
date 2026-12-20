@@ -21,6 +21,7 @@ const { FORMAT, FLAG } = native;
 const JSX_MODE = {
   AUTOMATIC: 0,
   CLASSIC: 1,
+  SOLID: 3,
 };
 
 function stripJsonc(raw) {
@@ -225,7 +226,11 @@ function resolveJsxConfig(options, cwd, entries) {
       throw new Error(`Unsupported jsx option: ${String(rawJsx)}`);
     }
     const norm = rawJsx.trim().toLowerCase();
-    if (norm === 'automatic' || norm === 'react-jsx') {
+    if (norm === 'solid' && explicitJsx) {
+      jsxMode = JSX_MODE.SOLID;
+      if (jsxImportSource === 'solid-js') jsxError = null;
+      else if (jsxImportSource) jsxError = 'Solid JSX requires jsxImportSource "solid-js"';
+    } else if (norm === 'automatic' || norm === 'react-jsx') {
       jsxMode = JSX_MODE.AUTOMATIC;
     } else if (norm === 'classic' || norm === 'react') {
       jsxMode = JSX_MODE.CLASSIC;

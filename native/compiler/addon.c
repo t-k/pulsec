@@ -498,24 +498,44 @@ static napi_status create_source_string(napi_env env, const char *text, size_t s
   return created;
 }
 
+#ifndef TMT_DIRECT
+static napi_status create_mapped_result(napi_env, const uint8_t *, size_t, const char *, size_t,
+  const tmt_run_log *, bool, napi_value *);
+#endif
+
 static napi_value lower_source(napi_env env, napi_callback_info info) {
-  napi_value args[5], result;
-  size_t argc = 5, size, length;
+  napi_value args[6], result;
+  size_t argc = 6, size, length;
+  tmt_run_log runs = {0};
+  bool mapped = false;
   bool jsx, typescript, mixed, complete;
-  /* false or 0 for the automatic runtime, true or 1 for the classic factory, 2 to keep JSX as written. */
+  /* false or 0 for the automatic runtime, true or 1 for the classic factory, 2 to keep JSX as written, 3 for Solid DOM. */
   uint32_t classic;
   napi_value mode;
   void *source;
   char *output = NULL;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-  if (argc != 5) goto error;
+  if (argc < 5) goto error;
+#ifndef TMT_DIRECT
+  if (argc == 6) NAPI(napi_get_value_bool(env, args[5], &mapped));
+#endif
   NAPI(napi_get_buffer_info(env, args[0], &source, &size));
   NAPI(napi_get_value_bool(env, args[1], &jsx));
   NAPI(napi_get_value_bool(env, args[2], &typescript));
   NAPI(napi_coerce_to_number(env, args[3], &mode));
   NAPI(napi_get_value_uint32(env, mode, &classic));
   NAPI(napi_get_value_bool(env, args[4], &mixed));
-  if (size <= source_limit) output = tmt_lower_runtime(source, (uint32_t)size, jsx, typescript, classic, mixed, &length, &complete, NULL);
+  if (size <= source_limit) output = tmt_lower_runtime(source, (uint32_t)size, jsx, typescript, classic, mixed, &length, &complete, mapped ? &runs : NULL);
+#ifndef TMT_DIRECT
+  if (output && mapped && complete) {
+    NAPI(create_mapped_result(env, source, size, output, length, &runs, ascii_text(source, size), &result));
+    free(runs.items);
+    free(output);
+    return result;
+  }
+#endif
+  free(runs.items);
+  runs.items = NULL;
   if (output) {
     NAPI(create_source_string(env, output, length, &result));
     if (complete) {
@@ -529,6 +549,7 @@ static napi_value lower_source(napi_env env, napi_callback_info info) {
   }
   return result;
 error:
+  free(runs.items);
   free(output);
   napi_throw_error(env, NULL, "Native runtime lowering arguments or allocation failed");
   return NULL;

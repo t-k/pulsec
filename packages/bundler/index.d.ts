@@ -23,7 +23,7 @@ export interface BundleOptions {
   concurrency?: number;
   write?: boolean;
   outDir?: string;
-  jsx?: 'automatic' | 'classic' | 'preserve' | 'react-jsx' | 'react' | 'react-jsxdev' | 'react-native';
+  jsx?: 'automatic' | 'classic' | 'solid' | 'preserve' | 'react-jsx' | 'react' | 'react-jsxdev' | 'react-native';
   jsxImportSource?: string;
   tsconfig?: boolean | string;
 }

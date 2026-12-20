@@ -24,6 +24,7 @@ typedef enum {
 typedef enum {
   TMT_BND_JSX_AUTOMATIC = 0,
   TMT_BND_JSX_CLASSIC   = 1,
+  TMT_BND_JSX_SOLID     = 3,
 } tmt_bnd_jsx_mode_t;
 
 enum {

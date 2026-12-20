@@ -45,7 +45,7 @@ try {
   if (values.help) {
     console.log(
       'Usage:\n' +
-      '  pulsec doctor [--json] [--tsconfig FILE] [files...]\n  pulsec [--dts] [--explain] [--validation strict] [--cache-dir DIR] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
+      '  pulsec doctor [--json] [--tsconfig FILE] [files...]\n  pulsec [--dts] [--explain] [--validation strict] [--cache-dir DIR] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve|solid] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
       '  pulsec dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
       '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
     );

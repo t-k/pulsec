@@ -17,7 +17,7 @@ export type CompileTarget =
 
 export type CompileModule = 'preserve' | 'esm' | 'cjs';
 
-export type CompileJsx = 'automatic' | 'classic' | 'preserve';
+export type CompileJsx = 'automatic' | 'classic' | 'preserve' | 'solid';
 
 export type CompileBackend =
   | 'pulse'

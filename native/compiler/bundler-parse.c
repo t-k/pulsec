@@ -349,6 +349,7 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
     return true;
   }
 
+  const bool is_solid_jsx = is_tsx && opts && opts->jsx_mode == TMT_BND_JSX_SOLID;
   const bool is_classic_jsx = is_tsx && opts && opts->jsx_mode == TMT_BND_JSX_CLASSIC;
   const char *jsx_src = (is_tsx && opts && opts->jsx_import_source && opts->jsx_import_source[0])
     ? opts->jsx_import_source : NULL;
@@ -366,7 +367,7 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
   bool edited = false;
 
   char *emitted = NULL;
-  if (!is_classic_jsx) {
+  if (!is_classic_jsx && !is_solid_jsx) {
     emitted = is_tsx
       ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
       : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
@@ -514,7 +515,7 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       uint8_t *prefixed = NULL;
       uint32_t prefix_len = 0U;
       uint32_t prefix_at = 0U;
-      if (custom_jsx_src && !is_classic_jsx) {
+      if (custom_jsx_src && !is_classic_jsx && !is_solid_jsx) {
         uint32_t pf = 0U, pl = 0U;
         bool has_pragma = (memchr(m->raw_src, '@', m->raw_len) != NULL &&
           tmt_jsx_pragma(m->raw_src, m->raw_len, &pf, &pl) != TMT_JSX_PRAGMA_ABSENT);
@@ -546,7 +547,7 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       size_t fb_len = 0;
       bool complete = false;
       char *fb = tmt_lower_runtime_ws(ws, lower_in, lower_in_len, true, is_typed_tsx,
-        is_classic_jsx ? 1U : 0U, true, &fb_len, &complete, want_sm ? &runs : NULL);
+        is_solid_jsx ? 3U : is_classic_jsx ? 1U : 0U, true, &fb_len, &complete, want_sm ? &runs : NULL);
       if (fb && (complete || !is_typed_tsx)) {
         uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
         if (owned) {

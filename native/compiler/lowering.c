@@ -45,12 +45,12 @@ typedef struct {
   size_t jsx_count, expression_count;
 #endif
   /* JSX is kept as written: the elements are walked as for lowering, then copied from the source. */
-  bool preserve;
+  bool preserve, solid, svg;
 } lowering;
 
 enum { jsx_one = 1, jsx_many = 2, jsx_fragment = 4, jsx_create = 8 };
 /* How JSX is written: calls of the automatic runtime, calls of the classic factory, or the source text. */
-enum { jsx_mode_automatic = 0, jsx_mode_classic = 1, jsx_mode_preserve = 2 };
+enum { jsx_mode_automatic = 0, jsx_mode_classic = 1, jsx_mode_preserve = 2, jsx_mode_solid = 3 };
 enum { source_none, source_runtime, source_create };
 
 typedef struct {
@@ -61,7 +61,7 @@ typedef struct {
   /* First helper module requested before this element, by its attributes and by its key expression. */
   unsigned first_before, first_attributes, first_key;
   size_t count;
-  bool has_key, create;
+  bool has_key, create, dom, spread;
 } jsx_props;
 
 static void register_jsx_helper(lowering *lower, unsigned helper) {
@@ -967,6 +967,17 @@ static bool jsx_value(lowering *lower, uint32_t depth) {
     if (index == lower->expression_count) return false;
     const TmtGrammar_span span = lower->expressions[index];
     if (span.first != lower->at || span.last <= lower->at || span.last >= lower->input.size) return false;
+    if (lower->solid) {
+      /* These containers become synchronous accessors. Conservatively decline suspension tokens,
+         including ambiguous occurrences inside nested functions. */
+      const uint8_t *src = lower->input.source;
+      for (uint32_t pos = span.first; span.last - pos >= 5; pos++) {
+        if ((src[pos] == 'a' || src[pos] == 'y') &&
+            (pos == span.first || !TmtGrammar_identifier_continue(src[pos - 1])) &&
+            (pos + 5 == span.last || !TmtGrammar_identifier_continue(src[pos + 5])) &&
+            (!memcmp(src + pos, "await", 5) || !memcmp(src + pos, "yield", 5))) return false;
+      }
+    }
     put(&lower->output, "(");
     if (!source_jsx(lower, span.first, span.last, depth)) return false;
     put(&lower->output, ")");
@@ -1115,6 +1126,14 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
     if (previous == lower->at || properties->count == 4096) return false;
     if (consume(lower, '{')) {
       if (!trivia(lower) || !consume(lower, '.') || !consume(lower, '.') || !consume(lower, '.') || !trivia(lower)) return false;
+      if (lower->solid) {
+        put(&lower->output, "}),()=>");
+        if (!jsx_value(lower, depth)) return false;
+        put(&lower->output, ",_pSolidProps({__proto__:null");
+        properties->count = 0;
+        properties->spread = true;
+        continue;
+      }
       if (peek(lower) == '{') {
         if (!jsx_literal_spread(lower, depth, properties, &literal_spread)) return false;
         continue;
@@ -1131,6 +1150,37 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
     lower->at = prop.at;
     const TmtGrammar_span key = { first, prop.at };
     if (same_bytes(lower, key, "__proto__")) return false;
+    if (lower->solid) {
+      if ((key.last - key.first >= 4 && !memcmp(lower->input.source + key.first, "use:", 4)) ||
+          (key.last - key.first >= 6 && !memcmp(lower->input.source + key.first, "class:", 6))) return false;
+      properties->count++;
+      put(&lower->output, ",");
+      if (!quote(lower, key, false)) return false;
+      put(&lower->output, ":()=>");
+      /* A bare ref may be a writable binding or a callback. Keep the read in the lexical scope. */
+      if (same_bytes(lower, key, "ref")) {
+        if (tag_trivia(lower) && consume(lower, '=') && tag_trivia(lower) && consume(lower, '{') && trivia(lower)) {
+          const uint32_t start = lower->at;
+          const TmtPulseParser_cursor id = TmtPulseParser_name(lower->input, start, false, false);
+          if (id.ok && id.at > start && id.at <= lower->input.size) {
+            lower->at = id.at;
+            if (trivia(lower) && consume(lower, '}')) {
+              put(&lower->output, "(typeof ");
+              source_bytes(lower, start, id.at);
+              put(&lower->output, "===\"function\"?");
+              source_bytes(lower, start, id.at);
+              put(&lower->output, ":_pSolidRef=>");
+              source_bytes(lower, start, id.at);
+              put(&lower->output, "=_pSolidRef)");
+              continue;
+            }
+          }
+        }
+        lower->at = prop.at;
+      }
+      if (!jsx_property_value(lower, depth, prop.at)) return false;
+      continue;
+    }
     if (!lower->classic && same_bytes(lower, key, "key")) {
       if (properties->has_key || (literal_spread && !spread)) return false;
       properties->has_key = true;
@@ -1262,6 +1312,16 @@ static bool jsx_children(lowering *lower, TmtGrammar_span tag, uint32_t depth, c
       }
       tag_space(lower);
       if (!consume(lower, '>')) return false;
+      if (lower->solid) {
+        if (tag.first == tag.last) put(out, "]");
+        else if (props->dom) put(out, children ? "])" : ")");
+        else {
+          if (children == 1) out->code[array_open] = ' ';
+          if (children > 1) put(out, "]");
+          put(out, props->spread ? "})))" : "}))");
+        }
+        return !out->failed;
+      }
       if (!classic) {
         if (children > 1) {
           out->code[helper_offset + 7] = 's';
@@ -1303,7 +1363,17 @@ static bool jsx_children(lowering *lower, TmtGrammar_span tag, uint32_t depth, c
       }
       if (multiline && !visible) continue;
     }
-    if (classic || children) put(out, ",");
+    if (lower->solid) {
+      if (children) put(out, ",");
+      else if (props->dom) put(out, ",[");
+      else if (tag.first != tag.last) {
+        put(out, ",children:()=>");
+        array_open = out->length;
+        put(out, "[");
+      }
+      /* DOM insert tracks each accessor separately. Components read children through the getter. */
+      if (expression && (props->dom || tag.first == tag.last)) put(out, "()=>");
+    } else if (classic || children) put(out, ",");
     else {
       if (props->count) put(out, ",");
       put(out, "children:");
@@ -1376,6 +1446,53 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
   /* A keyword may touch the opening angle. The helper name must not extend it. */
   if (out->length && TmtGrammar_identifier_continue((uint8_t)out->code[out->length - 1])) put(out, " ");
   const size_t helper_offset = out->length;
+  if (lower->solid) {
+    jsx_props props = {0};
+    if (fragment) {
+      lower->at++;
+      put(out, "[");
+      return jsx_children(lower, tag, depth - 1, &props, 0, false);
+    }
+    const uint8_t *name = lower->input.source + tag.first;
+    const size_t length = tag.last - tag.first;
+    props.dom = !memchr(name, '.', length) && !same_bytes(lower, tag, "this") &&
+        ((name[0] >= 'a' && name[0] <= 'z') || memchr(name, '-', length));
+    lower->helpers |= props.dom ? jsx_one : jsx_create;
+    const bool svg = lower->svg || same_bytes(lower, tag, "svg");
+    if (props.dom) {
+      put(out, "_pSolidDom(");
+      if (!quote(lower, tag, false)) return false;
+      put(out, svg ? ",true" : ",false");
+    } else {
+      put(out, "_pSolid.createComponent(");
+      source_bytes(lower, tag.first, tag.last);
+    }
+    put(out, ",");
+    const size_t start = out->length;
+    put(out, "_pSolidProps({__proto__:null");
+    if (!jsx_attributes(lower, depth - 1, &props)) return false;
+    if (props.spread) {
+      const char prefix[] = "_pSolid.mergeProps(";
+      const size_t end = out->length;
+      put(out, prefix);
+      if (out->failed) return false;
+      memmove(out->code + start + sizeof(prefix) - 1, out->code + start, end - start);
+      memcpy(out->code + start, prefix, sizeof(prefix) - 1);
+      if (out->runs) shift_runs(out->runs, start, sizeof(prefix) - 1);
+    }
+    const bool empty = consume(lower, '/');
+    if (!consume(lower, '>')) return false;
+    if (props.dom || empty) put(out, props.spread ? "}))" : "})");
+    if (!empty) {
+      const bool parent_svg = lower->svg;
+      lower->svg = svg && !same_bytes(lower, tag, "foreignObject");
+      const bool ok = jsx_children(lower, tag, depth - 1, &props, 0, false);
+      lower->svg = parent_svg;
+      return ok;
+    }
+    put(out, ")");
+    return !out->failed;
+  }
   put(out, lower->classic ? "React.createElement(" : "_tmtJsx0(");
   if (fragment) {
     put(out, lower->classic ? "React.Fragment" : "_tmtFragment");
@@ -1635,7 +1752,7 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
   uint32_t name_first = 0, name_last = 0;
   const char *package = "react";
   int package_width = 5;
-  if (memchr(lower->input.source, '@', lower->input.size)) {
+  if (!lower->solid && memchr(lower->input.source, '@', lower->input.size)) {
     const tmt_jsx_pragma_kind pragma = tmt_jsx_pragma(lower->input.source, lower->input.size, &name_first, &name_last);
     if (pragma == TMT_JSX_PRAGMA_OTHER || (pragma == TMT_JSX_PRAGMA_FACTORY && lower->classic)) return false;
     if (pragma == TMT_JSX_PRAGMA_SOURCE) {
@@ -1656,8 +1773,17 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
   size_t token = at;
   while (token != 0 && (out->code[token - 1] == ' ' || out->code[token - 1] == '\t')) token--;
   const bool separate = token != 0 && out->code[token - 1] != ';' && out->code[token - 1] != '\n' && out->code[token - 1] != '\r';
-  char import[448];
-  const int size = snprintf(import, sizeof(import), "%s%s%s%s%s%s%s%s%s", separate ? ";" : "",
+  char import[768];
+  /* Cache the template factory, never a live node. A null prototype permits custom element names. */
+  const int size = lower->solid ? snprintf(import, sizeof(import),
+    "%simport * as _pSolid from \"solid-js/web\";\n"
+    "function _pSolidProps(p){for(const k in p)_pSolid.dynamicProperty(p,k);return p}\n%s",
+    separate ? ";" : "", one ?
+      "const _pSolidTemplates={__proto__:null};\n"
+      "function _pSolidDom(t,svg,p,c){const s=svg&&t!==\"svg\",k=s?\":\"+t:t,"
+      "f=_pSolidTemplates[k]||(_pSolidTemplates[k]=_pSolid.template(s?\"<svg><\"+t+\"></\"+t+\"></svg>\":\"<\"+t+\"></\"+t+\">\",false,s)),"
+      "e=f();_pSolid.spread(e,p,svg,c!==undefined);if(c)_pSolid.insert(e,c);return e}\n" : "")
+    : snprintf(import, sizeof(import), "%s%s%s%s%s%s%s%s%s", separate ? ";" : "",
     create_first ? create : "", one || many || fragment ? "import{" : "",
     one ? "jsx as _tmtJsx0" : "", one && many ? "," : "", many ? "jsxs as _tmtJsxs" : "",
     fragment ? (one || many ? ",Fragment as _tmtFragment" : "Fragment as _tmtFragment") : "",
@@ -4334,7 +4460,7 @@ static char *render_jsx_spans(TmtPulseMemory_tape input, const TmtGrammar_span *
   if (runs) runs->count = 0;
   /* Kept JSX has no map of its own yet. */
   if (jsx_mode == jsx_mode_preserve && runs) return NULL;
-  lowering lower = { .input = input, .classic = jsx_mode == jsx_mode_classic, .preserve = jsx_mode == jsx_mode_preserve,
+  lowering lower = { .input = input, .classic = jsx_mode == jsx_mode_classic, .preserve = jsx_mode == jsx_mode_preserve, .solid = jsx_mode == jsx_mode_solid,
     .jsx_spans = tags, .jsx_count = tag_count,
     .expressions = expressions, .expression_count = expression_count,
     .output.limit = (size_t)input.size * 32 + 1024, .output.runs = runs };
@@ -4545,12 +4671,20 @@ static char *lower_jsx_module(void *ws, uint8_t *source, uint32_t size, bool typ
   const TmtPulseParser_cursor first = TmtPulseCompiler_runtime_source_start(input);
   if (!first.ok) return NULL;
   const uint32_t marker = find_marker(input, first.at, true);
-  const bool module = marker < size;
+  /* A Solid helper import makes even a bare JSX expression a module. */
+  const bool solid = classic == jsx_mode_solid;
+  const bool module = solid || marker < size;
+  if (solid) {
+    for (uint32_t i = 0; i < size; i++) {
+      if (source[i] == '_' && size - i >= 7 && !memcmp(source + i, "_pSolid", 7)) return NULL;
+      if (source[i] == '\\' && size - i >= 2 && source[i + 1] == 'u') return NULL;
+    }
+  }
   if (!typescript && !module) return NULL;
 #ifndef TMT_DIRECT
   if (typescript && module && directives_depend_on_erasure(input, first.at)) return NULL;
 #endif
-  const uint32_t insertion = module ? marker : jsx_script_prelude(input, first.at);
+  const uint32_t insertion = module && !solid ? marker : jsx_script_prelude(input, first.at);
 #ifdef TMT_V8_VALIDATOR
   if (!typescript && !memchr(source, '<', size)) {
     if (!validate_emission((const char *)source, size, "passthrough")) return NULL;
@@ -4639,13 +4773,13 @@ char *tmt_lower_runtime_ws(void *ws, uint8_t *source, uint32_t size, bool jsx, b
     runs->count = 0;
     runs->failed = false;
   }
-  if (!size || classic > jsx_mode_preserve) return NULL;
-  if (classic == jsx_mode_preserve) {
+  if (!size || classic > jsx_mode_solid) return NULL;
+  if (classic == jsx_mode_preserve || classic == jsx_mode_solid) {
 #ifdef TMT_DIRECT
     (void)ws;
     return NULL;
 #else
-    /* JSX is kept only on the route that reads a whole module. */
+    /* Preservation and Solid both require a whole-module parse. */
     return jsx && mixed ? lower_jsx_module(ws, source, size, typescript, classic, length, complete, runs) : NULL;
 #endif
   }
