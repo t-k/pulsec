@@ -1072,8 +1072,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool variadic_source = x->rest && !y->rest && x->count == 1 && g->types[x->parameters[0]].kind == TYPE_ARRAY;
     bool variable = !x->rest && y->rest && y->count && g->types[y->parameters[y->count - 1]].kind == TYPE_ARRAY;
     if (x->generic || y->generic || (!variable && !variadic_source && x->rest != y->rest) || (x->rest && y->rest && x->count != y->count) || x->parameter || y->parameter || x->overload || y->overload ||
-        (!variable && x->required > y->required) || !x->result || !y->result)
+        (!variable && x->required > y->count) || !x->result || !y->result)
       return incomplete(unknown);
+    /* 省略され得る位置のanyはundefinedも受け取れる。引数自体がない場合は除く。 */
+    for (uint32_t i = y->required; !variable && i < x->required; i++)
+      if (x->parameters[i] != TYPE_ANY)
+        return incomplete(unknown);
     Relation result = REL_TRUE;
     for (uint32_t i = 0; (variadic_source || i < x->count) && (variable || i < y->count); i++) {
       TypeId argument = variable && i >= y->count - 1 ? g->types[y->parameters[y->count - 1]].base : y->parameters[i];

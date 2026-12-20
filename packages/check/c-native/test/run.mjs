@@ -9432,6 +9432,62 @@ test('v2 resolves Node async storage through inherited compiler options', t => {
     export const value: number = storage.run('ok', () => 1)`
   project(t, source, files, config)('check', 0, '--v2')
   project(t, source.replace('value: number', 'value: boolean'), files, config)('check', 1, '--v2')
+  const root = 'node_modules/@types/node/'
+  const cli = `import { resolve as path } from "node:path"
+    import { parseArgs } from "node:util"
+    const args = parseArgs({allowPositionals:true,options:{out:{type:"string",default:"."},verbose:{type:"boolean"}}})
+    export const out: string = path(args.values.out,"file")
+    export const flag: boolean | undefined = args.values.verbose
+    export const items: string[] = args.positionals`
+  project(t, cli, files, config)('check', 2)
+  files[root + 'index.d.ts'] += '\n/// <reference path="path.d.ts" />\n/// <reference path="util.d.ts" />\n/// <reference path="globals.d.ts" />'
+  files[root + 'path.d.ts'] = 'declare module "path" { interface PlatformPath { resolve(...paths: string[]): string; } const path: PlatformPath; export = path; } declare module "node:path" { import path = require("path"); export = path; }'
+  files[root + 'util.d.ts'] = 'declare module "util" { export function parseArgs<T extends ParseArgsConfig>(config?: T): ParsedResults<T>; } declare module "node:util" { export * from "util"; }'
+  files[root + 'globals.d.ts'] = 'declare namespace NodeJS { interface ReadableStream extends EventEmitter { setEncoding(encoding: BufferEncoding): this; } }'
+  project(t, cli, files, config)('check', 0)
+  for (const bad of [cli.replace('"file"', '1'), cli.replace('out: string','out: number'), cli.replace('boolean | undefined','boolean'), cli.replace('default:"."','default:42')])
+    project(t, bad, files, config)('check', 1)
+  project(t, cli.replace('resolve as','missing as'), files, config)('check', 2)
+  const stream = `import { resolve } from 'node:path'
+    import { parseArgs } from 'node:util'
+    export async function run(input: NodeJS.ReadableStream, argv?: string[]) {
+      let args
+      try {
+        args = parseArgs({args: argv, allowPositionals: true, options: {file:{type:'string',short:'f'}, verbose:{type:'boolean'}}})
+      } catch (e) { return }
+      const { positionals: [mode], values: opts } = args
+      let n = 1
+      input.setEncoding('utf8')
+      input.on('data', chunk => console.log(chunk))
+      input.on('end', () => { n ||= 2 })
+      switch (opts.verbose || mode) {
+        case undefined:
+        case 'run': return opts.file ? (await import(resolve(opts.file))).default : null
+      }
+    }`
+  const esm = { ...config, compilerOptions: { module: 'ESNext' } }
+  project(t, stream, files, esm)('check', 0)
+  for (const bad of [stream.replace('resolve(opts.file)', 'resolve(42)'), stream.replace('n ||= 2', "n ||= 'oops'"),
+    stream.replace("'utf8'", '42'), stream.replace('args: argv', 'args: 42'), stream.replace("short:'f'", 'short:42'),
+    stream.replace('console.log(chunk)', 'n = true'), stream.replace('resolve(opts.file)', 'resolve(opts.verbose)')])
+    project(t, bad, files, esm)('check', 1)
+  project(t, stream.replace("'utf8'", "'bogus'"), files, esm)('check', 2)
+  project(t, stream.replace('input.setEncoding', '// @ts-expect-error\n      input.setEncoding'), files, esm)('check', 1)
+  for (const file of ['path.d.ts', 'util.d.ts']) {
+    const path = root + file
+    project(t, cli, { ...files, [path]: '// ' + files[path] }, config)('check', 2)
+  }
+  project(t, stream, { ...files, [root + 'globals.d.ts']: '' }, esm)('check', 2)
+  const context = `class Options<T = unknown> {
+      constructor(opts: { mode?: 'first' | 'last' } & { n?: number } = {}) {}
+    }
+    function configure(mode: string) {
+      new Options({ mode: mode, n: 2 })
+    }`
+  project(t, context)('check', 1)
+  const annotated = context.replace('new Options', '// @ts-expect-error\n      new Options')
+  project(t, annotated)('check', 0)
+  project(t, annotated.replace('mode: string', "mode: 'first'"))('check', 1)
   delete files['node_modules/@types/node/index.d.ts']
   project(t, source, files, config)('check', 2, '--v2')
 })
@@ -13487,4 +13543,197 @@ test('v2 checks dynamic class method bodies without inventing a static property'
   project(t, source.replace('return this', 'return missing'))('check', 2, '--v2')
   project(t, source.replace('string | symbol', 'boolean'))('check', 2, '--v2')
   project(t, source + '; new Item<number>()[key]()')('check', 2, '--v2')
+})
+
+test('wave2 nested array binding and applied utility types', t => {
+  const src = `interface Box<T> { value: T }
+    function read(x: Partial<Box<string>>, y: Readonly<Box<number>>) {
+      const { items: [first], count: n } = {items: ["s"], count: y.value}
+      const num: number = n
+      const val: string | undefined = x.value
+      return first
+    }
+    const result: string = read({}, {value: 1})`
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('result: string', 'result: number'), src.replace('num: number', 'num: string'), src.replace('val: string', 'val: number')])
+    project(t, bad)('check', 1)
+})
+
+test('wave2 checks optional private fields and comma expressions', t => {
+  const src = `class Box {
+    constructor(private value?: number) {}
+    read(items: number[]) {
+      const {value: v} = this
+      const maybe: number | undefined = v
+      return (items.push(1), items)
+    }
+  }`
+  project(t, src)('check', 0)
+  for (const bad of [src.replace('number | undefined', 'number'), src.replace('push(1)', 'push("no")')])
+    project(t, bad)('check', 1)
+  project(t, src+' const x = new Box().value')('check', 1)
+})
+
+test('wave2 validates a constructor guard and inferred generic predicate', t => {
+  const src = `interface Info { code: number }
+    interface Ctor { new(): Info }
+    declare const C: Ctor
+    function read(x: unknown): number { return x instanceof C ? x.code : 0 }
+    interface Box<T> { v: T }
+    declare function isBox<T>(v: any): v is Box<T>
+    function get(v: unknown) { if (isBox(v)) { const x: unknown = v.v } }`
+  project(t, src)('check', 0)
+  project(t, src.replace('x: unknown): number', 'x: unknown): string'))('check', 1)
+  project(t, src.replace('const x: unknown', 'const x: number'))('check', 1)
+})
+
+test('wave2 checks overlapping assertions and generic field bodies', t => {
+  const src = `interface Msg<T> {kind: "ok"; value: T}
+    function make(kind: "ok" | "err", value: any, error: any) { return {kind, value, error} }
+    function wrap<T>(value: T) { return make("ok", value, undefined) as Msg<T> }
+    class Factory { static make: (...args: any[]) => any = <T>(x?: T) => { return x } }`
+  project(t, src)('check', 0)
+  project(t, src.replace('return x', 'const n: number = "bad"; return x'))('check', 1)
+  project(t, src.replace('kind: "ok";', 'kind: "other";'))('check', 2)
+})
+
+test('wave2 generic receiver and Partial callback contracts', t => {
+  const self = `class Chain<T> {
+    value!: T
+    source: Chain<any> | undefined
+    lift<R>() {
+      const next = new Chain<R>()
+      next.source = this
+      return next
+    }
+  }`
+  project(t, self)('check', 0)
+  project(t, self.replace('Chain<any>', 'Chain<string>'))('check', 2)
+  const src = `interface Observer<T> { next: (x: T) => void }
+    interface Source<T> { subscribe(o: Partial<Observer<T>>): void }
+    class Feed<T> implements Source<T> {
+      subscribe(o?: Partial<Observer<T>> | ((x:T) => void)): void {}
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('o?: Partial<Observer<T>>', 'o?: Partial<Observer<number>>'))('check', 2)
+})
+
+test('wave2 infers callback union constructors and checks all arguments', t => {
+  const src = `class Source<T> {
+    value!: T
+    constructor(next?: ((x:T) => void) | null, error?: ((e?:any) => void) | null) {}
+  }
+  function start(next?: ((x:string) => void) | null, error?: ((e:any) => void) | null) {
+    const s = new Source(next, error)
+    const value: string = s.value
+  }`
+  project(t, src)('check', 0)
+  project(t, src.replace('value: string', 'value: number'))('check', 1)
+  project(t, src.replace('Source(next, error)', 'Source(next, 42)'))('check', 2)
+  const cb = 'function f(x: any) {} const cb: (x?: any) => void = f'
+  project(t, cb)('check', 0)
+  project(t, cb.replace('x: any', 'x: number').replace('x?: any', 'x?: string'))('check', 2)
+})
+
+test('wave2 checks captured bind and callable guard branches', t => {
+  const src = `const bind = Function.prototype.bind
+    function keep<F extends (...args: any[]) => any>(fn: F, receiver: any): F {
+      return bind.call(fn, receiver)
+    }
+    function callable(x: any): x is (...args: any[]) => any { return typeof x === 'function' }
+    interface Handle { stop(): void }
+    function use(x: Handle | (() => void)) {
+      if (callable(x)) x()
+      else x.stop()
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('bind.call(fn', 'bind.call(1'))('check', 2)
+  project(t, src.replace('else x.stop()', 'else x()'))('check', 2)
+})
+
+test('wave2 publishes checked IIFEs across a cycle', t => {
+  const src = `import { read } from "./read"
+    export const item = (() => make())()
+    function make() { return { value: 42 } }
+    export const n: number = read()`
+  const read = `import { item } from "./main"
+    export function read(): number { return item.value }`
+  project(t, src, {'src/read.ts':read})('check', 0)
+  project(t, src.replace('n: number', 'n: string'), {'src/read.ts':read})('check', 1)
+  project(t, src.replace('value: 42', 'value: "bad"'), {'src/read.ts':read})('check', 1)
+})
+
+test('wave2 checks callbacks on object arguments to explicit constructors', t => {
+  const src = `interface Options<T> { next?: (value:T) => void }
+    class Sink<T> {
+      constructor(options?: Options<T> | ((x:T) => void)) {}
+      accept(x:T): void {}
+    }
+    function start() {
+      const sink = new Sink<number>({next: value => { sink.accept(value) }})
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('sink.accept(value)', 'sink.accept("no")'))('check', 1)
+  project(t, src.replace('sink.accept(value)', 'const s: string = value'))('check', 1)
+})
+
+test('wave2 selects instance overloads through optional receivers', t => {
+  const src = `class Item<T> { constructor(public value:T) {} }
+    class Target {
+      run(item: Item<string>): string
+      run(cb?: (() => void) | null): number
+      run(x: any): any { return x }
+    }
+    function use(target: Target | undefined, item: Item<string>) {
+      const s: string | undefined = target?.run(item)
+      return s
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('s: string | undefined', 's: string'))('check', 1)
+  project(t, src.replace('s: string | undefined', 's: number | undefined'))('check', 1)
+})
+
+test('wave2 instantiates inherited callable array elements and identity', t => {
+  const src = `interface Fn<A,B> { (x:A):B }
+    interface Derived<A,B> extends Fn<A[],B[]> {}
+    function identity<T>(x:T):T { return x }
+    const id = identity as Fn<string,string>
+    declare function select<A,B>(items: Fn<A,B>[]): Fn<A,B>
+    function run(items: Derived<string,number>[], xs:string[]) {
+      const ys: number[] = select(items)(xs)
+      return id("x")
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('ys: number[]', 'ys: string[]'))('check', 1)
+  project(t, src.replace('id("x")', 'id(42)'))('check', 1)
+})
+
+test('wave2 infers an instance from a typed record argument', t => {
+  const src = `interface Entry<T> { value: T }
+    class Box<T> { constructor(public entry: Entry<T>) {} }
+    function use(arg: Entry<number>) {
+      const box = new Box(arg)
+      const n: number = box.entry.value
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('n: number', 'n: string'))('check', 1)
+  project(t, src.replace('Entry<number>', 'Entry<string>'))('check', 1)
+})
+
+test('wave2 checks super methods in constructors and optional callback inference', t => {
+  const base = `class Base { protected f(x:number):void {} }
+    class Child extends Base { constructor() { super(); super.f(1) } }`
+  project(t, base)('check', 0)
+  project(t, base.replace('super.f(1)', 'super.f("bad")'))('check', 1)
+  const src = `class Handler<T> {
+      value!: T
+      constructor(name:string, cb?: (x:T)=>void, done?: ()=>void) {}
+    }
+    function make(cb?: (x:number)=>void) {
+      const h = new Handler("name", cb)
+      const n: number = h.value
+    }`
+  project(t, src)('check', 0)
+  project(t, src.replace('n: number', 'n: string'))('check', 1)
+  project(t, src.replace('"name"', '1'))('check', 1)
 })

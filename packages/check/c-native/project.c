@@ -983,7 +983,8 @@ static bool async_storage_declaration(const char *src, const V2Ast *ast) {
   return storage && reexport;
 }
 
-static bool node_declarations(Arena *a, const char *dir) {
+static bool node_declarations(Project *p, const char *dir) {
+  Arena *a = &p->arena;
   const char *entry = locate(a, dir, "@types/node", false);
   const char *index = entry ? read_all(a, entry, NULL) : NULL;
   if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
@@ -996,6 +997,61 @@ static bool node_declarations(Arena *a, const char *dir) {
   V2Ast ast = {0};
   bool ok = src && v2_parse(&ast, src, size, false, true) && !ast.diag_len && async_storage_declaration(src, &ast);
   v2_free_ast(&ast);
+  if (ok) {
+    /* 対応する宣言と再エクスポートを構文木で確認し、存在する機能だけを有効にする。 */
+    const char *files[] = {"path.d.ts", "util.d.ts", "globals.d.ts"};
+    const char *modules[] = {"\"path\"", "\"util\"", "NodeJS"};
+    const char *signatures[] = {"resolve(...paths: string[]): string;",
+        "export function parseArgs<T extends ParseArgsConfig>(config?: T): ParsedResults<T>;",
+        "setEncoding(encoding: BufferEncoding): this;"};
+    for (unsigned k = 0; k < 3; k++) {
+      if (!strstr(index, format(a, "/// <reference path=\"%s\"", files[k])))
+        continue;
+      src = read_all(a, join(a, dir, files[k]), &size);
+      V2Ast declarations = {0};
+      bool valid = src && v2_parse(&declarations, src, size, false, true) && !declarations.diag_len;
+      bool found = false, alias = k == 2;
+      for (uint32_t j = 0; valid && j < declarations.nodes_len; j++) {
+        V2AstNode item = declarations.nodes[j];
+        if (item.kind != KMethodSignature && item.kind != KFunctionDeclaration && item.kind != KModuleDeclaration)
+          continue;
+        if (item.parent == declarations.root && item.kind == KModuleDeclaration && item.child_count == 3 && k < 2) {
+          const uint32_t *parts = declarations.children + item.first_child;
+          if (declaration_atom(&declarations, src, parts[1], k ? "\"node:util\"" : "\"node:path\"")) {
+            V2AstNode block = declarations.nodes[parts[2]];
+            if (block.kind == KModuleBlock && block.child_count == (k ? 1 : 2)) {
+              const uint32_t *body = declarations.children + block.first_child;
+              alias = k ? declaration_atom(&declarations, src, body[0], "export * from \"util\";") :
+                  declaration_atom(&declarations, src, body[0], "import path = require(\"path\");") &&
+                  declaration_atom(&declarations, src, body[1], "export = path;");
+            }
+          }
+        }
+        if (!declaration_atom(&declarations, src, j, signatures[k]))
+          continue;
+        uint32_t owner = item.parent;
+        if (k != 1) {
+          V2AstNode iface = declarations.nodes[owner];
+          if (iface.kind != KInterfaceDeclaration || !iface.child_count ||
+              !declaration_atom(&declarations, src, declarations.children[iface.first_child], k ? "ReadableStream" : "PlatformPath"))
+            continue;
+        }
+        while (owner != declarations.root && declarations.nodes[owner].parent != declarations.root)
+          owner = declarations.nodes[owner].parent;
+        V2AstNode module = declarations.nodes[owner];
+        if (module.kind == KModuleDeclaration && module.child_count == 3 &&
+            declaration_atom(&declarations, src, declarations.children[module.first_child + 1], modules[k]))
+          found = true;
+      }
+      v2_free_ast(&declarations);
+      if (k == 0)
+        p->node_path = found && alias;
+      else if (k == 1)
+        p->node_util = found && alias;
+      else
+        p->node_stream = found;
+    }
+  }
   return ok;
 }
 #endif
@@ -1004,7 +1060,8 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   Arena *a = &p->arena;
   const char *dir = parent(a, m->path);
 #ifndef PULSEC_LINT_ONLY
-  if (p->node_types && eq(edge->spec, "node:async_hooks"))
+  if (p->node_types && (eq(edge->spec, "node:async_hooks") || (p->node_path && eq(edge->spec, "node:path")) ||
+                        (p->node_util && eq(edge->spec, "node:util"))))
     return;
 #endif
   /* Triple-slash paths address exact files relative to the declaring
@@ -1249,7 +1306,7 @@ bool load_project(Project *p, const char *path) {
 #ifndef PULSEC_LINT_ONLY
     Json *item = c.types->child;
     if (p->check_v2 && p->skip_lib_check && !item->next && item->kind == '"' && eq(item->value, "node")) {
-      p->node_types = node_declarations(a, parent(a, real));
+      p->node_types = node_declarations(p, parent(a, real));
     }
 #endif
     if (!p->node_types)
