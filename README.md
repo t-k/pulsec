@@ -164,7 +164,7 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 
 ### Solid DOM JSX
 
-Use `jsx: 'solid'` for client-side JSX or TSX targeting ESNext modules. The C11 lowerer emits calls to `solid-js/web`. Install `solid-js` in the application and resolve its browser exports.
+Use `jsx: 'solid'` for client-side JSX or TSX targeting ESNext modules. The C11 lowerer emits calls to `solid-js/web`. Install `solid-js` in the application and resolve its browser exports. The [DOM smoke test](scripts/solid-dom/README.md) exercises a counter with a reactive label and an SVG subtree.
 
 ```js
 import { compile } from 'pulsec';
