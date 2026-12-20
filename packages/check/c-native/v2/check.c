@@ -2086,9 +2086,20 @@ static bool input_positions(Checker *c, const PositionFrame *parent, TypeId id, 
   } else if (t.kind == TYPE_ARRAY || t.kind == TYPE_PROMISE)
     return input_positions(c, &frame, t.base, param, position, depth + 1);
   else if (t.kind == TYPE_RECORD) {
-    if (t.signature || t.construct || (t.number_index && !input_positions(c, &frame, t.number_index, param, position, depth + 1)) ||
+    if (t.construct || (t.number_index && !input_positions(c, &frame, t.number_index, param, position, depth + 1)) ||
         (t.base && !input_positions(c, &frame, t.base, param, position, depth + 1)))
       return false;
+    if (t.signature) {
+      for (Signature *sig = t.signature; sig; sig = sig->overload) {
+        if (sig->this_type && !input_positions(c, &frame, sig->this_type, param, inverse, depth + 1))
+          return false;
+        for (uint32_t k = 0; k < sig->count; k++)
+          if (!input_positions(c, &frame, sig->parameters[k], param, inverse, depth + 1))
+            return false;
+        if (!input_positions(c, &frame, sig->result, param, position, depth + 1))
+          return false;
+      }
+    }
     for (Property *p = t.properties; p; p = p->next) {
       if (!input_positions(c, &frame, p->type, param, position, depth + 1))
         return false;
@@ -24937,6 +24948,17 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     if (input.kind == TYPE_RECORD && !input.fresh && input.heritage &&
         (projection.kind == TYPE_APPLICATION || (projection.kind == TYPE_RECORD && projection.properties)) &&
         satisfies_constraint(c, got, want, 0))
+      continue;
+    if (input.kind == TYPE_RECORD && !input.fresh && input.heritage &&
+        projection.kind == TYPE_APPLICATION && projection.count == 1 &&
+        projection.members[0] == TYPE_UNKNOWN &&
+        c->graph.types[projection.base].parameter_count == 1 &&
+        (c->graph.types[c->graph.types[projection.base].parameters[0]].variance == VAR_OUT ||
+         (c->graph.types[c->graph.types[projection.base].parameters[0]].variance == VAR_DEFAULT &&
+          input_positions(c, NULL, projection.base, c->graph.types[projection.base].parameters[0], VAR_IN, 0))) &&
+        c->graph.types[input.heritage].kind == TYPE_RECORD &&
+        c->graph.types[input.heritage].instance &&
+        c->graph.types[input.heritage].instance->source == projection.base)
       continue;
     if (input.kind == TYPE_APPLICATION && projection.kind == TYPE_APPLICATION && input.base == projection.base &&
         input.count == 2 && projection.count == 2 && input.members[0] == TYPE_ANY &&

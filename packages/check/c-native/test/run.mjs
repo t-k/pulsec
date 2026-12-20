@@ -15031,6 +15031,42 @@ test('wave2 static pipe Op->Unary generic inference and joinAllInternals', t => 
   project(t, src.replace('b: Op<string, boolean>', 'b: Op<number, boolean>'), {}, cfg)('check', 2)
 })
 
+test('wave2 covariant generic subclass passed to uncontextualized higher-order operator (ConnectableObservable.refCount)', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    export interface Unary<T, R> { (source: T): R; }
+    export interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    export interface Mono<T> extends Op<T, T> {}
+    export class O<T> {
+      source: O<any> | undefined;
+      subscribe(next: (v: T) => void): void {}
+      pipe<A>(op1: Op<T, A>): O<A> { return op1(this); }
+    }
+    declare function refCount<T>(): Mono<T>;
+    export class Conn<T> extends O<T> {
+      refCount(): O<T> {
+        return refCount()(this) as O<T>;
+      }
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: contravariant/invariant class must NOT be treated as covariant to unknown
+  const invSrc = `
+    export interface Unary<T, R> { (source: T): R; }
+    export interface Op<T, R> extends Unary<Box<T>, Box<R>> {}
+    export interface Mono<T> extends Op<T, T> {}
+    export class Box<T> {
+      value!: T;
+      set: (v: T) => void = () => {};
+    }
+    declare function rc<T>(): Mono<T>;
+    export class SubBox<T> extends Box<T> {
+      bad(): Box<number> { return rc()(this) as Box<number>; }
+    }
+  `
+  project(t, invSrc.replace('bad(): Box<number> { return rc()(this) as Box<number>; }', 'bad(x: Box<number>): Box<string> { return x; }'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
