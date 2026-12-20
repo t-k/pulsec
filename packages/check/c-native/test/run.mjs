@@ -14734,3 +14734,47 @@ test('wave2 guard preserves tighter member, app-union intersection, and single-s
   `
   project(t, oerSrc, {}, cfg)('check', 0)
 })
+
+test('wave2 uncontextualized generic operator call and overload_related rules', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // take(1) / subscribeOn(s) returning MonoTypeOperatorFunction<T> (TYPE_APPLICATION / TYPE_DEFERRED)
+  const opSrc = `
+    class O<T> { value!: T; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    declare function take<T>(n: number): Mono<T>;
+    export function f(x: any) { return x.pipe(take(1)); }
+    export const op = take(1);
+  `
+  project(t, opSrc, {}, cfg)('check', 0)
+
+  // bindCallback-style rest tuple + callback overload compatibility
+  const bcSrc = `
+    class O<T> { value!: T; }
+    export function bc<A extends readonly unknown[], R extends readonly unknown[]>(
+      cb: (...args: [...A, (...res: R) => void]) => void
+    ): (...args: A) => O<R>;
+    export function bc(
+      cb: (...args: [...any[], (...res: any) => void]) => void
+    ): (...args: any[]) => O<unknown> {
+      return cb as any;
+    }
+  `
+  project(t, bcSrc, {}, cfg)('check', 0)
+
+  // timeout-style Omit of optional property in overload parameter relation
+  const toSrc = `
+    interface Cfg<T, M = unknown> { each?: number; first?: number; with?: (x: T) => M; }
+    export function to<T, M = unknown>(cfg: Omit<Cfg<T, M>, 'with'>): T;
+    export function to<T, M = unknown>(cfg: number | Cfg<T, M>): T { return cfg as any; }
+  `
+  project(t, toSrc, {}, cfg)('check', 0)
+  // Negative: omitting a REQUIRED property in overload parameter must not pass via optional-Omit rule
+  const toBad = `
+    interface Cfg<T, M = unknown> { each: number; first?: number; with?: (x: T) => M; }
+    export function to<T, M = unknown>(cfg: Omit<Cfg<T, M>, 'each'>): T;
+    export function to<T, M = unknown>(cfg: number | Cfg<T, M>): T { return cfg as any; }
+  `
+  project(t, toBad, {}, cfg)('check', 2)
+})

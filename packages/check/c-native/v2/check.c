@@ -23847,6 +23847,31 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
       c->graph.types[sig->result].kind == TYPE_DEFERRED && c->graph.types[sig->result].aliasCount == 3 &&
       c->graph.types[c->graph.types[sig->constraint].aliasTypeArguments[0]].kind == TYPE_RECORD)
     return generic_call(c, i, sig, context);
+  if (sig && !sig->key_parameter && !sig->overload && !sig->rest && sig->type_count == 1 && sig->parameter &&
+      argc >= sig->required && argc <= sig->count && (context == TYPE_POISON || !context) &&
+      (c->graph.types[sig->result].kind == TYPE_FUNCTION ||
+       c->graph.types[sig->result].kind == TYPE_DEFERRED ||
+       c->graph.types[sig->result].kind == TYPE_APPLICATION ||
+       (c->graph.types[sig->result].kind == TYPE_RECORD && c->graph.types[sig->result].signature))) {
+    bool param_uses_tp = false;
+    for (uint32_t k = 0; !param_uses_tp && k < argc; k++) {
+      TypeId pt = without(c, sig->parameters[k], TYPE_UNDEFINED);
+      if (pt == sig->parameter || c->graph.types[pt].kind == TYPE_APPLICATION ||
+          c->graph.types[pt].kind == TYPE_DEFERRED || c->graph.types[pt].kind == TYPE_FUNCTION ||
+          c->graph.types[pt].kind == TYPE_ARRAY || c->graph.types[pt].kind == TYPE_PARAMETER)
+        param_uses_tp = true;
+    }
+    if (!param_uses_tp)
+      return generic_call(c, i, sig, context);
+  }
+  if (sig && !sig->key_parameter && !sig->overload && !sig->rest && sig->type_count == 1 && sig->parameter &&
+      argc >= sig->required && argc <= sig->count && context > TYPE_POISON &&
+      c->graph.types[context].kind == TYPE_FUNCTION &&
+      (c->graph.types[sig->result].kind == TYPE_FUNCTION ||
+       c->graph.types[sig->result].kind == TYPE_DEFERRED ||
+       c->graph.types[sig->result].kind == TYPE_APPLICATION ||
+       (c->graph.types[sig->result].kind == TYPE_RECORD && c->graph.types[sig->result].signature)))
+    return generic_call(c, i, sig, context);
   if (sig && !sig->key_parameter &&
       (((sig->generic && !sig->parameter) ||
         (sig->parameter && sig->count &&
@@ -42933,6 +42958,80 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (v2_relate(&c->graph, a, b) == REL_TRUE)
     return true;
   V2Type x = c->graph.types[a], y = c->graph.types[b];
+  if (x.kind == TYPE_UNION && y.kind == TYPE_UNION && without(c, a, TYPE_UNDEFINED) != a &&
+      without(c, b, TYPE_UNDEFINED) != b)
+    return overload_related(c, without(c, a, TYPE_UNDEFINED), without(c, b, TYPE_UNDEFINED), depth + 1);
+  if (x.kind == TYPE_DEFERRED && x.literal && eq(x.literal, "Omit") && x.aliasCount == 2 &&
+      (y.kind == TYPE_RECORD || y.kind == TYPE_APPLICATION)) {
+    const char *omitted = literal_key(c, x.aliasTypeArguments[1]);
+    Property *op = omitted ? instance_member(c, b, omitted) : NULL;
+    if (omitted && (!op || op->optional) && overload_related(c, x.aliasTypeArguments[0], b, depth + 1))
+      return true;
+  }
+  if (x.kind == TYPE_TUPLE && y.kind == TYPE_TUPLE && x.count == y.count &&
+      !x.trailing_rest && !y.trailing_rest && x.optional_count == y.optional_count && depth < 16) {
+    bool ok = true;
+    for (uint32_t j = 0; ok && j < x.count; j++)
+      ok = overload_related(c, x.members[j], y.members[j], depth + 1);
+    if (ok)
+      return true;
+  }
+  if (x.kind == TYPE_DEFERRED && x.parameter) {
+    TypeId ex = expand_alias(c, a);
+    if (ex > TYPE_POISON && ex != a && overload_related(c, ex, b, depth + 1))
+      return true;
+  }
+  if (y.kind == TYPE_DEFERRED && y.parameter) {
+    TypeId ey = expand_alias(c, b);
+    if (ey > TYPE_POISON && ey != b && overload_related(c, a, ey, depth + 1))
+      return true;
+  }
+  if (x.kind == TYPE_RECORD && !x.incomplete && !x.signature && !x.construct &&
+      (y.kind == TYPE_RECORD || y.kind == TYPE_APPLICATION) && !y.signature && !y.construct && depth < 16) {
+    TypeId yr = y.kind == TYPE_APPLICATION ? concrete_record(c, b, 0) : b;
+    V2Type yt = yr > TYPE_POISON ? c->graph.types[yr] : (V2Type){0};
+    if (yt.kind == TYPE_RECORD && !yt.incomplete && yt.properties) {
+      bool ok = true;
+      for (Property *yp = yt.properties; ok && yp; yp = yp->next) {
+        if (yp->owner) continue;
+        Property *xp = member(x, yp->name);
+        if (!xp) {
+          if (!yp->optional)
+            ok = false;
+          continue;
+        }
+        if (xp->optional && !yp->optional) { ok = false; break; }
+        if (!overload_related(c, xp->type, yp->type, depth + 1))
+          ok = false;
+      }
+      if (ok && x.properties)
+        return true;
+    }
+  }
+  if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && x.signature && y.signature &&
+      !x.signature->overload && !y.signature->overload &&
+      x.signature->count == y.signature->count && x.signature->rest == y.signature->rest &&
+      depth < 16) {
+    bool ok = true;
+    for (uint32_t j = 0; ok && j < x.signature->count; j++)
+      ok = overload_related(c, x.signature->parameters[j], y.signature->parameters[j], depth + 1) ||
+           overload_related(c, y.signature->parameters[j], x.signature->parameters[j], depth + 1);
+    if (ok && x.signature->result && y.signature->result &&
+        (overload_related(c, x.signature->result, y.signature->result, depth + 1) ||
+         satisfies_constraint(c, x.signature->result, y.signature->result, depth + 1)))
+      return true;
+  }
+  if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED &&
+      x.literal && y.literal && eq(x.literal, "rest tuple") && eq(y.literal, "rest tuple") &&
+      x.aliasCount == y.aliasCount && x.all_spreads == y.all_spreads && x.trailing_rest == y.trailing_rest &&
+      depth < 16) {
+    bool ok = true;
+    for (uint32_t j = 0; ok && j < x.aliasCount; j++)
+      ok = overload_related(c, x.aliasTypeArguments[j], y.aliasTypeArguments[j], depth + 1) ||
+           overload_related(c, y.aliasTypeArguments[j], x.aliasTypeArguments[j], depth + 1);
+    if (ok)
+      return true;
+  }
   if (x.kind == TYPE_INDEXED && y.kind == TYPE_INDEXED && x.parameter == y.parameter &&
       !x.excluded && !y.excluded &&
       c->graph.types[x.base].kind == TYPE_PARAMETER && c->graph.types[y.base].kind == TYPE_PARAMETER &&
