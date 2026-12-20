@@ -14169,3 +14169,61 @@ test('wave2 lift this-param inference, Partial<Observer<T>> from application, co
   // Negative: incompatible Subscriber<string> passed to Partial<Observer<number>>
   project(t, src.replace('export function fromSub<T>(s: Subscribable<T>): Obs<T> {', 'export function badSub(s: Subscribable<number>): void { s.subscribe(new Subscriber<string>()) }\n    export function fromSub<T>(s: Subscribable<T>): Obs<T> {'))('check', 2)
 })
+
+test('wave2 operators BooleanConstructor, operate pre-inference, KTypePredicate with this, identity, conditional operate, overload heritage, and Observer ctor inference', t => {
+  const src = `
+    export interface Observer<T> { next: (v: T) => void; error: (e: any) => void; complete: () => void }
+    export class Subscriber<T> implements Observer<T> {
+      closed = false
+      next(v: T): void {}
+      error(e: any): void {}
+      complete(): void {}
+    }
+    export class Obs<T> {
+      constructor(subscribe?: (this: Obs<T>, subscriber: Subscriber<T>) => void) {}
+      subscribe(next?: (v: T) => void): void {}
+    }
+    export interface UnaryFn<T, R> { (src: T): R }
+    export interface OpFn<T, R> extends UnaryFn<Obs<T>, Obs<R>> {}
+    export interface MonoOpFn<T> extends OpFn<T, T> {}
+    export function operate<T, R>(init: (src: Obs<T>, sub: Subscriber<R>) => void): OpFn<T, R> {
+      return (source: Obs<T>) => new Obs<R>()
+    }
+    export function identity<T>(x: T): T { return x }
+    export function mapOp<T, R>(project: (v: T, i: number) => R): OpFn<T, R> {
+      return operate((source, subscriber) => {
+        let i = 0
+        source.subscribe((v) => subscriber.next(project(v, i++)))
+      })
+    }
+    export function takeOp<T>(n: number): MonoOpFn<T> {
+      return n <= 0 ? identity : operate((source, subscriber) => {
+        source.subscribe((v) => subscriber.next(v))
+      })
+    }
+    export function tapOp<T>(active: boolean): MonoOpFn<T> {
+      return active ? operate((source, subscriber) => { source.subscribe((v) => subscriber.next(v)) }) : identity
+    }
+    export function filterOp<T, S extends T, A>(pred: (this: A, value: T, index: number) => value is S, thisArg: A): OpFn<T, S>;
+    export function filterOp<T>(pred: BooleanConstructor): OpFn<T, Exclude<T, false | 0 | '' | null | undefined>>;
+    export function filterOp<T>(pred: (value: T, index: number) => boolean): MonoOpFn<T>;
+    export function filterOp<T>(pred: (value: T, index: number) => boolean, thisArg?: any): MonoOpFn<T> {
+      return operate((source, subscriber) => { source.subscribe((v) => { if (pred(v, 0)) subscriber.next(v) }) })
+    }
+    export function distinctOp<T, K>(selector: (v: T) => K = identity as (v: T) => K): MonoOpFn<T> {
+      return operate((source, subscriber) => { source.subscribe((v) => subscriber.next(v)) })
+    }
+    export function incAny(x: any): number { return x._refCount++ }
+    export function viewBuf(b: ArrayBufferView): ArrayBufferLike { return b.buffer }
+    export function fromObserver<T>(o: Observer<T>): Obs<T> {
+      return new Obs((observer: Observer<T>) => {
+        observer.complete()
+      })
+    }
+  `
+  project(t, src)('check', 0)
+  // Negative: wrong type passed to pre-inferred subscriber.next inside operate
+  project(t, src.replace('export function mapOp<T, R>(project: (v: T, i: number) => R): OpFn<T, R> {', 'export function badMap<T>(project: (v: T) => string): OpFn<T, string> { return operate((source, subscriber) => { source.subscribe((v) => subscriber.next(123)) }) }\n    export function mapOp<T, R>(project: (v: T, i: number) => R): OpFn<T, R> {'))('check', 1)
+  // Negative: incompatible concrete overload result rejected despite MonoOpFn heritage unwrapping
+  project(t, src.replace('export function filterOp<T>(pred: BooleanConstructor): OpFn<T, Exclude<T, false | 0 | \'\' | null | undefined>>;', 'export function badOv(x: boolean): OpFn<number, string>;\n    export function badOv(x: string): MonoOpFn<number>;\n    export function badOv(x: boolean | string): MonoOpFn<number> { return identity }\n    export function filterOp<T>(pred: BooleanConstructor): OpFn<T, Exclude<T, false | 0 | \'\' | null | undefined>>;'))('check', 2)
+})
