@@ -79,15 +79,132 @@ function detectCustomJsxSource(config, tsconfigOption) {
   return false;
 }
 
-function getSolidResolveConditions(userConfig, env, isVitest) {
-  if (env && env.isSsrBuild) return null;
-  const isDev = env?.mode !== 'production' && (isVitest || env?.command === 'serve' || env?.mode === 'test');
-  if (Array.isArray(userConfig?.resolve?.conditions)) {
-    const desired = isDev ? ['browser', 'development'] : ['browser'];
-    const missing = desired.filter(c => !userConfig.resolve.conditions.includes(c));
-    return missing.length > 0 ? missing : null;
+const SOLID_DEDUPE = ['solid-js', 'solid-js/web', 'solid-js/store', 'solid-js/html', 'solid-js/h'];
+
+function prependUnique(prefix, base) {
+  const result = [];
+  const seen = new Set();
+  for (const item of prefix) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      result.push(item);
+    }
   }
-  return ['module', 'browser', isDev ? 'development' : 'production'];
+  for (const item of base) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+function needsSolidConditionsUpdate(existing, prefix) {
+  const nodeIdx = existing.indexOf('node');
+  for (const cond of prefix) {
+    const idx = existing.indexOf(cond);
+    if (idx === -1) return true;
+    if (nodeIdx !== -1 && idx > nodeIdx) return true;
+  }
+  return false;
+}
+
+function isSolidDevMode(command, mode, isVitest) {
+  return mode !== 'production' && (
+    isVitest
+    || Boolean(process.env.VITEST)
+    || mode === 'test'
+    || mode === 'development'
+    || command === 'serve'
+  );
+}
+
+function canResetConditionsProperty(resolveObj) {
+  if (!resolveObj || typeof resolveObj !== 'object' || Object.isFrozen(resolveObj)) {
+    return false;
+  }
+  const desc = Object.getOwnPropertyDescriptor(resolveObj, 'conditions');
+  if (!desc) return Object.isExtensible(resolveObj);
+  return Boolean(desc.writable && !desc.set);
+}
+
+function hasNodePrecedingSolid(existing, prefix) {
+  const nodeIdx = existing.indexOf('node');
+  if (nodeIdx === -1) return false;
+  for (const cond of prefix) {
+    const idx = existing.indexOf(cond);
+    if (idx === -1 || idx > nodeIdx) return true;
+  }
+  return false;
+}
+
+function getSolidResolveConfig(userConfig, env, isVitest) {
+  const resolve = {};
+
+  if (Array.isArray(userConfig?.resolve?.dedupe)) {
+    const missingDedupe = SOLID_DEDUPE.filter(pkg => !userConfig.resolve.dedupe.includes(pkg));
+    if (missingDedupe.length > 0) {
+      resolve.dedupe = missingDedupe;
+    }
+  } else {
+    resolve.dedupe = [...SOLID_DEDUPE];
+  }
+
+  if (!(env && env.isSsrBuild)) {
+    const isDev = isSolidDevMode(env?.command, env?.mode, isVitest);
+    const prefix = isDev ? ['solid', 'development', 'browser'] : ['solid', 'browser'];
+    if (Array.isArray(userConfig?.resolve?.conditions)) {
+      const existing = userConfig.resolve.conditions;
+      if (needsSolidConditionsUpdate(existing, prefix)) {
+        if (hasNodePrecedingSolid(existing, prefix)) {
+          const conditions = prependUnique(prefix, existing);
+          if (canResetConditionsProperty(userConfig.resolve)) {
+            userConfig.resolve.conditions = [];
+          }
+          resolve.conditions = conditions;
+        } else {
+          const missingConditions = prefix.filter(cond => !existing.includes(cond));
+          if (missingConditions.length > 0) {
+            resolve.conditions = missingConditions;
+          }
+        }
+      }
+    } else {
+      resolve.conditions = prependUnique(prefix, ['module', 'browser', isDev ? 'development' : 'production']);
+    }
+  }
+
+  return Object.keys(resolve).length > 0 ? resolve : null;
+}
+
+function getSolidEnvironmentResolveConfig(name, config, opts, state, isVitest) {
+  const isSsrBuild = Boolean(
+    (opts && opts.isSsrBuild)
+    || (config && config.build && config.build.ssr),
+  );
+  if (isSsrBuild) return undefined;
+
+  const mode = (config && config.mode) || (opts && opts.mode) || state.mode;
+  const command = (opts && opts.command) || state.command;
+  const isTestMode = isVitest || Boolean(process.env.VITEST) || mode === 'test';
+
+  if (!isVitest && !isTestMode && (name === 'ssr' || (config && config.consumer === 'server'))) return undefined;
+  if (opts && opts.isSsrTargetWebworker && !isTestMode) return undefined;
+
+  const isDev = isSolidDevMode(command, mode, isVitest);
+  const prefix = isDev ? ['solid', 'development', 'browser'] : ['solid', 'browser'];
+  const existing = config && config.resolve && Array.isArray(config.resolve.conditions)
+    ? config.resolve.conditions
+    : null;
+  if (existing && !needsSolidConditionsUpdate(existing, prefix)) {
+    return undefined;
+  }
+  const base = existing || ['module', 'browser', isDev ? 'development' : 'production'];
+  const conditions = prependUnique(prefix, base);
+  if (existing && canResetConditionsProperty(config.resolve)) {
+    config.resolve.conditions = [];
+  }
+  return { resolve: { conditions } };
 }
 
 /**
@@ -121,6 +238,7 @@ function pulsecVitest(options = {}) {
     ? options.disableBuiltinTransform
     : options.disableEsbuild;
   const includeNodeModules = Boolean(options.includeNodeModules);
+  const resolvedEnvState = { command: undefined, mode: undefined };
 
   const plugin = {
     name: 'pulsec:vitest',
@@ -128,6 +246,8 @@ function pulsecVitest(options = {}) {
 
     config(userConfig, env) {
       clearTsconfigCache();
+      resolvedEnvState.command = env && env.command;
+      resolvedEnvState.mode = env && env.mode;
       if (userConfig && userConfig.root) {
         engine.setProjectRoot(nodePath.resolve(userConfig.root));
       }
@@ -136,14 +256,14 @@ function pulsecVitest(options = {}) {
         engine.setDelegateJsx(true);
       }
 
-      const solidConditions = options.jsx === 'solid'
-        ? getSolidResolveConditions(userConfig, env, true)
+      const solidResolve = options.jsx === 'solid'
+        ? getSolidResolveConfig(userConfig, env, true)
         : null;
       const withSolidResolve = patch => {
-        if (!solidConditions) return patch;
+        if (!solidResolve) return patch;
         return patch
-          ? { ...patch, resolve: { conditions: solidConditions } }
-          : { resolve: { conditions: solidConditions } };
+          ? { ...patch, resolve: solidResolve }
+          : { resolve: solidResolve };
       };
 
       if (disableBuiltin === false) return withSolidResolve(undefined);
@@ -203,6 +323,12 @@ function pulsecVitest(options = {}) {
       }
     },
   };
+
+  if (options.jsx === 'solid') {
+    plugin.configEnvironment = function configEnvironment(name, config, opts) {
+      return getSolidEnvironmentResolveConfig(name, config, opts, resolvedEnvState, true);
+    };
+  }
 
   Object.defineProperty(plugin, '__pulsecStats', {
     value: engine.stats,

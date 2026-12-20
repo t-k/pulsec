@@ -331,3 +331,87 @@ test('Solid still rejects direct await/yield suspension in synchronous JSX acces
     assert.equal(res.diagnostics[0]?.code, 'SOLID_JSX_UNSUPPORTED', `expected SOLID_JSX_UNSUPPORTED for: ${source}`);
   }
 });
+
+test('Solid ref={ident} omits reassignment branch for non-reassignable bindings (const/import/function/class)', () => {
+  const nonReassignable = [
+    ['setField', 'const [field, setField] = createSignal<HTMLInputElement | undefined>(); export const C = () => <input ref={setField} />;'],
+    ['myRef', 'const myRef = (el: HTMLDivElement) => {}; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'const { a: myRef } = obj; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'const { myRef } = obj; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'const [a, myRef = fallback] = arr; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'const [...myRef] = arr; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'const a = 1, myRef = () => {}; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'import { myRef } from "./r"; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'import { a as myRef } from "./r"; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'import * as myRef from "./r"; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'import myRef from "./r"; export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'function myRef(el: HTMLDivElement) {} export const C = () => <div ref={myRef} />;'],
+    ['myRef', 'class myRef {} export const C = () => <div ref={myRef} />;'],
+    ['el', 'function A() { let el; } const el = () => {}; export const B = () => <input ref={el} />;'],
+    ['el', 'const f = (el: any) => el; const el = () => {}; export const B = () => <input ref={el} />;'],
+    ['el', 'const el = () => {}; export const B = ({ el: other }: any) => <input ref={el} />;'],
+    ['el', 'const el = () => {}; if (el) { const x = <input ref={el} />; }'],
+    ['el', 'const el = () => {}; /* let el; */ const s = "let el;"; const t = `let el;`; const r = /let el/; export const B = () => <input ref={el} />;'],
+    ['el', 'export const C = () => <div ref={el} />; const el = () => {};'],
+    ['el', 'let el; for (const el of refs) render(<div ref={el} />);'],
+    ['el', 'const el = outer; function f() { foo(el)\n { return <div ref={el} />; } }'],
+  ];
+  for (const [ident, source] of nonReassignable) {
+    const { code } = solid(source, 'ref-const.tsx');
+    assert.doesNotMatch(code, new RegExp(`\\b${ident}\\s*=\\s*_pSolidRef\\b`), `unexpected reassignment for ${ident} in: ${source}\n${code}`);
+    assert.match(code, new RegExp(`typeof ${ident}==="function"\\?${ident}:void 0`), `expected void 0 fallback for ${ident} in: ${source}\n${code}`);
+  }
+
+  // Runtime check: const signal setter ref receives the element cleanly.
+  let stored = null;
+  const root = render(
+    'const [field, setField] = createSignal(); export default <input ref={setField} />;',
+    'ref-signal.jsx',
+    { createSignal: () => [() => stored, v => { stored = v; }] },
+  );
+  root.props.ref(root);
+  assert.equal(stored, root);
+});
+
+test('Solid ref={ident} preserves reassignment branch for reassignable bindings (let/var/params/shadowed)', () => {
+  const reassignable = [
+    ['el', 'let el: HTMLInputElement | undefined; export const C = () => <input ref={el} />;'],
+    ['el', 'var el: HTMLInputElement | undefined; export const C = () => <input ref={el} />;'],
+    ['el', 'export function C(el: any) { return <input ref={el} />; }'],
+    ['el', 'const el = () => {}; export function C() { let el; return <input ref={el} />; }'],
+    ['el', 'const el = () => {}; export const C = (el: any) => <input ref={el} />;'],
+    ['el', 'const el = () => {}; export const C = ({ el }: any) => <input ref={el} />;'],
+    ['el', 'const el = () => {}; export const C = ({ a: el }: any) => <input ref={el} />;'],
+    ['el', 'const el = () => {}; export const C = el => <input ref={el} />;'],
+    ['el', 'const el = () => {}; export function C() { if (ok) { var el: any; } return <input ref={el} />; }'],
+    ['el', 'const el = () => {}; export function C() { try { f(); } catch (el) { return <input ref={el} />; } }'],
+    ['el', 'const { el: other } = obj; export const C = () => <input ref={el} />;'],
+    ['el', 'import { el as other } from "./r"; export const C = () => <input ref={el} />;'],
+    ['el', 'const el = outer; function C() { const v = <div ref={el} />; var el; return v; }'],
+    ['el', "const el = outer; function C() { return (<div>Don't panic{(() => { let el; return <input ref={el} />; })()}</div>); }"],
+    ['el', 'const el = outer; for (let el of refs) render(<div ref={el} />);'],
+    ['el', "const el = outer; const obj = { 'render'(el) { return <div ref={el} />; } };"],
+    ['el', 'const el = outer; const obj = { 0(el) { return <div ref={el} />; } };'],
+    ['el', "const el = outer; class C { 'render'(el) { return <div ref={el} />; } }"],
+  ];
+  for (const [ident, source] of reassignable) {
+    const { code } = solid(source, 'ref-mutable.tsx');
+    assert.match(code, new RegExp(`_pSolidRef=>${ident}=_pSolidRef`), `expected reassignment fallback for ${ident} in: ${source}\n${code}`);
+  }
+});
+
+test('Solid ref={ident} ternary alternate does not inherit consequent arrow param and deep nesting fails closed', () => {
+  const { code } = solid(
+    'const el = outer; export function C(flag: boolean) { return <div>{flag ? (el) => <div ref={el} /> : <div ref={el} />}</div>; }',
+    'ref-ternary.tsx',
+  );
+  const assignMatches = code.match(/_pSolidRef=>el=_pSolidRef/g) ?? [];
+  const voidMatches = code.match(/typeof el==="function"\?el:void 0/g) ?? [];
+  assert.equal(assignMatches.length, 1, `expected only consequent branch to reassign el:\n${code}`);
+  assert.equal(voidMatches.length, 1, `expected alternate branch to omit reassignment:\n${code}`);
+
+  const deep = `const el = () => {}; export const C = () => ${'('.repeat(260)}<div ref={el} />${')'.repeat(260)};`;
+  const res = compile(deep, { file: 'ref-deep.tsx', jsx: 'solid' });
+  assert.equal(res.code, null);
+  assert.equal(res.diagnostics[0]?.code, 'SOLID_JSX_UNSUPPORTED');
+});

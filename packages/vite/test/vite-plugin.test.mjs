@@ -649,65 +649,189 @@ test('Vite keeps regex after a prefix update beginning on a new line in strip mo
   }
 });
 
-test('@pulsec/vite Solid mode configures browser resolve.conditions and defaults target to esnext', () => {
+test('@pulsec/vite Solid mode configures browser resolve.conditions, resolve.dedupe, configEnvironment, and defaults target to esnext', () => {
+  const SOLID_DEDUPE = ['solid-js', 'solid-js/web', 'solid-js/store', 'solid-js/html', 'solid-js/h'];
   const solidPlugin = pulsec({ jsx: 'solid' });
+  assert.equal(typeof solidPlugin.configEnvironment, 'function');
 
-  // Omitted resolve.conditions: preserve Vite's default client conditions alongside Solid's browser condition.
-  // Serve / dev mode gets ['module', 'browser', 'development'].
+  // Omitted resolve.conditions: preserve Vite's default client conditions with Solid's conditions first.
+  // Serve / dev mode gets ['solid', 'development', 'browser', 'module'].
   const serveCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'development' });
-  assert.deepEqual(serveCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+  assert.deepEqual(serveCfg.resolve, {
+    dedupe: SOLID_DEDUPE,
+    conditions: ['solid', 'development', 'browser', 'module'],
+  });
 
-  // Vitest / test mode gets ['module', 'browser', 'development'].
+  // Vitest / test mode gets ['solid', 'development', 'browser', 'module'].
   const testCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'test' });
-  assert.deepEqual(testCfg.resolve, { conditions: ['module', 'browser', 'development'] });
+  assert.deepEqual(testCfg.resolve, {
+    dedupe: SOLID_DEDUPE,
+    conditions: ['solid', 'development', 'browser', 'module'],
+  });
 
-  // Serve with mode: 'production' gets ['module', 'browser', 'production'].
+  // Serve with mode: 'production' gets ['solid', 'browser', 'module', 'production'].
   const serveProdCfg = solidPlugin.config({ root: emptyRoot }, { command: 'serve', mode: 'production' });
-  assert.deepEqual(serveProdCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+  assert.deepEqual(serveProdCfg.resolve, {
+    dedupe: SOLID_DEDUPE,
+    conditions: ['solid', 'browser', 'module', 'production'],
+  });
 
-  // Client build gets ['module', 'browser', 'production'].
+  // Client build gets ['solid', 'browser', 'module', 'production'].
   const buildCfg = solidPlugin.config({ root: emptyRoot }, { command: 'build', mode: 'production', isSsrBuild: false });
-  assert.deepEqual(buildCfg.resolve, { conditions: ['module', 'browser', 'production'] });
+  assert.deepEqual(buildCfg.resolve, {
+    dedupe: SOLID_DEDUPE,
+    conditions: ['solid', 'browser', 'module', 'production'],
+  });
 
-  // SSR build does not add resolve.conditions override.
+  // SSR build does not add resolve.conditions override (still provides resolve.dedupe).
   const ssrCfg = solidPlugin.config({ root: emptyRoot }, { command: 'build', mode: 'production', isSsrBuild: true });
-  assert.equal(ssrCfg.resolve, undefined);
+  assert.equal(ssrCfg.resolve.conditions, undefined);
+  assert.deepEqual(ssrCfg.resolve.dedupe, SOLID_DEDUPE);
 
-  // Existing resolve.conditions array: appends only missing Solid conditions without duplicates.
-  const partialDup = solidPlugin.config(
-    { root: emptyRoot, resolve: { conditions: ['browser'] } },
+  // Existing resolve.conditions array: prepends missing Solid conditions without duplicates,
+  // and ensures 'solid' and 'browser' come BEFORE 'node'.
+  const nodeFirstCfg = solidPlugin.config(
+    { root: emptyRoot, resolve: { conditions: ['node', 'import'] } },
     { command: 'serve', mode: 'development' },
   );
-  assert.deepEqual(partialDup.resolve, { conditions: ['development'] });
+  assert.deepEqual(nodeFirstCfg.resolve.conditions, ['solid', 'development', 'browser', 'node', 'import']);
+  assert.ok(nodeFirstCfg.resolve.conditions.indexOf('browser') < nodeFirstCfg.resolve.conditions.indexOf('node'));
+  assert.ok(nodeFirstCfg.resolve.conditions.indexOf('solid') < nodeFirstCfg.resolve.conditions.indexOf('node'));
+
+  const partialInput = { root: emptyRoot, resolve: { conditions: ['browser'] } };
+  const partialDup = solidPlugin.config(
+    partialInput,
+    { command: 'serve', mode: 'development' },
+  );
+  assert.deepEqual(partialDup.resolve.conditions, ['solid', 'development']);
+  assert.deepEqual(partialInput.resolve.conditions, ['browser']);
 
   const fullDup = solidPlugin.config(
-    { root: emptyRoot, resolve: { conditions: ['browser', 'development'] } },
+    { root: emptyRoot, resolve: { conditions: ['solid', 'development', 'browser'], dedupe: [...SOLID_DEDUPE] } },
     { command: 'serve', mode: 'development' },
   );
   assert.equal(fullDup.resolve, undefined);
 
+  const buildExistingInput = { root: emptyRoot, resolve: { conditions: ['custom'], dedupe: ['solid-js', 'solid-js/web'] } };
   const buildExisting = solidPlugin.config(
-    { root: emptyRoot, resolve: { conditions: ['custom'] } },
+    buildExistingInput,
     { command: 'build', mode: 'production', isSsrBuild: false },
   );
-  assert.deepEqual(buildExisting.resolve, { conditions: ['browser'] });
+  assert.deepEqual(buildExisting.resolve, {
+    dedupe: ['solid-js/store', 'solid-js/html', 'solid-js/h'],
+    conditions: ['solid', 'browser'],
+  });
+  assert.deepEqual(buildExistingInput.resolve.conditions, ['custom']);
 
   const buildFullDup = solidPlugin.config(
-    { root: emptyRoot, resolve: { conditions: ['browser'] } },
+    { root: emptyRoot, resolve: { conditions: ['solid', 'browser'], dedupe: [...SOLID_DEDUPE] } },
     { command: 'build', mode: 'production', isSsrBuild: false },
   );
   assert.equal(buildFullDup.resolve, undefined);
 
-  // Still contributes resolve.conditions even when built-in transform patch is skipped.
+  // Still contributes resolve.conditions and resolve.dedupe even when built-in transform patch is skipped.
   const noDisablePatch = pulsec({ jsx: 'solid', disableBuiltinTransform: false });
   assert.deepEqual(
     noDisablePatch.config({ root: emptyRoot }, { command: 'serve' }),
-    { resolve: { conditions: ['module', 'browser', 'development'] } },
+    { resolve: { dedupe: SOLID_DEDUPE, conditions: ['solid', 'development', 'browser', 'module'] } },
   );
 
-  // Non-solid modes do not touch resolve.conditions.
-  for (const opts of [{}, { jsx: 'automatic' }, { jsx: 'preserve' }]) {
-    const cfg = pulsec(opts).config({ root: emptyRoot }, { command: 'serve' });
+  // configEnvironment('client', {}) respects serve vs build vs mode: 'production'.
+  const envServe = pulsec({ jsx: 'solid' });
+  envServe.config({ root: emptyRoot }, { command: 'serve', mode: 'development' });
+  assert.deepEqual(
+    envServe.configEnvironment('client', {}),
+    { resolve: { conditions: ['solid', 'development', 'browser', 'module'] } },
+  );
+
+  const envBuild = pulsec({ jsx: 'solid' });
+  envBuild.config({ root: emptyRoot }, { command: 'build', mode: 'production' });
+  assert.deepEqual(
+    envBuild.configEnvironment('client', {}),
+    { resolve: { conditions: ['solid', 'browser', 'module', 'production'] } },
+  );
+
+  const envServeProd = pulsec({ jsx: 'solid' });
+  envServeProd.config({ root: emptyRoot }, { command: 'serve', mode: 'production' });
+  assert.deepEqual(
+    envServeProd.configEnvironment('client', {}),
+    { resolve: { conditions: ['solid', 'browser', 'module', 'production'] } },
+  );
+  assert.deepEqual(
+    envServe.configEnvironment('client', { mode: 'production' }),
+    { resolve: { conditions: ['solid', 'browser', 'module', 'production'] } },
+  );
+
+  // Non-test SSR environment does NOT inject 'browser' and leaves existing conditions untouched.
+  const prevVitest = process.env.VITEST;
+  delete process.env.VITEST;
+  try {
+    const ssrEnvConfig = { resolve: { conditions: ['node'] } };
+    assert.equal(envBuild.configEnvironment('ssr', ssrEnvConfig, { command: 'build', mode: 'production', isSsrBuild: true }), undefined);
+    assert.deepEqual(ssrEnvConfig.resolve.conditions, ['node']);
+    assert.equal(envServe.configEnvironment('ssr', ssrEnvConfig), undefined);
+    assert.deepEqual(ssrEnvConfig.resolve.conditions, ['node']);
+
+    // Custom server environment (`consumer: 'server'`) does NOT get 'browser' injected.
+    const workerEnvConfig = { consumer: 'server', resolve: { conditions: ['node'] } };
+    assert.equal(envServe.configEnvironment('worker', workerEnvConfig), undefined);
+    assert.deepEqual(workerEnvConfig.resolve.conditions, ['node']);
+    assert.equal(envBuild.configEnvironment('worker', workerEnvConfig), undefined);
+    assert.deepEqual(workerEnvConfig.resolve.conditions, ['node']);
+
+    // `vite build --mode development`: config() and configEnvironment('client', ...) agree on 'development'
+    // and never emit both 'development' and 'production'.
+    const envBuildDev = pulsec({ jsx: 'solid' });
+    const buildDevCfg = envBuildDev.config({ root: emptyRoot }, { command: 'build', mode: 'development', isSsrBuild: false });
+    const buildDevEnv = envBuildDev.configEnvironment('client', {});
+    assert.deepEqual(buildDevCfg.resolve.conditions, ['solid', 'development', 'browser', 'module']);
+    assert.deepEqual(buildDevEnv, { resolve: { conditions: ['solid', 'development', 'browser', 'module'] } });
+    assert.equal(buildDevCfg.resolve.conditions.includes('production'), false);
+    assert.equal(buildDevEnv.resolve.conditions.includes('production'), false);
+
+    // Already-ordered conditions in configEnvironment return undefined without mutating config.resolve.conditions.
+    const orderedEnvConfig = { resolve: { conditions: ['solid', 'development', 'browser', 'node'] } };
+    assert.equal(envServe.configEnvironment('client', orderedEnvConfig), undefined);
+    assert.deepEqual(orderedEnvConfig.resolve.conditions, ['solid', 'development', 'browser', 'node']);
+
+    // Frozen resolve object and getter-only conditions must NOT throw TypeError.
+    const frozenResolve = Object.freeze({ conditions: ['node'] });
+    const frozenCfg = envServe.config({ root: emptyRoot, resolve: frozenResolve }, { command: 'serve', mode: 'development' });
+    assert.deepEqual(frozenCfg.resolve.conditions, ['solid', 'development', 'browser', 'node']);
+    assert.deepEqual(frozenResolve.conditions, ['node']);
+    const frozenEnvRes = envServe.configEnvironment('client', { resolve: frozenResolve });
+    assert.deepEqual(frozenEnvRes, { resolve: { conditions: ['solid', 'development', 'browser', 'node'] } });
+    assert.deepEqual(frozenResolve.conditions, ['node']);
+
+    const getterResolve = {};
+    Object.defineProperty(getterResolve, 'conditions', {
+      get() { return ['node']; },
+      enumerable: true,
+    });
+    const getterCfg = envServe.config({ root: emptyRoot, resolve: getterResolve }, { command: 'serve', mode: 'development' });
+    assert.deepEqual(getterCfg.resolve.conditions, ['solid', 'development', 'browser', 'node']);
+    const getterEnvRes = envServe.configEnvironment('client', { resolve: getterResolve });
+    assert.deepEqual(getterEnvRes, { resolve: { conditions: ['solid', 'development', 'browser', 'node'] } });
+
+    // Test mode (via config/opts mode: 'test' or process.env.VITEST) DOES inject 'browser' before 'node' in 'ssr'.
+    const testSsrCfg = { resolve: { conditions: ['node', 'import'] } };
+    const testSsrRes = envServe.configEnvironment('ssr', testSsrCfg, { command: 'serve', mode: 'test' });
+    assert.deepEqual(testSsrRes, { resolve: { conditions: ['solid', 'development', 'browser', 'node', 'import'] } });
+    assert.ok(testSsrRes.resolve.conditions.indexOf('browser') < testSsrRes.resolve.conditions.indexOf('node'));
+
+    process.env.VITEST = 'true';
+    const vitestEnvRes = envBuild.configEnvironment('ssr', { resolve: { conditions: ['node'] } });
+    assert.deepEqual(vitestEnvRes, { resolve: { conditions: ['solid', 'browser', 'node'] } });
+  } finally {
+    if (prevVitest === undefined) delete process.env.VITEST;
+    else process.env.VITEST = prevVitest;
+  }
+
+  // Non-solid modes have NO configEnvironment hook and do not touch resolve.conditions / resolve.dedupe.
+  for (const opts of [{}, { jsx: 'automatic' }, { jsx: 'react-jsx' }, { jsx: 'preserve' }]) {
+    const p = pulsec(opts);
+    assert.equal(p.configEnvironment, undefined);
+    const cfg = p.config({ root: emptyRoot }, { command: 'serve' });
     assert.equal(cfg && cfg.resolve, undefined);
   }
 
