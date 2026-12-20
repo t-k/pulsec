@@ -13288,3 +13288,86 @@ test('v2 keeps distinct names for global symbol queries and ignores a namespace 
     'src/z.ts': 'export {}\ndeclare namespace global { ' + symbols + ' }'
   })('check', 2, '--v2')
 })
+
+test('v2 preserves the predicate and return values of destructured standard library methods', t => {
+  const source = `
+    const { isArray: list } = Array
+    const { keys: names, prototype: proto, getPrototypeOf } = Object
+    export function inspect(value: string | string[], obj: object): string[] {
+      if (list(value)) return value
+      if (getPrototypeOf(obj) === proto) return names(obj)
+      return [value]
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('isArray:', 'missing:'))('check', 2, '--v2')
+  project(t, source.replace('const { isArray: list } = Array', 'function list(x: any) { return true }'))('check', 1, '--v2')
+})
+
+test('v2 narrows the indexed member of a generic argument list with a destructured predicate', t => {
+  const source = `
+    const { isArray } = Array
+    export function unpack<T>(args: (T | T[])[]): T[] {
+      return args.length === 1 && isArray(args[0]) ? args[0] : args as T[]
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('isArray(args[0])', 'isArray(missing)'))('check', 2, '--v2')
+})
+
+test('v2 calls toString on every alternative in a string and Error union', t => {
+  const source = 'export function format(errors: (Error | string)[]) { return errors.map((e, i) => e.toString()).join(",") }'
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Error | string', 'Error | null'))('check', 2, '--v2')
+})
+
+test('v2 retains the constrained dictionary and array arms after sequential predicates', t => {
+  const source = `
+    const { isArray } = Array
+    function isObject(obj: any): obj is object { return obj && typeof obj === 'object' }
+    export function unpack<T, O extends Record<string, T>>(args: T[] | [O] | [T[]]): T[] {
+      if (args.length === 1) {
+        const first = args[0]
+        if (isArray(first)) return first
+        if (isObject(first)) return Object.keys(first).map(key => first[key])
+      }
+      return args as T[]
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('key => first[key]', 'key => missing[key]'))('check', 2, '--v2')
+})
+
+test('v2 contextually types rest methods that forward required and optional arguments', t => {
+  const source = `
+    type Schedule = (callback: () => void, ms?: number, ...args: any[]) => number
+    interface Provider { start: Schedule; delegate: { start: Schedule } | undefined }
+    export const provider: Provider = {
+      start(callback: () => void, ms?: number, ...args) {
+        const { delegate } = provider
+        if (delegate?.start) return delegate.start(callback, ms, ...args)
+        return setTimeout(callback, ms, ...args)
+      },
+      delegate: undefined
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('ms, ...args)', 'ms, ...unknownArgs)'))('check', 2, '--v2')
+})
+
+test('v2 forwards a contextual rest tuple to an optional delegate or a fallback', t => {
+  const source = `
+    type Start = (callback: () => void, ...args: any[]) => number
+    declare function fallback(callback: () => void): number
+    interface Provider { start: Start; delegate: { start: Start } | undefined }
+    export const provider: Provider = {
+      start(...args) {
+        const { delegate } = provider
+        return (delegate?.start || fallback)(...args)
+      },
+      delegate: undefined
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('return (delegate?.start || fallback)(...args)', 'return fallback(missing)'))('check', 2, '--v2')
+})
