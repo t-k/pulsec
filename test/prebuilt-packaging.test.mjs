@@ -74,3 +74,9 @@ test('npm sbom --package-lock-only succeeds cleanly (release inventory gate)', (
   });
   assert.equal(res.status, 0, res.stderr || res.stdout);
 });
+
+test('release workflow typechecks declarations via tsconfig.declarations.json (avoids TS5112)', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /tsconfig\.declarations\.json/);
+  assert.doesNotMatch(workflow, /tsc --noEmit --strict --target esnext --module nodenext/);
+});

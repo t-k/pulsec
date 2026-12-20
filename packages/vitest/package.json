@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/vitest",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "description": "Vitest-optimized TypeScript/TSX/JSX transform plugin powered by pulsec.",
   "keywords": [
     "vitest",

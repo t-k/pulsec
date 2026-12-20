@@ -6,7 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.10.4] - 2026-12-20
+## [0.10.5] - 2026-12-20
+
+### Fixed
+
+- **Release Workflow Declaration Typecheck (`.github/workflows/release.yml`)**:
+  - Updated the release verification job to run `npm run typecheck:ts7` and `tsc -p tsconfig.declarations.json --noEmit` (fixing `TS5112` when `tsconfig.json` is present at the repository root). Supersedes unpublished `v0.10.4` with all `v0.10.4` features and fixes included.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.5 (`@pulsec/check` 0.5.5, `@pulsec/lint` 0.5.5, `@pulsec/bundler` 0.4.5, `@pulsec/analyzer` 0.4.7, `@pulsec/minifier` 0.2.7, `@pulsec/dts` 0.2.11, `@pulsec/vite` 0.3.11, `@pulsec/vitest` 0.3.11, `@pulsec/node` 0.1.14).
+
+## [0.10.4] - 2026-12-20 (unpublished; superseded by 0.10.5)
 
 ### Added
 
