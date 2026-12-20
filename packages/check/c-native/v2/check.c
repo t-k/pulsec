@@ -29074,6 +29074,16 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if (argc == 1 && eq(name, "hasOwnProperty") && lib_member(c, "Object", name) &&
       v2_relate(&c->graph, arg, keys(c)) == REL_TRUE) {
     TypeId value = synth_expr(c, receiver);
+    for (unsigned step = 0; step < 4 && c->graph.types[value].kind == TYPE_DEFERRED; step++) {
+      V2Type dt = c->graph.types[value];
+      if (dt.literal && eq(dt.literal, "Readonly") && dt.aliasCount == 1)
+        value = dt.aliasTypeArguments[0];
+      else {
+        TypeId exp = expand_alias(c, value);
+        if (exp > TYPE_POISON && exp != value) value = exp;
+        else break;
+      }
+    }
     V2Type owner = c->graph.types[value];
     if (((owner.kind == TYPE_RECORD && (owner.base == TYPE_UNKNOWN || !owner.incomplete)) ||
          (owner.kind == TYPE_APPLICATION && c->graph.types[owner.base].kind == TYPE_RECORD &&
@@ -39388,7 +39398,8 @@ static TypeId synth(Checker *c, uint32_t i) {
         (c->graph.types[a].kind == TYPE_UNION || a == TYPE_UNKNOWN || a == TYPE_ANY || a == TYPE_OBJECT))
       return TYPE_BOOLEAN;
     if (op == KInstanceOfKeyword && c->graph.types[bound(c, b)].kind == TYPE_CLASS &&
-        (a == TYPE_UNKNOWN || a == TYPE_ANY || c->graph.types[a].kind == TYPE_RECORD ||
+        (a == TYPE_UNKNOWN || a == TYPE_ANY || bound(c, a) == TYPE_UNKNOWN || bound(c, a) == TYPE_ANY ||
+         c->graph.types[a].kind == TYPE_RECORD ||
          c->graph.types[a].kind == TYPE_LIB || c->graph.types[bound(c, a)].kind == TYPE_DEFERRED ||
          c->graph.types[a].kind == TYPE_UNION || c->graph.types[a].kind == TYPE_DEFERRED ||
          c->graph.types[bound(c, a)].kind == TYPE_APPLICATION || c->graph.types[bound(c, a)].kind == TYPE_RECORD ||

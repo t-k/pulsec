@@ -15216,6 +15216,31 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ajax.ts hasOwnProperty on Readonly<Record> and TestScheduler instanceof on unbounded type parameter', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const hop = `
+    export function f(h?: Readonly<Record<string, any>>) {
+      const headers: Record<string, any> = {};
+      if (h) {
+        for (const key in h) {
+          if (h.hasOwnProperty(key)) headers[key] = h[key];
+        }
+      }
+      return headers;
+    }
+  `
+  project(t, hop, {}, cfg)('check', 0)
+  // Negative: non-key argument to hasOwnProperty must still fail
+  project(t, hop.replace('h.hasOwnProperty(key)', 'h.hasOwnProperty(true)'), {}, cfg)('check', 2)
+  const inst = `
+    class O<T> { value!: T; }
+    export function check<T>(x: T): boolean { return x instanceof O; }
+  `
+  project(t, inst, {}, cfg)('check', 0)
+  // Negative: instanceof against non-constructor value must still fail
+  project(t, inst.replace('x instanceof O', 'x instanceof 42'), {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts overloaded callable interface with expando properties and T|T[] union inference with zero arrays', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const ajaxSrc = `
