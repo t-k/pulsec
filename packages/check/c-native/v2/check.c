@@ -11046,6 +11046,28 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
         return got;
     }
   }
+  if (c->graph.types[got].kind == TYPE_UNION && c->graph.types[want].kind == TYPE_UNION) {
+    V2Type gt = c->graph.types[got], wt = c->graph.types[want];
+    bool all_ok = gt.count > 0;
+    for (uint32_t gi = 0; all_ok && gi < gt.count; gi++) {
+      TypeId ga = gt.members[gi];
+      bool arm_ok = false;
+      for (uint32_t wi = 0; !arm_ok && wi < wt.count; wi++) {
+        TypeId wa = wt.members[wi];
+        if (ga == wa || v2_relate(&c->graph, ga, wa) == REL_TRUE) { arm_ok = true; break; }
+        TypeId cur = ga;
+        for (unsigned h = 0; h < 8 && cur > TYPE_POISON; h++) {
+          V2Type ct = c->graph.types[cur];
+          if (ct.implemented == wa) { arm_ok = true; break; }
+          if (ct.heritage && ct.heritage != cur) { cur = ct.heritage; continue; }
+          break;
+        }
+      }
+      all_ok = arm_ok;
+    }
+    if (all_ok)
+      return got;
+  }
   if (!argument && c->graph.types[got].kind == TYPE_PARAMETER &&
       (want == TYPE_STRING || want == TYPE_NUMBER || want == TYPE_SYMBOL)) {
     V2Type kb = c->graph.types[c->graph.types[got].base];
@@ -49528,6 +49550,8 @@ static bool check_statement(Checker *c, uint32_t i) {
         if (cls.parameter_count && contract.kind == TYPE_APPLICATION && contract.count == cls.parameter_count &&
             !memcmp(contract.members, cls.parameters, contract.count * sizeof(TypeId)))
           c->graph.types[c->self].implemented = contract.base;
+        else if (!cls.parameter_count && contract.kind == TYPE_RECORD && !c->graph.types[c->self].implemented)
+          c->graph.types[c->self].implemented = target;
       }
     }
     for (uint32_t k = j; k < n.child_count; k++) {

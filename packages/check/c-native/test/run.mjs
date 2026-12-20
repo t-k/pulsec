@@ -15157,6 +15157,28 @@ test('wave2 generic subclass constructor passed to optional base class construct
   project(t, src.replace('protected i: number = 0', 'protected i: number'), {}, cfg)('check', 2)
 })
 
+test('wave2 non-generic class implements interface recorded for union nullish coalescing (timeoutWith)', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface SL { now(): number; schedule(w: () => void, d?: number): void; }
+    class Scheduler implements SL {
+      public now() { return 0; }
+      public schedule(w: () => void, d: number = 0): void {}
+    }
+    class AsyncScheduler extends Scheduler { actions: number[] = []; }
+    declare const async: AsyncScheduler;
+    export function f(scheduler?: SL) {
+      scheduler = scheduler ?? async;
+      return scheduler;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: unrelated class does not implement SL
+  project(t, src.replace('scheduler = scheduler ?? async;', 'scheduler = scheduler ?? (new (class Bad { x = 1; })());'), {}, cfg)('check', 2)
+  // Negative: primitive fallback is not assignable to SL | undefined
+  project(t, src.replace('scheduler = scheduler ?? async;', 'scheduler = scheduler ?? 123;'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
