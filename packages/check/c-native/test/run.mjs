@@ -15216,6 +15216,35 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 TestScheduler static field write and groupBy overload callback return relation', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const staticWrite = `
+    export class TS {
+      static frameTimeFactor = 10;
+      run() { TS.frameTimeFactor = 1; }
+    }
+  `
+  project(t, staticWrite, {}, cfg)('check', 0)
+  // Negative: wrong type written to static field must fail
+  const badWrite = project(t, staticWrite.replace('TS.frameTimeFactor = 1;', "TS.frameTimeFactor = 'bad';"), {}, cfg)('check', 1, '--json')
+  assert.equal(badWrite.reports[0].code, 2322)
+  // Negative: writing to non-existent static field must fail
+  project(t, staticWrite.replace('TS.frameTimeFactor = 1;', 'TS.missing = 1;'), {}, cfg)('check', 2)
+  // Overload parameter function returning subtype of interface
+  const gbSrc = `
+    interface Observer<T> { next(v: T): void; }
+    interface Subscribable<T> { subscribe(o?: Partial<Observer<T>>): void; }
+    interface SubjLike<T> extends Observer<T>, Subscribable<T> {}
+    class Obs<T> { subscribe(o?: Partial<Observer<T>>): void {} }
+    class Subj<T> extends Obs<T> { private cur: any = null; next(v: T) {} }
+    export function g<T, R>(fn?: () => Subj<R>): void;
+    export function g<T, R>(fn?: () => SubjLike<any>): void {}
+  `
+  project(t, gbSrc, {}, cfg)('check', 0)
+  // Negative: incompatible callback return type on overload parameter must fail
+  project(t, gbSrc.replace('fn?: () => Subj<R>', 'fn?: () => number'), {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts optional-chain document.cookie match/pop and TestScheduler string spread, static this, and Map.set contextual object', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const cookieSrc = `export function f() { return document?.cookie.match(/x/)?.pop() ?? ''; }`

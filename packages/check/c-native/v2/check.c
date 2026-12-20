@@ -14817,10 +14817,19 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
             continue;
           bool already_seen = member((V2Type){.properties = seen}, p->name) != NULL;
           TypeId ptype = (p->optional && already_seen) ? without(c, p->type, TYPE_UNDEFINED) : p->type;
-          if (p->owner || to->owner || (p->optional && !to->optional && !already_seen) ||
-              (!accepts_argument(c, ptype, to->type, 0) && !satisfies_constraint(c, ptype, to->type, 0)))
+          bool overridden_later = false;
+          for (uint32_t k = j + 1; k < n.child_count; k++) {
+            uint32_t fk = child(c, i, k);
+            if ((node(c, fk).kind == KPropertyAssignment || node(c, fk).kind == KShorthandPropertyAssignment) &&
+                node(c, fk).child_count && eq(text(c, child(c, fk, 0)), p->name)) {
+              overridden_later = true;
+              break;
+            }
+          }
+          if (p->owner || to->owner || (p->optional && !to->optional && !already_seen && !overridden_later) ||
+              (!overridden_later && !accepts_argument(c, ptype, to->type, 0) && !satisfies_constraint(c, ptype, to->type, 0)))
             return TYPE_POISON;
-          if (!already_seen) {
+          if (!already_seen && !overridden_later) {
             Property *copy = NEW(c->graph.arena, Property);
             *copy = *p;
             copy->next = seen;
@@ -34470,8 +34479,11 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       if (c->graph.types[target].kind == TYPE_INDEXED && c->graph.types[target].default_type)
         target = c->graph.types[target].default_type;
     }
-    else if (c->graph.types[base].kind == TYPE_RECORD || c->graph.types[base].kind == TYPE_APPLICATION) {
-      Property *p = instance_member(c, base, name);
+    else if (c->graph.types[base].kind == TYPE_RECORD || c->graph.types[base].kind == TYPE_APPLICATION ||
+             c->graph.types[base].kind == TYPE_CLASS) {
+      Property *p = c->graph.types[base].kind == TYPE_CLASS ? member(c->graph.types[base], name) : instance_member(c, base, name);
+      if (c->graph.types[base].kind == TYPE_CLASS && !p)
+        return TYPE_POISON;
       if (!p && !plus && suppressed_line(c, left) && !c->graph.types[base].base && synth_expr(c, right) != TYPE_POISON)
         return diagnostic(c, child(c, left, 1), 2339, format(c->graph.arena,
             "Property '%s' does not exist on this type.", name));
@@ -43713,7 +43725,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     if (ok && x.signature->result && y.signature->result &&
         (x.signature->result == y.signature->result ||
          v2_relate(&c->graph, x.signature->result, y.signature->result) == REL_TRUE ||
-         satisfies_constraint(c, x.signature->result, y.signature->result, depth + 1)))
+         satisfies_constraint(c, x.signature->result, y.signature->result, depth + 1) ||
+         accepts_argument(c, x.signature->result, y.signature->result, 0) ||
+         overload_related(c, x.signature->result, y.signature->result, depth + 1)))
       return true;
   }
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED &&
