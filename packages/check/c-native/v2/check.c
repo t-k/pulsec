@@ -18481,8 +18481,34 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
           arr_arm = y.members[k];
           arr_cnt++;
         }
-      if (arr_cnt == 0)
+      if (arr_cnt == 0) {
+        TypeId iter_elem = 0;
+        uint32_t iter_cnt = 0;
+        for (uint32_t k = 0; k < y.count; k++) {
+          V2Type ym = c->graph.types[y.members[k]];
+          if (ym.kind == TYPE_COLLECTION && eq(ym.literal, "Iterable") && ym.count >= 1) {
+            iter_elem = ym.members[0];
+            iter_cnt++;
+          } else if (ym.kind == TYPE_UNION) {
+            for (uint32_t j = 0; j < ym.count; j++) {
+              V2Type sub = c->graph.types[ym.members[j]];
+              if (sub.kind == TYPE_COLLECTION && eq(sub.literal, "Iterable") && sub.count >= 1) {
+                iter_elem = sub.members[0];
+                iter_cnt++;
+              }
+            }
+          }
+        }
+        if (iter_cnt == 1 && iter_elem == TYPE_ANY) {
+          for (const TypeMapper *m = map; m; m = m->next)
+            if (m->parameter == tp && !m->argument) {
+              ((TypeMapper *)m)->argument = TYPE_ANY;
+              return true;
+            }
+          return true;
+        }
         return infer_argument(c, map, tp, actual, depth + 1);
+      }
       if (arr_cnt == 1) {
         TypeId elem = c->graph.types[arr_arm].base;
         TypeId rest = without(c, actual, arr_arm);
@@ -18884,6 +18910,8 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
       (eq(y.literal, "Generator") || eq(y.literal, "IterableIterator") || eq(y.literal, "IteratorObject") || eq(y.literal, "Set")) &&
       x.count >= 1 && y.count >= 1)
     return infer_argument(c, map, x.members[0], y.members[0], depth + 1);
+  if (x.kind == TYPE_COLLECTION && eq(x.literal, "Iterable") && x.count >= 1 && y.kind == TYPE_ARRAY)
+    return infer_argument(c, map, x.members[0], y.base, depth + 1);
   if (x.kind == TYPE_COLLECTION && eq(x.literal, "AsyncIterable") && y.kind == TYPE_RECORD &&
       c->graph.types[y.heritage].kind == TYPE_COLLECTION && eq(c->graph.types[y.heritage].literal, x.literal))
     return infer_argument(c, map, formal, y.heritage, depth + 1);
@@ -20801,11 +20829,40 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
     if (s->rest && s->count == 1 && s->type_count == 1 && count >= 1 && l.kind != KLessThanToken &&
         c->graph.types[s->parameters[0]].kind == TYPE_DEFERRED &&
         c->graph.types[s->parameters[0]].literal && eq(c->graph.types[s->parameters[0]].literal, "rest tuple") &&
-        c->graph.types[s->parameters[0]].aliasCount == 1 && c->graph.types[s->parameters[0]].all_spreads &&
-        c->graph.types[s->parameters[0]].trailing_rest) {
-      TypeId a0_id = c->graph.types[s->parameters[0]].aliasTypeArguments[0];
+        (c->graph.types[s->parameters[0]].aliasCount == 1 ||
+         (c->graph.types[s->parameters[0]].aliasCount == 2 && count >= 1 &&
+          c->graph.types[c->graph.types[s->parameters[0]].aliasTypeArguments[1]].kind != TYPE_DEFERRED)) &&
+        (c->graph.types[s->parameters[0]].all_spreads || c->graph.types[s->parameters[0]].aliasCount == 2) &&
+        (c->graph.types[s->parameters[0]].trailing_rest || c->graph.types[s->parameters[0]].aliasCount == 2)) {
+      V2Type rest_t = c->graph.types[s->parameters[0]];
+      uint32_t trailing_n = rest_t.aliasCount == 2 ? 1 : 0;
+      uint32_t elem_count = count - trailing_n;
+      bool trailing_ok = true;
+      if (trailing_n) {
+        TypeId last_arg = synth_expr(c, child(c, i, count));
+        TypeId tail_t = rest_t.aliasTypeArguments[1];
+        trailing_ok = last_arg > TYPE_POISON &&
+            (v2_relate(&c->graph, last_arg, tail_t) == REL_TRUE || accepts_argument(c, last_arg, tail_t, 0));
+      }
+      TypeId a0_id = rest_t.aliasTypeArguments[0];
       V2Type a0 = c->graph.types[a0_id];
-      if (a0.kind == TYPE_DEFERRED && a0.parameter && a0.aliasCount == 1 &&
+      if (trailing_ok && a0_id == s->type_params[0]) {
+        TypeId *elems = alloc_zero(c->graph.arena, elem_count * sizeof(TypeId));
+        bool ok = true;
+        for (uint32_t k = 0; ok && k < elem_count; k++) {
+          elems[k] = synth_expr(c, child(c, i, k + 1));
+          if (elems[k] == TYPE_POISON) ok = false;
+        }
+        if (ok) {
+          TypeId tup = v2_type(&c->graph, (V2Type){.kind = TYPE_TUPLE, .members = elems, .count = elem_count});
+          if (satisfies_constraint(c, tup, c->graph.types[s->type_params[0]].base, 0)) {
+            TypeId res = v2_instantiate(&c->graph, s->result, (TypeMapper){s->type_params[0], tup});
+            if (res > TYPE_POISON)
+              return res;
+          }
+        }
+      }
+      if (trailing_ok && a0.kind == TYPE_DEFERRED && a0.parameter && a0.aliasCount == 1 &&
           a0.aliasTypeArguments[0] == s->type_params[0]) {
         V2Type al = c->graph.types[a0.parameter];
         V2Type body = al.base ? c->graph.types[al.base] : (V2Type){0};
@@ -20815,10 +20872,10 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           V2Type item = c->graph.types[body.aliasTypeArguments[1]];
           if (item.kind == TYPE_DEFERRED && item.parameter && item.aliasCount == 1) {
             bool all_ok_args = true;
-            uint32_t spread_idx = count;
-            for (uint32_t k = 0; k < count; k++) {
+            uint32_t spread_idx = elem_count;
+            for (uint32_t k = 0; k < elem_count; k++) {
               if (node(c, child(c, i, k + 1)).kind == KSpreadElement) {
-                if (k + 1 == count && count >= 2)
+                if (k + 1 == elem_count && elem_count >= 2)
                   spread_idx = k;
                 else
                   all_ok_args = false;
@@ -20831,9 +20888,9 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
               V2Type pitem = item;
               pitem.aliasTypeArguments = parg;
               TypeId formal_elem = expand_alias(c, v2_type(&c->graph, pitem));
-              TypeId *elems = alloc_zero(c->graph.arena, count * sizeof(TypeId));
+              TypeId *elems = alloc_zero(c->graph.arena, elem_count * sizeof(TypeId));
               bool ok = formal_elem != TYPE_POISON;
-              for (uint32_t k = 0; ok && k < count; k++) {
+              for (uint32_t k = 0; ok && k < elem_count; k++) {
                 if (k == spread_idx) {
                   uint32_t sp_node = child(c, i, k + 1);
                   if (node(c, sp_node).child_count != 1) { ok = false; break; }
@@ -20874,7 +20931,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                   ok = false;
               }
               if (ok) {
-                TypeId tup = v2_type(&c->graph, (V2Type){.kind = TYPE_TUPLE, .members = elems, .count = count});
+                TypeId tup = v2_type(&c->graph, (V2Type){.kind = TYPE_TUPLE, .members = elems, .count = elem_count});
                 if (satisfies_constraint(c, tup, c->graph.types[s->type_params[0]].base, 0)) {
                   TypeId res = v2_instantiate(&c->graph, s->result, (TypeMapper){s->type_params[0], tup});
                   if (res > TYPE_POISON)
@@ -28838,9 +28895,21 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if (argc == 1 && eq(name, "forEach") && c->graph.types[arg].kind == TYPE_FUNCTION) {
     TypeId source = synth_expr(c, receiver);
     Signature *callback = c->graph.types[arg].signature;
-    if (c->graph.types[source].kind == TYPE_ARRAY && callback->count == 1 &&
-        v2_relate(&c->graph, c->graph.types[source].base, callback->parameters[0]) == REL_TRUE)
+    V2Type st = source > TYPE_POISON ? c->graph.types[source] : (V2Type){0};
+    if (st.kind == TYPE_ARRAY && callback->count == 1 &&
+        v2_relate(&c->graph, st.base, callback->parameters[0]) == REL_TRUE)
       return TYPE_VOID;
+    if (st.kind == TYPE_COLLECTION && st.count == 2 && eq(st.literal, "Map") &&
+        lib_member(c, "Map", "forEach") && !callback->generic && !callback->overload &&
+        callback->count >= 1 && callback->count <= 3) {
+      bool ok = v2_relate(&c->graph, st.members[1], callback->parameters[0]) == REL_TRUE;
+      if (ok && callback->count >= 2)
+        ok = v2_relate(&c->graph, st.members[0], callback->parameters[1]) == REL_TRUE;
+      if (ok && callback->count >= 3)
+        ok = v2_relate(&c->graph, source, callback->parameters[2]) == REL_TRUE;
+      if (ok)
+        return TYPE_VOID;
+    }
   }
   if (argc == 2 && builtin(c, receiver, "Array") && eq(name, "from") && lib_member(c, "ArrayConstructor", name)) {
     Property *length = member(c->graph.types[arg], "length");

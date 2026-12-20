@@ -15269,6 +15269,72 @@ test('wave2 relate union arm_unknown does not leak from losing arm into winning 
   assert.equal(r.reports[0].code, 2322)
 })
 
+test('wave2 operators batch1: Map.forEach fn var, T|T[] Iterable inference, and [...Mapped<T>, Trailing] rest tuple', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // 1. Map.forEach with callback variable (positive + negative)
+  const mapOk = `
+    interface Obs<T> { next(v: T): void; }
+    interface Subj<T> extends Obs<T> {}
+    export function f<K>(groups: Map<K, Subj<any>>, sub: Obs<any>) {
+      const notify = (cb: (g: Obs<any>) => void) => { groups.forEach(cb); cb(sub); };
+      return notify;
+    }
+  `
+  project(t, mapOk, {}, cfg)('check', 0)
+  const mapBad = `
+    export function f(m: Map<string, number>) {
+      const cb = (v: string) => { void v; };
+      m.forEach(cb);
+    }
+  `
+  project(t, mapBad, {}, cfg)('check', 2)
+
+  // 2. T | T[] with Iterable<any> infers T = any (positive), Iterable<string> does not pass non-string (negative)
+  const clOk = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    declare function ci(sources: In<any>[]): (sub: any) => void;
+    export function f<T>(source: O<T>, args: (In<any> | ((...v: any[]) => any))[], subscriber: any) {
+      ci([source, ...argsOrArgArray(args)])(subscriber);
+    }
+  `
+  project(t, clOk, {}, cfg)('check', 0)
+  const clBad = `
+    class O<T> { value!: T; }
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    export function f(args: (O<number> | Iterable<string> | ((...v: any[]) => any))[]): string[] {
+      return argsOrArgArray(args);
+    }
+  `
+  project(t, clBad, {}, cfg)('check', 2)
+
+  // 3. [...Mapped<T>, Trailing] and [...Mapped<T>] with array argument D[] (positive + negative)
+  const swOk = `
+    class O<T> { subscribe(s: any): any { return s; } }
+    type In<T> = O<T> | Iterable<T>;
+    type InTup<T> = { [K in keyof T]: In<T[K]> };
+    interface Sched { now(): number; }
+    declare function concat<T extends readonly unknown[]>(...args: [...InTup<T>, Sched]): O<T[number]>;
+    declare function concat<T extends readonly unknown[]>(...args: [...InTup<T>]): O<T[number]>;
+    export function f<T, D>(values: D[], source: O<T>, scheduler: Sched | undefined, subscriber: any) {
+      (scheduler ? concat(values, source, scheduler) : concat(values, source)).subscribe(subscriber);
+    }
+  `
+  project(t, swOk, {}, cfg)('check', 0)
+  const swBad = `
+    class O<T> { subscribe(s: any): any { return s; } }
+    type In<T> = O<T> | Iterable<T>;
+    type InTup<T> = { [K in keyof T]: In<T[K]> };
+    interface Sched { now(): number; }
+    declare function concat<T extends readonly unknown[]>(...args: [...InTup<T>, Sched]): O<T[number]>;
+    export function f<T>(source: O<T>, notSched: number) {
+      return concat(source, notSched);
+    }
+  `
+  project(t, swBad, {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `
