@@ -43914,8 +43914,28 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
       uint32_t key = child(c, m, name_index);
       Binding *symbol = node(c, key).kind == KComputedPropertyName && node(c, key).child_count == 1 ?
           find(c->values, text(c, child(c, key, 0))) : NULL;
-      if (symbol && c->graph.types[symbol->type].kind != TYPE_UNIQUE)
-        return false;
+      if (symbol && c->graph.types[symbol->type].kind != TYPE_UNIQUE) {
+        /* A dynamic method has a checked body but does not declare a known
+           property on the instance or confer a string index signature. */
+        if (field.kind != KMethodDeclaration || override || declared || ambient ||
+            node(c, child(c, key, 0)).kind != KIdentifier ||
+            node(c, child(c, m, field.child_count - 1)).kind != KBlock)
+          return false;
+        V2Type keys = c->graph.types[symbol->type];
+        for (uint32_t h = 0; h < (keys.kind == TYPE_UNION ? keys.count : 1); h++) {
+          TypeId part = keys.kind == TYPE_UNION ? keys.members[h] : symbol->type;
+          if (part != TYPE_SYMBOL && part != TYPE_STRING && part != TYPE_NUMBER)
+            return false;
+        }
+        use_binding(c, symbol);
+        Binding *methods = c->functions;
+        c->functions = NULL;
+        bool ok = declare_function(c, m, index);
+        c->functions = methods;
+        if (!ok)
+          return decline(c, m, "unsupported computed method signature");
+        continue;
+      }
       if (!symbol && node(c, key).kind != KIdentifier && !((field.kind == KPropertyDeclaration || field.kind == KMethodDeclaration) && node(c, key).kind == KStringLiteral) && node(c, key).kind != KPrivateIdentifier && !(node(c, key).kind == KComputedPropertyName &&
           (eq(text(c, key), "[Symbol.iterator]") || eq(text(c, key), "[Symbol.asyncIterator]") ||
            ((eq(text(c, key), "[Symbol.toStringTag]") || eq(text(c, key), "[Symbol.asyncDispose]")) && symbol_key(c, key))) && global(c, "Symbol", SYM_VALUE)))

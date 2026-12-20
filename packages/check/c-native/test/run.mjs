@@ -13474,3 +13474,17 @@ test('v2 uses the selected Promise constructor after a fallback assignment', t =
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('resolve();', 'resolve(missing);'))('check', 2, '--v2')
 })
+
+test('v2 checks dynamic class method bodies without inventing a static property', t => {
+  const source = `
+    declare const key: string | symbol
+    export class Item<T> {
+      [key]() { return this }
+      name(): string { return 'ok' }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('return this', 'return missing'))('check', 2, '--v2')
+  project(t, source.replace('string | symbol', 'boolean'))('check', 2, '--v2')
+  project(t, source + '; new Item<number>()[key]()')('check', 2, '--v2')
+})
