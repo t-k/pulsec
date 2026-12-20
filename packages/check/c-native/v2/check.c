@@ -24740,6 +24740,12 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
       instance = c->graph.types[instance.application];
     if (instance.kind == TYPE_APPLICATION && instance.base == sig->result && instance.count == 1)
       return context;
+     TypeId def = c->graph.types[sig->parameter].default_type;
+    if ((!context || context == TYPE_POISON) && sig->type_count <= 1 && argc <= sig->count) {
+      TypeId *arg = NEW(c->graph.arena, TypeId);
+      *arg = def && def != TYPE_POISON ? def : TYPE_UNKNOWN;
+      return v2_type(&c->graph, (V2Type){.kind = TYPE_APPLICATION, .base = sig->result, .members = arg, .count = 1});
+    }
   }
   if (sig->parameter && mapper.argument == TYPE_POISON && sig->constraint == TYPE_UNKNOWN && sig->type_count == 1 &&
       result.kind == TYPE_APPLICATION && result.count && result.members[result.count - 1] == sig->parameter)

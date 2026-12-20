@@ -14524,3 +14524,19 @@ test('wave2 ObservedValueOf evaluates Array<T> against ArrayLike<infer T>', t =>
   // Negative: ObservedValueOf<string[]> must not be assignable to Observable<number>
   project(t, src + '\nexport const bad: Observable<number> = from(["a", "b"]);', {}, cfg)('check', 1)
 })
+
+test('wave2 new generic class without explicit type arg defaults uninferred param to unknown', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface CompleteNotification { readonly kind: 'C'; }
+    export class Notification<T> {
+      constructor(kind: 'N', value?: T);
+      constructor(kind: 'C');
+      constructor(public readonly kind: 'N' | 'C', public readonly value?: T) {}
+      private static complete = new Notification('C') as Notification<never> & CompleteNotification;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: Notification<unknown> must not be assignable to Notification<string>
+  project(t, src + '\nconst n = new Notification("C");\nexport const bad: Notification<string> = n;', {}, cfg)('check', 2)
+})
