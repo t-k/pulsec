@@ -1646,6 +1646,10 @@ static TypeId library_type(Checker *c, const char *name) {
   }
   if (eq(name, "KeyUsage") || eq(name, "KeyType") || eq(name, "KeyFormat"))
     return library_strings(c, name);
+  if (eq(name, "PromiseConstructor")) {
+    TypeId like = library_type(c, "PromiseConstructorLike");
+    return like == TYPE_POISON ? TYPE_POISON : v2_type(&c->graph, (V2Type){.kind = TYPE_LIB, .literal = name, .base = like});
+  }
   return v2_type(&c->graph, (V2Type){.kind = TYPE_LIB, .literal = name});
 }
 
@@ -7349,6 +7353,8 @@ static TypeId lower_type(Checker *c, uint32_t i) {
     }
     if (!b && eq(text(c, child(c, i, 0)), "globalThis"))
       return global_this_type(c);
+    if (!b && builtin(c, child(c, i, 0), "Promise"))
+      return library_type(c, "PromiseConstructor");
     if (!b && builtin(c, child(c, i, 0), "setTimeout") && global(c, "TimerHandler", SYM_TYPE)) {
       TypeId fn = library_function(c, TYPE_NUMBER, 3, (TypeId[]){pair(c, TYPE_STRING, library_type(c, "Function")),
           pair(c, TYPE_NUMBER, TYPE_UNDEFINED), array_of(c, TYPE_ANY)});
@@ -9734,6 +9740,8 @@ other_intersection:
         TypeId failure = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = fields + 2});
         return pair(c, success, failure);
       }
+      if (n.child_count == 1 && (eq(ref, "PromiseConstructorLike") || eq(ref, "PromiseConstructor")))
+        return library_type(c, ref);
       if (n.child_count == 2 && eq(ref, "PromiseLike")) {
         TypeId *arg = NEW(c->graph.arena, TypeId);
         *arg = annotation(c, child(c, i, 1));
@@ -12584,7 +12592,12 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       (without(c, want, TYPE_UNDEFINED) == TYPE_STRING || without(c, want, TYPE_UNDEFINED) == TYPE_NUMBER))
     reported = without(c, want, TYPE_UNDEFINED);
   const char *from = display(c, got), *to = display(c, reported);
-  if (argument && c->graph.types[got].kind == TYPE_LITERAL &&
+  TypeId payload = argument && !to ? promise_input(c, reported) : TYPE_POISON;
+  if (payload != TYPE_POISON) {
+    const char *item = display(c, payload);
+    if (item)
+      to = format(c->graph.arena, "%s | PromiseLike<%s>", item, item);
+  } else if (argument && c->graph.types[got].kind == TYPE_LITERAL &&
       (want == TYPE_NEVER || c->graph.types[want].kind == TYPE_UNION))
     from = c->graph.types[got].literal;
   if (!from || !to)
@@ -33591,6 +33604,8 @@ static TypeId synth(Checker *c, uint32_t i) {
       Signature *sig = error_constructor(c);
       return v2_type(&c->graph, (V2Type){.kind = TYPE_CLASS, .signature = sig});
     }
+    if (!b && builtin(c, i, "Promise"))
+      return library_type(c, "PromiseConstructor");
     if (!b && (eq(name, "Map") || eq(name, "Set")) && global(c, name, SYM_VALUE))
       return library_type(c, eq(name, "Map") ? "MapConstructor" : "SetConstructor");
     if (!b && eq(name, "AbortSignal") && global(c, name, SYM_VALUE) && node(c, i).parent != V2_NONE &&
@@ -34308,7 +34323,28 @@ static TypeId synth(Checker *c, uint32_t i) {
           return TYPE_POISON;
         name = c->graph.types[c->self].literal;
       }
-      if (!self_constructor && builtin(c, ctor_id, name)) {
+      bool promise_alias = false, thenable = false;
+      if (!self_constructor && ctor_id == child(c, i, 0) && (n.child_count == 2 || n.child_count == 3) &&
+          node(c, child(c, i, n.child_count - 1)).kind == KArrowFunction) {
+        Binding *alias = find(c->values, name);
+        if (alias) {
+          V2Type ctor = c->graph.types[alias->type];
+          promise_alias = true;
+          for (uint32_t j = 0; j < (ctor.kind == TYPE_UNION ? ctor.count : 1); j++) {
+            V2Type arm = ctor.kind == TYPE_UNION ? c->graph.types[ctor.members[j]] : ctor;
+            if (arm.kind != TYPE_LIB || (!eq(arm.literal, "PromiseConstructorLike") && !eq(arm.literal, "PromiseConstructor"))) {
+              promise_alias = false;
+              break;
+            }
+            thenable |= eq(arm.literal, "PromiseConstructorLike");
+          }
+          if (promise_alias) {
+            use_binding(c, alias);
+            name = "Promise";
+          }
+        }
+      }
+      if (promise_alias || (!self_constructor && builtin(c, ctor_id, name))) {
         if (eq(name, "WebSocket") && n.child_count == 2 && node(c, child(c, i, 1)).kind == KSpreadElement &&
             lib_member(c, name, "send")) {
           TypeId args = synth_expr(c, child(c, child(c, i, 1), 0));
@@ -34608,10 +34644,12 @@ static TypeId synth(Checker *c, uint32_t i) {
           if (result == TYPE_POISON)
             return TYPE_POISON;
           TypeId input = result;
-          if (c->graph.types[result].kind == TYPE_PARAMETER && global(c, "PromiseLike", SYM_TYPE)) {
+          TypeId like_result = TYPE_POISON;
+          if ((thenable || c->graph.types[result].kind == TYPE_PARAMETER) && global(c, "PromiseLike", SYM_TYPE)) {
             TypeId *item = NEW(c->graph.arena, TypeId);
             *item = result;
             TypeId like = v2_type(&c->graph, (V2Type){.kind = TYPE_COLLECTION, .literal = "PromiseLike", .members = item, .count = 1});
+            like_result = like;
             input = pair(c, result, like);
             if (input == TYPE_POISON)
               return TYPE_POISON;
@@ -34623,7 +34661,7 @@ static TypeId synth(Checker *c, uint32_t i) {
             c->graph.types[resolve].signature->required = 0;
           TypeId executor = library_function(c, TYPE_VOID, 2, (TypeId[]){resolve, reject});
           Binding *outer = c->values;
-          TypeId output = promise(c, result);
+          TypeId output = thenable ? like_result : promise(c, result);
           if (n.child_count == 3 && n.parent != V2_NONE && node(c, n.parent).kind == KVariableDeclaration &&
               node(c, n.parent).child_count == 2 && node(c, child(c, n.parent, 0)).kind == KIdentifier)
             push(c, &c->values, text(c, child(c, n.parent, 0)), output, false);

@@ -13442,3 +13442,35 @@ test('v2 excludes void and undefined while retaining functions returning void', 
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('a: Active = 1', 'a: Active = undefined'))('check', 1, '--v2')
 })
+
+test('v2 checks PromiseConstructorLike executors and retains the thenable result', t => {
+  const source = `
+    export function make(ctor: PromiseConstructorLike = Promise): PromiseLike<number> {
+      return new ctor<number>((resolve, reject) => { resolve(1); reject() })
+    }
+    const native: typeof Promise = Promise
+    const value: Promise<number> = new native<number>(resolve => resolve(1))
+    const like: PromiseConstructorLike = native
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('resolve(1)', 'resolve("bad")'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.line, r.column, r.message]), [
+    [2345, 3, 62, "Argument of type 'string' is not assignable to parameter of type 'number | PromiseLike<number>'."]
+  ])
+  project(t, source.replace('resolve(1)', 'resolve(missing)'))('check', 2, '--v2')
+})
+
+test('v2 uses the selected Promise constructor after a fallback assignment', t => {
+  const source = `
+    declare const config: { Promise?: PromiseConstructorLike }
+    function select(ctor: PromiseConstructorLike | undefined) {
+      return ctor ?? config.Promise ?? Promise
+    }
+    export function run(ctor?: PromiseConstructorLike): Promise<void> {
+      ctor = select(ctor)
+      return new ctor<void>((resolve, reject) => { resolve(); reject() }) as Promise<void>
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('resolve();', 'resolve(missing);'))('check', 2, '--v2')
+})
