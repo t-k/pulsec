@@ -1206,16 +1206,47 @@ bool load_project(Project *p, const char *path) {
                                 : "unsupported tsconfig references";
   p->explicit_types = c.types != NULL;
   if (!p->lint && c.types && c.types->child) {
+    const char *cfg_dir = parent(a, real);
+    for (Json *item = c.types->child; item; item = item->next) {
+      const char *bad_reason = NULL;
+      if (item->kind != '"' || !item->value || !item->value[0]) {
+        bad_reason = "unsupported compilerOptions.types";
+      } else {
+        const char *name = item->value;
+        bool invalid = name[0] == '/' || strchr(name, '\\') != NULL || eq(name, "..") ||
+                       !strncmp(name, "../", 3) || strstr(name, "/../") != NULL || ends(name, "/..");
+        for (const unsigned char *s = (const unsigned char *)name; !invalid && *s; s++)
+          invalid = *s < 32;
+        if (invalid) {
+          bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+        } else if (eq(name, "node")) {
 #ifndef PULSEC_LINT_ONLY
-    Json *item = c.types->child;
-    if (p->check_v2 && p->skip_lib_check && !item->next && item->kind == '"' && eq(item->value, "node")) {
-      p->node_types = node_declarations(a, parent(a, real));
-    }
+          if (p->check_v2 && p->skip_lib_check && node_declarations(a, cfg_dir))
+            p->node_types = true;
+          else
 #endif
-    if (!p->node_types) {
-      p->unsupported_config = true;
-      const char *reason = "unsupported compilerOptions.types";
-      p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
+            bad_reason = "unsupported compilerOptions.types entry 'node'";
+        } else {
+#ifndef PULSEC_LINT_ONLY
+          const char *entry = p->check_v2 ? locate(a, cfg_dir, format(a, "@types/%s", name), false) : NULL;
+          if (!entry && p->check_v2)
+            entry = locate(a, cfg_dir, name, false);
+          if (!entry) {
+            bad_reason = format(a, "unresolved compilerOptions.types entry '%s'", name);
+          } else if (!ends(entry, ".d.ts") && !ends(entry, ".d.mts") && !ends(entry, ".d.cts")) {
+            bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+          } else if (!add(p, entry, false, NULL)) {
+            bad_reason = format(a, "unresolved compilerOptions.types entry '%s'", name);
+          }
+#else
+          bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+#endif
+        }
+      }
+      if (bad_reason) {
+        p->unsupported_config = true;
+        p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, bad_reason) : bad_reason;
+      }
     }
   }
   if (!p->lint && p->no_fallthrough && !p->check_v2) {

@@ -204,7 +204,7 @@ test('PULSEC_NATIVE_STATS=1 with --json includes DeclineReasons on stderr for co
   assert.equal(cfgStats.Unsupported, 1);
   assert.ok(Array.isArray(cfgStats.DeclineReasons) && cfgStats.DeclineReasons.length === 1);
   assert.match(cfgStats.DeclineReasons[0], /noPropertyAccessFromIndexSignature=true/);
-  assert.match(cfgStats.DeclineReasons[0], /unsupported compilerOptions\.types/);
+  assert.match(cfgStats.DeclineReasons[0], /unresolved compilerOptions\.types entry 'vite\/client'/);
 
   const fileDir = makeTempProject(t, {
     ...baseConfig,
@@ -330,6 +330,7 @@ test('v2 enforces noFallthroughCasesInSwitch (TS7029) soundly', { skip: skipIfNo
   assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
 });
 
+
 test('v2 does not treat loop break inside nested switch as switch break (no spurious TS7029/TS2366)', { skip: skipIfNoBin }, (t) => {
   const switchConfig = {
     ...baseConfig,
@@ -437,6 +438,7 @@ test('v2 enforces noUncheckedIndexedAccess with tsc parity', { skip: skipIfNoBin
   assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
 });
 
+
 test('v2 enforces exactOptionalPropertyTypes with tsc parity', { skip: skipIfNoBin }, (t) => {
   const onConfig = {
     ...baseConfig,
@@ -493,4 +495,92 @@ test('v2 enforces exactOptionalPropertyTypes with tsc parity', { skip: skipIfNoB
   });
   const offRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(offDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
   assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
+});
+
+test('v2 resolves compilerOptions.types ambient declarations and declines unknown or unsupported entries', { skip: skipIfNoBin }, (t) => {
+  const mockNode = {
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />\n',
+    'node_modules/@types/node/async_hooks.d.ts': [
+      'declare module "async_hooks" {',
+      '  class AsyncLocalStorage<T> {',
+      '    getStore(): T | undefined;',
+      '    run<R>(store: T, callback: () => R): R;',
+      '  }',
+      '}',
+      'declare module "node:async_hooks" {',
+      '  export * from "async_hooks";',
+      '}',
+    ].join('\n') + '\n',
+  };
+  const typesCfg = (types) => ({
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, skipLibCheck: true, types },
+  });
+
+  // types: ["node"]
+  const nodeDir = makeTempProject(t, typesCfg(['node']), {
+    ...mockNode,
+    'a.ts': 'import { AsyncLocalStorage } from "node:async_hooks";\nexport const als = new AsyncLocalStorage<string>();\n',
+  });
+  const nodeRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(nodeDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(nodeRes.status, 0, `expected exit 0, got ${nodeRes.status}\nstdout: ${nodeRes.stdout}\nstderr: ${nodeRes.stderr}`);
+
+  // types: ["vite/client", "node"] with clean ambient declarations (positive)
+  const okDir = makeTempProject(t, typesCfg(['vite/client', 'node']), {
+    ...mockNode,
+    'node_modules/vite/client.d.ts': 'declare const __APP_VERSION__: string;\n',
+    'a.ts': [
+      'import { AsyncLocalStorage } from "node:async_hooks";',
+      'export const als = new AsyncLocalStorage<number>();',
+      'export const ver: string = __APP_VERSION__;',
+    ].join('\n') + '\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  // types: ["vite/client", "node"] type error against loaded ambient declaration (negative)
+  const badDir = makeTempProject(t, typesCfg(['vite/client', 'node']), {
+    ...mockNode,
+    'node_modules/vite/client.d.ts': 'declare const __APP_VERSION__: string;\n',
+    'a.ts': 'export const ver: number = __APP_VERSION__;\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  assert.deepEqual(JSON.parse(badRes.stdout).map((d) => [d.line, d.code]), [[1, 2322]]);
+
+  // types: ["vite/client"] with unsupported ambient syntax declines soundly
+  const unsupDir = makeTempProject(t, typesCfg(['vite/client']), {
+    'node_modules/vite/client.d.ts': 'declare module "*.css" {}\n',
+    'a.ts': 'export const ok: number = 1;\n',
+  });
+  const unsupRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(unsupDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(unsupRes.status, 2);
+  const unsupStats = JSON.parse(unsupRes.stderr);
+  assert.match(unsupStats.DeclineReasons[0], /client\.d\.ts/);
+
+  // types: ["missing-pkg"] declines with the exact unresolved package name
+  const missDir = makeTempProject(t, typesCfg(['missing-pkg']), {
+    'a.ts': 'export const ok: number = 1;\n',
+  });
+  const missRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(missDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(missRes.status, 2);
+  const missStats = JSON.parse(missRes.stderr);
+  assert.match(missStats.DeclineReasons[0], /missing-pkg/);
+
+  // path traversal in types entry is rejected
+  const travDir = makeTempProject(t, typesCfg(['../evil']), {
+    'a.ts': 'export const ok: number = 1;\n',
+  });
+  const travRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(travDir, 'tsconfig.json'), '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+  });
+  assert.equal(travRes.status, 2);
+  assert.match(JSON.parse(travRes.stderr).DeclineReasons[0], /\.\.\/evil/);
 });
