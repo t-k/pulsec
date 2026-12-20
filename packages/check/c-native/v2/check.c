@@ -14334,11 +14334,44 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
           continue;
         }
         TypeId element = numeric_iterable(c, spread) ? TYPE_NUMBER : spread.kind == TYPE_ARRAY ? spread.base :
+            (spread.kind == TYPE_DEFERRED && spread.literal && eq(spread.literal, "rest tuple") &&
+             spread.base && c->graph.types[spread.base].kind == TYPE_ARRAY) ? c->graph.types[spread.base].base :
             spread.kind == TYPE_COLLECTION && ((spread.count == 1 && eq(spread.literal, "Set")) ||
             (spread.count && (eq(spread.literal, "IterableIterator") || eq(spread.literal, "Iterator")))) ?
             spread.members[0] : TYPE_POISON;
-        if (element == TYPE_POISON || v2_relate(&c->graph, element, target.base) != REL_TRUE)
+        if (element == TYPE_POISON || (v2_relate(&c->graph, element, target.base) != REL_TRUE &&
+            !accepts_argument(c, element, target.base, 0))) {
+          if (spread.kind == TYPE_DEFERRED && spread.literal && eq(spread.literal, "rest tuple") &&
+              spread.aliasCount == 1 && spread.all_spreads) {
+            V2Type a0 = c->graph.types[spread.aliasTypeArguments[0]];
+            V2Type al = a0.parameter ? c->graph.types[a0.parameter] : (V2Type){0};
+            V2Type body = al.base ? c->graph.types[al.base] : (V2Type){0};
+            if (a0.kind == TYPE_DEFERRED && a0.aliasCount == 1 && al.kind == TYPE_ALIAS &&
+                body.kind == TYPE_DEFERRED && body.aliasCount == 2 &&
+                body.literal && eq(body.literal, "mapped projection") &&
+                body.aliasTypeArguments[1] > TYPE_POISON) {
+              V2Type item = c->graph.types[body.aliasTypeArguments[1]];
+              V2Type tdef = c->graph.types[target.base];
+              if (item.kind == TYPE_DEFERRED && item.parameter && item.aliasCount == 1) {
+                TypeId idx = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
+                    .base = a0.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+                if (tdef.kind == TYPE_DEFERRED && tdef.parameter == item.parameter && tdef.aliasCount == 1 &&
+                    (v2_relate(&c->graph, idx, tdef.aliasTypeArguments[0]) == REL_TRUE ||
+                     accepts_argument(c, idx, tdef.aliasTypeArguments[0], 0)))
+                  continue;
+                TypeId *iarg = alloc_zero(c->graph.arena, sizeof(TypeId));
+                iarg[0] = idx;
+                V2Type elem_t = item;
+                elem_t.aliasTypeArguments = iarg;
+                TypeId proj = v2_type(&c->graph, elem_t);
+                if (proj > TYPE_POISON && (v2_relate(&c->graph, proj, target.base) == REL_TRUE ||
+                    accepts_argument(c, proj, target.base, 0)))
+                  continue;
+              }
+            }
+          }
           return TYPE_POISON;
+        }
         continue;
       }
       if (node(c, item).kind == KIdentifier && c->graph.types[target.base].kind == TYPE_DEFERRED &&
@@ -18652,6 +18685,23 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         return false;
     return true;
   }
+  if (x.kind == TYPE_ARRAY && y.kind == TYPE_UNION && y.count > 0 && depth < 12) {
+    bool all_ok = true;
+    for (uint32_t k = 0; all_ok && k < y.count; k++)
+      all_ok = infer_argument(c, map, formal, y.members[k], depth + 1);
+    if (all_ok)
+      return true;
+  }
+  if (x.kind == TYPE_ARRAY && y.kind == TYPE_DEFERRED && y.literal && eq(y.literal, "rest tuple") &&
+      y.base && c->graph.types[y.base].kind == TYPE_ARRAY)
+    return infer_argument(c, map, x.base, c->graph.types[y.base].base, depth + 1);
+  if (x.kind == TYPE_ARRAY && y.kind == TYPE_TUPLE && y.count > 0) {
+    bool all_ok = true;
+    for (uint32_t k = 0; all_ok && k < y.count; k++)
+      all_ok = infer_argument(c, map, x.base, y.members[k], depth + 1);
+    if (all_ok)
+      return true;
+  }
   if (x.kind == TYPE_ARRAY && y.kind == TYPE_ARRAY && (x.readonly || !y.readonly))
     return infer_argument(c, map, x.base, y.base, depth + 1);
   if (x.kind == TYPE_PROMISE && y.kind == TYPE_PROMISE)
@@ -20487,11 +20537,17 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             body.aliasTypeArguments[1] > TYPE_POISON) {
           V2Type item = c->graph.types[body.aliasTypeArguments[1]];
           if (item.kind == TYPE_DEFERRED && item.parameter && item.aliasCount == 1) {
-            bool all_non_spread = true;
-            for (uint32_t k = 0; k < count; k++)
-              if (node(c, child(c, i, k + 1)).kind == KSpreadElement)
-                all_non_spread = false;
-            if (all_non_spread) {
+            bool all_ok_args = true;
+            uint32_t spread_idx = count;
+            for (uint32_t k = 0; k < count; k++) {
+              if (node(c, child(c, i, k + 1)).kind == KSpreadElement) {
+                if (k + 1 == count && count >= 2)
+                  spread_idx = k;
+                else
+                  all_ok_args = false;
+              }
+            }
+            if (all_ok_args) {
               TypeId probe = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
               TypeId *parg = alloc_zero(c->graph.arena, sizeof(TypeId));
               parg[0] = probe;
@@ -20501,6 +20557,25 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
               TypeId *elems = alloc_zero(c->graph.arena, count * sizeof(TypeId));
               bool ok = formal_elem != TYPE_POISON;
               for (uint32_t k = 0; ok && k < count; k++) {
+                if (k == spread_idx) {
+                  uint32_t sp_node = child(c, i, k + 1);
+                  if (node(c, sp_node).child_count != 1) { ok = false; break; }
+                  TypeId sp_t = synth_expr(c, child(c, sp_node, 0));
+                  V2Type sp = sp_t > TYPE_POISON ? c->graph.types[sp_t] : (V2Type){0};
+                  if (sp.kind == TYPE_DEFERRED && sp.parameter == a0.parameter && sp.aliasCount == 1) {
+                    elems[k] = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
+                        .base = sp.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+                  } else if (sp.kind == TYPE_DEFERRED && sp.literal && eq(sp.literal, "rest tuple") &&
+                             sp.aliasCount == 1 && sp.all_spreads &&
+                             c->graph.types[sp.aliasTypeArguments[0]].parameter == a0.parameter) {
+                    V2Type inner_a0 = c->graph.types[sp.aliasTypeArguments[0]];
+                    elems[k] = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
+                        .base = inner_a0.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+                  } else {
+                    ok = false;
+                  }
+                  continue;
+                }
                 TypeId actual = synth_expr(c, child(c, i, k + 1));
                 if (actual == TYPE_POISON) { ok = false; break; }
                 TypeMapper pmap = {probe, 0, NULL};
@@ -23721,7 +23796,7 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     if (argc >= sig->required + 1 && argc <= sig->count + 1) {
       uint16_t kind = node(c, child(c, i, 1)).kind;
       if (kind == KTypeReference || kind == KFunctionType || kind == KArrayType || kind == KUnionType || kind == KNumberKeyword ||
-          kind == KBigIntKeyword || kind == KStringKeyword || kind == KVoidKeyword)
+          kind == KBigIntKeyword || kind == KStringKeyword || kind == KVoidKeyword || kind == KAnyKeyword)
         return generic_call(c, i, sig, context);
     }
     for (uint32_t k = 0; k < sig->count && k < argc; k++) {
@@ -25186,6 +25261,14 @@ static TypeId property(Checker *c, TypeId base, const char *name) {
       record.literal && eq(record.literal, "Readonly") && record.aliasCount == 1 &&
       c->graph.types[record.aliasTypeArguments[0]].kind == TYPE_ARRAY)))
     return TYPE_NUMBER;
+  if (eq(name, "length") && record.kind == TYPE_DEFERRED && record.parameter && record.aliasCount == 1) {
+    V2Type al = c->graph.types[record.parameter];
+    V2Type body = al.base ? c->graph.types[al.base] : (V2Type){0};
+    if (al.kind == TYPE_ALIAS && body.kind == TYPE_DEFERRED && body.aliasCount == 2 &&
+        body.literal && eq(body.literal, "mapped projection") &&
+        c->graph.types[bound(c, record.aliasTypeArguments[0])].kind == TYPE_ARRAY)
+      return TYPE_NUMBER;
+  }
   if (record.kind == TYPE_RECORD && record.base && !record.properties && !record.signature)
     return record.base;
   if (c->graph.types[base].kind == TYPE_LIB && eq(c->graph.types[base].literal, "CryptoKey") &&
@@ -32599,6 +32682,30 @@ static TypeId element(Checker *c, uint32_t i) {
     return narrowed->type;
   TypeId base = expand_alias(c, synth_expr(c, child(c, i, 0)));
   uint32_t index = child(c, i, count - 1);
+  if (count == 2 && base > TYPE_POISON && c->graph.types[base].kind == TYPE_DEFERRED &&
+      c->graph.types[base].parameter && c->graph.types[base].aliasCount == 1 &&
+      synth_expr(c, index) == TYPE_NUMBER) {
+    V2Type bv = c->graph.types[base];
+    V2Type al = c->graph.types[bv.parameter];
+    V2Type body = al.base ? c->graph.types[al.base] : (V2Type){0};
+    if (al.kind == TYPE_ALIAS && body.kind == TYPE_DEFERRED && body.aliasCount == 2 &&
+        body.literal && eq(body.literal, "mapped projection") &&
+        body.aliasTypeArguments[1] > TYPE_POISON &&
+        c->graph.types[bound(c, bv.aliasTypeArguments[0])].kind == TYPE_ARRAY) {
+      V2Type item = c->graph.types[body.aliasTypeArguments[1]];
+      if (item.kind == TYPE_DEFERRED && item.parameter && item.aliasCount == 1) {
+        TypeId idx = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
+            .base = bv.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+        TypeId *iarg = alloc_zero(c->graph.arena, sizeof(TypeId));
+        iarg[0] = idx;
+        V2Type elem_t = item;
+        elem_t.aliasTypeArguments = iarg;
+        TypeId res = v2_type(&c->graph, elem_t);
+        if (res > TYPE_POISON)
+          return res;
+      }
+    }
+  }
   if (count == 2 && node(c, index).kind == KStringLiteral && node(c, child(c, i, 0)).kind == KPropertyAccessExpression &&
       node(c, child(c, i, 0)).child_count == 3 && base != TYPE_POISON) {
     TypeId present = without(c, base, TYPE_UNDEFINED);
@@ -35267,6 +35374,31 @@ static TypeId synth(Checker *c, uint32_t i) {
             item = seq.members[0];
           else if (seq.kind == TYPE_TUPLE)
             item = v2_union(&c->graph, seq.members, seq.count);
+          else if (seq.kind == TYPE_DEFERRED && seq.literal && eq(seq.literal, "rest tuple") &&
+                   seq.aliasCount == 1 && seq.all_spreads) {
+            V2Type a0 = c->graph.types[seq.aliasTypeArguments[0]];
+            V2Type al = a0.parameter ? c->graph.types[a0.parameter] : (V2Type){0};
+            V2Type body = al.base ? c->graph.types[al.base] : (V2Type){0};
+            if (a0.kind == TYPE_DEFERRED && a0.aliasCount == 1 && al.kind == TYPE_ALIAS &&
+                body.kind == TYPE_DEFERRED && body.aliasCount == 2 &&
+                body.literal && eq(body.literal, "mapped projection") &&
+                body.aliasTypeArguments[1] > TYPE_POISON) {
+              V2Type mt = c->graph.types[body.aliasTypeArguments[1]];
+              if (mt.kind == TYPE_DEFERRED && mt.parameter && mt.aliasCount == 1) {
+                TypeId idx = v2_type(&c->graph, (V2Type){.kind = TYPE_INDEXED,
+                    .base = a0.aliasTypeArguments[0], .parameter = TYPE_NUMBER, .default_type = TYPE_UNKNOWN});
+                TypeId *iarg = alloc_zero(c->graph.arena, sizeof(TypeId));
+                iarg[0] = idx;
+                V2Type elem_t = mt;
+                elem_t.aliasTypeArguments = iarg;
+                item = v2_type(&c->graph, elem_t);
+              }
+            }
+            if (item == TYPE_POISON && seq.base && c->graph.types[seq.base].kind == TYPE_ARRAY)
+              item = c->graph.types[seq.base].base;
+            if (item == TYPE_POISON)
+              return TYPE_POISON;
+          }
           else
             return TYPE_POISON;
         } else {

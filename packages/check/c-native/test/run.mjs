@@ -14788,6 +14788,44 @@ test('wave2 uncontextualized generic operator call and overload_related rules', 
   project(t, fnBad, {}, cfg)('check', 2)
 })
 
+test('wave2 mapped projection length, numeric index, rest tuple spread, and argsOrArgArray union', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const oernSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    export function oern<A extends readonly unknown[]>(...sources: [[...InT<A>]] | [...InT<A>]): O<A[number]> {
+      const ns: InT<A> = argsOrArgArray(sources) as any;
+      let idx = 0;
+      const len: number = ns.length;
+      const el = idx < len ? ns[idx++] : undefined;
+      void el;
+      return ns as any;
+    }
+  `
+  project(t, oernSrc, {}, cfg)('check', 0)
+
+  const oernwSrc = `
+    class O<T> { value!: T; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    declare function oern<A extends readonly unknown[]>(sources: [...InT<A>]): O<A[number]>;
+    declare function oern<A extends readonly unknown[]>(...sources: [...InT<A>]): O<A[number]>;
+    export function f<T, A extends readonly unknown[]>(ns: InT<A>): Op<T, T | A[number]> {
+      return (source) => oern(source, ...ns);
+    }
+    export function spreadArr<T, A extends readonly unknown[]>(source: O<T>, ...other: [...InT<A>]) {
+      return [source, ...other];
+    }
+  `
+  project(t, oernwSrc, {}, cfg)('check', 0)
+  // Negative: wrong element type from mapped projection .length
+  project(t, oernSrc.replace('const len: number = ns.length;\n      const el = idx < len ? ns[idx++] : undefined;\n      void el;', 'const len: string = ns.length;\n      void len;\n      void idx;'), {}, cfg)('check', 1)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
