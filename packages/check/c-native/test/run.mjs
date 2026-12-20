@@ -14826,6 +14826,22 @@ test('wave2 mapped projection length, numeric index, rest tuple spread, and args
   project(t, oernSrc.replace('const len: number = ns.length;\n      const el = idx < len ? ns[idx++] : undefined;\n      void el;', 'const len: string = ns.length;\n      void len;\n      void idx;'), {}, cfg)('check', 1)
 })
 
+test('wave2 raceWith explicit union type arg over spread mapped rest tuple', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const rwSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    declare function raceInit<T>(sources: In<T>[]): (sub: any) => void;
+    export function raceWith<T, A extends readonly unknown[]>(...otherSources: [...InT<A>]) {
+      return (source: O<T>, sub: any) => raceInit<T | A[number]>([source, ...otherSources])(sub);
+    }
+  `
+  project(t, rwSrc, {}, cfg)('check', 0)
+  // Negative: explicit type arg that does not cover spread element type must fail
+  project(t, rwSrc.replace('raceInit<T | A[number]>([source, ...otherSources])', 'raceInit<number>([source, ...otherSources])'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

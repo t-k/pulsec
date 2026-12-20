@@ -18594,7 +18594,8 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && !x.signature->overload && !y.signature->overload &&
       (x.signature->count == y.signature->count || (x.signature->count > y.signature->count &&
        !x.signature->rest && !y.signature->rest && y.signature->required <= x.signature->required))) {
-    if (c->graph.types[x.signature->result].kind == TYPE_PARAMETER &&
+    if ((c->graph.types[x.signature->result].kind == TYPE_PARAMETER ||
+         c->graph.types[x.signature->result].kind == TYPE_APPLICATION) &&
         !infer_argument(c, map, x.signature->result, y.signature->result, depth + 1))
       return false;
     for (uint32_t k = 0; k < y.signature->count; k++) {
@@ -18985,26 +18986,26 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     if (sx != source && sy != target && sx != TYPE_NEVER && sy != TYPE_NEVER)
       return accepts_argument(c, sx, sy, depth + 1);
   }
-  if (depth < 4 && x.kind == TYPE_UNION && x.count) {
+  if (depth < 8 && x.kind == TYPE_UNION && x.count) {
     bool all_ok = true;
     for (uint32_t k = 0; all_ok && k < x.count; k++)
       all_ok = accepts_argument(c, x.members[k], target, depth + 1);
     if (all_ok)
       return true;
   }
-  if (depth < 4 && y.kind == TYPE_UNION && y.count) {
+  if (depth < 8 && y.kind == TYPE_UNION && y.count) {
     for (uint32_t k = 0; k < y.count; k++)
       if (accepts_argument(c, source, y.members[k], depth + 1))
         return true;
   }
-  if (y.kind == TYPE_DEFERRED && y.parameter && !y.aliasCount) {
+  if (depth < 8 && y.kind == TYPE_DEFERRED && y.parameter && y.aliasCount <= 1) {
     TypeId exp = expand_alias(c, target);
-    if (exp != TYPE_POISON && exp != target)
+    if (exp > TYPE_POISON && exp != target)
       return accepts_argument(c, source, exp, depth + 1);
   }
-  if (x.kind == TYPE_DEFERRED && x.parameter && !x.aliasCount) {
+  if (depth < 8 && x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount <= 1) {
     TypeId exp = expand_alias(c, source);
-    if (exp != TYPE_POISON && exp != source)
+    if (exp > TYPE_POISON && exp != source)
       return accepts_argument(c, exp, target, depth + 1);
   }
   if (y.kind == TYPE_DEFERRED && y.literal && eq(y.literal, "Readonly") && y.aliasCount == 1) {
@@ -19214,6 +19215,13 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     }
     if (same)
       return true;
+    if (x.aliasCount == 1 && depth < 12) {
+      TypeId ex = expand_alias(c, source);
+      TypeId ey = expand_alias(c, target);
+      if (ex > TYPE_POISON && ey > TYPE_POISON && (ex != source || ey != target) &&
+          accepts_argument(c, ex, ey, depth + 1))
+        return true;
+    }
   }
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.parameter && x.parameter == y.parameter &&
       x.aliasCount == 1 && y.aliasCount == 1 && c->graph.types[x.aliasTypeArguments[0]].trailing_rest &&
@@ -19317,7 +19325,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       accepts_argument(c, x.members[0], y.members[0], depth + 1))
     return true;
   if (x.kind == TYPE_COLLECTION && y.kind == TYPE_COLLECTION && x.count == y.count &&
-      (eq(x.literal, "Set") || eq(x.literal, "Map")) && eq(x.literal, y.literal) && (!x.readonly || y.readonly)) {
+      (eq(x.literal, "Set") || eq(x.literal, "Map") ||
+       eq(x.literal, "PromiseLike") || eq(x.literal, "Iterable") ||
+       eq(x.literal, "AsyncIterable") || eq(x.literal, "ReadonlySet") ||
+       eq(x.literal, "ReadonlyMap")) && eq(x.literal, y.literal) && (!x.readonly || y.readonly)) {
     for (uint32_t j = 0; j < x.count; j++)
       if (!accepts_argument(c, x.members[j], y.members[j], depth + 1))
         return false;
@@ -21607,7 +21618,14 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         deferred_operand = true;
         continue;
       }
-      valid = infer_argument(c, map, formal_type, input, 0);
+      if (explicit_count == s->type_count && s->type_count > 0) {
+        TypeId want_arg = v2_instantiate(&c->graph, formal_type, map[0]);
+        valid = want_arg > TYPE_POISON && (v2_relate(&c->graph, input, want_arg) == REL_TRUE ||
+                accepts_argument(c, input, want_arg, 0) ||
+                infer_argument(c, map, formal_type, input, 0));
+      } else {
+        valid = infer_argument(c, map, formal_type, input, 0);
+      }
     }
     /* A polymorphic comparator contributes no concrete input candidate.
        Use the contextual alias arguments for its unconstrained parameter. */
@@ -35343,7 +35361,8 @@ static TypeId synth(Checker *c, uint32_t i) {
           if (c->graph.types[spread].kind == TYPE_INDEXED && c->graph.types[spread].default_type)
             spread = c->graph.types[spread].default_type;
           V2Type seq = c->graph.types[bound(c, spread)];
-          if (seq.kind == TYPE_DEFERRED && c->graph.types[seq.base].kind == TYPE_ARRAY)
+          if (seq.kind == TYPE_DEFERRED && c->graph.types[seq.base].kind == TYPE_ARRAY &&
+              !(seq.literal && eq(seq.literal, "rest tuple") && seq.aliasCount == 1 && seq.all_spreads))
             seq = c->graph.types[seq.base];
           if (spread == TYPE_ANY)
             item = TYPE_ANY;
