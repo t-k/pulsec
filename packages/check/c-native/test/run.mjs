@@ -15968,3 +15968,158 @@ test('wave2 operators batch5: overloaded SchedulerLike schedule and this_type ca
   `
   project(t, ovlDiffBad, {}, cfg)('check', 2)
 })
+
+test('wave2 operators batch6: combineLatestWith, onErrorResumeNextWith, share, shareReplay, switchScan', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM', 'DOM.Iterable'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+
+  // 1. combineLatestWith: Cons<X, Y> conditional rest tuple + unused overload type param
+  const clwOk = `
+    interface O<T> { value: T; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | Iterable<T>;
+    type InTup<T> = { [K in keyof T]: In<T[K]> };
+    type Cons<X, Y extends readonly any[]> = ((arg: X, ...rest: Y) => any) extends (...args: infer U) => any ? U : never;
+    declare function cl<T, A extends readonly unknown[], R>(s: [...InTup<A>], p: (...v: [T, ...A]) => R): Op<T, R>;
+    declare function cl<T, A extends readonly unknown[], R>(...s: [...InTup<A>]): Op<T, [T, ...A]>;
+    export function clw<T, A extends readonly unknown[]>(...otherSources: [...InTup<A>]): Op<T, Cons<T, A>> {
+      return cl(...otherSources);
+    }
+  `
+  project(t, clwOk, {}, cfg)('check', 0)
+
+  const consBad = `
+    type Cons<X, Y extends readonly any[]> = ((arg: X, ...rest: Y) => any) extends (...args: infer U) => any ? U : never;
+    export function f<A extends readonly unknown[]>(x: [number, ...A]): Cons<string, A> { return x; }
+  `
+  project(t, consBad, {}, cfg)('check', 2)
+
+  // 2. onErrorResumeNextWith: overloaded return context via concrete_record + union rest tuple
+  const oernOk = `
+    interface O<T> { value: T; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | Iterable<T>;
+    type InTup<T> = { [K in keyof T]: In<T[K]> };
+    declare function oern<A extends readonly unknown[]>(...sources: [[...InTup<A>]] | [...InTup<A>]): O<A[number]>;
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    export function oernWith<T, A extends readonly unknown[]>(sources: [...InTup<A>]): Op<T, T | A[number]>;
+    export function oernWith<T, A extends readonly unknown[]>(...sources: [...InTup<A>]): Op<T, T | A[number]>;
+    export function oernWith<T, A extends readonly unknown[]>(...sources: [[...InTup<A>]] | [...InTup<A>]): Op<T, T | A[number]> {
+      const nextSources = argsOrArgArray(sources) as unknown as InTup<A>;
+      return (source) => oern(source, ...nextSources);
+    }
+  `
+  project(t, oernOk, {}, cfg)('check', 0)
+
+  // 3. share: handleReset boolean === true/false narrowing + rest tuple + SafeSubscriber self_temp + object literal context
+  const shareOk = `
+    interface O<T> { subscribe(s: any): any; }
+    interface Observer<T> { next: (value: T) => void; error: (err: any) => void; complete: () => void; }
+    interface SubLike<T> { next(v: T): void; error(e: any): void; complete(): void; }
+    type In<T> = O<T> | Iterable<T>;
+    declare class Sub { unsubscribe(): void; }
+    declare class SafeSubscriber<T> extends Sub {
+      constructor(observerOrNext?: Partial<Observer<T>> | ((value: T) => void) | null, error?: ((e?: any) => void) | null, complete?: (() => void) | null);
+    }
+    declare function innerFrom<T>(input: In<T>): O<T>;
+    function handleReset<T extends unknown[] = never[]>(reset: () => void, on: boolean | ((...args: T) => In<any>), ...args: T): Sub | undefined {
+      if (on === true) { reset(); return; }
+      if (on === false) { return; }
+      const onSubscriber = new SafeSubscriber({ next: () => { onSubscriber.unsubscribe(); reset(); } });
+      return innerFrom(on(...args)).subscribe(onSubscriber);
+    }
+    export function useShare<T>(dest: SubLike<T>, on0: boolean | (() => In<any>), on1: boolean | ((e: any) => In<any>), err: any) {
+      let connection: SafeSubscriber<T> | undefined;
+      connection = new SafeSubscriber({ next: (value) => dest.next(value), error: (e) => dest.error(e), complete: () => dest.complete() });
+      handleReset(() => {}, on0);
+      handleReset(() => {}, on1, err);
+      return connection;
+    }
+  `
+  project(t, shareOk, {}, cfg)('check', 0)
+
+  // Negative: handleReset rejects mismatched rest argument arity
+  const shareBadArity = `
+    interface O<T> { subscribe(s: any): any; }
+    type In<T> = O<T> | Iterable<T>;
+    declare function handleReset<T extends unknown[] = never[]>(reset: () => void, on: boolean | ((...args: T) => In<any>), ...args: T): void;
+    export function f(on: boolean | ((e: number) => In<any>)) { handleReset(() => {}, on); }
+  `
+  project(t, shareBadArity, {}, cfg)('check', 2)
+
+  // Negative: direct self-reference inside non-callback object literal property is not enabled by self_temp
+  const selfDirectBad = `
+    declare class Box<T> { constructor(o: { v: T }); }
+    export function f() { const b = new Box({ v: b }); return b; }
+  `
+  project(t, selfDirectBad, {}, cfg)('check', 2)
+
+  // Negative: boolean narrowing keeps remaining false literal and rejects non-matching branch
+  const boolNarrowBad = `
+    export function f(x: boolean | number): number {
+      if (x === true) return 1;
+      return x;
+    }
+  `
+  project(t, boolNarrowBad, {}, cfg)('check', 1)
+
+  // 4. shareReplay: explicit generic arg object-literal context + zero-arg arrow returning new ReplaySubject
+  const srOk = `
+    interface O<T> { value: T; }
+    interface SubjectLike<T> { next(v: T): void; error(e: any): void; complete(): void; subscribe(o: any): any; }
+    declare class Subject<T> implements SubjectLike<T> { next(v: T): void; error(e: any): void; complete(): void; subscribe(o: any): any; }
+    declare class ReplaySubject<T> extends Subject<T> { constructor(_bufferSize?: number, _windowTime?: number, _tp?: any); }
+    interface ShareConfig<T> { connector?: () => SubjectLike<T>; resetOnError?: boolean; resetOnComplete?: boolean; resetOnRefCountZero?: boolean; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    declare function share<T>(): Mono<T>;
+    declare function share<T>(options: ShareConfig<T>): Mono<T>;
+    export function shareReplay<T>(bufferSize: number, windowTime?: number, scheduler?: any): Mono<T> {
+      let refCount = false;
+      return share<T>({ connector: () => new ReplaySubject(bufferSize, windowTime, scheduler), resetOnError: true, resetOnComplete: false, resetOnRefCountZero: refCount });
+    }
+  `
+  project(t, srOk, {}, cfg)('check', 0)
+
+  // Negative: wrong connector return class still rejected
+  const srBad = `
+    interface SubjectLike<T> { next(v: T): void; }
+    declare class Wrong { foo(): void; }
+    interface ShareConfig<T> { connector?: () => SubjectLike<T>; }
+    declare function share<T>(options: ShareConfig<T>): T;
+    export function f<T>() { return share<T>({ connector: () => new Wrong() }); }
+  `
+  project(t, srBad, {}, cfg)('check', 1)
+
+  // 5. switchScan: mixed annotated/unannotated arrow parameters inside generic overload inference
+  const ssOk = `
+    interface O<T> { subscribe(s: any): any; }
+    interface Sub<T> { next(v: T): void; }
+    type In<T> = O<T> | Iterable<T>;
+    type ObsVal<O> = O extends In<infer T> ? T : never;
+    type Op<T, R> = (source: O<T>) => O<R>;
+    declare function operate<T, R>(init: (liftedSource: O<T>, subscriber: Sub<R>) => (() => void) | void): Op<T, R>;
+    declare function switchMap<T, O extends In<any>>(project: (value: T, index: number) => O): Op<T, ObsVal<O>>;
+    declare function switchMap<T, R, O extends In<any>>(project: (value: T, index: number) => O, resultSelector: (outerValue: T, innerValue: ObsVal<O>, outerIndex: number, innerIndex: number) => R): Op<T, R>;
+    export function switchScan<T, R, O extends In<any>>(accumulator: (acc: R, value: T, index: number) => O, seed: R): Op<T, ObsVal<O>> {
+      return operate((source, subscriber) => {
+        let state = seed;
+        switchMap(
+          (value: T, index) => accumulator(state, value, index),
+          (_, innerValue) => ((state = innerValue), innerValue)
+        )(source).subscribe(subscriber);
+        return () => { state = null!; };
+      });
+    }
+  `
+  project(t, ssOk, {}, cfg)('check', 0)
+
+  // Negative: incompatible annotated arrow parameter type rejected
+  const ssBad = `
+    declare function run<T>(f: (v: T, i: number) => T): T;
+    export function f() { return run((v: number, i) => v + i.length); }
+  `
+  project(t, ssBad, {}, cfg)('check', 2)
+})
