@@ -14777,6 +14777,15 @@ test('wave2 uncontextualized generic operator call and overload_related rules', 
     export function to<T, M = unknown>(cfg: number | Cfg<T, M>): T { return cfg as any; }
   `
   project(t, toBad, {}, cfg)('check', 2)
+  // Negative: overload_related function rule must reject incompatible callback parameter types
+  const fnBad = `
+    interface Observer<T> { next: (x: T) => void }
+    interface Source<T> { subscribe(o: Partial<Observer<T>>): void }
+    class Feed<T> implements Source<T> {
+      subscribe(o?: Partial<Observer<number>> | ((x: T) => void)): void {}
+    }
+  `
+  project(t, fnBad, {}, cfg)('check', 2)
 })
 
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {

@@ -43058,7 +43058,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
           continue;
         }
         if (xp->optional && !yp->optional) { ok = false; break; }
-        if (!overload_related(c, xp->type, yp->type, depth + 1))
+        if (xp->type != yp->type && v2_relate(&c->graph, xp->type, yp->type) != REL_TRUE)
           ok = false;
       }
       if (ok && x.properties)
@@ -43070,11 +43070,19 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       x.signature->count == y.signature->count && x.signature->rest == y.signature->rest &&
       depth < 16) {
     bool ok = true;
-    for (uint32_t j = 0; ok && j < x.signature->count; j++)
-      ok = overload_related(c, x.signature->parameters[j], y.signature->parameters[j], depth + 1) ||
-           overload_related(c, y.signature->parameters[j], x.signature->parameters[j], depth + 1);
+    for (uint32_t j = 0; ok && j < x.signature->count; j++) {
+      TypeId xp = x.signature->parameters[j], yp = y.signature->parameters[j];
+      if (xp == yp || v2_relate(&c->graph, xp, yp) == REL_TRUE || v2_relate(&c->graph, yp, xp) == REL_TRUE)
+        continue;
+      if (x.signature->rest && c->graph.types[xp].literal && eq(c->graph.types[xp].literal, "rest tuple") &&
+          c->graph.types[yp].literal && eq(c->graph.types[yp].literal, "rest tuple") &&
+          overload_related(c, xp, yp, depth + 1))
+        continue;
+      ok = false;
+    }
     if (ok && x.signature->result && y.signature->result &&
-        (overload_related(c, x.signature->result, y.signature->result, depth + 1) ||
+        (x.signature->result == y.signature->result ||
+         v2_relate(&c->graph, x.signature->result, y.signature->result) == REL_TRUE ||
          satisfies_constraint(c, x.signature->result, y.signature->result, depth + 1)))
       return true;
   }
