@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
-export const PREBUILT_RELEASE_VERSION = '0.10.2'
+export const PREBUILT_RELEASE_VERSION = '0.10.3'
 
 const SNAPSHOT_FILE_RE = /^\.pulsec-[0-9a-f]{64}\.snapshot(?:\.[0-9a-f-]+)?$/
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?|json)$/i

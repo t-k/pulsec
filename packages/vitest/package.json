@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/vitest",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Vitest-optimized TypeScript/TSX/JSX transform plugin powered by pulsec.",
   "keywords": [
     "vitest",
@@ -52,8 +52,8 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@pulsec/vite": "^0.3.8",
-    "pulsec": "^0.10.2"
+    "@pulsec/vite": "^0.3.9",
+    "pulsec": "^0.10.3"
   },
   "peerDependencies": {
     "vitest": ">=2.0.0"

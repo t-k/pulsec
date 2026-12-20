@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-20
+
+### Added
+
+- **Solid Browser Conditions & Default `target: 'esnext'` in `@pulsec/vite@0.3.9` and `@pulsec/vitest@0.3.9`**:
+  - When `jsx: 'solid'` is configured, `@pulsec/vite` and `@pulsec/vitest` automatically contribute `'browser'` (and `'development'` in serve/test modes, preserving Vite's default `'module'` / `'production'` conditions when `resolve.conditions` is omitted, and skipping SSR builds) so `solid-js/web` resolves to its client bundle without needing `vite-plugin-solid`.
+  - Defaulted `target` to `'esnext'` in `@pulsec/vite` / `@pulsec/vitest` when `jsx: 'solid'` is enabled and `target` is not explicitly specified, and improved `SOLID_JSX_UNSUPPORTED` in `src/compiler-routes.cjs` to state `jsx: "solid" requires target: "esnext"` when another target is passed.
+- **Sound `noFallthroughCasesInSwitch: true` (`TS7029`) & `DeclineReasons` in `pulsec-check-c` (`@pulsec/check@0.5.3`, `@pulsec/lint@0.5.3`)**:
+  - Implemented `noFallthroughCasesInSwitch: true` (`TS7029: Fallthrough case in switch.`) with proper nested loop-break isolation (`break_targets_switch`) and cache-key tracking.
+  - Added `"DeclineReasons"` to `PULSEC_NATIVE_STATS=1` JSON stats output on `stderr` (even with `--json`) and populated decline reasons for `types`, `rootDir`, and `module`/`moduleResolution` incompatibilities.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.3 (`@pulsec/check` 0.5.3, `@pulsec/lint` 0.5.3, `@pulsec/bundler` 0.4.3, `@pulsec/analyzer` 0.4.5, `@pulsec/minifier` 0.2.5, `@pulsec/dts` 0.2.9, `@pulsec/vite` 0.3.9, `@pulsec/vitest` 0.3.9, `@pulsec/node` 0.1.12).
+
+### Fixed
+
+- **Solid JSX `await`/`yield` Lexical & Function-Boundary Scan (`pulsec@0.10.3`)**:
+  - Replaced the raw-byte `await`/`yield` scan in `native/compiler/lowering.c` with a lexical + function-boundary-aware scanner that allows nested `async` event handlers (`onClick={async () => { await f(); }}`), strings, template literal raw text, comments (including U+2028/U+2029 line terminators), regexes vs postfix `++`/`--` & `of` division, and property names (`obj.await`, `{ await: 1 }`), while still rejecting direct suspension (`{await x}`, `{yield x}`, ``{`${await x}`}``).
+- **TypeScript 7.x `--cache-dir` Probe Walk Performance (`@pulsec/check@0.5.3`)**:
+  - Updated `collectTs7Probes()` in `packages/check/src/ts7-native.mjs` to respect `tsconfig.json` `include`, `exclude`, `files`, `compilerOptions.outDir`, `extends` chains, and ignore `.worktree`/`.claude` directories — cutting cold `--cache-dir` checks on a 74-file / 30k-LoC project from **45.1s → 0.19s** and warm checks from **12.9s → 0.08s**.
+- **JSON Line-Separator Bounds Guard (`packages/check/c-native/json.h`)**:
+  - Guarded `json_is_line_sep_bytes` with `s[1] != '\0'` to prevent a 1-byte over-read on strings ending with a lone `0xE2` byte.
+
 ## [0.10.2] - 2026-12-20
 
 ### Added
