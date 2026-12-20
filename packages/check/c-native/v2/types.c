@@ -291,6 +291,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   /* Preserve the identity of named interfaces without type parameters. */
   if (tp->kind == TYPE_RECORD && tp->literal && !tp->projected_keys && !tp->parameter && !tp->parameter_count)
     return source;
+  /* Preserve the nominal identity of named class constructors. */
+  if (tp->kind == TYPE_CLASS && tp->literal)
+    return source;
   if (tp->incomplete)
     return TYPE_POISON;
   if (tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
@@ -833,7 +836,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     if (t.parameter == TYPE_POISON)
       goto fail;
   }
-  if (t.construct) {
+  if (t.construct && g->types[t.construct].kind != TYPE_CLASS) {
     t.construct = substitute(g, t.construct, mapper, pending, depth + 1);
     if (t.construct == TYPE_POISON)
       goto fail;
@@ -855,6 +858,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     *tail = copy;
     tail = &copy->next;
   }
+  bool class_unchanged = t.kind == TYPE_CLASS && !t.properties && !t.base && !t.construct;
   Signature **link = &t.signature;
   for (Signature *original = t.signature; original; original = original->overload) {
     Signature *sig = NEW(g->arena, Signature);
@@ -869,6 +873,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       sig->constraint = substitute(g, sig->constraint, mapper, pending, depth + 1);
       if (sig->constraint == TYPE_POISON)
         goto fail;
+      if (sig->constraint != original->constraint)
+        class_unchanged = false;
     }
     if (sig->type_count == 2 && sig->type_params && sig->constraint == TYPE_STRING && sig->count == 2 &&
         sig->parameters[1] == sig->type_params[1] && g->types[sig->parameters[0]].kind == TYPE_UNION) {
@@ -876,28 +882,43 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       sig->second_constraint = substitute(g, domain, mapper, pending, depth + 1);
       if (sig->second_constraint == TYPE_POISON)
         goto fail;
+      if (sig->second_constraint != original->second_constraint)
+        class_unchanged = false;
     }
     if (sig->this_type) {
       sig->this_type = substitute(g, sig->this_type, mapper, pending, depth + 1);
       if (sig->this_type == TYPE_POISON)
         goto fail;
+      if (sig->this_type != original->this_type)
+        class_unchanged = false;
     }
     sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
     for (uint32_t i = 0; i < sig->count; i++) {
       sig->parameters[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
       if (sig->parameters[i] == TYPE_POISON)
         goto fail;
+      if (sig->parameters[i] != original->parameters[i])
+        class_unchanged = false;
     }
     if (sig->predicate) {
       sig->predicate = substitute(g, sig->predicate, mapper, pending, depth + 1);
       if (sig->predicate == TYPE_POISON)
         goto fail;
+      if (sig->predicate != original->predicate)
+        class_unchanged = false;
     }
     sig->result = substitute(g, sig->result, mapper, pending, depth + 1);
     if (sig->result == TYPE_POISON)
       goto fail;
+    if (sig->result != original->result)
+      class_unchanged = false;
     *link = sig;
     link = &sig->overload;
+  }
+  if (class_unchanged) {
+    entry->result = source;
+    entry->result_uid = source_uid;
+    return source;
   }
   t.uid = entry->result_uid;
   g->types[entry->result] = t;

@@ -12949,3 +12949,85 @@ test('class static optional property is not assignable to required record proper
   const res = project(t, 'class C { static x?: number; } const r: { x: number } = C;')('check', 2, '--v2', '--json')
   assert.equal(res.stats.Unsupported, 1)
 })
+
+test('deferred local async function without return infers Promise<void>', t => {
+  const src = [
+    'declare function useResource(dispose: () => Promise<void>): number;',
+    'function make() {',
+    '  async function dispose() { await Promise.resolve(); }',
+    '  return useResource(dispose);',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const syncSrc = [
+    'function make() {',
+    '  function dispose() { const x = 1; }',
+    '  const p: Promise<void> = dispose();',
+    '  return p;',
+    '}',
+  ].join('\n')
+  assert.deepEqual(project(t, syncSrc)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('async IIFE in generic PromiseLike constructor inherits awaited contextual type', t => {
+  const src = [
+    'class Box<T> { value: T; constructor(value: T) { this.value = value; } }',
+    'class BoxAsync<T> implements PromiseLike<Box<T>> {',
+    '  private _promise: Promise<Box<T>>;',
+    '  constructor(res: Promise<Box<T>>) { this._promise = res; }',
+    '  then<A, B>(ok?: (res: Box<T>) => A | PromiseLike<A>, bad?: (reason: unknown) => B | PromiseLike<B>): PromiseLike<A | B> {',
+    '    return this._promise.then(ok, bad);',
+    '  }',
+    '  static wrap<R>(fn: () => Promise<R>): () => BoxAsync<R> {',
+    '    return () => new BoxAsync((async () => { return new Box(await fn()); })());',
+    '  }',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('generic class inheritance preserves instanceof narrowing and constructor parameter identity', t => {
+  const src = [
+    'export type BaseAny = Base<any, any>;',
+    'export abstract class Base<A = any, B = any> { readonly _a: A; constructor(a: A) { this._a = a; } }',
+    'export class Sub<S = any> extends Base<S, any> { get shape(): S { return this._a; } }',
+    'function inspect(x: BaseAny): any {',
+    '  if (x instanceof Sub) { return x.shape; }',
+    '  return x;',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+
+  const ctorImpl = [
+    'type ErrCtor = new (msg: string) => Error;',
+    'interface Opts { errCtor?: ErrCtor }',
+    'interface Query<T> { run(opt?: Opts | Opts["errCtor"]): Promise<T>; }',
+    'class QueryImpl<T> implements Query<T> {',
+    '  async run(opt?: Opts | Opts["errCtor"]): Promise<T> { return undefined as any; }',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, ctorImpl)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('mapped types over literal unions preserve open indexed access and optional handler callbacks', t => {
+  const honoPattern = [
+    'type Keys = "json" | "query" | "body";',
+    'type Targets = { [K in Keys]: unknown };',
+    'type Validated<T extends Targets> = { [K in Keys]: [T[K]] extends [never] ? never : K }[Keys];',
+    'type Wrap<X> = { raw: X };',
+    'export type Mapped<T extends Targets> = {',
+    '  [K in Validated<T>]: K extends "json" | "body" ? Wrap<T[K]> : Wrap<T[K]>;',
+    '};',
+  ].join('\n')
+  assert.equal(project(t, honoPattern)('check', 0, '--v2', '--json').stats.Independent, 1)
+
+  const visitPattern = [
+    'interface ObjNode { _def: { type: "object" }; partial(): ObjNode; }',
+    'interface StrNode { _def: { type: "string" }; }',
+    'type AnyNode = ObjNode | StrNode;',
+    'type Kind = "object" | "string";',
+    'type NodeOf<K extends Kind> = [Extract<AnyNode, { _def: { type: K } }>] extends [never] ? AnyNode : Extract<AnyNode, { _def: { type: K } }>;',
+    'export type Handlers = { [K in Kind]?: (node: NodeOf<K>, rewritten: boolean) => AnyNode };',
+  ].join('\n')
+  assert.equal(project(t, visitPattern)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
