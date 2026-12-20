@@ -13873,3 +13873,85 @@ test('wave2 generic method overload bivariance and distinct TYPE_APPLICATION str
   project(t, appSrc)('check', 0)
   project(t, appSrc.replace('asObs(s: Sub<any>): Obs<number>', 'asObs(s: Sub<string>): Obs<number>'))('check', 1)
 })
+
+test('wave2 parameter properties, class ctor new this.ctor, ts-ignore field, and DOM callbacks', t => {
+  const clsSrc = `
+    export class Replay {
+      constructor(private _buf = Infinity, protected _win = 1) {}
+      get size(): number { return this._buf + this._win }
+    }
+    export class Action<T> {
+      constructor(public sched: Sched, public work: (this: Action<T>, s?: T) => void) {}
+    }
+    export class Sched {
+      constructor(private actionCtor: typeof Action) {}
+      run<T>(work: (this: Action<T>, s?: T) => void): Action<T> {
+        return new this.actionCtor<T>(this, work)
+      }
+    }
+    export interface Box { n: number }
+    export class Ignored {
+      // @ts-ignore
+      public slot: Box;
+      constructor() {}
+    }
+  `
+  project(t, clsSrc)('check', 0)
+  project(t, clsSrc.replace('// @ts-ignore\n      public slot: Box;', 'public slot: Box;'))('check', 2)
+  const domSrc = `
+    interface Provider {
+      requestAnimationFrame: typeof requestAnimationFrame;
+      schedule(cb: FrameRequestCallback): number;
+    }
+    export const p: Provider = {
+      requestAnimationFrame(...args) { return (p.requestAnimationFrame || requestAnimationFrame)(...args) },
+      schedule(cb) { return requestAnimationFrame((ts) => { cb(ts) }) },
+    }
+    export function decode(e: MessageEvent): any { return JSON.parse(e.data) }
+    export function encode(v: any): string { return JSON.stringify(v) }
+  `
+  project(t, domSrc, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 0)
+  project(t, domSrc.replace('JSON.parse(e.data)', 'JSON.parse(123)'), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 2)
+})
+
+test('wave2 NewableFunction.call, Function.call structural Operator, and overloaded subscribe object literal', t => {
+  const errSrc = `
+    export interface Err extends Error { status: number }
+    export interface ErrCtor { new (msg: string): Err }
+    declare const Err: ErrCtor
+    export function init(this: any): void { Err.call(this, 'timeout') }
+  `
+  project(t, errSrc, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 0)
+  project(t, errSrc.replace('init(this: any): void', 'init(this: any): number').replace("Err.call(this, 'timeout')", "return Err.call(this, 'timeout')"), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 1)
+  project(t, errSrc.replace("Err.call(this, 'timeout')", "Err.call(this, 123)"), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 1)
+  const opSrc = `
+    export interface Sub<T> { next(v: T): void }
+    export interface Op<T, R> { call(s: Sub<R>, src: any): void }
+    export function accept<T, R>(op: Op<T, R>): void {}
+    export function run<T, R>(): void {
+      accept<T, R>(function (this: Sub<R>, src: any) { void src })
+    }
+  `
+  project(t, opSrc)('check', 0)
+  const subSrc = `
+    interface Observer<T> { next: (value: T) => void; error: (err: any) => void; complete: () => void }
+    class Obs<T> {
+      subscribe(observerOrNext?: Partial<Observer<T>> | ((value: T) => void)): void;
+      subscribe(next?: ((value: T) => void) | null, error?: ((err: any) => void) | null): void;
+      subscribe(a?: any, b?: any): void {}
+    }
+    export function lastVal<T, D>(source: Obs<T>, config?: { defaultValue: D }): Promise<T | D> {
+      return new Promise<T | D>((resolve, reject) => {
+        let has = false
+        let val: T
+        source.subscribe({
+          next: (value) => { val = value; has = true },
+          error: reject,
+          complete: () => { if (has) resolve(val); else reject(new Error('empty')) },
+        })
+      })
+    }
+  `
+  project(t, subSrc)('check', 0)
+  project(t, subSrc.replace('val = value;', 'val = 123;'))('check', 2)
+})

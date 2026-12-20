@@ -353,7 +353,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       g->types[b->signature->parameters[0]].base == TYPE_ANY)
     return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && a->signature == b->signature &&
-      (b->base == from || a->base == to))
+      (b->base == from || a->base == to || a->properties == b->properties))
     return REL_TRUE;
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->literal && b->literal && eq(a->literal, b->literal) &&
       a->signature && b->signature && a->signature->result == b->signature->result)
@@ -361,8 +361,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
       !b->properties && !a->signature->abstract && !a->signature->generic && !b->signature->generic &&
       !a->signature->overload && !b->signature->overload && !a->signature->rest && !b->signature->rest &&
-      a->signature->count == 0 && b->signature->count == 0)
-    return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
+      a->signature->count == b->signature->count && a->signature->required <= b->signature->required) {
+    Relation ok = REL_TRUE;
+    for (uint32_t j = 0; ok == REL_TRUE && j < a->signature->count; j++)
+      ok = relate(g, b->signature->parameters[j], a->signature->parameters[j], &current, depth + 1, unknown);
+    if (ok == REL_TRUE)
+      return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
+  }
   if (a->kind == TYPE_CLASS && b->kind == TYPE_RECORD && !b->incomplete && !b->base &&
       !b->number_index && !b->signature && !b->construct && b->properties) {
     bool ok = true;
@@ -1081,6 +1086,42 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     for (Property *p = b->properties; p; p = p->next)
       if (!p->optional || p->owner)
         return incomplete(unknown);
+  }
+  if (a->kind == TYPE_FUNCTION && a->signature && !a->signature->overload && !a->signature->generic &&
+      !a->signature->rest && depth < 16) {
+    const V2Type *br = b;
+    if (b->kind == TYPE_APPLICATION && g->types[b->base].kind == TYPE_RECORD &&
+        !g->types[b->base].incomplete && b->count > 0 && b->count == g->types[b->base].parameter_count) {
+      V2Type ob = g->types[b->base];
+      TypeMapper *mb = alloc_zero(g->arena, b->count * sizeof *mb);
+      for (uint32_t j = 0; j < b->count; j++)
+        mb[j] = (TypeMapper){ob.parameters[j], b->members[j], j ? mb + j - 1 : NULL};
+      TypeId ib = v2_instantiate(g, b->base, mb[b->count - 1]);
+      a = &g->types[from];
+      b = &g->types[to];
+      if (ib > TYPE_POISON && g->types[ib].kind == TYPE_RECORD)
+        br = &g->types[ib];
+    }
+    if (br->kind == TYPE_RECORD && !br->signature && !br->base && !br->construct &&
+        !br->number_index && !br->incomplete && br->properties && !br->properties->next &&
+        !br->properties->owner && !br->properties->optional && eq(br->properties->name, "call")) {
+      Signature *call_sig = g->types[br->properties->type].signature;
+      Signature *x = a->signature;
+      if (call_sig && !call_sig->overload && !call_sig->generic && !call_sig->rest &&
+          call_sig->count == x->count + 1 && call_sig->required >= x->required + 1 &&
+          x->result && call_sig->result) {
+        Relation ok = REL_TRUE;
+        if (x->this_type)
+          ok = relate(g, call_sig->parameters[0], x->this_type, &current, depth + 1, unknown);
+        for (uint32_t j = 0; ok == REL_TRUE && j < x->count; j++)
+          ok = relate(g, call_sig->parameters[j + 1], x->parameters[j], &current, depth + 1, unknown);
+        if (ok == REL_TRUE) {
+          Relation ret = call_sig->result == TYPE_VOID ? REL_TRUE : relate(g, x->result, call_sig->result, &current, depth + 1, unknown);
+          if (ret == REL_TRUE)
+            return REL_TRUE;
+        }
+      }
+    }
   }
   if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature)) &&
       (b->kind == TYPE_FUNCTION || (b->kind == TYPE_RECORD && b->signature && !b->base && !b->construct && !b->number_index && (!b->properties || a->kind == TYPE_FUNCTION)))) {
