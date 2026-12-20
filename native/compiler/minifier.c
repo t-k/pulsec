@@ -5222,6 +5222,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
               /* Rewrite: keep `return` at `i`, skip `x`, `=`, `;`, old `return`, and `x` */
               toks[i].start = toks[ret_i].start;
               toks[i].len = toks[ret_i].len;
+              toks[i].first_ch = toks[ret_i].first_ch;
               toks[i + 1U].flags |= MTF_SKIP;
               toks[i + 2U].flags |= MTF_SKIP;
               toks[i + 3U].flags &= (uint16_t)~MTF_HAD_NL;

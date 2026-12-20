@@ -1,6 +1,6 @@
 #include "dts.h"
 #include "pal.h"
-#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__)))
+#if !defined(TMT_SCALAR_SCANS) && ((defined(__aarch64__) && defined(__ARM_NEON)) || (defined(__x86_64__) && defined(__SSE2__)))
 #define TMT_DTS_USE_SIMD 1
 #endif
 #include "tmt_simd_scan.h"
@@ -354,7 +354,7 @@ static inline uint8_t dts_prescan_scalar(_array const uint8_t *src, uint32_t siz
 }
 
 #ifdef TMT_DTS_USE_SIMD
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
 /* Exact 18-character structural classifier via NEON vqtbl1q_u8 nibble LUTs:
  * \n \r " ' ( ) , / : ; < = > [ ] ` { }  (zero false positives on ASCII). */
 static const uint8_t dts_struct_hi[16] = {
@@ -1353,7 +1353,7 @@ static int64_t skip_balanced_code(const uint8_t *src, uint32_t size, uint32_t po
   uint32_t depth = 1;
   uint32_t i = pos + 1U;
 #ifdef TMT_DTS_USE_SIMD
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
   const uint8x16_t v_open = vdupq_n_u8(open);
   const uint8x16_t v_close = vdupq_n_u8(close);
   const uint8x16_t v_slash = vdupq_n_u8('/');
@@ -1371,7 +1371,7 @@ static int64_t skip_balanced_code(const uint8_t *src, uint32_t size, uint32_t po
 #endif
   while (i < size) {
 #ifdef TMT_DTS_USE_SIMD
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
     while (size - i >= 16U) {
       const uint8x16_t b = vld1q_u8(src + i);
       const uint8x16_t h1 = vorrq_u8(vceqq_u8(b, v_open), vceqq_u8(b, v_close));
@@ -1587,7 +1587,7 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
   uint32_t depth = 1;
   uint32_t i = pos + 1U;
 #ifdef TMT_DTS_USE_SIMD
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
   const uint8x16_t v_open = vdupq_n_u8(open);
   const uint8x16_t v_close = vdupq_n_u8(close);
   const uint8x16_t v_slash = vdupq_n_u8('/');
@@ -1605,7 +1605,7 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
 #endif
   while (i < size) {
 #ifdef TMT_DTS_USE_SIMD
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
     while (size - i >= 16U) {
       const uint8x16_t b = vld1q_u8(src + i);
       const uint8x16_t h1 = vorrq_u8(vceqq_u8(b, v_open), vceqq_u8(b, v_close));
