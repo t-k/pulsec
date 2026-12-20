@@ -225,13 +225,16 @@ static void graph_invariants(void) {
   /* B succeeds provisionally under A, which subsequently fails on its leaf.
      Testing B through the second alternative must prove A again. */
   for (unsigned k = 0; k < 3; k++) {
+    Arena graph_arena = {0};
+    TypeGraph local;
+    v2_types_init(&local, &graph_arena);
     TypeId left[2], right[2], l[2][2], r[2][2];
     Property loop[2][2];
     for (unsigned i = 0; i < 2; i++) {
-      left[i] = v2_type(&g, (V2Type){.kind = TYPE_UNION, .members = l[i], .display = l[i], .count = 2});
-      right[i] = v2_type(&g, (V2Type){.kind = TYPE_UNION, .members = r[i], .display = r[i], .count = 2});
-      l[i][0] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][0]});
-      r[i][0] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][1]});
+      left[i] = v2_type(&local, (V2Type){.kind = TYPE_UNION, .members = l[i], .display = l[i], .count = 2});
+      right[i] = v2_type(&local, (V2Type){.kind = TYPE_UNION, .members = r[i], .display = r[i], .count = 2});
+      l[i][0] = v2_type(&local, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][0]});
+      r[i][0] = v2_type(&local, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][1]});
       l[i][1] = i ? TYPE_STRING : TYPE_NUMBER;
       r[i][1] = i || k == 0 ? TYPE_STRING : k == 1 ? TYPE_NUMBER : TYPE_POISON;
     }
@@ -241,14 +244,15 @@ static void graph_invariants(void) {
     }
     Property pair[] = {{"a", left[0], pair+1}, {"b", left[1]}};
     Property alternatives[] = {{"a", right[0]}, {"b", right[1]}};
-    TypeId src = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = pair});
+    TypeId src = v2_type(&local, (V2Type){.kind = TYPE_RECORD, .properties = pair});
     TypeId arms[2];
     for (unsigned i = 0; i < 2; i++)
-      arms[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = alternatives+i});
-    TypeId target = v2_union(&g, arms, 2);
+      arms[i] = v2_type(&local, (V2Type){.kind = TYPE_RECORD, .properties = alternatives+i});
+    TypeId target = v2_union(&local, arms, 2);
     Relation want = k == 0 ? REL_FALSE : k == 1 ? REL_TRUE : REL_MAYBE;
-    assert(v2_relate(&g, src, target) == want);
-    assert(v2_relate(&g, left[1], right[1]) == want);
+    assert(v2_relate(&local, src, target) == want);
+    assert(v2_relate(&local, left[1], right[1]) == want);
+    release(&graph_arena);
   }
 
   /* A successful shallow comparison cannot bypass the structural depth guard. */
@@ -266,6 +270,22 @@ static void graph_invariants(void) {
     roots[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = paths[i]});
   }
   assert(v2_relate(&g, roots[0], roots[1]) == REL_MAYBE && g.comparison_overflow);
+  /* Entering the same cycle via Set starts on the record rather than the
+     union. A record back-edge cannot discharge the collection's proof. */
+  TypeId cycle[2];
+  Property bridges[2], visits[2][2];
+  for (unsigned i = 0; i < 2; i++) {
+    TypeId rec = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = bridges+i});
+    TypeId u = v2_union(&g, (TypeId[]){TYPE_NUMBER, rec}, 2);
+    bridges[i] = (Property){"next", u};
+    TypeId *item = NEW(g.arena, TypeId);
+    *item = rec;
+    TypeId set = v2_type(&g, (V2Type){.kind = TYPE_COLLECTION, .literal = "Set", .count = 1, .members = item});
+    visits[i][0] = (Property){"a", u, visits[i]+1};
+    visits[i][1] = (Property){"b", set};
+    cycle[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = visits[i]});
+  }
+  assert(v2_relate(&g, cycle[0], cycle[1]) == REL_MAYBE);
   TypeId fields = v2_type(&g, (V2Type){.kind = TYPE_RECORD});
   TypeId dictionary = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .base = TYPE_ANY});
   TypeId parts[] = {fields, dictionary};

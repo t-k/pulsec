@@ -119,6 +119,7 @@ static bool v2_relate_can_replay(unsigned depth, unsigned height, unsigned ancho
 typedef struct {
   TypeId from, to;
   uint64_t assumptions[2];
+  uint64_t visited[8];
   uint32_t ticket;
   unsigned char anchor, height;
   bool unknown;
@@ -131,6 +132,7 @@ typedef struct {
   UnionScratch *scratch;
   bool used[512];
   uint64_t assumptions[2];
+  uint64_t visited[8];
   uint32_t serial, active[129];
   unsigned peak;
 } UnionProof;
@@ -232,6 +234,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return REL_TRUE;
       return REL_MAYBE;
     }
+  uint32_t key = v2_relate_union_slot(from, to);
+  proof->visited[key / 64] |= v2_relate_assumption_bit(key % 64);
   Pair current = {from, to, stack, depth, proof};
   if (proof->serial != UINT32_MAX)
     proof->serial++;
@@ -650,9 +654,20 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     unsigned index = v2_relate_union_slot(from, to);
     UnionEntry *entry = &proof->scratch->slots[index];
-    if (proof->used[index] && entry->from == from && entry->to == to &&
+    /* A different path may have entered this subtree through a record
+       instead of a union. A record back-edge yields MAYBE. A collision in
+       the visited set only forces recomputation. */
+    bool replay = proof->used[index] && entry->from == from && entry->to == to &&
         v2_relate_can_replay(depth, entry->height, entry->anchor, entry->ticket,
-                             proof->active[entry->anchor], proof->serial)) {
+                             proof->active[entry->anchor], proof->serial);
+    for (const Pair *q = stack; replay && q->previous && q->depth >= entry->anchor; q = q->previous) {
+      uint32_t prior = v2_relate_union_slot(q->from, q->to);
+      if (entry->visited[prior / 64] & v2_relate_assumption_bit(prior % 64))
+        replay = false;
+    }
+    if (replay) {
+      for (unsigned j = 0; j < 8; j++)
+        proof->visited[j] |= entry->visited[j];
       proof->assumptions[0] |= entry->assumptions[0];
       proof->assumptions[1] |= entry->assumptions[1];
       if (proof->peak < depth + entry->height)
@@ -661,6 +676,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return REL_TRUE;
     }
 
+    uint64_t outer[8];
+    memcpy(outer, proof->visited, sizeof outer);
+    memset(proof->visited, 0, sizeof proof->visited);
     uint64_t low = proof->assumptions[0], high = proof->assumptions[1];
     unsigned peak = proof->peak;
     proof->assumptions[0] = proof->assumptions[1] = 0;
@@ -686,10 +704,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       unsigned anchor = depth;
       while (anchor && !(proof->assumptions[(anchor - 1) / 64] & v2_relate_assumption_bit(anchor - 1)))
         anchor--;
-      *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]},
+      *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]}, {0},
                             proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved};
+      memcpy(entry->visited, proof->visited, sizeof entry->visited);
       proof->used[index] = true;
     }
+    for (unsigned j = 0; j < 8; j++)
+      proof->visited[j] |= outer[j];
     proof->assumptions[0] |= low;
     proof->assumptions[1] |= high;
     if (proof->peak < peak)
