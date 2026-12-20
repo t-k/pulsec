@@ -10609,7 +10609,7 @@ test('v2 joins definite object assignments across try and catch', t => {
   assert.deepEqual(run('check', 0, '--v2', '--json').reports, [])
 })
 
-test('v2 declines an object return when only one try path assigns', t => {
+test('v2 diagnoses an undefined object return when only one try path assigns', t => {
   const run = project(t, `
     function read(): { ok: boolean } {
       let result: { ok: boolean } | undefined
@@ -10617,8 +10617,10 @@ test('v2 declines an object return when only one try path assigns', t => {
       return result
     }
   `)
-  const { stats } = run('check', 2, '--v2', '--json')
-  assert.equal(stats.Unsupported, 1)
+  const { stats, reports } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => [r.code, r.line, r.column]), [[2322, 5, 7]])
+  assert.match(reports[0].message, /Type 'undefined' is not assignable/)
 })
 
 test('v2 checks URLSearchParams callbacks and tuple forwarding', t => {

@@ -30347,12 +30347,12 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
     }
     /* Distribute both spreads. The boolean arm contributes no properties. */
     if (a.kind == TYPE_UNION && b.kind == TYPE_UNION && a.count <= 16 && b.count == 2 &&
-        (b.members[0] == TYPE_BOOLEAN || b.members[1] == TYPE_BOOLEAN)) {
+        (widen(c, b.members[0]) == TYPE_BOOLEAN || widen(c, b.members[1]) == TYPE_BOOLEAN)) {
       TypeId result = TYPE_NEVER;
       for (uint32_t x = 0; x < a.count; x++)
         for (uint32_t y = 0; y < b.count; y++) {
           TypeId value = b.members[y];
-          if (value == TYPE_BOOLEAN)
+          if (widen(c, value) == TYPE_BOOLEAN)
             value = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD});
           if (value == TYPE_POISON || c->graph.types[value].kind != TYPE_RECORD)
             return TYPE_POISON;
@@ -45166,13 +45166,10 @@ static bool declarations(Checker *c, bool forward) {
               return decline(c, i, "circular union alias");
         if (resolved.kind == TYPE_LITERAL || resolved.kind == TYPE_TEMPLATE || resolved.kind == TYPE_LIB || resolved.kind == TYPE_ARRAY)
           c->graph.names = NULL;
-        /* Preserve the cycle when a closed union contains an array of itself. */
+        /* A top-level non-generic union cannot capture another declaration's
+           parameters. Keep its identity through recursive applications. */
         if (n.parent == c->ast->root && resolved.kind == TYPE_UNION && node(c, rhs).kind == KUnionType)
-          for (uint32_t k = 0; k < resolved.count; k++) {
-            V2Type arm = c->graph.types[resolved.members[k]];
-            if (arm.kind == TYPE_ARRAY && arm.base == existing->type)
-              resolved.closed_alias = existing->type;
-          }
+          resolved.closed_alias = existing->type;
         if (resolved.kind == TYPE_RECORD && node(c, rhs).kind == KTypeLiteral && n.parent == c->ast->root)
           resolved.closed_alias = existing->type;
         if (j >= 2 && node(c, child(c, i, 0)).kind == KExportKeyword && resolved.kind < TYPE_LITERAL &&
