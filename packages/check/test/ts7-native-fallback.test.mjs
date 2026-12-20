@@ -690,10 +690,13 @@ test('resolveNativeCheckCBin resolves from PULSEC_CHECK_C_BIN, local build, and 
   )
 
   // 2. Local build takes precedence over prebuilt package
+  const expectedVer = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+  ).optionalDependencies['@pulsec/darwin-arm64']
   const mockPkgDir = join(dir, 'node_modules', '@pulsec', 'darwin-arm64')
-  const mockPrebuiltBin = join(mockPkgDir, '0.10.0', 'pulsec-check-c')
-  mkdirSync(join(mockPkgDir, '0.10.0'), { recursive: true })
-  writeFileSync(join(mockPkgDir, 'package.json'), JSON.stringify({ name: '@pulsec/darwin-arm64', version: '0.10.0' }))
+  const mockPrebuiltBin = join(mockPkgDir, expectedVer, 'pulsec-check-c')
+  mkdirSync(join(mockPkgDir, expectedVer), { recursive: true })
+  writeFileSync(join(mockPkgDir, 'package.json'), JSON.stringify({ name: '@pulsec/darwin-arm64', version: expectedVer }))
   writeFileSync(mockPrebuiltBin, '#!/bin/sh\nexit 0\n')
 
   assert.equal(
@@ -743,9 +746,9 @@ test('resolveNativeCheckCBin resolves from PULSEC_CHECK_C_BIN, local build, and 
 
   // Also verify linux musl/gnu target selection
   const muslDir = join(dir, 'node_modules', '@pulsec', 'linux-arm64-musl')
-  const muslBin = join(muslDir, '0.10.0', 'pulsec-check-c')
-  mkdirSync(join(muslDir, '0.10.0'), { recursive: true })
-  writeFileSync(join(muslDir, 'package.json'), JSON.stringify({ name: '@pulsec/linux-arm64-musl', version: '0.10.0' }))
+  const muslBin = join(muslDir, expectedVer, 'pulsec-check-c')
+  mkdirSync(join(muslDir, expectedVer), { recursive: true })
+  writeFileSync(join(muslDir, 'package.json'), JSON.stringify({ name: '@pulsec/linux-arm64-musl', version: expectedVer }))
   writeFileSync(muslBin, '#!/bin/sh\nexit 0\n')
 
   assert.equal(
@@ -966,9 +969,12 @@ test('SEC-3: resolveNativeCheckCBin rejects version traversal, non-semver, versi
   }
 
   // Symlink inside valid matching version directory pointing outside pkgDir is rejected
-  writeFileSync(pkgJsonPath, JSON.stringify({ name: '@pulsec/darwin-arm64', version: '0.10.0' }))
-  mkdirSync(join(pkgDir, '0.10.0'), { recursive: true })
-  symlinkSync(evilBin, join(pkgDir, '0.10.0', 'pulsec-check-c'))
+  const expectedVer = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+  ).optionalDependencies['@pulsec/darwin-arm64']
+  writeFileSync(pkgJsonPath, JSON.stringify({ name: '@pulsec/darwin-arm64', version: expectedVer }))
+  mkdirSync(join(pkgDir, expectedVer), { recursive: true })
+  symlinkSync(evilBin, join(pkgDir, expectedVer, 'pulsec-check-c'))
   assert.equal(
     resolveNativeCheckCBin({
       cwd: dir,
