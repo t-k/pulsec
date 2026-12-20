@@ -36037,6 +36037,38 @@ static TypeId synth(Checker *c, uint32_t i) {
           for (Signature *over = csig; over; over = over->overload) {
             if (argc < over->required || (!over->rest && argc > over->count))
               continue;
+            if (over->type_count && over->type_params) {
+              TypeMapper *map = alloc_zero(c->graph.arena, over->type_count * sizeof *map);
+              for (uint32_t k = 0; k < over->type_count; k++)
+                map[k] = (TypeMapper){over->type_params[k], 0, k + 1 < over->type_count ? &map[k + 1] : NULL};
+              bool ok = true;
+              for (uint32_t k = 0; ok && k < argc; k++) {
+                TypeId want_arg = k < over->count ? over->parameters[k] : TYPE_ANY;
+                TypeId got_arg = synth_expr(c, child(c, i, k + 1));
+                if (got_arg == TYPE_POISON)
+                  ok = false;
+                else if (got_arg != TYPE_ANY && want_arg != TYPE_ANY && !infer_argument(c, map, want_arg, got_arg, 0) &&
+                         !accepts_argument(c, got_arg, want_arg, 0))
+                  ok = false;
+              }
+              for (uint32_t k = 0; ok && k < over->type_count; k++) {
+                if (!map[k].argument) {
+                  TypeId def_t = c->graph.types[map[k].parameter].default_type;
+                  map[k].argument = def_t ? def_t : (bound(c, map[k].parameter) ? bound(c, map[k].parameter) : TYPE_UNKNOWN);
+                }
+                if (!satisfies_constraint(c, map[k].argument, bound(c, map[k].parameter), 0))
+                  ok = false;
+              }
+              for (uint32_t k = 0; ok && k < argc; k++) {
+                TypeId want_arg = k < over->count ? v2_instantiate(&c->graph, over->parameters[k], map[0]) : TYPE_ANY;
+                TypeId got_arg = synth_expr(c, child(c, i, k + 1));
+                if (want_arg == TYPE_POISON || got_arg == TYPE_POISON || !accepts_argument(c, got_arg, want_arg, 0))
+                  ok = false;
+              }
+              if (ok)
+                return v2_instantiate(&c->graph, over->result, map[0]);
+              continue;
+            }
             bool ok = true;
             for (uint32_t k = 0; ok && k < argc; k++) {
               TypeId want_arg = k < over->count ? over->parameters[k] : TYPE_ANY;
@@ -42923,7 +42955,13 @@ static bool destructure(Checker *c, uint32_t pattern, uint32_t init) {
         return false;
       name = text(c, target_id);
       value = without(c, value, TYPE_UNDEFINED);
-      if (check_expr(c, def, value, def) == TYPE_POISON)
+      if (node(c, def).kind == KIdentifier) {
+        TypeId def_type = synth_expr(c, def);
+        if (def_type == TYPE_POISON)
+          return false;
+        if (value != TYPE_ANY && !accepts_argument(c, value, def_type, 0))
+          value = pair(c, value, def_type);
+      } else if (check_expr(c, def, value, def) == TYPE_POISON)
         return false;
     } else if (n.child_count == 2) {
       uint32_t def = child(c, part, 1);

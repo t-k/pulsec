@@ -14878,6 +14878,30 @@ test('wave2 any[] spread into rest tuple and name-matched subtype-bound overload
   project(t, ovSrc.replace('O2 extends In<unknown> = O<T>', 'O2 extends string = string'), {}, cfg)('check', 2)
 })
 
+test('wave2 aliased destructuring identifier default and generic construct signature', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> { value!: T; }
+    interface Info<T, M = any> { meta: M; lastValue: T | null; }
+    interface Cfg<T, O2 extends O<any>, M> { with?: (info: Info<T, M>) => O2; }
+    interface Err<T = unknown, M = unknown> extends Error { info: Info<T, M> | null; }
+    interface ErrCtor { new <T = unknown, M = unknown>(info?: Info<T, M>): Err<T, M>; }
+    declare const TimeoutError: ErrCtor;
+    function ef(info: Info<any>): O<never> { throw new TimeoutError(info); }
+    export function f<T, O2 extends O<any>, M>(cfg: Cfg<T, O2, M>) {
+      const { with: _w = ef } = cfg;
+      return _w;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: unioned default identifier type prevents assigning _w to narrower incompatible type
+  project(t, src.replace('return _w;', 'const bad: number = _w; return bad;'), {}, cfg)('check', 2)
+  // Negative: unioned default identifier type prevents treating _w solely as cfg.with
+  project(t, src.replace('return _w;', 'const bad: (info: Info<T, M>) => O2 = _w; return bad;'), {}, cfg)('check', 2)
+  // Negative: wrong argument type passed to generic construct signature must fail
+  project(t, src.replace('throw new TimeoutError(info);', 'throw new TimeoutError(123);'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
