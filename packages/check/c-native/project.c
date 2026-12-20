@@ -1310,6 +1310,8 @@ typedef struct {
 static void *worker(void *data) {
   Pool *pool = data;
   Project *p = pool->project;
+  Arena arena = {0};
+  struct LegacyIR *workspace = NULL;
   for (;;) {
     size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
     if (i >= p->count)
@@ -1320,8 +1322,9 @@ static void *worker(void *data) {
     else if (pool->phase == PARSE)
       parse(m, p->lint);
     else if (!p->lint || m->root)
-      legacy_check_module(p, m);
+      legacy_check_module(p, m, &arena, &workspace);
   }
+  release(&arena);
   return NULL;
 }
 static size_t worker_thread_count(size_t file_count, int64_t cpus)

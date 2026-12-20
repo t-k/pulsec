@@ -40,7 +40,7 @@ enum { LIMIT = 32768, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PRO
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
        GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, WEAK_KEY, GLOBAL_OBJECT, DOM_EXCEPTION_CTOR, ERROR_CTOR, INTL_LOCALE, INTL_SEGMENTER, INTL_SEGMENTS, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
        DOM_EVENT_TYPE, DOM_EVENT_REST = DOM_EVENT_TYPE + 32, TYPED_ARRAY_BASE = DOM_EVENT_REST + 32 };
-typedef struct {
+typedef struct LegacyIR {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
   uint64_t masks[LIMIT];
   uint32_t a[LIMIT], b[LIMIT], elements[LIMIT], keys[LIMIT], props[LIMIT];
@@ -9222,7 +9222,7 @@ static bool unsupported_reference(const Project *p, Module *m) {
          strstr(ref + sizeof(dom) - 1, "<reference ");
 }
 
-static void check_module(const Project *p, Module *m, Arena *scratch) {
+static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
   if (m->syntax_error)
     return;
   if (!p->lint && (m->unresolved ||
@@ -9238,7 +9238,7 @@ static void check_module(const Project *p, Module *m, Arena *scratch) {
   }
   if (p->lint && !p->floating && !strstr(m->source, "debugger"))
     return;
-  Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = NEW(scratch, IR)};
+  Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = ir};
   /* Only the builtin prefix is live. Local entries start zeroed in scratch. */
   c.ir->count = FIRST_LOCAL;
   c.ir->visit_limit = 4 * LIMIT;
@@ -9320,8 +9320,45 @@ static void check_module(const Project *p, Module *m, Arena *scratch) {
   }
 }
 
-void legacy_check_module(Project *p, Module *m) {
+void legacy_check_module(Project *p, Module *m, Arena *arena, struct LegacyIR **workspace) {
   Arena scratch = {0};
-  check_module(p, m, &scratch);
+  if (!*workspace)
+    *workspace = NEW(arena, IR);
+  IR *ir = *workspace;
+  check_module(p, m, &scratch, ir);
+  /* ワーカー内で領域を再利用する。型・要素・プロパティの添字は単調に増える。 */
+  uint32_t used = ir->count;
+  if (used < ir->ne)
+    used = ir->ne;
+  if (used < ir->np)
+    used = ir->np;
+#define CLEAR(field) memset(ir->field, 0, used * sizeof(ir->field[0]))
+  CLEAR(kinds); CLEAR(flags); CLEAR(prop_flags); CLEAR(masks);
+  CLEAR(a); CLEAR(b); CLEAR(elements); CLEAR(keys);
+  CLEAR(props); CLEAR(names); CLEAR(key_names); CLEAR(protocol);
+  CLEAR(constructor_signature); CLEAR(weak_key); CLEAR(weak_value); CLEAR(css_mapping);
+  CLEAR(indexed_fields); CLEAR(constructor_arg); CLEAR(array_input); CLEAR(mapped_from);
+  CLEAR(constraint); CLEAR(prefix); CLEAR(suffix); CLEAR(overload);
+  CLEAR(narrowed); CLEAR(assertion); CLEAR(const_object); CLEAR(deferred);
+  CLEAR(indexed_slot); CLEAR(generic); CLEAR(receiver_target); CLEAR(owner);
+  CLEAR(slots); CLEAR(strings); CLEAR(literals); CLEAR(array_guard);
+  CLEAR(space); CLEAR(constructor); CLEAR(prototype); CLEAR(rest);
+  CLEAR(classes); CLEAR(projections); CLEAR(aliases); CLEAR(omissions);
+  CLEAR(modifier); CLEAR(optional); CLEAR(promise_flags); CLEAR(interfaces);
+  CLEAR(pending); CLEAR(polymorphic); CLEAR(parameter_tuple); CLEAR(private_fields);
+  CLEAR(open_records); CLEAR(conditional_arms); CLEAR(mapped_array); CLEAR(projected_bound);
+  CLEAR(variadic_items); CLEAR(incomplete); CLEAR(enum_object); CLEAR(enum_decl);
+  CLEAR(enum_value); CLEAR(promise_contract); CLEAR(enum_base); CLEAR(enum_owner);
+  CLEAR(static_fields); CLEAR(base_record); CLEAR(event_fields); CLEAR(omitted_event);
+#undef CLEAR
+  ir->count = ir->ne = ir->np = ir->visits = ir->visit_limit = 0;
+  ir->error_options = ir->template_strings = 0;
+  ir->namespaces = NULL;
+  ir->bounds = NULL;
+  ir->factory_bounds = NULL;
+#define CLEAR_TABLE(field) memset(ir->field, 0, sizeof(ir->field))
+  CLEAR_TABLE(instances); CLEAR_TABLE(indices); CLEAR_TABLE(flat_arrays);
+  CLEAR_TABLE(mappings); CLEAR_TABLE(sources); CLEAR_TABLE(values); CLEAR_TABLE(forwards);
+#undef CLEAR_TABLE
   release(&scratch);
 }

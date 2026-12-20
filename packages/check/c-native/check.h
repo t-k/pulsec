@@ -133,7 +133,8 @@ void parse(Module *, bool lint);
 #ifndef PULSEC_LINT_ONLY
 void scan_directives(Module *);
 #endif
-void legacy_check_module(Project *p, Module *m);
+struct LegacyIR;
+void legacy_check_module(Project *p, Module *m, Arena *arena, struct LegacyIR **workspace);
 typedef enum { DISCOVER, PARSE, CHECK } Phase;
 void run_phase(Project *, Phase);
 void run(Project *);

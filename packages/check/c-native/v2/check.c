@@ -339,7 +339,16 @@ typedef struct NamespaceScope {
   bool exported;
   struct NamespaceScope *next;
 } NamespaceScope;
+typedef struct {
+  TypeId formal, actual, arguments[8];
+  unsigned depth;
+  uint32_t formal_uid, actual_uid;
+  struct RelationEntry *epoch;
+} FailedInference;
+
 typedef struct Checker {
+  FailedInference *failed_inference;
+  TypeMapper *inference_map;
   NamespaceScope *scopes;
   uint32_t mapped_literal;
   PendingConstraint *return_queries, *alias_bases, *return_aliases, *inferred_bounds, *constraints, *instantiations, *projections, *input_checks, *predicate_checks;
@@ -3753,6 +3762,12 @@ static bool implemented_application(Checker *c, TypeId source, TypeId target) {
 typedef struct ConstraintFrame {
   TypeId argument, constraint;
   struct ConstraintFrame *parent;
+  struct {
+    TypeId arg, constraint;
+    unsigned depth, count;
+    struct RelationEntry *epoch;
+    bool result;
+  } children[8];
 } ConstraintFrame;
 
 static bool check_constraint(Checker *, TypeId, TypeId, unsigned);
@@ -3930,10 +3945,25 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   for (ConstraintFrame *f = c->active_constraints; f; f = f->parent)
     if (f->argument == arg && f->constraint == constraint)
       return false;
-  ConstraintFrame frame = {arg, constraint, c->active_constraints};
+  /* 同じ親の直下でのみ再利用し、循環判定の前提と残り深さを保つ。 */
+  ConstraintFrame *parent = c->active_constraints;
+  unsigned slot = (arg * 31u + constraint) % 8;
+  if (parent && parent->children[slot].epoch && parent->children[slot].epoch == c->graph.relations &&
+      parent->children[slot].count == c->graph.count && parent->children[slot].depth == depth &&
+      parent->children[slot].arg == arg && parent->children[slot].constraint == constraint)
+    return parent->children[slot].result;
+  ConstraintFrame frame = {arg, constraint, parent};
   c->active_constraints = &frame;
   bool result = check_constraint(c, arg, constraint, depth);
   c->active_constraints = frame.parent;
+  if (parent) {
+    parent->children[slot].arg = arg;
+    parent->children[slot].constraint = constraint;
+    parent->children[slot].count = c->graph.count;
+    parent->children[slot].depth = depth;
+    parent->children[slot].epoch = c->graph.relations;
+    parent->children[slot].result = result;
+  }
   return result;
 }
 
@@ -19805,6 +19835,13 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   }
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD && x.properties && !x.signature && !x.base &&
       v2_relate(&c->graph, actual, formal) != REL_TRUE) {
+    /* 同じ推論の内部で、型引数が変化しなかった失敗だけを再利用する。 */
+    bool outer = !c->failed_inference && map;
+    if (outer) {
+      c->failed_inference = alloc_zero(c->graph.arena, 256 * sizeof(FailedInference));
+      c->inference_map = map;
+    }
+    bool fits = true;
     for (Property *p = x.properties; p; p = p->next) {
       Property *q = member(y, p->name);
       if (q && p->optional) {
@@ -19823,6 +19860,22 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
             a.aliasCount == 1 && b.aliasCount == 1 && same_tuple(c, a.aliasTypeArguments[0], b.aliasTypeArguments[0]))
           continue;
       }
+      unsigned n = 0;
+      TypeId args[8];
+      TypeMapper *m = map;
+      while (m && n < 8) {
+        args[n++] = m->argument;
+        m = m->next ? m + 1 : NULL;
+      }
+      FailedInference *entry = q && map && map == c->inference_map && !m ?
+          &c->failed_inference[(p->type * 31u + q->type + depth) % 256] : NULL;
+      if (entry && entry->epoch && entry->epoch == c->graph.relations &&
+          entry->formal == p->type && entry->actual == q->type && entry->depth == depth &&
+          entry->formal_uid == c->graph.types[p->type].uid && entry->actual_uid == c->graph.types[q->type].uid &&
+          !memcmp(args, entry->arguments, n * sizeof(TypeId))) {
+        fits = false;
+        break;
+      }
       bool prop_ok = !q ? p->optional : infer_argument(c, map, p->type, q->type, depth + 1);
       if (!prop_ok && q && map) {
         TypeId inst_pt = v2_instantiate(&c->graph, p->type, *map);
@@ -19832,10 +19885,28 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
                     infer_argument(c, map, inst_pt, q->type, depth + 1);
         }
       }
-      if (!prop_ok)
-        return false;
+      if (!prop_ok) {
+        bool same = entry != NULL;
+        for (unsigned j = 0; same && j < n; j++)
+          same = args[j] == map[j].argument;
+        if (same) {
+          entry->formal_uid = c->graph.types[p->type].uid;
+          entry->actual_uid = c->graph.types[q->type].uid;
+          entry->formal = p->type;
+          entry->actual = q->type;
+          entry->depth = depth;
+          entry->epoch = c->graph.relations;
+          memcpy(entry->arguments, args, n * sizeof(TypeId));
+        }
+        fits = false;
+        break;
+      }
     }
-    return true;
+    if (outer) {
+      c->failed_inference = NULL;
+      c->inference_map = NULL;
+    }
+    return fits;
   }
   if ((x.kind == TYPE_FUNCTION || x.kind == TYPE_APPLICATION) && y.kind == TYPE_FUNCTION &&
       y.signature && !y.signature->overload && !y.signature->rest && !y.signature->predicate &&
@@ -20922,6 +20993,8 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   V2Type ax = x.application ? c->graph.types[x.application] : x;
   V2Type ay = y.application ? c->graph.types[y.application] : y;
+  struct RelationEntry *variance_epoch = NULL;
+  uint32_t variance_count = 0;
   if (ax.kind == TYPE_APPLICATION && ay.kind == TYPE_APPLICATION && ax.base == ay.base && ax.count == ay.count) {
     V2Type owner = c->graph.types[ax.base];
     bool ok = true;
@@ -20934,6 +21007,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     }
     if (ok)
       return true;
+    if (!x.application && !y.application) {
+      variance_epoch = c->graph.relations;
+      variance_count = c->graph.count;
+    }
   }
   if ((x.kind == TYPE_FUNCTION || (x.kind == TYPE_RECORD && x.signature && !x.properties && !x.base && !x.construct && !x.number_index)) &&
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && y.signature && !y.properties && !y.base && !y.construct && !y.number_index)) &&
@@ -21080,13 +21157,20 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     if (shape != TYPE_POISON && shape != source && c->graph.types[shape].kind == TYPE_RECORD)
       return accepts_argument(c, shape, target, depth + 1);
   }
+  struct RelationEntry *record_epoch = NULL;
+  uint32_t record_count = 0;
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD && !x.incomplete && !y.incomplete &&
       !y.signature && !y.construct && !y.base && !y.number_index && y.properties) {
+    bool record_failed = true;
     ConstraintFrame frame = {source, target, c->active_records};
     c->active_records = &frame;
     bool all_ok = true;
     for (Property *p = y.properties; all_ok && p; p = p->next) {
-      if (p->owner) { all_ok = false; break; }
+      if (p->owner) {
+        record_failed = false;
+        all_ok = false;
+        break;
+      }
       Property *q = member(x, p->name);
       if (!q)
         all_ok = p->optional;
@@ -21098,6 +21182,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     c->active_records = frame.parent;
     if (all_ok)
       return true;
+    if (record_failed) {
+      record_epoch = c->graph.relations;
+      record_count = c->graph.count;
+    }
   }
   if (x.kind == TYPE_DEFERRED &&
       (x.conditional || (x.parameter && c->graph.types[c->graph.types[x.parameter].base].conditional)) &&
@@ -21222,9 +21310,9 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if (x.kind == TYPE_DEFERRED && x.parameter && x.parameter == y.parameter && y.kind == TYPE_DEFERRED &&
       x.aliasCount == y.aliasCount && x.aliasCount) {
     bool same = true;
-    for (uint32_t k = 0; k < x.aliasCount; k++) {
+    for (uint32_t k = 0; same && k < x.aliasCount; k++) {
       TypeId a = x.aliasTypeArguments[k], b = y.aliasTypeArguments[k];
-      same &= a == b || (v2_relate(&c->graph, a, b) == REL_TRUE && v2_relate(&c->graph, b, a) == REL_TRUE);
+      same = a == b || (v2_relate(&c->graph, a, b) == REL_TRUE && v2_relate(&c->graph, b, a) == REL_TRUE);
     }
     if (same)
       return true;
@@ -21287,7 +21375,9 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base == y.base && x.count == y.count) {
     V2Type owner = c->graph.types[x.base];
-    bool ok = owner.parameter_count == x.count;
+    /* 後段は既定の分散で逆方向も要求するため、先の失敗を覆せない。 */
+    bool ok = owner.parameter_count == x.count &&
+              (!variance_epoch || variance_epoch != c->graph.relations || variance_count != c->graph.count);
     for (uint32_t j = 0; ok && j < x.count; j++) {
       unsigned variance = c->graph.types[owner.parameters[j]].variance;
       ok = (variance == VAR_IN || accepts_argument(c, x.members[j], y.members[j], depth + 1)) &&
@@ -21500,6 +21590,9 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   if ((x.kind == TYPE_APPLICATION || x.kind == TYPE_RECORD) && y.kind == TYPE_RECORD &&
       (!y.base || (x.fresh && y.base == TYPE_UNKNOWN && !y.construct && !y.number_index)) && !y.signature && y.properties) {
+    /* 通常のレコードではinstance_memberもmemberを呼ぶ。所有者付きは再照合する。 */
+    if (record_epoch && record_epoch == c->graph.relations && record_count == c->graph.count)
+      return false;
     ConstraintFrame frame = {source, target, c->active_records};
     c->active_records = &frame;
     bool fits = true;
@@ -47071,10 +47164,14 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       c->graph.types[c->graph.types[x.parameter].base].conditional &&
       satisfies_constraint(c, a, b, depth + 1))
     return true;
+  struct RelationEntry *union_epoch = NULL;
+  uint32_t union_count = 0;
   if (y.kind == TYPE_UNION && depth < 12) {
     for (uint32_t m = 0; m < y.count; m++)
       if (overload_related(c, a, y.members[m], depth + 1))
         return true;
+    union_epoch = c->graph.relations;
+    union_count = c->graph.count;
   }
   if (x.kind == TYPE_APPLICATION && x.base == b && y.parameter_count == x.count) {
     bool all_default = y.parameter_count > 0;
@@ -47522,6 +47619,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     return true;
   }
   if (y.kind == TYPE_UNION) {
+    if (union_epoch && union_epoch == c->graph.relations && union_count == c->graph.count)
+      return false;
     for (uint32_t k = 0; k < y.count; k++)
       if (overload_related(c, a, y.members[k], depth + 1))
         return true;
