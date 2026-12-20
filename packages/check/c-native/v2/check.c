@@ -26299,6 +26299,10 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if (base == TYPE_REGEXP && !argc && eq(name, "toString"))
     return TYPE_STRING;
   if (base == TYPE_DATE && !argc) {
+    if (eq(name, "getFullYear") || eq(name, "getMonth") || eq(name, "getDate") || eq(name, "getDay") ||
+        eq(name, "getHours") || eq(name, "getMinutes") || eq(name, "getSeconds") ||
+        eq(name, "getMilliseconds") || eq(name, "getTimezoneOffset"))
+      return lib_member(c, "Date", name) ? TYPE_NUMBER : TYPE_POISON;
     if (eq(name, "valueOf") || eq(name, "getTime") || eq(name, "getUTCFullYear") ||
         eq(name, "getUTCMonth") || eq(name, "getUTCDate") || eq(name, "getUTCDay") ||
         eq(name, "getUTCHours") || eq(name, "getUTCMinutes") || eq(name, "getUTCSeconds") ||
@@ -29143,7 +29147,7 @@ static TypeId element(Checker *c, uint32_t i) {
   }
   if (obj.kind == TYPE_PARAMETER && c->graph.types[obj.base].kind == TYPE_ARRAY && widen(c, key) == TYPE_NUMBER)
     return c->graph.types[obj.base].base;
-  if (obj.kind == TYPE_RECORD && obj.number_index && widen(c, key) == TYPE_NUMBER)
+  if (obj.kind == TYPE_RECORD && obj.number_index && (widen(c, key) == TYPE_NUMBER || key == TYPE_ANY))
     return obj.number_index;
   if (obj.kind == TYPE_RECORD && obj.base && obj.parameter && !obj.properties)
     return key == obj.parameter ? obj.base : TYPE_POISON;
@@ -29370,7 +29374,7 @@ static TypeId element(Checker *c, uint32_t i) {
   }
   if (c->graph.types[key].kind == TYPE_UNIQUE)
     return project_property(c, base, format(c->graph.arena, "[%u]", key), 0);
-  if ((base == TYPE_STRINGS || base == TYPE_MATCH || widen(c, base) == TYPE_STRING) && key == TYPE_NUMBER)
+  if ((base == TYPE_STRINGS || base == TYPE_MATCH || widen(c, base) == TYPE_STRING) && (key == TYPE_NUMBER || key == TYPE_ANY))
     return TYPE_STRING;
   V2Type t = c->graph.types[base];
   if (base == TYPE_ANY && key != TYPE_POISON)
@@ -32340,6 +32344,16 @@ static TypeId synth(Checker *c, uint32_t i) {
     }
     if (n.child_count == 1 && synth_expr(c, child(c, i, 0)) == TYPE_CONSTRUCTOR)
       return TYPE_ANY;
+    if (n.child_count >= 3 && n.child_count <= 8 && builtin(c, child(c, i, 0), "Date")) {
+      const TypeId optional = pair(c, TYPE_NUMBER, TYPE_UNDEFINED);
+      for (uint32_t k = 1; k < n.child_count; k++) {
+        const uint32_t item = child(c, i, k);
+        const TypeId value = synth_expr(c, item);
+        if (value == TYPE_POISON || check_type(c, item, value, k <= 2 ? TYPE_NUMBER : optional, true) == TYPE_POISON)
+          return TYPE_POISON;
+      }
+      return TYPE_DATE;
+    }
     if (n.child_count == 2 && builtin(c, child(c, i, 0), "Date")) {
       TypeId arg = widen(c, synth_expr(c, child(c, i, 1)));
       if (arg == TYPE_UNKNOWN && suppressed_line(c, i)) {

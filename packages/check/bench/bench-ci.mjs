@@ -6,6 +6,7 @@
  *   - `oxlint --type-aware` (`oxlint-tsgolint`, `no-debugger` + `typescript/no-floating-promises`)
  *   - `eslint` + `typescript-eslint` (`no-debugger` + `@typescript-eslint/no-floating-promises`)
  *
+ * Pass --wave1 to run only the six shared Wave 1 fixtures.
  * Usage:
  *   node packages/check/bench/bench-ci.mjs \
  *     --competitors-dir /tmp/bench \
@@ -694,7 +695,8 @@ const results = {
 };
 
 try {
-  for (const spec of FIXTURES) {
+  for (const spec of process.argv.includes('--wave1') ? wave1 : FIXTURES) {
+    const lintTargets = Array.isArray(spec.lintTarget) ? spec.lintTarget : [spec.lintTarget];
     const dir = ensureFixture(spec);
     const tsconfigPath = path.join(dir, spec.tsconfig);
     const lintTsconfigPath = path.join(dir, spec.lintTsconfig ?? spec.tsconfig);
@@ -734,10 +736,10 @@ try {
       return res.ms;
     }
     if (biomeBin) {
-      checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir }));
+      checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, ...lintTargets], { cwd: dir }));
     }
     if (oxlintBin) {
-      checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir }));
+      checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, ...lintTargets], { cwd: dir }));
     }
 
     const lintPulsec = [];
@@ -746,10 +748,10 @@ try {
     for (let i = 0; i < rounds; i++) {
       lintPulsec.push(lint());
       if (biomeBin) {
-        lintBiome.push(checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, spec.lintTarget], { cwd: dir })));
+        lintBiome.push(checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, ...lintTargets], { cwd: dir })));
       }
       if (oxlintBin) {
-        lintOxlint.push(checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, spec.lintTarget], { cwd: dir })));
+        lintOxlint.push(checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, ...lintTargets], { cwd: dir })));
       }
     }
 
@@ -757,10 +759,10 @@ try {
     let eslintMs = null;
     if (eslintBin && spec.eslint) {
       const eslintEnv = { ...process.env, PULSEC_ESLINT_TSCONFIG: './' + spec.tsconfig };
-      checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv }));
+      checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', ...lintTargets], { cwd: dir, env: eslintEnv }));
       const esTimes = [];
       for (let i = 0; i < eslintRounds; i++) {
-        esTimes.push(checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', spec.lintTarget], { cwd: dir, env: eslintEnv })));
+        esTimes.push(checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', ...lintTargets], { cwd: dir, env: eslintEnv })));
       }
       eslintMs = median(esTimes);
     }

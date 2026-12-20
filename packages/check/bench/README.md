@@ -29,3 +29,23 @@ The native TypeScript CLIs led cold checks. Pulsec led unchanged restarts on the
 ### Comparing native test runs
 
 For the plain and adapter test binaries built from the same revision, run both in parallel with `GOMAXPROCS=4` per process. Keep the working directory at `packages/check/native` so the tests can read the PICT fixtures. Compare the sorted test names and outcomes after removing elapsed times. In one Linux arm64 VM comparison on an 18-core host, the pair took 72.98 s with a four-CPU limit and 61.03 s with an eight-CPU limit. All 2,125 test and subtest outcomes matched. The VM runs overlapped, so the timings include host contention. Run the cold CLI benchmark separately with its original CPU limit.
+
+## Wave 1 native checker coverage
+
+Run the six pinned fixtures with the workspace TypeScript CLI as the reference. Use a fresh fixture directory when switching revisions.
+
+```sh
+node packages/check/c-native/build.mjs
+node packages/check/bench/bench-ci.mjs --wave1 --fixtures-dir build/wave1 --rounds 5
+```
+
+The shared definitions in `wave1.mjs` also feed the corpus smoke gate. Both checkers start from the same root files and resolve their dependencies. The measurements apply only to these inputs.
+
+| Project | Root selection |
+| --- | --- |
+| p-queue | TypeScript under `source/` |
+| ky | TypeScript under `source/` |
+| Solid | Reactive scheduler |
+| yaml | Line counting and flow-line folding |
+| date-fns | Date predicates and 21 time-unit conversions |
+| RxJS | 12 internal utilities including iterable, promise and array-like checks |

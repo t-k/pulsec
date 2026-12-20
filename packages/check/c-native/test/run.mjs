@@ -12876,3 +12876,37 @@ test('lint checks EventTarget subclasses, Set<() => void> iteration, Date.UTC/se
   assert.equal(floating.stats.Unsupported, 0)
   assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
 })
+
+test('Date construction checks both required and all optional components', t => {
+  for (let count = 2; count <= 7; count++) {
+    for (let index = 0; index < count; index++) {
+      for (const arg of ['1', 'undefined', '"bad"']) {
+        const args = Array(count).fill('1').with(index, arg)
+        const ok = arg === '1' || (index >= 2 && arg === 'undefined')
+        const source = `const d: Date = new Date(${args.join(',')});`
+        const { reports } = project(t, source)('check', ok ? 0 : 1, '--v2', '--json')
+        assert.deepEqual(reports.map(r => r.code), ok ? [] : [2345], source)
+      }
+    }
+  }
+  project(t, 'new Date("2026-12-20")')('check', 0, '--v2')
+  project(t, 'new Date(1,2,3,4,5,6,7,8)')('check', 2, '--v2')
+})
+
+test('Date local getters return numbers', t => {
+  for (const part of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds', 'TimezoneOffset']) {
+    const src = `const n: number = new Date().get${part}();`
+    project(t, src)('check', 0, '--v2')
+    const { reports } = project(t, src.replace('number', 'string'))('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+})
+
+test('any index preserves numeric record and string element types', t => {
+  for (const [type, element] of [['Record<number, boolean>', 'boolean'], ['string', 'string']]) {
+    const src = `function f(data: ${type}, k: any) { const value: ${element} = data[k]; }`
+    project(t, src)('check', 0, '--v2')
+    const { reports } = project(t, src.replace('value: ' + element, 'value: number'))('check', 1, '--v2', '--json')
+    assert.deepEqual(reports.map(r => r.code), [2322])
+  }
+})

@@ -357,8 +357,8 @@ test('check-diff-coverage.mjs CLI runs end-to-end with --lcov on a temp git repo
 // 3. corpus-smoke.mjs
 // ---------------------------------------------------------------------------
 
-test('corpus-smoke.mjs pins all 22 projects and selects subsets cleanly', () => {
-  assert.equal(PROJECTS.length, 22);
+test('corpus-smoke.mjs pins all 25 projects and selects subsets cleanly', () => {
+  assert.equal(PROJECTS.length, 25);
   for (const p of PROJECTS) {
     assert.match(p.sha, /^[0-9a-f]{40}$/, `invalid sha for ${p.name}`);
     assert.match(p.repo, /^https:\/\/github\.com\/.+\.git$/);
@@ -369,7 +369,7 @@ test('corpus-smoke.mjs pins all 22 projects and selects subsets cleanly', () => 
   assert.equal(def.length, DEFAULT_PROJECT_NAMES.length);
 
   const all = selectProjects({ all: true });
-  assert.equal(all.length, 22);
+  assert.equal(all.length, 25);
 
   const custom = selectProjects({ projects: ['mitt', 'superjson'] });
   assert.deepEqual(
@@ -378,4 +378,14 @@ test('corpus-smoke.mjs pins all 22 projects and selects subsets cleanly', () => 
   );
 
   assert.throws(() => selectProjects({ projects: ['does-not-exist'] }), /Unknown project/);
+});
+
+test('Wave 1 scoped check and lint inputs agree', () => {
+  const projects = selectProjects({ projects: ['yaml', 'date-fns', 'rxjs'] });
+  for (const [i, spec] of projects.entries()) {
+    const { files } = JSON.parse(spec.extraFiles[spec.tsconfig]);
+    assert.equal(files.length, [2, 23, 12][i]);
+    assert.deepEqual(files, spec.lintTarget);
+    assert.equal(new Set(files).size, files.length);
+  }
 });
