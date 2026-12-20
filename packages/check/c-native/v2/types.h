@@ -84,6 +84,7 @@ typedef struct {
   struct NameIndex *names;
   struct LibraryLines *library_lines;
   struct RelationEntry *relations;
+  struct UnionScratch *union_scratch;
   Property *symbol_members;
   uint32_t *next_uid;
   bool comparison_overflow;

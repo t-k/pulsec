@@ -92,8 +92,55 @@ typedef struct RelationEntry {
   TypeId from, to;
   Relation result;
 } RelationEntry;
+static uint32_t v2_relate_union_slot(TypeId from, TypeId to)
+  _ensures(return < 512u && return == ((from * 31u + to) % 512u))
+{
+  return (from * 31u + to) % 512u;
+}
+
+static uint64_t v2_relate_assumption_bit(unsigned depth)
+  _requires(depth < 128u)
+  _ensures(return == ((uint64_t)1u << (depth % 64u)))
+{
+  return UINT64_C(1) << (depth % 64u);
+}
+
+static bool v2_relate_can_replay(unsigned depth, unsigned height, unsigned anchor,
+                                  uint32_t saved, uint32_t active, uint32_t serial)
+  _requires(depth < 128u && height < 100u)
+  _ensures(return == (anchor <= depth && saved == active && serial != UINT32_MAX && depth + height < 100u))
+{
+  return anchor <= depth && saved == active && serial != UINT32_MAX && depth + height < 100u;
+}
+
+/* Union comparisons can revisit a large shared subtree. Keep the proof local
+   to one v2_relate call. A back-edge sets the bit of the assumed frame. The
+   deepest such frame identifies the entire required prefix of the stack. */
+typedef struct {
+  TypeId from, to;
+  uint64_t assumptions[2];
+  uint32_t ticket;
+  unsigned char anchor, height;
+  bool unknown;
+} UnionEntry;
+typedef struct UnionScratch {
+  UnionEntry slots[512];
+  struct UnionScratch *next;
+} UnionScratch;
+typedef struct {
+  UnionScratch *scratch;
+  bool used[512];
+  uint64_t assumptions[2];
+  uint32_t serial, active[129];
+  unsigned peak;
+} UnionProof;
 typedef struct Pair Pair;
-struct Pair { TypeId from, to; const Pair *previous; };
+struct Pair {
+  TypeId from, to;
+  const Pair *previous;
+  unsigned depth;
+  UnionProof *proof;
+};
 
 /* Unknown operations are not coinductive assumptions. Only an active
    structural pair can discharge a Maybe when the root unwinds. */
@@ -162,6 +209,9 @@ bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth
 }
 
 static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
+  UnionProof *proof = stack->proof;
+  if (depth > proof->peak)
+    proof->peak = depth;
   if (!v2_relate_pair_in_bounds(from, to, g->count, depth))
     return incomplete(unknown);
   /* Forward references retain their slot when a union reduces to a primitive. */
@@ -171,8 +221,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return (Relation)v2_relate_any_result(to);
   if (v2_relate_is_trivial_true(from, to))
     return REL_TRUE;
-  for (const Pair *p = stack; p; p = p->previous)
+  for (const Pair *p = stack; p->previous; p = p->previous)
     if (p->from == from && p->to == to) {
+      proof->assumptions[p->depth / 64] |= v2_relate_assumption_bit(p->depth);
       V2TypeKind fk = g->types[from].kind, tk = g->types[to].kind;
       if ((fk == TYPE_APPLICATION && tk == TYPE_APPLICATION && g->types[from].base == g->types[to].base) ||
           (fk == TYPE_UNION && tk == TYPE_UNION) ||
@@ -181,7 +232,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return REL_TRUE;
       return REL_MAYBE;
     }
-  Pair current = {from, to, stack};
+  Pair current = {from, to, stack, depth, proof};
+  if (proof->serial != UINT32_MAX)
+    proof->serial++;
+  proof->active[depth + 1] = proof->serial;
   const V2Type *a = &g->types[from], *b = &g->types[to];
   if (a->kind == TYPE_DEFERRED && a->parameter && !a->aliasCount &&
       g->types[a->parameter].kind == TYPE_ALIAS && g->types[a->parameter].base)
@@ -585,14 +639,62 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_UNION || b->kind == TYPE_UNION) {
     bool all = a->kind == TYPE_UNION;
     const V2Type *u = all ? a : b;
+    /* Nested instantiation may start another root comparison. Only idle
+       storage lives on the graph, and each borrower has its own used bits. */
+    if (!proof->scratch) {
+      proof->scratch = g->union_scratch;
+      if (proof->scratch)
+        g->union_scratch = proof->scratch->next;
+      else
+        proof->scratch = NEW(g->arena, UnionScratch);
+    }
+    unsigned index = v2_relate_union_slot(from, to);
+    UnionEntry *entry = &proof->scratch->slots[index];
+    if (proof->used[index] && entry->from == from && entry->to == to &&
+        v2_relate_can_replay(depth, entry->height, entry->anchor, entry->ticket,
+                             proof->active[entry->anchor], proof->serial)) {
+      proof->assumptions[0] |= entry->assumptions[0];
+      proof->assumptions[1] |= entry->assumptions[1];
+      if (proof->peak < depth + entry->height)
+        proof->peak = depth + entry->height;
+      *unknown |= entry->unknown;
+      return REL_TRUE;
+    }
+
+    uint64_t low = proof->assumptions[0], high = proof->assumptions[1];
+    unsigned peak = proof->peak;
+    proof->assumptions[0] = proof->assumptions[1] = 0;
+    proof->peak = depth;
+    bool unresolved = false;
     Relation result = all ? REL_TRUE : REL_FALSE;
     for (uint32_t i = 0; i < u->count; i++) {
-      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, unknown);
-      if (r == (all ? REL_FALSE : REL_TRUE))
-        return r;
+      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, &unresolved);
+      if (r == (all ? REL_FALSE : REL_TRUE)) {
+        result = r;
+        break;
+      }
       if (r == REL_MAYBE)
         result = r;
     }
+
+    /* Discharge internal cycles. Preserve external assumptions, including
+       those from a replay, when unwinding into an enclosing union. */
+    proof->assumptions[depth / 64] &= v2_relate_assumption_bit(depth) - 1;
+    if (depth < 64)
+      proof->assumptions[1] = 0;
+    if (result == REL_TRUE && proof->peak < 100 && proof->serial != UINT32_MAX) {
+      unsigned anchor = depth;
+      while (anchor && !(proof->assumptions[(anchor - 1) / 64] & v2_relate_assumption_bit(anchor - 1)))
+        anchor--;
+      *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]},
+                            proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved};
+      proof->used[index] = true;
+    }
+    proof->assumptions[0] |= low;
+    proof->assumptions[1] |= high;
+    if (proof->peak < peak)
+      proof->peak = peak;
+    *unknown |= unresolved;
     return result;
   }
   if (to == TYPE_OBJECT && a->kind == TYPE_LIB && (eq(a->literal, "CryptoKey") || eq(a->literal, "Response") || eq(a->literal, "ReadableStream")))
@@ -1029,14 +1131,21 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
 Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   g->comparison_overflow = false;
   bool unknown = false;
+  UnionProof proof = {0};
+  Pair root = {.proof = &proof};
   if (from < TYPE_LITERAL && to < TYPE_LITERAL)
-    return relate(g, from, to, NULL, 0, &unknown);
+    return relate(g, from, to, &root, 0, &unknown);
   if (!g->relations)
     g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
   RelationEntry *slot = &g->relations[v2_relate_slot_index(from, to)];
   if (slot->from == from && slot->to == to)
     return slot->result;
-  Relation result = (Relation)v2_relate_finalize_cached(relate(g, from, to, NULL, 0, &unknown), unknown);
+  Relation result = relate(g, from, to, &root, 0, &unknown);
+  if (proof.scratch) {
+    proof.scratch->next = g->union_scratch;
+    g->union_scratch = proof.scratch;
+  }
+  result = (Relation)v2_relate_finalize_cached(result, unknown);
   if (result != REL_MAYBE)
     *slot = (RelationEntry){from, to, result};
   return result;

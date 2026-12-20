@@ -222,6 +222,50 @@ static void graph_invariants(void) {
   assert(v2_relate(&g, TYPE_NUMBER, a) == REL_TRUE);
   assert(v2_relate(&g, a, TYPE_NUMBER) == REL_FALSE);
   assert(v2_relate(&g, TYPE_POISON, TYPE_UNKNOWN) == REL_MAYBE);
+  /* B succeeds provisionally under A, which subsequently fails on its leaf.
+     Testing B through the second alternative must prove A again. */
+  for (unsigned k = 0; k < 3; k++) {
+    TypeId left[2], right[2], l[2][2], r[2][2];
+    Property loop[2][2];
+    for (unsigned i = 0; i < 2; i++) {
+      left[i] = v2_type(&g, (V2Type){.kind = TYPE_UNION, .members = l[i], .display = l[i], .count = 2});
+      right[i] = v2_type(&g, (V2Type){.kind = TYPE_UNION, .members = r[i], .display = r[i], .count = 2});
+      l[i][0] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][0]});
+      r[i][0] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = &loop[i][1]});
+      l[i][1] = i ? TYPE_STRING : TYPE_NUMBER;
+      r[i][1] = i || k == 0 ? TYPE_STRING : k == 1 ? TYPE_NUMBER : TYPE_POISON;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+      loop[i][0] = (Property){"next", left[1-i]};
+      loop[i][1] = (Property){"next", right[1-i]};
+    }
+    Property pair[] = {{"a", left[0], pair+1}, {"b", left[1]}};
+    Property alternatives[] = {{"a", right[0]}, {"b", right[1]}};
+    TypeId src = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = pair});
+    TypeId arms[2];
+    for (unsigned i = 0; i < 2; i++)
+      arms[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = alternatives+i});
+    TypeId target = v2_union(&g, arms, 2);
+    Relation want = k == 0 ? REL_FALSE : k == 1 ? REL_TRUE : REL_MAYBE;
+    assert(v2_relate(&g, src, target) == want);
+    assert(v2_relate(&g, left[1], right[1]) == want);
+  }
+
+  /* A successful shallow comparison cannot bypass the structural depth guard. */
+  TypeId roots[2];
+  Property paths[2][2], leaves[2];
+  for (unsigned i = 0; i < 2; i++) {
+    leaves[i] = (Property){"ok", TYPE_BOOLEAN};
+    TypeId rec = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = leaves+i});
+    TypeId branch = v2_union(&g, (TypeId[]){TYPE_NUMBER, rec}, 2);
+    TypeId deep = branch;
+    for (unsigned j = 0; j < 98; j++)
+      deep = v2_type(&g, (V2Type){.kind = TYPE_ARRAY, .base = deep});
+    paths[i][0] = (Property){"first", branch, &paths[i][1]};
+    paths[i][1] = (Property){"second", deep};
+    roots[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = paths[i]});
+  }
+  assert(v2_relate(&g, roots[0], roots[1]) == REL_MAYBE && g.comparison_overflow);
   TypeId fields = v2_type(&g, (V2Type){.kind = TYPE_RECORD});
   TypeId dictionary = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .base = TYPE_ANY});
   TypeId parts[] = {fields, dictionary};
