@@ -14572,3 +14572,20 @@ test('wave2 record narrowing union as-cast and falsy literal 0/empty-string guar
   // Negative: non-zero literal 1 must NOT be narrowed away by if (!result)
   project(t, src.replace('? o : 0;', '? o : 1;'), {}, cfg)('check', 1)
 })
+
+test('wave2 contextual KFunctionExpression explicit this parameter', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { constructor(s?: (this: Observable<T>, sub: any) => any) {} }
+    export class Cold<T> extends Observable<T> {
+      constructor() {
+        super(function (this: Observable<T>, subscriber: any) {
+          return subscriber;
+        });
+      }
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: incompatible explicit this parameter type
+  project(t, src.replace('function (this: Observable<T>,', 'function (this: number,'), {}, cfg)('check', 2)
+})

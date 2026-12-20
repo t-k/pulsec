@@ -13145,12 +13145,14 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
     TypeId fn = v2_type(&local.graph, (V2Type){.kind = TYPE_FUNCTION, .signature = recursive});
     push(&local, &local.values, text(c, child(c, i, 0)), fn, false);
   }
-  if (method && j + 1 < count) {
+  if ((method || node(c, i).kind == KFunctionExpression) && j + 1 < count) {
     uint32_t first = child(c, i, j);
     if (node(c, first).kind == KParameter && node(c, first).child_count == 2 &&
         eq(text(c, child(c, first, 0)), "this")) {
       TypeId receiver = annotation(&local, child(c, first, 1));
-      if (receiver == TYPE_POISON || (sig->this_type && v2_relate(&local.graph, sig->this_type, receiver) != REL_TRUE))
+      if (receiver == TYPE_POISON || (sig->this_type &&
+          !accepts_argument(&local, sig->this_type, receiver, 0) &&
+          !v2_same_application(&local.graph, sig->this_type, receiver, 0)))
         return false;
       local.self = receiver;
       j++;
