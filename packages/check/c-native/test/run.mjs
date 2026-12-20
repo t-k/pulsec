@@ -15399,6 +15399,93 @@ test('wave2 operators batch2: ObservedValueOf<In<any>> constraint and self-refer
   project(t, "class Sub {} class OpSub<T> extends Sub {} export function f(s: OpSub<number>) { s.nonexistent(); }", {}, cfg)('check', 2)
 })
 
+test('wave2 operators batch3: zipAll rest-tuple overload arg, expand unknown widening, and multicast connector/isFn/ObservedValueOf', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // 1. zipAll: overloaded rest-tuple generic function passed to joinAllInternals (positive + negative)
+  const zipOk = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type InTup<T> = { [K in keyof T]: In<T[K]> };
+    type Op<T, R> = (s: O<T>) => O<R>;
+    declare function joinAll<T, R>(joinFn: (sources: In<T>[]) => O<T>, project?: (...args: any[]) => R): Op<T, R>;
+    declare function zip<A extends readonly unknown[]>(sources: [...InTup<A>]): O<A>;
+    declare function zip<A extends readonly unknown[]>(...sources: [...InTup<A>]): O<A>;
+    export function zipAll<T, R>(project?: (...values: T[]) => R) {
+      return joinAll(zip, project);
+    }
+  `
+  project(t, zipOk, {}, cfg)('check', 0)
+  const zipBad = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    declare function joinAll<T>(joinFn: (sources: In<T>[]) => O<T>): O<T>;
+    declare function badZip(sources: string[]): O<number>;
+    export function f() { return joinAll(badZip); }
+  `
+  project(t, zipBad, {}, cfg)('check', 2)
+
+  // 2. expand: mergeInternals widens R from ObservedValueOf<O2> to unknown when O2 extends In<unknown> (positive + negative)
+  const expOk = `
+    class O<T> { value!: T; }
+    class Sbr<T> { next(v: T): void {} }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    type Op<T, R> = (s: O<T>) => O<R>;
+    declare function operate<T, R>(init: (source: O<T>, sub: Sbr<R>) => (() => void) | void): Op<T, R>;
+    declare function mergeInternals<T, R>(source: O<T>, sub: Sbr<R>, project: (v: T, i: number) => In<R>): void;
+    export function expand<T, O2 extends In<unknown>>(project: (v: T, i: number) => O2): Op<T, Val<O2>> {
+      return operate((source, subscriber) => mergeInternals(source, subscriber, project));
+    }
+  `
+  project(t, expOk, {}, cfg)('check', 0)
+  const expBad = `
+    class O<T> { value!: T; }
+    class Sbr<T> { next(v: T): void {} }
+    type In<T> = O<T> | Iterable<T>;
+    declare function mergeInternals<T, R>(source: O<T>, sub: Sbr<R>, project: (v: T, i: number) => In<R>): void;
+    export function bad<T>(source: O<T>, sub: Sbr<string>, project: (v: T, i: number) => In<number>) {
+      mergeInternals(source, sub, project);
+    }
+  `
+  project(t, expBad, {}, cfg)('check', 2)
+
+  // 3. multicast: isFn predicate narrowing, SubjectLike<T> connector instantiation, and Op<T, Val<O<R>>> -> Op<T, R>
+  const mcOk = `
+    class Sub {}
+    interface Obs<T> { next(v: T): void; error(e: any): void; complete(): void; }
+    interface Subbable<T> { subscribe(o: Partial<Obs<T>>): Sub; }
+    interface SubLike<T> extends Obs<T>, Subbable<T> {}
+    class O<T> implements Subbable<T> {
+      subscribe(o?: Partial<Obs<T>> | ((v: T) => void)): Sub;
+      subscribe(n?: ((v: T) => void) | null): Sub;
+      subscribe(a?: any): Sub { return new Sub(); }
+    }
+    class S<T> extends O<T> { next(v: T): void {} error(e: any): void {} complete(): void {} }
+    interface Unary<T, R> { (source: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    interface Cfg<T> { connector: () => SubLike<T>; }
+    declare function connect<T, O2 extends In<unknown>>(sel: (shared: O<T>) => O2, cfg?: Cfg<T>): Op<T, Val<O2>>;
+    declare function isFn(x: any): x is (...args: any[]) => any;
+    export function multicast<T, R>(s: S<T> | (() => S<T>), sel?: (src: O<T>) => O<R>): Op<T, R> {
+      const sf = isFn(s) ? s : () => s;
+      if (isFn(sel)) return connect(sel, { connector: sf });
+      return (x: O<T>) => x as any;
+    }
+  `
+  project(t, mcOk, {}, cfg)('check', 0)
+  const mcBad = `
+    class O<T> { value!: T; }
+    interface Cfg<T> { connector: () => { next(v: T): void }; }
+    declare function connect<T>(sel: (shared: O<T>) => O<T>, cfg: Cfg<T>): void;
+    export function bad<T>(sel: (src: O<T>) => O<T>) {
+      connect(sel, { connector: () => 42 });
+    }
+  `
+  project(t, mcBad, {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `
