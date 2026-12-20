@@ -15216,6 +15216,53 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    type Dir = 'upload' | 'download';
+    type EvT = 'loadstart' | 'progress' | 'load';
+    type RespT = \`\${Dir}_\${EvT}\`;
+    const UPLOAD = 'upload';
+    export function run(xhr: XMLHttpRequest, target: any, url: string, password?: string): RespT {
+      let out: RespT = \`\${UPLOAD}_load\` as const;
+      xhr.addEventListener('timeout', () => {});
+      xhr.addEventListener('load', (e) => {
+        const t = e.type as EvT;
+        out = \`\${UPLOAD}_\${t}\` as const;
+      });
+      target.addEventListener('load', (e: ProgressEvent) => { const _t: string = e.type; });
+      xhr.open('GET', url, true, url, password);
+      xhr.timeout = 100;
+      xhr.responseType = 'json';
+      xhr.withCredentials = true;
+      return out;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong type written to xhr.timeout must fail
+  project(t, src.replace('xhr.timeout = 100;', "xhr.timeout = 'bad';"), {}, cfg)('check', 1)
+  // Negative: mismatched template literal union must fail with TS2322
+  const badTpl = `
+    type Dir = 'upload' | 'download';
+    type RespT = 'other_load';
+    const UPLOAD = 'upload';
+    export function bad(d: Dir): RespT { return \`\${UPLOAD}_load\` as const; }
+  `
+  const r = project(t, badTpl, {}, cfg)('check', 1, '--json')
+  assert.equal(r.reports[0].code, 2322)
+  // Negative: different fresh string literal must still fail with TS2345
+  const badLit = `
+    type Dir = 'upload' | 'download';
+    const BAD = 'sideways';
+    declare function f(d: Dir): void;
+    f(BAD);
+  `
+  const r2 = project(t, badLit, {}, cfg)('check', 1, '--json')
+  assert.equal(r2.reports[0].code, 2345)
+  // Negative: non-ProgressEvent callback on XHR 'load' listener or invalid arg type must fail
+  project(t, src.replace("xhr.addEventListener('timeout', () => {});", "xhr.addEventListener(42, () => {});"), {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts object spread with extra source keys and multiple trailing explicit overrides', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `

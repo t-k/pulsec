@@ -1369,8 +1369,23 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_FALSE;
   if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
     return incomplete(unknown);
-  if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL)
-    return a->base == b->base && eq(a->literal, b->literal) ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL) {
+    if (a->base != b->base)
+      return REL_FALSE;
+    if (eq(a->literal, b->literal))
+      return REL_TRUE;
+    if (a->base == TYPE_STRING && a->fresh != b->fresh) {
+      const char *al = a->literal, *bl = b->literal;
+      size_t an = strlen(al), bn = strlen(bl);
+      if (a->fresh && an >= 2 && (al[0] == '\'' || al[0] == '"') && al[an - 1] == al[0] &&
+          an - 2 == bn && memcmp(al + 1, bl, bn) == 0 && !memchr(al + 1, '\\', bn))
+        return REL_TRUE;
+      if (b->fresh && bn >= 2 && (bl[0] == '\'' || bl[0] == '"') && bl[bn - 1] == bl[0] &&
+          bn - 2 == an && memcmp(bl + 1, al, an) == 0 && !memchr(bl + 1, '\\', an))
+        return REL_TRUE;
+    }
+    return REL_FALSE;
+  }
   if (a->kind == TYPE_LITERAL || a->kind == TYPE_PARAMETER)
     return relate(g, a->base, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_FUNCTION || b->kind == TYPE_FUNCTION || b->kind == TYPE_PARAMETER)

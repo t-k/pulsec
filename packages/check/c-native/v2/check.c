@@ -25569,7 +25569,8 @@ static TypeId property(Checker *c, TypeId base, const char *name) {
     if (eq(name, "lastEventId") || eq(name, "origin") || eq(name, "type"))
       return TYPE_STRING;
   }
-  if (record.kind == TYPE_LIB && eq(record.literal, "ProgressEvent") && lib_member(c, record.literal, name)) {
+  if (record.kind == TYPE_LIB && eq(record.literal, "ProgressEvent") &&
+      (lib_member(c, record.literal, name) || (eq(name, "type") && lib_member(c, "Event", name)))) {
     if (eq(name, "loaded") || eq(name, "total"))
       return TYPE_NUMBER;
     if (eq(name, "lengthComputable"))
@@ -25611,7 +25612,8 @@ static TypeId property(Checker *c, TypeId base, const char *name) {
     }
     if (eq(name, "open")) {
       TypeId params[5] = {TYPE_STRING, pair(c, TYPE_STRING, library_type(c, "URL")), TYPE_BOOLEAN,
-          pair(c, TYPE_STRING, TYPE_NULL), pair(c, TYPE_STRING, TYPE_NULL)};
+          pair(c, pair(c, TYPE_STRING, TYPE_NULL), TYPE_UNDEFINED),
+          pair(c, pair(c, TYPE_STRING, TYPE_NULL), TYPE_UNDEFINED)};
       TypeId fn = library_function(c, TYPE_VOID, 5, params);
       if (fn != TYPE_POISON)
         c->graph.types[fn].signature->required = 2;
@@ -26240,6 +26242,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
     const char *method = text(c, child(c, target, 1));
     if ((eq(method, "addEventListener") || eq(method, "removeEventListener")) && lib_member(c, "EventTarget", method)) {
       TypeId receiver = synth_expr(c, child(c, target, 0));
+      if (receiver == TYPE_ANY)
+        return call(c, i);
       if (v2_relate(&c->graph, receiver, dom_element(c, "Element", 0)) == REL_TRUE) {
         TypeId event = synth_expr(c, child(c, i, 1));
         TypeId handler = synth_expr(c, child(c, i, 2));
@@ -26261,6 +26265,34 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
             if (v2_relate(&c->graph, library_record(c, c->graph.types[t].literal), fn->parameters[0]) == REL_TRUE)
               return TYPE_VOID;
         }
+        return TYPE_POISON;
+      }
+      V2Type rtype = c->graph.types[receiver];
+      if (rtype.kind == TYPE_LIB && rtype.literal &&
+          (eq(rtype.literal, "XMLHttpRequest") || eq(rtype.literal, "XMLHttpRequestUpload"))) {
+        TypeId event = synth_expr(c, child(c, i, 1));
+        if (widen(c, event) != TYPE_STRING || (argc == 3 && widen(c, synth_expr(c, child(c, i, 3))) != TYPE_BOOLEAN))
+          return TYPE_POISON;
+        const char *key = literal_key(c, event);
+        bool progress_ev = key && (eq(key, "load") || eq(key, "loadstart") || eq(key, "loadend") ||
+            eq(key, "progress") || eq(key, "error") || eq(key, "abort") || eq(key, "timeout"));
+        TypeId ev_type = library_type(c, progress_ev ? "ProgressEvent" : "Event");
+        uint32_t cb_node = child(c, i, 2);
+        if (node(c, cb_node).kind == KArrowFunction) {
+          TypeId cb_ctx = library_function(c, TYPE_VOID, 1, &ev_type);
+          if (cb_ctx == TYPE_POISON)
+            return TYPE_POISON;
+          c->graph.types[cb_ctx].signature->required = 0;
+          return contextual_arrow(c, cb_node, c->graph.types[cb_ctx].signature) != TYPE_POISON ? TYPE_VOID : TYPE_POISON;
+        }
+        TypeId handler = synth_expr(c, cb_node);
+        if (handler == TYPE_ANY)
+          return TYPE_VOID;
+        Signature *fn = c->graph.types[handler].signature;
+        if (!fn || fn->overload || fn->this_type || fn->rest || fn->type_count || fn->required > 1)
+          return TYPE_POISON;
+        if (!fn->count || accepts_argument(c, ev_type, fn->parameters[0], 0))
+          return TYPE_VOID;
         return TYPE_POISON;
       }
     }
@@ -30553,18 +30585,75 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
 static TypeId template_expr(Checker *c, uint32_t i) {
   uint32_t count = node(c, i).child_count;
   TypeId result = TYPE_STRING;
+  bool as_const = node(c, i).parent != V2_NONE && node(c, node(c, i).parent).kind == KAsExpression &&
+      node(c, node(c, i).parent).child_count == 2 &&
+      eq(text(c, child(c, node(c, i).parent, 1)), "const");
+  TypeId *raw = as_const ? alloc_zero(c->graph.arena, count * sizeof *raw) : NULL;
   for (uint32_t j = 1; j < count; j++) {
     uint32_t span = child(c, i, j);
     if (node(c, span).kind != KTemplateSpan || node(c, span).child_count != 2)
       return TYPE_POISON;
-    TypeId type = widen(c, synth_expr(c, child(c, span, 0)));
+    TypeId exact = synth_expr(c, child(c, span, 0));
+    TypeId type = widen(c, exact);
     if (type == TYPE_POISON || type == TYPE_VOID || type == TYPE_ERROR || type == TYPE_SYMBOL)
       return TYPE_POISON;
+    if (as_const) {
+      raw[j] = exact;
+      V2Type et = c->graph.types[exact];
+      uint32_t n_arms = et.kind == TYPE_UNION ? et.count : 1;
+      for (uint32_t m = 0; as_const && m < n_arms; m++) {
+        V2Type arm = c->graph.types[et.kind == TYPE_UNION ? et.members[m] : exact];
+        if (arm.kind != TYPE_LITERAL || !arm.literal)
+          as_const = false;
+      }
+    }
     if (count == 2 && type == TYPE_NUMBER && eq(text(c, child(c, i, 0)), "`${")) {
       const char *suffix = slice(c, child(c, span, 1), 1, 1);
       if (!suffix)
         return TYPE_POISON;
       result = string_type(c, TYPE_TEMPLATE, suffix);
+    }
+  }
+  if (as_const && count >= 2) {
+    const char *head = slice(c, child(c, i, 0), 1, 2);
+    size_t head_len = head ? strlen(head) : 0;
+    uint32_t total = 1;
+    for (uint32_t j = 1; j < count && total <= 32; j++) {
+      V2Type et = c->graph.types[raw[j]];
+      total *= (et.kind == TYPE_UNION ? et.count : 1);
+    }
+    if (head && total && total <= 32) {
+      TypeId *out = alloc_zero(c->graph.arena, total * sizeof *out);
+      const char **cur = alloc_zero(c->graph.arena, total * sizeof *cur);
+      cur[0] = head;
+      uint32_t cur_n = 1;
+      for (uint32_t j = 1; j < count; j++) {
+        uint32_t span = child(c, i, j);
+        size_t tail_drop = (j + 1 == count) ? 1 : 2;
+        const char *mid = slice(c, child(c, span, 1), 1, tail_drop);
+        if (!mid) { cur_n = 0; break; }
+        V2Type et = c->graph.types[raw[j]];
+        uint32_t an = et.kind == TYPE_UNION ? et.count : 1;
+        const char **next = alloc_zero(c->graph.arena, cur_n * an * sizeof *next);
+        uint32_t nn = 0;
+        for (uint32_t p = 0; p < cur_n; p++) {
+          for (uint32_t m = 0; m < an; m++) {
+            TypeId arm_id = et.kind == TYPE_UNION ? et.members[m] : raw[j];
+            const char *val = literal_key(c, arm_id);
+            if (!val)
+              val = c->graph.types[arm_id].literal;
+            next[nn++] = format(c->graph.arena, "%s%s%s", cur[p], val, mid);
+          }
+        }
+        cur = next;
+        cur_n = nn;
+      }
+      if (cur_n == total) {
+        (void)head_len;
+        for (uint32_t p = 0; p < total; p++)
+          out[p] = string_type(c, TYPE_LITERAL, cur[p]);
+        return total == 1 ? out[0] : v2_union(&c->graph, out, total);
+      }
     }
   }
   return result;
@@ -31567,6 +31656,8 @@ static TypeId access(Checker *c, uint32_t i) {
       return TYPE_NUMBER;
     if ((eq(owner, "Blob") || eq(owner, "File")) && eq(name, "type") && lib_member(c, "Blob", name))
       return TYPE_STRING;
+    if (eq(owner, "ProgressEvent") && eq(name, "type") && lib_member(c, "Event", name))
+      return optional ? pair(c, TYPE_STRING, TYPE_UNDEFINED) : TYPE_STRING;
     if (eq(owner, "URLSearchParams") && eq(name, "size") && lib_member(c, owner, name))
       return TYPE_NUMBER;
     if ((eq(owner, "Response") || eq(owner, "Request")) && eq(name, "headers") && lib_member(c, owner, name))
@@ -34393,6 +34484,11 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       if (field && !field->readonly)
         target = field->type;
     }
+    else if (c->graph.types[base].kind == TYPE_LIB && eq(c->graph.types[base].literal, "XMLHttpRequest") &&
+             !plus && lib_member(c, "XMLHttpRequest", name) &&
+             (eq(name, "timeout") || eq(name, "responseType") || eq(name, "withCredentials")))
+      target = eq(name, "timeout") ? TYPE_NUMBER : eq(name, "withCredentials") ? TYPE_BOOLEAN :
+          library_strings(c, "XMLHttpRequestResponseType");
     else if (c->graph.types[base].kind == TYPE_LIB && eq(c->graph.types[base].literal, "URL") &&
              (eq(name, "pathname") || eq(name, "search") || eq(name, "hash") || eq(name, "href")) &&
              lib_member(c, "URL", name))
@@ -37491,9 +37587,13 @@ static TypeId synth(Checker *c, uint32_t i) {
             node(c, child(c, i, 1)).kind == KArrowFunction && c->graph.types[cls.parameters[0]].base == TYPE_UNKNOWN) {
           TypeId context = c->expected;
           V2Type app = c->graph.types[context];
+          if (app.kind == TYPE_RECORD && app.application)
+            app = c->graph.types[app.application];
           if (app.conditional && app.aliasCount == 4 && app.aliasTypeArguments[3] == TYPE_NEVER) {
             context = app.aliasTypeArguments[2];
             app = c->graph.types[context];
+            if (app.kind == TYPE_RECORD && app.application)
+              app = c->graph.types[app.application];
           }
           Signature *factory = c->graph.types[ctor->parameters[0]].signature;
           if (app.kind == TYPE_APPLICATION && app.base == ctor->result && app.count == 1 && factory &&
