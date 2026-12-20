@@ -14589,3 +14589,28 @@ test('wave2 contextual KFunctionExpression explicit this parameter', t => {
   // Negative: incompatible explicit this parameter type
   project(t, src.replace('function (this: Observable<T>,', 'function (this: number,'), {}, cfg)('check', 2)
 })
+
+test('wave2 generic call pre-infers callback parameter from later non-arrow argument', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Msg { notification: { kind: 'N'; value: any }; frame: number; }
+    class Sub {}
+    class Sched {
+      schedule<T>(work: (state?: T) => void, delay?: number, state?: T): Sub { return new Sub(); }
+    }
+    export function scheduleMessages(scheduler: Sched, message: Msg, subscriber: Sub) {
+      scheduler.schedule(
+        (state) => {
+          const { message: { notification }, subscriber: destination } = state!;
+          void notification;
+          void destination;
+        },
+        message.frame,
+        { message, subscriber }
+      );
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: accessing nonexistent property on pre-inferred state
+  project(t, src.replace('subscriber: destination', 'missing: destination'), {}, cfg)('check', 2)
+})

@@ -20751,6 +20751,26 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
               continue;
           }
         }
+        if (!explicit_count && callback && callback->count == 1 && !callback->rest && !callback->generic &&
+            !callback->overload && k + 1 < count && s->count >= count) {
+          TypeId cb_p0 = without(c, callback->parameters[0], TYPE_UNDEFINED);
+          bool unbound = false;
+          for (uint32_t m = 0; m < s->type_count; m++)
+            if (map[m].parameter == cb_p0 && !map[m].argument)
+              unbound = true;
+          for (uint32_t h = k + 1; unbound && h < count && h < s->count; h++) {
+            uint32_t hn = child(c, i, h + 1);
+            if (node(c, hn).kind == KArrowFunction || node(c, hn).kind == KFunctionExpression)
+              continue;
+            TypeId sp = without(c, s->parameters[h], TYPE_UNDEFINED);
+            if (sp != cb_p0)
+              continue;
+            if (!args[h])
+              args[h] = widen(c, synth_expr(c, hn));
+            if (args[h] > TYPE_POISON && infer_argument(c, map, cb_p0, args[h], 0))
+              unbound = false;
+          }
+        }
         bool self_context = callback && callback->count == 1 && !explicit_count && s->type_count == 1 && !map[0].argument &&
             s->constraint == TYPE_UNKNOWN && s->receiver && c->graph.types[callback->parameters[0]].application &&
             c->graph.types[c->graph.types[callback->parameters[0]].application].base == s->receiver;
