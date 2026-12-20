@@ -161,12 +161,28 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->check_v2 << 24) | ((uint64_t)p->strict << 25) | ((uint64_t)p->property_init << 26) |
       ((uint64_t)p->property_init_set << 27) | ((uint64_t)p->error_cause << 28) |
       ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30) |
-      ((uint64_t)p->no_fallthrough << 31);
+      ((uint64_t)p->no_fallthrough << 31) |
+      ((uint64_t)p->no_unchecked_indexed_access << 32) |
+      ((uint64_t)p->exact_optional_property_types << 33) |
+      ((uint64_t)p->jsx_preserve << 34);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
   pulsec_sha256_str(&ctx, p->jsx_factory);
   pulsec_sha256_str(&ctx, p->jsx_fragment);
+  pulsec_sha256_str(&ctx, p->jsx_import_source);
+  pulsec_sha256_str(&ctx, p->node_index_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_index_size);
+  if (p->node_index_source && p->node_index_size > 0)
+    pulsec_sha256_update(&ctx, p->node_index_source, p->node_index_size);
+  pulsec_sha256_str(&ctx, p->node_async_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_async_size);
+  if (p->node_async_source && p->node_async_size > 0)
+    pulsec_sha256_update(&ctx, p->node_async_source, p->node_async_size);
+  pulsec_sha256_str(&ctx, p->node_undici_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_undici_size);
+  if (p->node_undici_source && p->node_undici_size > 0)
+    pulsec_sha256_update(&ctx, p->node_undici_source, p->node_undici_size);
   pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
   for (size_t i = 0; i < p->lib_count; i++)
     pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);

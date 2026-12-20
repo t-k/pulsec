@@ -2507,8 +2507,8 @@ for (const option of ['verbatimModuleSyntax', 'isolatedModules']) {
 }
 test('unrepresentable compiler options and module formats stay gated', t => {
   for (const options of [{verbatimModuleSyntax:true,module:'CommonJS'}, {verbatimModuleSyntax:1},
-    {isolatedModules:'true'}, {noImplicitReturns:1}, {noImplicitOverride:1}, {exactOptionalPropertyTypes:true},
-    {noUncheckedIndexedAccess:true}, {noPropertyAccessFromIndexSignature:true}])
+    {isolatedModules:'true'}, {noImplicitReturns:1}, {noImplicitOverride:1}, {exactOptionalPropertyTypes:1},
+    {noUncheckedIndexedAccess:1}, {noPropertyAccessFromIndexSignature:true}])
     project(t, 'export const n = 1;', {}, waveOptions(options))('check', 2)
 })
 test('noImplicitReturns distinguishes strict missing returns from partial returns', t => {

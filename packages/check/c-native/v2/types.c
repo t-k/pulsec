@@ -846,6 +846,26 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     Property *copy = NEW(g->arena, Property);
     *copy = *p;
     copy->type = substitute(g, p->type, mapper, pending, depth + 1);
+    if (p->exact_type) {
+      copy->exact_type = substitute(g, p->exact_type, mapper, pending, depth + 1);
+      if (copy->exact_type == TYPE_POISON)
+        goto fail;
+      bool allows_undef = copy->exact_type == TYPE_UNDEFINED || copy->exact_type == TYPE_ANY ||
+                          copy->exact_type == TYPE_UNKNOWN;
+      if (!allows_undef && g->types[copy->exact_type].kind == TYPE_UNION) {
+        for (uint32_t k = 0; k < g->types[copy->exact_type].count; k++) {
+          TypeId mem = g->types[copy->exact_type].members[k];
+          if (mem == TYPE_UNDEFINED || mem == TYPE_ANY || mem == TYPE_UNKNOWN) {
+            allows_undef = true;
+            break;
+          }
+        }
+      }
+      if (allows_undef) {
+        copy->forbids_undefined = false;
+        copy->exact_type = 0;
+      }
+    }
     if (p->projection && copy->type != TYPE_POISON) {
       TypeId projected = substitute(g, p->projection, mapper, pending, depth + 1);
       if (projected == TYPE_POISON || projected == TYPE_ANY)

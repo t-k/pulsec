@@ -77,11 +77,11 @@ process.exit(0);
   writeFileSync(tscBin, tscScript ?? defaultScript)
   chmodSync(tscBin, 0o755)
 
-  // Default tsconfig uses noUncheckedIndexedAccess: true so pulsec-check-c declines with exit 2
+  // Default tsconfig uses noPropertyAccessFromIndexSignature: true so pulsec-check-c declines with exit 2
   const cfg = tsconfig ?? {
     compilerOptions: {
       strict: true,
-      noUncheckedIndexedAccess: true,
+      noPropertyAccessFromIndexSignature: true,
       target: 'ES2022',
       module: 'ESNext',
       moduleResolution: 'bundler',

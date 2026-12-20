@@ -360,7 +360,7 @@ typedef struct Checker {
   Binding *scope, *block_exit, *break_saved;
   TypeId *break_types;
   size_t break_count;
-  bool trace, forwarding, forward_alias, no_check;
+  bool trace, forwarding, forward_alias, no_check, exact_element;
   unsigned annotation_depth;
   struct ConstraintFrame *active_constraints, *active_methods;
   uint32_t last_line, last_start;
@@ -1189,6 +1189,10 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
       Property *prop = NEW(c->graph.arena, Property);
       bool optional = node(c, child(c, p, 1)).kind == KQuestionToken;
       *prop = (Property){method, optional ? pair(c, type, TYPE_UNDEFINED) : type, props, optional};
+      if (optional && c->project->exact_optional_property_types) {
+        prop->forbids_undefined = true;
+        prop->exact_type = type;
+      }
       prop->independent_signature = c->self && !optional && independent_signature(c, p, c->graph.types[c->self], 0);
       props = prop;
       continue;
@@ -1233,12 +1237,23 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
         return TYPE_POISON;
     uint32_t field_type = child(c, p, n.child_count - 1);
     TypeId type = annotation(c, field_type);
-    if (optional)
+    TypeId exact_type = type;
+    bool forbids_undef = false;
+    if (optional) {
+      if (c->project->exact_optional_property_types && type != TYPE_POISON &&
+          type != TYPE_UNDEFINED && type != TYPE_ANY && type != TYPE_UNKNOWN &&
+          v2_relate(&c->graph, TYPE_UNDEFINED, type) != REL_TRUE)
+        forbids_undef = true;
       type = pair(c, type, TYPE_UNDEFINED);
+    }
     if (type == TYPE_POISON)
       return TYPE_POISON;
     Property *prop = NEW(c->graph.arena, Property);
     *prop = (Property){name, type, props, optional, ro || getter, location(c, child(c, p, ro))};
+    if (forbids_undef) {
+      prop->forbids_undefined = true;
+      prop->exact_type = exact_type;
+    }
     if (c->self && node(c, field_type).kind == KFunctionType)
       prop->independent_signature = independent_signature(c, field_type, c->graph.types[c->self], 0);
     prop->wraps_this = node(c, field_type).kind == KTypeReference && node(c, field_type).child_count == 2 &&
@@ -1308,7 +1323,10 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
       }
       /* skipLibCheck still needs the derived property's declared type. */
       if (!(c->module->declaration && c->project->skip_lib_check) &&
-          ((!p->optional && own->optional) || v2_relate(&c->graph, own->type, p->type) != REL_TRUE))
+          ((!p->optional && own->optional) ||
+           (p->forbids_undefined && own->optional && !own->forbids_undefined) ||
+           v2_relate(&c->graph, (p->forbids_undefined && own->forbids_undefined) ? own->exact_type : own->type,
+                     p->forbids_undefined ? p->exact_type : p->type) != REL_TRUE))
         return decline(c, i, format(c->graph.arena, "incompatible inherited member %s", p->name)), TYPE_POISON;
       continue;
     }
@@ -1318,9 +1336,11 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
   if (index && number_index && v2_relate(&c->graph, number_index, index) != REL_TRUE)
     return TYPE_POISON;
   if (index)
-    for (Property *p = props; p; p = p->next)
-      if (v2_relate(&c->graph, p->type, index) != REL_TRUE && !satisfies_constraint(c, p->type, index, 0))
+    for (Property *p = props; p; p = p->next) {
+      TypeId pt = p->forbids_undefined ? p->exact_type : p->type;
+      if (v2_relate(&c->graph, pt, index) != REL_TRUE && !satisfies_constraint(c, pt, index, 0))
         return TYPE_POISON;
+    }
   if (array_interface) {
     if (index || callable || construct)
       return TYPE_POISON;
@@ -1684,6 +1704,13 @@ static TypeId partial_record(Checker *c, V2Type record) {
       return TYPE_POISON;
     copy->optional = true;
     copy->entry_type = p->entry_type ? p->entry_type : p->type;
+    if (c->project->exact_optional_property_types) {
+      TypeId base_t = p->forbids_undefined ? p->exact_type : p->type;
+      bool allows_undef = base_t == TYPE_UNDEFINED || base_t == TYPE_ANY || base_t == TYPE_UNKNOWN ||
+          v2_relate(&c->graph, TYPE_UNDEFINED, base_t) == REL_TRUE;
+      copy->forbids_undefined = !allows_undef;
+      copy->exact_type = allows_undef ? 0 : base_t;
+    }
     copy->next = head;
     head = copy;
   }
@@ -7208,6 +7235,12 @@ static TypeId lower_type(Checker *c, uint32_t i) {
               Property *q = NEW(c->graph.arena, Property);
               *q = (Property){.name = p->name, .type = opt ? pair(c, vt, TYPE_UNDEFINED) : vt,
                   .optional = opt, .readonly = ro, .next = head};
+              if (opt && c->project->exact_optional_property_types &&
+                  vt != TYPE_UNDEFINED && vt != TYPE_ANY && vt != TYPE_UNKNOWN &&
+                  v2_relate(&c->graph, TYPE_UNDEFINED, vt) != REL_TRUE) {
+                q->forbids_undefined = true;
+                q->exact_type = vt;
+              }
               head = q;
             }
             if (ok)
@@ -7243,6 +7276,12 @@ static TypeId lower_type(Checker *c, uint32_t i) {
               Property *q = NEW(c->graph.arena, Property);
               *q = (Property){.name = pname, .type = opt ? pair(c, vt, TYPE_UNDEFINED) : vt,
                   .optional = opt, .readonly = add_ro, .next = head};
+              if (opt && c->project->exact_optional_property_types &&
+                  vt != TYPE_UNDEFINED && vt != TYPE_ANY && vt != TYPE_UNKNOWN &&
+                  v2_relate(&c->graph, TYPE_UNDEFINED, vt) != REL_TRUE) {
+                q->forbids_undefined = true;
+                q->exact_type = vt;
+              }
               head = q;
             }
             if (ok)
@@ -8620,8 +8659,11 @@ other_intersection:
           for (Property *p = shape.properties; p; p = p->next) {
             Property *copy = NEW(c->graph.arena, Property);
             *copy = *p;
-            if (p->optional)
+            if (p->optional) {
               copy->type = without(c, p->type, TYPE_UNDEFINED);
+              copy->forbids_undefined = false;
+              copy->exact_type = 0;
+            }
             copy->optional = false;
             copy->next = fields;
             fields = copy;
@@ -13551,8 +13593,11 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
           Property *to = member(target, p->name);
           if (!to)
             continue;
+          TypeId src_t = (to->forbids_undefined && p->forbids_undefined) ? p->exact_type : p->type;
+          TypeId dst_t = to->forbids_undefined ? to->exact_type : to->type;
           if (p->owner || to->owner || (p->optional && !to->optional) ||
-              (!accepts_argument(c, p->type, to->type, 0) && !satisfies_constraint(c, p->type, to->type, 0)))
+              (to->forbids_undefined && p->optional && !p->forbids_undefined) ||
+              (!accepts_argument(c, src_t, dst_t, 0) && !satisfies_constraint(c, src_t, dst_t, 0)))
             return TYPE_POISON;
           if (!member((V2Type){.properties = seen}, p->name)) {
             Property *copy = NEW(c->graph.arena, Property);
@@ -13582,7 +13627,11 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         Property *to = member(target, p->name);
         if (!to && target.base && v2_relate(&c->graph, p->type, target.base) == REL_TRUE)
           continue;
-        if (!to || !to->optional || to->owner || v2_relate(&c->graph, p->type, to->type) != REL_TRUE)
+        TypeId src_t = (to && to->forbids_undefined && p->forbids_undefined) ? p->exact_type : p->type;
+        TypeId dst_t = (to && to->forbids_undefined) ? to->exact_type : (to ? to->type : 0);
+        if (!to || !to->optional || to->owner ||
+            (to->forbids_undefined && p->optional && !p->forbids_undefined) ||
+            v2_relate(&c->graph, src_t, dst_t) != REL_TRUE)
           return TYPE_POISON;
       }
       continue;
@@ -13682,13 +13731,36 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       excess = true;
     } else {
       Report **before = c->tail;
-      actual = check_expr(c, value, p ? p->type : target.base, key);
+      TypeId expected = (p && p->forbids_undefined) ? p->exact_type : (p ? p->type : target.base);
+      actual = check_expr(c, value, expected, key);
       if (actual == TYPE_ERROR && p && *before && (*before)->code == 2322) {
-        const char *owner = display(c, want);
-        if (!owner)
-          return TYPE_POISON;
-        related(c, *before, p->origin, 6500, format(c->graph.arena,
-            "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        Report **saved_tail = c->tail;
+        TypeId raw = p->forbids_undefined ? synth_expr(c, value) : TYPE_POISON;
+        if (saved_tail != c->tail) {
+          *saved_tail = NULL;
+          c->tail = saved_tail;
+        }
+        if (p->forbids_undefined && raw != TYPE_POISON && v2_relate(&c->graph, raw, p->type) == REL_TRUE) {
+          const char *owner = display(c, want);
+          const char *msg = format(c->graph.arena,
+              "Type of property '%s' is not assignable to type '%s' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+              name, owner ? owner : "object");
+          (*before)->code = 2375;
+          (*before)->message = msg;
+          if ((*before)->diagnostic) {
+            (*before)->diagnostic->code = 2375;
+            (*before)->diagnostic->message = msg;
+          }
+          if (owner)
+            related(c, *before, p->origin, 6500, format(c->graph.arena,
+                "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        } else {
+          const char *owner = display(c, want);
+          if (!owner)
+            return TYPE_POISON;
+          related(c, *before, p->origin, 6500, format(c->graph.arena,
+              "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        }
       }
     }
     if (actual == TYPE_POISON)
@@ -13707,8 +13779,12 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       for (uint32_t k = 0; k < (sources.kind == TYPE_UNION ? sources.count : 1); k++) {
         TypeId part = sources.kind == TYPE_UNION ? sources.members[k] : inherited;
         Property *q = instance_member(c, part, p->name);
+        TypeId src_t = (q && p->forbids_undefined && q->forbids_undefined) ? q->exact_type : (q ? q->type : 0);
+        TypeId dst_t = p->forbids_undefined ? p->exact_type : p->type;
         if ((!q && (!p->optional || member(c->graph.types[part], p->name))) || p->owner ||
-            (q && (q->owner || (q->optional && !p->optional) || !accepts_argument(c, q->type, p->type, 0))))
+            (q && (q->owner || (q->optional && !p->optional) ||
+                   (p->forbids_undefined && q->optional && !q->forbids_undefined) ||
+                   !accepts_argument(c, src_t, dst_t, 0))))
           return TYPE_POISON;
       }
     }
@@ -27386,7 +27462,8 @@ static TypeId access(Checker *c, uint32_t i) {
         parts[count++] = TYPE_NUMBER;
       else
         parts[count++] = p ? p->type : c->graph.types[part].kind == TYPE_RECORD && c->graph.types[part].base ?
-            c->graph.types[part].base : property(c, part, name);
+            (c->project->no_unchecked_indexed_access ? pair(c, c->graph.types[part].base, TYPE_UNDEFINED) : c->graph.types[part].base) :
+            property(c, part, name);
     }
     TypeId result = v2_union(&c->graph, parts, count);
     return optional ? pair(c, result, TYPE_UNDEFINED) : result;
@@ -27413,8 +27490,10 @@ static TypeId access(Checker *c, uint32_t i) {
       return optional ? pair(c, type, TYPE_UNDEFINED) : type;
     }
   V2Type t = c->graph.types[base];
-  if (t.kind == TYPE_RECORD && t.base && !lib_member(c, "Object", name))
-    return optional ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
+  if (t.kind == TYPE_RECORD && t.base && !lib_member(c, "Object", name)) {
+    TypeId idx_t = c->project->no_unchecked_indexed_access ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
+    return optional ? pair(c, idx_t, TYPE_UNDEFINED) : idx_t;
+  }
   if (t.kind == TYPE_RECORD && !t.base && !t.signature && !optional && !lib_member(c, "Object", name)) {
     if (t.incomplete)
       return TYPE_POISON;
@@ -28461,7 +28540,8 @@ static bool mutable_number(Checker *c, uint32_t i) {
       }
       return true;
     }
-    return array.kind == TYPE_ARRAY && !array.readonly && (array.base == TYPE_NUMBER || array.base == TYPE_ANY) &&
+    return !c->project->no_unchecked_indexed_access &&
+        array.kind == TYPE_ARRAY && !array.readonly && (array.base == TYPE_NUMBER || array.base == TYPE_ANY) &&
         widen(c, synth_expr(c, child(c, i, 1))) == TYPE_NUMBER;
   }
   if (node(c, i).kind == KPropertyAccessExpression && node(c, i).child_count == 2) {
@@ -28650,6 +28730,8 @@ static TypeId mapped_dictionary_entry(Checker *c, V2Type ref) {
 }
 
 static TypeId element(Checker *c, uint32_t i) {
+  bool unchecked = c->project->no_unchecked_indexed_access && !c->exact_element;
+  c->exact_element = false;
   uint32_t count = node(c, i).child_count;
   if (count != 2 && (count != 3 || node(c, child(c, i, 1)).kind != KQuestionDotToken))
     return TYPE_POISON;
@@ -28660,7 +28742,7 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = without(c, base, TYPE_UNDEFINED);
     V2Type record = c->graph.types[present];
     if (record.kind == TYPE_RECORD && record.base && !record.properties && !record.incomplete && record.base != TYPE_POISON)
-      return present == base ? record.base : pair(c, record.base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? record.base : pair(c, record.base, TYPE_UNDEFINED);
   }
   if (count == 3 && node(c, index).kind == KNumericLiteral && base != TYPE_POISON &&
       strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
@@ -28672,7 +28754,7 @@ static TypeId element(Checker *c, uint32_t i) {
     for (uint32_t j = 0; valid && j < (choices.kind == TYPE_UNION ? choices.count : 1); j++) {
       V2Type arm = choices.kind == TYPE_UNION ? c->graph.types[expand_alias(c, choices.members[j])] : choices;
       if (arm.kind == TYPE_ARRAY)
-        result = pair(c, result, arm.base);
+        result = pair(c, result, unchecked ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base);
       else if (arm.kind == TYPE_TUPLE && k < arm.count && !arm.trailing_rest) {
         result = pair(c, result, arm.members[k]);
         if (k >= arm.count - arm.optional_count)
@@ -28758,7 +28840,7 @@ static TypeId element(Checker *c, uint32_t i) {
   if (count == 2 && c->graph.types[base].kind == TYPE_DEFERRED) {
     TypeId entry = mapped_dictionary_entry(c, c->graph.types[base]);
     if (entry != TYPE_POISON && widen(c, synth_expr(c, index)) == TYPE_STRING)
-      return entry;
+      return unchecked ? pair(c, entry, TYPE_UNDEFINED) : entry;
   }
   V2Type conditional = c->graph.types[base];
   if (conditional.intersection && conditional.aliasCount == 2 && count == 2 &&
@@ -28769,7 +28851,7 @@ static TypeId element(Checker *c, uint32_t i) {
       for (Property *p = fields.properties; p; p = p->next)
         if (p->name[0] >= '0' && p->name[0] <= '9')
           return TYPE_POISON;
-      return array.base;
+      return unchecked ? pair(c, array.base, TYPE_UNDEFINED) : array.base;
     }
     return TYPE_POISON;
   }
@@ -28862,13 +28944,13 @@ static TypeId element(Checker *c, uint32_t i) {
       eq(wrapper.literal, "Readonly") && wrapper.aliasCount == 1) {
     V2Type dict = c->graph.types[wrapper.aliasTypeArguments[0]];
     if (dict.kind == TYPE_RECORD && dict.parameter == raw_key && dict.base && !dict.properties && !dict.incomplete)
-      return dict.base;
+      return unchecked ? pair(c, dict.base, TYPE_UNDEFINED) : dict.base;
   }
   if (count == 2 && raw_key == TYPE_ANY && node(c, child(c, i, 0)).kind == KPropertyAccessExpression &&
       node(c, child(c, i, 0)).child_count == 3 && base != TYPE_POISON) {
     TypeId present = without(c, base, TYPE_UNDEFINED);
     if (c->graph.types[present].kind == TYPE_ARRAY)
-      return present == base ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
   }
   if (count == 2 && raw_key == TYPE_NUMBER && c->graph.types[base].kind == TYPE_RECORD &&
       c->graph.types[base].base == TYPE_UNKNOWN && !c->graph.types[base].number_index)
@@ -28908,7 +28990,7 @@ static TypeId element(Checker *c, uint32_t i) {
     V2Type map = c->graph.types[conditional.aliasTypeArguments[0]], indexer = c->graph.types[conditional.aliasTypeArguments[1]];
     if (map.kind == TYPE_DEFERRED && map.base == TYPE_OBJECT && map.aliasCount == 2 && indexer.kind == TYPE_RECORD &&
         !indexer.properties && indexer.base == map.aliasTypeArguments[1] && c->graph.types[map.aliasTypeArguments[0]].base == raw_key)
-      return indexer.base;
+      return unchecked ? pair(c, indexer.base, TYPE_UNDEFINED) : indexer.base;
   }
   if (count == 2 && raw_key == TYPE_STRING) {
     TypeId value = mapped_constraint_value(c, base);
@@ -28919,12 +29001,12 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = count == 3 ? without(c, without(c, base, TYPE_NULL), TYPE_UNDEFINED) : base;
     V2Type record = c->graph.types[present];
     if (record.kind == TYPE_RECORD && record.parameter == TYPE_SYMBOL && record.base && !record.properties)
-      return present == base ? record.base : pair(c, record.base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? record.base : pair(c, record.base, TYPE_UNDEFINED);
   }
   if (count == 2 && widen(c, raw_key) == TYPE_NUMBER && c->graph.types[base].kind == TYPE_UNION) {
     TypeId array = common_array(c, base);
     if (array != TYPE_POISON)
-      return c->graph.types[array].base;
+      return unchecked ? pair(c, c->graph.types[array].base, TYPE_UNDEFINED) : c->graph.types[array].base;
     V2Type choices = c->graph.types[base];
     TypeId item = choices.count ? c->graph.types[choices.members[0]].base : 0;
     bool arrays = item != 0;
@@ -28933,12 +29015,14 @@ static TypeId element(Checker *c, uint32_t i) {
       arrays = arm.kind == TYPE_ARRAY && arm.base == item;
     }
     if (arrays)
-      return item;
+      return unchecked ? pair(c, item, TYPE_UNDEFINED) : item;
     bool tuples = node(c, index).kind == KIdentifier && raw_key == TYPE_NUMBER;
     for (uint32_t j = 0; tuples && j < choices.count; j++)
       tuples = c->graph.types[choices.members[j]].trailing_rest;
-    if (tuples)
-      return projection_domain(c, base, TYPE_NUMBER, 0);
+    if (tuples) {
+      TypeId item = projection_domain(c, base, TYPE_NUMBER, 0);
+      return unchecked ? pair(c, item, TYPE_UNDEFINED) : item;
+    }
   }
   if (base == TYPE_UNKNOWN && count == 2 && raw_key != TYPE_POISON && suppressed_line(c, i)) {
     uint32_t owner = child(c, i, 0);
@@ -28977,10 +29061,10 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = without(c, without(c, base, TYPE_NULL), TYPE_UNDEFINED);
     if (c->graph.types[present].kind == TYPE_RECORD && c->graph.types[present].number_index) {
       TypeId item = c->graph.types[present].number_index;
-      return present == base ? item : pair(c, item, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? item : pair(c, item, TYPE_UNDEFINED);
     }
     if (present == TYPE_STRING)
-      return present == base ? TYPE_STRING : pair(c, TYPE_STRING, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? TYPE_STRING : pair(c, TYPE_STRING, TYPE_UNDEFINED);
     V2Type tuple = c->graph.types[present];
     if (tuple.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
         strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
@@ -28990,7 +29074,7 @@ static TypeId element(Checker *c, uint32_t i) {
             pair(c, tuple.members[pos], TYPE_UNDEFINED);
     }
     if (c->graph.types[present].kind == TYPE_ARRAY)
-      return present == base ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
   }
   if (count == 3 && widen(c, bound(c, raw_key)) == TYPE_STRING) {
     V2Type dict = c->graph.types[without(c, without(c, base, TYPE_UNDEFINED), TYPE_NULL)];
@@ -29031,11 +29115,11 @@ static TypeId element(Checker *c, uint32_t i) {
     for (uint32_t k = 0; k < choices.count; k++) {
       V2Type arm = c->graph.types[choices.members[k]];
       if (arm.kind == TYPE_ARRAY)
-        values = pair(c, values, arm.base);
+        values = pair(c, values, unchecked ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base);
       else if (arm.kind == TYPE_RECORD && arm.number_index)
-        values = pair(c, values, arm.number_index);
+        values = pair(c, values, unchecked ? pair(c, arm.number_index, TYPE_UNDEFINED) : arm.number_index);
       else if (arm.kind == TYPE_LITERAL && arm.base == TYPE_STRING)
-        values = pair(c, values, TYPE_STRING);
+        values = pair(c, values, unchecked ? pair(c, TYPE_STRING, TYPE_UNDEFINED) : TYPE_STRING);
       else if (arm.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
                strspn(text(c, index), "0123456789") == strlen(text(c, index)) &&
                strtoul(text(c, index), NULL, 10) >= arm.count && !arm.trailing_rest)
@@ -29065,7 +29149,8 @@ static TypeId element(Checker *c, uint32_t i) {
       Property *field = member(arm, literal);
       if (arm.kind != TYPE_RECORD || (field && field->owner) || (!field && (!arm.base || arm.parameter)))
         return TYPE_POISON;
-      result = pair(c, result, !field ? arm.base : field->optional ? pair(c, field->type, TYPE_UNDEFINED) : field->type);
+      result = pair(c, result, !field ? (unchecked ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base) :
+                    field->optional ? pair(c, field->type, TYPE_UNDEFINED) : field->type);
     }
     return result;
   }
@@ -29164,19 +29249,19 @@ static TypeId element(Checker *c, uint32_t i) {
         return TYPE_POISON;
       projection = part.base;
     }
-    return projection;
+    return (unchecked && projection != TYPE_POISON) ? pair(c, projection, TYPE_UNDEFINED) : projection;
   }
   if (obj.kind == TYPE_PARAMETER && c->graph.types[obj.base].kind == TYPE_ARRAY && widen(c, key) == TYPE_NUMBER)
-    return c->graph.types[obj.base].base;
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   if (obj.kind == TYPE_RECORD && obj.number_index && (widen(c, key) == TYPE_NUMBER || key == TYPE_ANY))
-    return obj.number_index;
+    return unchecked ? pair(c, obj.number_index, TYPE_UNDEFINED) : obj.number_index;
   if (obj.kind == TYPE_RECORD && obj.base && obj.parameter && !obj.properties)
-    return key == obj.parameter ? obj.base : TYPE_POISON;
+    return key == obj.parameter ? (unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base) : TYPE_POISON;
   if (obj.kind == TYPE_RECORD && obj.base && v2_relate(&c->graph, key, TYPE_STRING) == REL_TRUE) {
     if (!obj.properties)
-      return obj.base;
+      return unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base;
     TypeId projected = indexed_properties(c, obj, key);
-    return projected == TYPE_POISON ? obj.base : projected;
+    return projected == TYPE_POISON ? (unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base) : projected;
   }
   if (obj.kind == TYPE_RECORD && !obj.base && key == TYPE_STRING && count == 2 &&
       node(c, child(c, i, 0)).kind == KParenthesizedExpression &&
@@ -29294,28 +29379,37 @@ static TypeId element(Checker *c, uint32_t i) {
         "Tuple type '%s' of length '%u' has no element at index '%lu'.", tuple, obj.count, k)) : TYPE_POISON;
   }
   if (key == TYPE_NUMBER && obj.kind == TYPE_COLLECTION && obj.count == 1 && eq(obj.literal, "NodeListOf"))
-    return obj.members[0];
+    return unchecked ? pair(c, obj.members[0], TYPE_UNDEFINED) : obj.members[0];
   if (key == TYPE_NUMBER && obj.kind == TYPE_TUPLE && !obj.trailing_rest && !obj.readonly &&
-      node(c, index).kind == KIdentifier)
-    return v2_union(&c->graph, obj.members, obj.count);
+      node(c, index).kind == KIdentifier) {
+    TypeId u = v2_union(&c->graph, obj.members, obj.count);
+    return unchecked ? pair(c, u, TYPE_UNDEFINED) : u;
+  }
   if (key == TYPE_NUMBER && obj.kind == TYPE_UNION && typed_array_member(c, base, "length")) {
     TypeId result = TYPE_NEVER;
     for (uint32_t k = 0; k < obj.count; k++)
       result = pair(c, result, numeric_array(c->graph.types[obj.members[k]].literal) ? TYPE_NUMBER : TYPE_BIGINT);
-    return result;
+    return unchecked ? pair(c, result, TYPE_UNDEFINED) : result;
   }
   if (obj.kind == TYPE_LIB && numeric_array(obj.literal) && key == TYPE_NUMBER)
-    return TYPE_NUMBER;
+    return unchecked ? pair(c, TYPE_NUMBER, TYPE_UNDEFINED) : TYPE_NUMBER;
   if (obj.kind == TYPE_ARRAY && (key == TYPE_NUMBER || key == TYPE_ANY))
-    return obj.base;
+    return unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base;
   if (obj.trailing_rest && key == TYPE_NUMBER && c->graph.types[obj.base].kind == TYPE_ARRAY) {
-    if (node(c, index).kind == KNumericLiteral && !strcmp(text(c, index), "0") && obj.aliasCount > 1)
-      return obj.aliasTypeArguments[0];
-    return c->graph.types[obj.base].base;
+    if (node(c, index).kind == KNumericLiteral && obj.aliasCount > 1 && obj.literal &&
+        eq(obj.literal, "rest tuple") && strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
+      unsigned long k = strtoul(text(c, index), NULL, 10);
+      if (k + 1 < obj.aliasCount)
+        return obj.aliasTypeArguments[k];
+      V2Type rest = c->graph.types[obj.aliasTypeArguments[obj.aliasCount - 1]];
+      if (rest.kind == TYPE_ARRAY)
+        return unchecked ? pair(c, rest.base, TYPE_UNDEFINED) : rest.base;
+    }
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   }
   if (obj.kind == TYPE_DEFERRED && !obj.parameter && key == TYPE_NUMBER && obj.aliasSymbol < c->ast->nodes_len &&
       node(c, obj.aliasSymbol).kind == KTupleType && c->graph.types[obj.base].kind == TYPE_ARRAY)
-    return c->graph.types[obj.base].base;
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_STRING && suppressed_line(c, i)) {
     V2Type body = c->graph.types[c->graph.types[obj.parameter].base];
     if (body.kind == TYPE_DEFERRED && body.aliasCount == 2 && body.base == TYPE_OBJECT &&
@@ -29369,13 +29463,14 @@ static TypeId element(Checker *c, uint32_t i) {
         return TYPE_POISON;
       values = pair(c, values, value);
     }
-    return values;
+    return unchecked ? pair(c, values, TYPE_UNDEFINED) : values;
   }
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_STRING) {
     V2Type record = c->graph.types[object_shape(c, base, 0)];
     if (record.kind == TYPE_RECORD && record.base && !record.incomplete && !record.parameter)
-      return record.base;
-    return indexed_intersection(c, base);
+      return unchecked ? pair(c, record.base, TYPE_UNDEFINED) : record.base;
+    TypeId value = indexed_intersection(c, base);
+    return (unchecked && value != TYPE_POISON) ? pair(c, value, TYPE_UNDEFINED) : value;
   }
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_NUMBER) {
     V2Type alias = c->graph.types[obj.parameter], body = c->graph.types[alias.base];
@@ -29390,13 +29485,13 @@ static TypeId element(Checker *c, uint32_t i) {
         for (uint32_t j = 0; j < alias.aliasCount; j++) {
           V2Type arg = c->graph.types[obj.aliasTypeArguments[j]];
           if (body.aliasTypeArguments[k] == alias.parameters[j] && arg.kind == TYPE_ARRAY)
-            return arg.base;
+            return unchecked ? pair(c, arg.base, TYPE_UNDEFINED) : arg.base;
         }
   }
   if (c->graph.types[key].kind == TYPE_UNIQUE)
     return project_property(c, base, format(c->graph.arena, "[%u]", key), 0);
   if ((base == TYPE_STRINGS || base == TYPE_MATCH || widen(c, base) == TYPE_STRING) && (key == TYPE_NUMBER || key == TYPE_ANY))
-    return TYPE_STRING;
+    return unchecked ? pair(c, TYPE_STRING, TYPE_UNDEFINED) : TYPE_STRING;
   V2Type t = c->graph.types[base];
   if (base == TYPE_ANY && key != TYPE_POISON)
     return TYPE_ANY;
@@ -29409,19 +29504,19 @@ static TypeId element(Checker *c, uint32_t i) {
          eq(dict.literal, "Readonly") && dict.aliasCount == 1; k++)
       dict = c->graph.types[dict.aliasTypeArguments[0]];
     if (dict.kind == TYPE_RECORD && dict.base && !dict.properties && !dict.signature)
-      return dict.base;
+      return unchecked ? pair(c, dict.base, TYPE_UNDEFINED) : dict.base;
   }
   if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "Readonly") && t.aliasCount == 1 &&
       c->graph.types[key].kind == TYPE_UNION && c->graph.types[t.aliasTypeArguments[0]].kind == TYPE_RECORD)
     return indexed_properties(c, c->graph.types[t.aliasTypeArguments[0]], key);
   if (t.kind == TYPE_RECORD && t.number_index && key == TYPE_NUMBER)
-    return t.number_index;
+    return unchecked ? pair(c, t.number_index, TYPE_UNDEFINED) : t.number_index;
   if (t.kind == TYPE_RECORD && t.base && !t.properties && !t.parameter && !t.number_index &&
       c->graph.types[key].kind == TYPE_UNION && v2_relate(&c->graph, key, pair(c, TYPE_STRING, TYPE_NUMBER)) == REL_TRUE)
-    return t.base;
+    return unchecked ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
   if (t.kind == TYPE_RECORD && t.base && (key == TYPE_STRING || key == keys(c) || key == pair(c, TYPE_STRING, TYPE_SYMBOL) ||
       (c->graph.types[key].kind == TYPE_DEFERRED && c->graph.types[key].base == TYPE_STRING)))
-    return t.base;
+    return unchecked ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
   return TYPE_POISON;
 }
 
@@ -29440,6 +29535,7 @@ static bool constructor_write(Checker *c, uint32_t i) {
 
 static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, bool plus) {
   TypeId target = TYPE_POISON;
+  Property *exact_prop = NULL;
   if (!plus && node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2 &&
       builtin(c, child(c, left, 0), "Symbol")) {
     const char *key = text(c, child(c, left, 1));
@@ -29556,7 +29652,19 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       return diagnostic(c, left, 2542, "Index signature only permits reading.");
     if (object == TYPE_STRINGS || index.readonly)
       return TYPE_POISON;
+    bool prev_exact = c->exact_element;
+    c->exact_element = !plus;
     target = element(c, left);
+    c->exact_element = prev_exact;
+    if (!plus && target != TYPE_POISON && index.kind == TYPE_RECORD && node(c, left).child_count == 2) {
+      TypeId key_id = synth_expr(c, child(c, left, 1));
+      const char *key_name = literal_key(c, key_id);
+      Property *field = key_name ? member(index, key_name) : NULL;
+      if (field && !field->owner && !field->readonly && field->optional && field->forbids_undefined) {
+        target = field->exact_type;
+        exact_prop = field;
+      }
+    }
     if (!plus && target == TYPE_ANY && node(c, left).child_count == 2 &&
         c->graph.types[object].kind == TYPE_ARRAY && c->graph.types[object].base == TYPE_ANY) {
       uint32_t id = child(c, left, 0);
@@ -29782,8 +29890,14 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         return TYPE_POISON;
       /* Flow narrowing affects reads, while writes use the declared field type. */
       target = p && (!p->owner || p->owner == c->self) ? (p->write_type ? p->write_type : p->type) : access(c, left);
-      if (p && p->optional && target == p->type)
-        target = pair(c, target, TYPE_UNDEFINED);
+      if (p && p->optional && target == p->type) {
+        if (p->forbids_undefined) {
+          target = p->exact_type;
+          exact_prop = p;
+        } else {
+          target = pair(c, target, TYPE_UNDEFINED);
+        }
+      }
       Signature *method = c->graph.types[target].signature;
       V2Type receiver = c->graph.types[base];
       if (method && method->method && method->type_count == 1 && method->count &&
@@ -29806,6 +29920,11 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         }
       }
     }
+  }
+  if (plus && node(c, left).kind == KElementAccessExpression && c->project->no_unchecked_indexed_access &&
+      c->graph.types[target].kind == TYPE_UNION &&
+      v2_relate(&c->graph, TYPE_UNDEFINED, target) == REL_TRUE) {
+    return diagnostic(c, left, 18048, "Object is possibly 'undefined'.");
   }
   if (plus && c->graph.types[target].kind == TYPE_UNION && node(c, left).kind == KElementAccessExpression &&
       v2_relate(&c->graph, TYPE_STRING, target) == REL_TRUE) {
@@ -29875,12 +29994,34 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       return diagnostic(c, left, 2322, "The assigned value is incompatible with the declared property type.");
   }
   TypeId present = without(c, target, TYPE_UNDEFINED);
+  Report **diag_before = c->tail;
   TypeId result = !plus && present != target && node(c, left).kind == KPropertyAccessExpression &&
       node(c, left).child_count == 2 && node(c, child(c, left, 1)).kind == KPrivateIdentifier &&
       node(c, right).kind == KConditionalExpression && c->graph.types[present].kind == TYPE_RECORD ?
       check_type(c, left, conditional(c, right, 0), target, false) :
       !plus && node(c, left).kind == KIdentifier && node(c, right).kind == KArrayLiteralExpression &&
       !node(c, right).child_count && c->graph.types[present].array_interface ? present : check_expr(c, right, target, left);
+  if (result == TYPE_ERROR && exact_prop && *diag_before && (*diag_before)->code == 2322) {
+    Report **saved_tail = c->tail;
+    TypeId raw = synth_expr(c, right);
+    if (saved_tail != c->tail) {
+      *saved_tail = NULL;
+      c->tail = saved_tail;
+    }
+    if (raw != TYPE_POISON && v2_relate(&c->graph, raw, exact_prop->type) == REL_TRUE) {
+      const char *from_name = display(c, raw);
+      const char *to_name = display(c, exact_prop->exact_type);
+      const char *msg = format(c->graph.arena,
+          "Type '%s' is not assignable to type '%s' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+          from_name ? from_name : "undefined", to_name ? to_name : "target");
+      (*diag_before)->code = 2412;
+      (*diag_before)->message = msg;
+      if ((*diag_before)->diagnostic) {
+        (*diag_before)->diagnostic->code = 2412;
+        (*diag_before)->diagnostic->message = msg;
+      }
+    }
+  }
   c->values = before;
   if (!plus && result != TYPE_POISON && result != TYPE_ERROR && c->graph.types[target].kind == TYPE_UNION &&
       node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2 &&
@@ -36563,7 +36704,7 @@ static bool bind_tuple(Checker *c, uint32_t pattern, TypeId value, bool writable
       if (arm.kind == TYPE_ANY)
         entry = TYPE_ANY;
       else if (arm.kind == TYPE_ARRAY)
-        entry = pair(c, entry, arm.base);
+        entry = pair(c, entry, (!rest && c->project->no_unchecked_indexed_access) ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base);
       else if (arm.kind == TYPE_COLLECTION && arm.count == 1 && eq(arm.literal, "Set"))
         entry = pair(c, entry, arm.members[0]);
       else if (arm.kind == TYPE_TUPLE && arm.count > j)
@@ -36771,7 +36912,8 @@ static bool destructure(Checker *c, uint32_t pattern, uint32_t init) {
       bool length = eq(text(c, key), "length") && key == id;
       if (!length && (node(c, key).kind != KNumericLiteral || strspn(text(c, key), "0123456789") != strlen(text(c, key))))
         return false;
-      push(c, &c->values, text(c, id), length ? TYPE_NUMBER : source.base, false);
+      TypeId elem = length ? TYPE_NUMBER : (c->project->no_unchecked_indexed_access ? pair(c, source.base, TYPE_UNDEFINED) : source.base);
+      push(c, &c->values, text(c, id), elem, false);
       track(c, c->values, id, LOCAL_VALUE);
     }
     return true;
@@ -39860,6 +40002,8 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
           !c->functions || !eq(c->functions->name, prop)))
         return false;
       TypeId type;
+      bool opt_field = false, forbids_undef = false;
+      TypeId exact_type = 0;
       if (abstract_field && field.kind == KGetAccessor) {
         type = annotation(c, child(c, m, index + 1));
         ro = true;
@@ -39918,9 +40062,17 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
                  node(c, child(c, m, index + 1)).kind == KQuestionToken) {
         TypeId declared_type = annotation(c, child(c, m, index + 2));
         type = pair(c, declared_type, TYPE_UNDEFINED);
+        opt_field = true;
+        if (c->project->exact_optional_property_types && declared_type != TYPE_POISON &&
+            declared_type != TYPE_UNDEFINED && declared_type != TYPE_ANY && declared_type != TYPE_UNKNOWN &&
+            v2_relate(&c->graph, TYPE_UNDEFINED, declared_type) != REL_TRUE) {
+          forbids_undef = true;
+          exact_type = declared_type;
+        }
         if (field.child_count == index + 4) {
           uint32_t init = child(c, m, index + 3);
-          TypeId expected = node(c, init).kind == KArrayLiteralExpression ? declared_type : type;
+          TypeId expected = forbids_undef ? exact_type :
+              (node(c, init).kind == KArrayLiteralExpression ? declared_type : type);
           if (check_expr(c, init, expected, key) == TYPE_POISON)
             return false;
         }
@@ -40040,7 +40192,11 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
       if (type == TYPE_POISON)
         return false;
       Property *p = NEW(c->graph.arena, Property);
-      *p = (Property){prop, type, c->graph.types[owner].properties, false, ro, location(c, key)};
+      *p = (Property){prop, type, c->graph.types[owner].properties, opt_field, ro, location(c, key)};
+      if (forbids_undef) {
+        p->forbids_undefined = true;
+        p->exact_type = exact_type;
+      }
       p->projection = projection;
       p->abstract_field = abstract_field;
       p->instance_method = !is_static && field.kind == KMethodDeclaration;
@@ -43806,7 +43962,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
         break;
     }
   }
-  c.jsx_factory = m->tsx ? jsx_factory(graph->arena, c.source, p->jsx_factory) : NULL;
+  c.jsx_factory = m->tsx ? jsx_factory(graph->arena, c.source, p->jsx_factory, p->jsx_import_source) : NULL;
   if (m->tsx && !c.jsx_factory)
     return false;
   c.trace = getenv("PULSEC_V2_TRACE") != NULL;
