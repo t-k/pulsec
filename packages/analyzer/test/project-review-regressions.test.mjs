@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { analyzeModule } = require('../src/index.cjs');
+const { analyzeModule } = require('../dist/index.cjs');
 
 test('analyzer A1-A3: TSX generic arrows, ternary/label dynamic imports, and top-level side effects', () => {
   // A1: TSX generic arrow

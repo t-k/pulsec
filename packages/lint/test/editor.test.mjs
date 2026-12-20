@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { serve } from '../src/lsp.mjs'
+import { serve } from '../dist/lsp.mjs'
 
 const path = resolve('example.ts')
 const uri = pathToFileURL(path).href

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { minify, minifyCode } from '../src/index.mjs';
+import { minify, minifyCode } from '../dist/index.mjs';
 
 function runJs(code) {
   return new Function(code)();

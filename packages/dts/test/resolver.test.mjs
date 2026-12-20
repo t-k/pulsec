@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { FastModuleResolver, loadTsconfig } from '../src/index.mjs';
+import { FastModuleResolver, loadTsconfig } from '../dist/index.mjs';
 
 test('FastModuleResolver resolves relative, TS ESM .js->.ts, index.ts, tsconfig paths, and externals', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-res-'));

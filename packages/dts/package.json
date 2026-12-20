@@ -22,32 +22,31 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-dts": "bin/pulsec-dts.mjs"
+    "pulsec-dts": "dist/bin/pulsec-dts.mjs"
   },
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     },
     "./vite": {
       "import": {
         "types": "./vite.d.ts",
-        "default": "./src/vite-plugin.mjs"
+        "default": "./dist/vite-plugin.mjs"
       }
     }
   },
   "files": [
-    "bin/",
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "vite.d.ts",
@@ -61,6 +60,8 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package dts",
+    "prepack": "node ../../scripts/build-ts.mjs --package dts",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

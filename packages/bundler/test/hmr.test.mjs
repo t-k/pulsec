@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createBundler, createHmrRuntime, createDevServer } from '../src/index.mjs';
+import { createBundler, createHmrRuntime, createDevServer } from '../dist/index.mjs';
 
 test('HMR incremental update: self-accept, dep-accept, unaccepted diamond -> full-reload, and stable IDs', () => {
   const ctx = createBundler({

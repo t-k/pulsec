@@ -10,7 +10,7 @@ import {
   analyzeBatch,
   analyzeFiles,
   analyzeDirectory,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('O1: static imports (default, named, namespace, type, inline type, side-effect, attributes, TS import=require)', () => {
   const src = `

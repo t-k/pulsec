@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { createRequire, SourceMap } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { bundle } = require('../src/index.cjs');
+const { bundle } = require('../dist/index.cjs');
 
 function withTmp(prefix, fn) {
   return async () => {

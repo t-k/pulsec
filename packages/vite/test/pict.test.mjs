@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import pulsecVite from '../src/index.mjs';
-import pulsecVitest from '../../vitest/src/index.mjs';
-import { transformFile, LoaderFsCache } from '../../node/src/index.mjs';
+import pulsecVite from '../dist/index.mjs';
+import pulsecVitest from '../../vitest/dist/index.mjs';
+import { transformFile, LoaderFsCache } from '../../node/dist/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pictPath = path.resolve(__dirname, '../verification/pict/integrations.tsv');

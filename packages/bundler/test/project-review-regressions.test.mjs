@@ -7,8 +7,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { bundle } = require('../src/index.cjs');
-const { createDevServer } = require('../src/hmr.cjs');
+const { bundle } = require('../dist/index.cjs');
+const { createDevServer } = require('../dist/hmr.cjs');
 
 async function evalEsm(code) {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { bundle } from '../src/index.mjs';
+import { bundle } from '../dist/index.mjs';
 
 test('TSX supports literal & in JSX attribute strings (Tailwind arbitrary variants) and HTML entities', () => {
   const r1 = bundle({

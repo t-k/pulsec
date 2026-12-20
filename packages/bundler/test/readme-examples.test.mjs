@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { bundle, createBundler, createDevServer } from '../src/index.mjs';
+import { bundle, createBundler, createDevServer } from '../dist/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BUNDLER_DIR = path.resolve(__dirname, '..');
@@ -84,7 +84,7 @@ describe('README examples verification (CI guard against doc/API drift)', () => 
         .filter(l => l.startsWith('npx pulsec-bundle '));
       assert.ok(cliLines.length >= 2, 'Expected at least 2 pulsec-bundle CLI examples in README');
 
-      const binPath = path.join(BUNDLER_DIR, 'bin/pulsec-bundle.mjs');
+      const binPath = path.join(BUNDLER_DIR, 'dist/bin/pulsec-bundle.mjs');
       for (const line of cliLines) {
         const cliArgs = line.replace(/^npx pulsec-bundle\s+/, '').split(/\s+/);
         execFileSync(process.execPath, [binPath, ...cliArgs], { cwd: tmp, stdio: 'pipe' });
@@ -107,7 +107,7 @@ describe('README examples verification (CI guard against doc/API drift)', () => 
         path.join(tmp, 'src/app.js'),
         'export const env = process.env.NODE_ENV;\nexport function add(a, b) { return a + b; }\n'
       );
-      const binPath = path.join(REPO_ROOT, 'packages/minifier/bin/pulsec-minify.mjs');
+      const binPath = path.join(REPO_ROOT, 'packages/minifier/dist/bin/pulsec-minify.mjs');
 
       assert.ok(MINIFIER_README.includes('pulsec-minify src/app.js --out dist/app.min.js --module'));
       execFileSync(process.execPath, [binPath, 'src/app.js', '--out', 'dist/app.min.js', '--module'], {

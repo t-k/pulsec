@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   analyzeModule,
   analyzeModuleSymbolUsage,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('Track C-1 AST: TypeScript type operators and non-coerced composite literals stay pure', () => {
   const pureCases = [

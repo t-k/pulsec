@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createProject } from '../src/index.mjs'
+import { createProject } from '../dist/index.mjs'
 test('check and lint share program and persist separate results', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'shared-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

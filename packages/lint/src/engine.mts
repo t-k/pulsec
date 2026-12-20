@@ -1,0 +1,378 @@
+/// <reference path="./external-deps.d.ts" />
+import { ts, compiler, compilerHost, parseProject, sourceOffset, stripBom } from '@pulsec/check/runtime'
+import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+import { strict as assert } from 'node:assert'
+import type TsTypes from 'typescript'
+import { applyFixes, type Edit } from './fix.mjs'
+import { typeQueries, isFloatingPromise, type TypeInfo, type TypeQueryFn } from './types.mjs'
+import { compileMatcher } from './native.mjs'
+import {
+  scanDebuggerStatements,
+  tryNativeLintC,
+  isTsUnavailableError,
+  withNativeLintHint,
+  type LintDiagnostic,
+} from './native-lint.mjs'
+
+export { applyFixes }
+export type { Edit, LintDiagnostic, TypeInfo }
+
+export interface SyntaxContext {
+  fileName: string
+  sourceFile: TsTypes.SourceFile
+  report(diagnostic: { node: TsTypes.Node; message: string; fix?: Edit | string }): void
+}
+
+export interface Context extends SyntaxContext {
+  ts: { checker: TsTypes.TypeChecker | undefined; getNode<N extends TsTypes.Node>(n: N): N }
+  typeOf: TypeQueryFn | undefined
+  isFloatingPromise(node: TsTypes.Expression): boolean
+}
+
+export type Visitors = Record<string, ((node: TsTypes.Node) => void) | undefined>
+
+export type ExpressionPattern = {
+  type: { promiseLike: boolean } | { floating: true }
+}
+
+export interface Pattern {
+  node: string
+  expression?: ExpressionPattern
+}
+
+export interface CreateRuleDef {
+  name: string
+  typed?: boolean
+  create(ctx: Context): Visitors
+  match?: undefined
+  message?: undefined
+  fix?: undefined
+}
+
+export interface MatchRuleDef {
+  name: string
+  match: Pattern
+  message: string
+  fix?: (node: TsTypes.Node) => string | Edit | undefined
+  typed?: boolean
+  create?: undefined
+}
+
+export type Rule = (CreateRuleDef | MatchRuleDef) & { readonly typed: boolean }
+
+export interface LintOptions {
+  rules?: readonly Rule[]
+  tsconfig?: string
+  assumeValid?: boolean
+  program?: TsTypes.Program
+  readFile?: (path: string) => string
+  onOutsideProgram?: (file: string) => void
+  cacheDir?: string
+  fix?: boolean
+}
+
+export interface ProjectOptions extends LintOptions {
+  cacheKey?: string
+  cacheDir?: string
+}
+
+export interface RuleSuiteCase {
+  code: string
+  errors: number
+  output?: string
+}
+
+export interface RuleSuite {
+  valid?: string[]
+  invalid?: RuleSuiteCase[]
+}
+
+function kindOf(name: string): number {
+  const kind = (compiler().SyntaxKind as unknown as Record<string, unknown>)[name]
+  if (typeof kind !== 'number') throw new TypeError('Unknown syntax kind ' + name)
+  return kind
+}
+
+export function defineRule(rule: CreateRuleDef | MatchRuleDef): Rule {
+  if (!rule?.name || Boolean(rule.match) === (typeof rule.create === 'function'))
+    throw new TypeError('Give a rule a name and either match or create')
+  if (!rule.match) return Object.freeze({ ...rule, typed: rule.typed ?? true }) as Rule
+  const { node, expression } = rule.match
+  if (node !== 'DebuggerStatement' && node !== 'ExpressionStatement') kindOf(node)
+  if (!rule.message || Object.keys(rule.match).some((k) => !['node', 'expression'].includes(k)))
+    throw new TypeError('Invalid pattern or message')
+  if (expression !== undefined) {
+    const exprType = (expression as { type?: { promiseLike?: unknown; floating?: unknown } })?.type
+    if (
+      node !== 'ExpressionStatement' ||
+      (typeof exprType?.promiseLike !== 'boolean' && exprType?.floating !== true) ||
+      Object.keys(expression).length !== 1 ||
+      Object.keys(exprType).length !== 1
+    )
+      throw new TypeError('Expected ExpressionStatement with expression.type.promiseLike')
+  }
+  return Object.freeze({ ...rule, typed: expression !== undefined }) as Rule
+}
+
+export const noDebugger: Rule = defineRule({
+  name: 'no-debugger',
+  match: { node: 'DebuggerStatement' },
+  message: 'Unexpected debugger statement.',
+  fix: () => ';',
+})
+
+export const noFloatingPromises: Rule = defineRule({
+  name: 'no-floating-promises',
+  match: { node: 'ExpressionStatement', expression: { type: { floating: true } } },
+  message: 'Handle this promise or explicitly discard it with void.',
+})
+
+export const recommended: readonly Rule[] = Object.freeze([noDebugger, noFloatingPromises])
+
+export async function loadConfig(path: string): Promise<ProjectOptions> {
+  return ((await import(pathToFileURL(resolve(path)).href)) as { default: ProjectOptions }).default
+}
+
+const flatten = (d: TsTypes.Diagnostic | TsTypes.DiagnosticWithLocation): string =>
+  ts.flattenDiagnosticMessageText(d.messageText, '\n')
+
+function programFor(files: string[], options: LintOptions, text?: string): TsTypes.Program | undefined {
+  if (options.program) return options.program
+  if (!(options.rules ?? recommended).some((r) => r.typed !== false)) return undefined
+  const config = parseProject(files, options)
+  if (text === undefined)
+    return ts.createProgram({ ...config, host: stripBom(compilerHost(config.options)) })
+  const host = compilerHost(config.options)
+  const read = host.readFile
+  host.readFile = (path: string) => (resolve(path) === files[0] ? text : read(path))
+  return ts.createProgram({ ...config, host: stripBom(host) })
+}
+
+interface InternalSourceFile extends TsTypes.SourceFile {
+  parseDiagnostics: TsTypes.DiagnosticWithLocation[]
+}
+
+function runner(
+  program: TsTypes.Program | undefined,
+  rules: readonly Rule[] = recommended,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+  options: LintOptions = {},
+): (fileName: string, text?: string) => LintDiagnostic[] {
+  const errors = program?.getConfigFileParsingDiagnostics() ?? []
+  if (errors.length) throw new Error(errors.map(flatten).join('\n'))
+  compiler()
+  const patterns = rules
+    .filter((r): r is MatchRuleDef & { readonly typed: boolean } => Boolean(r.match))
+    .map((r) => defineRule(r) as MatchRuleDef & { readonly typed: boolean })
+  const byKind = new Map<number, number>()
+  const match = compileMatcher(
+    patterns.map((r) => {
+      const kind = kindOf(r.match.node)
+      const exprType = r.match.expression?.type as { promiseLike?: boolean; floating?: true } | undefined
+      const flag = exprType?.floating ? 2 : r.typed ? 1 : 0
+      byKind.set(kind, flag | (byKind.get(kind) ?? 0))
+      const promise = exprType?.promiseLike
+      return { kind, required: promise === false ? 0 : flag, forbidden: promise === false ? 1 : 0 }
+    }),
+  )
+  const checker = program?.getTypeChecker()
+  const query = checker && typeQueries(checker)
+  let syntaxRun: ((fileName: string, text?: string) => LintDiagnostic[]) | undefined
+  const onOutsideProgram =
+    options.onOutsideProgram ??
+    ((file: string) => {
+      console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
+    })
+  return (fileName: string, text?: string): LintDiagnostic[] => {
+    const raw = program ? text : (text ?? readFile(fileName))
+    const source = program
+      ? program.getSourceFile(fileName)
+      : ts.createSourceFile(fileName, (raw ?? '').replace(/^\uFEFF/, ''), ts.ScriptTarget.Latest, true)
+    if (!source) {
+      const fallbackText = text ?? readFile(fileName)
+      onOutsideProgram(fileName)
+      syntaxRun ??= runner(
+        undefined,
+        rules.filter((r) => r.typed === false),
+        readFile,
+        options,
+      )
+      return syntaxRun(fileName, fallbackText)
+    }
+    const offset = raw !== undefined ? Number(raw.charCodeAt(0) === 0xfeff) : sourceOffset(source)
+    if (text !== undefined && source.text !== text.slice(offset))
+      throw new Error('Program text mismatch: ' + fileName)
+    const diagnostics: LintDiagnostic[] = []
+    function finish(): LintDiagnostic[] {
+      if (offset)
+        for (const d of diagnostics) {
+          d.start++
+          d.end++
+          if (d.line === 1) d.column++
+          if (d.fix) d.fix = { ...d.fix, start: d.fix.start + 1, end: d.fix.end + 1 }
+        }
+      return diagnostics.sort((a, b) => a.start - b.start || a.end - b.end)
+    }
+    function report(
+      ruleId: string,
+      { node, message, fix }: { node: TsTypes.Node; message: string; fix?: Edit | string },
+    ): void {
+      const start = node.getStart(source)
+      const end = node.end
+      const { line, character } = source!.getLineAndCharacterOfPosition(start)
+      diagnostics.push({
+        fileName,
+        ruleId,
+        message,
+        start,
+        end,
+        line: line + 1,
+        column: character + 1,
+        ...(fix === undefined ? {} : { fix: typeof fix === 'string' ? { start, end, text: fix } : fix }),
+      })
+    }
+    for (const d of (source as InternalSourceFile).parseDiagnostics) {
+      const { line, character } = source.getLineAndCharacterOfPosition(d.start)
+      diagnostics.push({
+        fileName,
+        ruleId: 'parse-error',
+        message: flatten(d),
+        start: d.start,
+        end: d.start + d.length,
+        line: line + 1,
+        column: character + 1,
+      })
+    }
+    if (diagnostics.length) return finish()
+    const visitors = new Map<number, ((node: TsTypes.Node) => void)[]>()
+    for (const rule of rules) {
+      if (rule.match) continue
+      const table = rule.create({
+        fileName,
+        sourceFile: source,
+        ts: { checker, getNode: (n) => n },
+        typeOf: query,
+        isFloatingPromise: (n) => isFloatingPromise(n, query!),
+        report: (d) => report(rule.name, d),
+      })
+      for (const [name, fn] of Object.entries(table)) {
+        if (!fn) continue
+        const kind = kindOf(name)
+        if (!visitors.has(kind)) visitors.set(kind, [])
+        visitors.get(kind)!.push(fn)
+      }
+    }
+    const nodes: TsTypes.Node[] = []
+    const batch: number[] = []
+    function visit(node: TsTypes.Node): void {
+      const callbacks = visitors.get(node.kind)
+      if (callbacks) for (const callback of callbacks) callback(node)
+      if (byKind.has(node.kind)) {
+        nodes.push(node)
+        const mask = byKind.get(node.kind)!
+        const expr = (node as TsTypes.ExpressionStatement).expression
+        const promise = mask & 1 && query && query(expr).isPromiseLike() ? 1 : 0
+        const floating = mask & 2 && query && isFloatingPromise(expr, query) ? 2 : 0
+        batch.push(node.kind, promise | floating)
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    if (nodes.length) {
+      const hits = match(Uint32Array.from(batch))
+      for (let i = 0; i < hits.length; i += 2) {
+        const node = nodes[hits[i]]
+        const rule = patterns[hits[i + 1]]
+        report(rule.name, { node, message: rule.message, fix: rule.fix?.(node) })
+      }
+    }
+    return finish()
+  }
+}
+
+export function builtinRuleNames(rules: readonly Rule[] = recommended): string[] | null {
+  const names: string[] = []
+  for (const r of rules) {
+    if (r === noDebugger) names.push('no-debugger')
+    else if (r === noFloatingPromises) names.push('no-floating-promises')
+    else return null
+  }
+  return [...new Set(names)]
+}
+
+export function lintText(
+  text: string,
+  options: LintOptions & { fileName?: string } = {},
+): LintDiagnostic[] {
+  const path = resolve(options.fileName ?? 'input.ts')
+  const rules = options.rules ?? recommended
+  try {
+    return runner(programFor([path], options, text), rules, undefined, options)(path, text)
+  } catch (error: unknown) {
+    if (isTsUnavailableError(error)) {
+      if (rules.every((r) => r === noDebugger)) {
+        return rules.length ? scanDebuggerStatements(path, text) : []
+      }
+      throw withNativeLintHint(error)
+    }
+    throw error
+  }
+}
+
+export function lintFiles(files: readonly string[], options: LintOptions = {}): LintDiagnostic[] {
+  let paths = [...new Set(files.map((f) => resolve(f)))]
+  const rules = options.rules ?? recommended
+  if (
+    options.assumeValid &&
+    rules.length === 1 &&
+    rules[0] === noDebugger &&
+    !options.program
+  ) {
+    paths = paths.filter((file) =>
+      (options.readFile?.(file) ?? readFileSync(file, 'utf8')).includes('debugger'),
+    )
+  }
+  if (!paths.length) return []
+  try {
+    const run = runner(programFor(paths, options), rules, options.readFile, options)
+    return paths.flatMap((path) => run(path))
+  } catch (error: unknown) {
+    if (isTsUnavailableError(error)) {
+      if (rules.every((r) => r === noDebugger)) {
+        if (!rules.length) return []
+        const readFile = options.readFile ?? ((file: string) => readFileSync(file, 'utf8'))
+        return paths.flatMap((path) => scanDebuggerStatements(path, readFile(path)))
+      }
+      const names = builtinRuleNames(rules)
+      if (names && options.tsconfig && !options.program) {
+        const native = tryNativeLintC(paths, {
+          ...options,
+          builtinRuleNames: names,
+          ts7FallbackOnly: true,
+        })
+        if (native !== null) return native
+      }
+      throw withNativeLintHint(error)
+    }
+    throw error
+  }
+}
+
+export class RuleTester {
+  options: LintOptions & { fileName?: string }
+  constructor(options: LintOptions & { fileName?: string } = {}) {
+    this.options = options
+  }
+  run(rule: Rule, { valid = [], invalid = [] }: RuleSuite): void {
+    const lint = (code: string) => lintText(code, { ...this.options, rules: [rule] })
+    for (const code of valid) assert.deepEqual(lint(code), [])
+    for (const { code, errors, output } of invalid) {
+      const diagnostics = lint(code)
+      assert.ok(diagnostics.every((d) => d.ruleId === rule.name))
+      assert.equal(diagnostics.length, errors)
+      if (output !== undefined) assert.equal(applyFixes(code, diagnostics), output)
+    }
+  }
+}

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { bundle } from '../src/index.mjs';
+import { bundle } from '../dist/index.mjs';
 
 const tsvPath = new URL('../../../verification/pict/bundler.tsv', import.meta.url);
 const seedPath = new URL('../../../verification/pict/bundler.seed.tsv', import.meta.url);

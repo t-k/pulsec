@@ -22,26 +22,25 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-minify": "bin/pulsec-minify.mjs"
+    "pulsec-minify": "dist/bin/pulsec-minify.mjs"
   },
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     }
   },
   "files": [
-    "bin/",
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "README.md",
@@ -54,6 +53,8 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package minifier",
+    "prepack": "node ../../scripts/build-ts.mjs --package minifier",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

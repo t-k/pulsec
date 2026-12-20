@@ -8,7 +8,7 @@ import {
   buildDependencyGraph,
   createAnalyzerCache,
   createResolver,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('static edges preserve original source order across mixed re-export and import', () => {
   const graph = buildDependencyGraph({

@@ -12,25 +12,25 @@
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "default": "./src/index.mjs"
+      "default": "./dist/index.mjs"
     },
-    "./runtime": "./src/runtime.mjs"
+    "./runtime": "./dist/runtime.mjs"
   },
   "types": "./index.d.ts",
   "bin": {
-    "pulsec-check": "bin/pulsec-check.mjs"
+    "pulsec-check": "dist/bin/pulsec-check.mjs"
   },
   "files": [
-    "src/",
-    "bin/",
+    "dist/",
     "index.d.ts",
     "c-native/",
     "!c-native/build/"
   ],
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package check",
     "test": "node --test test/*.test.mjs",
     "build:native": "node c-native/build.mjs",
-    "prepack": "node c-native/build.mjs --stage-vendor",
+    "prepack": "node ../../scripts/build-ts.mjs --package check && node c-native/build.mjs --stage-vendor",
     "postpack": "node c-native/build.mjs --clean-vendor"
   },
   "engines": {
