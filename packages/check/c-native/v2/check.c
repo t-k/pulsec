@@ -18571,6 +18571,20 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
     }
     return true;
   }
+  if ((x.kind == TYPE_FUNCTION || x.kind == TYPE_APPLICATION) && y.kind == TYPE_FUNCTION &&
+      y.signature && !y.signature->overload && !y.signature->rest && !y.signature->predicate &&
+      y.signature->count == 1 && y.signature->type_count == 1 && y.signature->type_params &&
+      y.signature->parameters[0] == y.signature->type_params[0] &&
+      y.signature->result == y.signature->type_params[0] && depth < 16) {
+    TypeId xrec = x.kind == TYPE_APPLICATION ? concrete_record(c, formal, 0) : formal;
+    Signature *xsig = xrec > TYPE_POISON ? c->graph.types[xrec].signature : NULL;
+    if (xsig && !xsig->overload && xsig->count == 1 && xsig->parameters[0] && xsig->result) {
+      TypeId xp0 = v2_instantiate(&c->graph, xsig->parameters[0], map[0]);
+      if (xp0 > TYPE_POISON && c->graph.types[xp0].kind != TYPE_UNKNOWN &&
+          satisfies_constraint(c, xp0, c->graph.types[y.signature->type_params[0]].base, 0))
+        return infer_argument(c, map, xsig->result, xp0, depth + 1);
+    }
+  }
   if ((x.kind == TYPE_RECORD || x.kind == TYPE_APPLICATION) && y.kind == TYPE_FUNCTION &&
       y.signature && !y.signature->overload && !y.signature->generic && !y.signature->rest && depth < 16) {
     TypeId xr_id = x.kind == TYPE_APPLICATION ? concrete_record(c, formal, 0) : formal;
@@ -18601,10 +18615,6 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && !x.signature->overload && !y.signature->overload &&
       (x.signature->count == y.signature->count || (x.signature->count > y.signature->count &&
        !x.signature->rest && !y.signature->rest && y.signature->required <= x.signature->required))) {
-    if ((c->graph.types[x.signature->result].kind == TYPE_PARAMETER ||
-         c->graph.types[x.signature->result].kind == TYPE_APPLICATION) &&
-        !infer_argument(c, map, x.signature->result, y.signature->result, depth + 1))
-      return false;
     for (uint32_t k = 0; k < y.signature->count; k++) {
       TypeId parameter = x.signature->parameters[k], input = y.signature->parameters[k];
       if (input == TYPE_ANY && c->graph.types[parameter].kind == TYPE_PARAMETER) {
@@ -20902,6 +20912,16 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
     if (!explicit_count && expected > TYPE_POISON && expected != TYPE_UNKNOWN && expected != TYPE_ANY) {
       TypeId res_app = c->graph.types[s->result].application ? c->graph.types[s->result].application : s->result;
       TypeId exp_app = c->graph.types[expected].application ? c->graph.types[expected].application : expected;
+      if (c->graph.types[res_app].kind == TYPE_DEFERRED && c->graph.types[res_app].parameter) {
+        TypeId ex = expand_alias(c, res_app);
+        if (ex > TYPE_POISON)
+          res_app = c->graph.types[ex].application ? c->graph.types[ex].application : ex;
+      }
+      if (c->graph.types[exp_app].kind == TYPE_DEFERRED && c->graph.types[exp_app].parameter) {
+        TypeId ex = expand_alias(c, exp_app);
+        if (ex > TYPE_POISON)
+          exp_app = c->graph.types[ex].application ? c->graph.types[ex].application : ex;
+      }
       if (c->graph.types[res_app].kind == TYPE_APPLICATION) {
         TypeId orig_res = res_app, orig_exp = exp_app;
         for (unsigned hop = 0; hop < 4 && (c->graph.types[exp_app].kind != TYPE_APPLICATION ||
@@ -20978,9 +20998,18 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = c->graph.types[res_app].signature});
         TypeId ef = c->graph.types[exp_app].kind == TYPE_FUNCTION ? exp_app :
             v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = c->graph.types[exp_app].signature});
-        if (!infer_argument(c, map, rf, ef, 0))
+        if (!infer_argument(c, map, rf, ef, 0)) {
           for (uint32_t k = 0; k < s->type_count; k++)
             map[k].argument = saved[k];
+          Signature *rsig = c->graph.types[rf].signature, *esig = c->graph.types[ef].signature;
+          if (rsig && esig && !rsig->overload && !esig->overload && rsig->count == esig->count) {
+            for (uint32_t k = 0; k < rsig->count; k++)
+              if (rsig->parameters[k] && esig->parameters[k] &&
+                  !infer_argument(c, map, rsig->parameters[k], esig->parameters[k], 0))
+                for (uint32_t m = 0; m < s->type_count; m++)
+                  map[m].argument = saved[m];
+          }
+        }
       }
     }
     /* A callback factory can expose an otherwise uninferred parameter through
@@ -21389,8 +21418,12 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                    (node(c, arg).kind == KCallExpression || node(c, arg).kind == KConditionalExpression) &&
                    (c->graph.types[s->parameters[k]].kind == TYPE_APPLICATION ||
                     c->graph.types[s->parameters[k]].application ||
-                    c->graph.types[s->parameters[k]].kind == TYPE_FUNCTION)) {
-          TypeId ctx = c->graph.types[s->parameters[k]].application ? c->graph.types[s->parameters[k]].application : s->parameters[k];
+                    c->graph.types[s->parameters[k]].kind == TYPE_FUNCTION ||
+                    (c->graph.types[s->parameters[k]].kind == TYPE_DEFERRED && c->graph.types[s->parameters[k]].parameter &&
+                     c->graph.types[expand_alias(c, s->parameters[k])].kind == TYPE_FUNCTION))) {
+          TypeId ctx = c->graph.types[s->parameters[k]].application ? c->graph.types[s->parameters[k]].application :
+              (c->graph.types[s->parameters[k]].kind == TYPE_DEFERRED && c->graph.types[s->parameters[k]].parameter ?
+               expand_alias(c, s->parameters[k]) : s->parameters[k]);
           TypeMapper *cm = alloc_zero(c->graph.arena, s->type_count * sizeof *cm);
           for (uint32_t h = 0; h < s->type_count; h++) {
             TypeId fill = map[h].argument;
@@ -34668,7 +34701,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       contextual_arrow(c, consequent, c->graph.types[expected].signature) :
       expected && node(c, consequent).kind == KConditionalExpression ? conditional(c, consequent, expected) :
       expected && node(c, consequent).kind == KCallExpression &&
-      (c->graph.types[expected].kind == TYPE_APPLICATION || c->graph.types[expected].application) ?
+      (c->graph.types[expected].kind == TYPE_APPLICATION || c->graph.types[expected].application ||
+       c->graph.types[expected].kind == TYPE_FUNCTION) ?
       contextual_call(c, consequent, expected, 0) :
       node(c, consequent).kind == KArrayLiteralExpression && !node(c, consequent).child_count ?
       array_of(c, TYPE_NEVER) : expected && (node(c, consequent).kind == KObjectLiteralExpression ||
@@ -34738,7 +34772,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       (c->graph.types[expected].kind == TYPE_TUPLE || c->graph.types[expected].kind == TYPE_UNION) ?
       check_expr(c, alternate, expected, alternate) :
       expected && node(c, alternate).kind == KCallExpression &&
-      (c->graph.types[expected].kind == TYPE_APPLICATION || c->graph.types[expected].application) ?
+      (c->graph.types[expected].kind == TYPE_APPLICATION || c->graph.types[expected].application ||
+       c->graph.types[expected].kind == TYPE_FUNCTION) ?
       contextual_call(c, alternate, expected, 0) :
       expected && node(c, alternate).kind == KCallExpression ? check_expr(c, alternate, expected, alternate) : synth_expr(c, alternate);
   c->values = saved;
@@ -34772,6 +34807,19 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
     if (without(c, a, TYPE_UNDEFINED) == a && without(c, b, TYPE_UNDEFINED) == b &&
         without(c, expected, TYPE_UNDEFINED) != expected)
       return pair(c, a, b);
+    if (a != expected && b != expected &&
+        node(c, i).parent != V2_NONE && node(c, node(c, i).parent).kind == KCallExpression &&
+        (c->graph.types[a].kind == TYPE_APPLICATION || c->graph.types[a].application || c->graph.types[a].kind == TYPE_FUNCTION) &&
+        (c->graph.types[b].kind == TYPE_APPLICATION || c->graph.types[b].application || c->graph.types[b].kind == TYPE_FUNCTION) &&
+        (c->graph.types[expected].kind == TYPE_APPLICATION || c->graph.types[expected].application)) {
+      V2Type ea = c->graph.types[c->graph.types[expected].application ? c->graph.types[expected].application : expected];
+      bool exp_has_unknown = false;
+      for (uint32_t m = 0; ea.kind == TYPE_APPLICATION && m < ea.count; m++)
+        if (ea.members[m] == TYPE_UNKNOWN)
+          exp_has_unknown = true;
+      if (exp_has_unknown)
+        return pair(c, a, b);
+    }
     return expected;
   }
   /* Error recovery uses the same union behavior as any, but only after

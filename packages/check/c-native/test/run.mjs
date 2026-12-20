@@ -14902,6 +14902,49 @@ test('wave2 aliased destructuring identifier default and generic construct signa
   project(t, src.replace('throw new TimeoutError(info);', 'throw new TimeoutError(123);'), {}, cfg)('check', 2)
 })
 
+test('wave2 pipe contextual operator inference with conditional branches and generic identity', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> {
+      value!: T;
+      pipe<A>(op1: Op<T, A>): O<A>;
+      pipe<A, B>(op1: Op<T, A>, op2: Op<A, B>): O<B>;
+      pipe<A, B, C>(op1: Op<T, A>, op2: Op<A, B>, op3: Op<B, C>): O<C>;
+      pipe(...ops: Op<any, any>[]): O<any> { return this; }
+    }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    declare function filter<T, S extends T>(p: (v: T, i: number) => v is S): Op<T, S>;
+    declare function filter<T>(p: (v: T, i: number) => boolean, thisArg?: any): Mono<T>;
+    declare function take<T>(c: number): Mono<T>;
+    declare function defaultIfEmpty<T, R>(d: R): Op<T, T | R>;
+    declare function throwIfEmpty<T>(f?: () => any): Mono<T>;
+    declare function identity<T>(x: T): T;
+    export function first<T, D>(predicate?: ((v: T, i: number, s: O<T>) => boolean) | null, defaultValue?: D): Op<T, T | D> {
+      const hasDefault = arguments.length >= 2;
+      return (source: O<T>) => source.pipe(
+        predicate ? filter((v, i) => predicate(v, i, source)) : identity,
+        take(1),
+        hasDefault ? defaultIfEmpty(defaultValue!) : throwIfEmpty(() => new Error())
+      );
+    }
+    export function elementAt<T, D = T>(index: number, defaultValue?: D): Op<T, T | D> {
+      const hasDefault = arguments.length >= 2;
+      return (source: O<T>) => source.pipe(
+        filter((v, i) => i === index),
+        take(1),
+        hasDefault ? defaultIfEmpty(defaultValue!) : throwIfEmpty(() => new Error())
+      );
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong callback parameter annotation in piped filter must fail
+  project(t, src.replace('filter((v, i) => i === index)', 'filter((v: string, i) => i === index)'), {}, cfg)('check', 2)
+  // Negative: incompatible return type from piped conditional operators must fail
+  project(t, src.replace('export function elementAt<T, D = T>(index: number, defaultValue?: D): Op<T, T | D>', 'export function elementAt<T, D = T>(index: number, defaultValue?: D): Op<T, number>'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
