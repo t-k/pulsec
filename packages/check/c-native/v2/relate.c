@@ -382,15 +382,29 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       TypeMapper map = {hp0, np0};
       bool inherits = a->signature->result == b->signature->result;
       TypeId cur = a->signature->result;
+      TypeId cur_arg = hp0;
       for (unsigned d = 0; !inherits && d < 8 && cur > TYPE_POISON; d++) {
         TypeId sup = g->types[cur].heritage;
         if (!sup) break;
         if (g->types[sup].application) sup = g->types[sup].application;
         TypeId base = g->types[sup].kind == TYPE_APPLICATION ? g->types[sup].base :
             g->types[sup].instance ? g->types[sup].instance->source : sup;
-        if (base == b->signature->result) inherits = true;
+        if (g->types[sup].kind == TYPE_APPLICATION && g->types[sup].count == 1) {
+          TypeId cur_p0 = g->types[cur].parameter_count == 1 ? g->types[cur].parameters[0] : 0;
+          TypeId sup_m0 = g->types[sup].members[0];
+          if (cur_p0 && sup_m0 != cur_p0)
+            cur_arg = v2_instantiate(g, sup_m0, (TypeMapper){cur_p0, cur_arg});
+          if (cur_arg == TYPE_POISON)
+            break;
+        } else {
+          cur_arg = 0;
+        }
+        if (base == b->signature->result && cur_arg == hp0)
+          inherits = true;
         cur = base;
       }
+      a = &g->types[from];
+      b = &g->types[to];
       if (inherits) {
         bool ok = true;
         for (uint32_t j = 0; ok && j < a->signature->count; j++) {
@@ -398,8 +412,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           a = &g->types[from];
           b = &g->types[to];
           ok = hp != TYPE_POISON &&
-               (relate(g, b->signature->parameters[j], hp, &current, depth + 1, unknown) == REL_TRUE ||
-                relate(g, hp, b->signature->parameters[j], &current, depth + 1, unknown) == REL_TRUE);
+               relate(g, b->signature->parameters[j], hp, &current, depth + 1, unknown) == REL_TRUE;
         }
         if (ok)
           return REL_TRUE;
@@ -514,7 +527,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->base == TYPE_STRING &&
       b->base == TYPE_STRING && a->literal && b->literal && eq(a->literal, b->literal) &&
-      a->aliasCount == b->aliasCount && !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
+      a->aliasCount > 0 && a->aliasCount == b->aliasCount &&
+      !memcmp(a->aliasTypeArguments, b->aliasTypeArguments, a->aliasCount * sizeof(TypeId)))
     return REL_TRUE;
   if (a->kind == TYPE_INDEXED && b->kind == TYPE_INDEXED && a->excluded == b->excluded &&
       g->types[a->parameter].literal && g->types[b->parameter].literal && eq(g->types[a->parameter].literal, "keyof") &&
@@ -614,18 +628,153 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       !g->types[b->aliasTypeArguments[1]].base && !g->types[b->aliasTypeArguments[1]].signature &&
       !g->types[b->aliasTypeArguments[1]].construct && !g->types[b->aliasTypeArguments[1]].number_index) {
     bool all_opt = true;
-    for (Property *p = g->types[b->aliasTypeArguments[1]].properties; all_opt && p; p = p->next)
+    for (Property *p = g->types[b->aliasTypeArguments[1]].properties; all_opt && p; p = p->next) {
       all_opt = !p->owner && p->optional;
+      if (!all_opt) break;
+      if (a->kind == TYPE_RECORD && !a->incomplete) {
+        bool found = false;
+        for (Property *q = a->properties; all_opt && q; q = q->next)
+          if (eq(q->name, p->name)) {
+            found = true;
+            V2Type qt = g->types[q->type];
+            for (uint32_t m = 0; all_opt && m < (qt.kind == TYPE_UNION ? qt.count : 1); m++) {
+              TypeId arm = qt.kind == TYPE_UNION ? qt.members[m] : q->type;
+              if (arm == TYPE_UNDEFINED && p->optional) continue;
+              Relation r = relate(g, arm, p->type, &current, depth + 1, unknown);
+              a = &g->types[from];
+              b = &g->types[to];
+              qt = g->types[q->type];
+              if (r != REL_TRUE)
+                all_opt = false;
+            }
+          }
+        if (all_opt && !found && a->base) {
+          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          a = &g->types[from];
+          b = &g->types[to];
+          if (r != REL_TRUE)
+            all_opt = false;
+        }
+      } else if (a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete && a->aliasCount) {
+        for (uint32_t k = 0; all_opt && k < a->aliasCount; k++) {
+          TypeId arm_id = a->aliasTypeArguments[k];
+          V2Type arm = g->types[arm_id];
+          if (arm.kind == TYPE_RECORD && !arm.incomplete) {
+            for (Property *q = arm.properties; all_opt && q; q = q->next)
+              if (eq(q->name, p->name)) {
+                V2Type qt = g->types[q->type];
+                for (uint32_t m = 0; all_opt && m < (qt.kind == TYPE_UNION ? qt.count : 1); m++) {
+                  TypeId qarm = qt.kind == TYPE_UNION ? qt.members[m] : q->type;
+                  if (qarm == TYPE_UNDEFINED && p->optional) continue;
+                  Relation r = relate(g, qarm, p->type, &current, depth + 1, unknown);
+                  a = &g->types[from];
+                  b = &g->types[to];
+                  qt = g->types[q->type];
+                  if (r != REL_TRUE)
+                    all_opt = false;
+                }
+              }
+          } else {
+            all_opt = false;
+          }
+        }
+      } else if (from == b->aliasTypeArguments[0] &&
+                 ((p->name && p->name[0] == '[') ||
+                  (from < TYPE_LITERAL && (p->type == TYPE_NEVER || p->type == TYPE_UNDEFINED) &&
+                   p->name && !eq(p->name, "length") && !eq(p->name, "toString") && !eq(p->name, "valueOf")))) {
+        continue;
+      } else {
+        all_opt = false;
+      }
+    }
     if (all_opt && relate(g, from, b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
   }
   if (b->kind == TYPE_RECORD && b->intersection && b->base && !b->incomplete &&
       !b->signature && !b->construct && !b->number_index) {
     bool all_opt = true;
-    for (Property *p = b->properties; all_opt && p; p = p->next)
+    for (Property *p = b->properties; all_opt && p; p = p->next) {
       all_opt = !p->owner && p->optional;
+      if (!all_opt) break;
+      if (a->kind == TYPE_RECORD && !a->incomplete) {
+        bool found = false;
+        for (Property *q = a->properties; all_opt && q; q = q->next)
+          if (eq(q->name, p->name)) {
+            found = true;
+            V2Type qt = g->types[q->type];
+            for (uint32_t m = 0; all_opt && m < (qt.kind == TYPE_UNION ? qt.count : 1); m++) {
+              TypeId arm = qt.kind == TYPE_UNION ? qt.members[m] : q->type;
+              if (arm == TYPE_UNDEFINED && p->optional) continue;
+              Relation r = relate(g, arm, p->type, &current, depth + 1, unknown);
+              a = &g->types[from];
+              b = &g->types[to];
+              qt = g->types[q->type];
+              if (r != REL_TRUE)
+                all_opt = false;
+            }
+          }
+        if (all_opt && !found && a->base) {
+          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          a = &g->types[from];
+          b = &g->types[to];
+          if (r != REL_TRUE)
+            all_opt = false;
+        }
+      } else if (a->kind == TYPE_DEFERRED && a->intersection && !a->incomplete && a->aliasCount) {
+        for (uint32_t k = 0; all_opt && k < a->aliasCount; k++) {
+          TypeId arm_id = a->aliasTypeArguments[k];
+          V2Type arm = g->types[arm_id];
+          if (arm.kind == TYPE_RECORD && !arm.incomplete) {
+            for (Property *q = arm.properties; all_opt && q; q = q->next)
+              if (eq(q->name, p->name)) {
+                V2Type qt = g->types[q->type];
+                for (uint32_t m = 0; all_opt && m < (qt.kind == TYPE_UNION ? qt.count : 1); m++) {
+                  TypeId qarm = qt.kind == TYPE_UNION ? qt.members[m] : q->type;
+                  if (qarm == TYPE_UNDEFINED && p->optional) continue;
+                  Relation r = relate(g, qarm, p->type, &current, depth + 1, unknown);
+                  a = &g->types[from];
+                  b = &g->types[to];
+                  qt = g->types[q->type];
+                  if (r != REL_TRUE)
+                    all_opt = false;
+                }
+              }
+          } else {
+            all_opt = false;
+          }
+        }
+      } else if (from == b->base &&
+                 ((p->name && p->name[0] == '[') ||
+                  (from < TYPE_LITERAL && (p->type == TYPE_NEVER || p->type == TYPE_UNDEFINED) &&
+                   p->name && !eq(p->name, "length") && !eq(p->name, "toString") && !eq(p->name, "valueOf")))) {
+        continue;
+      } else {
+        all_opt = false;
+      }
+    }
     if (all_opt && relate(g, from, b->base, &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
+  }
+  /* A conditional infer alias over T extends Wrapper<any> has upper bound any.
+     Only widen on the covariant source side, never when writing to it. */
+  if (a->kind == TYPE_DEFERRED && a->parameter && a->aliasCount == 1 && to != TYPE_NEVER &&
+      g->types[a->parameter].kind == TYPE_ALIAS &&
+      g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER) {
+    V2Type alias = g->types[a->parameter];
+    V2Type body = g->types[alias.base];
+    TypeId tp = a->aliasTypeArguments[0];
+    TypeId tb = g->types[tp].base;
+    if (alias.parameter && body.conditional && body.aliasCount == 4 &&
+        body.aliasTypeArguments[0] == alias.parameter && body.aliasTypeArguments[3] == TYPE_NEVER &&
+        g->types[body.aliasTypeArguments[2]].inferred && tb && tb != tp) {
+      V2Type pattern = g->types[body.aliasTypeArguments[1]];
+      V2Type bin = g->types[tb];
+      if (pattern.kind == TYPE_DEFERRED && pattern.parameter && pattern.aliasCount == 1 &&
+          pattern.aliasTypeArguments[0] == body.aliasTypeArguments[2] &&
+          bin.kind == TYPE_DEFERRED && bin.parameter == pattern.parameter && bin.aliasCount == 1 &&
+          bin.aliasTypeArguments[0] == TYPE_ANY)
+        return REL_TRUE;
+    }
   }
   /* A parameter satisfies its whole constraint even when it satisfies
      no individual arm of that constraint for all substitutions. */
@@ -1020,11 +1169,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     for (uint32_t j = 0; j < b->count; j++)
       mb[j] = (TypeMapper){ob.parameters[j], b->members[j], j ? mb + j - 1 : NULL};
     TypeId ia = v2_instantiate(g, a->base, ma[a->count - 1]);
+    a = &g->types[from];
+    b = &g->types[to];
     TypeId ib = v2_instantiate(g, b->base, mb[b->count - 1]);
+    a = &g->types[from];
+    b = &g->types[to];
     if (ia > TYPE_POISON && ib > TYPE_POISON && (ia != from || ib != to) &&
         g->types[ia].kind == TYPE_RECORD && g->types[ib].kind == TYPE_RECORD &&
         relate(g, ia, ib, &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
+    a = &g->types[from];
+    b = &g->types[to];
   }
   if (a->kind == TYPE_APPLICATION && g->types[a->base].array_interface && g->types[a->base].number_index &&
       a->count == g->types[a->base].parameter_count && a->count > 0 && b->kind == TYPE_ARRAY) {
@@ -1033,11 +1188,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     for (uint32_t j = 0; j < a->count; j++)
       map[j] = (TypeMapper){owner.parameters[j], a->members[j], j ? map + j - 1 : NULL};
     TypeId elem = v2_instantiate(g, owner.number_index, map[a->count - 1]);
+    a = &g->types[from];
+    b = &g->types[to];
     if (elem > TYPE_POISON && g->types[elem].kind == TYPE_DEFERRED && g->types[elem].parameter &&
         g->types[elem].aliasCount == 1 && g->types[g->types[elem].parameter].kind == TYPE_ALIAS) {
       V2Type alias = g->types[g->types[elem].parameter];
       if (alias.parameter) {
         TypeId red = v2_instantiate(g, alias.base, (TypeMapper){alias.parameter, g->types[elem].aliasTypeArguments[0]});
+        a = &g->types[from];
+        b = &g->types[to];
         if (red > TYPE_POISON)
           elem = red;
       }

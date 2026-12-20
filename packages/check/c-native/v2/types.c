@@ -725,13 +725,16 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Required") || eq(t.literal, "ReturnType") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
+    bool has_any = false;
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
       if (args[j] == TYPE_POISON)
         return TYPE_POISON;
       if (t.intersection && args[j] == TYPE_ANY)
-        return TYPE_ANY;
+        has_any = true;
     }
+    if (has_any)
+      return TYPE_ANY;
     if (t.parameter && t.aliasCount == 1 && args[0] == TYPE_NEVER) {
       V2Type alias = g->types[t.parameter];
       for (unsigned j = 0; j < 16 && alias.kind == TYPE_ALIAS && alias.aliasCount == 1 && alias.parameter; j++) {
@@ -941,11 +944,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   }
   if (orig_app) {
     TypeId new_app = substitute(g, orig_app, mapper, pending, depth + 1);
+    if (new_app == TYPE_POISON)
+      goto fail;
     /* Substitution can materialize the application as a record. Preserve
        the application descriptor, never a second record in this field. */
     if (g->types[new_app].kind == TYPE_RECORD)
       new_app = g->types[new_app].application;
-    if (g->types[new_app].kind == TYPE_APPLICATION)
+    if (new_app > TYPE_POISON && g->types[new_app].kind == TYPE_APPLICATION)
       t.application = new_app;
   }
   t.uid = entry->result_uid;

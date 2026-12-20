@@ -16123,3 +16123,69 @@ test('wave2 operators batch6: combineLatestWith, onErrorResumeNextWith, share, s
   `
   project(t, ssBad, {}, cfg)('check', 2)
 })
+
+test('wave2 review fixes: soundness regressions from 2-model audit', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM', 'DOM.Iterable'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+
+  // Astra MF-1 + Neon MF-5: Derived<T> extends Base<string> must not match typeof Base
+  const derivedBaseBad = `
+    class Base<T> { x!: T; constructor(v: T) {} }
+    class Derived<T> extends Base<string> { constructor(v: string) { super(v); } }
+    declare function take(C: typeof Base): void;
+    export function f() { take(Derived); }
+  `
+  project(t, derivedBaseBad, {}, cfg)('check', 2)
+
+  // Neon MF-6: intersection target with optional property must reject conflicting property on source
+  project(t, 'type T = { a: number } & { opt?: number }; export const x: T = { a: 1, opt: "bad" };', {}, cfg)('check', 1)
+  // Adjacent positive: matching optional property or undefined passes
+  project(t, 'type T = { a: number } & { opt?: number }; declare const s: { a: number; opt?: number }; export const x: T = s;', {}, cfg)('check', 0)
+
+  // Astra MF-2: ObservedValueOf<O> where O extends In<any> widens on read, NOT on write
+  const obsReadOk = `
+    interface O<T> { v: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    export function f<T extends In<any>>(x: Val<T>): string { return x; }
+  `
+  project(t, obsReadOk, {}, cfg)('check', 0)
+  const obsWriteBad = `
+    interface O<T> { v: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    export function f<T extends In<any>>(x: number): Val<T> { return x; }
+  `
+  project(t, obsWriteBad, {}, cfg)('check', 2)
+
+  // Neon MF-3: conditional rest-parameter extraction requires compatible result types
+  const condRestBad = `
+    type Bad<X, Y extends readonly any[]> = ((arg: X, ...rest: Y) => number) extends (...args: infer U) => string ? U : never;
+    export function f<T, A extends readonly unknown[]>(x: [T, ...A]): Bad<T, A> { return x; }
+  `
+  project(t, condRestBad, {}, cfg)('check', 2)
+
+  // Astra MF-3: non-distributive conditional [T] extends [string] must not distribute unions
+  const nonDistBad = `
+    type Box<T> = [T] extends [string] ? "yes" : "no";
+    export function f(x: Box<string | number>): "yes" { return x; }
+  `
+  project(t, nonDistBad, {}, cfg)('check', 2)
+
+  // Neon MF-7: { ...x, a: "bad" } must not silently satisfy generic T extends { a: number }
+  const spreadBad = `
+    export function f<T extends { a: number }>(x: T): T { return { ...x, a: "bad" }; }
+  `
+  project(t, spreadBad, {}, cfg)('check', 2)
+
+  // Neon SF-3: direct self-reference inside spread or computed property name is not enabled by self_temp
+  project(t, 'declare class Box<T> { constructor(o: any); } export function f() { const b = new Box({ ...b }); return b; }', {}, cfg)('check', 2)
+  project(t, 'declare class Box<T> { constructor(o: any); } export function f() { const b = new Box({ [b]: () => {} }); return b; }', {}, cfg)('check', 2)
+
+  // SF-6: without/guard narrows literal true out of true | "x"
+  project(t, 'export function f(x: true | "ok"): "ok" { if (x === true) return "ok"; return x; }', {}, cfg)('check', 0)
+  project(t, 'export function f(x: true | "ok"): true { if (x === true) return true; return x; }', {}, cfg)('check', 1)
+
+  // LiteralUnion<T, string> = T | (string & { _?: never }) accepts string while rejecting conflicting object property
+  project(t, 'type LU = "a" | (string & { _?: never }); export function f(s: string): LU { return s; }', {}, cfg)('check', 0)
+  project(t, 'type T = { a: number } & { _?: never }; export const x: T = { a: 1, _: "bad" };', {}, cfg)('check', 1)
+})
