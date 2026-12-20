@@ -14540,3 +14540,35 @@ test('wave2 new generic class without explicit type arg defaults uninferred para
   // Negative: Notification<unknown> must not be assignable to Notification<string>
   project(t, src + '\nconst n = new Notification("C");\nexport const bad: Notification<string> = n;', {}, cfg)('check', 2)
 })
+
+test('wave2 record narrowing union as-cast and falsy literal 0/empty-string guard', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; }
+    interface NextN<T> { kind: 'N'; value: T; }
+    interface ErrN { kind: 'E'; error: any; }
+    interface DoneN { kind: 'C'; }
+    type Notif<T> = NextN<T> | ErrN | DoneN;
+    declare function obs<T>(n: Notif<T>): void;
+    export class Notification<T> {
+      constructor(public readonly kind: 'N' | 'E' | 'C', public readonly value?: T, public readonly error?: any) {}
+      observe(): void {
+        return obs(this as Notif<T>);
+      }
+      toObs(o: Observable<T>): Observable<T> {
+        const result = this.kind === 'N' ? o : 0;
+        if (!result) throw new Error('bad');
+        return result;
+      }
+    }
+    export function nonEmpty(x: string | ''): string {
+      if (!x) return 'fallback';
+      return x;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: unrelated union cast must not be accepted
+  project(t, src.replace("obs(this as Notif<T>)", "obs(this as ({ kind: 'X' } | { kind: 'Y' }) as any) && (this as ({ kind: 'X' } | { kind: 'Y' }))"), {}, cfg)('check', 2)
+  // Negative: non-zero literal 1 must NOT be narrowed away by if (!result)
+  project(t, src.replace('? o : 0;', '? o : 1;'), {}, cfg)('check', 1)
+})

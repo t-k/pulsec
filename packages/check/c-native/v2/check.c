@@ -37539,6 +37539,35 @@ static TypeId synth(Checker *c, uint32_t i) {
         c->graph.types[target].aliasCount >= 2 &&
         accepts_argument(c, target, expand_alias(c, value), 0))
       return target;
+    if (n.kind == KAsExpression && c->graph.types[value].kind == TYPE_RECORD &&
+        !c->graph.types[value].incomplete) {
+      TypeId exp_t = expand_alias(c, target);
+      V2Type tu = c->graph.types[exp_t], val = c->graph.types[value];
+      if (tu.kind == TYPE_UNION && tu.count > 0) {
+        bool all_sub = true;
+        for (uint32_t k = 0; all_sub && k < tu.count; k++) {
+          TypeId arm_id = expand_alias(c, tu.members[k]);
+          if (arm_id == TYPE_POISON) { all_sub = false; break; }
+          if (accepts_argument(c, arm_id, value, 0))
+            continue;
+          V2Type arm = c->graph.types[arm_id];
+          if (arm.kind != TYPE_RECORD || arm.signature || arm.construct || arm.base || !arm.properties) {
+            all_sub = false;
+            break;
+          }
+          for (Property *p = arm.properties; all_sub && p; p = p->next) {
+            if (p->owner) continue;
+            Property *q = member(val, p->name);
+            if (!q || q->owner || (!p->optional && q->optional &&
+                v2_relate(&c->graph, p->type, q->type) != REL_TRUE) ||
+                v2_relate(&c->graph, p->type, q->type) != REL_TRUE)
+              all_sub = false;
+          }
+        }
+        if (all_sub)
+          return target;
+      }
+    }
     if (n.kind == KAsExpression && c->graph.types[value].kind == TYPE_DEFERRED &&
         c->graph.types[value].parameter && expand_alias(c, value) == TYPE_ANY)
       return target;
@@ -39723,7 +39752,10 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     if (variants.kind == TYPE_UNION)
       for (uint32_t k = 0; k < variants.count; k++) {
         V2Type part = c->graph.types[variants.members[k]];
-        if (part.kind == TYPE_LITERAL && part.base == TYPE_BOOLEAN && eq(part.literal, "false"))
+        if (part.kind == TYPE_LITERAL &&
+            ((part.base == TYPE_BOOLEAN && eq(part.literal, "false")) ||
+             (part.base == TYPE_NUMBER && eq(part.literal, "0")) ||
+             (part.base == TYPE_STRING && (eq(part.literal, """") || eq(part.literal, "''") || !part.literal[0]))))
           narrowed = without(c, narrowed, variants.members[k]);
       }
     variants = c->graph.types[narrowed];
