@@ -19468,13 +19468,67 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && y.signature && !y.properties && !y.base && !y.construct && !y.number_index)) &&
       x.signature && y.signature &&
       !x.signature->overload && !y.signature->overload && !x.signature->generic && !y.signature->generic &&
-      !x.signature->rest && !y.signature->rest && !x.signature->this_type && !y.signature->this_type &&
+      !x.signature->rest && !y.signature->rest &&
       x.signature->required <= y.signature->required && x.signature->count >= y.signature->count &&
       x.signature->result && y.signature->result && depth < 16) {
     bool ok = true;
+    if (x.signature->this_type && y.signature->this_type && x.signature->this_type != y.signature->this_type)
+      ok = v2_relate(&c->graph, y.signature->this_type, x.signature->this_type) == REL_TRUE ||
+           accepts_argument(c, y.signature->this_type, x.signature->this_type, depth + 1);
+    else if (x.signature->this_type && !y.signature->this_type)
+      ok = false;
     for (uint32_t k = 0; ok && k < y.signature->count; k++)
       ok = accepts_argument(c, y.signature->parameters[k], x.signature->parameters[k], depth + 1);
     if (ok && (y.signature->result == TYPE_VOID || accepts_argument(c, x.signature->result, y.signature->result, depth + 1)))
+      return true;
+  }
+  if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && x.signature && y.signature &&
+      !x.signature->overload && y.signature->overload && !x.signature->rest && depth < 16) {
+    Signature *xs = x.signature;
+    bool all_ok = true;
+    for (Signature *ys = y.signature->implementation && y.signature->overload ? y.signature->overload : y.signature;
+         all_ok && ys; ys = ys->overload) {
+      if (ys->implementation && ys->overload)
+        continue;
+      if (ys->rest || xs->type_count != ys->type_count || xs->required > ys->required || xs->count < ys->count) {
+        all_ok = false;
+        break;
+      }
+      TypeMapper *ren = xs->type_count ? alloc_zero(c->graph.arena, xs->type_count * sizeof *ren) : NULL;
+      for (uint32_t k = 0; all_ok && k < xs->type_count; k++) {
+        TypeId xb = c->graph.types[xs->type_params[k]].base;
+        TypeId yb = c->graph.types[ys->type_params[k]].base;
+        if (xb != yb && v2_relate(&c->graph, yb, xb) != REL_TRUE)
+          all_ok = false;
+        ren[k] = (TypeMapper){ys->type_params[k], xs->type_params[k], k ? &ren[k - 1] : NULL};
+      }
+      if (all_ok && ys->this_type && xs->this_type) {
+        TypeId yt = ren ? v2_instantiate(&c->graph, ys->this_type, ren[xs->type_count - 1]) : ys->this_type;
+        all_ok = yt > TYPE_POISON && (yt == xs->this_type || v2_relate(&c->graph, yt, xs->this_type) == REL_TRUE ||
+                 accepts_argument(c, yt, xs->this_type, depth + 1));
+      } else if (all_ok && xs->this_type && !ys->this_type) {
+        all_ok = false;
+      }
+      for (uint32_t k = 0; all_ok && k < ys->count; k++) {
+        TypeId yp = ren ? v2_instantiate(&c->graph, ys->parameters[k], ren[xs->type_count - 1]) : ys->parameters[k];
+        TypeId xp = xs->parameters[k];
+        if (yp == TYPE_POISON) { all_ok = false; break; }
+        all_ok = yp == xp || v2_relate(&c->graph, yp, xp) == REL_TRUE ||
+                 accepts_argument(c, yp, xp, depth + 1) ||
+                 (xs->type_count > 0 &&
+                  c->graph.types[xp].kind == TYPE_FUNCTION && c->graph.types[yp].kind == TYPE_FUNCTION &&
+                  c->graph.types[xp].signature && c->graph.types[yp].signature &&
+                  c->graph.types[xp].signature->this_type && c->graph.types[yp].signature->this_type &&
+                  (v2_relate(&c->graph, xp, yp) == REL_TRUE || accepts_argument(c, xp, yp, depth + 1)));
+      }
+      if (all_ok && ys->result != TYPE_VOID) {
+        TypeId yr = ren ? v2_instantiate(&c->graph, ys->result, ren[xs->type_count - 1]) : ys->result;
+        all_ok = yr > TYPE_POISON && xs->result > TYPE_POISON &&
+                 (xs->result == yr || v2_relate(&c->graph, xs->result, yr) == REL_TRUE ||
+                  accepts_argument(c, xs->result, yr, depth + 1));
+      }
+    }
+    if (all_ok)
       return true;
   }
   if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && x.signature && y.signature &&

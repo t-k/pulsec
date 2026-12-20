@@ -15900,3 +15900,71 @@ test('wave2 optional callback conditional context, nested sync generator, and Ge
   // Negative: union of functions with incompatible return types cannot cast to () => boolean
   project(t, "export function f(b: boolean) { return (b ? () => 1 : () => 'x') as () => boolean; }", {}, cfg)('check', 2)
 })
+
+test('wave2 operators batch5: overloaded SchedulerLike schedule and this_type callback checks', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // Positive: AsyncScheduler (non-overloaded schedule) accepted where SchedulerLike (overloaded schedule) is required
+  const schedOk = `
+    interface Sub { closed: boolean; }
+    interface Action<T> extends Sub { schedule(state?: T, delay?: number): Sub; }
+    interface SchedLike {
+      schedule<T>(work: (this: Action<T>, state: T) => void, delay: number, state: T): Sub;
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay: number, state?: T): Sub;
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay?: number, state?: T): Sub;
+    }
+    class AsyncSched implements SchedLike {
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay: number = 0, state?: T): Sub {
+        return { closed: false };
+      }
+    }
+    declare function exec(s: SchedLike, work: () => void, delay?: number): Sub;
+    export function f(s: SchedLike | AsyncSched) {
+      return exec(s, () => {}, 10);
+    }
+  `
+  project(t, schedOk, {}, cfg)('check', 0)
+
+  // Negative: incompatible return type on overloaded generic method is still rejected
+  const schedBadRet = `
+    interface Sub { closed: boolean; }
+    interface Action<T> { x: T; }
+    interface SchedLike {
+      schedule<T>(work: (this: Action<T>, state: T) => void, delay: number, state: T): Sub;
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay?: number, state?: T): Sub;
+    }
+    declare function exec(s: SchedLike): void;
+    declare const bad: { schedule<T>(work: (this: Action<T>, state?: T) => void, delay?: number, state?: T): string };
+    export function f() { exec(bad); }
+  `
+  project(t, schedBadRet, {}, cfg)('check', 2)
+
+  // Negative: incompatible callback return type rejected even with this_type
+  const cbBadRet = `
+    interface A { x: number; }
+    declare function exec(s: (work: (this: A, state: number) => number) => void): void;
+    declare const bad: (work: (this: A, state: number) => string) => void;
+    export function f() { exec(bad); }
+  `
+  project(t, cbBadRet, {}, cfg)('check', 2)
+
+  // Negative: non-overloaded callback with this_type rejects incompatible state optionality
+  const cbOptBad = `
+    interface A { x: number; }
+    declare function exec(s: (work: (this: A, state: number) => void) => void): void;
+    declare const bad: (work: (this: A, state?: number) => void) => void;
+    export function f() { exec(bad); }
+  `
+  project(t, cbOptBad, {}, cfg)('check', 2)
+
+  // Negative: overloaded method with incompatible parameter types is rejected
+  const ovlDiffBad = `
+    interface SchedLike {
+      schedule(work: (state: number) => void): void;
+      schedule(work: (state: string) => void): void;
+    }
+    declare function exec(s: SchedLike): void;
+    declare const bad: { schedule(work: (state: number) => void): void };
+    export function f() { exec(bad); }
+  `
+  project(t, ovlDiffBad, {}, cfg)('check', 2)
+})
