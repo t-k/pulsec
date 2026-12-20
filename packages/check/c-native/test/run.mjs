@@ -13045,3 +13045,40 @@ test('v2 compares the content of exported literal constants across modules', t =
   const { reports } = project(t, source, invalid)('check', 1, '--v2', '--json')
   assert.deepEqual(reports.map(d => d.code), [2345])
 })
+
+test('v2 checks new this in static factory methods against the declaring constructor', t => {
+  const source = `export class Group<T = unknown> {
+    constructor(public name: string, items?: T[]) {}
+    static create(name: string): Group { return new this(name) }
+  }`
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('static create', 'create'))('check', 2, '--v2')
+  const bad = source.replace('new this(name)', 'new this(42)')
+  const { reports } = project(t, bad)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2345])
+})
+
+test('v2 infers this in calls constrained to a union of generic classes', t => {
+  const source = `
+    export class Alternative<T = unknown> { item!: T }
+    export class Box<T extends string | number = string | number> {
+      data!: T
+      clone(name?: string): this { return copy(this, name) }
+    }
+    function copy<T extends Box | Alternative>(box: T, name?: string): T { return box }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('extends Box |', 'extends Box<number> |'))('check', 2, '--v2')
+})
+
+test('v2 compares sibling fields after a recursive clone signature', t => {
+  const source = `
+    class Left { clone(): Left { return this } value = 'a' }
+    class Right { clone(): Right { return this } value = 1 }
+    function use(input: Left) { return input.value }
+    export function test(value: Right) { return use(value) }
+  `
+  project(t, source.replace('value = 1', "value = 'b'"))('check', 0, '--v2')
+  const { reports } = project(t, source)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2345])
+})
