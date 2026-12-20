@@ -20367,7 +20367,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           return expected;
       }
     }
-    if (!s->type_count && !s->rest && count >= s->required && count <= s->count) {
+    if (!s->type_count && !s->rest && l.kind != KLessThanToken && count >= s->required && count <= s->count) {
       bool valid = true;
       for (unsigned k = 0; valid && k < count; k++) {
         if (!args[k])
@@ -20875,8 +20875,19 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                     c->graph.types[s->parameters[k]].kind == TYPE_FUNCTION)) {
           TypeId ctx = c->graph.types[s->parameters[k]].application ? c->graph.types[s->parameters[k]].application : s->parameters[k];
           TypeMapper *cm = alloc_zero(c->graph.arena, s->type_count * sizeof *cm);
-          for (uint32_t h = 0; h < s->type_count; h++)
-            cm[h] = (TypeMapper){map[h].parameter, map[h].argument ? map[h].argument : TYPE_UNKNOWN, h ? cm + h - 1 : NULL};
+          for (uint32_t h = 0; h < s->type_count; h++) {
+            TypeId fill = map[h].argument;
+            if (!fill) {
+              TypeId def = c->graph.types[map[h].parameter].default_type;
+              if (def > TYPE_POISON && h > 0) {
+                TypeId inst_def = v2_instantiate(&c->graph, def, cm[h - 1]);
+                if (inst_def > TYPE_POISON)
+                  fill = inst_def;
+              } else if (def > TYPE_POISON)
+                fill = def;
+            }
+            cm[h] = (TypeMapper){map[h].parameter, fill ? fill : TYPE_UNKNOWN, h ? cm + h - 1 : NULL};
+          }
           TypeId want = v2_instantiate(&c->graph, ctx, cm[s->type_count - 1]);
           const char *saved_decline = c->modules[c->index].decline;
           Report *saved_reports = *c->tail;
@@ -36875,8 +36886,10 @@ static TypeId synth(Checker *c, uint32_t i) {
     if (n.kind == KAsExpression && node(c, operand).kind == KIdentifier) {
       TypeId src = synth_expr(c, operand);
       TypeId asserted = annotation(c, child(c, i, 1));
-      Signature *sf = c->graph.types[src].signature, *tf = c->graph.types[asserted].signature;
-      if (sf && tf && sf->generic && !sf->overload && !tf->overload && sf->count == tf->count)
+      TypeId exp_asserted = expand_alias(c, asserted);
+      Signature *sf = c->graph.types[src].signature;
+      Signature *tf = c->graph.types[exp_asserted].signature;
+      if (sf && tf && (sf->generic || sf->type_count) && !sf->overload && !tf->overload && sf->count == tf->count)
         return asserted;
     }
     if (n.kind == KAsExpression && node(c, operand).kind == KParenthesizedExpression && node(c, operand).child_count == 1 &&

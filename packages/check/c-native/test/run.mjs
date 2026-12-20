@@ -14408,3 +14408,26 @@ test('wave2 contextual_call soundness keeps generic arg mismatch and optional ch
   project(t, optSrc, {}, cfg)('check', 0)
   project(t, optSrc.replace('items:', 'items?:'), {}, cfg)('check', 2)
 })
+
+test('wave2 min/max conditional reduce with default type param and generic fn as-cast', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Op<T, R> { (s: T): R; }
+    interface Mono<T> extends Op<T, T> {}
+    declare function isFn(v: any): v is (...args: any[]) => any;
+    declare function reduce<V, A = V>(acc: (acc: A | V, value: V, index: number) => A): Op<V, V | A>;
+    export function min<T>(cmp?: (x: T, y: T) => number): Mono<T> {
+      return reduce(isFn(cmp) ? (x, y) => (cmp(x, y) < 0 ? x : y) : (x, y) => (x < y ? x : y));
+    }
+    type ResFn<S, T> = (state: S) => T;
+    function id<T>(x: T): T { return x; }
+    export function gen<T, S>(opts: { resultSelector?: ResFn<S, T> }) {
+      let resultSelector: ResFn<S, T> | undefined;
+      ({ resultSelector = id as ResFn<S, T> } = opts);
+      return resultSelector;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong operator return in conditional reduce
+  project(t, src.replace('(x < y ? x : y)', '(x < y ? 1 : 2)'), {}, cfg)('check', 2)
+})
