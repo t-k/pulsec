@@ -14394,3 +14394,17 @@ test('wave2 generic pipe two MonoType ops and identity passed to generic map ope
   // Negative: wrong operator passed to pipe
   project(t, src.replace('src.pipe(subOn(s), obsOn(s))', 'src.pipe(123, obsOn(s))'), {}, cfg)('check', 2)
 })
+
+test('wave2 contextual_call soundness keeps generic arg mismatch and optional chain map strict', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    export class Obs<T> { value!: T; }
+    export function fromAL<T>(a: ArrayLike<T>): Obs<T> { return new Obs<T>(); }
+    export function badAL<T>(x: ArrayLike<T>): Obs<number> { return fromAL(x); }
+  `
+  const { reports } = project(t, src, {}, cfg)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  const optSrc = 'declare const info: { items: { n: number }[] } | undefined; export const values: number[] | undefined = info?.items.map(item => item.n)'
+  project(t, optSrc, {}, cfg)('check', 0)
+  project(t, optSrc.replace('items:', 'items?:'), {}, cfg)('check', 2)
+})

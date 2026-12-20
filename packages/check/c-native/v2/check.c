@@ -15498,7 +15498,10 @@ static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
   } else if (target.kind == TYPE_ARRAY && node(c, i).kind == KCallExpression && node(c, i).child_count == 2 &&
       node(c, child(c, i, 0)).kind == KPropertyAccessExpression && node(c, child(c, i, 0)).child_count == 2 &&
       eq(text(c, child(c, child(c, i, 0), 1)), "map") &&
-      node(c, child(c, i, 1)).kind == KArrowFunction && lib_member(c, "Array", "map")) {
+      node(c, child(c, i, 1)).kind == KArrowFunction && node(c, child(c, i, 1)).child_count >= 1 &&
+      node(c, child(c, child(c, i, 1), node(c, child(c, i, 1)).child_count - 1)).kind == KArrayLiteralExpression &&
+      !node(c, child(c, child(c, i, 1), node(c, child(c, i, 1)).child_count - 1)).child_count &&
+      lib_member(c, "Array", "map")) {
     TypeId src = synth_expr(c, child(c, child(c, i, 0), 0));
     V2Type arr = c->graph.types[src];
     if (arr.kind == TYPE_ARRAY) {
@@ -20865,8 +20868,11 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             }
           } else
             args[k] = synth_expr(c, arg);
-        } else if (!explicit_count && !s->rest && k < s->count && node(c, arg).kind == KCallExpression &&
-                   (c->graph.types[s->parameters[k]].kind == TYPE_APPLICATION || c->graph.types[s->parameters[k]].application)) {
+        } else if (!explicit_count && !s->rest && k < s->count &&
+                   (node(c, arg).kind == KCallExpression || node(c, arg).kind == KConditionalExpression) &&
+                   (c->graph.types[s->parameters[k]].kind == TYPE_APPLICATION ||
+                    c->graph.types[s->parameters[k]].application ||
+                    c->graph.types[s->parameters[k]].kind == TYPE_FUNCTION)) {
           TypeId ctx = c->graph.types[s->parameters[k]].application ? c->graph.types[s->parameters[k]].application : s->parameters[k];
           TypeMapper *cm = alloc_zero(c->graph.arena, s->type_count * sizeof *cm);
           for (uint32_t h = 0; h < s->type_count; h++)
@@ -20875,7 +20881,8 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           const char *saved_decline = c->modules[c->index].decline;
           Report *saved_reports = *c->tail;
           if (want > TYPE_POISON)
-            args[k] = contextual_call(c, arg, want, 0);
+            args[k] = node(c, arg).kind == KConditionalExpression ?
+                conditional(c, arg, want) : contextual_call(c, arg, want, 0);
           if ((!args[k] || args[k] == TYPE_POISON) && *c->tail == saved_reports) {
             c->modules[c->index].decline = saved_decline;
             args[k] = synth_expr(c, arg);
@@ -22449,7 +22456,9 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
       !(sig->count == 1 && c->graph.types[sig->parameters[0]].intersection)) {
     TypeId ctx_app = c->graph.types[context].application ? c->graph.types[context].application : context;
     TypeId res_app = c->graph.types[sig->result].application ? c->graph.types[sig->result].application : sig->result;
-    if (c->graph.types[ctx_app].kind == TYPE_APPLICATION && c->graph.types[res_app].kind == TYPE_APPLICATION)
+    if (c->graph.types[ctx_app].kind == TYPE_APPLICATION && c->graph.types[res_app].kind == TYPE_APPLICATION &&
+        (c->graph.types[c->graph.types[res_app].base].signature ||
+         c->graph.types[c->graph.types[res_app].base].heritage))
       return generic_call(c, i, sig, context);
     for (uint32_t k = 0; k < sig->type_count; k++)
       if (sig->result == sig->type_params[k])
@@ -27548,7 +27557,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   if (argc >= 1 && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 &&
       (node(c, child(c, i, 1)).kind == KObjectLiteralExpression ||
        node(c, child(c, i, 1)).kind == KFunctionExpression ||
-       node(c, child(c, i, 1)).kind == KCallExpression) &&
+       node(c, child(c, i, 1)).kind == KCallExpression ||
+       node(c, child(c, i, 1)).kind == KConditionalExpression) &&
       !builtin(c, child(c, target, 0), "Object") && !builtin(c, child(c, target, 0), "Array")) {
     const char *mname = text(c, child(c, target, 1));
     if (mname && !eq(mname, "push") && !eq(mname, "unshift") && !eq(mname, "assign") &&
