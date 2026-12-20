@@ -15486,6 +15486,76 @@ test('wave2 operators batch3: zipAll rest-tuple overload arg, expand unknown wid
   project(t, mcBad, {}, cfg)('check', 2)
 })
 
+test('wave2 operators batch4: publish callable-union conditional, publishReplay isFunction/heritage/overload', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // 1. publish: conditional returning union of callable interfaces + callable TYPE_RECORD passed to generic fn
+  const pubOk = `
+    class O<T> { value!: T; }
+    class S<T> extends O<T> {}
+    interface Unary<T, R> { (source: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    declare function connect<T, O2 extends In<unknown>>(sel: (shared: O<T>) => O2): Op<T, Val<O2>>;
+    declare function multicast<T>(s: S<T>): Op<T, T>;
+    export function publish<T, R>(selector?: Op<T, R>): Mono<T> | Op<T, R> {
+      return selector ? (source) => connect(selector)(source) : (source) => multicast(new S<T>())(source);
+    }
+  `
+  project(t, pubOk, {}, cfg)('check', 0)
+  const pubBad = `
+    class O<T> { value!: T; }
+    interface Unary<T, R> { (source: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    declare function connect<T>(sel: (shared: O<T>) => O<T>): Op<T, T>;
+    export function bad(): Op<string, number> {
+      return (source: O<string>) => source;
+    }
+  `
+  project(t, pubBad, {}, cfg)('check', 2)
+
+  // 2. publishReplay: isFunction narrows callable TYPE_RECORD, heritage .instance reconstruction, and overload return rename
+  const prOk = `
+    class O<T> { value!: T; }
+    class S<T> extends O<T> {}
+    class RS<T> extends S<T> {}
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    interface Unary<T, R> { (source: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    interface TP { now(): number; }
+    declare function isFn(x: any): x is (...args: any[]) => any;
+    declare function mc<T, R>(s: S<T> | (() => S<T>), sel?: (src: O<T>) => O<R>): Op<T, R>;
+    export function pr<T>(bs?: number, wt?: number, tp?: TP): Mono<T>;
+    export function pr<T, O2 extends In<any>>(bs: number | undefined, wt: number | undefined, sel: (s: O<T>) => O2, tp?: TP): Op<T, Val<O2>>;
+    export function pr<T, R>(bs?: number, wt?: number, sos?: TP | Op<T, R>, tp?: TP) {
+      if (sos && !isFn(sos)) tp = sos;
+      const sel = isFn(sos) ? sos : undefined;
+      return (source: O<T>) => mc(new RS<T>(), sel!)(source);
+    }
+  `
+  project(t, prOk, {}, cfg)('check', 0)
+  // Negative: incompatible subclass generic parameter must still fail
+  const prBad = `
+    class O<T> { value!: T; }
+    class S<T> extends O<T> {}
+    class RS<T> extends S<T> {}
+    declare function mc<T>(s: S<T>, sel: (src: O<T>) => void): T;
+    export function bad(s: RS<string>, sel: (src: O<number>) => void) {
+      return mc(s, sel);
+    }
+  `
+  project(t, prBad, {}, cfg)('check', 2)
+  // Negative: incompatible overload return must still fail
+  const prBadRet = `
+    export function f(x: number): string;
+    export function f(x: number) { return x; }
+  `
+  project(t, prBadRet, {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `
