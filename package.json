@@ -149,7 +149,9 @@
     "verify:smt": "sh scripts/verify-smt.sh",
     "verify:tla": "sh scripts/verify-tla.sh",
     "verify:formal": "npm run verify:cbmc && npm run verify:smt",
-    "bench": "node scripts/bench-compiler.mjs"
+    "bench": "node scripts/bench-compiler.mjs",
+    "build:ts": "node scripts/build-ts.mjs",
+    "typecheck:ts7": "node_modules/typescript-7/bin/tsc --noEmit"
   },
   "peerDependencies": {
     "typescript": ">=5.9.3 <8"
@@ -160,7 +162,9 @@
     }
   },
   "devDependencies": {
+    "@types/node": "^24.19.5",
     "pulsec": "file:.",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "typescript-7": "npm:typescript@^7.1.2"
   }
 }
