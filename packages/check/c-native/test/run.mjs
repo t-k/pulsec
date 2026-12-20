@@ -14976,6 +14976,29 @@ test('wave2 mapped rest-tuple spread with array and arrRemove supertype on gener
   project(t, wtSrc.replace('record: { window: Subj<T>; subs: Sub }', 'record: { wrong: number }'), {}, cfg)('check', 2)
 })
 
+test('wave2 combineLatest pipe(mapOneOrManyArgs) with any[] and unknown[] rest callbacks', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> {
+      value!: T;
+      pipe<A>(op1: Op<T, A>): O<A>;
+      pipe(...ops: Op<any, any>[]): O<any> { return this; }
+    }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    declare function mapOneOrManyArgs<T, R>(fn: (...values: T[]) => R): Op<T | T[], R>;
+    export function withAny<T, R>(result: O<T[]>, rs: (...args: any[]) => R) {
+      return result.pipe(mapOneOrManyArgs(rs));
+    }
+    export function withUnknown<T, R>(result: O<T[]>, rs?: (...args: unknown[]) => unknown) {
+      return rs ? (result.pipe(mapOneOrManyArgs(rs)) as O<R>) : result;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: incompatible element type in rest callback must fail
+  project(t, src.replace('rs: (...args: any[]) => R', 'rs: (...args: string[]) => R').replace('result: O<T[]>', 'result: O<number[]>'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

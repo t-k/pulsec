@@ -18622,6 +18622,13 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
           if (m->parameter == parameter && !m->argument)
             m->argument = input;
       }
+      if (c->graph.types[input].kind == TYPE_ARRAY && c->graph.types[input].base == TYPE_ANY &&
+          c->graph.types[parameter].kind == TYPE_ARRAY &&
+          c->graph.types[c->graph.types[parameter].base].kind == TYPE_PARAMETER) {
+        for (TypeMapper *m = map; m; m = m->next ? m + 1 : NULL)
+          if (m->parameter == c->graph.types[parameter].base && !m->argument)
+            m->argument = TYPE_ANY;
+      }
       TypeId fp = without(c, parameter, TYPE_UNDEFINED);
       TypeId ip = without(c, input, TYPE_UNDEFINED);
       if (fp != TYPE_NEVER && ip != TYPE_NEVER && fp == ip && c->graph.types[fp].kind == TYPE_PARAMETER)
@@ -18751,10 +18758,28 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
       y = c->graph.types[parent];
   }
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base == y.base && x.count == y.count) {
-    for (uint32_t k = 0; k < x.count; k++)
-      if (!infer_argument(c, map, x.members[k], y.members[k], depth + 1))
-        return false;
-    return true;
+    bool ok = true;
+    for (uint32_t k = 0; ok && k < x.count; k++)
+      ok = infer_argument(c, map, x.members[k], y.members[k], depth + 1);
+    if (ok)
+      return true;
+    TypeId sx = concrete_record(c, formal, 0), sy = concrete_record(c, actual, 0);
+    Signature *xs = sx > TYPE_POISON ? c->graph.types[sx].signature : NULL;
+    Signature *ys = sy > TYPE_POISON ? c->graph.types[sy].signature : NULL;
+    if (xs && ys && !xs->overload && !ys->overload && xs->count == ys->count && depth < 16) {
+      bool cok = true;
+      for (uint32_t k = 0; cok && k < xs->count; k++)
+        cok = v2_relate(&c->graph, xs->parameters[k], ys->parameters[k]) == REL_TRUE ||
+              (c->graph.types[ys->parameters[k]].kind == TYPE_APPLICATION &&
+               c->graph.types[xs->parameters[k]].kind == TYPE_APPLICATION &&
+               c->graph.types[ys->parameters[k]].base == c->graph.types[xs->parameters[k]].base &&
+               c->graph.types[ys->parameters[k]].count == 1 && c->graph.types[xs->parameters[k]].count == 1 &&
+               v2_relate(&c->graph, c->graph.types[xs->parameters[k]].members[0],
+                         c->graph.types[ys->parameters[k]].members[0]) == REL_TRUE);
+      if (cok && (xs->result == TYPE_VOID || infer_argument(c, map, xs->result, ys->result, depth + 1)))
+        return true;
+    }
+    return false;
   }
   if (v2_relate(&c->graph, actual, formal) == REL_TRUE)
     return true;
