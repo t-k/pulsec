@@ -13737,3 +13737,107 @@ test('wave2 checks super methods in constructors and optional callback inference
   project(t, src.replace('n: number', 'n: string'))('check', 1)
   project(t, src.replace('"name"', '1'))('check', 1)
 })
+
+test('wave2 DOM ProgressEvent, FrameRequestCallback, XMLHttpRequest methods and destructuring', t => {
+  const domCfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM', 'DOM.Iterable'], types: [] } }
+  const noDomCfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022'], types: [] } }
+  const src = `
+    export interface P { now(): number }
+    export function nowDate(d?: P): number { return (d || Date).now() }
+    export function nowPerf(d?: P): number { return (d || performance).now() }
+    export function raf(cb: FrameRequestCallback): number {
+      const req: typeof requestAnimationFrame = requestAnimationFrame
+      const cancel: typeof cancelAnimationFrame = cancelAnimationFrame
+      const id = req(cb)
+      cancel(id)
+      return id
+    }
+    export function xhrRead(xhr: XMLHttpRequest, ev: ProgressEvent): string {
+      const { status, responseType } = xhr
+      const { loaded, total } = ev
+      const hdrs = xhr.getAllResponseHeaders()
+      const ct = xhr.getResponseHeader('content-type')
+      void status; void responseType; void loaded; void total; void ct
+      return hdrs
+    }
+  `
+  project(t, src, {}, domCfg)('check', 0)
+  project(t, src.replace('return hdrs', 'return loaded'), {}, domCfg)('check', 1)
+  project(t, src.replace('return id', 'return "bad"'), {}, domCfg)('check', 1)
+  project(t, `export function f(x: ProgressEvent): void {}`, {}, noDomCfg)('check', 2)
+})
+
+test('wave2 reduce empty object seed from param annotation and PromiseLike.then(null, ...)', t => {
+  const reduceSrc = `
+    export function parse(raw: string): Record<string, string> {
+      return raw.split('\\n').reduce((headers: Record<string, string>, line) => {
+        const idx = line.indexOf(': ')
+        headers[line.slice(0, idx)] = line.slice(idx + 2)
+        return headers
+      }, {})
+    }
+  `
+  project(t, reduceSrc)('check', 0)
+  project(t, reduceSrc.replace('return headers', 'return 42'))('check', 2)
+  const thenSrc = `
+    export function forward<T>(p: PromiseLike<T>, onErr: (e: any) => void): PromiseLike<T | void> {
+      return p.then((v) => v, onErr).then(null, onErr)
+    }
+  `
+  project(t, thenSrc)('check', 0)
+  project(t, thenSrc.replace('PromiseLike<T | void>', 'number'))('check', 2)
+})
+
+test('wave2 generic overload alpha-renaming, single-param ctor inference, and instantiated super heritage', t => {
+  const ovSrc = `
+    export class Box<T> { constructor(public v?: T) {} }
+    export interface Cfg<D> { defaultValue: D }
+    export function first<T, D>(b: Box<T>, cfg: Cfg<D>): Promise<T | D>;
+    export function first<T>(b: Box<T>): Promise<T>;
+    export function first<T, D>(b: Box<T>, cfg?: Cfg<D>): Promise<T | D> {
+      return Promise.resolve(undefined as any)
+    }
+  `
+  project(t, ovSrc)('check', 0)
+  const ctorSrc = `
+    export interface Obs<T> { next(v: T): void }
+    export class Base<T> {
+      protected _try(x: T): void {}
+    }
+    export class Sub<T> extends Base<T> implements Obs<T> {
+      next(v: T) {}
+      run(x: T): void { super._try(x) }
+      make(): Base<T> { return new Anon(this, this) }
+    }
+    export class Anon<T> extends Sub<T> {
+      constructor(public dest?: Obs<T>, public src?: Base<T>) { super() }
+    }
+  `
+  project(t, ctorSrc)('check', 0)
+  project(t, ctorSrc.replace('super._try(x)', 'super._try(123)'))('check', 2)
+})
+
+test('wave2 AsyncGenerator to AsyncIterable, for-await generic T, typeof call guard, and callable rest union', t => {
+  const asyncSrc = `
+    export async function* gen<T>(x: AsyncIterable<T>): AsyncGenerator<T> {
+      for await (const v of x) { const y: T = v; yield y }
+    }
+    export function consume<T>(a: AsyncIterable<T>): void {}
+    export function run<T>(x: AsyncIterable<T>): void { consume(gen(x)) }
+    export async function drain<T>(a: AsyncIterable<T>, out: (v: T) => void): Promise<void> {
+      for await (const value of a) { out(value) }
+    }
+  `
+  project(t, asyncSrc)('check', 0)
+  project(t, asyncSrc.replace('out(value)', 'out(123)'))('check', 2)
+  const utilSrc = `
+    function last<T>(arr: T[]): T | undefined { return arr[arr.length - 1] }
+    export function popNum(args: any[], d: number): number {
+      return typeof last(args) === 'number' ? args.pop()! : d
+    }
+    export function callUnion(f: ((...args: any[]) => any) | (() => any)): any {
+      return f()
+    }
+  `
+  project(t, utilSrc)('check', 0)
+})

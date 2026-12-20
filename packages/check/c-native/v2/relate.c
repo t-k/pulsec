@@ -912,8 +912,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     if (eq(a->literal, "Set") && a->count == 1 && eq(b->literal, "Iterable") && b->count >= 1)
       return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
-    if ((eq(a->literal, "AsyncGenerator") || eq(a->literal, "AsyncIterableIterator")) && a->count == 2 && eq(b->literal, "AsyncIterable") &&
-        b->count == 3 && b->members[2] == TYPE_ANY && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)
+    if ((eq(a->literal, "AsyncGenerator") || eq(a->literal, "AsyncIterableIterator")) && a->count >= 1 && a->count <= 3 &&
+        eq(b->literal, "AsyncIterable") && b->count >= 1 && b->count <= 3 &&
+        (b->count < 3 || b->members[2] == TYPE_ANY ||
+         (a->count == 3 && relate(g, b->members[2], a->members[2], &current, depth + 1, unknown) == REL_TRUE)) &&
+        (b->count < 2 || b->members[1] == TYPE_ANY ||
+         (a->count >= 2 && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)))
       return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
     bool iterable = eq(b->literal, "Iterable") && (eq(a->literal, "IterableIterator") || eq(a->literal, "IteratorObject"));
     iterable |= eq(b->literal, "AsyncIterable") && eq(a->literal, "AsyncIterableIterator");
