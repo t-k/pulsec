@@ -360,7 +360,7 @@ typedef struct Checker {
   Binding *scope, *block_exit, *break_saved;
   TypeId *break_types;
   size_t break_count;
-  bool trace, forwarding, forward_alias, no_check;
+  bool trace, forwarding, forward_alias, no_check, exact_element;
   unsigned annotation_depth;
   struct ConstraintFrame *active_constraints, *active_methods;
   uint32_t last_line, last_start;
@@ -28650,6 +28650,8 @@ static TypeId mapped_dictionary_entry(Checker *c, V2Type ref) {
 }
 
 static TypeId element(Checker *c, uint32_t i) {
+  bool unchecked = c->project->no_unchecked_indexed_access && !c->exact_element;
+  c->exact_element = false;
   uint32_t count = node(c, i).child_count;
   if (count != 2 && (count != 3 || node(c, child(c, i, 1)).kind != KQuestionDotToken))
     return TYPE_POISON;
@@ -28660,7 +28662,7 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = without(c, base, TYPE_UNDEFINED);
     V2Type record = c->graph.types[present];
     if (record.kind == TYPE_RECORD && record.base && !record.properties && !record.incomplete && record.base != TYPE_POISON)
-      return present == base ? record.base : pair(c, record.base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? record.base : pair(c, record.base, TYPE_UNDEFINED);
   }
   if (count == 3 && node(c, index).kind == KNumericLiteral && base != TYPE_POISON &&
       strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
@@ -28672,7 +28674,7 @@ static TypeId element(Checker *c, uint32_t i) {
     for (uint32_t j = 0; valid && j < (choices.kind == TYPE_UNION ? choices.count : 1); j++) {
       V2Type arm = choices.kind == TYPE_UNION ? c->graph.types[expand_alias(c, choices.members[j])] : choices;
       if (arm.kind == TYPE_ARRAY)
-        result = pair(c, result, arm.base);
+        result = pair(c, result, unchecked ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base);
       else if (arm.kind == TYPE_TUPLE && k < arm.count && !arm.trailing_rest) {
         result = pair(c, result, arm.members[k]);
         if (k >= arm.count - arm.optional_count)
@@ -28758,7 +28760,7 @@ static TypeId element(Checker *c, uint32_t i) {
   if (count == 2 && c->graph.types[base].kind == TYPE_DEFERRED) {
     TypeId entry = mapped_dictionary_entry(c, c->graph.types[base]);
     if (entry != TYPE_POISON && widen(c, synth_expr(c, index)) == TYPE_STRING)
-      return entry;
+      return unchecked ? pair(c, entry, TYPE_UNDEFINED) : entry;
   }
   V2Type conditional = c->graph.types[base];
   if (conditional.intersection && conditional.aliasCount == 2 && count == 2 &&
@@ -28769,7 +28771,7 @@ static TypeId element(Checker *c, uint32_t i) {
       for (Property *p = fields.properties; p; p = p->next)
         if (p->name[0] >= '0' && p->name[0] <= '9')
           return TYPE_POISON;
-      return array.base;
+      return unchecked ? pair(c, array.base, TYPE_UNDEFINED) : array.base;
     }
     return TYPE_POISON;
   }
@@ -28862,13 +28864,13 @@ static TypeId element(Checker *c, uint32_t i) {
       eq(wrapper.literal, "Readonly") && wrapper.aliasCount == 1) {
     V2Type dict = c->graph.types[wrapper.aliasTypeArguments[0]];
     if (dict.kind == TYPE_RECORD && dict.parameter == raw_key && dict.base && !dict.properties && !dict.incomplete)
-      return dict.base;
+      return unchecked ? pair(c, dict.base, TYPE_UNDEFINED) : dict.base;
   }
   if (count == 2 && raw_key == TYPE_ANY && node(c, child(c, i, 0)).kind == KPropertyAccessExpression &&
       node(c, child(c, i, 0)).child_count == 3 && base != TYPE_POISON) {
     TypeId present = without(c, base, TYPE_UNDEFINED);
     if (c->graph.types[present].kind == TYPE_ARRAY)
-      return present == base ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
   }
   if (count == 2 && raw_key == TYPE_NUMBER && c->graph.types[base].kind == TYPE_RECORD &&
       c->graph.types[base].base == TYPE_UNKNOWN && !c->graph.types[base].number_index)
@@ -28908,7 +28910,7 @@ static TypeId element(Checker *c, uint32_t i) {
     V2Type map = c->graph.types[conditional.aliasTypeArguments[0]], indexer = c->graph.types[conditional.aliasTypeArguments[1]];
     if (map.kind == TYPE_DEFERRED && map.base == TYPE_OBJECT && map.aliasCount == 2 && indexer.kind == TYPE_RECORD &&
         !indexer.properties && indexer.base == map.aliasTypeArguments[1] && c->graph.types[map.aliasTypeArguments[0]].base == raw_key)
-      return indexer.base;
+      return unchecked ? pair(c, indexer.base, TYPE_UNDEFINED) : indexer.base;
   }
   if (count == 2 && raw_key == TYPE_STRING) {
     TypeId value = mapped_constraint_value(c, base);
@@ -28919,12 +28921,12 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = count == 3 ? without(c, without(c, base, TYPE_NULL), TYPE_UNDEFINED) : base;
     V2Type record = c->graph.types[present];
     if (record.kind == TYPE_RECORD && record.parameter == TYPE_SYMBOL && record.base && !record.properties)
-      return present == base ? record.base : pair(c, record.base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? record.base : pair(c, record.base, TYPE_UNDEFINED);
   }
   if (count == 2 && widen(c, raw_key) == TYPE_NUMBER && c->graph.types[base].kind == TYPE_UNION) {
     TypeId array = common_array(c, base);
     if (array != TYPE_POISON)
-      return c->graph.types[array].base;
+      return unchecked ? pair(c, c->graph.types[array].base, TYPE_UNDEFINED) : c->graph.types[array].base;
     V2Type choices = c->graph.types[base];
     TypeId item = choices.count ? c->graph.types[choices.members[0]].base : 0;
     bool arrays = item != 0;
@@ -28933,12 +28935,14 @@ static TypeId element(Checker *c, uint32_t i) {
       arrays = arm.kind == TYPE_ARRAY && arm.base == item;
     }
     if (arrays)
-      return item;
+      return unchecked ? pair(c, item, TYPE_UNDEFINED) : item;
     bool tuples = node(c, index).kind == KIdentifier && raw_key == TYPE_NUMBER;
     for (uint32_t j = 0; tuples && j < choices.count; j++)
       tuples = c->graph.types[choices.members[j]].trailing_rest;
-    if (tuples)
-      return projection_domain(c, base, TYPE_NUMBER, 0);
+    if (tuples) {
+      TypeId item = projection_domain(c, base, TYPE_NUMBER, 0);
+      return unchecked ? pair(c, item, TYPE_UNDEFINED) : item;
+    }
   }
   if (base == TYPE_UNKNOWN && count == 2 && raw_key != TYPE_POISON && suppressed_line(c, i)) {
     uint32_t owner = child(c, i, 0);
@@ -28977,10 +28981,10 @@ static TypeId element(Checker *c, uint32_t i) {
     TypeId present = without(c, without(c, base, TYPE_NULL), TYPE_UNDEFINED);
     if (c->graph.types[present].kind == TYPE_RECORD && c->graph.types[present].number_index) {
       TypeId item = c->graph.types[present].number_index;
-      return present == base ? item : pair(c, item, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? item : pair(c, item, TYPE_UNDEFINED);
     }
     if (present == TYPE_STRING)
-      return present == base ? TYPE_STRING : pair(c, TYPE_STRING, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? TYPE_STRING : pair(c, TYPE_STRING, TYPE_UNDEFINED);
     V2Type tuple = c->graph.types[present];
     if (tuple.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
         strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
@@ -28990,7 +28994,7 @@ static TypeId element(Checker *c, uint32_t i) {
             pair(c, tuple.members[pos], TYPE_UNDEFINED);
     }
     if (c->graph.types[present].kind == TYPE_ARRAY)
-      return present == base ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
+      return (present == base && !unchecked) ? c->graph.types[present].base : pair(c, c->graph.types[present].base, TYPE_UNDEFINED);
   }
   if (count == 3 && widen(c, bound(c, raw_key)) == TYPE_STRING) {
     V2Type dict = c->graph.types[without(c, without(c, base, TYPE_UNDEFINED), TYPE_NULL)];
@@ -29031,11 +29035,11 @@ static TypeId element(Checker *c, uint32_t i) {
     for (uint32_t k = 0; k < choices.count; k++) {
       V2Type arm = c->graph.types[choices.members[k]];
       if (arm.kind == TYPE_ARRAY)
-        values = pair(c, values, arm.base);
+        values = pair(c, values, unchecked ? pair(c, arm.base, TYPE_UNDEFINED) : arm.base);
       else if (arm.kind == TYPE_RECORD && arm.number_index)
-        values = pair(c, values, arm.number_index);
+        values = pair(c, values, unchecked ? pair(c, arm.number_index, TYPE_UNDEFINED) : arm.number_index);
       else if (arm.kind == TYPE_LITERAL && arm.base == TYPE_STRING)
-        values = pair(c, values, TYPE_STRING);
+        values = pair(c, values, unchecked ? pair(c, TYPE_STRING, TYPE_UNDEFINED) : TYPE_STRING);
       else if (arm.kind == TYPE_TUPLE && node(c, index).kind == KNumericLiteral &&
                strspn(text(c, index), "0123456789") == strlen(text(c, index)) &&
                strtoul(text(c, index), NULL, 10) >= arm.count && !arm.trailing_rest)
@@ -29164,19 +29168,19 @@ static TypeId element(Checker *c, uint32_t i) {
         return TYPE_POISON;
       projection = part.base;
     }
-    return projection;
+    return (unchecked && projection != TYPE_POISON) ? pair(c, projection, TYPE_UNDEFINED) : projection;
   }
   if (obj.kind == TYPE_PARAMETER && c->graph.types[obj.base].kind == TYPE_ARRAY && widen(c, key) == TYPE_NUMBER)
-    return c->graph.types[obj.base].base;
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   if (obj.kind == TYPE_RECORD && obj.number_index && (widen(c, key) == TYPE_NUMBER || key == TYPE_ANY))
-    return obj.number_index;
+    return unchecked ? pair(c, obj.number_index, TYPE_UNDEFINED) : obj.number_index;
   if (obj.kind == TYPE_RECORD && obj.base && obj.parameter && !obj.properties)
-    return key == obj.parameter ? obj.base : TYPE_POISON;
+    return key == obj.parameter ? (unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base) : TYPE_POISON;
   if (obj.kind == TYPE_RECORD && obj.base && v2_relate(&c->graph, key, TYPE_STRING) == REL_TRUE) {
     if (!obj.properties)
-      return obj.base;
+      return unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base;
     TypeId projected = indexed_properties(c, obj, key);
-    return projected == TYPE_POISON ? obj.base : projected;
+    return projected == TYPE_POISON ? (unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base) : projected;
   }
   if (obj.kind == TYPE_RECORD && !obj.base && key == TYPE_STRING && count == 2 &&
       node(c, child(c, i, 0)).kind == KParenthesizedExpression &&
@@ -29296,26 +29300,35 @@ static TypeId element(Checker *c, uint32_t i) {
   if (key == TYPE_NUMBER && obj.kind == TYPE_COLLECTION && obj.count == 1 && eq(obj.literal, "NodeListOf"))
     return obj.members[0];
   if (key == TYPE_NUMBER && obj.kind == TYPE_TUPLE && !obj.trailing_rest && !obj.readonly &&
-      node(c, index).kind == KIdentifier)
-    return v2_union(&c->graph, obj.members, obj.count);
+      node(c, index).kind == KIdentifier) {
+    TypeId u = v2_union(&c->graph, obj.members, obj.count);
+    return unchecked ? pair(c, u, TYPE_UNDEFINED) : u;
+  }
   if (key == TYPE_NUMBER && obj.kind == TYPE_UNION && typed_array_member(c, base, "length")) {
     TypeId result = TYPE_NEVER;
     for (uint32_t k = 0; k < obj.count; k++)
       result = pair(c, result, numeric_array(c->graph.types[obj.members[k]].literal) ? TYPE_NUMBER : TYPE_BIGINT);
-    return result;
+    return unchecked ? pair(c, result, TYPE_UNDEFINED) : result;
   }
   if (obj.kind == TYPE_LIB && numeric_array(obj.literal) && key == TYPE_NUMBER)
-    return TYPE_NUMBER;
+    return unchecked ? pair(c, TYPE_NUMBER, TYPE_UNDEFINED) : TYPE_NUMBER;
   if (obj.kind == TYPE_ARRAY && (key == TYPE_NUMBER || key == TYPE_ANY))
-    return obj.base;
+    return unchecked ? pair(c, obj.base, TYPE_UNDEFINED) : obj.base;
   if (obj.trailing_rest && key == TYPE_NUMBER && c->graph.types[obj.base].kind == TYPE_ARRAY) {
-    if (node(c, index).kind == KNumericLiteral && !strcmp(text(c, index), "0") && obj.aliasCount > 1)
-      return obj.aliasTypeArguments[0];
-    return c->graph.types[obj.base].base;
+    if (node(c, index).kind == KNumericLiteral && obj.aliasCount > 1 && obj.literal &&
+        eq(obj.literal, "rest tuple") && strspn(text(c, index), "0123456789") == strlen(text(c, index))) {
+      unsigned long k = strtoul(text(c, index), NULL, 10);
+      if (k + 1 < obj.aliasCount)
+        return obj.aliasTypeArguments[k];
+      V2Type rest = c->graph.types[obj.aliasTypeArguments[obj.aliasCount - 1]];
+      if (rest.kind == TYPE_ARRAY)
+        return unchecked ? pair(c, rest.base, TYPE_UNDEFINED) : rest.base;
+    }
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   }
   if (obj.kind == TYPE_DEFERRED && !obj.parameter && key == TYPE_NUMBER && obj.aliasSymbol < c->ast->nodes_len &&
       node(c, obj.aliasSymbol).kind == KTupleType && c->graph.types[obj.base].kind == TYPE_ARRAY)
-    return c->graph.types[obj.base].base;
+    return unchecked ? pair(c, c->graph.types[obj.base].base, TYPE_UNDEFINED) : c->graph.types[obj.base].base;
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_STRING && suppressed_line(c, i)) {
     V2Type body = c->graph.types[c->graph.types[obj.parameter].base];
     if (body.kind == TYPE_DEFERRED && body.aliasCount == 2 && body.base == TYPE_OBJECT &&
@@ -29369,13 +29382,14 @@ static TypeId element(Checker *c, uint32_t i) {
         return TYPE_POISON;
       values = pair(c, values, value);
     }
-    return values;
+    return unchecked ? pair(c, values, TYPE_UNDEFINED) : values;
   }
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_STRING) {
     V2Type record = c->graph.types[object_shape(c, base, 0)];
     if (record.kind == TYPE_RECORD && record.base && !record.incomplete && !record.parameter)
-      return record.base;
-    return indexed_intersection(c, base);
+      return unchecked ? pair(c, record.base, TYPE_UNDEFINED) : record.base;
+    TypeId value = indexed_intersection(c, base);
+    return (unchecked && value != TYPE_POISON) ? pair(c, value, TYPE_UNDEFINED) : value;
   }
   if (obj.kind == TYPE_DEFERRED && obj.parameter && key == TYPE_NUMBER) {
     V2Type alias = c->graph.types[obj.parameter], body = c->graph.types[alias.base];
@@ -29390,13 +29404,13 @@ static TypeId element(Checker *c, uint32_t i) {
         for (uint32_t j = 0; j < alias.aliasCount; j++) {
           V2Type arg = c->graph.types[obj.aliasTypeArguments[j]];
           if (body.aliasTypeArguments[k] == alias.parameters[j] && arg.kind == TYPE_ARRAY)
-            return arg.base;
+            return unchecked ? pair(c, arg.base, TYPE_UNDEFINED) : arg.base;
         }
   }
   if (c->graph.types[key].kind == TYPE_UNIQUE)
     return project_property(c, base, format(c->graph.arena, "[%u]", key), 0);
   if ((base == TYPE_STRINGS || base == TYPE_MATCH || widen(c, base) == TYPE_STRING) && (key == TYPE_NUMBER || key == TYPE_ANY))
-    return TYPE_STRING;
+    return unchecked ? pair(c, TYPE_STRING, TYPE_UNDEFINED) : TYPE_STRING;
   V2Type t = c->graph.types[base];
   if (base == TYPE_ANY && key != TYPE_POISON)
     return TYPE_ANY;
@@ -29409,19 +29423,19 @@ static TypeId element(Checker *c, uint32_t i) {
          eq(dict.literal, "Readonly") && dict.aliasCount == 1; k++)
       dict = c->graph.types[dict.aliasTypeArguments[0]];
     if (dict.kind == TYPE_RECORD && dict.base && !dict.properties && !dict.signature)
-      return dict.base;
+      return unchecked ? pair(c, dict.base, TYPE_UNDEFINED) : dict.base;
   }
   if (t.kind == TYPE_DEFERRED && t.literal && eq(t.literal, "Readonly") && t.aliasCount == 1 &&
       c->graph.types[key].kind == TYPE_UNION && c->graph.types[t.aliasTypeArguments[0]].kind == TYPE_RECORD)
     return indexed_properties(c, c->graph.types[t.aliasTypeArguments[0]], key);
   if (t.kind == TYPE_RECORD && t.number_index && key == TYPE_NUMBER)
-    return t.number_index;
+    return unchecked ? pair(c, t.number_index, TYPE_UNDEFINED) : t.number_index;
   if (t.kind == TYPE_RECORD && t.base && !t.properties && !t.parameter && !t.number_index &&
       c->graph.types[key].kind == TYPE_UNION && v2_relate(&c->graph, key, pair(c, TYPE_STRING, TYPE_NUMBER)) == REL_TRUE)
-    return t.base;
+    return unchecked ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
   if (t.kind == TYPE_RECORD && t.base && (key == TYPE_STRING || key == keys(c) || key == pair(c, TYPE_STRING, TYPE_SYMBOL) ||
       (c->graph.types[key].kind == TYPE_DEFERRED && c->graph.types[key].base == TYPE_STRING)))
-    return t.base;
+    return unchecked ? pair(c, t.base, TYPE_UNDEFINED) : t.base;
   return TYPE_POISON;
 }
 
@@ -29556,7 +29570,10 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       return diagnostic(c, left, 2542, "Index signature only permits reading.");
     if (object == TYPE_STRINGS || index.readonly)
       return TYPE_POISON;
+    bool prev_exact = c->exact_element;
+    c->exact_element = !plus;
     target = element(c, left);
+    c->exact_element = prev_exact;
     if (!plus && target == TYPE_ANY && node(c, left).child_count == 2 &&
         c->graph.types[object].kind == TYPE_ARRAY && c->graph.types[object].base == TYPE_ANY) {
       uint32_t id = child(c, left, 0);

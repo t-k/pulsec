@@ -106,6 +106,7 @@ typedef struct {
   bool lint, debugger, floating, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
   bool strict, property_init, property_init_set;
   bool verbatim, isolated, implicit_returns, implicit_override, consistent_case, no_fallthrough;
+  bool no_unchecked_indexed_access;
   bool error_cause, segmenter, object_has_own, bigint_literals, async_iteration, iterator_helpers, erasable, reject_unreachable, reject_labels;
   const char *root_dir;
   const char *jsx_factory, *jsx_fragment;

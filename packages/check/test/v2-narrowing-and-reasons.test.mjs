@@ -76,13 +76,13 @@ test('v2 still reports TS2322 when narrowed literal does not match target', { sk
 test('v2 reports exact unsupported tsconfig option name and value', { skip: skipIfNoBin }, (t) => {
   const dir = makeTempProject(t, {
     ...baseConfig,
-    compilerOptions: { ...baseConfig.compilerOptions, noUncheckedIndexedAccess: true },
+    compilerOptions: { ...baseConfig.compilerOptions, noPropertyAccessFromIndexSignature: true },
   }, {
     'a.ts': 'export const x: number = 1;\n',
   });
   const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
   assert.equal(res.status, 2);
-  assert.match(res.stderr, /unsupported compilerOptions\.noUncheckedIndexedAccess=true/);
+  assert.match(res.stderr, /unsupported compilerOptions\.noPropertyAccessFromIndexSignature=true/);
 });
 
 test('v2 reports offending filename and byte offset on raw NUL byte in source', { skip: skipIfNoBin }, (t) => {
@@ -151,7 +151,7 @@ test('v2 collects all unsupported compilerOptions and prints project-level decli
     ...baseConfig,
     compilerOptions: {
       ...baseConfig.compilerOptions,
-      noUncheckedIndexedAccess: true,
+      noPropertyAccessFromIndexSignature: true,
       exactOptionalPropertyTypes: true,
     },
   }, {
@@ -163,7 +163,7 @@ test('v2 collects all unsupported compilerOptions and prints project-level decli
   assert.equal(res.status, 2);
   const lines = res.stderr.trim().split('\n').filter(Boolean);
   assert.equal(lines.length, 1, `expected single project-level decline line, got ${lines.length}:\n${res.stderr}`);
-  assert.match(lines[0], /unsupported compilerOptions: noUncheckedIndexedAccess=true, exactOptionalPropertyTypes=true/);
+  assert.match(lines[0], /unsupported compilerOptions: noPropertyAccessFromIndexSignature=true, exactOptionalPropertyTypes=true/);
   assert.match(lines[0], /3 files skipped/);
 });
 
@@ -188,7 +188,7 @@ test('PULSEC_NATIVE_STATS=1 with --json includes DeclineReasons on stderr for co
     ...baseConfig,
     compilerOptions: {
       ...baseConfig.compilerOptions,
-      noUncheckedIndexedAccess: true,
+      noPropertyAccessFromIndexSignature: true,
       types: ['vite/client', 'node'],
     },
   }, {
@@ -203,7 +203,7 @@ test('PULSEC_NATIVE_STATS=1 with --json includes DeclineReasons on stderr for co
   const cfgStats = JSON.parse(cfgRes.stderr);
   assert.equal(cfgStats.Unsupported, 1);
   assert.ok(Array.isArray(cfgStats.DeclineReasons) && cfgStats.DeclineReasons.length === 1);
-  assert.match(cfgStats.DeclineReasons[0], /noUncheckedIndexedAccess=true/);
+  assert.match(cfgStats.DeclineReasons[0], /noPropertyAccessFromIndexSignature=true/);
   assert.match(cfgStats.DeclineReasons[0], /unsupported compilerOptions\.types/);
 
   const fileDir = makeTempProject(t, {
@@ -363,4 +363,76 @@ test('v2 does not treat loop break inside nested switch as switch break (no spur
   const res = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
   assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
   assert.deepEqual(JSON.parse(res.stdout), []);
+});
+
+test('v2 enforces noUncheckedIndexedAccess with tsc parity', { skip: skipIfNoBin }, (t) => {
+  const onConfig = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, noUncheckedIndexedAccess: true },
+  };
+  const okDir = makeTempProject(t, onConfig, {
+    'ok.ts': [
+      'export function arrOk(xs: number[], i: number): number | undefined { return xs[i]; }',
+      'export function arrLitOk(xs: number[]): number | undefined { return xs[0]; }',
+      'export function arrNarrow(xs: number[], i: number): number { const v = xs[i]; return v === undefined ? 0 : v; }',
+      'export function arrWrite(xs: number[], i: number): void { xs[i] = 42; }',
+      'export function tup0(t: [string, number]): string { return t[0]; }',
+      'export function tup1(t: [string, number]): number { return t[1]; }',
+      'export function tupDyn(t: [string, number], i: number): string | number | undefined { return t[i]; }',
+      'export function tupRest0(t: [string, ...number[]]): string { return t[0]; }',
+      'export function tupRest1(t: [string, ...number[]]): number | undefined { return t[1]; }',
+      'export function recOk(r: Record<string, number>, k: string): number | undefined { return r[k]; }',
+      'export function recWrite(r: Record<string, number>, k: string): void { r[k] = 1; }',
+      'export function recKnown(r: { a: number; [k: string]: number }): number { return r["a"]; }',
+      'export function recUnknown(r: { a: number; [k: string]: number }): number | undefined { return r["b"]; }',
+      'export function strOk(s: string, i: number): string | undefined { return s[i]; }',
+      'export function numIdx(r: { [k: number]: boolean }, i: number): boolean | undefined { return r[i]; }',
+    ].join('\n') + '\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  const badDir = makeTempProject(t, onConfig, {
+    'bad.ts': [
+      'export function badArr(xs: number[], i: number): number { return xs[i]; }',
+      'export function badArrLit(xs: number[]): number { return xs[0]; }',
+      'export function badRec(r: Record<string, number>, k: string): number { return r[k]; }',
+      'export function badRecLit(r: { a: number; [k: string]: number }): number { return r["b"]; }',
+      'export function badTupDyn(t: [string, number], i: number): string | number { return t[i]; }',
+      'export function badTupRest(t: [string, ...number[]]): number { return t[1]; }',
+      'export function badStr(s: string, i: number): string { return s[i]; }',
+      'export function badNumIdx(r: { [k: number]: boolean }, i: number): boolean { return r[i]; }',
+      'export function badArrWrite(xs: number[], i: number): void { xs[i] = undefined; }',
+      'export function badRecWrite(r: Record<string, number>, k: string): void { r[k] = undefined; }',
+    ].join('\n') + '\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  const badDiags = JSON.parse(badRes.stdout);
+  assert.deepEqual(
+    badDiags.map((d) => [d.line, d.code]),
+    [
+      [1, 2322],
+      [2, 2322],
+      [3, 2322],
+      [4, 2322],
+      [5, 2322],
+      [6, 2322],
+      [7, 2322],
+      [8, 2322],
+      [9, 2322],
+      [10, 2322],
+    ],
+  );
+
+  // When flag is false, unchecked indexing returns exact element types (matching tsc).
+  const offDir = makeTempProject(t, baseConfig, {
+    'off.ts': [
+      'export function arr(xs: number[], i: number): number { return xs[i]; }',
+      'export function rec(r: Record<string, number>, k: string): number { return r[k]; }',
+      'export function str(s: string, i: number): string { return s[i]; }',
+    ].join('\n') + '\n',
+  });
+  const offRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(offDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
 });
