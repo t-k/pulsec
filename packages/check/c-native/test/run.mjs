@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 const bin = resolve(process.argv[2] || join(import.meta.dirname, '../../build/pulsec-check-c'))
 const root = join(import.meta.dirname, '../build')
 mkdirSync(root, { recursive: true })
+const unitRoot = realpathSync(tmpdir())
 function projectDirectory(t, source, files = {}, config = {}) {
-  const dir = mkdtempSync(join(root, 'unit-'))
+  const dir = mkdtempSync(join(unitRoot, 'pulsec-unit-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const tsconfig = { compilerOptions: { strict: true, target: 'ES2022', types: [] }, include: ['src/**/*.ts'], ...config }
   for (const [name, text] of Object.entries({ 'tsconfig.json': JSON.stringify(tsconfig), 'src/main.ts': source, ...files })) {

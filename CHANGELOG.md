@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-20
+
+### Added
+
+- **Full TypeScript 7.1 Migration of JS Implementation Layer (`pulsec@0.10.4` and all `@pulsec/*` packages)**:
+  - Migrated all 86 plain JavaScript implementation files across `src/`, `bin/`, and `packages/*/src/` / `packages/*/bin/` to strict TypeScript 7.1 (`strict: true`, `erasableSyntaxOnly: true`, `module: "nodenext"`), compiling cleanly to `dist/` via `scripts/build-ts.mjs` (dogfooding `pulsec` with `node:stripTypeScriptTypes` bootstrap fallback and atomic staging swap).
+  - Native C11, F\*, Pulse, and PAL implementations are unchanged.
+- **App-Strict `tsconfig.json` & Solid `.tsx` Support in `pulsec-check-c` (`@pulsec/check@0.5.4`, `@pulsec/lint@0.5.4`)**:
+  - Implemented `noUncheckedIndexedAccess: true` (including array/index-signature reads, tuple/object-pattern destructuring, dot access on index signatures, `NodeListOf`, compound assignment, and `++`/`--` guards).
+  - Implemented `exactOptionalPropertyTypes: true` (`TS2375`/`TS2412` on object literals, dot & bracket writes, spreads, intersections, generic substitution, mapped types, class properties, and `Required<T>`).
+  - Implemented `compilerOptions.types` ambient declaration resolution (with strict package-name validation, `realpath()` containment checks, DEL/control-byte rejection, and `@types/node` cache-key hashing).
+  - Implemented sound `.tsx` checking under `jsx: "preserve"` + `jsxImportSource: "solid-js"` (resolving `JSX.IntrinsicElements`, component props/children/return types, member-expression tags, and `@jsxImportSource` pragma checks).
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.4 (`@pulsec/check` 0.5.4, `@pulsec/lint` 0.5.4, `@pulsec/bundler` 0.4.4, `@pulsec/analyzer` 0.4.6, `@pulsec/minifier` 0.2.6, `@pulsec/dts` 0.2.10, `@pulsec/vite` 0.3.10, `@pulsec/vitest` 0.3.10, `@pulsec/node` 0.1.13).
+
+### Fixed
+
+- **Solid JSX `ref={constIdent}` Reassignment (`pulsec@0.10.4`)**:
+  - Updated `native/compiler/lowering.c` to emit a callback-only ref handler (`_pSolidRef => typeof x === "function" ? x(_pSolidRef) : void 0`) for non-reassignable bindings (`const`, `import`, `function`, `class`), avoiding Rolldown `[ILLEGAL_REASSIGNMENT]` errors on `const [field, setField] = createSignal(); <input ref={setField} />` while preserving reassignment for `let`/`var`/parameter bindings and failing closed on deep nesting.
+- **Vite 6–8 / Vitest 4 `configEnvironment` Solid Conditions & Dedupe (`@pulsec/vite@0.3.10`, `@pulsec/vitest@0.3.10`)**:
+  - Implemented `configEnvironment(name, config, opts)` and `resolve.dedupe` for `solid-js` packages when `jsx: 'solid'` is enabled so Vitest 4 / Vite Environment API resolves `solid-js/web` to its client bundle (`dist/web.js`) instead of `dist/server.js`, while skipping SSR builds and server environments.
+
 ## [0.10.3] - 2026-12-20
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/dts",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "Ultra-fast TypeScript .d.ts generator, multi-entry bundler, and Vite/Rollup plugin powered by pulsec.",
   "keywords": [
     "typescript",
