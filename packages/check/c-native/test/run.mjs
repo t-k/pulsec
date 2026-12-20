@@ -14100,3 +14100,31 @@ test('wave2 generic TYPE_CLASS identity, heritage bivariance, super_ctor instant
   const badSuper = { ...rest, 'src/AsyncAction.ts': rest['src/AsyncAction.ts'].replace('work: (this: SchedulerAction<T>, state?: T) => void', 'work: (this: SchedulerAction<number>, state?: number) => void') }
   project(t, mainSrc, badSuper)('check', 2)
 })
+
+test('wave2 VirtualTimeScheduler delayed parameter property default, self-new inference, and Array.sort generic static comparator', t => {
+  const src = `
+    export class Base<T> { public delay = 0 }
+    export class VTS {
+      public index = -1
+      public frame = 0
+    }
+    export class VA<T> {
+      public delay = 0
+      constructor(protected scheduler: VTS, protected work: (this: VA<T>, state?: T) => void, protected index: number = (scheduler.index += 1)) {
+        this.index = scheduler.index = index
+      }
+      clone(): VA<T> { return new VA(this.scheduler, this.work) }
+      sortAll(actions: Array<VA<number>>): Array<VA<number>> { actions.sort(VA.sortActions); return actions }
+      private static sortActions<T>(a: VA<T>, b: VA<T>) {
+        if (a.delay === b.delay) {
+          if (a.index === b.index) { return 0 }
+          else if (a.index > b.index) { return 1 }
+          else { return -1 }
+        } else if (a.delay > b.delay) { return 1 }
+        else { return -1 }
+      }
+    }
+  `
+  project(t, src)('check', 0)
+  project(t, src.replace('else { return -1 }', 'else { return "bad" }'))('check', 2)
+})

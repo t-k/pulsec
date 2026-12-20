@@ -18143,6 +18143,12 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
           if (m->parameter == parameter && !m->argument)
             m->argument = input;
       }
+      TypeId fp = without(c, parameter, TYPE_UNDEFINED);
+      TypeId ip = without(c, input, TYPE_UNDEFINED);
+      if (fp != TYPE_NEVER && ip != TYPE_NEVER && fp == ip && c->graph.types[fp].kind == TYPE_PARAMETER)
+        for (TypeMapper *m = map; m; m = m->next ? m + 1 : NULL)
+          if (m->parameter == fp && !m->argument)
+            m->argument = ip;
       if (v2_relate(&c->graph, parameter, input) == REL_TRUE)
         continue;
       if (infer_argument(c, map, parameter, input, depth + 1))
@@ -18158,6 +18164,9 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
     }
     if (x.signature->predicate && y.signature->predicate &&
         !infer_argument(c, map, x.signature->predicate, y.signature->predicate, depth + 1))
+      return false;
+    if (x.signature->this_type && y.signature->this_type &&
+        !infer_argument(c, map, x.signature->this_type, y.signature->this_type, depth + 1))
       return false;
     return infer_argument(c, map, x.signature->result, y.signature->result, depth + 1);
   }
@@ -28854,6 +28863,31 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
     }
     if (!argc && eq(name, "sort") && !array.readonly && lib_member(c, "Array", name))
       return base;
+    if (argc == 1 && eq(name, "sort") && !array.readonly && lib_member(c, "Array", name)) {
+      Signature *fn = c->graph.types[expand_alias(c, arg)].signature;
+      if (fn && !fn->rest && !fn->overload && !fn->this_type && fn->count == 2 && fn->result) {
+        if (!fn->generic &&
+            v2_relate(&c->graph, array.base, fn->parameters[0]) == REL_TRUE &&
+            v2_relate(&c->graph, array.base, fn->parameters[1]) == REL_TRUE &&
+            v2_relate(&c->graph, fn->result, TYPE_NUMBER) == REL_TRUE)
+          return base;
+        if (fn->type_count == 1 && fn->type_params) {
+          TypeMapper map = {fn->type_params[0], 0};
+          if (infer_argument(c, &map, fn->parameters[0], array.base, 0) &&
+              infer_argument(c, &map, fn->parameters[1], array.base, 0) && map.argument &&
+              satisfies_constraint(c, map.argument, c->graph.types[fn->type_params[0]].base, 0)) {
+            TypeId p0 = v2_instantiate(&c->graph, fn->parameters[0], map);
+            TypeId p1 = v2_instantiate(&c->graph, fn->parameters[1], map);
+            TypeId res = v2_instantiate(&c->graph, fn->result, map);
+            if (p0 != TYPE_POISON && p1 != TYPE_POISON && res != TYPE_POISON &&
+                v2_relate(&c->graph, array.base, p0) == REL_TRUE &&
+                v2_relate(&c->graph, array.base, p1) == REL_TRUE &&
+                v2_relate(&c->graph, res, TYPE_NUMBER) == REL_TRUE)
+              return base;
+          }
+        }
+      }
+    }
     if (argc == 2 && eq(name, "reduce") && lib_member(c, "Array", name)) {
       Signature *callback = c->graph.types[expand_alias(c, arg)].signature;
       if (!callback || callback->generic || callback->overload || callback->rest || callback->this_type ||
@@ -35710,10 +35744,22 @@ static TypeId synth(Checker *c, uint32_t i) {
               inferred_ok = false;
               break;
             }
-            if (!map.argument)
-              infer_argument(c, &map, ctor->parameters[j], actuals[j], 0);
+            if (!map.argument) {
+              if (ctor->result == c->self && actuals[j] == ctor->parameters[j] &&
+                  c->graph.types[actuals[j]].kind == TYPE_FUNCTION &&
+                  c->graph.types[actuals[j]].signature) {
+                Signature *fs = c->graph.types[actuals[j]].signature;
+                for (uint32_t pk = 0; pk < fs->count; pk++)
+                  if (without(c, fs->parameters[pk], TYPE_UNDEFINED) == cls.parameters[0]) {
+                    map.argument = cls.parameters[0];
+                    break;
+                  }
+              }
+              if (!map.argument)
+                infer_argument(c, &map, ctor->parameters[j], actuals[j], 0);
+            }
           }
-          if (inferred_ok && map.argument && map.argument != TYPE_POISON &&
+                    if (inferred_ok && map.argument && map.argument != TYPE_POISON &&
               satisfies_constraint(c, map.argument, c->graph.types[cls.parameters[0]].base, 0)) {
             bool args_ok = true;
             for (uint32_t j = 0; args_ok && j < argc; j++) {
@@ -44563,8 +44609,12 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
             TypeId type = inferred_default ? widen(c, synth_expr(c, child(c, arg, modifiers + 1))) :
                 annotation(c, child(c, arg, modifiers + 1 + optional));
             bool initial = inferred_default || (!optional && count == modifiers + 3);
+            bool delayed_pp = initial && !inferred_default && count == modifiers + 3 &&
+                node(c, child(c, arg, count - 1)).kind == KParenthesizedExpression;
+            if (delayed_pp)
+              c->checked[child(c, arg, count - 1)] = true;
             if (type == TYPE_POISON || member(c->graph.types[id], name) ||
-                (initial && !inferred_default && check_expr(c, child(c, arg, count - 1), type, child(c, arg, modifiers)) == TYPE_POISON))
+                (initial && !inferred_default && !delayed_pp && check_expr(c, child(c, arg, count - 1), type, child(c, arg, modifiers)) == TYPE_POISON))
               return decline(c, arg, "invalid parameter property");
             if (c->project->erasable && !c->module->declaration)
               diagnostic(c, arg, 1294, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
@@ -47590,7 +47640,8 @@ static bool check_statement(Checker *c, uint32_t i) {
           c->checked[m] = true;
         }
         if (!method->result && method->implementation && !method->overload && field.child_count > 2 &&
-            node(c, child(c, m, 0)).kind == KProtectedKeyword && node(c, child(c, m, 1)).kind == KStaticKeyword) {
+            (node(c, child(c, m, 0)).kind == KProtectedKeyword || node(c, child(c, m, 0)).kind == KPrivateKeyword) &&
+            node(c, child(c, m, 1)).kind == KStaticKeyword) {
           if (!function(c, m, 2))
             return decline(c, m, "unsupported static factory body");
           c->checked[m] = true;
@@ -47609,12 +47660,13 @@ static bool check_statement(Checker *c, uint32_t i) {
               node(c, last).kind == KTrueKeyword || node(c, last).kind == KFalseKeyword ||
               node(c, last).kind == KNullKeyword ||
               node(c, last).kind == KObjectLiteralExpression || node(c, last).kind == KArrayLiteralExpression ||
-              node(c, last).kind == KIdentifier || node(c, last).kind == KPropertyAccessExpression)
+              node(c, last).kind == KIdentifier || node(c, last).kind == KPropertyAccessExpression ||
+              node(c, last).kind == KAsExpression || node(c, last).kind == KParenthesizedExpression)
             type = without(c, type, TYPE_UNDEFINED);
           if ((node(c, last).kind == KObjectLiteralExpression && c->checked[last] &&
                check_expr(c, last, type, last) == TYPE_POISON) ||
-              ((node(c, last).kind == KPropertyAccessExpression || node(c, last).kind == KAsExpression || node(c, last).kind == KParenthesizedExpression) && node(c, param).child_count == 3 &&
-               node(c, child(c, param, 1)).kind != KQuestionToken &&
+              ((node(c, last).kind == KPropertyAccessExpression || node(c, last).kind == KAsExpression || node(c, last).kind == KParenthesizedExpression) && node(c, param).child_count >= 3 &&
+               node(c, child(c, param, node(c, param).child_count - 2)).kind != KQuestionToken &&
                check_expr(c, last, type, last) == TYPE_POISON))
             return decline(c, last, "unsupported constructor default");
           bool property = node(c, child(c, param, 0)).kind == KPublicKeyword ||
@@ -48643,7 +48695,7 @@ static bool check_statement(Checker *c, uint32_t i) {
         c->graph.types[c->graph.types[result].base].conditional &&
         satisfies_constraint(c, c->graph.types[result].base, c->graph.types[expected].base, 0))
       application = true;
-    if (result == TYPE_POISON || (!application && !diagnosed && expected && check_type(c, i, result, expected, false) == TYPE_POISON)) {
+        if (result == TYPE_POISON || (!application && !diagnosed && expected && check_type(c, i, result, expected, false) == TYPE_POISON)) {
       return decline(c, expression, "unsupported return type relation");
     }
     TypeId widened = widen(c, result);
