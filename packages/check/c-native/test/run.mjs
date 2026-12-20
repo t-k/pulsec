@@ -14300,3 +14300,48 @@ test('wave2 BufferSource ArrayBufferView parity, AbortController/renamed-default
   // Negative: missing method on self-referenced const callback
   project(t, src.replace('s?.unsubscribe()', 's?.nonexistent()'), {}, cfg)('check', 2)
 })
+
+test('wave2 overloaded union call, object destructure assign with defaults, arrRemove supertype, filter predicate overload, and nested generic return', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    export function destrDefaults(x?: number | { count?: number; delay?: number }) {
+      let count = Infinity;
+      let delay: number | undefined;
+      if (x != null && typeof x === 'object') {
+        ({ count = Infinity, delay } = x);
+      }
+      return count;
+    }
+    class Obs<T> {
+      subscribe(next?: (v: T) => void): void;
+      subscribe(o?: { next?: (v: T) => void }): void;
+      subscribe(_?: any): void {}
+    }
+    export function unionSub<T>(a: Obs<number>, b: Obs<T>, cond: boolean) {
+      const n = cond ? a : b;
+      n.subscribe({ next: () => {} });
+    }
+    function arrRemove<T>(arr: T[] | undefined | null, item: T) {}
+    interface Rec<T> { seen: number; w: T; s: number; }
+    export function rmRec<T>(recs: Rec<T>[] | null, r: { w: T; s: number }) {
+      arrRemove(recs, r);
+    }
+    interface Op<T, R> { (s: T): R; }
+    interface Mono<T> extends Op<T, T> {}
+    declare function filter<T, S extends T>(p: (v: T, i: number) => v is S): Op<T, S>;
+    declare function filter<T>(p: (v: T, i: number) => boolean): Mono<T>;
+    export function skip<T>(count: number): Mono<T> { return filter((_, i) => count <= i); }
+    class AjaxRes<T> { r!: T; }
+    interface AjaxCfg { url: string; method?: string; headers?: Record<string, string>; }
+    interface AjaxFn { <T>(cfg: AjaxCfg): Obs<AjaxRes<T>>; }
+    declare const ajax: AjaxFn;
+    export function ajaxGet<T>(url: string, headers?: Record<string, string>): Obs<AjaxRes<T>> {
+      return ajax({ method: 'GET', url, headers });
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong default type in object destructuring assignment
+  project(t, src.replace('count = Infinity', 'count = "bad"'), {}, cfg)('check', 1)
+  // Negative: unrelated item type passed to arrRemove
+  project(t, src.replace('arrRemove(recs, r)', 'arrRemove(recs, 123)'), {}, cfg)('check', 2)
+})
