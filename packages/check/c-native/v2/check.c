@@ -7260,17 +7260,80 @@ static TypeId lower_type(Checker *c, uint32_t i) {
                   local.functions = NULL;
                   if (!declare_function(&local, method, 0))
                     return TYPE_POISON;
+                  TypeId method_type = local.functions->type;
                   Signature *msig = local.signatures[method];
                   if (msig && !msig->result) {
                     uint32_t mbody = child(c, method, node(c, method).child_count - 1);
                     if (node(c, mbody).kind == KBlock && !returns_value(&local, mbody))
                       msig->result = TYPE_VOID;
+                    else if (node(c, mbody).kind == KBlock && node(c, mbody).child_count) {
+                      uint32_t last_stmt = child(c, mbody, node(c, mbody).child_count - 1);
+                      if (node(c, last_stmt).kind == KReturnStatement && node(c, last_stmt).child_count == 1 &&
+                          node(c, child(c, last_stmt, 0)).kind == KObjectLiteralExpression) {
+                        uint32_t obj = child(c, last_stmt, 0);
+                        V2Type rec = {.kind = TYPE_RECORD};
+                        Property **tail = &rec.properties;
+                        bool obj_ok = true;
+                        Binding *saved_types = local.types;
+                        for (uint32_t tp = 0; tp < msig->type_count; tp++) {
+                          TypeId tpid = msig->type_params[tp];
+                          if (local.graph.types[tpid].literal)
+                            push(&local, &local.types, local.graph.types[tpid].literal, tpid, false);
+                        }
+                        for (uint32_t f = 0; obj_ok && f < node(c, obj).child_count; f++) {
+                          uint32_t prop = child(c, obj, f);
+                          if (node(c, prop).kind == KMethodDeclaration && node(c, prop).child_count >= 2 &&
+                              node(c, child(c, prop, 0)).kind == KIdentifier) {
+                            local.functions = NULL;
+                            if (!declare_function(&local, prop, 0) || !local.signatures[prop]) { obj_ok = false; break; }
+                            Signature *psig = local.signatures[prop];
+                            if (!psig->result) {
+                              uint32_t pb = child(c, prop, node(c, prop).child_count - 1);
+                              psig->result = (node(c, pb).kind == KBlock && !returns_value(&local, pb)) ? TYPE_VOID : TYPE_UNKNOWN;
+                            }
+                            Property *p = NEW(local.graph.arena, Property);
+                            *p = (Property){.name = text(&local, child(c, prop, 0)), .type = local.functions->type};
+                            *tail = p; tail = &p->next;
+                          } else if (node(c, prop).kind == KPropertyAssignment && node(c, prop).child_count == 2 &&
+                                     node(c, child(c, prop, 0)).kind == KIdentifier &&
+                                     node(c, child(c, prop, 1)).kind == KArrowFunction) {
+                            uint32_t arr = child(c, prop, 1);
+                            uint32_t ac = node(c, arr).child_count;
+                            if (ac < 2) { obj_ok = false; break; }
+                            uint32_t abody = child(c, arr, ac - 1);
+                            uint32_t pcount = 0, req = 0;
+                            while (pcount < ac && node(c, child(c, arr, pcount)).kind == KParameter) pcount++;
+                            TypeId *pts = pcount ? alloc_zero(local.graph.arena, pcount * sizeof *pts) : NULL;
+                            for (uint32_t pk = 0; obj_ok && pk < pcount; pk++) {
+                              uint32_t pn = child(c, arr, pk);
+                              if (node(c, pn).child_count == 2 && node(c, child(c, pn, 1)).kind != KQuestionToken) {
+                                pts[pk] = annotation(&local, child(c, pn, 1));
+                                if (pts[pk] == TYPE_POISON) obj_ok = false;
+                                req++;
+                              } else { obj_ok = false; }
+                            }
+                            if (!obj_ok) break;
+                            Signature *asig = NEW(local.graph.arena, Signature);
+                            *asig = (Signature){.parameters = pts, .count = pcount, .required = req,
+                                .result = (node(c, abody).kind == KBlock && !returns_value(&local, abody)) ? TYPE_VOID : TYPE_UNKNOWN,
+                                .implementation = true};
+                            TypeId aft = v2_type(&local.graph, (V2Type){.kind = TYPE_FUNCTION, .signature = asig});
+                            Property *p = NEW(local.graph.arena, Property);
+                            *p = (Property){.name = text(&local, child(c, prop, 0)), .type = aft};
+                            *tail = p; tail = &p->next;
+                          } else { obj_ok = false; }
+                        }
+                        local.types = saved_types;
+                        if (obj_ok)
+                          msig->result = v2_type(&local.graph, rec);
+                      }
+                    }
                   }
                   if (!msig || !msig->result)
                     return TYPE_POISON;
                   c->graph = local.graph;
                   use_binding(c, cls);
-                  return local.functions->type;
+                  return method_type;
                 }
               }
             }

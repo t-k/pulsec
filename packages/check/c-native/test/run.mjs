@@ -15116,6 +15116,30 @@ test('wave2 instantiate_call_result simplifies ObservedValueOf<Observable<T>> fo
   project(t, src.replace('mapTo(value)', 'mapTo(123)'), {}, cfg)('check', 2)
 })
 
+test('wave2 forward typeof Class.prototype.method returning object literal with methods and arrows', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    export interface RunHelpers { expectObservable: typeof TS.prototype.expectObservable; }
+    class TS {
+      expectObservable<T>(obs: T, sub: string | null = null) {
+        return {
+          toBe(m: string, v?: any) { void m; void v; },
+          toEqual: (other: T) => { void other; },
+        };
+      }
+    }
+    export function use(h: RunHelpers) {
+      const r = h.expectObservable(42);
+      r.toBe('a', { a: 42 });
+      r.toEqual(42);
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong argument type passed to inferred toEqual method must fail
+  const { reports } = project(t, src.replace('r.toEqual(42);', "r.toEqual('bad');"), {}, cfg)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2345])
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
