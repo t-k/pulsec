@@ -357,8 +357,8 @@ test('check-diff-coverage.mjs CLI runs end-to-end with --lcov on a temp git repo
 // 3. corpus-smoke.mjs
 // ---------------------------------------------------------------------------
 
-test('corpus-smoke.mjs pins all 19 projects and selects subsets cleanly', () => {
-  assert.equal(PROJECTS.length, 19);
+test('corpus-smoke.mjs pins all 22 projects and selects subsets cleanly', () => {
+  assert.equal(PROJECTS.length, 22);
   for (const p of PROJECTS) {
     assert.match(p.sha, /^[0-9a-f]{40}$/, `invalid sha for ${p.name}`);
     assert.match(p.repo, /^https:\/\/github\.com\/.+\.git$/);
@@ -369,7 +369,7 @@ test('corpus-smoke.mjs pins all 19 projects and selects subsets cleanly', () => 
   assert.equal(def.length, DEFAULT_PROJECT_NAMES.length);
 
   const all = selectProjects({ all: true });
-  assert.equal(all.length, 19);
+  assert.equal(all.length, 22);
 
   const custom = selectProjects({ projects: ['mitt', 'superjson'] });
   assert.deepEqual(

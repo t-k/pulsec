@@ -12,6 +12,7 @@
  *     [--binary packages/check/build/pulsec-check-c] [--json report.json]
  */
 import { spawn } from 'node:child_process';
+import { wave1 } from '../packages/check/bench/wave1.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -407,6 +408,7 @@ export const PROJECTS = [
       }, null, 2),
     },
   },
+  ...wave1,
 ];
 
 // Fast representative default subset covering small/medium/large, JSX/TSX,
