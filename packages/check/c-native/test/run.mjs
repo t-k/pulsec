@@ -14431,3 +14431,33 @@ test('wave2 min/max conditional reduce with default type param and generic fn as
   // Negative: wrong operator return in conditional reduce
   project(t, src.replace('(x < y ? x : y)', '(x < y ? 1 : 2)'), {}, cfg)('check', 2)
 })
+
+test('wave2 ObservedValueOf distributive wrapper expansion and inherited arrow-arg method', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; constructor(s?: (sub: Subscriber<T>) => TeardownLogic) {} }
+    interface Unsubscribable { unsubscribe(): void; }
+    type TeardownLogic = Unsubscribable | (() => void) | void;
+    class Subscription { add(teardown: TeardownLogic): void {} }
+    class Subscriber<T> extends Subscription { next(v: T) {} }
+    interface InteropObservable<T> { [Symbol.iterator]?: () => Iterator<T>; }
+    type ObservableInput<T> = Observable<T> | InteropObservable<T> | AsyncIterable<T> | PromiseLike<T> | ArrayLike<T> | Iterable<T>;
+    type ObservedValueOf<O> = O extends ObservableInput<infer T> ? T : never;
+    declare function defer<R extends ObservableInput<any>>(factory: () => R): Observable<ObservedValueOf<R>>;
+    export function iif<T, F>(cond: () => boolean, t: ObservableInput<T>, f: ObservableInput<F>): Observable<T | F> {
+      return defer(() => (cond() ? t : f));
+    }
+    export function addTeardown<T>(items: Observable<T>[]) {
+      return new Observable<unknown[]>((subscriber) => {
+        let buffers: unknown[][] = items.map(() => []);
+        let done = items.map(() => false);
+        subscriber.add(() => { buffers = done = null!; });
+      });
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong return type for iif (cannot drop F)
+  project(t, src.replace('Observable<T | F>', 'Observable<T>'), {}, cfg)('check', 2)
+  // Negative: incompatible callback parameter on inherited non-generic method
+  project(t, src.replace('add(teardown: TeardownLogic)', 'add(teardown: (x: string) => void)').replace('subscriber.add(() => { buffers = done = null!; });', 'subscriber.add((x: number) => {});'), {}, cfg)('check', 2)
+})
