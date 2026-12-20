@@ -17678,6 +17678,10 @@ static TypeId expand_alias(Checker *c, TypeId id) {
                      pa.literal && arm.literal && eq(pa.literal, arm.literal) &&
                      pa.count >= 1 && arm.count >= 1 && pa.members[0] == ext.aliasTypeArguments[0])
               matched = arm.members[0];
+            else if (pa.kind == TYPE_RECORD && pa.number_index == ext.aliasTypeArguments[0] &&
+                     arm.kind == TYPE_ARRAY && member(pa, "length") &&
+                     v2_relate(&c->graph, TYPE_NUMBER, member(pa, "length")->type) == REL_TRUE)
+              matched = arm.base;
             else if (pa.kind == TYPE_RECORD && arm.kind == TYPE_RECORD &&
                      pa.number_index == ext.aliasTypeArguments[0] && arm.number_index) {
               bool ok = true;

@@ -14507,3 +14507,20 @@ test('wave2 mapped projection rest tuple overload compatibility', t => {
   // Negative: incompatible trailing element type in rest tuple overload
   project(t, src.replace('number?', 'boolean?'), {}, cfg)('check', 2)
 })
+
+test('wave2 ObservedValueOf evaluates Array<T> against ArrayLike<infer T>', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; }
+    interface SchedulerLike { schedule(): void; }
+    type ObservableInput<T> = Observable<T> | PromiseLike<T> | ArrayLike<T> | Iterable<T>;
+    type ObservedValueOf<O> = O extends ObservableInput<infer T> ? T : never;
+    declare function from<O extends ObservableInput<any>>(input: O, scheduler?: SchedulerLike): Observable<ObservedValueOf<O>>;
+    export function of<T>(...args: Array<T | SchedulerLike>): Observable<T> {
+      return from(args as T[]);
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: ObservedValueOf<string[]> must not be assignable to Observable<number>
+  project(t, src + '\nexport const bad: Observable<number> = from(["a", "b"]);', {}, cfg)('check', 1)
+})
