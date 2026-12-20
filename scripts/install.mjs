@@ -19,6 +19,6 @@ export function sourceBuildNeeded(environment, openPrebuilt) {
 
 // Not a comparison of paths: a package manager can start this file through a link.
 if (import.meta.main) {
-  const { openPrebuilt } = createRequire(import.meta.url)('../src/compiler-addon.cjs');
+  const { openPrebuilt } = createRequire(import.meta.url)('../dist/compiler-addon.cjs');
   if (sourceBuildNeeded(process.env, openPrebuilt)) await import('./build-compiler.mjs');
 }

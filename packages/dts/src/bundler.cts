@@ -143,7 +143,7 @@ export interface BuildDeclarationsOptions {
 function loadPulsecDts(): PulsecDtsModule {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/dts.cjs') as PulsecDtsModule;
+      return require('../../../dist/dts.cjs') as PulsecDtsModule;
     } catch (err) {
       if (!err || (err as NodeError).code !== 'MODULE_NOT_FOUND') throw err;
     }

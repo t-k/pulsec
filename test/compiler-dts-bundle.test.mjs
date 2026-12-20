@@ -14,12 +14,12 @@ import {
   emitDeclaration,
   emitDeclarations,
   emitDeclarationsSync,
-} from '../src/dts.mjs';
+} from '../dist/dts.mjs';
 
 const require = createRequire(import.meta.url);
 
 test('pulsec/dts dual ESM/CJS subpath exports all APIs without loading dts-bundle on root import', () => {
-  const cjs = require('../src/dts.cjs');
+  const cjs = require('../dist/dts.cjs');
   for (const fn of ['emitDeclaration', 'emitDeclarations', 'emitDeclarationsSync', 'bundleDeclarations', 'bundleDeclarationsSync']) {
     assert.equal(typeof cjs[fn], 'function', `cjs.${fn}`);
   }
@@ -269,8 +269,8 @@ test('bundleDeclarations Astra Phase 2-3 review regressions', async () => {
 
 test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) work end-to-end', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'pulsec-dts-cli-'));
-  const pulsecBin = fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url));
-  const dtsBin = fileURLToPath(new URL('../bin/pulsec-dts.mjs', import.meta.url));
+  const pulsecBin = fileURLToPath(new URL('../dist/bin/pulsec.mjs', import.meta.url));
+  const dtsBin = fileURLToPath(new URL('../dist/bin/pulsec-dts.mjs', import.meta.url));
   try {
     const srcDir = join(tmp, 'src');
     const sharedDir = join(tmp, 'shared');
@@ -490,8 +490,8 @@ test('string-literal export names survive declaration bundling', () => {
 // Both declaration bundlers (the root `pulsec/dts` and `@pulsec/dts`) must agree on these cases. The
 // expected result is TypeScript's own check of the unbundled sources: the consumer has 0 diagnostics.
 const dtsBundlers = [
-  ['pulsec/dts', require('../src/dts.cjs').bundleDeclarationsSync],
-  ['@pulsec/dts', require('../packages/dts/src/index.cjs').bundleDeclarationsSync],
+  ['pulsec/dts', require('../dist/dts.cjs').bundleDeclarationsSync],
+  ['@pulsec/dts', require('../packages/dts/dist/index.cjs').bundleDeclarationsSync],
 ];
 const checkBundleCases = cases => {
   for (const [api, bundle] of dtsBundlers) {
@@ -929,10 +929,10 @@ test('without TypeScript a module-local type still never captures a reference to
     const cases = JSON.parse(process.argv[1]);
     const out = {};
     const assemblers = {
-      './src/dts.cjs': require('./src/dts-bundle.cjs').__internal.assembleBundle,
-      './packages/dts/src/index.cjs': require('./packages/dts/src/assemble.cjs').assembleBundle,
+      './dist/dts.cjs': require('./dist/dts-bundle.cjs').__internal.assembleBundle,
+      './packages/dts/dist/index.cjs': require('./packages/dts/dist/assemble.cjs').assembleBundle,
     };
-    for (const api of ['./src/dts.cjs', './packages/dts/src/index.cjs']) {
+    for (const api of ['./dist/dts.cjs', './packages/dts/dist/index.cjs']) {
       const { bundleDeclarationsSync } = require(api);
       for (const [name, files] of Object.entries(cases)) {
         let r;
@@ -971,10 +971,10 @@ test('without TypeScript a module-local type still never captures a reference to
 
 test('Track A-4 and Track C-2 unified symbol-graph regressions pass across pulsec/dts and @pulsec/dts', async () => {
   const dtsApis = [
-    ['pulsec/dts sync', opts => require('../src/dts.cjs').bundleDeclarationsSync(opts)],
-    ['pulsec/dts async', opts => require('../src/dts.cjs').bundleDeclarations(opts)],
-    ['@pulsec/dts sync', opts => require('../packages/dts/src/index.cjs').bundleDeclarationsSync(opts)],
-    ['@pulsec/dts async', opts => require('../packages/dts/src/index.cjs').bundleDeclarations(opts)],
+    ['pulsec/dts sync', opts => require('../dist/dts.cjs').bundleDeclarationsSync(opts)],
+    ['pulsec/dts async', opts => require('../dist/dts.cjs').bundleDeclarations(opts)],
+    ['@pulsec/dts sync', opts => require('../packages/dts/dist/index.cjs').bundleDeclarationsSync(opts)],
+    ['@pulsec/dts async', opts => require('../packages/dts/dist/index.cjs').bundleDeclarations(opts)],
   ];
   const cases = {
     virtualDtsResolutionParity: {
@@ -1213,8 +1213,8 @@ test('PICT dts-symbol-graph matrix (32 combinations) typechecks cleanly across b
   });
   assert.equal(rows.length, 32);
 
-  const pulsecBundle = require('../src/dts.cjs').bundleDeclarationsSync;
-  const pkgBundle = require('../packages/dts/src/index.cjs').bundleDeclarationsSync;
+  const pulsecBundle = require('../dist/dts.cjs').bundleDeclarationsSync;
+  const pkgBundle = require('../packages/dts/dist/index.cjs').bundleDeclarationsSync;
   const ambient = [
     'declare module "lib" { export class X { x: 1; marker: 2 } export default X; export const k: 1; }',
     'declare module "unrelated" { export const u: 7; }',
@@ -2296,13 +2296,13 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     }
   }
 
-  // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`
-  const srcCore = readFileSync(new URL('../src/dts-assemble.cjs', import.meta.url), 'utf8');
-  const pkgCore = readFileSync(new URL('../packages/dts/src/assemble-core.cjs', import.meta.url), 'utf8');
-  assert.equal(pkgCore, srcCore, 'packages/dts/src/assemble-core.cjs must stay byte-identical to src/dts-assemble.cjs');
+  // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cts` and `packages/dts/src/assemble-core.cts`
+  const srcCore = readFileSync(new URL('../src/dts-assemble.cts', import.meta.url), 'utf8');
+  const pkgCore = readFileSync(new URL('../packages/dts/src/assemble-core.cts', import.meta.url), 'utf8');
+  assert.equal(pkgCore, srcCore, 'packages/dts/src/assemble-core.cts must stay byte-identical to src/dts-assemble.cts');
 
   // 3. `@pulsec/dts` `loadSharedAssemble` fallback when paired with older `pulsec` (no `__internal` as in 0.4.1, or old `__internal` without `symbolGraphVersion: 2` as in 0.4.3..0.4.6)
-  const { loadSharedAssemble } = require('../packages/dts/src/assemble.cjs');
+  const { loadSharedAssemble } = require('../packages/dts/dist/assemble.cjs');
   for (const mockPulsecDts of [
     {},
     { __internal: undefined },
@@ -2327,7 +2327,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
 
 
 test('P2#6 anonymous export default function and class declarations emit valid named ambient declarations', () => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   for (const [api, bundle] of [
     ['pulsec/dts', bundleDeclarationsSync],
     ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
@@ -2373,7 +2373,7 @@ test('P2#6 anonymous export default function and class declarations emit valid n
 
 
 test('Sol R1 #4 & #5: anonymous default class extends (with comments) and overloaded anonymous default functions bundle cleanly', () => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   for (const [api, bundle] of [
     ['pulsec/dts', bundleDeclarationsSync],
     ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
@@ -2423,7 +2423,7 @@ test('Sol R1 #4 & #5: anonymous default class extends (with comments) and overlo
 
 
 test('Sol R2 #5: mixed anonymous and named export default function overloads share one name', () => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   for (const [api, bundle] of [
     ['pulsec/dts', bundleDeclarationsSync],
     ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
@@ -2453,7 +2453,7 @@ test('Sol R2 #5: mixed anonymous and named export default function overloads sha
 
 
 test('Sol R3 #1: re-exporting mixed anonymous+named default function overloads under the same name emits no stray export default', () => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   for (const [api, bundle] of [
     ['pulsec/dts', bundleDeclarationsSync],
     ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
@@ -2496,7 +2496,7 @@ const DEFAULT_TRIVIA_ROWS = [
 ];
 
 test('PICT: anonymous default declarations after line comments bundle with valid names', async (t) => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   const lines = { LF: '\n', CRLF: '\r\n', CR: '\r', LS: '\u2028', PS: '\u2029' };
   for (const [api, kind, lineEnd] of DEFAULT_TRIVIA_ROWS) {
     await t.test([api, kind, lineEnd].join(' '), () => {
@@ -2539,7 +2539,7 @@ const PREFIX_TRIVIA_ROWS = [
 ];
 
 test('PICT: comments in anonymous default declaration prefixes preserve the synthetic binding', async (t) => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   const lines = { LF: '\n', CRLF: '\r\n', CR: '\r', LS: '\u2028', PS: '\u2029' };
   for (const [api, kind, position, lineEnd] of PREFIX_TRIVIA_ROWS) {
     await t.test([api, kind, position, lineEnd].join(' '), () => {
@@ -2565,7 +2565,7 @@ test('PICT: comments in anonymous default declaration prefixes preserve the synt
 });
 
 test('DTS declaration prefixes keep commented names and distinguish default expressions', () => {
-  const pkgDts = require('../packages/dts/src/index.cjs');
+  const pkgDts = require('../packages/dts/dist/index.cjs');
   for (const bundle of [bundleDeclarationsSync, pkgDts.bundleDeclarationsSync]) {
     for (const declaration of [
       'export /* prefix */ default class { value: number; }',

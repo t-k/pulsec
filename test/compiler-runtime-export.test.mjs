@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const require = createRequire(import.meta.url);
 const { emitAnnotatedModule } = require('../build/compiler-module.node');

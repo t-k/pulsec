@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
-import { analyzeModule } from '../packages/analyzer/src/index.mjs';
+import { analyzeModule } from '../packages/analyzer/dist/index.mjs';
 
 const rootDir = resolve(import.meta.dirname, '..');
 const scanRoots = [

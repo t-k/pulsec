@@ -26,7 +26,7 @@ interface NativePulsecCompiler {
 function loadPulsec(): NativePulsecCompiler {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/compiler.cjs') as NativePulsecCompiler;
+      return require('../../../dist/compiler.cjs') as NativePulsecCompiler;
     } catch {
       // fall through
     }

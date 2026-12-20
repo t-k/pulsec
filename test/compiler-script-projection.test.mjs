@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const rows = readFileSync(new URL('../verification/pict/compiler-script-projection.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1);

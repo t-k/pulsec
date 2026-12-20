@@ -110,7 +110,7 @@ interface CacheEntry {
 function loadPulsec(): PulsecCompilerModule {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/compiler.cjs') as PulsecCompilerModule;
+      return require('../../../dist/compiler.cjs') as PulsecCompilerModule;
     } catch (err) {
       if (!err || (err as NodeError).code !== 'MODULE_NOT_FOUND') throw err;
     }

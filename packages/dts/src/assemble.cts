@@ -36,7 +36,7 @@ export interface SharedAssembleModule {
 function loadSharedAssemble(loadPulsecDts?: () => { __internal?: Partial<SharedAssembleModule> }): SharedAssembleModule {
   if (!loadPulsecDts && !__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/dts-assemble.cjs') as SharedAssembleModule;
+      return require('../../../dist/dts-assemble.cjs') as SharedAssembleModule;
     } catch (err) {
       if (!err || (err as NodeError).code !== 'MODULE_NOT_FOUND') throw err;
     }

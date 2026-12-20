@@ -89,8 +89,8 @@ test('cold CLI compile checks output and reports wall time', () => {
 });
 
 test('the benchmark cost model may reorder work without changing byte ranges or results', async () => {
-  const { compileBatch, disposeCompilePool } = await import('../src/compiler-batch.cjs');
-  const { compile } = await import('../src/compiler.mjs');
+  const { compileBatch, disposeCompilePool } = await import('../dist/compiler-batch.cjs');
+  const { compile } = await import('../dist/compiler.mjs');
   const entries = ['ts', 'tsx', 'js'].map((ext, i) => ({
     source: Buffer.from(`export const label = "テスト${i}";` + ' '.repeat(23000)),
     file: `id.${ext}`,
@@ -109,7 +109,7 @@ test('the benchmark cost model may reorder work without changing byte ranges or 
 });
 
 test('scheduling validates opt-in before selecting the inline path', async () => {
-  const { compileBatch } = await import('../src/compiler.mjs');
+  const { compileBatch } = await import('../dist/compiler.mjs');
   for (const scheduling of [false, 'auto', null]) {
     await assert.rejects(compileBatch([], { scheduling }), /scheduling/);
   }
@@ -123,7 +123,7 @@ for (const [mode, concurrency, input, sourceMap] of [
 ]) {
   test(`schedule ${mode} workers=${concurrency} input=${input} maps=${sourceMap}`, async t => {
     const { Worker } = await import('node:worker_threads');
-    const { compile, compileBatch, disposeCompilePool } = await import('../src/compiler.mjs');
+    const { compile, compileBatch, disposeCompilePool } = await import('../dist/compiler.mjs');
     const options = { concurrency, sourceMap };
     if (mode !== 'default') options.scheduling = mode;
     const sent = t.mock.method(Worker.prototype, 'postMessage');
@@ -155,7 +155,7 @@ for (const [mode, concurrency, input, sourceMap] of [
 
 test('measured weights affect dispatch, while an options change or disposal starts cold', async t => {
   const { Worker } = await import('node:worker_threads');
-  const { compileBatch, disposeCompilePool } = await import('../src/compiler.mjs');
+  const { compileBatch, disposeCompilePool } = await import('../dist/compiler.mjs');
   const jobs = new Map();
   const dispatch = [];
   const post = Worker.prototype.postMessage;

@@ -6,7 +6,7 @@ import { join, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const cli = pathToFileURL(fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url))).href;
+const cli = pathToFileURL(fileURLToPath(new URL('../dist/bin/pulsec.mjs', import.meta.url))).href;
 
 // Runs the command line in a process that cannot load TypeScript, so only the native routes can answer.
 function run(cwd, args) {

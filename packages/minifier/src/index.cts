@@ -23,7 +23,7 @@ type MinifyResult = MinifierTypes.MinifyResult;
 function loadNative(): NativeMinifier {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/minifier.cjs') as NativeMinifier;
+      return require('../../../dist/minifier.cjs') as NativeMinifier;
     } catch (err: unknown) {
       const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
       if (code !== 'MODULE_NOT_FOUND') throw err;

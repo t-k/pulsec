@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { compile, createProject } from '../src/compiler.mjs';
+import { compile, createProject } from '../dist/compiler.mjs';
 import { measureInterleaved } from './bench-metrics.mjs';
 
 const cwd = resolve(process.argv[2] ?? 'build/benchmarks/realworld/vscode-base/files');

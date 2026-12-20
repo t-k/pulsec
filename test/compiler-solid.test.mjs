@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 function solid(source, file = 'view.tsx', options = {}) {
   const result = compile(source, { file, jsx: 'solid', ...options });
@@ -124,7 +124,7 @@ test('Solid rejects suspension inside a synchronous DOM accessor', () => {
 });
 
 test('Vite can request the native Solid transform with a source map', async () => {
-  const { default: pulsecVite } = await import('../packages/vite/src/index.mjs');
+  const { default: pulsecVite } = await import('../packages/vite/dist/index.mjs');
   const source = 'export const App = () => <main>Test</main>';
   const result = pulsecVite({ jsx: 'solid', tsconfig: false }).transform(source, '/src/app.tsx');
   assert.match(result.code, /solid-js\/web/);
@@ -251,7 +251,7 @@ test('Solid enforces 4096-attribute limit even across spread resets', () => {
 });
 
 test('Bundler accepts case-insensitive jsxImportSource "solid-js" with jsx: "solid"', async () => {
-  const { bundle } = await import('../packages/bundler/src/index.mjs');
+  const { bundle } = await import('../packages/bundler/dist/index.mjs');
   const res = bundle({
     entry: '/v/app.tsx',
     files: { '/v/app.tsx': 'export const App = () => <div>Hi</div>;' },

@@ -10,7 +10,7 @@ import {
 } from '../dist/index.mjs';
 
 const require = createRequire(import.meta.url);
-const { bundleDeclarations: coreBundleDeclarations } = require('../../../src/dts.cjs');
+const { bundleDeclarations: coreBundleDeclarations } = require('../../../dist/dts.cjs');
 
 const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : null;

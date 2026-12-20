@@ -141,7 +141,7 @@ let pulsecDir: string | null = null;
 function loadPulsec(): PulsecCompilerModule {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      const resolved = require.resolve('../../../src/compiler.cjs');
+      const resolved = require.resolve('../../../dist/compiler.cjs');
       pulsecDir = path.dirname(resolved);
       return require(resolved) as PulsecCompilerModule;
     } catch (err) {

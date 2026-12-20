@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "files": [
+    "index.d.ts",
+    "index.d.cts",
+    "dts.d.ts",
+    "dts.d.cts",
+    "analyzer.d.ts",
+    "analyzer.d.cts",
+    "minifier.d.ts",
+    "minifier.d.cts",
+    "bundler.d.ts",
+    "bundler.d.cts",
+    "packages/node/index.d.ts",
+    "packages/node/index.d.cts",
+    "packages/vite/index.d.ts",
+    "packages/vite/index.d.cts",
+    "packages/vitest/index.d.ts",
+    "packages/vitest/index.d.cts",
+    "packages/dts/index.d.ts",
+    "packages/dts/index.d.cts",
+    "packages/dts/vite.d.ts",
+    "packages/analyzer/index.d.ts",
+    "packages/analyzer/index.d.cts",
+    "packages/minifier/index.d.ts",
+    "packages/minifier/index.d.cts",
+    "packages/bundler/index.d.ts",
+    "packages/bundler/index.d.cts",
+    "packages/check/test/api.mts",
+    "packages/lint/test/api.mts"
+  ]
+}

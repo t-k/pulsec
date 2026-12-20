@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { emitDeclaration } from '../src/compiler.mjs';
-import { emitDeclarations, emitDeclarationsSync } from '../src/dts-batch.cjs';
+import { emitDeclaration } from '../dist/compiler.mjs';
+import { emitDeclarations, emitDeclarationsSync } from '../dist/dts-batch.cjs';
 
 test('emitDeclarations / emitDeclarationsSync match single emitDeclaration in exact order across concurrency levels', async () => {
   const entries = [
@@ -271,7 +271,7 @@ test('TSFN direct async dispatch & in-place prefix prepend: worker.terminate, as
   // 1. Repeated worker.terminate() while emitDeclarations is in-flight must not crash or UAF.
   const workerScript = `
     const { parentPort } = require('node:worker_threads');
-    const { emitDeclarations } = require('./src/dts-batch.cjs');
+    const { emitDeclarations } = require('./dist/dts-batch.cjs');
     const big = 'export function fn(x: number): number { return x + 1; }\\n'.repeat(300);
     const entries = Array.from({ length: 16 }, (_, i) => ({ file: 'w' + i + '.ts', source: big }));
     emitDeclarations(entries, { concurrency: 4 }).catch(() => {});
@@ -291,7 +291,7 @@ test('TSFN direct async dispatch & in-place prefix prepend: worker.terminate, as
   const reentrantScript = `
     const async_hooks = require('node:async_hooks');
     const { parentPort } = require('node:worker_threads');
-    const { emitDeclarations } = require('./src/dts-batch.cjs');
+    const { emitDeclarations } = require('./dist/dts-batch.cjs');
     let reentered = false;
     let innerPromise = null;
     const hook = async_hooks.createHook({

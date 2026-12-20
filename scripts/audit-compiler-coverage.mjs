@@ -20,7 +20,7 @@ async function guardedEmit(cases) {
     return resolution;
   } });
   try {
-    const { compile } = await import('../src/compiler.mjs');
+    const { compile } = await import('../dist/compiler.mjs');
     return cases.map(({ file, source, options }) => {
       try {
         return compile(Buffer.from(source, 'base64'), { file, ...options });

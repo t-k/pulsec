@@ -2,7 +2,7 @@
 // Compiles erasable TypeScript sources (.mts -> .mjs, .cts -> .cjs) into dist/ directories.
 // Dogfoods pulsec's native compiler when built, and falls back to Node's built-in
 // stripTypeScriptTypes() during bootstrap (e.g., before native addons are compiled).
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,6 @@ function loadPulsecCompile() {
   if (process.env.PULSEC_TS_BOOTSTRAP === '1') return null;
   const candidates = [
     join(rootDir, 'dist', 'compiler.cjs'),
-    join(rootDir, 'src', 'compiler.cjs'),
   ];
   for (const entry of candidates) {
     if (!existsSync(entry)) continue;
@@ -64,15 +63,36 @@ function collectTsFiles(dir) {
   return out.sort();
 }
 
+function collectAssetFiles(dir) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectAssetFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
 function buildTarget({ name, srcDir, binDir, distDir }) {
   const srcFiles = collectTsFiles(srcDir);
   const binFiles = collectTsFiles(binDir);
-  if (srcFiles.length === 0 && binFiles.length === 0) return 0;
+  const assetFiles = collectAssetFiles(srcDir);
+  if (srcFiles.length === 0 && binFiles.length === 0 && assetFiles.length === 0) return 0;
 
   if (clean) {
     rmSync(distDir, { recursive: true, force: true });
   }
   let count = 0;
+  for (const file of assetFiles) {
+    const rel = relative(srcDir, file);
+    const outPath = join(distDir, rel);
+    mkdirSync(dirname(outPath), { recursive: true });
+    copyFileSync(file, outPath);
+  }
   for (const file of srcFiles) {
     const rel = relative(srcDir, file).replace(/\.mts$/, '.mjs').replace(/\.cts$/, '.cjs');
     const outPath = join(distDir, rel);

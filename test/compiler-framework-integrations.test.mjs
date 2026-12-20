@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
-import pulsecVite from '../packages/vite/src/index.mjs';
-import pulsecVitest from '../packages/vitest/src/index.mjs';
-import { compile } from '../src/compiler.mjs';
+import pulsecVite from '../packages/vite/dist/index.mjs';
+import pulsecVitest from '../packages/vitest/dist/index.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 test('React integration: automatic JSX runtime, component name preservation (Fast Refresh), and SSR render', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-fw-react-'));

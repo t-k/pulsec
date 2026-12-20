@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { compile } = require('../src/compiler.cjs');
+const { compile } = require('../dist/compiler.cjs');
 const js = require('../build/compiler-js.node');
 
 test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Firebase, VS Code, Monaco', () => {

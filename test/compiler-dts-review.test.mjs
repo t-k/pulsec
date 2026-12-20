@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { bundleDeclarations, bundleDeclarationsSync } from '../src/dts.mjs';
+import { bundleDeclarations, bundleDeclarationsSync } from '../dist/dts.mjs';
 import { typecheckSingleDts } from './typecheck-single-dts.mjs';
 
 const cases = readFileSync(new URL('./compiler-dts-review.tsv', import.meta.url), 'utf8').trim().split(/\r?\n/).slice(1);

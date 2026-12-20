@@ -8,8 +8,8 @@ import { certificationCases, denseCases } from '../scripts/generate-compiler-val
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const { compile } = require('../src/compiler.cjs');
-const router = require('../src/compiler-routes.cjs').compile;
+const { compile } = require('../dist/compiler.cjs');
+const router = require('../dist/compiler-routes.cjs').compile;
 
 const digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 // An independent decoder: one array of [generatedColumn, sourceLine, sourceColumn] per generated line.
@@ -426,7 +426,7 @@ test('copy runs map across generated text, earlier copies and long sources', () 
 
 test('the command line writes the native map inline', () => {
   const source = 'const n: number = 1;\nexport const result = n;\n';
-  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url)),
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../dist/bin/pulsec.mjs', import.meta.url)),
     '--source-map', '--file', 'a.ts', '-'], { input: source, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   const expected = compile(source, { file: 'a.ts', sourceMap: true });
@@ -472,7 +472,7 @@ test('a file with legacy decorators gets a map that leads to the source', () => 
 });
 
 test('leading a map on through an unchanged text gives the map itself', () => {
-  const { composeLegacyMappings } = require('../src/compiler-legacy-maps.cjs');
+  const { composeLegacyMappings } = require('../dist/compiler-legacy-maps.cjs');
   for (const source of [
     'export enum E { A = 1, B }\nnamespace N { export const a: number = E.A; export function f(x: string): string { return x; } }\nexport class C { constructor(public x: number, private y = 2) {} }\nexport const out: number = N.a;\n',
     'export const a: number = 1;\r\nexport function f(x: string): string {\r\n  return x as string;\r\n}\r\nexport enum Color { Red = "red", Blue = "blue" }\r\n',
@@ -714,7 +714,7 @@ test('Windows-style virtual paths and uppercase extensions emit native source ma
       if (id === 'typescript') throw Object.assign(new Error(id), { code: 'MODULE_NOT_FOUND' });
       return next(id, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const c of ${JSON.stringify(missingCases)}) {
       const input = c.inputKind === 'Buffer' ? Buffer.from(c.src) : c.src;
       const r = compile(input, { file: c.file, sourceMap: true });

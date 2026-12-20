@@ -37,7 +37,7 @@ interface NativeBundler {
 function loadNativeBundler(): NativeBundler {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/bundler.cjs') as NativeBundler;
+      return require('../../../dist/bundler.cjs') as NativeBundler;
     } catch (err: unknown) {
       const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
       if (code !== 'MODULE_NOT_FOUND') throw err;

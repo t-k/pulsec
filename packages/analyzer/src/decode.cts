@@ -35,7 +35,7 @@ export interface NativeAnalyzer {
 function loadPulsecAnalyzer(): NativeAnalyzer {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../src/analyzer.cjs') as NativeAnalyzer;
+      return require('../../../dist/analyzer.cjs') as NativeAnalyzer;
     } catch (err: unknown) {
       const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
       if (code !== 'MODULE_NOT_FOUND') throw err;
