@@ -15554,6 +15554,21 @@ test('wave2 operators batch4: publish callable-union conditional, publishReplay 
     export function f(x: number) { return x; }
   `
   project(t, prBadRet, {}, cfg)('check', 2)
+
+  // Regression: speculative callable-union arrow trial must not leak TS2322 reports from non-matching arms
+  const pubNoLeak = `
+    class O<T> { value!: T; }
+    class S<T> extends O<T> {}
+    interface Unary<T, R> { (source: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    declare function mc<T>(s: S<T>): O<T>;
+    export function f<T, R>(selector?: Op<T, R>): Mono<T> | Op<T, R> {
+      return selector ? (source) => selector(source) : (source) => mc(new S<T>());
+    }
+  `
+  const noLeak = project(t, pubNoLeak, {}, cfg)('check', 0, '--json')
+  assert.equal(noLeak.reports.length, 0)
 })
 
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {

@@ -14235,7 +14235,7 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   if (n.kind == KArrowFunction && target.kind == TYPE_UNION &&
       n.child_count >= 2 && node(c, child(c, i, 0)).kind == KParameter) {
     const char *sd = c->modules[c->index].decline;
-    Report *sr = *c->tail;
+    Report **st = c->tail;
     for (uint32_t k = 0; k < target.count; k++) {
       TypeId mid = target.members[k];
       V2Type m = c->graph.types[mid];
@@ -14246,14 +14246,16 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       }
       if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
         c->modules[c->index].decline = sd;
-        *c->tail = sr;
+        c->tail = st;
+        *st = NULL;
         TypeId got = contextual_arrow(c, i, m.signature);
-        if (got != TYPE_POISON)
+        if (got != TYPE_POISON && got != TYPE_ERROR && c->tail == st)
           return mid;
       }
     }
     c->modules[c->index].decline = sd;
-    *c->tail = sr;
+    c->tail = st;
+    *st = NULL;
   }
   if (n.kind == KArrowFunction && target.kind == TYPE_FUNCTION) {
     if (target.signature->type_count && node(c, child(c, i, 0)).kind == KTypeParameter) {
@@ -35499,7 +35501,7 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       node(c, child(c, consequent, 0)).kind == KParameter) {
     V2Type u = c->graph.types[expected];
     const char *sd = c->modules[c->index].decline;
-    Report *sr = *c->tail;
+    Report **st = c->tail;
     for (uint32_t k = 0; k < u.count; k++) {
       TypeId mid = u.members[k];
       V2Type m = c->graph.types[mid];
@@ -35510,9 +35512,10 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       }
       if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
         c->modules[c->index].decline = sd;
-        *c->tail = sr;
+        c->tail = st;
+        *st = NULL;
         TypeId got = contextual_arrow(c, consequent, m.signature);
-        if (got != TYPE_POISON) {
+        if (got != TYPE_POISON && got != TYPE_ERROR && c->tail == st) {
           a = u.members[k];
           a_done = true;
           break;
@@ -35521,7 +35524,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
     }
     if (!a_done) {
       c->modules[c->index].decline = sd;
-      *c->tail = sr;
+      c->tail = st;
+      *st = NULL;
     }
   }
   if (!a_done)
@@ -35597,7 +35601,7 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       node(c, child(c, alternate, 0)).kind == KParameter) {
     V2Type u = c->graph.types[expected];
     const char *sd = c->modules[c->index].decline;
-    Report *sr = *c->tail;
+    Report **st = c->tail;
     for (uint32_t k = 0; k < u.count; k++) {
       TypeId mid = u.members[k];
       V2Type m = c->graph.types[mid];
@@ -35608,9 +35612,10 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
       }
       if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
         c->modules[c->index].decline = sd;
-        *c->tail = sr;
+        c->tail = st;
+        *st = NULL;
         TypeId got = contextual_arrow(c, alternate, m.signature);
-        if (got != TYPE_POISON) {
+        if (got != TYPE_POISON && got != TYPE_ERROR && c->tail == st) {
           b = u.members[k];
           b_done = true;
           break;
@@ -35619,7 +35624,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
     }
     if (!b_done) {
       c->modules[c->index].decline = sd;
-      *c->tail = sr;
+      c->tail = st;
+      *st = NULL;
     }
   }
   if (!b_done)
