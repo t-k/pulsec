@@ -379,6 +379,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       return object;
     if (key == TYPE_NUMBER && g->types[object].kind == TYPE_ARRAY)
       return g->types[object].base;
+    if (key == TYPE_NUMBER && g->types[object].kind == TYPE_TUPLE)
+      return g->types[object].count ? v2_union(g, g->types[object].members, g->types[object].count) : TYPE_NEVER;
     if (object == t.base && key == t.parameter)
       return source;
     t.base = object;

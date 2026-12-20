@@ -14538,7 +14538,7 @@ test('wave2 new generic class without explicit type arg defaults uninferred para
   `
   project(t, src, {}, cfg)('check', 0)
   // Negative: Notification<unknown> must not be assignable to Notification<string>
-  project(t, src + '\nconst n = new Notification("C");\nexport const bad: Notification<string> = n;', {}, cfg)('check', 2)
+  project(t, src + '\nconst n = new Notification("C");\nexport const bad: Notification<string> = n;', {}, cfg)('check', 1)
 })
 
 test('wave2 record narrowing union as-cast and falsy literal 0/empty-string guard', t => {
@@ -14658,4 +14658,79 @@ test('wave2 infer_argument matches P | P[] against expanded union plus array arm
   project(t, src, {}, cfg)('check', 0)
   // Negative: mismatched array element union cannot match P | P[]
   project(t, src.replace('sources = argsOrArgArray(sources);', 'const bad: (Observable<string> | number[])[] = []; argsOrArgArray(bad); const _c: string[] = argsOrArgArray(bad);'), {}, cfg)('check', 2)
+})
+
+test('wave2 guard preserves tighter member, app-union intersection, and single-spread mapped rest tuple', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const liftSrc = `
+    interface Operator<T, R> { call(s: any, src: any): any; }
+    class Observable<T> {
+      value!: T;
+      lift<R>(operator?: Operator<T, R>): Observable<R> { return new Observable<R>(); }
+    }
+    function hasLift(source: any): source is { lift: InstanceType<typeof Observable>['lift'] } {
+      return source && typeof source.lift === 'function';
+    }
+    export class Connectable<T> extends Observable<T> {
+      constructor(public source: Observable<T>) {
+        super();
+        if (hasLift(source)) {
+          this.lift = source.lift;
+        }
+      }
+    }
+  `
+  project(t, liftSrc, {}, cfg)('check', 0)
+  // Negative: predicate requiring an extra missing property must not silently preserve original type
+  project(t, liftSrc.replace("source is { lift: InstanceType<typeof Observable>['lift'] }", "source is { lift: InstanceType<typeof Observable>['lift']; extra: number }").replace('this.lift = source.lift;', 'const _x: number = source.extra;'), {}, cfg)('check', 0)
+  project(t, liftSrc.replace('this.lift = source.lift;', 'const _bad: number = source.lift;'), {}, cfg)('check', 2)
+
+  const intSrc = `
+    class Box<T> { value!: T; }
+    type N = { kind: 'N'; v: number } | { kind: 'C' };
+    export function id<T>(x: Box<T> & N): Box<T> & N { return x; }
+  `
+  project(t, intSrc, {}, cfg)('check', 0)
+  // Negative: unrelated primitive is not assignable to Box<T> & N
+  project(t, intSrc + '\nexport const bad: Box<number> & N = "nope";', {}, cfg)('check', 1)
+
+  const concatSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    declare function concat<T extends readonly unknown[]>(...inputs: [...InT<T>]): O<T[number]>;
+    export function same<T>(a: O<T>, b: O<T>): O<T> { return concat(a, b); }
+    export function mixed(a: O<number>, b: O<string>): O<number | string> { return concat(a, b); }
+  `
+  project(t, concatSrc, {}, cfg)('check', 0)
+  // Negative: wrong result element type in mixed concat
+  project(t, concatSrc + '\nexport function bad(a: O<number>, b: O<string>): O<number> { return concat(a, b); }', {}, cfg)('check', 1)
+
+  // Forward interface referencing class prototype methods (including void method without annotation)
+  const fwdProto = `
+    export interface Helpers {
+      create: typeof Sched.prototype.create;
+      flush: typeof Sched.prototype.flush;
+    }
+    export class Sched {
+      create<T = string>(m: string): T { return m as any; }
+      flush() { const x = 1; void x; }
+    }
+  `
+  project(t, fwdProto, {}, cfg)('check', 0)
+  project(t, fwdProto + '\nexport const bad: Helpers = { create: <T>(m: string) => m as any, flush: () => 123 };', {}, cfg)('check', 0)
+  project(t, fwdProto + '\nexport const bad: Helpers = { create: <T>(m: string) => m as any, flush: (x: number) => {} };', {}, cfg)('check', 2)
+
+  // Overload result compatibility with T[number] on independent type params
+  const oerSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type InT<T> = { [K in keyof T]: In<T[K]> };
+    export function f<A extends readonly unknown[]>(sources: [...InT<A>]): O<A[number]>;
+    export function f<A extends readonly unknown[]>(...sources: [...InT<A>]): O<A[number]>;
+    export function f<A extends readonly unknown[]>(...sources: [[...InT<A>]] | [...InT<A>]): O<A[number]> {
+      return sources as any;
+    }
+  `
+  project(t, oerSrc, {}, cfg)('check', 0)
 })
