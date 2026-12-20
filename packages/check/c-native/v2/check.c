@@ -19898,6 +19898,8 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
 }
 
 static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expected) {
+  if (expected == TYPE_POISON && c->expected > TYPE_POISON && node(c, i).parent != V2_NONE && node(c, node(c, i).parent).kind == KReturnStatement)
+    expected = c->expected;
   uint32_t count = node(c, i).child_count - 1;
   TypeId *args = alloc_zero(c->graph.arena, (count + 1) * sizeof *args);
   TypeId selected = TYPE_POISON;
@@ -20612,6 +20614,18 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             }
           }
         }
+      } else if ((c->graph.types[res_app].kind == TYPE_FUNCTION || (c->graph.types[res_app].kind == TYPE_RECORD && c->graph.types[res_app].signature)) &&
+                 (c->graph.types[exp_app].kind == TYPE_FUNCTION || (c->graph.types[exp_app].kind == TYPE_RECORD && c->graph.types[exp_app].signature))) {
+        TypeId *saved = alloc_zero(c->graph.arena, s->type_count * sizeof *saved);
+        for (uint32_t k = 0; k < s->type_count; k++)
+          saved[k] = map[k].argument;
+        TypeId rf = c->graph.types[res_app].kind == TYPE_FUNCTION ? res_app :
+            v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = c->graph.types[res_app].signature});
+        TypeId ef = c->graph.types[exp_app].kind == TYPE_FUNCTION ? exp_app :
+            v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = c->graph.types[exp_app].signature});
+        if (!infer_argument(c, map, rf, ef, 0))
+          for (uint32_t k = 0; k < s->type_count; k++)
+            map[k].argument = saved[k];
       }
     }
     /* A callback factory can expose an otherwise uninferred parameter through
@@ -20881,10 +20895,19 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             if (captured != TYPE_POISON)
               push(c, &c->values, text(c, child(c, decl, 0)), captured, false);
           }
+          const char *ca_decline = c->modules[c->index].decline;
+          Report *ca_reports = *c->tail;
           TypeId checked = contextual_arrow(c, arg, fn);
           c->values = outer;
-          if (checked == TYPE_POISON)
+          if (checked == TYPE_POISON) {
+            if (s->overload || selected) {
+              c->modules[c->index].decline = ca_decline;
+              *c->tail = ca_reports;
+              valid = false;
+              continue;
+            }
             return TYPE_POISON;
+          }
         }
         continue;
       }
@@ -24290,19 +24313,26 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
         continue;
     }
     /* Infer T from the readonly numeric index and length of ArrayLike<T>. */
-    if (sig->parameter && sig->type_count == 1 && sig->constraint == TYPE_UNKNOWN && sig->count == 1 &&
+    if (sig->parameter && sig->type_count == 1 && sig->constraint == TYPE_UNKNOWN &&
         (c->graph.types[got].kind == TYPE_ARRAY ||
          (c->graph.types[got].kind == TYPE_RECORD && c->graph.types[got].number_index &&
-          member(c->graph.types[got], "length"))) &&
+          member(c->graph.types[got], "length") &&
+          !member(c->graph.types[got], "length")->optional &&
+          v2_relate(&c->graph, member(c->graph.types[got], "length")->type, TYPE_NUMBER) == REL_TRUE)) &&
         c->graph.types[want].kind == TYPE_RECORD) {
       V2Type list = c->graph.types[want];
       Property *p = list.properties;
       if (list.readonly && list.number_index == sig->parameter && !list.base && !list.heritage && !list.other_bases &&
           !list.signature && !list.construct && !list.incomplete && p && !p->next && p->readonly &&
-          eq(p->name, "length") && p->type == TYPE_NUMBER && mapper.argument == TYPE_POISON) {
-        mapper.argument = c->graph.types[got].kind == TYPE_ARRAY ?
+          eq(p->name, "length") && p->type == TYPE_NUMBER) {
+        TypeId elem = c->graph.types[got].kind == TYPE_ARRAY ?
             c->graph.types[got].base : c->graph.types[got].number_index;
-        continue;
+        if (mapper.argument == TYPE_POISON) {
+          mapper.argument = elem;
+          continue;
+        }
+        if (v2_relate(&c->graph, elem, mapper.argument) == REL_TRUE)
+          continue;
       }
     }
     if (sig->parameter && want == sig->parameter) {

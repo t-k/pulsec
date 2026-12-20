@@ -14461,3 +14461,32 @@ test('wave2 ObservedValueOf distributive wrapper expansion and inherited arrow-a
   // Negative: incompatible callback parameter on inherited non-generic method
   project(t, src.replace('add(teardown: TeardownLogic)', 'add(teardown: (x: string) => void)').replace('subscriber.add(() => { buffers = done = null!; });', 'subscriber.add((x: number) => {});'), {}, cfg)('check', 2)
 })
+
+test('wave2 ArrayLike multi-param generic inference and overloaded filter return context', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; constructor(s?: (sub: any) => any) {} }
+    interface OperatorFunction<T, R> { (source: Observable<T>): Observable<R>; }
+    interface MonoTypeOperatorFunction<T> extends OperatorFunction<T, T> {}
+    function scheduleArray<T>(input: ArrayLike<T>, tag: number) {
+      return new Observable<T>();
+    }
+    export function scheduled<T>(input: ArrayLike<T>, tag: number): Observable<T> {
+      return scheduleArray(input, tag);
+    }
+    function filter<T, S extends T>(predicate: (value: T, index: number) => value is S): OperatorFunction<T, S>;
+    function filter<T>(predicate: BooleanConstructor): OperatorFunction<T, T>;
+    function filter<T>(predicate: (value: T, index: number) => boolean): MonoTypeOperatorFunction<T>;
+    function filter<T>(predicate: (value: T, index: number) => boolean): MonoTypeOperatorFunction<T> {
+      return null as any;
+    }
+    export function skip<T>(count: number): MonoTypeOperatorFunction<T> {
+      return filter((_, index) => count <= index);
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong element type in ArrayLike generic call
+  project(t, src.replace('export function scheduled<T>(input: ArrayLike<T>, tag: number): Observable<T>', 'export function scheduled(input: ArrayLike<string>, tag: number): Observable<number>'), {}, cfg)('check', 1)
+  // Negative: non-boolean predicate return in skip
+  project(t, src.replace('count <= index', 'String(index)'), {}, cfg)('check', 1)
+})
