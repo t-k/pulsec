@@ -454,6 +454,8 @@ static const char *display_at(Checker *c, TypeId id, unsigned depth) {
     return names[id];
   if (id == TYPE_BIGINT)
     return "bigint";
+  if (id == TYPE_SYMBOL)
+    return "symbol";
   if (id == TYPE_REGEXP)
     return "RegExp";
   V2Type t = c->graph.types[id];
@@ -467,7 +469,7 @@ static const char *display_at(Checker *c, TypeId id, unsigned depth) {
     }
     return format(c->graph.arena, "%s<%s>", c->graph.types[t.base].literal, list);
   }
-  if ((t.kind == TYPE_UNION && t.literal) || t.kind == TYPE_ENUM || t.kind == TYPE_LIB || t.kind == TYPE_PARAMETER)
+  if ((t.kind == TYPE_UNION && t.literal) || t.kind == TYPE_UNIQUE || t.kind == TYPE_ENUM || t.kind == TYPE_LIB || t.kind == TYPE_PARAMETER)
     return t.literal;
   if (t.kind == TYPE_TUPLE) {
     const char *list = "";
@@ -7193,6 +7195,10 @@ static TypeId lower_type(Checker *c, uint32_t i) {
         return TYPE_POISON;
       if (builtin(c, child(c, q, 0), "Object") && eq(text(c, child(c, q, 1)), "prototype"))
         return TYPE_OBJECT;
+      if (c->graph.symbol_members && builtin(c, child(c, q, 0), "Symbol"))
+        for (Property *p = c->graph.symbol_members; p; p = p->next)
+          if (eq(p->name, text(c, child(c, q, 1))))
+            return p->type;
       Binding *value = find(c->values, text(c, child(c, q, 0)));
       if (eq(text(c, child(c, q, 1)), "prototype")) {
         Binding *cls = value ? value : find(c->types, text(c, child(c, q, 0)));
@@ -27048,7 +27054,7 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
     if (eq(name, "create") && c->graph.types[arg].kind == TYPE_COLLECTION &&
         eq(c->graph.types[arg].literal, "IteratorObject") && lib_member(c, "ObjectConstructor", name))
       return TYPE_ANY;
-    if (eq(name, "create") && (arg == TYPE_NULL || arg == TYPE_ANY))
+    if (eq(name, "create") && (arg == TYPE_NULL || arg == TYPE_ANY || arg == TYPE_EXCEPTION))
       return TYPE_ANY;
     if (eq(name, "values") || eq(name, "entries")) {
       if (c->graph.types[arg].kind == TYPE_DEFERRED && c->graph.types[arg].parameter)
@@ -27254,6 +27260,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
   }
   if (argc == 1 && arg != TYPE_POISON && eq(name, "call") && node(c, receiver).kind == KIdentifier &&
       lib_member(c, "Function", name)) {
+    if (builtin(c, receiver, "Error"))
+      return TYPE_EXCEPTION;
     Signature *fn = c->graph.types[synth_expr(c, receiver)].signature;
     if (fn && fn->ambient && !fn->count && !fn->this_type && !fn->overload && !fn->generic && fn->result == TYPE_STRING)
       return fn->result;
@@ -28823,6 +28831,10 @@ static TypeId access(Checker *c, uint32_t i) {
     TypeId signal = library_type(c, "AbortSignal");
     return signal == TYPE_POISON ? TYPE_POISON : library_function(c, signal, 1, (TypeId[]){array_of(c, signal)});
   }
+  if (n == 2 && c->graph.symbol_members && builtin(c, child(c, i, 0), "Symbol"))
+    for (Property *p = c->graph.symbol_members; p; p = p->next)
+      if (eq(name, p->name))
+        return p->type;
   if (n == 2 && builtin(c, child(c, i, 0), "Symbol") && lib_member(c, "SymbolConstructor", name) &&
       (eq(name, "dispose") || eq(name, "asyncDispose") || eq(name, "hasInstance") || eq(name, "iterator") || eq(name, "asyncIterator") || eq(name, "toStringTag")))
     return TYPE_SYMBOL;
@@ -36430,6 +36442,14 @@ static TypeId synth(Checker *c, uint32_t i) {
       return TYPE_POISON;
     uint32_t left = child(c, i, 0), right = child(c, i, 2);
     uint16_t op = node(c, child(c, i, 1)).kind;
+    if (op == KCommaToken) {
+      uint32_t effect = left;
+      while (node(c, effect).kind == KParenthesizedExpression && node(c, effect).child_count == 1)
+        effect = child(c, effect, 0);
+      if (node(c, effect).kind == KBinaryExpression && node(c, effect).child_count == 3 &&
+          node(c, child(c, effect, 1)).kind == KEqualsToken)
+        return synth_expr(c, left) == TYPE_POISON ? TYPE_POISON : synth_expr(c, right);
+    }
     if (op == KCommaToken && node(c, i).parent != V2_NONE && node(c, node(c, i).parent).kind == KForStatement &&
         (node(c, left).kind == KPostfixUnaryExpression || node(c, left).kind == KPrefixUnaryExpression ||
          node(c, left).kind == KBinaryExpression) && synth_expr(c, left) != TYPE_POISON)
@@ -36786,7 +36806,8 @@ static TypeId synth(Checker *c, uint32_t i) {
         return present;
       return v2_relate(&c->graph, b, present) == REL_TRUE ? present : pair(c, present, b);
     }
-    if (op == KAmpersandAmpersandToken && (c->graph.types[a].kind == TYPE_FUNCTION ||
+    if (op == KAmpersandAmpersandToken && (a == TYPE_SYMBOL || c->graph.types[a].kind == TYPE_UNIQUE ||
+        c->graph.types[a].kind == TYPE_FUNCTION ||
         c->graph.types[a].kind == TYPE_ARRAY || c->graph.types[a].kind == TYPE_TUPLE ||
         (c->graph.types[a].kind == TYPE_RECORD && c->graph.types[a].properties)))
       return b;
@@ -43519,40 +43540,30 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
         ctor->parameters = alloc_zero(c->graph.arena, field.child_count * sizeof(TypeId));
         for (uint32_t h = 0; h + 1 + protected_ctor < field.child_count; h++) {
           uint32_t arg = child(c, m, h + protected_ctor), count = node(c, arg).child_count;
-          if (node(c, arg).kind == KParameter && count == 4 && node(c, child(c, arg, 0)).kind == KReadonlyKeyword &&
-              node(c, child(c, arg, 3)).kind == KObjectLiteralExpression && node(c, child(c, arg, 1)).kind == KIdentifier) {
-            const char *name = text(c, child(c, arg, 1));
-            TypeId type = annotation(c, child(c, arg, 2));
-            if (type == TYPE_POISON || member(c->graph.types[id], name) ||
-                check_expr(c, child(c, arg, 3), type, arg) == TYPE_POISON)
-              return false;
-            if (c->project->erasable && !c->module->declaration)
-              diagnostic(c, arg, 1294, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
-            Property *p = NEW(c->graph.arena, Property);
-            *p = (Property){.name = name, .type = type, .readonly = true, .next = c->graph.types[id].properties};
-            c->graph.types[id].properties = p;
-            ctor->parameters[ctor->count++] = type;
-            continue;
-          }
-          if (node(c, arg).kind == KParameter && (count == 3 || (count == 4 && node(c, child(c, arg, 1)).kind == KReadonlyKeyword &&
-              node(c, child(c, arg, 0)).kind == KPublicKeyword)) &&
+          uint32_t modifiers = count >= 2 && node(c, child(c, arg, 0)).kind == KPublicKeyword &&
+              node(c, child(c, arg, 1)).kind == KReadonlyKeyword ? 2u : 1u;
+          if (node(c, arg).kind == KParameter && (count == modifiers + 2 || count == modifiers + 3) &&
               (node(c, child(c, arg, 0)).kind == KPublicKeyword || node(c, child(c, arg, 0)).kind == KPrivateKeyword ||
                node(c, child(c, arg, 0)).kind == KReadonlyKeyword) &&
-              node(c, child(c, arg, count - 2)).kind == KIdentifier) {
-            const char *name = text(c, child(c, arg, count - 2));
-            TypeId type = annotation(c, child(c, arg, count - 1));
-            if (type == TYPE_POISON || member(c->graph.types[id], name))
+              node(c, child(c, arg, modifiers)).kind == KIdentifier &&
+              node(c, child(c, arg, modifiers + 1)).kind != KQuestionToken) {
+            const char *name = text(c, child(c, arg, modifiers));
+            TypeId type = annotation(c, child(c, arg, modifiers + 1));
+            bool initial = count == modifiers + 3;
+            if (type == TYPE_POISON || member(c->graph.types[id], name) ||
+                (initial && check_expr(c, child(c, arg, count - 1), type, child(c, arg, modifiers)) == TYPE_POISON))
               return decline(c, arg, "invalid parameter property");
             if (c->project->erasable && !c->module->declaration)
               diagnostic(c, arg, 1294, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
             Property *p = NEW(c->graph.arena, Property);
             *p = (Property){.name = name, .type = type, .next = c->graph.types[id].properties};
-            p->readonly = count == 4 || node(c, child(c, arg, 0)).kind == KReadonlyKeyword;
+            p->readonly = modifiers == 2 || node(c, child(c, arg, 0)).kind == KReadonlyKeyword;
             if (node(c, child(c, arg, 0)).kind == KPrivateKeyword)
               p->owner = id;
             c->graph.types[id].properties = p;
-            ctor->parameters[ctor->count++] = type;
-            ctor->required = h + 1;
+            ctor->parameters[ctor->count++] = initial ? pair(c, type, TYPE_UNDEFINED) : type;
+            if (!initial)
+              ctor->required = h + 1;
             continue;
           }
           if (node(c, arg).kind != KParameter || (count != 2 && count != 3) ||
@@ -44236,7 +44247,7 @@ static bool reserve_namespace(Checker *c, uint32_t i) {
       return false;
     const char *field = text(c, child(c, decl, offset));
     if (local && eq(text(c, child(c, i, 1)), "global") && eq(field, "SymbolConstructor")) {
-      /* Only additive, readonly unique-symbol declarations can extend this library interface. */
+      /* Only additive readonly symbol declarations extend this library interface. */
       if (kind != KInterfaceDeclaration || offset)
         return false;
       for (uint32_t k = 1; k < node(c, decl).child_count; k++) {
@@ -44246,6 +44257,8 @@ static bool reserve_namespace(Checker *c, uint32_t i) {
             lib_member(c, field, text(c, child(c, prop, 1))))
           return false;
         uint32_t type = child(c, prop, 2);
+        if (node(c, type).kind == KSymbolKeyword)
+          continue;
         if (node(c, type).kind != KTypeOperator || node(c, type).child_count != 1 ||
             strncmp(text(c, type), "unique", 6) || node(c, child(c, type, 0)).kind != KSymbolKeyword)
           return false;
@@ -46476,7 +46489,10 @@ static bool check_statement(Checker *c, uint32_t i) {
             }
             continue;
           }
-          push(c, &c->values, text(c, child(c, param, property ? node(c, last).kind == KObjectLiteralExpression ? 1 : node(c, param).child_count - 2 : 0)), type, true);
+          uint32_t name = property ? (node(c, child(c, param, 1)).kind == KReadonlyKeyword ? 2 : 1) : 0;
+          if (property && node(c, param).child_count == name + 3)
+            type = without(c, type, TYPE_UNDEFINED);
+          push(c, &c->values, text(c, child(c, param, name)), type, true);
           if (!property)
             track(c, c->values, child(c, param, 0), PARAMETER);
         }

@@ -163,6 +163,7 @@ typedef struct {
   Project *p;
   V2Snapshot lib;
   Scope global;
+  Property *symbol_members;
   Local *all;
   size_t count;
 } Program;
@@ -246,6 +247,41 @@ static bool add_binding(void *data, V2Binding binding) {
   bool extension = scope == &program->global && u->ast.nodes[binding.node].kind == KInterfaceDeclaration &&
       ((u->module->is_module && eq(name, "SymbolConstructor")) ||
        (u->module->declaration && !u->module->is_module && eq(name, "JSON")));
+  /* A global augmentation may be declared in a later component. Collect
+     plain symbols during binding and validate the full declaration in reserve_namespace. */
+  if (extension && eq(name, "SymbolConstructor")) {
+    const V2Ast *ast = &u->ast;
+    V2AstNode decl = ast->nodes[binding.node];
+    uint32_t block = decl.parent;
+    if (block == V2_NONE || ast->nodes[block].kind != KModuleBlock || ast->nodes[block].parent == V2_NONE)
+      return false;
+    V2AstNode mod = ast->nodes[ast->nodes[block].parent];
+    if (mod.parent != ast->root || mod.kind != KModuleDeclaration || mod.child_count != 3)
+      return false;
+    const uint32_t *header = ast->children + mod.first_child;
+    /* A namespace named global consumes another token between declare and the name. */
+    if (ast->nodes[header[0]].kind != KDeclareKeyword || ast->nodes[header[1]].kind != KIdentifier ||
+        ast->nodes[header[0]].end != ast->nodes[header[1]].pos)
+      return false;
+    for (uint32_t k = 1; k < decl.child_count; k++) {
+      V2AstNode field = ast->nodes[ast->children[decl.first_child + k]];
+      if (field.kind != KPropertySignature || field.child_count != 3)
+        continue;
+      const uint32_t *parts = ast->children + field.first_child;
+      if (ast->nodes[parts[0]].kind != KReadonlyKeyword || ast->nodes[parts[1]].kind != KIdentifier ||
+          ast->nodes[parts[2]].kind != KSymbolKeyword)
+        continue;
+      V2Atom key = ast->atoms[parts[1]];
+      Property *prop = NEW(arena, Property);
+      const char *source = u->module->source;
+      if (!strncmp(source, "\xef\xbb\xbf", 3))
+        source += 3;
+      prop->name = format(arena, "%.*s", (int)key.length, source + key.start);
+      prop->readonly = true;
+      prop->next = program->symbol_members;
+      program->symbol_members = prop;
+    }
+  }
   if (v2_frozen_space_conflict(extension, sym->frozen != NULL,
                                sym->frozen ? v2_spaces(&program->lib, sym->frozen, program->p->active_libs) : 0u,
                                binding.spaces)) {
@@ -421,6 +457,10 @@ void v2_run_project(Project *p) {
   }
   TypeGraph graph;
   v2_types_init(&graph, &p->arena);
+  graph.symbol_members = program.symbol_members;
+  for (Property *prop = graph.symbol_members; prop; prop = prop->next)
+    prop->type = v2_type(&graph, (V2Type){.kind = TYPE_UNIQUE,
+        .literal = format(&p->arena, "typeof Symbol.%s", prop->name)});
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
   for (size_t i = 0; i < p->count; i++)
     modules[i].decline = "";

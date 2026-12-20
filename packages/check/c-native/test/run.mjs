@@ -13209,3 +13209,82 @@ export const x: number = 1`
   project(t, main, { 'src/extra.ts': extra })('check', 2, '--v2')
   project(t, main.replace(' />', ' >'), { 'lib/extra.ts': extra })('check', 2, '--v2')
 })
+
+test('v2 binds readonly symbol augmentations before checking other components', t => {
+  const globals = 'export {}; declare global { interface SymbolConstructor { readonly custom: symbol } }'
+  const source = "export const key: symbol | string = (typeof Symbol === 'function' && Symbol.custom) || 'key'"
+  const files = { 'src/z.ts': globals }
+  project(t, source, files)('check', 0, '--v2')
+  project(t, source)('check', 2, '--v2')
+  project(t, source.replace('custom', 'missing'), files)('check', 2, '--v2')
+  project(t, source, { 'src/z.ts': globals.replace('readonly ', '') })('check', 2, '--v2')
+  project(t, source, { 'src/z.ts': 'export interface SymbolConstructor { readonly custom: symbol }' })('check', 2, '--v2')
+  const { reports } = project(t, 'export const key: number = Symbol.custom', files)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks the right-hand result of a conjunction with a well-known symbol', t => {
+  const source = 'export function has(obj: any): boolean { return Symbol.asyncIterator && typeof obj?.[Symbol.asyncIterator] === "function" }'
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace(': boolean', ': string'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 preserves parameter property types when an initializer makes an argument optional', t => {
+  const source = `
+    export class Interval {
+      constructor(public start: number, public end: number = Infinity) {
+        const n: number = end
+      }
+    }
+    const one: number = new Interval(1).end
+    const two: number = new Interval(1, undefined).end
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('= Infinity', '= "bad"'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})
+
+test('v2 checks assignment effects and the resulting value in a comma expression', t => {
+  const source = `
+    export function collect(keys: string[], values: any[]) {
+      return keys.reduce((result, key, i) => ((result[key] = values[i]), result), {} as any)
+    }
+    let n: number = 0
+    const text: string = (n = 1, "ok")
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('n = 1', 'n = false').replace(', "ok"', ', 3'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322, 2322])
+  project(t, source.replace('values[i]', 'missing()'))('check', 2, '--v2')
+})
+
+test('v2 checks legacy Error subclass initialization through call and prototype', t => {
+  const source = `
+    export function factory<T>(init: (parent: any) => any): T {
+      const parent = (instance: any) => {
+        Error.call(instance)
+        instance.stack = new Error().stack
+      }
+      const ctor = init(parent)
+      ctor.prototype = Object.create(Error.prototype)
+      ctor.prototype.constructor = ctor
+      return ctor
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('call(instance)', 'call(missing())'))('check', 2, '--v2')
+})
+
+test('v2 keeps distinct names for global symbol queries and ignores a namespace named global', t => {
+  const symbols = 'interface SymbolConstructor { readonly alpha: symbol; readonly beta: symbol }'
+  const source = 'export const x: typeof Symbol.alpha = Symbol.alpha'
+  const files = { 'src/z.ts': '\ufeffexport {}\ndeclare /* note */ global { ' + symbols + ' }' }
+  project(t, source, files)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('= Symbol.alpha', '= Symbol.beta'), files)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  assert.match(reports[0].message, /typeof Symbol.beta.*typeof Symbol.alpha/)
+  project(t, 'export const key = Symbol.alpha', {
+    'src/z.ts': 'export {}\ndeclare namespace global { ' + symbols + ' }'
+  })('check', 2, '--v2')
+})
