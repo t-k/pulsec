@@ -14778,3 +14778,41 @@ test('wave2 uncontextualized generic operator call and overload_related rules', 
   `
   project(t, toBad, {}, cfg)('check', 2)
 })
+
+test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // combineLatest-style optional callback parameter receiving conditional arrow
+  const clSrc = `
+    declare function ci(o: any[], s?: any, vt?: (v: any[]) => any): any;
+    declare function co(k: string[], v: any[]): any;
+    export function f(o: any[], s: any, k: string[] | null) {
+      return ci(o, s, k ? (values) => co(k, values) : (x: any) => x);
+    }
+  `
+  project(t, clSrc, {}, cfg)('check', 0)
+
+  // generate-style nested sync generator + Iterable inference + union-of-functions cast
+  const genSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    declare function si<T>(it: Iterable<T>, s: any): O<T>;
+    declare function defer<R extends In<any>>(f: () => R): O<any>;
+    export function f<T>(xs: T[], s?: any) {
+      function* gen() { for (const x of xs) yield x; }
+      return defer((s ? () => si(gen(), s!) : gen) as () => In<T>);
+    }
+  `
+  project(t, genSrc, {}, cfg)('check', 0)
+  // Negative: incompatible element type from nested sync generator
+  const genBad = `
+    class O<T> { value!: T; }
+    declare function si<T>(it: Iterable<T>, s: any): O<T>;
+    export function f(xs: number[], s: any): () => O<string> {
+      function* gen() { for (const x of xs) yield x; }
+      return () => si(gen(), s);
+    }
+  `
+  project(t, genBad, {}, cfg)('check', 1)
+  // Negative: union of functions with incompatible return types cannot cast to () => boolean
+  project(t, "export function f(b: boolean) { return (b ? () => 1 : () => 'x') as () => boolean; }", {}, cfg)('check', 2)
+})

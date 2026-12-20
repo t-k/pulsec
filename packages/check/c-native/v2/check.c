@@ -18639,6 +18639,10 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   if (x.kind == TYPE_COLLECTION && eq(x.literal, "AsyncIterable") && y.kind == TYPE_COLLECTION &&
       (eq(y.literal, "AsyncGenerator") || eq(y.literal, "AsyncIterableIterator")) && x.count >= 1 && y.count >= 1)
     return infer_argument(c, map, x.members[0], y.members[0], depth + 1);
+  if (x.kind == TYPE_COLLECTION && eq(x.literal, "Iterable") && y.kind == TYPE_COLLECTION &&
+      (eq(y.literal, "Generator") || eq(y.literal, "IterableIterator") || eq(y.literal, "IteratorObject") || eq(y.literal, "Set")) &&
+      x.count >= 1 && y.count >= 1)
+    return infer_argument(c, map, x.members[0], y.members[0], depth + 1);
   if (x.kind == TYPE_COLLECTION && eq(x.literal, "AsyncIterable") && y.kind == TYPE_RECORD &&
       c->graph.types[y.heritage].kind == TYPE_COLLECTION && eq(c->graph.types[y.heritage].literal, x.literal))
     return infer_argument(c, map, formal, y.heritage, depth + 1);
@@ -19257,6 +19261,11 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         return false;
     return true;
   }
+  if (x.kind == TYPE_COLLECTION && y.kind == TYPE_COLLECTION && x.count >= 1 && y.count >= 1 &&
+      ((eq(y.literal, "Iterable") && (eq(x.literal, "Generator") || eq(x.literal, "IterableIterator") || eq(x.literal, "IteratorObject") || eq(x.literal, "Set"))) ||
+       (eq(y.literal, "AsyncIterable") && (eq(x.literal, "AsyncGenerator") || eq(x.literal, "AsyncIterableIterator")))) &&
+      accepts_argument(c, x.members[0], y.members[0], depth + 1))
+    return true;
   if (x.kind == TYPE_COLLECTION && y.kind == TYPE_COLLECTION && x.count == y.count &&
       (eq(x.literal, "Set") || eq(x.literal, "Map")) && eq(x.literal, y.literal) && (!x.readonly || y.readonly)) {
     for (uint32_t j = 0; j < x.count; j++)
@@ -24352,11 +24361,13 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     if (node(c, arg).kind == KArrayLiteralExpression && !node(c, arg).child_count && c->graph.types[want].kind == TYPE_UNION &&
         v2_relate(&c->graph, array_of(c, TYPE_NEVER), want) == REL_TRUE)
       continue;
+    TypeId cb_want = without(c, want, TYPE_UNDEFINED);
     if (node(c, arg).kind == KConditionalExpression && node(c, arg).child_count == 5 &&
-        ((node(c, child(c, arg, 2)).kind == KArrowFunction && c->graph.types[want].kind == TYPE_FUNCTION) ||
+        ((node(c, child(c, arg, 2)).kind == KArrowFunction && c->graph.types[cb_want].kind == TYPE_FUNCTION) ||
          (node(c, child(c, arg, 4)).kind == KArrayLiteralExpression && c->graph.types[want].kind == TYPE_UNION) ||
          (node(c, child(c, arg, 4)).kind == KConditionalExpression && c->graph.types[want].kind == TYPE_ARRAY))) {
-      if (conditional(c, arg, want) == TYPE_POISON)
+      TypeId cond_ctx = node(c, child(c, arg, 2)).kind == KArrowFunction && c->graph.types[cb_want].kind == TYPE_FUNCTION ? cb_want : want;
+      if (conditional(c, arg, cond_ctx) == TYPE_POISON)
         return TYPE_POISON;
       continue;
     }
@@ -31536,7 +31547,7 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
     }
     local.expected = async && sig->result ? awaited(&local, sig->result) : sig->result;
     local.infer_yields = 0;
-    if (!arrow && async && !sig->result && n == 3 && node(c, child(c, i, 1)).kind == KAsteriskToken) {
+    if (!arrow && !sig->result && node(c, child(c, i, async)).kind == KAsteriskToken) {
       sig->generator = true;
       local.infer_yields = i + 1;
       local.yielded = TYPE_NEVER;
@@ -31571,10 +31582,11 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
   if (!header && local.infer_yields == i + 1) {
     TypeId *args = alloc_zero(c->graph.arena, 2 * sizeof *args);
     args[0] = local.yielded;
-    args[1] = awaited(&local, sig->result);
+    args[1] = async ? awaited(&local, sig->result) : sig->result;
     if (args[0] == TYPE_POISON || args[1] == TYPE_POISON)
       return TYPE_POISON;
-    sig->result = v2_type(&local.graph, (V2Type){.kind = TYPE_COLLECTION, .literal = "AsyncGenerator",
+    sig->result = v2_type(&local.graph, (V2Type){.kind = TYPE_COLLECTION,
+        .literal = async ? "AsyncGenerator" : "Generator",
         .members = args, .count = 2});
   } else if (async && sig->result && local.graph.types[sig->result].kind != TYPE_PROMISE)
     sig->result = promise(&local, awaited(&local, sig->result));
@@ -35131,7 +35143,8 @@ static TypeId synth(Checker *c, uint32_t i) {
   }
   case KYieldExpression: {
     if (c->infer_yields && n.child_count == 1 && n.parent != V2_NONE && node(c, n.parent).kind == KExpressionStatement) {
-      TypeId item = awaited(c, synth_expr(c, child(c, i, 0)));
+      TypeId raw = synth_expr(c, child(c, i, 0));
+      TypeId item = c->async ? awaited(c, raw) : raw;
       if (item == TYPE_POISON)
         return TYPE_POISON;
       c->yielded = pair(c, c->yielded, item);
@@ -38287,6 +38300,50 @@ static TypeId synth(Checker *c, uint32_t i) {
         }
         return target;
       }
+    }
+    if (n.kind == KAsExpression && c->graph.types[value].kind == TYPE_FUNCTION &&
+        c->graph.types[target].kind == TYPE_FUNCTION && c->graph.types[value].signature &&
+        c->graph.types[target].signature && !c->graph.types[value].signature->overload &&
+        !c->graph.types[target].signature->overload && !c->graph.types[value].signature->generic &&
+        !c->graph.types[target].signature->generic &&
+        c->graph.types[value].signature->count == c->graph.types[target].signature->count &&
+        c->graph.types[value].signature->rest == c->graph.types[target].signature->rest &&
+        !c->graph.types[target].signature->count &&
+        accepts_argument(c, c->graph.types[value].signature->result, c->graph.types[target].signature->result, 0))
+      return target;
+    if (n.kind == KAsExpression && c->graph.types[value].kind == TYPE_UNION &&
+        c->graph.types[target].kind == TYPE_FUNCTION && c->graph.types[target].signature &&
+        !c->graph.types[target].signature->overload && !c->graph.types[target].signature->generic) {
+      V2Type vu = c->graph.types[value];
+      Signature *ts = c->graph.types[target].signature;
+      bool all_ok = vu.count > 0;
+      for (uint32_t k = 0; all_ok && k < vu.count; k++) {
+        V2Type arm = c->graph.types[vu.members[k]];
+        if (arm.kind != TYPE_FUNCTION || !arm.signature || arm.signature->overload ||
+            arm.signature->count != ts->count || arm.signature->rest != ts->rest) {
+          all_ok = false;
+          break;
+        }
+        if (accepts_argument(c, vu.members[k], target, 0))
+          continue;
+        if (!ts->count && arm.signature->result && ts->result) {
+          TypeId tr = expand_alias(c, ts->result);
+          TypeId ar = expand_alias(c, arm.signature->result);
+          if (accepts_argument(c, ar, tr, 0) || v2_relate(&c->graph, ar, tr) == REL_TRUE)
+            continue;
+          if (c->graph.types[tr].kind == TYPE_UNION) {
+            bool arm_ok = false;
+            for (uint32_t j = 0; !arm_ok && j < c->graph.types[tr].count; j++)
+              arm_ok = accepts_argument(c, ar, c->graph.types[tr].members[j], 0) ||
+                       v2_relate(&c->graph, ar, c->graph.types[tr].members[j]) == REL_TRUE;
+            if (arm_ok)
+              continue;
+          }
+        }
+        all_ok = false;
+      }
+      if (all_ok)
+        return target;
     }
     if (n.kind == KAsExpression && c->graph.types[value].kind == TYPE_RECORD && c->graph.types[target].kind == TYPE_RECORD &&
         c->graph.types[value].signature && c->graph.types[target].signature) {
@@ -44736,7 +44793,7 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
       (c->graph.types[c->expected].intersection && c->graph.types[resolve_context(c, c->expected)].signature))
     c->expected = sig->result;
   c->async = sig->async;
-  if (sig->generator && sig->async && !explicit_type) {
+  if (sig->generator && !explicit_type) {
     c->infer_yields = i + 1;
     c->yielded = TYPE_NEVER;
   } else if (sig->generator) {
@@ -44785,10 +44842,11 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
     if (sig->generator && c->infer_yields == i + 1) {
       TypeId *args = alloc_zero(c->graph.arena, 2 * sizeof *args);
       args[0] = c->yielded;
-      args[1] = awaited(c, inferred);
+      args[1] = c->async ? awaited(c, inferred) : inferred;
       if (args[0] == TYPE_POISON || args[1] == TYPE_POISON)
         return false;
-      sig->result = v2_type(&c->graph, (V2Type){.kind = TYPE_COLLECTION, .literal = "AsyncGenerator",
+      sig->result = v2_type(&c->graph, (V2Type){.kind = TYPE_COLLECTION,
+          .literal = c->async ? "AsyncGenerator" : "Generator",
           .members = args, .count = 2});
       c->infer_yields = 0;
     } else
@@ -48511,6 +48569,7 @@ static bool check_statement(Checker *c, uint32_t i) {
       uint32_t stmt = child(c, i, j);
       if (n.kind == KBlock && node(c, stmt).kind == KFunctionDeclaration &&
           c->signatures[stmt] && c->signatures[stmt]->implementation && !c->checked[stmt] &&
+          !c->signatures[stmt]->generator && !c->signatures[stmt]->async &&
           node(c, stmt).child_count >= 2 && node(c, child(c, stmt, node(c, stmt).child_count - 1)).kind == KBlock &&
           !returns_value(c, child(c, stmt, node(c, stmt).child_count - 1))) {
         if (!c->signatures[stmt]->result)
