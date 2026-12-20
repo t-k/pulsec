@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import pulsecVitest from '../src/index.mjs';
+import pulsecVitest from '../dist/index.mjs';
 
 test('@pulsec/vitest optimizes for Vitest Node/SSR runner with esbuild exclude and skipPlainJs: true', () => {
   const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vitest-root-'));

@@ -4,11 +4,11 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { checkFiles, createProject } from '../src/index.mjs'
-import { collectTs7Probes, detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../src/ts7-native.mjs'
-import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../src/runtime.mjs'
+import { checkFiles, createProject } from '../dist/index.mjs'
+import { collectTs7Probes, detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../dist/ts7-native.mjs'
+import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../dist/runtime.mjs'
 
-const checkCli = resolve(import.meta.dirname, '../bin/pulsec-check.mjs')
+const checkCli = resolve(import.meta.dirname, '../dist/bin/pulsec-check.mjs')
 const nativeCheckBin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 
 function makeFakeTs7Project(t, { version = '7.1.2', tsconfig, files = {}, tscScript } = {}) {

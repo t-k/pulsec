@@ -28,8 +28,8 @@ import vm from 'node:vm';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { bundle } from '../packages/bundler/src/index.mjs';
-import { minify } from '../packages/minifier/src/index.mjs';
+import { bundle } from '../packages/bundler/dist/index.mjs';
+import { minify } from '../packages/minifier/dist/index.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -349,7 +349,7 @@ process.stdout.write(res.chunks[0].code);
 `;
 
 async function bundleWithIsolation(opts, timeoutMs) {
-  const bundlerEntry = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../packages/bundler/src/index.mjs');
+  const bundlerEntry = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../packages/bundler/dist/index.mjs');
   const { stdout } = await execFileAsync(
     process.execPath,
     ['--input-type=module', '-e', BUNDLE_ISOLATE_SCRIPT, bundlerEntry, JSON.stringify(opts)],

@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { checkFiles, createProject, checkText } from '../src/index.mjs'
+import { checkFiles, createProject, checkText } from '../dist/index.mjs'
 import ts from 'typescript'
 
 function fixture(t, glob = false) {
@@ -64,7 +64,7 @@ test('text overlays, invalid config and CLI JSON', (t) => {
   write('dep.ts', 'export const x="bad"')
   const cli = spawnSync(
     process.execPath,
-    [join(import.meta.dirname, '../bin/pulsec-check.mjs'), '--json', '-p', dir],
+    [join(import.meta.dirname, '../dist/bin/pulsec-check.mjs'), '--json', '-p', dir],
     { encoding: 'utf8' },
   )
   assert.equal(cli.status, 1, cli.stderr)

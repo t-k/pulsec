@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { register, transformFile, LoaderFsCache } from '../src/index.mjs';
+import { register, transformFile, LoaderFsCache } from '../dist/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const registerUrl = pathToFileURL(path.resolve(__dirname, '../src/register.mjs')).href;
-const cliPath = path.resolve(__dirname, '../bin/pulsec-node.mjs');
+const registerUrl = pathToFileURL(path.resolve(__dirname, '../dist/register.mjs')).href;
+const cliPath = path.resolve(__dirname, '../dist/bin/pulsec-node.mjs');
 
 test('register() synchronously loads TS, enum, parameter properties, extensionless and .js->.ts imports', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-esm-'));

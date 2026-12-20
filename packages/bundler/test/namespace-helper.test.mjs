@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { bundle } from '../src/index.mjs';
+import { bundle } from '../dist/index.mjs';
 
 test('ESM namespace output keeps live bindings without the external CommonJS adapter', async () => {
   const { chunks: [chunk] } = bundle({

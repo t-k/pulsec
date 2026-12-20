@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const rows = readFileSync(new URL('../verification/pict/compiler-mjs.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1);
@@ -71,7 +71,7 @@ test('plain ESNext modules validate without loading the full compiler addon', {
       assert.notEqual(specifier, 'typescript');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const module = '\\uFEFFexport const unicode = "π😀";';
     for (const input of [module, Buffer.from(module)]) {
       assert.deepEqual(compile(input, { file: 'input.mjs' }),
@@ -101,7 +101,7 @@ for (const failure of ['MODULE_NOT_FOUND', 'ERR_DLOPEN_FAILED']) {
         if ('${failure}' === 'MODULE_NOT_FOUND' && textAddon.test(specifier)) throw error('MODULE_NOT_FOUND');
         return next(specifier, context);
       } });
-      const { compile } = await import('./src/compiler.mjs');
+      const { compile } = await import('./dist/compiler.mjs');
       const module = 'export const unicode = "π😀";';
       const result = compile(Buffer.from(module), { file: 'input.mjs' });
       assert.equal(result.code, module);

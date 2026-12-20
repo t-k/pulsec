@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { minify } from '../src/index.mjs';
+import { minify } from '../dist/index.mjs';
 
 function checkModuleSyntax(code) {
   const tmp = path.join(os.tmpdir(), `pulsec-min-check-${process.pid}-${Math.random().toString(36).slice(2)}.mjs`);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { emitDeclaration } from '../src/compiler.mjs';
+import { emitDeclaration } from '../dist/compiler.mjs';
 
 function astShape(code) {
   const sf = ts.createSourceFile('out.d.ts', code, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);

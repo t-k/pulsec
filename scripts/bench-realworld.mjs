@@ -4,14 +4,14 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { measureInterleaved, inspectMinifiers, coldCompile } from './bench-metrics.mjs';
-import { openModuleAddon } from '../src/compiler-addon.cjs';
+import { openModuleAddon } from '../dist/compiler-addon.cjs';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
-import { compile, compileBatch } from '../src/compiler.mjs';
-import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
-import { minify as pulsecMinify } from '../packages/minifier/src/index.mjs';
-import { bundle as pulsecBundle, createBundler } from '../packages/bundler/src/index.mjs';
+import { compile, compileBatch } from '../dist/compiler.mjs';
+import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../dist/dts.mjs';
+import { minify as pulsecMinify } from '../packages/minifier/dist/index.mjs';
+import { bundle as pulsecBundle, createBundler } from '../packages/bundler/dist/index.mjs';
 import { ensureRealworldCorpus } from './fetch-realworld-benchmarks.mjs';
 
 const { values } = parseArgs({

@@ -14,14 +14,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const JS_PRODUCTION_PATTERNS = [
-  /^src\/.*\.(?:mjs|cjs|js)$/,
-  /^packages\/[^/]+\/src\/.*\.(?:mjs|cjs|js)$/,
-  /^packages\/[^/]+\/bin\/.*\.(?:mjs|cjs|js)$/,
+  /^src\/.*\.(?:mjs|cjs|js|mts|cts|ts)$/,
+  /^bin\/.*\.(?:mjs|cjs|js|mts|cts|ts)$/,
+  /^packages\/[^/]+\/src\/.*\.(?:mjs|cjs|js|mts|cts|ts)$/,
+  /^packages\/[^/]+\/bin\/.*\.(?:mjs|cjs|js|mts|cts|ts)$/,
 ];
 
 const JS_PRODUCTION_EXCLUDE_PATTERNS = [
   /(?:^|\/)test\//,
   /(?:^|\/)generated\//,
+  /\.d\.[mc]?ts$/,
 ];
 
 export function normalizePath(filePath, rootDir = null) {
@@ -53,6 +55,22 @@ export function isJsProductionFile(filePath) {
     return false;
   }
   return JS_PRODUCTION_PATTERNS.some((re) => re.test(normalized));
+}
+
+export function toDistPath(filePath) {
+  const normalized = normalizePath(filePath);
+  const mappedExt = normalized
+    .replace(/\.mts$/, '.mjs')
+    .replace(/\.cts$/, '.cjs')
+    .replace(/\.ts$/, '.js');
+  if (mappedExt === normalized) return null;
+  if (mappedExt.startsWith('src/')) return `dist/${mappedExt.slice(4)}`;
+  if (mappedExt.startsWith('bin/')) return `dist/bin/${mappedExt.slice(4)}`;
+  const pkgSrc = /^packages\/([^/]+)\/src\/(.*)$/.exec(mappedExt);
+  if (pkgSrc) return `packages/${pkgSrc[1]}/dist/${pkgSrc[2]}`;
+  const pkgBin = /^packages\/([^/]+)\/bin\/(.*)$/.exec(mappedExt);
+  if (pkgBin) return `packages/${pkgBin[1]}/dist/bin/${pkgBin[2]}`;
+  return null;
 }
 
 /**
@@ -186,7 +204,8 @@ export function computeDiffCoverage({
     const diffLines = diffLinesByFile.get(file);
     if (!diffLines || diffLines.size === 0) continue;
 
-    const lcovLines = lcovByFile?.get(file) || null;
+    const distFile = toDistPath(file);
+    const lcovLines = lcovByFile?.get(file) || (distFile ? lcovByFile?.get(distFile) : null) || null;
     const coveredLines = [];
     const uncoveredLines = [];
 

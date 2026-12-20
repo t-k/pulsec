@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { minify } from '../src/index.mjs';
+import { minify } from '../dist/index.mjs';
 
 function runJs(code) {
   return new Function(code)();

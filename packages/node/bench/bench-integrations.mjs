@@ -5,13 +5,13 @@ import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import pulsecVite from '../../vite/src/index.mjs';
-import pulsecVitest from '../../vitest/src/index.mjs';
-import { transformFile, LoaderFsCache } from '../src/index.mjs';
+import pulsecVite from '../../vite/dist/index.mjs';
+import pulsecVitest from '../../vitest/dist/index.mjs';
+import { transformFile, LoaderFsCache } from '../dist/index.mjs';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const registerUrl = pathToFileURL(path.resolve(__dirname, '../src/register.mjs')).href;
+const registerUrl = pathToFileURL(path.resolve(__dirname, '../dist/register.mjs')).href;
 
 const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : null;

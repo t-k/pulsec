@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { bundleNative, FORMAT } from '../src/bundler.mjs';
+import { bundleNative, FORMAT } from '../dist/bundler.mjs';
 
 // TypeScript closes a type argument list at the first `>` of `>=`, `>>=` or `>>>=` and reads the
 // rest (`=`, `=>`) as the next token. fast-strip must erase only the type, never that `=`.

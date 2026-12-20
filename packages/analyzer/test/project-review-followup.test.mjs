@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { analyzeModule } = require('../src/index.cjs');
+const { analyzeModule } = require('../dist/index.cjs');
 
 test('export default expressions and tagged templates that run code are never reported as pure', () => {
   for (const source of [
@@ -857,8 +857,8 @@ test('a plain JavaScript file name turns off type-argument reading in every entr
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { buildNativeOpts } = require('../src/decode.cjs');
-  const { analyzeBatch, analyzeFiles, buildDependencyGraph } = require('../src/index.cjs');
+  const { buildNativeOpts } = require('../dist/decode.cjs');
+  const { analyzeBatch, analyzeFiles, buildDependencyGraph } = require('../dist/index.cjs');
   const JS_BIT = 1 << 4;
   for (const file of ['a.js', 'a.mjs', 'a.cjs', 'a.jsx', 'dir.ts/A.MJS']) {
     assert.equal(buildNativeOpts({ file }) & JS_BIT, JS_BIT, file);
@@ -1397,7 +1397,7 @@ test('looking for the nearest package.json does not list the directories above t
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  const { buildDependencyGraph } = require('../src/index.cjs');
+  const { buildDependencyGraph } = require('../dist/index.cjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-an-walk-')));
   const src = path.join(root, 'deep', 'src');
   try {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { minify } = require('../src/index.cjs');
+const { minify } = require('../dist/index.cjs');
 
 function sameResult(source) {
   const expected = new Function(source)();

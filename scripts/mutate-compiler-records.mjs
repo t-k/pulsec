@@ -136,7 +136,7 @@ async function shapes(directory, casesPath) {
   const require = createRequire(import.meta.url);
   const ts = require('typescript');
   const { inspect } = await import('./audit-compiler-coverage.mjs');
-  const { compile } = require(join(directory, 'src/compiler.cjs'));
+  const { compile } = require(join(directory, 'dist/compiler.cjs'));
   const cases = JSON.parse(readFileSync(casesPath));
   return cases.map(({ name, source }) => {
     let result;

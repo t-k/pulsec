@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { bundle } = require('../src/index.cjs');
+const { bundle } = require('../dist/index.cjs');
 
 const importFile = (p) => import(pathToFileURL(p).href);
 

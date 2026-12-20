@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -393,7 +393,7 @@ test('PICT: qualified enum constants and escaped JSX helper names agree across c
 });
 
 test('JSX fallback allocates an unoccupied alias for escaped runtime helpers', () => {
-  const { lowerJsxToAutomatic } = require('../src/compiler-jsx-lower.cjs');
+  const { lowerJsxToAutomatic } = require('../dist/compiler-jsx-lower.cjs');
   const source = String.raw`export function view(_j\u{73}x: unknown, _jsx_1: unknown) { return <svg:path/>; }`;
   const code = lowerJsxToAutomatic(source);
   assert.match(code, /jsx as _jsx_2/);

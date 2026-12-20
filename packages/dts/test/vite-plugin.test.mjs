@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import pulsecDts from '../src/vite-plugin.mjs';
+import pulsecDts from '../dist/vite-plugin.mjs';
 
 test('pulsecDts Vite/Rollup plugin generates bundled .d.ts on closeBundle', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-vite-'));

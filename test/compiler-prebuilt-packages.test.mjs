@@ -280,7 +280,7 @@ test('the install skips source builds when the ABI-independent Node-API addons l
 test('the published main package carries the install script, the lookup file and the sources of a fallback build', () => {
   assert.equal(root.scripts.install, 'node scripts/install.mjs');
   for (const file of ['scripts/install.mjs', 'scripts/build-compiler.mjs', 'scripts/native-simd-source.mjs',
-    'src/compiler*.cjs', 'native/compiler/', 'native/runtime/']) {
+    'dist/', 'native/compiler/', 'native/runtime/']) {
     assert.ok(root.files.includes(file), file);
   }
   // The platform packages enter the manifest at publication, so that a development install does not ask for them.
@@ -291,7 +291,7 @@ test('the published main package carries the install script, the lookup file and
 test('the install script acts when it is started through a symbolic link', { skip: process.platform === 'win32' }, t => {
   const base = mkdtempSync(join(tmpdir(), 'pulsec-install-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
-  for (const file of ['scripts/install.mjs', 'src/compiler-addon.cjs']) {
+  for (const file of ['scripts/install.mjs', 'dist/compiler-addon.cjs']) {
     mkdirSync(dirname(join(base, 'real', file)), { recursive: true });
     writeFileSync(join(base, 'real', file), readFileSync(join(repository, file)));
   }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Script, runInNewContext } from 'node:vm';
-import { minify } from '../src/index.mjs';
+import { minify } from '../dist/index.mjs';
 
 async function compare(body, module) {
   const source = module ? `export default (async function(){${body}\n})()` : `(async function(){${body}\n})()`;

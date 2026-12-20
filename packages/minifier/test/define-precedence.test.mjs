@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { minifyCode } from '../src/index.mjs';
+import { minifyCode } from '../dist/index.mjs';
 
 const values = {
   groups: '(1)+(2)',

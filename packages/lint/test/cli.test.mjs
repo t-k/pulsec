@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-const cli = join(import.meta.dirname, '../bin/pulsec-lint.mjs')
+const cli = join(import.meta.dirname, '../dist/bin/pulsec-lint.mjs')
 test('CLI, edits, BOM and typed config', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'pulsec-cli-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))

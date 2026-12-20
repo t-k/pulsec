@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, verifyErasure } from '../src/compiler.mjs';
+import { compile, verifyErasure } from '../dist/compiler.mjs';
 
 test('F*/Pulse translation validator certifies erased export const declarations', () => {
   const cases = [
@@ -135,7 +135,7 @@ test('SharedArrayBuffer inputs are safely snapshotted for certification and reje
   // Direct native addon.certifyErasure must refuse SharedArrayBuffer-backed Buffers (defense-in-depth).
   const { createRequire } = await import('node:module');
   const req = createRequire(import.meta.url);
-  const addon = req('../src/compiler-addon.cjs').openModuleAddon();
+  const addon = req('../dist/compiler-addon.cjs').openModuleAddon();
   if (typeof addon?.certifyErasure === 'function') {
     const sharedOutBuf = Buffer.from(outSab);
     assert.equal(addon.certifyErasure(sharedBuf, outBytes), 'unsupported');
@@ -242,7 +242,7 @@ test('fallback: none prevents loading TypeScript on downlevel targets and explic
   const { execFileSync } = await import('node:child_process');
   const out = execFileSync(process.execPath, [
     '-e',
-    `const { compile } = require('./src/compiler.cjs');
+    `const { compile } = require('./dist/compiler.cjs');
      const r1 = compile('export async function f() { await 1; }\\n', { file: 'a.ts', target: 'es2015', fallback: 'none' });
      const r2 = compile('const x: number = 1;', { file: 'a.mjs', module: 'esm', fallback: 'none' });
      const tsLoaded = Object.keys(require.cache).some(k => k.includes('typescript'));

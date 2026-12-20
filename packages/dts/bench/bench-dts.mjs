@@ -7,10 +7,10 @@ import {
   bundleEntries,
   createDtsCache,
   emitProject,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 const require = createRequire(import.meta.url);
-const { bundleDeclarations: coreBundleDeclarations } = require('../../../src/dts.cjs');
+const { bundleDeclarations: coreBundleDeclarations } = require('../../../dist/dts.cjs');
 
 const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : null;
@@ -121,7 +121,7 @@ try {
         file: path.join(srcDir, f),
         source: fs.readFileSync(path.join(srcDir, f), 'utf8'),
       }));
-      const { emitDeclarationsSync } = await import('../src/index.mjs');
+      const { emitDeclarationsSync } = await import('../dist/index.mjs');
       const pulsecMemMs = await bench('@pulsec/dts emitDeclarationsSync (122 mem)', 5, () => {
         emitDeclarationsSync(fileContents);
       });

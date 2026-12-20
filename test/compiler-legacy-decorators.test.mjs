@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const ts = createRequire(import.meta.url)('typescript');
 const options = { file: 'legacy.ts', experimentalDecorators: true };

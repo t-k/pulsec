@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { loadTsconfig, parseJsonc } from '../src/index.mjs';
+import { loadTsconfig, parseJsonc } from '../dist/index.mjs';
 
 test('parseJsonc strips single-line comments, block comments, and trailing commas', () => {
   const raw = `{

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { minify } = require('../src/index.cjs');
+const { minify } = require('../dist/index.cjs');
 
 test('minifier M1-M7: switch case block, empty while, compound assign ASI, CRLF string, break label, labeled if, class method if, spread/template object', () => {
   // M1: case 1: { callback(x); }

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const cliPath = path.resolve(__dirname, '../bin/pulsec-dts.mjs');
+const cliPath = path.resolve(__dirname, '../dist/bin/pulsec-dts.mjs');
 
 test('pulsec-dts CLI bundles with --tsconfig and --external and emits project with --out-dir', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-cli-'));

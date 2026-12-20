@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
-import { compileMatcher, nativeAvailable } from '../src/native.mjs'
+import { compileMatcher, nativeAvailable } from '../dist/native.mjs'
 
 const cases = [
   [0, 0, 0, 0],
@@ -86,7 +86,7 @@ test('missing and incompatible addons fall back to JS', async () => {
     mkdirSync(join(folder, 'src'))
     mkdirSync(join(folder, 'build'))
     const entry = join(folder, 'src', 'native.mjs')
-    copyFileSync(new URL('../src/native.mjs', import.meta.url), entry)
+    copyFileSync(new URL('../dist/native.mjs', import.meta.url), entry)
     assert.equal((await import(pathToFileURL(entry))).nativeAvailable, false)
     writeFileSync(join(folder, 'build', 'matcher.node'), '')
     assert.equal((await import(pathToFileURL(entry).href + '?broken')).nativeAvailable, false)

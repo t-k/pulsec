@@ -9,7 +9,7 @@ import {
   buildDependencyGraph,
   createAnalyzerCache,
   createResolver,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('Astra R1: regex after control header vs division after identifier inside SIMD body', () => {
   const src1 = `export function f(ok: boolean, s: string) { if (ok) /require("ghost")/.test(s); }`;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 test('jsx: preserve on .ts with @ in strings, imports, comments, and templates stays on native-pulse', () => {
   const cases = [

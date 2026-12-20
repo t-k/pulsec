@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyFixes } from '../src/fix.mjs'
+import { applyFixes } from '../dist/fix.mjs'
 test('half-open edit boundaries, order and validation', () => {
   const edit = (start, end, text = 'x') => ({ fix: { start, end, text } })
   assert.equal(applyFixes('abcd', [edit(3, 4), edit(0, 2), edit(2, 2, 'y'), {}]), 'xycx')

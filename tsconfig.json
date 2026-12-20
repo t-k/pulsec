@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": false,
+    "isolatedModules": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": false,
+    "types": ["node"]
+  },
+  "include": [
+    "src/**/*.mts",
+    "src/**/*.cts",
+    "bin/**/*.mts",
+    "packages/*/src/**/*.mts",
+    "packages/*/src/**/*.cts",
+    "packages/*/bin/**/*.mts"
+  ],
+  "exclude": [
+    "node_modules",
+    "build",
+    "dist",
+    "packages/*/dist",
+    "packages/*/build",
+    "packages/*/c-native",
+    "packages/*/native",
+    ".worktree"
+  ]
+}

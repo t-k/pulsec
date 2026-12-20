@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
 import { denseCases } from '../scripts/generate-compiler-validation-cases.mjs';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const ts = createRequire(import.meta.url)('typescript');
 const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -440,7 +440,7 @@ test('conflicting local names and enum member names that need care stay off the 
 {
   const { readFileSync } = await import('node:fs');
   const { createRequire: requireFrom } = await import('node:module');
-  const router = requireFrom(import.meta.url)('../src/compiler-routes.cjs').compile;
+  const router = requireFrom(import.meta.url)('../dist/compiler-routes.cjs').compile;
   const rows = readFileSync(new URL('../verification/pict/compiler-jsx-pragma.tsv', import.meta.url), 'utf8')
     .trimEnd().split(/\r?\n/).slice(1);
   const bodies = {
@@ -507,7 +507,7 @@ test('unusual import-source pragmas are left to TypeScript', () => {
 {
   const { readFileSync } = await import('node:fs');
   const { createRequire: requireFrom } = await import('node:module');
-  const router = requireFrom(import.meta.url)('../src/compiler-routes.cjs').compile;
+  const router = requireFrom(import.meta.url)('../dist/compiler-routes.cjs').compile;
   const rows = readFileSync(new URL('../verification/pict/compiler-decorators.tsv', import.meta.url), 'utf8')
     .trimEnd().split(/\r?\n/).slice(1);
   const forms = { Name: '@dec ', Chain: '@ns.dec ', Call: '@dec(1, value as number) ', Two: '@first @second({ a: 1 }) ', OwnLine: '@dec\n  ' };
@@ -586,7 +586,7 @@ test('decorators that the native grammar does not take are left to TypeScript', 
 
 test('a decorated JavaScript module gives the same result on the entry and the router', async () => {
   const { createRequire: requireFrom } = await import('node:module');
-  const router = requireFrom(import.meta.url)('../src/compiler-routes.cjs').compile;
+  const router = requireFrom(import.meta.url)('../dist/compiler-routes.cjs').compile;
   const source = 'import { d } from "./d.js";\n@d\nexport class C { @d m() {} }\n';
   for (const file of ['a.js', 'a.mjs', 'a.jsx', 'a.ts', 'a.tsx']) {
     for (const input of [Buffer.from(source), source]) {
@@ -599,7 +599,7 @@ test('a decorated JavaScript module gives the same result on the entry and the r
 
 test('well-formed leading triple-slash comments stay on the module routes and malformed ones keep the diagnostic', async () => {
   const { createRequire: requireFrom } = await import('node:module');
-  const router = requireFrom(import.meta.url)('../src/compiler-routes.cjs').compile;
+  const router = requireFrom(import.meta.url)('../dist/compiler-routes.cjs').compile;
   const body = '\nimport { value } from "./v.js";\nexport const f: number = value;\n';
   for (const [comment, native] of [
     ['/// <reference types="vitest" />', true], ['///<reference path="./a.d.ts"/>', true], ['/// <reference lib="es2015" />', true],
@@ -3505,7 +3505,7 @@ test('F170 TypeScript lowering: legacy module, CJS equals, ambient blocks, TSX p
   const deepJsx = 'export const x = ' + '<a:b>'.repeat(400) + '<a:b/>' + '</a:b>'.repeat(400) + ';\n';
   assert.doesNotThrow(() => compile(Buffer.from(deepJsx), { file: 'r54-deep.tsx' }));
   // Out-of-range numeric JSX entity must not crash the JSX fallback lowerer
-  const { lowerJsxToAutomatic } = await import('../src/compiler-jsx-lower.cjs');
+  const { lowerJsxToAutomatic } = await import('../dist/compiler-jsx-lower.cjs');
   assert.equal(lowerJsxToAutomatic('export const x = <a:b>&#1114112;</a:b>;'), null);
 });
 
@@ -3978,7 +3978,7 @@ test('R62 performance fast-paths preserve soundness, cache isolation, and bounda
   assert.equal(ok2.diagnostics.length, 0);
 
   // 2. tokenize() export returns fresh unshared tokens
-  const tsLower = createRequire(import.meta.url)('../src/compiler-ts-lower.cjs');
+  const tsLower = createRequire(import.meta.url)('../dist/compiler-ts-lower.cjs');
   const t1 = tsLower.tokenize('const a = 1;');
   t1[1].text = 'MUTATED';
   t1.length = 0;
@@ -4176,7 +4176,7 @@ test('R64 workspace reuse, single-pass string ingress, multi-file .mts, and pars
   for (const [ch, pad] of [['é', 65534], ['日', 65533], ['😀', 65532], ['😀', 65534]]) {
     const script = `
       const assert = require('node:assert/strict');
-      const { compile } = require('./src/compiler.cjs');
+      const { compile } = require('./dist/compiler.cjs');
       const prefix = 'export {};\\n// ';
       const src = prefix + 'a'.repeat(${pad} - prefix.length) + ${JSON.stringify(ch)} + '\\nexport const kept = 1;\\n';
       for (const sourceMap of [false, true]) {

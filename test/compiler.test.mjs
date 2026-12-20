@@ -5,7 +5,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
 import vm from 'node:vm';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const samples = {
   TypeScript: { file: 'input.ts', source: 'export const value: number = 42;', pattern: /42/ },
@@ -97,7 +97,7 @@ test('invalid input and declaration files produce no output', () => {
 });
 
 test('CLI emits compilable code or diagnostics and a nonzero exit', () => {
-  const run = source => spawnSync(process.execPath, ['bin/pulsec.mjs', '--file', 'stdin.ts', '--source-map', '-'],
+  const run = source => spawnSync(process.execPath, ['dist/bin/pulsec.mjs', '--file', 'stdin.ts', '--source-map', '-'],
     { input: source, encoding: 'utf8', timeout: 20000 });
   const pass = run('export const value = 42;');
   assert.equal(pass.status, 0, pass.stderr);

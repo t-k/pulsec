@@ -17,6 +17,7 @@ import {
   isJsProductionFile,
   parseDiffAddedLines,
   parseLcov,
+  toDistPath,
 } from '../scripts/check-diff-coverage.mjs';
 import {
   DEFAULT_PROJECT_NAMES,
@@ -295,6 +296,36 @@ test('computeDiffCoverage passes cleanly when 0 executable JS lines changed', ()
   assert.equal(report.percent, 100);
   assert.equal(isJsProductionFile('packages/check/bin/pulsec-check.mjs'), true);
   assert.equal(isJsProductionFile('packages/check/test/api.test.mjs'), false);
+  assert.equal(isJsProductionFile('bin/pulsec.mts'), true);
+  assert.equal(isJsProductionFile('src/compiler.cts'), true);
+  assert.equal(isJsProductionFile('src/helper.ts'), true);
+  assert.equal(isJsProductionFile('src/types.d.ts'), false);
+  assert.equal(isJsProductionFile('src/types.d.cts'), false);
+  assert.equal(isJsProductionFile('src/types.d.mts'), false);
+  assert.equal(toDistPath('src/foo.cts'), 'dist/foo.cjs');
+  assert.equal(toDistPath('src/foo.mts'), 'dist/foo.mjs');
+  assert.equal(toDistPath('src/foo.ts'), 'dist/foo.js');
+  assert.equal(toDistPath('bin/pulsec.mts'), 'dist/bin/pulsec.mjs');
+  assert.equal(toDistPath('packages/check/src/index.mts'), 'packages/check/dist/index.mjs');
+  assert.equal(toDistPath('packages/check/bin/pulsec-check.mts'), 'packages/check/dist/bin/pulsec-check.mjs');
+  assert.equal(toDistPath('src/foo.mjs'), null);
+});
+
+test('computeDiffCoverage maps TS source diffs to emitted dist/ LCOV records', () => {
+  const diffLinesByFile = new Map([
+    ['src/foo.cts', new Set([1, 2])],
+    ['src/bar.mts', new Set([1])],
+    ['src/types.d.ts', new Set([1])],
+  ]);
+  const lcovByFile = new Map([
+    ['dist/foo.cjs', new Map([[1, 1], [2, 0]])],
+    ['dist/bar.mjs', new Map([[1, 2]])],
+  ]);
+  const report = computeDiffCoverage({ diffLinesByFile, lcovByFile, minLines: 60 });
+  assert.equal(report.ok, true);
+  assert.equal(report.totalExecutable, 3);
+  assert.equal(report.totalCovered, 2);
+  assert.equal(report.totalUncovered, 1);
 });
 
 test('check-diff-coverage.mjs CLI runs end-to-end with --lcov on a temp git repo', () => {

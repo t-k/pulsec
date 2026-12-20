@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 test('plain star re-exports preserve source and are valid ECMAScript modules', async () => {
   const first = "export * from 'data:text/javascript,export const first = 1';";

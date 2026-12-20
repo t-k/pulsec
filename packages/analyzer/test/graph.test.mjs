@@ -7,7 +7,7 @@ import {
   buildDependencyGraph,
   createAnalyzerCache,
   createResolver,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('O7: resolver supports relative, .js->.ts remap, index, tsconfig paths/baseUrl, package.json exports/imports, external', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-resolver-test-'));

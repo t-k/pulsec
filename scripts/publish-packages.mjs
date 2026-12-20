@@ -84,6 +84,7 @@ function localTarballIntegrity(pkgDir) {
   try {
     const res = spawnSync(npmBin, ['pack', '--pack-destination', tmpDir, '--json'], {
       cwd: pkgDir,
+      env: { ...process.env, PULSEC_TS_BOOTSTRAP: '1' },
       encoding: 'utf8',
       shell: process.platform === 'win32',
     });
@@ -141,6 +142,7 @@ function main() {
       console.log(`[publish-packages] publishing ${name}@${version}${dryRun ? ' (dry-run)' : ''} ...`);
       const res = spawnSync(npmBin, args, {
         cwd: pkgDir,
+        env: { ...process.env, PULSEC_TS_BOOTSTRAP: '1' },
         stdio: 'inherit',
         shell: process.platform === 'win32',
       });

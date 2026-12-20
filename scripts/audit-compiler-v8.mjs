@@ -15,8 +15,8 @@ const addons = ['compiler-module.node', 'compiler-js.node'].map(name => {
     audit: fileURLToPath(new URL('../build/compiler-v8-audit/' + name, import.meta.url)),
   };
 });
-const compilerEntry = new URL('../src/compiler.cjs', import.meta.url);
-const compilerRoutes = new URL('../src/compiler-routes.cjs', import.meta.url);
+const compilerEntry = new URL('../dist/compiler.cjs', import.meta.url);
+const compilerRoutes = new URL('../dist/compiler-routes.cjs', import.meta.url);
 const phases = new Set(['ts', 'jsx', 'tsx', 'passthrough', 'javascript']);
 const reasons = new Set(['accepted', 'unavailable', 'string-allocation', 'no-diagnostic',
   'unbound-export', 'redeclaration', 'strict-mode', 'unexpected-token', 'syntax']);

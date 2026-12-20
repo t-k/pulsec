@@ -15,19 +15,19 @@ import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import pulsecVite from '../packages/vite/src/index.mjs';
-import pulsecVitest from '../packages/vitest/src/index.mjs';
+import pulsecVite from '../packages/vite/dist/index.mjs';
+import pulsecVitest from '../packages/vitest/dist/index.mjs';
 import {
   bundleEntries,
   createDtsCache,
   emitDeclarationsSync,
   emitProject,
-} from '../packages/dts/src/index.mjs';
+} from '../packages/dts/dist/index.mjs';
 
 const require = createRequire(import.meta.url);
-const { bundleDeclarations: coreBundleDeclarations } = require('../src/dts.cjs');
+const { bundleDeclarations: coreBundleDeclarations } = require('../dist/dts.cjs');
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const registerUrl = pathToFileURL(path.resolve(__dirname, '../packages/node/src/register.mjs')).href;
+const registerUrl = pathToFileURL(path.resolve(__dirname, '../packages/node/dist/register.mjs')).href;
 
 function argVal(name, fallback = null) {
   const idx = process.argv.indexOf(name);

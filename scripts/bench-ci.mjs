@@ -5,8 +5,8 @@ import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { compile } from '../src/compiler.mjs';
-import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
+import { compile } from '../dist/compiler.mjs';
+import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../dist/dts.mjs';
 
 const { values } = parseArgs({
   options: {

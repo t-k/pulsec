@@ -13,7 +13,7 @@ test('native calls do not initialize the general compatibility emitter', () => {
       if (/compiler(?:-(?:module|napi))?\\.node$/.test(specifier)) nativeResolutions++;
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const [source, file, backend] of [
       ['export const answer: number = 42;', 'a.ts', 'pulse'],
       ['import { x } from "./unused.js"; export const answer: number = x;', 'a.ts', 'pulse'],
@@ -60,7 +60,7 @@ test('missing native compiler binaries still use the regular resolver and compat
       }
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const result = compile('export const answer: number = 42;');
     assert.equal(result.backend, 'typescript');
     assert.match(result.code, /answer = 42/);
@@ -78,8 +78,8 @@ test('explicit default options and the command line stay on the native entry', (
       if (specifier === './compiler-routes.cjs') routerLoads++;
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
-    const router = createRequire(import.meta.url)('./src/compiler-routes.cjs').compile;
+    const { compile } = await import('./dist/compiler.mjs');
+    const router = createRequire(import.meta.url)('./dist/compiler-routes.cjs').compile;
     const typed = Buffer.from('import { x } from "./x.js";\\ntype T = number;\\nexport const n: T = x;\\n');
     const view = Buffer.from('export const View = (n: number) => <i title="a">{n}</i>;\\n');
     const module = Buffer.from('import { x } from "./x.js";\\nexport const n = x;\\n');

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createSession } from '../src/runtime.mjs'
-import { checkFiles } from '../src/index.mjs'
+import { createSession } from '../dist/runtime.mjs'
+import { checkFiles } from '../dist/index.mjs'
 
 test('content replay, rule identity and damaged snapshots', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'replay-'))

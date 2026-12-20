@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const binPath = fileURLToPath(new URL('../bin/pulsec-bundle.mjs', import.meta.url));
+const binPath = fileURLToPath(new URL('../dist/bin/pulsec-bundle.mjs', import.meta.url));
 
 test('pulsec-bundle CLI: --help/-h, unknown option exits 2, clean errors without stack trace', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bundle-cli-'));
