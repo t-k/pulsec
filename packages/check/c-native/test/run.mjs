@@ -14128,3 +14128,44 @@ test('wave2 VirtualTimeScheduler delayed parameter property default, self-new in
   project(t, src)('check', 0)
   project(t, src.replace('else { return -1 }', 'else { return "bad" }'))('check', 2)
 })
+
+test('wave2 lift this-param inference, Partial<Observer<T>> from application, contextual new callback, and output-only generic return', t => {
+  const src = `
+    export interface Observer<T> { next: (v: T) => void; error: (e: any) => void; complete: () => void }
+    export class Subscriber<T> implements Observer<T> {
+      closed = false
+      next(v: T): void {}
+      error(e: any): void {}
+      complete(): void {}
+    }
+    export interface Operator<T, R> { call(subscriber: Subscriber<R>, source: any): void }
+    export class Obs<T> {
+      constructor(subscribe?: (this: Obs<T>, subscriber: Subscriber<T>) => void) {}
+      lift<R>(operator?: Operator<T, R>): Obs<R> { return new Obs<R>() }
+    }
+    export interface Subscribable<T> { subscribe(observer: Partial<Observer<T>>): void }
+    export function fromSub<T>(s: Subscribable<T>): Obs<T> {
+      return new Obs((subscriber: Subscriber<T>) => s.subscribe(subscriber))
+    }
+    export function fromAny<T>(x: any): Obs<T> { return new Obs<T>() }
+    export function wrapAny<T>(x: any): Obs<T> { return fromAny(x) }
+    export function makeTimer(): Obs<number> {
+      return new Obs((subscriber) => {
+        let n = 0
+        subscriber.next(n++)
+        subscriber.complete()
+      })
+    }
+    export function liftFn<T, R>(init: (src: Obs<T>, sub: Subscriber<R>) => void): (src: Obs<T>) => Obs<R> {
+      return (source: Obs<T>) => source.lift(function (this: Subscriber<R>, lifted: Obs<T>) {
+        init(lifted, this)
+      })
+    }
+  `
+  project(t, src)('check', 0)
+  // Negative: wrong element type passed to contextually typed subscriber.next
+  const { reports } = project(t, src.replace('subscriber.next(n++)', 'subscriber.next("bad")'))('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2345])
+  // Negative: incompatible Subscriber<string> passed to Partial<Observer<number>>
+  project(t, src.replace('export function fromSub<T>(s: Subscribable<T>): Obs<T> {', 'export function badSub(s: Subscribable<number>): void { s.subscribe(new Subscriber<string>()) }\n    export function fromSub<T>(s: Subscribable<T>): Obs<T> {'))('check', 2)
+})
