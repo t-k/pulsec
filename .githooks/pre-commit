@@ -16,3 +16,10 @@ fi
 if git diff --cached --name-only -- '*.c' '*.h' | grep -q .; then
   python3 scripts/check-proved-c.py
 fi
+
+if [[ "${SKIP_CORPUS_SMOKE:-0}" != "1" ]] && git diff --cached --name-only -- 'packages/check/c-native/*.c' 'packages/check/c-native/*.h' 'packages/check/c-native/**/*.c' 'packages/check/c-native/**/*.h' | grep -q .; then
+  if [[ -x packages/check/build/pulsec-check-c && -d "${TMPDIR:-/tmp}/pulsec-corpus-smoke-fixtures" ]]; then
+    npm --prefix packages/check run --silent build:native
+    node scripts/corpus-smoke.mjs --all
+  fi
+fi

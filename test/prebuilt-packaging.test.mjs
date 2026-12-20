@@ -80,3 +80,8 @@ test('release workflow typechecks declarations via tsconfig.declarations.json (a
   assert.match(workflow, /tsconfig\.declarations\.json/);
   assert.doesNotMatch(workflow, /tsc --noEmit --strict --target esnext --module nodenext/);
 });
+
+test('pre-commit hook guards c-native edits with corpus-smoke --all', () => {
+  const hook = readFileSync(new URL('../.githooks/pre-commit', import.meta.url), 'utf8');
+  assert.match(hook, /corpus-smoke\.mjs --all/);
+});

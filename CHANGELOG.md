@@ -6,7 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.10.5] - 2026-12-20
+## [0.10.6] - 2026-12-21
+
+### Added
+
+- **Wave 2 Full Real-World Project Support in `pulsec-check-c` (`@pulsec/check@0.5.6`, `@pulsec/lint@0.5.6`)**:
+  - Achieved **0 unsupported** across full **RxJS 7** (all 251 files, exact 1:1 `tsc 7.0.2` parity on `WebSocketSubject.ts:304:28 TS2345`), full **YAML** (all 80 files including CLI, 0 diagnostics), and full **date-fns 4** (all 1,228 files, 0 diagnostics), while preserving **25/25** corpus-smoke projects (`mitt`, `ufo`, `ts-pattern`, `neverthrow`, `jose`, `immer`, `es-toolkit`, `defu`, `radashi`, `ms`, `cookie`, `preact`, `hono`, `valibot`, `trpc`, `superjson`, `zustand`, `p-queue`, `solid`, `ky`, `kysely`, `yaml`, `date-fns`, `rxjs`, `zod`) and 1,924/1,924 `c-native` unit tests.
+  - Added automatic `corpus-smoke --all` pre-commit check in `.githooks/pre-commit` when `packages/check/c-native/` files are modified.
+  - Supersedes unpublished `v0.10.4` and `v0.10.5` with all TypeScript 7.1 migration, app-strict `tsconfig` (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `compilerOptions.types`, Solid `.tsx` `jsx: "preserve"`), Solid JSX `ref={constIdent}`, and Vite/Vitest `configEnvironment` improvements included.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.6 (`@pulsec/check` 0.5.6, `@pulsec/lint` 0.5.6, `@pulsec/bundler` 0.4.6, `@pulsec/analyzer` 0.4.8, `@pulsec/minifier` 0.2.8, `@pulsec/dts` 0.2.12, `@pulsec/vite` 0.3.12, `@pulsec/vitest` 0.3.12, `@pulsec/node` 0.1.15).
+
+## [0.10.5] - 2026-12-20 (unpublished; superseded by 0.10.6)
 
 ### Fixed
 
