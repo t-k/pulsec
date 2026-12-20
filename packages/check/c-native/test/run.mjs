@@ -14367,3 +14367,30 @@ test('wave2 mergeInternals void callback return and scanInternals undefined|true
   // Negative: incompatible RHS type for && on onDone?: () => void
   project(t, src.replace('emitDone && (() => {})', 'emitDone && 123'), {}, cfg)('check', 2)
 })
+
+test('wave2 generic pipe two MonoType ops and identity passed to generic map operator', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Op<T, R> { (s: Obs<T>): Obs<R>; }
+    interface Mono<T> extends Op<T, T> {}
+    class Obs<T> {
+      pipe(): Obs<T>;
+      pipe<A>(op1: Op<T, A>): Obs<A>;
+      pipe<A, B>(op1: Op<T, A>, op2: Op<A, B>): Obs<B>;
+      pipe(...ops: Op<any, any>[]): Obs<any> { return this; }
+    }
+    declare function subOn<T>(s: number): Mono<T>;
+    declare function obsOn<T>(s: number): Mono<T>;
+    export function sched<T>(src: Obs<T>, s: number): Obs<T> { return src.pipe(subOn(s), obsOn(s)); }
+    type ObsIn<T> = { x: T };
+    type ObsVal<O> = O extends ObsIn<infer T> ? T : never;
+    function id<T>(x: T): T { return x; }
+    declare function swMap<T, O extends ObsIn<any>>(p: (v: T, i: number) => O): Op<T, ObsVal<O>>;
+    export function swAll<O extends ObsIn<any>>(): Op<O, ObsVal<O>> { return swMap(id); }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: incompatible return type from pipe
+  project(t, src.replace('export function sched<T>(src: Obs<T>, s: number): Obs<T>', 'export function sched<T>(src: Obs<T>, s: number): Obs<number>'), {}, cfg)('check', 2)
+  // Negative: wrong operator passed to pipe
+  project(t, src.replace('src.pipe(subOn(s), obsOn(s))', 'src.pipe(123, obsOn(s))'), {}, cfg)('check', 2)
+})

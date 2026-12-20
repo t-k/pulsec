@@ -20912,6 +20912,26 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           args[k] = body.aliasTypeArguments[0];
       }
       Signature *actual = c->graph.types[args[k]].signature;
+      if (expected && actual && !actual->overload && !actual->rest && !actual->predicate &&
+          actual->type_count == 1 && actual->count == 1 && actual->type_params &&
+          actual->parameters[0] == actual->type_params[0] && actual->result == actual->type_params[0] &&
+          expected->count >= 1 && !expected->overload) {
+        TypeId bound_p0 = v2_instantiate(&c->graph, expected->parameters[0], map[0]);
+        if (bound_p0 > TYPE_POISON && c->graph.types[bound_p0].kind != TYPE_UNKNOWN &&
+            satisfies_constraint(c, bound_p0, c->graph.types[actual->type_params[0]].base, 0)) {
+          TypeId inst_id = v2_instantiate(&c->graph, args[k], (TypeMapper){actual->type_params[0], bound_p0});
+          if (inst_id > TYPE_POISON) {
+            Signature *conc = c->graph.types[inst_id].signature;
+            if (conc) {
+              conc->type_count = 0;
+              conc->parameter = 0;
+              conc->generic = false;
+              args[k] = inst_id;
+              actual = conc;
+            }
+          }
+        }
+      }
       if (expected && expected->predicate && actual && !actual->predicate && !actual->overload &&
           actual->result == TYPE_BOOLEAN) {
         valid = false;
@@ -22427,6 +22447,10 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     return generic_call(c, i, sig, context);
   if (sig && sig->type_count && !sig->overload && context != TYPE_POISON && context != TYPE_UNKNOWN && context != TYPE_ANY &&
       !(sig->count == 1 && c->graph.types[sig->parameters[0]].intersection)) {
+    TypeId ctx_app = c->graph.types[context].application ? c->graph.types[context].application : context;
+    TypeId res_app = c->graph.types[sig->result].application ? c->graph.types[sig->result].application : sig->result;
+    if (c->graph.types[ctx_app].kind == TYPE_APPLICATION && c->graph.types[res_app].kind == TYPE_APPLICATION)
+      return generic_call(c, i, sig, context);
     for (uint32_t k = 0; k < sig->type_count; k++)
       if (sig->result == sig->type_params[k])
         return generic_call(c, i, sig, context);
