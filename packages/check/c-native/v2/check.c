@@ -43463,6 +43463,39 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       return true;
   }
   V2Type ym = y.kind == TYPE_RECORD && y.application ? c->graph.types[y.application] : y;
+  if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base != ym.base &&
+      c->graph.types[ym.base].kind == TYPE_RECORD && c->graph.types[ym.base].heritage &&
+      !c->graph.types[ym.base].properties &&
+      !c->graph.types[ym.base].construct && !c->graph.types[ym.base].number_index &&
+      !c->graph.types[ym.base].base && ym.count == c->graph.types[ym.base].parameter_count &&
+      ym.count > 0 && depth < 16) {
+    V2Type owner = c->graph.types[ym.base];
+    TypeId sup = c->graph.types[owner.heritage].application ? c->graph.types[owner.heritage].application : owner.heritage;
+    if (sup > TYPE_POISON && c->graph.types[sup].kind == TYPE_APPLICATION &&
+        c->graph.types[sup].base == x.base) {
+      TypeMapper *hm = alloc_zero(c->graph.arena, ym.count * sizeof *hm);
+      for (uint32_t j = 0; j < ym.count; j++)
+        hm[j] = (TypeMapper){owner.parameters[j], ym.members[j], j ? hm + j - 1 : NULL};
+      TypeId inst_sup = v2_instantiate(&c->graph, sup, hm[ym.count - 1]);
+      if (inst_sup > TYPE_POISON && inst_sup != b && overload_related(c, a, inst_sup, depth + 1))
+        return true;
+    }
+  }
+  if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base != ym.base &&
+      c->graph.types[x.base].kind == TYPE_RECORD && c->graph.types[x.base].heritage &&
+      x.count == c->graph.types[x.base].parameter_count && x.count > 0 && depth < 16) {
+    V2Type owner = c->graph.types[x.base];
+    TypeId sup = c->graph.types[owner.heritage].application ? c->graph.types[owner.heritage].application : owner.heritage;
+    if (sup > TYPE_POISON && c->graph.types[sup].kind == TYPE_APPLICATION &&
+        c->graph.types[sup].base == ym.base) {
+      TypeMapper *hm = alloc_zero(c->graph.arena, x.count * sizeof *hm);
+      for (uint32_t j = 0; j < x.count; j++)
+        hm[j] = (TypeMapper){owner.parameters[j], x.members[j], j ? hm + j - 1 : NULL};
+      TypeId inst_sup = v2_instantiate(&c->graph, sup, hm[x.count - 1]);
+      if (inst_sup > TYPE_POISON && inst_sup != a && overload_related(c, inst_sup, b, depth + 1))
+        return true;
+    }
+  }
   if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base == ym.base && x.count == ym.count) {
     bool all_ok = true;
     for (uint32_t j = 0; all_ok && j < x.count; j++) {
@@ -44834,14 +44867,24 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         if (iterable_overload(c, s, sig))
           continue;
         if (sig->result && !overload_related(c, s->result, sig->result, 0)) {
-          /* Generic results can contain aliases declared later in the component. */
-          V2Type source = c->graph.types[s->result], target = c->graph.types[sig->result];
-          if (!((source.kind == TYPE_APPLICATION && target.kind == TYPE_APPLICATION && source.base == target.base) ||
-                (source.kind == TYPE_DEFERRED && source.parameter) || target.incomplete))
-            return decline(c, i, "incompatible overload result");
-          PendingConstraint *check = NEW(c->graph.arena, PendingConstraint);
-          *check = (PendingConstraint){s->result, sig->result, i, c->overload_results};
-          c->overload_results = check;
+          bool erased_ok = false;
+          if (sig->type_count && sig->type_params) {
+            TypeMapper *em = alloc_zero(c->graph.arena, sig->type_count * sizeof *em);
+            for (uint32_t tp = 0; tp < sig->type_count; tp++)
+              em[tp] = (TypeMapper){sig->type_params[tp], TYPE_ANY, tp + 1 < sig->type_count ? &em[tp + 1] : NULL};
+            TypeId erased_res = v2_instantiate(&c->graph, sig->result, em[0]);
+            erased_ok = erased_res > TYPE_POISON && overload_related(c, s->result, erased_res, 0);
+          }
+          if (!erased_ok) {
+            /* Generic results can contain aliases declared later in the component. */
+            V2Type source = c->graph.types[s->result], target = c->graph.types[sig->result];
+            if (!((source.kind == TYPE_APPLICATION && target.kind == TYPE_APPLICATION && source.base == target.base) ||
+                  (source.kind == TYPE_DEFERRED && source.parameter) || target.incomplete))
+              return decline(c, i, "incompatible overload result");
+            PendingConstraint *check = NEW(c->graph.arena, PendingConstraint);
+            *check = (PendingConstraint){s->result, sig->result, i, c->overload_results};
+            c->overload_results = check;
+          }
         }
         if (sig->rest && sig->count == 1 && c->graph.types[sig->parameters[0]].kind == TYPE_DEFERRED) {
           V2Type tuple = c->graph.types[sig->parameters[0]];

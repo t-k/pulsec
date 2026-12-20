@@ -15067,6 +15067,27 @@ test('wave2 covariant generic subclass passed to uncontextualized higher-order o
   project(t, invSrc.replace('bad(): Box<number> { return rc()(this) as Box<number>; }', 'bad(x: Box<number>): Box<string> { return x; }'), {}, cfg)('check', 2)
 })
 
+test('wave2 overload result compatibility with erased impl params and Op/Conn heritage climbing', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> { value!: T; }
+    class Subj<T> extends O<T> { next(v: T) {} }
+    class Conn<T> extends O<T> { constructor(public source: O<T>, protected sf: () => Subj<T>) { super(); } }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | PromiseLike<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    export function multicast<T>(subject: Subj<T>): Unary<O<T>, Conn<T>>;
+    export function multicast<T, O2 extends In<any>>(subject: Subj<T>, selector: (s: O<T>) => O2): Op<T, Val<O2>>;
+    export function multicast<T, R>(s: Subj<T> | (() => Subj<T>), sel?: (s: O<T>) => O<R>): Op<T, R> {
+      return ((src: O<T>) => src as any) as Op<T, R>;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: unrelated overload return type (number vs Op<any, any>) must still fail
+  project(t, src.replace('Unary<O<T>, Conn<T>>', 'number'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
