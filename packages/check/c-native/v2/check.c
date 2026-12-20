@@ -12642,7 +12642,8 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       want = resolved;
   }
   if (rel == REL_MAYBE && c->graph.types[got].kind == TYPE_FUNCTION && c->graph.types[want].kind == TYPE_RECORD &&
-      c->graph.types[want].signature && !c->graph.types[want].properties) {
+      c->graph.types[want].signature &&
+      (!c->graph.types[want].properties || c->graph.types[got].properties)) {
     Signature *fn = c->graph.types[got].signature;
     for (Signature *s = c->graph.types[want].signature; s; s = s->overload) {
       /* Compare each overloaded call signature after substituting its local parameters. */
@@ -12733,6 +12734,21 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
             !satisfies_constraint(c, input, dest, 0) && !callback_input_fits(c, input, dest))
           return TYPE_POISON;
       }
+    }
+    for (Property *p = c->graph.types[want].properties; p; p = p->next) {
+      if (p->owner)
+        return TYPE_POISON;
+      Property *q = member(c->graph.types[got], p->name);
+      if (!q) {
+        if (!p->optional)
+          return TYPE_POISON;
+        continue;
+      }
+      if (q->owner || (q->optional && !p->optional))
+        return TYPE_POISON;
+      if (q->type != p->type && v2_relate(&c->graph, q->type, p->type) != REL_TRUE &&
+          !accepts_argument(c, q->type, p->type, 0))
+        return TYPE_POISON;
     }
     return got;
   }
@@ -18450,6 +18466,8 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
           arr_arm = y.members[k];
           arr_cnt++;
         }
+      if (arr_cnt == 0)
+        return infer_argument(c, map, tp, actual, depth + 1);
       if (arr_cnt == 1) {
         TypeId elem = c->graph.types[arr_arm].base;
         TypeId rest = without(c, actual, arr_arm);

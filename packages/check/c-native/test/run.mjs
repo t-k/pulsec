@@ -15216,6 +15216,43 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ajax.ts overloaded callable interface with expando properties and T|T[] union inference with zero arrays', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const ajaxSrc = `
+    interface Cfg { url?: string; }
+    interface Resp<T> { response: T; }
+    class O<T> { value!: T; }
+    interface AjaxCreate {
+      <T>(config: Cfg): O<Resp<T>>;
+      <T>(url: string): O<Resp<T>>;
+      get<T>(url: string): O<Resp<T>>;
+    }
+    declare function fromAjax<T>(init: Cfg): O<Resp<T>>;
+    declare function ajaxGet<T>(url: string): O<Resp<T>>;
+    export const ajax: AjaxCreate = (() => {
+      const create = <T>(urlOrConfig: string | Cfg) => {
+        const config: Cfg = typeof urlOrConfig === 'string' ? { url: urlOrConfig } : urlOrConfig;
+        return fromAjax<T>(config);
+      };
+      create.get = ajaxGet;
+      return create;
+    })();
+  `
+  project(t, ajaxSrc, {}, cfg)('check', 0)
+  // Negative: missing required expando property on callable interface must still fail
+  project(t, ajaxSrc.replace('create.get = ajaxGet;', ''), {}, cfg)('check', 2)
+  // Negative: incompatible expando property type must still fail
+  project(t, ajaxSrc.replace('create.get = ajaxGet;', 'create.get = 42;'), {}, cfg)('check', 2)
+  // T | T[] union inference when actual union has zero array arms
+  const arrSrc = `
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    export function f(args: (number | string)[]) { return argsOrArgArray(args); }
+  `
+  project(t, arrSrc, {}, cfg)('check', 0)
+  // Negative: constrained T | T[] still rejects incompatible element types
+  project(t, arrSrc.replace('<T>', '<T extends number>'), {}, cfg)('check', 2)
+})
+
 test('wave2 combineLatestAll overloaded function argument and non-any array spread into rest tuple / multi-param rest', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const ovArg = `
