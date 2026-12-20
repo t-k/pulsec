@@ -32,7 +32,7 @@ if (engine === 'eslint') {
     return { fileName: result.filePath, ...message };
   }));
 } else {
-  const { lintFiles, noDebugger, noFloatingPromises, defineRule, createProject, nativeAvailable } = await import('../src/index.mjs');
+  const { lintFiles, noDebugger, noFloatingPromises, defineRule, createProject, nativeAvailable } = await import('../dist/index.mjs');
   version = { typescript: createRequire(import.meta.url)('typescript/package.json').version, nativeAvailable };
   const rule = typed ? noFloatingPromises : noDebugger;
   const custom = defineRule({

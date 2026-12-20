@@ -5,7 +5,7 @@ import test from 'node:test';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const { compile } = require('../src/compiler.cjs');
+const { compile } = require('../dist/compiler.cjs');
 
 // The syntax tree of a text without its layout: parentheses, empty statements and comments do not count.
 function shape(code) {

@@ -968,14 +968,528 @@ static bool jsx_value(lowering *lower, uint32_t depth) {
     const TmtGrammar_span span = lower->expressions[index];
     if (span.first != lower->at || span.last <= lower->at || span.last >= lower->input.size) return false;
     if (lower->solid) {
-      /* These containers become synchronous accessors. Conservatively decline suspension tokens,
-         including ambiguous occurrences inside nested functions. */
+      /* These containers become synchronous accessors. Scan lexically and track nested function
+         boundaries so await/yield inside nested functions, strings, templates, comments, regexes,
+         property accesses, and object keys are allowed, while direct suspension at top level is
+         rejected. */
       const uint8_t *src = lower->input.source;
-      for (uint32_t pos = span.first; span.last - pos >= 5; pos++) {
-        if ((src[pos] == 'a' || src[pos] == 'y') &&
-            (pos == span.first || !TmtGrammar_identifier_continue(src[pos - 1])) &&
-            (pos + 5 == span.last || !TmtGrammar_identifier_continue(src[pos + 5])) &&
-            (!memcmp(src + pos, "await", 5) || !memcmp(src + pos, "yield", 5))) return false;
+      enum {
+        sframe_root = 0,
+        sframe_brace = 1,
+        sframe_fn_block = 2,
+        sframe_paren = 3,
+        sframe_bracket = 4,
+        sframe_template = 5,
+        sframe_arrow = 6
+      };
+      enum {
+        stok_none = 0,
+        stok_op = 1,
+        stok_expr = 2,
+        stok_dot = 3
+      };
+      struct {
+        uint8_t kind;
+        bool is_fn_params;
+        bool can_method;
+        bool expect_fn_params;
+        bool expect_fn_body;
+        uint32_t ternary_depth;
+      } stack[128];
+      size_t sp = 1;
+      stack[0].kind = sframe_root;
+      stack[0].is_fn_params = false;
+      stack[0].can_method = false;
+      stack[0].expect_fn_params = false;
+      stack[0].expect_fn_body = false;
+      stack[0].ternary_depth = 0;
+
+      uint32_t fn_depth = 0;
+      uint8_t prev_tok = stok_none;
+      bool saw_newline = false;
+      bool in_template_raw = false;
+      size_t jsx_idx = span_at_or_after(lower->jsx_spans, lower->jsx_count, span.first);
+      uint32_t pos = span.first;
+
+      while (pos < span.last) {
+        if (in_template_raw) {
+          in_template_raw = false;
+          saw_newline = false;
+          while (pos < span.last) {
+            const uint8_t tc = src[pos];
+            if (tc == '\\') {
+              pos += (pos + 1 < span.last) ? 2u : 1u;
+            } else if (tc == '`') {
+              pos++;
+              prev_tok = stok_expr;
+              break;
+            } else if (tc == '$' && pos + 1 < span.last && src[pos + 1] == '{') {
+              pos += 2;
+              if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+              stack[sp].kind = sframe_template;
+              stack[sp].is_fn_params = false;
+              stack[sp].can_method = false;
+              stack[sp].expect_fn_params = false;
+              stack[sp].expect_fn_body = false;
+              stack[sp].ternary_depth = 0;
+              sp++;
+              prev_tok = stok_op;
+              break;
+            } else {
+              pos++;
+            }
+          }
+          continue;
+        }
+
+        /* Skip nested JSX element spans; source_jsx() lowers them and checks their own { ... }. */
+        while (jsx_idx < lower->jsx_count && lower->jsx_spans[jsx_idx].first < pos) jsx_idx++;
+        if (jsx_idx < lower->jsx_count &&
+            lower->jsx_spans[jsx_idx].first == pos &&
+            lower->jsx_spans[jsx_idx].last > pos &&
+            lower->jsx_spans[jsx_idx].last <= span.last) {
+          pos = lower->jsx_spans[jsx_idx].last;
+          prev_tok = stok_expr;
+          saw_newline = false;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        const uint8_t ch = src[pos];
+
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f') {
+          if (ch == '\r' || ch == '\n') saw_newline = true;
+          pos++;
+          continue;
+        }
+
+        if (ch == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+            (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9)) {
+          saw_newline = true;
+          pos += 3;
+          continue;
+        }
+
+        if (ch == '/') {
+          if (pos + 1 < span.last && src[pos + 1] == '/') {
+            pos += 2;
+            while (pos < span.last && src[pos] != '\n' && src[pos] != '\r' &&
+                   !(src[pos] == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                     (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) pos++;
+            continue;
+          }
+          if (pos + 1 < span.last && src[pos + 1] == '*') {
+            pos += 2;
+            while (pos + 1 < span.last && !(src[pos] == '*' && src[pos + 1] == '/')) {
+              if (src[pos] == '\n' || src[pos] == '\r' ||
+                  (src[pos] == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                   (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) {
+                saw_newline = true;
+              }
+              pos++;
+            }
+            pos = (pos + 1 < span.last) ? (pos + 2) : span.last;
+            continue;
+          }
+          saw_newline = false;
+          if (prev_tok == stok_none || prev_tok == stok_op) {
+            pos++;
+            bool in_class = false;
+            while (pos < span.last) {
+              const uint8_t rc = src[pos];
+              if (rc == '\\') {
+                pos += (pos + 1 < span.last) ? 2u : 1u;
+              } else if (rc == '[') {
+                in_class = true;
+                pos++;
+              } else if (rc == ']') {
+                in_class = false;
+                pos++;
+              } else if (rc == '/' && !in_class) {
+                pos++;
+                break;
+              } else if (rc == '\n' || rc == '\r' ||
+                         (rc == 0xE2 && pos + 2 < span.last && src[pos + 1] == 0x80 &&
+                          (src[pos + 2] == 0xA8 || src[pos + 2] == 0xA9))) {
+                break;
+              } else {
+                pos++;
+              }
+            }
+            while (pos < span.last && TmtGrammar_identifier_continue(src[pos])) pos++;
+            prev_tok = stok_expr;
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp - 1].expect_fn_body = false;
+            continue;
+          }
+          pos++;
+          prev_tok = stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        const bool had_newline = saw_newline;
+        saw_newline = false;
+
+        if (ch == '\'' || ch == '"') {
+          pos++;
+          while (pos < span.last) {
+            const uint8_t sc = src[pos];
+            if (sc == '\\') pos += (pos + 1 < span.last) ? 2u : 1u;
+            else if (sc == ch) { pos++; break; }
+            else pos++;
+          }
+          prev_tok = stok_expr;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '`') {
+          pos++;
+          in_template_raw = true;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '=' && pos + 1 < span.last && src[pos + 1] == '>') {
+          pos += 2;
+          uint32_t look = pos;
+          while (look < span.last) {
+            const uint8_t lc = src[look];
+            if (lc == ' ' || lc == '\t' || lc == '\r' || lc == '\n' || lc == '\v' || lc == '\f') {
+              look++;
+            } else if (lc == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                       (src[look + 2] == 0xA8 || src[look + 2] == 0xA9)) {
+              look += 3;
+            } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '/') {
+              look += 2;
+              while (look < span.last && src[look] != '\n' && src[look] != '\r' &&
+                     !(src[look] == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                       (src[look + 2] == 0xA8 || src[look + 2] == 0xA9))) look++;
+            } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '*') {
+              look += 2;
+              while (look + 1 < span.last && !(src[look] == '*' && src[look + 1] == '/')) look++;
+              look = (look + 1 < span.last) ? (look + 2) : span.last;
+            } else {
+              break;
+            }
+          }
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].is_fn_params = false;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          if (look < span.last && src[look] == '{') {
+            pos = look + 1;
+            stack[sp].kind = sframe_fn_block;
+          } else {
+            stack[sp].kind = sframe_arrow;
+          }
+          sp++;
+          fn_depth++;
+          prev_tok = stok_op;
+          continue;
+        }
+
+        if (TmtGrammar_identifier_start(ch)) {
+          const uint32_t id_start = pos;
+          pos++;
+          while (pos < span.last && TmtGrammar_identifier_continue(src[pos])) pos++;
+          const uint32_t id_len = pos - id_start;
+          const bool was_dot = (prev_tok == stok_dot);
+
+          if (!was_dot && id_len == 5 &&
+              (!memcmp(src + id_start, "await", 5) || !memcmp(src + id_start, "yield", 5))) {
+            bool is_prop_or_method = false;
+            if (stack[sp - 1].can_method) {
+              uint32_t look = pos;
+              while (look < span.last) {
+                const uint8_t lc = src[look];
+                if (lc == ' ' || lc == '\t' || lc == '\r' || lc == '\n' || lc == '\v' || lc == '\f') {
+                  look++;
+                } else if (lc == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                           (src[look + 2] == 0xA8 || src[look + 2] == 0xA9)) {
+                  look += 3;
+                } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '/') {
+                  look += 2;
+                  while (look < span.last && src[look] != '\n' && src[look] != '\r' &&
+                         !(src[look] == 0xE2 && look + 2 < span.last && src[look + 1] == 0x80 &&
+                           (src[look + 2] == 0xA8 || src[look + 2] == 0xA9))) look++;
+                } else if (lc == '/' && look + 1 < span.last && src[look + 1] == '*') {
+                  look += 2;
+                  while (look + 1 < span.last && !(src[look] == '*' && src[look + 1] == '/')) look++;
+                  look = (look + 1 < span.last) ? (look + 2) : span.last;
+                } else {
+                  break;
+                }
+              }
+              if (look < span.last && (src[look] == ':' || src[look] == '(')) {
+                is_prop_or_method = true;
+              }
+            }
+            if (!is_prop_or_method && fn_depth == 0) return false;
+            prev_tok = is_prop_or_method ? stok_expr : stok_op;
+            continue;
+          }
+
+          if (!was_dot && id_len == 8 && !memcmp(src + id_start, "function", 8)) {
+            bool is_obj_key = false;
+            if (stack[sp - 1].can_method) {
+              uint32_t look = pos;
+              while (look < span.last && (src[look] == ' ' || src[look] == '\t' || src[look] == '\r' || src[look] == '\n')) look++;
+              if (look < span.last && src[look] == ':') is_obj_key = true;
+            }
+            if (!is_obj_key) {
+              stack[sp - 1].expect_fn_params = true;
+              stack[sp - 1].expect_fn_body = false;
+              stack[sp - 1].can_method = false;
+            }
+            prev_tok = stok_op;
+            continue;
+          }
+
+          if (!was_dot &&
+              ((id_len == 2 && !memcmp(src + id_start, "if", 2)) ||
+               (id_len == 3 && !memcmp(src + id_start, "for", 3)) ||
+               (id_len == 4 && !memcmp(src + id_start, "with", 4)) ||
+               (id_len == 5 && (!memcmp(src + id_start, "while", 5) || !memcmp(src + id_start, "catch", 5))) ||
+               (id_len == 6 && !memcmp(src + id_start, "switch", 6)))) {
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp - 1].expect_fn_body = false;
+            prev_tok = stok_op;
+            continue;
+          }
+
+          bool kw_expects_expr = false;
+          if (!was_dot) {
+            if ((id_len == 2 && (!memcmp(src + id_start, "in", 2) || !memcmp(src + id_start, "do", 2))) ||
+                (id_len == 3 && !memcmp(src + id_start, "new", 3)) ||
+                (id_len == 4 && (!memcmp(src + id_start, "void", 4) || !memcmp(src + id_start, "case", 4) || !memcmp(src + id_start, "else", 4))) ||
+                (id_len == 5 && !memcmp(src + id_start, "throw", 5)) ||
+                (id_len == 6 && (!memcmp(src + id_start, "return", 6) || !memcmp(src + id_start, "typeof", 6) || !memcmp(src + id_start, "delete", 6))) ||
+                (id_len == 10 && !memcmp(src + id_start, "instanceof", 10))) {
+              kw_expects_expr = true;
+            }
+          }
+          prev_tok = kw_expects_expr ? stok_op : stok_expr;
+          continue;
+        }
+
+        if (TmtGrammar_decimal_digit(ch)) {
+          pos++;
+          while (pos < span.last && (TmtGrammar_identifier_continue(src[pos]) || src[pos] == '.')) pos++;
+          prev_tok = stok_expr;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '(') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          const bool fn_params = !stack[sp - 1].expect_fn_body &&
+              (stack[sp - 1].expect_fn_params || stack[sp - 1].can_method);
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].can_method = false;
+          stack[sp].kind = sframe_paren;
+          stack[sp].is_fn_params = fn_params;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == ')') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1 && stack[sp - 1].kind == sframe_paren) {
+            const bool was_fn_params = stack[sp - 1].is_fn_params;
+            sp--;
+            if (was_fn_params) stack[sp - 1].expect_fn_body = true;
+          }
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == '[') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].kind = sframe_bracket;
+          stack[sp].is_fn_params = false;
+          stack[sp].can_method = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == ']') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1 && stack[sp - 1].kind == sframe_bracket) sp--;
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == '{') {
+          if (sp >= sizeof(stack) / sizeof(stack[0])) return false;
+          stack[sp].is_fn_params = false;
+          stack[sp].expect_fn_params = false;
+          stack[sp].expect_fn_body = false;
+          stack[sp].ternary_depth = 0;
+          if (stack[sp - 1].expect_fn_body) {
+            stack[sp - 1].expect_fn_body = false;
+            stack[sp].kind = sframe_fn_block;
+            stack[sp].can_method = false;
+            fn_depth++;
+          } else {
+            stack[sp - 1].can_method = false;
+            stack[sp - 1].expect_fn_params = false;
+            stack[sp].kind = sframe_brace;
+            stack[sp].can_method = true;
+          }
+          sp++;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '}') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          if (sp > 1) {
+            const uint8_t top = stack[sp - 1].kind;
+            if (top == sframe_template) {
+              sp--;
+              pos++;
+              in_template_raw = true;
+              continue;
+            }
+            if (top == sframe_fn_block) {
+              sp--;
+              fn_depth--;
+              if (stack[sp - 1].kind == sframe_brace) stack[sp - 1].can_method = true;
+            } else if (top == sframe_brace) {
+              sp--;
+            }
+          }
+          prev_tok = stok_expr;
+          pos++;
+          continue;
+        }
+
+        if (ch == ',' || ch == ';') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow) {
+            sp--;
+            fn_depth--;
+          }
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          stack[sp - 1].can_method = (stack[sp - 1].kind == sframe_brace);
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '?') {
+          if (pos + 1 < span.last && src[pos + 1] == '.' &&
+              !(pos + 2 < span.last && src[pos + 2] >= '0' && src[pos + 2] <= '9')) {
+            pos += 2;
+            prev_tok = stok_dot;
+          } else if (pos + 1 < span.last && src[pos + 1] == '?') {
+            pos += 2;
+            prev_tok = stok_op;
+          } else {
+            if (stack[sp - 1].kind == sframe_arrow) stack[sp - 1].ternary_depth++;
+            pos++;
+            prev_tok = stok_op;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == ':') {
+          while (sp > 1 && stack[sp - 1].kind == sframe_arrow && stack[sp - 1].ternary_depth == 0) {
+            sp--;
+            fn_depth--;
+          }
+          if (stack[sp - 1].kind == sframe_arrow && stack[sp - 1].ternary_depth > 0) {
+            stack[sp - 1].ternary_depth--;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          prev_tok = stok_op;
+          pos++;
+          continue;
+        }
+
+        if (ch == '.') {
+          if (pos + 2 < span.last && src[pos + 1] == '.' && src[pos + 2] == '.') {
+            pos += 3;
+            prev_tok = stok_op;
+          } else {
+            pos++;
+            prev_tok = stok_dot;
+          }
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        if (ch == '*' || ch == '<' || ch == '>') {
+          pos++;
+          prev_tok = stok_op;
+          continue;
+        }
+
+        if (ch == '|' || ch == '&') {
+          pos++;
+          prev_tok = stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          continue;
+        }
+
+        if ((ch == '+' || ch == '-') && pos + 1 < span.last && src[pos + 1] == ch) {
+          pos += 2;
+          prev_tok = (prev_tok == stok_expr && !had_newline) ? stok_expr : stok_op;
+          stack[sp - 1].can_method = false;
+          stack[sp - 1].expect_fn_params = false;
+          stack[sp - 1].expect_fn_body = false;
+          continue;
+        }
+
+        pos++;
+        prev_tok = stok_op;
+        stack[sp - 1].can_method = false;
+        stack[sp - 1].expect_fn_params = false;
+        stack[sp - 1].expect_fn_body = false;
       }
     }
     put(&lower->output, "(");
@@ -1119,13 +1633,15 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
   bool spread = false;
   /* A literal with a spread among its members. TypeScript then treats a later key as it does after a spread. */
   bool literal_spread = false;
+  size_t total = 0;
   for (;;) {
     const uint32_t previous = lower->at;
     if (!tag_trivia(lower)) return false;
     if (peek(lower) == '/' || peek(lower) == '>') return true;
-    if (previous == lower->at || properties->count == 4096) return false;
+    if (previous == lower->at || total >= 4096 || properties->count >= 4096) return false;
     if (consume(lower, '{')) {
       if (!trivia(lower) || !consume(lower, '.') || !consume(lower, '.') || !consume(lower, '.') || !trivia(lower)) return false;
+      total++;
       if (lower->solid) {
         put(&lower->output, "}),()=>");
         if (!jsx_value(lower, depth)) return false;
@@ -1150,6 +1666,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
     lower->at = prop.at;
     const TmtGrammar_span key = { first, prop.at };
     if (same_bytes(lower, key, "__proto__")) return false;
+    total++;
     if (lower->solid) {
       if ((key.last - key.first >= 4 && !memcmp(lower->input.source + key.first, "use:", 4)) ||
           (key.last - key.first >= 6 && !memcmp(lower->input.source + key.first, "class:", 6))) return false;
@@ -1157,21 +1674,1099 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
       put(&lower->output, ",");
       if (!quote(lower, key, false)) return false;
       put(&lower->output, ":()=>");
-      /* A bare ref may be a writable binding or a callback. Keep the read in the lexical scope. */
+      /* A bare identifier or dotted member ref may be a writable target or a callback. */
       if (same_bytes(lower, key, "ref")) {
         if (tag_trivia(lower) && consume(lower, '=') && tag_trivia(lower) && consume(lower, '{') && trivia(lower)) {
           const uint32_t start = lower->at;
-          const TmtPulseParser_cursor id = TmtPulseParser_name(lower->input, start, false, false);
-          if (id.ok && id.at > start && id.at <= lower->input.size) {
+          const TmtPulseParser_cursor id = TmtPulseParser_name(lower->input, start, false, true);
+          const TmtGrammar_span root = { start, id.at };
+          const bool non_writable = !id.ok || id.at <= start || id.at > lower->input.size ||
+              same_bytes(lower, root, "undefined") || same_bytes(lower, root, "NaN") ||
+              same_bytes(lower, root, "Infinity") || same_bytes(lower, root, "arguments") ||
+              same_bytes(lower, root, "eval") || same_bytes(lower, root, "await") ||
+              same_bytes(lower, root, "yield") || same_bytes(lower, root, "true") ||
+              same_bytes(lower, root, "false") || same_bytes(lower, root, "null") ||
+              same_bytes(lower, root, "this");
+          if (!non_writable) {
             lower->at = id.at;
-            if (trivia(lower) && consume(lower, '}')) {
-              put(&lower->output, "(typeof ");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, "===\"function\"?");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, ":_pSolidRef=>");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, "=_pSolidRef)");
+            uint32_t obj_end = start, prop_start = 0, prop_end = 0;
+            bool member_ok = true;
+            while (trivia(lower) && consume(lower, '.')) {
+              if (!trivia(lower)) { member_ok = false; break; }
+              const uint32_t pstart = lower->at;
+              if (!TmtGrammar_identifier_start(peek(lower))) { member_ok = false; break; }
+              do { lower->at++; } while (TmtGrammar_identifier_continue(peek(lower)));
+              obj_end = prop_end ? prop_end : id.at;
+              prop_start = pstart;
+              prop_end = lower->at;
+            }
+            if (member_ok && trivia(lower) && consume(lower, '}')) {
+              if (prop_end) {
+                put(&lower->output, "(()=>{const _pSolidR=");
+                source_bytes(lower, start, obj_end);
+                put(&lower->output, ";return typeof _pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, "===\"function\"?_pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, ":_pSolidRef=>_pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, "=_pSolidRef})()");
+              } else {
+                /* Determine whether the innermost active enclosing binding of this identifier is
+                   non-reassignable (const, import, function, class) so we avoid emitting an
+                   illegal reassignment branch that bundlers like Rolldown reject. */
+                bool is_non_reassignable = false;
+                {
+                  const uint8_t *rsrc = lower->input.source;
+                  uint32_t rlimit = first;
+                  const uint8_t *rident = rsrc + start;
+                  const uint32_t rident_len = id.at - start;
+                  enum {
+                    rframe_root = 0,
+                    rframe_block = 1,
+                    rframe_arrow = 2,
+                    rframe_obj_pat = 3,
+                    rframe_arr_pat = 4,
+                    rframe_paren = 5,
+                    rframe_bracket = 6,
+                    rframe_template = 7,
+                    rframe_for_stmt = 8
+                  };
+                  enum { rbind_none = 0, rbind_const = 1, rbind_mutable = 2 };
+                  enum { rtok_none = 0, rtok_stmt = 1, rtok_op = 2, rtok_expr = 3, rtok_dot = 4 };
+                  struct {
+                    uint8_t kind;
+                    uint8_t binding;
+                    uint8_t decl_kind;
+                    uint8_t paren_binding;
+                    bool is_scope;
+                    bool is_fn_scope;
+                    bool is_member_container;
+                    bool can_method;
+                    bool expect_class_body;
+                    bool in_pat;
+                    bool obj_after_colon;
+                    bool is_fn_paren;
+                    bool is_catch_paren;
+                    bool is_for_paren;
+                    bool is_control_paren;
+                    bool is_method_paren;
+                    uint32_t ternary_depth;
+                    size_t target_frame;
+                  } rstack[256];
+                  size_t rsp = 1;
+                  memset(&rstack[0], 0, sizeof(rstack[0]));
+                  rstack[0].kind = rframe_root;
+                  rstack[0].is_scope = true;
+                  rstack[0].is_fn_scope = true;
+
+                  uint8_t r_orig_bind[256];
+                  bool r_orig_is_scope[256];
+                  size_t r_orig_rsp = 0;
+                  size_t r_live_orig = 0;
+                  uint8_t r_orig_pending_bind = rbind_none;
+                  uint8_t rphase = 0;
+
+                  bool r_overflow = false;
+                  uint8_t rprev = rtok_none;
+                  bool rsaw_nl = false;
+                  bool rin_tpl = false;
+                  uint8_t rpending_bind = rbind_none;
+                  bool rpending_fn = false;
+                  bool rpending_catch = false;
+                  bool rexpect_fn_paren = false;
+                  bool rexpect_catch_paren = false;
+                  bool rexpect_for_paren = false;
+                  bool rexpect_ctrl_paren = false;
+                  bool rprev_is_ident = false;
+#ifndef TMT_DIRECT
+                  struct {
+                    uint32_t expr_last;
+                    uint32_t jsx_last;
+                    size_t base_rsp;
+                  } rjsx_env[256];
+                  size_t rjsx_env_sp = 0;
+                  size_t rjsx_idx = 0;
+#endif
+                  uint32_t rpos = 0;
+
+                  while (!r_overflow) {
+#ifndef TMT_DIRECT
+                    if (rphase == 1) {
+                      bool exited_jsx = false;
+                      while (rjsx_env_sp > 0 && rpos >= rjsx_env[rjsx_env_sp - 1].expr_last) {
+                        const size_t base = rjsx_env[rjsx_env_sp - 1].base_rsp;
+                        while (rsp > base && rstack[rsp - 1].kind == rframe_arrow) rsp--;
+                        if (rsp < r_live_orig) r_live_orig = rsp;
+                        rpos = rjsx_env[rjsx_env_sp - 1].jsx_last;
+                        rjsx_env_sp--;
+                        rprev = rtok_expr;
+                        rprev_is_ident = false;
+                        rsaw_nl = false;
+                        exited_jsx = true;
+                      }
+                      if (exited_jsx) continue;
+                    }
+#endif
+                    if (rpos >= rlimit) {
+                      if (rphase == 0) {
+                        r_orig_rsp = rsp;
+                        r_live_orig = rsp;
+                        r_orig_pending_bind = rpending_bind;
+                        for (size_t i = 0; i < r_orig_rsp; i++) {
+                          r_orig_bind[i] = rstack[i].binding;
+                          r_orig_is_scope[i] = rstack[i].is_scope;
+                        }
+                      }
+                      break;
+                    }
+
+                    if (rin_tpl) {
+                      rin_tpl = false;
+                      rsaw_nl = false;
+                      while (rpos < rlimit) {
+                        const uint8_t tc = rsrc[rpos];
+                        if (tc == '\\') {
+                          rpos += (rpos + 1 < rlimit) ? 2u : 1u;
+                        } else if (tc == '`') {
+                          rpos++;
+                          rprev = rtok_expr;
+                          rprev_is_ident = false;
+                          break;
+                        } else if (tc == '$' && rpos + 1 < rlimit && rsrc[rpos + 1] == '{') {
+                          rpos += 2;
+                          if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                          memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                          rstack[rsp].kind = rframe_template;
+                          rsp++;
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          break;
+                        } else {
+                          rpos++;
+                        }
+                      }
+                      continue;
+                    }
+
+#ifndef TMT_DIRECT
+                    while (rjsx_idx < lower->jsx_count && lower->jsx_spans[rjsx_idx].first < rpos) rjsx_idx++;
+                    if (rjsx_idx < lower->jsx_count &&
+                        lower->jsx_spans[rjsx_idx].first == rpos &&
+                        lower->jsx_spans[rjsx_idx].last > rpos) {
+                      const TmtGrammar_span jspan = lower->jsx_spans[rjsx_idx];
+                      if (jspan.last <= rlimit) {
+                        rpos = jspan.last;
+                        rjsx_idx++;
+                        rprev = rtok_expr;
+                        rprev_is_ident = false;
+                        rsaw_nl = false;
+                        continue;
+                      }
+                      if (rphase == 0) {
+                        /* Enclosing JSX element: skip directly to the enclosing { ... } JS
+                           expression container if one contains `first`; otherwise this is the
+                           JSX element directly owning `ref={ident}`, so snapshot Phase 1 and
+                           continue Phase 2 after this element. */
+                        size_t m = span_at_or_after(lower->expressions, lower->expression_count, jspan.first);
+                        bool found_expr = false;
+                        while (m < lower->expression_count && lower->expressions[m].first <= first) {
+                          if (lower->expressions[m].first > jspan.first &&
+                              lower->expressions[m].last > first &&
+                              lower->expressions[m].last <= jspan.last) {
+                            found_expr = true;
+                            break;
+                          }
+                          m++;
+                        }
+                        if (found_expr) {
+                          if (rjsx_env_sp >= sizeof(rjsx_env) / sizeof(rjsx_env[0])) { r_overflow = true; break; }
+                          rjsx_env[rjsx_env_sp].expr_last = lower->expressions[m].last;
+                          rjsx_env[rjsx_env_sp].jsx_last = jspan.last;
+                          rjsx_env[rjsx_env_sp].base_rsp = rsp;
+                          rjsx_env_sp++;
+                          rpos = lower->expressions[m].first;
+                          rjsx_idx++;
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          rsaw_nl = false;
+                          continue;
+                        }
+                        r_orig_rsp = rsp;
+                        r_live_orig = rsp;
+                        r_orig_pending_bind = rpending_bind;
+                        for (size_t i = 0; i < r_orig_rsp; i++) {
+                          r_orig_bind[i] = rstack[i].binding;
+                          r_orig_is_scope[i] = rstack[i].is_scope;
+                        }
+                        rphase = 1;
+                        rlimit = lower->input.size;
+                        rpos = jspan.last;
+                        rjsx_idx++;
+                        rprev = rtok_expr;
+                        rprev_is_ident = false;
+                        rsaw_nl = false;
+                        continue;
+                      }
+                    }
+#endif
+
+                    const uint8_t rch = rsrc[rpos];
+                    if (rch == ' ' || rch == '\t' || rch == '\r' || rch == '\n' || rch == '\v' || rch == '\f') {
+                      if (rch == '\r' || rch == '\n') rsaw_nl = true;
+                      rpos++;
+                      continue;
+                    }
+                    if (rch == 0xE2 && rpos + 2 < rlimit && rsrc[rpos + 1] == 0x80 &&
+                        (rsrc[rpos + 2] == 0xA8 || rsrc[rpos + 2] == 0xA9)) {
+                      rsaw_nl = true;
+                      rpos += 3;
+                      continue;
+                    }
+                    if (rch == '/') {
+                      if (rpos + 1 < rlimit && rsrc[rpos + 1] == '/') {
+                        rpos += 2;
+                        while (rpos < rlimit && rsrc[rpos] != '\n' && rsrc[rpos] != '\r' &&
+                               !(rsrc[rpos] == 0xE2 && rpos + 2 < rlimit && rsrc[rpos + 1] == 0x80 &&
+                                 (rsrc[rpos + 2] == 0xA8 || rsrc[rpos + 2] == 0xA9))) rpos++;
+                        continue;
+                      }
+                      if (rpos + 1 < rlimit && rsrc[rpos + 1] == '*') {
+                        rpos += 2;
+                        while (rpos + 1 < rlimit && !(rsrc[rpos] == '*' && rsrc[rpos + 1] == '/')) {
+                          if (rsrc[rpos] == '\n' || rsrc[rpos] == '\r') rsaw_nl = true;
+                          rpos++;
+                        }
+                        rpos = (rpos + 1 < rlimit) ? (rpos + 2) : rlimit;
+                        continue;
+                      }
+                      rsaw_nl = false;
+                      if (rprev == rtok_none || rprev == rtok_stmt || rprev == rtok_op) {
+                        rpos++;
+                        bool in_cls = false;
+                        while (rpos < rlimit) {
+                          const uint8_t rc = rsrc[rpos];
+                          if (rc == '\\') rpos += (rpos + 1 < rlimit) ? 2u : 1u;
+                          else if (rc == '[') { in_cls = true; rpos++; }
+                          else if (rc == ']') { in_cls = false; rpos++; }
+                          else if (rc == '/' && !in_cls) { rpos++; break; }
+                          else if (rc == '\n' || rc == '\r') break;
+                          else rpos++;
+                        }
+                        while (rpos < rlimit && TmtGrammar_identifier_continue(rsrc[rpos])) rpos++;
+                        rprev = rtok_expr;
+                        rprev_is_ident = false;
+                        continue;
+                      }
+                      rpos++;
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    const bool rhad_nl = rsaw_nl;
+                    rsaw_nl = false;
+
+                    if (rch == '\'' || rch == '"') {
+                      rpos++;
+                      while (rpos < rlimit) {
+                        const uint8_t sc = rsrc[rpos];
+                        if (sc == '\\') rpos += (rpos + 1 < rlimit) ? 2u : 1u;
+                        else if (sc == rch) { rpos++; break; }
+                        else rpos++;
+                      }
+                      rprev = rtok_expr;
+                      rprev_is_ident = true;
+                      continue;
+                    }
+                    if (rch == '`') {
+                      rpos++;
+                      rin_tpl = true;
+                      continue;
+                    }
+
+                    if (rch == '=' && rpos + 1 < rlimit && rsrc[rpos + 1] == '>') {
+                      rpos += 2;
+                      const TmtPulseParser_cursor tr = TmtPulseParser_trivia(lower->input, rpos);
+                      const uint32_t look = (tr.ok && tr.at <= rlimit) ? tr.at : rlimit;
+                      if (!(look < rlimit && rsrc[look] == '{')) {
+                        if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                        memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                        rstack[rsp].kind = rframe_arrow;
+                        rstack[rsp].is_scope = true;
+                        rstack[rsp].is_fn_scope = true;
+                        rstack[rsp].binding = rpending_bind;
+                        rsp++;
+                        rpending_bind = rbind_none;
+                        rpending_fn = false;
+                        rpending_catch = false;
+                      } else {
+                        rpending_fn = true;
+                        rpending_catch = false;
+                      }
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '{') {
+                      rpos++;
+                      const size_t cur = rsp - 1;
+                      const bool pat_ctx =
+                          !rpending_fn && !rpending_catch &&
+                          ((rstack[cur].kind == rframe_obj_pat && rstack[cur].obj_after_colon && rstack[cur].in_pat) ||
+                           (rstack[cur].kind == rframe_arr_pat && rstack[cur].in_pat) ||
+                           (rstack[cur].kind == rframe_paren && rstack[cur].in_pat) ||
+                           (rstack[cur].is_scope && rstack[cur].decl_kind != 0 && rstack[cur].in_pat));
+                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                      if (pat_ctx) {
+                        uint8_t dk = rstack[cur].decl_kind;
+                        size_t tf = cur;
+                        if (rstack[cur].kind == rframe_obj_pat || rstack[cur].kind == rframe_arr_pat) {
+                          tf = rstack[cur].target_frame;
+                        } else if (rstack[cur].kind == rframe_paren) {
+                          if (!rstack[cur].is_for_paren) dk = 2;
+                          else if (dk == 3) {
+                            tf = 0;
+                            for (size_t fi = rsp; fi-- > 0;) {
+                              if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                            }
+                          }
+                        } else if (dk == 3) {
+                          tf = 0;
+                          for (size_t fi = rsp; fi-- > 0;) {
+                            if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                          }
+                        }
+                        rstack[cur].in_pat = false;
+                        rstack[rsp].kind = rframe_obj_pat;
+                        rstack[rsp].decl_kind = dk;
+                        rstack[rsp].target_frame = tf;
+                        rstack[rsp].in_pat = true;
+                        rstack[rsp].obj_after_colon = false;
+                      } else {
+                        const bool is_member_container =
+                            !rpending_fn && !rpending_catch &&
+                            (rstack[cur].expect_class_body || rprev == rtok_op);
+                        rstack[cur].expect_class_body = false;
+                        rstack[cur].can_method = false;
+                        rstack[rsp].kind = rframe_block;
+                        rstack[rsp].is_scope = true;
+                        rstack[rsp].is_fn_scope = rpending_fn;
+                        rstack[rsp].is_member_container = is_member_container;
+                        rstack[rsp].can_method = is_member_container;
+                        rstack[rsp].binding = rpending_bind;
+                        rpending_bind = rbind_none;
+                        rpending_fn = false;
+                        rpending_catch = false;
+                        rexpect_fn_paren = false;
+                        rexpect_catch_paren = false;
+                      }
+                      rsp++;
+                      rprev = rtok_stmt;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '}') {
+                      rpos++;
+                      while (rsp > 1 && (rstack[rsp - 1].kind == rframe_arrow || rstack[rsp - 1].kind == rframe_for_stmt)) {
+                        rsp--;
+                      }
+                      if (rsp > 1) {
+                        const uint8_t popped = rstack[rsp - 1].kind;
+                        const bool popped_fn = rstack[rsp - 1].is_fn_scope;
+                        rsp--;
+                        if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                        if (popped == rframe_template) {
+                          rin_tpl = true;
+                          continue;
+                        }
+                        if (popped == rframe_block && popped_fn && rstack[rsp - 1].is_member_container) {
+                          rstack[rsp - 1].can_method = true;
+                        }
+                        if (popped == rframe_block && rsp > 1 && rstack[rsp - 1].kind == rframe_for_stmt) {
+                          const TmtPulseParser_cursor tr = TmtPulseParser_trivia(lower->input, rpos);
+                          const uint32_t look = (tr.ok && tr.at <= rlimit) ? tr.at : rlimit;
+                          uint32_t kw_end = look;
+                          while (kw_end < rlimit && (TmtGrammar_identifier_continue(rsrc[kw_end]) || rsrc[kw_end] >= 128)) kw_end++;
+                          const uint32_t kw_len = kw_end - look;
+                          const bool continues_stmt =
+                              (kw_len == 4 && !memcmp(rsrc + look, "else", 4)) ||
+                              (kw_len == 5 && !memcmp(rsrc + look, "catch", 5)) ||
+                              (kw_len == 7 && !memcmp(rsrc + look, "finally", 7));
+                          if (!continues_stmt) {
+                            while (rsp > 1 && rstack[rsp - 1].kind == rframe_for_stmt) rsp--;
+                            if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                          }
+                        }
+                        rprev = (popped == rframe_block) ? rtok_stmt : rtok_expr;
+                      } else {
+                        if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                        rprev = rtok_stmt;
+                      }
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '[') {
+                      rpos++;
+                      const size_t cur = rsp - 1;
+                      const bool pat_ctx =
+                          (rstack[cur].kind == rframe_obj_pat && rstack[cur].obj_after_colon && rstack[cur].in_pat) ||
+                          (rstack[cur].kind == rframe_arr_pat && rstack[cur].in_pat) ||
+                          (rstack[cur].kind == rframe_paren && rstack[cur].in_pat) ||
+                          (rstack[cur].is_scope && rstack[cur].decl_kind != 0 && rstack[cur].in_pat);
+                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                      if (pat_ctx) {
+                        uint8_t dk = rstack[cur].decl_kind;
+                        size_t tf = cur;
+                        if (rstack[cur].kind == rframe_obj_pat || rstack[cur].kind == rframe_arr_pat) {
+                          tf = rstack[cur].target_frame;
+                        } else if (rstack[cur].kind == rframe_paren) {
+                          if (!rstack[cur].is_for_paren) dk = 2;
+                          else if (dk == 3) {
+                            tf = 0;
+                            for (size_t fi = rsp; fi-- > 0;) {
+                              if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                            }
+                          }
+                        } else if (dk == 3) {
+                          tf = 0;
+                          for (size_t fi = rsp; fi-- > 0;) {
+                            if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                          }
+                        }
+                        rstack[cur].in_pat = false;
+                        rstack[rsp].kind = rframe_arr_pat;
+                        rstack[rsp].decl_kind = dk;
+                        rstack[rsp].target_frame = tf;
+                        rstack[rsp].in_pat = true;
+                      } else {
+                        rstack[rsp].kind = rframe_bracket;
+                      }
+                      rsp++;
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == ']') {
+                      rpos++;
+                      while (rsp > 1 && rstack[rsp - 1].kind == rframe_arrow) rsp--;
+                      if (rsp > 1 && (rstack[rsp - 1].kind == rframe_bracket || rstack[rsp - 1].kind == rframe_arr_pat)) {
+                        rsp--;
+                      }
+                      if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                      rprev = rtok_expr;
+                      rprev_is_ident = true;
+                      continue;
+                    }
+
+                    if (rch == '(') {
+                      rpos++;
+                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      const size_t cur = rsp - 1;
+                      const bool is_method_paren =
+                          rstack[cur].is_member_container && rstack[cur].can_method && rprev_is_ident;
+                      rstack[cur].can_method = false;
+                      rstack[cur].in_pat = false;
+                      memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                      rstack[rsp].kind = rframe_paren;
+                      rstack[rsp].is_fn_paren = rexpect_fn_paren;
+                      rstack[rsp].is_catch_paren = rexpect_catch_paren;
+                      rstack[rsp].is_for_paren = rexpect_for_paren;
+                      rstack[rsp].is_control_paren = rexpect_ctrl_paren;
+                      rstack[rsp].is_method_paren = is_method_paren;
+                      rstack[rsp].in_pat = !rexpect_for_paren && !rexpect_ctrl_paren;
+                      rexpect_fn_paren = false;
+                      rexpect_catch_paren = false;
+                      rexpect_for_paren = false;
+                      rexpect_ctrl_paren = false;
+                      rsp++;
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == ')') {
+                      rpos++;
+                      while (rsp > 1 && rstack[rsp - 1].kind == rframe_arrow) rsp--;
+                      if (rsp > 1 && rstack[rsp - 1].kind == rframe_paren) {
+                        const bool p_fn = rstack[rsp - 1].is_fn_paren;
+                        const bool p_catch = rstack[rsp - 1].is_catch_paren;
+                        const bool p_for = rstack[rsp - 1].is_for_paren;
+                        const bool p_ctrl = rstack[rsp - 1].is_control_paren;
+                        const bool p_method = rstack[rsp - 1].is_method_paren;
+                        const uint8_t p_bind = rstack[rsp - 1].paren_binding;
+                        rsp--;
+                        if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                        const TmtPulseParser_cursor tr = TmtPulseParser_trivia(lower->input, rpos);
+                        const uint32_t look = (tr.ok && tr.at <= rlimit) ? tr.at : rlimit;
+                        const bool next_arrow = (look + 1 < rlimit && rsrc[look] == '=' && rsrc[look + 1] == '>');
+                        const bool next_brace = (look < rlimit && rsrc[look] == '{');
+                        if (p_for) {
+                          rpending_fn = false;
+                          rpending_catch = false;
+                          if (next_brace) {
+                            rpending_bind = p_bind;
+                          } else {
+                            rpending_bind = rbind_none;
+                            if (p_bind != rbind_none) {
+                              if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                              memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
+                              rstack[rsp].kind = rframe_for_stmt;
+                              rstack[rsp].is_scope = true;
+                              rstack[rsp].is_fn_scope = false;
+                              rstack[rsp].binding = p_bind;
+                              rsp++;
+                            }
+                          }
+                        } else if (p_fn) {
+                          if (p_bind != rbind_none) rpending_bind = p_bind;
+                          rpending_fn = true;
+                          rpending_catch = false;
+                        } else if (p_catch || next_arrow || (next_brace && p_method && !p_ctrl)) {
+                          rpending_bind = p_bind;
+                          rpending_fn = !p_catch;
+                          rpending_catch = p_catch;
+                        } else {
+                          rpending_bind = rbind_none;
+                          rpending_fn = false;
+                          rpending_catch = false;
+                        }
+                      } else if (rphase == 1 && rsp < r_live_orig) {
+                        r_live_orig = rsp;
+                      }
+                      rprev = rtok_expr;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == ',') {
+                      rpos++;
+                      while (rsp > 1 && rstack[rsp - 1].kind == rframe_arrow) rsp--;
+                      if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                      const size_t cur = rsp - 1;
+                      if (rstack[cur].kind == rframe_obj_pat) {
+                        rstack[cur].in_pat = true;
+                        rstack[cur].obj_after_colon = false;
+                      } else if (rstack[cur].kind == rframe_arr_pat) {
+                        rstack[cur].in_pat = true;
+                      } else if (rstack[cur].kind == rframe_paren) {
+                        if (rstack[cur].is_for_paren) {
+                          if (rstack[cur].decl_kind != 0) rstack[cur].in_pat = true;
+                        } else if (!rstack[cur].is_control_paren) {
+                          rstack[cur].in_pat = true;
+                        }
+                      } else if (rstack[cur].is_scope && rstack[cur].decl_kind != 0) {
+                        rstack[cur].in_pat = true;
+                      }
+                      if (rstack[cur].is_member_container) rstack[cur].can_method = true;
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == ';') {
+                      rpos++;
+                      while (rsp > 1 && (rstack[rsp - 1].kind == rframe_arrow || rstack[rsp - 1].kind == rframe_for_stmt)) {
+                        rsp--;
+                      }
+                      if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                      rstack[rsp - 1].decl_kind = 0;
+                      rstack[rsp - 1].in_pat = false;
+                      rstack[rsp - 1].expect_class_body = false;
+                      if (rstack[rsp - 1].is_member_container) rstack[rsp - 1].can_method = true;
+                      rpending_bind = rbind_none;
+                      rpending_fn = false;
+                      rpending_catch = false;
+                      rexpect_fn_paren = false;
+                      rexpect_catch_paren = false;
+                      rexpect_for_paren = false;
+                      rexpect_ctrl_paren = false;
+                      rprev = rtok_stmt;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '?') {
+                      if (rpos + 1 < rlimit && rsrc[rpos + 1] == '.' &&
+                          !(rpos + 2 < rlimit && rsrc[rpos + 2] >= '0' && rsrc[rpos + 2] <= '9')) {
+                        rpos += 2;
+                        rprev = rtok_dot;
+                      } else if (rpos + 1 < rlimit && rsrc[rpos + 1] == '?') {
+                        rpos += 2;
+                        rprev = rtok_op;
+                      } else {
+                        if (rstack[rsp - 1].kind == rframe_arrow) rstack[rsp - 1].ternary_depth++;
+                        rpos++;
+                        rprev = rtok_op;
+                      }
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == ':') {
+                      rpos++;
+                      while (rsp > 1 && rstack[rsp - 1].kind == rframe_arrow && rstack[rsp - 1].ternary_depth == 0) {
+                        rsp--;
+                      }
+                      if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                      if (rstack[rsp - 1].kind == rframe_arrow && rstack[rsp - 1].ternary_depth > 0) {
+                        rstack[rsp - 1].ternary_depth--;
+                      } else if (rstack[rsp - 1].kind == rframe_obj_pat && !rstack[rsp - 1].obj_after_colon) {
+                        rstack[rsp - 1].obj_after_colon = true;
+                        rstack[rsp - 1].in_pat = true;
+                      }
+                      rstack[rsp - 1].can_method = false;
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '=') {
+                      if (rpos + 1 < rlimit && rsrc[rpos + 1] == '=') {
+                        rpos += (rpos + 2 < rlimit && rsrc[rpos + 2] == '=') ? 3u : 2u;
+                      } else {
+                        rpos++;
+                        rstack[rsp - 1].in_pat = false;
+                        rstack[rsp - 1].can_method = false;
+                      }
+                      rprev = rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (rch == '.') {
+                      if (rpos + 2 < rlimit && rsrc[rpos + 1] == '.' && rsrc[rpos + 2] == '.') {
+                        rpos += 3;
+                        if (rstack[rsp - 1].kind == rframe_obj_pat) {
+                          rstack[rsp - 1].obj_after_colon = true;
+                        }
+                        rprev = rtok_op;
+                      } else {
+                        rpos++;
+                        rprev = rtok_dot;
+                      }
+                      rprev_is_ident = false;
+                      continue;
+                    }
+
+                    if (TmtGrammar_identifier_start(rch) || rch >= 128) {
+                      const uint32_t tok_start = rpos;
+                      rpos++;
+                      while (rpos < rlimit && (TmtGrammar_identifier_continue(rsrc[rpos]) || rsrc[rpos] >= 128)) rpos++;
+                      const uint32_t tok_len = rpos - tok_start;
+                      const bool was_dot = (rprev == rtok_dot);
+                      const TmtPulseParser_cursor tr = TmtPulseParser_trivia(lower->input, rpos);
+                      const uint32_t look = (tr.ok && tr.at <= rlimit) ? tr.at : rlimit;
+                      const uint8_t next_ch = (look < rlimit) ? rsrc[look] : 0;
+
+                      if (!was_dot && rhad_nl) {
+                        const bool is_stmt_kw =
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "const", 5)) ||
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "let", 3)) ||
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "var", 3)) ||
+                            (tok_len == 8 && !memcmp(rsrc + tok_start, "function", 8)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "class", 5)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "import", 6)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "export", 6)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "return", 6)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "throw", 5)) ||
+                            (tok_len == 2 && !memcmp(rsrc + tok_start, "if", 2)) ||
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "for", 3)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "while", 5)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "switch", 6)) ||
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "try", 3));
+                        if (is_stmt_kw && next_ch != ':') {
+                          while (rsp > 1 && (rstack[rsp - 1].kind == rframe_arrow || rstack[rsp - 1].kind == rframe_for_stmt)) {
+                            rsp--;
+                          }
+                          if (rphase == 1 && rsp < r_live_orig) r_live_orig = rsp;
+                          if (rstack[rsp - 1].is_scope && !rstack[rsp - 1].in_pat) {
+                            rstack[rsp - 1].decl_kind = 0;
+                          }
+                          rpending_bind = rbind_none;
+                          rpending_fn = false;
+                          rpending_catch = false;
+                        }
+                      }
+
+                      const size_t cur = rsp - 1;
+                      if (!was_dot && rstack[cur].in_pat) {
+                        const bool is_obj_key = (rstack[cur].kind == rframe_obj_pat &&
+                            !rstack[cur].obj_after_colon && next_ch == ':');
+                        if (!is_obj_key) {
+                          if (tok_len == rident_len && !memcmp(rsrc + tok_start, rident, rident_len)) {
+                            uint8_t dk = rstack[cur].decl_kind;
+                            size_t tf = cur;
+                            if (rstack[cur].kind == rframe_obj_pat || rstack[cur].kind == rframe_arr_pat) {
+                              tf = rstack[cur].target_frame;
+                            } else if (rstack[cur].kind == rframe_paren) {
+                              if (!rstack[cur].is_for_paren) dk = 2;
+                              else if (dk == 3) {
+                                tf = 0;
+                                for (size_t fi = rsp; fi-- > 0;) {
+                                  if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                                }
+                              }
+                            } else if (dk == 3) {
+                              tf = 0;
+                              for (size_t fi = rsp; fi-- > 0;) {
+                                if (rstack[fi].is_fn_scope) { tf = fi; break; }
+                              }
+                            }
+                            const uint8_t bk = (dk == 1) ? rbind_const : rbind_mutable;
+                            if (rstack[tf].kind == rframe_paren) {
+                              rstack[tf].paren_binding = bk;
+                            } else if (rstack[tf].is_scope) {
+                              rstack[tf].binding = bk;
+                              if (rphase == 1 && tf < r_live_orig &&
+                                  (r_orig_bind[tf] == rbind_none || bk == rbind_mutable)) {
+                                r_orig_bind[tf] = bk;
+                              }
+                            }
+                          }
+                          rstack[cur].in_pat = false;
+                        }
+                        rprev = rtok_expr;
+                        rprev_is_ident = true;
+                        continue;
+                      }
+
+                      if (!was_dot && look + 1 < rlimit && rsrc[look] == '=' && rsrc[look + 1] == '>') {
+                        rpending_bind = (tok_len == rident_len && !memcmp(rsrc + tok_start, rident, rident_len))
+                            ? rbind_mutable : rbind_none;
+                        rpending_fn = true;
+                        rpending_catch = false;
+                        rprev = rtok_expr;
+                        rprev_is_ident = true;
+                        continue;
+                      }
+
+                      if (!was_dot && next_ch != ':') {
+                        const uint8_t vdk =
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "const", 5)) ? 1 :
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "let", 3)) ? 2 :
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "var", 3)) ? 3 : 0;
+                        if (vdk != 0 && look < rlimit &&
+                            (TmtGrammar_identifier_start(next_ch) || next_ch >= 128 || next_ch == '[' || next_ch == '{')) {
+                          rstack[cur].decl_kind = vdk;
+                          rstack[cur].in_pat = true;
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+
+                        if (tok_len == 6 && !memcmp(rsrc + tok_start, "import", 6)) {
+                          if (next_ch != '(' && next_ch != '.' && next_ch != '\'' && next_ch != '"') {
+                            uint32_t ip = look;
+                            bool skip_type_import = false;
+                            if (ip + 4 <= rlimit && !memcmp(rsrc + ip, "type", 4) &&
+                                (ip + 4 == rlimit || (!TmtGrammar_identifier_continue(rsrc[ip + 4]) && rsrc[ip + 4] < 128))) {
+                              const TmtPulseParser_cursor itr = TmtPulseParser_trivia(lower->input, ip + 4);
+                              const uint32_t il = (itr.ok && itr.at <= rlimit) ? itr.at : rlimit;
+                              if (il < rlimit && (rsrc[il] == '{' || rsrc[il] == '*' ||
+                                  ((TmtGrammar_identifier_start(rsrc[il]) || rsrc[il] >= 128) &&
+                                   !(il + 4 <= rlimit && !memcmp(rsrc + il, "from", 4) &&
+                                     (il + 4 == rlimit || (!TmtGrammar_identifier_continue(rsrc[il + 4]) && rsrc[il + 4] < 128))) &&
+                                   !(il + 2 <= rlimit && !memcmp(rsrc + il, "as", 2) &&
+                                     (il + 2 == rlimit || (!TmtGrammar_identifier_continue(rsrc[il + 2]) && rsrc[il + 2] < 128)))))) {
+                                skip_type_import = true;
+                              }
+                            }
+                            if (!skip_type_import) {
+                              size_t sc_idx = 0;
+                              for (size_t fi = rsp; fi-- > 0;) {
+                                if (rstack[fi].is_scope) { sc_idx = fi; break; }
+                              }
+                              while (ip < rlimit) {
+                                const TmtPulseParser_cursor itr = TmtPulseParser_trivia(lower->input, ip);
+                                ip = (itr.ok && itr.at <= rlimit) ? itr.at : rlimit;
+                                if (ip >= rlimit) break;
+                                const uint8_t ic = rsrc[ip];
+                                if (ic == ';' || ic == '\'' || ic == '"') break;
+                                if (ic == ',') { ip++; continue; }
+                                if (ic == '*') {
+                                  ip++;
+                                  const TmtPulseParser_cursor itr2 = TmtPulseParser_trivia(lower->input, ip);
+                                  ip = (itr2.ok && itr2.at <= rlimit) ? itr2.at : rlimit;
+                                  if (ip + 2 <= rlimit && !memcmp(rsrc + ip, "as", 2) &&
+                                      (ip + 2 == rlimit || (!TmtGrammar_identifier_continue(rsrc[ip + 2]) && rsrc[ip + 2] < 128))) {
+                                    const TmtPulseParser_cursor itr3 = TmtPulseParser_trivia(lower->input, ip + 2);
+                                    ip = (itr3.ok && itr3.at <= rlimit) ? itr3.at : rlimit;
+                                    const uint32_t ns = ip;
+                                    while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                    if (ip - ns == rident_len && !memcmp(rsrc + ns, rident, rident_len)) {
+                                      rstack[sc_idx].binding = rbind_const;
+                                      if (rphase == 1 && sc_idx < r_live_orig && r_orig_bind[sc_idx] == rbind_none) {
+                                        r_orig_bind[sc_idx] = rbind_const;
+                                      }
+                                    }
+                                  }
+                                  continue;
+                                }
+                                if (ic == '{') {
+                                  ip++;
+                                  while (ip < rlimit) {
+                                    const TmtPulseParser_cursor itr2 = TmtPulseParser_trivia(lower->input, ip);
+                                    ip = (itr2.ok && itr2.at <= rlimit) ? itr2.at : rlimit;
+                                    if (ip >= rlimit || rsrc[ip] == '}') { if (ip < rlimit) ip++; break; }
+                                    if (rsrc[ip] == ',') { ip++; continue; }
+                                    uint32_t id1_s = ip, id1_e = ip;
+                                    bool id1_is_str = false;
+                                    if (rsrc[ip] == '\'' || rsrc[ip] == '"') {
+                                      const uint8_t q = rsrc[ip++];
+                                      id1_is_str = true;
+                                      while (ip < rlimit) {
+                                        if (rsrc[ip] == '\\') ip += (ip + 1 < rlimit) ? 2u : 1u;
+                                        else if (rsrc[ip] == q) { ip++; break; }
+                                        else ip++;
+                                      }
+                                    } else if (TmtGrammar_identifier_start(rsrc[ip]) || rsrc[ip] >= 128) {
+                                      while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                      id1_e = ip;
+                                    } else {
+                                      ip++;
+                                      continue;
+                                    }
+                                    const TmtPulseParser_cursor itr3 = TmtPulseParser_trivia(lower->input, ip);
+                                    ip = (itr3.ok && itr3.at <= rlimit) ? itr3.at : rlimit;
+                                    /* Skip inline `type` modifier in `import { type Foo }` */
+                                    if (!id1_is_str && id1_e - id1_s == 4 && !memcmp(rsrc + id1_s, "type", 4) &&
+                                        ip < rlimit && (TmtGrammar_identifier_start(rsrc[ip]) || rsrc[ip] >= 128) &&
+                                        !(ip + 2 <= rlimit && !memcmp(rsrc + ip, "as", 2) &&
+                                          (ip + 2 == rlimit || (!TmtGrammar_identifier_continue(rsrc[ip + 2]) && rsrc[ip + 2] < 128)))) {
+                                      while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                      const TmtPulseParser_cursor itr4 = TmtPulseParser_trivia(lower->input, ip);
+                                      ip = (itr4.ok && itr4.at <= rlimit) ? itr4.at : rlimit;
+                                      if (ip + 2 <= rlimit && !memcmp(rsrc + ip, "as", 2) &&
+                                          (ip + 2 == rlimit || (!TmtGrammar_identifier_continue(rsrc[ip + 2]) && rsrc[ip + 2] < 128))) {
+                                        const TmtPulseParser_cursor itr5 = TmtPulseParser_trivia(lower->input, ip + 2);
+                                        ip = (itr5.ok && itr5.at <= rlimit) ? itr5.at : rlimit;
+                                        while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                      }
+                                      continue;
+                                    }
+                                    if (ip + 2 <= rlimit && !memcmp(rsrc + ip, "as", 2) &&
+                                        (ip + 2 == rlimit || (!TmtGrammar_identifier_continue(rsrc[ip + 2]) && rsrc[ip + 2] < 128))) {
+                                      const TmtPulseParser_cursor itr4 = TmtPulseParser_trivia(lower->input, ip + 2);
+                                      ip = (itr4.ok && itr4.at <= rlimit) ? itr4.at : rlimit;
+                                      const uint32_t id2_s = ip;
+                                      while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                      if (ip - id2_s == rident_len && !memcmp(rsrc + id2_s, rident, rident_len)) {
+                                        rstack[sc_idx].binding = rbind_const;
+                                        if (rphase == 1 && sc_idx < r_live_orig && r_orig_bind[sc_idx] == rbind_none) {
+                                          r_orig_bind[sc_idx] = rbind_const;
+                                        }
+                                      }
+                                    } else if (!id1_is_str && id1_e - id1_s == rident_len &&
+                                               !memcmp(rsrc + id1_s, rident, rident_len)) {
+                                      rstack[sc_idx].binding = rbind_const;
+                                      if (rphase == 1 && sc_idx < r_live_orig && r_orig_bind[sc_idx] == rbind_none) {
+                                        r_orig_bind[sc_idx] = rbind_const;
+                                      }
+                                    }
+                                  }
+                                  continue;
+                                }
+                                if (TmtGrammar_identifier_start(ic) || ic >= 128) {
+                                  const uint32_t ds = ip;
+                                  while (ip < rlimit && (TmtGrammar_identifier_continue(rsrc[ip]) || rsrc[ip] >= 128)) ip++;
+                                  if (ip - ds == 4 && !memcmp(rsrc + ds, "from", 4)) break;
+                                  if (ip - ds == rident_len && !memcmp(rsrc + ds, rident, rident_len)) {
+                                    rstack[sc_idx].binding = rbind_const;
+                                    if (rphase == 1 && sc_idx < r_live_orig && r_orig_bind[sc_idx] == rbind_none) {
+                                      r_orig_bind[sc_idx] = rbind_const;
+                                    }
+                                  }
+                                  continue;
+                                }
+                                break;
+                              }
+                              rpos = ip;
+                            }
+                          }
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+
+                        if (tok_len == 8 && !memcmp(rsrc + tok_start, "function", 8)) {
+                          const bool is_decl = (rprev == rtok_none || rprev == rtok_stmt || (rprev == rtok_expr && rhad_nl));
+                          rexpect_fn_paren = true;
+                          uint32_t fp = look;
+                          if (fp < rlimit && rsrc[fp] == '*') {
+                            const TmtPulseParser_cursor ftr = TmtPulseParser_trivia(lower->input, fp + 1);
+                            fp = (ftr.ok && ftr.at <= rlimit) ? ftr.at : rlimit;
+                          }
+                          if (fp < rlimit && (TmtGrammar_identifier_start(rsrc[fp]) || rsrc[fp] >= 128)) {
+                            const uint32_t fn_s = fp;
+                            while (fp < rlimit && (TmtGrammar_identifier_continue(rsrc[fp]) || rsrc[fp] >= 128)) fp++;
+                            if (fp - fn_s == rident_len && !memcmp(rsrc + fn_s, rident, rident_len)) {
+                              if (is_decl) {
+                                for (size_t fi = rsp; fi-- > 0;) {
+                                  if (rstack[fi].is_scope) {
+                                    rstack[fi].binding = rbind_const;
+                                    if (rphase == 1 && fi < r_live_orig && r_orig_bind[fi] == rbind_none) {
+                                      r_orig_bind[fi] = rbind_const;
+                                    }
+                                    break;
+                                  }
+                                }
+                              } else {
+                                rpending_bind = rbind_const;
+                              }
+                            }
+                            rpos = fp;
+                          }
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+
+                        if (tok_len == 5 && !memcmp(rsrc + tok_start, "class", 5)) {
+                          const bool is_decl = (rprev == rtok_none || rprev == rtok_stmt || (rprev == rtok_expr && rhad_nl));
+                          rstack[cur].expect_class_body = true;
+                          if (is_decl && look < rlimit && (TmtGrammar_identifier_start(next_ch) || next_ch >= 128)) {
+                            uint32_t cp = look;
+                            while (cp < rlimit && (TmtGrammar_identifier_continue(rsrc[cp]) || rsrc[cp] >= 128)) cp++;
+                            if (!(cp - look == 7 && !memcmp(rsrc + look, "extends", 7)) &&
+                                cp - look == rident_len && !memcmp(rsrc + look, rident, rident_len)) {
+                              for (size_t fi = rsp; fi-- > 0;) {
+                                if (rstack[fi].is_scope) {
+                                  rstack[fi].binding = rbind_const;
+                                  if (rphase == 1 && fi < r_live_orig && r_orig_bind[fi] == rbind_none) {
+                                    r_orig_bind[fi] = rbind_const;
+                                  }
+                                  break;
+                                }
+                              }
+                            }
+                            rpos = cp;
+                          }
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+
+                        if (tok_len == 5 && !memcmp(rsrc + tok_start, "catch", 5)) {
+                          rexpect_catch_paren = true;
+                          rpending_catch = true;
+                          rprev = rtok_stmt;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if (tok_len == 3 && !memcmp(rsrc + tok_start, "for", 3)) {
+                          rexpect_for_paren = true;
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if ((tok_len == 2 && !memcmp(rsrc + tok_start, "if", 2)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "while", 5)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "switch", 6)) ||
+                            (tok_len == 4 && !memcmp(rsrc + tok_start, "with", 4))) {
+                          rexpect_ctrl_paren = true;
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if ((tok_len == 6 && !memcmp(rsrc + tok_start, "export", 6)) ||
+                            (tok_len == 7 && !memcmp(rsrc + tok_start, "default", 7))) {
+                          rprev = rtok_stmt;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if (tok_len == 5 && !memcmp(rsrc + tok_start, "async", 5)) {
+                          rprev = (rprev == rtok_none || rprev == rtok_stmt || (rprev == rtok_expr && rhad_nl))
+                              ? rtok_stmt : rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if ((tok_len == 2 && !memcmp(rsrc + tok_start, "in", 2)) ||
+                            (tok_len == 2 && !memcmp(rsrc + tok_start, "of", 2))) {
+                          if (rstack[cur].is_for_paren) {
+                            rstack[cur].decl_kind = 0;
+                            rstack[cur].in_pat = false;
+                          }
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                        if ((tok_len == 6 && !memcmp(rsrc + tok_start, "return", 6)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "throw", 5)) ||
+                            (tok_len == 4 && !memcmp(rsrc + tok_start, "case", 4)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "typeof", 6)) ||
+                            (tok_len == 4 && !memcmp(rsrc + tok_start, "void", 4)) ||
+                            (tok_len == 6 && !memcmp(rsrc + tok_start, "delete", 6)) ||
+                            (tok_len == 3 && !memcmp(rsrc + tok_start, "new", 3)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "await", 5)) ||
+                            (tok_len == 5 && !memcmp(rsrc + tok_start, "yield", 5)) ||
+                            (tok_len == 10 && !memcmp(rsrc + tok_start, "instanceof", 10))) {
+                          rprev = rtok_op;
+                          rprev_is_ident = false;
+                          continue;
+                        }
+                      }
+
+                      rprev = rtok_expr;
+                      rprev_is_ident = true;
+                      continue;
+                    }
+
+                    if (rch >= '0' && rch <= '9') {
+                      rpos++;
+                      while (rpos < rlimit && (TmtGrammar_identifier_continue(rsrc[rpos]) || rsrc[rpos] == '.')) rpos++;
+                      rprev = rtok_expr;
+                      rprev_is_ident = true;
+                      continue;
+                    }
+
+                    /* Other punctuation/operators */
+                    if ((rch == '+' && rpos + 1 < rlimit && rsrc[rpos + 1] == '+') ||
+                        (rch == '-' && rpos + 1 < rlimit && rsrc[rpos + 1] == '-')) {
+                      rpos += 2;
+                      rprev = (rprev == rtok_expr) ? rtok_expr : rtok_op;
+                      rprev_is_ident = false;
+                      continue;
+                    }
+                    rpos++;
+                    rprev = rtok_op;
+                    rprev_is_ident = false;
+                  }
+
+                  if (r_overflow) return false;
+                  if (r_orig_pending_bind != rbind_none) {
+                    is_non_reassignable = (r_orig_pending_bind == rbind_const);
+                  } else {
+                    for (size_t ri = r_orig_rsp; ri-- > 0;) {
+                      if (r_orig_is_scope[ri] && r_orig_bind[ri] != rbind_none) {
+                        is_non_reassignable = (r_orig_bind[ri] == rbind_const);
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (is_non_reassignable) {
+                  put(&lower->output, "(typeof ");
+                  source_bytes(lower, start, id.at);
+                  put(&lower->output, "===\"function\"?");
+                  source_bytes(lower, start, id.at);
+                  put(&lower->output, ":void 0)");
+                } else {
+                  put(&lower->output, "(typeof ");
+                  source_bytes(lower, start, id.at);
+                  put(&lower->output, "===\"function\"?");
+                  source_bytes(lower, start, id.at);
+                  put(&lower->output, ":_pSolidRef=>");
+                  source_bytes(lower, start, id.at);
+                  put(&lower->output, "=_pSolidRef)");
+                }
+              }
               continue;
             }
           }
@@ -1470,7 +3065,11 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
     put(out, ",");
     const size_t start = out->length;
     put(out, "_pSolidProps({__proto__:null");
-    if (!jsx_attributes(lower, depth - 1, &props)) return false;
+    const bool parent_svg = lower->svg;
+    lower->svg = false;
+    const bool attrs_ok = jsx_attributes(lower, depth - 1, &props);
+    lower->svg = parent_svg;
+    if (!attrs_ok) return false;
     if (props.spread) {
       const char prefix[] = "_pSolid.mergeProps(";
       const size_t end = out->length;
@@ -1481,10 +3080,10 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
       if (out->runs) shift_runs(out->runs, start, sizeof(prefix) - 1);
     }
     const bool empty = consume(lower, '/');
+    if (empty) tag_space(lower);
     if (!consume(lower, '>')) return false;
     if (props.dom || empty) put(out, props.spread ? "}))" : "})");
     if (!empty) {
-      const bool parent_svg = lower->svg;
       lower->svg = svg && !same_bytes(lower, tag, "foreignObject");
       const bool ok = jsx_children(lower, tag, depth - 1, &props, 0, false);
       lower->svg = parent_svg;
@@ -1782,7 +3381,7 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
       "const _pSolidTemplates={__proto__:null};\n"
       "function _pSolidDom(t,svg,p,c){const s=svg&&t!==\"svg\",k=s?\":\"+t:t,"
       "f=_pSolidTemplates[k]||(_pSolidTemplates[k]=_pSolid.template(s?\"<svg><\"+t+\"></\"+t+\"></svg>\":\"<\"+t+\"></\"+t+\">\",false,s)),"
-      "e=f();_pSolid.spread(e,p,svg,c!==undefined);if(c)_pSolid.insert(e,c);return e}\n" : "")
+      "e=f();if(c)_pSolid.insert(e,c);_pSolid.spread(e,p,svg,c!==undefined);return e}\n" : "")
     : snprintf(import, sizeof(import), "%s%s%s%s%s%s%s%s%s", separate ? ";" : "",
     create_first ? create : "", one || many || fragment ? "import{" : "",
     one ? "jsx as _tmtJsx0" : "", one && many ? "," : "", many ? "jsxs as _tmtJsxs" : "",

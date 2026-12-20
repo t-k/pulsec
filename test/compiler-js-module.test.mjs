@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const cases = {
   StaticImport: '#!/usr/bin/env node\n/** @type {string} */\nimport /* still static */ { value } from "./dependency.js";\nexport { value };',
@@ -80,7 +80,7 @@ test('static JavaScript modules use only the text validator', {
       assert.notEqual(specifier, 'typescript');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const text of ${JSON.stringify([cases.StaticImport, cases.StaticExport, ...moduleEdges])}) {
       assert.deepEqual(compile(Buffer.from(text), { file: 'entry.js' }),
         { backend: 'javascript', code: text, sourceMap: null, diagnostics: [] });
@@ -108,7 +108,7 @@ test('late static exports avoid initializing the TypeScript eraser', {
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
     require('node:module').stripTypeScriptTypes = () => { throw new Error('Type erasure invoked'); };
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const text = ${JSON.stringify(cases.LateExport)};
     for (const module of ['preserve', 'esm']) {
       assert.deepEqual(compile(text, { file: 'entry.js', module }), {
@@ -197,7 +197,7 @@ test('large JavaScript module Buffers match string compilation and scale linearl
         };
       }
     };
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const makePad = len => { const h = 'export const a = 1;//'; return Buffer.from(h + 'x'.repeat(len - h.length)); };
     calls.length = 0;
     assert.equal(compile(makePad(2048), { file: 'edge.mjs' }).backend, 'javascript');

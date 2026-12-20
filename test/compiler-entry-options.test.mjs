@@ -4,8 +4,8 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 const require = createRequire(import.meta.url);
-const { compile } = require('../src/compiler.cjs');
-const router = require('../src/compiler-routes.cjs').compile;
+const { compile } = require('../dist/compiler.cjs');
+const router = require('../dist/compiler-routes.cjs').compile;
 const rows = readFileSync(new URL('../verification/pict/compiler-entry-options.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1);
 const typed = 'import { x } from "./x.js";\ntype T = number;\nexport const n: T = x;\n';
@@ -44,7 +44,7 @@ test('the command line stays on the native entry for a default compile', async (
   const probe = 'data:text/javascript,' + encodeURIComponent(
     "import{createRequire}from'node:module';const r=createRequire(process.cwd()+'/x.js');" +
     "process.on('exit',()=>{if(Object.keys(r.cache).some(k=>k.endsWith('compiler-routes.cjs')))process.exitCode=9});");
-  const run = flags => spawnSync(process.execPath, ['--import', probe, fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url)),
+  const run = flags => spawnSync(process.execPath, ['--import', probe, fileURLToPath(new URL('../dist/bin/pulsec.mjs', import.meta.url)),
     ...flags, '--file', 'a.ts', '-'], { input: typed, encoding: 'utf8' });
   const direct = run([]);
   assert.equal(direct.status, 0, direct.stderr);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createBundler, createHmrRuntime } from '../src/index.mjs';
+import { createBundler, createHmrRuntime } from '../dist/index.mjs';
 
 const cases = readFileSync(new URL('./hmr-cases/hmr.tsv', import.meta.url), 'utf8').trim().split(/\r?\n/);
 for (const row of cases.slice(1)) {

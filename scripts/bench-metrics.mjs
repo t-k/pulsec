@@ -43,7 +43,7 @@ export async function measureInterleaved(engines, rounds) {
   return { timings, profiles };
 }
 
-const cli = fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url));
+const cli = fileURLToPath(new URL('../dist/bin/pulsec.mjs', import.meta.url));
 export function coldCompile(file, input, expected, rounds) {
   const times = [];
   const env = firstProcessEnvironment(process.env);

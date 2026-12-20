@@ -1,6 +1,6 @@
 {
   "name": "pulsec",
-  "version": "0.9.1",
+  "version": "0.10.5",
   "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with a formally verified F*/Pulse core parser.",
   "keywords": [
     "typescript",
@@ -36,66 +36,65 @@
     "packages/*"
   ],
   "bin": {
-    "pulsec": "bin/pulsec.mjs"
+    "pulsec": "dist/bin/pulsec.mjs"
   },
-  "main": "./src/compiler.cjs",
-  "module": "./src/compiler.mjs",
+  "main": "./dist/compiler.cjs",
+  "module": "./dist/compiler.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/compiler.mjs"
+        "default": "./dist/compiler.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/compiler.cjs"
+        "default": "./dist/compiler.cjs"
       }
     },
     "./dts": {
       "import": {
         "types": "./dts.d.ts",
-        "default": "./src/dts.mjs"
+        "default": "./dist/dts.mjs"
       },
       "require": {
         "types": "./dts.d.cts",
-        "default": "./src/dts.cjs"
+        "default": "./dist/dts.cjs"
       }
     },
     "./analyzer": {
       "import": {
         "types": "./analyzer.d.ts",
-        "default": "./src/analyzer.mjs"
+        "default": "./dist/analyzer.mjs"
       },
       "require": {
         "types": "./analyzer.d.cts",
-        "default": "./src/analyzer.cjs"
+        "default": "./dist/analyzer.cjs"
       }
     },
     "./minifier": {
       "import": {
         "types": "./minifier.d.ts",
-        "default": "./src/minifier.mjs"
+        "default": "./dist/minifier.mjs"
       },
       "require": {
         "types": "./minifier.d.cts",
-        "default": "./src/minifier.cjs"
+        "default": "./dist/minifier.cjs"
       }
     },
     "./bundler": {
       "import": {
         "types": "./bundler.d.ts",
-        "default": "./src/bundler.mjs"
+        "default": "./dist/bundler.mjs"
       },
       "require": {
         "types": "./bundler.d.cts",
-        "default": "./src/bundler.cjs"
+        "default": "./dist/bundler.cjs"
       }
     }
   },
   "files": [
-    "bin/pulsec.mjs",
-    "bin/pulsec-dts.mjs",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "dts.d.ts",
@@ -106,19 +105,6 @@
     "minifier.d.cts",
     "bundler.d.ts",
     "bundler.d.cts",
-    "src/compiler.mjs",
-    "src/compiler*.cjs",
-    "src/dts.mjs",
-    "src/dts*.cjs",
-    "src/analyzer.mjs",
-    "src/analyzer.cjs",
-    "src/minifier.mjs",
-    "src/minifier.cjs",
-    "src/bundler.mjs",
-    "src/bundler.cjs",
-    "src/ts-loader.cjs",
-    "src/strip-ts-types.cjs",
-    "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",
     "scripts/install.mjs",
@@ -132,7 +118,8 @@
   },
   "scripts": {
     "install": "node scripts/install.mjs",
-    "build": "node scripts/build-compiler.mjs",
+    "prepack": "node scripts/build-ts.mjs --package pulsec --clean",
+    "build": "node scripts/build-compiler.mjs && node scripts/build-ts.mjs",
     "build:pgo": "node scripts/build-compiler.mjs --pgo",
     "build:audit": "node scripts/build-compiler.mjs --audit-v8",
     "build:prebuilt": "node scripts/build-prebuilt.mjs",
@@ -140,8 +127,8 @@
     "test:corpus-smoke": "node scripts/corpus-smoke.mjs",
     "check:test-companion": "node scripts/check-test-companion.mjs",
     "check:diff-coverage": "node scripts/check-diff-coverage.mjs",
-    "check": "node packages/check/bin/pulsec-check.mjs index.d.ts index.d.cts dts.d.ts dts.d.cts analyzer.d.ts analyzer.d.cts minifier.d.ts minifier.d.cts bundler.d.ts bundler.d.cts packages/node/index.d.ts packages/node/index.d.cts packages/vite/index.d.ts packages/vite/index.d.cts packages/vitest/index.d.ts packages/vitest/index.d.cts packages/dts/index.d.ts packages/dts/index.d.cts packages/dts/vite.d.ts packages/analyzer/index.d.ts packages/analyzer/index.d.cts packages/minifier/index.d.ts packages/minifier/index.d.cts packages/bundler/index.d.ts packages/bundler/index.d.cts packages/check/test/api.mts packages/lint/test/api.mts",
-    "lint": "node packages/lint/bin/pulsec-lint.mjs src packages/analyzer/src packages/bundler/src packages/check/src packages/dts/src packages/lint/src packages/minifier/src packages/node/src packages/vite/src packages/vitest/src scripts",
+    "check": "node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.json && node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.declarations.json",
+    "lint": "node packages/lint/dist/bin/pulsec-lint.mjs src packages/analyzer/src packages/bundler/src packages/check/src packages/dts/src packages/lint/src packages/minifier/src packages/node/src packages/vite/src packages/vitest/src scripts",
     "check:deps": "node scripts/check-deps.mjs",
     "verify:fstar": "sh scripts/verify-compiler.sh",
     "verify:pal": "sh scripts/verify-pal.sh",
@@ -149,7 +136,9 @@
     "verify:smt": "sh scripts/verify-smt.sh",
     "verify:tla": "sh scripts/verify-tla.sh",
     "verify:formal": "npm run verify:cbmc && npm run verify:smt",
-    "bench": "node scripts/bench-compiler.mjs"
+    "bench": "node scripts/bench-compiler.mjs",
+    "build:ts": "node scripts/build-ts.mjs",
+    "typecheck:ts7": "node_modules/typescript-7/bin/tsc --noEmit"
   },
   "peerDependencies": {
     "typescript": ">=5.9.3 <8"
@@ -160,7 +149,9 @@
     }
   },
   "devDependencies": {
+    "@types/node": "^24.19.5",
     "pulsec": "file:.",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "typescript-7": "npm:typescript@^7.1.2"
   }
 }

@@ -48,6 +48,16 @@ if (process.argv.includes('--prebuilt') || napiOnly) {
       assert.ok(path.includes(`${sep}abi${process.versions.modules}${sep}`), path);
     }
   }
+  if (process.platform !== 'win32') {
+    const compilerAddon = opened.find(path => path.endsWith(`${sep}compiler.node`));
+    assert.ok(compilerAddon, 'compiler.node was not opened');
+    const checkBin = resolve(dirname(compilerAddon), 'pulsec-check-c');
+    assert.equal(existsSync(checkBin), true, `${checkBin} is missing from the platform package`);
+    const probe = spawnSync(checkBin, [], { encoding: 'utf8' });
+    assert.equal(probe.error, undefined, probe.error?.message);
+    assert.equal(probe.status, 2, probe.stderr);
+    assert.ok(probe.stderr.includes('pulsec-check-c'), probe.stderr);
+  }
 }
 
 // The import condition of the package's exports, in a process of its own.

@@ -3,11 +3,11 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const { serializer } = require('../src/compiler-legacy-metadata.cjs');
+const { serializer } = require('../dist/compiler-legacy-metadata.cjs');
 const options = { file: 'metadata.ts', experimentalDecorators: true, emitDecoratorMetadata: true };
 
 function reference(source) {

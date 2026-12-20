@@ -9,7 +9,7 @@ import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets } from './prebuilt-targets.mjs';
+import { optionalDependencies, packageManifest, packageName, publishPlan, targetPackageFiles, targets } from './prebuilt-targets.mjs';
 
 // Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
 const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
@@ -18,7 +18,7 @@ const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:
 // taken from the build, and only the release's binaries are copied, each a non-empty regular file.
 export function stagePlatformPackage(target, root, built, staged, repository) {
   rmSync(staged, { recursive: true, force: true });
-  for (const file of packageFiles(root.version)) {
+  for (const file of targetPackageFiles(target, root.version)) {
     const source = resolve(built, file);
     const status = lstatSync(source, { throwIfNoEntry: false });
     if (status === undefined) throw new Error(`${target.name}: ${file} is missing`);
@@ -156,11 +156,23 @@ if (import.meta.main) {
     if (unpacked.status !== 0) throw new Error(`${tarball} did not unpack`);
   };
   const tarballName = name => name.replace('@', '').replace('/', '-') + '-' + root.version + '.tgz';
+  // Ensure dist/ is built from src/ and bin/ before packing or checking mainFiles().
+  // Force bootstrap mode so --pack-only and verify produce byte-identical dist/ regardless
+  // of whether native addons are present in build/.
+  const ensureDist = () => {
+    const built = spawnSync(process.execPath, [resolve(repository, 'scripts/build-ts.mjs'), '--clean'], {
+      cwd: repository,
+      env: { ...process.env, PULSEC_TS_BOOTSTRAP: '1' },
+      stdio: 'inherit',
+    });
+    if (built.status !== 0) throw new Error('scripts/build-ts.mjs failed');
+  };
   // The files of the main package as this checkout packs them. Scripts stay off throughout.
   const mainFiles = () => JSON.parse(run(['pack', '--json', '--dry-run', '--ignore-scripts'], repository))[0]
     .files.map(file => file.path).filter(path => path !== 'package.json');
 
   if (values['pack-only']) {
+    ensureDist();
     const target = targets.find(target => target.name === values.target);
     if (!target) throw new Error(`--pack-only needs --target, one of ${targets.map(target => target.name).join(', ')}`);
     const pack = directory => resolve(staging,
@@ -195,11 +207,12 @@ if (import.meta.main) {
     const unpacked = resolve(staging, 'verify', target.name);
     unpack(tarball, unpacked);
     defects.push(...unpackedDefects(target.name, unpacked, packageManifest(target, root),
-      [...packageFiles(root.version), 'README.md', 'LICENSE']));
+      [...targetPackageFiles(target, root.version), 'README.md', 'LICENSE']));
   }
   const mainTarball = tarballs.get(root.name);
   if (!lstatSync(mainTarball, { throwIfNoEntry: false })?.isFile()) defects.push(`${root.name}: ${mainTarball} is missing`);
   else {
+    ensureDist();
     const unpacked = resolve(staging, 'verify', 'main');
     unpack(mainTarball, unpacked);
     const files = mainFiles();

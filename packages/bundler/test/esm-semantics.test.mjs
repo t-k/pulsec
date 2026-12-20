@@ -6,8 +6,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { bundle } from '../src/index.mjs';
-import { minifyCode } from '../../minifier/src/index.mjs';
+import { bundle } from '../dist/index.mjs';
+import { minifyCode } from '../../minifier/dist/index.mjs';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

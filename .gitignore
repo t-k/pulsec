@@ -1,5 +1,7 @@
 node_modules/
 build/
+dist/
+packages/*/dist/
 docs.local/
 *.profraw
 *.profdata

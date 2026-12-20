@@ -17,11 +17,11 @@ export function loadEngine(root, label) {
     let mod;
     return () => (mod ??= req(path.join(abs, rel)));
   };
-  const bundler = lazy('packages/bundler/src/index.cjs');
-  const minifier = lazy('packages/minifier/src/index.cjs');
-  const analyzer = lazy('packages/analyzer/src/index.cjs');
-  const dtsRoot = lazy('src/dts.cjs');
-  const dtsPkg = lazy('packages/dts/src/index.cjs');
+  const bundler = lazy('packages/bundler/dist/index.cjs');
+  const minifier = lazy('packages/minifier/dist/index.cjs');
+  const analyzer = lazy('packages/analyzer/dist/index.cjs');
+  const dtsRoot = lazy('dist/dts.cjs');
+  const dtsPkg = lazy('packages/dts/dist/index.cjs');
   return {
     label,
     root: abs,

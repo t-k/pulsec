@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
-const { bundle } = require('../src/index.cjs');
+const { bundle } = require('../dist/index.cjs');
 
 const tsvPath = new URL('../../../verification/pict/bundler-binding-followup.tsv', import.meta.url);
 const seedPath = new URL('../../../verification/pict/bundler-binding-followup.seed.tsv', import.meta.url);

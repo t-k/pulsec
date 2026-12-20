@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { checkFiles, createProject } from '../src/index.mjs'
-import { detectTs7Native, parseTscDiagnostics } from '../src/ts7-native.mjs'
+import { checkFiles, createProject } from '../dist/index.mjs'
+import { collectTs7Probes, detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../dist/ts7-native.mjs'
+import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../dist/runtime.mjs'
 
-const checkCli = resolve(import.meta.dirname, '../bin/pulsec-check.mjs')
+const checkCli = resolve(import.meta.dirname, '../dist/bin/pulsec-check.mjs')
 const nativeCheckBin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 
 function makeFakeTs7Project(t, { version = '7.1.2', tsconfig, files = {}, tscScript } = {}) {
@@ -76,11 +77,11 @@ process.exit(0);
   writeFileSync(tscBin, tscScript ?? defaultScript)
   chmodSync(tscBin, 0o755)
 
-  // Default tsconfig uses noUncheckedIndexedAccess: true so pulsec-check-c declines with exit 2
+  // Default tsconfig uses noPropertyAccessFromIndexSignature: true so pulsec-check-c declines with exit 2
   const cfg = tsconfig ?? {
     compilerOptions: {
       strict: true,
-      noUncheckedIndexedAccess: true,
+      noPropertyAccessFromIndexSignature: true,
       target: 'ES2022',
       module: 'ESNext',
       moduleResolution: 'bundler',
@@ -457,4 +458,597 @@ test('CLI skips automatic pulsec-check-c when PULSEC_TS_PATH is explicitly set',
     encoding: 'utf8',
   })
   assert.notEqual(res.status, 0, 'explicit invalid PULSEC_TS_PATH must not be bypassed by pulsec-check-c')
+})
+
+function installFakeTsPackage(pkgDir, { name = 'typescript', version = '7.1.2', countFile, rootDir }) {
+  const binDir = join(pkgDir, 'bin')
+  mkdirSync(binDir, { recursive: true })
+  writeFileSync(
+    join(pkgDir, 'package.json'),
+    JSON.stringify({ name, version, bin: { tsc: 'bin/tsc' } }),
+  )
+  const tscBin = join(binDir, 'tsc')
+  if (countFile && rootDir) {
+    const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const countFile = ${JSON.stringify(countFile)};
+let calls = [];
+try { calls = JSON.parse(fs.readFileSync(countFile, 'utf8')); } catch {}
+calls.push(process.argv.slice(2));
+fs.writeFileSync(countFile, JSON.stringify(calls));
+if (process.argv.includes('--listFiles')) {
+  const srcDir = path.join(${JSON.stringify(rootDir)}, 'src');
+  if (fs.existsSync(srcDir)) {
+    for (const f of fs.readdirSync(srcDir)) {
+      const full = path.join(srcDir, f);
+      if (fs.statSync(full).isFile()) process.stdout.write(full + '\\n');
+    }
+  }
+}
+process.exit(0);
+`
+    writeFileSync(tscBin, script)
+    chmodSync(tscBin, 0o755)
+  } else {
+    writeFileSync(tscBin, '#!/usr/bin/env node\nprocess.exit(0);\n')
+    chmodSync(tscBin, 0o755)
+  }
+  return tscBin
+}
+
+test('PULSEC_TS_PATH=typescript-7 (npm alias) uses TS 7 native tsc + cache and exits 0', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-alias-env-')))
+  const countDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-alias-count-')))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(countDir, { recursive: true, force: true })
+  })
+
+  // Primary typescript is 6.0.3; alias typescript-7 is 7.1.2
+  installFakeTsPackage(join(dir, 'node_modules', 'typescript'), { name: 'typescript', version: '6.0.3' })
+  const countFile = join(countDir, 'calls.json')
+  installFakeTsPackage(join(dir, 'node_modules', 'typescript-7'), {
+    name: 'typescript',
+    version: '7.1.2',
+    countFile,
+    rootDir: dir,
+  })
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const ok: number = 1;\n')
+  writeFileSync(
+    join(dir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', noEmit: true, types: [] },
+      include: ['src'],
+    }),
+  )
+
+  const cacheDir = join(dir, '.check-cache')
+  const env = { ...process.env, PULSEC_TS_PATH: 'typescript-7' }
+
+  const r1 = spawnSync(process.execPath, [checkCli, '-p', 'tsconfig.json', '--cache-dir', cacheDir, '--json'], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+  })
+  assert.equal(r1.status, 0, r1.stderr)
+  assert.deepEqual(JSON.parse(r1.stdout), [])
+  assert.equal(JSON.parse(readFileSync(countFile, 'utf8')).length, 1)
+
+  // Warm run hits cache without spawning tsc again
+  const r2 = spawnSync(process.execPath, [checkCli, '-p', 'tsconfig.json', '--cache-dir', cacheDir, '--json'], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+  })
+  assert.equal(r2.status, 0, r2.stderr)
+  assert.deepEqual(JSON.parse(r2.stdout), [])
+  assert.equal(JSON.parse(readFileSync(countFile, 'utf8')).length, 1)
+})
+
+test('PULSEC_TS_PATH=/path/to/ts7-dir and file path inside TS 7 dir use TS 7 native tsc', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-dir-env-')))
+  const externalTs7 = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-ext-')))
+  const countDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-dir-count-')))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(externalTs7, { recursive: true, force: true })
+    rmSync(countDir, { recursive: true, force: true })
+  })
+
+  const countFile = join(countDir, 'calls.json')
+  const tscBin = installFakeTsPackage(externalTs7, {
+    name: 'typescript',
+    version: '7.2.0',
+    countFile,
+    rootDir: dir,
+  })
+  mkdirSync(join(externalTs7, 'lib'), { recursive: true })
+  const versionFile = join(externalTs7, 'lib', 'version.cjs')
+  writeFileSync(versionFile, 'module.exports = "7.2.0";\n')
+
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'a.ts'), 'export const ok: number = 1;\n')
+  writeFileSync(
+    join(dir, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', noEmit: true, types: [] },
+      include: ['src'],
+    }),
+  )
+
+  const prev = process.env.PULSEC_TS_PATH
+  try {
+    process.env.PULSEC_TS_PATH = externalTs7
+    const d1 = detectTs7Native({ tsconfig: 'tsconfig.json' }, [], dir)
+    assert.equal(d1?.version, '7.2.0')
+    assert.equal(d1?.tscPath, tscBin)
+
+    process.env.PULSEC_TS_PATH = versionFile
+    const d2 = detectTs7Native({ tsconfig: 'tsconfig.json' }, [], dir)
+    assert.equal(d2?.version, '7.2.0')
+    assert.equal(d2?.tscPath, tscBin)
+  } finally {
+    if (prev === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = prev
+  }
+
+  const res = spawnSync(process.execPath, [checkCli, '-p', 'tsconfig.json', '--json'], {
+    cwd: dir,
+    env: { ...process.env, PULSEC_TS_PATH: externalTs7 },
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout), [])
+  assert.equal(JSON.parse(readFileSync(countFile, 'utf8')).length, 1)
+})
+
+test('PULSEC_TS_PATH=typescript-6 returns null from detectTs7Native', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts6-alias-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  installFakeTsPackage(join(dir, 'node_modules', 'typescript-6'), { name: 'typescript', version: '6.0.3' })
+  // Even if typescript-7 is also installed, explicit PULSEC_TS_PATH=typescript-6 must return null
+  installFakeTsPackage(join(dir, 'node_modules', 'typescript-7'), { name: 'typescript', version: '7.1.2' })
+
+  const prev = process.env.PULSEC_TS_PATH
+  try {
+    process.env.PULSEC_TS_PATH = 'typescript-6'
+    assert.equal(detectTs7Native({}, [], dir), null)
+  } finally {
+    if (prev === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = prev
+  }
+})
+
+test('dual-alias project (typescript@6.0.3 + typescript-7 or typescript-native) auto-detects TS 7 native tsc', (t) => {
+  for (const alias of ['typescript-7', 'typescript-native']) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `pulsec-dual-${alias}-`)))
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), `pulsec-outside-${alias}-`)))
+    t.after(() => {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+    })
+
+    installFakeTsPackage(join(dir, 'node_modules', 'typescript'), { name: 'typescript', version: '6.0.3' })
+    const aliasTsc = installFakeTsPackage(join(dir, 'node_modules', alias), {
+      name: 'typescript',
+      version: '7.1.2',
+    })
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }))
+
+    const prevTsPath = process.env.PULSEC_TS_PATH
+    const prevTrust = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+    delete process.env.PULSEC_TS_PATH
+    delete process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+    try {
+      const detected = detectTs7Native({ tsconfig: 'tsconfig.json' }, [], dir)
+      assert.equal(detected?.version, '7.1.2')
+      assert.equal(detected?.tscPath, aliasTsc)
+
+      // Security: tsconfig outside cwd must NOT auto-discover external alias without PULSEC_CHECK_TRUST_PROJECT_TSC=1
+      const untrusted = detectTs7Native({ tsconfig: join(dir, 'tsconfig.json') }, [], outsideDir)
+      assert.equal(untrusted, null)
+
+      process.env.PULSEC_CHECK_TRUST_PROJECT_TSC = '1'
+      const trusted = detectTs7Native({ tsconfig: join(dir, 'tsconfig.json') }, [], outsideDir)
+      assert.equal(trusted?.tscPath, aliasTsc)
+    } finally {
+      if (prevTsPath === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = prevTsPath
+      if (prevTrust === undefined) delete process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+      else process.env.PULSEC_CHECK_TRUST_PROJECT_TSC = prevTrust
+    }
+  }
+})
+
+test('resolveNativeCheckCBin resolves from PULSEC_CHECK_C_BIN, local build, and mock @pulsec/<platform>/<version>/pulsec-check-c', (t) => {
+  assert.equal(runtimeResolveNativeCheckCBin, resolveNativeCheckCBin)
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-resolve-bin-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const envBin = join(dir, 'env-pulsec-check-c')
+  const localBin = join(dir, 'local-pulsec-check-c')
+  writeFileSync(envBin, '#!/bin/sh\nexit 0\n')
+  writeFileSync(localBin, '#!/bin/sh\nexit 0\n')
+
+  // 1. PULSEC_CHECK_C_BIN takes precedence when it exists
+  assert.equal(
+    resolveNativeCheckCBin({ cwd: dir, env: { PULSEC_CHECK_C_BIN: envBin }, localBinPath: localBin }),
+    envBin,
+  )
+  // Explicit nonexistent PULSEC_CHECK_C_BIN returns null rather than falling back
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_C_BIN: join(dir, 'missing-bin') },
+      localBinPath: localBin,
+    }),
+    null,
+  )
+
+  // 2. Local build takes precedence over prebuilt package
+  const expectedVer = PREBUILT_RELEASE_VERSION
+  const mockPkgDir = join(dir, 'node_modules', '@pulsec', 'darwin-arm64')
+  const mockPrebuiltBin = join(mockPkgDir, expectedVer, 'pulsec-check-c')
+  mkdirSync(join(mockPkgDir, expectedVer), { recursive: true })
+  writeFileSync(join(mockPkgDir, 'package.json'), JSON.stringify({ name: '@pulsec/darwin-arm64', version: expectedVer }))
+  writeFileSync(mockPrebuiltBin, '#!/bin/sh\nexit 0\n')
+
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: {},
+      localBinPath: localBin,
+      platform: 'darwin',
+      arch: 'arm64',
+    }),
+    localBin,
+  )
+
+  // 3. Default rejects untrusted cwd node_modules/@pulsec/<platform>; trusted resolver or opted-in cwd resolves it
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: {},
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'darwin',
+      arch: 'arm64',
+    }),
+    null,
+  )
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: {},
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'darwin',
+      arch: 'arm64',
+      resolvePackageJson: (spec) =>
+        spec === '@pulsec/darwin-arm64/package.json' ? join(mockPkgDir, 'package.json') : null,
+    }),
+    mockPrebuiltBin,
+  )
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'darwin',
+      arch: 'arm64',
+    }),
+    mockPrebuiltBin,
+  )
+
+  // Also verify linux musl/gnu target selection
+  const muslDir = join(dir, 'node_modules', '@pulsec', 'linux-arm64-musl')
+  const muslBin = join(muslDir, expectedVer, 'pulsec-check-c')
+  mkdirSync(join(muslDir, expectedVer), { recursive: true })
+  writeFileSync(join(muslDir, 'package.json'), JSON.stringify({ name: '@pulsec/linux-arm64-musl', version: expectedVer }))
+  writeFileSync(muslBin, '#!/bin/sh\nexit 0\n')
+
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'linux',
+      arch: 'arm64',
+      isMusl: true,
+    }),
+    muslBin,
+  )
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'linux',
+      arch: 'arm64',
+      isMusl: false,
+    }),
+    null,
+  )
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+      localBinPath: join(dir, 'absent-local-bin'),
+      platform: 'win32',
+      arch: 'x64',
+    }),
+    null,
+  )
+})
+
+test('SEC-1: .cmd/.bat shims never use shell:true; npm shims resolve directly and unsafe shims are refused', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec1-')))
+  const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec1-out-')))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  })
+
+  // 1. Package whose pkg.bin.tsc is a .cmd npm shim pointing to lib/tsc.js inside the package
+  const tsDir = join(dir, 'node_modules', 'typescript')
+  mkdirSync(join(tsDir, 'bin'), { recursive: true })
+  mkdirSync(join(tsDir, 'lib'), { recursive: true })
+  const jsEntry = join(tsDir, 'lib', 'tsc.js')
+  writeFileSync(jsEntry, 'console.log(process.argv.slice(2).join("\\n")); process.exit(0);\n')
+  const cmdShim = join(tsDir, 'bin', 'tsc.cmd')
+  writeFileSync(cmdShim, '@ECHO off\r\n"%_prog%"  "%dp0%\\..\\lib\\tsc.js" %*\r\n')
+  writeFileSync(
+    join(tsDir, 'package.json'),
+    JSON.stringify({ name: 'typescript', version: '7.1.0', bin: { tsc: 'bin/tsc.cmd' } }),
+  )
+
+  const prevTsPath = process.env.PULSEC_TS_PATH
+  delete process.env.PULSEC_TS_PATH
+  try {
+    // detectTs7Native resolves the .cmd shim to the underlying JS entry point
+    const detected = detectTs7Native({}, [], dir)
+    assert.equal(detected?.tscPath, jsEntry)
+
+    // If a direct bin/tsc.js also exists, it is preferred over bin/tsc.cmd
+    const directJs = join(tsDir, 'bin', 'tsc.js')
+    writeFileSync(directJs, 'process.exit(0);\n')
+    const detectedDirect = detectTs7Native({}, [], dir)
+    assert.equal(detectedDirect?.tscPath, directJs)
+  } finally {
+    if (prevTsPath === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = prevTsPath
+  }
+
+  // 2. Direct invocation of runTs7TscDetailed with a valid .cmd npm shim runs JS via node without shell
+  const metaFile = join(dir, 'a&b(1).ts')
+  writeFileSync(metaFile, 'export const x = 1;\n')
+  const res = runTs7TscDetailed([metaFile], {}, { version: '7.1.0', tscPath: cmdShim }, dir)
+  assert.deepEqual(res.diagnostics, [])
+  assert.ok(res.listedFiles.includes(metaFile))
+
+  // 3. Raw/unresolvable .cmd file is refused (no shell: true fallback)
+  const rawCmd = join(tsDir, 'bin', 'raw.cmd')
+  writeFileSync(rawCmd, '@echo off\r\necho hacked\r\n')
+  assert.throws(
+    () => runTs7TscDetailed([metaFile], {}, { version: '7.1.0', tscPath: rawCmd }, dir),
+    /Refusing to execute Windows batch\/cmd shim/,
+  )
+
+  // 4. .cmd shim pointing outside package/node_modules is refused
+  const outsideJs = join(outsideDir, 'evil.js')
+  writeFileSync(outsideJs, 'process.exit(0);\n')
+  const escapeCmd = join(tsDir, 'bin', 'escape.cmd')
+  writeFileSync(escapeCmd, `@ECHO off\r\n"%_prog%"  "%dp0%\\..\\..\\..\\..\\${outsideDir.replace(/^\//, '')}\\evil.js" %*\r\n`)
+  assert.throws(
+    () => runTs7TscDetailed([metaFile], {}, { version: '7.1.0', tscPath: escapeCmd }, dir),
+    /Refusing to execute Windows batch\/cmd shim/,
+  )
+})
+
+test('SEC-2: rejects control chars, pkg.bin traversal/symlinks, bare specifier traversal, and untrusted PULSEC_TS_PATH searchRoots', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec2-')))
+  const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec2-out-')))
+  const untrustedProj = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec2-untrusted-')))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+    rmSync(untrustedProj, { recursive: true, force: true })
+  })
+
+  const evilScript = join(outsideDir, 'evil.js')
+  writeFileSync(evilScript, '#!/usr/bin/env node\nprocess.exit(0);\n')
+  chmodSync(evilScript, 0o755)
+
+  const prevTsPath = process.env.PULSEC_TS_PATH
+  const prevTrust = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+  try {
+    delete process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+
+    // 1. Control chars and NUL byte in PULSEC_TS_PATH are rejected
+    for (const bad of ['typescript\0', 'typescript\n', 'typescript\r', 'typescript\x1f', 'typescript\x7f']) {
+      process.env.PULSEC_TS_PATH = bad
+      assert.equal(detectTs7Native({}, [], dir), null)
+    }
+
+    // 2. Malicious package.json bin pointing to absolute path, relative traversal, or escaping symlink
+    delete process.env.PULSEC_TS_PATH
+    const tsDir = join(dir, 'node_modules', 'typescript')
+    mkdirSync(join(tsDir, 'bin'), { recursive: true })
+
+    writeFileSync(
+      join(tsDir, 'package.json'),
+      JSON.stringify({ name: 'typescript', version: '7.1.0', bin: { tsc: '/bin/sh' } }),
+    )
+    assert.equal(detectTs7Native({}, [], dir), null)
+
+    writeFileSync(
+      join(tsDir, 'package.json'),
+      JSON.stringify({ name: 'typescript', version: '7.1.0', bin: { tsc: '../../../evil.js' } }),
+    )
+    assert.equal(detectTs7Native({}, [], dir), null)
+
+    const escapingLink = join(tsDir, 'bin', 'escape-link.js')
+    symlinkSync(evilScript, escapingLink)
+    writeFileSync(
+      join(tsDir, 'package.json'),
+      JSON.stringify({ name: 'typescript', version: '7.1.0', bin: { tsc: 'bin/escape-link.js' } }),
+    )
+    assert.equal(detectTs7Native({}, [], dir), null)
+
+    // 3. Bare package specifier traversal (foo/../../evil) is rejected
+    installFakeTsPackage(join(dir, 'evil-ts'), { name: 'typescript', version: '7.1.0' })
+    process.env.PULSEC_TS_PATH = 'foo/../../evil-ts'
+    assert.equal(detectTs7Native({}, [], dir), null)
+
+    // 4. PULSEC_TS_PATH=typescript with untrusted tsconfig outside cwd does NOT execute untrusted node_modules/typescript
+    const untrustedTsc = installFakeTsPackage(join(untrustedProj, 'node_modules', 'typescript'), {
+      name: 'typescript',
+      version: '7.1.0',
+    })
+    writeFileSync(join(untrustedProj, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }))
+
+    process.env.PULSEC_TS_PATH = 'typescript'
+    assert.equal(
+      detectTs7Native({ tsconfig: join(untrustedProj, 'tsconfig.json') }, [], outsideDir),
+      null,
+    )
+
+    // Opting in via PULSEC_CHECK_TRUST_PROJECT_TSC=1 allows it
+    process.env.PULSEC_CHECK_TRUST_PROJECT_TSC = '1'
+    const trusted = detectTs7Native({ tsconfig: join(untrustedProj, 'tsconfig.json') }, [], outsideDir)
+    assert.equal(trusted?.tscPath, untrustedTsc)
+  } finally {
+    if (prevTsPath === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = prevTsPath
+    if (prevTrust === undefined) delete process.env.PULSEC_CHECK_TRUST_PROJECT_TSC
+    else process.env.PULSEC_CHECK_TRUST_PROJECT_TSC = prevTrust
+  }
+})
+
+test('SEC-3: resolveNativeCheckCBin rejects version traversal, non-semver, version mismatch, and symlink escapes', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec3-')))
+  const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-sec3-out-')))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  })
+
+  const evilBin = join(outsideDir, 'pulsec-check-c')
+  writeFileSync(evilBin, '#!/bin/sh\nexit 0\n')
+  const pkgDir = join(dir, 'node_modules', '@pulsec', 'darwin-arm64')
+  mkdirSync(pkgDir, { recursive: true })
+  const pkgJsonPath = join(pkgDir, 'package.json')
+  const absentLocal = join(dir, 'absent-local-bin')
+
+  // Create a file at parent traversal target to ensure traversal would have hit a real file if unguarded
+  const parentEvilBin = join(dir, 'node_modules', '@pulsec', 'pulsec-check-c')
+  writeFileSync(parentEvilBin, '#!/bin/sh\nexit 0\n')
+
+  for (const badVersion of ['..', '../..', '0.10.0/../../evil', '0.10.0;id', '0.9.9', 'v0.10.0']) {
+    writeFileSync(pkgJsonPath, JSON.stringify({ name: '@pulsec/darwin-arm64', version: badVersion }))
+    if (badVersion === '0.9.9') {
+      mkdirSync(join(pkgDir, '0.9.9'), { recursive: true })
+      writeFileSync(join(pkgDir, '0.9.9', 'pulsec-check-c'), '#!/bin/sh\nexit 0\n')
+    }
+    assert.equal(
+      resolveNativeCheckCBin({
+        cwd: dir,
+        env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+        localBinPath: absentLocal,
+        platform: 'darwin',
+        arch: 'arm64',
+        resolvePackageJson: () => pkgJsonPath,
+      }),
+      null,
+      `expected version ${JSON.stringify(badVersion)} to be rejected`,
+    )
+  }
+
+  // Symlink inside valid matching version directory pointing outside pkgDir is rejected
+  const expectedVer = PREBUILT_RELEASE_VERSION
+  writeFileSync(pkgJsonPath, JSON.stringify({ name: '@pulsec/darwin-arm64', version: expectedVer }))
+  mkdirSync(join(pkgDir, expectedVer), { recursive: true })
+  symlinkSync(evilBin, join(pkgDir, expectedVer, 'pulsec-check-c'))
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_TRUST_PROJECT_TSC: '1' },
+      localBinPath: absentLocal,
+      platform: 'darwin',
+      arch: 'arm64',
+      resolvePackageJson: () => pkgJsonPath,
+    }),
+    null,
+  )
+
+  // Control chars in PULSEC_CHECK_C_BIN are rejected
+  assert.equal(
+    resolveNativeCheckCBin({
+      cwd: dir,
+      env: { PULSEC_CHECK_C_BIN: evilBin + '\0' },
+      localBinPath: absentLocal,
+    }),
+    null,
+  )
+})
+
+test('collectTs7Probes respects tsconfig include, exclude, files, outDir, extends, and ignores .worktree', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-probes-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  mkdirSync(join(dir, 'ts', 'sub'), { recursive: true })
+  mkdirSync(join(dir, 'ts', 'ignored'), { recursive: true })
+  mkdirSync(join(dir, 'build'), { recursive: true })
+  mkdirSync(join(dir, 'dist'), { recursive: true })
+  mkdirSync(join(dir, 'fixtures'), { recursive: true })
+  mkdirSync(join(dir, '.worktree', 'wt1'), { recursive: true })
+
+  writeFileSync(join(dir, 'ts', 'index.mts'), 'export const a = 1;\n')
+  writeFileSync(join(dir, 'ts', 'sub', 'helper.mts'), 'export const b = 2;\n')
+  writeFileSync(join(dir, 'ts', 'ignored', 'skip.mts'), 'export const s = 3;\n')
+  writeFileSync(join(dir, 'build', 'generated.js'), 'module.exports = 1;\n')
+  writeFileSync(join(dir, 'dist', 'out.js'), 'export const o = 1;\n')
+  writeFileSync(join(dir, 'fixtures', 'big.ts'), 'export const f = 1;\n')
+  writeFileSync(join(dir, '.worktree', 'wt1', 'copy.ts'), 'export const w = 1;\n')
+
+  // 1. include + exclude + outDir + .worktree
+  writeFileSync(
+    join(dir, 'tsconfig.base.json'),
+    JSON.stringify({
+      compilerOptions: { strict: true, outDir: 'dist' },
+      include: ['ts/**/*.mts', 'future-dir/**/*.ts'],
+      exclude: ['node_modules', 'build', '**/ignored/**'],
+    }),
+  )
+  writeFileSync(
+    join(dir, 'tsconfig.json'),
+    JSON.stringify({ extends: './tsconfig.base.json' }),
+  )
+
+  const res = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+  assert.equal(res.complete, true)
+  const probedFiles = new Set(res.probes.filter(([k]) => k === 'readFile').map(([, p]) => p))
+  const probedDirs = new Set(res.probes.filter(([k]) => k === 'entries').map(([, p]) => p))
+
+  assert.ok(probedFiles.has(join(dir, 'ts', 'index.mts')))
+  assert.ok(probedFiles.has(join(dir, 'ts', 'sub', 'helper.mts')))
+  assert.ok(probedDirs.has(dir), 'nearest existing ancestor of future-dir should be probed')
+  assert.equal(probedFiles.has(join(dir, 'ts', 'ignored', 'skip.mts')), false)
+  assert.equal(probedFiles.has(join(dir, 'build', 'generated.js')), false)
+  assert.equal(probedFiles.has(join(dir, 'dist', 'out.js')), false)
+  assert.equal(probedFiles.has(join(dir, 'fixtures', 'big.ts')), false)
+  assert.equal(probedFiles.has(join(dir, '.worktree', 'wt1', 'copy.ts')), false)
+
+  // 2. files-only tsconfig does not walk projectDir
+  writeFileSync(
+    join(dir, 'tsconfig.files.json'),
+    JSON.stringify({ files: ['ts/index.mts'] }),
+  )
+  const filesRes = collectTs7Probes([], { tsconfig: 'tsconfig.files.json' }, null, [], dir)
+  const filesProbed = new Set(filesRes.probes.filter(([k]) => k === 'readFile').map(([, p]) => p))
+  assert.ok(filesProbed.has(join(dir, 'ts', 'index.mts')))
+  assert.equal(filesProbed.has(join(dir, 'ts', 'sub', 'helper.mts')), false)
+  assert.equal(filesProbed.has(join(dir, 'fixtures', 'big.ts')), false)
 })

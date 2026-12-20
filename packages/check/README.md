@@ -10,9 +10,15 @@ npm install --save-dev @pulsec/check typescript
 
 ## Native CLI
 
-Build once with a C11 compiler (`cc`/`clang`). The build compiles the standalone pure C11 executable (`packages/check/build/pulsec-check-c`) with zero Go dependencies and no Node.js startup overhead.
+Prebuilt `pulsec-check-c` binaries (standalone pure C11 + F\*/Pulse executables with zero Go dependencies and no Node.js startup overhead) are bundled in the `@pulsec/<platform>` platform packages (`@pulsec/darwin-arm64`, `@pulsec/darwin-x64`, `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu`, `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl`). When the matching platform package is installed, `@pulsec/check` and `@pulsec/lint` discover and use it automatically (including under `--ignore-scripts`). You can also override the binary path with `PULSEC_CHECK_C_BIN`.
+
+When a prebuilt binary is unavailable (for example on Windows or custom platforms), build locally once with a C11 compiler (`cc`/`clang`):
 
 ```sh
+# From an external project where @pulsec/check is installed:
+node node_modules/@pulsec/check/c-native/build.mjs
+
+# Inside the Pulsec monorepo:
 npm run build:native --workspace @pulsec/check
 packages/check/build/pulsec-check-c check -p tsconfig.json --json
 packages/check/build/pulsec-check-c check -p . --cache-dir ../pulsec-cache
@@ -144,7 +150,7 @@ With no project or files, the CLI checks tsconfig.json in the working directory.
 
 JSON diagnostics have numeric TypeScript codes, categories and flattened messages. When present, paths are absolute, lines and columns are one-based and start offsets are zero-based UTF-16 positions in TypeScript's BOM-free view. The CLI exits with 0 on success, 1 on compiler errors or 2 on invocation or runtime failure. Watch polls every 300ms and prints changed diagnostic sets.
 
-For single-project invocations without `--watch` or positional files, `pulsec-check` tries `pulsec-check-c` first when present and cleanly falls through on exit code 2. When the project has `typescript@7.x` installed (with a `tsc` binary and without `PULSEC_TS_PATH` override, in-memory overlays, or `getProgram()`), uncached checks delegate to native `tsc --noEmit --pretty false` while preserving `--cache-dir` / `cacheDir` incremental replay so warm runs avoid spawning `tsc`.
+For single-project invocations without `--watch` or positional files, `pulsec-check` tries `pulsec-check-c` first when present (local build or `@pulsec/<platform>` prebuilt binary) and cleanly falls through on exit code 2. When the project has `typescript@7.x` installed, uses a TypeScript 7.x alias (`typescript-native` or `typescript-7`), or sets `PULSEC_TS_PATH` to a TypeScript 7.x package or directory (with a `tsc` binary and without in-memory overlays or `getProgram()`), uncached checks delegate to native `tsc --noEmit --pretty false` while preserving `--cache-dir` / `cacheDir` incremental replay so warm runs avoid spawning `tsc`.
 
 ## API
 

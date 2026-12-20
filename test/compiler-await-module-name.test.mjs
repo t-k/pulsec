@@ -4,11 +4,11 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const { awaitWithoutOperand, awaitsWithoutPlainOperand } = require('../src/compiler-ts-lower.cjs');
+const { awaitWithoutOperand, awaitsWithoutPlainOperand } = require('../dist/compiler-ts-lower.cjs');
 
 // TypeScript's own answer, which is the reference. An .mts file is a module whatever it holds.
 function typescriptAccepts(source, file = 'a.ts') {
@@ -271,7 +271,7 @@ test('an await that TypeScript rejects is rejected, however the source is handed
 });
 
 test('the compiler says what TypeScript reads as a module whatever it holds', () => {
-  const lower = require('../src/compiler-ts-lower.cjs');
+  const lower = require('../dist/compiler-ts-lower.cjs');
   const original = lower.awaitGate;
   const asked = [];
   lower.awaitGate = (source, options) => {
@@ -342,7 +342,7 @@ function compileWithoutTypeScript(cases) {
       if (specifier === 'typescript') throw Object.assign(new Error('typescript is not installed'), { code: 'MODULE_NOT_FOUND' });
       return next(specifier, context);
     } });
-    const { compile } = await import(${JSON.stringify(new URL('../src/compiler.mjs', import.meta.url).href)});
+    const { compile } = await import(${JSON.stringify(new URL('../dist/compiler.mjs', import.meta.url).href)});
     console.log(JSON.stringify(${JSON.stringify(cases)}.map(([source, options]) => {
       const result = compile(source, options);
       return { backend: result.backend, compiled: result.code !== null, code: result.diagnostics[0]?.code };
@@ -413,7 +413,7 @@ test('a source that the check hands to TypeScript is compiled by the other route
 // The memory changes after the check has read it. What is compiled is what the check read.
 test('a Buffer over shared memory is read once, like any other view of it', () => {
   const source = 'export const x = await p;\n';
-  const lower = require('../src/compiler-ts-lower.cjs');
+  const lower = require('../dist/compiler-ts-lower.cjs');
   const check = lower.awaitGate;
   for (const view of [bytes => Buffer.from(bytes), bytes => new Uint8Array(bytes)]) {
     const memory = new SharedArrayBuffer(Buffer.byteLength(source));
@@ -492,9 +492,9 @@ test('scripts with dynamic import, object keys, or TSX comparisons are not miscl
     assert.equal(awaitWithoutOperand(source, options), false, source);
   }
   assert.equal(awaitWithoutOperand('const e = <div / >; [await];', { jsx: true, module: true }), true);
-  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('/* /> */ [await];'), false);
-  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('const x = 1 < 2; const s = "</"; [await];'), false);
-  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('const e = <div / >; [await];'), true);
+  assert.equal(require('../dist/compiler-ts-lower.cjs').hasJsxElement('/* /> */ [await];'), false);
+  assert.equal(require('../dist/compiler-ts-lower.cjs').hasJsxElement('const x = 1 < 2; const s = "</"; [await];'), false);
+  assert.equal(require('../dist/compiler-ts-lower.cjs').hasJsxElement('const e = <div / >; [await];'), true);
 });
 
 test('without TypeScript, definitely invalid await forms are rejected while valid ambiguous forms still compile', () => {
@@ -541,7 +541,7 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
     ['var await = 1; void import("m"); [await];', { file: 'a.ts' }],
     ['export const C = () => <p title="don\'t await!">foo</p>;', { file: 'a.tsx', module: 'cjs' }],
   ];
-  const { awaitGate } = require('../src/compiler-ts-lower.cjs');
+  const { awaitGate } = require('../dist/compiler-ts-lower.cjs');
   assert.notEqual(awaitGate('export const f = (await: number) => await;', { jsx: false, module: false }), 'definite');
   assert.notEqual(awaitGate('export const o = { await };', { jsx: false, module: false }), 'definite');
   assert.notEqual(awaitGate('type await = number; export const x = 1 as await;', { jsx: false, module: false }), 'definite');
@@ -686,12 +686,12 @@ test('PICT matrix for await gate across contexts, forms, modes, and TypeScript a
     }
   }
   const missingRes = compileWithoutTypeScript(missingBatch.map(b => [b.source, b.options]));
-  const { awaitGate } = require('../src/compiler-ts-lower.cjs');
+  const { awaitGate } = require('../dist/compiler-ts-lower.cjs');
   for (let i = 0; i < missingBatch.length; i++) {
     const { row, source, options, tsOk } = missingBatch[i];
     const [context, form, , fileKind] = row.split('\t');
     const jsx = /\.tsx$/i.test(options.file);
-    const mod = /\.mts$/i.test(options.file) || (jsx && require('../src/compiler-ts-lower.cjs').hasJsxElement(source));
+    const mod = /\.mts$/i.test(options.file) || (jsx && require('../dist/compiler-ts-lower.cjs').hasJsxElement(source));
     const verdict = awaitGate(source, { jsx, module: mod });
     if (tsOk) {
       assert.notEqual(verdict, 'definite', `Valid code must never be definite for ${row}: ${source}`);

@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { bundle } from '../packages/bundler/src/index.mjs';
+import { bundle } from '../packages/bundler/dist/index.mjs';
 
 export async function runZodSuite(z) {
   const results = {};

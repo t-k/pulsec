@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const fixtures = {
   Numeric: 'export enum Ready { Zero, Minus = -2, Next, Reset = 4, Final, }',
@@ -58,7 +58,7 @@ test('native enum and JSX lowering do not load TypeScript', () => {
       if (specifier === 'typescript') throw new Error('TypeScript loaded');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const [file, text] of [['main.ts', 'export enum Mode { One = 1, Two }'],
       ['main.tsx', 'export const App = () => <div title="ok"><strong>ready</strong></div>']]) {
       if (compile(text, { file }).backend !== 'pulse') throw new Error(file);
@@ -156,7 +156,7 @@ test('direct lowering works with only the small native addon loaded', () => {
       if (/compiler-module\\.node$/.test(specifier)) throw new Error('Full module addon loaded');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     assert.equal(compile('export const C = <i/>;', { file: 'input.tsx' }).backend, 'pulse');
     assert.equal(compile('export enum State { Ready }').backend, 'pulse');
   `;
@@ -184,7 +184,7 @@ test('cold direct compilation does not initialize path or filesystem modules', (
           ['node:path', 'node:fs'].includes(specifier)) throw new Error(specifier);
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     assert.equal(compile('export const answer: number = 42;').backend, 'pulse');
     assert.equal(compile('export const X = <i/>;', { file: 'a.tsx' }).backend, 'pulse');
   `;
@@ -200,7 +200,7 @@ test('an import-first typed module loads only the full compiler addon', () => {
       if (specifier.endsWith('/compiler.node')) throw new Error('Direct compiler addon loaded');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const input = 'import type { T } from "unused"; export function View(x: T) { return <i>{x}</i>; }';
     assert.equal(compile(input, { file: 'module.tsx' }).backend, 'pulse');
   `;
@@ -443,7 +443,7 @@ test('whole JSX modules emit with TypeScript unavailable', () => {
       if (specifier === 'typescript') throw new Error('TypeScript loaded');
       return next(specifier, context);
     } });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const input = 'export const A = <i/>; export const B = <b/>;';
     assert.equal(compile(input, { file: 'view.jsx' }).backend, 'pulse');
   `;

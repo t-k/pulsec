@@ -13,7 +13,7 @@ const invalid = [
 test('an invalid script is declined without aborting the process', () => {
   const program = `
     import assert from 'node:assert/strict';
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const source of ${JSON.stringify(invalid)}) {
       for (const file of ['invalid.js', 'invalid.ts', 'invalid.mjs', 'invalid.jsx']) {
         for (const input of [Buffer.from(source), source]) {
@@ -58,7 +58,7 @@ test('an invalid script is declined without aborting when only the N-API addons 
     };
     const exists = fs.existsSync;
     fs.existsSync = p => !isV8Addon(p) && exists(p);
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     for (const source of ${JSON.stringify(invalid)}) {
       for (const file of ['invalid.js', 'invalid.ts', 'invalid.mjs', 'invalid.jsx']) {
         for (const input of [Buffer.from(source), source]) {

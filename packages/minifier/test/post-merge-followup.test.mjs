@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { minify, minifyCode } = require('../src/index.cjs');
+const { minify, minifyCode } = require('../dist/index.cjs');
 
 const tsvPath = new URL('../../../verification/pict/minifier-class-escape.tsv', import.meta.url);
 

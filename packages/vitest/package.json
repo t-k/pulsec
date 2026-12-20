@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/vitest",
-  "version": "0.3.5",
+  "version": "0.3.11",
   "description": "Vitest-optimized TypeScript/TSX/JSX transform plugin powered by pulsec.",
   "keywords": [
     "vitest",
@@ -20,23 +20,23 @@
     "directory": "packages/vitest"
   },
   "type": "module",
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     }
   },
   "files": [
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "README.md",
@@ -49,11 +49,13 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package vitest",
+    "prepack": "node ../../scripts/build-ts.mjs --package vitest --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@pulsec/vite": "^0.3.5",
-    "pulsec": "^0.9.1"
+    "@pulsec/vite": "^0.3.9",
+    "pulsec": "^0.10.3"
   },
   "peerDependencies": {
     "vitest": ">=2.0.0"

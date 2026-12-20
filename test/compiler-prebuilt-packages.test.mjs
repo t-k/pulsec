@@ -10,7 +10,8 @@ import {
   mainTarballTarget, publishedManifest, registryDefects, registryIntegrity, stagePlatformPackage, tarballIntegrity, unpackedDefects,
 } from '../scripts/publish-prebuilt.mjs';
 import {
-  abiDependentAddons, abiIndependentAddons, addons, nodeAbis, optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets,
+  abiDependentAddons, abiIndependentAddons, addons, checkBinary, nodeAbis, optionalDependencies, packageFiles,
+  packageManifest, packageName, prebuiltExecutables, publishPlan, targetPackageFiles, targets,
 } from '../scripts/prebuilt-targets.mjs';
 
 const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -44,14 +45,19 @@ test('a platform manifest restricts installation to its system and follows the m
   assert.equal(musl.name, '@pulsec/linux-x64-musl');
   assert.equal(musl.version, root.version);
   assert.deepEqual([musl.os, musl.cpu, musl.libc], [['linux'], ['x64'], ['musl']]);
-  assert.deepEqual(musl.files, packageFiles(root.version));
+  assert.deepEqual(musl.files, targetPackageFiles(targets.find(target => target.name === 'linux-x64-musl'), root.version));
+  assert.equal(musl.files.includes(root.version + '/' + checkBinary), true);
   assert.equal(musl.engines, root.engines);
   assert.equal(musl.license, 'Apache-2.0');
   const mac = packageManifest(targets.find(target => target.name === 'darwin-arm64'), root);
   assert.deepEqual([mac.os, mac.cpu], [['darwin'], ['arm64']]);
   assert.equal('libc' in mac, false);
+  assert.equal(mac.files.includes(root.version + '/' + checkBinary), true);
+  const win = packageManifest(targets.find(target => target.name === 'win32-x64-msvc'), root);
+  assert.deepEqual(win.files, packageFiles(root.version));
+  assert.equal(win.files.includes(root.version + '/' + checkBinary), false);
   // An install script or an exports map would keep the loader from the files.
-  for (const manifest of [musl, mac]) {
+  for (const manifest of [musl, mac, win]) {
     assert.equal('scripts' in manifest, false);
     assert.equal('exports' in manifest, false);
   }
@@ -81,13 +87,14 @@ test('the main package is published last, and what the registry has is skipped',
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 const mac = targets.find(target => target.name === 'darwin-arm64');
+const macFiles = targetPackageFiles(mac, root.version);
 
 // A directory as scripts/build-prebuilt.mjs leaves it, changed by `alter` before it is staged.
 function staged(t, alter = () => {}) {
   const base = mkdtempSync(join(tmpdir(), 'pulsec-publish-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const built = join(base, 'built');
-  for (const file of packageFiles(root.version)) {
+  for (const file of macFiles) {
     mkdirSync(dirname(join(built, file)), { recursive: true });
     writeFileSync(join(built, file), 'binary of ' + file);
   }
@@ -113,16 +120,16 @@ test('a staged platform package holds the release manifest and the release binar
     writeFileSync(join(built, '0.0.1', 'compiler.node'), 'x');
   });
   stage();
-  assert.deepEqual(tree(output), [...packageFiles(root.version), 'LICENSE', 'README.md', 'package.json'].sort());
+  assert.deepEqual(tree(output), [...macFiles, 'LICENSE', 'README.md', 'package.json'].sort());
   assert.deepEqual(JSON.parse(readFileSync(join(output, 'package.json'), 'utf8')), packageManifest(mac, root));
-  for (const file of packageFiles(root.version)) {
+  for (const file of macFiles) {
     assert.equal(readFileSync(join(output, file), 'utf8'), 'binary of ' + file);
   }
   assert.equal(readFileSync(join(output, 'LICENSE'), 'utf8'), readFileSync(join(repository, 'LICENSE'), 'utf8'));
 });
 
 test('a missing, empty or linked binary stops the staging of its package', t => {
-  for (const file of packageFiles(root.version)) {
+  for (const file of macFiles) {
     const absent = staged(t, built => rmSync(join(built, file)));
     assert.throws(absent.stage, { message: `darwin-arm64: ${file} is missing` });
     const empty = staged(t, built => writeFileSync(join(built, file), ''));
@@ -187,7 +194,7 @@ function unpacked(t, alter = () => {}) {
   const { output, stage } = staged(t);
   stage();
   alter(output);
-  return unpackedDefects('darwin-arm64', output, packageManifest(mac, root), [...packageFiles(root.version), 'README.md', 'LICENSE']);
+  return unpackedDefects('darwin-arm64', output, packageManifest(mac, root), [...macFiles, 'README.md', 'LICENSE']);
 }
 
 test('an unpacked tarball of this release has no defect', t => {
@@ -220,7 +227,7 @@ test('a tarball with a file added, removed, emptied, linked or a changed manifes
 test('a file of the main tarball must have the bytes of this checkout', t => {
   const { output, stage } = staged(t);
   stage();
-  const files = [...packageFiles(root.version), 'README.md', 'LICENSE'];
+  const files = [...macFiles, 'README.md', 'LICENSE'];
   const check = contents => unpackedDefects('pulsec', output, packageManifest(mac, root), files, contents);
   assert.deepEqual(check(new Map([['LICENSE', readFileSync(join(repository, 'LICENSE'))]])), []);
   assert.deepEqual(check(new Map([['LICENSE', Buffer.from('another licence')]])), ['pulsec: LICENSE differs from this release']);
@@ -273,7 +280,7 @@ test('the install skips source builds when the ABI-independent Node-API addons l
 test('the published main package carries the install script, the lookup file and the sources of a fallback build', () => {
   assert.equal(root.scripts.install, 'node scripts/install.mjs');
   for (const file of ['scripts/install.mjs', 'scripts/build-compiler.mjs', 'scripts/native-simd-source.mjs',
-    'src/compiler*.cjs', 'native/compiler/', 'native/runtime/']) {
+    'dist/', 'native/compiler/', 'native/runtime/']) {
     assert.ok(root.files.includes(file), file);
   }
   // The platform packages enter the manifest at publication, so that a development install does not ask for them.
@@ -284,7 +291,7 @@ test('the published main package carries the install script, the lookup file and
 test('the install script acts when it is started through a symbolic link', { skip: process.platform === 'win32' }, t => {
   const base = mkdtempSync(join(tmpdir(), 'pulsec-install-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
-  for (const file of ['scripts/install.mjs', 'src/compiler-addon.cjs']) {
+  for (const file of ['scripts/install.mjs', 'dist/compiler-addon.cjs']) {
     mkdirSync(dirname(join(base, 'real', file)), { recursive: true });
     writeFileSync(join(base, 'real', file), readFileSync(join(repository, file)));
   }

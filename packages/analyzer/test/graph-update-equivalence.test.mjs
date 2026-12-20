@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildDependencyGraph, FastModuleResolver } from '../src/index.mjs';
+import { buildDependencyGraph, FastModuleResolver } from '../dist/index.mjs';
 
 // `graph.update()` after any sequence of added, removed and changed files must give the graph that a
 // fresh build of the same files gives. The files below make every resolution step depend on files

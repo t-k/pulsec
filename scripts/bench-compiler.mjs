@@ -102,7 +102,7 @@ async function load(name, sourceText, guard = true) {
         return next(specifier, context);
       } });
     }
-    const { compile } = require('../src/compiler.cjs');
+    const { compile } = require('../dist/compiler.cjs');
     return test => {
       try {
         return compile(test.bytes, { file: test.file });

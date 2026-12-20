@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { abiDependentAddons, abiIndependentAddons, addons, targets } from '../scripts/prebuilt-targets.mjs';
 
 const require = createRequire(import.meta.url);
-const { addonFile, createOpener, prebuiltPackage, version } = require('../src/compiler-addon.cjs');
+const { addonFile, createOpener, prebuiltPackage, version } = require('../dist/compiler-addon.cjs');
 const rows = readFileSync(new URL('../verification/pict/compiler-addon-loader.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1).map(row => row.split('\t'));
 const fallbackRows = readFileSync(new URL('../verification/pict/compiler-module-fallback.tsv', import.meta.url), 'utf8')
@@ -24,7 +24,7 @@ const platforms = {
   Win32: { platform: 'win32', arch: 'x64', musl: false, holder: '@pulsec/win32-x64-msvc' },
   Other: { platform: 'freebsd', arch: 'x64', musl: false, holder: '@pulsec/freebsd-x64' },
 };
-const directory = '/app/node_modules/pulsec/src';
+const directory = '/app/node_modules/pulsec/dist';
 const hoistRoot = '/hoisted/node_modules/';
 
 // A file system of three kinds of path: loadable, present but not loadable, and absent. dlopen gives
@@ -176,7 +176,7 @@ for (const row of fallbackRows) {
 
 test('the loaders name the release of the package they ship in', () => {
   assert.equal(version, manifest.version);
-  const entry = readFileSync(new URL('../src/compiler.cjs', import.meta.url), 'utf8');
+  const entry = readFileSync(new URL('../dist/compiler.cjs', import.meta.url), 'utf8');
   assert.deepEqual(/^const version = '([^']+)';$/m.exec(entry)?.[1], manifest.version);
 });
 
@@ -209,7 +209,7 @@ function installed(t, { hoisted }) {
   const platform = join(base, 'node_modules', hostPackage);
   mkdirSync(join(platform, version, 'abi' + process.versions.modules), { recursive: true });
   mkdirSync(main, { recursive: true });
-  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'dist'), join(main, 'dist'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
   writeFileSync(join(platform, 'package.json'), JSON.stringify({ name: hostPackage, version }));
   for (const name of addons) {
@@ -239,7 +239,7 @@ test('a platform package beside the main package serves every route without the 
       return next(specifier, context);
     } });
     assert.equal(existsSync('./build'), false);
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     assert.equal(compile('export const answer: number = 42;').backend, 'pulse');
     assert.equal(compile('export const View = () => <i/>;', { file: 'a.tsx' }).backend, 'pulse');
     assert.equal(compile(Buffer.from('export const answer = 42;'), { file: 'a.mjs' }).backend, 'javascript');
@@ -260,12 +260,12 @@ test('a hoisted platform package is found through the resolver', { skip: !built 
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    const { openAddon, openPrebuilt } = require('./src/compiler-addon.cjs');
+    const { openAddon, openPrebuilt } = require('./dist/compiler-addon.cjs');
     for (const name of ${JSON.stringify(addons)}) {
       assert.equal(typeof openPrebuilt(name), 'object', name);
       assert.equal(typeof openAddon(name), 'object', name);
     }
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     assert.equal(compile('export const answer: number = 42;').backend, 'pulse');
     assert.equal(compile(Buffer.from('export const answer = 42;'), { file: 'a.mjs' }).backend, 'javascript');
   `);
@@ -277,16 +277,16 @@ test('without a platform package or a local build the prebuilt lookup finds noth
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const main = join(base, 'node_modules/pulsec');
   mkdirSync(main, { recursive: true });
-  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'dist'), join(main, 'dist'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
   const result = run(main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    const { openAddon, openPrebuilt } = require('./src/compiler-addon.cjs');
+    const { openAddon, openPrebuilt } = require('./dist/compiler-addon.cjs');
     assert.equal(openPrebuilt('compiler.node'), undefined);
     assert.throws(() => openAddon('compiler.node'), { code: 'ERR_DLOPEN_FAILED' });
-    const { compile } = await import('./src/compiler.mjs');
+    const { compile } = await import('./dist/compiler.mjs');
     const result = compile('export const answer: number = 42;');
     assert.equal(result.code, null);
     assert.equal(result.diagnostics[0].code, 'TYPESCRIPT_REQUIRED');
@@ -296,7 +296,7 @@ test('without a platform package or a local build the prebuilt lookup finds noth
 
 // The addons a fresh process has open after a compile on each native route, as paths relative to `base`.
 const loadedAddons = `
-  const { compile } = await import('./src/compiler.mjs');
+  const { compile } = await import('./dist/compiler.mjs');
   const { realpathSync } = await import('node:fs');
   const outcomes = [
     compile('export const answer: number = 42;').backend,
@@ -316,7 +316,7 @@ function layout(t) {
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const main = join(base, 'node_modules/pulsec');
   mkdirSync(main, { recursive: true });
-  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'dist'), join(main, 'dist'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
   // Puts the built addons, or files that are no addons, where a platform package of a release keeps them.
   const place = (packageDirectory, release, { broken = () => false } = {}) => {
@@ -359,7 +359,7 @@ test('a platform package of another release alone serves nothing', { skip: !buil
   const result = run(main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { openPrebuilt } = createRequire(import.meta.url)('./src/compiler-addon.cjs');
+    const { openPrebuilt } = createRequire(import.meta.url)('./dist/compiler-addon.cjs');
     for (const name of ${JSON.stringify(addons)}) assert.equal(openPrebuilt(name), undefined, name);
   `);
   assert.equal(result.status, 0, result.stderr);
@@ -390,7 +390,7 @@ test('an installed binary that does not load is an error that names it, not a mi
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    const { openAddon, openPrebuilt } = require('./src/compiler-addon.cjs');
+    const { openAddon, openPrebuilt } = require('./dist/compiler-addon.cjs');
     for (const name of ${JSON.stringify(addons)}) {
       assert.equal(openPrebuilt(name), undefined, name);
       assert.throws(() => openAddon(name), error =>
@@ -398,7 +398,7 @@ test('an installed binary that does not load is an error that names it, not a mi
         error.addonPath.includes(${JSON.stringify(hostPackage)}) && error.addonPath.endsWith(name));
     }
     // A broken packaged addon reaches the caller immediately instead of a TypeScript fallback.
-    assert.throws(() => require('./src/compiler.cjs').compile('export const answer: number = 42;'),
+    assert.throws(() => require('./dist/compiler.cjs').compile('export const answer: number = 42;'),
       error => error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true &&
         /compiler(?:-js|-module|-napi)?\\.node$/.test(error.addonPath));
   `);
@@ -414,7 +414,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   const thrown = run(packaged.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    const { compile } = createRequire(import.meta.url)('./dist/compiler.cjs');
     assert.throws(() => compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), error =>
       error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && /compiler-(module|js)\\.node$/.test(error.addonPath));
   `);
@@ -427,7 +427,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   const tolerated = run(local.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    const { compile } = createRequire(import.meta.url)('./dist/compiler.cjs');
     assert.equal(typeof compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), 'object');
   `);
   assert.equal(tolerated.status, 0, tolerated.stderr);
@@ -440,7 +440,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   const bothThrown = run(bothBroken.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    const { compile } = createRequire(import.meta.url)('./dist/compiler.cjs');
     assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.ts' }), error =>
       error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-module.node'));
   `);
@@ -454,7 +454,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   const textThrown = run(brokenText.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    const { compile } = createRequire(import.meta.url)('./dist/compiler.cjs');
     assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.mts' }), error =>
       error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-js.node'));
   `);
@@ -472,7 +472,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   const napiThrown = run(brokenNapi.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
-    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    const { compile } = createRequire(import.meta.url)('./dist/compiler.cjs');
     assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.ts' }), error =>
       error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-napi.node'));
   `);
@@ -505,7 +505,7 @@ test('a platform package without the running ABI runs natively via compiler-napi
   const platform = join(base, 'node_modules', hostPackage);
   mkdirSync(join(platform, version), { recursive: true });
   mkdirSync(main, { recursive: true });
-  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'dist'), join(main, 'dist'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
   writeFileSync(join(platform, 'package.json'), JSON.stringify({ name: hostPackage, version }));
   // Only the ABI-independent addons exist (simulating Node.js 28 / ABI 157 before V8 prebuilts exist).
@@ -515,8 +515,8 @@ test('a platform package without the running ABI runs natively via compiler-napi
   const result = run(main, `
     import assert from 'node:assert/strict';
     import { realpathSync } from 'node:fs';
-    import { compile, emitDeclaration } from './src/compiler.mjs';
-    import { emitDeclarations, emitDeclarationsSync } from './src/dts.mjs';
+    import { compile, emitDeclaration } from './dist/compiler.mjs';
+    import { emitDeclarations, emitDeclarationsSync } from './dist/dts.mjs';
     assert.equal(compile('export const answer: number = 42;\\n').backend, 'pulse');
     assert.equal(compile('import { x } from "./x.js";\\nexport const n: number = x;\\n', { file: 'a.mts' }).backend, 'pulse');
     assert.equal(compile('export const View = () => <i/>;\\n', { file: 'a.tsx' }).backend, 'pulse');

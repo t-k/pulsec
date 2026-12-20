@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 const bin = resolve(process.argv[2] || join(import.meta.dirname, '../../build/pulsec-check-c'))
 const root = join(import.meta.dirname, '../build')
 mkdirSync(root, { recursive: true })
+const unitRoot = realpathSync(tmpdir())
 function projectDirectory(t, source, files = {}, config = {}) {
-  const dir = mkdtempSync(join(root, 'unit-'))
+  const dir = mkdtempSync(join(unitRoot, 'pulsec-unit-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const tsconfig = { compilerOptions: { strict: true, target: 'ES2022', types: [] }, include: ['src/**/*.ts'], ...config }
   for (const [name, text] of Object.entries({ 'tsconfig.json': JSON.stringify(tsconfig), 'src/main.ts': source, ...files })) {
@@ -2507,8 +2509,8 @@ for (const option of ['verbatimModuleSyntax', 'isolatedModules']) {
 }
 test('unrepresentable compiler options and module formats stay gated', t => {
   for (const options of [{verbatimModuleSyntax:true,module:'CommonJS'}, {verbatimModuleSyntax:1},
-    {isolatedModules:'true'}, {noImplicitReturns:1}, {noImplicitOverride:1}, {exactOptionalPropertyTypes:true},
-    {noUncheckedIndexedAccess:true}, {noPropertyAccessFromIndexSignature:true}])
+    {isolatedModules:'true'}, {noImplicitReturns:1}, {noImplicitOverride:1}, {exactOptionalPropertyTypes:1},
+    {noUncheckedIndexedAccess:1}, {noPropertyAccessFromIndexSignature:true}])
     project(t, 'export const n = 1;', {}, waveOptions(options))('check', 2)
 })
 test('noImplicitReturns distinguishes strict missing returns from partial returns', t => {
@@ -14392,8 +14394,8 @@ test('wave2 generic pipe two MonoType ops and identity passed to generic map ope
     export function swAll<O extends ObsIn<any>>(): Op<O, ObsVal<O>> { return swMap(id); }
   `
   project(t, src, {}, cfg)('check', 0)
-  // Negative: incompatible return type from pipe
-  project(t, src.replace('export function sched<T>(src: Obs<T>, s: number): Obs<T>', 'export function sched<T>(src: Obs<T>, s: number): Obs<number>'), {}, cfg)('check', 2)
+  // Negative: incompatible return type from pipe (with value slot so Obs<T> is not structurally empty)
+  project(t, src.replace('class Obs<T> {', 'class Obs<T> { x!: T;').replace('export function sched<T>(src: Obs<T>, s: number): Obs<T>', 'export function sched<T>(src: Obs<T>, s: number): Obs<number>'), {}, cfg)('check', 2)
   // Negative: wrong operator passed to pipe
   project(t, src.replace('src.pipe(subOn(s), obsOn(s))', 'src.pipe(123, obsOn(s))'), {}, cfg)('check', 2)
 })
@@ -16218,4 +16220,244 @@ test('wave2 jose and immer narrowing fixes', t => {
   // immer: unique symbol index lookup inside intersection record
   project(t, 'const S: unique symbol = Symbol.for("s"); type D<B, T = { flag: boolean }> = { [S]: T } & B; export function f<T extends object>(p: D<T>) { p[S].flag = true; }', {}, cfg)('check', 0)
   project(t, 'const S: unique symbol = Symbol.for("s"); type D<B, T = { flag: boolean }> = { [S]: T } & B; export function f<T extends object>(p: D<T>) { p[S].flag = "bad"; }', {}, cfg)('check', 1)
+})
+
+test('intersection with all-optional record still rejects conflicting properties', t => {
+  project(t, 'type T = { a: number } & { x?: number }; const ok1: T = { a: 1 }; const ok2: T = { a: 1, x: 2 };')('check', 0, '--v2')
+  const bad = project(t, 'type T = { a: number } & { x?: number }; const bad: T = { a: 1, x: "bad" };')('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('shadowed undefined does not narrow optional-chain inequality guard', t => {
+  const src = 'function f(x: { p: number } | undefined, undefined: number) { if (x?.p !== undefined) return x.p; }'
+  const res = project(t, src)('check', 1, '--v2', '--json')
+  assert.ok(res.reports.length >= 1)
+})
+
+test('function is rejected for all-optional weak record without common properties', t => {
+  const res = project(t, 'declare const f: () => void; const x: { tag?: string } = f;')('check', 1, '--v2', '--json')
+  assert.deepEqual(res.reports.map(r => r.code), [2559])
+  const arrow = project(t, 'const x: { tag?: string } = () => {};')('check', 1, '--v2', '--json')
+  assert.deepEqual(arrow.reports.map(r => r.code), [2559])
+})
+
+test('lint preserves custom intersection members on URLSearchParams', t => {
+  const domConfig = { compilerOptions: { target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, types: [] } }
+  const floating = project(t, 'declare const p: URLSearchParams & { flush(): Promise<void> }; p.flush();', {}, domConfig)('lint', 1, '--json')
+  assert.equal(floating.stats.Unsupported, 0)
+  assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
+  const clean = project(t, 'declare const p: URLSearchParams & { flush(): Promise<void> }; p.append("a", "b");', {}, domConfig)('lint', 0, '--json')
+  assert.equal(clean.stats.Unsupported, 0)
+})
+
+test('Parameters rejects non-integer numeric literal index', t => {
+  const src = 'type P = Parameters<(a: string, b: number) => void>[1.5]; const x: P = 42;'
+  const res = project(t, src)('check', 2, '--v2', '--json')
+  assert.equal(res.stats.Unsupported, 1)
+})
+
+test('class static optional property is not assignable to required record property', t => {
+  const res = project(t, 'class C { static x?: number; } const r: { x: number } = C;')('check', 2, '--v2', '--json')
+  assert.equal(res.stats.Unsupported, 1)
+})
+
+test('deferred local async function without return infers Promise<void>', t => {
+  const src = [
+    'declare function useResource(dispose: () => Promise<void>): number;',
+    'function make() {',
+    '  async function dispose() { await Promise.resolve(); }',
+    '  return useResource(dispose);',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+  const syncSrc = [
+    'function make() {',
+    '  function dispose() { const x = 1; }',
+    '  const p: Promise<void> = dispose();',
+    '  return p;',
+    '}',
+  ].join('\n')
+  assert.deepEqual(project(t, syncSrc)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('async IIFE in generic PromiseLike constructor inherits awaited contextual type', t => {
+  const src = [
+    'class Box<T> { value: T; constructor(value: T) { this.value = value; } }',
+    'class BoxAsync<T> implements PromiseLike<Box<T>> {',
+    '  private _promise: Promise<Box<T>>;',
+    '  constructor(res: Promise<Box<T>>) { this._promise = res; }',
+    '  then<A, B>(ok?: (res: Box<T>) => A | PromiseLike<A>, bad?: (reason: unknown) => B | PromiseLike<B>): PromiseLike<A | B> {',
+    '    return this._promise.then(ok, bad);',
+    '  }',
+    '  static wrap<R>(fn: () => Promise<R>): () => BoxAsync<R> {',
+    '    return () => new BoxAsync((async () => { return new Box(await fn()); })());',
+    '  }',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('generic class inheritance preserves instanceof narrowing and constructor parameter identity', t => {
+  const src = [
+    'export type BaseAny = Base<any, any>;',
+    'export abstract class Base<A = any, B = any> { readonly _a: A; constructor(a: A) { this._a = a; } }',
+    'export class Sub<S = any> extends Base<S, any> { get shape(): S { return this._a; } }',
+    'function inspect(x: BaseAny): any {',
+    '  if (x instanceof Sub) { return x.shape; }',
+    '  return x;',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, src)('check', 0, '--v2', '--json').stats.Independent, 1)
+
+  const ctorImpl = [
+    'type ErrCtor = new (msg: string) => Error;',
+    'interface Opts { errCtor?: ErrCtor }',
+    'interface Query<T> { run(opt?: Opts | Opts["errCtor"]): Promise<T>; }',
+    'class QueryImpl<T> implements Query<T> {',
+    '  async run(opt?: Opts | Opts["errCtor"]): Promise<T> { return undefined as any; }',
+    '}',
+  ].join('\n')
+  assert.equal(project(t, ctorImpl)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('mapped types over literal unions preserve open indexed access and optional handler callbacks', t => {
+  const honoPattern = [
+    'type Keys = "json" | "query" | "body";',
+    'type Targets = { [K in Keys]: unknown };',
+    'type Validated<T extends Targets> = { [K in Keys]: [T[K]] extends [never] ? never : K }[Keys];',
+    'type Wrap<X> = { raw: X };',
+    'export type Mapped<T extends Targets> = {',
+    '  [K in Validated<T>]: K extends "json" | "body" ? Wrap<T[K]> : Wrap<T[K]>;',
+    '};',
+  ].join('\n')
+  assert.equal(project(t, honoPattern)('check', 0, '--v2', '--json').stats.Independent, 1)
+
+  const visitPattern = [
+    'interface ObjNode { _def: { type: "object" }; partial(): ObjNode; }',
+    'interface StrNode { _def: { type: "string" }; }',
+    'type AnyNode = ObjNode | StrNode;',
+    'type Kind = "object" | "string";',
+    'type NodeOf<K extends Kind> = [Extract<AnyNode, { _def: { type: K } }>] extends [never] ? AnyNode : Extract<AnyNode, { _def: { type: K } }>;',
+    'export type Handlers = { [K in Kind]?: (node: NodeOf<K>, rewritten: boolean) => AnyNode };',
+  ].join('\n')
+  assert.equal(project(t, visitPattern)('check', 0, '--v2', '--json').stats.Independent, 1)
+})
+
+test('wave2 merge: zod narrowing, spread, switch never, Pick, construct, and pipe/union inference', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'bundler', noEmit: true } }
+
+  // json.items = { anyOf: prefixItems }; json.items.anyOf!.push(rest);
+  const itemsOk = [
+    'type JSONSchema = { anyOf?: JSONSchema[]; items?: boolean | JSONSchema | JSONSchema[]; };',
+    'export function f(json: JSONSchema, prefixItems: JSONSchema[], rest: JSONSchema) {',
+    '  json.items = { anyOf: prefixItems };',
+    '  json.items.anyOf!.push(rest);',
+    '}',
+  ].join('\n')
+  project(t, itemsOk, {}, cfg)('check', 0, '--v2')
+  project(t, itemsOk.replace('json.items = { anyOf: prefixItems };', ''), {}, cfg)('check', 2, '--v2')
+  project(t, itemsOk.replace('json.items = { anyOf: prefixItems };', 'json.items = true;'), {}, cfg)('check', 2, '--v2')
+
+  // [...x] after truthiness narrowing on union containing TYPE_INDEXED with Set<T> | undefined default_type
+  const spreadUnionOk = [
+    'interface A { _zod: { values?: Set<string> } }',
+    'interface B { _zod: { values?: Set<number> } }',
+    'type U = A | B;',
+    'export function f(x: U) {',
+    '  const kv = x._zod.values;',
+    '  if (kv) { const arr = [...kv]; return arr; }',
+    '  return [];',
+    '}',
+  ].join('\n')
+  project(t, spreadUnionOk, {}, cfg)('check', 0, '--v2')
+  project(t, spreadUnionOk.replace('if (kv) { const arr = [...kv]; return arr; }', 'const arr = [...kv]; return arr;'), {}, cfg)('check', 2, '--v2')
+
+  // Exhaustive discriminated union switch default narrows to never
+  const switchOk = [
+    'type Check = { check: "a"; a: string } | { check: "b"; b: number };',
+    'export function f(def: Check): string {',
+    '  switch (def.check) {',
+    '    case "a": return def.a;',
+    '    case "b": return String(def.b);',
+    '    default: { void (def satisfies never); return ""; }',
+    '  }',
+    '}',
+  ].join('\n')
+  project(t, switchOk, {}, cfg)('check', 0, '--v2')
+  project(t, switchOk.replace('    case "b": return String(def.b);\n', ''), {}, cfg)('check', 2, '--v2')
+
+  // Pick<T, U[number]> where U extends readonly (keyof T)[]
+  const pickTuple = 'export function pickKeys<T extends object, U extends readonly (keyof T)[]>(obj: Pick<T, U[number]>): Pick<T, U[number]> { return obj; }'
+  project(t, pickTuple, {}, cfg)('check', 0, '--v2')
+  project(t, pickTuple.replace('readonly (keyof T)[]', 'readonly string[]'), {}, cfg)('check', 2, '--v2')
+
+  // Construct inference: SchemaClass<T> = { new (def: T["_zod"]["def"]): T }
+  const ctorOk = [
+    'interface Def { type: "str" }',
+    'interface S { _zod: { def: Def } }',
+    'type Ctor<T extends S> = { new (def: T["_zod"]["def"]): T };',
+    'declare function make<T extends S>(C: Ctor<T>, def: T["_zod"]["def"]): T;',
+    'interface StrSchema extends S { _zod: { def: Def } }',
+    'declare const StrSchema: { new (def: Def): StrSchema };',
+    'export const s: StrSchema = make(StrSchema, { type: "str" });',
+  ].join('\n')
+  project(t, ctorOk, {}, cfg)('check', 0, '--v2')
+  project(t, ctorOk.replace('declare const StrSchema: { new (def: Def): StrSchema };', 'declare const StrSchema: { new (def: number): StrSchema };'), {}, cfg)('check', 2, '--v2')
+
+  // Fresh object literal against 2-arg deferred alias
+  const deferredObj = [
+    'type Opts<A, B = string> = { a: A; b?: B } & { extra?: boolean };',
+    'declare function take(o: Opts<number, string>): void;',
+    'export function f() { take({ a: 1, b: "ok", extra: true }); }',
+  ].join('\n')
+  project(t, deferredObj, {}, cfg)('check', 0, '--v2')
+  project(t, deferredObj.replace('a: 1', 'a: "bad"'), {}, cfg)('check', 2, '--v2')
+
+  // union([this, arg]) tuple-vs-array contextual check
+  const unionPair = [
+    'interface Base { kind: string }',
+    'declare function union<T extends readonly Base[]>(items: T): T;',
+    'export function pair<A extends Base, B extends Base>(a: A, b: B) { return union([a, b]); }',
+  ].join('\n')
+  project(t, unionPair, {}, cfg)('check', 0, '--v2')
+  project(t, unionPair.replace('union([a, b])', 'union([a, 123])'), {}, cfg)('check', 1, '--v2')
+
+  // Negative without(): undefined | "a" | "b" | "c" is not assignable to "a" | "b" | "c"
+  project(t, 'type U = "a" | "b" | "c"; export function f(x: U | undefined): U { return x; }', {}, cfg)('check', 1, '--v2')
+})
+
+test('wave2 merge: Hono coinductive variance independence keeps leaf parameter checks sound', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', noEmit: true } }
+
+  // Positive: recursive-only references to BP/CP allow Hono<E, S, BP> -> Hono<E>
+  const honoOk = [
+    'interface Env { Variables?: Record<string, unknown> }',
+    'interface Schema {}',
+    'interface HandlerInterface<E extends Env, M extends string, S extends Schema, BP extends string, CP extends string> {',
+    '  <P extends string = CP>(h: (e: E) => void): HonoBase<E, S, BP, CP>;',
+    '}',
+    'class HonoBase<E extends Env = Env, S extends Schema = {}, BP extends string = "/", CP extends string = BP> {',
+    '  get!: HandlerInterface<E, "get", S, BP, CP>;',
+    '  notFound = (h: (e: E) => void): HonoBase<E, S, BP, CP> => this as any;',
+    '  basePath = <Sub extends string>(p: Sub): HonoBase<E, S, `${BP}${Sub}`, `${BP}${Sub}`> => this as any;',
+    '}',
+    'class Hono<E extends Env = Env, S extends Schema = {}, BP extends string = "/"> extends HonoBase<E, S, BP> {}',
+    'declare function f<E extends Env>(h: Hono<E>): void;',
+    'export function g<E extends Env, S extends Schema, BP extends string = "/">(app: Hono<E, S, BP>) { f(app); }',
+  ].join('\n')
+  project(t, honoOk, {}, cfg)('check', 0, '--v2')
+
+  // Negative: leaf field `readonly path!: BP` breaks independence and must NOT be accepted
+  const honoBadField = honoOk.replace(
+    '  basePath = <Sub extends string>(p: Sub): HonoBase<E, S, `${BP}${Sub}`, `${BP}${Sub}`> => this as any;',
+    '  readonly path!: BP;',
+  )
+  assert.notEqual(project(t, honoBadField, {}, cfg)('check', 2, '--v2', '--json').stats.Unsupported, 0)
+
+  // Negative: non-generic parameter mentioning BP directly breaks independence
+  const honoBadParam = honoOk.replace(
+    '  basePath = <Sub extends string>(p: Sub): HonoBase<E, S, `${BP}${Sub}`, `${BP}${Sub}`> => this as any;',
+    '  param!: (k: BP) => string;',
+  )
+  assert.notEqual(project(t, honoBadParam, {}, cfg)('check', 2, '--v2', '--json').stats.Unsupported, 0)
 })

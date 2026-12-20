@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { createBundler, createHmrRuntime } from '../src/index.mjs';
+import { createBundler, createHmrRuntime } from '../dist/index.mjs';
 
 function findChromeBinary() {
   const candidates = [

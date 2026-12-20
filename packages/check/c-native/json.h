@@ -71,7 +71,7 @@ static inline void json_fragment(FILE *out, const char *s, bool short_controls) 
       fputs("\\t", out);
     else if (kind == JSON_ESC_UNICODE)
       fprintf(out, "\\u%04x", c);
-    else if (c == 0xe2 && json_is_line_sep_bytes(c, (unsigned char)s[1], (unsigned char)s[2])) {
+    else if (c == 0xe2 && s[1] != '\0' && json_is_line_sep_bytes(c, (unsigned char)s[1], (unsigned char)s[2])) {
       fprintf(out, "\\u202%u", json_line_sep_digit((unsigned char)s[2]));
       s += 2;
     } else

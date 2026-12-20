@@ -34,19 +34,33 @@ export const targets = [
 export const abiIndependentAddons = ['compiler.node', 'compiler-napi.node'];
 export const abiDependentAddons = ['compiler-module.node', 'compiler-js.node'];
 export const addons = [...abiIndependentAddons, ...abiDependentAddons];
+export const checkBinary = 'pulsec-check-c';
+
+// Standalone native executables carried by POSIX platform packages (pulsec-check-c is POSIX C11).
+export function prebuiltExecutables(target) {
+  return target?.os === 'win32' ? [] : [checkBinary];
+}
 
 export function packageName(target) {
   return '@pulsec/' + target.name;
 }
 
-// The binaries a complete platform package holds, relative to its root. They sit under the release
-// so that the loader of another release finds nothing here (src/compiler-addon.cjs).
+// The Node.js addons a complete platform package holds, relative to its root. They sit under the
+// release so that the loader of another release finds nothing here (src/compiler-addon.cjs).
 export function packageFiles(version, abis = nodeAbis) {
   const files = abiIndependentAddons.map(name => version + '/' + name);
   for (const { modules } of abis) {
     for (const name of abiDependentAddons) files.push(version + '/abi' + modules + '/' + name);
   }
   return files;
+}
+
+// All files a platform package holds under the release directory, including POSIX executables.
+export function targetPackageFiles(target, version, abis = nodeAbis) {
+  return [
+    ...packageFiles(version, abis),
+    ...prebuiltExecutables(target).map(name => version + '/' + name),
+  ];
 }
 
 export function packageManifest(target, root) {
@@ -63,13 +77,22 @@ export function packageManifest(target, root) {
     cpu: [target.cpu],
     ...(target.libc ? { libc: [target.libc] } : {}),
     engines: root.engines,
-    files: packageFiles(root.version),
+    files: targetPackageFiles(target, root.version),
   };
 }
 
 // The platform packages as exact optional dependencies of the main package.
 export function optionalDependencies(version) {
   return Object.fromEntries(targets.map(target => [packageName(target), version]));
+}
+
+// The POSIX platform packages carrying pulsec-check-c as exact optional dependencies of @pulsec/check.
+export function checkOptionalDependencies(version) {
+  return Object.fromEntries(
+    targets
+      .filter(target => prebuiltExecutables(target).includes(checkBinary))
+      .map(target => [packageName(target), version]),
+  );
 }
 
 // What is still to publish, the main package last: a main package must never be on the registry

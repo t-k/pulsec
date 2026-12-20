@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { compileMatcher, nativeAvailable } from '../src/native.mjs'
+import { compileMatcher, nativeAvailable } from '../dist/native.mjs'
 
 // PICT covering rows. Columns are rules, candidates, kind width and high-bit predicates.
 const cases = [

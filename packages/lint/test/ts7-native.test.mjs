@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { scanDebuggerStatements } from '../src/native-lint.mjs'
-import { applyFixes } from '../src/fix.mjs'
+import { scanDebuggerStatements } from '../dist/native-lint.mjs'
+import { applyFixes } from '../dist/fix.mjs'
 
-const cli = resolve(import.meta.dirname, '../bin/pulsec-lint.mjs')
-const enginePath = resolve(import.meta.dirname, '../src/engine.mjs')
-const projectPath = resolve(import.meta.dirname, '../src/project.mjs')
+const cli = resolve(import.meta.dirname, '../dist/bin/pulsec-lint.mjs')
+const enginePath = resolve(import.meta.dirname, '../dist/engine.mjs')
+const projectPath = resolve(import.meta.dirname, '../dist/project.mjs')
 const nativeCheckBin = resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
 const hasNativeBin = existsSync(nativeCheckBin)
 

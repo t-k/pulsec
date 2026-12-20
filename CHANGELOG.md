@@ -6,6 +6,109 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-20
+
+### Fixed
+
+- **Release Workflow Declaration Typecheck (`.github/workflows/release.yml`)**:
+  - Updated the release verification job to run `npm run typecheck:ts7` and `tsc -p tsconfig.declarations.json --noEmit` (fixing `TS5112` when `tsconfig.json` is present at the repository root). Supersedes unpublished `v0.10.4` with all `v0.10.4` features and fixes included.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.5 (`@pulsec/check` 0.5.5, `@pulsec/lint` 0.5.5, `@pulsec/bundler` 0.4.5, `@pulsec/analyzer` 0.4.7, `@pulsec/minifier` 0.2.7, `@pulsec/dts` 0.2.11, `@pulsec/vite` 0.3.11, `@pulsec/vitest` 0.3.11, `@pulsec/node` 0.1.14).
+
+## [0.10.4] - 2026-12-20 (unpublished; superseded by 0.10.5)
+
+### Added
+
+- **Full TypeScript 7.1 Migration of JS Implementation Layer (`pulsec@0.10.4` and all `@pulsec/*` packages)**:
+  - Migrated all 86 plain JavaScript implementation files across `src/`, `bin/`, and `packages/*/src/` / `packages/*/bin/` to strict TypeScript 7.1 (`strict: true`, `erasableSyntaxOnly: true`, `module: "nodenext"`), compiling cleanly to `dist/` via `scripts/build-ts.mjs` (dogfooding `pulsec` with `node:stripTypeScriptTypes` bootstrap fallback and atomic staging swap).
+  - Native C11, F\*, Pulse, and PAL implementations are unchanged.
+- **App-Strict `tsconfig.json` & Solid `.tsx` Support in `pulsec-check-c` (`@pulsec/check@0.5.4`, `@pulsec/lint@0.5.4`)**:
+  - Implemented `noUncheckedIndexedAccess: true` (including array/index-signature reads, tuple/object-pattern destructuring, dot access on index signatures, `NodeListOf`, compound assignment, and `++`/`--` guards).
+  - Implemented `exactOptionalPropertyTypes: true` (`TS2375`/`TS2412` on object literals, dot & bracket writes, spreads, intersections, generic substitution, mapped types, class properties, and `Required<T>`).
+  - Implemented `compilerOptions.types` ambient declaration resolution (with strict package-name validation, `realpath()` containment checks, DEL/control-byte rejection, and `@types/node` cache-key hashing).
+  - Implemented sound `.tsx` checking under `jsx: "preserve"` + `jsxImportSource: "solid-js"` (resolving `JSX.IntrinsicElements`, component props/children/return types, member-expression tags, and `@jsxImportSource` pragma checks).
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.4 (`@pulsec/check` 0.5.4, `@pulsec/lint` 0.5.4, `@pulsec/bundler` 0.4.4, `@pulsec/analyzer` 0.4.6, `@pulsec/minifier` 0.2.6, `@pulsec/dts` 0.2.10, `@pulsec/vite` 0.3.10, `@pulsec/vitest` 0.3.10, `@pulsec/node` 0.1.13).
+
+### Fixed
+
+- **Solid JSX `ref={constIdent}` Reassignment (`pulsec@0.10.4`)**:
+  - Updated `native/compiler/lowering.c` to emit a callback-only ref handler (`_pSolidRef => typeof x === "function" ? x(_pSolidRef) : void 0`) for non-reassignable bindings (`const`, `import`, `function`, `class`), avoiding Rolldown `[ILLEGAL_REASSIGNMENT]` errors on `const [field, setField] = createSignal(); <input ref={setField} />` while preserving reassignment for `let`/`var`/parameter bindings and failing closed on deep nesting.
+- **Vite 6–8 / Vitest 4 `configEnvironment` Solid Conditions & Dedupe (`@pulsec/vite@0.3.10`, `@pulsec/vitest@0.3.10`)**:
+  - Implemented `configEnvironment(name, config, opts)` and `resolve.dedupe` for `solid-js` packages when `jsx: 'solid'` is enabled so Vitest 4 / Vite Environment API resolves `solid-js/web` to its client bundle (`dist/web.js`) instead of `dist/server.js`, while skipping SSR builds and server environments.
+
+## [0.10.3] - 2026-12-20
+
+### Added
+
+- **Solid Browser Conditions & Default `target: 'esnext'` in `@pulsec/vite@0.3.9` and `@pulsec/vitest@0.3.9`**:
+  - When `jsx: 'solid'` is configured, `@pulsec/vite` and `@pulsec/vitest` automatically contribute `'browser'` (and `'development'` in serve/test modes, preserving Vite's default `'module'` / `'production'` conditions when `resolve.conditions` is omitted, and skipping SSR builds) so `solid-js/web` resolves to its client bundle without needing `vite-plugin-solid`.
+  - Defaulted `target` to `'esnext'` in `@pulsec/vite` / `@pulsec/vitest` when `jsx: 'solid'` is enabled and `target` is not explicitly specified, and improved `SOLID_JSX_UNSUPPORTED` in `src/compiler-routes.cjs` to state `jsx: "solid" requires target: "esnext"` when another target is passed.
+- **Sound `noFallthroughCasesInSwitch: true` (`TS7029`) & `DeclineReasons` in `pulsec-check-c` (`@pulsec/check@0.5.3`, `@pulsec/lint@0.5.3`)**:
+  - Implemented `noFallthroughCasesInSwitch: true` (`TS7029: Fallthrough case in switch.`) with proper nested loop-break isolation (`break_targets_switch`) and cache-key tracking.
+  - Added `"DeclineReasons"` to `PULSEC_NATIVE_STATS=1` JSON stats output on `stderr` (even with `--json`) and populated decline reasons for `types`, `rootDir`, and `module`/`moduleResolution` incompatibilities.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.3 (`@pulsec/check` 0.5.3, `@pulsec/lint` 0.5.3, `@pulsec/bundler` 0.4.3, `@pulsec/analyzer` 0.4.5, `@pulsec/minifier` 0.2.5, `@pulsec/dts` 0.2.9, `@pulsec/vite` 0.3.9, `@pulsec/vitest` 0.3.9, `@pulsec/node` 0.1.12).
+
+### Fixed
+
+- **Solid JSX `await`/`yield` Lexical & Function-Boundary Scan (`pulsec@0.10.3`)**:
+  - Replaced the raw-byte `await`/`yield` scan in `native/compiler/lowering.c` with a lexical + function-boundary-aware scanner that allows nested `async` event handlers (`onClick={async () => { await f(); }}`), strings, template literal raw text, comments (including U+2028/U+2029 line terminators), regexes vs postfix `++`/`--` & `of` division, and property names (`obj.await`, `{ await: 1 }`), while still rejecting direct suspension (`{await x}`, `{yield x}`, ``{`${await x}`}``).
+- **TypeScript 7.x `--cache-dir` Probe Walk Performance (`@pulsec/check@0.5.3`)**:
+  - Updated `collectTs7Probes()` in `packages/check/src/ts7-native.mjs` to respect `tsconfig.json` `include`, `exclude`, `files`, `compilerOptions.outDir`, `extends` chains, and ignore `.worktree`/`.claude` directories — cutting cold `--cache-dir` checks on a 74-file / 30k-LoC project from **45.1s → 0.19s** and warm checks from **12.9s → 0.08s**.
+- **JSON Line-Separator Bounds Guard (`packages/check/c-native/json.h`)**:
+  - Guarded `json_is_line_sep_bytes` with `s[1] != '\0'` to prevent a 1-byte over-read on strings ending with a lone `0xE2` byte.
+
+## [0.10.2] - 2026-12-20
+
+### Added
+
+- **Prebuilt `pulsec-check-c` Binaries in POSIX `@pulsec/<platform>` Packages (`pulsec@0.10.2`, `@pulsec/check@0.5.2`, `@pulsec/lint@0.5.2`)**:
+  - Packaged prebuilt `pulsec-check-c` executables inside all 6 POSIX platform packages (`@pulsec/darwin-arm64`, `@pulsec/darwin-x64`, `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu`, `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl`) and injected them into `@pulsec/check`'s published `optionalDependencies` (`scripts/publish-packages.mjs`) so standalone external installs work immediately even with `--ignore-scripts` while keeping `npm sbom --package-lock-only` clean.
+  - Added `resolveNativeCheckCBin()` (used by both `@pulsec/check` and `@pulsec/lint`) with strict semver, expected-version, and realpath containment checks, plus CI tarball smoke verification (`scripts/smoke-installed.mjs`) and release-sync / SBOM enforcement (`test/prebuilt-packaging.test.mjs`).
+  - Documented prebuilt binary usage and external-project local build instructions in `packages/check/README.md`.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.2 (`@pulsec/check` 0.5.2, `@pulsec/lint` 0.5.2, `@pulsec/bundler` 0.4.2, `@pulsec/analyzer` 0.4.4, `@pulsec/minifier` 0.2.4, `@pulsec/dts` 0.2.8, `@pulsec/vite` 0.3.8, `@pulsec/vitest` 0.3.8, `@pulsec/node` 0.1.11).
+
+### Fixed
+
+- **TypeScript 7.x Alias Fallback in `@pulsec/check@0.5.2`**:
+  - Fixed `PULSEC_TS_PATH` (e.g. `PULSEC_TS_PATH=typescript-7` or a path to a TS 7.x directory) and dual-alias projects (`typescript@6.x` + `typescript-7` / `typescript-native`) to delegate to the TypeScript 7.x native `tsc` binary with incremental caching instead of failing with `TypeScript 5.9.3-6.x is required`.
+  - Hardened `spawnTsc` (removed `shell: true`, resolved npm `.cmd`/`.bat` shims safely), `pkg.bin` / `PULSEC_TS_PATH` containment, and trust boundaries.
+- **Large-File Minification & Bundling Size (`@pulsec/minifier@0.2.4`, `@pulsec/bundler@0.4.2`)**:
+  - Fixed `native/compiler/minifier.c` where destructured default parameters (`MTF_DESTRUCT_OBJ`) deopted the enclosing top-level scope and disabled top-level identifier mangling across large files (reducing a 1.04 MB extracted TypeScript syntax parser from 1,038 KB to 661 KB, `-36.3%`, within +3.4% of esbuild), removed overly broad `complex_param` deopts, and enabled redundant semicolon stripping and adjacent declaration merging inside IIFEs and callbacks.
+  - Fixed computed-key destructuring binding isolation (`const { [k]: v } = obj`), default-parameter direct `eval` deopt propagation to body scopes, and sloppy-mode `let` declaration merging before reserved keywords.
+
+## [0.10.0] - 2026-12-20
+
+### Added
+
+- **Native C11 Solid JSX Browser DOM Transform (`pulsec@0.10.0`, `@pulsec/bundler@0.4.0`)**:
+  - Added explicit `jsx: 'solid'` mode in `compile()`, CLI (`--jsx solid`), and `@pulsec/bundler` (`jsx: 'solid'`), lowering JSX/TSX directly in C11 to `solid-js/web` reactive DOM helpers (`template`, `spread`, `insert`, `createComponent`, `dynamicProperty`, `mergeProps`, `memo`).
+  - Supports static & dynamic elements, nested components, fragments, dotted component names, spread ordering, SVG namespace inheritance (isolated from attribute expressions), writable bare-identifier and member-expression `ref` bindings (`ref={el}`, `ref={holder.el}`), `<select value=...>` insert-before-spread ordering, source maps, and fail-closed diagnostics for unsupported directives (`use:*`, `class:*`) or suspension inside synchronous DOM accessors.
+  - Verified against real `solid-js/web` browser exports in jsdom (`scripts/solid-dom/smoke.mjs`, `test/compiler-solid.test.mjs`).
+- **Wave 1 Real-World TypeScript Projects in `pulsec-check-c` (`@pulsec/check@0.5.0`, `@pulsec/lint@0.5.0`)**:
+  - Added `p-queue` (5 files), `ky` (all 28 files including `Ky.ts`), `solid` v1.9.16, and scoped `yaml` / `date-fns` / `rxjs` fixtures to the shared pinned corpus (`packages/check/bench/wave1.mjs`, `packages/check/bench/bench-ci.mjs`, `scripts/corpus-smoke.mjs` — 25 pinned projects total) with `Unsupported: 0` and 100% diagnostic parity.
+  - Added support for mapped `-readonly` on callable records, `for (;;)` break narrowing joins, terminating `catch` binding restoration, optional-chain truthiness narrowing, generic 1-param predicate defaults, `Object.freeze`, `Object.fromEntries(Map)`, `URLSearchParams`, `Request`/`Response`, `AbortSignal`/`AbortController`, `MessageChannel`/`MessagePort`, `Date` components, and numeric index signatures.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.0 (`@pulsec/check` 0.5.0, `@pulsec/lint` 0.5.0, `@pulsec/bundler` 0.4.0, `@pulsec/analyzer` 0.4.2, `@pulsec/minifier` 0.2.2, `@pulsec/dts` 0.2.6, `@pulsec/vite` 0.3.6, `@pulsec/vitest` 0.3.6, `@pulsec/node` 0.1.9).
+
+### Fixed
+
+- Hardened Solid JSX lowering and `pulsec-check-c` soundness from 3-model review (`gpt-6.1-terra`, `gpt-6.2-sol`, `Gemini 4 Neon`):
+  - Fixed `<select>` initial `value` being applied before `<option>` insertion, writable member-expression `ref={holder.el}`, non-writable bare `ref` identifiers (`undefined`/`NaN`/`Infinity`), SVG namespace leak into attribute expressions, `<div / >` whitespace, 4096-attribute guard across `{...spread}`, and case-insensitive `jsxImportSource: 'solid-js'` in `@pulsec/bundler`.
+  - Fixed `Base & { x?: number }` optional-intersection conflict checking, weak-type `TS2559` rejection for `TYPE_FUNCTION -> all-optional TYPE_RECORD`, shadowed local `undefined` in optional-chain guards, `URLSearchParams`/`FormData` intersection member resolution in lint, `Date.prototype.setUTCFullYear` argument checking, `TYPE_CLASS` static property optionality, and non-integer `Parameters<Fn>[1.5]` index parsing.
+
 ## [0.9.1] - 2026-12-19
 
 ### Added

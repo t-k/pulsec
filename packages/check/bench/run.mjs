@@ -18,7 +18,7 @@ const { values } = parseArgs({
 const rounds = Number(values.rounds)
 assert(Number.isSafeInteger(rounds) && rounds > 0, 'Expected a positive round count')
 const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
-const check = resolve(import.meta.dirname, '../bin/pulsec-check.mjs')
+const check = resolve(import.meta.dirname, '../dist/bin/pulsec-check.mjs')
 const tools = {
   tsc: [process.execPath, tsc],
   check: [process.execPath, check],

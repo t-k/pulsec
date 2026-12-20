@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { analyzeModule } from '../src/index.mjs';
+import { analyzeModule } from '../dist/index.mjs';
 
 let sequence = 0;
 async function compare(source, file, expectedCalls) {

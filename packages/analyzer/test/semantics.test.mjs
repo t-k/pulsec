@@ -7,7 +7,7 @@ import {
   analyzeModule,
   analyzeModuleSymbolUsage,
   buildDependencyGraph,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('P0: 3-state sideEffectStatus (pure / effectful / unknown) rejects unsafe tree-shaking candidates', () => {
   // Pure declarations

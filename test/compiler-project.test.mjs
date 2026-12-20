@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import * as api from '../src/compiler.mjs';
+import * as api from '../dist/compiler.mjs';
 
 const src = 'export const x: number = 1;\n';
 function dir(t) {
@@ -37,7 +37,7 @@ test('cache distinguishes keys, repairs incomplete entries and survives process 
   const cacheDir = dir(t);
   const opts = { details: true, cacheDir };
   api.compile(src, opts);
-  const hit = spawnSync(process.execPath, ['-e', 'console.log(require("./src/compiler.cjs").compile(' +
+  const hit = spawnSync(process.execPath, ['-e', 'console.log(require("./dist/compiler.cjs").compile(' +
     JSON.stringify(src) + ',' + JSON.stringify(opts) + ').details.cache)'], { encoding: 'utf8' });
   assert.equal(hit.stdout.trim(), 'hit', hit.stderr);
   writeFileSync(join(cacheDir, readdirSync(cacheDir)[0]), 'partial');
@@ -80,7 +80,7 @@ test('incremental project supports overrides, removals, disk changes and disposa
 
 test('CLI diagnostics, explanation and strict validation', t => {
   const cwd = dir(t);
-  const run = (...args) => spawnSync(process.execPath, [resolve('bin/pulsec.mjs'), ...args], { cwd, encoding: 'utf8' });
+  const run = (...args) => spawnSync(process.execPath, [resolve('dist/bin/pulsec.mjs'), ...args], { cwd, encoding: 'utf8' });
   writeFileSync(join(cwd,'a.ts'), src);
   writeFileSync(join(cwd,'tsconfig.json'), '{"files":["a.ts"],"compilerOptions":{"target":"ESNext","paths":{"foo":["./a"]}}}');
   const doctor = run('doctor','--json');
@@ -101,8 +101,8 @@ test('CLI diagnostics, explanation and strict validation', t => {
 
 test('Vite and Vitest share persistent results across plugin instances', async t => {
   const cacheDir = dir(t);
-  const { default: vite } = await import('../packages/vite/src/index.cjs');
-  const { default: vitest } = await import('../packages/vitest/src/index.cjs');
+  const { default: vite } = await import('../packages/vite/dist/index.cjs');
+  const { default: vitest } = await import('../packages/vitest/dist/index.cjs');
   const id = join(cacheDir, 'test.ts');
   function run(code, plugin = vite) {
     return plugin({ cacheDir, tsconfig: false }).transform(code, id);
@@ -151,7 +151,7 @@ test('incremental diagnostics invalidate old output and never become hits', asyn
 });
 
 test('explain reports the fallback route without changing output', () => {
-  const result = spawnSync(process.execPath, ['bin/pulsec.mjs', '--explain', '--target', 'es2015', '-'],
+  const result = spawnSync(process.execPath, ['dist/bin/pulsec.mjs', '--explain', '--target', 'es2015', '-'],
     { encoding: 'utf8', input: 'export async function f() { await 1; }\n' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(JSON.parse(result.stderr).fallbackReason, /es2015/);
@@ -170,7 +170,7 @@ test('strict and disk cache honor inherited and non-enumerable options', t => {
 
 test('doctor without a config checks the installation and explicit missing configs fail', t => {
   const cwd = dir(t);
-  const run = (...args) => spawnSync(process.execPath, [resolve('bin/pulsec.mjs'), 'doctor', '--json', ...args], { cwd, encoding:'utf8' });
+  const run = (...args) => spawnSync(process.execPath, [resolve('dist/bin/pulsec.mjs'), 'doctor', '--json', ...args], { cwd, encoding:'utf8' });
   const probe = run();
   assert.equal(probe.status, 0, probe.stderr);
   assert.equal(JSON.parse(probe.stdout).files, 0);
@@ -178,7 +178,7 @@ test('doctor without a config checks the installation and explicit missing confi
 });
 
 test('cache stores only clean successful results, even if a backend emits with diagnostics', async t => {
-  const { cachedCompile } = await import('../src/compiler-cache.cjs');
+  const { cachedCompile } = await import('../dist/compiler-cache.cjs');
   const cacheDir = dir(t);
   for (const result of [
     { code: null, diagnostics: [] },

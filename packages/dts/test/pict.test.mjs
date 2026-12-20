@@ -9,7 +9,7 @@ import {
   bundleEntries,
   createDtsCache,
   emitProject,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pictPath = path.resolve(__dirname, '../verification/pict/dts-bundler.tsv');

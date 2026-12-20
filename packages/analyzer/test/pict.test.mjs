@@ -9,7 +9,7 @@ import {
   analyzeBatch,
   analyzeFiles,
   buildDependencyGraph,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 const pictPath = fileURLToPath(new URL('../verification/pict/analyzer.tsv', import.meta.url));
 const seedPath = fileURLToPath(new URL('../verification/pict/analyzer.seed.tsv', import.meta.url));

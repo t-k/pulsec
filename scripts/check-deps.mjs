@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
-import { analyzeModule } from '../packages/analyzer/src/index.mjs';
+import { analyzeModule } from '../packages/analyzer/dist/index.mjs';
 
 const rootDir = resolve(import.meta.dirname, '..');
 const scanRoots = [
@@ -17,7 +17,7 @@ function walk(dir) {
     const full = resolve(dir, entry.name);
     if (entry.isDirectory()) {
       walk(full);
-    } else if (/\.(mjs|cjs|js)$/.test(entry.name)) {
+    } else if (/\.(mjs|cjs|js|mts|cts|ts)$/.test(entry.name) && !/\.d\.[mc]?ts$/.test(entry.name)) {
       files.push(full);
     }
   }
@@ -28,6 +28,29 @@ files.sort();
 const unresolved = [];
 const graph = new Map();
 
+function resolveCandidates(base) {
+  const candidates = [base];
+  if (base.endsWith('.mjs')) candidates.push(`${base.slice(0, -4)}.mts`);
+  else if (base.endsWith('.cjs')) candidates.push(`${base.slice(0, -4)}.cts`);
+  else if (base.endsWith('.js')) {
+    candidates.push(`${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.d.ts`);
+  }
+  candidates.push(
+    `${base}.mjs`,
+    `${base}.cjs`,
+    `${base}.js`,
+    `${base}.mts`,
+    `${base}.cts`,
+    `${base}.ts`,
+    resolve(base, 'index.mjs'),
+    resolve(base, 'index.cjs'),
+    resolve(base, 'index.mts'),
+    resolve(base, 'index.cts'),
+    resolve(base, 'index.ts'),
+  );
+  return candidates;
+}
+
 for (const file of files) {
   const source = readFileSync(file, 'utf8');
   const analysis = analyzeModule(source, { file });
@@ -36,17 +59,10 @@ for (const file of files) {
     const spec = imp.specifier;
     if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
     const base = resolve(dirname(file), spec);
-    const hit = [
-      base,
-      `${base}.mjs`,
-      `${base}.cjs`,
-      `${base}.js`,
-      resolve(base, 'index.mjs'),
-      resolve(base, 'index.cjs'),
-    ].find(existsSync);
+    const hit = resolveCandidates(base).find(existsSync);
     if (!hit) {
       unresolved.push(`${relative(rootDir, file)} -> ${spec}`);
-    } else {
+    } else if (imp.kind !== 'type') {
       deps.push(hit);
     }
   }

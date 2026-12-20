@@ -1,8 +1,8 @@
 // Compare LPT estimators using the production IPC path on repeated builds.
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
-import { compile, disposeCompilePool } from '../src/compiler.mjs';
-import { compileBatch } from '../src/compiler-batch.cjs';
+import { compile, disposeCompilePool } from '../dist/compiler.mjs';
+import { compileBatch } from '../dist/compiler-batch.cjs';
 import { ensureRealworldCorpus } from './fetch-realworld-benchmarks.mjs';
 import { measureInterleaved } from './bench-metrics.mjs';
 

@@ -283,6 +283,6 @@ void proof_project_arena_and_json(void) {
   } else {
     assert(cl == 0U);
   }
-  assert(is_control_byte(ch) == (ch < 32U));
+  assert(is_control_byte(ch) == (ch < 32U || ch == 127U));
   assert(is_json_escape_byte(ch) == (ch == '/' || ch == '\\' || ch == '"'));
 }

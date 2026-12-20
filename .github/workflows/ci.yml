@@ -87,7 +87,7 @@ jobs:
       - name: Smoke-test packed tarball without optional typescript peer
         if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
         run: |
-          tarball=$(npm pack --quiet)
+          tarball=$(npm pack --quiet | tail -n 1)
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp" "$tarball"' EXIT
           cp "$tarball" "$tmp/"

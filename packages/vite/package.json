@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/vite",
-  "version": "0.3.5",
+  "version": "0.3.11",
   "description": "Ultra-fast Vite TypeScript/TSX/JSX transform plugin powered by pulsec.",
   "keywords": [
     "vite",
@@ -20,26 +20,26 @@
     "directory": "packages/vite"
   },
   "type": "module",
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     },
     "./transform": {
-      "require": "./src/transform.cjs"
+      "require": "./dist/transform.cjs"
     }
   },
   "files": [
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "README.md",
@@ -52,10 +52,12 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package vite",
+    "prepack": "node ../../scripts/build-ts.mjs --package vite --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.9.1"
+    "pulsec": "^0.10.3"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"

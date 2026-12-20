@@ -10,10 +10,10 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pulsec = require(rootDir);
-const minifier = require(path.join(rootDir, 'packages/minifier/src/index.cjs'));
-const analyzer = require(path.join(rootDir, 'packages/analyzer/src/index.cjs'));
-const dts = require(path.join(rootDir, 'packages/dts/src/index.cjs'));
-const bundler = require(path.join(rootDir, 'packages/bundler/src/index.cjs'));
+const minifier = require(path.join(rootDir, 'packages/minifier/dist/index.cjs'));
+const analyzer = require(path.join(rootDir, 'packages/analyzer/dist/index.cjs'));
+const dts = require(path.join(rootDir, 'packages/dts/dist/index.cjs'));
+const bundler = require(path.join(rootDir, 'packages/bundler/dist/index.cjs'));
 const checkBin = path.join(rootDir, 'packages/check/build/pulsec-check-c');
 
 test('native compile, minifier, analyzer, dts, and bundler handle embedded NUL bytes without truncation or crashes', (t) => {

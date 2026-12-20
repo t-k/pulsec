@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 // The native route publishes JavaScript without asking V8, so a literal it accepts must be one that V8 accepts
 // in strict code. Generated literals mix every kind of escape with ordinary text.
@@ -118,7 +118,7 @@ test('a key that is compared as written keeps the short list of escapes', () => 
 
 test('a character outside the Basic Multilingual Plane is read as a pattern character, not inside a class', async () => {
   const { createRequire } = await import('node:module');
-  const { compile } = createRequire(import.meta.url)('../src/compiler.cjs');
+  const { compile } = createRequire(import.meta.url)('../dist/compiler.cjs');
   for (const pattern of ['/🐷/g', '/a🐷+b/', '/🐷{2}/u', '/\\/\\.🐷\\//']) {
     const source = `export const a = ${pattern};`;
     const result = compile(Buffer.from(source), { file: 'astral.ts' });

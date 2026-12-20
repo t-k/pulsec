@@ -36,7 +36,7 @@ no	ps	error
 
 for (const row of cases) {
   run(`flat plugin reports UTF-16 ranges: ${row}`, async () => {
-    const { lintESLint } = await import('../src/eslint.mjs')
+    const { lintESLint } = await import('../dist/eslint.mjs')
     const [bom, newline, level] = row.split('\t')
     const prefix = (bom === 'yes' ? '\uFEFF' : '') + '// test' + breaks[newline] + '/*😃*/ '
     const config = {
@@ -54,7 +54,7 @@ for (const row of cases) {
 }
 
 run('preserves parse errors and unmatched files', async () => {
-  const { lintESLint } = await import('../src/eslint.mjs')
+  const { lintESLint } = await import('../dist/eslint.mjs')
   const [error] = await lintESLint('const a = ;', { config: [{}] })
   assert.equal(error.fatal, true)
   assert.equal(error.start, 10)
@@ -68,7 +68,7 @@ run('preserves parse errors and unmatched files', async () => {
 run('runs a typed plugin using the explicit parser configuration', {
   skip: !installed('typescript-eslint')
 }, async () => {
-  const { lintESLint } = await import('../src/eslint.mjs')
+  const { lintESLint } = await import('../dist/eslint.mjs')
   const { default: ts } = await import('typescript-eslint')
   const config = {
     files: ['**/*.ts'],
@@ -87,7 +87,7 @@ run('runs a typed plugin using the explicit parser configuration', {
 })
 
 run('exposes typed parser services to plugins and corrects first-line BOM offsets', async () => {
-  const { lintESLint } = await import('../src/eslint.mjs')
+  const { lintESLint } = await import('../dist/eslint.mjs')
   const { default: ts } = await import('typescript')
   const { Linter } = await import('eslint')
   const text = '42;'
@@ -136,12 +136,12 @@ run('exposes typed parser services to plugins and corrects first-line BOM offset
 })
 
 run('returns no messages when the configured rule passes', async () => {
-  const { lintESLint } = await import('../src/eslint.mjs')
+  const { lintESLint } = await import('../dist/eslint.mjs')
   assert.deepEqual(await lintESLint('let n = 1;', { config: { rules: { 'no-debugger': 'error' } } }), [])
 })
 
 run('an embedded BOM does not shift offsets', async () => {
-  const { lintESLint } = await import('../src/eslint.mjs')
+  const { lintESLint } = await import('../dist/eslint.mjs')
   const [diagnostic] = await lintESLint('/*\uFEFF*/debugger;', { config: { rules: { 'no-debugger': 'error' } } })
   assert.equal(diagnostic.start, 5)
   assert.equal(diagnostic.column, 6)

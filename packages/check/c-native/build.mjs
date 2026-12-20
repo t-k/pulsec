@@ -45,6 +45,10 @@ for (const name of readdirSync(v2, { recursive: true }).filter(f => /\.[ch]$/.te
 const flags = ['-std=c11', '-D_XOPEN_SOURCE=700', ...(process.platform === 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []),
   '-pthread', '-I' + native,
   ...['check', 'check/generated', 'compiler', 'runtime'].map(dir => '-I' + native + '/' + dir)]
+const macosMinFlags = process.platform === 'darwin' && process.env.MACOSX_DEPLOYMENT_TARGET
+  ? [`-mmacosx-version-min=${process.env.MACOSX_DEPLOYMENT_TARGET}`]
+  : []
+const extraCflags = (process.env.PULSEC_CHECK_CFLAGS || '').trim().split(/\s+/).filter(Boolean)
 const sanitize = process.argv.includes('--sanitize')
 mkdirSync(dirname(output), { recursive: true })
 const sources = [unit ? 'test/core.c' : 'main.c', 'project.c', 'syntax.c', 'legacy_engine.c']
@@ -52,7 +56,15 @@ if (lintOnly) flags.push('-DPULSEC_LINT_ONLY')
 mkdirSync(resolve(here, 'build'), { recursive: true })
 // Module discovery and tokenization require the shared analyzer and extracted parser.
 sources.push(native + '/compiler/analyzer.c', native + '/compiler/generated/Custard.c')
-const cc = process.env.CC || (process.platform === 'darwin' ? '/usr/bin/clang' : 'clang')
+function defaultCompiler() {
+  if (process.platform === 'darwin') return '/usr/bin/clang'
+  for (const candidate of ['clang', 'cc', 'gcc']) {
+    const probe = spawnSync(candidate, ['--version'], { stdio: 'ignore' })
+    if (!probe.error && probe.status === 0) return candidate
+  }
+  return 'cc'
+}
+const cc = process.env.CC || defaultCompiler()
 if (!lintOnly) {
   const req = createRequire(import.meta.url)
   const listLibDts = (dir) => (existsSync(dir) ? readdirSync(dir).filter(f => /^lib\..+\.d\.ts$/.test(f)).sort() : [])
@@ -147,7 +159,8 @@ if (!lintOnly) {
 const cacheVersion = 'pulsec-c-cache-' + hash.digest('hex').slice(0, 16)
 flags.push(`-DPULSEC_CACHE_VERSION="${cacheVersion}"`)
 const result = spawnSync(cc, [
-  ...flags, ...(sanitize ? ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer'] : ['-O2']),
+  ...flags, ...macosMinFlags, ...extraCflags,
+  ...(sanitize ? ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer'] : ['-O2']),
   ...sources,
   ...core.map(file => native + '/check/' + file + '.c'), '-o', output
 ], { cwd: here, stdio: 'inherit' })

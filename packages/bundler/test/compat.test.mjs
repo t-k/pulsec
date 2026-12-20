@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { bundle, createBundler, createHmrRuntime } from '../src/index.mjs';
+import { bundle, createBundler, createHmrRuntime } from '../dist/index.mjs';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

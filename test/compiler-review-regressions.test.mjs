@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { compile, emitDeclaration } = require('../src/compiler.cjs');
+const { compile, emitDeclaration } = require('../dist/compiler.cjs');
 
 async function evalEsm(code) {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);

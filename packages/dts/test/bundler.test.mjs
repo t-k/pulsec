@@ -11,7 +11,7 @@ import {
   bundleEntries,
   createDtsCache,
   emitProject,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 test('bundleEntries shares common dependency emission in a single batch and supports cache', async () => {
   const files = {

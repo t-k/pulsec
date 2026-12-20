@@ -11,7 +11,7 @@ import {
   defineRule,
   applyFixes,
   RuleTester,
-} from '../src/engine.mjs'
+} from '../dist/engine.mjs'
 
 const rows = readFileSync(new URL('../../../verification/pict/lint.tsv', import.meta.url), 'utf8')
   .trim()

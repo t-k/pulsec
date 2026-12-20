@@ -160,12 +160,29 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22) | ((uint64_t)p->segmenter << 23) |
       ((uint64_t)p->check_v2 << 24) | ((uint64_t)p->strict << 25) | ((uint64_t)p->property_init << 26) |
       ((uint64_t)p->property_init_set << 27) | ((uint64_t)p->error_cause << 28) |
-      ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30);
+      ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30) |
+      ((uint64_t)p->no_fallthrough << 31) |
+      ((uint64_t)p->no_unchecked_indexed_access << 32) |
+      ((uint64_t)p->exact_optional_property_types << 33) |
+      ((uint64_t)p->jsx_preserve << 34);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
   pulsec_sha256_str(&ctx, p->jsx_factory);
   pulsec_sha256_str(&ctx, p->jsx_fragment);
+  pulsec_sha256_str(&ctx, p->jsx_import_source);
+  pulsec_sha256_str(&ctx, p->node_index_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_index_size);
+  if (p->node_index_source && p->node_index_size > 0)
+    pulsec_sha256_update(&ctx, p->node_index_source, p->node_index_size);
+  pulsec_sha256_str(&ctx, p->node_async_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_async_size);
+  if (p->node_async_source && p->node_async_size > 0)
+    pulsec_sha256_update(&ctx, p->node_async_source, p->node_async_size);
+  pulsec_sha256_str(&ctx, p->node_undici_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_undici_size);
+  if (p->node_undici_source && p->node_undici_size > 0)
+    pulsec_sha256_update(&ctx, p->node_undici_source, p->node_undici_size);
   pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
   for (size_t i = 0; i < p->lib_count; i++)
     pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);
@@ -214,6 +231,36 @@ static void emit_stats(const Project *p, int status, size_t independent, size_t 
           "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":%zu,\"SyntaxOnly\":%zu,"
           "\"Unsupported\":%zu,\"Diagnostics\":%zu",
           independent, p->floating ? independent : 0, p->lint && !p->floating ? independent : 0, unsupported, count);
+  if (unsupported > 0) {
+    fputs(",\"DeclineReasons\":[", stderr);
+    if (p->unsupported_config) {
+      quoted(stderr, p->unsupported_reason ? p->unsupported_reason : "unsupported tsconfig");
+    } else {
+      size_t emitted = 0;
+      for (size_t i = 0; i < p->count && emitted < 8; i++) {
+        const Module *m = p->files[i];
+        if (p->lint && !m->root)
+          continue;
+        if (!m->unsupported && !m->syntax_error)
+          continue;
+        if (emitted++)
+          fputc(',', stderr);
+        const char *reason = m->unsupported_reason ? m->unsupported_reason
+                           : m->syntax_error ? "parse failed" : "unsupported";
+        size_t plen = strlen(m->path);
+        if (!strncmp(reason, m->path, plen) && reason[plen] == ':') {
+          quoted(stderr, reason);
+        } else {
+          fputc('"', stderr);
+          json_fragment(stderr, m->path, false);
+          fputs(": ", stderr);
+          json_fragment(stderr, reason, false);
+          fputc('"', stderr);
+        }
+      }
+    }
+    fputc(']', stderr);
+  }
   if (shadow)
     fprintf(stderr, ",\"Shadow\":{\"V1Status\":%d,\"V2Status\":%d,\"V2Independent\":%zu,"
                     "\"V2Unsupported\":%zu,\"V2Diagnostics\":%zu}",

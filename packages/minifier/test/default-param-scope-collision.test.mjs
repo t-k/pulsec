@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { minify } from '../src/index.mjs';
+import { minify } from '../dist/index.mjs';
 
 const MIN_OPTS = { whitespace: true, syntax: true, identifiers: true };
 

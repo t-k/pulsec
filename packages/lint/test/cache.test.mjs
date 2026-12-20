@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createProject } from '../src/project.mjs'
-import { lintFiles, noDebugger } from '../src/engine.mjs'
+import { createProject } from '../dist/project.mjs'
+import { lintFiles, noDebugger } from '../dist/engine.mjs'
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'lint-project-'))

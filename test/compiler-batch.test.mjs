@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, compileBatch, disposeCompilePool } from '../src/compiler.mjs';
+import { compile, compileBatch, disposeCompilePool } from '../dist/compiler.mjs';
 
 test('compileBatch matches single compile() in exact order across concurrency levels and input types', async () => {
   const entries = [];

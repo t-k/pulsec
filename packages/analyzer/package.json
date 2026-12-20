@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/analyzer",
-  "version": "0.4.1",
+  "version": "0.4.7",
   "description": "Ultra-fast native C11+SIMD import/export and dependency graph analyzer for TypeScript, TSX, and JavaScript.",
   "keywords": [
     "typescript",
@@ -25,26 +25,25 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-analyze": "bin/pulsec-analyze.mjs"
+    "pulsec-analyze": "dist/bin/pulsec-analyze.mjs"
   },
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     }
   },
   "files": [
-    "bin/",
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "README.md",
@@ -57,9 +56,11 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package analyzer",
+    "prepack": "node ../../scripts/build-ts.mjs --package analyzer --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.9.1"
+    "pulsec": "^0.10.3"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/node",
-  "version": "0.1.8",
+  "version": "0.1.14",
   "description": "Zero-IPC synchronous Node.js TypeScript/TSX/JSX module loader powered by pulsec and module.registerHooks.",
   "keywords": [
     "typescript",
@@ -20,30 +20,29 @@
   },
   "type": "module",
   "bin": {
-    "pulsec-node": "bin/pulsec-node.mjs"
+    "pulsec-node": "dist/bin/pulsec-node.mjs"
   },
-  "main": "./src/index.cjs",
-  "module": "./src/index.mjs",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
   "types": "./index.d.ts",
   "exports": {
     ".": {
       "import": {
         "types": "./index.d.ts",
-        "default": "./src/index.mjs"
+        "default": "./dist/index.mjs"
       },
       "require": {
         "types": "./index.d.cts",
-        "default": "./src/index.cjs"
+        "default": "./dist/index.cjs"
       }
     },
     "./register": {
-      "import": "./src/register.mjs",
-      "require": "./src/register.cjs"
+      "import": "./dist/register.mjs",
+      "require": "./dist/register.cjs"
     }
   },
   "files": [
-    "bin/",
-    "src/",
+    "dist/",
     "index.d.ts",
     "index.d.cts",
     "README.md",
@@ -56,9 +55,11 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package node",
+    "prepack": "node ../../scripts/build-ts.mjs --package node --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.9.1"
+    "pulsec": "^0.10.3"
   }
 }

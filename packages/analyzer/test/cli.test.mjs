@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildDependencyGraph } from '../src/index.mjs';
+import { buildDependencyGraph } from '../dist/index.mjs';
 
-const binPath = fileURLToPath(new URL('../bin/pulsec-analyze.mjs', import.meta.url));
+const binPath = fileURLToPath(new URL('../dist/bin/pulsec-analyze.mjs', import.meta.url));
 
 test('CLI: --json, --cycles, --unused, --affected', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-analyze-cli-'));

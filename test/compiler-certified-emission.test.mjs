@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { auditCases, referenceObjections } from '../scripts/audit-compiler-v8.mjs';
 import { ambiguityCases, certificationCases } from '../scripts/generate-compiler-validation-cases.mjs';
-import { compile } from '../src/compiler.mjs';
+import { compile } from '../dist/compiler.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 // Each test launches its own audit process against the same immutable addon.

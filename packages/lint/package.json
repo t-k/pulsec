@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/lint",
-  "version": "0.4.1",
+  "version": "0.5.5",
   "description": "Type-aware TypeScript lint rules with shared traversal and batch matching",
   "license": "Apache-2.0",
   "repository": {
@@ -13,21 +13,20 @@
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "default": "./src/index.mjs"
+      "default": "./dist/index.mjs"
     },
     "./eslint": {
       "types": "./eslint.d.ts",
-      "default": "./src/eslint.mjs"
+      "default": "./dist/eslint.mjs"
     },
-    "./lsp": "./bin/pulsec-lsp.mjs"
+    "./lsp": "./dist/bin/pulsec-lsp.mjs"
   },
   "bin": {
-    "pulsec-lint": "bin/pulsec-lint.mjs",
-    "pulsec-lsp": "bin/pulsec-lsp.mjs"
+    "pulsec-lint": "dist/bin/pulsec-lint.mjs",
+    "pulsec-lsp": "dist/bin/pulsec-lsp.mjs"
   },
   "files": [
-    "bin/",
-    "src/",
+    "dist/",
     "native/",
     "*.d.ts",
     "ESLINT.md"
@@ -36,6 +35,8 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "build": "node ../../scripts/build-ts.mjs --package lint",
+    "prepack": "node ../../scripts/build-ts.mjs --package lint --clean",
     "test": "node --test test/*.test.mjs",
     "build:native": "node native/build.mjs"
   },
@@ -49,6 +50,6 @@
     }
   },
   "dependencies": {
-    "@pulsec/check": "^0.4.1"
+    "@pulsec/check": "^0.5.3"
   }
 }

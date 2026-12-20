@@ -230,9 +230,9 @@ static char peek(Reader *r) {
   }
 }
 static bool is_control_byte(uint8_t c)
-  _ensures(return == (c < 32))
+  _ensures(return == (c < 32 || c == 127))
 {
-  return c < 32;
+  return c < 32 || c == 127;
 }
 static bool is_json_escape_byte(uint8_t c)
   _ensures(return == (c == 47 || c == 92 || c == 34))
@@ -372,8 +372,26 @@ static const char *locate(Arena *a, const char *dir, const char *spec, bool conf
       const char *extensions[] = {".ts", ".tsx", ".d.ts", ".mts", ".cts"};
       for (size_t i = 0; i < 5; i++) {
         char *path = format(a, "%s%s", base, extensions[i]);
-        if (regular(path))
+        if (regular(path)) {
+          if (!relative) {
+            char real_base[PATH_MAX], real_entry[PATH_MAX];
+            const char *slash = strchr(spec, '/');
+            if (slash && spec[0] == '@')
+              slash = strchr(slash + 1, '/');
+            char *nm_dir = join(a, dir, "node_modules");
+            char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : nm_dir;
+            if (!realpath(pkg_root, real_base) && !realpath(nm_dir, real_base))
+              continue;
+            if (!realpath(path, real_entry))
+              continue;
+            size_t base_len = strlen(real_base);
+            bool inside = !strncmp(real_entry, real_base, base_len) &&
+                          (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
+            if (!inside)
+              continue;
+          }
           return path;
+        }
       }
     }
     if (directory(base)) {
@@ -381,8 +399,25 @@ static const char *locate(Arena *a, const char *dir, const char *spec, bool conf
       const char *entry = value(pkg, config ? "tsconfig" : "types");
       if (!entry && !config)
         entry = value(pkg, "typings");
-      if (entry && regular(join(a, base, entry)))
-        return join(a, base, entry);
+      if (entry && entry[0]) {
+        bool invalid_entry = entry[0] == '/' || strchr(entry, '\\') != NULL || eq(entry, "..") ||
+                             !strncmp(entry, "../", 3) || strstr(entry, "/../") != NULL || ends(entry, "/..");
+        for (const unsigned char *s = (const unsigned char *)entry; !invalid_entry && *s; s++)
+          invalid_entry = is_control_byte(*s);
+        if (invalid_entry)
+          return NULL;
+        char *joined = join(a, base, entry);
+        char real_base[PATH_MAX], real_entry[PATH_MAX];
+        if (realpath(base, real_base) && realpath(joined, real_entry)) {
+          size_t base_len = strlen(real_base);
+          bool inside = !strncmp(real_entry, real_base, base_len) &&
+                        (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
+          if (!inside)
+            return NULL;
+          if (regular(real_entry))
+            return format(a, "%s", real_entry);
+        }
+      }
       if (config) {
         char *path = join(a, base, "tsconfig.json");
         if (regular(path))
@@ -391,8 +426,19 @@ static const char *locate(Arena *a, const char *dir, const char *spec, bool conf
         const char *index[] = {"index.ts", "index.tsx", "index.d.ts"};
         for (int i = 0; i < 3; i++) {
           char *path = join(a, base, index[i]);
-          if (regular(path))
+          if (regular(path)) {
+            if (!relative) {
+              char real_base[PATH_MAX], real_entry[PATH_MAX];
+              if (!realpath(base, real_base) || !realpath(path, real_entry))
+                return NULL;
+              size_t base_len = strlen(real_base);
+              bool inside = !strncmp(real_entry, real_base, base_len) &&
+                            (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
+              if (!inside)
+                return NULL;
+            }
             return path;
+          }
         }
       }
     }
@@ -483,7 +529,8 @@ static bool supported_option(Json *j) {
   if (eq(j->key, "paths"))
     return j->kind == '{';
   const char *bools[] = {
-      "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
+      "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode", "noFallthroughCasesInSwitch",
+      "noUncheckedIndexedAccess", "exactOptionalPropertyTypes",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
@@ -583,7 +630,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (jsx && jsx->kind == '"') {
     c->has_jsx = true;
     c->classic_jsx = !strcasecmp(jsx->value, "react") || !strcasecmp(jsx->value, "preserve");
+    p->jsx_preserve = !strcasecmp(jsx->value, "preserve");
   }
+  if (value(opts, "jsxImportSource"))
+    p->jsx_import_source = value(opts, "jsxImportSource");
   if (value(opts, "jsxFactory"))
     p->jsx_factory = value(opts, "jsxFactory");
   if (value(opts, "jsxFragmentFactory"))
@@ -596,9 +646,11 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (!p->lint) {
     if (value(opts, "rootDir")) {
       char canonical[PATH_MAX];
-      if (!realpath(join(a, dir, value(opts, "rootDir")), canonical) || !directory(canonical))
+      if (!realpath(join(a, dir, value(opts, "rootDir")), canonical) || !directory(canonical)) {
         p->unsupported_config = true;
-      else
+        if (!p->unsupported_reason)
+          p->unsupported_reason = "unsupported compilerOptions.rootDir";
+      } else
         p->root_dir = format(a, "%s%s", canonical, eq(canonical, "/") ? "" : "/");
     }
     if (value(opts, "moduleResolution"))
@@ -620,8 +672,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     if (value(opts, "target"))
       c->target = value(opts, "target");
     const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
-                          "forceConsistentCasingInFileNames"};
-    bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case};
+                          "forceConsistentCasingInFileNames", "noFallthroughCasesInSwitch",
+                          "noUncheckedIndexedAccess", "exactOptionalPropertyTypes"};
+    bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case,
+                     &p->no_fallthrough, &p->no_unchecked_indexed_access, &p->exact_optional_property_types};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
       Json *option = get(opts, keys[i]);
       if (option)
@@ -986,14 +1040,23 @@ static bool async_storage_declaration(const char *src, const V2Ast *ast) {
 static bool node_declarations(Project *p, const char *dir) {
   Arena *a = &p->arena;
   const char *entry = locate(a, dir, "@types/node", false);
-  const char *index = entry ? read_all(a, entry, NULL) : NULL;
+  size_t index_size = 0;
+  char *index = entry ? read_all(a, entry, &index_size) : NULL;
   if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
     return false;
   dir = parent(a, entry);
-  if (strstr(index, "/// <reference path=\"web-globals/fetch.d.ts\"") && !locate(a, dir, "undici-types", false))
-    return false;
-  size_t size;
-  const char *src = read_all(a, join(a, dir, "async_hooks.d.ts"), &size);
+  const char *undici = NULL;
+  char *undici_src = NULL;
+  size_t undici_size = 0;
+  if (strstr(index, "/// <reference path=\"web-globals/fetch.d.ts\"")) {
+    undici = locate(a, dir, "undici-types", false);
+    if (!undici)
+      return false;
+    undici_src = read_all(a, undici, &undici_size);
+  }
+  char *async_path = join(a, dir, "async_hooks.d.ts");
+  size_t size = 0;
+  char *src = read_all(a, async_path, &size);
   V2Ast ast = {0};
   bool ok = src && v2_parse(&ast, src, size, false, true) && !ast.diag_len && async_storage_declaration(src, &ast);
   v2_free_ast(&ast);
@@ -1050,6 +1113,18 @@ static bool node_declarations(Project *p, const char *dir) {
         p->node_util = found && alias;
       else
         p->node_stream = found;
+    }
+    char real_buf[PATH_MAX];
+    p->node_index_path = realpath(entry, real_buf) ? format(a, "%s", real_buf) : entry;
+    p->node_index_source = index;
+    p->node_index_size = index_size;
+    p->node_async_path = realpath(async_path, real_buf) ? format(a, "%s", real_buf) : async_path;
+    p->node_async_source = src;
+    p->node_async_size = size;
+    if (undici) {
+      p->node_undici_path = realpath(undici, real_buf) ? format(a, "%s", real_buf) : undici;
+      p->node_undici_source = undici_src;
+      p->node_undici_size = undici_size;
     }
   }
   return ok;
@@ -1303,14 +1378,65 @@ bool load_project(Project *p, const char *path) {
                                 : "unsupported tsconfig references";
   p->explicit_types = c.types != NULL;
   if (!p->lint && c.types && c.types->child) {
+    const char *cfg_dir = parent(a, real);
+    for (Json *item = c.types->child; item; item = item->next) {
+      const char *bad_reason = NULL;
+      if (item->kind != '"' || !item->value || !item->value[0]) {
+        bad_reason = "unsupported compilerOptions.types";
+      } else {
+        const char *name = item->value;
+        bool invalid = name[0] == '/' || name[0] == '.' || strchr(name, '\\') != NULL ||
+                       eq(name, "..") || eq(name, ".") ||
+                       !strncmp(name, "../", 3) || strstr(name, "/../") != NULL || ends(name, "/..") ||
+                       !strncmp(name, "./", 2) || strstr(name, "/./") != NULL || ends(name, "/.");
+        for (const unsigned char *s = (const unsigned char *)name; !invalid && *s; s++)
+          invalid = is_control_byte(*s);
+        if (invalid) {
+          bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+        } else if (eq(name, "node")) {
 #ifndef PULSEC_LINT_ONLY
-    Json *item = c.types->child;
-    if (p->check_v2 && p->skip_lib_check && !item->next && item->kind == '"' && eq(item->value, "node")) {
-      p->node_types = node_declarations(p, parent(a, real));
-    }
+          if (p->check_v2 && p->skip_lib_check && node_declarations(p, cfg_dir))
+            p->node_types = true;
+          else
 #endif
-    if (!p->node_types)
-      p->unsupported_config = true;
+            bad_reason = "unsupported compilerOptions.types entry 'node'";
+        } else {
+#ifndef PULSEC_LINT_ONLY
+          const char *entry = p->check_v2 ? locate(a, cfg_dir, format(a, "@types/%s", name), false) : NULL;
+          if (!entry && p->check_v2)
+            entry = locate(a, cfg_dir, name, false);
+          if (!entry) {
+            bad_reason = format(a, "unresolved compilerOptions.types entry '%s'", name);
+          } else if (!ends(entry, ".d.ts") && !ends(entry, ".d.mts") && !ends(entry, ".d.cts")) {
+            bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+          } else if (!add(p, entry, false, NULL)) {
+            bad_reason = format(a, "unresolved compilerOptions.types entry '%s'", name);
+          }
+#else
+          bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
+#endif
+        }
+      }
+      if (bad_reason) {
+        p->unsupported_config = true;
+        p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, bad_reason) : bad_reason;
+      }
+    }
+  }
+  if (!p->lint && p->no_fallthrough && !p->check_v2) {
+    p->unsupported_config = true;
+    const char *reason = "unsupported compilerOptions.noFallthroughCasesInSwitch=true";
+    p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
+  }
+  if (!p->lint && p->no_unchecked_indexed_access && !p->check_v2) {
+    p->unsupported_config = true;
+    const char *reason = "unsupported compilerOptions.noUncheckedIndexedAccess=true";
+    p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
+  }
+  if (!p->lint && p->exact_optional_property_types && !p->check_v2) {
+    p->unsupported_config = true;
+    const char *reason = "unsupported compilerOptions.exactOptionalPropertyTypes=true";
+    p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
   }
   p->target = c.target;
   if (!c.explicit_lib && c.target)
@@ -1322,11 +1448,17 @@ bool load_project(Project *p, const char *path) {
   }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
-  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))
+  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext")) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported module/moduleResolution combination";
+  }
   if (p->verbatim && ((!c.module && !c.target) || (c.module &&
-      (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16")))))
+      (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16"))))) {
     p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "unsupported verbatimModuleSyntax/module combination";
+  }
   if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx))) {
     p->unsupported_config = true;
     if (!p->unsupported_reason)

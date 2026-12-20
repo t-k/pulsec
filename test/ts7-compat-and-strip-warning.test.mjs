@@ -35,11 +35,11 @@ function makeFakeTs7Project(prefix) {
 test('TS 7.x installed: native compile works, fallback/doctor/check/lint give structured errors, PULSEC_TS_PATH & typescript-6 recover', () => {
   const tmp = makeFakeTs7Project('pulsec-ts7-compat-');
   try {
-    const checkBin = path.join(repoRoot, 'packages/check/bin/pulsec-check.mjs');
-    const lintBin = path.join(repoRoot, 'packages/lint/bin/pulsec-lint.mjs');
-    const pulsecBin = path.join(repoRoot, 'bin/pulsec.mjs');
-    const compilerCjs = path.join(repoRoot, 'src/compiler.cjs');
-    const dtsCjs = path.join(repoRoot, 'src/compiler-dts.cjs');
+    const checkBin = path.join(repoRoot, 'packages/check/dist/bin/pulsec-check.mjs');
+    const lintBin = path.join(repoRoot, 'packages/lint/dist/bin/pulsec-lint.mjs');
+    const pulsecBin = path.join(repoRoot, 'dist/bin/pulsec.mjs');
+    const compilerCjs = path.join(repoRoot, 'dist/compiler.cjs');
+    const dtsCjs = path.join(repoRoot, 'dist/compiler-dts.cjs');
 
     // 1. Native-only compile succeeds even with TS 7.0.2 in cwd node_modules
     const nativeRes = spawnSync(
@@ -189,7 +189,7 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
 });
 
 test('stripTypeScriptTypes ExperimentalWarning is suppressed while other warnings pass through, and details reports usage', () => {
-  const compilerCjs = path.join(repoRoot, 'src/compiler.cjs');
+  const compilerCjs = path.join(repoRoot, 'dist/compiler.cjs');
   const script = `
     const { compile } = require(${JSON.stringify(compilerCjs)});
     const fast = compile('export const a: number = 1;', { file: 'a.ts', details: true });
