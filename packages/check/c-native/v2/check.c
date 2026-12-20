@@ -7210,6 +7210,26 @@ static TypeId lower_type(Checker *c, uint32_t i) {
     }
     if (n.child_count == 1 && node(c, child(c, i, 0)).kind == KQualifiedName) {
       uint32_t q = child(c, i, 0);
+      if (node(c, q).child_count == 2 && node(c, child(c, q, 0)).kind == KQualifiedName &&
+          node(c, child(c, q, 0)).child_count == 2 &&
+          node(c, child(c, child(c, q, 0), 0)).kind == KIdentifier &&
+          eq(text(c, child(c, child(c, q, 0), 1)), "prototype")) {
+        const char *cls_name = text(c, child(c, child(c, q, 0), 0));
+        const char *mem_name = text(c, child(c, q, 1));
+        Binding *val = find(c->values, cls_name);
+        Binding *cls = val ? val : find(c->types, cls_name);
+        if (cls) {
+          TypeId ctor = val ? val->type : cls->query ? cls->query : c->graph.types[cls->type].construct;
+          V2Type ct = c->graph.types[ctor];
+          TypeId proto = (ct.kind == TYPE_CLASS && ct.signature) ? ct.signature->result : cls->type;
+          Property *m = proto > TYPE_POISON ? instance_member(c, proto, mem_name) : NULL;
+          if (m && !m->owner && m->type > TYPE_POISON) {
+            use_binding(c, cls);
+            return m->type;
+          }
+        }
+        return TYPE_POISON;
+      }
       if (node(c, q).child_count != 2 || node(c, child(c, q, 0)).kind != KIdentifier)
         return TYPE_POISON;
       if (builtin(c, child(c, q, 0), "Object") && eq(text(c, child(c, q, 1)), "prototype"))
@@ -20364,6 +20384,70 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         return spread_callback(c, s, tuple, spread, value);
       }
     }
+    if (s->rest && s->count == 1 && s->type_count >= 1 && count == 1 && l.kind != KLessThanToken &&
+        node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
+        c->graph.types[s->parameters[0]].kind == TYPE_DEFERRED &&
+        c->graph.types[s->parameters[0]].literal && eq(c->graph.types[s->parameters[0]].literal, "rest tuple")) {
+      TypeId spread = synth_expr(c, child(c, child(c, i, 1), 0));
+      if (spread > TYPE_POISON && c->graph.types[spread].kind == TYPE_DEFERRED &&
+          c->graph.types[spread].literal && eq(c->graph.types[spread].literal, "rest tuple") &&
+          c->graph.types[spread].aliasCount == c->graph.types[s->parameters[0]].aliasCount) {
+        TypeMapper *map = alloc_zero(c->graph.arena, s->type_count * sizeof *map);
+        for (uint32_t k = 0; k < s->type_count; k++)
+          map[k] = (TypeMapper){s->type_params[k], 0, k + 1 < s->type_count ? &map[k + 1] : NULL};
+        bool ok = true;
+        for (uint32_t h = 0; ok && h < c->graph.types[spread].aliasCount; h++)
+          ok = infer_argument(c, map, c->graph.types[s->parameters[0]].aliasTypeArguments[h],
+                              c->graph.types[spread].aliasTypeArguments[h], 0);
+        if (ok && expected > TYPE_POISON && expected != TYPE_UNKNOWN && expected != TYPE_ANY) {
+          TypeId ra = c->graph.types[s->result].application ? c->graph.types[s->result].application : s->result;
+          TypeId ea = c->graph.types[expected].application ? c->graph.types[expected].application : expected;
+          if (c->graph.types[ra].kind == TYPE_APPLICATION && c->graph.types[ea].kind == TYPE_APPLICATION &&
+              c->graph.types[ra].base == c->graph.types[ea].base && c->graph.types[ra].count == c->graph.types[ea].count)
+            for (uint32_t k = 0; k < c->graph.types[ra].count; k++)
+              for (uint32_t m = 0; m < s->type_count; m++)
+                if (!map[m].argument && c->graph.types[ra].members[k] == map[m].parameter)
+                  map[m].argument = c->graph.types[ea].members[k];
+        }
+        bool all_bound = ok;
+        for (uint32_t k = 0; all_bound && k < s->type_count; k++) {
+          if (!map[k].argument || map[k].argument == TYPE_POISON ||
+              !satisfies_constraint(c, map[k].argument, c->graph.types[map[k].parameter].base, 0))
+            all_bound = false;
+        }
+        if (all_bound)
+          return instantiate_call_result(c, s->result, map[0]);
+      }
+    }
+    if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
+        node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
+        c->graph.types[s->parameters[0]].kind == TYPE_ARRAY) {
+      TypeId spread = synth_expr(c, child(c, child(c, i, 1), 0));
+      if (spread > TYPE_POISON && c->graph.types[spread].kind == TYPE_ARRAY) {
+        TypeId formal_e = c->graph.types[s->parameters[0]].base;
+        TypeId actual_e = c->graph.types[spread].base;
+        if (c->graph.types[formal_e].kind == TYPE_UNION && c->graph.types[actual_e].kind == TYPE_UNION) {
+          V2Type fu = c->graph.types[formal_e];
+          TypeId f_rem = formal_e, a_rem = actual_e;
+          for (uint32_t k = 0; k < fu.count; k++) {
+            TypeId arm = fu.members[k];
+            if (c->graph.types[arm].kind != TYPE_PARAMETER &&
+                v2_relate(&c->graph, arm, actual_e) == REL_TRUE) {
+              f_rem = without(c, f_rem, arm);
+              a_rem = without(c, a_rem, arm);
+            }
+          }
+          if (f_rem != TYPE_NEVER && a_rem != TYPE_NEVER) {
+            formal_e = f_rem;
+            actual_e = a_rem;
+          }
+        }
+        TypeMapper map = {s->type_params[0], 0, NULL};
+        if (infer_argument(c, &map, formal_e, actual_e, 0) && map.argument > TYPE_POISON &&
+            satisfies_constraint(c, map.argument, c->graph.types[s->type_params[0]].base, 0))
+          return instantiate_call_result(c, s->result, map);
+      }
+    }
     if (s->rest && s->count == 1 && s->type_count && s->parameters[0] == s->type_params[s->type_count - 1]) {
       V2Type tuple = c->graph.types[bound(c, s->parameters[0])];
       if (tuple.kind == TYPE_ARRAY && s->type_count == 1 && !sig->overload && count && l.kind != KLessThanToken) {
@@ -23316,6 +23400,10 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
   if (sig && sig->rest && !sig->overload && sig->count == 1 && sig->type_count == 1 &&
       sig->parameters[0] == sig->parameter && c->graph.types[sig->constraint].kind == TYPE_ARRAY && argc &&
       node(c, child(c, i, 1)).kind != KSpreadElement)
+    return generic_call(c, i, sig, context);
+  if (sig && sig->rest && sig->count == 1 && sig->type_count == 1 && argc == 1 &&
+      node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
+      c->graph.types[sig->parameters[0]].kind == TYPE_ARRAY)
     return generic_call(c, i, sig, context);
   if (sig && sig->parameter && sig->type_count == 1 && !sig->overload && !sig->rest) {
     if (argc == 1 && sig->count == 1 && sig->result == sig->parameter && sig->constraint == TYPE_UNKNOWN &&

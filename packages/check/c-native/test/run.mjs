@@ -14614,3 +14614,32 @@ test('wave2 generic call pre-infers callback parameter from later non-arrow argu
   // Negative: accessing nonexistent property on pre-inferred state
   project(t, src.replace('subscriber: destination', 'missing: destination'), {}, cfg)('check', 2)
 })
+
+test('wave2 single-spread generic rest tuple/array calls and typeof Class.prototype.member', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; }
+    interface SchedulerLike { schedule(): void; }
+    interface OperatorFunction<T, R> { (source: Observable<T>): Observable<R>; }
+    type InputTuple<T> = { [K in keyof T]: Observable<T[K]> };
+    declare function concat<T, A extends readonly unknown[]>(...sources: [...InputTuple<A>]): OperatorFunction<T, T | A[number]>;
+    export function concatWith<T, A extends readonly unknown[]>(...otherSources: [...InputTuple<A>]): OperatorFunction<T, T | A[number]> {
+      return concat(...otherSources);
+    }
+    declare function of<T>(...args: Array<T | SchedulerLike>): Observable<T>;
+    export function ew<T>(...values: Array<T | SchedulerLike>): Observable<T> {
+      return of(...values);
+    }
+    export class Sched {
+      create(m: string): string { return m; }
+    }
+    export interface Helpers {
+      create: typeof Sched.prototype.create;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: wrong method return type through typeof Class.prototype.member
+  project(t, src + '\nexport const bad: Helpers = { create: (m: string) => 123 };', {}, cfg)('check', 1)
+  // Negative: incompatible rest tuple return type in concatWith
+  project(t, src.replace('OperatorFunction<T, T | A[number]> {\n      return concat(...otherSources);', 'OperatorFunction<T, string> {\n      return concat(...otherSources);'), {}, cfg)('check', 2)
+})
