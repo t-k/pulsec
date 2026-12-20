@@ -160,7 +160,7 @@ if (import.meta.main) {
   // Force bootstrap mode so --pack-only and verify produce byte-identical dist/ regardless
   // of whether native addons are present in build/.
   const ensureDist = () => {
-    const built = spawnSync(process.execPath, [resolve(repository, 'scripts/build-ts.mjs')], {
+    const built = spawnSync(process.execPath, [resolve(repository, 'scripts/build-ts.mjs'), '--clean'], {
       cwd: repository,
       env: { ...process.env, PULSEC_TS_BOOTSTRAP: '1' },
       stdio: 'inherit',

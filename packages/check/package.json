@@ -30,7 +30,7 @@
     "build": "node ../../scripts/build-ts.mjs --package check",
     "test": "node --test test/*.test.mjs",
     "build:native": "node c-native/build.mjs",
-    "prepack": "node ../../scripts/build-ts.mjs --package check && node c-native/build.mjs --stage-vendor",
+    "prepack": "node ../../scripts/build-ts.mjs --package check --clean && node c-native/build.mjs --stage-vendor",
     "postpack": "node c-native/build.mjs --clean-vendor"
   },
   "engines": {

@@ -118,6 +118,7 @@
   },
   "scripts": {
     "install": "node scripts/install.mjs",
+    "prepack": "node scripts/build-ts.mjs --package pulsec --clean",
     "build": "node scripts/build-compiler.mjs && node scripts/build-ts.mjs",
     "build:pgo": "node scripts/build-compiler.mjs --pgo",
     "build:audit": "node scripts/build-compiler.mjs --audit-v8",

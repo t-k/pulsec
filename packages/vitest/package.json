@@ -50,7 +50,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-ts.mjs --package vitest",
-    "prepack": "node ../../scripts/build-ts.mjs --package vitest",
+    "prepack": "node ../../scripts/build-ts.mjs --package vitest --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

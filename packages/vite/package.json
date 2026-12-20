@@ -53,7 +53,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-ts.mjs --package vite",
-    "prepack": "node ../../scripts/build-ts.mjs --package vite",
+    "prepack": "node ../../scripts/build-ts.mjs --package vite --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

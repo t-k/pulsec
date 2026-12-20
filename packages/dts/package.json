@@ -61,7 +61,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-ts.mjs --package dts",
-    "prepack": "node ../../scripts/build-ts.mjs --package dts",
+    "prepack": "node ../../scripts/build-ts.mjs --package dts --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

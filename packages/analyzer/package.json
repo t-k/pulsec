@@ -57,7 +57,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-ts.mjs --package analyzer",
-    "prepack": "node ../../scripts/build-ts.mjs --package analyzer",
+    "prepack": "node ../../scripts/build-ts.mjs --package analyzer --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
