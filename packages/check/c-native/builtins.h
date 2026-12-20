@@ -300,6 +300,8 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       return STR;
     return decline(c);
   }
+  if (self == DATE && is(key, "setUTCFullYear") && n >= 1 && n <= 3)
+    return NUMBER_TYPE;
   if (self == DATE && !n) {
     if (is(key, "getTime") || is(key, "getUTCFullYear") || is(key, "valueOf") || is(key, "getFullYear") ||
         is(key, "getMonth") || is(key, "getDate") || is(key, "getDay") || is(key, "getUTCMilliseconds"))
@@ -394,7 +396,7 @@ static Type platform_member(Context *c, Type self, Token *key, Token **rest) {
       return expression(c, args->child, find(args->child, NULL, ","));
   }
   if (self == DOM_ELEMENT || self == DOM_FRAGMENT || self == EVENT_SOURCE || self == DOM_DOCUMENT) {
-    if (is(key, "addEventListener") || is(key, "removeEventListener"))
+    if (is(key, "addEventListener") || is(key, "removeEventListener") || is(key, "postMessage"))
       return VOID;
     if (is(key, "dispatchEvent"))
       return BOOLEAN;

@@ -293,7 +293,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   if (tp->incomplete)
     return TYPE_POISON;
   if (tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
-      tp->kind == TYPE_FUNCTION || tp->kind == TYPE_TUPLE || tp->kind == TYPE_COLLECTION ||
+      tp->kind == TYPE_FUNCTION || tp->kind == TYPE_CLASS || tp->kind == TYPE_TUPLE || tp->kind == TYPE_COLLECTION ||
       (tp->kind == TYPE_RECORD && !tp->application)) {
     unsigned hash = 0;
     for (const TypeMapper *m = &mapper; m; m = m->next)
@@ -717,6 +717,10 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
           return g->types[element].base;
       }
     }
+    if (t.literal && eq(t.literal, "Partial") && t.aliasCount == 1 &&
+        g->types[args[0]].kind == TYPE_DEFERRED && g->types[args[0]].literal &&
+        eq(g->types[args[0]].literal, "Partial") && g->types[args[0]].aliasCount == 1)
+      return args[0];
     if (t.aliasCount && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
       return source;
     t.aliasTypeArguments = args;
@@ -729,7 +733,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
     return TYPE_POISON;
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
-      t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
+      t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_CLASS && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
   /* 先頭の引数が共通でも後続の型引数で分散させ、同一性はチェーン全体で判定する。 */
   unsigned hash = 0;
