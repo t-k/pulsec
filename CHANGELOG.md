@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-20
+
+### Added
+
+- **Native C11 Solid JSX Browser DOM Transform (`pulsec@0.10.0`, `@pulsec/bundler@0.4.0`)**:
+  - Added explicit `jsx: 'solid'` mode in `compile()`, CLI (`--jsx solid`), and `@pulsec/bundler` (`jsx: 'solid'`), lowering JSX/TSX directly in C11 to `solid-js/web` reactive DOM helpers (`template`, `spread`, `insert`, `createComponent`, `dynamicProperty`, `mergeProps`, `memo`).
+  - Supports static & dynamic elements, nested components, fragments, dotted component names, spread ordering, SVG namespace inheritance (isolated from attribute expressions), writable bare-identifier and member-expression `ref` bindings (`ref={el}`, `ref={holder.el}`), `<select value=...>` insert-before-spread ordering, source maps, and fail-closed diagnostics for unsupported directives (`use:*`, `class:*`) or suspension inside synchronous DOM accessors.
+  - Verified against real `solid-js/web` browser exports in jsdom (`scripts/solid-dom/smoke.mjs`, `test/compiler-solid.test.mjs`).
+- **Wave 1 Real-World TypeScript Projects in `pulsec-check-c` (`@pulsec/check@0.5.0`, `@pulsec/lint@0.5.0`)**:
+  - Added `p-queue` (5 files), `ky` (all 28 files including `Ky.ts`), `solid` v1.9.16, and scoped `yaml` / `date-fns` / `rxjs` fixtures to the shared pinned corpus (`packages/check/bench/wave1.mjs`, `packages/check/bench/bench-ci.mjs`, `scripts/corpus-smoke.mjs` — 25 pinned projects total) with `Unsupported: 0` and 100% diagnostic parity.
+  - Added support for mapped `-readonly` on callable records, `for (;;)` break narrowing joins, terminating `catch` binding restoration, optional-chain truthiness narrowing, generic 1-param predicate defaults, `Object.freeze`, `Object.fromEntries(Map)`, `URLSearchParams`, `Request`/`Response`, `AbortSignal`/`AbortController`, `MessageChannel`/`MessagePort`, `Date` components, and numeric index signatures.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.0 (`@pulsec/check` 0.5.0, `@pulsec/lint` 0.5.0, `@pulsec/bundler` 0.4.0, `@pulsec/analyzer` 0.4.2, `@pulsec/minifier` 0.2.2, `@pulsec/dts` 0.2.6, `@pulsec/vite` 0.3.6, `@pulsec/vitest` 0.3.6, `@pulsec/node` 0.1.9).
+
+### Fixed
+
+- Hardened Solid JSX lowering and `pulsec-check-c` soundness from 3-model review (`gpt-6.1-terra`, `gpt-6.2-sol`, `Gemini 4 Neon`):
+  - Fixed `<select>` initial `value` being applied before `<option>` insertion, writable member-expression `ref={holder.el}`, non-writable bare `ref` identifiers (`undefined`/`NaN`/`Infinity`), SVG namespace leak into attribute expressions, `<div / >` whitespace, 4096-attribute guard across `{...spread}`, and case-insensitive `jsxImportSource: 'solid-js'` in `@pulsec/bundler`.
+  - Fixed `Base & { x?: number }` optional-intersection conflict checking, weak-type `TS2559` rejection for `TYPE_FUNCTION -> all-optional TYPE_RECORD`, shadowed local `undefined` in optional-chain guards, `URLSearchParams`/`FormData` intersection member resolution in lint, `Date.prototype.setUTCFullYear` argument checking, `TYPE_CLASS` static property optionality, and non-integer `Parameters<Fn>[1.5]` index parsing.
+
 ## [0.9.1] - 2026-12-19
 
 ### Added
