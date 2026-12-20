@@ -746,11 +746,14 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool unresolved = false;
     Relation result = all ? REL_TRUE : REL_FALSE;
     for (uint32_t i = 0; i < u->count; i++) {
-      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, &unresolved);
+      bool arm_unknown = false;
+      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, &arm_unknown);
       if (r == (all ? REL_FALSE : REL_TRUE)) {
         result = r;
+        unresolved = arm_unknown;
         break;
       }
+      unresolved |= arm_unknown;
       if (r == REL_MAYBE)
         result = r;
     }

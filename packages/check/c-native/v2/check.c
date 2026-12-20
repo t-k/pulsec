@@ -28594,11 +28594,16 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
        node(c, child(c, i, 1)).kind == KFunctionExpression ||
        node(c, child(c, i, 1)).kind == KCallExpression ||
        node(c, child(c, i, 1)).kind == KConditionalExpression) &&
-      !builtin(c, child(c, target, 0), "Object") && !builtin(c, child(c, target, 0), "Array")) {
+      !builtin(c, child(c, target, 0), "Object") && !builtin(c, child(c, target, 0), "Array") &&
+      !builtin(c, child(c, target, 0), "Math")) {
     const char *mname = text(c, child(c, target, 1));
     if (mname && !eq(mname, "push") && !eq(mname, "unshift") && !eq(mname, "assign") &&
         !eq(mname, "defineProperty") && !eq(mname, "defineProperties") && !eq(mname, "create")) {
+      const char *saved_recv_decline = c->modules[c->index].decline;
+      Report *saved_recv_reports = *c->tail;
       TypeId recv = synth_expr(c, child(c, target, 0));
+      if (recv == TYPE_POISON && *c->tail == saved_recv_reports)
+        c->modules[c->index].decline = saved_recv_decline;
       if (recv > TYPE_POISON &&
           ((c->graph.types[recv].kind == TYPE_APPLICATION && instance_member(c, recv, mname)) ||
            (c->graph.types[recv].kind == TYPE_RECORD && member(c->graph.types[recv], mname)))) {

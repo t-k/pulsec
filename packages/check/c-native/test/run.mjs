@@ -15219,6 +15219,56 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 ky Math.min with conditional first argument does not leak speculative Math decline', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    export class K {
+      #timeout: number | false = 100;
+      eff(remaining: number): number | undefined {
+        const m = Math.min(this.#timeout === false ? Number.POSITIVE_INFINITY : this.#timeout, remaining);
+        return m === Number.POSITIVE_INFINITY ? undefined : m;
+      }
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: non-numeric argument to Math.min must still fail with TS2345
+  const bad = project(t, src.replace('remaining)', "'bad')"), {}, cfg)('check', 1, '--json')
+  assert.equal(bad.reports[0].code, 2345)
+})
+
+test('wave2 relate union arm_unknown does not leak from losing arm into winning recursive proof', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Hook { (opts: Opts): boolean | void; }
+    interface Opts {
+      a?: boolean | Hook;
+      b?: string | (() => void);
+      next?: Opts;
+      hooks?: { init?: Hook[] };
+    }
+    type PartialOpts = {
+      a?: boolean | Hook;
+      b?: string | (() => void);
+      next?: PartialOpts;
+      hooks?: { init?: ((opts: PartialOpts) => boolean | void)[] };
+    };
+    export function wrap(f: (o: Opts) => void): (o: PartialOpts) => void {
+      return f;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: incompatible recursive return type must still be rejected
+  project(t, src.replace('boolean | void;', 'number;'), {}, cfg)('check', 2)
+  // Negative: incompatible union callback return type must not pass
+  project(t, "export function f(x: boolean | (() => number)): boolean | (() => string) { return x; }", {}, cfg)('check', 2)
+  // Adjacent: union source with a failing arm must still reject even when another arm matches
+  const badUnion = `
+    export function f(x: string | number): string { return x; }
+  `
+  const r = project(t, badUnion, {}, cfg)('check', 1, '--json')
+  assert.equal(r.reports[0].code, 2322)
+})
+
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `
