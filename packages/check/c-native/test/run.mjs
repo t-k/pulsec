@@ -14490,3 +14490,20 @@ test('wave2 ArrayLike multi-param generic inference and overloaded filter return
   // Negative: non-boolean predicate return in skip
   project(t, src.replace('count <= index', 'String(index)'), {}, cfg)('check', 1)
 })
+
+test('wave2 mapped projection rest tuple overload compatibility', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Box<T> { value: T; }
+    type Input<T> = Box<T> | PromiseLike<T>;
+    type InputTuple<T> = { [K in keyof T]: Input<T[K]> };
+    export function merge<A extends readonly unknown[]>(...sources: [...InputTuple<A>]): Box<A[number]>;
+    export function merge<A extends readonly unknown[]>(...sources: [...InputTuple<A>, number?]): Box<A[number]>;
+    export function merge(...args: (Input<unknown> | number)[]): Box<unknown> {
+      return { value: args[0] };
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: incompatible trailing element type in rest tuple overload
+  project(t, src.replace('number?', 'boolean?'), {}, cfg)('check', 2)
+})

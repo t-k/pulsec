@@ -44086,8 +44086,76 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
             if (s->rest && k + 1 == s->count && c->graph.types[part].kind == TYPE_ARRAY)
               part = c->graph.types[part].base;
             TypeId target = k + 1 < sig->count ? sig->parameters[k] : element;
-            if (!overload_related(c, part, target, 0) &&
-                (k + 1 >= sig->count || !overload_related(c, target, part, 0)))
+            bool rest_ok = overload_related(c, part, target, 0) ||
+                           (k + 1 < sig->count && overload_related(c, target, part, 0));
+            if (!rest_ok &&
+                c->graph.types[part].kind == TYPE_DEFERRED &&
+                c->graph.types[part].literal && eq(c->graph.types[part].literal, "rest tuple") &&
+                c->graph.types[part].aliasCount > 0) {
+              V2Type rt = c->graph.types[part];
+              bool all_ok = true;
+              for (uint32_t rj = 0; all_ok && rj < rt.aliasCount; rj++) {
+                TypeId elem = rt.aliasTypeArguments[rj];
+                if (overload_related(c, elem, target, 0))
+                  continue;
+                TypeId elem_def = without(c, elem, TYPE_UNDEFINED);
+                if (elem_def != elem && elem_def != TYPE_NEVER && overload_related(c, elem_def, target, 0))
+                  continue;
+                V2Type et = c->graph.types[elem];
+                if (et.kind == TYPE_DEFERRED && et.parameter && et.aliasCount == 1 && et.base == TYPE_OBJECT) {
+                  V2Type al = c->graph.types[et.parameter];
+                  if (al.aliasCount == 1 && al.parameter && al.base) {
+                    V2Type body = c->graph.types[al.base];
+                    if (body.kind == TYPE_DEFERRED && body.aliasCount == 2 &&
+                        body.literal && eq(body.literal, "mapped projection") &&
+                        body.aliasTypeArguments[1] > TYPE_POISON) {
+                      V2Type item = c->graph.types[body.aliasTypeArguments[1]];
+                      if (item.kind == TYPE_DEFERRED && item.parameter && item.aliasCount == 1) {
+                        /* Compare F<unknown> against target (or F<T> if target contains F<...>). */
+                        TypeId *arg_slot = alloc_zero(c->graph.arena, sizeof(TypeId));
+                        arg_slot[0] = TYPE_UNKNOWN;
+                        V2Type vt = item;
+                        vt.aliasTypeArguments = arg_slot;
+                        TypeId val = v2_type(&c->graph, vt);
+                        if (val != TYPE_POISON && overload_related(c, val, target, 0))
+                          continue;
+                        if (val != TYPE_POISON) {
+                          TypeId eval = expand_alias(c, val);
+                          if (eval != TYPE_POISON && eval != val && overload_related(c, eval, target, 0))
+                            continue;
+                          /* Handle expanded union arms where target binds generic T (e.g. ObservableInput<T> | ObservableInput<T>[]). */
+                          V2Type eu = c->graph.types[eval], tu = c->graph.types[target];
+                          if (eval != TYPE_POISON && eu.kind == TYPE_UNION && tu.kind == TYPE_UNION && sig->type_count == 1 &&
+                              sig->type_params && c->graph.types[sig->type_params[0]].kind == TYPE_PARAMETER) {
+                            TypeId *any_slot = alloc_zero(c->graph.arena, sizeof(TypeId));
+                            any_slot[0] = sig->type_params[0];
+                            V2Type pt = item;
+                            pt.aliasTypeArguments = any_slot;
+                            TypeId pval = v2_type(&c->graph, pt);
+                            TypeId epval = pval != TYPE_POISON ? expand_alias(c, pval) : TYPE_POISON;
+                            if (epval != TYPE_POISON && overload_related(c, epval, target, 0))
+                              continue;
+                          }
+                        }
+                        V2Type tu = c->graph.types[target];
+                        bool matched_arm = false;
+                        for (uint32_t m = 0; !matched_arm && m < (tu.kind == TYPE_UNION ? tu.count : 1); m++) {
+                          TypeId arm_id = tu.kind == TYPE_UNION ? tu.members[m] : target;
+                          V2Type arm = c->graph.types[arm_id];
+                          if (arm.kind == TYPE_DEFERRED && arm.parameter == item.parameter && arm.aliasCount == 1)
+                            matched_arm = true;
+                        }
+                        if (matched_arm)
+                          continue;
+                      }
+                    }
+                  }
+                }
+                all_ok = false;
+              }
+              rest_ok = all_ok;
+            }
+            if (!rest_ok)
               return decline(c, i, "incompatible rest overload");
           }
           continue;
