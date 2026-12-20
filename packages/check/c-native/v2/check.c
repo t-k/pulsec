@@ -4297,8 +4297,15 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
     if (expanded != TYPE_POISON && expanded != constraint && satisfies_constraint(c, arg, expanded, depth + 1))
       return true;
   }
-  if (t.kind == TYPE_PARAMETER && t.base != TYPE_UNKNOWN && satisfies_constraint(c, t.base, constraint, depth + 1))
-    return true;
+  /* The fallback below tests the same bound at the same depth. */
+  struct RelationEntry *bound_epoch = NULL;
+  uint32_t bound_count = 0;
+  if (t.kind == TYPE_PARAMETER && t.base != TYPE_UNKNOWN) {
+    if (satisfies_constraint(c, t.base, constraint, depth + 1))
+      return true;
+    bound_epoch = c->graph.relations;
+    bound_count = c->graph.count;
+  }
   if (depth < 4 && bound_type.kind == TYPE_UNION && t.kind != TYPE_UNION) {
     for (uint32_t j = 0; j < bound_type.count; j++)
       if (satisfies_constraint(c, arg, bound_type.members[j], depth + 1))
@@ -5212,7 +5219,9 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   if (t.kind == TYPE_PARAMETER && t.parameter && c->graph.types[t.parameter].kind == TYPE_PARAMETER &&
       satisfies_constraint(c, t.parameter, constraint, depth + 1))
     return true;
-  if (t.kind == TYPE_PARAMETER && t.base && satisfies_constraint(c, t.base, constraint, depth + 1))
+  if (t.kind == TYPE_PARAMETER && t.base &&
+      (!bound_epoch || bound_epoch != c->graph.relations || bound_count != c->graph.count) &&
+      satisfies_constraint(c, t.base, constraint, depth + 1))
     return true;
   if (t.kind == TYPE_INDEXED && t.default_type && satisfies_constraint(c, t.default_type, constraint, depth + 1))
     return true;
@@ -20683,10 +20692,20 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       x.kind == TYPE_RECORD && x.parameter_count && x.parameter_count == y.count &&
       satisfies_constraint(c, source, target, depth + 1))
     return true;
+  /* Reuse a failed comparison only in this frame, at the same
+     recursion depth and before graph growth or relation invalidation. */
+  TypeId failed_source = TYPE_POISON, failed_target = TYPE_POISON;
+  uint32_t count_source = 0, count_target = 0;
+  struct RelationEntry *epoch_source = NULL, *epoch_target = NULL;
   if (depth < 8 && y.kind == TYPE_DEFERRED && y.parameter) {
     TypeId exp = expand_alias(c, target);
-    if (exp != TYPE_POISON && exp != target && accepts_argument(c, source, exp, depth + 1))
-      return true;
+    if (exp != TYPE_POISON && exp != target) {
+      if (accepts_argument(c, source, exp, depth + 1))
+        return true;
+      failed_target = exp;
+      count_target = c->graph.count;
+      epoch_target = c->graph.relations;
+    }
     if (x.kind == TYPE_RECORD && x.fresh && !x.signature && y.aliasCount == 2) {
       TypeId sh = object_shape(c, target, 0);
       if (sh > TYPE_POISON && sh != target && sh != exp && c->graph.types[sh].kind == TYPE_RECORD &&
@@ -20728,8 +20747,13 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   if (depth < 8 && x.kind == TYPE_DEFERRED && x.parameter) {
     TypeId exp = expand_alias(c, source);
-    if (exp != TYPE_POISON && exp != source && accepts_argument(c, exp, target, depth + 1))
-      return true;
+    if (exp != TYPE_POISON && exp != source) {
+      if (accepts_argument(c, exp, target, depth + 1))
+        return true;
+      failed_source = exp;
+      count_source = c->graph.count;
+      epoch_source = c->graph.relations;
+    }
     if (x.aliasCount == 1 && c->graph.types[x.parameter].kind == TYPE_ALIAS) {
       V2Type alias = c->graph.types[x.parameter];
       V2Type body = c->graph.types[alias.base];
@@ -20822,9 +20846,16 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         accepts_argument(c, x.aliasTypeArguments[3], target, depth + 1))
       return true;
   }
-  if (x.kind == TYPE_PARAMETER && bound(c, source) != source && bound(c, source) != TYPE_UNKNOWN &&
-      accepts_argument(c, bound(c, source), target, depth + 1))
-    return true;
+  if (x.kind == TYPE_PARAMETER) {
+    TypeId base = bound(c, source);
+    if (base != source && base != TYPE_UNKNOWN) {
+      if (accepts_argument(c, base, target, depth + 1))
+        return true;
+      failed_source = base;
+      count_source = c->graph.count;
+      epoch_source = c->graph.relations;
+    }
+  }
   if (x.kind == TYPE_UNION && y.kind == TYPE_UNION) {
     TypeId sx = without(c, source, TYPE_UNDEFINED);
     TypeId sy = without(c, target, TYPE_UNDEFINED);
@@ -20837,21 +20868,31 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       all_ok = accepts_argument(c, x.members[k], target, depth + 1);
     if (all_ok)
       return true;
+    count_source = c->graph.count;
+    epoch_source = c->graph.relations;
   }
   if (depth < 8 && y.kind == TYPE_UNION && y.count) {
     for (uint32_t k = 0; k < y.count; k++)
       if (accepts_argument(c, source, y.members[k], depth + 1))
         return true;
+    count_target = c->graph.count;
+    epoch_target = c->graph.relations;
   }
   if (depth < 8 && y.kind == TYPE_DEFERRED && y.parameter && y.aliasCount <= 1) {
     TypeId exp = expand_alias(c, target);
-    if (exp > TYPE_POISON && exp != target)
+    if (exp > TYPE_POISON && exp != target) {
+      if (exp == failed_target && count_target == c->graph.count && epoch_target && epoch_target == c->graph.relations)
+        return false;
       return accepts_argument(c, source, exp, depth + 1);
+    }
   }
   if (depth < 8 && x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount <= 1) {
     TypeId exp = expand_alias(c, source);
-    if (exp > TYPE_POISON && exp != source)
+    if (exp > TYPE_POISON && exp != source) {
+      if (exp == failed_source && count_source == c->graph.count && epoch_source && epoch_source == c->graph.relations)
+        return false;
       return accepts_argument(c, exp, target, depth + 1);
+    }
   }
   if (y.kind == TYPE_DEFERRED && y.literal && eq(y.literal, "Readonly") && y.aliasCount == 1) {
     if (accepts_argument(c, source, y.aliasTypeArguments[0], depth + 1))
@@ -21375,16 +21416,23 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       return accepts_argument(c, expanded, target, depth + 1);
   }
   if (x.kind == TYPE_UNION) {
+    if (epoch_source && epoch_source == c->graph.relations && count_source == c->graph.count)
+      return false;
     for (uint32_t k = 0; k < x.count; k++)
       if (!accepts_argument(c, x.members[k], target, depth + 1))
         return false;
     return true;
   }
-  if (x.kind == TYPE_PARAMETER)
+  if (x.kind == TYPE_PARAMETER) {
+    if (failed_source == x.base && epoch_source && epoch_source == c->graph.relations && count_source == c->graph.count)
+      return false;
     return accepts_argument(c, x.base, target, depth + 1);
+  }
   if (x.kind == TYPE_APPLICATION && target == TYPE_OBJECT && c->graph.types[x.base].kind == TYPE_RECORD)
     return true;
   if (y.kind == TYPE_UNION) {
+    if (epoch_target && epoch_target == c->graph.relations && count_target == c->graph.count)
+      return false;
     for (uint32_t k = 0; k < y.count; k++)
       if (accepts_argument(c, source, y.members[k], depth + 1))
         return true;
