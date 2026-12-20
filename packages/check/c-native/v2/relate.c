@@ -152,6 +152,7 @@ struct Pair {
   const Pair *previous;
   unsigned depth;
   UnionProof *proof;
+  uint64_t ancestors;
 };
 
 /* Unknown operations are not coinductive assumptions. Only an active
@@ -233,7 +234,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return (Relation)v2_relate_any_result(to);
   if (v2_relate_is_trivial_true(from, to))
     return REL_TRUE;
-  for (const Pair *p = stack; p->previous; p = p->previous)
+  /* ハッシュが衝突した場合は従来どおり祖先の型の組を照合する。 */
+  uint32_t key = v2_relate_union_slot(from, to);
+  uint64_t bit = v2_relate_assumption_bit(key % 64);
+  for (const Pair *p = stack; (stack->ancestors & bit) && p->previous; p = p->previous)
     if (p->from == from && p->to == to) {
       proof->assumptions[p->depth / 64] |= v2_relate_assumption_bit(p->depth);
       V2TypeKind fk = g->types[from].kind, tk = g->types[to].kind;
@@ -246,9 +250,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return REL_TRUE;
       return REL_MAYBE;
     }
-  uint32_t key = v2_relate_union_slot(from, to);
-  proof->visited[key / 64] |= v2_relate_assumption_bit(key % 64);
-  Pair current = {from, to, stack, depth, proof};
+  proof->visited[key / 64] |= bit;
+  Pair current = {from, to, stack, depth, proof, stack->ancestors | bit};
   if (proof->serial != UINT32_MAX)
     proof->serial++;
   proof->active[depth + 1] = proof->serial;
@@ -1920,16 +1923,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
 Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   g->comparison_overflow = false;
   bool unknown = false;
+  bool cacheable = from >= TYPE_LITERAL || to >= TYPE_LITERAL;
+  if (cacheable && !g->relations)
+    g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
+  RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
+  if (slot && slot->from == from && slot->to == to)
+    return slot->result;
   UnionProof proof = {0};
   Pair root = {.proof = &proof};
-  if (from < TYPE_LITERAL && to < TYPE_LITERAL)
-    return relate(g, from, to, &root, 0, &unknown);
-  if (!g->relations)
-    g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
-  RelationEntry *slot = &g->relations[v2_relate_slot_index(from, to)];
-  if (slot->from == from && slot->to == to)
-    return slot->result;
   Relation result = relate(g, from, to, &root, 0, &unknown);
+  if (!slot)
+    return result;
   if (proof.scratch) {
     proof.scratch->next = g->union_scratch;
     g->union_scratch = proof.scratch;

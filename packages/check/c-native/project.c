@@ -765,6 +765,11 @@ static bool match(const char *pat, const char *path) {
   if (strncmp(pat, path, star - pat))
     return false;
   path += star - pat;
+  /* 再帰パターンの末尾が単純な拡張子指定なら最後の要素だけを照合する。 */
+  if (star[3] == '*' && star[4] == '.' && !strpbrk(star + 4, "/*?[\\")) {
+    const char *leaf = strrchr(path, '/');
+    return ends(leaf ? leaf + 1 : path, star + 4);
+  }
   do {
     if (!fnmatch(star + 3, path, FNM_PATHNAME))
       return true;
