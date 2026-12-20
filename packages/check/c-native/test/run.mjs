@@ -13955,3 +13955,75 @@ test('wave2 NewableFunction.call, Function.call structural Operator, and overloa
   project(t, subSrc)('check', 0)
   project(t, subSrc.replace('val = value;', 'val = 123;'))('check', 2)
 })
+
+test('wave2 WebSocketSubject config spread, for-in, hasOwnProperty, forward const, and scheduler overloads', t => {
+  const wsSrc = `
+    interface Cfg<T> {
+      url: string;
+      serializer?: (v: T) => string;
+      WebSocketCtor?: { new (url: string, protocols?: string | string[]): WebSocket };
+    }
+    const DEF: Cfg<any> = { url: '', serializer: (v: any) => JSON.stringify(v) }
+    export class W<T> {
+      // @ts-ignore
+      private _config: Cfg<T>;
+      constructor(input: string | Cfg<T>) {
+        const config = (this._config = { ...DEF })
+        if (typeof input === 'string') config.url = input
+        else {
+          for (const key in input) {
+            if (input.hasOwnProperty(key)) (config as any)[key] = (input as any)[key]
+          }
+        }
+        if (!config.WebSocketCtor && WebSocket) config.WebSocketCtor = WebSocket
+      }
+    }
+  `
+  project(t, wsSrc, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 0)
+  const fwdSrc = `
+    export function get(flag?: boolean) { return flag ? make(1) : DEFAULT_VAL }
+    function make(x?: number) { return { value: x ?? 0 } }
+    const DEFAULT_VAL = make()
+  `
+  project(t, fwdSrc)('check', 0)
+  const schedSrc = `
+    class Subscription { add(t: any): void {} unsubscribe(): void {} }
+    interface SchedulerAction<T> extends Subscription { schedule(state?: T, delay?: number): Subscription }
+    interface SchedulerLike {
+      schedule<T>(work: (this: SchedulerAction<T>, state: T) => void, delay: number, state: T): Subscription;
+      schedule<T>(work: (this: SchedulerAction<T>, state?: T) => void, delay: number, state?: T): Subscription;
+      schedule<T>(work: (this: SchedulerAction<T>, state?: T) => void, delay?: number, state?: T): Subscription;
+    }
+    class Sub<T> extends Subscription { closed = false; next(v: T) {} complete() {} }
+    class Obs<T> { constructor(sub?: (this: Obs<T>, s: Sub<T>) => Subscription | void) {} }
+    export function exec(parent: Subscription, sched: SchedulerLike, work: () => void, delay = 0, repeat = false): Subscription | void {
+      const sub = sched.schedule(function (this: SchedulerAction<any>) {
+        work()
+        if (repeat) { parent.add(this.schedule(null, delay)) }
+        else { this.unsubscribe() }
+      }, delay)
+      parent.add(sub)
+      if (!repeat) { return sub }
+    }
+    export function range(start: number, count: number, sched: SchedulerLike): Obs<number> {
+      const end = start + count
+      return new Obs((s) => {
+        let n = start
+        return sched.schedule(function () {
+          if (n < end) { s.next(n++); this.schedule() } else { s.complete() }
+        })
+      })
+    }
+  `
+  project(t, schedSrc)('check', 0)
+  project(t, schedSrc.replace('if (n < end) { s.next(n++); this.schedule() }', 'if (n < end) { s.next("bad"); this.schedule() }'))('check', 1)
+  const heritageSrc = `
+    export class Obs<T> { source: Obs<any> | undefined }
+    export class Subj<T> extends Obs<T> {}
+    export class Anon<T> extends Subj<T> {}
+    export class WS<T> extends Anon<T> {
+      lift<R>(): WS<R> { const sock = new WS<R>(); sock.source = this; return sock }
+    }
+  `
+  project(t, heritageSrc)('check', 0)
+})
