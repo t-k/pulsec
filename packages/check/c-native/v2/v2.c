@@ -243,8 +243,9 @@ static bool add_binding(void *data, V2Binding binding) {
       u->module->unsupported_reason = format(arena, "cross-file global merge conflict on '%s'", name);
   }
   /* Global interface extensions are checked with the module declarations. */
-  bool extension = u->module->is_module && scope == &program->global &&
-      u->ast.nodes[binding.node].kind == KInterfaceDeclaration && eq(name, "SymbolConstructor");
+  bool extension = scope == &program->global && u->ast.nodes[binding.node].kind == KInterfaceDeclaration &&
+      ((u->module->is_module && eq(name, "SymbolConstructor")) ||
+       (u->module->declaration && !u->module->is_module && eq(name, "JSON")));
   if (v2_frozen_space_conflict(extension, sym->frozen != NULL,
                                sym->frozen ? v2_spaces(&program->lib, sym->frozen, program->p->active_libs) : 0u,
                                binding.spaces)) {

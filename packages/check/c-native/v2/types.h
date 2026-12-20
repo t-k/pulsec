@@ -42,6 +42,12 @@ struct TypeMapper {
   uint32_t arg_uid;
 };
 typedef struct Instantiated Instantiated;
+struct Instantiated {
+  TypeId source, result;
+  uint32_t source_uid, result_uid;
+  TypeMapper mapper;
+  Instantiated *next;
+};
 typedef struct InterfaceBase {
   TypeId type;
   struct InterfaceBase *next;

@@ -7,12 +7,6 @@ enum { INSTANCE_PAGES = 128, INSTANCE_SLOTS = 512 };
 struct InstancePage {
   Instantiated *slots[INSTANCE_SLOTS];
 };
-struct Instantiated {
-  TypeId source, result;
-  uint32_t source_uid, result_uid;
-  TypeMapper mapper;
-  Instantiated *next;
-};
 typedef struct InstanceUndo {
   unsigned page, slot;
   Instantiated *entry;
@@ -473,6 +467,45 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       return substitute(g, args[2], mapper, pending, depth + 1);
     if (g->types[args[0]].kind == TYPE_APPLICATION && v2_same_application(g, args[0], args[1], 0))
       return substitute(g, args[2], mapper, pending, depth + 1);
+    if (t.aliasCount == 4 && g->types[args[0]].kind == TYPE_PARAMETER) {
+      TypeId subject = substitute(g, args[0], mapper, pending, depth + 1);
+      TypeId check = substitute(g, args[1], mapper, pending, depth + 1);
+      if (subject != TYPE_POISON && check != TYPE_POISON && subject != TYPE_ANY &&
+          g->types[subject].kind == TYPE_UNION &&
+          g->types[check].kind != TYPE_PARAMETER && g->types[check].kind != TYPE_DEFERRED) {
+        V2Type u = g->types[subject];
+        TypeId *parts = alloc_zero(g->arena, u.count * sizeof *parts);
+        bool all_ok = u.count > 0;
+        for (uint32_t k = 0; all_ok && k < u.count; k++) {
+          TypeId arm = u.members[k];
+          if (arm == TYPE_ANY || g->types[arm].kind == TYPE_PARAMETER || g->types[arm].kind == TYPE_DEFERRED) {
+            all_ok = false;
+            break;
+          }
+          Relation r = v2_relate(g, arm, check);
+          if (r == REL_TRUE)
+            parts[k] = substitute(g, args[2], (TypeMapper){args[0], arm, &mapper}, pending, depth + 1);
+          else if (r == REL_FALSE)
+            parts[k] = substitute(g, args[3], (TypeMapper){args[0], arm, &mapper}, pending, depth + 1);
+          else
+            all_ok = false;
+          if (all_ok && parts[k] == TYPE_POISON)
+            all_ok = false;
+        }
+        if (all_ok)
+          return v2_union(g, parts, u.count);
+      }
+      if (subject != TYPE_POISON && check != TYPE_POISON && subject != TYPE_ANY &&
+          g->types[subject].kind != TYPE_PARAMETER && g->types[subject].kind != TYPE_DEFERRED &&
+          g->types[subject].kind != TYPE_UNION &&
+          g->types[check].kind != TYPE_PARAMETER && g->types[check].kind != TYPE_DEFERRED) {
+        Relation r = v2_relate(g, subject, check);
+        if (r == REL_TRUE)
+          return substitute(g, args[2], mapper, pending, depth + 1);
+        if (r == REL_FALSE)
+          return substitute(g, args[3], mapper, pending, depth + 1);
+      }
+    }
     /* Distribute a naked type parameter over records and infer the value
        of a single property in the successful branch. */
     V2Type pattern = g->types[args[1]];
@@ -680,14 +713,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
        g->types[t.aliasTypeArguments[1]].kind == TYPE_INDEXED ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION) ||
        g->types[t.aliasTypeArguments[0]].kind == TYPE_APPLICATION ||
-       (g->types[t.aliasTypeArguments[0]].kind == TYPE_INDEXED && g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION) ||
+       (g->types[t.aliasTypeArguments[0]].kind == TYPE_INDEXED &&
+        (g->types[t.aliasTypeArguments[1]].kind == TYPE_UNION || g->types[t.aliasTypeArguments[1]].kind == TYPE_RECORD || g->types[t.aliasTypeArguments[1]].kind == TYPE_APPLICATION || t.aliasTypeArguments[1] == TYPE_DATE)) ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_FUNCTION) ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER && g->types[t.aliasTypeArguments[1]].kind == TYPE_APPLICATION) ||
        g->types[t.aliasTypeArguments[1]].kind == TYPE_PARAMETER ||
        (g->types[t.aliasTypeArguments[0]].kind == TYPE_PARAMETER &&
-        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || t.aliasTypeArguments[1] == TYPE_OBJECT || t.aliasTypeArguments[1] == TYPE_VOID || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
+        (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_RECORD || g->types[t.aliasTypeArguments[1]].kind == TYPE_ARRAY || g->types[t.aliasTypeArguments[1]].kind == TYPE_COLLECTION || t.aliasTypeArguments[1] == TYPE_DATE || t.aliasTypeArguments[1] == TYPE_OBJECT || t.aliasTypeArguments[1] == TYPE_VOID || t.aliasTypeArguments[1] == TYPE_UNDEFINED || t.aliasTypeArguments[1] == TYPE_NULL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
-      eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
+      eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Required") || eq(t.literal, "ReturnType") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
     TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
@@ -794,6 +828,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     entry->result_uid = g->types[entry->result].uid;
     return entry->result;
   }
+  TypeId orig_app = t.kind == TYPE_RECORD ? t.application : 0;
   if (t.kind == TYPE_RECORD)
     t.instance = entry;
   t.application = 0;
@@ -815,7 +850,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     if (t.base == TYPE_POISON)
       goto fail;
   }
+  if (t.number_index) {
+    t.number_index = substitute(g, t.number_index, mapper, pending, depth + 1);
+    if (t.number_index == TYPE_POISON)
+      goto fail;
+  }
   if (t.kind == TYPE_RECORD && (g->types[t.heritage].kind == TYPE_PROMISE ||
+      g->types[t.heritage].kind == TYPE_ARRAY ||
       (g->types[t.heritage].kind == TYPE_COLLECTION && eq(g->types[t.heritage].literal, "AsyncIterable")))) {
     t.heritage = substitute(g, t.heritage, mapper, pending, depth + 1);
     if (t.heritage == TYPE_POISON)
@@ -835,7 +876,11 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   for (Property *p = t.properties; p; p = p->next) {
     Property *copy = NEW(g->arena, Property);
     *copy = *p;
-    copy->type = substitute(g, p->type, mapper, pending, depth + 1);
+    if ((p->owner || (p->name && p->name[0] == '#')) && g->types[p->type].kind == TYPE_FUNCTION &&
+        g->types[p->type].signature && !g->types[p->type].signature->result)
+      copy->type = p->type;
+    else
+      copy->type = substitute(g, p->type, mapper, pending, depth + 1);
     if (p->projection && copy->type != TYPE_POISON) {
       TypeId projected = substitute(g, p->projection, mapper, pending, depth + 1);
       if (projected == TYPE_POISON || projected == TYPE_ANY)
@@ -891,6 +936,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       goto fail;
     *link = sig;
     link = &sig->overload;
+  }
+  if (orig_app) {
+    TypeId new_app = substitute(g, orig_app, mapper, pending, depth + 1);
+    /* Substitution can materialize the application as a record. Preserve
+       the application descriptor, never a second record in this field. */
+    if (g->types[new_app].kind == TYPE_RECORD)
+      new_app = g->types[new_app].application;
+    if (g->types[new_app].kind == TYPE_APPLICATION)
+      t.application = new_app;
   }
   t.uid = entry->result_uid;
   g->types[entry->result] = t;

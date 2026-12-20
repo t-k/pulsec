@@ -139,6 +139,13 @@ bool v2_same_application(TypeGraph *g, TypeId left, TypeId right, unsigned depth
     b = g->types[b.application];
   if (a.kind == TYPE_ARRAY && b.kind == TYPE_ARRAY && a.readonly == b.readonly)
     return v2_same_application(g, a.base, b.base, depth + 1);
+  if (a.kind == TYPE_DEFERRED && b.kind == TYPE_DEFERRED && a.conditional && b.conditional &&
+      a.aliasCount == 4 && b.aliasCount == 4) {
+    for (uint32_t k = 0; k < 4; k++)
+      if (!v2_same_application(g, a.aliasTypeArguments[k], b.aliasTypeArguments[k], depth + 1))
+        return false;
+    return true;
+  }
   if (a.kind == TYPE_DEFERRED && b.kind == TYPE_DEFERRED && a.parameter && a.parameter == b.parameter &&
       g->types[a.parameter].kind == TYPE_ALIAS && a.aliasCount && a.aliasCount == b.aliasCount) {
     for (uint32_t k = 0; k < a.aliasCount; k++)
@@ -165,14 +172,90 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (v2_relate_is_trivial_true(from, to))
     return REL_TRUE;
   for (const Pair *p = stack; p; p = p->previous)
-    if (p->from == from && p->to == to)
+    if (p->from == from && p->to == to) {
+      V2TypeKind fk = g->types[from].kind, tk = g->types[to].kind;
+      if ((fk == TYPE_APPLICATION && tk == TYPE_APPLICATION && g->types[from].base == g->types[to].base) ||
+          (fk == TYPE_UNION && tk == TYPE_UNION) ||
+          (fk == TYPE_APPLICATION && tk == TYPE_RECORD && g->types[from].base == to) ||
+          (fk == TYPE_RECORD && tk == TYPE_APPLICATION && g->types[to].base == from))
+        return REL_TRUE;
       return REL_MAYBE;
+    }
   Pair current = {from, to, stack};
   const V2Type *a = &g->types[from], *b = &g->types[to];
+  if (a->kind == TYPE_DEFERRED && a->parameter && !a->aliasCount &&
+      g->types[a->parameter].kind == TYPE_ALIAS && g->types[a->parameter].base)
+    return relate(g, g->types[a->parameter].base, to, &current, depth + 1, unknown);
+  if (b->kind == TYPE_DEFERRED && b->parameter && !b->aliasCount &&
+      g->types[b->parameter].kind == TYPE_ALIAS && g->types[b->parameter].base)
+    return relate(g, from, g->types[b->parameter].base, &current, depth + 1, unknown);
   if (!a->incomplete && !b->incomplete && !a->fresh && !b->fresh &&
       ((a->application && b->kind == TYPE_APPLICATION) || (b->application && a->kind == TYPE_APPLICATION)) &&
       v2_same_application(g, from, to, 0))
     return REL_TRUE;
+  if (!a->fresh && !b->fresh) {
+    if (a->kind == TYPE_APPLICATION && b->kind == TYPE_RECORD && b->instance &&
+        b->instance->source == a->base && g->types[a->base].parameter_count == a->count &&
+        !g->types[a->base].incomplete) {
+      V2Type owner = g->types[a->base];
+      bool ok = true;
+      for (uint32_t j = 0; ok && j < a->count; j++) {
+        TypeId mapped = owner.parameters[j];
+        for (const TypeMapper *m = &b->instance->mapper; m; m = m->next)
+          if (m->parameter == mapped) { mapped = m->argument; break; }
+        unsigned variance = g->types[owner.parameters[j]].variance;
+        if ((variance != VAR_IN && relate(g, a->members[j], mapped, &current, depth + 1, unknown) != REL_TRUE) ||
+            (variance != VAR_OUT && relate(g, mapped, a->members[j], &current, depth + 1, unknown) != REL_TRUE))
+          ok = false;
+      }
+      if (ok)
+        return REL_TRUE;
+    }
+    if (b->kind == TYPE_APPLICATION && a->kind == TYPE_RECORD && a->instance &&
+        a->instance->source == b->base && g->types[b->base].parameter_count == b->count &&
+        !g->types[b->base].incomplete) {
+      V2Type owner = g->types[b->base];
+      bool ok = true;
+      for (uint32_t j = 0; ok && j < b->count; j++) {
+        TypeId mapped = owner.parameters[j];
+        for (const TypeMapper *m = &a->instance->mapper; m; m = m->next)
+          if (m->parameter == mapped) { mapped = m->argument; break; }
+        unsigned variance = g->types[owner.parameters[j]].variance;
+        if ((variance != VAR_IN && relate(g, mapped, b->members[j], &current, depth + 1, unknown) != REL_TRUE) ||
+            (variance != VAR_OUT && relate(g, b->members[j], mapped, &current, depth + 1, unknown) != REL_TRUE))
+          ok = false;
+      }
+      if (ok)
+        return REL_TRUE;
+    }
+  }
+  if (!a->incomplete && !b->incomplete && !a->fresh && !b->fresh &&
+      a->kind == TYPE_RECORD && b->kind == TYPE_RECORD) {
+    if (a->application && g->types[a->application].kind == TYPE_APPLICATION &&
+        g->types[a->application].base == to && g->types[a->application].count == b->parameter_count) {
+      V2Type app = g->types[a->application];
+      bool same = true;
+      for (uint32_t j = 0; same && j < app.count; j++) {
+        TypeId def = g->types[b->parameters[j]].default_type;
+        unsigned variance = g->types[b->parameters[j]].variance;
+        same = app.members[j] == b->parameters[j] ||
+               (def && (app.members[j] == def ||
+                ((variance == VAR_IN || relate(g, app.members[j], def, &current, depth + 1, unknown) == REL_TRUE) &&
+                 (!(variance & VAR_IN) || relate(g, def, app.members[j], &current, depth + 1, unknown) == REL_TRUE))));
+      }
+      if (same)
+        return REL_TRUE;
+    }
+    if (b->application && g->types[b->application].kind == TYPE_APPLICATION &&
+        g->types[b->application].base == from && g->types[b->application].count == a->parameter_count) {
+      V2Type app = g->types[b->application];
+      bool same = true;
+      for (uint32_t j = 0; same && j < app.count; j++)
+        same = app.members[j] == a->parameters[j];
+      if (same)
+        return REL_TRUE;
+    }
+  }
   if (b->kind == TYPE_RECORD && b->base == TYPE_ANY && !b->properties && !b->signature &&
       !b->construct && !b->number_index && !b->parameter && !b->incomplete && !a->incomplete &&
       (a->kind == TYPE_RECORD || (a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD)))
@@ -180,6 +263,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->literal && b->literal &&
       eq(a->literal, "Readonly") && eq(b->literal, "Readonly") && a->aliasCount == 1 && b->aliasCount == 1)
     return relate(g, a->aliasTypeArguments[0], b->aliasTypeArguments[0], &current, depth + 1, unknown);
+  if (b->kind == TYPE_DEFERRED && b->literal && eq(b->literal, "Readonly") && b->aliasCount == 1 &&
+      relate(g, from, b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
+    return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && a->literal && eq(a->literal, "Readonly") && a->aliasCount == 1 &&
       g->types[a->aliasTypeArguments[0]].kind == TYPE_PARAMETER && b->kind == TYPE_RECORD && b->base == TYPE_ANY &&
       !b->properties && !b->signature && !b->construct && !b->number_index && !b->parameter && !b->incomplete)
@@ -236,6 +322,33 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (ok)
       return REL_TRUE;
   }
+  if (a->kind == TYPE_CLASS && a->signature && !a->signature->abstract && !a->signature->overload && !a->signature->rest &&
+      ((b->kind == TYPE_RECORD && b->construct && !b->properties && !b->base && !b->signature && !b->number_index) ||
+       (b->kind == TYPE_CLASS && b->signature && !b->properties))) {
+    V2Type ctor = b->kind == TYPE_RECORD ? g->types[b->construct] : *b;
+    if ((ctor.kind == TYPE_CLASS || ctor.kind == TYPE_FUNCTION) && ctor.signature && !ctor.signature->overload && !ctor.signature->rest &&
+        a->signature->required <= ctor.signature->count) {
+      TypeId result = a->signature->result;
+      V2Type rt = g->types[result];
+      if (rt.kind == TYPE_RECORD && rt.parameter_count > 0 && !ctor.signature->generic && !ctor.signature->type_count) {
+        TypeId *def = alloc_zero(g->arena, rt.parameter_count * sizeof *def);
+        bool ok = true;
+        for (uint32_t j = 0; j < rt.parameter_count; j++) {
+          V2Type p = g->types[rt.parameters[j]];
+          def[j] = p.default_type && p.default_type != TYPE_POISON ? p.default_type : p.base;
+          if (!def[j] || def[j] == TYPE_POISON)
+            ok = false;
+        }
+        if (ok)
+          result = v2_type(g, (V2Type){.kind = TYPE_APPLICATION, .base = result, .members = def, .count = rt.parameter_count});
+      }
+      Relation res = relate(g, result, ctor.signature->result, &current, depth + 1, unknown);
+      for (uint32_t j = 0; res == REL_TRUE && j < a->signature->count && j < ctor.signature->count; j++)
+        res = relate(g, ctor.signature->parameters[j], a->signature->parameters[j], &current, depth + 1, unknown);
+      if (res != REL_MAYBE)
+        return res;
+    }
+  }
   if (v2_relate_overflow_kind(a->kind, b->kind, depth)) {
     g->comparison_overflow = true;
     return incomplete(unknown);
@@ -247,6 +360,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && !a->incomplete && !b->incomplete &&
       !a->excluded && !b->excluded && v2_same_application(g, from, to, 0))
+    return REL_TRUE;
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->conditional && b->conditional &&
+      a->aliasCount == 4 && b->aliasCount == 4 && v2_same_application(g, from, to, 0))
     return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter && b->parameter &&
       a->aliasCount == 1 && b->aliasCount == 1 && a->aliasTypeArguments[0] == b->aliasTypeArguments[0] &&
@@ -471,7 +587,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (to == TYPE_OBJECT && a->kind == TYPE_LIB && (eq(a->literal, "CryptoKey") || eq(a->literal, "Response") || eq(a->literal, "ReadableStream")))
     return REL_TRUE;
-  if (to == TYPE_OBJECT && ((a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD) || a->kind == TYPE_ARRAY || a->kind == TYPE_TUPLE || a->kind == TYPE_RECORD ||
+  if (to == TYPE_OBJECT && ((a->kind == TYPE_APPLICATION && (g->types[a->base].kind == TYPE_RECORD || g->types[a->base].kind == TYPE_CLASS)) || a->kind == TYPE_ARRAY || a->kind == TYPE_TUPLE || a->kind == TYPE_RECORD ||
       a->kind == TYPE_PROMISE || a->kind == TYPE_COLLECTION || a->kind == TYPE_FUNCTION || a->kind == TYPE_CLASS || a->kind == TYPE_EXCEPTION))
     return REL_TRUE;
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD && a->parameter && b->parameter &&
@@ -499,6 +615,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (left.literal && right.literal && eq(left.literal, "mapped array") && eq(right.literal, "mapped array"))
       return REL_TRUE;
   }
+  if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->conditional && b->conditional &&
+      a->aliasCount == 4 && b->aliasCount == 4 && v2_same_application(g, from, to, 0))
+    return REL_TRUE;
   if (a->kind == TYPE_DEFERRED && b->kind == TYPE_DEFERRED && a->parameter &&
       a->parameter == b->parameter && a->aliasCount == b->aliasCount &&
       a->aliasCount) {
@@ -553,7 +672,73 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_RECORD && a->heritage && a->heritage == to)
     return REL_TRUE;
-  if (a->kind == TYPE_RECORD && a->heritage == TYPE_EXCEPTION && to == TYPE_EXCEPTION)
+  if (a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD && g->types[a->base].heritage &&
+      a->count == g->types[a->base].parameter_count &&
+      (b->kind == TYPE_APPLICATION || b->kind == TYPE_RECORD)) {
+    V2Type owner = g->types[a->base];
+    TypeId super_t = g->types[owner.heritage].application ? g->types[owner.heritage].application : owner.heritage;
+    if (super_t > TYPE_POISON && a->count > 0) {
+      TypeMapper *map = alloc_zero(g->arena, a->count * sizeof *map);
+      for (uint32_t j = 0; j < a->count; j++)
+        map[j] = (TypeMapper){owner.parameters[j], a->members[j], j ? map + j - 1 : NULL};
+      TypeId inst_super = TYPE_POISON;
+      if (g->types[super_t].kind == TYPE_APPLICATION && g->types[super_t].count > 0) {
+        V2Type sa = g->types[super_t];
+        TypeId *sm = alloc_zero(g->arena, sa.count * sizeof *sm);
+        bool ok = true;
+        for (uint32_t j = 0; ok && j < sa.count; j++) {
+          sm[j] = v2_instantiate(g, sa.members[j], map[a->count - 1]);
+          if (sm[j] == TYPE_POISON)
+            ok = false;
+        }
+        if (ok)
+          inst_super = v2_type(g, (V2Type){.kind = TYPE_APPLICATION, .base = sa.base, .members = sm, .count = sa.count});
+      } else if (g->types[super_t].kind == TYPE_RECORD && g->types[super_t].instance &&
+                 g->types[g->types[super_t].instance->source].parameter_count > 0) {
+        const Instantiated *hi = g->types[super_t].instance;
+        V2Type base_cls = g->types[hi->source];
+        TypeId *sm = alloc_zero(g->arena, base_cls.parameter_count * sizeof *sm);
+        bool ok = true;
+        for (uint32_t j = 0; ok && j < base_cls.parameter_count; j++) {
+          TypeId mapped = base_cls.parameters[j];
+          for (const TypeMapper *m = &hi->mapper; m; m = m->next)
+            if (m->parameter == mapped) { mapped = m->argument; break; }
+          sm[j] = v2_instantiate(g, mapped, map[a->count - 1]);
+          if (sm[j] == TYPE_POISON)
+            ok = false;
+        }
+        if (ok)
+          inst_super = v2_type(g, (V2Type){.kind = TYPE_APPLICATION, .base = hi->source, .members = sm, .count = base_cls.parameter_count});
+      } else
+        inst_super = v2_instantiate(g, super_t, map[a->count - 1]);
+      if (inst_super > TYPE_POISON && relate(g, inst_super, to, &current, depth + 1, unknown) == REL_TRUE)
+        return REL_TRUE;
+    }
+  }
+  if (a->kind == TYPE_APPLICATION && g->types[a->base].array_interface && g->types[a->base].number_index &&
+      a->count == g->types[a->base].parameter_count && a->count > 0 && b->kind == TYPE_ARRAY) {
+    V2Type owner = g->types[a->base];
+    TypeMapper *map = alloc_zero(g->arena, a->count * sizeof *map);
+    for (uint32_t j = 0; j < a->count; j++)
+      map[j] = (TypeMapper){owner.parameters[j], a->members[j], j ? map + j - 1 : NULL};
+    TypeId elem = v2_instantiate(g, owner.number_index, map[a->count - 1]);
+    if (elem > TYPE_POISON && g->types[elem].kind == TYPE_DEFERRED && g->types[elem].parameter &&
+        g->types[elem].aliasCount == 1 && g->types[g->types[elem].parameter].kind == TYPE_ALIAS) {
+      V2Type alias = g->types[g->types[elem].parameter];
+      if (alias.parameter) {
+        TypeId red = v2_instantiate(g, alias.base, (TypeMapper){alias.parameter, g->types[elem].aliasTypeArguments[0]});
+        if (red > TYPE_POISON)
+          elem = red;
+      }
+    }
+    if (elem > TYPE_POISON)
+      return relate(g, elem, b->base, &current, depth + 1, unknown);
+  }
+  if (a->kind == TYPE_RECORD && (a->heritage == TYPE_EXCEPTION || a->heritage == TYPE_DATE) && to == a->heritage)
+    return REL_TRUE;
+  if (a->kind == TYPE_RECORD && a->heritage && !a->incomplete && !a->instance && !a->parameter_count &&
+      (b->kind == TYPE_RECORD || b->kind == TYPE_APPLICATION) && !b->incomplete &&
+      relate(g, a->heritage, to, &current, depth + 1, unknown) == REL_TRUE)
     return REL_TRUE;
   if (a->kind == TYPE_RECORD && g->types[a->heritage].kind == TYPE_PROMISE &&
       (b->kind == TYPE_PROMISE || (b->kind == TYPE_COLLECTION && eq(b->literal, "PromiseLike"))))
@@ -564,8 +749,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return relate(g, a->base, to, &current, depth + 1, unknown);
   if (a->array_interface && b->kind == TYPE_ARRAY)
     return relate(g, a->number_index, b->base, &current, depth + 1, unknown);
-  if (a->kind == TYPE_ARRAY && b->array_interface && !a->readonly)
+  if (a->kind == TYPE_ARRAY && b->array_interface && !a->readonly) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional)
+        return REL_FALSE;
     return relate(g, a->base, b->number_index, &current, depth + 1, unknown);
+  }
   if (a->kind == TYPE_ARRAY && b->kind == TYPE_RECORD && b->number_index && !b->base &&
       !b->signature && !b->construct && b->readonly && b->properties && !b->properties->next &&
       !b->properties->owner && eq(b->properties->name, "length") && b->properties->type == TYPE_NUMBER)
@@ -573,7 +762,23 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_RECORD && b->kind == TYPE_COLLECTION && eq(b->literal, "AsyncIterable") &&
       g->types[a->heritage].kind == TYPE_COLLECTION && eq(g->types[a->heritage].literal, b->literal))
     return relate(g, a->heritage, to, &current, depth + 1, unknown);
+  if (a->kind == TYPE_ARRAY && b->kind == TYPE_COLLECTION && eq(b->literal, "Iterable") && b->count >= 1)
+    return relate(g, a->base, b->members[0], &current, depth + 1, unknown);
   if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
+    if (eq(a->literal, "Map") && a->count == 2 && eq(b->literal, "Iterable") && b->count >= 1) {
+      V2Type elem = g->types[b->members[0]];
+      if (elem.kind == TYPE_TUPLE && elem.count == 2) {
+        Relation rk = relate(g, a->members[0], elem.members[0], &current, depth + 1, unknown);
+        Relation rv = relate(g, a->members[1], elem.members[1], &current, depth + 1, unknown);
+        if (rk == REL_TRUE && rv == REL_TRUE)
+          return REL_TRUE;
+        if (rk == REL_FALSE || rv == REL_FALSE)
+          return REL_FALSE;
+        return incomplete(unknown);
+      }
+    }
+    if (eq(a->literal, "Set") && a->count == 1 && eq(b->literal, "Iterable") && b->count >= 1)
+      return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
     if ((eq(a->literal, "AsyncGenerator") || eq(a->literal, "AsyncIterableIterator")) && a->count == 2 && eq(b->literal, "AsyncIterable") &&
         b->count == 3 && b->members[2] == TYPE_ANY && relate(g, a->members[1], b->members[1], &current, depth + 1, unknown) == REL_TRUE)
       return relate(g, a->members[0], b->members[0], &current, depth + 1, unknown);
@@ -619,6 +824,31 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if ((a->kind == TYPE_PROMISE && b->kind == TYPE_PROMISE) ||
       (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
     return relate(g, a->base, b->base, &current, depth + 1, unknown);
+  /* Instantiate finite Pick targets even when nested inside another record. */
+  V2Type projection;
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_DEFERRED && b->literal &&
+      eq(b->literal, "Pick") && b->aliasCount == 2 && !b->incomplete) {
+    V2Type owner = g->types[b->aliasTypeArguments[0]], keys = g->types[b->aliasTypeArguments[1]];
+    if (owner.kind == TYPE_RECORD && !owner.incomplete && !owner.base && !owner.number_index &&
+        (keys.kind == TYPE_LITERAL || keys.kind == TYPE_UNION)) {
+      projection = (V2Type){.kind = TYPE_RECORD};
+      for (uint32_t j = 0; j < (keys.kind == TYPE_UNION ? keys.count : 1); j++) {
+        V2Type key = keys.kind == TYPE_UNION ? g->types[keys.members[j]] : keys;
+        if (key.kind != TYPE_LITERAL || key.base != TYPE_STRING || !key.literal)
+          return incomplete(unknown);
+        Property *field = owner.properties;
+        while (field && !eq(field->name, key.literal))
+          field = field->next;
+        if (!field || field->owner)
+          return incomplete(unknown);
+        Property *copy = NEW(g->arena, Property);
+        *copy = *field;
+        copy->next = projection.properties;
+        projection.properties = copy;
+      }
+      b = &projection;
+    }
+  }
   /* A pure call signature is checked by the function relation below. */
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
       !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
@@ -726,9 +956,18 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     Relation r = y->result == TYPE_VOID ? REL_TRUE : relate(g, x->result, y->result, &current, depth + 1, unknown);
     return r == REL_TRUE ? result : r;
   }
-  if (a->kind == TYPE_APPLICATION && a->base == to && a->count == b->parameter_count &&
-      !memcmp(a->members, b->parameters, a->count * sizeof(TypeId)))
-    return REL_TRUE;
+  if (a->kind == TYPE_APPLICATION && a->base == to && a->count == b->parameter_count) {
+    bool same = true;
+    for (uint32_t j = 0; same && j < a->count; j++) {
+      TypeId def = g->types[b->parameters[j]].default_type;
+      unsigned variance = g->types[b->parameters[j]].variance;
+      same = a->members[j] == b->parameters[j] || (def && a->members[j] == def) ||
+             (def && (variance != VAR_IN ? relate(g, a->members[j], def, &current, depth + 1, unknown) == REL_TRUE : true) &&
+                     (!(variance & VAR_IN) || relate(g, def, a->members[j], &current, depth + 1, unknown) == REL_TRUE));
+    }
+    if (same)
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_RECORD && b->kind == TYPE_APPLICATION && b->base == from &&
       a->parameter_count == b->count) {
     for (uint32_t j = 0; j < b->count; j++)
@@ -738,7 +977,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_RECORD && b->kind == TYPE_PARAMETER && b->base == TYPE_UNKNOWN)
     return REL_FALSE;
-  if (a->kind == TYPE_RECORD && v2_relate_is_non_record_target(to, b->kind))
+  if ((a->kind == TYPE_RECORD || (a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD)) &&
+      (v2_relate_is_non_record_target(to, b->kind) || to == TYPE_BIGINT || to == TYPE_SYMBOL))
     return REL_FALSE;
   if (b->kind == TYPE_RECORD && (a->kind == TYPE_LITERAL || from == TYPE_STRING || from == TYPE_NUMBER || from == TYPE_BOOLEAN)) {
     for (Property *p = b->properties; p; p = p->next)
@@ -746,6 +986,24 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           p->type != TYPE_ANY && g->types[p->type].kind != TYPE_FUNCTION)
         return REL_FALSE;
   }
+  if (a->kind == TYPE_FUNCTION && !a->properties && b->kind == TYPE_RECORD && !b->incomplete &&
+      !b->signature && !b->construct && !b->base && !b->number_index && b->properties) {
+    bool overlap = false;
+    for (Property *p = b->properties; p && !overlap; p = p->next)
+      overlap = eq(p->name, "name") || eq(p->name, "length") || eq(p->name, "call") ||
+          eq(p->name, "apply") || eq(p->name, "bind") || eq(p->name, "toString") ||
+          eq(p->name, "valueOf") || eq(p->name, "prototype");
+    if (!overlap)
+      return REL_FALSE;
+  }
+  if (a->kind == TYPE_PROMISE && b->kind == TYPE_RECORD && !b->incomplete) {
+    for (Property *p = b->properties; p; p = p->next)
+      if (!p->optional && !eq(p->name, "then") && !eq(p->name, "catch") && !eq(p->name, "finally") &&
+          !eq(p->name, "toString") && !eq(p->name, "valueOf"))
+        return REL_FALSE;
+  }
+  if (from == TYPE_UNKNOWN && b->kind == TYPE_RECORD)
+    return REL_FALSE;
   if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
     return incomplete(unknown);
   if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL)

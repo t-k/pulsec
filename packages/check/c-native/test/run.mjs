@@ -12910,3 +12910,83 @@ test('any index preserves numeric record and string element types', t => {
     assert.deepEqual(reports.map(r => r.code), [2322])
   }
 })
+
+test('v2 checks mapped dictionaries traversed with for-in', t => {
+  const source = `
+    function first<Value, Obj extends { [P in string | number]: Value }>(
+      object: Obj, predicate: (value: Value) => boolean
+    ): keyof Obj | undefined {
+      for (const key in object) {
+        if (Object.prototype.hasOwnProperty.call(object, key) && predicate(object[key])) return key
+      }
+      return undefined
+    }`
+  project(t, source)('check', 0, '--v2')
+  const wrong = source.replace('predicate(object[key])', 'predicate(123)')
+  assert.notEqual(project(t, wrong)('check', 2, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 keeps only falsy width literals on the short-circuit path', t => {
+  const source = `
+    declare const width: 'a' | 'b' | undefined
+    declare const patterns: { a: RegExp, b: RegExp }
+    const pattern: RegExp = (width && patterns[width]) || patterns.a
+  `
+  project(t, source)('check', 0, '--v2')
+  const result = project(t, source.replace(' || patterns.a', ''))('check', 1, '--v2', '--json')
+  assert.deepEqual(result.reports.map(d => d.code), [2322])
+})
+
+test('v2 infers a generic factory result from an optional callback alias', t => {
+  const source = `
+    type Convert<A, R> = (value: A) => R
+    interface Options<R> { pattern: RegExp; map?: Convert<string, R> }
+    interface Parsed<R> { value: R; rest: string }
+    type Parser<R> = (text: string) => Parsed<R> | null
+    declare function parser<R>(options: Options<R>): Parser<R>
+    const parse: Parser<number> = parser({ pattern: /./, map: value => parseInt(value, 10) })
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('value => parseInt(value, 10)', 'function (value) { return value.length }'))('check', 0, '--v2')
+  project(t, source.replace('parseInt(value, 10)', 'value'))('check', 2, '--v2')
+})
+
+test('v2 publishes typed arrays in a cycle and checks their initializer', t => {
+  const main = 'import { items } from "./items"; export interface Row { id: string } export const first = items[0].id;'
+  const body = 'import type { Row } from "./main"; export const items: Row[] = [{ id: "ok" }];'
+  project(t, main, { 'src/items.ts': body })('check', 0, '--v2')
+  const bad = project(t, main, { 'src/items.ts': body.replace('"ok"', '42') })('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(d => d.code), [2322])
+})
+
+test('v2 checks common fields on coalesced Pick projections', t => {
+  const source = `
+    interface Locale { id: string; label: (x: number) => string }
+    interface Options<K extends keyof Locale> { locale?: Pick<Locale, K> }
+    declare const options: Options<"label">
+    declare const defaults: Options<keyof Locale>
+    declare const fallback: Locale
+    const locale = options.locale ?? defaults.locale ?? fallback
+    const result: string = locale.label(1)
+  `
+  project(t, source)('check', 0, '--v2')
+  const bad = project(t, source.replace('result: string', 'result: number'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(d => d.code), [2322])
+})
+
+test('v2 separates a Date subtype from a tuple after Array.isArray', t => {
+  const src = `
+    function value<T extends Date>(result: T | [T, number]): T {
+      if (Array.isArray(result)) return result[0]
+      return result
+    }`
+  project(t, src)('check', 0, '--v2')
+  project(t, src.replace('result[0]', 'result[1]'))('check', 2, '--v2')
+})
+
+test('v2 types replacement callbacks on unions of string literals', t => {
+  const src = "function title(unit: 'year' | 'day') { return unit.replace(/./, m => m.toUpperCase()) }"
+  project(t, src)('check', 0, '--v2')
+  const bad = project(t, src.replace('m.toUpperCase()', 'm.length'))('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(d => [d.code, d.column]), [[2769, 70]])
+})
