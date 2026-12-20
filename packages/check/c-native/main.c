@@ -162,7 +162,8 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->property_init_set << 27) | ((uint64_t)p->error_cause << 28) |
       ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30) |
       ((uint64_t)p->no_fallthrough << 31) |
-      ((uint64_t)p->no_unchecked_indexed_access << 32);
+      ((uint64_t)p->no_unchecked_indexed_access << 32) |
+      ((uint64_t)p->exact_optional_property_types << 33);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);

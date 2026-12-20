@@ -484,7 +484,7 @@ static bool supported_option(Json *j) {
     return j->kind == '{';
   const char *bools[] = {
       "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode", "noFallthroughCasesInSwitch",
-      "noUncheckedIndexedAccess",
+      "noUncheckedIndexedAccess", "exactOptionalPropertyTypes",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
@@ -624,9 +624,9 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       c->target = value(opts, "target");
     const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
                           "forceConsistentCasingInFileNames", "noFallthroughCasesInSwitch",
-                          "noUncheckedIndexedAccess"};
+                          "noUncheckedIndexedAccess", "exactOptionalPropertyTypes"};
     bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case,
-                     &p->no_fallthrough, &p->no_unchecked_indexed_access};
+                     &p->no_fallthrough, &p->no_unchecked_indexed_access, &p->exact_optional_property_types};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
       Json *option = get(opts, keys[i]);
       if (option)
@@ -1226,6 +1226,11 @@ bool load_project(Project *p, const char *path) {
   if (!p->lint && p->no_unchecked_indexed_access && !p->check_v2) {
     p->unsupported_config = true;
     const char *reason = "unsupported compilerOptions.noUncheckedIndexedAccess=true";
+    p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
+  }
+  if (!p->lint && p->exact_optional_property_types && !p->check_v2) {
+    p->unsupported_config = true;
+    const char *reason = "unsupported compilerOptions.exactOptionalPropertyTypes=true";
     p->unsupported_reason = p->unsupported_reason ? format(a, "%s; %s", p->unsupported_reason, reason) : reason;
   }
   p->target = c.target;

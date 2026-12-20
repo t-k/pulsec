@@ -1189,6 +1189,10 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
       Property *prop = NEW(c->graph.arena, Property);
       bool optional = node(c, child(c, p, 1)).kind == KQuestionToken;
       *prop = (Property){method, optional ? pair(c, type, TYPE_UNDEFINED) : type, props, optional};
+      if (optional && c->project->exact_optional_property_types) {
+        prop->forbids_undefined = true;
+        prop->exact_type = type;
+      }
       prop->independent_signature = c->self && !optional && independent_signature(c, p, c->graph.types[c->self], 0);
       props = prop;
       continue;
@@ -1233,12 +1237,23 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
         return TYPE_POISON;
     uint32_t field_type = child(c, p, n.child_count - 1);
     TypeId type = annotation(c, field_type);
-    if (optional)
+    TypeId exact_type = type;
+    bool forbids_undef = false;
+    if (optional) {
+      if (c->project->exact_optional_property_types && type != TYPE_POISON &&
+          type != TYPE_UNDEFINED && type != TYPE_ANY && type != TYPE_UNKNOWN &&
+          v2_relate(&c->graph, TYPE_UNDEFINED, type) != REL_TRUE)
+        forbids_undef = true;
       type = pair(c, type, TYPE_UNDEFINED);
+    }
     if (type == TYPE_POISON)
       return TYPE_POISON;
     Property *prop = NEW(c->graph.arena, Property);
     *prop = (Property){name, type, props, optional, ro || getter, location(c, child(c, p, ro))};
+    if (forbids_undef) {
+      prop->forbids_undefined = true;
+      prop->exact_type = exact_type;
+    }
     if (c->self && node(c, field_type).kind == KFunctionType)
       prop->independent_signature = independent_signature(c, field_type, c->graph.types[c->self], 0);
     prop->wraps_this = node(c, field_type).kind == KTypeReference && node(c, field_type).child_count == 2 &&
@@ -1684,6 +1699,13 @@ static TypeId partial_record(Checker *c, V2Type record) {
       return TYPE_POISON;
     copy->optional = true;
     copy->entry_type = p->entry_type ? p->entry_type : p->type;
+    if (c->project->exact_optional_property_types) {
+      TypeId base_t = p->forbids_undefined ? p->exact_type : p->type;
+      bool allows_undef = base_t == TYPE_UNDEFINED || base_t == TYPE_ANY || base_t == TYPE_UNKNOWN ||
+          v2_relate(&c->graph, TYPE_UNDEFINED, base_t) == REL_TRUE;
+      copy->forbids_undefined = !allows_undef;
+      copy->exact_type = allows_undef ? 0 : base_t;
+    }
     copy->next = head;
     head = copy;
   }
@@ -7208,6 +7230,12 @@ static TypeId lower_type(Checker *c, uint32_t i) {
               Property *q = NEW(c->graph.arena, Property);
               *q = (Property){.name = p->name, .type = opt ? pair(c, vt, TYPE_UNDEFINED) : vt,
                   .optional = opt, .readonly = ro, .next = head};
+              if (opt && c->project->exact_optional_property_types &&
+                  vt != TYPE_UNDEFINED && vt != TYPE_ANY && vt != TYPE_UNKNOWN &&
+                  v2_relate(&c->graph, TYPE_UNDEFINED, vt) != REL_TRUE) {
+                q->forbids_undefined = true;
+                q->exact_type = vt;
+              }
               head = q;
             }
             if (ok)
@@ -13551,8 +13579,11 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
           Property *to = member(target, p->name);
           if (!to)
             continue;
+          TypeId src_t = (to->forbids_undefined && p->forbids_undefined) ? p->exact_type : p->type;
+          TypeId dst_t = to->forbids_undefined ? to->exact_type : to->type;
           if (p->owner || to->owner || (p->optional && !to->optional) ||
-              (!accepts_argument(c, p->type, to->type, 0) && !satisfies_constraint(c, p->type, to->type, 0)))
+              (to->forbids_undefined && p->optional && !p->forbids_undefined) ||
+              (!accepts_argument(c, src_t, dst_t, 0) && !satisfies_constraint(c, src_t, dst_t, 0)))
             return TYPE_POISON;
           if (!member((V2Type){.properties = seen}, p->name)) {
             Property *copy = NEW(c->graph.arena, Property);
@@ -13682,13 +13713,31 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       excess = true;
     } else {
       Report **before = c->tail;
-      actual = check_expr(c, value, p ? p->type : target.base, key);
+      TypeId expected = (p && p->forbids_undefined) ? p->exact_type : (p ? p->type : target.base);
+      actual = check_expr(c, value, expected, key);
       if (actual == TYPE_ERROR && p && *before && (*before)->code == 2322) {
-        const char *owner = display(c, want);
-        if (!owner)
-          return TYPE_POISON;
-        related(c, *before, p->origin, 6500, format(c->graph.arena,
-            "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        TypeId raw = p->forbids_undefined ? synth_expr(c, value) : TYPE_POISON;
+        if (p->forbids_undefined && raw != TYPE_POISON && v2_relate(&c->graph, raw, p->type) == REL_TRUE) {
+          const char *owner = display(c, want);
+          const char *msg = format(c->graph.arena,
+              "Type of property '%s' is not assignable to type '%s' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+              name, owner ? owner : "object");
+          (*before)->code = 2375;
+          (*before)->message = msg;
+          if ((*before)->diagnostic) {
+            (*before)->diagnostic->code = 2375;
+            (*before)->diagnostic->message = msg;
+          }
+          if (owner)
+            related(c, *before, p->origin, 6500, format(c->graph.arena,
+                "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        } else {
+          const char *owner = display(c, want);
+          if (!owner)
+            return TYPE_POISON;
+          related(c, *before, p->origin, 6500, format(c->graph.arena,
+              "The expected type comes from property '%s' which is declared here on type '%s'", name, owner));
+        }
       }
     }
     if (actual == TYPE_POISON)
@@ -29454,6 +29503,7 @@ static bool constructor_write(Checker *c, uint32_t i) {
 
 static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, bool plus) {
   TypeId target = TYPE_POISON;
+  Property *exact_prop = NULL;
   if (!plus && node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2 &&
       builtin(c, child(c, left, 0), "Symbol")) {
     const char *key = text(c, child(c, left, 1));
@@ -29799,8 +29849,14 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         return TYPE_POISON;
       /* Flow narrowing affects reads, while writes use the declared field type. */
       target = p && (!p->owner || p->owner == c->self) ? (p->write_type ? p->write_type : p->type) : access(c, left);
-      if (p && p->optional && target == p->type)
-        target = pair(c, target, TYPE_UNDEFINED);
+      if (p && p->optional && target == p->type) {
+        if (p->forbids_undefined) {
+          target = p->exact_type;
+          exact_prop = p;
+        } else {
+          target = pair(c, target, TYPE_UNDEFINED);
+        }
+      }
       Signature *method = c->graph.types[target].signature;
       V2Type receiver = c->graph.types[base];
       if (method && method->method && method->type_count == 1 && method->count &&
@@ -29892,12 +29948,29 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       return diagnostic(c, left, 2322, "The assigned value is incompatible with the declared property type.");
   }
   TypeId present = without(c, target, TYPE_UNDEFINED);
+  Report **diag_before = c->tail;
   TypeId result = !plus && present != target && node(c, left).kind == KPropertyAccessExpression &&
       node(c, left).child_count == 2 && node(c, child(c, left, 1)).kind == KPrivateIdentifier &&
       node(c, right).kind == KConditionalExpression && c->graph.types[present].kind == TYPE_RECORD ?
       check_type(c, left, conditional(c, right, 0), target, false) :
       !plus && node(c, left).kind == KIdentifier && node(c, right).kind == KArrayLiteralExpression &&
       !node(c, right).child_count && c->graph.types[present].array_interface ? present : check_expr(c, right, target, left);
+  if (result == TYPE_ERROR && exact_prop && *diag_before && (*diag_before)->code == 2322) {
+    TypeId raw = synth_expr(c, right);
+    if (raw != TYPE_POISON && v2_relate(&c->graph, raw, exact_prop->type) == REL_TRUE) {
+      const char *from_name = display(c, raw);
+      const char *to_name = display(c, exact_prop->exact_type);
+      const char *msg = format(c->graph.arena,
+          "Type '%s' is not assignable to type '%s' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+          from_name ? from_name : "undefined", to_name ? to_name : "target");
+      (*diag_before)->code = 2412;
+      (*diag_before)->message = msg;
+      if ((*diag_before)->diagnostic) {
+        (*diag_before)->diagnostic->code = 2412;
+        (*diag_before)->diagnostic->message = msg;
+      }
+    }
+  }
   c->values = before;
   if (!plus && result != TYPE_POISON && result != TYPE_ERROR && c->graph.types[target].kind == TYPE_UNION &&
       node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2 &&

@@ -152,7 +152,7 @@ test('v2 collects all unsupported compilerOptions and prints project-level decli
     compilerOptions: {
       ...baseConfig.compilerOptions,
       noPropertyAccessFromIndexSignature: true,
-      exactOptionalPropertyTypes: true,
+      noImplicitAny: false,
     },
   }, {
     'a.ts': 'export const a: number = 1;\n',
@@ -163,7 +163,7 @@ test('v2 collects all unsupported compilerOptions and prints project-level decli
   assert.equal(res.status, 2);
   const lines = res.stderr.trim().split('\n').filter(Boolean);
   assert.equal(lines.length, 1, `expected single project-level decline line, got ${lines.length}:\n${res.stderr}`);
-  assert.match(lines[0], /unsupported compilerOptions: noPropertyAccessFromIndexSignature=true, exactOptionalPropertyTypes=true/);
+  assert.match(lines[0], /unsupported compilerOptions: noPropertyAccessFromIndexSignature=true, noImplicitAny=false/);
   assert.match(lines[0], /3 files skipped/);
 });
 
@@ -431,6 +431,64 @@ test('v2 enforces noUncheckedIndexedAccess with tsc parity', { skip: skipIfNoBin
       'export function arr(xs: number[], i: number): number { return xs[i]; }',
       'export function rec(r: Record<string, number>, k: string): number { return r[k]; }',
       'export function str(s: string, i: number): string { return s[i]; }',
+    ].join('\n') + '\n',
+  });
+  const offRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(offDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(offRes.status, 0, `expected exit 0, got ${offRes.status}\nstdout: ${offRes.stdout}\nstderr: ${offRes.stderr}`);
+});
+
+test('v2 enforces exactOptionalPropertyTypes with tsc parity', { skip: skipIfNoBin }, (t) => {
+  const onConfig = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, exactOptionalPropertyTypes: true },
+  };
+  const okDir = makeTempProject(t, onConfig, {
+    'ok.ts': [
+      'type Opt = { p?: number; q?: number | undefined };',
+      'export const o1: Opt = {};',
+      'export const o2: Opt = { p: 1 };',
+      'export const o3: Opt = { q: undefined };',
+      'export const o4: Opt = { p: 2, q: undefined };',
+      'export function read(o: Opt): number | undefined { return o.p; }',
+      'export function write(o: Opt): void { o.p = 3; o.q = undefined; }',
+      'export const widen: { p?: number | undefined } = ({} as Opt);',
+    ].join('\n') + '\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  const badDir = makeTempProject(t, onConfig, {
+    'bad.ts': [
+      'type Opt = { p?: number; q?: number | undefined };',
+      'export const b1: Opt = { p: undefined };',
+      'export function b2(o: Opt): void { o.p = undefined; }',
+      'export function b3(flag: boolean): Opt { return { p: flag ? 1 : undefined }; }',
+      'export const b4: Opt = { p: "wrong" };',
+      'export function b5(u: { p?: number | undefined }): Opt { return u; }',
+      'export function b6(r: { p: number | undefined }): Opt { return r; }',
+    ].join('\n') + '\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  const badDiags = JSON.parse(badRes.stdout);
+  assert.deepEqual(
+    badDiags.map((d) => [d.line, d.code]),
+    [
+      [2, 2375],
+      [3, 2412],
+      [4, 2375],
+      [5, 2322],
+      [6, 2322],
+      [7, 2322],
+    ],
+  );
+
+  // When flag is false, explicit undefined is allowed on optional properties.
+  const offDir = makeTempProject(t, baseConfig, {
+    'off.ts': [
+      'type Opt = { p?: number };',
+      'export const o1: Opt = { p: undefined };',
+      'export function o2(o: Opt): void { o.p = undefined; }',
     ].join('\n') + '\n',
   });
   const offRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(offDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
