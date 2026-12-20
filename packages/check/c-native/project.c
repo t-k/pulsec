@@ -584,7 +584,10 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   if (jsx && jsx->kind == '"') {
     c->has_jsx = true;
     c->classic_jsx = !strcasecmp(jsx->value, "react") || !strcasecmp(jsx->value, "preserve");
+    p->jsx_preserve = !strcasecmp(jsx->value, "preserve");
   }
+  if (value(opts, "jsxImportSource"))
+    p->jsx_import_source = value(opts, "jsxImportSource");
   if (value(opts, "jsxFactory"))
     p->jsx_factory = value(opts, "jsxFactory");
   if (value(opts, "jsxFragmentFactory"))

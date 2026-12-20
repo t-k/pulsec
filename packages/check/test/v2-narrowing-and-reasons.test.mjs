@@ -118,7 +118,7 @@ test('v2 handles async ternary return, narrowed function-union reassignment, and
   assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 });
 
-test('v2 accepts jsx: "preserve" and jsxImportSource, checks .tsx logic, and soundly declines untyped JSX elements', { skip: skipIfNoBin }, (t) => {
+test('v2 accepts jsx: "preserve" and jsxImportSource, checks .tsx logic and Solid JSX, and soundly declines unknown jsxImportSource', { skip: skipIfNoBin }, (t) => {
   const jsxConfig = {
     ...baseConfig,
     compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'solid-js' },
@@ -138,12 +138,15 @@ test('v2 accepts jsx: "preserve" and jsxImportSource, checks .tsx logic, and sou
   assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
   assert.match(badRes.stdout, /TS2322/);
 
-  const jsxElemDir = makeTempProject(t, jsxConfig, {
+  const unknownJsxDir = makeTempProject(t, {
+    ...jsxConfig,
+    compilerOptions: { ...jsxConfig.compilerOptions, jsxImportSource: 'unknown-jsx' },
+  }, {
     'elem.tsx': 'export const view = <div>hello</div>;\n',
   });
-  const jsxElemRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(jsxElemDir, 'tsconfig.json')], { encoding: 'utf8' });
-  assert.equal(jsxElemRes.status, 2, `expected exit 2, got ${jsxElemRes.status}\nstdout: ${jsxElemRes.stdout}\nstderr: ${jsxElemRes.stderr}`);
-  assert.match(jsxElemRes.stderr, /unsupported check \(/);
+  const unknownJsxRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(unknownJsxDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(unknownJsxRes.status, 2, `expected exit 2, got ${unknownJsxRes.status}\nstdout: ${unknownJsxRes.stdout}\nstderr: ${unknownJsxRes.stderr}`);
+  assert.match(unknownJsxRes.stderr, /unsupported check \(/);
 });
 
 test('v2 collects all unsupported compilerOptions and prints project-level decline once', { skip: skipIfNoBin }, (t) => {
@@ -208,7 +211,7 @@ test('PULSEC_NATIVE_STATS=1 with --json includes DeclineReasons on stderr for co
 
   const fileDir = makeTempProject(t, {
     ...baseConfig,
-    compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'solid-js' },
+    compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'unknown-jsx' },
     include: ['*.tsx'],
   }, {
     'elem.tsx': 'export const view = <div>hello</div>;\n',
@@ -583,4 +586,80 @@ test('v2 resolves compilerOptions.types ambient declarations and declines unknow
   });
   assert.equal(travRes.status, 2);
   assert.match(JSON.parse(travRes.stderr).DeclineReasons[0], /\.\.\/evil/);
+});
+
+test('v2 typechecks .tsx elements, attributes, children, fragments, and component props under solid-js jsx: preserve', { skip: skipIfNoBin }, (t) => {
+  const solidCfg = {
+    ...baseConfig,
+    compilerOptions: { ...baseConfig.compilerOptions, jsx: 'preserve', jsxImportSource: 'solid-js' },
+    include: ['*.ts', '*.tsx'],
+  };
+  const okDir = makeTempProject(t, solidCfg, {
+    'HeaderClock.tsx': [
+      'function Badge(props: { label: string; active?: boolean }) {',
+      '  return <span class={props.active ? "on" : "off"}>{props.label}</span>;',
+      '}',
+      'export function HeaderClock(props: { time: string; onReset: () => void }) {',
+      '  return (',
+      '    <>',
+      '      <div class="clock">',
+      '        <Badge label={props.time} active />',
+      '        <button type="button" onClick={() => props.onReset()}>Reset</button>',
+      '        <button type="button" onClick={(e) => e.preventDefault()}>Stop</button>',
+      '      </div>',
+      '    </>',
+      '  );',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const okRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(okDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\nstdout: ${okRes.stdout}\nstderr: ${okRes.stderr}`);
+
+  const badDir = makeTempProject(t, solidCfg, {
+    'bad.tsx': [
+      'function Badge(props: { label: string; count: number }) {',
+      '  return <span>{props.label}:{props.count}</span>;',
+      '}',
+      'export const badProp = <Badge label={123} count={1} />;',
+      'export const badInFragment = <><Badge label="ok" count="nope" /></>;',
+      'export const badAssign: number = <div>hello</div>;',
+    ].join('\n') + '\n',
+  });
+  const badRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(badDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}\nstdout: ${badRes.stdout}\nstderr: ${badRes.stderr}`);
+  const diags = JSON.parse(badRes.stdout);
+  assert.deepEqual(
+    diags.map((d) => [d.line, d.code]),
+    [
+      [4, 2322],
+      [5, 2322],
+      [6, 2322],
+    ],
+  );
+
+  // Unknown prop and missing required prop decline soundly.
+  const unknownPropDir = makeTempProject(t, solidCfg, {
+    'u.tsx': [
+      'function Badge(props: { label: string }) { return <span>{props.label}</span>; }',
+      'export const v = <Badge label="ok" extra={1} />;',
+    ].join('\n') + '\n',
+  });
+  const unknownPropRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(unknownPropDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(unknownPropRes.status, 2);
+
+  const missingPropDir = makeTempProject(t, solidCfg, {
+    'm.tsx': [
+      'function Badge(props: { label: string }) { return <span>{props.label}</span>; }',
+      'export const v = <Badge />;',
+    ].join('\n') + '\n',
+  });
+  const missingPropRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(missingPropDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(missingPropRes.status, 2);
+
+  // Undeclared component declines soundly.
+  const missingCompDir = makeTempProject(t, solidCfg, {
+    'c.tsx': 'export const v = <NoSuchComp />;\n',
+  });
+  const missingCompRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(missingCompDir, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(missingCompRes.status, 2);
 });

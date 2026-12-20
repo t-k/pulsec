@@ -163,12 +163,14 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->explicit_types << 29) | ((uint64_t)p->node_types << 30) |
       ((uint64_t)p->no_fallthrough << 31) |
       ((uint64_t)p->no_unchecked_indexed_access << 32) |
-      ((uint64_t)p->exact_optional_property_types << 33);
+      ((uint64_t)p->exact_optional_property_types << 33) |
+      ((uint64_t)p->jsx_preserve << 34);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
   pulsec_sha256_str(&ctx, p->jsx_factory);
   pulsec_sha256_str(&ctx, p->jsx_fragment);
+  pulsec_sha256_str(&ctx, p->jsx_import_source);
   pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
   for (size_t i = 0; i < p->lib_count; i++)
     pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);
