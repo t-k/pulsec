@@ -205,13 +205,13 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript >/dev/null
+            npm install --no-audit --no-fund @biomejs/biome oxlint oxlint-tsgolint eslint typescript-eslint typescript@6.0.3 >/dev/null
           )
           mkdir -p "$bench_tmp/ts7"
           (
             cd "$bench_tmp/ts7"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund typescript@latest >/dev/null
+            npm install --no-audit --no-fund typescript@7 >/dev/null
           )
       - name: Build pure C11 pulsec-check-c
         shell: bash
@@ -223,7 +223,7 @@ jobs:
           node packages/check/bench/bench-ci.mjs \
             --binary packages/check/build/pulsec-check-c \
             --lint-binary packages/check/build/pulsec-check-c \
-            --tsgo "$CHECK_BENCH_TMP/ts7/node_modules/.bin/tsc" \
+            --ts7-dir "$CHECK_BENCH_TMP/ts7" \
             --competitors-dir "$CHECK_BENCH_TMP" \
             --fixtures-dir "$CHECK_BENCH_TMP/fixtures" \
             --rounds 5 \

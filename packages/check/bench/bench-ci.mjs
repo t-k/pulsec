@@ -9,6 +9,7 @@
  * Pass --wave1 to run only the six shared Wave 1 fixtures.
  * Usage:
  *   node packages/check/bench/bench-ci.mjs \
+ *     --ts7-dir /tmp/ts7 \
  *     --competitors-dir /tmp/bench \
  *     --fixtures-dir /tmp/fixtures \
  *     --rounds 5 \
@@ -16,6 +17,7 @@
  *     --json /tmp/results.json
  */
 import { spawnSync } from 'node:child_process';
+import { compilerVersion, resolveCompiler } from './reference.mjs';
 import { wave1 } from './wave1.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,7 +35,8 @@ function argValue(flag, fallback = null) {
 const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-check-c')));
 const competitorsDir = argValue('--competitors-dir');
 const lintBinary = path.resolve(argValue('--lint-binary', binary));
-const tsgo = path.resolve(argValue('--tsgo', path.join(competitorsDir ?? rootDir, 'node_modules/.bin/tsc')));
+const tsgo = resolveCompiler(argValue('--tsgo'), argValue('--ts7-dir', rootDir));
+const referenceVersion = compilerVersion(tsgo);
 const fixturesDir = path.resolve(argValue('--fixtures-dir', path.join(os.tmpdir(), 'pulsec-check-bench-fixtures')));
 const rounds = Number.parseInt(argValue('--rounds', '5'), 10);
 const eslintRounds = Number.parseInt(argValue('--eslint-rounds', '3'), 10);
@@ -667,15 +670,6 @@ const biomeBin = binPath('biome');
 const oxlintBin = binPath('oxlint');
 const eslintBin = binPath('eslint');
 
-function tsgoVersion() {
-  const pkgPath = path.resolve(path.dirname(tsgo), '..', 'typescript', 'package.json');
-  try {
-    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
-  } catch {
-    return pkgVersion('typescript');
-  }
-}
-
 const results = {
   meta: {
     platform: `${process.platform}-${process.arch}`,
@@ -683,7 +677,7 @@ const results = {
     rounds,
     eslintRounds,
     versions: {
-      typescript: tsgoVersion(),
+      typescript: referenceVersion,
       biome: pkgVersion('@biomejs/biome'),
       oxlint: pkgVersion('oxlint'),
       'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),
@@ -778,7 +772,7 @@ try {
     };
     results.projects.push(entry);
     console.log(
-      `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsgo=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x) | ` +
+      `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsc ${referenceVersion}=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x) | ` +
         `lint=${entry.lintPulsecMs.toFixed(1)}ms` +
         (entry.lintBiomeMs ? ` biome=${entry.lintBiomeMs.toFixed(1)}ms` : '') +
         (entry.lintOxlintMs ? ` oxlint-TA=${entry.lintOxlintMs.toFixed(1)}ms` : '') +
