@@ -233,6 +233,8 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
 bool v2_activate(const V2Snapshot *s, const char *name, uint64_t active[2]) {
   if (!strcasecmp(name, "es6"))
     name = "es2015";
+  else if (!strcasecmp(name, "esnext.asynciterable"))
+    name = "es2018.asynciterable";
   for (uint32_t i = 0; i < s->header->section[FILES].count; i++) {
     const V2File *f = s->files + i;
     if (!strcasecmp(name, s->strings + f->name)) {

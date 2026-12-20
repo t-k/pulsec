@@ -12990,3 +12990,14 @@ test('v2 types replacement callbacks on unions of string literals', t => {
   const bad = project(t, src.replace('m.toUpperCase()', 'm.length'))('check', 1, '--v2', '--json')
   assert.deepEqual(bad.reports.map(d => [d.code, d.column]), [[2769, 70]])
 })
+
+test('v2 maps the legacy esnext.asynciterable name to the active ES2018 library', t => {
+  const src = '/// <reference lib="esnext.asynciterable" />\nexport type Feed = AsyncIterable<string>;'
+  const config = { compilerOptions: { strict: true, target: 'ES2017', lib: ['ES2017'], types: [] } }
+  project(t, src, {}, config)('check', 2, '--v2')
+  for (const lib of ['es2018.asynciterable', 'ESNext.AsyncIterable']) {
+    const active = { compilerOptions: { ...config.compilerOptions, lib: ['ES2017', lib] } }
+    project(t, src, {}, active)('check', 0, '--v2')
+    project(t, src.replace('esnext.asynciterable', 'esnext.baditerable'), {}, active)('check', 2, '--v2')
+  }
+})
