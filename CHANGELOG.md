@@ -6,25 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.10.1] - 2026-12-20
+## [0.10.2] - 2026-12-20
 
 ### Added
 
-- **Prebuilt `pulsec-check-c` Binaries in POSIX `@pulsec/<platform>` Packages (`pulsec@0.10.1`, `@pulsec/check@0.5.1`, `@pulsec/lint@0.5.1`)**:
-  - Packaged prebuilt `pulsec-check-c` executables inside all 6 POSIX platform packages (`@pulsec/darwin-arm64`, `@pulsec/darwin-x64`, `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu`, `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl`) and added them to `@pulsec/check`'s `optionalDependencies` so standalone external installs work immediately even with `--ignore-scripts`.
-  - Added `resolveNativeCheckCBin()` (used by both `@pulsec/check` and `@pulsec/lint`) with strict semver, expected-version, and realpath containment checks, plus CI tarball smoke verification (`scripts/smoke-installed.mjs`) and release-sync enforcement (`test/prebuilt-packaging.test.mjs`).
+- **Prebuilt `pulsec-check-c` Binaries in POSIX `@pulsec/<platform>` Packages (`pulsec@0.10.2`, `@pulsec/check@0.5.2`, `@pulsec/lint@0.5.2`)**:
+  - Packaged prebuilt `pulsec-check-c` executables inside all 6 POSIX platform packages (`@pulsec/darwin-arm64`, `@pulsec/darwin-x64`, `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu`, `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl`) and injected them into `@pulsec/check`'s published `optionalDependencies` (`scripts/publish-packages.mjs`) so standalone external installs work immediately even with `--ignore-scripts` while keeping `npm sbom --package-lock-only` clean.
+  - Added `resolveNativeCheckCBin()` (used by both `@pulsec/check` and `@pulsec/lint`) with strict semver, expected-version, and realpath containment checks, plus CI tarball smoke verification (`scripts/smoke-installed.mjs`) and release-sync / SBOM enforcement (`test/prebuilt-packaging.test.mjs`).
   - Documented prebuilt binary usage and external-project local build instructions in `packages/check/README.md`.
 
 ### Changed
 
-- Upgrade the companion packages together with `pulsec` 0.10.1 (`@pulsec/check` 0.5.1, `@pulsec/lint` 0.5.1, `@pulsec/bundler` 0.4.1, `@pulsec/analyzer` 0.4.3, `@pulsec/minifier` 0.2.3, `@pulsec/dts` 0.2.7, `@pulsec/vite` 0.3.7, `@pulsec/vitest` 0.3.7, `@pulsec/node` 0.1.10).
+- Upgrade the companion packages together with `pulsec` 0.10.2 (`@pulsec/check` 0.5.2, `@pulsec/lint` 0.5.2, `@pulsec/bundler` 0.4.2, `@pulsec/analyzer` 0.4.4, `@pulsec/minifier` 0.2.4, `@pulsec/dts` 0.2.8, `@pulsec/vite` 0.3.8, `@pulsec/vitest` 0.3.8, `@pulsec/node` 0.1.11).
 
 ### Fixed
 
-- **TypeScript 7.x Alias Fallback in `@pulsec/check@0.5.1`**:
+- **TypeScript 7.x Alias Fallback in `@pulsec/check@0.5.2`**:
   - Fixed `PULSEC_TS_PATH` (e.g. `PULSEC_TS_PATH=typescript-7` or a path to a TS 7.x directory) and dual-alias projects (`typescript@6.x` + `typescript-7` / `typescript-native`) to delegate to the TypeScript 7.x native `tsc` binary with incremental caching instead of failing with `TypeScript 5.9.3-6.x is required`.
   - Hardened `spawnTsc` (removed `shell: true`, resolved npm `.cmd`/`.bat` shims safely), `pkg.bin` / `PULSEC_TS_PATH` containment, and trust boundaries.
-- **Large-File Minification & Bundling Size (`@pulsec/minifier@0.2.3`, `@pulsec/bundler@0.4.1`)**:
+- **Large-File Minification & Bundling Size (`@pulsec/minifier@0.2.4`, `@pulsec/bundler@0.4.2`)**:
   - Fixed `native/compiler/minifier.c` where destructured default parameters (`MTF_DESTRUCT_OBJ`) deopted the enclosing top-level scope and disabled top-level identifier mangling across large files (reducing a 1.04 MB extracted TypeScript syntax parser from 1,038 KB to 661 KB, `-36.3%`, within +3.4% of esbuild), removed overly broad `complex_param` deopts, and enabled redundant semicolon stripping and adjacent declaration merging inside IIFEs and callbacks.
   - Fixed computed-key destructuring binding isolation (`const { [k]: v } = obj`), default-parameter direct `eval` deopt propagation to body scopes, and sloppy-mode `let` declaration merging before reserved keywords.
 

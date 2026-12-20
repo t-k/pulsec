@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { checkFiles, createProject } from '../src/index.mjs'
-import { detectTs7Native, parseTscDiagnostics, resolveNativeCheckCBin, runTs7TscDetailed } from '../src/ts7-native.mjs'
+import { detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../src/ts7-native.mjs'
 import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../src/runtime.mjs'
 
 const checkCli = resolve(import.meta.dirname, '../bin/pulsec-check.mjs')
@@ -690,9 +690,7 @@ test('resolveNativeCheckCBin resolves from PULSEC_CHECK_C_BIN, local build, and 
   )
 
   // 2. Local build takes precedence over prebuilt package
-  const expectedVer = JSON.parse(
-    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-  ).optionalDependencies['@pulsec/darwin-arm64']
+  const expectedVer = PREBUILT_RELEASE_VERSION
   const mockPkgDir = join(dir, 'node_modules', '@pulsec', 'darwin-arm64')
   const mockPrebuiltBin = join(mockPkgDir, expectedVer, 'pulsec-check-c')
   mkdirSync(join(mockPkgDir, expectedVer), { recursive: true })
@@ -969,9 +967,7 @@ test('SEC-3: resolveNativeCheckCBin rejects version traversal, non-semver, versi
   }
 
   // Symlink inside valid matching version directory pointing outside pkgDir is rejected
-  const expectedVer = JSON.parse(
-    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-  ).optionalDependencies['@pulsec/darwin-arm64']
+  const expectedVer = PREBUILT_RELEASE_VERSION
   writeFileSync(pkgJsonPath, JSON.stringify({ name: '@pulsec/darwin-arm64', version: expectedVer }))
   mkdirSync(join(pkgDir, expectedVer), { recursive: true })
   symlinkSync(evilBin, join(pkgDir, expectedVer, 'pulsec-check-c'))

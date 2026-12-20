@@ -86,6 +86,15 @@ export function optionalDependencies(version) {
   return Object.fromEntries(targets.map(target => [packageName(target), version]));
 }
 
+// The POSIX platform packages carrying pulsec-check-c as exact optional dependencies of @pulsec/check.
+export function checkOptionalDependencies(version) {
+  return Object.fromEntries(
+    targets
+      .filter(target => prebuiltExecutables(target).includes(checkBinary))
+      .map(target => [packageName(target), version]),
+  );
+}
+
 // What is still to publish, the main package last: a main package must never be on the registry
 // before every platform package of its version is. `published` holds `name@version` specifiers.
 export function publishPlan(version, published, main = 'pulsec') {

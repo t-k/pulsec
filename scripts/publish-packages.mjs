@@ -23,7 +23,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkOptionalDependencies } from './prebuilt-targets.mjs';
+
+export function publishedCheckManifest(manifest, rootVersion) {
+  return {
+    ...manifest,
+    optionalDependencies: {
+      ...(manifest.optionalDependencies ?? {}),
+      ...checkOptionalDependencies(rootVersion),
+    },
+  };
+}
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const useProvenance = process.argv.includes('--provenance');
@@ -90,38 +101,60 @@ function localTarballIntegrity(pkgDir) {
   }
 }
 
-for (const rel of PACKAGES) {
-  const pkgDir = path.join(rootDir, rel);
-  const manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-  const { name, version } = manifest;
-  if (!name || !version) {
-    throw new Error(`Invalid package.json in ${rel}`);
-  }
-  if (!fs.existsSync(path.join(pkgDir, 'LICENSE'))) {
-    throw new Error(`Missing LICENSE in ${rel}`);
-  }
-  const existingIntegrity = publishedIntegrity(name, version);
-  if (existingIntegrity !== null) {
-    const expectedIntegrity = localTarballIntegrity(pkgDir);
-    if (existingIntegrity !== expectedIntegrity) {
-      throw new Error(
-        `[publish-packages] integrity mismatch for already-published ${name}@${version}: ` +
-        `registry=${existingIntegrity}, local=${expectedIntegrity}`
+function main() {
+  const rootManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  for (const rel of PACKAGES) {
+    const pkgDir = path.join(rootDir, rel);
+    const manifestPath = path.join(pkgDir, 'package.json');
+    const originalRaw = fs.readFileSync(manifestPath, 'utf8');
+    const manifest = JSON.parse(originalRaw);
+    const { name, version } = manifest;
+    if (!name || !version) {
+      throw new Error(`Invalid package.json in ${rel}`);
+    }
+    if (!fs.existsSync(path.join(pkgDir, 'LICENSE'))) {
+      throw new Error(`Missing LICENSE in ${rel}`);
+    }
+    const injected = name === '@pulsec/check';
+    if (injected) {
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(publishedCheckManifest(manifest, rootManifest.version), null, 2) + '\n',
       );
     }
-    console.log(`[publish-packages] skip ${name}@${version} (already on npm with matching integrity)`);
-    continue;
+    try {
+      const existingIntegrity = publishedIntegrity(name, version);
+      if (existingIntegrity !== null) {
+        const expectedIntegrity = localTarballIntegrity(pkgDir);
+        if (existingIntegrity !== expectedIntegrity) {
+          throw new Error(
+            `[publish-packages] integrity mismatch for already-published ${name}@${version}: ` +
+            `registry=${existingIntegrity}, local=${expectedIntegrity}`
+          );
+        }
+        console.log(`[publish-packages] skip ${name}@${version} (already on npm with matching integrity)`);
+        continue;
+      }
+      const args = ['publish', '--access', 'public'];
+      if (useProvenance) args.push('--provenance');
+      if (dryRun) args.push('--dry-run');
+      console.log(`[publish-packages] publishing ${name}@${version}${dryRun ? ' (dry-run)' : ''} ...`);
+      const res = spawnSync(npmBin, args, {
+        cwd: pkgDir,
+        stdio: 'inherit',
+        shell: process.platform === 'win32',
+      });
+      if (res.status !== 0) {
+        process.exit(res.status ?? 1);
+      }
+    } finally {
+      if (injected) {
+        fs.writeFileSync(manifestPath, originalRaw);
+      }
+    }
   }
-  const args = ['publish', '--access', 'public'];
-  if (useProvenance) args.push('--provenance');
-  if (dryRun) args.push('--dry-run');
-  console.log(`[publish-packages] publishing ${name}@${version}${dryRun ? ' (dry-run)' : ''} ...`);
-  const res = spawnSync(npmBin, args, {
-    cwd: pkgDir,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
-  if (res.status !== 0) {
-    process.exit(res.status ?? 1);
-  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
 }

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import {
-  addons, checkBinary, optionalDependencies, packageFiles, packageManifest, packageName,
-  prebuiltExecutables, targetPackageFiles, targets,
+  addons, checkBinary, checkOptionalDependencies, optionalDependencies, packageFiles,
+  packageManifest, prebuiltExecutables, targetPackageFiles, targets,
 } from '../scripts/prebuilt-targets.mjs';
+import { publishedCheckManifest } from '../scripts/publish-packages.mjs';
 import { publishedManifest } from '../scripts/publish-prebuilt.mjs';
+import { PREBUILT_RELEASE_VERSION } from '../packages/check/src/ts7-native.mjs';
 
 const require = createRequire(import.meta.url);
 const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -41,19 +44,33 @@ test('all POSIX targets include pulsec-check-c while win32 targets omit it and p
 });
 
 test('release versions and optionalDependencies stay in sync across root, loaders, and @pulsec/check', () => {
-  // Root package.json version matches loader constants.
+  // Root package.json version matches loader constants and @pulsec/check prebuilt constant.
   assert.equal(addonLoaderVersion, root.version);
+  assert.equal(PREBUILT_RELEASE_VERSION, root.version);
   const compilerEntry = readFileSync(new URL('../src/compiler.cjs', import.meta.url), 'utf8');
   assert.equal(/^const version = '([^']+)';$/m.exec(compilerEntry)?.[1], root.version);
 
   // Published root manifest includes all 8 platform packages at root.version.
   assert.deepEqual(publishedManifest(root).optionalDependencies, optionalDependencies(root.version));
 
-  // @pulsec/check optionalDependencies includes exactly the 6 POSIX platform packages at root.version.
-  const expectedCheckOptional = Object.fromEntries(
-    targets
-      .filter(target => prebuiltExecutables(target).includes(checkBinary))
-      .map(target => [packageName(target), root.version]),
+  // On-disk @pulsec/check package.json must NOT list unpublished @pulsec/<platform> packages
+  // (npm sbom --package-lock-only rejects unpublished workspace optionalDependencies).
+  assert.equal(checkPkg.optionalDependencies, undefined);
+
+  // Published @pulsec/check manifest injects exactly the 6 POSIX platform packages at root.version.
+  assert.deepEqual(
+    publishedCheckManifest(checkPkg, root.version).optionalDependencies,
+    checkOptionalDependencies(root.version),
   );
-  assert.deepEqual(checkPkg.optionalDependencies, expectedCheckOptional);
+});
+
+test('npm sbom --package-lock-only succeeds cleanly (release inventory gate)', () => {
+  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const res = spawnSync(npmBin, ['sbom', '--package-lock-only', '--sbom-format=cyclonedx'], {
+    cwd: new URL('..', import.meta.url),
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
 });
