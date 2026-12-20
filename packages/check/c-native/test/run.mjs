@@ -15216,6 +15216,34 @@ test('wave2 explicit type arguments on overloaded generic functions skip wrong-a
   project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
 })
 
+test('wave2 publishBehavior/publishLast nominal heritage with generic method and private field via .instance', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Obs<T> { lift<R>(op: (s: Obs<T>) => Obs<R>): Obs<R> { return this as any; } }
+    class Subj<T> extends Obs<T> { private cur: any = null; value!: T; }
+    class BSubj<T> extends Subj<T> { constructor(v: T) { super(); } }
+    class Conn<T> extends Obs<T> { constructor(public source: Obs<T>, protected factory: () => Subj<T>) { super(); } }
+    export function pub<T>(s: Obs<T>, init: T) {
+      const subject = new BSubj<T>(init);
+      return new Conn(s, () => subject);
+    }
+    export function direct<T>(b: BSubj<T>): Subj<T> { return b; }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: mismatched type argument on derived generic class must still fail with TS2322
+  const badArg = project(t, src.replace('direct<T>(b: BSubj<T>): Subj<T>', 'direct(b: BSubj<number>): Subj<string>'), {}, cfg)('check', 1, '--json')
+  assert.equal(badArg.reports[0].code, 2322)
+  // Negative: unrelated class with same shape but different private field must still fail
+  const unrelated = `
+    class Obs<T> { lift<R>(op: (s: Obs<T>) => Obs<R>): Obs<R> { return this as any; } }
+    class Subj<T> extends Obs<T> { private cur: any = null; value!: T; }
+    class Other<T> extends Obs<T> { private cur: any = null; value!: T; }
+    export function bad<T>(o: Other<T>): Subj<T> { return o; }
+  `
+  const badUnrelated = project(t, unrelated, {}, cfg)('check', 1, '--json')
+  assert.equal(badUnrelated.reports[0].code, 2322)
+})
+
 test('wave2 pairs.ts overload return relation with unwrapped record applications and strict reverse v2_relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `

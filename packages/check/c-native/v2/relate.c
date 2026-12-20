@@ -896,6 +896,71 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         relate(g, super_id, to, &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
   }
+  if (depth < 16 && a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
+      !a->incomplete && !b->incomplete && !a->fresh && !b->fresh &&
+      (a->application || a->instance) && (b->application || b->instance)) {
+    TypeId a_app = a->application;
+    TypeId b_app = b->application;
+    if (!a_app && a->instance && g->types[a->instance->source].parameter_count > 0) {
+      const Instantiated *ai = a->instance;
+      V2Type base_cls = g->types[ai->source];
+      TypeId *sm = alloc_zero(g->arena, base_cls.parameter_count * sizeof *sm);
+      bool ok = true;
+      for (uint32_t j = 0; ok && j < base_cls.parameter_count; j++) {
+        TypeId mapped = base_cls.parameters[j];
+        for (const TypeMapper *m = &ai->mapper; m; m = m->next)
+          if (m->parameter == mapped) { mapped = m->argument; break; }
+        sm[j] = mapped;
+        if (sm[j] == TYPE_POISON)
+          ok = false;
+      }
+      if (ok)
+        a_app = v2_type(g, (V2Type){.kind = TYPE_APPLICATION, .base = ai->source, .members = sm, .count = base_cls.parameter_count});
+      b = &g->types[to];
+    }
+    if (!b_app && b->instance && g->types[b->instance->source].parameter_count > 0) {
+      const Instantiated *bi = b->instance;
+      V2Type base_cls = g->types[bi->source];
+      TypeId *sm = alloc_zero(g->arena, base_cls.parameter_count * sizeof *sm);
+      bool ok = true;
+      for (uint32_t j = 0; ok && j < base_cls.parameter_count; j++) {
+        TypeId mapped = base_cls.parameters[j];
+        for (const TypeMapper *m = &bi->mapper; m; m = m->next)
+          if (m->parameter == mapped) { mapped = m->argument; break; }
+        sm[j] = mapped;
+        if (sm[j] == TYPE_POISON)
+          ok = false;
+      }
+      if (ok)
+        b_app = v2_type(g, (V2Type){.kind = TYPE_APPLICATION, .base = bi->source, .members = sm, .count = base_cls.parameter_count});
+    }
+    if (a_app > TYPE_POISON && b_app > TYPE_POISON &&
+        g->types[a_app].kind == TYPE_APPLICATION && g->types[b_app].kind == TYPE_APPLICATION &&
+        g->types[a_app].base != g->types[b_app].base) {
+      TypeId target_base = g->types[b_app].base;
+      TypeId cur_base = g->types[a_app].base;
+      bool inherits = false;
+      for (unsigned h = 0; h < 8 && cur_base > TYPE_POISON && g->types[cur_base].kind == TYPE_RECORD; h++) {
+        TypeId sup = g->types[cur_base].heritage;
+        if (!sup)
+          break;
+        TypeId sup_app = g->types[sup].application ? g->types[sup].application : sup;
+        TypeId next_base = g->types[sup_app].kind == TYPE_APPLICATION ? g->types[sup_app].base :
+            (g->types[sup].instance ? g->types[sup].instance->source : sup);
+        if (next_base == target_base) {
+          inherits = true;
+          break;
+        }
+        if (next_base == cur_base)
+          break;
+        cur_base = next_base;
+      }
+      if (inherits && relate(g, a_app, b_app, &current, depth + 1, unknown) == REL_TRUE)
+        return REL_TRUE;
+    }
+    a = &g->types[from];
+    b = &g->types[to];
+  }
   if (a->kind == TYPE_APPLICATION && g->types[a->base].kind == TYPE_RECORD && g->types[a->base].heritage &&
       a->count == g->types[a->base].parameter_count &&
       (b->kind == TYPE_APPLICATION || b->kind == TYPE_RECORD)) {
