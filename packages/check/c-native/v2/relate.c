@@ -1011,7 +1011,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           !eq(p->name, "toString") && !eq(p->name, "valueOf"))
         return REL_FALSE;
   }
-  if (from == TYPE_UNKNOWN && b->kind == TYPE_RECORD)
+  if (b->kind == TYPE_RECORD && (from == TYPE_UNKNOWN ||
+      (!b->incomplete && (from == TYPE_NULL || from == TYPE_UNDEFINED))))
     return REL_FALSE;
   if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
     return incomplete(unknown);

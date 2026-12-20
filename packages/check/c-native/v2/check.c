@@ -36510,8 +36510,10 @@ static TypeId synth(Checker *c, uint32_t i) {
       if (present == TYPE_STRING || v2_relate(&c->graph, present, TYPE_STRING) == REL_TRUE) {
         TypeId rb = synth_expr(c, right);
         if (widen(c, rb) == TYPE_STRING) {
-          if (present != TYPE_STRING && c->graph.types[rb].kind == TYPE_LITERAL)
-            return pair(c, present, rb);
+          if (present != TYPE_STRING && c->graph.types[rb].kind == TYPE_LITERAL) {
+            const char *key = literal_key(c, rb);
+            return pair(c, present, key ? string_type(c, TYPE_LITERAL, key) : rb);
+          }
           return TYPE_STRING;
         }
       }
@@ -36788,8 +36790,7 @@ static TypeId synth(Checker *c, uint32_t i) {
         c->graph.types[a].kind == TYPE_ARRAY || c->graph.types[a].kind == TYPE_TUPLE ||
         (c->graph.types[a].kind == TYPE_RECORD && c->graph.types[a].properties)))
       return b;
-    if (op == KAmpersandAmpersandToken && a == TYPE_BOOLEAN && b != TYPE_BOOLEAN &&
-        c->graph.types[b].kind != TYPE_RECORD && b != TYPE_ANY) {
+    if (op == KAmpersandAmpersandToken && a == TYPE_BOOLEAN && b != TYPE_BOOLEAN && b != TYPE_ANY) {
       TypeId falsy = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = "false", .base = TYPE_BOOLEAN});
       return pair(c, falsy, b);
     }
@@ -39409,8 +39410,10 @@ static bool branch(Checker *c, uint32_t i) {
       node(c, child(c, test, 1)).kind == KBarBarToken && !narrow_disjunction_false(c, test, 0))
     return false;
   if (!exits && node(c, i).child_count == 3 && node(c, test).kind == KBinaryExpression &&
-      node(c, child(c, test, 0)).kind == KPrefixUnaryExpression &&
-      node(c, child(c, test, 1)).kind == KBarBarToken && !narrow_disjunction_false(c, test, 0))
+      node(c, test).child_count == 3 && node(c, child(c, test, 1)).kind == KBarBarToken &&
+      (node(c, child(c, test, 0)).kind == KPrefixUnaryExpression ||
+       node(c, child(c, test, 2)).kind == KPrefixUnaryExpression) &&
+      !narrow_disjunction_false(c, test, 0))
     return false;
   if (node(c, i).child_count == 3 && !statement(c, child(c, i, 2)))
     return false;
@@ -43996,7 +43999,9 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
           c->signatures[m] = NEW(c->graph.arena, Signature);
           c->signatures[m]->result = type;
           c->signatures[m]->implementation = true;
-        } else
+        } else if (ro && is_static && node(c, value).kind == KStringLiteral && slice(c, value, 1, 1))
+          type = string_type(c, TYPE_LITERAL, slice(c, value, 1, 1));
+        else
           type = (constant || ro) ? synth_expr(c, value) : widen(c, synth_expr(c, value));
       } else
         return false;

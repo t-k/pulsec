@@ -13134,3 +13134,62 @@ test('v2 checks inherited Array element arguments when using this as a map key',
   project(t, source.replace('Map<List |', 'Map<List<number> |'))('check', 2, '--v2')
   project(t, source.replace('Array<T> {}', 'Array<T> { accept!: (value: T) => void }'))('check', 2, '--v2')
 })
+
+test('v2 preserves string literal types in readonly static fields and disjunctions', t => {
+  const source = `
+    class Version { static readonly NEXT = 'next' }
+    type Mode = "1.1" | "1.2" | "next"
+    class Config { constructor(opts: { version: Mode }) {} }
+    export function read(opts: { version?: Mode }) {
+      let version: Mode
+      version = Version.NEXT
+      return new Config({ version: opts.version || '1.2' })
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  const invalid = source.replace("= 'next'", "= 'other'").replace("|| '1.2'", "|| 'other'")
+  const { reports } = project(t, invalid)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2322, 2322])
+})
+
+test('v2 narrows a negated receiver field in the false branch of a disjunction', t => {
+  const source = `
+    export class State {
+      active = false
+      doc: { errors: string[] } | null = null
+      save() {
+        if (this.active || !this.doc) this.active = true
+        else this.doc.errors.push('ok')
+      }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('else this.doc', 'this.doc'))('check', 2, '--v2')
+})
+
+test('v2 removes the false alternative of a short-circuited class instance in a fallback', t => {
+  const source = `
+    class Counter { add = (n: number): number => n }
+    class Reader { constructor(fn?: (n: number) => void) {} }
+    export function read(opts: { counter?: Counter }, active: boolean) {
+      const counter = opts.counter || (active && new Counter()) || null
+      const value: Counter | null = counter
+      return new Reader(counter?.add)
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('Counter | null', 'Counter | true'))('check', 1, '--v2', '--json')
+  assert.equal(reports[0].code, 2322)
+})
+
+test('v2 distinguishes nullish values from non-null record types', t => {
+  const source = `
+    type Point = { x: number }
+    export const a: Point | null = null
+    export const b: Point | undefined = undefined
+  `
+  project(t, source)('check', 0, '--v2')
+  const invalid = source.replace(' | null', '').replace(' | undefined', '')
+  const { reports } = project(t, invalid)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2322, 2322])
+})
