@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
@@ -10,7 +10,7 @@ export const PREBUILT_RELEASE_VERSION = '0.10.2'
 
 const SNAPSHOT_FILE_RE = /^\.pulsec-[0-9a-f]{64}\.snapshot(?:\.[0-9a-f-]+)?$/
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?|json)$/i
-const IGNORED_DIRS = new Set(['node_modules', '.git', '.hg', '.svn'])
+const IGNORED_DIRS = new Set(['node_modules', '.git', '.hg', '.svn', '.worktree', '.claude'])
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 const CMD_OR_BAT_RE = /\.(?:cmd|bat)$/i
@@ -469,6 +469,111 @@ function probeEntries(probes, seen, dirPath) {
   }
 }
 
+function normalizePosixRel(rel) {
+  let out = rel.replace(/\\/g, '/')
+  while (out.startsWith('./')) out = out.slice(2)
+  while (out.endsWith('/') && out.length > 1) out = out.slice(0, -1)
+  return out
+}
+
+function compileExcludePattern(pattern, baseDir) {
+  if (typeof pattern !== 'string') return null
+  const norm = normalizePosixRel(pattern.trim())
+  if (!norm) return null
+  const hasGlob = /[*?]/.test(norm)
+  if (!hasGlob) {
+    const abs = resolve(baseDir, norm)
+    return {
+      matchDir: (absPath) => isWithinDir(absPath, abs),
+      matchFile: (absPath) => isWithinDir(absPath, abs),
+    }
+  }
+  const escaped = norm.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (tok) => {
+    if (tok === '**/') return '(?:.*/)?'
+    if (tok === '**') return '.*'
+    if (tok === '*') return '[^/]*'
+    if (tok === '?') return '[^/]'
+    return '\\' + tok
+  })
+  const exactRe = new RegExp(`^${escaped}$`)
+  const prefixRe = new RegExp(`^${escaped}/`)
+  return {
+    matchDir: (absPath) => {
+      if (!isWithinDir(absPath, baseDir)) return false
+      const rel = normalizePosixRel(relative(baseDir, absPath))
+      return exactRe.test(rel) || prefixRe.test(rel)
+    },
+    matchFile: (absPath) => {
+      if (!isWithinDir(absPath, baseDir)) return false
+      const rel = normalizePosixRel(relative(baseDir, absPath))
+      return exactRe.test(rel) || prefixRe.test(rel)
+    },
+  }
+}
+
+function extractIncludeRoot(pattern, baseDir) {
+  if (typeof pattern !== 'string') return null
+  const norm = normalizePosixRel(pattern.trim())
+  if (!norm) return { kind: 'dir', path: baseDir }
+  const parts = norm.split('/')
+  const prefix = []
+  let hasGlob = false
+  for (const part of parts) {
+    if (/[*?]/.test(part)) {
+      hasGlob = true
+      break
+    }
+    prefix.push(part)
+  }
+  if (prefix.length === 0) return { kind: 'dir', path: baseDir }
+  const target = resolve(baseDir, prefix.join('/'))
+  return { kind: hasGlob ? 'dir' : 'path', path: target }
+}
+
+function loadEffectiveTsconfig(tsconfigPath, probes, seen) {
+  const visited = new Set()
+  let complete = true
+
+  function visit(cfg) {
+    if (!cfg || visited.has(cfg)) return {}
+    visited.add(cfg)
+    probeReadFile(probes, seen, cfg)
+    const parsed = parseJsoncFile(cfg)
+    if (!parsed || typeof parsed !== 'object') return {}
+
+    const merged = {}
+    if (parsed.extends) {
+      const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
+      for (const ext of list) {
+        const target = resolveExtendsPath(cfg, ext)
+        if (target) {
+          Object.assign(merged, visit(target))
+        } else {
+          complete = false
+        }
+      }
+    }
+
+    const cfgDir = dirname(cfg)
+    if (Array.isArray(parsed.files)) {
+      merged.files = { value: parsed.files, baseDir: cfgDir }
+    }
+    if (Array.isArray(parsed.include)) {
+      merged.include = { value: parsed.include, baseDir: cfgDir }
+    }
+    if (Array.isArray(parsed.exclude)) {
+      merged.exclude = { value: parsed.exclude, baseDir: cfgDir }
+    }
+    if (typeof parsed.compilerOptions?.outDir === 'string' && parsed.compilerOptions.outDir.trim()) {
+      merged.outDir = { value: parsed.compilerOptions.outDir.trim(), baseDir: cfgDir }
+    }
+    return merged
+  }
+
+  const effective = visit(tsconfigPath)
+  return { effective, complete }
+}
+
 export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd = process.cwd(), listedFiles = null) {
   const probes = []
   const seen = new Set()
@@ -488,30 +593,90 @@ export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd 
 
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
   if (tsconfigPath) {
-    const visitedConfigs = new Set()
-    const configQueue = [tsconfigPath]
-    while (configQueue.length) {
-      const cfg = configQueue.shift()
-      if (!cfg || visitedConfigs.has(cfg)) continue
-      visitedConfigs.add(cfg)
-      probeReadFile(probes, seen, cfg)
-      const parsed = parseJsoncFile(cfg)
-      if (parsed && parsed.extends) {
-        const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
-        for (const ext of list) {
-          const target = resolveExtendsPath(cfg, ext)
-          if (target) configQueue.push(target)
-          else complete = false
-        }
-      }
-    }
+    const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen)
+    if (!loaded.complete) complete = false
+    const effective = loaded.effective
 
     const projectDir = dirname(tsconfigPath)
     probeReadFile(probes, seen, join(projectDir, 'package.json'))
 
+    const excludeMatchers = []
+    if (effective.exclude) {
+      for (const pat of effective.exclude.value) {
+        const compiled = compileExcludePattern(pat, effective.exclude.baseDir)
+        if (compiled) excludeMatchers.push(compiled)
+      }
+    }
+    if (effective.outDir) {
+      const outAbs = resolve(effective.outDir.baseDir, effective.outDir.value)
+      excludeMatchers.push({
+        matchDir: (absPath) => isWithinDir(absPath, outAbs),
+        matchFile: (absPath) => isWithinDir(absPath, outAbs),
+      })
+    }
+
+    function isExcludedDir(absPath) {
+      if (excludedCacheDir && isWithinDir(absPath, excludedCacheDir)) return true
+      for (const m of excludeMatchers) {
+        if (m.matchDir(absPath)) return true
+      }
+      return false
+    }
+
+    function isExcludedFile(absPath) {
+      if (excludedCacheDir && isWithinDir(absPath, excludedCacheDir)) return true
+      for (const m of excludeMatchers) {
+        if (m.matchFile(absPath)) return true
+      }
+      return false
+    }
+
+    if (effective.files) {
+      for (const f of effective.files.value) {
+        if (typeof f !== 'string' || !f) continue
+        const full = resolve(effective.files.baseDir, f)
+        probeReadFile(probes, seen, full)
+        probeEntries(probes, seen, dirname(full))
+      }
+    }
+
+    const walkRoots = []
+    if (effective.include) {
+      for (const pat of effective.include.value) {
+        const entry = extractIncludeRoot(pat, effective.include.baseDir)
+        if (!entry) continue
+        if (entry.kind === 'path' && isFile(entry.path)) {
+          probeReadFile(probes, seen, entry.path)
+          probeEntries(probes, seen, dirname(entry.path))
+        } else if (isDirectory(entry.path)) {
+          walkRoots.push(entry.path)
+        } else {
+          // Probe the nearest existing ancestor so creating the included path invalidates cache.
+          let cur = dirname(entry.path)
+          while (cur && !isDirectory(cur)) {
+            const parent = dirname(cur)
+            if (parent === cur) break
+            cur = parent
+          }
+          if (cur && isDirectory(cur)) probeEntries(probes, seen, cur)
+        }
+      }
+    } else if (!effective.files) {
+      walkRoots.push(projectDir)
+    }
+
+    // Deduplicate walk roots (skip any root already covered by an ancestor root).
+    const dedupedRoots = []
+    for (const root of walkRoots.sort((a, b) => a.length - b.length)) {
+      if (!dedupedRoots.some((existing) => isWithinDir(root, existing))) {
+        dedupedRoots.push(root)
+      }
+    }
+
     const visitedDirs = new Set()
     function walk(dir, depth) {
       if (depth > 32) return
+      if (isExcludedDir(dir)) return
       let real = dir
       try {
         real = realpathSync.native(dir)
@@ -524,17 +689,22 @@ export function collectTs7Probes(files, options = {}, ts7, extraFiles = [], cwd 
       if (!data) return
       for (const name of data.files) {
         if (SOURCE_FILE_RE.test(name)) {
-          probeReadFile(probes, seen, join(dir, name))
+          const full = join(dir, name)
+          if (!isExcludedFile(full)) {
+            probeReadFile(probes, seen, full)
+          }
         }
       }
       for (const name of data.directories) {
         if (IGNORED_DIRS.has(name)) continue
         const child = join(dir, name)
-        if (excludedCacheDir && resolve(child) === excludedCacheDir) continue
+        if (isExcludedDir(child)) continue
         walk(child, depth + 1)
       }
     }
-    walk(projectDir, 0)
+    for (const root of dedupedRoots) {
+      walk(root, 0)
+    }
   } else {
     for (const file of files) {
       const full = resolve(cwd, file)

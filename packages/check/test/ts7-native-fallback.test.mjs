@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { checkFiles, createProject } from '../src/index.mjs'
-import { detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../src/ts7-native.mjs'
+import { collectTs7Probes, detectTs7Native, parseTscDiagnostics, PREBUILT_RELEASE_VERSION, resolveNativeCheckCBin, runTs7TscDetailed } from '../src/ts7-native.mjs'
 import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../src/runtime.mjs'
 
 const checkCli = resolve(import.meta.dirname, '../bin/pulsec-check.mjs')
@@ -992,4 +992,63 @@ test('SEC-3: resolveNativeCheckCBin rejects version traversal, non-semver, versi
     }),
     null,
   )
+})
+
+test('collectTs7Probes respects tsconfig include, exclude, files, outDir, extends, and ignores .worktree', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-probes-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  mkdirSync(join(dir, 'ts', 'sub'), { recursive: true })
+  mkdirSync(join(dir, 'ts', 'ignored'), { recursive: true })
+  mkdirSync(join(dir, 'build'), { recursive: true })
+  mkdirSync(join(dir, 'dist'), { recursive: true })
+  mkdirSync(join(dir, 'fixtures'), { recursive: true })
+  mkdirSync(join(dir, '.worktree', 'wt1'), { recursive: true })
+
+  writeFileSync(join(dir, 'ts', 'index.mts'), 'export const a = 1;\n')
+  writeFileSync(join(dir, 'ts', 'sub', 'helper.mts'), 'export const b = 2;\n')
+  writeFileSync(join(dir, 'ts', 'ignored', 'skip.mts'), 'export const s = 3;\n')
+  writeFileSync(join(dir, 'build', 'generated.js'), 'module.exports = 1;\n')
+  writeFileSync(join(dir, 'dist', 'out.js'), 'export const o = 1;\n')
+  writeFileSync(join(dir, 'fixtures', 'big.ts'), 'export const f = 1;\n')
+  writeFileSync(join(dir, '.worktree', 'wt1', 'copy.ts'), 'export const w = 1;\n')
+
+  // 1. include + exclude + outDir + .worktree
+  writeFileSync(
+    join(dir, 'tsconfig.base.json'),
+    JSON.stringify({
+      compilerOptions: { strict: true, outDir: 'dist' },
+      include: ['ts/**/*.mts', 'future-dir/**/*.ts'],
+      exclude: ['node_modules', 'build', '**/ignored/**'],
+    }),
+  )
+  writeFileSync(
+    join(dir, 'tsconfig.json'),
+    JSON.stringify({ extends: './tsconfig.base.json' }),
+  )
+
+  const res = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+  assert.equal(res.complete, true)
+  const probedFiles = new Set(res.probes.filter(([k]) => k === 'readFile').map(([, p]) => p))
+  const probedDirs = new Set(res.probes.filter(([k]) => k === 'entries').map(([, p]) => p))
+
+  assert.ok(probedFiles.has(join(dir, 'ts', 'index.mts')))
+  assert.ok(probedFiles.has(join(dir, 'ts', 'sub', 'helper.mts')))
+  assert.ok(probedDirs.has(dir), 'nearest existing ancestor of future-dir should be probed')
+  assert.equal(probedFiles.has(join(dir, 'ts', 'ignored', 'skip.mts')), false)
+  assert.equal(probedFiles.has(join(dir, 'build', 'generated.js')), false)
+  assert.equal(probedFiles.has(join(dir, 'dist', 'out.js')), false)
+  assert.equal(probedFiles.has(join(dir, 'fixtures', 'big.ts')), false)
+  assert.equal(probedFiles.has(join(dir, '.worktree', 'wt1', 'copy.ts')), false)
+
+  // 2. files-only tsconfig does not walk projectDir
+  writeFileSync(
+    join(dir, 'tsconfig.files.json'),
+    JSON.stringify({ files: ['ts/index.mts'] }),
+  )
+  const filesRes = collectTs7Probes([], { tsconfig: 'tsconfig.files.json' }, null, [], dir)
+  const filesProbed = new Set(filesRes.probes.filter(([k]) => k === 'readFile').map(([, p]) => p))
+  assert.ok(filesProbed.has(join(dir, 'ts', 'index.mts')))
+  assert.equal(filesProbed.has(join(dir, 'ts', 'sub', 'helper.mts')), false)
+  assert.equal(filesProbed.has(join(dir, 'fixtures', 'big.ts')), false)
 })
