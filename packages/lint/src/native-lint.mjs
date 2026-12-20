@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { resolveNativeCheckCBin } from '@pulsec/check/runtime'
 
 const JS_EXT_RE = /\.[cm]?jsx?$/i
 const TS_EXT_RE = /\.[cm]?tsx?$/i
@@ -590,9 +591,8 @@ export function tryNativeLintC(files, options = {}, cwd = process.cwd()) {
   if (process.env.PULSEC_LINT_NO_NATIVE === '1' || process.env.PULSEC_TS_PATH) return null
   if (!options.tsconfig || options.program || options.fix) return null
 
-  const binPath =
-    process.env.PULSEC_CHECK_C_BIN || resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
-  if (!isFile(binPath)) return null
+  const binPath = resolveNativeCheckCBin(cwd)
+  if (!binPath) return null
 
   const ruleNames = options.builtinRuleNames
   if (!Array.isArray(ruleNames)) return null

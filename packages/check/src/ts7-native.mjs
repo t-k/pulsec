@@ -10,6 +10,25 @@ const keyOf = (value) => digest(JSON.stringify(value))
 const SNAPSHOT_FILE_RE = /^\.pulsec-[0-9a-f]{64}\.snapshot(?:\.[0-9a-f-]+)?$/
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?|json)$/i
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.hg', '.svn'])
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+const CMD_OR_BAT_RE = /\.(?:cmd|bat)$/i
+const JS_EXT_RE = /\.[cm]?js$/i
+
+let cachedExpectedPrebuiltVersions
+function getExpectedPrebuiltVersions() {
+  if (cachedExpectedPrebuiltVersions !== undefined) return cachedExpectedPrebuiltVersions
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8'))
+    cachedExpectedPrebuiltVersions =
+      pkg && typeof pkg.optionalDependencies === 'object' && pkg.optionalDependencies
+        ? pkg.optionalDependencies
+        : {}
+  } catch {
+    cachedExpectedPrebuiltVersions = {}
+  }
+  return cachedExpectedPrebuiltVersions
+}
 
 const FILE_DIAG_RE =
   /^(.+?)\((\d+),(\d+)\):\s+(error|warning|suggestion|message)\s+TS(\d+):\s*(.*)$/
@@ -36,47 +55,248 @@ export function resolveTsconfigPath(tsconfig, cwd = process.cwd()) {
   return full
 }
 
-function findTs7InRoot(startDir) {
-  let dir = resolve(startDir)
-  for (;;) {
-    const nmDir = join(dir, 'node_modules')
-    const tsDir = join(nmDir, 'typescript')
-    const pkgPath = join(tsDir, 'package.json')
-    if (isFile(pkgPath)) {
-      let pkg = null
+const TS7_ALIAS_PACKAGES = ['typescript-native', 'typescript-7']
+
+function isWithinDir(target, baseDir) {
+  const relTarget = resolve(target)
+  const relBase = resolve(baseDir)
+  if (relTarget === relBase) return true
+  const prefix = relBase.endsWith(sep) ? relBase : relBase + sep
+  return relTarget.startsWith(prefix)
+}
+
+function isRealpathWithinAny(target, baseDirs) {
+  try {
+    const realTarget = realpathSync(target)
+    for (const base of baseDirs) {
+      if (!base) continue
       try {
-        pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+        if (isWithinDir(realTarget, realpathSync(base))) return true
+      } catch {}
+    }
+  } catch {}
+  return false
+}
+
+function isSafeBarePackageSpecifier(spec) {
+  if (typeof spec !== 'string' || !spec || CONTROL_CHAR_RE.test(spec)) return false
+  if (spec.includes('\\') || spec.startsWith('/')) return false
+  const parts = spec.split('/')
+  if (parts.some((p) => !p || p === '.' || p === '..')) return false
+  return true
+}
+
+function resolveCmdShimTarget(cmdPath, allowedBaseDirs = null) {
+  let text = ''
+  try {
+    const st = statSync(cmdPath, { throwIfNoEntry: false })
+    if (!st?.isFile() || st.size > 64 * 1024) return null
+    text = readFileSync(cmdPath, 'utf8')
+  } catch {
+    return null
+  }
+  const cmdDir = dirname(cmdPath)
+  const bases =
+    Array.isArray(allowedBaseDirs) && allowedBaseDirs.length > 0
+      ? allowedBaseDirs
+      : [cmdDir, resolve(cmdDir, '..')]
+  const re = /"%(?:~dp0|dp0%)[\\/]([^"\r\n]+)"/gi
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const relRaw = m[1]
+    if (!relRaw || CONTROL_CHAR_RE.test(relRaw)) continue
+    const target = resolve(cmdDir, relRaw.replace(/\\/g, '/'))
+    if (CMD_OR_BAT_RE.test(target)) continue
+    if (!isFile(target)) continue
+    if (!isRealpathWithinAny(target, bases)) continue
+    if (JS_EXT_RE.test(target) || isNodeScript(target) || /\.exe$/i.test(target)) {
+      return target
+    }
+  }
+  return null
+}
+
+function inspectTs7PackageDir(tsDir, { nmDir = null, isPrimaryTypescript = false } = {}) {
+  const pkgPath = join(tsDir, 'package.json')
+  if (!isFile(pkgPath)) return null
+  let pkg = null
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+  } catch {
+    return null
+  }
+  const version = typeof pkg?.version === 'string' ? pkg.version : ''
+  const major = parseMajorVersion(version)
+  if (major === null || major < 7) return null
+
+  const directJsCandidates = []
+  const directNativeCandidates = []
+  const cmdCandidates = []
+
+  function pushCandidate(candidate, lexicalBase, realBases) {
+    if (!isWithinDir(candidate, lexicalBase)) return
+    if (!isFile(candidate)) return
+    if (!isRealpathWithinAny(candidate, realBases)) return
+    if (CMD_OR_BAT_RE.test(candidate)) {
+      cmdCandidates.push({ path: candidate, realBases })
+    } else if (JS_EXT_RE.test(candidate) || isNodeScript(candidate)) {
+      directJsCandidates.push(candidate)
+    } else {
+      directNativeCandidates.push(candidate)
+    }
+  }
+
+  const rawBin =
+    typeof pkg.bin === 'string'
+      ? pkg.bin
+      : pkg.bin && typeof pkg.bin === 'object' && typeof pkg.bin.tsc === 'string'
+        ? pkg.bin.tsc
+        : ''
+  if (rawBin && !CONTROL_CHAR_RE.test(rawBin) && !isAbsolute(rawBin)) {
+    pushCandidate(resolve(tsDir, rawBin), tsDir, [tsDir])
+  }
+
+  if (process.platform === 'win32') {
+    pushCandidate(join(tsDir, 'bin', 'tsc.exe'), tsDir, [tsDir])
+  }
+  pushCandidate(join(tsDir, 'bin', 'tsc.js'), tsDir, [tsDir])
+  pushCandidate(join(tsDir, 'bin', 'tsc'), tsDir, [tsDir])
+  if (process.platform === 'win32') {
+    pushCandidate(join(tsDir, 'bin', 'tsc.cmd'), tsDir, [tsDir])
+  }
+
+  if (isPrimaryTypescript && nmDir) {
+    if (process.platform === 'win32') {
+      pushCandidate(join(nmDir, '.bin', 'tsc.exe'), nmDir, [tsDir, nmDir])
+    }
+    pushCandidate(join(nmDir, '.bin', 'tsc'), nmDir, [tsDir, nmDir])
+    if (process.platform === 'win32') {
+      pushCandidate(join(nmDir, '.bin', 'tsc.cmd'), nmDir, [tsDir, nmDir])
+    }
+  }
+
+  const direct = directJsCandidates[0] || directNativeCandidates[0]
+  if (direct) {
+    return {
+      version,
+      tscPath: direct,
+      packageDir: tsDir,
+      packageJsonPath: pkgPath,
+    }
+  }
+
+  for (const { path: cmdPath, realBases } of cmdCandidates) {
+    const resolvedTarget = resolveCmdShimTarget(cmdPath, realBases)
+    if (resolvedTarget) {
+      return {
+        version,
+        tscPath: resolvedTarget,
+        packageDir: tsDir,
+        packageJsonPath: pkgPath,
+      }
+    }
+  }
+
+  return null
+}
+
+function findPackageDirUp(startDir, maxLevels = 4) {
+  let dir = resolve(startDir)
+  for (let i = 0; i <= maxLevels; i++) {
+    if (isFile(join(dir, 'package.json'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+function resolveExplicitTs7Path(envPath, searchRoots, cwd) {
+  if (!envPath || CONTROL_CHAR_RE.test(envPath)) return null
+  const absCandidate = resolve(cwd, envPath)
+  const isExplicitPath =
+    isAbsolute(envPath) || envPath.startsWith('.') || isFile(absCandidate) || isDirectory(absCandidate)
+
+  if (isExplicitPath) {
+    let pkgDir = null
+    if (isDirectory(absCandidate)) {
+      pkgDir = findPackageDirUp(absCandidate, 3)
+    } else if (isFile(absCandidate)) {
+      pkgDir = findPackageDirUp(dirname(absCandidate), 4)
+    } else {
+      try {
+        const req = createRequire(import.meta.url)
+        const resolved = req.resolve(absCandidate)
+        pkgDir = findPackageDirUp(dirname(resolved), 4)
       } catch {
         return null
       }
-      const version = typeof pkg?.version === 'string' ? pkg.version : ''
-      const major = parseMajorVersion(version)
-      // If the nearest installed typescript is < 7, do not skip past it to an ancestor TS 7.
-      if (major === null || major < 7) return null
+    }
+    if (!pkgDir) return null
+    const parentDir = dirname(pkgDir)
+    const isPrimary = pkgDir === join(parentDir, 'typescript') && parentDir.endsWith(`${sep}node_modules`)
+    return inspectTs7PackageDir(pkgDir, {
+      nmDir: isPrimary ? parentDir : null,
+      isPrimaryTypescript: isPrimary,
+    })
+  }
 
-      const candidates = []
-      if (typeof pkg.bin === 'string' && pkg.bin) {
-        candidates.push(resolve(tsDir, pkg.bin))
-      } else if (pkg.bin && typeof pkg.bin === 'object' && typeof pkg.bin.tsc === 'string' && pkg.bin.tsc) {
-        candidates.push(resolve(tsDir, pkg.bin.tsc))
-      }
-      if (process.platform === 'win32') {
-        candidates.push(join(nmDir, '.bin', 'tsc.cmd'))
-      }
-      candidates.push(join(nmDir, '.bin', 'tsc'))
+  if (!isSafeBarePackageSpecifier(envPath)) return null
 
-      for (const candidate of candidates) {
-        if (isFile(candidate)) {
-          return {
-            version,
-            tscPath: candidate,
-            packageDir: tsDir,
-            packageJsonPath: pkgPath,
-          }
-        }
+  for (const root of searchRoots) {
+    let dir = resolve(root)
+    for (;;) {
+      const nmDir = join(dir, 'node_modules')
+      const tsDir = resolve(nmDir, envPath)
+      if (!isWithinDir(tsDir, nmDir) || tsDir === resolve(nmDir)) return null
+      const pkgPath = join(tsDir, 'package.json')
+      if (isFile(pkgPath)) {
+        return inspectTs7PackageDir(tsDir, {
+          nmDir,
+          isPrimaryTypescript: envPath === 'typescript',
+        })
       }
-      // TS 7 package exists without a tsc binary; do not walk further up.
-      return null
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
+
+  const req = createRequire(import.meta.url)
+  try {
+    const pkgPath = req.resolve(`${envPath}/package.json`, { paths: searchRoots })
+    const tsDir = dirname(pkgPath)
+    return inspectTs7PackageDir(tsDir, {
+      nmDir: dirname(tsDir),
+      isPrimaryTypescript: envPath === 'typescript',
+    })
+  } catch {}
+  try {
+    const entryPath = req.resolve(envPath, { paths: searchRoots })
+    const pkgDir = findPackageDirUp(dirname(entryPath), 4)
+    if (!pkgDir) return null
+    return inspectTs7PackageDir(pkgDir, {
+      nmDir: dirname(pkgDir),
+      isPrimaryTypescript: envPath === 'typescript',
+    })
+  } catch {}
+
+  return null
+}
+
+function findTs7PackageInRoot(startDir, pkgName) {
+  let dir = resolve(startDir)
+  for (;;) {
+    const nmDir = join(dir, 'node_modules')
+    const tsDir = join(nmDir, pkgName)
+    const pkgPath = join(tsDir, 'package.json')
+    if (isFile(pkgPath)) {
+      // If the nearest installed package for this name is < 7 or lacks a tsc binary,
+      // do not skip past it to an ancestor installation of the same package name.
+      return inspectTs7PackageDir(tsDir, {
+        nmDir,
+        isPrimaryTypescript: pkgName === 'typescript',
+      })
     }
     const parent = dirname(dir)
     if (parent === dir) break
@@ -85,16 +305,29 @@ function findTs7InRoot(startDir) {
   return null
 }
 
-function isWithinDir(target, baseDir) {
-  const relTarget = resolve(target)
-  const relBase = resolve(baseDir)
-  return relTarget === relBase || relTarget.startsWith(relBase + sep)
-}
-
 export function detectTs7Native(options = {}, files = [], cwd = process.cwd()) {
-  if (process.env.PULSEC_TS_PATH) return null
-  const trustExternal = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC === '1'
   const resolvedCwd = resolve(cwd)
+  const trustExternal = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC === '1'
+  const envPath = process.env.PULSEC_TS_PATH || ''
+  if (envPath) {
+    if (CONTROL_CHAR_RE.test(envPath)) return null
+    const searchRoots = []
+    if (options.tsconfig) {
+      const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)
+      const cfgDir = isDirectory(resolve(cwd, options.tsconfig)) ? resolve(cwd, options.tsconfig) : dirname(cfgPath)
+      if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) searchRoots.push(cfgDir)
+    }
+    if (Array.isArray(files) && files.length > 0) {
+      const fileDir = dirname(resolve(cwd, files[0]))
+      if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !searchRoots.includes(fileDir)) {
+        searchRoots.push(fileDir)
+      }
+    }
+    if (!searchRoots.includes(resolvedCwd)) searchRoots.push(resolvedCwd)
+    if (!searchRoots.includes(import.meta.dirname)) searchRoots.push(import.meta.dirname)
+    return resolveExplicitTs7Path(envPath, searchRoots, resolvedCwd)
+  }
+
   const roots = []
   if (options.tsconfig) {
     const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)
@@ -110,8 +343,14 @@ export function detectTs7Native(options = {}, files = [], cwd = process.cwd()) {
   if (!roots.includes(resolvedCwd)) roots.push(resolvedCwd)
 
   for (const root of roots) {
-    const found = findTs7InRoot(root)
+    const found = findTs7PackageInRoot(root, 'typescript')
     if (found) return found
+  }
+  for (const alias of TS7_ALIAS_PACKAGES) {
+    for (const root of roots) {
+      const found = findTs7PackageInRoot(root, alias)
+      if (found) return found
+    }
   }
   return null
 }
@@ -425,19 +664,33 @@ function isNodeScript(filePath) {
 }
 
 function spawnTsc(tscPath, args, cwd) {
-  if (/\.[cm]?js$/i.test(tscPath) || isNodeScript(tscPath)) {
-    return spawnSync(process.execPath, [tscPath, ...args], {
+  let execTarget = tscPath
+  if (CMD_OR_BAT_RE.test(execTarget)) {
+    const resolved = resolveCmdShimTarget(execTarget)
+    if (!resolved) {
+      return {
+        error: new Error(`Refusing to execute Windows batch/cmd shim without a safe target: ${tscPath}`),
+        status: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+      }
+    }
+    execTarget = resolved
+  }
+  if (JS_EXT_RE.test(execTarget) || isNodeScript(execTarget)) {
+    return spawnSync(process.execPath, [execTarget, ...args], {
       cwd,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      shell: false,
     })
   }
-  const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(tscPath)
-  return spawnSync(tscPath, args, {
+  return spawnSync(execTarget, args, {
     cwd,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
-    shell: useShell,
+    shell: false,
   })
 }
 
@@ -510,12 +763,120 @@ export function runTs7Tsc(files, options = {}, ts7, cwd = process.cwd()) {
   return runTs7TscDetailed(files, options, ts7, cwd).diagnostics
 }
 
+function runsOnMusl() {
+  try {
+    return readFileSync('/usr/bin/ldd', 'utf8').includes('musl')
+  } catch {
+    try {
+      return process.report?.getReport?.()?.header?.glibcVersionRuntime === undefined
+    } catch {
+      return false
+    }
+  }
+}
+
+function prebuiltPlatformPackage(platform = process.platform, arch = process.arch, isMusl = null) {
+  if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) {
+    return `@pulsec/darwin-${arch}`
+  }
+  if (platform === 'linux' && (arch === 'arm64' || arch === 'x64')) {
+    const musl = typeof isMusl === 'boolean' ? isMusl : runsOnMusl()
+    return `@pulsec/linux-${arch}-${musl ? 'musl' : 'gnu'}`
+  }
+  return null
+}
+
+export function resolveNativeCheckCBin(options = {}) {
+  const {
+    cwd = process.cwd(),
+    env = process.env,
+    localBinPath = resolve(import.meta.dirname, '../build/pulsec-check-c'),
+    platform = process.platform,
+    arch = process.arch,
+    isMusl = null,
+    resolvePackageJson = null,
+  } = typeof options === 'string' ? { cwd: options } : options
+
+  if (env?.PULSEC_CHECK_C_BIN) {
+    if (CONTROL_CHAR_RE.test(env.PULSEC_CHECK_C_BIN)) return null
+    return isFile(env.PULSEC_CHECK_C_BIN) ? env.PULSEC_CHECK_C_BIN : null
+  }
+
+  if (localBinPath && isFile(localBinPath)) {
+    return localBinPath
+  }
+
+  const pkgName = prebuiltPlatformPackage(platform, arch, isMusl)
+  if (!pkgName) return null
+
+  const req = createRequire(import.meta.url)
+  const pkgJsonCandidates = []
+  const seen = new Set()
+
+  function addPkgJson(p) {
+    if (p && !seen.has(p)) {
+      seen.add(p)
+      pkgJsonCandidates.push(p)
+    }
+  }
+
+  if (typeof resolvePackageJson === 'function') {
+    try {
+      addPkgJson(resolvePackageJson(`${pkgName}/package.json`))
+    } catch {}
+  } else {
+    try {
+      addPkgJson(req.resolve(`${pkgName}/package.json`))
+    } catch {}
+  }
+
+  if (env?.PULSEC_CHECK_TRUST_PROJECT_TSC === '1') {
+    const resolvedCwd = resolve(cwd)
+    try {
+      addPkgJson(req.resolve(`${pkgName}/package.json`, { paths: [resolvedCwd] }))
+    } catch {}
+
+    let dir = resolvedCwd
+    for (;;) {
+      const direct = join(dir, 'node_modules', ...pkgName.split('/'), 'package.json')
+      if (isFile(direct)) {
+        addPkgJson(direct)
+        break
+      }
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
+
+  const expectedVersions = getExpectedPrebuiltVersions()
+  const expectedVersion = expectedVersions[pkgName]
+
+  for (const pkgJsonPath of pkgJsonCandidates) {
+    let pkg = null
+    try {
+      pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+    } catch {
+      continue
+    }
+    const version = typeof pkg?.version === 'string' ? pkg.version.trim() : ''
+    if (!version || !STRICT_SEMVER_RE.test(version)) continue
+    if (typeof expectedVersion === 'string' && expectedVersion && version !== expectedVersion) continue
+    const pkgDir = dirname(pkgJsonPath)
+    const candidate = join(pkgDir, version, 'pulsec-check-c')
+    if (isWithinDir(candidate, pkgDir) && isFile(candidate) && isRealpathWithinAny(candidate, [pkgDir])) {
+      return candidate
+    }
+  }
+
+  return null
+}
+
 export function tryNativeCheckC(options = {}, cwd = process.cwd()) {
   if (process.env.PULSEC_CHECK_NO_NATIVE === '1' || process.env.PULSEC_TS_PATH) return null
   if (!options.tsconfig) return null
-  const binPath =
-    process.env.PULSEC_CHECK_C_BIN || resolve(import.meta.dirname, '../build/pulsec-check-c')
-  if (!isFile(binPath)) return null
+  const binPath = resolveNativeCheckCBin(cwd)
+  if (!binPath) return null
 
   const args = ['check', '-p', options.tsconfig, '--json']
   if (options.cacheDir) args.push('--cache-dir', options.cacheDir)

@@ -2456,6 +2456,10 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
 static void scope_mark_deopt(min_scope_ctx_t *sc, int32_t sid) {
   while (sid >= 0) {
     sc->scopes[sid].deopt = true;
+    int32_t cchild = sc->scopes[sid].collision_child;
+    if (cchild >= 0 && sc->scopes[cchild].is_default_body) {
+      sc->scopes[cchild].deopt = true;
+    }
     sid = sc->scopes[sid].parent;
   }
 }
@@ -3270,7 +3274,7 @@ static void scope_declare_destruct_pinned(min_scope_ctx_t *sc, const uint8_t *sr
       continue;
     }
     if (toks[k].kind == MT_IDENT && !(toks[k].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
-        ((toks[k].flags & MTF_HAS_ESCAPE) != 0 || !is_js_reserved((const char *)(src + toks[k].start), toks[k].len))) {
+        ((toks[k].flags & MTF_HAS_ESCAPE) != 0 || !is_js_never_binding(src + toks[k].start, toks[k].len))) {
       uint32_t nk = next_code_idx(toks, n, k);
       if (!(nk < end && is_punct_ch(src, &toks[nk], ':'))) {
         scope_declare_tok(sc, src, target_scope, &toks[k], is_var, true);
@@ -3621,7 +3625,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           !u32_stack_push(&brace_cls_eq, 0U)) { sc->oom = true; break; }
       if (is_obj) {
         if (toks[i].flags & MTF_DESTRUCT_OBJ) {
-          /* Pin any identifiers in destructuring assignment `{ a, b } = expr` without deopting `root` */
+          /* Pin any identifiers in destructuring assignment `{ a, b } = expr` without deopting enclosing scopes.
+           * Shorthand bindings `{ x }` / `{ x = def }` expand via MTF_SHORTHAND (`x:mangled`) when mangled,
+           * and declaration destructuring (`const/let/var { ... } = ...` or complex params) already pinned
+           * its own bindings via `scope_declare_destruct_pinned`. */
           uint32_t close_d = find_matching_delim(src, toks, n, i, '{', '}');
           if (close_d < n) {
             for (uint32_t k = i + 1U; k < close_d; k++) {
@@ -3635,7 +3642,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
               }
             }
           }
-          sc->scopes[cur_scope].deopt = true;
         }
       } else {
         /* A class static block is a function body for `var`: `static { var x }` declares x in the block. */
@@ -3840,7 +3846,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                 }
                 if (complex_param) {
                   scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
-                  sc->scopes[fn_scope].deopt = true;
                 }
                 if (has_default_param) {
                   int32_t bs = scope_push(sc, fn_scope, true);
@@ -3931,7 +3936,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             }
             if (complex_param) {
               scope_declare_destruct_pinned(sc, src, toks, n, i + 1U, close_p, arrow_scope, false);
-              sc->scopes[arrow_scope].deopt = true;
             }
             uint32_t body = next_code_idx(toks, n, after_p);
             if (body < n && is_punct_ch(src, &toks[body], '{')) {
@@ -4214,7 +4218,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
               }
               if (complex_param) {
                 scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
-                sc->scopes[fn_scope].deopt = true;
               }
               if (has_default_param) {
                 int32_t bs = scope_push(sc, fn_scope, true);
@@ -4361,7 +4364,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           uint8_t cc = (oc == '{') ? '}' : ']';
           uint32_t close_d = find_matching_delim(src, toks, n, j, oc, cc);
           if (close_d < n) {
-            scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_d, decl_scope, is_var);
+            scope_declare_destruct_pinned(sc, src, toks, n, j, close_d + 1U, decl_scope, is_var);
             j = close_d;
           } else {
             sc->scopes[decl_scope].deopt = true;
@@ -4651,7 +4654,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
 
     for (uint32_t i = 0; i < sc->sym_count; i++) {
       int32_t s = sc->syms[i].scope_id;
-      if ((!is_mod && s == root) || sc->scopes[s].deopt) {
+      int32_t p = sc->scopes[s].parent;
+      if ((!is_mod && s == root) || sc->scopes[s].deopt ||
+          (sc->scopes[s].is_default_body && p >= 0 && sc->scopes[p].deopt)) {
         sc->syms[i].pinned = true;
       }
       if (sc->syms[i].pinned) {
@@ -5294,6 +5299,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
   uint32_t brace_depth = 0;
   uint8_t active_decl_kw = 0; /* 'l'=let, 'c'=const, 'v'=var */
   uint32_t active_decl_brace = 0;
+  uint32_t active_decl_paren = 0;
+  uint32_t active_decl_bracket = 0;
   uint32_t map_src_pos = 0, map_src_line = 0, map_src_col = 0;
   size_t map_out_pos = 0;
   uint32_t map_gen_line = 0, map_gen_col = 0;
@@ -5304,7 +5311,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     /* Handle ASI newline boundary BEFORE updating bracket depths so closing `}`/`)`/`]` of a
      * multi-line initializer does not falsely end active_decl_kw, and allow merging ASI-separated
      * identical declarations (`var a=1\nvar b=2` -> `var a=1,b=2`). */
-    if (active_decl_kw != 0 && paren_depth == 0 && bracket_depth == 0 && brace_depth == active_decl_brace &&
+    if (active_decl_kw != 0 && paren_depth == active_decl_paren &&
+        bracket_depth == active_decl_bracket && brace_depth == active_decl_brace &&
         (toks[i].flags & MTF_HAD_NL) && prev_was_expr_end && !prev_was_restricted) {
       bool is_asi_ident = (toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) &&
                            !tok_eq(src, &toks[i], "in", 2U) && !tok_eq(src, &toks[i], "instanceof", 10U));
@@ -5325,7 +5333,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
           if (!same_kw && active_decl_kw == 'l' && tok_eq(src, &toks[i], "let", 3U)) {
             uint32_t after_let = next_code_idx(toks, n, i);
             same_kw = (after_let < n &&
-                       ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS)) ||
+                       ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS) &&
+                         !is_always_reserved_word(src, toks[after_let].start, toks[after_let].len)) ||
                         is_punct_ch(src, &toks[after_let], '{') || is_punct_ch(src, &toks[after_let], '[')));
           }
           if (same_kw) {
@@ -5345,20 +5354,25 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     }
 
     if (is_punct_ch(src, &toks[i], '(')) paren_depth++;
-    else if (is_punct_ch(src, &toks[i], ')') && paren_depth > 0) paren_depth--;
-    else if (is_punct_ch(src, &toks[i], '[')) bracket_depth++;
-    else if (is_punct_ch(src, &toks[i], ']') && bracket_depth > 0) bracket_depth--;
-    else if (is_punct_ch(src, &toks[i], '{')) brace_depth++;
+    else if (is_punct_ch(src, &toks[i], ')') && paren_depth > 0) {
+      paren_depth--;
+      if (paren_depth < active_decl_paren) active_decl_kw = 0;
+    } else if (is_punct_ch(src, &toks[i], '[')) bracket_depth++;
+    else if (is_punct_ch(src, &toks[i], ']') && bracket_depth > 0) {
+      bracket_depth--;
+      if (bracket_depth < active_decl_bracket) active_decl_kw = 0;
+    } else if (is_punct_ch(src, &toks[i], '{')) brace_depth++;
     else if (is_punct_ch(src, &toks[i], '}') && brace_depth > 0) {
       brace_depth--;
       if (brace_depth < active_decl_brace) active_decl_kw = 0;
     }
 
     /* Track statement-level `let`/`const`/`var` for merging consecutive declarations (`let a=0;let b=1;` -> `let a=0,b=1;`) */
-    if (do_syntax && paren_depth == 0 && bracket_depth == 0 &&
+    if (do_syntax && (brace_depth > 0 || (paren_depth == 0 && bracket_depth == 0)) &&
         toks[i].kind == MT_IDENT && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
       bool at_stmt_start = (prev_tok_idx == UINT32_MAX ||
-                            (is_punct_ch(src, &toks[prev_tok_idx], ';') && prev_code_last_ch == ';') ||
+                            (is_punct_ch(src, &toks[prev_tok_idx], ';') && prev_code_last_ch == ';' &&
+                             !(toks[prev_tok_idx].flags & MTF_NO_STMT_START)) ||
                             (is_punct_ch(src, &toks[prev_tok_idx], '{') && !(toks[prev_tok_idx].flags & MTF_OBJ_BRACE)) ||
                             (is_punct_ch(src, &toks[prev_tok_idx], '}') &&
                              !(toks[prev_tok_idx].flags & (MTF_OBJ_BRACE | MTF_EXPR_VALUE | MTF_ARROW_BODY_END))) ||
@@ -5368,27 +5382,34 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         if (tok_eq(src, &toks[i], "let", 3U)) {
           uint32_t after_let = next_code_idx(toks, n, i);
           if (after_let < n &&
-              ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS)) ||
+              ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS) &&
+                !is_always_reserved_word(src, toks[after_let].start, toks[after_let].len)) ||
                is_punct_ch(src, &toks[after_let], '{') || is_punct_ch(src, &toks[after_let], '['))) {
             active_decl_kw = 'l';
             active_decl_brace = brace_depth;
+            active_decl_paren = paren_depth;
+            active_decl_bracket = bracket_depth;
           } else {
             active_decl_kw = 0;
           }
         } else if (tok_eq(src, &toks[i], "const", 5U)) {
           active_decl_kw = 'c';
           active_decl_brace = brace_depth;
+          active_decl_paren = paren_depth;
+          active_decl_bracket = bracket_depth;
         } else if (tok_eq(src, &toks[i], "var", 3U)) {
           active_decl_kw = 'v';
           active_decl_brace = brace_depth;
+          active_decl_paren = paren_depth;
+          active_decl_bracket = bracket_depth;
         } else {
           active_decl_kw = 0;
         }
       }
     }
 
-    /* Drop redundant semicolons ONLY outside parens (never break `for(;;)`) */
-    if (do_syntax && paren_depth == 0 && is_punct_ch(src, &toks[i], ';')) {
+    /* Drop redundant semicolons ONLY outside `for (...;...;...)` headers */
+    if (do_syntax && !(toks[i].flags & MTF_NO_STMT_START) && is_punct_ch(src, &toks[i], ';')) {
       if (prev_tok_idx != UINT32_MAX && is_punct_ch(src, &toks[prev_tok_idx], ';')) {
         continue;
       }
@@ -5399,15 +5420,17 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         active_decl_kw = 0;
         continue;
       }
-      /* Merge consecutive identical `let`/`const`/`var` declarations at the same brace depth */
-      if (active_decl_kw != 0 && bracket_depth == 0 && brace_depth == active_decl_brace &&
+      /* Merge consecutive identical `let`/`const`/`var` declarations at the same delimiter depths */
+      if (active_decl_kw != 0 && paren_depth == active_decl_paren &&
+          bracket_depth == active_decl_bracket && brace_depth == active_decl_brace &&
           next_i < n && toks[next_i].kind == MT_IDENT && !(toks[next_i].flags & MTF_PROP_ACCESS)) {
         bool same_kw = (active_decl_kw == 'c' && tok_eq(src, &toks[next_i], "const", 5U)) ||
                        (active_decl_kw == 'v' && tok_eq(src, &toks[next_i], "var", 3U));
         if (!same_kw && active_decl_kw == 'l' && tok_eq(src, &toks[next_i], "let", 3U)) {
           uint32_t after_let = next_code_idx(toks, n, next_i);
           same_kw = (after_let < n &&
-                     ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS)) ||
+                     ((toks[after_let].kind == MT_IDENT && !(toks[after_let].flags & MTF_PROP_ACCESS) &&
+                       !is_always_reserved_word(src, toks[after_let].start, toks[after_let].len)) ||
                       is_punct_ch(src, &toks[after_let], '{') || is_punct_ch(src, &toks[after_let], '[')));
         }
         if (same_kw) {

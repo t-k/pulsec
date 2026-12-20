@@ -38,5 +38,13 @@
   },
   "peerDependencies": {
     "typescript": ">=5.9.3 <8"
+  },
+  "optionalDependencies": {
+    "@pulsec/darwin-arm64": "0.10.0",
+    "@pulsec/darwin-x64": "0.10.0",
+    "@pulsec/linux-arm64-gnu": "0.10.0",
+    "@pulsec/linux-x64-gnu": "0.10.0",
+    "@pulsec/linux-arm64-musl": "0.10.0",
+    "@pulsec/linux-x64-musl": "0.10.0"
   }
 }

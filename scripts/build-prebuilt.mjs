@@ -2,11 +2,14 @@
 // addons that call V8 once per supported Node.js ABI, each against that release line's pinned headers.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { abiDependentAddons, abiIndependentAddons, addons, nodeAbis, packageFiles, packageManifest, packageName, targets } from './prebuilt-targets.mjs';
+import {
+  abiDependentAddons, abiIndependentAddons, addons, checkBinary, nodeAbis, packageFiles, packageManifest, packageName,
+  prebuiltExecutables, targetPackageFiles, targets,
+} from './prebuilt-targets.mjs';
 
 const { values } = parseArgs({ options: {
   // The directory that receives one directory per target.
@@ -133,6 +136,46 @@ function systemRequirementDefects(target, file) {
   return defects;
 }
 
+// Pinned TypeScript 6.0.3 tarball for embedding lib.*.d.ts into pulsec-check-c when node_modules is absent.
+const pinnedTypeScript = {
+  version: '6.0.3',
+  url: 'https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz',
+  sha256: '33cd0ee1beaa8c9e9d15a9da836c62ddea4c34a42d7c2d349dbc80d94165d22a',
+};
+
+function hasLibDts(dir) {
+  return existsSync(dir) && readdirSync(dir).some(name => /^lib\..+\.d\.ts$/.test(name));
+}
+
+// Returns a directory containing TypeScript's lib.*.d.ts files (with package.json alongside).
+async function typescriptLibDir() {
+  const local = resolve(root, 'node_modules/typescript/lib');
+  if (hasLibDts(local)) return local;
+  const cache = resolve(root, 'build/ts-lib-' + pinnedTypeScript.version);
+  const verified = resolve(cache, pinnedTypeScript.sha256);
+  const libDir = resolve(verified, 'package/lib');
+  if (!hasLibDts(libDir)) {
+    const archive = await pinned(pinnedTypeScript.url, pinnedTypeScript.sha256);
+    const partial = `${verified}.${process.pid}.partial`;
+    rmSync(partial, { recursive: true, force: true });
+    mkdirSync(partial, { recursive: true });
+    writeFileSync(resolve(partial, 'typescript.tgz'), archive);
+    try {
+      run(tar, ['-xzf', 'typescript.tgz'], { cwd: partial });
+      rmSync(resolve(partial, 'typescript.tgz'));
+      try {
+        renameSync(partial, verified);
+      } catch (error) {
+        if (!existsSync(verified)) throw error;
+      }
+    } finally {
+      rmSync(partial, { recursive: true, force: true });
+    }
+  }
+  if (!hasLibDts(libDir)) throw new Error(`No lib.*.d.ts found in ${libDir}`);
+  return libDir;
+}
+
 // The oldest systems that a supported Node.js release runs on.
 const macosMinimum = '11.0';
 const glibcMaximum = '2.28';
@@ -167,6 +210,15 @@ try {
     for (const name of abiDependentAddons) renameSync(resolve(built, name), resolve(binaries, 'abi' + abi.modules, name));
     rmSync(built, { recursive: true, force: true });
   }
+  if (prebuiltExecutables(target).includes(checkBinary)) {
+    const tsLib = await typescriptLibDir();
+    const checkOut = resolve(binaries, checkBinary);
+    run(process.execPath, [resolve(root, 'packages/check/c-native/build.mjs')], {
+      cwd: root,
+      env: { ...environment, PULSEC_C_OUT: checkOut, PULSEC_TS_LIB: tsLib },
+    });
+    if (!existsSync(checkOut)) throw new Error(`${checkBinary} was not built`);
+  }
   writeFileSync(resolve(staging, 'package.json'), JSON.stringify(packageManifest(target, manifest), null, 2) + '\n');
   writeFileSync(resolve(staging, 'README.md'), `# ${packageName(target)}
 
@@ -175,7 +227,7 @@ Install \`pulsec\`; it selects this package on a matching system.
 `);
   copyFileSync(resolve(root, 'LICENSE'), resolve(staging, 'LICENSE'));
   const defects = [];
-  for (const file of packageFiles(manifest.version)) {
+  for (const file of targetPackageFiles(target, manifest.version)) {
     if (!existsSync(resolve(staging, file))) defects.push(`${file} is missing from the package`);
     else defects.push(...systemRequirementDefects(target, resolve(staging, file)));
   }
@@ -192,6 +244,14 @@ Install \`pulsec\`; it selects this package on a matching system.
     }
   `], { encoding: 'utf8' });
   if (opened.status !== 0) throw new Error(opened.stderr || opened.error?.message);
+  if (prebuiltExecutables(target).includes(checkBinary)) {
+    const checkOut = resolve(binaries, checkBinary);
+    const probe = spawnSync(checkOut, [], { encoding: 'utf8' });
+    if (probe.error) throw probe.error;
+    if (probe.status !== 2 || !probe.stderr.includes(checkBinary)) {
+      throw new Error(`${checkBinary} smoke check failed (status ${probe.status}): ${probe.stderr}`);
+    }
+  }
   rmSync(output, { recursive: true, force: true });
   mkdirSync(dirname(output), { recursive: true });
   renameSync(staging, output);

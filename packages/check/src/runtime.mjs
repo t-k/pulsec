@@ -6,6 +6,7 @@ import {
   runTs7Tsc,
   runTs7TscDetailed,
   resolveTsconfigPath,
+  resolveNativeCheckCBin,
 } from './ts7-native.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { hash, randomUUID } from 'node:crypto'
@@ -19,7 +20,7 @@ import {
   renameSync,
   rmSync,
 } from 'node:fs'
-export { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset }
+export { ts, compiler, compilerInfo, compilerHost, stripBom, sourceOffset, resolveNativeCheckCBin }
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
 

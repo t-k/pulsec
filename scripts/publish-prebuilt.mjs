@@ -9,7 +9,7 @@ import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets } from './prebuilt-targets.mjs';
+import { optionalDependencies, packageManifest, packageName, publishPlan, targetPackageFiles, targets } from './prebuilt-targets.mjs';
 
 // Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
 const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
@@ -18,7 +18,7 @@ const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:
 // taken from the build, and only the release's binaries are copied, each a non-empty regular file.
 export function stagePlatformPackage(target, root, built, staged, repository) {
   rmSync(staged, { recursive: true, force: true });
-  for (const file of packageFiles(root.version)) {
+  for (const file of targetPackageFiles(target, root.version)) {
     const source = resolve(built, file);
     const status = lstatSync(source, { throwIfNoEntry: false });
     if (status === undefined) throw new Error(`${target.name}: ${file} is missing`);
@@ -195,7 +195,7 @@ if (import.meta.main) {
     const unpacked = resolve(staging, 'verify', target.name);
     unpack(tarball, unpacked);
     defects.push(...unpackedDefects(target.name, unpacked, packageManifest(target, root),
-      [...packageFiles(root.version), 'README.md', 'LICENSE']));
+      [...targetPackageFiles(target, root.version), 'README.md', 'LICENSE']));
   }
   const mainTarball = tarballs.get(root.name);
   if (!lstatSync(mainTarball, { throwIfNoEntry: false })?.isFile()) defects.push(`${root.name}: ${mainTarball} is missing`);
