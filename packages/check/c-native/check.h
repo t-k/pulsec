@@ -28,7 +28,7 @@ struct Edge {
   const char *spec;
   Module *target;
   Edge *next;
-  bool reexport;
+  bool reexport, reference;
   const char *case_path;
   unsigned start;
 };

@@ -47964,10 +47964,22 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
 }
 
 /* A redundant library directive does not change the active snapshot. */
-static bool active_references(const Project *p, const V2Snapshot *lib, const char *source) {
+static bool active_references(const Project *p, const V2Snapshot *lib, const Module *m) {
+  const char *source = m->source;
+  const char *path_prefix = "/// <reference path=";
   const char *lib_prefix = "/// <reference lib=";
   const char *types_prefix = "/// <reference types=";
   while ((source = strstr(source, "/// <reference"))) {
+    if (!strncmp(source, path_prefix, strlen(path_prefix))) {
+      source += strlen(path_prefix);
+      const Edge *ref = m->edges;
+      while (ref && (!ref->reference || ref->start != (size_t)(source - m->source)))
+        ref = ref->next;
+      if (!ref || !ref->target || ref->target == m)
+        return false;
+      source += strlen(ref->spec) + 2;
+      continue;
+    }
     bool is_types = !strncmp(source, types_prefix, strlen(types_prefix));
     if (!is_types && strncmp(source, lib_prefix, strlen(lib_prefix)))
       return false;
@@ -48019,7 +48031,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   Module *m = p->files[index];
   if (getenv("PULSEC_V2_TRACE"))
     fprintf(stderr, "Checking %s (unresolved %u)\n", m->path, m->unresolved);
-  if (!active_references(p, lib, m->source))
+  if (!active_references(p, lib, m))
     return false;
   if (p->lint || m->unresolved || (m->tsx && !p->jsx_factory) || !p->strict || (!p->active_libs[0] && !p->active_libs[1]))
     return false;

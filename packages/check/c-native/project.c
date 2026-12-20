@@ -1007,7 +1007,11 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   if (p->node_types && eq(edge->spec, "node:async_hooks"))
     return;
 #endif
-  Json *mapping = get(config->paths, edge->spec);
+  /* Triple-slash paths address exact files relative to the declaring
+     module. Package lookup and tsconfig path aliases do not apply. */
+  if (edge->reference)
+    edge->target = add(p, join(a, dir, edge->spec), false, edge);
+  Json *mapping = edge->reference ? NULL : get(config->paths, edge->spec);
   const char *capture = NULL;
   if (!mapping && config->paths && config->paths->kind == '{' && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
     size_t length = strlen(edge->spec), best = 0;
@@ -1035,7 +1039,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     if (!edge->target)
       target = locate(a, config->base, spec, false);
   }
-  if (!target && !edge->target) {
+  if (!target && !edge->target && !edge->reference) {
     edge->target = first_candidate(p, dir, edge->spec);
     if (!edge->target)
       target = locate(a, dir, edge->spec, false);
@@ -1088,6 +1092,47 @@ static void discover(const Project *p, Module *m) {
   if (!m->source && !(m->source = read_all(a, m->path, &m->size)))
     return;
   Edge **tail = &m->edges;
+  if (p->check_v2 && !p->lint) {
+    const char prefix[] = "/// <reference path=";
+    const char *line = m->source;
+    if (m->size >= 3 && !memcmp(line, "\xef\xbb\xbf", 3))
+      line += 3;
+    /* Only leading directives create edges. Reject malformed or unsupported
+       forms during module preparation, before checking the component. */
+    while (*(line += strspn(line, " \t\r\n"))) {
+      if (!strncmp(line, "/*", 2)) {
+        const char *end = strstr(line + 2, "*/");
+        if (!end)
+          break;
+        line = end + 2;
+        continue;
+      }
+      if (strncmp(line, "//", 2))
+        break;
+      const char *end = line + strcspn(line, "\r\n");
+      if (!strncmp(line, prefix, sizeof prefix - 1)) {
+        const char *quote = line + sizeof prefix - 1;
+        if (quote < end && (*quote == '\'' || *quote == '"')) {
+          const char *start = quote + 1;
+          const char *stop = memchr(start, *quote, (size_t)(end - start));
+          if (stop && stop > start && (!strncmp(start, "./", 2) || !strncmp(start, "../", 3))) {
+            const char *close = stop + 1;
+            close += strspn(close, " \t");
+            const char *path = format(a, "%.*s", (int)(stop - start), start);
+            if (end - close == 2 && !strncmp(close, "/>", 2) && (ends(path, ".ts") || ends(path, ".tsx"))) {
+              Edge *edge = NEW(a, Edge);
+              edge->start = (unsigned)(quote - m->source);
+              edge->spec = path;
+              edge->reference = true;
+              *tail = edge;
+              tail = &edge->next;
+            }
+          }
+        }
+      }
+      line = end;
+    }
+  }
   tmt_an_result_t res;
   tmt_an_result_init(&res);
   if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
@@ -1327,7 +1372,7 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || !edge->reexport)
         resolve_edge(p, &c, m, edge);
-      if (node_esm && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts")))) {
+      if (node_esm && !edge->reference && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts")))) {
         m->unsupported = true;
         if (!m->unsupported_reason)
           m->unsupported_reason = "unsupported nodenext import specifier";

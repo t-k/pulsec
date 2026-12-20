@@ -13195,3 +13195,17 @@ test('v2 distinguishes nullish values from non-null record types', t => {
   const { reports } = project(t, invalid)('check', 1, '--v2', '--json')
   assert.deepEqual(reports.map(d => d.code), [2322, 2322])
 })
+
+test('v2 discovers relative path references before traversing the module graph', t => {
+  const main = `// comment
+/// <reference path="../lib/extra.ts" />
+/// <reference path='../lib/extra.ts' />
+export const x: number = 1`
+  const extra = '/// <reference path="../src/main.ts" />\nexport const y: number = 1'
+  const clean = project(t, main, { 'lib/extra.ts': extra })('check', 0, '--v2')
+  assert.equal(clean.stats.Independent, 2)
+  const { reports } = project(t, main, { 'lib/extra.ts': extra.replace('= 1', '= false') })('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.line]), [[2322, 2]])
+  project(t, main, { 'src/extra.ts': extra })('check', 2, '--v2')
+  project(t, main.replace(' />', ' >'), { 'lib/extra.ts': extra })('check', 2, '--v2')
+})
