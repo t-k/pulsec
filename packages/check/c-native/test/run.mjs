@@ -14999,6 +14999,38 @@ test('wave2 combineLatest pipe(mapOneOrManyArgs) with any[] and unknown[] rest c
   project(t, src.replace('rs: (...args: any[]) => R', 'rs: (...args: string[]) => R').replace('result: O<T[]>', 'result: O<number[]>'), {}, cfg)('check', 2)
 })
 
+test('wave2 static pipe Op->Unary generic inference and joinAllInternals', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> { value!: T; }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    type In<T> = O<T> | PromiseLike<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    declare function identity<T>(x: T): T;
+    declare function pipe(): typeof identity;
+    declare function pipe<T, A>(fn1: Unary<T, A>): Unary<T, A>;
+    declare function pipe<T, A, B>(fn1: Unary<T, A>, fn2: Unary<A, B>): Unary<T, B>;
+    declare function pipe<T, A, B, C>(fn1: Unary<T, A>, fn2: Unary<A, B>, fn3: Unary<B, C>): Unary<T, C>;
+    declare function pipe(...fns: Unary<any, any>[]): Unary<any, any>;
+    declare function toArray<T>(): Op<T, T[]>;
+    declare function mergeMap<T, O2 extends In<any>>(p: (v: T, i: number) => O2, c?: number): Op<T, Val<O2>>;
+    declare function mergeMap<T, R, O2 extends In<any>>(p: (v: T, i: number) => O2, rs: (ov: T, iv: Val<O2>, oi: number, ii: number) => R, c?: number): Op<T, R>;
+    declare function mapOneOrManyArgs<T, R>(fn: (...values: T[]) => R): Op<T | T[], R>;
+    export function chain(a: Op<number, string>, b: Op<string, boolean>) { return pipe(a, b); }
+    export function joinAllInternals<T, R>(j: (s: In<T>[]) => O<T>, p?: (...a: any[]) => R) {
+      return pipe(
+        toArray() as Op<In<T>, In<T>[]>,
+        mergeMap((s) => j(s)),
+        p ? mapOneOrManyArgs(p) : (identity as any)
+      );
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: mismatched chained operator input/output types must fail
+  project(t, src.replace('b: Op<string, boolean>', 'b: Op<number, boolean>'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

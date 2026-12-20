@@ -18472,6 +18472,10 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   }
   if (x.kind == TYPE_DEFERRED && x.intersection && !x.parameter && y.kind == TYPE_RECORD)
     return true;
+  if (x.kind == TYPE_RECORD && x.application && (y.application || y.heritage) &&
+      c->graph.types[x.application].kind == TYPE_APPLICATION && depth < 16 &&
+      infer_argument(c, map, x.application, actual, depth + 1))
+    return true;
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base != y.base &&
       c->graph.types[y.base].kind == TYPE_RECORD && c->graph.types[y.base].heritage &&
       y.count == c->graph.types[y.base].parameter_count && y.count > 0) {
@@ -18743,6 +18747,13 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
       eq(x.literal, "Readonly") && eq(y.literal, "Readonly") && x.aliasCount == 1 && y.aliasCount == 1 &&
       x.aliasTypeArguments[0] == y.aliasTypeArguments[0])
     return true;
+  if (x.kind == TYPE_APPLICATION && (y.kind == TYPE_RECORD || (y.kind == TYPE_APPLICATION && y.base != x.base))) {
+    TypeId parent = inherited_specialization(c, actual, formal, 0);
+    if (parent != TYPE_POISON) {
+      actual = parent;
+      y = c->graph.types[parent];
+    }
+  }
   if (x.kind == TYPE_APPLICATION && ((y.kind == TYPE_APPLICATION && x.base != y.base) ||
       (y.kind == TYPE_RECORD && !y.incomplete))) {
     TypeId sx = concrete_record(c, formal, 0);
@@ -18751,11 +18762,6 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         c->graph.types[sx].kind == TYPE_RECORD && c->graph.types[sy].kind == TYPE_RECORD &&
         !c->graph.types[sx].incomplete && !c->graph.types[sy].incomplete)
       return infer_argument(c, map, sx, sy, depth + 1);
-  }
-  if (x.kind == TYPE_APPLICATION && (y.kind == TYPE_RECORD || (y.kind == TYPE_APPLICATION && y.base != x.base))) {
-    TypeId parent = inherited_specialization(c, actual, formal, 0);
-    if (parent != TYPE_POISON)
-      y = c->graph.types[parent];
   }
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base == y.base && x.count == y.count) {
     bool ok = true;
@@ -18768,14 +18774,17 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
     Signature *ys = sy > TYPE_POISON ? c->graph.types[sy].signature : NULL;
     if (xs && ys && !xs->overload && !ys->overload && xs->count == ys->count && depth < 16) {
       bool cok = true;
-      for (uint32_t k = 0; cok && k < xs->count; k++)
-        cok = v2_relate(&c->graph, xs->parameters[k], ys->parameters[k]) == REL_TRUE ||
+      for (uint32_t k = 0; cok && k < xs->count; k++) {
+        TypeId xp = v2_instantiate(&c->graph, xs->parameters[k], map[0]);
+        if (xp <= TYPE_POISON) { cok = false; break; }
+        cok = v2_relate(&c->graph, xp, ys->parameters[k]) == REL_TRUE ||
               (c->graph.types[ys->parameters[k]].kind == TYPE_APPLICATION &&
-               c->graph.types[xs->parameters[k]].kind == TYPE_APPLICATION &&
-               c->graph.types[ys->parameters[k]].base == c->graph.types[xs->parameters[k]].base &&
-               c->graph.types[ys->parameters[k]].count == 1 && c->graph.types[xs->parameters[k]].count == 1 &&
-               v2_relate(&c->graph, c->graph.types[xs->parameters[k]].members[0],
+               c->graph.types[xp].kind == TYPE_APPLICATION &&
+               c->graph.types[ys->parameters[k]].base == c->graph.types[xp].base &&
+               c->graph.types[ys->parameters[k]].count == 1 && c->graph.types[xp].count == 1 &&
+               v2_relate(&c->graph, c->graph.types[xp].members[0],
                          c->graph.types[ys->parameters[k]].members[0]) == REL_TRUE);
+      }
       if (cok && (xs->result == TYPE_VOID || infer_argument(c, map, xs->result, ys->result, depth + 1)))
         return true;
     }
