@@ -29807,7 +29807,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       return TYPE_BOOLEAN;
   }
   if (argc == 1 && eq(name, "call") && node(c, receiver).kind == KPropertyAccessExpression &&
-      node(c, receiver).child_count == 2 && eq(text(c, child(c, receiver, 1)), "slice") && arg == TYPE_ANY) {
+      node(c, receiver).child_count == 2 && eq(text(c, child(c, receiver, 1)), "slice") &&
+      (arg == TYPE_ANY || c->graph.types[arg].kind == TYPE_ARRAY)) {
     TypeId owner = synth_expr(c, child(c, receiver, 0));
     if (c->graph.types[owner].kind == TYPE_ARRAY)
       return array_of(c, TYPE_ANY);
@@ -31442,6 +31443,10 @@ static TypeId access(Checker *c, uint32_t i) {
   while (*expr_text == ' ' || *expr_text == '\t' || *expr_text == '\n' || *expr_text == '\r')
     expr_text++;
   Binding *narrowed = find(c->values, expr_text);
+  if (!narrowed && n == 2 && node(c, child(c, i, 0)).kind == KNonNullExpression &&
+      node(c, child(c, child(c, i, 0), 0)).kind == KIdentifier)
+    narrowed = find(c->values, format(c->graph.arena, "%s.%s",
+        text(c, child(c, child(c, i, 0), 0)), text(c, child(c, i, 1))));
   if (narrowed)
     return narrowed->type;
   const char *name = text(c, child(c, i, n - 1));
@@ -33888,6 +33893,11 @@ static TypeId element(Checker *c, uint32_t i) {
     return narrowed->type;
   TypeId base = expand_alias(c, synth_expr(c, child(c, i, 0)));
   uint32_t index = child(c, i, count - 1);
+  if (count == 2 && builtin(c, child(c, i, 0), "Array") && lib_member(c, "ArrayConstructor", "prototype")) {
+    const char *k = literal_key(c, synth_expr(c, index));
+    if (k && eq(k, "prototype"))
+      return array_of(c, TYPE_ANY);
+  }
   if (count == 2 && base > TYPE_POISON && c->graph.types[base].kind == TYPE_DEFERRED &&
       c->graph.types[base].parameter && c->graph.types[base].aliasCount == 1 &&
       synth_expr(c, index) == TYPE_NUMBER) {
@@ -34069,6 +34079,10 @@ static TypeId element(Checker *c, uint32_t i) {
             V2Type keys = c->graph.types[keys_id];
             if (keys.kind == TYPE_LITERAL && keys.base == TYPE_STRING) {
               Property *pm = member(rec, keys.literal);
+              if (pm && !pm->owner)
+                hit = pm->optional ? pair(c, pm->type, TYPE_UNDEFINED) : pm->type;
+            } else if (keys.kind == TYPE_UNIQUE) {
+              Property *pm = member(rec, format(c->graph.arena, "[%u]", keys_id));
               if (pm && !pm->owner)
                 hit = pm->optional ? pair(c, pm->type, TYPE_UNDEFINED) : pm->type;
             } else if (keys.kind == TYPE_UNION && keys.count) {
@@ -35704,13 +35718,22 @@ static bool narrow_disjunction_false(Checker *c, uint32_t i, unsigned depth) {
   }
   if (n.kind == KBinaryExpression && n.child_count == 3 && node(c, child(c, i, 1)).kind == KAmpersandAmpersandToken) {
     const char *k1 = NULL, *k2 = NULL;
-    TypeId y1, n1, y2, n2;
-    if (guard(c, child(c, i, 0), &k1, &y1, &n1) && guard(c, child(c, i, 2), &k2, &y2, &n2) &&
-        k1 && k2 && eq(k1, k2) && n1 != TYPE_POISON && n2 != TYPE_POISON) {
-      TypeId combined = pair(c, n1, n2);
-      if (combined != TYPE_POISON)
-        narrow_binding(c, k1, combined);
-      return true;
+    TypeId y1 = TYPE_NEVER, n1 = TYPE_NEVER, y2 = TYPE_NEVER, n2 = TYPE_NEVER;
+    if (guard(c, child(c, i, 0), &k1, &y1, &n1)) {
+      Binding *saved = c->values;
+      if (k1)
+        narrow_binding(c, k1, y1);
+      bool ok2 = narrow_conjunction(c, child(c, i, 0), depth + 1) &&
+          guard(c, child(c, i, 2), &k2, &y2, &n2);
+      c->values = saved;
+      if (!ok2)
+        return false;
+      if (k1 && k2 && eq(k1, k2) && n1 != TYPE_POISON && n2 != TYPE_POISON) {
+        TypeId combined = pair(c, n1, n2);
+        if (combined != TYPE_POISON)
+          narrow_binding(c, k1, combined);
+        return true;
+      }
     }
   }
   /* Neither a falsy value nor true can reach the right side. */
@@ -41246,7 +41269,7 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
         node(c, child(c, arg, 2)).kind == KIdentifier) {
       TypeId field = synth_expr(c, arg);
       TypeId present = field == TYPE_POISON ? TYPE_POISON : without(c, without(c, field, TYPE_UNDEFINED), TYPE_NULL);
-      if (present != TYPE_POISON) {
+      if (present != TYPE_POISON && (!s->first_name || v2_relate(&c->graph, present, s->predicate) == REL_TRUE)) {
         *name = format(c->graph.arena, "%s.%s", text(c, child(c, arg, 0)), text(c, child(c, arg, 2)));
         *yes = negated ? field : present;
         *no = negated ? present : field;
@@ -43108,6 +43131,8 @@ static bool branch(Checker *c, uint32_t i) {
     return false;
   if (node(c, i).child_count == 3 && !statement(c, child(c, i, 2)))
     return false;
+  Binding *else_values = node(c, i).child_count == 3 && node(c, child(c, i, 2)).kind == KBlock ?
+      c->block_exit : c->values;
   if (exits && node(c, test).kind == KPrefixUnaryExpression && *text(c, test) == '!' &&
       !narrow_optional_access(c, child(c, test, 0)))
     return false;
@@ -43135,6 +43160,7 @@ static bool branch(Checker *c, uint32_t i) {
     Binding *from = name ? find(truthy, name) : NULL;
     Binding *other = name ? find(c->values, name) : NULL;
     Binding *after = name ? find(then_values, name) : NULL;
+    Binding *else_after = name && else_values != c->values ? find(else_values, name) : other;
     if (after && from && after != from &&
         (after->assignment_type == from->assignment_type || (!from->assignment_type && after->assignment_type == from->type)) &&
         after->usage == from->usage && after->type > TYPE_POISON && after->type != yes &&
@@ -43205,6 +43231,14 @@ static bool branch(Checker *c, uint32_t i) {
     if (!agreed && from && other && from->assignment_type && c->graph.types[from->type].kind == TYPE_RECORD &&
         c->graph.types[other->type].kind == TYPE_RECORD && accepts_argument(c, from->type, other->type, 0)) {
       from->type = other->type;
+      agreed = true;
+    }
+    if (!agreed && !c->terminated && node(c, i).child_count == 3 && after && else_after &&
+        after->declaration == else_after->declaration &&
+        after->type > TYPE_POISON && after->type == else_after->type &&
+        after->type != TYPE_ERROR &&
+        (after->assignment_type || else_after->assignment_type)) {
+      from = after;
       agreed = true;
     }
     c->values = c->terminated ? truthy : before;

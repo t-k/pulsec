@@ -16189,3 +16189,33 @@ test('wave2 review fixes: soundness regressions from 2-model audit', t => {
   project(t, 'type LU = "a" | (string & { _?: never }); export function f(s: string): LU { return s; }', {}, cfg)('check', 0)
   project(t, 'type T = { a: number } & { _?: never }; export const x: T = { a: 1, _: "bad" };', {}, cfg)('check', 1)
 })
+
+test('wave2 jose and immer narrowing fixes', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', noEmit: true } }
+
+  // jose: if (iv) { use(iv); } else { iv = gen(); } use(iv);
+  project(t, 'function use(x: Uint8Array) {} function gen(): Uint8Array { return new Uint8Array(1); } export function f(iv: Uint8Array | undefined) { if (iv) { use(iv); } else { iv = gen(); } use(iv); }', {}, cfg)('check', 0)
+  // negative: when else does not assign iv, iv remains possibly undefined
+  project(t, 'function use(x: Uint8Array) {} export function f(iv: Uint8Array | undefined) { if (iv) { use(iv); } else { console.log("skip"); } use(iv); }', {}, cfg)('check', 1)
+  // negative: when then reassigns iv back to undefined, exit types do not agree
+  project(t, 'function use(x: Uint8Array) {} function gen(): Uint8Array { return new Uint8Array(1); } export function f(iv: Uint8Array | undefined) { if (iv) { iv = undefined; } else { iv = gen(); } use(iv); }', {}, cfg)('check', 1)
+
+  // jose: (m && !m.has(alg)) || (!m && alg.startsWith("P"))
+  project(t, 'export function g(alg: string, m?: Set<string>) { if ((m && !m.has(alg)) || (!m && alg.startsWith("P"))) return true; return false; }', {}, cfg)('check', 0)
+  // negative: calling m.has(alg) without guarding m must fail closed (rc=2)
+  project(t, 'export function g(alg: string, m?: Set<string>) { if (!m.has(alg)) return true; return false; }', {}, cfg)('check', 2)
+
+  // immer: predicate on optional chain narrows non-null property access
+  project(t, 'const isBool = (x: any): x is boolean => typeof x === "boolean"; class C { set(v: boolean) {} constructor(cfg?: { autoFreeze?: boolean }) { if (isBool(cfg?.autoFreeze)) this.set(cfg!.autoFreeze); } }', {}, cfg)('check', 0)
+  // negative: predicate on broader union narrows to predicate type only (boolean, not boolean | string)
+  project(t, 'const isBool = (x: any): x is boolean => typeof x === "boolean"; class C { set(v: boolean) {} constructor(cfg?: { autoFreeze?: boolean | string }) { if (isBool(cfg?.autoFreeze)) this.set(cfg!.autoFreeze); } }', {}, cfg)('check', 0)
+  project(t, 'const isBool = (x: any): x is boolean => typeof x === "boolean"; class C { set(v: number) {} constructor(cfg?: { autoFreeze?: boolean | string }) { if (isBool(cfg?.autoFreeze)) this.set(cfg!.autoFreeze); } }', {}, cfg)('check', 1)
+
+  // immer: Array[PROTOTYPE].slice.call(arr) for both any and any[]
+  project(t, 'const PROTOTYPE = "prototype"; export function f(base: any) { if (Array.isArray(base)) return Array[PROTOTYPE].slice.call(base); }', {}, cfg)('check', 0)
+  project(t, 'const PROTOTYPE = "prototype"; export function f(base: any[]) { return Array[PROTOTYPE].slice.call(base); }', {}, cfg)('check', 0)
+
+  // immer: unique symbol index lookup inside intersection record
+  project(t, 'const S: unique symbol = Symbol.for("s"); type D<B, T = { flag: boolean }> = { [S]: T } & B; export function f<T extends object>(p: D<T>) { p[S].flag = true; }', {}, cfg)('check', 0)
+  project(t, 'const S: unique symbol = Symbol.for("s"); type D<B, T = { flag: boolean }> = { [S]: T } & B; export function f<T extends object>(p: D<T>) { p[S].flag = "bad"; }', {}, cfg)('check', 1)
+})
