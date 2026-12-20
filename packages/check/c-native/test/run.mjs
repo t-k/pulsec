@@ -15179,6 +15179,43 @@ test('wave2 non-generic class implements interface recorded for union nullish co
   project(t, src.replace('scheduler = scheduler ?? async;', 'scheduler = scheduler ?? 123;'), {}, cfg)('check', 2)
 })
 
+test('wave2 explicit type arguments on overloaded generic functions skip wrong-arity overloads', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const feSrc = `
+    class O<T> { value!: T; pipe<A>(op1: any): O<A> { return this as any; } }
+    interface EL { capture?: boolean; }
+    declare function mooma<T, R>(fn: (...v: T[]) => R): any;
+    export function fromEvent<T>(t: { addEventListener: any }, e: string): O<T>;
+    export function fromEvent<T, R>(t: { addEventListener: any }, e: string, rs: (ev: T) => R): O<R>;
+    export function fromEvent<T>(t: { addEventListener: any }, e: string, o: EL): O<T>;
+    export function fromEvent<T, R>(t: { addEventListener: any }, e: string, o: EL, rs: (ev: T) => R): O<R>;
+    export function fromEvent<T>(t: any, e: string, o?: EL | ((...a: any[]) => T), rs?: (...a: any[]) => T): O<T> {
+      if (rs) return fromEvent<T>(t, e, o as EL).pipe(mooma(rs));
+      return new O<T>();
+    }
+  `
+  project(t, feSrc, {}, cfg)('check', 0)
+
+  const toSrc = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | PromiseLike<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    interface Op<T, R> { (s: O<T>): O<R>; }
+    interface Cfg<T, O2 extends In<any>, M> { first?: number; with?: (info: { meta: M }) => O2; }
+    export function timeout<T, O2 extends In<unknown>, M = unknown>(cfg: Cfg<T, O2, M> & { with: (info: { meta: M }) => O2 }): Op<T, T | Val<O2>>;
+    export function timeout<T>(each: number, sched?: any): Op<T, T>;
+    export function timeout<T, O2 extends In<any>, M>(cfg: number | Cfg<T, O2, M>, sched?: any): Op<T, T | Val<O2>> {
+      return ((s: O<T>) => s as any) as Op<T, T | Val<O2>>;
+    }
+    export function timeoutWith<T, R>(first: number, w: () => In<R>): Op<T, T | R> {
+      return timeout<T, In<R>>({ first, with: w });
+    }
+  `
+  project(t, toSrc, {}, cfg)('check', 0)
+  // Negative: wrong type arg on explicit overloaded call (number is not assignable to In<any>) must fail
+  project(t, toSrc.replace('timeout<T, In<R>>', 'timeout<T, number>'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

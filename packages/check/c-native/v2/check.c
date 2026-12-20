@@ -21084,6 +21084,18 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
       if (count - 1 < s->required || count - 1 > s->count)
         continue;
     }
+    if (l.kind == KLessThanToken && sig->overload) {
+      bool stray_type = false;
+      for (uint32_t k = explicit_count; !stray_type && k < count; k++) {
+        uint16_t ck = node(c, child(c, i, k + 1)).kind;
+        if (ck == KTypeReference || ck == KArrayType || ck == KFunctionType ||
+            ck == KUnionType || ck == KIntersectionType || ck == KTupleType ||
+            ck == KTypeLiteral)
+          stray_type = true;
+      }
+      if (stray_type)
+        continue;
+    }
     if (explicit_count && l.kind != KLessThanToken)
       continue;
     TypeMapper *map = alloc_zero(c->graph.arena, s->type_count * sizeof *map);
