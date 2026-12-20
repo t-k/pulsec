@@ -368,6 +368,44 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (ok == REL_TRUE)
       return relate(g, a->signature->result, b->signature->result, &current, depth + 1, unknown);
   }
+  if (depth < 16 && a->kind == TYPE_CLASS && b->kind == TYPE_CLASS && a->signature && b->signature &&
+      !b->properties && !a->signature->abstract && !a->signature->overload && !b->signature->overload &&
+      !a->signature->rest && !b->signature->rest &&
+      a->signature->count == b->signature->count && a->signature->required <= b->signature->required &&
+      a->signature->result && b->signature->result) {
+    TypeId hp0 = a->signature->parameter ? a->signature->parameter :
+        g->types[a->signature->result].parameter_count == 1 ? g->types[a->signature->result].parameters[0] : 0;
+    TypeId np0 = b->signature->parameter ? b->signature->parameter :
+        g->types[b->signature->result].parameter_count == 1 ? g->types[b->signature->result].parameters[0] : 0;
+    if (hp0 && np0 && ((a->signature->type_count == 1 && b->signature->type_count == 1) ||
+        (g->types[a->signature->result].parameter_count == 1 && g->types[b->signature->result].parameter_count == 1))) {
+      TypeMapper map = {hp0, np0};
+      bool inherits = a->signature->result == b->signature->result;
+      TypeId cur = a->signature->result;
+      for (unsigned d = 0; !inherits && d < 8 && cur > TYPE_POISON; d++) {
+        TypeId sup = g->types[cur].heritage;
+        if (!sup) break;
+        if (g->types[sup].application) sup = g->types[sup].application;
+        TypeId base = g->types[sup].kind == TYPE_APPLICATION ? g->types[sup].base :
+            g->types[sup].instance ? g->types[sup].instance->source : sup;
+        if (base == b->signature->result) inherits = true;
+        cur = base;
+      }
+      if (inherits) {
+        bool ok = true;
+        for (uint32_t j = 0; ok && j < a->signature->count; j++) {
+          TypeId hp = v2_instantiate(g, a->signature->parameters[j], map);
+          a = &g->types[from];
+          b = &g->types[to];
+          ok = hp != TYPE_POISON &&
+               (relate(g, b->signature->parameters[j], hp, &current, depth + 1, unknown) == REL_TRUE ||
+                relate(g, hp, b->signature->parameters[j], &current, depth + 1, unknown) == REL_TRUE);
+        }
+        if (ok)
+          return REL_TRUE;
+      }
+    }
+  }
   if (a->kind == TYPE_CLASS && b->kind == TYPE_RECORD && !b->incomplete && !b->base &&
       !b->number_index && !b->signature && !b->construct && b->properties) {
     bool ok = true;
@@ -1220,7 +1258,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_RECORD && b->kind == TYPE_APPLICATION && b->base == from &&
       a->parameter_count == b->count) {
     for (uint32_t j = 0; j < b->count; j++)
-      if (a->parameters[j] != b->members[j])
+      if (a->parameters[j] != b->members[j] && b->members[j] != TYPE_ANY)
         return b->members[j] == TYPE_NEVER ? REL_FALSE : incomplete(unknown);
     return REL_TRUE;
   }

@@ -14027,3 +14027,75 @@ test('wave2 WebSocketSubject config spread, for-in, hasOwnProperty, forward cons
   `
   project(t, heritageSrc)('check', 0)
 })
+
+test('wave2 generic TYPE_CLASS identity, heritage bivariance, super_ctor instantiation, protected param prop, and override optional param', t => {
+  const schedFiles = {
+    'src/Scheduler.ts': `
+      import { Action } from './Action'
+      export class Scheduler {
+        public static now: () => number = () => 0
+        constructor(private ctor: typeof Action, now: () => number = Scheduler.now) { this.now = now }
+        public now: () => number
+      }
+    `,
+    'src/Action.ts': `
+      import { Scheduler } from './Scheduler'
+      export interface SchedulerAction<T> { schedule(state?: T, delay?: number): void }
+      export class Action<T> implements SchedulerAction<T> {
+        constructor(scheduler: Scheduler, work: (this: SchedulerAction<T>, state?: T) => void) {}
+        schedule(state?: T, delay: number = 0): void {}
+      }
+    `,
+    'src/AsyncScheduler.ts': `
+      import { Scheduler } from './Scheduler'
+      import { Action } from './Action'
+      import { AsyncAction } from './AsyncAction'
+      export class AsyncScheduler extends Scheduler {
+        actions: AsyncAction<any>[] = []
+        constructor(ActionCtor: typeof Action, now: () => number = Scheduler.now) { super(ActionCtor, now) }
+      }
+    `,
+    'src/AsyncAction.ts': `
+      import { Action, SchedulerAction } from './Action'
+      import { AsyncScheduler } from './AsyncScheduler'
+      function rm<T>(arr: T[], item: T): void { arr.push(item) }
+      export class AsyncAction<T> extends Action<T> {
+        constructor(protected scheduler: AsyncScheduler, protected work: (this: SchedulerAction<T>, state?: T) => void) {
+          super(scheduler, work)
+        }
+        protected recycle(scheduler: AsyncScheduler, id?: number, delay: number | null = 0): number | undefined { return id }
+        done(): void { rm(this.scheduler.actions, this) }
+      }
+    `,
+    'src/AnimScheduler.ts': `
+      import { AsyncScheduler } from './AsyncScheduler'
+      export class AnimScheduler extends AsyncScheduler {}
+    `,
+    'src/AnimAction.ts': `
+      import { AsyncAction } from './AsyncAction'
+      import { AnimScheduler } from './AnimScheduler'
+      import { SchedulerAction } from './Action'
+      export class AnimAction<T> extends AsyncAction<T> {
+        constructor(protected scheduler: AnimScheduler, protected work: (this: SchedulerAction<T>, state?: T) => void) {
+          super(scheduler, work)
+        }
+        protected recycle(scheduler: AnimScheduler, id?: number, delay: number = 0): number | undefined { return id }
+      }
+    `,
+    'src/main.ts': `
+      import { AsyncScheduler } from './AsyncScheduler'
+      import { AsyncAction } from './AsyncAction'
+      import { AnimScheduler } from './AnimScheduler'
+      import { AnimAction } from './AnimAction'
+      import { Action } from './Action'
+      export const a = new AsyncScheduler(AsyncAction)
+      export const b = new AnimScheduler(AnimAction)
+      export function id(x: typeof Action): typeof Action { return x }
+    `,
+  }
+  const { 'src/main.ts': mainSrc, ...rest } = schedFiles
+  project(t, mainSrc, rest)('check', 0)
+  // Negative: wrong type arg on generic subclass super()
+  const badSuper = { ...rest, 'src/AsyncAction.ts': rest['src/AsyncAction.ts'].replace('work: (this: SchedulerAction<T>, state?: T) => void', 'work: (this: SchedulerAction<number>, state?: number) => void') }
+  project(t, mainSrc, badSuper)('check', 2)
+})
