@@ -14643,3 +14643,19 @@ test('wave2 single-spread generic rest tuple/array calls and typeof Class.protot
   // Negative: incompatible rest tuple return type in concatWith
   project(t, src.replace('OperatorFunction<T, T | A[number]> {\n      return concat(...otherSources);', 'OperatorFunction<T, string> {\n      return concat(...otherSources);'), {}, cfg)('check', 2)
 })
+
+test('wave2 infer_argument matches P | P[] against expanded union plus array arm', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class Observable<T> { value!: T; }
+    type ObservableInput<T> = Observable<T> | PromiseLike<T> | ArrayLike<T> | Iterable<T>;
+    declare function argsOrArgArray<T>(args: (T | T[])[]): T[];
+    export function race<T>(...sources: (ObservableInput<T> | ObservableInput<T>[])[]) {
+      sources = argsOrArgArray(sources);
+      return sources;
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: mismatched array element union cannot match P | P[]
+  project(t, src.replace('sources = argsOrArgArray(sources);', 'const bad: (Observable<string> | number[])[] = []; argsOrArgArray(bad); const _c: string[] = argsOrArgArray(bad);'), {}, cfg)('check', 2)
+})

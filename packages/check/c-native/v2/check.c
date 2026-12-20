@@ -18221,6 +18221,31 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
   if (y.kind == TYPE_PARAMETER && x.kind != TYPE_PARAMETER && x.kind != TYPE_UNION && !promise_like_union &&
       !(x.kind == TYPE_DEFERRED && x.parameter))
     return infer_argument(c, map, formal, bound(c, actual), depth + 1);
+  if (x.kind == TYPE_UNION && x.count == 2 && y.kind == TYPE_UNION && y.count >= 2) {
+    TypeId tp = 0;
+    for (uint32_t k = 0; k < 2; k++) {
+      V2Type xm = c->graph.types[x.members[k]];
+      if (xm.kind == TYPE_ARRAY && xm.base == x.members[1 - k] && c->graph.types[xm.base].kind == TYPE_PARAMETER)
+        tp = xm.base;
+    }
+    if (tp) {
+      TypeId arr_arm = 0;
+      uint32_t arr_cnt = 0;
+      for (uint32_t k = 0; k < y.count; k++)
+        if (c->graph.types[y.members[k]].kind == TYPE_ARRAY) {
+          arr_arm = y.members[k];
+          arr_cnt++;
+        }
+      if (arr_cnt == 1) {
+        TypeId elem = c->graph.types[arr_arm].base;
+        TypeId rest = without(c, actual, arr_arm);
+        if (elem > TYPE_POISON && rest > TYPE_POISON && rest != TYPE_NEVER &&
+            (same_open_type(c, elem, rest, 0) ||
+             (v2_relate(&c->graph, elem, rest) == REL_TRUE && v2_relate(&c->graph, rest, elem) == REL_TRUE)))
+          return infer_argument(c, map, tp, elem, depth + 1);
+      }
+    }
+  }
   if (x.kind == TYPE_UNION || y.kind == TYPE_UNION) {
     if (y.kind == TYPE_UNION) {
       if (x.kind == TYPE_UNION && promise_like_union) {
@@ -20418,6 +20443,15 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
         if (all_bound)
           return instantiate_call_result(c, s->result, map[0]);
       }
+    }
+    if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
+        node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
+        s->parameters[0] == s->type_params[0] &&
+        c->graph.types[bound(c, s->parameters[0])].kind == TYPE_ARRAY) {
+      TypeId spread = synth_expr(c, child(c, child(c, i, 1), 0));
+      if (spread > TYPE_POISON && c->graph.types[spread].kind == TYPE_ARRAY &&
+          satisfies_constraint(c, spread, bound(c, s->parameters[0]), 0))
+        return instantiate_call_result(c, s->result, (TypeMapper){s->type_params[0], spread});
     }
     if (s->rest && s->count == 1 && s->type_count == 1 && count == 1 && l.kind != KLessThanToken &&
         node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
@@ -23403,7 +23437,8 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     return generic_call(c, i, sig, context);
   if (sig && sig->rest && sig->count == 1 && sig->type_count == 1 && argc == 1 &&
       node(c, child(c, i, 1)).kind == KSpreadElement && node(c, child(c, i, 1)).child_count == 1 &&
-      c->graph.types[sig->parameters[0]].kind == TYPE_ARRAY)
+      (c->graph.types[sig->parameters[0]].kind == TYPE_ARRAY ||
+       (sig->parameters[0] == sig->type_params[0] && c->graph.types[bound(c, sig->parameters[0])].kind == TYPE_ARRAY)))
     return generic_call(c, i, sig, context);
   if (sig && sig->parameter && sig->type_count == 1 && !sig->overload && !sig->rest) {
     if (argc == 1 && sig->count == 1 && sig->result == sig->parameter && sig->constraint == TYPE_UNKNOWN &&
