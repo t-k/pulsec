@@ -11021,6 +11021,31 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       }
     }
   }
+  if (c->graph.types[got].kind == TYPE_CLASS && c->graph.types[got].signature &&
+      (c->graph.types[want].kind == TYPE_CLASS || c->graph.types[want].kind == TYPE_UNION)) {
+    V2Type wt = c->graph.types[want];
+    uint32_t wn = wt.kind == TYPE_UNION ? wt.count : 1;
+    for (uint32_t wi = 0; wi < wn; wi++) {
+      TypeId wa = wt.kind == TYPE_UNION ? wt.members[wi] : want;
+      if (c->graph.types[wa].kind != TYPE_CLASS || !c->graph.types[wa].signature)
+        continue;
+      Signature *gs = c->graph.types[got].signature, *ws = c->graph.types[wa].signature;
+      if (gs->required > ws->count)
+        continue;
+      TypeId cur = gs->result;
+      bool derived = false;
+      for (unsigned h = 0; h < 8 && cur > TYPE_POISON; h++) {
+        if (cur == ws->result) { derived = true; break; }
+        V2Type ct = c->graph.types[cur];
+        if (ct.instance && ct.instance->source == ws->result) { derived = true; break; }
+        if (ct.application && c->graph.types[ct.application].base == ws->result) { derived = true; break; }
+        if (ct.heritage && ct.heritage != cur) { cur = ct.heritage; continue; }
+        break;
+      }
+      if (derived)
+        return got;
+    }
+  }
   if (!argument && c->graph.types[got].kind == TYPE_PARAMETER &&
       (want == TYPE_STRING || want == TYPE_NUMBER || want == TYPE_SYMBOL)) {
     V2Type kb = c->graph.types[c->graph.types[got].base];

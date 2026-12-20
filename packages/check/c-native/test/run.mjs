@@ -15140,6 +15140,23 @@ test('wave2 forward typeof Class.prototype.method returning object literal with 
   assert.deepEqual(reports.map(r => r.code), [2345])
 })
 
+test('wave2 generic subclass constructor passed to optional base class constructor param (TestScheduler super)', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class AS { x = 1; }
+    class VTSBase extends AS { y = 2; }
+    class AA<T> { constructor(protected s: AS, protected w: (x?: T) => void) {} }
+    class VA<T> extends AA<T> { constructor(protected s: VTSBase, protected w: (x?: T) => void, protected i: number = 0) { super(s, w); } }
+    class VTS { constructor(c: typeof AA = VA as any, public max = Infinity) {} }
+    export class TS extends VTS { constructor() { super(VA, 750); } }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: unrelated class must NOT be accepted as typeof AA
+  project(t, src.replace('super(VA, 750)', 'super(class Unrelated {}, 750)'), {}, cfg)('check', 2)
+  // Negative: subclass requiring more constructor args than base expects must fail
+  project(t, src.replace('protected i: number = 0', 'protected i: number'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow
