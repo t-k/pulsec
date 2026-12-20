@@ -89,6 +89,13 @@ static void valid_script_text(const v8::FunctionCallbackInfo<v8::Value>& args)
 static size_t ascii_prefix(const uint8_t *text, size_t size)
 {
   size_t at = 0;
+  for (; size - at >= 64; at += 64) {
+    uint64_t words[8];
+    std::memcpy(words, text + at, sizeof(words));
+    const uint64_t lo = words[0] | words[1] | words[2] | words[3];
+    const uint64_t hi = words[4] | words[5] | words[6] | words[7];
+    if ((lo | hi) & UINT64_C(0x8080808080808080)) break;
+  }
   for (; size - at >= 32; at += 32) {
     uint64_t words[4];
     std::memcpy(words, text + at, sizeof(words));

@@ -2196,8 +2196,8 @@ static bool u64_set_has(const u64_set_t *s, uint64_t h) {
 
 /* Open-addressing hash map `(scope_id, name_hash) -> sym_idx` for O(1) declare/lookup. */
 typedef struct {
-  int32_t scope_id;
   uint64_t hash;
+  int32_t scope_id;
   int32_t sym_id; /* -1 = empty */
 } sym_ht_slot_t;
 
@@ -2208,7 +2208,7 @@ typedef struct {
   bool is_default_body;
   bool deopt;
   bool taint; /* holds a direct `eval` or a `with` (or is the function whose var scope such a block shares) */
-  bool has_syms;
+  uint32_t name_bits; /* Negative filter only. Hits still require exact comparison. */
   uint32_t next_ord;  /* O(1) amortized mangled-name cursor per scope */
   uint64_t used_mask; /* Ancestor + self bitset for first 64 precomputed mangled names */
 } min_scope_t;
@@ -2235,6 +2235,7 @@ typedef struct {
   uint32_t sym_cap;
   sym_ht_slot_t *sym_ht;
   uint32_t sym_ht_cap;
+  uint32_t initial_ht_cap;
   uint8_t *esc_pool;
   uint32_t esc_len;
   uint32_t esc_cap;
@@ -2407,7 +2408,7 @@ static inline uint64_t mix_scope_name(int32_t scope_id, uint64_t name_hash)
 }
 
 static bool sym_ht_grow(min_scope_ctx_t *sc) {
-  uint32_t ncap = sc->sym_ht_cap ? sc->sym_ht_cap * 2U : 256U;
+  uint32_t ncap = sc->sym_ht_cap ? sc->sym_ht_cap * 2U : (sc->initial_ht_cap ? sc->initial_ht_cap : 256U);
   if (ncap < sc->sym_ht_cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(sym_ht_slot_t))) {
     sc->oom = true;
     return false;
@@ -2447,7 +2448,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   sc->scopes[id].is_default_body = false;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
   sc->scopes[id].taint = false;
-  sc->scopes[id].has_syms = false;
+  sc->scopes[id].name_bits = 0U;
   sc->scopes[id].next_ord = 0;
   sc->scopes[id].used_mask = 0ULL;
   return id;
@@ -2584,7 +2585,7 @@ static int32_t scope_declare_impl(min_scope_ctx_t *sc, const uint8_t *src, int32
   sc->sym_ht[idx].scope_id = sid;
   sc->sym_ht[idx].hash = h;
   sc->sym_ht[idx].sym_id = id;
-  sc->scopes[sid].has_syms = true;
+  sc->scopes[sid].name_bits |= 1U << (h & 31U);
   return id;
 }
 
@@ -2607,7 +2608,7 @@ static int32_t scope_lookup_bytes(const min_scope_ctx_t *sc, const uint8_t *src,
   if (sc->sym_count == 0) return -1;
   int32_t cur = sid;
   while (cur >= 0) {
-    if (sc->scopes[cur].has_syms) {
+    if (sc->scopes[cur].name_bits & (1U << (h & 31U))) {
       int32_t found = scope_find_in_one_bytes(sc, src, cur, h, name_ptr, len);
       if (found >= 0) return found;
     }
@@ -3566,6 +3567,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
 
   min_tok_t *toks = tv->items;
   uint32_t n = tv->count;
+  /* Size the first allocation lazily. Bound the estimate for sparse bundles. */
+  sc->initial_ht_cap = 256U;
+  while (sc->initial_ht_cap < n / 8U && sc->initial_ht_cap < 16384U)
+    sc->initial_ht_cap *= 2U;
   bool do_mangle = (opts->flags & TMT_MIN_IDENTIFIERS) != 0;
   bool is_mod = (opts->flags & TMT_MIN_MODULE) != 0;
 

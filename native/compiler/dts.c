@@ -380,6 +380,12 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
   uint8x16_t any_non_ascii = vdupq_n_u8(0);
   const uint8x16_t v_e2 = vdupq_n_u8(0xe2);
   uint32_t i = 0;
+  /* Leave the first non-ASCII block to the exact separator scan. */
+  for (; size - i >= 64U; i += 64U) {
+    const uint8x16_t a = vorrq_u8(vld1q_u8(src + i), vld1q_u8(src + i + 16U));
+    const uint8x16_t b = vorrq_u8(vld1q_u8(src + i + 32U), vld1q_u8(src + i + 48U));
+    if (vmaxvq_u8(vorrq_u8(a, b)) >= 0x80U) break;
+  }
   for (; size - i >= 16U; i += 16U) {
     const uint8x16_t b = vld1q_u8(src + i);
     any_non_ascii = vorrq_u8(any_non_ascii, b);

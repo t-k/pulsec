@@ -552,3 +552,14 @@ test('large strings and UTF-8 buffers minify identically at the encoding thresho
     }
   }
 });
+
+test('large scopes resolve colliding name bits through nested functions', () => {
+  const names = Array.from({ length: 1024 }, (_, i) => `outerValue${i}`);
+  const declarations = names.map((name, i) => `const ${name} = ${i};`).join('\n');
+  const source = `function collect() {
+    ${declarations}
+    return function read(outerValue0) { return [${names.join(',')}]; };
+  }
+  return collect()(-1);`;
+  assert.deepEqual(runJs(minifyCode(source)), runJs(source));
+});
