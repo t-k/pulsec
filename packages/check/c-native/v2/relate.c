@@ -133,6 +133,9 @@ typedef struct {
   uint32_t ticket;
   unsigned char anchor, height;
   bool unknown;
+  Relation result;
+  unsigned depth;
+  RelationEntry *epoch;
 } UnionEntry;
 typedef struct UnionScratch {
   UnionEntry slots[512];
@@ -140,10 +143,10 @@ typedef struct UnionScratch {
 } UnionScratch;
 typedef struct {
   UnionScratch *scratch;
-  bool used[512];
+  uint64_t used[8];
   uint64_t assumptions[2];
   uint64_t visited[8];
-  uint32_t serial, active[129];
+  uint32_t serial, active[129], cycles;
   unsigned peak;
 } UnionProof;
 typedef struct Pair Pair;
@@ -239,6 +242,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   uint64_t bit = v2_relate_assumption_bit(key % 64);
   for (const Pair *p = stack; (stack->ancestors & bit) && p->previous; p = p->previous)
     if (p->from == from && p->to == to) {
+      if (proof->cycles != UINT32_MAX)
+        proof->cycles++;
       proof->assumptions[p->depth / 64] |= v2_relate_assumption_bit(p->depth);
       V2TypeKind fk = g->types[from].kind, tk = g->types[to].kind;
       if ((fk == TYPE_APPLICATION && tk == TYPE_APPLICATION && g->types[from].base == g->types[to].base) ||
@@ -986,14 +991,18 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (proof->scratch)
         g->union_scratch = proof->scratch->next;
       else
-        proof->scratch = NEW(g->arena, UnionScratch);
+        proof->scratch = alloc_zero(g->arena, sizeof(UnionScratch));
     }
     unsigned index = v2_relate_union_slot(from, to);
     UnionEntry *entry = &proof->scratch->slots[index];
     /* A different path may have entered this subtree through a record
        instead of a union. A record back-edge yields MAYBE. A collision in
        the visited set only forces recomputation. */
-    bool replay = proof->used[index] && entry->from == from && entry->to == to &&
+    /* 祖先に依存しない結果だけを同じ型グラフの世代内で共有する。 */
+    bool local = (proof->used[index / 64] & bit) != 0;
+    bool replay = (local || (entry->epoch && entry->epoch == g->relations && !entry->anchor)) &&
+        (entry->depth == depth || (entry->depth + entry->height < 16 && depth + entry->height < 16) ||
+         (entry->depth >= 16 && depth >= 16)) && entry->from == from && entry->to == to &&
         v2_relate_can_replay(depth, entry->height, entry->anchor, entry->ticket,
                              proof->active[entry->anchor], proof->serial);
     for (const Pair *q = stack; replay && q->previous && q->depth >= entry->anchor; q = q->previous) {
@@ -1008,15 +1017,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       proof->assumptions[1] |= entry->assumptions[1];
       if (proof->peak < depth + entry->height)
         proof->peak = depth + entry->height;
+      if (!entry->epoch && proof->cycles != UINT32_MAX)
+        proof->cycles++;
       *unknown |= entry->unknown;
-      return REL_TRUE;
+      return entry->result;
     }
 
     uint64_t outer[8];
     memcpy(outer, proof->visited, sizeof outer);
     memset(proof->visited, 0, sizeof proof->visited);
     uint64_t low = proof->assumptions[0], high = proof->assumptions[1];
-    unsigned peak = proof->peak;
+    unsigned peak = proof->peak, cycles = proof->cycles;
     proof->assumptions[0] = proof->assumptions[1] = 0;
     proof->peak = depth;
     bool unresolved = false;
@@ -1039,14 +1050,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     proof->assumptions[depth / 64] &= v2_relate_assumption_bit(depth) - 1;
     if (depth < 64)
       proof->assumptions[1] = 0;
-    if (result == REL_TRUE && proof->peak < 100 && proof->serial != UINT32_MAX) {
+    if ((result == REL_TRUE || (cycles == proof->cycles && cycles != UINT32_MAX)) && proof->peak < 100 && proof->serial != UINT32_MAX) {
       unsigned anchor = depth;
       while (anchor && !(proof->assumptions[(anchor - 1) / 64] & v2_relate_assumption_bit(anchor - 1)))
         anchor--;
       *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]}, {0},
-                            proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved};
+                            proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved, result, depth,
+                            cycles == proof->cycles && cycles != UINT32_MAX ? g->relations : NULL};
       memcpy(entry->visited, proof->visited, sizeof entry->visited);
-      proof->used[index] = true;
+      proof->used[index / 64] |= bit;
     }
     for (unsigned j = 0; j < 8; j++)
       proof->visited[j] |= outer[j];
