@@ -15088,6 +15088,34 @@ test('wave2 overload result compatibility with erased impl params and Op/Conn he
   project(t, src.replace('Unary<O<T>, Conn<T>>', 'number'), {}, cfg)('check', 2)
 })
 
+test('wave2 instantiate_call_result simplifies ObservedValueOf<Observable<T>> for MonoTypeOperatorFunction', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    class O<T> {
+      value!: T;
+      pipe<A>(op1: Op<T, A>): O<A>;
+      pipe<A, B>(op1: Op<T, A>, op2: Op<A, B>): O<B>;
+      pipe(...ops: Op<any, any>[]): O<any> { return this; }
+    }
+    interface Unary<T, R> { (s: T): R; }
+    interface Op<T, R> extends Unary<O<T>, O<R>> {}
+    interface Mono<T> extends Op<T, T> {}
+    type In<T> = O<T> | PromiseLike<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    declare function innerFrom<T>(x: In<T>): O<T>;
+    declare function take<T>(c: number): Mono<T>;
+    declare function mapTo<R>(value: R): Op<unknown, R>;
+    declare function mapTo<T, R>(value: R): Op<T, R>;
+    declare function mergeMap<T, O2 extends In<any>>(p: (v: T, i: number) => O2, c?: number): Op<T, Val<O2>>;
+    export function delayWhen<T>(sel: (v: T, i: number) => In<any>): Mono<T> {
+      return mergeMap((value, index) => innerFrom(sel(value, index)).pipe(take(1), mapTo(value)));
+    }
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: returning a different element type must NOT satisfy MonoTypeOperatorFunction<T>
+  project(t, src.replace('mapTo(value)', 'mapTo(123)'), {}, cfg)('check', 2)
+})
+
 test('wave2 optional callback conditional context, nested sync generator, and Generator->Iterable union-fn cast', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   // combineLatest-style optional callback parameter receiving conditional arrow

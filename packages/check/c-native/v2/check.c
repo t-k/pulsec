@@ -19638,6 +19638,28 @@ static TypeId instantiate_call_result(Checker *c, TypeId id, TypeMapper mapper) 
     return result;
   }
   TypeId inst = v2_instantiate(&c->graph, id, mapper);
+  if (inst != TYPE_POISON && c->graph.types[inst].kind == TYPE_APPLICATION && c->graph.types[inst].count) {
+    V2Type app_i = c->graph.types[inst];
+    bool changed = false;
+    TypeId *nm = alloc_zero(c->graph.arena, app_i.count * sizeof *nm);
+    for (uint32_t k = 0; k < app_i.count; k++) {
+      TypeId m = app_i.members[k];
+      if (c->graph.types[m].kind == TYPE_DEFERRED && c->graph.types[m].parameter) {
+        TypeId ex = expand_alias(c, m);
+        if (ex > TYPE_POISON && ex != m && c->graph.types[ex].kind != TYPE_DEFERRED) {
+          m = ex;
+          changed = true;
+        }
+      }
+      nm[k] = m;
+    }
+    if (changed) {
+      app_i.members = nm;
+      TypeId simp = v2_type(&c->graph, app_i);
+      if (simp > TYPE_POISON)
+        inst = simp;
+    }
+  }
   if (inst != TYPE_POISON && c->graph.types[inst].kind == TYPE_INDEXED && !c->graph.types[inst].excluded &&
       c->graph.types[c->graph.types[inst].base].kind == TYPE_RECORD) {
     const char *key = literal_key(c, c->graph.types[inst].parameter);
