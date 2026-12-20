@@ -12910,3 +12910,42 @@ test('any index preserves numeric record and string element types', t => {
     assert.deepEqual(reports.map(r => r.code), [2322])
   }
 })
+
+test('intersection with all-optional record still rejects conflicting properties', t => {
+  project(t, 'type T = { a: number } & { x?: number }; const ok1: T = { a: 1 }; const ok2: T = { a: 1, x: 2 };')('check', 0, '--v2')
+  const bad = project(t, 'type T = { a: number } & { x?: number }; const bad: T = { a: 1, x: "bad" };')('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+})
+
+test('shadowed undefined does not narrow optional-chain inequality guard', t => {
+  const src = 'function f(x: { p: number } | undefined, undefined: number) { if (x?.p !== undefined) return x.p; }'
+  const res = project(t, src)('check', 1, '--v2', '--json')
+  assert.ok(res.reports.length >= 1)
+})
+
+test('function is rejected for all-optional weak record without common properties', t => {
+  const res = project(t, 'declare const f: () => void; const x: { tag?: string } = f;')('check', 1, '--v2', '--json')
+  assert.deepEqual(res.reports.map(r => r.code), [2559])
+  const arrow = project(t, 'const x: { tag?: string } = () => {};')('check', 1, '--v2', '--json')
+  assert.deepEqual(arrow.reports.map(r => r.code), [2559])
+})
+
+test('lint preserves custom intersection members on URLSearchParams', t => {
+  const domConfig = { compilerOptions: { target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, types: [] } }
+  const floating = project(t, 'declare const p: URLSearchParams & { flush(): Promise<void> }; p.flush();', {}, domConfig)('lint', 1, '--json')
+  assert.equal(floating.stats.Unsupported, 0)
+  assert.deepEqual(floating.reports.map(r => r.ruleId), ['no-floating-promises'])
+  const clean = project(t, 'declare const p: URLSearchParams & { flush(): Promise<void> }; p.append("a", "b");', {}, domConfig)('lint', 0, '--json')
+  assert.equal(clean.stats.Unsupported, 0)
+})
+
+test('Parameters rejects non-integer numeric literal index', t => {
+  const src = 'type P = Parameters<(a: string, b: number) => void>[1.5]; const x: P = 42;'
+  const res = project(t, src)('check', 2, '--v2', '--json')
+  assert.equal(res.stats.Unsupported, 1)
+})
+
+test('class static optional property is not assignable to required record property', t => {
+  const res = project(t, 'class C { static x?: number; } const r: { x: number } = C;')('check', 2, '--v2', '--json')
+  assert.equal(res.stats.Unsupported, 1)
+})

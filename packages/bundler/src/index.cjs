@@ -228,7 +228,7 @@ function resolveJsxConfig(options, cwd, entries) {
     const norm = rawJsx.trim().toLowerCase();
     if (norm === 'solid' && explicitJsx) {
       jsxMode = JSX_MODE.SOLID;
-      if (jsxImportSource === 'solid-js') jsxError = null;
+      if (jsxImportSource && jsxImportSource.toLowerCase() === 'solid-js') jsxError = null;
       else if (jsxImportSource) jsxError = 'Solid JSX requires jsxImportSource "solid-js"';
     } else if (norm === 'automatic' || norm === 'react-jsx') {
       jsxMode = JSX_MODE.AUTOMATIC;

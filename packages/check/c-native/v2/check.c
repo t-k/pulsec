@@ -11802,13 +11802,22 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
   if (argument && c->graph.types[got].kind == TYPE_LITERAL &&
       (want == TYPE_NEVER || c->graph.types[want].kind == TYPE_UNION))
     from = c->graph.types[got].literal;
+  V2Type source = c->graph.types[got];
+  V2Type target = c->graph.types[want];
+  if (source.kind == TYPE_FUNCTION && target.kind == TYPE_RECORD && !target.signature && target.properties) {
+    bool weak = true;
+    for (Property *p = target.properties; weak && p; p = p->next)
+      if (!p->optional || eq(p->name, "name") || eq(p->name, "length") || eq(p->name, "apply") ||
+          eq(p->name, "call") || eq(p->name, "bind") || eq(p->name, "prototype") || eq(p->name, "toString"))
+        weak = false;
+    if (weak && to)
+      return diagnostic(c, at, 2559, format(c->graph.arena, "Type 'Function' has no properties in common with type '%s'.", to));
+  }
   if (!from || !to)
     return TYPE_POISON;
   const char *message = format(c->graph.arena, argument ?
       "Argument of type '%s' is not assignable to parameter of type '%s'." :
       "Type '%s' is not assignable to type '%s'.", from, to);
-  V2Type source = c->graph.types[got];
-  V2Type target = c->graph.types[want];
   if (source.kind == TYPE_PARAMETER && source.base != TYPE_UNKNOWN && v2_relate(&c->graph, source.base, want) == REL_FALSE) {
     const char *constraint = display(c, source.base);
     if (!constraint)
@@ -33903,7 +33912,8 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
       node(c, child(c, test, 0)).child_count == 3 &&
       node(c, child(c, child(c, test, 0), 1)).kind == KQuestionDotToken &&
       node(c, child(c, child(c, test, 0), 0)).kind == KIdentifier &&
-      node(c, child(c, test, 2)).kind == KIdentifier && eq(text(c, child(c, test, 2)), "undefined")) {
+      node(c, child(c, test, 2)).kind == KIdentifier && eq(text(c, child(c, test, 2)), "undefined") &&
+      !find(c->values, "undefined")) {
     Binding *b = find(c->values, text(c, child(c, child(c, test, 0), 0)));
     if (b) {
       TypeId defined = without(c, without(c, b->type, TYPE_UNDEFINED), TYPE_NULL);
@@ -42024,6 +42034,43 @@ static bool check_statement(Checker *c, uint32_t i) {
         PendingArrow *arrow = NEW(c->graph.arena, PendingArrow);
         *arrow = (PendingArrow){init, type, c->arrows};
         c->arrows = arrow;
+      } else if (c->in_function && !writable && declared.kind == TYPE_RECORD && !declared.signature &&
+                 !declared.base && !declared.construct && !declared.number_index && !declared.incomplete &&
+                 declared.properties && node(c, init).kind == KArrowFunction &&
+                 node(c, n.parent).parent != V2_NONE) {
+        bool all_opt = true, has_expando = false;
+        for (Property *p = declared.properties; all_opt && p; p = p->next)
+          all_opt = p->optional && !p->owner;
+        uint32_t block = node(c, node(c, n.parent).parent).parent;
+        if (all_opt && block != V2_NONE && node(c, block).kind == KBlock) {
+          for (uint32_t j = 0; !has_expando && j < node(c, block).child_count; j++) {
+            uint32_t stmt = child(c, block, j);
+            if (node(c, stmt).pos <= node(c, id).pos)
+              continue;
+            if (node(c, stmt).kind == KReturnStatement || node(c, stmt).kind == KThrowStatement)
+              break;
+            if (node(c, stmt).kind != KExpressionStatement || node(c, stmt).child_count != 1)
+              continue;
+            uint32_t assign = child(c, stmt, 0);
+            if (node(c, assign).kind != KBinaryExpression || node(c, assign).child_count != 3 ||
+                node(c, child(c, assign, 1)).kind != KEqualsToken)
+              continue;
+            uint32_t left = child(c, assign, 0);
+            if (node(c, left).kind == KPropertyAccessExpression && node(c, left).child_count == 2 &&
+                eq(text(c, child(c, left, 0)), text(c, id))) {
+              for (Property *p = declared.properties; p; p = p->next)
+                if (eq(text(c, child(c, left, 1)), p->name)) {
+                  has_expando = true;
+                  break;
+                }
+            }
+          }
+        }
+        if (has_expando) {
+          if (synth_expr(c, init) == TYPE_POISON)
+            return false;
+        } else if ((initial = check_expr(c, init, type, id)) == TYPE_POISON)
+          return false;
       } else if (!writable && ((declared.kind == TYPE_FUNCTION && node(c, init).kind == KArrowFunction) ||
                  (type == TYPE_ANY && node(c, init).kind == KCallExpression && node(c, init).child_count == 2 &&
                   node(c, child(c, init, 1)).kind == KArrowFunction && node(c, child(c, init, 1)).child_count == 2 &&

@@ -1,5 +1,6 @@
 #include "types.h"
 #include "pal.h"
+#include <errno.h>
 #include <stdlib.h>
 
 /* 型グラフのコピー間で未変更のページを共有する。 */
@@ -370,7 +371,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       if (receiver.kind != (eq(t.literal, "Parameters") ? TYPE_FUNCTION : TYPE_CLASS) ||
           !sig || sig->generic || sig->overload || sig->rest || index.kind != TYPE_LITERAL || index.base != TYPE_NUMBER)
         return TYPE_POISON;
-      unsigned long k = strtoul(index.literal, NULL, 10);
+      if (!index.literal || index.literal[0] < '0' || index.literal[0] > '9')
+        return TYPE_POISON;
+      char *end = NULL;
+      errno = 0;
+      unsigned long k = strtoul(index.literal, &end, 10);
+      if (errno == ERANGE || end == index.literal || *end != '\0')
+        return TYPE_POISON;
       return k < sig->count ? sig->parameters[k] : TYPE_POISON;
     }
     V2Type original = g->types[t.base];

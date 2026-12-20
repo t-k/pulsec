@@ -1119,13 +1119,15 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
   bool spread = false;
   /* A literal with a spread among its members. TypeScript then treats a later key as it does after a spread. */
   bool literal_spread = false;
+  size_t total = 0;
   for (;;) {
     const uint32_t previous = lower->at;
     if (!tag_trivia(lower)) return false;
     if (peek(lower) == '/' || peek(lower) == '>') return true;
-    if (previous == lower->at || properties->count == 4096) return false;
+    if (previous == lower->at || total >= 4096 || properties->count >= 4096) return false;
     if (consume(lower, '{')) {
       if (!trivia(lower) || !consume(lower, '.') || !consume(lower, '.') || !consume(lower, '.') || !trivia(lower)) return false;
+      total++;
       if (lower->solid) {
         put(&lower->output, "}),()=>");
         if (!jsx_value(lower, depth)) return false;
@@ -1150,6 +1152,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
     lower->at = prop.at;
     const TmtGrammar_span key = { first, prop.at };
     if (same_bytes(lower, key, "__proto__")) return false;
+    total++;
     if (lower->solid) {
       if ((key.last - key.first >= 4 && !memcmp(lower->input.source + key.first, "use:", 4)) ||
           (key.last - key.first >= 6 && !memcmp(lower->input.source + key.first, "class:", 6))) return false;
@@ -1157,21 +1160,52 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
       put(&lower->output, ",");
       if (!quote(lower, key, false)) return false;
       put(&lower->output, ":()=>");
-      /* A bare ref may be a writable binding or a callback. Keep the read in the lexical scope. */
+      /* A bare identifier or dotted member ref may be a writable target or a callback. */
       if (same_bytes(lower, key, "ref")) {
         if (tag_trivia(lower) && consume(lower, '=') && tag_trivia(lower) && consume(lower, '{') && trivia(lower)) {
           const uint32_t start = lower->at;
-          const TmtPulseParser_cursor id = TmtPulseParser_name(lower->input, start, false, false);
-          if (id.ok && id.at > start && id.at <= lower->input.size) {
+          const TmtPulseParser_cursor id = TmtPulseParser_name(lower->input, start, false, true);
+          const TmtGrammar_span root = { start, id.at };
+          const bool non_writable = !id.ok || id.at <= start || id.at > lower->input.size ||
+              same_bytes(lower, root, "undefined") || same_bytes(lower, root, "NaN") ||
+              same_bytes(lower, root, "Infinity") || same_bytes(lower, root, "arguments") ||
+              same_bytes(lower, root, "eval") || same_bytes(lower, root, "await") ||
+              same_bytes(lower, root, "yield") || same_bytes(lower, root, "true") ||
+              same_bytes(lower, root, "false") || same_bytes(lower, root, "null") ||
+              same_bytes(lower, root, "this");
+          if (!non_writable) {
             lower->at = id.at;
-            if (trivia(lower) && consume(lower, '}')) {
-              put(&lower->output, "(typeof ");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, "===\"function\"?");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, ":_pSolidRef=>");
-              source_bytes(lower, start, id.at);
-              put(&lower->output, "=_pSolidRef)");
+            uint32_t obj_end = start, prop_start = 0, prop_end = 0;
+            bool member_ok = true;
+            while (trivia(lower) && consume(lower, '.')) {
+              if (!trivia(lower)) { member_ok = false; break; }
+              const uint32_t pstart = lower->at;
+              if (!TmtGrammar_identifier_start(peek(lower))) { member_ok = false; break; }
+              do { lower->at++; } while (TmtGrammar_identifier_continue(peek(lower)));
+              obj_end = prop_end ? prop_end : id.at;
+              prop_start = pstart;
+              prop_end = lower->at;
+            }
+            if (member_ok && trivia(lower) && consume(lower, '}')) {
+              if (prop_end) {
+                put(&lower->output, "(()=>{const _pSolidR=");
+                source_bytes(lower, start, obj_end);
+                put(&lower->output, ";return typeof _pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, "===\"function\"?_pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, ":_pSolidRef=>_pSolidR.");
+                source_bytes(lower, prop_start, prop_end);
+                put(&lower->output, "=_pSolidRef})()");
+              } else {
+                put(&lower->output, "(typeof ");
+                source_bytes(lower, start, id.at);
+                put(&lower->output, "===\"function\"?");
+                source_bytes(lower, start, id.at);
+                put(&lower->output, ":_pSolidRef=>");
+                source_bytes(lower, start, id.at);
+                put(&lower->output, "=_pSolidRef)");
+              }
               continue;
             }
           }
@@ -1470,7 +1504,11 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
     put(out, ",");
     const size_t start = out->length;
     put(out, "_pSolidProps({__proto__:null");
-    if (!jsx_attributes(lower, depth - 1, &props)) return false;
+    const bool parent_svg = lower->svg;
+    lower->svg = false;
+    const bool attrs_ok = jsx_attributes(lower, depth - 1, &props);
+    lower->svg = parent_svg;
+    if (!attrs_ok) return false;
     if (props.spread) {
       const char prefix[] = "_pSolid.mergeProps(";
       const size_t end = out->length;
@@ -1481,10 +1519,10 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
       if (out->runs) shift_runs(out->runs, start, sizeof(prefix) - 1);
     }
     const bool empty = consume(lower, '/');
+    if (empty) tag_space(lower);
     if (!consume(lower, '>')) return false;
     if (props.dom || empty) put(out, props.spread ? "}))" : "})");
     if (!empty) {
-      const bool parent_svg = lower->svg;
       lower->svg = svg && !same_bytes(lower, tag, "foreignObject");
       const bool ok = jsx_children(lower, tag, depth - 1, &props, 0, false);
       lower->svg = parent_svg;
@@ -1782,7 +1820,7 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
       "const _pSolidTemplates={__proto__:null};\n"
       "function _pSolidDom(t,svg,p,c){const s=svg&&t!==\"svg\",k=s?\":\"+t:t,"
       "f=_pSolidTemplates[k]||(_pSolidTemplates[k]=_pSolid.template(s?\"<svg><\"+t+\"></\"+t+\"></svg>\":\"<\"+t+\"></\"+t+\">\",false,s)),"
-      "e=f();_pSolid.spread(e,p,svg,c!==undefined);if(c)_pSolid.insert(e,c);return e}\n" : "")
+      "e=f();if(c)_pSolid.insert(e,c);_pSolid.spread(e,p,svg,c!==undefined);return e}\n" : "")
     : snprintf(import, sizeof(import), "%s%s%s%s%s%s%s%s%s", separate ? ";" : "",
     create_first ? create : "", one || many || fragment ? "import{" : "",
     one ? "jsx as _tmtJsx0" : "", one && many ? "," : "", many ? "jsxs as _tmtJsxs" : "",

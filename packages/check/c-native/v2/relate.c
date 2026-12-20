@@ -231,7 +231,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       Property *own = NULL;
       for (Property *q = a->properties; q; q = q->next)
         if (eq(q->name, p->name)) { own = q; break; }
-      ok = own && !own->owner && relate(g, own->type, p->type, &current, depth + 1, unknown) == REL_TRUE;
+      ok = own && !own->owner && !(own->optional && !p->optional) &&
+           relate(g, own->type, p->type, &current, depth + 1, unknown) == REL_TRUE;
     }
     if (ok)
       return REL_TRUE;
@@ -382,6 +383,28 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool all_opt = true;
     for (Property *p = g->types[b->aliasTypeArguments[1]].properties; all_opt && p; p = p->next)
       all_opt = !p->owner && p->optional;
+    if (all_opt && a->kind == TYPE_RECORD) {
+      for (Property *p = g->types[b->aliasTypeArguments[1]].properties; all_opt && p; p = p->next) {
+        Property *q = a->properties;
+        while (q && !eq(p->name, q->name))
+          q = q->next;
+        if (q) {
+          if (q->owner)
+            return REL_FALSE;
+          Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+          if (r == REL_FALSE)
+            return REL_FALSE;
+          if (r != REL_TRUE)
+            all_opt = false;
+        } else if (a->base && !a->intersection) {
+          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          if (r == REL_FALSE)
+            return REL_FALSE;
+          if (r != REL_TRUE)
+            all_opt = false;
+        }
+      }
+    }
     if (all_opt && relate(g, from, b->aliasTypeArguments[0], &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
   }
@@ -390,6 +413,28 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     bool all_opt = true;
     for (Property *p = b->properties; all_opt && p; p = p->next)
       all_opt = !p->owner && p->optional;
+    if (all_opt && a->kind == TYPE_RECORD) {
+      for (Property *p = b->properties; all_opt && p; p = p->next) {
+        Property *q = a->properties;
+        while (q && !eq(p->name, q->name))
+          q = q->next;
+        if (q) {
+          if (q->owner)
+            return REL_FALSE;
+          Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+          if (r == REL_FALSE)
+            return REL_FALSE;
+          if (r != REL_TRUE)
+            all_opt = false;
+        } else if (a->base && !a->intersection) {
+          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          if (r == REL_FALSE)
+            return REL_FALSE;
+          if (r != REL_TRUE)
+            all_opt = false;
+        }
+      }
+    }
     if (all_opt && relate(g, from, b->base, &current, depth + 1, unknown) == REL_TRUE)
       return REL_TRUE;
   }
@@ -684,11 +729,34 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   }
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && !b->signature && b->properties &&
       !b->base && !b->construct && !b->number_index) {
-    bool all_opt = true;
-    for (Property *p = b->properties; all_opt && p; p = p->next)
+    bool all_opt = true, common = false;
+    for (Property *p = b->properties; all_opt && p; p = p->next) {
       all_opt = p->optional && !p->owner;
+      if (!all_opt)
+        break;
+      if (eq(p->name, "name")) {
+        Relation r = relate(g, TYPE_STRING, p->type, &current, depth + 1, unknown);
+        if (r == REL_FALSE)
+          return REL_FALSE;
+        if (r == REL_TRUE)
+          common = true;
+        else
+          all_opt = false;
+      } else if (eq(p->name, "length")) {
+        Relation r = relate(g, TYPE_NUMBER, p->type, &current, depth + 1, unknown);
+        if (r == REL_FALSE)
+          return REL_FALSE;
+        if (r == REL_TRUE)
+          common = true;
+        else
+          all_opt = false;
+      } else if (eq(p->name, "apply") || eq(p->name, "call") || eq(p->name, "bind") ||
+                 eq(p->name, "prototype") || eq(p->name, "toString")) {
+        common = true;
+      }
+    }
     if (all_opt)
-      return REL_TRUE;
+      return common ? REL_TRUE : REL_FALSE;
   }
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
       !b->base && !b->construct && !b->number_index) {

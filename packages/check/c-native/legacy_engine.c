@@ -6082,11 +6082,21 @@ static Type expr(Context *c, Token *t, Token *end) {
     }
     if (c->project->lint && ir->kinds[v] == PULSEC_TK_INTERSECTION) {
       Type ia = ir->elements[ir->a[v]], ib = ir->elements[ir->a[v] + 1];
-      if (ir->kinds[ia] == PULSEC_TK_NOMINAL && (ir->a[ia] == FORM_DATA || ir->a[ia] == SEARCH_PARAMS))
-        v = ia;
-      else if (ir->kinds[ib] == PULSEC_TK_NOMINAL && (ir->a[ib] == FORM_DATA || ir->a[ib] == SEARCH_PARAMS))
-        v = ib;
-      else if (is(key, "postMessage") && (ia == DOM_ELEMENT || ib == DOM_ELEMENT))
+      if (ir->kinds[ia] == PULSEC_TK_NOMINAL && (ir->a[ia] == FORM_DATA || ir->a[ia] == SEARCH_PARAMS)) {
+        Type owner = BAD;
+        if (member_owner(ir, ib, key->text, &owner, 0) && owner)
+          v = owner;
+        else if (is(at, "(") && (is(key, "append") || is(key, "set") || is(key, "delete") || is(key, "forEach") ||
+                                 (ir->a[ia] == SEARCH_PARAMS && is(key, "sort"))))
+          v = ia;
+      } else if (ir->kinds[ib] == PULSEC_TK_NOMINAL && (ir->a[ib] == FORM_DATA || ir->a[ib] == SEARCH_PARAMS)) {
+        Type owner = BAD;
+        if (member_owner(ir, ia, key->text, &owner, 0) && owner)
+          v = owner;
+        else if (is(at, "(") && (is(key, "append") || is(key, "set") || is(key, "delete") || is(key, "forEach") ||
+                                 (ir->a[ib] == SEARCH_PARAMS && is(key, "sort"))))
+          v = ib;
+      } else if (is(key, "postMessage") && (ia == DOM_ELEMENT || ib == DOM_ELEMENT))
         v = DOM_ELEMENT;
     }
     if (c->project->lint && ir->kinds[v] == PULSEC_TK_NOMINAL && (ir->a[v] == FORM_DATA || ir->a[v] == SEARCH_PARAMS) &&

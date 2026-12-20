@@ -130,3 +130,137 @@ test('Vite can request the native Solid transform with a source map', async () =
   assert.match(result.code, /solid-js\/web/);
   assert.equal(result.map.sourcesContent[0], source);
 });
+
+test('Solid inserts children before spreading props so <select value> binds to existing <option>s', () => {
+  const { code } = solid(
+    'export default <select value="b"><option value="a">A</option><option value="b">B</option></select>',
+    'select.jsx',
+  );
+  const events = [];
+  const web = {
+    dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
+    template: html => () => ({ html, options: [], value: '' }),
+    insert(node, children) {
+      events.push([node.html, 'insert']);
+      node.children = children;
+      if (node.html === '<select></select>') {
+        node.options = (Array.isArray(children) ? children : [children]).map(c => c.props.value);
+      }
+    },
+    spread(node, props, svg, skipChildren) {
+      events.push([node.html, 'spread', svg, skipChildren]);
+      node.props = props;
+      if (node.html === '<select></select>' && node.options.includes(props.value)) {
+        node.value = props.value;
+      }
+    },
+    createComponent: (component, props) => component(props),
+    mergeProps: (...parts) => Object.assign({}, ...parts.map(p => typeof p === 'function' ? p() : p)),
+  };
+  const body = code.replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
+    .replace('export default', 'return');
+  const select = Function('web', body)(web);
+  const selectEvents = events.filter(([html]) => html === '<select></select>');
+  assert.deepEqual(selectEvents.map(([, op]) => op), ['insert', 'spread']);
+  assert.equal(selectEvents[1][3], true);
+  assert.equal(select.value, 'b');
+});
+
+test('Solid ref supports member expressions and leaves non-writable identifiers without assignment', () => {
+  const holder = { el: null, nested: { el: null }, fnCalled: null };
+  let receiverReads = 0;
+  const box = {
+    get inner() {
+      receiverReads++;
+      return holder.nested;
+    },
+  };
+  const { code } = solid(
+    'export default [<input ref={holder.el}/>, <input ref={box.inner.el}/>, <input ref={undefined}/>, <input ref={NaN}/>, <input ref={Infinity}/>]',
+    'refs.jsx',
+  );
+  assert.doesNotMatch(code, /undefined=_pSolidRef|NaN=_pSolidRef|Infinity=_pSolidRef/);
+  const web = {
+    dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
+    template: html => () => ({ html }),
+    spread(node, props) {
+      node.props = props;
+      const ref = props.ref;
+      if (typeof ref === 'function') ref(node);
+    },
+    insert(node, children) { node.children = children; },
+    createComponent: (component, props) => component(props),
+    mergeProps: (...parts) => Object.assign({}, ...parts.map(p => typeof p === 'function' ? p() : p)),
+  };
+  const body = `'use strict';\n${code
+    .replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
+    .replace('export default', 'return')}`;
+  const nodes = Function('web', 'holder', 'box', body)(web, holder, box);
+  assert.equal(holder.el, nodes[0]);
+  assert.equal(holder.nested.el, nodes[1]);
+  assert.equal(receiverReads, 1);
+  assert.equal(nodes[2].props.ref, undefined);
+  assert.ok(Number.isNaN(nodes[3].props.ref));
+  assert.equal(nodes[4].props.ref, Infinity);
+
+  const cbHolder = { seen: null, onRef(el) { cbHolder.seen = el; } };
+  const cbNode = render('export default <input ref={cbHolder.onRef}/>', 'refs-cb.jsx', { cbHolder });
+  cbNode.props.ref(cbNode);
+  assert.equal(cbHolder.seen, cbNode);
+});
+
+test('Solid resets SVG namespace inside JSX attribute expressions while keeping it for children', () => {
+  const { code } = solid(
+    'export default <svg><Tooltip content={<div/>}><path/></Tooltip></svg>',
+    'svg-attr.jsx',
+  );
+  const spreadCalls = [];
+  const web = {
+    dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
+    template: (html, _isCE, isSVG) => () => ({ html, isSVG }),
+    spread(node, props, svg) {
+      spreadCalls.push([node.html, svg]);
+      node.props = props;
+    },
+    insert(node, children) { node.children = children; },
+    createComponent: (component, props) => component(props),
+    mergeProps: (...parts) => Object.assign({}, ...parts.map(p => typeof p === 'function' ? p() : p)),
+  };
+  const body = code.replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
+    .replace('export default', 'return');
+  const root = Function('web', 'Tooltip', body)(web, props => ({ content: props.content, child: props.children }));
+  const [tooltip] = root.children;
+  assert.equal(tooltip.content.html, '<div></div>');
+  assert.equal(tooltip.content.isSVG, false);
+  assert.equal(tooltip.child.html, '<svg><path></path></svg>');
+  assert.equal(tooltip.child.isSVG, true);
+  assert.deepEqual(spreadCalls.find(([html]) => html === '<div></div>'), ['<div></div>', false]);
+  assert.deepEqual(spreadCalls.find(([html]) => html === '<svg><path></path></svg>'), ['<svg><path></path></svg>', true]);
+});
+
+test('Solid allows whitespace between / and > in self-closing tags', () => {
+  const node = render('export default <div / >', 'self-close.jsx');
+  assert.equal(node.html, '<div></div>');
+});
+
+test('Solid enforces 4096-attribute limit even across spread resets', () => {
+  const attrs = Array.from({ length: 2050 }, (_, i) => `a${i}="1" {...p}`).join(' ');
+  const result = compile(`export default <div ${attrs}/>`, { file: 'many.jsx', jsx: 'solid' });
+  assert.equal(result.code, null);
+  assert.equal(result.diagnostics[0].code, 'SOLID_JSX_UNSUPPORTED');
+});
+
+test('Bundler accepts case-insensitive jsxImportSource "solid-js" with jsx: "solid"', async () => {
+  const { bundle } = await import('../packages/bundler/src/index.mjs');
+  const res = bundle({
+    entry: '/v/app.tsx',
+    files: { '/v/app.tsx': 'export const App = () => <div>Hi</div>;' },
+    jsx: 'solid',
+    jsxImportSource: 'SOLID-JS',
+    tsconfig: false,
+    format: 'esm',
+    external: ['*'],
+    resolveNodeModules: false,
+  });
+  assert.match(res.code, /solid-js\/web/);
+});

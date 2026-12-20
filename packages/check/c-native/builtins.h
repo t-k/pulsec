@@ -300,8 +300,13 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       return STR;
     return decline(c);
   }
-  if (self == DATE && is(key, "setUTCFullYear") && n >= 1 && n <= 3)
+  if (self == DATE && is(key, "setUTCFullYear") && n >= 1 && n <= 3) {
+    if (!c->project->lint)
+      for (unsigned i = 0; i < n; i++)
+        if (v[i] != NUMBER_TYPE)
+          return unmodeled(c);
     return NUMBER_TYPE;
+  }
   if (self == DATE && !n) {
     if (is(key, "getTime") || is(key, "getUTCFullYear") || is(key, "valueOf") || is(key, "getFullYear") ||
         is(key, "getMonth") || is(key, "getDate") || is(key, "getDay") || is(key, "getUTCMilliseconds"))
