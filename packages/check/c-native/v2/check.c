@@ -36637,10 +36637,12 @@ static TypeId synth(Checker *c, uint32_t i) {
             return TYPE_POISON;
           m = node(c, m).parent;
         }
+        TypeId self_inst = c->graph.types[c->self].kind == TYPE_CLASS && c->graph.types[c->self].signature
+            ? c->graph.types[c->self].signature->result : c->self;
         if (m == V2_NONE || !node(c, m).child_count || node(c, child(c, m, 0)).kind != KStaticKeyword ||
-            !c->graph.types[c->self].literal)
+            !c->graph.types[self_inst].literal)
           return TYPE_POISON;
-        name = c->graph.types[c->self].literal;
+        name = c->graph.types[self_inst].literal;
       }
       bool promise_alias = false, thenable = false;
       if (!self_constructor && ctor_id == child(c, i, 0) && (n.child_count == 2 || n.child_count == 3) &&
@@ -37249,7 +37251,8 @@ static TypeId synth(Checker *c, uint32_t i) {
       }
       Binding *value = find(c->values, name);
       if (self_constructor && (!value || c->graph.types[value->type].kind != TYPE_CLASS ||
-          !c->graph.types[value->type].signature || c->graph.types[value->type].signature->result != c->self))
+          !c->graph.types[value->type].signature ||
+          (value->type != c->self && c->graph.types[value->type].signature->result != c->self)))
         return TYPE_POISON;
       if (value && n.child_count == 2 && c->graph.types[value->type].kind == TYPE_LIB &&
           eq(c->graph.types[value->type].literal, "typeof AsyncLocalStorage")) {

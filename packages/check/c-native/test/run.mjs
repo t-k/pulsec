@@ -13117,6 +13117,9 @@ test('v2 checks new this in static factory methods against the declaring constru
   const bad = source.replace('new this(name)', 'new this(42)')
   const { reports } = project(t, bad)('check', 1, '--v2', '--json')
   assert.deepEqual(reports.map(d => d.code), [2345])
+  const withStaticField = source.replace('static create', 'static tag = "g"; static create')
+    .replace('return new this(name)', 'const mk = () => this.tag; mk(); return new this(name)')
+  project(t, withStaticField)('check', 0, '--v2')
 })
 
 test('v2 infers this in calls constrained to a union of generic classes', t => {
