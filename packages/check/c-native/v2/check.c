@@ -26007,9 +26007,8 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       lib_member(c, "Function", "call")) {
     TypeId base = expand_alias(c, synth_expr(c, child(c, target, 0)));
     V2Type bt = c->graph.types[bound(c, base)];
-    if (base != TYPE_POISON && (bt.kind == TYPE_FUNCTION || bt.kind == TYPE_CLASS ||
-        (bt.kind == TYPE_RECORD && bt.construct))) {
-      bool is_ctor = bt.kind == TYPE_CLASS || (bt.kind == TYPE_RECORD && bt.construct);
+    bool is_ctor = bt.kind == TYPE_CLASS || (bt.kind == TYPE_RECORD && bt.construct);
+    if (base != TYPE_POISON && (is_ctor || (argc > 2 && bt.kind == TYPE_FUNCTION))) {
       Signature *sig = bt.kind == TYPE_FUNCTION ? bt.signature :
           bt.kind == TYPE_CLASS ? bt.signature : c->graph.types[bt.construct].signature;
       if (sig && !sig->generic && !sig->overload && !sig->type_count && !sig->rest && sig->result) {

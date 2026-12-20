@@ -13920,6 +13920,7 @@ test('wave2 NewableFunction.call, Function.call structural Operator, and overloa
     export interface ErrCtor { new (msg: string): Err }
     declare const Err: ErrCtor
     export function init(this: any): void { Err.call(this, 'timeout') }
+    export function isProto(a: object, b: object): boolean { return Object.prototype.isPrototypeOf.call(a, b) }
   `
   project(t, errSrc, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 0)
   project(t, errSrc.replace('init(this: any): void', 'init(this: any): number').replace("Err.call(this, 'timeout')", "return Err.call(this, 'timeout')"), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], types: [] } })('check', 1)
