@@ -14264,3 +14264,39 @@ test('wave2 innerFrom ArrayLike/Iterable narrowing, WebSocket DOM try-catch narr
   // Negative: invalid argument to WebSocket.send
   project(t, src.replace("socket.send('ok')", 'socket.send(123)'), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] })('check', 1)
 })
+
+test('wave2 BufferSource ArrayBufferView parity, AbortController/renamed-default destructure, every(identity), map([]), self-ref const, and return context', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  const src = `
+    interface Like<T> { next(v: T): void; error(e: any): void; complete(): void; }
+    class Subj<T> { next(v: T) {} error(e: any) {} complete() {} }
+    export function asLike(): Like<number> { return new Subj<number>(); }
+    export function sendOk(ws: WebSocket, bytes: Uint8Array) { ws.send(bytes); ws.send('ok'); }
+    export function abortSignal(): AbortSignal { const c = new AbortController(); const { signal } = c; return signal; }
+    export function retryCfg(cfg: { count?: number; flag?: boolean }) {
+      const { count = Infinity, flag: flag = false } = cfg;
+      return count > 0 && flag;
+    }
+    export function id<T>(x: T): T { return x; }
+    export function allTrue(xs: boolean[]): boolean { return xs.every(id); }
+    export function nested(xs: number[]): unknown[][] { const bufs: unknown[][] = xs.map(() => []); return bufs; }
+    class Sub<T> { unsubscribe() {} }
+    function mkSub<T>(onNext?: () => void): Sub<T> { return new Sub<T>(); }
+    export function selfRef(): Sub<unknown> {
+      const s = mkSub(() => { s?.unsubscribe(); });
+      return s;
+    }
+    export function tupleRest<A extends readonly unknown[]>(...xs: [...A]): number { return xs.length; }
+    export function nullableCb(f: (() => void) | null) { return f; }
+    export const nc = nullableCb(() => {});
+  `
+  project(t, src, {}, cfg)('check', 0)
+  // Negative: ArrayBufferView (default ArrayBufferLike) is not assignable to WebSocket.send's ArrayBufferView<ArrayBuffer>
+  const { reports: wsReports } = project(t, src.replace('ws.send(bytes);', 'const v: ArrayBufferView = bytes; ws.send(v);'), {}, cfg)('check', 1, '--json')
+  assert.deepEqual(wsReports.map(r => r.code), [2345])
+  // Negative: invalid renamed default type
+  const { reports: defReports } = project(t, src.replace('flag: flag = false', 'flag: flag = 123'), {}, cfg)('check', 1, '--json')
+  assert.deepEqual(defReports.map(r => r.code), [2322])
+  // Negative: missing method on self-referenced const callback
+  project(t, src.replace('s?.unsubscribe()', 's?.nonexistent()'), {}, cfg)('check', 2)
+})

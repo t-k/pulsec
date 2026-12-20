@@ -1048,7 +1048,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return REL_TRUE;
     if (eq(a->literal, "File") && eq(b->literal, "Blob"))
       return REL_TRUE;
-    if (eq(b->literal, "ArrayBufferView") && (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
+    if (eq(a->literal, "ArrayBufferView<ArrayBuffer>") && eq(b->literal, "ArrayBufferView"))
+      return REL_TRUE;
+    if (eq(a->literal, "ArrayBufferView") && eq(b->literal, "ArrayBufferView<ArrayBuffer>"))
+      return REL_FALSE;
+    if ((eq(a->literal, "ArrayBufferView") || eq(a->literal, "ArrayBufferView<ArrayBuffer>")) &&
+        (eq(b->literal, "ArrayBuffer") || eq(b->literal, "Blob")))
+      return REL_FALSE;
+    if ((eq(b->literal, "ArrayBufferView") || eq(b->literal, "ArrayBufferView<ArrayBuffer>")) &&
+        (eq(a->literal, "DataView") || eq(a->literal, "Uint8Array") ||
         eq(a->literal, "Uint8ClampedArray") || eq(a->literal, "Uint16Array") || eq(a->literal, "Uint32Array") ||
         eq(a->literal, "Int8Array") || eq(a->literal, "Int16Array") || eq(a->literal, "Int32Array") ||
         eq(a->literal, "Float32Array") || eq(a->literal, "Float64Array") ||
