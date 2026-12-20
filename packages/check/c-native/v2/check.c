@@ -42031,9 +42031,13 @@ static bool generic_method_match(Checker *c, Signature *s, Signature *need) {
   TypeId a = c->graph.types[s->type_params[0]].base, b = c->graph.types[need->type_params[0]].base;
   if (a == TYPE_POISON || b == TYPE_POISON || a != b)
     return false;
-  for (uint32_t k = 0; k < s->count; k++)
-    if (v2_relate(&c->graph, need->parameters[k], v2_instantiate(&c->graph, s->parameters[k], rename)) != REL_TRUE)
+  for (uint32_t k = 0; k < s->count; k++) {
+    TypeId np = need->parameters[k];
+    TypeId sp = v2_instantiate(&c->graph, s->parameters[k], rename);
+    if (v2_relate(&c->graph, np, sp) != REL_TRUE &&
+        !(need->method && v2_relate(&c->graph, sp, np) == REL_TRUE))
       return false;
+  }
   return v2_relate(&c->graph, v2_instantiate(&c->graph, s->result, rename), need->result) == REL_TRUE;
 }
 

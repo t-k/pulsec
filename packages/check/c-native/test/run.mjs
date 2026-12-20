@@ -13841,3 +13841,35 @@ test('wave2 AsyncGenerator to AsyncIterable, for-await generic T, typeof call gu
   `
   project(t, utilSrc)('check', 0)
 })
+
+test('wave2 generic method overload bivariance and distinct TYPE_APPLICATION structural match', t => {
+  const schedSrc = `
+    export interface Sub { unsubscribe(): void }
+    export interface Action<T> extends Sub { schedule(state?: T, delay?: number): Sub }
+    export interface TimestampProvider { now(): number }
+    export interface SchedulerLike extends TimestampProvider {
+      schedule<T>(work: (this: Action<T>, state: T) => void, delay: number, state: T): Sub;
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay: number, state?: T): Sub;
+      schedule<T>(work: (this: Action<T>, state?: T) => void, delay?: number, state?: T): Sub;
+    }
+    export class Scheduler implements SchedulerLike {
+      public now: () => number = () => 0
+      public schedule<T>(work: (this: Action<T>, state?: T) => void, delay: number = 0, state?: T): Sub {
+        return { unsubscribe() {} }
+      }
+    }
+  `
+  project(t, schedSrc)('check', 0)
+  project(t, schedSrc.replace('return { unsubscribe() {} }', 'return 42'))('check', 2)
+  const appSrc = `
+    export interface Obs<T> { next(v: T): void }
+    export class Sub<T> implements Obs<T> { next(v: T) {} }
+    export class Subj<T> {
+      observers: Obs<T>[] = []
+      add(s: Sub<any>): void { this.observers.push(s) }
+      asObs(s: Sub<any>): Obs<number> { return s }
+    }
+  `
+  project(t, appSrc)('check', 0)
+  project(t, appSrc.replace('asObs(s: Sub<any>): Obs<number>', 'asObs(s: Sub<string>): Obs<number>'))('check', 1)
+})

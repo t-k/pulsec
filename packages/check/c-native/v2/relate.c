@@ -848,6 +848,25 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         return REL_TRUE;
     }
   }
+  if (depth < 16 && a->kind == TYPE_APPLICATION && b->kind == TYPE_APPLICATION && a->base != b->base &&
+      g->types[a->base].kind == TYPE_RECORD && !g->types[a->base].incomplete && a->count > 0 &&
+      a->count == g->types[a->base].parameter_count &&
+      g->types[b->base].kind == TYPE_RECORD && !g->types[b->base].incomplete && b->count > 0 &&
+      b->count == g->types[b->base].parameter_count) {
+    V2Type oa = g->types[a->base], ob = g->types[b->base];
+    TypeMapper *ma = alloc_zero(g->arena, a->count * sizeof *ma);
+    TypeMapper *mb = alloc_zero(g->arena, b->count * sizeof *mb);
+    for (uint32_t j = 0; j < a->count; j++)
+      ma[j] = (TypeMapper){oa.parameters[j], a->members[j], j ? ma + j - 1 : NULL};
+    for (uint32_t j = 0; j < b->count; j++)
+      mb[j] = (TypeMapper){ob.parameters[j], b->members[j], j ? mb + j - 1 : NULL};
+    TypeId ia = v2_instantiate(g, a->base, ma[a->count - 1]);
+    TypeId ib = v2_instantiate(g, b->base, mb[b->count - 1]);
+    if (ia > TYPE_POISON && ib > TYPE_POISON && (ia != from || ib != to) &&
+        g->types[ia].kind == TYPE_RECORD && g->types[ib].kind == TYPE_RECORD &&
+        relate(g, ia, ib, &current, depth + 1, unknown) == REL_TRUE)
+      return REL_TRUE;
+  }
   if (a->kind == TYPE_APPLICATION && g->types[a->base].array_interface && g->types[a->base].number_index &&
       a->count == g->types[a->base].parameter_count && a->count > 0 && b->kind == TYPE_ARRAY) {
     V2Type owner = g->types[a->base];
