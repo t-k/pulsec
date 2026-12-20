@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
-import { bundle, createBundler } from '../src/index.mjs';
+import { bundle, createBundler } from '../dist/index.mjs';
 
 const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : '/tmp/pulsec-bundler-competitors';

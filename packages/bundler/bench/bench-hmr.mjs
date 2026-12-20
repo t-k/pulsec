@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
-import * as current from '../src/index.mjs';
+import * as current from '../dist/index.mjs';
 
 const engines = { current };
 if (process.env.PULSEC_HMR_BASELINE) {

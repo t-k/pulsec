@@ -11,7 +11,7 @@ import {
   analyzeFiles,
   buildDependencyGraph,
   createAnalyzerCache,
-} from '../src/index.mjs';
+} from '../dist/index.mjs';
 
 const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : '/tmp/pulsec-analyzer-competitors';

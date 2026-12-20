@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { compileMatcher, nativeAvailable } from '../src/native.mjs'
+import { compileMatcher, nativeAvailable } from '../dist/native.mjs'
 
 assert(nativeAvailable)
 const require = createRequire(import.meta.url)
