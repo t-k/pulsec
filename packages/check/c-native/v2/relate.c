@@ -572,6 +572,15 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_PARAMETER && b->kind == TYPE_UNION && g->types[a->base].kind == TYPE_UNION &&
       relate(g, a->base, to, &current, depth + 1, unknown) == REL_TRUE)
     return REL_TRUE;
+  /* Optional callback fields are unions with undefined. A function
+     cannot match that arm, and a closed non-callable object cannot
+     match the callable alternative of an overload parameter. */
+  if (a->kind == TYPE_FUNCTION && (to == TYPE_UNDEFINED || to == TYPE_NULL))
+    return REL_FALSE;
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_FUNCTION && !a->incomplete &&
+      !a->signature && !a->construct && !a->heritage && !a->other_bases &&
+      !a->base && !a->intersection && !a->projected_keys && a->properties)
+    return REL_FALSE;
   if (a->kind == TYPE_UNION || b->kind == TYPE_UNION) {
     bool all = a->kind == TYPE_UNION;
     const V2Type *u = all ? a : b;

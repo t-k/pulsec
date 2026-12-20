@@ -31,6 +31,19 @@ Remaining work includes a full positioned AST, complete automatic semicolon inse
 
 ## Verification
 
+For a fresh worktree, seed the local PAL proof cache from a trusted checkout of the same project. Run these commands at the worktree root after the source verification job finishes. Copy only the success stamps. The verifier recomputes each digest from the toolchain, verification flags, kernel selection, preprocessed input, raw source and local headers. A changed contract triggers a fresh proof. Use `--no-cache` for an independent run.
+
+```sh
+main_root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+mkdir -p build/pal-proof
+if [ "$main_root" != "$PWD" ] && [ -d "$main_root/build/pal-proof" ]; then
+  find "$main_root/build/pal-proof" -maxdepth 1 -name '*.ok' -type f -exec cp -n {} build/pal-proof/ \;
+fi
+sh scripts/verify-pal.sh --shard c-native-v2
+```
+
+Run the checker tests from `packages/check/c-native`.
+
 ```sh
 node build.mjs
 node build.mjs --unit && build/core-test

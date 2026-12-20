@@ -13082,3 +13082,55 @@ test('v2 compares sibling fields after a recursive clone signature', t => {
   const { reports } = project(t, source)('check', 1, '--v2', '--json')
   assert.deepEqual(reports.map(d => d.code), [2345])
 })
+
+test('v2 checks sort comparators against instantiated generic elements', t => {
+  const source = `
+    class Item<T = unknown> { value!: T }
+    export function sort<T>(items: Iterable<Item<T>>, compare: (a: Item, b: Item) => number) {
+      return Array.from(items).sort(compare)
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('=> number', '=> string'))('check', 2, '--v2')
+  project(t, source.replace('a: Item,', 'a: Item<number>,'))('check', 2, '--v2')
+})
+
+test('v2 verifies generic receivers passed to every arm of a union method', t => {
+  const source = `
+    export class Box<T extends string | number = string | number> {
+      item!: T
+      apply(action: Read | Write) { return action.run(this) }
+    }
+    interface Read { run(box: Box): string }
+    interface Write { run(box: Box): number }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Box): number', 'Box<number>): number'))('check', 2, '--v2')
+})
+
+test('v2 selects sync and async visitor overloads with optional callbacks', t => {
+  const source = `
+    type Sync = (() => number) | { value?: () => number }
+    type Async = (() => number | Promise<number>) | { value?: () => number | Promise<number> }
+    declare function visit(fn: Sync): number
+    declare function visit(fn: Async): number | Promise<number>
+    export function sync(fn: Sync): number { return visit(fn) }
+    export async function run(fn: Async): Promise<number> { return await visit(fn) }
+  `
+  project(t, source)('check', 0, '--v2')
+  const bad = source.replace('async function run(fn: Async): Promise<number> { return await', 'function run(fn: Async): number { return')
+  const { reports } = project(t, bad)('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(d => d.code), [2322])
+})
+
+test('v2 checks inherited Array element arguments when using this as a map key', t => {
+  const source = `
+    class List<T = string | number> extends Array<T> {}
+    export class Names extends List<string> {
+      save(map: Map<List | null, number>) { map.set(this, 1) }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('Map<List |', 'Map<List<number> |'))('check', 2, '--v2')
+  project(t, source.replace('Array<T> {}', 'Array<T> { accept!: (value: T) => void }'))('check', 2, '--v2')
+})

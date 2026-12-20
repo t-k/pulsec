@@ -3410,6 +3410,20 @@ static TypeId inherited_specialization(Checker *c, TypeId source, TypeId target,
   V2Type parent = c->graph.types[owner.heritage];
   if (parent.application)
     parent = c->graph.types[parent.application];
+  /* An Array subclass may be materialized before its heritage is stored.
+     Rebuild the application before substituting the child's arguments. */
+  if (parent.kind == TYPE_RECORD && parent.instance && !parent.incomplete &&
+      parent.instance->source == want.base && c->graph.types[want.base].array_interface &&
+      c->graph.types[want.base].parameter_count == 1) {
+    TypeId formal = c->graph.types[want.base].parameters[0];
+    for (const TypeMapper *m = &parent.instance->mapper; m; m = m->next)
+      if (m->parameter == formal) {
+        TypeId *arg = NEW(c->graph.arena, TypeId);
+        *arg = m->argument;
+        parent = (V2Type){.kind = TYPE_APPLICATION, .base = want.base, .members = arg, .count = 1};
+        break;
+      }
+  }
   for (InterfaceBase *p = owner.other_bases; p; p = p->next) {
     V2Type secondary = c->graph.types[p->type];
     if (secondary.kind == TYPE_APPLICATION && secondary.base == want.base) {
@@ -3455,7 +3469,21 @@ static bool inherited_application(Checker *c, TypeId source, TypeId target, unsi
     if (v2_same_application(&c->graph, parent.members[k], want.members[k], 0))
       continue;
     if (variance == VAR_DEFAULT && parent.members[k] != want.members[k] && parent.members[k] != TYPE_ANY) {
-      if (decl.construct) {
+      if (decl.array_interface && decl.number_index) {
+        /* Method parameters are bivariant. Callback fields and method
+           results still have to preserve the element's output position. */
+        TypeId formal = decl.parameters[k];
+        if (!input_positions(c, NULL, decl.number_index, formal, VAR_IN, 0))
+          return false;
+        for (Property *p = decl.properties; p; p = p->next) {
+          Signature *method = p->instance_method ? c->graph.types[p->type].signature : NULL;
+          if (!method && !input_positions(c, NULL, p->type, formal, VAR_IN, 0))
+            return false;
+          for (; method; method = method->overload)
+            if (method->result != parent.base && !input_positions(c, NULL, method->result, formal, VAR_IN, 0))
+              return false;
+        }
+      } else if (decl.construct) {
         if (!c->graph.types[decl.parameters[k]].readonly_output)
           return false;
       } else {
@@ -4128,6 +4156,10 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   }
   if (t.kind == TYPE_PARAMETER && wanted.kind == TYPE_ARRAY && c->graph.types[t.base].kind == TYPE_ARRAY)
     return satisfies_constraint(c, t.base, constraint, depth + 1);
+  if (t.kind == TYPE_RECORD && t.heritage && wanted.kind == TYPE_APPLICATION &&
+      c->graph.types[wanted.base].array_interface && c->graph.types[t.heritage].instance &&
+      c->graph.types[t.heritage].instance->source == wanted.base)
+    return inherited_application(c, arg, constraint, depth + 1);
   if ((wanted.application || wanted.kind == TYPE_APPLICATION) &&
       (t.heritage || t.kind == TYPE_APPLICATION) &&
       inherited_application(c, arg, wanted.application ? wanted.application : constraint, depth + 1))
@@ -18166,6 +18198,12 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if (v2_relate(&c->graph, source, target) == REL_TRUE)
     return true;
   V2Type x = c->graph.types[source], y = c->graph.types[target];
+  /* Inside the class, this denotes the identity specialization. Compare
+     its formals to the actuals on each possible target independently. */
+  if (source == c->self && source && y.kind == TYPE_APPLICATION && y.base == source &&
+      x.kind == TYPE_RECORD && x.parameter_count && x.parameter_count == y.count &&
+      satisfies_constraint(c, source, target, depth + 1))
+    return true;
   if (y.kind == TYPE_DEFERRED && y.parameter) {
     TypeId exp = expand_alias(c, target);
     if (exp != TYPE_POISON && exp != target)
@@ -21301,8 +21339,6 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
                satisfies_constraint(c, map[k].argument, constraint, 0)) ||
               ((domain.kind == TYPE_DEFERRED || domain.kind == TYPE_APPLICATION || domain.kind == TYPE_UNION || domain.all_keys ||
                 (domain.kind == TYPE_RECORD && domain.base == TYPE_ANY && !domain.properties)) && accepts_argument(c, map[k].argument, constraint, 0)) ||
-              (domain.kind == TYPE_UNION && map[k].argument == c->self && c->self &&
-               satisfies_constraint(c, c->self, constraint, 0)) ||
               ((c->graph.types[map[k].argument].conditional ||
                 c->graph.types[map[k].argument].kind == TYPE_DEFERRED ||
                 c->graph.types[map[k].argument].kind == TYPE_UNION) &&
@@ -28328,7 +28364,7 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
             v2_relate(&c->graph, compare->result, sorting ? TYPE_NUMBER : array.base) != REL_TRUE)
           return TYPE_POISON;
         for (uint32_t k = 0; k < compare->count; k++)
-          if (v2_relate(&c->graph, array.base, compare->parameters[k]) != REL_TRUE)
+          if (!accepts_argument(c, array.base, compare->parameters[k], 0))
             return TYPE_POISON;
       }
       return sorting ? base : array.base;
