@@ -171,6 +171,18 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
   pulsec_sha256_str(&ctx, p->jsx_factory);
   pulsec_sha256_str(&ctx, p->jsx_fragment);
   pulsec_sha256_str(&ctx, p->jsx_import_source);
+  pulsec_sha256_str(&ctx, p->node_index_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_index_size);
+  if (p->node_index_source && p->node_index_size > 0)
+    pulsec_sha256_update(&ctx, p->node_index_source, p->node_index_size);
+  pulsec_sha256_str(&ctx, p->node_async_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_async_size);
+  if (p->node_async_source && p->node_async_size > 0)
+    pulsec_sha256_update(&ctx, p->node_async_source, p->node_async_size);
+  pulsec_sha256_str(&ctx, p->node_undici_path);
+  pulsec_sha256_u64(&ctx, (uint64_t)p->node_undici_size);
+  if (p->node_undici_source && p->node_undici_size > 0)
+    pulsec_sha256_update(&ctx, p->node_undici_source, p->node_undici_size);
   pulsec_sha256_u64(&ctx, (uint64_t)p->lib_count);
   for (size_t i = 0; i < p->lib_count; i++)
     pulsec_sha256_str(&ctx, p->libs ? p->libs[i] : NULL);

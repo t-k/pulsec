@@ -114,6 +114,12 @@ typedef struct {
   size_t lib_count;
   uint64_t active_libs[2];
   bool check_v2, explicit_types, node_types;
+  const char *node_index_path, *node_index_source;
+  size_t node_index_size;
+  const char *node_async_path, *node_async_source;
+  size_t node_async_size;
+  const char *node_undici_path, *node_undici_source;
+  size_t node_undici_size;
   int error;
   const char *message;
   const char *load_error;

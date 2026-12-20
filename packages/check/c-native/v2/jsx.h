@@ -72,11 +72,25 @@ static bool v2_jsx_is_blank_multiline_text(_array const uint8_t *s, size_t len)
   return has_newline;
 }
 
-static const char *jsx_factory(Arena *arena, const char *source, const char *fallback) {
+static const char *jsx_factory(Arena *arena, const char *source, const char *fallback, const char *import_source) {
   while (true) {
     source += strspn(source, " \t\r\n");
     if (!strncmp(source, "//", 2)) {
-      source += strcspn(source, "\r\n");
+      const char *line_end = source + strcspn(source, "\r\n");
+      for (const char *p = source + 2; p < line_end; p++) {
+        if (strncmp(p, "@jsxImportSource", 16) || (p + 16 < line_end && !isspace((unsigned char)p[16])))
+          continue;
+        p += 16;
+        while (p < line_end && (*p == ' ' || *p == '\t'))
+          p++;
+        const char *start = p;
+        while (p < line_end && !isspace((unsigned char)*p))
+          p++;
+        size_t len = (size_t)(p - start);
+        if (!len || !import_source || strlen(import_source) != len || strncmp(start, import_source, len) != 0)
+          return NULL;
+      }
+      source = line_end;
       continue;
     }
     if (strncmp(source, "/*", 2))
@@ -85,6 +99,18 @@ static const char *jsx_factory(Arena *arena, const char *source, const char *fal
     if (!end)
       return NULL;
     for (const char *p = source + 2; p < end; p++) {
+      if (!strncmp(p, "@jsxImportSource", 16) && (p + 16 == end || isspace((unsigned char)p[16]))) {
+        p += 16;
+        while (p < end && (*p == ' ' || *p == '\t'))
+          p++;
+        const char *start = p;
+        while (p < end && !isspace((unsigned char)*p))
+          p++;
+        size_t len = (size_t)(p - start);
+        if (!len || !import_source || strlen(import_source) != len || strncmp(start, import_source, len) != 0)
+          return NULL;
+        continue;
+      }
       if (strncmp(p, "@jsx", 4) || !isspace((unsigned char)p[4]))
         continue;
       p += 4;
@@ -412,7 +438,10 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
   const char *factory = c->jsx_factory;
   if (factory && !*factory && c->project->jsx_preserve &&
       c->project->jsx_import_source && eq(c->project->jsx_import_source, "solid-js")) {
-    TypeId element = v2_type(&c->graph, (V2Type){.kind = TYPE_LIB, .literal = "JSX.Element"});
+    Binding *jsx_ns = find(c->types, "JSX");
+    TypeId element = jsx_ns ? jsx_type(jsx_ns, "Element") : 0;
+    if (!element)
+      element = v2_type(&c->graph, (V2Type){.kind = TYPE_LIB, .literal = "JSX.Element"});
     if (element == TYPE_POISON)
       return TYPE_POISON;
     bool fragment = node(c, i).kind == KJsxFragment;
@@ -447,85 +476,37 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
       return TYPE_POISON;
     const char *name = text(c, tag);
     Property *seen = NULL;
-    if (v2_jsx_is_intrinsic_tag_name((const uint8_t *)name, strlen(name))) {
-      for (uint32_t j = 0; j < node(c, attrs).child_count; j++) {
-        uint32_t attr = child(c, attrs, j);
-        if (node(c, attr).kind == KJsxSpreadAttribute) {
-          if (node(c, attr).child_count != 1)
-            return TYPE_POISON;
-          TypeId spread = synth_expr(c, child(c, attr, 0));
-          if (spread == TYPE_POISON)
-            return TYPE_POISON;
-          if (spread != TYPE_ANY && c->graph.types[spread].kind != TYPE_RECORD)
-            return decline(c, attr, "unsupported JSX spread attribute"), TYPE_POISON;
-          continue;
-        }
-        if (node(c, attr).kind != KJsxAttribute || !node(c, attr).child_count)
-          return TYPE_POISON;
-        uint32_t key = child(c, attr, 0);
-        const char *field = text(c, key);
-        if (member((V2Type){.properties = seen}, field))
-          return decline(c, key, "unknown or duplicate JSX attribute"), TYPE_POISON;
-        if (node(c, attr).child_count > 1) {
-          uint32_t value = child(c, attr, 1);
-          if (node(c, value).kind == KJsxExpression) {
-            if (node(c, value).child_count != 1)
-              return TYPE_POISON;
-            value = child(c, value, 0);
-          }
-          bool is_event = field[0] == 'o' && field[1] == 'n' && field[2] >= 'A' && field[2] <= 'Z';
-          bool checked = false;
-          if (is_event && !c->project->no_dom &&
-              (node(c, value).kind == KArrowFunction || node(c, value).kind == KFunctionExpression)) {
-            TypeId ev = library_record(c, "Event");
-            if (ev != TYPE_POISON && ev != 0) {
-              TypeId handler = library_function(c, TYPE_VOID, 1, (TypeId[]){ev});
-              if (handler != TYPE_POISON) {
-                if (check_expr(c, value, handler, key) == TYPE_POISON)
-                  return TYPE_POISON;
-                checked = true;
-              }
-            }
-          }
-          if (!checked && synth_expr(c, value) == TYPE_POISON)
-            return TYPE_POISON;
-        }
-        Property *item = NEW(c->graph.arena, Property);
-        *item = (Property){field, 0, seen};
-        seen = item;
-      }
-      for (uint32_t j = 1; !single && j + 1 < node(c, i).child_count; j++) {
-        uint32_t value = child(c, i, j);
-        if (node(c, value).kind == KJsxText) {
-          const char *t = text(c, value);
-          if (v2_jsx_is_blank_multiline_text((const uint8_t *)t, strlen(t)))
-            continue;
-        }
-        if (node(c, value).kind == KJsxTextAllWhiteSpaces)
-          continue;
-        if (node(c, value).kind == KJsxExpression) {
-          if (!node(c, value).child_count)
-            continue;
-          if (node(c, value).child_count != 1)
-            return TYPE_POISON;
-          value = child(c, value, 0);
-        }
-        if (node(c, value).kind != KJsxText && synth_expr(c, value) == TYPE_POISON)
+    TypeId props = 0;
+    if (node(c, tag).kind == KIdentifier && v2_jsx_is_intrinsic_tag_name((const uint8_t *)name, strlen(name))) {
+      Binding *jsx_ns = find(c->types, "JSX");
+      TypeId intrinsic = jsx_ns ? jsx_type(jsx_ns, "IntrinsicElements") : 0;
+      Property *el_prop = intrinsic ? member(c->graph.types[intrinsic], name) : NULL;
+      Property *extension = c->jsx_extension ? member(c->graph.types[c->jsx_extension], name) : NULL;
+      if (extension && el_prop)
+        return decline(c, tag, "conflicting intrinsic element"), TYPE_POISON;
+      if (extension)
+        el_prop = extension;
+      if (!el_prop)
+        return decline(c, tag, "unresolved intrinsic element"), TYPE_POISON;
+      props = resolve_context(c, el_prop->type);
+    } else {
+      Binding qualified = {0};
+      if (node(c, tag).kind == KPropertyAccessExpression) {
+        qualified.type = synth_expr(c, tag);
+        if (qualified.type == TYPE_POISON)
           return TYPE_POISON;
       }
-      return element;
+      Binding *comp = qualified.type ? &qualified : jsx_value(c, name);
+      Signature *sig = comp ? c->graph.types[comp->type].signature : NULL;
+      if (!sig || sig->generic || sig->overload || sig->rest)
+        return decline(c, tag, "unsupported component signature"), TYPE_POISON;
+      if (c->graph.types[comp->type].kind == TYPE_CLASS)
+        return decline(c, tag, "unsupported class component"), TYPE_POISON;
+      if (sig->required > 1 || v2_relate(&c->graph, sig->result, element) != REL_TRUE)
+        return decline(c, tag, "unsupported component result"), TYPE_POISON;
+      props = sig->count ? resolve_context(c, sig->parameters[0])
+                         : v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD});
     }
-    Binding qualified = {0};
-    if (node(c, tag).kind == KPropertyAccessExpression)
-      qualified.type = synth_expr(c, tag);
-    Binding *comp = qualified.type ? &qualified : jsx_value(c, name);
-    Signature *sig = comp ? c->graph.types[comp->type].signature : NULL;
-    if (!sig || sig->generic || sig->overload || sig->rest)
-      return decline(c, tag, "unsupported component signature"), TYPE_POISON;
-    if (sig->required > 1)
-      return decline(c, tag, "unsupported component signature"), TYPE_POISON;
-    TypeId props = sig->count ? resolve_context(c, sig->parameters[0])
-                              : v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD});
     V2Type target = c->graph.types[props];
     if (target.kind == TYPE_UNION) {
       props = jsx_alternative(c, target, attrs);
@@ -559,8 +540,6 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
           return TYPE_POISON;
         if (actual == TYPE_ERROR && *before && (*before)->code == 2322) {
           const char *type = display(c, props);
-          if (!type && !suppressed_line(c, key))
-            return TYPE_POISON;
           if (type)
             related(c, *before, p->origin, 6500, format(c->graph.arena,
               "The expected type comes from property '%s' which is declared here on type '%s'", field, type));
@@ -570,7 +549,7 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
       *item = (Property){field, p->type, seen};
       seen = item;
     }
-    bool supplied = false;
+    uint32_t child_count = 0, first_child = 0, second_child = 0;
     for (uint32_t j = 1; !single && j + 1 < node(c, i).child_count; j++) {
       uint32_t value = child(c, i, j);
       if (node(c, value).kind == KJsxText) {
@@ -587,23 +566,52 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
           return TYPE_POISON;
         value = child(c, value, 0);
       }
+      if (!child_count)
+        first_child = value;
+      else if (child_count == 1)
+        second_child = value;
+      child_count++;
+    }
+    bool supplied = child_count > 0;
+    if (supplied) {
       Property *p = member(c->graph.types[props], "children");
       if (!p || member((V2Type){.properties = seen}, "children"))
-        return decline(c, value, "unexpected JSX child"), TYPE_POISON;
-      if (supplied) {
-        V2Type type = c->graph.types[p->type];
-        bool array = type.kind == TYPE_ARRAY;
-        for (uint32_t k = 0; type.kind == TYPE_UNION && k < type.count; k++)
-          array |= c->graph.types[type.members[k]].kind == TYPE_ARRAY;
-        if (!array)
-          return decline(c, value, "non-array JSX children"), TYPE_POISON;
+        return decline(c, first_child, "unexpected JSX child"), TYPE_POISON;
+      TypeId child_want = p->forbids_undefined ? p->exact_type : p->type;
+      if (child_count > 1) {
+        TypeId expanded = expand_alias(c, child_want);
+        V2Type type = c->graph.types[expanded];
+        TypeId elem_want = TYPE_NEVER;
+        for (uint32_t k = 0; k < (type.kind == TYPE_UNION ? type.count : 1); k++) {
+          TypeId arm_id = type.kind == TYPE_UNION ? expand_alias(c, type.members[k]) : expanded;
+          V2Type arm = c->graph.types[arm_id];
+          if (arm.kind == TYPE_ARRAY)
+            elem_want = pair(c, elem_want, arm.base);
+        }
+        if (elem_want == TYPE_NEVER)
+          return decline(c, second_child, "non-array JSX children"), TYPE_POISON;
+        child_want = elem_want;
       }
-      supplied = true;
-      if (node(c, value).kind == KJsxText) {
-        if (v2_relate(&c->graph, TYPE_STRING, p->type) != REL_TRUE)
+      for (uint32_t j = 1; !single && j + 1 < node(c, i).child_count; j++) {
+        uint32_t value = child(c, i, j);
+        if (node(c, value).kind == KJsxText) {
+          const char *t = text(c, value);
+          if (v2_jsx_is_blank_multiline_text((const uint8_t *)t, strlen(t)))
+            continue;
+        }
+        if (node(c, value).kind == KJsxTextAllWhiteSpaces)
+          continue;
+        if (node(c, value).kind == KJsxExpression) {
+          if (!node(c, value).child_count)
+            continue;
+          value = child(c, value, 0);
+        }
+        if (node(c, value).kind == KJsxText) {
+          if (v2_relate(&c->graph, TYPE_STRING, child_want) != REL_TRUE)
+            return TYPE_POISON;
+        } else if (check_expr(c, value, child_want, value) == TYPE_POISON)
           return TYPE_POISON;
-      } else if (check_expr(c, value, p->type, value) == TYPE_POISON)
-        return TYPE_POISON;
+      }
     }
     for (Property *p = target.properties; p; p = p->next)
       if (!p->optional && !(supplied && eq(p->name, "children")) && !member((V2Type){.properties = seen}, p->name))
@@ -635,7 +643,7 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
     if (!v2_jsx_is_tag_kind((uint16_t)node(c, tag).kind) || node(c, attrs).kind != KJsxAttributes)
       return TYPE_POISON;
     const char *name = text(c, tag);
-    if (v2_jsx_is_intrinsic_tag_name((const uint8_t *)name, strlen(name))) {
+    if (node(c, tag).kind == KIdentifier && v2_jsx_is_intrinsic_tag_name((const uint8_t *)name, strlen(name))) {
       TypeId intrinsic = jsx_type(ns, "IntrinsicElements");
       Property *p = member(c->graph.types[intrinsic], name);
       Property *extension = member(c->graph.types[c->jsx_extension], name);

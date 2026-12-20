@@ -391,15 +391,16 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         while (q && !eq(p->name, q->name))
           q = q->next;
         if (q) {
-          if (q->owner)
+          if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
             return REL_FALSE;
-          Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+          Relation r = relate(g, (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type,
+                              p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown);
           if (r == REL_FALSE)
             return REL_FALSE;
           if (r != REL_TRUE)
             all_opt = false;
         } else if (a->base && !a->intersection) {
-          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          Relation r = relate(g, a->base, p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown);
           if (r == REL_FALSE)
             return REL_FALSE;
           if (r != REL_TRUE)
@@ -421,15 +422,16 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         while (q && !eq(p->name, q->name))
           q = q->next;
         if (q) {
-          if (q->owner)
+          if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
             return REL_FALSE;
-          Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+          Relation r = relate(g, (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type,
+                              p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown);
           if (r == REL_FALSE)
             return REL_FALSE;
           if (r != REL_TRUE)
             all_opt = false;
         } else if (a->base && !a->intersection) {
-          Relation r = relate(g, a->base, p->type, &current, depth + 1, unknown);
+          Relation r = relate(g, a->base, p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown);
           if (r == REL_FALSE)
             return REL_FALSE;
           if (r != REL_TRUE)
@@ -677,7 +679,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         !a->signature && !a->construct && !a->number_index && !a->literal && !a->incomplete &&
         b->base && !b->parameter && !b->signature && !b->construct && !b->properties && !b->literal && !b->number_index && !b->incomplete) {
       for (Property *p = a->properties; p; p = p->next)
-        if (p->owner || relate(g, p->type, b->base, &current, depth + 1, unknown) != REL_TRUE)
+        if (p->owner || relate(g, p->forbids_undefined ? p->exact_type : p->type, b->base, &current, depth + 1, unknown) != REL_TRUE)
           return incomplete(unknown);
       return REL_TRUE;
     }
