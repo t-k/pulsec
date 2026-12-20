@@ -495,7 +495,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         continue;
       Property *own = NULL;
       for (Property *q = a->properties; q; q = q->next)
-        if (eq(q->name, p->name)) { own = q; break; }
+        if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) { own = q; break; }
       ok = own && !own->owner && !(own->optional && !p->optional) &&
            !(p->forbids_undefined && own->optional && !own->forbids_undefined) &&
            relate(g, (p->forbids_undefined && own->forbids_undefined) ? own->exact_type : own->type,
@@ -738,7 +738,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (eq(q->name, p->name)) {
+          if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -773,7 +773,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (eq(q->name, p->name)) {
+              if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -817,7 +817,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (eq(q->name, p->name)) {
+          if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -852,7 +852,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (eq(q->name, p->name)) {
+              if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -1716,7 +1716,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     Relation result = REL_TRUE;
     for (Property *p = b->properties; p; p = p->next) {
       Property *q = a->properties;
-      while (q && !eq(p->name, q->name))
+      while (q && p->name != q->name && (p->name[0] != q->name[0] || !eq(p->name, q->name)))
         q = q->next;
       if (!q && p->optional) {
         if (source_indexed) {
@@ -1743,7 +1743,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (a->fresh && b->base != TYPE_UNKNOWN)
       for (Property *p = a->properties; p; p = p->next) {
         Property *q = b->properties;
-        while (q && !eq(p->name, q->name))
+        while (q && p->name != q->name && (p->name[0] != q->name[0] || !eq(p->name, q->name)))
           q = q->next;
         if (!q)
           return REL_FALSE;
