@@ -15335,6 +15335,70 @@ test('wave2 operators batch1: Map.forEach fn var, T|T[] Iterable inference, and 
   project(t, swBad, {}, cfg)('check', 2)
 })
 
+test('wave2 operators batch2: ObservedValueOf<In<any>> constraint and self-referential const new generic class', t => {
+  const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
+  // 1. ObservedValueOf<O2> where O2 extends In<any> resolves to any (positive)
+  const valOk = `
+    class Sub {}
+    interface Obs<T> { next(v: T): void; error(e: any): void; complete(): void; }
+    class Sbr<T> extends Sub implements Obs<T> { next(v: T): void {} error(e: any): void {} complete(): void {} }
+    class O<T> {
+      subscribe(observer?: Partial<Obs<T>> | ((v: T) => void)): Sub;
+      subscribe(next?: ((v: T) => void) | null): Sub;
+      subscribe(a?: any): Sub { return new Sub(); }
+    }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    declare function innerFrom<O2 extends In<any>>(input: O2): O<Val<O2>>;
+    export function f<T, O2 extends In<any>>(project: (v: T, i: number) => O2, v: T, i: number, innerSub: Sbr<T>) {
+      innerFrom(project(v, i)).subscribe(innerSub);
+    }
+  `
+  project(t, valOk, {}, cfg)('check', 0)
+  // Negative: In<number> must NOT collapse to any
+  const valBadNum = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    export function f<O2 extends In<number>>(x: Val<O2>): string { return x; }
+  `
+  project(t, valBadNum, {}, cfg)('check', 2)
+  // Negative: In<unknown> must NOT collapse to any
+  const valBadUnk = `
+    class O<T> { value!: T; }
+    type In<T> = O<T> | Iterable<T>;
+    type Val<T> = T extends In<infer V> ? V : never;
+    export function f<O2 extends In<unknown>>(x: Val<O2>): number { return x; }
+  `
+  project(t, valBadUnk, {}, cfg)('check', 2)
+
+  // 2. Self-referential const initialized with new GenericClass(...) (positive + negative)
+  const selfOk = `
+    class Sub { add(s: Sub): void {} unsubscribe(): void {} }
+    class OpSub<T> extends Sub {
+      constructor(dest: Sub, onNext?: (v: T) => void) { super(); }
+    }
+    export function f<T>(dest: Sub) {
+      const s = new OpSub(dest, (v: T) => { s.add(new Sub()); });
+      return s;
+    }
+  `
+  project(t, selfOk, {}, cfg)('check', 0)
+  const selfBad = `
+    class Sub { add(s: Sub): void {} }
+    class OpSub<T> extends Sub {
+      constructor(dest: Sub, onNext?: (v: T) => void) { super(); }
+    }
+    export function f<T>(dest: Sub) {
+      const s = new OpSub(dest, (v: T) => { s.nonexistent(); });
+      return s;
+    }
+  `
+  project(t, selfBad, {}, cfg)('check', 2)
+  // Direct nonexistent method on generic class instance must be rejected
+  project(t, "class Sub {} class OpSub<T> extends Sub {} export function f(s: OpSub<number>) { s.nonexistent(); }", {}, cfg)('check', 2)
+})
+
 test('wave2 ajax.ts XHR addEventListener/open/props, ProgressEvent.type, as-const template union, and fresh literal relate', t => {
   const cfg = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] }
   const src = `

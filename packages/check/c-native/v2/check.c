@@ -17247,6 +17247,16 @@ static TypeId expand_alias(Checker *c, TypeId id) {
       if (array.kind == TYPE_ARRAY)
         return array.base;
     }
+    if (c->graph.types[body.aliasTypeArguments[2]].inferred && input.kind == TYPE_PARAMETER) {
+      TypeId resolved_in = bound(c, ref.aliasTypeArguments[0]);
+      V2Type bin = resolved_in > TYPE_POISON ? c->graph.types[resolved_in] : (V2Type){0};
+      if (resolved_in != ref.aliasTypeArguments[0] &&
+          pattern.kind == TYPE_DEFERRED && pattern.parameter && pattern.aliasCount == 1 &&
+          pattern.aliasTypeArguments[0] == body.aliasTypeArguments[2] &&
+          bin.kind == TYPE_DEFERRED && bin.parameter == pattern.parameter && bin.aliasCount == 1 &&
+          bin.aliasTypeArguments[0] == TYPE_ANY)
+        return TYPE_ANY;
+    }
   }
   if (ref.aliasCount == 1 && alias.parameter && body.kind == TYPE_DEFERRED && body.aliasCount == 2) {
     TypeId inverse = inverse_record(c, body, alias.parameter, c->graph.types[ref.aliasTypeArguments[0]]);
@@ -20962,11 +20972,14 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           TypeId ra = c->graph.types[s->result].application ? c->graph.types[s->result].application : s->result;
           TypeId ea = c->graph.types[expected].application ? c->graph.types[expected].application : expected;
           if (c->graph.types[ra].kind == TYPE_APPLICATION && c->graph.types[ea].kind == TYPE_APPLICATION &&
-              c->graph.types[ra].base == c->graph.types[ea].base && c->graph.types[ra].count == c->graph.types[ea].count)
+              c->graph.types[ra].base == c->graph.types[ea].base && c->graph.types[ra].count == c->graph.types[ea].count) {
             for (uint32_t k = 0; k < c->graph.types[ra].count; k++)
               for (uint32_t m = 0; m < s->type_count; m++)
                 if (!map[m].argument && c->graph.types[ra].members[k] == map[m].parameter)
                   map[m].argument = c->graph.types[ea].members[k];
+          } else if (c->graph.types[ra].kind == TYPE_FUNCTION && c->graph.types[ea].kind == TYPE_FUNCTION) {
+            infer_argument(c, map, ra, ea, 0);
+          }
         }
         bool all_bound = ok;
         for (uint32_t k = 0; all_bound && k < s->type_count; k++) {
@@ -49668,15 +49681,27 @@ static bool check_statement(Checker *c, uint32_t i) {
       c->arrows = arrow;
     } else {
       Binding *self_temp = NULL;
-      if (c->in_function && !writable && node(c, init).kind == KCallExpression && node(c, init).child_count >= 2 &&
+      if (c->in_function && !writable &&
+          (node(c, init).kind == KCallExpression || node(c, init).kind == KNewExpression) &&
+          node(c, init).child_count >= 2 &&
           node(c, child(c, init, 0)).kind == KIdentifier && !find(c->values, name)) {
         Binding *callee = find(c->values, text(c, child(c, init, 0)));
         if (!callee)
           callee = find(c->functions, text(c, child(c, init, 0)));
-        Signature *sig = callee && c->graph.types[callee->type].kind == TYPE_FUNCTION ?
+        if (!callee && node(c, init).kind == KNewExpression)
+          callee = find(c->types, text(c, child(c, init, 0)));
+        bool is_new = node(c, init).kind == KNewExpression;
+        Signature *sig = callee && (c->graph.types[callee->type].kind == TYPE_FUNCTION ||
+                                    (is_new && c->graph.types[callee->type].kind == TYPE_CLASS)) ?
             c->graph.types[callee->type].signature : NULL;
-        if (sig && !sig->overload && sig->type_count && sig->result > TYPE_POISON) {
-          TypeId res = c->graph.types[sig->result].application ? c->graph.types[sig->result].application : sig->result;
+        TypeId res_raw = sig && sig->result > TYPE_POISON ? sig->result :
+            (is_new && callee && c->graph.types[callee->type].kind == TYPE_RECORD ? callee->type : 0);
+        uint32_t tc = sig && sig->type_count ? sig->type_count :
+            (is_new && res_raw ? c->graph.types[res_raw].parameter_count : 0);
+        TypeId *tps = sig && sig->type_count ? sig->type_params :
+            (is_new && res_raw ? c->graph.types[res_raw].parameters : NULL);
+        if ((!sig || !sig->overload) && res_raw > TYPE_POISON && tc && tps) {
+          TypeId res = c->graph.types[res_raw].application ? c->graph.types[res_raw].application : res_raw;
           if (c->graph.types[res].kind == TYPE_APPLICATION || c->graph.types[res].kind == TYPE_RECORD ||
               c->graph.types[res].kind == TYPE_CLASS) {
             bool in_callback = false, in_direct = false;
@@ -49700,10 +49725,10 @@ static bool check_statement(Checker *c, uint32_t i) {
               }
             }
             if (in_callback && !in_direct) {
-              TypeMapper *tm = alloc_zero(c->graph.arena, sig->type_count * sizeof *tm);
-              for (uint32_t k = 0; k < sig->type_count; k++)
-                tm[k] = (TypeMapper){sig->type_params[k], c->graph.types[sig->type_params[k]].base, k ? tm + k - 1 : NULL};
-              TypeId prov = v2_instantiate(&c->graph, res, tm[sig->type_count - 1]);
+              TypeMapper *tm = alloc_zero(c->graph.arena, tc * sizeof *tm);
+              for (uint32_t k = 0; k < tc; k++)
+                tm[k] = (TypeMapper){tps[k], c->graph.types[tps[k]].base, k ? tm + k - 1 : NULL};
+              TypeId prov = v2_instantiate(&c->graph, res, tm[tc - 1]);
               if (prov > TYPE_POISON) {
                 push(c, &c->values, name, prov, false);
                 self_temp = c->values;
