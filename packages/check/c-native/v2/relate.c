@@ -1113,7 +1113,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
     if (b->construct && a->construct != b->construct)
       return incomplete(unknown);
-    if (b->number_index && a->number_index != b->number_index)
+    if (b->number_index && a->number_index != b->number_index &&
+        (!a->number_index || (!b->readonly && a->readonly) ||
+         relate(g, a->number_index, b->number_index, &current, depth + 1, unknown) != REL_TRUE))
       return incomplete(unknown);
     if (a->base && b->base && !a->properties && !b->properties && !a->signature && !b->signature)
       return relate(g, a->base, b->base, &current, depth + 1, unknown);

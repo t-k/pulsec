@@ -14227,3 +14227,40 @@ test('wave2 operators BooleanConstructor, operate pre-inference, KTypePredicate 
   // Negative: incompatible concrete overload result rejected despite MonoOpFn heritage unwrapping
   project(t, src.replace('export function filterOp<T>(pred: BooleanConstructor): OpFn<T, Exclude<T, false | 0 | \'\' | null | undefined>>;', 'export function badOv(x: boolean): OpFn<number, string>;\n    export function badOv(x: string): MonoOpFn<number>;\n    export function badOv(x: boolean | string): MonoOpFn<number> { return identity }\n    export function filterOp<T>(pred: BooleanConstructor): OpFn<T, Exclude<T, false | 0 | \'\' | null | undefined>>;'))('check', 2)
 })
+
+test('wave2 innerFrom ArrayLike/Iterable narrowing, WebSocket DOM try-catch narrowing, and forward const arrow', t => {
+  const src = `
+    export class Obs<T> { value!: T; }
+    export const isArrayLike = (<T>(x: any): x is ArrayLike<T> => x && typeof x.length === 'number' && typeof x !== 'function');
+    export function isIterable(x: any): x is Iterable<any> { return x && typeof x[Symbol.iterator] === 'function'; }
+    export function fromAL<T>(a: ArrayLike<T>): Obs<T> { return new Obs<T>(); }
+    export function fromIter<T>(it: Iterable<T>): Obs<T> { return new Obs<T>(); }
+    export function innerFrom<T>(x: ArrayLike<T> | Iterable<T> | PromiseLike<T>): Obs<T> {
+      if (isArrayLike(x)) { return fromAL(x); }
+      if (isIterable(x)) { return fromIter(x); }
+      return new Obs<T>();
+    }
+    export function wsInit(Ctor: { new (url: string, p?: string): WebSocket }, url: string, p?: string) {
+      let socket: WebSocket | null = null;
+      try {
+        socket = p ? new Ctor(url, p) : new Ctor(url);
+        socket.binaryType = 'arraybuffer';
+      } catch (e) {
+        return;
+      }
+      socket.close();
+      socket.send('ok');
+    }
+    export function forwardArrow<T>(flag: boolean): void {
+      const a = (v: T) => { flag && b(v); };
+      const b = (v: T) => { if (false) { a(v); } };
+      if (flag) { a(undefined as any); }
+    }
+  `
+  project(t, src, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] })('check', 0)
+  // Negative: wrong element type from narrowed ArrayLike<T>
+  const { reports } = project(t, src.replace('export function innerFrom<T>(x: ArrayLike<T> | Iterable<T> | PromiseLike<T>): Obs<T> {', 'export function badAL<T>(x: ArrayLike<T> | PromiseLike<T>): Obs<number> { if (isArrayLike(x)) { return fromAL(x); } return new Obs<number>(); }\n    export function innerFrom<T>(x: ArrayLike<T> | Iterable<T> | PromiseLike<T>): Obs<T> {'), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] })('check', 1, '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  // Negative: invalid argument to WebSocket.send
+  project(t, src.replace("socket.send('ok')", 'socket.send(123)'), {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'], module: 'ESNext', moduleResolution: 'Bundler', noEmit: true }, include: ['src/**/*.ts'] })('check', 1)
+})
