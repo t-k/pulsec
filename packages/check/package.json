@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/check",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "TypeScript diagnostics and shared project snapshots for Pulsec",
   "type": "module",
   "license": "Apache-2.0",
@@ -40,11 +40,11 @@
     "typescript": ">=5.9.3 <8"
   },
   "optionalDependencies": {
-    "@pulsec/darwin-arm64": "0.10.0",
-    "@pulsec/darwin-x64": "0.10.0",
-    "@pulsec/linux-arm64-gnu": "0.10.0",
-    "@pulsec/linux-x64-gnu": "0.10.0",
-    "@pulsec/linux-arm64-musl": "0.10.0",
-    "@pulsec/linux-x64-musl": "0.10.0"
+    "@pulsec/darwin-arm64": "0.10.1",
+    "@pulsec/darwin-x64": "0.10.1",
+    "@pulsec/linux-arm64-gnu": "0.10.1",
+    "@pulsec/linux-x64-gnu": "0.10.1",
+    "@pulsec/linux-arm64-musl": "0.10.1",
+    "@pulsec/linux-x64-musl": "0.10.1"
   }
 }
