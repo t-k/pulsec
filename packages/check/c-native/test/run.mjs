@@ -13371,3 +13371,39 @@ test('v2 forwards a contextual rest tuple to an optional delegate or a fallback'
   project(t, source)('check', 0, '--v2')
   project(t, source.replace('return (delegate?.start || fallback)(...args)', 'return fallback(missing)'))('check', 2, '--v2')
 })
+
+test('v2 uses the same symbol identity for a computed generic interface key and an indexed read', t => {
+  const source = `
+    export {}
+    declare global { interface SymbolConstructor { readonly item: symbol; readonly other: symbol } }
+    interface Box<T> { [Symbol.item]: () => T }
+    export function read(box: Box<number>): number { return box[Symbol.item]() }
+  `
+  project(t, source)('check', 0, '--v2')
+  project(t, source.replace('box[Symbol.item]', 'box[Symbol.other]'))('check', 2, '--v2')
+})
+
+test('v2 checks XMLHttpRequest fields against the active DOM library', t => {
+  const source = `
+    export function data(xhr: XMLHttpRequest) {
+      const code: number = xhr.status
+      const kind: XMLHttpRequestResponseType = xhr.responseType
+      switch (xhr.responseType) {
+        case 'json': if ('response' in xhr) return xhr.response
+        case 'document': return xhr.responseXML
+        default: return xhr.responseText
+      }
+    }
+  `
+  project(t, source)('check', 0, '--v2')
+  const { reports } = project(t, source.replace('code: number', 'code: string'))('check', 1, '--v2', '--json')
+  assert.deepEqual(reports.map(r => r.code), [2322])
+  project(t, source, {}, { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022'], types: [] } })('check', 2, '--v2')
+})
+
+test('v2 keeps DOM-only XMLHttpRequest members out of worker projects', t => {
+  const config = { compilerOptions: { strict: true, target: 'ES2022', lib: ['ES2022', 'WebWorker'], types: [] } }
+  const source = 'const request = new XMLHttpRequest(); const kind: XMLHttpRequestResponseType = request.responseType'
+  project(t, source, {}, config)('check', 0, '--v2')
+  project(t, source + '; request.responseXML', {}, config)('check', 2, '--v2')
+})

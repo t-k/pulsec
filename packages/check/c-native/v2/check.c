@@ -774,6 +774,10 @@ static const char *symbol_key(Checker *c, uint32_t key) {
     if (builtin(c, child(c, ref, 0), "Symbol") &&
         (eq(text(c, child(c, ref, 1)), "iterator") || eq(text(c, child(c, ref, 1)), "asyncIterator") || eq(text(c, child(c, ref, 1)), "toStringTag") || eq(text(c, child(c, ref, 1)), "asyncDispose") || eq(text(c, child(c, ref, 1)), "toPrimitive")))
       return format(c->graph.arena, "[Symbol.%s]", text(c, child(c, ref, 1)));
+    if (c->graph.symbol_members && builtin(c, child(c, ref, 0), "Symbol"))
+      for (Property *p = c->graph.symbol_members; p; p = p->next)
+        if (eq(p->name, text(c, child(c, ref, 1))) && c->graph.types[p->type].kind == TYPE_UNIQUE)
+          return format(c->graph.arena, "[%u]", p->type);
     Binding *ns = find(c->types, text(c, child(c, ref, 0)));
     if (ns) {
       use_binding(c, ns);
@@ -9745,7 +9749,7 @@ other_intersection:
       if (n.child_count == 1 && (eq(ref, "RequestCache") || eq(ref, "RequestCredentials") ||
           eq(ref, "RequestMode") || eq(ref, "RequestPriority") || eq(ref, "RequestRedirect") || eq(ref, "ReferrerPolicy")))
         return library_strings(c, ref);
-      if (n.child_count == 1 && eq(ref, "ResponseType"))
+      if (n.child_count == 1 && (eq(ref, "ResponseType") || eq(ref, "XMLHttpRequestResponseType")))
         return library_strings(c, ref);
       if (n.child_count == 1 && (eq(ref, "Body") || eq(ref, "Algorithm")))
         return library_record(c, ref);
@@ -9783,7 +9787,7 @@ other_intersection:
       if (n.child_count == 1 && (eq(ref, "MediaStream") || eq(ref, "MediaSource") || eq(ref, "Blob") || eq(ref, "File")))
         return library_type(c, ref);
       if (n.child_count == 1 && (binary_view(ref) || eq(ref, "DataView") || eq(ref, "SharedArrayBuffer") || codec(ref) || eq(ref, "CryptoKey") ||
-          eq(ref, "DOMException") || eq(ref, "FormData") || eq(ref, "Request") || eq(ref, "Headers") || eq(ref, "URL") || eq(ref, "WebSocket") || eq(ref, "AbortController") || eq(ref, "AbortSignal") || eq(ref, "Response") || eq(ref, "MessageChannel") ||
+          eq(ref, "DOMException") || eq(ref, "FormData") || eq(ref, "Request") || eq(ref, "Headers") || eq(ref, "URL") || eq(ref, "WebSocket") || eq(ref, "XMLHttpRequest") || eq(ref, "AbortController") || eq(ref, "AbortSignal") || eq(ref, "Response") || eq(ref, "MessageChannel") ||
           eq(ref, "AddEventListenerOptions") || eq(ref, "EventListenerOptions") || eq(ref, "Navigator") || eq(ref, "MessagePort") ||
           eq(ref, "CompressionStream") || eq(ref, "DecompressionStream") ||
           eq(ref, "EcdsaParams") || eq(ref, "HmacImportParams") || eq(ref, "RsaHashedImportParams") || eq(ref, "EcKeyImportParams") ||
@@ -23932,6 +23936,22 @@ static TypeId property(Checker *c, TypeId base, const char *name) {
     if (eq(name, "getPrototypeOf"))
       return library_function(c, TYPE_ANY, 1, (TypeId[]){TYPE_ANY});
   }
+  if (record.kind == TYPE_LIB && eq(record.literal, "XMLHttpRequest") && lib_member(c, record.literal, name)) {
+    if (eq(name, "responseType"))
+      return library_strings(c, "XMLHttpRequestResponseType");
+    if (eq(name, "response"))
+      return TYPE_ANY;
+    if (eq(name, "responseXML"))
+      return pair(c, dom_element(c, "Document", 0), TYPE_NULL);
+    if (eq(name, "status") || eq(name, "readyState") || eq(name, "timeout"))
+      return TYPE_NUMBER;
+    if (eq(name, "responseText") || eq(name, "responseURL") || eq(name, "statusText"))
+      return TYPE_STRING;
+    if (eq(name, "withCredentials"))
+      return TYPE_BOOLEAN;
+    if (eq(name, "upload"))
+      return library_type(c, "XMLHttpRequestUpload");
+  }
   if (record.kind == TYPE_LIB && eq(record.literal, "Response")) {
     if (eq(name, "body") && lib_member(c, "Body", name))
       return pair(c, library_type(c, "ReadableStream"), TYPE_NULL);
@@ -29544,6 +29564,8 @@ static TypeId access(Checker *c, uint32_t i) {
   }
   if (c->graph.types[base].kind == TYPE_LIB && (!optional || eq(c->graph.types[base].literal, "Crypto") || eq(c->graph.types[base].literal, "Response") || eq(c->graph.types[base].literal, "PropertyDescriptor"))) {
     const char *owner = c->graph.types[base].literal;
+    if (eq(owner, "XMLHttpRequest"))
+      return property(c, base, name);
     if (eq(owner, "Uint8Array") && eq(name, "toBase64")) {
       if (lib_member(c, owner, name))
         return library_function(c, TYPE_STRING, 0, NULL);
@@ -35317,6 +35339,8 @@ static TypeId synth(Checker *c, uint32_t i) {
       TypeId errors = synth_expr(c, child(c, i, 1));
       return c->graph.types[errors].kind == TYPE_ARRAY ? library_type(c, "AggregateError") : TYPE_POISON;
     }
+    if (n.child_count == 1 && builtin(c, child(c, i, 0), "XMLHttpRequest"))
+      return library_type(c, "XMLHttpRequest");
     if (n.child_count == 1 && builtin(c, child(c, i, 0), "Error"))
       return TYPE_EXCEPTION;
     if (n.child_count == 1 && builtin(c, child(c, i, 0), "Date"))
