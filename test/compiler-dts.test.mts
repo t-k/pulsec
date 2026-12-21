@@ -607,10 +607,17 @@ test('emitDeclaration skips regex literals in parameter defaults natively', () =
     'export function f(a: number = 4 / 2): void {}\n',
   ]) assertNativeMatchesTsc(source);
 
-  // Ambiguous `!` before `/` (postfix non-null assertion `4! / 2` vs prefix `!/x/`) must fall back safely.
+  // Ambiguous `!` before `/` (postfix non-null assertion `4! / 2` vs prefix `!/x/`) must fall back safely,
+  // including when comments, form-feed, or vertical-tab separate `!` from `/`.
   for (const source of [
     'export function f(a: number = 4! / 2, b: number = 6 / 3): void {}\n',
     'export class A { f(a: number = 4! / 2, b: number = 6 / 3): void {} }\n',
+    'export function f(a: number = 4! /* comment */ / 2, b: number = 6 / 3): void {}\n',
+    'export class A { f(a: number = 4! /* comment */ / 2, b: number = 6 / 3): void {} }\n',
+    'export function f(a: number = 4!\f/ 2, b: number = 6 / 3): void {}\n',
+    'export class A { f(a: number = 4!\f/ 2, b: number = 6 / 3): void {} }\n',
+    'export function f(a: number = 4!\v/ 2, b: number = 6 / 3): void {}\n',
+    'export class A { f(a: number = 4!\v/ 2, b: number = 6 / 3): void {} }\n',
     'export function g(a: boolean = !/x/.test("x")): void {}\n',
   ]) {
     assertNotNative(source);

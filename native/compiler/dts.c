@@ -1658,13 +1658,35 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
         continue;
       }
     }
+/* Shared backward trivia skipper matching `slash_allows_regex()` so `skip_balanced()` and
+ * `format_params()` reject `!` before `/` identically even across comments, `\f`, and `\v`. */
+#define DTS_SKIP_TRIVIA_BACK(src_ptr, pos_var)                                              \
+  do {                                                                                       \
+    while ((pos_var) > 0U) {                                                                 \
+      uint32_t _dts_next = (pos_var);                                                        \
+      uint8_t _dts_c = (src_ptr)[(pos_var) - 1U];                                            \
+      if (_dts_c == '\n' || _dts_c == '\r') {                                                \
+        _dts_next = dts_strip_line_comment_back((src_ptr), (pos_var) - 1U);                  \
+      } else if (_dts_c == ' ' || _dts_c == '\t' || _dts_c == '\f' || _dts_c == '\v') {      \
+        _dts_next = (pos_var) - 1U;                                                          \
+      } else if (_dts_c == '/' && (pos_var) >= 2U && (src_ptr)[(pos_var) - 2U] == '*') {     \
+        _dts_next = dts_skip_block_comment_back((src_ptr), (pos_var));                       \
+      }                                                                                      \
+      if (_dts_next < (pos_var)) {                                                           \
+        (pos_var) = _dts_next;                                                               \
+      } else {                                                                               \
+        break;                                                                               \
+      }                                                                                      \
+    }                                                                                        \
+  } while (0)
+
     if (c == '/') {
       /* Parameter lists may hold regex literals or division in default values; other brackets stay strict. */
       if (open != '(' || size > 0x7fffffffU) return -1;
       /* Decline `/` immediately after `!` (ambiguous between postfix non-null assertion `4! / 2` and `!/re/`). */
       {
         uint32_t pb = i;
-        while (pb > 0U && (src[pb - 1U] == ' ' || src[pb - 1U] == '\t' || src[pb - 1U] == '\n' || src[pb - 1U] == '\r')) pb--;
+        DTS_SKIP_TRIVIA_BACK(src, pb);
         if (pb > 0U && src[pb - 1U] == '!') return -1;
       }
       if (!slash_allows_regex(src, i)) { i++; continue; }
@@ -2219,7 +2241,7 @@ static bool format_params(
         }
         if (in_default && lim <= 0x7fffffffU) {
           uint32_t pb = i;
-          while (pb > 0U && (src[pb - 1U] == ' ' || src[pb - 1U] == '\t' || src[pb - 1U] == '\n' || src[pb - 1U] == '\r')) pb--;
+          DTS_SKIP_TRIVIA_BACK(src, pb);
           if (pb > 0U && src[pb - 1U] == '!') { ok = false; break; }
           if (slash_allows_regex(src, i)) {
             /* Braces, commas and quotes inside a regex default must not affect parameter splitting. */
