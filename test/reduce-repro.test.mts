@@ -5,12 +5,16 @@ import test from 'node:test';
 import {
   buildHandoffMarkdown,
   countLines,
+  createTsSyntaxValidator,
   ddminReduce,
   extractCodeFromLlmResponse,
+  parseArgs,
   reduceWithLocalLlm,
+  resolveValidTs,
   startLlamaServer,
   stopLlamaServer,
 } from '../scripts/reduce-repro.mts';
+import { loadTypeScript } from '../scripts/realworld-matrix.mts';
 
 test('ddminReduce shrinks a 40-line file down to <= 5 lines deterministically', async () => {
   const lines: string[] = [];
@@ -177,4 +181,134 @@ test('stopLlamaServer escalates to SIGKILL and waits for actual exit when child 
     child.exitCode !== null || child.signalCode === 'SIGKILL',
     `Expected child to have exited via SIGKILL, got exitCode=${child.exitCode} signalCode=${child.signalCode}`,
   );
+});
+
+test('resolveValidTs defaults on for compile/dts/bundler/minifier and off for cmd', () => {
+  for (const engine of ['compile', 'dts', 'bundler', 'minifier'] as const) {
+    const opts = parseArgs(['--file', 'a.ts', '--engine', engine, '--match', 'fallback=true']);
+    assert.equal(resolveValidTs(opts), true, `expected validTs=true for ${engine}`);
+    const disabled = parseArgs([
+      '--file',
+      'a.ts',
+      '--engine',
+      engine,
+      '--match',
+      'fallback=true',
+      '--no-valid-ts',
+    ]);
+    assert.equal(resolveValidTs(disabled), false, `expected --no-valid-ts to disable for ${engine}`);
+  }
+
+  const cmdDefault = parseArgs(['--file', 'a.ts', '--cmd', 'echo ok', '--match', 'ok']);
+  assert.equal(resolveValidTs(cmdDefault), false);
+
+  const cmdEnabled = parseArgs(['--file', 'a.ts', '--cmd', 'echo ok', '--match', 'ok', '--valid-ts']);
+  assert.equal(resolveValidTs(cmdEnabled), true);
+});
+
+test('ddminReduce with validTs guard rejects broken syntax "}" and preserves valid minimal TS', async () => {
+  const tsModule = await loadTypeScript();
+  assert.ok(tsModule, 'typescript package must be available for validTs test');
+  const isValid = createTsSyntaxValidator('repro.ts', tsModule);
+
+  assert.equal(isValid('}'), false);
+  assert.equal(isValid("import { type Foo } from './x.js';"), true);
+
+  const source = [
+    "import { type Foo } from './x.js';",
+    'const dead1 = 1;',
+    'const dead2 = 2;',
+    'export function wrapper(v: Foo) {',
+    '  return v;',
+    '}',
+  ].join('\n');
+
+  const oracleCalls: string[] = [];
+  // Raw oracle matches either the stray "}" (simulating a TS fallback on syntax error)
+  // or the actual valid inline-type import trigger.
+  const result = await ddminReduce(
+    source,
+    (code) => {
+      oracleCalls.push(code);
+      const matched = code.includes('type Foo') || code.trim() === '}';
+      return { matched, output: matched ? 'backend=typescript\nfallback=true' : 'backend=native\nfallback=false' };
+    },
+    { isValid },
+  );
+
+  assert.equal(result.code, "import { type Foo } from './x.js';");
+  assert.equal(isValid(result.code), true);
+  assert.ok(
+    oracleCalls.every((c) => isValid(c)),
+    'oracle must not be called with invalid TS syntax when isValid guard is active',
+  );
+});
+
+test('reduceWithLocalLlm with validTs guard rejects broken syntax "}" and accepts valid minimal TS', async () => {
+  const tsModule = await loadTypeScript();
+  assert.ok(tsModule, 'typescript package must be available for validTs test');
+  const isValid = createTsSyntaxValidator('repro.ts', tsModule);
+
+  const initial = [
+    "import { type Foo } from './x.js';",
+    'const pad1 = 1;',
+    'const pad2 = 2;',
+    'export const value: Foo | null = null;',
+  ].join('\n');
+
+  const replies = [
+    // Broken syntax fragment that raw oracle would mistakenly match
+    '```ts\n}\n```',
+    // Valid minimal TS
+    "```ts\nimport { type Foo } from './x.js';\n```",
+  ];
+  let callIndex = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      req.resume();
+      req.on('end', () => {
+        const content = replies[callIndex++] ?? "```ts\nimport { type Foo } from './x.js';\n```";
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const url = `http://127.0.0.1:${addr.port}/v1/chat/completions`;
+
+    const oracleCalls: string[] = [];
+    const result = await reduceWithLocalLlm(
+      initial,
+      (code) => {
+        oracleCalls.push(code);
+        const matched = code.includes('type Foo') || code.trim() === '}';
+        return { matched, output: matched ? 'backend=typescript\nfallback=true' : 'ok' };
+      },
+      {
+        url,
+        maxIters: 3,
+        targetLines: 1,
+        matchPattern: 'fallback=true',
+        initialOutput: 'backend=typescript\nfallback=true',
+        isValid,
+      },
+    );
+
+    assert.equal(result.code, "import { type Foo } from './x.js';");
+    assert.equal(result.accepted, 1);
+    assert.equal(result.rejected, 1);
+    assert.ok(oracleCalls.every((c) => isValid(c)));
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
 });

@@ -22,6 +22,7 @@ import {
   type EngineName,
   loadTypeScript,
   resolveArtifactRoot,
+  type TsSyntaxModule,
   validateJsSyntax,
 } from './realworld-matrix.mts';
 
@@ -45,7 +46,12 @@ export interface ReduceCliOptions {
   maxIters: number;
   targetLines: number;
   out: string | null;
+  validTs: boolean | null;
   help: boolean;
+}
+
+export interface DdminReduceOptions {
+  isValid?: (code: string) => boolean;
 }
 
 export interface LocalLlmReduceOptions {
@@ -56,6 +62,7 @@ export interface LocalLlmReduceOptions {
   matchPattern: string;
   initialOutput?: string;
   timeoutMs?: number;
+  isValid?: (code: string) => boolean;
 }
 
 export interface ReduceResult {
@@ -102,6 +109,7 @@ export function parseArgs(argv: string[]): ReduceCliOptions {
     maxIters: 8,
     targetLines: 25,
     out: null,
+    validTs: null,
     help: false,
   };
 
@@ -137,6 +145,10 @@ export function parseArgs(argv: string[]): ReduceCliOptions {
       opts.targetLines = n;
     } else if (arg === '--out' && i + 1 < argv.length) {
       opts.out = argv[++i];
+    } else if (arg === '--valid-ts') {
+      opts.validTs = true;
+    } else if (arg === '--no-valid-ts') {
+      opts.validTs = false;
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else {
@@ -147,15 +159,65 @@ export function parseArgs(argv: string[]): ReduceCliOptions {
   return opts;
 }
 
+const VALID_TS_DEFAULT_ENGINES: ReadonlySet<EngineName> = new Set([
+  'compile',
+  'dts',
+  'bundler',
+  'minifier',
+]);
+
+export function resolveValidTs(
+  opts: Pick<ReduceCliOptions, 'validTs' | 'engine' | 'cmd'>,
+): boolean {
+  if (opts.validTs !== null) return opts.validTs;
+  if (opts.cmd) return false;
+  return opts.engine !== null && VALID_TS_DEFAULT_ENGINES.has(opts.engine);
+}
+
+type TsSyntaxModuleWithKinds = TsSyntaxModule & {
+  ScriptKind?: {
+    JS: number;
+    JSX?: number;
+    TS?: number;
+    TSX?: number;
+  };
+};
+
+export function createTsSyntaxValidator(
+  fileName: string,
+  tsModule: TsSyntaxModule,
+): (code: string) => boolean {
+  const ts = tsModule as TsSyntaxModuleWithKinds;
+  const lower = fileName.toLowerCase();
+  const scriptKind = lower.endsWith('.tsx')
+    ? ts.ScriptKind?.TSX
+    : lower.endsWith('.jsx')
+      ? ts.ScriptKind?.JSX
+      : /\.[cm]?js$/.test(lower)
+        ? ts.ScriptKind?.JS
+        : ts.ScriptKind?.TS;
+  const scriptTarget = ts.ScriptTarget.Latest ?? ts.ScriptTarget.ESNext;
+
+  return (code: string): boolean => {
+    const sf = ts.createSourceFile(fileName, code, scriptTarget, false, scriptKind);
+    return (sf.parseDiagnostics?.length ?? 0) === 0;
+  };
+}
+
 /**
  * Deterministic line-based delta debugging (ddmin).
  * Repeatedly removes contiguous line chunks while `oracle(candidate).matched` stays true.
  */
-export async function ddminReduce(source: string, oracle: OracleFn): Promise<{
+export async function ddminReduce(
+  source: string,
+  oracle: OracleFn,
+  options?: DdminReduceOptions,
+): Promise<{
   code: string;
   matchedError: string;
   tests: number;
 }> {
+  const isValid = options?.isValid;
   let lines = source.split(/\r?\n/);
   let bestOutput = '';
   let tests = 0;
@@ -184,6 +246,7 @@ export async function ddminReduce(source: string, oracle: OracleFn): Promise<{
       if (complement.length === 0 || complement.length === lines.length) continue;
 
       const candidate = complement.join('\n');
+      if (isValid && !isValid(candidate)) continue;
       const res = await oracle(candidate);
       tests += 1;
       if (res.matched) {
@@ -292,6 +355,11 @@ export async function reduceWithLocalLlm(
 
     const candidate = extractCodeFromLlmResponse(content);
     if (!candidate || candidate.length >= current.length) {
+      rejected += 1;
+      continue;
+    }
+
+    if (options.isValid && !options.isValid(candidate)) {
       rejected += 1;
       continue;
     }
@@ -671,6 +739,7 @@ async function createOracle(opts: ReduceCliOptions): Promise<{
             const res = mod.emitDeclaration(code, { file: opts.file });
             const output = [
               `backend=${res.backend}`,
+              `fallback=${String(res.backend !== 'native')}`,
               ...(res.diagnostics ?? []).map((d) => `${d.code ?? ''}: ${d.message ?? ''}`),
             ].join('\n');
             return { matched: regex.test(output), output };
@@ -841,6 +910,8 @@ async function main(): Promise<void> {
         '  --url <url>              OpenAI-compatible /v1/chat/completions URL',
         '  --max-iters <N>          Max local-LLM iterations (default: 8)',
         '  --target-lines <N>       Stop when <= N lines (default: 25)',
+        '  --valid-ts               Require reduced candidates to parse cleanly as TS/JS (default on for compile/dts/bundler/minifier)',
+        '  --no-valid-ts            Disable TypeScript syntax validity guard',
         '  --out <path>             Write markdown handoff pack',
         '  -h, --help               Show this help',
       ].join('\n'),
@@ -856,10 +927,20 @@ async function main(): Promise<void> {
   const initialBytes = Buffer.byteLength(source, 'utf8');
   const { oracle, engineLabel, oracleCommand, cleanup } = await createOracle(opts);
 
+  let isValid: ((code: string) => boolean) | undefined;
+  if (resolveValidTs(opts)) {
+    const tsModule = await loadTypeScript();
+    if (tsModule && typeof tsModule.createSourceFile === 'function') {
+      isValid = createTsSyntaxValidator(opts.file, tsModule);
+    } else {
+      console.warn('[reduce] Warning: --valid-ts requested, but TypeScript could not be loaded; skipping syntax guard.');
+    }
+  }
+
   let spawnedProc: ChildProcess | null = null;
   try {
     // Stage 1: Deterministic ddmin
-    const ddmin = await ddminReduce(source, oracle);
+    const ddmin = await ddminReduce(source, oracle, { isValid });
     console.log(
       `[reduce] ddmin: ${initialLines} -> ${countLines(ddmin.code)} lines (${ddmin.tests} oracle checks)`,
     );
@@ -883,6 +964,7 @@ async function main(): Promise<void> {
       targetLines: opts.targetLines,
       matchPattern: opts.match,
       initialOutput: ddmin.matchedError,
+      isValid,
     });
 
     const markdown = buildHandoffMarkdown({
