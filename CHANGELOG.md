@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-21
+
+### Fixed
+
+- **Solid JSX Per-Slot Dynamic Child Insertion (`pulsec@0.10.7`)**:
+  - Updated `native/compiler/lowering.c` so DOM elements never wrap dynamic children (`{props.children}`, `<AsyncChild />`, fragments) in an array passed to `_pSolid.insert(e, array)`, preventing `solid-js/web`'s `normalizeIncomingArray` from collapsing tracking scopes and infinitely remounting child components containing `<Show>` / async signals. Single dynamic children pass directly to `_pSolid.insert(e, c)`; multi-child elements emit individual `_pSolid.insert(e, v, m)` calls with comment markers on non-trailing dynamic slots and preserve `arguments.length > 3` for `_pSolid.spread(..., skipChildren)`.
+- **Solid `node_modules` `.jsx`/`.tsx` Package Support in `@pulsec/vite@0.3.13` and `@pulsec/vitest@0.3.13`**:
+  - Detected `node_modules` packages whose `package.json` `exports` `"solid"` condition or top-level `"solid"` field targets `.jsx`/`.tsx` (e.g., `@solidjs/router`, including pnpm layouts, while excluding `solid-js` and nested non-Solid `node_modules` packages).
+  - Automatically transforms those Solid JSX packages in `transform()`, excludes them from Vite's built-in `oxc`/`esbuild` and `optimizeDeps.exclude`, and adds them to `ssr.noExternal` / `test.server.deps.inline` so `vite build` and `vitest run` no longer fail with `react/jsx-runtime` or `ERR_UNKNOWN_FILE_EXTENSION`.
+
+### Performance
+
+- **`pulsec-check-c` Check & Type-Aware Lint Speedup (`@pulsec/check@0.5.7`, `@pulsec/lint@0.5.7`)**:
+  - Eliminated Wave 2 type-check regressions via sound epoch-validated `satisfies_constraint` / `accepts_argument` / `overload_related` memoization, 4096-slot O(1) `relations_epoch` table, acyclic union proof reuse, expanded `g->instances` (`1024x1024`) with hoisted `mapper_hash`, parallel `V2_PARSE`, and worker-reused lint IR buffers — speeding up `zod` by ~48x (`7.3s → ~150ms`), `valibot` ~6x, `hono` ~4x, `kysely` ~2.4x, `corpus-smoke --all` ~11x, and beating Biome on `kysely`/`valibot` lint.
+- **Compiler / Minifier / DTS Micro-Optimizations (`pulsec@0.10.7`, `@pulsec/minifier@0.2.9`, `@pulsec/dts@0.2.13`)**:
+  - Compacted `minifier.c` symbol table slots (24B → 16B) with negative-filter name lookup elision and 64-byte SIMD/SWAR ASCII pre-scans in `dts.c` and `validate-js.cc`.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.7 (`@pulsec/check` 0.5.7, `@pulsec/lint` 0.5.7, `@pulsec/bundler` 0.4.7, `@pulsec/analyzer` 0.4.9, `@pulsec/minifier` 0.2.9, `@pulsec/dts` 0.2.13, `@pulsec/vite` 0.3.13, `@pulsec/vitest` 0.3.13, `@pulsec/node` 0.1.16).
+
 ## [0.10.6] - 2026-12-21
 
 ### Added
