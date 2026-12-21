@@ -365,6 +365,17 @@ function refreshSolid(
     }
   }
   if (!solidBindings.size) return { code, map: inputMap };
+  // Native Solid JSX lowering wraps DOM creation in top-level `_pSolid*` helpers (e.g. `_pSolidDom`).
+  for (const statement of body) {
+    if (
+      statement.type === 'FunctionDeclaration'
+      && statement.id?.type === 'Identifier'
+      && statement.id.name.startsWith('_pSolid')
+      && referencesBinding(statement, solidBindings, new Set())
+    ) {
+      solidBindings.add(statement.id.name);
+    }
+  }
 
   let prefix = '$$pulsec';
   while (code.includes(prefix)) prefix += '_';
