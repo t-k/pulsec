@@ -76,7 +76,8 @@ test('Vite + Solid + Tailwind app shape: strict tsconfig, Solid TSX, async handl
     const out = solidPlugin.transform(tsxSource, tsxPath);
     assert.ok(out && typeof out.code === 'string', 'Solid TSX compiled natively');
     assert.match(out.code, /solid-js\/web/, 'imports solid-js/web runtime');
-    // Must not emit illegal const reassignment `setInputEl = ...` for ref={setInputEl}
+    // Must keep setter reference for ref={setInputEl} without illegal const reassignment `setInputEl = ...`
+    assert.match(out.code, /\bsetInputEl\b/, 'ref={setInputEl} must preserve setter reference');
     assert.doesNotMatch(out.code, /\bsetInputEl\s*=(?!=)/, 'ref={setInputEl} must call setter instead of reassigning const');
     // Must emit per-slot insert calls rather than collapsing children into an array
     assert.match(out.code, /insert\(/, 'emits dynamic insert()');
@@ -92,6 +93,7 @@ test('Vite + Solid + Tailwind app shape: strict tsconfig, Solid TSX, async handl
     devPlugin.configResolved({ command: 'serve', root: dir });
     const devOut = devPlugin.transform(tsxSource, tsxPath);
     assert.ok(devOut && devOut.code.includes('virtual:pulsec-solid-refresh'), 'dev mode wraps Solid component for HMR');
+    assert.match(devOut.code, /\$\$component\([^,]+,\s*"App",\s*App\)/, 'dev mode registers App via $$component');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
