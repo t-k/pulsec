@@ -482,12 +482,15 @@ static bool alloc_align_size(size_t size, size_t unit, size_t header_size, size_
   return true;
 }
 
-static size_t alloc_chunk_cap(size_t size)
-  _ensures(return >= 16384 && return >= size)
-  _ensures(size > 16384 ==> return == size)
-  _ensures(size <= 16384 ==> return == 16384)
+static size_t alloc_chunk_cap(size_t size, size_t previous)
+  _ensures(return >= 262144 && return >= size)
+  _ensures(size > 4194304 ==> return == size)
+  _ensures(size <= 4194304 ==> return <= 4194304)
 {
-  return size > 16384 ? size : 16384;
+  size_t cap = previous >= 2097152 ? 4194304 : previous * 2;
+  if (cap < 262144)
+    cap = 262144;
+  return size > cap ? size : cap;
 }
 
 void *alloc_zero(Arena *a, size_t size) {
@@ -613,13 +616,14 @@ void proof_v2_check_lines_and_arena(void) {
     assert(req > SIZE_MAX - sizeof(Chunk) - unit);
   }
 
-  /* 1b. Production alloc_chunk_cap contract across arbitrary size_t. */
-  size_t prod_cap = alloc_chunk_cap(req);
-  assert(prod_cap >= 16384u && prod_cap >= req);
-  if (req > 16384u) {
+  /* 1b. Production alloc_chunk_cap contract across arbitrary size_t and previous capacity. */
+  size_t prev = nondet_size_t();
+  size_t prod_cap = alloc_chunk_cap(req, prev);
+  assert(prod_cap >= 262144u && prod_cap >= req);
+  if (req > 4194304u) {
     assert(prod_cap == req);
   } else {
-    assert(prod_cap == 16384u);
+    assert(prod_cap <= 4194304u);
   }
 
   /* 2. alloc_zero chunk allocation, alignment, zero-fill, multi-chunk growth, and bounds. */

@@ -193,8 +193,14 @@ void proof_project_arena_and_json(void) {
     assert(aligned >= req);
     assert((aligned % sizeof(max_align_t)) == 0U);
     assert(aligned <= SIZE_MAX - sizeof(Chunk));
-    size_t cap = alloc_chunk_cap(aligned);
-    assert(cap >= 16384U && cap >= aligned);
+    size_t prev = nondet_size_t();
+    size_t cap = alloc_chunk_cap(aligned, prev);
+    assert(cap >= 262144U && cap >= aligned);
+    if (aligned > 4194304U) {
+      assert(cap == aligned);
+    } else {
+      assert(cap <= 4194304U);
+    }
   } else {
     assert(req > SIZE_MAX - sizeof(Chunk) - sizeof(max_align_t));
     assert(aligned == 0U);

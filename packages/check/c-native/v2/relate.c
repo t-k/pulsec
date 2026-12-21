@@ -102,6 +102,7 @@ typedef struct RelationEntry {
   TypeId from, to;
   Relation result;
   uint64_t epoch;
+  uint32_t from_uid, to_uid;
 } RelationEntry;
 static uint32_t v2_relate_union_slot(TypeId from, TypeId to)
   _ensures(return < 512u && return == ((from * 31u + to) % 512u))
@@ -137,6 +138,7 @@ typedef struct {
   Relation result;
   unsigned depth;
   uint64_t epoch;
+  uint32_t from_uid, to_uid;
 } UnionEntry;
 typedef struct UnionScratch {
   UnionEntry slots[512];
@@ -147,8 +149,9 @@ typedef struct {
   uint64_t used[8];
   uint64_t assumptions[2];
   uint64_t visited[8];
-  uint32_t serial, active[129], cycles;
+  uint32_t serial, cycles;
   unsigned peak;
+  uint32_t active[129];
 } UnionProof;
 typedef struct Pair Pair;
 struct Pair {
@@ -496,7 +499,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         continue;
       Property *own = NULL;
       for (Property *q = a->properties; q; q = q->next)
-        if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) { own = q; break; }
+        if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) { own = q; break; }
       ok = own && !own->owner && !(own->optional && !p->optional) &&
            !(p->forbids_undefined && own->optional && !own->forbids_undefined) &&
            relate(g, (p->forbids_undefined && own->forbids_undefined) ? own->exact_type : own->type,
@@ -739,7 +742,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
+          if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -774,7 +777,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
+              if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -818,7 +821,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
+          if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -853,7 +856,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (p->name == q->name || (p->name[0] == q->name[0] && eq(q->name, p->name))) {
+              if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -1001,11 +1004,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
        the visited set only forces recomputation. */
     /* 祖先に依存しない結果だけを同じ型グラフの世代内で共有する。 */
     bool local = (proof->used[index / 64] & bit) != 0;
-    bool replay = (local || (entry->epoch && entry->epoch == g->relations_epoch && !entry->anchor)) &&
+    bool replay = (local || (entry->epoch && entry->epoch == *g->relations_epoch && !entry->anchor)) &&
         (entry->depth == depth || (entry->depth + entry->height < 16 && depth + entry->height < 16) ||
          (entry->depth >= 16 && depth >= 16)) && entry->from == from && entry->to == to &&
+        entry->from_uid == g->types[from].uid && entry->to_uid == g->types[to].uid &&
         v2_relate_can_replay(depth, entry->height, entry->anchor, entry->ticket,
-                             proof->active[entry->anchor], proof->serial);
+                             entry->anchor <= depth ? proof->active[entry->anchor] : 0, proof->serial);
     for (const Pair *q = stack; replay && q->previous && q->depth >= entry->anchor; q = q->previous) {
       uint32_t prior = v2_relate_union_slot(q->from, q->to);
       if (entry->visited[prior / 64] & v2_relate_assumption_bit(prior % 64))
@@ -1057,7 +1061,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         anchor--;
       *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]}, {0},
                             proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved, result, depth,
-                            cycles == proof->cycles && cycles != UINT32_MAX ? g->relations_epoch : 0};
+                            cycles == proof->cycles && cycles != UINT32_MAX ? *g->relations_epoch : 0,
+                            g->types[from].uid, g->types[to].uid};
       memcpy(entry->visited, proof->visited, sizeof entry->visited);
       proof->used[index / 64] |= bit;
     }
@@ -1936,14 +1941,17 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
 Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   g->comparison_overflow = false;
   bool unknown = false;
-  bool cacheable = from >= TYPE_LITERAL || to >= TYPE_LITERAL;
+  bool cacheable = from < g->count && to < g->count && (from >= TYPE_LITERAL || to >= TYPE_LITERAL);
   if (cacheable && !g->relations)
     g->relations = alloc_zero(g->arena, 4096 * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
-  uint64_t epoch = g->relations_epoch ? g->relations_epoch : 1;
-  if (slot && slot->epoch == epoch && slot->from == from && slot->to == to)
+  uint64_t epoch = *g->relations_epoch ? *g->relations_epoch : 1;
+  if (slot && slot->epoch == epoch && slot->from == from && slot->to == to &&
+      slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid)
     return slot->result;
-  UnionProof proof = {0};
+  UnionProof proof;
+  memset(&proof, 0, offsetof(UnionProof, active));
+  proof.active[0] = 0;
   Pair root = {.proof = &proof};
   Relation result = relate(g, from, to, &root, 0, &unknown);
   if (!slot)
@@ -1954,6 +1962,6 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   }
   result = (Relation)v2_relate_finalize_cached(result, unknown);
   if (result != REL_MAYBE)
-    *slot = (RelationEntry){from, to, result, epoch};
+    *slot = (RelationEntry){from, to, result, epoch, g->types[from].uid, g->types[to].uid};
   return result;
 }

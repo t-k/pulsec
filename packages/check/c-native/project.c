@@ -1,3 +1,8 @@
+#ifdef __linux__
+#define _DEFAULT_SOURCE 1
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "check.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/ast.h"
@@ -44,12 +49,15 @@ static bool alloc_align_size(size_t size, size_t unit, size_t header_size, size_
   return true;
 }
 
-static size_t alloc_chunk_cap(size_t size)
+static size_t alloc_chunk_cap(size_t size, size_t previous)
   _ensures(return >= 262144 && return >= size)
-  _ensures(size > 262144 ==> return == size)
-  _ensures(size <= 262144 ==> return == 262144)
+  _ensures(size > 4194304 ==> return == size)
+  _ensures(size <= 4194304 ==> return <= 4194304)
 {
-  return size > 262144 ? size : 262144;
+  size_t cap = previous >= 2097152 ? 4194304 : previous * 2;
+  if (cap < 262144)
+    cap = 262144;
+  return size > cap ? size : cap;
 }
 
 void *alloc_zero(Arena *a, size_t size) {
@@ -60,10 +68,20 @@ void *alloc_zero(Arena *a, size_t size) {
   size = aligned;
   Chunk *c = a->head;
   if (!c || size > c->capacity - c->used) {
-    size_t cap = alloc_chunk_cap(size);
+    size_t cap = alloc_chunk_cap(size, c ? c->capacity : 0);
     c = calloc(1, sizeof(Chunk) + cap);
     if (!c)
       fatal("out of memory");
+#ifdef MADV_HUGEPAGE
+    if (cap >= 2097152) {
+      long page = sysconf(_SC_PAGESIZE);
+      if (page > 0) {
+        size_t skip = (page - (uintptr_t)c % page) % page;
+        if (skip < cap)
+          (void)madvise((char *)c + skip, sizeof(Chunk) + cap - skip, MADV_HUGEPAGE);
+      }
+    }
+#endif
     c->prev = a->head;
     a->head = c;
     c->capacity = cap;

@@ -299,6 +299,36 @@ static void graph_invariants(void) {
   assert(v2_relate(&g, blob, file) != REL_TRUE);
   assert(v2_union(&g, (TypeId[]){TYPE_UNKNOWN, TYPE_POISON}, 2) == TYPE_POISON);
   TypeId param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_STRING});
+  {
+    TypeGraph trial = g;
+    TypeId old = v2_type(&trial, (V2Type){.kind = TYPE_LITERAL, .base = TYPE_STRING, .literal = "old"});
+    uint32_t uid = trial.types[old].uid;
+    assert(v2_relate(&trial, old, TYPE_STRING) == REL_TRUE);
+    TypeId reused = v2_type(&g, (V2Type){.kind = TYPE_LITERAL, .base = TYPE_NUMBER, .literal = "1"});
+    assert(reused == old && g.types[reused].uid != uid);
+    assert(v2_relate(&g, reused, TYPE_STRING) == REL_FALSE);
+    uint64_t epoch = *g.relations_epoch;
+    (*trial.relations_epoch)++;
+    assert(*g.relations_epoch == epoch + 1);
+
+    trial = g;
+    TypeId pair[] = {TYPE_BOOLEAN, fields};
+    v2_union(&trial, pair, 2);
+    v2_union(&trial, pair, 2);
+    assert(g.unions->indexed > g.count);
+    TypeId restored = v2_union(&g, pair, 2);
+    assert(g.unions == trial.unions && restored < g.count && g.types[restored].kind == TYPE_UNION);
+    assert(g.types[restored].members[1] == fields);
+
+    v2_type(&g, (V2Type){.kind = TYPE_LITERAL, .base = TYPE_STRING, .literal = "indexed"});
+    g.names = NEW(g.arena, struct NameIndex);
+    g.names->indexed = g.count;
+    Property prop = {"fixed", TYPE_STRING};
+    TypeId fixed = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = &prop});
+    uint32_t before = g.count;
+    assert(v2_instantiate(&g, fixed, (TypeMapper){param, TYPE_NUMBER}) == fixed);
+    assert(g.count == before);
+  }
   TypeId poly = v2_union(&g, (TypeId[]){param, TYPE_NUMBER}, 2);
   assert(v2_instantiate(&g, poly, (TypeMapper){param, TYPE_STRING}) == a);
   TypeId children = v2_type(&g, (V2Type){.kind = TYPE_ARRAY});

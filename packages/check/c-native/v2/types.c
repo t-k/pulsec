@@ -36,6 +36,10 @@ static uint32_t v2_next_type_capacity(uint32_t cap)
 }
 
 TypeId v2_type(TypeGraph *g, V2Type t) {
+  if (g->unions && g->unions->indexed > g->count)
+    g->unions->indexed = g->count;
+  if (g->names && g->names->indexed > g->count)
+    g->names->indexed = g->count;
   if (g->count == g->capacity) {
     uint32_t next_cap = v2_next_type_capacity(g->capacity);
     if (!next_cap)
@@ -78,7 +82,8 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
 }
 
 void v2_types_init(TypeGraph *g, Arena *arena) {
-  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t), .relations_epoch = 1};
+  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t), .relations_epoch = NEW(arena, uint64_t)};
+  *g->relations_epoch = 1;
   for (unsigned i = 0; i < TYPE_LITERAL; i++)
     v2_type(g, (V2Type){.kind = i});
 }
@@ -97,16 +102,10 @@ static int compare_ids(const void *a, const void *b) {
   return v2_compare_type_ids(*(const TypeId *)a, *(const TypeId *)b);
 }
 
-enum { UNION_BUCKETS = 65536 };
 typedef struct UnionEntry {
   TypeId id;
   struct UnionEntry *next;
 } UnionEntry;
-
-struct UnionIndex {
-  uint32_t indexed;
-  UnionEntry *buckets[UNION_BUCKETS];
-};
 
 static unsigned union_bucket(_array const TypeId *members, uint32_t count)
   _requires(members._length >= count)
@@ -194,7 +193,9 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
         t0.kind != TYPE_TEMPLATE && t1.kind != TYPE_TEMPLATE) {
       TypeId m2[2] = {input[0] < input[1] ? input[0] : input[1],
                       input[0] < input[1] ? input[1] : input[0]};
-      if (!g->unions || g->unions->indexed > g->count)
+      if (g->unions && g->unions->indexed > g->count)
+        g->unions->indexed = g->count;
+      if (!g->unions)
         g->unions = NEW(g->arena, struct UnionIndex);
       struct UnionIndex *idx = g->unions;
       while (idx->indexed < g->count) {
@@ -204,6 +205,8 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
       }
       TypeId match = 0;
       for (UnionEntry *e = idx->buckets[union_bucket(m2, 2)]; e; e = e->next) {
+        if (e->id >= g->count)
+          continue;
         const V2Type *t = &g->types[e->id];
         if ((!match || e->id < match) && t->kind == TYPE_UNION && t->count == 2 &&
             t->members[0] == m2[0] && t->members[1] == m2[1])
@@ -263,7 +266,9 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   }
   /* Preserve the earliest matching slot, including aliases completed in
      place. Forward declarations may enter the index out of order. */
-  if (!g->unions || g->unions->indexed > g->count)
+  if (g->unions && g->unions->indexed > g->count)
+    g->unions->indexed = g->count;
+  if (!g->unions)
     g->unions = NEW(g->arena, struct UnionIndex);
   struct UnionIndex *index = g->unions;
   while (index->indexed < g->count) {
@@ -275,6 +280,8 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   }
   TypeId match = 0;
   for (UnionEntry *e = index->buckets[union_bucket(members, n)]; e; e = e->next) {
+    if (e->id >= g->count)
+      continue;
     const V2Type *t = &g->types[e->id];
     if ((!match || e->id < match) && t->kind == TYPE_UNION && t->count == n && !memcmp(t->members, members, n * sizeof *members))
       match = e->id;
@@ -295,7 +302,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
 }
 
 static bool same_mapper(const TypeGraph *g, const TypeMapper *a, const TypeMapper *b) {
-  while (a && b && a->parameter == b->parameter && a->argument == b->argument &&
+  while (a != b && a && b && a->parameter == b->parameter && a->argument == b->argument &&
          b->argument < g->count && a->arg_uid == g->types[b->argument].uid) {
     a = a->next;
     b = b->next;
@@ -475,15 +482,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
-      TypeMapper *ow = &en->mapper;
-      ow->arg_uid = ow->argument < g->count ? g->types[ow->argument].uid : 0;
-      for (const TypeMapper *lk = mapper.next; lk; lk = lk->next) {
-        TypeMapper *cp = NEW(g->arena, TypeMapper);
-        *cp = *lk;
-        cp->arg_uid = cp->argument < g->count ? g->types[cp->argument].uid : 0;
-        ow->next = cp;
-        ow = cp;
-      }
       if (!g->instances)
         g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
       if (!g->instances[pg])
@@ -499,13 +497,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
     V2Type target = g->types[t.base];
     if (!t.count || t.count != target.parameter_count || !target.parameters)
       return TYPE_POISON;
-    TypeMapper local_args[4];
-    TypeMapper *args = t.count <= 4 ? local_args : alloc_zero(g->arena, t.count * sizeof *args);
+    TypeMapper single;
+    TypeMapper *args = t.count == 1 ? &single : alloc_zero(g->arena, t.count * sizeof *args);
     for (uint32_t j = 0; j < t.count; j++) {
       TypeId arg = substitute(g, t.members[j], mapper, mapper_hash, pending, depth + 1);
       if (arg == TYPE_POISON)
         return TYPE_POISON;
-      args[j] = (TypeMapper){target.parameters[j], arg, j + 1 < t.count ? &args[j + 1] : NULL};
+      args[j] = (TypeMapper){target.parameters[j], arg, j + 1 < t.count ? &args[j + 1] : NULL, g->types[arg].uid};
     }
     bool unchanged = true;
     for (uint32_t j = 0; j < t.count; j++)
@@ -541,15 +539,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
         Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
         Instantiated *en = NEW(g->arena, Instantiated);
         *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
-        TypeMapper *ow = &en->mapper;
-        ow->arg_uid = ow->argument < g->count ? g->types[ow->argument].uid : 0;
-        for (const TypeMapper *lk = mapper.next; lk; lk = lk->next) {
-          TypeMapper *cp = NEW(g->arena, TypeMapper);
-          *cp = *lk;
-          cp->arg_uid = cp->argument < g->count ? g->types[cp->argument].uid : 0;
-          ow->next = cp;
-          ow = cp;
-        }
         if (!g->instances)
           g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
         if (!g->instances[pg])
@@ -620,11 +609,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
             break;
           }
           Relation r = v2_relate(g, arm, check);
-          if (r == REL_TRUE)
-            parts[k] = ({ TypeMapper _tm = {args[0], arm, &mapper}; unsigned _th = 0; for (const TypeMapper *_im = &_tm; _im; _im = _im->next) _th = (_th ^ _im->argument ^ (_im->parameter * 16777619u)) * 2654435761u; substitute(g, args[2], _tm, _th, pending, depth + 1); });
-          else if (r == REL_FALSE)
-            parts[k] = ({ TypeMapper _tm = {args[0], arm, &mapper}; unsigned _th = 0; for (const TypeMapper *_im = &_tm; _im; _im = _im->next) _th = (_th ^ _im->argument ^ (_im->parameter * 16777619u)) * 2654435761u; substitute(g, args[3], _tm, _th, pending, depth + 1); });
-          else
+          if (r == REL_TRUE || r == REL_FALSE) {
+            TypeMapper *outer = NEW(g->arena, TypeMapper);
+            *outer = mapper;
+            TypeMapper branch = {args[0], arm, outer, g->types[arm].uid};
+            unsigned branch_hash = 0;
+            for (const TypeMapper *m = &branch; m; m = m->next)
+              branch_hash = (branch_hash ^ m->argument ^ (m->parameter * 16777619u)) * 2654435761u;
+            parts[k] = substitute(g, args[r == REL_TRUE ? 2 : 3], branch, branch_hash, pending, depth + 1);
+          } else
             all_ok = false;
           if (all_ok && parts[k] == TYPE_POISON)
             all_ok = false;
@@ -693,8 +686,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
             actual = v2_union(g, prop.members + 1, prop.count - 1);
           TypeMapper *bindings = alloc_zero(g->arena, 3 * sizeof *bindings);
           bindings[0] = mapper;
-          bindings[1] = (TypeMapper){args[0], arm, bindings};
-          bindings[2] = (TypeMapper){inferred, actual, bindings + 1};
+          bindings[1] = (TypeMapper){args[0], arm, bindings, g->types[arm].uid};
+          bindings[2] = (TypeMapper){inferred, actual, bindings + 1, g->types[actual].uid};
           unsigned bh = 0;
               for (const TypeMapper *bm = &bindings[2]; bm; bm = bm->next)
                 bh = (bh ^ bm->argument ^ (bm->parameter * 16777619u)) * 2654435761u;
@@ -707,14 +700,20 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
         g->types[pattern.members[0]].inferred) {
       TypeId subject = substitute(g, args[0], mapper, mapper_hash, pending, depth + 1);
       V2Type input = g->types[subject];
-      if (subject == TYPE_ANY) {
-        TypeId yes = ({ TypeMapper _tm = {pattern.members[0], TYPE_UNKNOWN, &mapper}; unsigned _th = 0; for (const TypeMapper *_im = &_tm; _im; _im = _im->next) _th = (_th ^ _im->argument ^ (_im->parameter * 16777619u)) * 2654435761u; substitute(g, args[2], _tm, _th, pending, depth + 1); });
+      if (subject == TYPE_ANY || input.kind == TYPE_PROMISE ||
+          (input.kind == TYPE_COLLECTION && eq(input.literal, "PromiseLike"))) {
+        TypeId value = subject == TYPE_ANY ? TYPE_UNKNOWN : input.kind == TYPE_PROMISE ? input.base : input.members[0];
+        TypeMapper *outer = NEW(g->arena, TypeMapper);
+        *outer = mapper;
+        TypeMapper branch = {pattern.members[0], value, outer, g->types[value].uid};
+        unsigned branch_hash = 0;
+        for (const TypeMapper *m = &branch; m; m = m->next)
+          branch_hash = (branch_hash ^ m->argument ^ (m->parameter * 16777619u)) * 2654435761u;
+        TypeId yes = substitute(g, args[2], branch, branch_hash, pending, depth + 1);
+        if (subject != TYPE_ANY)
+          return yes;
         TypeId no = substitute(g, args[3], mapper, mapper_hash, pending, depth + 1);
         return v2_union(g, (TypeId[]){yes, no}, 2);
-      }
-      if (input.kind == TYPE_PROMISE || (input.kind == TYPE_COLLECTION && eq(input.literal, "PromiseLike"))) {
-        TypeId value = input.kind == TYPE_PROMISE ? input.base : input.members[0];
-        return ({ TypeMapper _tm = {pattern.members[0], value, &mapper}; unsigned _th = 0; for (const TypeMapper *_im = &_tm; _im; _im = _im->next) _th = (_th ^ _im->argument ^ (_im->parameter * 16777619u)) * 2654435761u; substitute(g, args[2], _tm, _th, pending, depth + 1); });
       }
     }
     if (((pattern.kind == TYPE_TUPLE && pattern.count == 1 && pattern.members[0] == TYPE_NEVER) ||
@@ -762,7 +761,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
           Relation match = v2_relate(g, arm, TYPE_STRING);
           if (match == REL_MAYBE || arm == TYPE_ANY || g->types[arm].kind == TYPE_PARAMETER)
             return TYPE_POISON;
-          TypeMapper branch = {args[0], arm, &mapper};
+          TypeMapper *outer = NEW(g->arena, TypeMapper);
+          *outer = mapper;
+          TypeMapper branch = {args[0], arm, outer, g->types[arm].uid};
           unsigned brh = 0;
           for (const TypeMapper *bm = &branch; bm; bm = bm->next)
             brh = (brh ^ bm->argument ^ (bm->parameter * 16777619u)) * 2654435761u;
@@ -836,7 +837,9 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       key.base = domain;
       args[0] = v2_type(g, key);
     }
-    TypeMapper inner = {t.aliasTypeArguments[0], args[0], &mapper};
+    TypeMapper *outer = NEW(g->arena, TypeMapper);
+    *outer = mapper;
+    TypeMapper inner = {t.aliasTypeArguments[0], args[0], outer, g->types[args[0]].uid};
     unsigned inner_hash = 0;
     for (const TypeMapper *im = &inner; im; im = im->next)
       inner_hash = (inner_hash ^ im->argument ^ (im->parameter * 16777619u)) * 2654435761u;
@@ -853,15 +856,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
-      TypeMapper *ow = &en->mapper;
-      ow->arg_uid = ow->argument < g->count ? g->types[ow->argument].uid : 0;
-      for (const TypeMapper *lk = mapper.next; lk; lk = lk->next) {
-        TypeMapper *cp = NEW(g->arena, TypeMapper);
-        *cp = *lk;
-        cp->arg_uid = cp->argument < g->count ? g->types[cp->argument].uid : 0;
-        ow->next = cp;
-        ow = cp;
-      }
       if (!g->instances)
         g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
       if (!g->instances[pg])
@@ -956,15 +950,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
-      TypeMapper *ow = &en->mapper;
-      ow->arg_uid = ow->argument < g->count ? g->types[ow->argument].uid : 0;
-      for (const TypeMapper *lk = mapper.next; lk; lk = lk->next) {
-        TypeMapper *cp = NEW(g->arena, TypeMapper);
-        *cp = *lk;
-        cp->arg_uid = cp->argument < g->count ? g->types[cp->argument].uid : 0;
-        ow->next = cp;
-        ow = cp;
-      }
       if (!g->instances)
         g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
       if (!g->instances[pg])
@@ -1056,16 +1041,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
   }
   Instantiated *entry = NEW(g->arena, Instantiated);
   *entry = (Instantiated){source, TYPE_POISON, source_uid, 0, mapper, head};
-  /* Callers may build mapper chains on the stack or refine them later. */
-  TypeMapper *owned = &entry->mapper;
-  owned->arg_uid = owned->argument < g->count ? g->types[owned->argument].uid : 0;
-  for (const TypeMapper *link = mapper.next; link; link = link->next) {
-    TypeMapper *copy = NEW(g->arena, TypeMapper);
-    *copy = *link;
-    copy->arg_uid = copy->argument < g->count ? g->types[copy->argument].uid : 0;
-    owned->next = copy;
-    owned = copy;
-  }
   if (!g->instances)
     g->instances = alloc_zero(g->arena, INSTANCE_PAGES * sizeof *g->instances);
   if (!g->instances[page])
@@ -1343,7 +1318,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
     TypeId alloc_id = entry->result;
     entry->result = source;
     entry->result_uid = source_uid;
-    if (alloc_id == g->count - 1 && (!g->unions || g->unions->indexed <= alloc_id) && !g->names)
+    if (alloc_id == g->count - 1 && (!g->unions || g->unions->indexed <= alloc_id) &&
+        (!g->names || g->names->indexed <= alloc_id))
       g->count--;
     return source;
   }
@@ -1404,6 +1380,16 @@ TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
   unsigned mapper_hash = 0;
   for (const TypeMapper *m = &mapper; m; m = m->next)
     mapper_hash = (mapper_hash ^ m->argument ^ (m->parameter * 16777619u)) * 2654435761u;
+  /* 呼び出し元のスタック上の連鎖を一度だけ保存する。 */
+  for (TypeMapper *m = &mapper; m;) {
+    m->arg_uid = m->argument < g->count ? g->types[m->argument].uid : 0;
+    if (!m->next)
+      break;
+    TypeMapper *tail = NEW(g->arena, TypeMapper);
+    *tail = *m->next;
+    m->next = tail;
+    m = tail;
+  }
   TypeId result = substitute(g, source, mapper, mapper_hash, &tx, 0);
   if (result == TYPE_POISON && g->instances) {
     for (InstanceUndo *u = tx.head; u; u = u->prev) {

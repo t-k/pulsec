@@ -138,13 +138,14 @@ void proof_v2_soundness_relate(void) {
   RelationEntry rel_cache[4096];
   memset(rel_cache, 0, sizeof(rel_cache));
 
+  uint64_t rel_epoch = 1u;
   TypeGraph g = {0};
   g.arena = &arena;
   g.types = types_buf;
   g.count = TYPE_LITERAL + 5u;
   g.capacity = NTYPES;
   g.relations = rel_cache;
-  g.relations_epoch = 1u;
+  g.relations_epoch = &rel_epoch;
 
   /* 1. ANY pair with TYPE_POISON or OOB MUST return REL_MAYBE and NEVER pollute cache.
    *    Zero recursion needed (--unwind 1) because v2_relate_pair_in_bounds rejects at depth 0. */
@@ -195,13 +196,14 @@ void proof_v2_soundness_relate_struct(void) {
   RelationEntry rel_cache[4096];
   memset(rel_cache, 0, sizeof(rel_cache));
 
+  uint64_t rel_epoch = 1u;
   TypeGraph g = {0};
   g.arena = &arena;
   g.types = types_buf;
   g.count = TYPE_LITERAL + 5u;
   g.capacity = NTYPES;
   g.relations = rel_cache;
-  g.relations_epoch = 1u;
+  g.relations_epoch = &rel_epoch;
 
   /* 2. Structural poison propagation: Array<POISON> vs Array<number> -> REL_MAYBE, uncached. */
   assert(v2_relate(&g, ID_ARR_POISON, ID_ARR_NUMBER) == REL_MAYBE);

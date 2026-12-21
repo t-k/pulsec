@@ -6,7 +6,7 @@
 #include <stdlib.h>
 
 enum { LOCAL_VALUE = 1, LOCAL_TYPE, PARAMETER };
-enum { NAME_BUCKETS = 1024 };
+
 
 static bool v2_check_is_line_end(uint8_t ch, uint8_t next)
   _ensures(return == (ch == '\n' || (ch == '\r' && next != '\n')))
@@ -448,9 +448,13 @@ static TypeId widen(Checker *c, TypeId t) {
   V2Type type = c->graph.types[t];
   return v2_check_widen_type(t, type.kind, type.base);
 }
+static unsigned name_hash(const char *value);
 static Property *member(V2Type type, const char *name) {
+  if (!type.properties)
+    return NULL;
+  unsigned hash = name ? name_hash(name) : 0;
   for (Property *p = type.properties; p; p = p->next)
-    if (eq(p->name, name))
+    if ((!p->name_hash || p->name_hash == hash) && eq(p->name, name))
       return p;
   return NULL;
 }
@@ -701,13 +705,11 @@ static TypeId without(Checker *c, TypeId t, TypeId remove) {
    resolves to a duplicate literal later in declaration order. */
 typedef struct NameEntry {
   TypeId id;
+  uint32_t uid;
   struct NameEntry *next;
 } NameEntry;
 
-struct NameIndex {
-  uint32_t indexed;
-  NameEntry *entries[NAME_BUCKETS];
-};
+
 
 static unsigned name_hash(const char *value) {
   uint32_t hash = 0;
@@ -717,7 +719,9 @@ static unsigned name_hash(const char *value) {
 }
 
 static struct NameIndex *type_index(TypeGraph *graph) {
-  if (!graph->names || graph->names->indexed > graph->count)
+  if (graph->names && graph->names->indexed > graph->count)
+    graph->names->indexed = graph->count;
+  if (!graph->names)
     graph->names = NEW(graph->arena, struct NameIndex);
   struct NameIndex *index = graph->names;
   while (index->indexed < graph->count) {
@@ -729,7 +733,7 @@ static struct NameIndex *type_index(TypeGraph *graph) {
       continue;
     NameEntry **head = &index->entries[array ? v2_check_name_bucket(type->base) : name_hash(type->literal)];
     NameEntry *entry = NEW(graph->arena, NameEntry);
-    *entry = (NameEntry){id, *head};
+    *entry = (NameEntry){id, type->uid, *head};
     *head = entry;
   }
   return index;
@@ -739,8 +743,10 @@ static TypeId interned_type(TypeGraph *graph, V2TypeKind kind, const char *name)
   struct NameIndex *index = type_index(graph);
   TypeId found = 0;
   for (NameEntry *p = index->entries[name_hash(name)]; p; p = p->next) {
+    if (p->id >= graph->count || p->uid != graph->types[p->id].uid)
+      continue;
     const V2Type *type = graph->types + p->id;
-    if (type->kind == kind && eq(type->literal, name))
+    if (type->kind == kind && type->literal && eq(type->literal, name) && (!found || p->id < found))
       found = p->id;
   }
   return found;
@@ -1280,7 +1286,7 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
       }
       Property *prop = NEW(c->graph.arena, Property);
       bool optional = node(c, child(c, p, 1)).kind == KQuestionToken;
-      *prop = (Property){method, optional ? pair(c, type, TYPE_UNDEFINED) : type, props, optional};
+      *prop = (Property){method, optional ? pair(c, type, TYPE_UNDEFINED) : type, props, optional, .name_hash = method ? name_hash(method) : 0};
       if (optional && c->project->exact_optional_property_types) {
         prop->forbids_undefined = true;
         prop->exact_type = type;
@@ -1341,7 +1347,7 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
     if (type == TYPE_POISON)
       return TYPE_POISON;
     Property *prop = NEW(c->graph.arena, Property);
-    *prop = (Property){name, type, props, optional, ro || getter, location(c, child(c, p, ro))};
+    *prop = (Property){name, type, props, optional, ro || getter, location(c, child(c, p, ro)), .name_hash = name ? name_hash(name) : 0};
     if (forbids_undef) {
       prop->forbids_undefined = true;
       prop->exact_type = exact_type;
@@ -1503,8 +1509,10 @@ static TypeId array_of(Checker *c, TypeId element) {
   struct NameIndex *index = type_index(&c->graph);
   TypeId found = 0;
   for (NameEntry *p = index->entries[element % NAME_BUCKETS]; p; p = p->next) {
+    if (p->id >= c->graph.count || p->uid != c->graph.types[p->id].uid)
+      continue;
     const V2Type *type = &c->graph.types[p->id];
-    if (type->kind == TYPE_ARRAY && !type->readonly && type->base == element)
+    if (type->kind == TYPE_ARRAY && !type->readonly && type->base == element && (!found || p->id < found))
       found = p->id;
   }
   if (found)
@@ -1706,7 +1714,7 @@ static TypeId library_type(Checker *c, const char *name) {
         if (!key || type == TYPE_POISON)
           return TYPE_POISON;
         Property *p = NEW(c->graph.arena, Property);
-        *p = (Property){key, field.child_count == 3 ? pair(c, type, TYPE_UNDEFINED) : type, fields, field.child_count == 3};
+        *p = (Property){key, field.child_count == 3 ? pair(c, type, TYPE_UNDEFINED) : type, fields, field.child_count == 3, .name_hash = key ? name_hash(key) : 0};
         fields = p;
       }
     }
@@ -3767,7 +3775,7 @@ typedef struct ConstraintFrame {
   TypeId argument, constraint;
   struct ConstraintFrame *parent;
   uint64_t visited, path;
-  bool cyclic;
+  bool cyclic, depth_capped;
 } ConstraintFrame;
 
 typedef struct ConstraintMemo {
@@ -3776,7 +3784,7 @@ typedef struct ConstraintMemo {
   TypeId self;
   uint64_t epoch;
   uint64_t visited;
-  bool result;
+  bool result, depth_capped;
 } ConstraintMemo;
 
 static bool check_constraint(Checker *, TypeId, TypeId, unsigned);
@@ -3959,7 +3967,7 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
       return false;
     }
   }
-  uint64_t entry_epoch = c->graph.relations_epoch;
+  uint64_t entry_epoch = (*c->graph.relations_epoch);
   ConstraintMemo *entry = NULL;
   if (!c->active_records && !c->active_methods) {
     if (!c->constraint_memo)
@@ -3969,7 +3977,7 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
     /* 祖先と部分木が交わる可能性があれば再検査する。 */
     if (entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
         entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
-        entry->depth == depth &&
+        (entry->depth == depth || (!entry->depth_capped && depth < 64)) &&
         entry->arg == arg && entry->constraint == constraint &&
         (!entry->result || !(entry->visited & ancestors))) {
       if (parent && entry->result)
@@ -3984,6 +3992,7 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   uint64_t bit = UINT64_C(1) << ((left * 31u + right) % 64);
   ConstraintFrame frame = {arg, constraint, parent, bit, ancestors | bit};
   c->active_constraints = &frame;
+  frame.depth_capped = true;
   bool result = check_constraint(c, arg, constraint, depth);
   c->active_constraints = parent;
   if (parent) {
@@ -3991,9 +4000,9 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
     if (!result)
       parent->cyclic |= frame.cyclic;
   }
-  if (entry && entry_epoch == c->graph.relations_epoch && (!frame.cyclic || result))
+  if (entry && entry_epoch == (*c->graph.relations_epoch) && (!frame.cyclic || result))
     *entry = (ConstraintMemo){arg, constraint, depth, c->graph.types[arg].uid, c->graph.types[constraint].uid,
-                              c->self, entry_epoch, frame.visited, result};
+                              c->self, entry_epoch, frame.visited, result, frame.depth_capped};
   return result;
 }
 
@@ -4004,8 +4013,11 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   if (t.incomplete || c->graph.types[constraint].incomplete)
     return false;
   Relation relation = v2_relate(&c->graph, arg, constraint);
-  if (relation == REL_TRUE)
+  if (relation == REL_TRUE) {
+    /* 直接成立する場合だけ深さ別の分岐に依存しない。 */
+    c->active_constraints->depth_capped = false;
     return true;
+  }
   V2Type bound_type = c->graph.types[constraint];
   /* Removing a final element preserves the element bound. A recursive
      branch must consume the inferred prefix, never an arbitrary array. */
@@ -4363,7 +4375,7 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
   if (t.kind == TYPE_PARAMETER && t.base != TYPE_UNKNOWN) {
     if (satisfies_constraint(c, t.base, constraint, depth + 1))
       return true;
-    bound_epoch = c->graph.relations_epoch;
+    bound_epoch = (*c->graph.relations_epoch);
     bound_count = c->graph.count;
   }
   if (depth < 4 && bound_type.kind == TYPE_UNION && t.kind != TYPE_UNION) {
@@ -5280,7 +5292,7 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
       satisfies_constraint(c, t.parameter, constraint, depth + 1))
     return true;
   if (t.kind == TYPE_PARAMETER && t.base &&
-      (!bound_epoch || bound_epoch != c->graph.relations_epoch || bound_count != c->graph.count) &&
+      (!bound_epoch || bound_epoch != (*c->graph.relations_epoch) || bound_count != c->graph.count) &&
       satisfies_constraint(c, t.base, constraint, depth + 1))
     return true;
   if (t.kind == TYPE_INDEXED && t.default_type && satisfies_constraint(c, t.default_type, constraint, depth + 1))
@@ -7188,7 +7200,7 @@ static bool mapped_library_keys(Checker *c, const char *name, TypeId omit, TypeI
       if (skip || member(*result, key))
         continue;
       Property *p = NEW(c->graph.arena, Property);
-      *p = (Property){key, value, result->properties, true};
+      *p = (Property){key, value, result->properties, true, .name_hash = key ? name_hash(key) : 0};
       result->properties = p;
     }
   }
@@ -7231,7 +7243,7 @@ static TypeId optional_library_map(Checker *c, uint32_t i) {
         if (!field)
           return TYPE_POISON;
         Property *copy = NEW(c->graph.arena, Property);
-        *copy = (Property){name, pair(c, field->type, TYPE_UNDEFINED), fields, true};
+        *copy = (Property){name, pair(c, field->type, TYPE_UNDEFINED), fields, true, .name_hash = name ? name_hash(name) : 0};
         fields = copy;
       }
       return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = fields});
@@ -7252,7 +7264,7 @@ static TypeId optional_library_map(Checker *c, uint32_t i) {
         if (!name)
           return TYPE_POISON;
         Property *field = NEW(c->graph.arena, Property);
-        *field = (Property){name, pair(c, value, TYPE_UNDEFINED), fields, true};
+        *field = (Property){name, pair(c, value, TYPE_UNDEFINED), fields, true, .name_hash = name ? name_hash(name) : 0};
         fields = field;
       }
       return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = fields});
@@ -8028,7 +8040,7 @@ static TypeId lower_type(Checker *c, uint32_t i) {
             if (p->owner)
               return TYPE_POISON;
             Property *field = NEW(c->graph.arena, Property);
-            *field = (Property){.name = p->name, .type = p->optional ? pair(c, tuple, TYPE_UNDEFINED) : tuple,
+            *field = (Property){.name = p->name, .name_hash = p->name_hash, .type = p->optional ? pair(c, tuple, TYPE_UNDEFINED) : tuple,
                 .optional = p->optional, .readonly = p->readonly, .next = props};
             props = field;
           }
@@ -8051,7 +8063,7 @@ static TypeId lower_type(Checker *c, uint32_t i) {
           if (!name)
             return TYPE_POISON;
           Property *p = NEW(c->graph.arena, Property);
-          *p = (Property){name, value, props};
+          *p = (Property){name, value, props, .name_hash = name ? name_hash(name) : 0};
           props = p;
         }
         return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = props});
@@ -8078,7 +8090,7 @@ static TypeId lower_type(Checker *c, uint32_t i) {
         if (p->owner || p->type == TYPE_POISON)
           return TYPE_POISON;
         Property *q = NEW(c->graph.arena, Property);
-        *q = (Property){.name = p->name, .readonly = true, .next = head,
+        *q = (Property){.name = p->name, .name_hash = p->name_hash, .readonly = true, .next = head,
             .type = eq(p->name, c->graph.types[test].literal) ? replacement : p->optional ? without(c, p->type, TYPE_UNDEFINED) : p->type};
         head = q;
       }
@@ -8138,7 +8150,7 @@ static TypeId lower_type(Checker *c, uint32_t i) {
               bool opt = opt_mod < 0 ? false : opt_mod > 0 ? true : p->optional;
               bool ro = add_ro ? true : rem_ro ? false : p->readonly;
               Property *q = NEW(c->graph.arena, Property);
-              *q = (Property){.name = p->name, .type = opt ? pair(c, vt, TYPE_UNDEFINED) : vt,
+              *q = (Property){.name = p->name, .name_hash = p->name_hash, .type = opt ? pair(c, vt, TYPE_UNDEFINED) : vt,
                   .optional = opt, .readonly = ro, .next = head};
               if (opt && c->project->exact_optional_property_types &&
                   vt != TYPE_UNDEFINED && vt != TYPE_ANY && vt != TYPE_UNKNOWN &&
@@ -8338,7 +8350,7 @@ static TypeId lower_type(Checker *c, uint32_t i) {
             if (c->graph.types[body].kind != TYPE_RECORD || c->graph.types[body].incomplete)
               return TYPE_POISON;
             domain = c->graph.types[source] = c->graph.types[body];
-            c->graph.relations_epoch++;
+            (*c->graph.relations_epoch)++;
           }
         }
       }
@@ -15928,7 +15940,7 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     if (actual == TYPE_POISON)
       return TYPE_POISON;
     Property *q = NEW(c->graph.arena, Property);
-    *q = (Property){name, widen(c, actual), seen};
+    *q = (Property){name, widen(c, actual), seen, .name_hash = name ? name_hash(name) : 0};
     seen = q;
   }
   if (inherited) {
@@ -19900,7 +19912,7 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         args[n++] = m->argument;
         m = m->next ? m + 1 : NULL;
       }
-      uint64_t entry_epoch = c->graph.relations_epoch;
+      uint64_t entry_epoch = (*c->graph.relations_epoch);
       bool can_memo = !c->active_records && !c->active_constraints && !c->active_methods;
       FailedInference *entry = can_memo && q && map && map == c->inference_map && !m ?
           &c->failed_inference[(p->type * 31u + q->type + depth) % 256] : NULL;
@@ -19921,7 +19933,7 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         }
       }
       if (!prop_ok) {
-        bool same = entry != NULL && entry_epoch == c->graph.relations_epoch;
+        bool same = entry != NULL && entry_epoch == (*c->graph.relations_epoch);
         for (unsigned j = 0; same && j < n; j++)
           same = args[j] == map[j].argument;
         if (same) {
@@ -20771,7 +20783,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       }
     }
   }
-  uint64_t aa_epoch = c->graph.relations_epoch;
+  uint64_t aa_epoch = (*c->graph.relations_epoch);
   if (!c->active_constraints && !c->active_methods) {
     if (!c->argument_memo)
       c->argument_memo = alloc_zero(c->graph.arena, 4096 * sizeof(ConstraintMemo));
@@ -20796,7 +20808,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   c->rec_cyclic = false;
 #define AA_RETURN(val) do { \
   bool _aa_r = (val); \
-  if (memo && !c->rec_cyclic && aa_epoch == c->graph.relations_epoch) \
+  if (memo && !c->rec_cyclic && aa_epoch == (*c->graph.relations_epoch)) \
     *memo = (ConstraintMemo){source, target, depth, aa_x_uid, aa_y_uid, c->self, aa_epoch, _aa_r ? 0 : c->rec_visited, _aa_r}; \
   c->rec_visited |= aa_prev_vis; \
   c->rec_cyclic |= aa_prev_cyc; \
@@ -20858,7 +20870,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         AA_RETURN(true);
       failed_target = exp;
       count_target = c->graph.count;
-      epoch_target = c->graph.relations_epoch;
+      epoch_target = (*c->graph.relations_epoch);
     }
     if (x.kind == TYPE_RECORD && x.fresh && !x.signature && y.aliasCount == 2) {
       TypeId sh = object_shape(c, target, 0);
@@ -20906,7 +20918,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         AA_RETURN(true);
       failed_source = exp;
       count_source = c->graph.count;
-      epoch_source = c->graph.relations_epoch;
+      epoch_source = (*c->graph.relations_epoch);
     }
     if (x.aliasCount == 1 && c->graph.types[x.parameter].kind == TYPE_ALIAS) {
       V2Type alias = c->graph.types[x.parameter];
@@ -21007,7 +21019,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         AA_RETURN(true);
       failed_source = base;
       count_source = c->graph.count;
-      epoch_source = c->graph.relations_epoch;
+      epoch_source = (*c->graph.relations_epoch);
     }
   }
   if (x.kind == TYPE_UNION && y.kind == TYPE_UNION) {
@@ -21023,19 +21035,19 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     if (all_ok)
       AA_RETURN(true);
     count_source = c->graph.count;
-    epoch_source = c->graph.relations_epoch;
+    epoch_source = (*c->graph.relations_epoch);
   }
   if (depth < 8 && y.kind == TYPE_UNION && y.count) {
     for (uint32_t k = 0; k < y.count; k++)
       if (accepts_argument(c, source, y.members[k], depth + 1))
         AA_RETURN(true);
     count_target = c->graph.count;
-    epoch_target = c->graph.relations_epoch;
+    epoch_target = (*c->graph.relations_epoch);
   }
   if (depth < 8 && y.kind == TYPE_DEFERRED && y.parameter && y.aliasCount <= 1) {
     TypeId exp = expand_alias(c, target);
     if (exp > TYPE_POISON && exp != target) {
-      if (exp == failed_target && count_target == c->graph.count && epoch_target && epoch_target == c->graph.relations_epoch)
+      if (exp == failed_target && count_target == c->graph.count && epoch_target && epoch_target == (*c->graph.relations_epoch))
         AA_RETURN(false);
       AA_RETURN(accepts_argument(c, source, exp, depth + 1));
     }
@@ -21043,7 +21055,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if (depth < 8 && x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount <= 1) {
     TypeId exp = expand_alias(c, source);
     if (exp > TYPE_POISON && exp != source) {
-      if (exp == failed_source && count_source == c->graph.count && epoch_source && epoch_source == c->graph.relations_epoch)
+      if (exp == failed_source && count_source == c->graph.count && epoch_source && epoch_source == (*c->graph.relations_epoch))
         AA_RETURN(false);
       AA_RETURN(accepts_argument(c, exp, target, depth + 1));
     }
@@ -21091,7 +21103,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     if (ok)
       AA_RETURN(true);
     if (!x.application && !y.application) {
-      variance_epoch = c->graph.relations_epoch;
+      variance_epoch = (*c->graph.relations_epoch);
       variance_count = c->graph.count;
     }
   }
@@ -21272,7 +21284,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     if (all_ok)
       AA_RETURN(true);
     if (record_failed) {
-      record_epoch = c->graph.relations_epoch;
+      record_epoch = (*c->graph.relations_epoch);
       record_count = c->graph.count;
     }
   }
@@ -21466,7 +21478,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     V2Type owner = c->graph.types[x.base];
     /* 後段は既定の分散で逆方向も要求するため、先の失敗を覆せない。 */
     bool ok = owner.parameter_count == x.count &&
-              (!variance_epoch || variance_epoch != c->graph.relations_epoch || variance_count != c->graph.count);
+              (!variance_epoch || variance_epoch != (*c->graph.relations_epoch) || variance_count != c->graph.count);
     for (uint32_t j = 0; ok && j < x.count; j++) {
       unsigned variance = c->graph.types[owner.parameters[j]].variance;
       ok = (variance == VAR_IN || accepts_argument(c, x.members[j], y.members[j], depth + 1)) &&
@@ -21595,7 +21607,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       AA_RETURN(accepts_argument(c, expanded, target, depth + 1));
   }
   if (x.kind == TYPE_UNION) {
-    if (epoch_source && epoch_source == c->graph.relations_epoch && count_source == c->graph.count)
+    if (epoch_source && epoch_source == (*c->graph.relations_epoch) && count_source == c->graph.count)
       AA_RETURN(false);
     for (uint32_t k = 0; k < x.count; k++)
       if (!accepts_argument(c, x.members[k], target, depth + 1))
@@ -21603,14 +21615,14 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     AA_RETURN(true);
   }
   if (x.kind == TYPE_PARAMETER) {
-    if (failed_source == x.base && epoch_source && epoch_source == c->graph.relations_epoch && count_source == c->graph.count)
+    if (failed_source == x.base && epoch_source && epoch_source == (*c->graph.relations_epoch) && count_source == c->graph.count)
       AA_RETURN(false);
     AA_RETURN(accepts_argument(c, x.base, target, depth + 1));
   }
   if (x.kind == TYPE_APPLICATION && target == TYPE_OBJECT && c->graph.types[x.base].kind == TYPE_RECORD)
     AA_RETURN(true);
   if (y.kind == TYPE_UNION) {
-    if (epoch_target && epoch_target == c->graph.relations_epoch && count_target == c->graph.count)
+    if (epoch_target && epoch_target == (*c->graph.relations_epoch) && count_target == c->graph.count)
       AA_RETURN(false);
     for (uint32_t k = 0; k < y.count; k++)
       if (accepts_argument(c, source, y.members[k], depth + 1))
@@ -21663,7 +21675,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     }
     TypeId expanded = expand_alias(c, source);
     if (expanded != source) {
-      if (expanded == failed_source && epoch_source && epoch_source == c->graph.relations_epoch && count_source == c->graph.count)
+      if (expanded == failed_source && epoch_source && epoch_source == (*c->graph.relations_epoch) && count_source == c->graph.count)
         AA_RETURN(false);
       bool result = accepts_argument(c, expanded, target, depth + 1);
       AA_RETURN(result);
@@ -21672,7 +21684,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if (y.kind == TYPE_DEFERRED && y.parameter) {
     TypeId expanded = expand_alias(c, target);
     if (expanded != target) {
-      if (expanded == failed_target && epoch_target && epoch_target == c->graph.relations_epoch && count_target == c->graph.count)
+      if (expanded == failed_target && epoch_target && epoch_target == (*c->graph.relations_epoch) && count_target == c->graph.count)
         AA_RETURN(false);
       bool result = accepts_argument(c, source, expanded, depth + 1);
       AA_RETURN(result);
@@ -21688,7 +21700,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   if ((x.kind == TYPE_APPLICATION || x.kind == TYPE_RECORD) && y.kind == TYPE_RECORD &&
       (!y.base || (x.fresh && y.base == TYPE_UNKNOWN && !y.construct && !y.number_index)) && !y.signature && y.properties) {
     /* 通常のレコードではinstance_memberもmemberを呼ぶ。所有者付きは再照合する。 */
-    if (record_epoch && record_epoch == c->graph.relations_epoch && record_count == c->graph.count)
+    if (record_epoch && record_epoch == (*c->graph.relations_epoch) && record_count == c->graph.count)
       AA_RETURN(false);
     ConstraintFrame frame = {source, target, rec_parent, rec_bit, rec_anc | rec_bit, false};
     c->active_records = &frame;
@@ -22317,7 +22329,7 @@ static TypeId finite_projection(Checker *c, TypeId id, const TypeMapper *env, un
         continue;
       }
       Property *p = NEW(c->graph.arena, Property);
-      *p = (Property){.name = name, .type = field, .next = props};
+      *p = (Property){.name = name, .name_hash = name ? name_hash(name) : 0, .type = field, .next = props};
       props = p;
     } else {
       size_t name_len = strlen(name);
@@ -22688,7 +22700,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
           return TYPE_POISON;
         if (!member(record, key)) {
           Property *p = NEW(c->graph.arena, Property);
-          *p = (Property){key, string_type(c, TYPE_LITERAL, key)};
+          *p = (Property){key, string_type(c, TYPE_LITERAL, key), .name_hash = key ? name_hash(key) : 0};
           if (p->type == TYPE_POISON)
             return TYPE_POISON;
           *tail = p;
@@ -23816,7 +23828,7 @@ static TypeId generic_call(Checker *c, uint32_t i, Signature *sig, TypeId expect
             for (uint32_t h = 0; h < s->type_count; h++)
               map[h].argument = saved_args[h];
             c->graph = local.graph;
-            c->graph.relations_epoch++;
+            (*c->graph.relations_epoch)++;
             c->tail = saved_tail;
             *saved_tail = NULL;
             c->modules[c->index].decline = saved_decline;
@@ -34569,8 +34581,9 @@ static TypeId access(Checker *c, uint32_t i) {
     return TYPE_GROUPS;
   if (base == TYPE_MATCH && eq(name, "groups") && lib_member(c, "RegExpExecArray", name))
     return pair(c, TYPE_GROUPS, TYPE_UNDEFINED);
+  unsigned target_hash = c->graph.types[base].properties && name ? name_hash(name) : 0;
   for (Property *p = c->graph.types[base].properties; p; p = p->next)
-    if (eq(p->name, name)) {
+    if ((!p->name_hash || p->name_hash == target_hash) && eq(p->name, name)) {
       TypeId self_owner = c->self && c->graph.types[c->self].kind == TYPE_CLASS && c->graph.types[c->self].signature
           ? c->graph.types[c->self].signature->result : c->self;
       if (p->owner && p->owner != self_owner &&
@@ -35130,7 +35143,7 @@ static TypeId transformed_spread(Checker *c, V2Type ref) {
       filtered = pair(c, filtered, arm);
   }
   Property *copy = NEW(c->graph.arena, Property);
-  *copy = (Property){key, filtered, c->graph.types[kept].properties, true};
+  *copy = (Property){key, filtered, c->graph.types[kept].properties, true, .name_hash = key ? name_hash(key) : 0};
   return v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = copy});
 }
 
@@ -35419,7 +35432,7 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
         if (setter == TYPE_POISON || !contextual_method(c, p, TYPE_ANY, setter))
           return TYPE_POISON;
         Property *prop = NEW(c->graph.arena, Property);
-        *prop = (Property){name, setter, props};
+        *prop = (Property){name, setter, props, .name_hash = name ? name_hash(name) : 0};
         props = prop;
         continue;
       }
@@ -35443,7 +35456,7 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
         if (!contextual_method(c, p, ctx_obj, method->type))
           return decline(c, p, "invalid contextual method"), TYPE_POISON;
         Property *prop = NEW(c->graph.arena, Property);
-        *prop = (Property){name, without(c, method->type, TYPE_UNDEFINED), props};
+        *prop = (Property){name, without(c, method->type, TYPE_UNDEFINED), props, .name_hash = name ? name_hash(name) : 0};
         props = prop;
         continue;
       }
@@ -35459,7 +35472,7 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
       c->graph = local.graph;
       c->tail = local.tail;
       Property *prop = NEW(c->graph.arena, Property);
-      *prop = (Property){name, local.functions->type, props};
+      *prop = (Property){name, local.functions->type, props, .name_hash = name ? name_hash(name) : 0};
       props = prop;
       continue;
     }
@@ -35487,7 +35500,7 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
       c->graph = local.graph;
       c->tail = local.tail;
       Property *prop = NEW(c->graph.arena, Property);
-      *prop = (Property){name, result, props, false, !paired};
+      *prop = (Property){name, result, props, false, !paired, .name_hash = name ? name_hash(name) : 0};
       props = prop;
       j += paired;
       continue;
@@ -37209,7 +37222,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         if (value == TYPE_POISON)
           return TYPE_POISON;
         Property *prop = NEW(c->graph.arena, Property);
-        *prop = (Property){name, value, c->graph.types[base].properties};
+        *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
         c->graph.types[base].properties = prop;
         return value;
       }
@@ -37248,7 +37261,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         if (value == TYPE_POISON)
           return TYPE_POISON;
         Property *prop = NEW(c->graph.arena, Property);
-        *prop = (Property){name, value, c->graph.types[base].properties};
+        *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
         c->graph.types[base].properties = prop;
         return value;
       }
@@ -37263,7 +37276,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
           c->graph.types[value].kind != TYPE_UNIQUE || member(c->graph.types[base], name))
         return TYPE_POISON;
       Property *prop = NEW(c->graph.arena, Property);
-      *prop = (Property){name, value, c->graph.types[base].properties};
+      *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
       c->graph.types[base].properties = prop;
       return value;
     }
@@ -39073,7 +39086,7 @@ static TypeId synth(Checker *c, uint32_t i) {
           if (type == TYPE_POISON || (init != V2_NONE && check_expr(c, init, type, init) == TYPE_POISON))
             return TYPE_POISON;
           Property *p = NEW(c->graph.arena, Property);
-          *p = (Property){.name = name, .type = init == V2_NONE ? pair(c, type, TYPE_UNDEFINED) : type,
+          *p = (Property){.name = name, .name_hash = name ? name_hash(name) : 0, .type = init == V2_NONE ? pair(c, type, TYPE_UNDEFINED) : type,
               .optional = init == V2_NONE, .next = values};
           values = p;
         }
@@ -41485,7 +41498,7 @@ static TypeId synth(Checker *c, uint32_t i) {
             return TYPE_POISON;
         }
         Property *p = NEW(c->graph.arena, Property);
-        *p = (Property){.name = name, .type = type, .readonly = true};
+        *p = (Property){.name = name, .name_hash = name ? name_hash(name) : 0, .type = type, .readonly = true};
         *tail = p;
         tail = &p->next;
       }
@@ -44488,7 +44501,7 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     if (original == TYPE_OBJECT && key) {
       *name = text(c, rhs);
       Property *p = NEW(c->graph.arena, Property);
-      *p = (Property){key, TYPE_UNKNOWN};
+      *p = (Property){key, TYPE_UNKNOWN, .name_hash = key ? name_hash(key) : 0};
       *yes = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = p});
       *no = original;
       return *yes != TYPE_POISON;
@@ -47146,7 +47159,7 @@ static bool erased_tuple_map(Checker *c, V2Type application, V2Type target) {
 static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (depth >= 64 || a == TYPE_POISON || b == TYPE_POISON)
     return false;
-  uint64_t entry_epoch = c->graph.relations_epoch;
+  uint64_t entry_epoch = (*c->graph.relations_epoch);
   ConstraintMemo *memo = NULL;
   if (!c->active_records && !c->active_constraints && !c->active_methods) {
     if (!c->overload_memo)
@@ -47285,7 +47298,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     for (uint32_t m = 0; m < y.count; m++)
       if (overload_related(c, a, y.members[m], depth + 1))
         return true;
-    union_epoch = c->graph.relations_epoch;
+    union_epoch = (*c->graph.relations_epoch);
     union_count = c->graph.count;
   }
   if (x.kind == TYPE_APPLICATION && x.base == b && y.parameter_count == x.count) {
@@ -47730,7 +47743,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_UNION || y.kind == TYPE_UNION) {
     bool all = x.kind == TYPE_UNION;
     bool result = all;
-    if (all || !union_epoch || union_epoch != c->graph.relations_epoch || union_count != c->graph.count) {
+    if (all || !union_epoch || union_epoch != (*c->graph.relations_epoch) || union_count != c->graph.count) {
       V2Type *u = all ? &x : &y;
       for (uint32_t k = 0; k < u->count; k++) {
         result = overload_related(c, all ? u->members[k] : a, all ? b : u->members[k], depth + 1);
@@ -47738,7 +47751,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
           break;
       }
     }
-    if (memo && entry_epoch == c->graph.relations_epoch)
+    if (memo && entry_epoch == (*c->graph.relations_epoch))
       *memo = (ConstraintMemo){a, b, depth, x.uid, y.uid, c->self, entry_epoch, 0, result};
     return result;
   }
@@ -49198,7 +49211,7 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
           return false;
         c->graph.types[fn->pending_type] = c->graph.types[result];
         fn->pending_type = 0;
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
       }
     /* Later inferred functions can already read this local ReturnType. */
     if (!sig->generic && !sig->parameter && !sig->overload && !c->graph.types[sig->result].incomplete)
@@ -49207,7 +49220,7 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
         if (fn && c->graph.types[fn->type].signature == sig && c->graph.types[use->argument].kind != TYPE_ALIAS)
           c->graph.types[use->argument] = c->graph.types[sig->result];
       }
-    c->graph.relations_epoch++;
+    (*c->graph.relations_epoch)++;
   }
   c->async = false;
   c->yielded = 0;
@@ -49248,7 +49261,7 @@ static bool publish(Checker *c, const char *name, TypeId value, TypeId type) {
              (sa->result == sb->result || !sb->result))) {
           if (sb && sb->result) {
             c->graph.types[entry->value] = c->graph.types[value];
-            c->graph.relations_epoch++;
+            (*c->graph.relations_epoch)++;
           }
           return true;
         }
@@ -49473,7 +49486,7 @@ static bool link_module(Checker *c, uint32_t i) {
       Property *p = NEW(c->graph.arena, Property);
       *p = (Property){.name = e->name, .type = e->value, .next = ns->properties, .readonly = true};
       ns->properties = p;
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
     }
     return true;
   }
@@ -49858,7 +49871,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
     TypeId merged = combine_records(c, id, body, false);
     if (merged == TYPE_POISON)
       return false;
-    c->graph.relations_epoch++;
+    (*c->graph.relations_epoch)++;
     c->graph.types[id].properties = c->graph.types[merged].properties;
     c->checked[i] = true;
     return true;
@@ -50267,7 +50280,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
             if (c->project->erasable && !c->module->declaration)
               diagnostic(c, arg, 1294, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
             Property *p = NEW(c->graph.arena, Property);
-            *p = (Property){.name = name, .type = type, .next = c->graph.types[id].properties};
+            *p = (Property){.name = name, .name_hash = name ? name_hash(name) : 0, .type = type, .next = c->graph.types[id].properties};
             p->readonly = modifiers == 2 || node(c, child(c, arg, 0)).kind == KReadonlyKeyword;
             p->optional = optional;
             if (node(c, child(c, arg, 0)).kind == KPrivateKeyword || node(c, child(c, arg, 0)).kind == KProtectedKeyword) {
@@ -50878,7 +50891,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
     c->functions = functions;
     if (pending) {
       c->graph.types[id].incomplete = false;
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
       c->self = constructor;
       for (; pending; pending = pending->next) {
         TypeId value = synth_expr(c, pending->value);
@@ -50891,7 +50904,7 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
   c->graph.types[id].incomplete = false;
   c->self = 0;
   c->types = saved;
-  c->graph.relations_epoch++;
+  (*c->graph.relations_epoch)++;
   return true;
 }
 
@@ -50996,7 +51009,7 @@ static bool declare_interface(Checker *c, uint32_t i, unsigned depth) {
     c->graph.types[b->type].heritage = heritage;
     c->graph.types[b->type].other_bases = bases;
     c->graph.types[b->type].literal = b->name;
-    c->graph.relations_epoch++;
+    (*c->graph.relations_epoch)++;
   }
   c->heritage[i] = 2;
   return true;
@@ -51159,7 +51172,7 @@ static bool ambient_namespace(Checker *c, uint32_t i) {
                 c->graph.types[ke->type] = c->graph.types[updated];
                 if (c->graph.types[updated].kind == TYPE_UNION)
                   v2_index_union(&c->graph, ke->type);
-                c->graph.relations_epoch++;
+                (*c->graph.relations_epoch)++;
               } else if (local_keyof)
                 local_keyof->type = updated;
               c->augmented_keyof_entry = ke;
@@ -51294,7 +51307,7 @@ static bool merged_ambient_class(Checker *c, uint32_t i, uint32_t j) {
   if (constructor == TYPE_POISON)
     return false;
   push(c, &c->values, name, constructor, false);
-  c->graph.relations_epoch++;
+  (*c->graph.relations_epoch)++;
   c->checked[i] = true;
   return true;
 }
@@ -51499,7 +51512,7 @@ static bool declarations(Checker *c, bool forward) {
             .literal = format(c->graph.arena, "%s.%s", name, key)});
         if (tag == TYPE_POISON)
           return false;
-        *p = (Property){key, tag, head, false, true};
+        *p = (Property){key, tag, head, false, true, .name_hash = key ? name_hash(key) : 0};
         head = p;
       }
       TypeId value = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = head});
@@ -51878,7 +51891,7 @@ static bool declarations(Checker *c, bool forward) {
         c->graph.types[existing->type].heritage = heritage;
         c->graph.types[existing->type].other_bases = bases;
         c->graph.types[existing->type].literal = name;
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
         continue;
       }
       if (existing && n.kind == KInterfaceDeclaration && existing->interface_decl) {
@@ -51909,7 +51922,7 @@ static bool declarations(Checker *c, bool forward) {
         TypeId merged = combine_records(c, existing->type, other, false);
         if (merged == TYPE_POISON)
           return false;
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
         c->graph.types[existing->type].properties = c->graph.types[merged].properties;
         continue;
       }
@@ -51977,13 +51990,13 @@ static bool declarations(Checker *c, bool forward) {
           for (V2Entry *e = c->modules[c->index].entries; e; e = e->next)
             if (e->type == old_type)
               e->type = body;
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
           continue;
         }
         c->graph.types[existing->type] = resolved;
         if (resolved.kind == TYPE_UNION)
           v2_index_union(&c->graph, existing->type);
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
         continue;
       }
       if (existing) {
@@ -52054,7 +52067,7 @@ static bool alias_bodies(Checker *c, bool defer_imports, bool projections_only) 
           return decline(c, i, "unresolved forward projection");
         }
         c->graph.types[b->type] = c->graph.types[body];
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
       }
       if (!projections_only && b && c->graph.types[b->type].kind == TYPE_ALIAS && node(c, i).child_count >= j + 3) {
         uint32_t rhs = child(c, i, node(c, i).child_count - 1);
@@ -52165,7 +52178,7 @@ static bool declare_values(Checker *c) {
           c->graph.types[query->type] = c->graph.types[c->functions->type];
           c->graph.types[query->type].module_function = true;
           c->functions->type = query->type;
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
         }
         track(c, c->functions, child(c, i, j + c->signatures[i]->async), LOCAL_VALUE);
       }
@@ -52421,7 +52434,7 @@ static bool bodies(Checker *c) {
               c->checked[d] = true;
             } else {
               c->graph = local.graph;
-              c->graph.relations_epoch++;
+              (*c->graph.relations_epoch)++;
               c->modules[c->index].decline = saved_decline;
               *c->tail = saved_reports;
             }
@@ -52505,7 +52518,7 @@ static bool bodies(Checker *c) {
                 c->checked[d] = true;
               } else {
                 c->graph = local.graph;
-                c->graph.relations_epoch++;
+                (*c->graph.relations_epoch)++;
                 c->modules[c->index].decline = saved_decline;
                 *c->tail = saved_reports;
               }
@@ -52526,7 +52539,7 @@ static bool bodies(Checker *c) {
                 c->checked[d] = true;
               } else {
                 c->graph = local.graph;
-                c->graph.relations_epoch++;
+                (*c->graph.relations_epoch)++;
                 c->modules[c->index].decline = saved_decline;
                 *c->tail = saved_reports;
               }
@@ -52612,7 +52625,7 @@ static bool bodies(Checker *c) {
           c->checked[i] = true;
         } else {
           c->graph = local.graph;
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
           c->modules[c->index].decline = saved_decline;
           *c->tail = saved_reports;
           for (uint32_t h = 0; h < mcount; h++) {
@@ -52637,7 +52650,7 @@ static bool bodies(Checker *c) {
               c->checked[d] = true;
             } else {
               c->graph = local.graph;
-              c->graph.relations_epoch++;
+              (*c->graph.relations_epoch)++;
               c->modules[c->index].decline = saved_decline;
               *c->tail = saved_reports;
               const_blocked = true;
@@ -52697,7 +52710,7 @@ static bool bodies(Checker *c) {
       if (!sig || !sig->result || sig->result == TYPE_POISON || c->graph.types[sig->result].incomplete ||
           !check_alias(c, decl, (node(c, child(c, decl, 0)).kind == KExportKeyword) + 1, use->argument, true))
         return decline(c, decl, "unresolved specialized result");
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
       continue;
     }
     if (!sig || sig->generic || sig->parameter || sig->overload || !sig->result ||
@@ -52705,7 +52718,7 @@ static bool bodies(Checker *c) {
       return decline(c, use->syntax, "unresolved local function result");
     use_binding(c, fn);
     c->graph.types[use->argument] = c->graph.types[sig->result];
-    c->graph.relations_epoch++;
+    (*c->graph.relations_epoch)++;
   }
   return true;
 }
@@ -52938,7 +52951,7 @@ static bool check_statement(Checker *c, uint32_t i) {
         else if (c->graph.types[c->signatures[stmt]->result].kind == TYPE_DEFERRED &&
                  c->graph.types[c->signatures[stmt]->result].incomplete) {
           c->graph.types[c->signatures[stmt]->result] = c->graph.types[ret];
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
         }
         deferred_fns = true;
         continue;
@@ -52962,7 +52975,7 @@ static bool check_statement(Checker *c, uint32_t i) {
         if (!result || result == TYPE_POISON || c->graph.types[result].incomplete)
           return false;
         c->graph.types[fn->pending_type] = c->graph.types[result];
-        c->graph.relations_epoch++;
+        (*c->graph.relations_epoch)++;
       }
       for (PendingArrow *arrow = c->arrows; arrow; arrow = arrow->next) {
         Checker local = *c;
@@ -53526,7 +53539,7 @@ static bool check_statement(Checker *c, uint32_t i) {
           if (!gfield || !gres || gres == TYPE_POISON || (!c->graph.types[gfield->type].incomplete && gfield->type != gres))
             return decline(c, m, "unresolved getter result");
           gfield->type = gres;
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
         }
       }
     }
@@ -53714,7 +53727,7 @@ static bool check_statement(Checker *c, uint32_t i) {
           if (!field || !result || result == TYPE_POISON || (!c->graph.types[field->type].incomplete && field->type != result))
             return decline(c, m, "unresolved getter result");
           field->type = result;
-          c->graph.relations_epoch++;
+          (*c->graph.relations_epoch)++;
         }
       }
       if (node(c, m).kind == KMethodDeclaration && c->signatures[m] && c->signatures[m]->overridden) {
@@ -55247,7 +55260,7 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
         last = last->next;
       last->next = c->graph.types[previous->type].properties;
       c->graph.types[previous->type].properties = props;
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
     } else {
       TypeId value = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .properties = props});
       if (value == TYPE_POISON)
@@ -55461,7 +55474,7 @@ static bool validate_pending(Checker *c, bool tracing) {
     TypeId bound = c->graph.types[use->constraint].aliasTypeArguments[use->syntax];
     if (bound && c->graph.types[use->argument].base == TYPE_UNKNOWN) {
       c->graph.types[use->argument].base = bound;
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
     }
   }
   c->inferred_bounds = NULL;
@@ -55505,7 +55518,7 @@ static bool validate_pending(Checker *c, bool tracing) {
       copy->next = c->graph.types[use->argument].properties;
       c->graph.types[use->argument].properties = copy;
     }
-    c->graph.relations_epoch++;
+    (*c->graph.relations_epoch)++;
   }
   c->alias_bases = NULL;
   for (PendingConstraint *p = c->return_queries; p; p = p->next) {
@@ -55550,7 +55563,7 @@ static bool validate_pending(Checker *c, bool tracing) {
     }
     if (p->closed_projection && (c->graph.types[domain].kind == TYPE_FUNCTION || c->graph.types[domain].kind == TYPE_RECORD)) {
       c->graph.types[p->argument] = c->graph.types[domain];
-      c->graph.relations_epoch++;
+      (*c->graph.relations_epoch)++;
     } else
       c->graph.types[p->argument].default_type = domain;
   }
@@ -56120,7 +56133,7 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
           progressed = true;
         } else {
           *graph = c->graph;
-          graph->relations_epoch++;
+          (*graph->relations_epoch)++;
           *c = snapshot;
           c->graph = *graph;
           memcpy(c->checked, saved_checked, c->ast->nodes_len * sizeof *saved_checked);
@@ -56143,7 +56156,7 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
         decline(c, c->ast->root, "unsupported inferred function or import");
         if (!tracing)
           return false;
-        graph->relations_epoch++;
+        (*graph->relations_epoch)++;
         failed = true;
       }
     }
@@ -56161,7 +56174,7 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
           return false;
         /* Only tracing continues after a failed body. Its provisional type
            IDs can be reused by the next module in the component. */
-        graph->relations_epoch++;
+        (*graph->relations_epoch)++;
         failed = true;
       }
     }
@@ -56191,7 +56204,7 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
         } else
           c->augmented_keyof_entry->type = c->augmented_keyof_type;
       }
-      graph->relations_epoch++;
+      (*graph->relations_epoch)++;
     }
   }
   /* Initializers can add exports after a barrel in the same cycle has run. */

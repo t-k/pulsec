@@ -158,9 +158,15 @@ if (!lintOnly) {
 }
 const cacheVersion = 'pulsec-c-cache-' + hash.digest('hex').slice(0, 16)
 flags.push(`-DPULSEC_CACHE_VERSION="${cacheVersion}"`)
+const debug = process.argv.includes('--debug')
+const lto = process.platform === 'darwin' ? '-flto=thin' : '-flto'
+const release = ['-O3']
+if (!sanitize && !debug && spawnSync(cc, [...extraCflags, lto, '-x', 'c', '-', '-o', '/dev/null'], {
+  input: 'int main(void) { return 0; }', stdio: ['pipe', 'ignore', 'ignore']
+}).status === 0) release.push(lto)
 const result = spawnSync(cc, [
   ...flags, ...macosMinFlags, ...extraCflags,
-  ...(sanitize ? ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer'] : ['-O2']),
+  ...(sanitize ? ['-DPULSEC_SANITIZE', '-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer'] : debug ? ['-g', '-O0'] : release),
   ...sources,
   ...core.map(file => native + '/check/' + file + '.c'), '-o', output
 ], { cwd: here, stdio: 'inherit' })

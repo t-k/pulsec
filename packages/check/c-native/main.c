@@ -516,6 +516,11 @@ int main(int argc, char **argv) {
     if (shadow && stats_enabled())
       emit_stats(&p, status, 0, 0, 0, shadow);
   }
+#if defined(PULSEC_SANITIZE) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
   release_project(&p);
+#else
+  fflush(stdout);
+  fflush(stderr);
+#endif
   return status;
 }

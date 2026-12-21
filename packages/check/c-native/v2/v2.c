@@ -489,6 +489,8 @@ void v2_run_project(Project *p) {
       p->files[i]->unsupported_reason = units[i].ast.diag_len ? "parse failed"
                                       : modules[i].checker ? "component failed" : "module preparation failed";
   }
+  if (getenv("PULSEC_V2_TYPE_STATS"))
+    fprintf(stderr, "types=%u size=%zu\n", graph.count, sizeof(V2Type));
   if (tracing) {
     for (size_t i = 0; i < p->count; i++) {
       if (!p->files[i]->unsupported)

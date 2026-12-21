@@ -34,6 +34,7 @@ struct Property {
   TypeId owner;
   bool protected_member, wraps_this, independent_signature, abstract_field, instance_method, forbids_undefined;
   TypeId write_type, projection, entry_type, exact_type;
+  uint32_t name_hash;
 };
 typedef struct TypeMapper TypeMapper;
 struct TypeMapper {
@@ -54,28 +55,37 @@ typedef struct InterfaceBase {
   struct InterfaceBase *next;
 } InterfaceBase;
 typedef struct {
-  V2TypeKind kind;
-  TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal, *enum_value;
   const V2AstNode *binder;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map, predicate_refinement, ground;
-  enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
-  enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   const Instantiated *instance;
-  TypeId heritage, application, closed_alias, implemented;
   InterfaceBase *other_bases;
-  uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
-  uint32_t aliasCount;
   TypeId *members, *display;
   TypeId *parameters;
-  uint32_t parameter_count;
-  uint32_t count, optional_count;
-  uint32_t uid;
   Signature *signature;
   Property *properties;
   struct V2Entry *namespace_entries;
+  V2TypeKind kind;
+  TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
+  bool fresh : 1, readonly : 1, inferred : 1, incomplete : 1, lazy : 1, intersection : 1, conditional : 1, all_keys : 1, array_interface : 1, trailing_rest : 1, all_spreads : 1, module_function : 1, projected_keys : 1, readonly_output : 1, optional_map : 1, predicate_refinement : 1, ground : 1;
+  enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance : 2;
+  enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping : 2;
+  TypeId heritage, application, closed_alias, implemented;
+  uint32_t aliasSymbol;
+  uint32_t aliasCount;
+  uint32_t parameter_count;
+  uint32_t count, optional_count;
+  uint32_t uid;
 } V2Type;
+enum { NAME_BUCKETS = 1024, UNION_BUCKETS = 65536 };
+struct NameIndex {
+  uint32_t indexed;
+  struct NameEntry *entries[NAME_BUCKETS];
+};
+struct UnionIndex {
+  uint32_t indexed;
+  struct UnionEntry *buckets[UNION_BUCKETS];
+};
 typedef struct {
   Arena *arena;
   V2Type *types;
@@ -86,7 +96,7 @@ typedef struct {
   struct NameIndex *names;
   struct LibraryLines *library_lines;
   struct RelationEntry *relations;
-  uint64_t relations_epoch;
+  uint64_t *relations_epoch;
   struct UnionScratch *union_scratch;
   Property *symbol_members;
   uint32_t *next_uid;
