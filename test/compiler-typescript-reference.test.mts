@@ -984,6 +984,8 @@ test('a namespace with exported variables, functions and classes is lowered as T
     // A name behind a dot is a property, not a reference to the exported variable.
     'namespace Scope { export const ScopeType = scopeManager.ScopeType; }\nexport {};',
     'export namespace N { export const a = 1; export const b = o.a + o?.a; }',
+    // A property key is no occurrence of the exported variable.
+    'export namespace N { export const a = 1; export const b = { a: 2 }; }',
     // The namespace is a value and shares its name with a type.
     'export interface N { a: 1 }\nexport namespace N { export const a = 1; }',
     'namespace N { export type T = 1 }\nnamespace N { export const a = 1; }\nexport {};',
@@ -992,7 +994,6 @@ test('a namespace with exported variables, functions and classes is lowered as T
   }
   for (const source of ['export namespace N { export const a = 1; }\nexport enum N { A }',
     'import { N } from "m";\nexport namespace N { export const a = 1; }',
-    'export namespace N { export const a = 1; export const b = { a: 2 }; }',
     'export namespace N { export enum E { A } export enum E { B } }']) {
     assert.notEqual(compile(Buffer.from(source), { file: 'space.ts' }).backend, 'pulse', source);
   }
@@ -2073,7 +2074,7 @@ test('a reference to a variable that a namespace exports is written as a propert
     // An occurrence that is no reference leaves the namespace to TypeScript.
     // A string that is the name and nothing else is no occurrence of it.
     // A shorthand property is a reference: `{ a }` is written `{ a: N.a }`.
-    if (['Key', 'ShadowedParameter'].includes(row.Form)) assert.equal(result.backend, 'typescript', source);
+    if (row.Form === 'ShadowedParameter') assert.equal(result.backend, 'typescript', source);
     else { assert.equal(result.backend, 'pulse', source); native++; }
   }
   assert.ok(native >= 25, String(native));
@@ -2531,7 +2532,7 @@ test('an enum member may take its value from a member of something the file does
     'import { L } from "l";\nexport enum W { A = L.x.y, B }',
     'import { L } from "l";\nenum W { A = L.a, B = A }\nexport { W };',
     // A member of an enum, a namespace or an alias of the file may be a constant, and so may the result of an operator.
-    'enum O { a = 1 }\nexport enum W { A = O.a }',
+    'enum O { a = 1 }\nexport enum W { A = O.b }',
     'namespace N { export enum O { a = 1 } }\nexport enum W { A = N.O.a }',
     'import O = Q.R;\nexport enum W { A = O.a }',
     'import * as t from "t";\nexport enum K { y = t.B | 1 }',
@@ -2542,6 +2543,8 @@ test('an enum member may take its value from a member of something the file does
   ]) {
     assert.notEqual(sameAsTypeScript(source, 'foreign.ts').backend, 'pulse', source);
   }
+  // A constant member of an earlier enum of the file is written as its value.
+  assert.equal(sameAsTypeScript('enum O { a = 1 }\nexport enum W { A = O.a }', 'foreign.ts').backend, 'pulse');
 });
 
 test('declare stands behind other modifiers, and readonly may precede abstract', () => {
@@ -2982,10 +2985,13 @@ test('a namespace with many exported variables counts their occurrences in one r
   assert.equal(run(result.code), '1,200,400,0,0|value7');
   assert.match(result.code, /Big\.value399\s*= Big\.value398 \+ 1;/);
   // One occurrence among them that is no read declines the whole namespace.
-  for (const extra of ['export function f(value200: number) { return value200; }', 'export const k = { value200: 1 };', 'label: { const value200 = 1; }']) {
+  for (const extra of ['export function f(value200: number) { return value200; }', 'label: { const value200 = 1; }']) {
     const declined = `export namespace Big {\n${variables.join('\n')}\n${extra}\n}`;
     assert.notEqual(compile(Buffer.from(declined), { file: 'many.ts' }).backend, 'pulse', extra);
   }
+  // A property key is no occurrence.
+  const key = `export namespace Big {\n${variables.join('\n')}\nexport const k = { value200: 1 };\n}`;
+  assert.equal(sameAsTypeScript(key, 'many.ts').backend, 'pulse');
 });
 
 test('a file with well over a thousand top-level names is compiled natively', () => {
