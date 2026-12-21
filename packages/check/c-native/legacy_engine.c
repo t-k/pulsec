@@ -7811,17 +7811,21 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                     if (ir->kinds[arm] == PULSEC_TK_RECORD && ir->b[arm] == 0)
                       tmask |= TRUTH_FALSY | TRUTH_TRUTHY;
                     else if (ir->kinds[arm] == PULSEC_TK_RECORD) {
-                      bool prim_like = false;
+                      bool prim_like = false, has_required = false;
                       for (unsigned k = ir->a[arm]; k < ir->a[arm] + ir->b[arm]; k++) {
                         Type pt = ir->props[k];
+                        if (!(ir->prop_flags[k] & PULSEC_FLAG_OPTIONAL))
+                          has_required = true;
                         if (ir->keys[k] == PULSEC_KEY_INDEX_STRING ||
-                            (ir->key_names[k] && eq(ir->key_names[k], "length")) ||
+                            (ir->key_names[k] && (eq(ir->key_names[k], "length") || eq(ir->key_names[k], "constructor") ||
+                                                  eq(ir->key_names[k], "toString") || eq(ir->key_names[k], "valueOf") ||
+                                                  eq(ir->key_names[k], "toLocaleString"))) ||
                             (pt && ir->kinds[pt] == PULSEC_TK_FUNCTION)) {
                           prim_like = true;
                           break;
                         }
                       }
-                      tmask |= prim_like ? TRUTH_UNSURE : TRUTH_TRUTHY;
+                      tmask |= (prim_like || !has_required) ? TRUTH_UNSURE : TRUTH_TRUTHY;
                     } else
                       tmask |= TRUTH_TRUTHY;
                   } else {

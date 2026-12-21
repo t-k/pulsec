@@ -158,6 +158,13 @@ test('no-unnecessary-condition allows constant loops and handles literals, narro
   compare(t, 'export function g(x: Record<string, { a: number }>) { return x.missing?.a; }', 0, false)
   compare(t, 'export function g(x?: { a(): { b: number } }) { return x?.a()?.b; }', 1, false)
   compare(t, 'export function g(x?: { a: [{ b: number }] }) { return x?.a[0]?.b; }', 1, false)
+  // R3 regressions: template literal & union index keys, assignment/comma unchecked index, leading-rest tuple ?., weak record & constructor prop
+  compare(t, 'export function g(x: { [k: `data${string}`]: { a: number } }) { return [x["dataMissing"]?.a, x.dataMissing?.a]; }', 0, false)
+  compare(t, 'export function g(x: { [k: symbol]: { a: number }; foo: { a: number } }, k: symbol | "foo") { return x[k]?.a; }', 0, false)
+  compare(t, 'export function g(xs: { a: number }[], x: { a: number }, i: number) { return [(x = xs[i])?.a, (0, xs[i])?.a]; }', 0, false)
+  compare(t, 'export function g(x?: { a: [...{ b: number }[], undefined] }) { return x?.a[0]?.b; }', 0, false)
+  compare(t, 'export function g(x: { toString?: unknown }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(x: { constructor: unknown }) { if (x) {} }', 0, false)
 })
 
 test('no-unnecessary-condition messages and RuleTester', () => {

@@ -995,7 +995,12 @@ function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Ex
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
       return isPossiblyUncheckedIndex(checker, cur.left) || isPossiblyUncheckedIndex(checker, cur.right)
     }
-    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+    if (
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken ||
+      op === ts.SyntaxKind.EqualsToken ||
+      op === ts.SyntaxKind.CommaToken
+    ) {
       return isPossiblyUncheckedIndex(checker, cur.right)
     }
   }
@@ -1006,7 +1011,7 @@ function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Ex
     const objType = checker.getNonNullableType(checker.getTypeAtLocation(cur.expression))
     if (
       checker.getPropertyOfType(objType, cur.name.text) === undefined &&
-      checker.getIndexTypeOfType(objType, ts.IndexKind.String) !== undefined
+      checker.getIndexInfosOfType(objType).length > 0
     ) {
       return true
     }
@@ -1019,26 +1024,27 @@ function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Ex
     if (ts.isNumericLiteral(idx)) {
       const n = Number(idx.text)
       const target = (objType as TsTypes.TypeReference).target as TsTypes.TupleType
-      if (Number.isInteger(n) && n >= 0 && n < (target.minLength ?? 0)) return false
+      const flags = target.elementFlags ?? []
+      const restIdx = flags.findIndex((f) => (f & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) !== 0)
+      if (Number.isInteger(n) && n >= 0 && n < (target.minLength ?? 0) && (restIdx === -1 || n < restIdx)) {
+        return false
+      }
     }
     return true
   }
-  if (
-    checker.isArrayType(objType) ||
-    checker.getIndexTypeOfType(objType, ts.IndexKind.Number) !== undefined ||
-    checker.getIndexTypeOfType(objType, ts.IndexKind.String) !== undefined
-  ) {
-    return true
-  }
+  if (checker.isArrayType(objType)) return true
+  const indexInfos = checker.getIndexInfosOfType(objType)
+  if (indexInfos.length === 0) return false
   const argType = checker.getTypeAtLocation(cur.argumentExpression)
-  if ((argType.flags & ts.TypeFlags.ESSymbolLike) !== 0) {
-    if ((argType.flags & ts.TypeFlags.UniqueESSymbol) !== 0) {
-      const symName = (argType as TsTypes.UniqueESSymbolType).escapedName
-      if (objType.getProperties().some((p) => p.escapedName === symName)) return false
+  const keyParts = argType.isUnion() ? argType.types : [argType]
+  for (const part of keyParts) {
+    if (part.isStringLiteral() && checker.getPropertyOfType(objType, part.value) !== undefined) continue
+    if (part.isNumberLiteral() && checker.getPropertyOfType(objType, String(part.value)) !== undefined) continue
+    if ((part.flags & ts.TypeFlags.UniqueESSymbol) !== 0) {
+      const symName = (part as TsTypes.UniqueESSymbolType).escapedName
+      if (objType.getProperties().some((p) => p.escapedName === symName)) continue
     }
-    if (checker.getIndexInfosOfType(objType).some((info) => (info.keyType.flags & ts.TypeFlags.ESSymbolLike) !== 0)) {
-      return true
-    }
+    return true
   }
   return false
 }
@@ -1196,8 +1202,14 @@ function nonShortCircuitedType(checker: TsTypes.TypeChecker, expr: TsTypes.Expre
     } else if (ts.isElementAccessExpression(expr)) {
       const base = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
       if (checker.isTupleType(base) && ts.isNumericLiteral(expr.argumentExpression)) {
-        const elem = tupleElementAt(checker, base as TsTypes.TypeReference, Number(expr.argumentExpression.text))
-        if (elem) return elem
+        const idx = Number(expr.argumentExpression.text)
+        const target = (base as TsTypes.TypeReference).target as TsTypes.TupleType
+        const flags = target.elementFlags ?? []
+        const restIdx = flags.findIndex((f) => (f & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) !== 0)
+        if (restIdx === -1 || idx < restIdx) {
+          const elem = tupleElementAt(checker, base as TsTypes.TypeReference, idx)
+          if (elem) return elem
+        }
       }
     }
   }
