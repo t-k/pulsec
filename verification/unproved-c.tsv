@@ -1778,3 +1778,21 @@ packages/check/c-native/v2/lint.h	v2_lint_receiver_has_unchecked_prop	RECURSION	
 packages/check/c-native/v2/check.c	eopt_mismatch	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Formats arena strings and updates linked diagnostic records.
 packages/check/c-native/v2/check.c	jsx_check_prop	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Checks AST values and restores the diagnostic list after type synthesis.
 packages/check/c-native/v2/check.c	eopt_spread_mismatch	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Compares property references through the mutable type relation graph.
+native/compiler/addon.c	css_copy_string	FFI	scripts/verify-css.sh	N-API handles and transferred UTF-8 buffers in css_copy_string.
+native/compiler/addon.c	css_read_file	FFI	scripts/verify-css.sh	N-API handles and transferred UTF-8 buffers in css_read_file.
+native/compiler/addon.c	css_export	FFI	scripts/verify-css.sh	N-API handles and transferred UTF-8 buffers in css_export.
+native/compiler/css.c	append	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in append.
+native/compiler/css.c	atom	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in atom.
+native/compiler/css.c	compact	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in compact.
+native/compiler/css.c	diagnostic	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in diagnostic.
+native/compiler/css.c	expand	RECURSION	scripts/verify-css.sh	Recursive import graph or nested CSS rule traversal in expand.
+native/compiler/css.c	finish	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in finish.
+native/compiler/css.c	location	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in location.
+native/compiler/css.c	matches	CSTR	scripts/verify-css.sh	NUL-terminated CSS token comparison or path formatting in matches.
+native/compiler/css.c	put	CSTR	scripts/verify-css.sh	NUL-terminated CSS token comparison or path formatting in put.
+native/compiler/css.c	quoted	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in quoted.
+native/compiler/css.c	resolve_path	CSTR	scripts/verify-css.sh	NUL-terminated CSS token comparison or path formatting in resolve_path.
+native/compiler/css.c	rules	RECURSION	scripts/verify-css.sh	Recursive import graph or nested CSS rule traversal in rules.
+native/compiler/css.c	tmt_css_bundle	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in tmt_css_bundle.
+native/compiler/css.c	tmt_css_minify	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in tmt_css_minify.
+native/compiler/css.c	tmt_css_parse	PTR_GRAPH	scripts/verify-css.sh	Mutable output buffer ownership and parser cursor or reader context in tmt_css_parse.

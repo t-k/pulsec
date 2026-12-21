@@ -41,6 +41,8 @@ export interface BundleResult {
   code: string;
   map: string | null;
   chunks: BundleChunk[];
+  /** Combined side-effect stylesheets, also included in chunks for writing. */
+  cssAssets?: BundleChunk[];
   totalModules: number;
   liveModules: number;
 }

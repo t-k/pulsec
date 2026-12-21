@@ -1,0 +1,61 @@
+{
+  "name": "@pulsec/css",
+  "version": "0.1.0",
+  "description": "Native C11 CSS parser, minifier and @import bundler.",
+  "keywords": [
+    "css",
+    "minify",
+    "bundle",
+    "parser",
+    "native",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/css"
+  },
+  "type": "module",
+  "bin": {
+    "pulsec-css": "dist/bin/pulsec-css.mjs"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-ts.mts --package css",
+    "prepack": "node ../../scripts/build-ts.mts --package css --clean",
+    "test": "node --test test/*.test.mts"
+  },
+  "dependencies": {
+    "pulsec": "^0.11.0"
+  }
+}

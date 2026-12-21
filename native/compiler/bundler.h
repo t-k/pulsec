@@ -35,6 +35,7 @@ enum {
   TMT_BND_OPT_KEEP_NAMES     = 1U << 4,
   TMT_BND_OPT_KEEP_LEGAL     = 1U << 5,
   TMT_BND_OPT_RESOLVE_NM     = 1U << 6, /* resolve node_modules */
+  TMT_BND_OPT_DISK_OVERLAY   = 1U << 8,
   TMT_BND_OPT_HMR_RUNTIME    = 1U << 7, /* emit HMR-capable module registry */
 };
 

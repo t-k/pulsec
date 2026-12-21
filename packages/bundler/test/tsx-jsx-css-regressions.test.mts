@@ -204,25 +204,14 @@ test('bundler rejects unsupported jsx modes and runtimes (preserve, solid-js) in
   }
 });
 
-test('bundler rejects .css and unsupported asset imports with importing and imported file names', () => {
-  assert.throws(
-    () => bundle({
-      entry: '/v/c.ts',
-      files: {
-        '/v/c.ts': 'import "./s.css"; export const a = 1;',
-        '/v/s.css': '.x{color:red}',
-      },
-      format: 'esm',
-      resolveNodeModules: false,
-    }),
-    (err) => {
-      assert.match(err.message, /Unsupported asset import/);
-      assert.match(err.message, /\.\/s\.css/);
-      assert.match(err.message, /\/v\/s\.css/);
-      assert.match(err.message, /\/v\/c\.ts/);
-      return true;
-    },
-  );
+test('bundler extracts CSS and honors external imports', () => {
+  const result = bundle({
+    entry: '/v/c.ts',
+    files: { '/v/c.ts': 'import "./s.css"; export const a = 1;', '/v/s.css': '.x{color:red}' },
+    format: 'esm',
+    resolveNodeModules: false,
+  });
+  assert.equal(result.cssAssets[0].code, '.x{color:red}');
 
   // Externalizing CSS remains allowed
   const extRes = bundle({

@@ -357,6 +357,7 @@ function buildNativeConfig(options: Partial<BundlerTypes.BundleOptions> = {}): N
 
   if (options.files && typeof options.files === 'object') {
     const paths = Object.keys(options.files);
+    if (!paths.length) throw new Error('Unresolved entry in empty virtual file map');
     cfg.vfilePaths = paths;
     cfg.vfileContents = paths.map((p) => options.files![p]);
   }
@@ -416,12 +417,130 @@ function bundleEachEntry(cfg: NativeBundleConfig): NativeBundleResult {
   return merged;
 }
 
+// Use the analyzer's ordered edges so comments, strings and type imports never
+// become assets. Keep CSS out of the JS parser by blanking only the corresponding imports.
+function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.BundleOptions>): Map<string, string[]> {
+  const virtual = Boolean(cfg.vfilePaths?.length);
+  if (virtual && !cfg.vfilePaths!.some(file => file.endsWith('.css'))) return new Map();
+  const local = !__dirname.includes(`${path.sep}node_modules${path.sep}`);
+  const analyzer = (local ? require('../../analyzer/dist/index.cjs') : require('@pulsec/analyzer')) as typeof import('../../analyzer/index.js');
+  const isStyle = (spec: string) => spec.endsWith('.css') && (spec.startsWith('.') || path.isAbsolute(spec));
+  const external = (spec: string) => cfg.external?.some(prefix => spec === prefix || spec.startsWith(prefix + '/')) ?? false;
+  const files = virtual ? options.files : undefined;
+  const resolver = new analyzer.FastModuleResolver({
+    fileMap: files,
+    external: spec => isStyle(spec) || external(spec),
+    resolveNodeModules: options.resolveNodeModules !== false,
+    runtimeOnly: true,
+  });
+  const entries = cfg.entries.map(entry => {
+    const file = virtual ? entry : path.resolve(cfg.cwd, entry);
+    return resolver.resolve(file, './' + path.basename(file)).path ?? file;
+  });
+  const graph = analyzer.buildDependencyGraph({ entries, files, resolver, concurrency: cfg.concurrency });
+
+  const styles = new Set<string>();
+  const seen = new Set<string>();
+  function visit(file: string) {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const edge of graph.nodes.get(file)?.edges ?? []) {
+      if (edge.isTypeOnly || edge.isResolve) continue;
+      if (edge.kind === 'import' && isStyle(edge.specifier) && !external(edge.specifier)) {
+        if (edge.bindings?.length) throw new Error('CSS imports must be side-effect only: ' + edge.specifier);
+        styles.add(path.isAbsolute(edge.specifier) ? edge.specifier : path.join(path.dirname(file), edge.specifier));
+      } else if (edge.to) visit(edge.to);
+    }
+  }
+  const byEntry = new Map<string, string[]>();
+  const modules = new Set<string>();
+  for (const entry of graph.entries) {
+    seen.clear();
+    styles.clear();
+    visit(entry);
+    if (styles.size) byEntry.set(entry, [...styles]);
+    for (const file of seen) modules.add(file);
+  }
+  if (!byEntry.size) return byEntry;
+
+  // Overlay only edited modules so native disk resolution retains package metadata.
+  const sources = new Map<string, string | Uint8Array>();
+  if (virtual) {
+    for (const [name, source] of Object.entries(options.files!)) sources.set(path.normalize(name), source);
+  } else {
+    cfg.entries = graph.entries;
+    cfg.flags |= 1 << 8; // TMT_BND_OPT_DISK_OVERLAY
+  }
+  for (const file of modules) {
+    const imports = graph.nodes.get(file)?.analysis?.imports ?? [];
+    const source = virtual ? sources.get(file) : fs.readFileSync(file);
+    if (!source) continue;
+    let text: string | undefined;
+    let bytes: Buffer | undefined;
+    for (const imp of imports) {
+      if (imp.kind === 'type' || !isStyle(imp.specifier) || external(imp.specifier)) continue;
+      if (typeof source !== 'string') {
+        bytes ??= Buffer.from(source);
+        for (let i = imp.start; i < imp.end; i++) {
+          if (bytes[i] !== 10 && bytes[i] !== 13) bytes[i] = 32;
+        }
+        continue;
+      }
+      text ??= source;
+      const blank = text.slice(imp.start, imp.end).replace(/[^\r\n]/g, ' ');
+      text = text.slice(0, imp.start) + blank + text.slice(imp.end);
+    }
+    if (bytes || text !== undefined) sources.set(file, bytes ?? text!);
+  }
+  cfg.vfilePaths = [...sources.keys()];
+  cfg.vfileContents = [...sources.values()];
+  return byEntry;
+}
+
 /**
  * Bundle one or more JS/TS/TSX entry points in a single native C11+SIMD pass.
  */
 function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes.BundleResult {
+  if (options.files) {
+    const normalize = (name: string) => path.normalize(name.replaceAll('\\', '/'));
+    options = {
+      ...options,
+      files: Object.fromEntries(Object.entries(options.files).map(([name, source]) => [normalize(name), source])),
+      entry: options.entry && normalize(options.entry),
+      entries: options.entries?.map(normalize),
+    };
+  }
   const cfg = buildNativeConfig(options);
-  const res = cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : native.bundleNative(cfg);
+  const run = () => cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : native.bundleNative(cfg);
+  let res: NativeBundleResult;
+  let cssAssets: BundlerTypes.BundleChunk[] | undefined;
+  try {
+    res = run();
+  } catch (err) {
+    // Keep JS-only builds on the native fast path.
+    if (!(err instanceof Error) || !/^Unsupported asset import '.*\.css' /.test(err.message)) throw err;
+    const styles = collectStyles(cfg, options);
+    if (!styles.size) throw err;
+    res = run();
+    const css = (__dirname.includes(`${path.sep}node_modules${path.sep}`) ? require('@pulsec/css') : require('../../css/dist/index.cjs')) as typeof import('../../css/index.js');
+    cssAssets = [];
+    for (const entry of res.chunks) {
+      if (!entry.isEntry || !entry.entryPoint) continue;
+      const entries = styles.get(entry.entryPoint);
+      if (!entries) continue;
+      const fileName = entry.fileName.replace(/\.[^.]+$/, '.css');
+      const { code } = css.bundleCss({
+        entries,
+        cwd: cfg.cwd,
+        vfiles: options.files,
+        minify: options.minify,
+        legalComments: cfg.flags & FLAG.KEEP_LEGAL ? 'inline' : 'none',
+        outdir: options.outDir ? path.resolve(options.outDir) : cfg.cwd,
+      });
+      cssAssets.push({ fileName, code, entryPoint: entry.entryPoint, isEntry: false, isDynamicEntry: false, map: null });
+    }
+    res.chunks.push(...cssAssets);
+  }
 
   if (options.write === true && options.outDir) {
     const outDir = path.resolve(options.outDir);
@@ -443,6 +562,7 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
     code,
     map,
     chunks: res.chunks,
+    ...(cssAssets && { cssAssets }),
     totalModules: res.totalModules,
     liveModules: res.liveModules,
   };
