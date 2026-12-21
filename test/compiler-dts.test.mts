@@ -473,3 +473,109 @@ test('emitDeclaration Astra Phase 1 review regressions: ASI private field, const
     }
   }
 });
+
+function assertNativeMatchesTsc(source) {
+  const r = emitDeclaration(source, { file: 'mod.ts' });
+  assert.equal(r.backend, 'native', source);
+  assert.deepEqual(r.diagnostics, [], source);
+  const expected = ts.transpileDeclaration(source, {
+    fileName: 'mod.ts',
+    reportDiagnostics: true,
+    compilerOptions: { isolatedDeclarations: true, declaration: true, noImplicitOverride: true },
+  });
+  assert.equal(expected.diagnostics.length, 0, source);
+  assert.deepEqual(astShape(r.code), astShape(expected.outputText), `SOURCE:\n${source}\nOURS:\n${r.code}\nTS:\n${expected.outputText}`);
+}
+
+function assertNotNative(source) {
+  assert.notEqual(emitDeclaration(source, { file: 'mod.ts' }).backend, 'native', source);
+}
+
+test('emitDeclaration emits `export default function` natively', () => {
+  for (const source of [
+    `export interface Emitter<Events extends Record<string, unknown>> {
+  emit<Key extends keyof Events>(): void;
+}
+export default function mitt<Events extends Record<string, unknown>>(): Emitter<Events> {
+  return { emit() {} };
+}
+`,
+    'export default function (a: string): void {}\n',
+    'export default function<T>(a: T): T { return a; }\n',
+    'export default async function f(a?: string): Promise<void> {}\n',
+    'export default function f(a: number) { return 1; }\n',
+    'export default function* (): Generator<number> {}\n',
+    'export default function f(): void {}\nexport { f };\n',
+    'import type { A } from "a";\nexport default function (): { x: A } { return null!; }\n',
+  ]) assertNativeMatchesTsc(source);
+
+  for (const source of [
+    'export default function (): void {}\nexport default function g(): void {}\n',
+    'const a = 1;\nexport { a as default };\nexport default function (): void {}\n',
+    'export default function f(): void;\nexport default function f(a?: any) {}\n',
+    'export default function () {}\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration emits generator functions natively', () => {
+  for (const source of [
+    'export function* range<T = number>(): Generator<T> {\n  if (true) {}\n}\n',
+    'export async function* r(a: number = 1): AsyncGenerator<number> { yield a; }\n',
+    'export function *g(): Generator<number> { yield 1; }\n',
+    'function* g(): Generator<number> {}\nexport const x: typeof g = g;\n',
+    'async function* g(): AsyncGenerator<number> {}\nexport const x: typeof g = g;\n',
+  ]) assertNativeMatchesTsc(source);
+
+  for (const source of [
+    'export function* f() {}\n',
+    'export function* f(): Generator<number>;\nexport function* f(): Generator<number> {}\n',
+    'export function* f(): Generator<number> { const = ; }\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration drops `override` from class members natively', () => {
+  assertNativeMatchesTsc(`export class A extends B {
+  override get supportsCreateIfNotExists(): boolean { return false; }
+  override async releaseMigrationLock(): Promise<void> {}
+  public override readonly a: number = 1;
+  protected static override b(): void {}
+  private override c(): void {}
+}
+`);
+  assertNativeMatchesTsc('export abstract class A extends B { abstract override f(): void; override g: string; }\n');
+
+  for (const source of [
+    'export class A extends B { async override f(): void {} }\n',
+    'export class A extends B { override static f(): void {} }\n',
+    'export class A extends B { override override f(): void {} }\n',
+    'export class A extends B { override constructor() {} }\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration handles files without any export natively', () => {
+  for (const source of [
+    'core.globalConfig.postProcessor = (inst: any) => {\n  const shim = (p: any, c: any): any => {\n    try {} finally {}\n  };\n};\n',
+    'import * as core from "./core";\nlet compiling = false;\ncore.x = (i: any) => { try {} catch {} };\n',
+    'import "x";\nconst a = 1;\n',
+    'import "x";\nimport { a } from "y";\na();\n',
+    'import { a } from "x";\nimport type { B } from "y";\na();\n',
+    'foo();\nif (a) { b(); }\n',
+    'console.log("import.meta");\n',
+  ]) assertNativeMatchesTsc(source);
+
+  // Scripts keep their declarations, and augmentations or import.meta/top-level await modules are left to TypeScript.
+  for (const source of [
+    'console.log(import.meta.url);\n',
+    'if (import.meta.url) { foo(); }\n',
+    'await Promise.resolve();\n',
+    'const a = 1;\n',
+    'x = 1\nclass C {}\n',
+    'x = 1\ninterface I {}\n',
+    'x()\ndeclare const y: number;\n',
+    'x()\ndeclare namespace N { const a: 1 }\n',
+    'x(); declare global { interface W {} }\n',
+    'import "x";\ndeclare global { interface W { a: 1 } }\n',
+    'import "x";\ndeclare module "y" { interface W { a: 1 } }\n',
+    'foo(;\n',
+  ]) assertNotNative(source);
+});

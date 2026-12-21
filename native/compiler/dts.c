@@ -3996,7 +3996,7 @@ static bool emit_class_decl(
     /* Parse member modifiers. */
     uint8_t vis = 0; /* 0=none, 1=public, 2=protected, 3=private */
     bool m_static = false, m_readonly = false, m_abstract = false, m_async = false;
-    bool m_get = false, m_set = false;
+    bool m_get = false, m_set = false, m_override = false;
 
     for (;;) {
       const int64_t nt = skip_trivia(src, mlim, mp);
@@ -4009,6 +4009,19 @@ static bool emit_class_decl(
       else if (match_kw(src, mlim, mp, "readonly", 8) && !m_readonly) { m_readonly = true; mp += 8; }
       else if (match_kw(src, mlim, mp, "abstract", 8) && !m_abstract) { m_abstract = true; mp += 8; }
       else if (match_kw(src, mlim, mp, "async", 5) && !m_async) { m_async = true; mp += 5; }
+      else if (match_kw(src, mlim, mp, "override", 8) && !m_override && !m_async && !m_readonly) {
+        /* `override` is dropped from .d.ts. Accept it only as a modifier directly followed by a member
+         * name (or `get`/`async`/`readonly`) on the same line; misordered modifiers fall back. */
+        const int64_t ov = skip_trivia(src, mlim, mp + 8U);
+        if (ov < 0 || (uint32_t)ov >= mlim || !is_id_start(src[ov]) ||
+            memchr(src + mp, '\n', (uint32_t)ov - mp) || memchr(src + mp, '\r', (uint32_t)ov - mp) ||
+            match_kw(src, mlim, (uint32_t)ov, "public", 6) || match_kw(src, mlim, (uint32_t)ov, "protected", 9) ||
+            match_kw(src, mlim, (uint32_t)ov, "private", 7) || match_kw(src, mlim, (uint32_t)ov, "static", 6) ||
+            match_kw(src, mlim, (uint32_t)ov, "abstract", 8)) {
+          ok = false; break;
+        }
+        m_override = true; mp += 8;
+      }
       else if (match_kw(src, mlim, mp, "override", 8) || match_kw(src, mlim, mp, "declare", 7) ||
                match_kw(src, mlim, mp, "accessor", 8)) {
         ok = false; break;
@@ -4075,6 +4088,7 @@ static bool emit_class_decl(
     const dts_span_t mname = { mname_start, mname_end - mname_start };
     const bool is_ctor = (!m_static && !m_readonly && !m_abstract && !m_async && !m_get && !m_set &&
                           mname.len == 11U && memcmp(src + mname.start, "constructor", 11) == 0);
+    if (is_ctor && m_override) { ok = false; break; }
 
     int64_t after_name = skip_trivia(src, mlim, mname_end);
     if (after_name < 0 || (uint32_t)after_name >= mlim) { ok = false; break; }
@@ -6197,6 +6211,8 @@ static tmt_dts_result_t emit_dts_impl(
   bool ok = true;
   uint32_t pos = 0;
 
+  /* Counts top-level statements and, among them, those that declare nothing (expressions, `if`). */
+  uint32_t stmt_count = 0, expr_stmt_count = 0;
   while (pos < size) {
     if (decls.len > prev_decls_len) {
       if (!iter_prim_only) decls_may_ref_id = true;
@@ -6208,6 +6224,7 @@ static tmt_dts_result_t emit_dts_impl(
     pos = (uint32_t)t;
     if (pos >= size) break;
     if (source[pos] == ';') { pos++; continue; }
+    stmt_count++;
 
     /* 1. import statement */
     if (match_kw(source, size, pos, "import", 6)) {
@@ -6983,10 +7000,23 @@ static tmt_dts_result_t emit_dts_impl(
         break;
       }
 
-      /* export [async] function name<...>(params): Ret { ... } or overload signature */
+      /* export [default] [async] function[*] [name]<...>(params): Ret { ... } or overload signature */
       {
-        bool is_async_fn = false;
+        bool is_async_fn = false, is_default_fn = false, is_generator_fn = false;
         uint32_t fp = p;
+        if (match_kw(source, size, p, "default", 7)) {
+          const int64_t ad = skip_trivia(source, size, p + 7U);
+          if (ad > 0 && (uint32_t)ad < size) {
+            if (match_kw(source, size, (uint32_t)ad, "function", 8)) {
+              is_default_fn = true;
+            } else if (match_kw(source, size, (uint32_t)ad, "async", 5)) {
+              const int64_t af = skip_trivia(source, size, (uint32_t)ad + 5U);
+              is_default_fn = af > 0 && match_kw(source, size, (uint32_t)af, "function", 8) &&
+                !memchr(source + ad, '\n', (uint32_t)(af - ad)) && !memchr(source + ad, '\r', (uint32_t)(af - ad));
+            }
+            if (is_default_fn) fp = (uint32_t)ad;
+          }
+        }
         if (match_kw(source, size, fp, "async", 5)) {
           const int64_t after_a = skip_trivia(source, size, fp + 5U);
           if (after_a > 0 && match_kw(source, size, (uint32_t)after_a, "function", 8)) {
@@ -6995,12 +7025,28 @@ static tmt_dts_result_t emit_dts_impl(
           }
         }
         if (match_kw(source, size, fp, "function", 8)) {
-          const int64_t ns = skip_trivia(source, size, fp + 8U);
-          if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
+          int64_t ns = skip_trivia(source, size, fp + 8U);
+          if (ns > 0 && (uint32_t)ns < size && source[ns] == '*') {
+            is_generator_fn = true;
+            self_verified = false; /* `yield` bodies are validated by the caller's full syntax check. */
+            ns = skip_trivia(source, size, (uint32_t)ns + 1U);
+          }
+          if (ns < 0 || (uint32_t)ns >= size) { ok = false; break; }
+          const bool is_anonymous = is_default_fn && (source[ns] == '(' || source[ns] == '<');
+          if (!is_anonymous && !is_id_start(source[ns])) { ok = false; break; }
           const uint32_t nstart = (uint32_t)ns;
-          const uint32_t nend = scan_ident_end(source, size, nstart);
+          const uint32_t nend = is_anonymous ? nstart : scan_ident_end(source, size, nstart);
           if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
           const uint32_t nlen = nend - nstart;
+          const char *const fn_prefix = is_default_fn ? "export default function " : "export declare function ";
+          if (is_default_fn && self_verified) {
+            /* The exported name is `default`; the local name is only a value binding. */
+            if (seen_exports.cap == 0) set_init(&seen_exports, source, 32U);
+            if (seen_exports.oom || !set_insert_unique(&seen_exports, p, 7U) ||
+                (nlen > 0 && !set_insert_unique(&seen_values, nstart, nlen))) {
+              self_verified = false;
+            }
+          }
           const bool matches_prev_overload = (last_overload.len == nlen && nlen > 0 &&
             memcmp(source + last_overload.start, source + nstart, nlen) == 0);
           if (last_local_overload.len > 0) { self_verified = false; last_local_overload.len = 0; }
@@ -7026,6 +7072,9 @@ static tmt_dts_result_t emit_dts_impl(
 
           const int64_t rp = skip_trivia(source, size, (uint32_t)paren_end);
           if (rp < 0 || (uint32_t)rp >= size) { ok = false; break; }
+
+          /* Default-export overloads are not tracked (anonymous functions have no name to match). */
+          if (matches_prev_overload && is_default_fn) { ok = false; break; }
 
           /* If this is the implementation body following overload signatures of the same name, skip it! */
           if (matches_prev_overload) {
@@ -7081,7 +7130,7 @@ static tmt_dts_result_t emit_dts_impl(
             break;
           }
 
-          if (source[rp] == '{' && !is_async_fn) {
+          if (source[rp] == '{' && !is_async_fn && !is_generator_fn) {
             const int64_t body_end = skip_balanced_code(source, size, (uint32_t)rp, '{', '}', 0);
             dts_span_t inf_span = { 0, 0 };
             const char *inf_prim = NULL;
@@ -7091,13 +7140,13 @@ static tmt_dts_result_t emit_dts_impl(
               break;
             }
             if (self_verified) {
-              if (!set_insert_unique(&seen_values, nstart, nlen) ||
+              if ((!is_default_fn && !set_insert_unique(&seen_values, nstart, nlen)) ||
                   !verify_block_1pass(source, (uint32_t)rp, (uint32_t)body_end, is_async_fn)) {
                 self_verified = false;
               }
             }
             last_overload.len = 0;
-            buf_append_cstr(&decls, "export declare function ");
+            buf_append_cstr(&decls, fn_prefix);
             buf_append(&decls, (const char *)(source + nstart), nlen);
             if (tparams.len > 0) buf_append(&decls, (const char *)(source + tparams.start), tparams.len);
             buf_append_char(&decls, '(');
@@ -7147,8 +7196,9 @@ static tmt_dts_result_t emit_dts_impl(
               (asi_end < 0 || brace_at <= asi_end)) {
             if (self_verified) {
               const dts_span_t rt = trim_span(source, (uint32_t)ret_start, (uint32_t)brace_at);
-              if (!set_insert_unique_ex(&seen_values, nstart, nlen, true) ||
-                  (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nlen)) ||
+              if ((!is_default_fn &&
+                   (!set_insert_unique_ex(&seen_values, nstart, nlen, true) ||
+                    (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nlen)))) ||
                   !verify_type_1pass(source, rt.start, rt.start + rt.len)) {
                 self_verified = false;
               }
@@ -7186,8 +7236,13 @@ static tmt_dts_result_t emit_dts_impl(
             ok = false;
             break;
           }
-          (void)is_overload_sig;
-          buf_append_cstr(&decls, "export declare function ");
+          /* Generator overloads are errors (TS1222); default overloads are not tracked. */
+          if (is_overload_sig && (is_default_fn || is_generator_fn)) {
+            buf_free(&fparams);
+            ok = false;
+            break;
+          }
+          buf_append_cstr(&decls, fn_prefix);
           buf_append(&decls, (const char *)(source + nstart), nlen);
           if (tparams.len > 0) buf_append(&decls, (const char *)(source + tparams.start), tparams.len);
           buf_append_char(&decls, '(');
@@ -7585,6 +7640,7 @@ static tmt_dts_result_t emit_dts_impl(
         after_if = (uint32_t)ebe;
       }
       pos = after_if;
+      expr_stmt_count++;
       continue;
     }
 
@@ -7759,7 +7815,13 @@ static tmt_dts_result_t emit_dts_impl(
         }
       }
       if (match_kw(source, size, fp, "function", 8)) {
-        const int64_t ns = skip_trivia(source, size, fp + 8U);
+        int64_t ns = skip_trivia(source, size, fp + 8U);
+        bool is_generator_local = false;
+        if (ns > 0 && (uint32_t)ns < size && source[ns] == '*') {
+          is_generator_local = true;
+          self_verified = false;
+          ns = skip_trivia(source, size, (uint32_t)ns + 1U);
+        }
         if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
         const uint32_t nstart = (uint32_t)ns;
         const uint32_t nend = scan_ident_end(source, size, nstart);
@@ -7821,7 +7883,7 @@ static tmt_dts_result_t emit_dts_impl(
           has_body = true;
           ret_end_l = (uint32_t)brace_at;
           next_pos_fn = (uint32_t)body_end;
-        } else if (asi_end > 0) {
+        } else if (asi_end > 0 && !is_generator_local) {
           /* Local overload signature: verify params & return type; must be followed by impl body. */
           const uint32_t lnlen = nend - nstart;
           const bool matches_local_ov = (last_local_overload.len == lnlen && lnlen > 0 &&
@@ -7907,6 +7969,7 @@ static tmt_dts_result_t emit_dts_impl(
          !match_kw(source, size, pos, "using", 5))) {
       const int64_t eend = scan_stmt_end_asi(source, size, pos, false, false, NULL, NULL);
       if (eend > (int64_t)pos) {
+        if (!match_kw(source, size, pos, "declare", 7) && !match_kw(source, size, pos, "global", 6)) expr_stmt_count++;
         self_verified = false;
         pos = (uint32_t)eend;
         continue;
@@ -7921,7 +7984,37 @@ static tmt_dts_result_t emit_dts_impl(
     decls_may_ref_id = true;
   }
 
-  if (ok && (!has_export || decls.oom || local_buf.oom)) ok = false;
+  /* Without any `export`, a module (has imports) declares nothing but its side-effect imports. A script
+   * keeps every declaration in its .d.ts, so only a script made of non-declaring statements is emitted. */
+  if (ok && !has_export && (decls.len > 0 || (imp_count == 0 && stmt_count != expr_stmt_count))) ok = false;
+  if (ok && !has_export && imp_count == 0) {
+    /* `import.meta` (and top-level `await`) turn an otherwise export-less file into an external module
+     * whose .d.ts must emit `export {};`. Scan with dv_next so strings/comments are ignored. */
+    dv_t ml = dv_init(source, 0, size, false, false, false);
+    uint32_t brace_depth = 0;
+    for (;;) {
+      if (!dv_next(&ml)) { ok = false; break; }
+      if (ml.tok.kind == DV_TOK_EOF) break;
+      uint32_t tlen = ml.tok.end - ml.tok.start;
+      if (ml.tok.kind == DV_TOK_PUNC && tlen == 1) {
+        if (source[ml.tok.start] == '{') brace_depth++;
+        else if (source[ml.tok.start] == '}' && brace_depth > 0) brace_depth--;
+      } else if (ml.tok.kind == DV_TOK_ID) {
+        if (tlen == 6 && memcmp(source + ml.tok.start, "import", 6) == 0) {
+          dv_t pk = ml;
+          if (dv_next(&pk) && pk.tok.kind == DV_TOK_PUNC && (pk.tok.end - pk.tok.start) == 1 && source[pk.tok.start] == '.' &&
+              dv_next(&pk) && pk.tok.kind == DV_TOK_ID && (pk.tok.end - pk.tok.start) == 4 && memcmp(source + pk.tok.start, "meta", 4) == 0) {
+            ok = false;
+            break;
+          }
+        } else if (brace_depth == 0 && tlen == 5 && memcmp(source + ml.tok.start, "await", 5) == 0) {
+          ok = false;
+          break;
+        }
+      }
+    }
+  }
+  if (ok && (decls.oom || local_buf.oom)) ok = false;
 
   if (last_overload.len > 0 || last_local_overload.len > 0) self_verified = false;
 
@@ -8098,6 +8191,11 @@ static tmt_dts_result_t emit_dts_impl(
       }
 
       tgt_table_free(&tgt);
+    }
+    /* A module whose output has no import/export left needs `export {};` to stay a module. */
+    if (ok && !has_export && imp_count > 0 && decls.len == 0) {
+      BUF_APPEND_LIT(&decls, "export {};\n");
+      if (decls.oom) ok = false;
     }
   }
 
