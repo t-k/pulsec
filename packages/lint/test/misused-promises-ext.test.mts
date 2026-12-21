@@ -374,4 +374,77 @@ test('review regressions: member calls, overloads, assignments, spread casts, co
     1,
     false,
   )
+  // R3 regressions: tuple-rest overload arity, disjoint object overload, variadic/leading-rest tuple spreads, union/symbol discriminants, Record index signatures, ||= &&=
+  compare(
+    t,
+    'declare function f(): void; declare function f(...args: [number]): Promise<void>; export const g: () => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(x: { kind: "a" }): void; declare function f(x: { kind: "b" } | { kind: "c" }): Promise<void>; export const g: (x: { kind: "a" }) => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(...args: [string, ...(() => void)[]]): void; declare const args: [string, () => Promise<void>]; f(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(...args: [string, ...(() => void)[]]): void; declare const args: [string, ...(() => Promise<void>)[]]; f(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function run(...args: [...number[], () => void]): void; declare const args: [() => Promise<void>]; run(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function run(...args: [...number[], () => void]): void; declare const args: [number, number, () => Promise<void>]; run(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'type U = { kind: "a" | "b"; cb: () => void } | { kind: "c" | "d"; cb: () => Promise<void> }; export const u: U = { kind: "a", async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare const k: unique symbol; type U = { [k]: "a"; cb: () => void } | { [k]: "b"; cb: () => Promise<void> }; export const u: U = { [k]: "a", async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'export const handlers: Record<string, () => void> = { async click() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'async function click() {} export const handlers: Record<string, () => void> = { click };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'let cb: (() => void) | undefined = undefined; cb ||= async () => {};',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'let cb: (() => void) | undefined = undefined; cb &&= async () => {};',
+    1,
+    false,
+  )
 })
