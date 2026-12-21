@@ -6128,9 +6128,12 @@ static TypeId alias_reference(Checker *c, uint32_t i, TypeId id) {
       }
     }
   }
-  TypeId result = deferred(c, id, args, alias.aliasCount);
-  if (result != TYPE_POISON)
-    c->graph.types[result].parameter = id;
+  /* idは型グラフの添字であり、現在のモジュールの構文木には対応しない。 */
+  for (uint32_t k = 0; k < alias.aliasCount; k++)
+    if (args[k] == TYPE_POISON)
+      return TYPE_POISON;
+  TypeId result = v2_type(&c->graph, (V2Type){.kind = TYPE_DEFERRED, .aliasSymbol = id,
+      .parameter = id, .aliasTypeArguments = args, .aliasCount = alias.aliasCount});
   if (result != TYPE_POISON && alias.base && (c->graph.types[alias.base].base == TYPE_OBJECT ||
       c->graph.types[alias.base].base == TYPE_BOOLEAN || c->graph.types[alias.base].base == TYPE_STRING ||
       c->graph.types[c->graph.types[alias.base].base].kind == TYPE_ARRAY))
