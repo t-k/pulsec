@@ -374,6 +374,7 @@ typedef struct {
   const char *base, *out, *module, *target, *resolution;
   const char *unsupported_opts;
   size_t unsupported_opt_count;
+  const char *jsx_runtime;
   bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
@@ -724,6 +725,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     c->has_jsx = true;
     c->classic_jsx = !strcasecmp(jsx->value, "react") || !strcasecmp(jsx->value, "preserve");
     p->jsx_preserve = !strcasecmp(jsx->value, "preserve");
+    c->jsx_runtime = !strcasecmp(jsx->value, "react-jsx") ? "jsx-runtime" :
+                     !strcasecmp(jsx->value, "react-jsxdev") ? "jsx-dev-runtime" : NULL;
   }
   if (value(opts, "jsxImportSource"))
     p->jsx_import_source = value(opts, "jsxImportSource");
@@ -1302,6 +1305,8 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     }
   }
   if (!edge->target) {
+    if (edge->start == UINT32_MAX)
+      return;
     m->unresolved = true;
     if (!m->unresolved_spec) {
       m->unresolved_spec = edge->spec;
@@ -1608,8 +1613,12 @@ bool load_project(Project *p, const char *path) {
     if (!p->unsupported_reason)
       p->unsupported_reason = "unsupported jsxFactory/jsxFragmentFactory combination";
   }
+  if (p->jsx_preserve && p->jsx_import_source)
+    c.jsx_runtime = "jsx-runtime";
+  if (c.jsx_runtime && !p->jsx_import_source)
+    p->jsx_import_source = "react";
   if (c.has_jsx && !p->jsx_factory)
-    p->jsx_factory = "";
+    p->jsx_factory = c.classic_jsx && !p->jsx_preserve ? "React" : "";
   for (Json *j = c.files ? c.files->child : NULL; j; j = j->next)
     if (!add(p, j->value, true, NULL))
       return false;
@@ -1712,6 +1721,17 @@ bool load_project(Project *p, const char *path) {
       }
       edge->next = m->edges;
       m->edges = edge;
+    }
+    if (p->check_v2 && m->tsx && c.jsx_runtime && !m->declaration) {
+      Edge *runtime = NEW(a, Edge);
+      runtime->spec = format(a, "%s/%s", p->jsx_import_source, c.jsx_runtime);
+      /* 暗黙の依存にはソース上の開始位置がない。 */
+      runtime->start = UINT32_MAX;
+      resolve_edge(p, &c, m, runtime);
+      if (runtime->target) {
+        runtime->next = m->edges;
+        m->edges = runtime;
+      }
     }
   }
   if (!p->lint) {

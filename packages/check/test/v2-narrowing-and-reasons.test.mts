@@ -647,7 +647,7 @@ test('v2 typechecks .tsx elements, attributes, children, fragments, and componen
     ],
   );
 
-  // Unknown prop and missing required prop decline soundly.
+  // Unknown and missing required props produce assignment diagnostics.
   const unknownPropDir = makeTempProject(t, solidCfg, {
     'u.tsx': jsxDecl + [
       'function Badge(props: { label: string }) { return <span>{props.label}</span>; }',
@@ -655,7 +655,8 @@ test('v2 typechecks .tsx elements, attributes, children, fragments, and componen
     ].join('\n') + '\n',
   });
   const unknownPropRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(unknownPropDir, 'tsconfig.json')], { encoding: 'utf8' });
-  assert.equal(unknownPropRes.status, 2);
+  assert.equal(unknownPropRes.status, 1);
+  assert.match(unknownPropRes.stdout, /TS2322/);
 
   const missingPropDir = makeTempProject(t, solidCfg, {
     'm.tsx': jsxDecl + [
@@ -664,7 +665,8 @@ test('v2 typechecks .tsx elements, attributes, children, fragments, and componen
     ].join('\n') + '\n',
   });
   const missingPropRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(missingPropDir, 'tsconfig.json')], { encoding: 'utf8' });
-  assert.equal(missingPropRes.status, 2);
+  assert.equal(missingPropRes.status, 1);
+  assert.match(missingPropRes.stdout, /TS2741/);
 
   // Undeclared component declines soundly.
   const missingCompDir = makeTempProject(t, solidCfg, {
@@ -822,7 +824,7 @@ test('v2 soundness and security regressions for EOPT, NUIA, types, and solid-js 
     'spread.tsx': jsxDecl + 'export const bad = (obj: { id: number }) => <div {...obj} />;\n',
   });
   const spreadRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(spreadDir, 'tsconfig.json')], { encoding: 'utf8' });
-  assert.equal(spreadRes.status, 2, 'arbitrary intrinsic spread must decline');
+  assert.equal(spreadRes.status, 2, 'spread diagnostic with an undisplayable callback type must decline');
 
   const childUndefDir = makeTempProject(t, solidCfg, {
     'cu.tsx': jsxDecl + [

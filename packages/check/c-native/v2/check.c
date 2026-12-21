@@ -412,6 +412,7 @@ typedef struct Checker {
   const V2Ast *ast;
   const V2Snapshot *lib;
   const char *source;
+  bool displaying_jsx;
   const char *jsx_factory;
   TypeId jsx_extension;
   TypeId augmentation, augmented_type;
@@ -565,7 +566,7 @@ static const char *display_at(Checker *c, TypeId id, unsigned depth) {
       return t.literal;
     const char *body = "";
     for (Property *p = t.properties; p; p = p->next) {
-      const char *part = display_at(c, p->type, depth + 1);
+      const char *part = display_at(c, c->displaying_jsx && p->forbids_undefined ? p->exact_type : p->type, depth + 1);
       if (!part)
         return NULL;
       body = format(c->graph.arena, "%s%s%s: %s; %s", p->readonly ? "readonly " : "",
@@ -38646,7 +38647,13 @@ static TypeId synth(Checker *c, uint32_t i) {
     return v2_type(&c->graph, (V2Type){.kind = TYPE_CLASS, .signature = derived});
   }
   case KJsxElement: case KJsxSelfClosingElement: case KJsxFragment:
-    return jsx_element(c, i);
+  {
+    bool outer = c->displaying_jsx;
+    c->displaying_jsx = true;
+    TypeId result = jsx_element(c, i);
+    c->displaying_jsx = outer;
+    return result;
+  }
   case KBigIntLiteral:
     if (!c->project->bigint_literals)
       return TYPE_POISON;
@@ -51314,6 +51321,7 @@ static bool reserve_namespace(Checker *c, uint32_t i) {
       node(c, child(c, i, 1)).kind != KIdentifier || node(c, child(c, i, 2)).kind != KModuleBlock)
     return true;
   uint32_t block = child(c, i, 2);
+  bool implicit = local || (c->module->declaration && eq(text(c, child(c, i, 1)), "JSX"));
   V2Entry *members = NULL;
   for (uint32_t j = 0; j < node(c, block).child_count; j++) {
     uint32_t decl = child(c, block, j);
@@ -51321,9 +51329,9 @@ static bool reserve_namespace(Checker *c, uint32_t i) {
     if (kind != KInterfaceDeclaration && kind != KTypeAliasDeclaration)
       return true;
     uint32_t offset = node(c, decl).child_count && node(c, child(c, decl, 0)).kind == KExportKeyword;
-    bool empty = local && kind == KInterfaceDeclaration && node(c, decl).child_count == 1 &&
+    bool empty = implicit && kind == KInterfaceDeclaration && node(c, decl).child_count == 1 &&
         node(c, child(c, decl, 0)).kind == KIdentifier;
-    if ((!empty && node(c, decl).child_count < 2) || (!offset && !local))
+    if ((!empty && node(c, decl).child_count < 2) || (!offset && !implicit))
       return false;
     const char *field = text(c, child(c, decl, offset));
     if (local && eq(text(c, child(c, i, 1)), "global") && eq(field, "SymbolConstructor")) {
