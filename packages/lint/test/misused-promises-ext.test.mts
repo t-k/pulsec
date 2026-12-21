@@ -447,4 +447,59 @@ test('review regressions: member calls, overloads, assignments, spread casts, co
     1,
     false,
   )
+  // R4 regressions: variadic leading-rest spread suffix, tuple-rest/symbol overload, multi-member discriminant, symbol value discriminant, Record<number|symbol>
+  compare(
+    t,
+    'declare function run(...args: [...number[], () => void]): void; declare const xs: [...number[], () => Promise<void>]; run(...xs);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function run(...args: [...(() => void)[], () => Promise<void>]): void; declare const xs: [...(() => void)[], () => Promise<void>]; run(...xs);',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(...args: ["a"]): void; declare function f(...args: ["b"]): Promise<void>; export const g: (x: "a") => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare const k: unique symbol; declare function f(x: { [k]: "a" }): void; declare function f(x: { [k]: "b" }): Promise<void>; export const g: (x: { [k]: "a" }) => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'type U = { kind: "a" | "b"; cb: () => void } | { kind: "a" | "c"; cb: () => void } | { kind: "d"; cb: () => Promise<void> }; export const u: U = { kind: "a", async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare const s1: unique symbol; declare const s2: unique symbol; type U = { kind: typeof s1; cb: () => void } | { kind: typeof s2; cb: () => Promise<void> }; export const u: U = { kind: s1, async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'const k = 0; export const handlers: Record<number, () => void> = { async [k]() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'export const handlers: Record<number, () => void> = { async "1"() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare const s: unique symbol; export const handlers: Record<symbol, () => void> = { async [s]() {} };',
+    1,
+    false,
+  )
 })

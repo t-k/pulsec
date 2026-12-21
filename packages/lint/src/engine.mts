@@ -197,9 +197,10 @@ function obviouslyDisjointTypes(
     )
   }
   if (depth < 2 && (a.flags & ts.TypeFlags.Object) !== 0 && (b.flags & ts.TypeFlags.Object) !== 0) {
+    const bProps = b.getProperties()
     for (const prop of a.getProperties()) {
       if ((prop.flags & ts.SymbolFlags.Optional) !== 0) continue
-      const other = checker.getPropertyOfType(b, prop.name)
+      const other = bProps.find((s) => s.escapedName === prop.escapedName)
       if (!other || (other.flags & ts.SymbolFlags.Optional) !== 0) continue
       const at = checker.getTypeOfSymbolAtLocation(prop, node)
       const bt = checker.getTypeOfSymbolAtLocation(other, node)
@@ -207,6 +208,29 @@ function obviouslyDisjointTypes(
     }
   }
   return false
+}
+
+/** シグネチャのi番目のパラメータ型を取り出す（タプルrestも展開）。 */
+function sigParamTypeAt(
+  checker: TsTypes.TypeChecker,
+  params: readonly TsTypes.Symbol[],
+  index: number,
+  node: TsTypes.Node,
+): TsTypes.Type | undefined {
+  if (params.length === 0) return undefined
+  const last = params[params.length - 1]
+  const lastDecl = last.valueDeclaration
+  const isRest = !!lastDecl && ts.isParameter(lastDecl) && !!lastDecl.dotDotDotToken
+  const p = index < params.length ? params[index] : isRest ? last : undefined
+  if (!p) return undefined
+  const pt = checker.getTypeOfSymbolAtLocation(p, node)
+  if (isRest && index >= params.length - 1) {
+    if (checker.isTupleType(pt)) {
+      return tupleElementAt(checker, pt as TsTypes.TypeReference, index - (params.length - 1))
+    }
+    return checker.getIndexTypeOfType(pt, ts.IndexKind.Number)
+  }
+  return pt
 }
 
 /** 期待シグネチャから実シグネチャが呼ばれ得るか。 */
@@ -242,11 +266,11 @@ function signatureCompatible(
     }
     if (requiredActual > expParams.length) return false
   }
-  const limit = Math.min(expParams.length, actParams.length)
+  const limit = expParams.length
   for (let i = 0; i < limit; i++) {
-    const expType = checker.getTypeOfSymbolAtLocation(expParams[i], node)
-    const actType = checker.getTypeOfSymbolAtLocation(actParams[i], node)
-    if (obviouslyDisjointTypes(checker, expType, actType, node)) return false
+    const expType = sigParamTypeAt(checker, expParams, i, node)
+    const actType = sigParamTypeAt(checker, actParams, i, node)
+    if (expType && actType && obviouslyDisjointTypes(checker, expType, actType, node)) return false
   }
   return true
 }
@@ -328,30 +352,39 @@ function staticPropertyName(checker: TsTypes.TypeChecker, name: TsTypes.Property
   return undefined
 }
 
-/** 単一またはunion型が指定したリテラル値を含み得るか。 */
-function typeMatchesLiteral(
+/** 単一またはunion型が指定したリテラル/unique symbol値を含み得るか。 */
+function typeMatchesDiscriminant(
   checker: TsTypes.TypeChecker,
   propType: TsTypes.Type,
-  value: string | number | boolean,
+  disc: { kind: 'lit'; value: string | number | boolean } | { kind: 'sym'; escapedName: string },
 ): boolean {
-  if (propType.isUnion()) return propType.types.some((part) => typeMatchesLiteral(checker, part, value))
-  if (propType.isStringLiteral()) return propType.value === value
-  if (propType.isNumberLiteral()) return propType.value === value
-  if (typeof value === 'boolean') {
-    if (propType === checker.getTrueType()) return value === true
-    if (propType === checker.getFalseType()) return value === false
+  if (propType.isUnion()) return propType.types.some((part) => typeMatchesDiscriminant(checker, part, disc))
+  if (disc.kind === 'sym') {
+    if ((propType.flags & ts.TypeFlags.UniqueESSymbol) !== 0) {
+      return (propType as TsTypes.UniqueESSymbolType).escapedName === disc.escapedName
+    }
+    return true
+  }
+  if (propType.isStringLiteral()) return propType.value === disc.value
+  if (propType.isNumberLiteral()) return propType.value === disc.value
+  if (typeof disc.value === 'boolean') {
+    if (propType === checker.getTrueType()) return disc.value === true
+    if (propType === checker.getFalseType()) return disc.value === false
   }
   return true
 }
 
-/** 判別unionのオブジェクト型から、オブジェクトリテラルのリテラル/定数プロパティに合致する要素を絞る。 */
-function narrowContextualObjectType(
+/** 判別unionのオブジェクト型から、オブジェクトリテラルのリテラル/定数/symbolプロパティに合致する要素群を絞る。 */
+function narrowContextualObjectMembers(
   checker: TsTypes.TypeChecker,
   obj: TsTypes.ObjectLiteralExpression,
   objType: TsTypes.Type,
-): TsTypes.Type {
-  if (!objType.isUnion()) return objType
-  const discriminants: [TsTypes.PropertyName, string | number | boolean][] = []
+): TsTypes.Type[] {
+  if (!objType.isUnion()) return [objType]
+  const discriminants: [
+    TsTypes.PropertyName,
+    { kind: 'lit'; value: string | number | boolean } | { kind: 'sym'; escapedName: string },
+  ][] = []
   for (const prop of obj.properties) {
     let propName: TsTypes.PropertyName | undefined
     let valNode: TsTypes.Expression | undefined
@@ -364,21 +397,27 @@ function narrowContextualObjectType(
     }
     if (!propName || !valNode) continue
     const valType = checker.getTypeAtLocation(valNode)
-    if (valType.isStringLiteral()) discriminants.push([propName, valType.value])
-    else if (valType.isNumberLiteral()) discriminants.push([propName, valType.value])
-    else if (valType === checker.getTrueType()) discriminants.push([propName, true])
-    else if (valType === checker.getFalseType()) discriminants.push([propName, false])
+    if (valType.isStringLiteral()) discriminants.push([propName, { kind: 'lit', value: valType.value }])
+    else if (valType.isNumberLiteral()) discriminants.push([propName, { kind: 'lit', value: valType.value }])
+    else if (valType === checker.getTrueType()) discriminants.push([propName, { kind: 'lit', value: true }])
+    else if (valType === checker.getFalseType()) discriminants.push([propName, { kind: 'lit', value: false }])
+    else if ((valType.flags & ts.TypeFlags.UniqueESSymbol) !== 0) {
+      discriminants.push([
+        propName,
+        { kind: 'sym', escapedName: String((valType as TsTypes.UniqueESSymbolType).escapedName) },
+      ])
+    }
   }
-  if (discriminants.length === 0) return objType
+  if (discriminants.length === 0) return [objType]
   const matched = objType.types.filter((member) =>
-    discriminants.every(([propName, value]) => {
+    discriminants.every(([propName, disc]) => {
       const sym = lookupObjectProperty(checker, member, propName)
       if (!sym) return true
       const propType = checker.getTypeOfSymbolAtLocation(sym, obj)
-      return typeMatchesLiteral(checker, propType, value)
+      return typeMatchesDiscriminant(checker, propType, disc)
     }),
   )
-  return matched.length === 1 ? matched[0] : objType
+  return matched.length > 0 ? matched : [objType]
 }
 
 /** タプル型の指定位置の要素型を取り出す（先頭・中間・末尾のrest要素にも対応）。 */
@@ -535,6 +574,10 @@ export const noMisusedPromises: Rule = defineRule({
             const target = (spreadType as TsTypes.TypeReference).target as TsTypes.TupleType
             const flags = target.elementFlags ?? []
             const elemTypes = checker.getTypeArguments(spreadType as TsTypes.TypeReference)
+            const spreadRestIdx = flags.findIndex(
+              (f) => (f & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) !== 0,
+            )
+            const isLastArg = i === args.length - 1
             let reported = false
             for (let j = 0; j < elemTypes.length; j++) {
               const rawElem = elemTypes[j]
@@ -542,7 +585,25 @@ export const noMisusedPromises: Rule = defineRule({
                 (flags[j] & ts.ElementFlags.Variadic) !== 0
                   ? checker.getIndexTypeOfType(rawElem, ts.IndexKind.Number) ?? rawElem
                   : rawElem
-              const expected = paramTypeAt(params, paramIndex, arg, totalArgs)
+              let expected: TsTypes.Type | undefined
+              if (spreadRestIdx >= 0 && j > spreadRestIdx && isLastArg && params.length > 0) {
+                const suffixFromEnd = elemTypes.length - 1 - j
+                const lastParam = params[params.length - 1]
+                const lastDecl = lastParam.valueDeclaration
+                const isRestParam = !!lastDecl && ts.isParameter(lastDecl) && !!lastDecl.dotDotDotToken
+                if (isRestParam) {
+                  const pt = checker.getTypeOfSymbolAtLocation(lastParam, arg)
+                  if (checker.isTupleType(pt)) {
+                    const expElems = checker.getTypeArguments(pt as TsTypes.TypeReference)
+                    const expPos = expElems.length - 1 - suffixFromEnd
+                    if (expPos >= 0) expected = expElems[expPos]
+                  } else {
+                    expected = checker.getIndexTypeOfType(pt, ts.IndexKind.Number)
+                  }
+                }
+              } else {
+                expected = paramTypeAt(params, paramIndex, arg, totalArgs)
+              }
               if (!reported && checkVoidReturnType(arg, expected, elemType, 'argument')) reported = true
               paramIndex++
             }
@@ -639,33 +700,91 @@ export const noMisusedPromises: Rule = defineRule({
         const obj = node as TsTypes.ObjectLiteralExpression
         const rawObjType = checker.getContextualType(obj)
         if (!rawObjType) return
-        const objType = narrowContextualObjectType(checker, obj, checker.getNonNullableType(rawObjType))
-        const fallbackIndex = (propName: TsTypes.PropertyName): TsTypes.Type | undefined => {
-          if (ts.isNumericLiteral(propName)) {
+        const members = narrowContextualObjectMembers(checker, obj, checker.getNonNullableType(rawObjType))
+        const fallbackIndexForMember = (
+          member: TsTypes.Type,
+          propName: TsTypes.PropertyName,
+        ): TsTypes.Type | undefined => {
+          let isNumeric = ts.isNumericLiteral(propName)
+          let isSymbol = false
+          if (ts.isStringLiteral(propName) && propName.text !== '' && String(Number(propName.text)) === propName.text) {
+            isNumeric = true
+          } else if (ts.isComputedPropertyName(propName)) {
+            const kt = checker.getTypeAtLocation(propName.expression)
+            if ((kt.flags & ts.TypeFlags.NumberLike) !== 0) isNumeric = true
+            else if ((kt.flags & ts.TypeFlags.ESSymbolLike) !== 0) isSymbol = true
+            else if (kt.isStringLiteral() && kt.value !== '' && String(Number(kt.value)) === kt.value) isNumeric = true
+          }
+          if (isSymbol) {
+            const symInfo = checker
+              .getIndexInfosOfType(member)
+              .find((info) => (info.keyType.flags & ts.TypeFlags.ESSymbolLike) !== 0)
+            return symInfo?.type
+          }
+          if (isNumeric) {
             return (
-              checker.getIndexTypeOfType(objType, ts.IndexKind.Number) ??
-              checker.getIndexTypeOfType(objType, ts.IndexKind.String)
+              checker.getIndexTypeOfType(member, ts.IndexKind.Number) ??
+              checker.getIndexTypeOfType(member, ts.IndexKind.String)
             )
           }
-          return checker.getIndexTypeOfType(objType, ts.IndexKind.String)
+          return checker.getIndexTypeOfType(member, ts.IndexKind.String)
+        }
+        const expectedPropTypes = (propName: TsTypes.PropertyName, atNode: TsTypes.Node): TsTypes.Type[] => {
+          const out: TsTypes.Type[] = []
+          for (const member of members) {
+            const sym = lookupObjectProperty(checker, member, propName)
+            const t = sym ? checker.getTypeOfSymbolAtLocation(sym, atNode) : fallbackIndexForMember(member, propName)
+            if (t) out.push(t)
+          }
+          return out
+        }
+        const checkProperty = (
+          targetNode: TsTypes.Node,
+          propName: TsTypes.PropertyName,
+          actualNode: TsTypes.Expression | undefined,
+          actualType: TsTypes.Type,
+          contextual: TsTypes.Type | undefined,
+        ): void => {
+          const expList = expectedPropTypes(propName, targetNode)
+          if (expList.length === 0) {
+            if (contextual) {
+              if (actualNode) checkVoidReturnExpr(actualNode, contextual, 'property')
+              else checkVoidReturnType(targetNode, contextual, actualType, 'property')
+            }
+            return
+          }
+          if (expList.length === 1) {
+            if (actualNode) checkVoidReturnExpr(actualNode, expList[0], 'property')
+            else checkVoidReturnType(targetNode, expList[0], actualType, 'property')
+            return
+          }
+          // 複数の絞り込み後候補がある場合は、全候補がPromise返しを許容しない(void期待)ときのみ報告する。
+          const voidSigs: TsTypes.Signature[] = []
+          for (const exp of expList) {
+            const sigs = expectedVoidSignatures(checker, exp, targetNode)
+            if (!sigs) return
+            voidSigs.push(...sigs)
+          }
+          if (returnsThenable(checker, actualType, targetNode, voidSigs)) {
+            ctx.report({
+              node: targetNode,
+              message: 'Promise-returning function provided to property where a void return was expected.',
+            })
+          }
         }
         for (const prop of obj.properties) {
           if (ts.isPropertyAssignment(prop)) {
-            const sym = lookupObjectProperty(checker, objType, prop.name)
-            const expected =
-              checker.getContextualType(prop.initializer) ??
-              (sym ? checker.getTypeOfSymbolAtLocation(sym, prop) : fallbackIndex(prop.name))
-            checkVoidReturnExpr(prop.initializer, expected, 'property')
+            checkProperty(
+              prop.initializer,
+              prop.name,
+              prop.initializer,
+              checker.getTypeAtLocation(prop.initializer),
+              checker.getContextualType(prop.initializer),
+            )
           } else if (ts.isShorthandPropertyAssignment(prop)) {
-            const sym = checker.getPropertyOfType(objType, prop.name.text)
-            const expected = sym
-              ? checker.getTypeOfSymbolAtLocation(sym, prop)
-              : checker.getIndexTypeOfType(objType, ts.IndexKind.String)
-            checkVoidReturnType(prop.name, expected, checker.getTypeAtLocation(prop.name), 'property')
+            checkProperty(prop.name, prop.name, undefined, checker.getTypeAtLocation(prop.name), undefined)
           } else if (ts.isMethodDeclaration(prop)) {
-            const sym = lookupObjectProperty(checker, objType, prop.name)
-            const expected = sym ? checker.getTypeOfSymbolAtLocation(sym, prop) : fallbackIndex(prop.name)
-            checkVoidReturnType(prop, expected, checker.getTypeAtLocation(prop), 'property')
+            checkProperty(prop, prop.name, undefined, checker.getTypeAtLocation(prop), undefined)
           }
         }
       },
