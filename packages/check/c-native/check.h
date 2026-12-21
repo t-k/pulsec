@@ -13,7 +13,16 @@ void *alloc_zero(Arena *, size_t);
 void release(Arena *);
 char *format(Arena *, const char *, ...);
 #define NEW(a, T) ((T *)alloc_zero(a, sizeof(T)))
-#define eq(a, b) (strcmp((a), (b)) == 0)
+#define PULSEC_EQ_CAT2(a, b) a##b
+#define PULSEC_EQ_CAT(a, b) PULSEC_EQ_CAT2(a, b)
+#define PULSEC_EQ_IMPL(a, b, cmp, id) (__extension__({ \
+  const char *PULSEC_EQ_CAT(_pulsec_eq_a_, id) = (a); \
+  const char *PULSEC_EQ_CAT(_pulsec_eq_b_, id) = (b); \
+  PULSEC_EQ_CAT(_pulsec_eq_a_, id) == PULSEC_EQ_CAT(_pulsec_eq_b_, id) || \
+  (PULSEC_EQ_CAT(_pulsec_eq_a_, id)[0] == PULSEC_EQ_CAT(_pulsec_eq_b_, id)[0] && \
+   cmp(PULSEC_EQ_CAT(_pulsec_eq_a_, id), PULSEC_EQ_CAT(_pulsec_eq_b_, id)) == 0); \
+}))
+#define eq(a, b) PULSEC_EQ_IMPL((a), (b), strcmp, __COUNTER__)
 
 typedef struct Token Token;
 struct Token {

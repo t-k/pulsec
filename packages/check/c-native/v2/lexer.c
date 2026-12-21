@@ -21,153 +21,153 @@ const char *v2_kind_name(V2AstKind k) {
 
 typedef struct {
   const char *text;
+  uint8_t len;
   V2AstKind kind;
 } Spelling;
 static const Spelling keywords[] = {
-    {"break", KBreakKeyword},
-    {"case", KCaseKeyword},
-    {"catch", KCatchKeyword},
-    {"class", KClassKeyword},
-    {"const", KConstKeyword},
-    {"continue", KContinueKeyword},
-    {"debugger", KDebuggerKeyword},
-    {"default", KDefaultKeyword},
-    {"delete", KDeleteKeyword},
-    {"do", KDoKeyword},
-    {"else", KElseKeyword},
-    {"enum", KEnumKeyword},
-    {"export", KExportKeyword},
-    {"extends", KExtendsKeyword},
-    {"false", KFalseKeyword},
-    {"finally", KFinallyKeyword},
-    {"for", KForKeyword},
-    {"function", KFunctionKeyword},
-    {"if", KIfKeyword},
-    {"import", KImportKeyword},
-    {"in", KInKeyword},
-    {"instanceof", KInstanceOfKeyword},
-    {"new", KNewKeyword},
-    {"null", KNullKeyword},
-    {"return", KReturnKeyword},
-    {"super", KSuperKeyword},
-    {"switch", KSwitchKeyword},
-    {"this", KThisKeyword},
-    {"throw", KThrowKeyword},
-    {"true", KTrueKeyword},
-    {"try", KTryKeyword},
-    {"typeof", KTypeOfKeyword},
-    {"var", KVarKeyword},
-    {"void", KVoidKeyword},
-    {"while", KWhileKeyword},
-    {"with", KWithKeyword},
-    {"implements", KImplementsKeyword},
-    {"interface", KInterfaceKeyword},
-    {"let", KLetKeyword},
-    {"package", KPackageKeyword},
-    {"private", KPrivateKeyword},
-    {"protected", KProtectedKeyword},
-    {"public", KPublicKeyword},
-    {"static", KStaticKeyword},
-    {"yield", KYieldKeyword},
-    {"abstract", KAbstractKeyword},
-    {"accessor", KAccessorKeyword},
-    {"as", KAsKeyword},
-    {"asserts", KAssertsKeyword},
-    {"assert", KAssertKeyword},
-    {"any", KAnyKeyword},
-    {"async", KAsyncKeyword},
-    {"await", KAwaitKeyword},
-    {"boolean", KBooleanKeyword},
-    {"constructor", KConstructorKeyword},
-    {"declare", KDeclareKeyword},
-    {"get", KGetKeyword},
-    {"immediate", KImmediateKeyword},
-    {"infer", KInferKeyword},
-    {"intrinsic", KIntrinsicKeyword},
-    {"is", KIsKeyword},
-    {"keyof", KKeyOfKeyword},
-    {"module", KModuleKeyword},
-    {"namespace", KNamespaceKeyword},
-    {"never", KNeverKeyword},
-    {"out", KOutKeyword},
-    {"readonly", KReadonlyKeyword},
-    {"require", KRequireKeyword},
-    {"number", KNumberKeyword},
-    {"object", KObjectKeyword},
-    {"satisfies", KSatisfiesKeyword},
-    {"set", KSetKeyword},
-    {"string", KStringKeyword},
-    {"symbol", KSymbolKeyword},
-    {"type", KTypeKeyword},
-    {"undefined", KUndefinedKeyword},
-    {"unique", KUniqueKeyword},
-    {"unknown", KUnknownKeyword},
-    {"using", KUsingKeyword},
-    {"from", KFromKeyword},
-    {"global", KGlobalKeyword},
-    {"bigint", KBigIntKeyword},
-    {"override", KOverrideKeyword},
-    {"of", KOfKeyword},
-    {"defer", KDeferKeyword},
+    {"break", 5, KBreakKeyword},
+    {"case", 4, KCaseKeyword},
+    {"catch", 5, KCatchKeyword},
+    {"class", 5, KClassKeyword},
+    {"const", 5, KConstKeyword},
+    {"continue", 8, KContinueKeyword},
+    {"debugger", 8, KDebuggerKeyword},
+    {"default", 7, KDefaultKeyword},
+    {"delete", 6, KDeleteKeyword},
+    {"do", 2, KDoKeyword},
+    {"else", 4, KElseKeyword},
+    {"enum", 4, KEnumKeyword},
+    {"export", 6, KExportKeyword},
+    {"extends", 7, KExtendsKeyword},
+    {"false", 5, KFalseKeyword},
+    {"finally", 7, KFinallyKeyword},
+    {"for", 3, KForKeyword},
+    {"function", 8, KFunctionKeyword},
+    {"if", 2, KIfKeyword},
+    {"import", 6, KImportKeyword},
+    {"in", 2, KInKeyword},
+    {"instanceof", 10, KInstanceOfKeyword},
+    {"new", 3, KNewKeyword},
+    {"null", 4, KNullKeyword},
+    {"return", 6, KReturnKeyword},
+    {"super", 5, KSuperKeyword},
+    {"switch", 6, KSwitchKeyword},
+    {"this", 4, KThisKeyword},
+    {"throw", 5, KThrowKeyword},
+    {"true", 4, KTrueKeyword},
+    {"try", 3, KTryKeyword},
+    {"typeof", 6, KTypeOfKeyword},
+    {"var", 3, KVarKeyword},
+    {"void", 4, KVoidKeyword},
+    {"while", 5, KWhileKeyword},
+    {"with", 4, KWithKeyword},
+    {"implements", 10, KImplementsKeyword},
+    {"interface", 9, KInterfaceKeyword},
+    {"let", 3, KLetKeyword},
+    {"package", 7, KPackageKeyword},
+    {"private", 7, KPrivateKeyword},
+    {"protected", 9, KProtectedKeyword},
+    {"public", 6, KPublicKeyword},
+    {"static", 6, KStaticKeyword},
+    {"yield", 5, KYieldKeyword},
+    {"abstract", 8, KAbstractKeyword},
+    {"accessor", 8, KAccessorKeyword},
+    {"as", 2, KAsKeyword},
+    {"asserts", 7, KAssertsKeyword},
+    {"assert", 6, KAssertKeyword},
+    {"any", 3, KAnyKeyword},
+    {"async", 5, KAsyncKeyword},
+    {"await", 5, KAwaitKeyword},
+    {"boolean", 7, KBooleanKeyword},
+    {"constructor", 11, KConstructorKeyword},
+    {"declare", 7, KDeclareKeyword},
+    {"get", 3, KGetKeyword},
+    {"immediate", 9, KImmediateKeyword},
+    {"infer", 5, KInferKeyword},
+    {"intrinsic", 9, KIntrinsicKeyword},
+    {"is", 2, KIsKeyword},
+    {"keyof", 5, KKeyOfKeyword},
+    {"module", 6, KModuleKeyword},
+    {"namespace", 9, KNamespaceKeyword},
+    {"never", 5, KNeverKeyword},
+    {"out", 3, KOutKeyword},
+    {"readonly", 8, KReadonlyKeyword},
+    {"require", 7, KRequireKeyword},
+    {"number", 6, KNumberKeyword},
+    {"object", 6, KObjectKeyword},
+    {"satisfies", 9, KSatisfiesKeyword},
+    {"set", 3, KSetKeyword},
+    {"string", 6, KStringKeyword},
+    {"symbol", 6, KSymbolKeyword},
+    {"type", 4, KTypeKeyword},
+    {"undefined", 9, KUndefinedKeyword},
+    {"unique", 6, KUniqueKeyword},
+    {"unknown", 7, KUnknownKeyword},
+    {"using", 5, KUsingKeyword},
+    {"from", 4, KFromKeyword},
+    {"global", 6, KGlobalKeyword},
+    {"bigint", 6, KBigIntKeyword},
+    {"override", 8, KOverrideKeyword},
+    {"of", 2, KOfKeyword},
+    {"defer", 5, KDeferKeyword},
 };
 static const Spelling punctuation[] = {
-    {"<<=", KLessThanLessThanEqualsToken},
-    {"<<", KLessThanLessThanToken},
-    {"...", KDotDotDotToken},
-    {"<=", KLessThanEqualsToken},
-    {"===", KEqualsEqualsEqualsToken},
-    {"!==", KExclamationEqualsEqualsToken},
-    {"=>", KEqualsGreaterThanToken},
-    {"**=", KAsteriskAsteriskEqualsToken},
-    {"||=", KBarBarEqualsToken},
-    {"&&=", KAmpersandAmpersandEqualsToken},
+    {"<<=", 3, KLessThanLessThanEqualsToken},
+    {"<<", 2, KLessThanLessThanToken},
+    {"...", 3, KDotDotDotToken},
+    {"<=", 2, KLessThanEqualsToken},
+    {"===", 3, KEqualsEqualsEqualsToken},
+    {"!==", 3, KExclamationEqualsEqualsToken},
+    {"=>", 2, KEqualsGreaterThanToken},
+    {"**=", 3, KAsteriskAsteriskEqualsToken},
+    {"||=", 3, KBarBarEqualsToken},
+    {"&&=", 3, KAmpersandAmpersandEqualsToken},
     {"?"
-     "?=",
-     KQuestionQuestionEqualsToken},
-    {"{", KOpenBraceToken},
-    {"}", KCloseBraceToken},
-    {"(", KOpenParenToken},
-    {")", KCloseParenToken},
-    {"[", KOpenBracketToken},
-    {"]", KCloseBracketToken},
-    {"?.", KQuestionDotToken},
-    {"<", KLessThanToken},
-    {">", KGreaterThanToken},
-    {"==", KEqualsEqualsToken},
-    {"!=", KExclamationEqualsToken},
-    {"**", KAsteriskAsteriskToken},
-    {"++", KPlusPlusToken},
-    {"--", KMinusMinusToken},
-    {"&&", KAmpersandAmpersandToken},
-    {"||", KBarBarToken},
-    {"??", KQuestionQuestionToken},
-    {"+=", KPlusEqualsToken},
-    {"-=", KMinusEqualsToken},
-    {"*=", KAsteriskEqualsToken},
-    {"/=", KSlashEqualsToken},
-    {"%=", KPercentEqualsToken},
-    {"&=", KAmpersandEqualsToken},
-    {"|=", KBarEqualsToken},
-    {"^=", KCaretEqualsToken},
-    {".", KDotToken},
-    {";", KSemicolonToken},
-    {",", KCommaToken},
-    {"+", KPlusToken},
-    {"-", KMinusToken},
-    {"*", KAsteriskToken},
-    {"/", KSlashToken},
-    {"%", KPercentToken},
-    {"&", KAmpersandToken},
-    {"|", KBarToken},
-    {"^", KCaretToken},
-    {"!", KExclamationToken},
-    {"~", KTildeToken},
-    {"?", KQuestionToken},
-    {":", KColonToken},
-    {"@", KAtToken},
-    {"`", KBacktickToken},
-    {"#", KHashToken},
-    {"=", KEqualsToken},
+     "?=", 3, KQuestionQuestionEqualsToken},
+    {"{", 1, KOpenBraceToken},
+    {"}", 1, KCloseBraceToken},
+    {"(", 1, KOpenParenToken},
+    {")", 1, KCloseParenToken},
+    {"[", 1, KOpenBracketToken},
+    {"]", 1, KCloseBracketToken},
+    {"?.", 2, KQuestionDotToken},
+    {"<", 1, KLessThanToken},
+    {">", 1, KGreaterThanToken},
+    {"==", 2, KEqualsEqualsToken},
+    {"!=", 2, KExclamationEqualsToken},
+    {"**", 2, KAsteriskAsteriskToken},
+    {"++", 2, KPlusPlusToken},
+    {"--", 2, KMinusMinusToken},
+    {"&&", 2, KAmpersandAmpersandToken},
+    {"||", 2, KBarBarToken},
+    {"??", 2, KQuestionQuestionToken},
+    {"+=", 2, KPlusEqualsToken},
+    {"-=", 2, KMinusEqualsToken},
+    {"*=", 2, KAsteriskEqualsToken},
+    {"/=", 2, KSlashEqualsToken},
+    {"%=", 2, KPercentEqualsToken},
+    {"&=", 2, KAmpersandEqualsToken},
+    {"|=", 2, KBarEqualsToken},
+    {"^=", 2, KCaretEqualsToken},
+    {".", 1, KDotToken},
+    {";", 1, KSemicolonToken},
+    {",", 1, KCommaToken},
+    {"+", 1, KPlusToken},
+    {"-", 1, KMinusToken},
+    {"*", 1, KAsteriskToken},
+    {"/", 1, KSlashToken},
+    {"%", 1, KPercentToken},
+    {"&", 1, KAmpersandToken},
+    {"|", 1, KBarToken},
+    {"^", 1, KCaretToken},
+    {"!", 1, KExclamationToken},
+    {"~", 1, KTildeToken},
+    {"?", 1, KQuestionToken},
+    {":", 1, KColonToken},
+    {"@", 1, KAtToken},
+    {"`", 1, KBacktickToken},
+    {"#", 1, KHashToken},
+    {"=", 1, KEqualsToken},
 };
 static uint32_t v2_utf16_count(_array const char *s, uint32_t n)
   _requires(s._length >= n && n <= 0x7fffffffu)
@@ -590,11 +590,23 @@ void v2_next(V2LexerState *l) {
     return;
   }
   while (i < l->size) {
-    c = rune(l, i, &w);
-    if (space(c)) {
-      l->newline |= line(c);
-      i += w;
+    unsigned char ch = (unsigned char)l->s[i];
+    if (ch == ' ' || ch == '\t' || ch == '\v' || ch == '\f') {
+      i++;
       continue;
+    }
+    if (ch == '\n' || ch == '\r') {
+      l->newline = true;
+      i++;
+      continue;
+    }
+    if (ch >= 128) {
+      c = rune(l, i, &w);
+      if (space(c)) {
+        l->newline |= line(c);
+        i += w;
+        continue;
+      }
     }
     if ((C == '/' && N == '/') || (!i && C == '#' && N == '!')) {
       i = v2_scan_line_comment(l->s, l->size, i + 2u);
@@ -656,10 +668,18 @@ void v2_next(V2LexerState *l) {
         else if (braced || i - begin != 4)
           l->invalid = true;
       } else if (ident(C) || (mode == V2Tag && C == '-')) {
-        unsigned value = rune(l, i, &w);
-        if (!identifier_char(value, i == first) && !(mode == V2Tag && C == '-'))
-          break;
-        i += w;
+        unsigned char ch = (unsigned char)l->s[i];
+        if (ch < 128) {
+          if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9' && i > first) ||
+                ch == '_' || ch == '$' || (mode == V2Tag && ch == '-')))
+            break;
+          i++;
+        } else {
+          unsigned value = rune(l, i, &w);
+          if (!identifier_char(value, i == first) && !(mode == V2Tag && C == '-'))
+            break;
+          i += w;
+        }
       } else
         break;
     }
@@ -669,21 +689,24 @@ void v2_next(V2LexerState *l) {
       i++;
       l->invalid = true;
     }
-    if (c >= 'a' && c <= 'z')
-      for (size_t j = 0; j < sizeof keywords / sizeof *keywords; j++) {
-        const char *t = keywords[j].text;
-        if ((unsigned char)*t == c && strlen(t) == i - l->start && !memcmp(t, l->s + l->start, i - l->start)) {
-          l->kind = keywords[j].kind;
-          break;
+    if (c >= 'a' && c <= 'z') {
+      size_t n = i - l->start;
+      if (n >= 2 && n <= 11) {
+        for (size_t j = 0; j < sizeof keywords / sizeof *keywords; j++) {
+          if (keywords[j].len == n && (unsigned char)keywords[j].text[0] == c && !memcmp(keywords[j].text, l->s + l->start, n)) {
+            l->kind = keywords[j].kind;
+            break;
+          }
         }
       }
+    }
   } else {
     l->kind = KUnknown;
     for (size_t j = 0; j < sizeof punctuation / sizeof *punctuation; j++) {
       const char *t = punctuation[j].text;
       if ((unsigned char)*t != c)
         continue;
-      size_t n = strlen(t);
+      size_t n = punctuation[j].len;
       if (n <= l->size - i && !memcmp(t, l->s + i, n) &&
           !(punctuation[j].kind == KQuestionDotToken && isdigit(at(l, i + 2)))) {
         l->kind = punctuation[j].kind;

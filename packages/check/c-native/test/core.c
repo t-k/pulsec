@@ -325,6 +325,39 @@ static void graph_invariants(void) {
     assert(u == v2_union(&g, (TypeId[]){TYPE_NULL, key}, 2));
   }
   assert(a == v2_union(&g, (TypeId[]){TYPE_NUMBER, TYPE_STRING}, 2));
+  /* Regression: eq() must not shadow local variable names like _eq_a. */
+  const char *_eq_a = "x";
+  assert(eq(_eq_a, "x") && !eq(_eq_a, "y"));
+  /* Regression: copying a ground type via v2_type() must clear stale ground bit. */
+  Signature *ground_sig = NEW(&arena, Signature);
+  ground_sig->result = param;
+  TypeId base_fn = v2_type(&g, (V2Type){.kind = TYPE_FUNCTION, .signature = ground_sig});
+  TypeId inst_fn = v2_instantiate(&g, base_fn, (TypeMapper){param, TYPE_STRING});
+  assert(g.types[inst_fn].ground);
+  V2Type copied_fn = g.types[inst_fn];
+  Signature *param_sig = NEW(&arena, Signature);
+  param_sig->result = param;
+  copied_fn.signature = param_sig;
+  TypeId copied_id = v2_type(&g, copied_fn);
+  assert(!g.types[copied_id].ground);
+  TypeId sub_copied = v2_instantiate(&g, copied_id, (TypeMapper){param, TYPE_STRING});
+  assert(g.types[sub_copied].signature && g.types[sub_copied].signature->result == TYPE_STRING);
+  /* Regression: generic signatures must never be marked ground after substitution. */
+  TypeId outer_param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+  TypeId inner_param = v2_type(&g, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN});
+  Signature *gen_sig = NEW(&arena, Signature);
+  gen_sig->type_count = 1;
+  gen_sig->generic = true;
+  gen_sig->count = 1;
+  gen_sig->parameters = NEW(&arena, TypeId);
+  gen_sig->parameters[0] = outer_param;
+  gen_sig->result = inner_param;
+  TypeId gen_fn = v2_type(&g, (V2Type){.kind = TYPE_FUNCTION, .signature = gen_sig});
+  TypeId stage1 = v2_instantiate(&g, gen_fn, (TypeMapper){outer_param, TYPE_NUMBER});
+  assert(!g.types[stage1].ground);
+  TypeId stage2 = v2_instantiate(&g, stage1, (TypeMapper){inner_param, TYPE_STRING});
+  assert(g.types[stage2].signature && g.types[stage2].signature->parameters[0] == TYPE_NUMBER &&
+         g.types[stage2].signature->result == TYPE_STRING);
   release(&arena);
 }
 

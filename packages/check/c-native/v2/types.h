@@ -47,6 +47,7 @@ struct Instantiated {
   uint32_t source_uid, result_uid;
   TypeMapper mapper;
   Instantiated *next;
+  bool hit;
 };
 typedef struct InterfaceBase {
   TypeId type;
@@ -57,7 +58,7 @@ typedef struct {
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   const char *literal, *enum_value;
   const V2AstNode *binder;
-  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map, predicate_refinement;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection, conditional, all_keys, array_interface, trailing_rest, all_spreads, module_function, projected_keys, readonly_output, optional_map, predicate_refinement, ground;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   const Instantiated *instance;

@@ -48,6 +48,31 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
   }
   if (g->next_uid)
     t.uid = ++(*g->next_uid);
+  t.ground = false;
+  if (!t.incomplete) {
+    if (t.kind == TYPE_LITERAL || t.kind == TYPE_ENUM || t.kind == TYPE_UNIQUE || t.kind == TYPE_LIB) {
+      t.ground = true;
+    } else if (t.kind == TYPE_UNION && t.display && t.count > 0) {
+      bool gr = true;
+      for (uint32_t i = 0; gr && i < t.count; i++) {
+        TypeId mid = t.display[i];
+        gr = (mid > TYPE_POISON && mid < TYPE_LITERAL) || (mid < g->count && g->types[mid].ground);
+      }
+      t.ground = gr;
+    } else if ((t.kind == TYPE_ARRAY || t.kind == TYPE_PROMISE) &&
+               !t.properties && !t.signature && !t.number_index && !t.construct && !t.heritage && !t.application) {
+      TypeId bid = t.base;
+      t.ground = (bid > TYPE_POISON && bid < TYPE_LITERAL) || (bid < g->count && g->types[bid].ground);
+    } else if ((t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) &&
+               !t.properties && !t.signature && !t.number_index && !t.construct && !t.heritage && !t.application) {
+      bool gr = !t.base || (t.base > TYPE_POISON && t.base < TYPE_LITERAL) || (t.base < g->count && g->types[t.base].ground);
+      for (uint32_t i = 0; gr && i < t.count; i++) {
+        TypeId mid = t.members[i];
+        gr = (mid > TYPE_POISON && mid < TYPE_LITERAL) || (mid < g->count && g->types[mid].ground);
+      }
+      t.ground = gr;
+    }
+  }
   g->types[g->count] = t;
   return g->count++;
 }
@@ -306,6 +331,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
         return m->argument;
   }
   const V2Type *tp = &g->types[source];
+  if (tp->ground)
+    return source;
   if (tp->kind == TYPE_LITERAL || tp->kind == TYPE_ENUM || tp->kind == TYPE_UNIQUE || tp->kind == TYPE_LIB)
     return source;
   /* A non-generic forward alias has no free parameters to substitute.
@@ -351,6 +378,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
           if (i->result != TYPE_POISON)
             i->result_uid = g->types[i->result].uid;
         }
+        i->hit = true;
         return i->result;
       }
   }
@@ -953,6 +981,58 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_CLASS && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
+  if ((t.kind == TYPE_ARRAY || t.kind == TYPE_PROMISE) &&
+      !t.properties && !t.signature && !t.number_index && !t.construct && !t.heritage && !t.application &&
+      (!t.base || t.base < TYPE_LITERAL || g->types[t.base].ground ||
+       g->types[t.base].kind == TYPE_PARAMETER || g->types[t.base].kind == TYPE_LITERAL ||
+       g->types[t.base].kind == TYPE_ENUM || g->types[t.base].kind == TYPE_UNIQUE ||
+       g->types[t.base].kind == TYPE_LIB)) {
+    TypeId orig_base = t.base;
+    if (orig_base) {
+      TypeId new_base = substitute(g, orig_base, mapper, mapper_hash, pending, depth + 1);
+      if (new_base == TYPE_POISON)
+        return TYPE_POISON;
+      if (new_base == orig_base)
+        return source;
+    } else {
+      return source;
+    }
+  }
+  if ((t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) && t.count <= 16 &&
+      !t.properties && !t.signature && !t.number_index && !t.construct && !t.heritage && !t.application) {
+    bool all_simple = !t.base || t.base < TYPE_LITERAL || g->types[t.base].ground ||
+        g->types[t.base].kind == TYPE_PARAMETER || g->types[t.base].kind == TYPE_LITERAL ||
+        g->types[t.base].kind == TYPE_ENUM || g->types[t.base].kind == TYPE_UNIQUE ||
+        g->types[t.base].kind == TYPE_LIB;
+    for (uint32_t i = 0; all_simple && i < t.count; i++) {
+      TypeId mid = t.members[i];
+      all_simple = mid < TYPE_LITERAL || g->types[mid].ground ||
+          g->types[mid].kind == TYPE_PARAMETER || g->types[mid].kind == TYPE_LITERAL ||
+          g->types[mid].kind == TYPE_ENUM || g->types[mid].kind == TYPE_UNIQUE ||
+          g->types[mid].kind == TYPE_LIB;
+    }
+    if (all_simple) {
+      bool changed = false;
+      for (uint32_t i = 0; i < t.count; i++) {
+        TypeId m = substitute(g, t.members[i], mapper, mapper_hash, pending, depth + 1);
+        if (m == TYPE_POISON)
+          return TYPE_POISON;
+        if (m != t.members[i]) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed && t.base) {
+        TypeId new_base = substitute(g, t.base, mapper, mapper_hash, pending, depth + 1);
+        if (new_base == TYPE_POISON)
+          return TYPE_POISON;
+        if (new_base != t.base)
+          changed = true;
+      }
+      if (!changed)
+        return source;
+    }
+  }
   unsigned page = l1_page, slot = l1_slot;
   uint32_t source_uid = t.uid;
   Instantiated *head = l1_head;
@@ -970,6 +1050,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
           if (i->result != TYPE_POISON)
             i->result_uid = g->types[i->result].uid;
         }
+        i->hit = true;
         return i->result;
       }
   }
@@ -1019,60 +1100,84 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
   if (entry->result == TYPE_POISON)
     goto fail;
   entry->result_uid = g->types[entry->result].uid;
+  bool any_changed = false;
   if (t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
     TypeId *items = alloc_zero(g->arena, (t.count + 1) * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++) {
       items[i] = substitute(g, t.members[i], mapper, mapper_hash, pending, depth + 1);
       if (items[i] == TYPE_POISON)
         goto fail;
+      if (items[i] != t.members[i])
+        any_changed = true;
     }
     t.members = items;
   }
   if (t.base) {
-    t.base = substitute(g, t.base, mapper, mapper_hash, pending, depth + 1);
+    TypeId orig_base = t.base;
+    t.base = substitute(g, orig_base, mapper, mapper_hash, pending, depth + 1);
     if (t.base == TYPE_POISON)
       goto fail;
+    if (t.base != orig_base)
+      any_changed = true;
   }
   if (t.number_index) {
-    t.number_index = substitute(g, t.number_index, mapper, mapper_hash, pending, depth + 1);
+    TypeId orig_ni = t.number_index;
+    t.number_index = substitute(g, orig_ni, mapper, mapper_hash, pending, depth + 1);
     if (t.number_index == TYPE_POISON)
       goto fail;
+    if (t.number_index != orig_ni)
+      any_changed = true;
   }
   if (t.kind == TYPE_RECORD && (g->types[t.heritage].kind == TYPE_PROMISE ||
       g->types[t.heritage].kind == TYPE_ARRAY ||
       (g->types[t.heritage].kind == TYPE_COLLECTION && eq(g->types[t.heritage].literal, "AsyncIterable")))) {
-    t.heritage = substitute(g, t.heritage, mapper, mapper_hash, pending, depth + 1);
+    TypeId orig_h = t.heritage;
+    t.heritage = substitute(g, orig_h, mapper, mapper_hash, pending, depth + 1);
     if (t.heritage == TYPE_POISON)
       goto fail;
+    if (t.heritage != orig_h)
+      any_changed = true;
   }
   if (t.kind == TYPE_RECORD && t.parameter && t.base && !t.properties && !t.parameter_count) {
-    t.parameter = substitute(g, t.parameter, mapper, mapper_hash, pending, depth + 1);
+    TypeId orig_p = t.parameter;
+    t.parameter = substitute(g, orig_p, mapper, mapper_hash, pending, depth + 1);
     if (t.parameter == TYPE_POISON)
       goto fail;
+    if (t.parameter != orig_p)
+      any_changed = true;
   }
   if (t.construct && g->types[t.construct].kind != TYPE_CLASS) {
-    t.construct = substitute(g, t.construct, mapper, mapper_hash, pending, depth + 1);
+    TypeId orig_c = t.construct;
+    t.construct = substitute(g, orig_c, mapper, mapper_hash, pending, depth + 1);
     if (t.construct == TYPE_POISON)
       goto fail;
+    if (t.construct != orig_c)
+      any_changed = true;
   }
-  Property **tail = &t.properties;
-  for (Property *p = t.properties; p; p = p->next) {
-    Property *copy = NEW(g->arena, Property);
-    *copy = *p;
+  Property *orig_props = t.properties;
+  Property *new_props = NULL;
+  Property **tail = &new_props;
+  bool props_changed = false;
+  uint32_t prop_idx = 0;
+  for (Property *p = orig_props; p; p = p->next, prop_idx++) {
+    Property cur = *p;
+    bool this_changed = false;
     if ((p->owner || (p->name && p->name[0] == '#')) && g->types[p->type].kind == TYPE_FUNCTION &&
         g->types[p->type].signature && !g->types[p->type].signature->result)
-      copy->type = p->type;
+      cur.type = p->type;
     else
-      copy->type = substitute(g, p->type, mapper, mapper_hash, pending, depth + 1);
+      cur.type = substitute(g, p->type, mapper, mapper_hash, pending, depth + 1);
+    if (cur.type != p->type)
+      this_changed = true;
     if (p->exact_type) {
-      copy->exact_type = substitute(g, p->exact_type, mapper, mapper_hash, pending, depth + 1);
-      if (copy->exact_type == TYPE_POISON)
+      cur.exact_type = substitute(g, p->exact_type, mapper, mapper_hash, pending, depth + 1);
+      if (cur.exact_type == TYPE_POISON)
         goto fail;
-      bool allows_undef = copy->exact_type == TYPE_UNDEFINED || copy->exact_type == TYPE_ANY ||
-                          copy->exact_type == TYPE_UNKNOWN;
-      if (!allows_undef && g->types[copy->exact_type].kind == TYPE_UNION) {
-        for (uint32_t k = 0; k < g->types[copy->exact_type].count; k++) {
-          TypeId mem = g->types[copy->exact_type].members[k];
+      bool allows_undef = cur.exact_type == TYPE_UNDEFINED || cur.exact_type == TYPE_ANY ||
+                          cur.exact_type == TYPE_UNKNOWN;
+      if (!allows_undef && g->types[cur.exact_type].kind == TYPE_UNION) {
+        for (uint32_t k = 0; k < g->types[cur.exact_type].count; k++) {
+          TypeId mem = g->types[cur.exact_type].members[k];
           if (mem == TYPE_UNDEFINED || mem == TYPE_ANY || mem == TYPE_UNKNOWN) {
             allows_undef = true;
             break;
@@ -1080,64 +1185,91 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
         }
       }
       if (allows_undef) {
-        copy->forbids_undefined = false;
-        copy->exact_type = 0;
+        cur.forbids_undefined = false;
+        cur.exact_type = 0;
+      }
+      if (cur.exact_type != p->exact_type || cur.forbids_undefined != p->forbids_undefined)
+        this_changed = true;
+    }
+    if (p->projection && cur.type != TYPE_POISON) {
+      TypeId projected = substitute(g, p->projection, mapper, mapper_hash, pending, depth + 1);
+      if (projected == TYPE_POISON || projected == TYPE_ANY) {
+        cur.type = projected;
+        if (cur.type != p->type)
+          this_changed = true;
       }
     }
-    if (p->projection && copy->type != TYPE_POISON) {
-      TypeId projected = substitute(g, p->projection, mapper, mapper_hash, pending, depth + 1);
-      if (projected == TYPE_POISON || projected == TYPE_ANY)
-        copy->type = projected;
+    if (p->write_type) {
+      cur.write_type = substitute(g, p->write_type, mapper, mapper_hash, pending, depth + 1);
+      if (cur.write_type != p->write_type)
+        this_changed = true;
     }
-    if (p->write_type)
-      copy->write_type = substitute(g, p->write_type, mapper, mapper_hash, pending, depth + 1);
-    if (copy->type == TYPE_POISON || copy->write_type == TYPE_POISON)
+    if (cur.type == TYPE_POISON || cur.write_type == TYPE_POISON)
       goto fail;
-    *tail = copy;
-    tail = &copy->next;
+    if (this_changed && !props_changed) {
+      Property *prev = orig_props;
+      for (uint32_t k = 0; k < prop_idx; k++, prev = prev->next) {
+        Property *cp = NEW(g->arena, Property);
+        *cp = *prev;
+        *tail = cp;
+        tail = &cp->next;
+      }
+      props_changed = true;
+    }
+    if (props_changed) {
+      Property *cp = NEW(g->arena, Property);
+      *cp = cur;
+      cp->next = NULL;
+      *tail = cp;
+      tail = &cp->next;
+    }
   }
-  bool class_unchanged = (t.kind == TYPE_CLASS || t.kind == TYPE_FUNCTION) &&
-                         !t.properties && !t.base && !t.construct && !t.number_index && !t.heritage;
-  Signature **link = &t.signature;
-  for (Signature *original = t.signature; original; original = original->overload) {
-    Signature *sig = NEW(g->arena, Signature);
-    *sig = *original;
+  t.properties = props_changed ? new_props : orig_props;
+  if (props_changed)
+    any_changed = true;
+  Signature *orig_sigs = t.signature;
+  Signature *new_sigs = NULL;
+  Signature **link = &new_sigs;
+  bool sigs_changed = false;
+  uint32_t sig_idx = 0;
+  for (Signature *original = orig_sigs; original; original = original->overload, sig_idx++) {
+    Signature cur_sig = *original;
     bool sig_changed = false;
     /* Only the overloads are visible to callers. The original body still
        has to infer a result compatible with every overload. */
-    if (!sig->result && sig->implementation && sig->overload) {
-      sig->result = sig->overload->result;
+    if (!cur_sig.result && cur_sig.implementation && cur_sig.overload) {
+      cur_sig.result = cur_sig.overload->result;
       sig_changed = true;
     }
-    if (!sig->result)
+    if (!cur_sig.result)
       goto fail;
-    if (sig->constraint && sig->type_count) {
-      sig->constraint = substitute(g, sig->constraint, mapper, mapper_hash, pending, depth + 1);
-      if (sig->constraint == TYPE_POISON)
+    if (cur_sig.constraint && cur_sig.type_count) {
+      cur_sig.constraint = substitute(g, cur_sig.constraint, mapper, mapper_hash, pending, depth + 1);
+      if (cur_sig.constraint == TYPE_POISON)
         goto fail;
-      if (sig->constraint != original->constraint)
+      if (cur_sig.constraint != original->constraint)
         sig_changed = true;
     }
-    if (sig->type_count == 2 && sig->type_params && sig->constraint == TYPE_STRING && sig->count == 2 &&
-        sig->parameters[1] == sig->type_params[1] && g->types[sig->parameters[0]].kind == TYPE_UNION) {
-      TypeId domain = sig->second_constraint ? sig->second_constraint : g->types[sig->type_params[1]].base;
-      sig->second_constraint = substitute(g, domain, mapper, mapper_hash, pending, depth + 1);
-      if (sig->second_constraint == TYPE_POISON)
+    if (cur_sig.type_count == 2 && cur_sig.type_params && cur_sig.constraint == TYPE_STRING && cur_sig.count == 2 &&
+        cur_sig.parameters[1] == cur_sig.type_params[1] && g->types[cur_sig.parameters[0]].kind == TYPE_UNION) {
+      TypeId domain = cur_sig.second_constraint ? cur_sig.second_constraint : g->types[cur_sig.type_params[1]].base;
+      cur_sig.second_constraint = substitute(g, domain, mapper, mapper_hash, pending, depth + 1);
+      if (cur_sig.second_constraint == TYPE_POISON)
         goto fail;
-      if (sig->second_constraint != original->second_constraint)
+      if (cur_sig.second_constraint != original->second_constraint)
         sig_changed = true;
     }
-    if (sig->this_type) {
-      sig->this_type = substitute(g, sig->this_type, mapper, mapper_hash, pending, depth + 1);
-      if (sig->this_type == TYPE_POISON)
+    if (cur_sig.this_type) {
+      cur_sig.this_type = substitute(g, cur_sig.this_type, mapper, mapper_hash, pending, depth + 1);
+      if (cur_sig.this_type == TYPE_POISON)
         goto fail;
-      if (sig->this_type != original->this_type)
+      if (cur_sig.this_type != original->this_type)
         sig_changed = true;
     }
     TypeId local_params[8];
     bool params_changed = false;
-    TypeId *params = sig->count < 8 ? local_params : alloc_zero(g->arena, (sig->count + 1) * sizeof *params);
-    for (uint32_t i = 0; i < sig->count; i++) {
+    TypeId *params = cur_sig.count < 8 ? local_params : alloc_zero(g->arena, (cur_sig.count + 1) * sizeof *params);
+    for (uint32_t i = 0; i < cur_sig.count; i++) {
       params[i] = substitute(g, original->parameters[i], mapper, mapper_hash, pending, depth + 1);
       if (params[i] == TYPE_POISON)
         goto fail;
@@ -1147,31 +1279,47 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
     if (params_changed) {
       sig_changed = true;
       if (params == local_params) {
-        TypeId *heap_params = alloc_zero(g->arena, (sig->count + 1) * sizeof *heap_params);
-        memcpy(heap_params, local_params, sig->count * sizeof *heap_params);
+        TypeId *heap_params = alloc_zero(g->arena, (cur_sig.count + 1) * sizeof *heap_params);
+        memcpy(heap_params, local_params, cur_sig.count * sizeof *heap_params);
         params = heap_params;
       }
-      sig->parameters = params;
+      cur_sig.parameters = params;
     } else {
-      sig->parameters = original->parameters;
+      cur_sig.parameters = original->parameters;
     }
-    if (sig->predicate) {
-      sig->predicate = substitute(g, sig->predicate, mapper, mapper_hash, pending, depth + 1);
-      if (sig->predicate == TYPE_POISON)
+    if (cur_sig.predicate) {
+      cur_sig.predicate = substitute(g, cur_sig.predicate, mapper, mapper_hash, pending, depth + 1);
+      if (cur_sig.predicate == TYPE_POISON)
         goto fail;
-      if (sig->predicate != original->predicate)
+      if (cur_sig.predicate != original->predicate)
         sig_changed = true;
     }
-    sig->result = substitute(g, sig->result, mapper, mapper_hash, pending, depth + 1);
-    if (sig->result == TYPE_POISON)
+    cur_sig.result = substitute(g, cur_sig.result, mapper, mapper_hash, pending, depth + 1);
+    if (cur_sig.result == TYPE_POISON)
       goto fail;
-    if (sig->result != original->result)
+    if (cur_sig.result != original->result)
       sig_changed = true;
-    if (sig_changed)
-      class_unchanged = false;
-    *link = sig;
-    link = &sig->overload;
+    if (sig_changed && !sigs_changed) {
+      Signature *prev = orig_sigs;
+      for (uint32_t k = 0; k < sig_idx; k++, prev = prev->overload) {
+        Signature *cp = NEW(g->arena, Signature);
+        *cp = *prev;
+        *link = cp;
+        link = &cp->overload;
+      }
+      sigs_changed = true;
+    }
+    if (sigs_changed) {
+      Signature *cp = NEW(g->arena, Signature);
+      *cp = cur_sig;
+      cp->overload = NULL;
+      *link = cp;
+      link = &cp->overload;
+    }
   }
+  t.signature = sigs_changed ? new_sigs : orig_sigs;
+  if (sigs_changed)
+    any_changed = true;
   if (orig_app) {
     TypeId new_app = substitute(g, orig_app, mapper, mapper_hash, pending, depth + 1);
     if (new_app == TYPE_POISON)
@@ -1180,13 +1328,59 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
        the application descriptor, never a second record in this field. */
     if (g->types[new_app].kind == TYPE_RECORD)
       new_app = g->types[new_app].application;
-    if (new_app > TYPE_POISON && g->types[new_app].kind == TYPE_APPLICATION)
+    if (new_app > TYPE_POISON && g->types[new_app].kind == TYPE_APPLICATION) {
       t.application = new_app;
+      if (new_app != orig_app)
+        any_changed = true;
+    } else {
+      any_changed = true;
+    }
   }
-  if (class_unchanged) {
+  if (!any_changed && !entry->hit && !t.fresh &&
+      (((t.kind == TYPE_CLASS || t.kind == TYPE_FUNCTION) &&
+        !t.properties && !t.base && !t.construct && !t.number_index && !t.heritage) ||
+       (t.kind == TYPE_RECORD && !t.parameter_count && !orig_app && !g->types[source].instance))) {
+    TypeId alloc_id = entry->result;
     entry->result = source;
     entry->result_uid = source_uid;
+    if (alloc_id == g->count - 1 && (!g->unions || g->unions->indexed <= alloc_id) && !g->names)
+      g->count--;
     return source;
+  }
+  if (!entry->hit && !t.incomplete && !t.application && !t.parameter && !t.parameter_count) {
+    bool gr = true;
+    if (t.kind == TYPE_TUPLE || t.kind == TYPE_COLLECTION) {
+      for (uint32_t i = 0; gr && i < t.count; i++)
+        gr = (t.members[i] > TYPE_POISON && t.members[i] < TYPE_LITERAL) || g->types[t.members[i]].ground;
+    }
+    if (gr && t.base)
+      gr = (t.base > TYPE_POISON && t.base < TYPE_LITERAL) || g->types[t.base].ground;
+    if (gr && t.number_index)
+      gr = (t.number_index > TYPE_POISON && t.number_index < TYPE_LITERAL) || g->types[t.number_index].ground;
+    if (gr && t.heritage)
+      gr = (t.heritage > TYPE_POISON && t.heritage < TYPE_LITERAL) || g->types[t.heritage].ground;
+    if (gr && t.construct)
+      gr = (t.construct > TYPE_POISON && t.construct < TYPE_LITERAL) || g->types[t.construct].ground;
+    for (Property *p = t.properties; gr && p; p = p->next) {
+      gr = (!p->type || (p->type > TYPE_POISON && p->type < TYPE_LITERAL) || g->types[p->type].ground) &&
+           (!p->exact_type || (p->exact_type > TYPE_POISON && p->exact_type < TYPE_LITERAL) || g->types[p->exact_type].ground) &&
+           (!p->projection || (p->projection > TYPE_POISON && p->projection < TYPE_LITERAL) || g->types[p->projection].ground) &&
+           (!p->write_type || (p->write_type > TYPE_POISON && p->write_type < TYPE_LITERAL) || g->types[p->write_type].ground);
+    }
+    for (Signature *sig = t.signature; gr && sig; sig = sig->overload) {
+      if (sig->type_count || sig->generic) {
+        gr = false;
+        break;
+      }
+      gr = (!sig->constraint || (sig->constraint > TYPE_POISON && sig->constraint < TYPE_LITERAL) || g->types[sig->constraint].ground) &&
+           (!sig->second_constraint || (sig->second_constraint > TYPE_POISON && sig->second_constraint < TYPE_LITERAL) || g->types[sig->second_constraint].ground) &&
+           (!sig->this_type || (sig->this_type > TYPE_POISON && sig->this_type < TYPE_LITERAL) || g->types[sig->this_type].ground) &&
+           (!sig->predicate || (sig->predicate > TYPE_POISON && sig->predicate < TYPE_LITERAL) || g->types[sig->predicate].ground) &&
+           ((sig->result > TYPE_POISON && sig->result < TYPE_LITERAL) || g->types[sig->result].ground);
+      for (uint32_t i = 0; gr && i < sig->count; i++)
+        gr = (sig->parameters[i] > TYPE_POISON && sig->parameters[i] < TYPE_LITERAL) || g->types[sig->parameters[i]].ground;
+    }
+    t.ground = gr;
   }
   t.uid = entry->result_uid;
   g->types[entry->result] = t;

@@ -45,11 +45,11 @@ static bool alloc_align_size(size_t size, size_t unit, size_t header_size, size_
 }
 
 static size_t alloc_chunk_cap(size_t size)
-  _ensures(return >= 16384 && return >= size)
-  _ensures(size > 16384 ==> return == size)
-  _ensures(size <= 16384 ==> return == 16384)
+  _ensures(return >= 262144 && return >= size)
+  _ensures(size > 262144 ==> return == size)
+  _ensures(size <= 262144 ==> return == 262144)
 {
-  return size > 16384 ? size : 16384;
+  return size > 262144 ? size : 262144;
 }
 
 void *alloc_zero(Arena *a, size_t size) {
