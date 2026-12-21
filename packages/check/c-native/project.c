@@ -742,6 +742,14 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->loose_null = get(opts, "strictNullChecks")->kind != 't';
   } else if (get(opts, "strict") && !p->null_checks_set)
     p->loose_null = get(opts, "strict")->kind != 't';
+  if (get(opts, "strict"))
+    p->strict = get(opts, "strict")->kind == 't';
+  if (value(opts, "target"))
+    c->target = value(opts, "target");
+  if (get(opts, "noUncheckedIndexedAccess"))
+    p->no_unchecked_indexed_access = get(opts, "noUncheckedIndexedAccess")->kind == 't';
+  if (get(opts, "exactOptionalPropertyTypes"))
+    p->exact_optional_property_types = get(opts, "exactOptionalPropertyTypes")->kind == 't';
   if (!p->lint) {
     if (value(opts, "rootDir")) {
       char canonical[PATH_MAX];
@@ -1330,7 +1338,7 @@ static void discover(const Project *p, Module *m) {
   if (!m->source && !(m->source = read_all(a, m->path, &m->size)))
     return;
   Edge **tail = &m->edges;
-  if (p->check_v2 && !p->lint) {
+  if (p->check_v2) {
     const char prefix[] = "/// <reference path=";
     const char *line = m->source;
     if (m->size >= 3 && !memcmp(line, "\xef\xbb\xbf", 3))
@@ -1417,7 +1425,7 @@ static void *worker(void *data) {
 #ifndef PULSEC_LINT_ONLY
   /* The v2 check validates the embedded lib image after discovery. Exactly one
      worker does it here, alongside the file reads; run_phase joins it first. */
-  if (pool->phase == DISCOVER && p->check_v2 && !p->lint &&
+  if (pool->phase == DISCOVER && p->check_v2 &&
       !atomic_flag_test_and_set_explicit(&pool->lib_claimed, memory_order_relaxed)) {
     V2Snapshot lib;
     (void)v2_embedded(&lib);
@@ -1695,7 +1703,7 @@ bool load_project(Project *p, const char *path) {
     while (edges) {
       Edge *edge = edges;
       edges = edges->next;
-      if (!p->lint || !edge->reexport)
+      if (!p->lint || p->check_v2 || !edge->reexport)
         resolve_edge(p, &c, m, edge);
       if (node_esm && !edge->reference && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts")))) {
         m->unsupported = true;
