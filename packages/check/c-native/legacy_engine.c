@@ -9144,7 +9144,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
         is(t, "finally")) {
       if (p->lint && p->switch_exhaustiveness && is(t, "switch") && !t->judged &&
           is(name, "(") && is(name->next, "{")) {
-        bool has_default = false;
+        bool has_default = false, ambiguous_default = false;
         Token *body = name->next->child;
         unsigned tern = 0;
         Token *prev_cl = NULL;
@@ -9154,15 +9154,19 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           else if (is(cl, ":") && tern > 0)
             tern--;
           else if (tern == 0 && is(cl, "default") && is(cl->next, ":") &&
-                   (!prev_cl || is(prev_cl, ";") || is(prev_cl, ":") || is(prev_cl, "}"))) {
-            has_default = true;
-            break;
+                   !(prev_cl && (is(prev_cl, ".") || is(prev_cl, "?.")))) {
+            if (!prev_cl || is(prev_cl, ";") || is(prev_cl, ":") || is(prev_cl, "}") ||
+                prev_cl->line < cl->line) {
+              has_default = true;
+              break;
+            }
+            ambiguous_default = true;
           }
         }
         if (has_default) {
           if (switch_exhaustiveness_verdict(0u, 0u, true, false, false) == SITE_CLEAN)
             t->judged = true;
-        } else if (more(name->child, NULL) && !c->opaque_names) {
+        } else if (!ambiguous_default && more(name->child, NULL) && !c->opaque_names) {
           Token *cond = name->child;
           bool hoisted = false;
           for (const Context *scope = c; cond->kind == WORD && scope && !hoisted; scope = scope->parent)
@@ -9244,9 +9248,13 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
                   break;
                 }
                 Type ct = BAD;
-                if (val->kind == STRING)
+                if (val->kind == STRING) {
                   ct = literal_type(c, val, NULL);
-                else if (is(val, "true"))
+                  if (!ct) {
+                    incomplete = true;
+                    break;
+                  }
+                } else if (is(val, "true"))
                   ct = TRUE_TYPE;
                 else if (is(val, "false"))
                   ct = FALSE_TYPE;

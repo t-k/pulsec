@@ -844,9 +844,18 @@ function switchUnionBranches(checker: TsTypes.TypeChecker, type: TsTypes.Type): 
   if ((constrained.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return null
   if (!constrained.isUnion()) return null
   const out: TsTypes.Type[] = []
+  const seen = new Set<TsTypes.Type>()
   const stack: TsTypes.Type[] = [...constrained.types].reverse()
   while (stack.length > 0) {
-    const cur = stack.pop()!
+    let cur = stack.pop()!
+    if ((cur.flags & ts.TypeFlags.Instantiable) !== 0 && !seen.has(cur)) {
+      seen.add(cur)
+      const base = checker.getBaseConstraintOfType(cur)
+      if (base && base !== cur) {
+        stack.push(base)
+        continue
+      }
+    }
     if ((cur.flags & ts.TypeFlags.Never) !== 0) continue
     if (cur.isUnion()) {
       for (let i = cur.types.length - 1; i >= 0; i--) stack.push(cur.types[i])

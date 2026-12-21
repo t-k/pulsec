@@ -234,6 +234,31 @@ test('switch-exhaustiveness-check handles narrowing, fallthrough, generics, cons
     1,
     false,
   )
+  // R2 regressions: ASI before default, escaped string literal case, generic union member constraint
+  compare(
+    t,
+    'declare function f(): "a" | "b"; export function g() { switch (f()) { case "a": break\ndefault: break; } }',
+    0,
+    true,
+  )
+  compare(
+    t,
+    'declare function f(): "a" | "b"; export function g() { switch (f()) { case "a": break; case "\\x62": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'export function g<T extends "a" | "c">(x: T | "b") { switch (x) { case "a": break; case "b": break; case "c": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'export function g<T extends "a" | "c">(x: T | "b") { switch (x) { case "a": break; case "b": break; } }',
+    1,
+    false,
+  )
 })
 
 test('switch-exhaustiveness-check message format and RuleTester', () => {
