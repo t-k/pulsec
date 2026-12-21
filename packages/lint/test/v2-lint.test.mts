@@ -322,3 +322,16 @@ test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-40
   assert.match(eRes.reports[0].message, /always falsy/)
   assert.match(eRes.reports[1].message, /always truthy/)
 })
+
+test('v2 lint preserves unresolved import specifier in decline reason', (t) => {
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': 'import { x } from "missing-pkg-v2"; void x;',
+  })
+  const res = runV2(tsconfig, 'no-floating-promises')
+  assert.equal(res.status, 2)
+  assert.ok(
+    Array.isArray(res.stats.DeclineReasons) &&
+      res.stats.DeclineReasons.some((r: string) => r.includes("unresolved import 'missing-pkg-v2'")),
+    JSON.stringify(res.stats),
+  )
+})

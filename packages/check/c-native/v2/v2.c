@@ -486,7 +486,9 @@ void v2_run_project(Project *p) {
     if (*modules[i].decline)
       p->files[i]->unsupported_reason = modules[i].decline;
     else if (!p->files[i]->unsupported_reason)
-      p->files[i]->unsupported_reason = units[i].ast.diag_len ? "parse failed"
+      p->files[i]->unsupported_reason = p->files[i]->unresolved && p->files[i]->unresolved_spec
+                                      ? format(&p->arena, "unresolved import '%s'", p->files[i]->unresolved_spec)
+                                      : units[i].ast.diag_len ? "parse failed"
                                       : modules[i].checker ? "component failed" : "module preparation failed";
   }
   if (getenv("PULSEC_V2_TYPE_STATS"))
