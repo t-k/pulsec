@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-21
+
+### Performance
+
+- **28/28 Real-World Sweep vs `tsc 7.1.2` & Biome on Both Linux and macOS (`@pulsec/check@0.5.10`, `@pulsec/lint@0.5.10`)**:
+  - Added `xstate`, `drizzle-orm`, and `effect` to the pinned real-world corpus (25 → 28 projects across CI Corpus Smoke, 7-engine matrix, and Check & Lint Benchmark).
+  - Unified line-number indexing with 256-byte `memchr` scanning, reduced O(n²) union deduplication in `v2/types.c`, shrunk memoization footprints, and overlapped embedded lib snapshot validation with file discovery using C11 acquire/release atomic publication (`v2/snapshot.c`, `project.c`).
+  - CI Benchmark vs `tsc 7.1.2`: **28/28 WIN on both Linux and macOS** (`hono` `1.26x` Linux / `1.28x` macOS, `kysely` `1.44x` / `1.26x`, `valibot` `1.59x` / `1.53x`, `zod` `2.09x` / `2.11x`, up to `11.81x` on `date-fns`) and **28/28 WIN vs Biome on Type-Aware Lint**.
+- **Compiler & Minifier Full Sweep (`pulsec@0.10.10`, `@pulsec/minifier@0.2.12`)**:
+  - Eliminated the last 2 non-native fallbacks in `VS Code (src/vs/base)` (cross-enum constant folding and namespace property-key disambiguation with direct `read_references()` position verification in `native/compiler/lowering.c`), lifting `VS Code` to **315/315 100% native** and `1.58x` Linux / `1.45x` macOS (`3.38x` / `3.10x` batch).
+  - Converted `scan_punct_len()` in `native/compiler/minifier.c` to a switch dispatch (preserving its PAL proof), achieving **16/16 sweep** vs `oxc-minify` and `esbuild` on both Linux and macOS.
+
+### Added
+
+- **Native Compiler & DTS Coverage (`pulsec@0.10.10`, `@pulsec/dts@0.2.16`)**:
+  - `fast-strip.c`: support all-type inline import/export specifiers (`import { type A, type B } from ...`) and Latin extended identifiers (U+00C0–U+02AF excluding `×`/`÷`), bringing `bundler` to 24/24 TS projects 100% pass and `compile` to 0 TypeScript fallbacks across the 25-project matrix.
+  - `dts.c`: native support for `export default function`, `export function*`, class generator methods (`*f()` / `async *f()`), `override` modifiers, export-less files, regex/division defaults, object literal types in type predicates, arrow function properties in exported object literals, and `export declare class` / `export declare namespace`.
+- **Real-World Matrix & Local Repro Pipeline**:
+  - Added `scripts/realworld-matrix.mts` (7-engine cross-package scanner) and `scripts/reduce-repro.mts` (`ddmin` + `--valid-ts` + on-demand `llama.cpp` repro reducer).
+  - Added Vite + Solid + Tailwind strict-`tsconfig` app E2E regression test (`packages/vite/test/solid-tailwind-app.test.mts`).
+
+### Fixed
+
+- **Solid Fast Refresh HMR (`@pulsec/vite@0.3.16`)**:
+  - Fixed `packages/vite/src/solid-refresh.cts` to recognize top-level `_pSolid*` helpers (e.g. `_pSolidDom`) emitted by native Solid JSX lowering so pure-DOM Solid components are properly wrapped for HMR.
+- **Null Safety & Concurrency (`@pulsec/check@0.5.10`)**:
+  - Added NULL guard and C11 acquire/release atomic synchronization for `v2_embedded()` snapshot caching.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.10 (`@pulsec/check` 0.5.10, `@pulsec/lint` 0.5.10, `@pulsec/bundler` 0.4.10, `@pulsec/analyzer` 0.4.12, `@pulsec/minifier` 0.2.12, `@pulsec/dts` 0.2.16, `@pulsec/vite` 0.3.16, `@pulsec/vitest` 0.3.16, `@pulsec/node` 0.1.19).
+
 ## [0.10.9] - 2026-12-21
 
 ### Performance
