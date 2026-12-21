@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 /* 型グラフのコピー間で未変更のページを共有する。 */
-enum { INSTANCE_PAGES = 512, INSTANCE_SLOTS = 512 };
+enum { INSTANCE_PAGES = 1024, INSTANCE_SLOTS = 1024 };
 struct InstancePage {
   Instantiated *slots[INSTANCE_SLOTS];
 };
@@ -26,8 +26,10 @@ static uint32_t v2_next_type_capacity(uint32_t cap)
   if (cap >= (1u << 20))
     return 0u;
   /* 古い配列もアリーナに残るため、大きなグラフでは再コピーの回数を抑える。 */
-  if (cap >= (1u << 17))
+  if (cap >= (1u << 19))
     return 1u << 20;
+  if (cap >= (1u << 17))
+    return cap * 2u;
   if (cap >= 8192u)
     return cap * 8u;
   return cap ? cap * 2u : 64u;
@@ -51,7 +53,7 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
 }
 
 void v2_types_init(TypeGraph *g, Arena *arena) {
-  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t)};
+  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t), .relations_epoch = 1};
   for (unsigned i = 0; i < TYPE_LITERAL; i++)
     v2_type(g, (V2Type){.kind = i});
 }
@@ -124,7 +126,7 @@ static uint32_t v2_find_type_id(_array const TypeId *arr, uint32_t n, TypeId id)
 }
 
 static void v2_instance_slot(unsigned hash, _out unsigned *out_page, _out unsigned *out_slot)
-  _ensures(*out_page < 512u && *out_slot < 512u)
+  _ensures(*out_page < 1024u && *out_slot < 1024u)
 {
   *out_page = (hash / INSTANCE_SLOTS) % INSTANCE_PAGES;
   *out_slot = hash % INSTANCE_SLOTS;
@@ -158,6 +160,39 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
     return TYPE_ANY;
   if (!total)
     return TYPE_NEVER;
+  if (count == 2 && input[0] != input[1] &&
+      input[0] != TYPE_UNKNOWN && input[1] != TYPE_UNKNOWN &&
+      input[0] != TYPE_NEVER && input[1] != TYPE_NEVER) {
+    V2Type t0 = g->types[input[0]], t1 = g->types[input[1]];
+    if (t0.kind != TYPE_UNION && t1.kind != TYPE_UNION &&
+        t0.kind != TYPE_LITERAL && t1.kind != TYPE_LITERAL &&
+        t0.kind != TYPE_TEMPLATE && t1.kind != TYPE_TEMPLATE) {
+      TypeId m2[2] = {input[0] < input[1] ? input[0] : input[1],
+                      input[0] < input[1] ? input[1] : input[0]};
+      if (!g->unions || g->unions->indexed > g->count)
+        g->unions = NEW(g->arena, struct UnionIndex);
+      struct UnionIndex *idx = g->unions;
+      while (idx->indexed < g->count) {
+        TypeId id = idx->indexed++;
+        if (g->types[id].kind == TYPE_UNION)
+          v2_index_union(g, id);
+      }
+      TypeId match = 0;
+      for (UnionEntry *e = idx->buckets[union_bucket(m2, 2)]; e; e = e->next) {
+        const V2Type *t = &g->types[e->id];
+        if ((!match || e->id < match) && t->kind == TYPE_UNION && t->count == 2 &&
+            t->members[0] == m2[0] && t->members[1] == m2[1])
+          match = e->id;
+      }
+      if (match)
+        return match;
+      TypeId *d = alloc_zero(g->arena, 2 * sizeof *d);
+      TypeId *m = alloc_zero(g->arena, 2 * sizeof *m);
+      d[0] = input[0]; d[1] = input[1];
+      m[0] = m2[0]; m[1] = m2[1];
+      return v2_type(g, (V2Type){.kind = TYPE_UNION, .members = m, .display = d, .count = 2});
+    }
+  }
   TypeId display_buf[128], members_buf[128];
   TypeId *display = total <= 128 ? display_buf : alloc_zero(g->arena, total * sizeof *display);
   uint32_t n = 0;
@@ -294,16 +329,18 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   unsigned hash = 0;
   for (const TypeMapper *m = &mapper; m; m = m->next)
     hash = (hash ^ m->argument ^ (m->parameter * 16777619u)) * 2654435761u;
-  hash ^= source;
+  hash = (hash ^ source) * 2654435761u;
   bool cache_def = (tp->kind == TYPE_DEFERRED || tp->kind == TYPE_INDEXED) && !tp->incomplete;
-  if (tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
+  bool l1_checked = tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
       tp->kind == TYPE_FUNCTION || tp->kind == TYPE_CLASS || tp->kind == TYPE_TUPLE || tp->kind == TYPE_COLLECTION ||
-      (tp->kind == TYPE_RECORD && !tp->application) || tp->kind == TYPE_APPLICATION || cache_def) {
-    unsigned page = 0, slot = 0;
-    v2_instance_slot(hash, &page, &slot);
+      (tp->kind == TYPE_RECORD && !tp->application) || tp->kind == TYPE_APPLICATION || cache_def;
+  unsigned l1_page = 0, l1_slot = 0;
+  Instantiated *l1_head = NULL;
+  if (l1_checked) {
+    v2_instance_slot(hash, &l1_page, &l1_slot);
     uint32_t source_uid = tp->uid;
-    Instantiated *head = (g->instances && g->instances[page]) ? g->instances[page]->slots[slot] : NULL;
-    for (Instantiated *i = head; i; i = i->next)
+    l1_head = (g->instances && g->instances[l1_page]) ? g->instances[l1_page]->slots[l1_slot] : NULL;
+    for (Instantiated *i = l1_head; i; i = i->next)
       if (i->source == source && i->source_uid == source_uid &&
           same_mapper(g, &i->mapper, &mapper) &&
           (i->result == TYPE_POISON || (i->result < g->count && g->types[i->result].uid == i->result_uid))) {
@@ -821,7 +858,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
         (g->types[t.aliasTypeArguments[1]].kind == TYPE_LITERAL || g->types[t.aliasTypeArguments[1]].kind == TYPE_RECORD || g->types[t.aliasTypeArguments[1]].kind == TYPE_ARRAY || g->types[t.aliasTypeArguments[1]].kind == TYPE_COLLECTION || t.aliasTypeArguments[1] == TYPE_DATE || t.aliasTypeArguments[1] == TYPE_OBJECT || t.aliasTypeArguments[1] == TYPE_VOID || t.aliasTypeArguments[1] == TYPE_UNDEFINED || t.aliasTypeArguments[1] == TYPE_NULL || g->types[t.aliasTypeArguments[1]].kind == TYPE_DEFERRED)))) ||
       (t.literal && (eq(t.literal, "keyof") || eq(t.literal, "rest tuple") || eq(t.literal, "NonNullable") || eq(t.literal, "FlatArray") || eq(t.literal, "Extract") || eq(t.literal, "Exclude") ||
       eq(t.literal, "Awaited") || eq(t.literal, "identity map") || eq(t.literal, "template index") || eq(t.literal, "Readonly") || eq(t.literal, "Partial") || eq(t.literal, "Required") || eq(t.literal, "ReturnType") || eq(t.literal, "Record") || eq(t.literal, "Pick") || eq(t.literal, "Omit"))))) {
-    TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
+    TypeId local_args[4];
+    TypeId *args = t.aliasCount <= 4 ? local_args : alloc_zero(g->arena, t.aliasCount * sizeof *args);
     bool has_any = false;
     for (uint32_t j = 0; j < t.aliasCount; j++) {
       args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
@@ -857,8 +895,13 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
         g->types[args[0]].kind == TYPE_DEFERRED && g->types[args[0]].literal &&
         eq(g->types[args[0]].literal, "Partial") && g->types[args[0]].aliasCount == 1)
       return args[0];
-    if (t.aliasCount && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
+    if (t.aliasCount && t.base == tp->base && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
       return source;
+    if (args == local_args) {
+      TypeId *heap_args = alloc_zero(g->arena, t.aliasCount * sizeof *heap_args);
+      memcpy(heap_args, local_args, t.aliasCount * sizeof *heap_args);
+      args = heap_args;
+    }
     t.aliasTypeArguments = args;
     if (t.literal && eq(t.literal, "Extract") && t.aliasCount == 2)
       t.base = args[1];
@@ -896,23 +939,26 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_CLASS && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
-  unsigned page = 0, slot = 0;
-  v2_instance_slot(hash, &page, &slot);
+  unsigned page = l1_page, slot = l1_slot;
   uint32_t source_uid = t.uid;
-  Instantiated *head = (g->instances && g->instances[page]) ? g->instances[page]->slots[slot] : NULL;
-  for (Instantiated *i = head; i; i = i->next)
-    if (i->source == source && i->source_uid == source_uid &&
-        same_mapper(g, &i->mapper, &mapper) &&
-        (i->result == TYPE_POISON || (i->result < g->count && g->types[i->result].uid == i->result_uid))) {
-      /* Allocate a back edge only for recursive unions. Keep the slot out
-         of the union index until its substituted members are known. */
-      if (i->result == TYPE_POISON && t.kind == TYPE_UNION) {
-        i->result = v2_type(g, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
-        if (i->result != TYPE_POISON)
-          i->result_uid = g->types[i->result].uid;
+  Instantiated *head = l1_head;
+  if (!l1_checked) {
+    v2_instance_slot(hash, &page, &slot);
+    head = (g->instances && g->instances[page]) ? g->instances[page]->slots[slot] : NULL;
+    for (Instantiated *i = head; i; i = i->next)
+      if (i->source == source && i->source_uid == source_uid &&
+          same_mapper(g, &i->mapper, &mapper) &&
+          (i->result == TYPE_POISON || (i->result < g->count && g->types[i->result].uid == i->result_uid))) {
+        /* Allocate a back edge only for recursive unions. Keep the slot out
+           of the union index until its substituted members are known. */
+        if (i->result == TYPE_POISON && t.kind == TYPE_UNION) {
+          i->result = v2_type(g, (V2Type){.kind = TYPE_DEFERRED, .incomplete = true});
+          if (i->result != TYPE_POISON)
+            i->result_uid = g->types[i->result].uid;
+        }
+        return i->result;
       }
-      return i->result;
-    }
+  }
   Instantiated *entry = NEW(g->arena, Instantiated);
   *entry = (Instantiated){source, TYPE_POISON, source_uid, 0, mapper, head};
   /* Callers may build mapper chains on the stack or refine them later. */
@@ -934,7 +980,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   *undo = (InstanceUndo){page, slot, entry, pending->head};
   pending->head = undo;
   if (t.kind == TYPE_UNION) {
-    TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
+    TypeId local_items[64];
+    TypeId *items = t.count <= 64 ? local_items : alloc_zero(g->arena, t.count * sizeof *items);
     for (uint32_t i = 0; i < t.count; i++)
       items[i] = substitute(g, t.display[i], mapper, pending, depth + 1);
     TypeId result = !memcmp(items, t.display, t.count * sizeof *items) ? source : v2_union(g, items, t.count);
@@ -1035,15 +1082,19 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     *tail = copy;
     tail = &copy->next;
   }
-  bool class_unchanged = t.kind == TYPE_CLASS && !t.properties && !t.base && !t.construct;
+  bool class_unchanged = (t.kind == TYPE_CLASS || t.kind == TYPE_FUNCTION) &&
+                         !t.properties && !t.base && !t.construct && !t.number_index && !t.heritage;
   Signature **link = &t.signature;
   for (Signature *original = t.signature; original; original = original->overload) {
     Signature *sig = NEW(g->arena, Signature);
     *sig = *original;
+    bool sig_changed = false;
     /* Only the overloads are visible to callers. The original body still
        has to infer a result compatible with every overload. */
-    if (!sig->result && sig->implementation && sig->overload)
+    if (!sig->result && sig->implementation && sig->overload) {
       sig->result = sig->overload->result;
+      sig_changed = true;
+    }
     if (!sig->result)
       goto fail;
     if (sig->constraint && sig->type_count) {
@@ -1051,7 +1102,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       if (sig->constraint == TYPE_POISON)
         goto fail;
       if (sig->constraint != original->constraint)
-        class_unchanged = false;
+        sig_changed = true;
     }
     if (sig->type_count == 2 && sig->type_params && sig->constraint == TYPE_STRING && sig->count == 2 &&
         sig->parameters[1] == sig->type_params[1] && g->types[sig->parameters[0]].kind == TYPE_UNION) {
@@ -1060,34 +1111,49 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       if (sig->second_constraint == TYPE_POISON)
         goto fail;
       if (sig->second_constraint != original->second_constraint)
-        class_unchanged = false;
+        sig_changed = true;
     }
     if (sig->this_type) {
       sig->this_type = substitute(g, sig->this_type, mapper, pending, depth + 1);
       if (sig->this_type == TYPE_POISON)
         goto fail;
       if (sig->this_type != original->this_type)
-        class_unchanged = false;
+        sig_changed = true;
     }
-    sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
+    TypeId local_params[8];
+    bool params_changed = false;
+    TypeId *params = sig->count < 8 ? local_params : alloc_zero(g->arena, (sig->count + 1) * sizeof *params);
     for (uint32_t i = 0; i < sig->count; i++) {
-      sig->parameters[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
-      if (sig->parameters[i] == TYPE_POISON)
+      params[i] = substitute(g, original->parameters[i], mapper, pending, depth + 1);
+      if (params[i] == TYPE_POISON)
         goto fail;
-      if (sig->parameters[i] != original->parameters[i])
-        class_unchanged = false;
+      if (params[i] != original->parameters[i])
+        params_changed = true;
+    }
+    if (params_changed) {
+      sig_changed = true;
+      if (params == local_params) {
+        TypeId *heap_params = alloc_zero(g->arena, (sig->count + 1) * sizeof *heap_params);
+        memcpy(heap_params, local_params, sig->count * sizeof *heap_params);
+        params = heap_params;
+      }
+      sig->parameters = params;
+    } else {
+      sig->parameters = original->parameters;
     }
     if (sig->predicate) {
       sig->predicate = substitute(g, sig->predicate, mapper, pending, depth + 1);
       if (sig->predicate == TYPE_POISON)
         goto fail;
       if (sig->predicate != original->predicate)
-        class_unchanged = false;
+        sig_changed = true;
     }
     sig->result = substitute(g, sig->result, mapper, pending, depth + 1);
     if (sig->result == TYPE_POISON)
       goto fail;
     if (sig->result != original->result)
+      sig_changed = true;
+    if (sig_changed)
       class_unchanged = false;
     *link = sig;
     link = &sig->overload;

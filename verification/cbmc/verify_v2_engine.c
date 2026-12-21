@@ -359,12 +359,12 @@ static void *v2_relate_test_alloc_zero(Arena *a, size_t size) {
 #undef alloc_zero
 
 void proof_v2_relate_cache_bounds(void) {
-  /* 1. Coinductive cache slot indexing is always in [0, 256). */
+  /* 1. Coinductive cache slot indexing is always in [0, 4096). */
   TypeId s_from = nondet_uint32();
   TypeId s_to = nondet_uint32();
   uint32_t slot_idx = v2_relate_slot_index(s_from, s_to);
-  assert(slot_idx < 256u);
-  assert(slot_idx == ((s_from * 31u + s_to) % 256u));
+  assert(slot_idx < 4096u);
+  assert(slot_idx == (((s_from * 2654435761u) ^ (s_to * 40503u)) % 4096u));
 
   /* 2. Pair bounds & recursion depth guard. */
   uint32_t count = nondet_uint32();
@@ -397,13 +397,13 @@ void proof_v2_relate_cache_bounds(void) {
   assert(v2_relate_normalize_primitive(100u, TYPE_STRING) == TYPE_STRING);
   assert(v2_relate_normalize_primitive(100u, TYPE_LITERAL) == 100u);
 
-  /* Bounded model of the 256-slot RelationEntry cache transition protocol calling real v2_relate_* helpers. */
-  RelationEntry cache[256] = {0};
+  /* Bounded model of the 4096-slot RelationEntry cache transition protocol calling real v2_relate_* helpers. */
+  RelationEntry cache[4096] = {0};
   TypeId a = nondet_uint32();
   TypeId b = nondet_uint32();
   uint32_t type_count = 32u;
   uint32_t idx = v2_relate_slot_index(a, b);
-  assert(idx < 256u);
+  assert(idx < 4096u);
 
   bool unknown = false;
   Relation raw_rel;
@@ -421,7 +421,7 @@ void proof_v2_relate_cache_bounds(void) {
   Relation final_rel = (Relation)v2_relate_finalize_cached((uint32_t)raw_rel, unknown);
   RelationEntry *slot = &cache[idx];
   if (final_rel != REL_MAYBE) {
-    *slot = (RelationEntry){a, b, final_rel};
+    *slot = (RelationEntry){a, b, final_rel, 1u};
   }
 
   /* Verify cache post-conditions:

@@ -12,9 +12,9 @@ struct ApplicationIndex {
 };
 
 static uint32_t v2_relate_slot_index(TypeId from, TypeId to)
-  _ensures(return < 256u && return == ((from * 31u + to) % 256u))
+  _ensures(return < 4096u && return == (((from * 2654435761u) ^ (to * 40503u)) % 4096u))
 {
-  return (from * 31u + to) % 256u;
+  return ((from * 2654435761u) ^ (to * 40503u)) % 4096u;
 }
 
 static bool v2_relate_app_depth_ok(unsigned depth)
@@ -101,6 +101,7 @@ static uint32_t v2_relate_finalize_cached(uint32_t result, bool unknown)
 typedef struct RelationEntry {
   TypeId from, to;
   Relation result;
+  uint64_t epoch;
 } RelationEntry;
 static uint32_t v2_relate_union_slot(TypeId from, TypeId to)
   _ensures(return < 512u && return == ((from * 31u + to) % 512u))
@@ -135,7 +136,7 @@ typedef struct {
   bool unknown;
   Relation result;
   unsigned depth;
-  RelationEntry *epoch;
+  uint64_t epoch;
 } UnionEntry;
 typedef struct UnionScratch {
   UnionEntry slots[512];
@@ -1000,7 +1001,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
        the visited set only forces recomputation. */
     /* 祖先に依存しない結果だけを同じ型グラフの世代内で共有する。 */
     bool local = (proof->used[index / 64] & bit) != 0;
-    bool replay = (local || (entry->epoch && entry->epoch == g->relations && !entry->anchor)) &&
+    bool replay = (local || (entry->epoch && entry->epoch == g->relations_epoch && !entry->anchor)) &&
         (entry->depth == depth || (entry->depth + entry->height < 16 && depth + entry->height < 16) ||
          (entry->depth >= 16 && depth >= 16)) && entry->from == from && entry->to == to &&
         v2_relate_can_replay(depth, entry->height, entry->anchor, entry->ticket,
@@ -1056,7 +1057,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         anchor--;
       *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]}, {0},
                             proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved, result, depth,
-                            cycles == proof->cycles && cycles != UINT32_MAX ? g->relations : NULL};
+                            cycles == proof->cycles && cycles != UINT32_MAX ? g->relations_epoch : 0};
       memcpy(entry->visited, proof->visited, sizeof entry->visited);
       proof->used[index / 64] |= bit;
     }
@@ -1937,9 +1938,10 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   bool unknown = false;
   bool cacheable = from >= TYPE_LITERAL || to >= TYPE_LITERAL;
   if (cacheable && !g->relations)
-    g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
+    g->relations = alloc_zero(g->arena, 4096 * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
-  if (slot && slot->from == from && slot->to == to)
+  uint64_t epoch = g->relations_epoch ? g->relations_epoch : 1;
+  if (slot && slot->epoch == epoch && slot->from == from && slot->to == to)
     return slot->result;
   UnionProof proof = {0};
   Pair root = {.proof = &proof};
@@ -1952,6 +1954,6 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   }
   result = (Relation)v2_relate_finalize_cached(result, unknown);
   if (result != REL_MAYBE)
-    *slot = (RelationEntry){from, to, result};
+    *slot = (RelationEntry){from, to, result, epoch};
   return result;
 }

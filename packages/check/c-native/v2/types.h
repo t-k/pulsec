@@ -85,6 +85,7 @@ typedef struct {
   struct NameIndex *names;
   struct LibraryLines *library_lines;
   struct RelationEntry *relations;
+  uint64_t relations_epoch;
   struct UnionScratch *union_scratch;
   Property *symbol_members;
   uint32_t *next_uid;
