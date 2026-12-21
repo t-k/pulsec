@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21
+
+### Added
+
+- **Type-Aware Lint Rule Suite & `strict` Preset (`@pulsec/lint@0.6.0`, `@pulsec/check@0.6.0`)**:
+  - Added `await-thenable`, `no-misused-promises` (conditionals, `checksVoidReturn` across calls/`new`/variables/assignments/returns/concise arrows/object properties/methods/shorthand/JSX attributes, and `checksSpreads`), `switch-exhaustiveness-check` (unions, `boolean`, enums, generic constraints, `bigint`, `unique symbol`, `null`/`undefined`), and `no-unnecessary-condition` (truthiness, `??`, `?.`, constant loops, unchecked index access, `strictNullChecks: false` handling).
+  - Exported the new `strict` preset (`no-debugger`, `no-floating-promises`, `await-thenable`, `no-misused-promises`, `switch-exhaustiveness-check`, `no-unnecessary-condition`) while keeping `recommended` unchanged (`no-debugger`, `no-floating-promises`).
+  - Extended `pulsec-check-c lint --rule` to accept repeated and comma-separated rule names across all 6 built-in rules.
+- **Native Type-Aware Lint on `pulsec-check-c` v2 Type Checker (`@pulsec/check@0.6.0`, `@pulsec/lint@0.6.0`)**:
+  - Integrated all 6 built-in lint rules onto the `pulsec-check-c` v2 `V2Ast` + `TypeGraph` engine (`packages/check/c-native/v2/lint.h`) with 12 new PAL-proved verdict/classification kernels (`v2/check.c#lint`), O(k) shared undo-log rollback across SCC and speculative checks, and soundness-first decline semantics.
+  - Typed lint now runs v2 by default (with automatic legacy fallback when v2 declines and isolated cache keys for explicit `--v2` / `PULSEC_C_V2=1`), while syntax-only `no-debugger` remains on the sub-millisecond token-scan fast path.
+
+### Fixed
+
+- **CBMC Formal Verification Performance**:
+  - Projected `v2_relate` cache model in `verification/cbmc/verify_v2_engine.c` to 16 slots so all 30 CBMC/TMC harnesses complete without SAT explosion.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.11.0 (`@pulsec/check` 0.6.0, `@pulsec/lint` 0.6.0, `@pulsec/bundler` 0.4.11, `@pulsec/analyzer` 0.4.13, `@pulsec/minifier` 0.2.13, `@pulsec/dts` 0.2.17, `@pulsec/vite` 0.3.17, `@pulsec/vitest` 0.3.17, `@pulsec/node` 0.1.20).
+
 ## [0.10.10] - 2026-12-21
 
 ### Performance
