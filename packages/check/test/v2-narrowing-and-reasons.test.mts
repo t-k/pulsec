@@ -856,3 +856,100 @@ test('v2 soundness and security regressions for EOPT, NUIA, types, and solid-js 
   const classCompRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(classCompDir, 'tsconfig.json')], { encoding: 'utf8' });
   assert.equal(classCompRes.status, 2, 'class component in solid-js mode must decline');
 });
+
+test('v2 checks indexed bindings and updates, exact spreads and classic JSX', { skip: skipIfNoBin }, (t) => {
+  function check(options, file, lines, expected) {
+    const dir = makeTempProject(t, {
+      compilerOptions: { ...baseConfig.compilerOptions, ...options },
+      include: [file],
+    }, { [file]: lines.join('\n') + '\n' });
+    const result = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+    assert.equal(result.status, expected.length ? 1 : 0, result.stdout + result.stderr);
+    const diagnostics = JSON.parse(result.stdout);
+    assert.deepEqual(diagnostics.map(d => [d.line, d.code]), expected);
+    if (file === 'view.tsx')
+      assert.deepEqual(diagnostics.map(d => d.column), [14, 16, 20, 20, 40, 41, 23, 27]);
+  }
+  check({ noUncheckedIndexedAccess: true }, 'indexed.ts', [
+    'export function f(r: Record<string, number>): number { const { a } = r; return a; }',
+    'export function g(r: { a: number; [k: string]: number }): number { const { b } = r; return b; }',
+    'export function h(r: { [k: number]: number }): number { const { 0: x } = r; return x; }',
+    'export function inc(arr: number[], i: number): void { arr[i]++; }',
+    'export function pre(arr: number[], i: number): void { ++arr[i]; }',
+    'export function dec(arr: number[], i: number): void { arr[i]--; }',
+    'export function down(arr: number[], i: number): void { --arr[i]; }',
+    'export function nullable(arr: (number | null)[], i: number): void { arr[i]++; }',
+    'export function guarded(arr: number[], i: number): void { if (arr[i] !== undefined) { arr[i]++; } }',
+    'export function fixed(tuple: [number]): void { tuple[0]++; }',
+    'export function quoted(r: { [k: number]: number }): number { const { "0": x } = r; return x; }',
+    'export function write(arr: number[], i: number): void { arr[i] = 1; }',
+    'export function known(r: { a: number; [k: string]: number }): number { const { a } = r; return a; }',
+    'export function fallback(r: Record<string, number>): number { const { a = 0 } = r; return a; }',
+    'export function paren(arr: number[], i: number): void { (arr[i])++; }',
+    'export function zero(arr: number[]): number { const { "0": x } = arr; return x; }',
+    'export function max(r: { [k: number]: number }): number { const { "9007199254740991": x } = r; return x; }',
+    'export function guardedNull(arr: (number | null)[], i: number) { if (arr[i] !== undefined) { arr[i]++; } }',
+  ], [[1, 2322], [2, 2322], [3, 2322], [4, 2532], [5, 2532], [6, 2532], [7, 2532], [8, 2533], [11, 2322], [15, 2532], [16, 2322], [17, 2322], [18, 2531]]);
+  check({ noUncheckedIndexedAccess: true }, 'guard.ts', [
+    'export function grouped(a: number[], i: number) { if (a[i] !== undefined) { (a[i])++; } }',
+  ], []);
+  for (const source of [
+    'export function hex(r: { [k: number]: number }): number { const { 0x1: x } = r; return x; }',
+    'export function unsafe(r: { [k: number]: number }) { const { "9007199254740993": x } = r; }',
+    'export function leading(r: { [k: number]: number }) { const { "01": x } = r; }',
+    'export function readonlyInc(arr: readonly number[], i: number) { arr[i]++; }',
+    'export function stringInc(arr: string[], i: number) { arr[i]++; }',
+    'declare const src: { a?: number | undefined }; export const missing: { a?: number; b: number } = { ...src };',
+    'declare const src: { a?: number | undefined }; export const indexed: { a?: number; [k: string]: number | undefined } = { ...src, b: "x" };',
+    'declare const src: { a?: number | undefined; b: string }; export const mismatch: { a?: number; b: number } = { ...src };',
+  ]) {
+    const dir = makeTempProject(t, {
+      compilerOptions: { ...baseConfig.compilerOptions, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true },
+      include: ['decline.ts'],
+    }, { 'decline.ts': source });
+    const declined = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8' });
+    assert.equal(declined.status, 2, source + declined.stdout + declined.stderr);
+    assert.doesNotMatch(declined.stdout + declined.stderr, /TS2375/);
+  }
+  check({ exactOptionalPropertyTypes: true }, 'missing.ts', [
+    'declare const src: { a?: number | undefined }; export const late: { a?: number; b: number; c: number } = { c: 1, ...src };',
+  ], [[1, 2741]]);
+  check({ exactOptionalPropertyTypes: true }, 'spread.ts', [
+    'declare const src: { a?: number | undefined };',
+    'declare const flag: boolean;',
+    'export const first: { a?: number } = { ...src };',
+    'export const second: { a?: number } = { ...(flag ? src : {}) };',
+    'export const third: Partial<{ a: number }> = { ...src };',
+    'export const ok: { a?: number } = { ...src, a: 1 };',
+    'declare const overwrite: { a: number };',
+    'declare const a: { a?: number | undefined };',
+    'declare function exact(v: typeof src): v is { a?: number };',
+    'export const mixed: { a?: number; b: number } = { ...src, b: 1 };',
+    'export const merged: { a?: number } = { ...src, ...overwrite };',
+    'export const explicit: { a?: number } = { ...(flag ? src : {}), a: 1 };',
+    'export const plain: { a?: number } = { a: 1 };',
+    'export const narrowed: { a?: number } = { ...(exact(src) ? src : {}) };',
+    'declare const good: { a?: number };',
+    'export const optional: { a?: number } = { ...src, ...good };',
+    'export const required: { a?: number } = { a: 1, ...src };',
+  ], [[3, 2375], [4, 2375], [5, 2375], [10, 2375], [16, 2375], [17, 2375]]);
+  check({ exactOptionalPropertyTypes: true, jsx: 'react', jsxFactory: 'h' }, 'view.tsx', [
+    'export {};',
+    'declare function h(...args: any[]): any;',
+    'declare global { namespace JSX {',
+    'interface Element { node: number }',
+    'interface IntrinsicElements { div: { title?: string; content?: string } }',
+    'interface ElementChildrenAttribute { content: {} }',
+    '} }',
+    'const bad = <div title={undefined} />;',
+    'const child = <div>{undefined}</div>;',
+    'const ok = <div title="ok" />;',
+    'const wrong = <div title={42} />;',
+    'const mixed = <div title={42} content={undefined} />;',
+    'const reverse = <div title={undefined} content={42} />;',
+    'const badChild = <div title={undefined}>{42}</div>;',
+    'const badTitle = <div title={42}>{undefined}</div>;',
+    'let s: string = "";',
+    'const inner = <div title={s = undefined} />;',
+  ], [[8, 2375], [9, 2375], [11, 2322], [12, 2322], [13, 2322], [14, 2322], [15, 2322], [17, 2322]]);
+});

@@ -197,6 +197,49 @@ static bool v2_check_lib_mask_subset(uint64_t req0, uint64_t req1,
   return (req0 & ~active0) == 0u && (req1 & ~active1) == 0u;
 }
 
+static bool v2_check_is_canonical_safe_uint_str(_array const uint8_t *s, size_t len, uint64_t *out)
+  _requires(s._length >= len)
+  _ensures(return ==> *out <= 9007199254740991ULL)
+  _ensures(return ==> _forall(size_t j, j < len ==> (s[j] >= 48u && s[j] <= 57u)))
+  _ensures(return ==> (len > 0u && len <= 16u && s[0] >= 48u && s[0] <= 57u && (len == 1u || s[0] >= 49u)))
+  _ensures((len == 1u && s[0] == 48u) ==> return)
+{
+  *out = 0ULL;
+  if (len == 0u || len > 16u)
+    return false;
+  if (s[0] == 48u)
+    return len == 1u;
+  if (s[0] < 49u || s[0] > 57u)
+    return false;
+  uint64_t value = 0;
+  size_t i = 0;
+  while (i < len)
+    _invariant(_live(i) && _live(value))
+    _invariant(_forall(size_t j, j < i ==> (s[j] >= 48u && s[j] <= 57u)))
+    _invariant(i <= len && s._length >= len && len > 0u && len <= 16u)
+    _invariant(s[0] >= 49u && s[0] <= 57u && value <= 9007199254740991ULL)
+    _decreases(len - i)
+  {
+    uint8_t ch = s[i];
+    if (ch < 48u || ch > 57u)
+      return false;
+    value = value * 10ULL + (uint64_t)(ch - 48u);
+    if (value > 9007199254740991ULL)
+      return false;
+    i++;
+  }
+  *out = value;
+  return true;
+}
+
+static uint32_t v2_eopt_expected_type(bool exact, uint32_t present, uint32_t read)
+  _ensures((exact && return == present) || (!exact && return == read))
+{
+  if (exact)
+    return present;
+  return read;
+}
+
 static bool v2_check_is_compound_num_assign_op(uint16_t op)
   _ensures(return == (op == KBarEqualsToken || op == KMinusEqualsToken ||
                       op == KAsteriskEqualsToken || op == KSlashEqualsToken ||
@@ -386,6 +429,8 @@ typedef struct Checker {
   uint8_t *tracked;
   FlowNode *flow;
   Report **tail;
+  Report *assignment_error;
+  TypeId assignment_source;
   TypeId expected, inferred, self, yielded;
   uint32_t infer_yields;
   unsigned depth, loops, switches, open, inferring;
@@ -13830,7 +13875,11 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
                          message, display(c, source.members[i]), to);
         break;
       }
-  return diagnostic(c, at, argument ? 2345 : 2322, message);
+  Report **slot = c->tail;
+  TypeId result = diagnostic(c, at, argument ? 2345 : 2322, message);
+  c->assignment_error = *slot;
+  c->assignment_source = got;
+  return result;
 }
 static bool bind_tuple(Checker *, uint32_t, TypeId, bool);
 static bool bind_object(Checker *, uint32_t, TypeId, bool);
@@ -14387,6 +14436,30 @@ static bool projected_callbacks(Checker *c, TypeId source, TypeId target) {
   return true;
 }
 
+static bool eopt_spread_mismatch(Checker *c, Property *dst, Property *src) {
+  return dst && src && dst->forbids_undefined && !dst->owner && !src->owner &&
+      v2_relate(&c->graph, src->type, dst->type) == REL_TRUE &&
+      v2_relate(&c->graph, v2_eopt_expected_type(src->forbids_undefined, src->exact_type, src->type), dst->exact_type) == REL_FALSE;
+}
+
+static TypeId eopt_mismatch(Checker *c, uint32_t at, TypeId want, const char *name, Report *report) {
+  const char *owner = display(c, want);
+  if (!owner && !suppressed_line(c, at))
+    return TYPE_POISON;
+  const char *msg = format(c->graph.arena,
+      "Type of property '%s' is not assignable to type '%s' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+      name, owner ? owner : "object");
+  if (!report)
+    return diagnostic(c, at, 2375, msg);
+  report->code = 2375;
+  report->message = msg;
+  if (report->diagnostic) {
+    report->diagnostic->code = 2375;
+    report->diagnostic->message = msg;
+  }
+  return TYPE_ERROR;
+}
+
 static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, TypeId receiver) {
   V2Type target = c->graph.types[want];
   V2AstNode n = node(c, i);
@@ -14745,6 +14818,7 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     }
     return value != V2_NONE && check_expr(c, value, target.members[done], value) != TYPE_POISON ? want : TYPE_POISON;
   }
+  TypeId merged_object = TYPE_POISON;
   bool method_spread = n.kind == KObjectLiteralExpression && n.child_count > 1 && target.kind == TYPE_RECORD &&
       !target.base && !target.signature && !target.construct && !target.number_index &&
       node(c, child(c, i, n.child_count - 1)).kind == KMethodDeclaration;
@@ -14753,6 +14827,31 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     c->contextual_object = want;
     TypeId value = synth_expr(c, i);
     c->contextual_object = prior;
+    merged_object = value;
+    if (c->project->exact_optional_property_types) {
+      TypeId shape = target.kind == TYPE_DEFERRED ? object_shape(c, want, 0) : want;
+      V2Type dest = c->graph.types[shape], merged = c->graph.types[value];
+      const char *eopt_name = NULL;
+      bool ordinary_failure = dest.base || dest.number_index || dest.incomplete;
+      for (uint32_t k = 0; dest.kind == TYPE_RECORD && k < (merged.kind == TYPE_UNION ? merged.count : 1); k++) {
+        V2Type arm = merged.kind == TYPE_UNION ? c->graph.types[merged.members[k]] : merged;
+        if (arm.kind != TYPE_RECORD || arm.incomplete) {
+          ordinary_failure = true;
+          continue;
+        }
+        for (Property *p = dest.properties; p; p = p->next) {
+          Property *q = member(arm, p->name);
+          if (!q || (q->optional && !p->optional))
+            ordinary_failure |= !p->optional;
+          else if (eopt_spread_mismatch(c, p, q))
+            eopt_name = eopt_name ? eopt_name : p->name;
+          else if (!accepts_argument(c, q->type, p->type, 0))
+            ordinary_failure = true;
+        }
+      }
+      if (eopt_name)
+        return ordinary_failure ? TYPE_POISON : eopt_mismatch(c, at, shape, eopt_name, NULL);
+    }
     if (target.kind == TYPE_UNION && discriminated_literal(c, value, want, i))
       return want;
     if (target.kind == TYPE_RECORD && !target.base && !target.signature && !target.construct && !target.number_index &&
@@ -15721,6 +15820,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   }
   Property *seen = NULL;
   TypeId inherited = 0;
+  Report **field_errors = c->tail;
+  const char *spread_eopt = NULL;
   bool optional_spread = false;
   bool excess = false;
   for (uint32_t j = 0; j < n.child_count; j++) {
@@ -15779,6 +15880,13 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
           bool overridden_later = false;
           for (uint32_t k = j + 1; k < n.child_count; k++) {
             uint32_t fk = child(c, i, k);
+            if (node(c, fk).kind == KSpreadAssignment && eopt_spread_mismatch(c, to, p)) {
+              V2Type merged = c->graph.types[merged_object];
+              if (merged.kind != TYPE_RECORD || merged.incomplete || !member(merged, p->name))
+                return TYPE_POISON;
+              overridden_later = true;
+              break;
+            }
             if ((node(c, fk).kind == KPropertyAssignment || node(c, fk).kind == KShorthandPropertyAssignment) &&
                 node(c, fk).child_count && eq(text(c, child(c, fk, 0)), p->name)) {
               overridden_later = true;
@@ -15786,7 +15894,14 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
             }
           }
           TypeId src_t = (to->forbids_undefined && p->forbids_undefined) ? p->exact_type : ptype;
-          TypeId dst_t = to->forbids_undefined ? to->exact_type : to->type;
+          TypeId dst_t = v2_eopt_expected_type(to->forbids_undefined, to->exact_type, to->type);
+          if (!overridden_later && eopt_spread_mismatch(c, to, p)) {
+            if (target.base || target.number_index || target.incomplete || inherited)
+              return TYPE_POISON;
+            if (!spread_eopt)
+              spread_eopt = to->name;
+            continue;
+          }
           if (p->owner || to->owner || (p->optional && !to->optional && !already_seen && !overridden_later) ||
               (to->forbids_undefined && p->optional && !p->forbids_undefined && !already_seen && !overridden_later) ||
               (!overridden_later && !accepts_argument(c, src_t, dst_t, 0) && !satisfies_constraint(c, src_t, dst_t, 0)))
@@ -15808,7 +15923,7 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         return TYPE_POISON;
       uint32_t test = child(c, expr, 0), rhs = child(c, expr, 2);
       Binding *saved = c->values;
-      if (node(c, rhs).kind != KObjectLiteralExpression || synth_expr(c, test) == TYPE_POISON ||
+      if ((node(c, rhs).kind != KObjectLiteralExpression && !(empty_else && node(c, rhs).kind == KIdentifier)) || synth_expr(c, test) == TYPE_POISON ||
           !narrow_conjunction(c, test, 0))
         return TYPE_POISON;
       TypeId spread = synth_expr(c, rhs);
@@ -15821,6 +15936,23 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
           continue;
         TypeId src_t = (to && to->forbids_undefined && p->forbids_undefined) ? p->exact_type : p->type;
         TypeId dst_t = (to && to->forbids_undefined) ? to->exact_type : (to ? to->type : 0);
+        if (to && eopt_spread_mismatch(c, to, p)) {
+          bool replaced = false;
+          for (uint32_t k = j + 1; k < n.child_count; k++) {
+            uint32_t next = child(c, i, k);
+            if (node(c, next).kind == KSpreadAssignment) {
+              V2Type merged = c->graph.types[merged_object];
+              if (merged.kind != TYPE_RECORD || merged.incomplete || !member(merged, p->name))
+                return TYPE_POISON;
+              replaced = true;
+            } else if ((node(c, next).kind == KPropertyAssignment || node(c, next).kind == KShorthandPropertyAssignment) &&
+                       eq(text(c, child(c, next, 0)), p->name))
+              replaced = true;
+          }
+          if (replaced)
+            continue;
+          return eopt_mismatch(c, at, want, to->name, NULL);
+        }
         if (!to || !to->optional || to->owner ||
             (to->forbids_undefined && p->optional && !p->forbids_undefined) ||
             v2_relate(&c->graph, src_t, dst_t) != REL_TRUE)
@@ -15975,6 +16107,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         Property *q = instance_member(c, part, p->name);
         TypeId src_t = (q && p->forbids_undefined && q->forbids_undefined) ? q->exact_type : (q ? q->type : 0);
         TypeId dst_t = p->forbids_undefined ? p->exact_type : p->type;
+        if (q && eopt_spread_mismatch(c, p, q))
+          return eopt_mismatch(c, at, want, p->name, NULL);
         if ((!q && (!p->optional || member(c->graph.types[part], p->name))) || p->owner ||
             (q && (q->owner || (q->optional && !p->optional) ||
                    (p->forbids_undefined && q->optional && !q->forbids_undefined) ||
@@ -16002,6 +16136,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     related(c, *before, missing->origin, 2728, format(c->graph.arena, "'%s' is declared here.", missing->name));
     return TYPE_ERROR;
   }
+  if (spread_eopt && !excess && !*field_errors)
+    return eopt_mismatch(c, at, want, spread_eopt, NULL);
   return want;
 }
 
@@ -35279,7 +35415,8 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
       for (Property *p = partial.properties; p; p = p->next) {
         Property *original = member(c->graph.types[left], p->name);
         if (!p->optional || !original || p->owner || original->owner ||
-            without(c, p->type, TYPE_UNDEFINED) != original->type)
+            (c->project->exact_optional_property_types ? v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type) :
+             without(c, p->type, TYPE_UNDEFINED)) != original->type)
           compatible = false;
       }
       if (compatible)
@@ -35451,13 +35588,25 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
         *copy = *q;
         copy->readonly = false;
         if (source != present) {
+          if (c->project->exact_optional_property_types && !copy->optional) {
+            copy->exact_type = copy->type;
+            copy->forbids_undefined = v2_relate(&c->graph, TYPE_UNDEFINED, copy->type) == REL_FALSE;
+          }
           copy->optional = true;
           copy->type = pair(c, copy->type, TYPE_UNDEFINED);
         }
         Property *old = member((V2Type){.properties = props}, q->name);
         if (old) {
           if (copy->optional) {
-            copy->type = pair(c, old->type, without(c, copy->type, TYPE_UNDEFINED));
+            if (c->project->exact_optional_property_types) {
+              TypeId earlier = v2_eopt_expected_type(old->forbids_undefined, old->exact_type, old->type);
+              TypeId later = v2_eopt_expected_type(copy->forbids_undefined, copy->exact_type, copy->type);
+              TypeId present = pair(c, earlier, later);
+              copy->type = old->optional ? pair(c, present, TYPE_UNDEFINED) : present;
+              copy->forbids_undefined = old->optional && v2_relate(&c->graph, TYPE_UNDEFINED, present) == REL_FALSE;
+              copy->exact_type = copy->forbids_undefined ? present : TYPE_POISON;
+            } else
+              copy->type = pair(c, old->type, without(c, copy->type, TYPE_UNDEFINED));
             copy->optional = old->optional;
           }
           copy->next = old->next;
@@ -35731,7 +35880,7 @@ static bool mutable_number(Checker *c, uint32_t i) {
       }
       return true;
     }
-    return !c->project->no_unchecked_indexed_access &&
+    return (!c->project->no_unchecked_indexed_access || synth_expr(c, i) == TYPE_NUMBER) &&
         array.kind == TYPE_ARRAY && !array.readonly && (array.base == TYPE_NUMBER || array.base == TYPE_ANY) &&
         widen(c, synth_expr(c, child(c, i, 1))) == TYPE_NUMBER;
   }
@@ -38353,6 +38502,27 @@ static Signature *error_constructor(Checker *c) {
     sig->parameters[sig->count++] = pair(c, options, TYPE_UNDEFINED);
   }
   return sig;
+}
+
+static TypeId jsx_check_prop(Checker *c, uint32_t value, uint32_t at, Property *p, TypeId owner, const char **eopt_prop_name,
+                             TypeId *eopt_owner_type) {
+  Report **before = c->tail;
+  TypeId actual = check_expr(c, value, v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type), at);
+  if (p->forbids_undefined && actual == TYPE_ERROR && *before && *before == c->assignment_error &&
+      !(*before)->next && (*before)->code == 2322 && v2_relate(&c->graph, c->assignment_source, p->type) == REL_TRUE) {
+    V2Diag *outer = location(c, at);
+    if ((*before)->at->line != outer->line || (*before)->at->column != outer->column)
+      return actual;
+    if (!*eopt_prop_name) {
+      *eopt_prop_name = p->name;
+      *eopt_owner_type = owner;
+    }
+    *before = (*before)->next;
+    if (!*before)
+      c->tail = before;
+    c->assignment_error = NULL;
+  }
+  return actual;
 }
 
 #include "jsx.h"
@@ -41320,10 +41490,28 @@ static TypeId synth(Checker *c, uint32_t i) {
     return synth_expr(c, child(c, i, 0)) == TYPE_POISON ? TYPE_POISON : TYPE_STRING;
   }
   case KPostfixUnaryExpression:
-    return mutable_number(c, child(c, i, 0)) ? (widen(c, synth_expr(c, child(c, i, 0))) == TYPE_BIGINT ? TYPE_BIGINT : TYPE_NUMBER) : TYPE_POISON;
   case KPrefixUnaryExpression:
-    if (!strncmp(text(c, i), "++", 2) || !strncmp(text(c, i), "--", 2))
-      return mutable_number(c, child(c, i, 0)) ? (widen(c, synth_expr(c, child(c, i, 0))) == TYPE_BIGINT ? TYPE_BIGINT : TYPE_NUMBER) : TYPE_POISON;
+    if (node(c, i).kind == KPostfixUnaryExpression || !strncmp(text(c, i), "++", 2) || !strncmp(text(c, i), "--", 2)) {
+      uint32_t operand = child(c, i, 0);
+      while (node(c, operand).kind == KParenthesizedExpression && node(c, operand).child_count == 1)
+        operand = child(c, operand, 0);
+      if (c->project->no_unchecked_indexed_access && node(c, operand).kind == KElementAccessExpression) {
+        TypeId target = synth_expr(c, operand);
+        if (c->graph.types[target].kind == TYPE_UNION) {
+          V2Type array = c->graph.types[synth_expr(c, child(c, operand, 0))];
+          if (array.kind != TYPE_ARRAY || array.readonly ||
+              without(c, without(c, array.base, TYPE_UNDEFINED), TYPE_NULL) != TYPE_NUMBER)
+            return TYPE_POISON;
+          bool nullable = v2_relate(&c->graph, TYPE_NULL, target) == REL_TRUE;
+          if (v2_relate(&c->graph, TYPE_UNDEFINED, target) == REL_TRUE)
+            return nullable ? diagnostic(c, child(c, i, 0), 2533, "Object is possibly 'null' or 'undefined'.") :
+                diagnostic(c, child(c, i, 0), 2532, "Object is possibly 'undefined'.");
+          if (nullable)
+            return diagnostic(c, child(c, i, 0), 2531, "Object is possibly 'null'.");
+        }
+      }
+      return mutable_number(c, operand) ? (widen(c, synth_expr(c, operand)) == TYPE_BIGINT ? TYPE_BIGINT : TYPE_NUMBER) : TYPE_POISON;
+    }
     if (*text(c, i) == '+' && text(c, i)[1] != '+') {
       TypeId value = synth_expr(c, child(c, i, 0));
       if (value == TYPE_BOOLEAN ||
@@ -43969,7 +44157,7 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
         for (Property *mp = match.properties; all_present && mp; mp = mp->next) {
           Property *op = instance_member(c, original, mp->name);
           if (!op || op->owner || (op->optional && !mp->optional) ||
-              !accepts_argument(c, op->type, mp->type, 0))
+              eopt_spread_mismatch(c, mp, op) || !accepts_argument(c, op->type, mp->type, 0))
             all_present = false;
         }
         if (all_present)
@@ -45628,6 +45816,27 @@ static bool branch(Checker *c, uint32_t i) {
       return false;
   } else if (name)
     narrow_binding(c, name, yes);
+  /* Limit the indexed fact to one statement so a reassignment cannot invalidate it. */
+  if (c->project->no_unchecked_indexed_access && node(c, test).kind == KBinaryExpression &&
+      node(c, test).child_count == 3 && node(c, child(c, test, 1)).kind == KExclamationEqualsEqualsToken &&
+      node(c, child(c, test, 2)).kind == KIdentifier && eq(text(c, child(c, test, 2)), "undefined") &&
+      !find(c->values, "undefined")) {
+    uint32_t access = child(c, test, 0), body = child(c, i, 1);
+    if (node(c, body).kind == KBlock && node(c, body).child_count == 1)
+      body = child(c, body, 0);
+    if (node(c, body).kind == KExpressionStatement && node(c, access).kind == KElementAccessExpression &&
+        node(c, access).child_count == 2 && node(c, child(c, access, 0)).kind == KIdentifier &&
+        node(c, child(c, access, 1)).kind == KIdentifier) {
+      uint32_t update = child(c, body, 0);
+      if (node(c, update).kind == KPostfixUnaryExpression || node(c, update).kind == KPrefixUnaryExpression) {
+        uint32_t operand = child(c, update, 0);
+        while (node(c, operand).kind == KParenthesizedExpression)
+          operand = child(c, operand, 0);
+        if (eq(text(c, operand), text(c, access)))
+          narrow_binding(c, text(c, access), without(c, synth_expr(c, access), TYPE_UNDEFINED));
+      }
+    }
+  }
   /* A property that is always undefined cannot belong to the true branch. */
   if (name && yes != TYPE_NEVER && node(c, test).kind == KBinaryExpression &&
       node(c, child(c, test, 1)).kind == KEqualsEqualsEqualsToken &&
@@ -46872,7 +47081,9 @@ static bool destructure(Checker *c, uint32_t pattern, uint32_t init) {
       if (node(c, id).kind != KIdentifier || find(c->values, text(c, id)))
         return false;
       bool length = eq(text(c, key), "length") && key == id;
-      if (!length && (node(c, key).kind != KNumericLiteral || strspn(text(c, key), "0123456789") != strlen(text(c, key))))
+      const char *index = node(c, key).kind == KStringLiteral ? slice(c, key, 1, 1) :
+          node(c, key).kind == KNumericLiteral ? text(c, key) : NULL;
+      if (!length && (!index || !v2_check_is_canonical_safe_uint_str((const uint8_t *)index, strlen(index), &(uint64_t){0})))
         return false;
       TypeId elem = length ? TYPE_NUMBER : (c->project->no_unchecked_indexed_access ? pair(c, source.base, TYPE_UNDEFINED) : source.base);
       push(c, &c->values, text(c, id), elem, false);
@@ -46885,11 +47096,23 @@ static bool destructure(Checker *c, uint32_t pattern, uint32_t init) {
   for (uint32_t j = 0; j < node(c, pattern).child_count; j++) {
     uint32_t part = child(c, pattern, j);
     V2AstNode n = node(c, part);
-    if (n.kind != KBindingElement || !n.child_count || n.child_count > 3 ||
-        node(c, child(c, part, 0)).kind != KIdentifier)
+    if (n.kind != KBindingElement || !n.child_count || n.child_count > 3)
       return false;
-    const char *name = text(c, child(c, part, 0));
+    uint32_t key = child(c, part, 0);
+    bool numeric = node(c, key).kind == KNumericLiteral || node(c, key).kind == KStringLiteral;
+    const char *name = node(c, key).kind == KStringLiteral ? slice(c, key, 1, 1) : text(c, key);
+    if (numeric) {
+      if (n.child_count < 2 || !name || !v2_check_is_canonical_safe_uint_str((const uint8_t *)name, strlen(name), &(uint64_t){0}))
+        return false;
+    } else if (node(c, key).kind != KIdentifier)
+      return false;
     TypeId value = project_property(c, type, name, 0);
+    if (source.kind == TYPE_RECORD && !source.incomplete && !instance_member(c, type, name)) {
+      TypeId index = source.number_index && numeric ?
+          source.number_index : source.base;
+      if (index)
+        value = c->project->no_unchecked_indexed_access ? pair(c, index, TYPE_UNDEFINED) : index;
+    }
     if (!fallback && node(c, init).kind == KIdentifier) {
       Binding *narrowed_prop = find(c->values, format(c->graph.arena, "%s.%s", text(c, init), name));
       if (narrowed_prop)

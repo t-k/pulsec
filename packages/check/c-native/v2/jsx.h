@@ -641,6 +641,9 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
   bool fragment = node(c, i).kind == KJsxFragment;
   bool single = node(c, i).kind == KJsxSelfClosingElement;
   uint32_t opening = single ? i : child(c, i, 0);
+  Report **first = c->tail;
+  const char *eopt_prop_name = NULL;
+  TypeId eopt_owner_type = TYPE_POISON;
   TypeId props = 0, extra = 0;
   Property *seen = NULL;
   if (fragment) {
@@ -719,10 +722,9 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
           value = child(c, value, 0);
         }
         Report **before = c->tail;
-        TypeId actual = check_expr(c, value, p->type, key);
-        if (actual == TYPE_POISON)
+        if (jsx_check_prop(c, value, key, p, owner, &eopt_prop_name, &eopt_owner_type) == TYPE_POISON)
           return TYPE_POISON;
-        if (actual == TYPE_ERROR && *before && (*before)->code == 2322) {
+        if (*before && (*before)->code == 2322) {
           const char *type = display(c, owner);
           if (!type && !suppressed_line(c, key))
             return TYPE_POISON;
@@ -787,14 +789,16 @@ static TypeId jsx_element(Checker *c, uint32_t i) {
     }
     supplied = true;
     if (node(c, value).kind == KJsxText) {
-      if (v2_relate(&c->graph, TYPE_STRING, p->type) != REL_TRUE)
+      if (v2_relate(&c->graph, TYPE_STRING, v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type)) != REL_TRUE)
         return TYPE_POISON;
-    } else if (check_expr(c, value, p->type, value) == TYPE_POISON)
+    } else if (jsx_check_prop(c, value, child(c, i, j), p, props, &eopt_prop_name, &eopt_owner_type) == TYPE_POISON)
       return TYPE_POISON;
   }
   for (unsigned j = 0; j < 2; j++)
     for (Property *p = c->graph.types[j ? extra : props].properties; p; p = p->next)
       if (!p->optional && !(supplied && eq(p->name, children->name)) && !member((V2Type){.properties = seen}, p->name))
         return decline(c, opening, "missing required JSX attribute"), TYPE_POISON;
+  if (!*first && eopt_prop_name && eopt_mismatch(c, child(c, opening, 0), eopt_owner_type, eopt_prop_name, NULL) == TYPE_POISON)
+    return TYPE_POISON;
   return element;
 }
