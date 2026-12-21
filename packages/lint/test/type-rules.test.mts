@@ -151,6 +151,8 @@ test('native declines rather than guessing at narrowed, shadowed or incomplete t
     ['export async function g(p: Promise<number>) { await p\n  .then }', 1],
     ['export async function g(p: Promise<number>) { await p\n  .then(x => x) }', 0],
     ['export function g(p: Promise<number>) { return !p\n  .then }', 0],
+    ['declare function tag(s: TemplateStringsArray): Promise<number>; export async function g() { await tag\n  `value` }', 0],
+    ['declare function tag(s: TemplateStringsArray): Promise<number>; export function g() { return !tag\n  `value` }', 1],
   ] as const)
     compare(t, source, expected, false)
 })
