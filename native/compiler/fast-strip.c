@@ -704,10 +704,15 @@ static bool next_tok(fs_t *p) {
   const uint8_t c = src[i];
 
   /* Identifier / keyword (most frequent token) */
-  if (is_id_start(c)) {
-    i++;
-    while (i < size && is_id_cont(src[i])) {
-      i++;
+  /* A Latin letter outside ASCII is U+00C0..U+02AF without U+00D7 and U+00F7: two bytes, UTF-8 validated at entry.
+   * Other non-ASCII names are declined. */
+  const bool latin_start = !p->jsx && c >= 0xC3U && c <= 0xCAU && i + 1U < size &&
+    !(c == 0xC3U && (src[i + 1U] == 0x97U || src[i + 1U] == 0xB7U)) && !(c == 0xCAU && src[i + 1U] > 0xAFU);
+  if (is_id_start(c) || latin_start) {
+    i += latin_start ? 2U : 1U;
+    while (i < size && (is_id_cont(src[i]) || (!p->jsx && src[i] >= 0xC3U && src[i] <= 0xCAU && i + 1U < size &&
+           !(src[i] == 0xC3U && (src[i + 1U] == 0x97U || src[i + 1U] == 0xB7U)) && !(src[i] == 0xCAU && src[i + 1U] > 0xAFU)))) {
+      i += is_id_cont(src[i]) ? 1U : 2U;
 #if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64) || (defined(__x86_64__) && defined(__SSE2__)))
       if (i - start == 8U && size - i >= 16U && is_id_cont(src[i])) {
         do {
@@ -847,7 +852,7 @@ static bool next_tok(fs_t *p) {
         }
         if (digits == 0) { p->failed = true; return false; }
         if (i < size && src[i] == 'n') i++;
-        if (i < size && (is_id_cont(src[i]) || src[i] == '.')) { p->failed = true; return false; }
+        if (i < size && (is_id_cont(src[i]) || src[i] == '.' || src[i] >= 0x80U)) { p->failed = true; return false; }
       } else {
         bool has_dot = (c == '.');
         bool has_exp = false;
@@ -873,7 +878,7 @@ static bool next_tok(fs_t *p) {
           if (edigits == 0) { p->failed = true; return false; }
         }
         if (!has_dot && !has_exp && i < size && src[i] == 'n') i++;
-        if (i < size && (is_id_cont(src[i]) || src[i] == '.')) { p->failed = true; return false; }
+        if (i < size && (is_id_cont(src[i]) || src[i] == '.' || src[i] >= 0x80U)) { p->failed = true; return false; }
       }
       p->pos = i;
       p->tok = (tok_t){ .kind = TOK_NUM, .ch = c, .kw = KW_NONE, .had_nl = nl, .start = start, .end = i };
@@ -899,6 +904,7 @@ static bool next_tok(fs_t *p) {
           if (src[i] == 'v') { p->failed = true; return false; } /* Keep /v regexes on javascript route */
           i++;
         }
+        if (i < size && src[i] >= 0x80U) { p->failed = true; return false; }
         p->pos = i;
         p->tok = (tok_t){ .kind = TOK_REGEX, .ch = '/', .kw = KW_NONE, .had_nl = nl, .start = start, .end = i };
         p->allow_regex = false;
@@ -1975,7 +1981,7 @@ static bool parse_class_header(fs_t *p, bool *has_extends_out) {
 }
 
 /* Parse `{ [type] a [as b], ... }` in `import` or `export`, erasing inline `type` specifiers.
- * Declines (returns false) if ALL specifiers are type-only so Pulse/elision decides it. */
+ * When ALL specifiers are type-only the braces are left empty: the statement and its module request stay. */
 typedef struct {
   uint32_t name_start, name_len;
   uint32_t spec_start, spec_end;
@@ -1985,7 +1991,7 @@ typedef struct {
 static bool parse_named_specifiers_ex(fs_t *p, fs_imp_spec_t *imp_specs, uint32_t *imp_count, uint32_t imp_cap) {
   if (!tok_is_punc(p, '{')) return false;
   if (!next_tok(p)) return false;
-  uint32_t erased = 0, kept = 0;
+  uint32_t erased = 0;
   uint32_t spans[32][2];
   while (!tok_is_punc(p, '}')) {
     if (p->tok.kind == TOK_EOF) return false;
@@ -2040,7 +2046,6 @@ static bool parse_named_specifiers_ex(fs_t *p, fs_imp_spec_t *imp_specs, uint32_
       spans[erased][1] = spec_end;
       erased++;
     } else {
-      kept++;
       if (imp_specs && imp_count && *imp_count < imp_cap && (plain_id || has_alias)) {
         imp_specs[(*imp_count)++] = (fs_imp_spec_t){
           .name_start = local_start, .name_len = local_len,
@@ -2050,7 +2055,6 @@ static bool parse_named_specifiers_ex(fs_t *p, fs_imp_spec_t *imp_specs, uint32_
     }
   }
   if (erased > 0) {
-    if (kept == 0) return false; /* All-type `{ type a }` -> let Pulse handle elision */
     for (uint32_t i = 0; i < erased; i++) blank_span(p, spans[i][0], spans[i][1], false);
   }
   return next_tok(p);
