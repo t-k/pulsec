@@ -1778,3 +1778,29 @@ packages/check/c-native/v2/lint.h	v2_lint_receiver_has_unchecked_prop	RECURSION	
 packages/check/c-native/v2/check.c	eopt_mismatch	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Formats arena strings and updates linked diagnostic records.
 packages/check/c-native/v2/check.c	jsx_check_prop	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Checks AST values and restores the diagnostic list after type synthesis.
 packages/check/c-native/v2/check.c	eopt_spread_mismatch	PTR_GRAPH	packages/check/c-native/build.mts; packages/check/test/v2-narrowing-and-reasons.test.mts	Compares property references through the mutable type relation graph.
+packages/wasm/native/wasm_exports.c	wasm_analyze	PTR_GRAPH	scripts/verify-pal.sh#wasm	WASM compiler ABI and result pointers into linear memory. Checked by the wasm shard.
+packages/wasm/native/wasm_exports.c	wasm_dts	PTR_GRAPH	scripts/verify-pal.sh#wasm	WASM compiler ABI and result pointers into linear memory. Checked by the wasm shard.
+packages/wasm/native/wasm_exports.c	wasm_length	FFI	scripts/verify-pal.sh#wasm	WASM compiler ABI and result pointers into linear memory. Checked by the wasm shard.
+packages/wasm/native/wasm_exports.c	wasm_minify	PTR_GRAPH	scripts/verify-pal.sh#wasm	WASM compiler ABI and result pointers into linear memory. Checked by the wasm shard.
+packages/wasm/native/wasm_exports.c	wasm_strip	PTR_GRAPH	scripts/verify-pal.sh#wasm	WASM compiler ABI and result pointers into linear memory. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	__multi3	FFI	scripts/verify-pal.sh#wasm	Compiler runtime ABI for 128-bit multiplication outside PAL scalar widths. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	calloc	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	free	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	main	PTR_GRAPH	scripts/verify-pal.sh#wasm	CBMC harness with nondeterministic inputs for the arena allocation bounds. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	malloc	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	memchr	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	memcmp	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	memcpy	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	memmove	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	memset	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	qsort	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	realloc	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	snprintf	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strchr	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strcmp	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strcspn	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strlen	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strncmp	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	strspn	CSTR	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	wasm_alloc	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.
+packages/wasm/native/wasm_libc.c	wasm_reset	PTR_GRAPH	scripts/verify-pal.sh#wasm	Freestanding libc on raw, aliased linear memory and NUL-terminated strings. Checked by the wasm shard.

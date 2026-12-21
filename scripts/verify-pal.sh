@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
       shift
       target_shard=${1:-}
       if [ -z "$target_shard" ]; then
-        echo "--shard requires a shard name (all|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+        echo "--shard requires a shard name (all|wasm|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
         exit 1
       fi
       ;;
@@ -202,7 +202,9 @@ COUNT=0
 register_kernel() {
   shard=$1
   shift
-  if [ "$target_shard" != "all" ] && [ "$target_shard" != "$shard" ]; then
+  if [ "$target_shard" = wasm ]; then
+    [ "$1" = wasm_libc.c ] || return 0
+  elif [ "$target_shard" != "all" ] && [ "$target_shard" != "$shard" ]; then
     return 0
   fi
   COUNT=$((COUNT + 1))
@@ -268,6 +270,14 @@ register_kernel minifier-2 "minifier.c#5" "native/compiler/minifier.c" min_uni_w
 register_kernel minifier-2 "minifier.c#6" "native/compiler/minifier.c" range_has_hoisted_decl is_heritage_extends concise_arrow_is_async define_value_needs_parens is_keep_names_fn_init min_pairs_next_cap prev_requires_statement min_is_unbraceable_blocked_kw is_single_stmt_unbraceable min_is_lf_at min_advance_utf16_pos
 register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
 register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
+
+register_kernel analyzer-lowering "wasm_libc.c" "packages/wasm/native/wasm_libc.c" next_block
+if [ "$target_shard" = wasm ] || [ "$target_shard" = all ]; then
+  "$cc_pre" -E -ffreestanding -D__CPROVER -Inative/compiler -Ipackages/wasm/native/include packages/wasm/native/wasm_libc.c >"$scratch/arena.i"
+  cbmc "$scratch/arena.i" --function main
+  node packages/wasm/native/build.mts
+  node --test packages/wasm/test/wasm.test.mts
+fi
 
 # Shard 6: analyzer-lowering (analyzer + lowering)
 register_kernel analyzer-lowering "analyzer.c#1" "native/compiler/analyzer.c" an_is_ws an_utf8_ws_len an_hex_digit an_ident_escape_len an_ws_len_back an_skip_ws_back an_braced_escape_before an_in_init_flags an_at_statement_depth_vals an_nesting_sum an_in_class_body_vals
@@ -336,7 +346,7 @@ for pid in $PIDS; do
 done
 
 if [ "$COUNT" -eq 0 ]; then
-  echo "Unknown --shard '$target_shard' (supported: all|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+  echo "Unknown --shard '$target_shard' (supported: all|wasm|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
   exit 1
 fi
 

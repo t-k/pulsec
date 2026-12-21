@@ -30,6 +30,8 @@
     "packages/dts/vite.d.ts",
     "packages/analyzer/index.d.ts",
     "packages/analyzer/index.d.cts",
+    "packages/wasm/index.d.ts",
+    "packages/wasm/index.d.cts",
     "packages/minifier/index.d.ts",
     "packages/minifier/index.d.cts",
     "packages/bundler/index.d.ts",
