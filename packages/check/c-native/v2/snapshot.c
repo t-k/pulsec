@@ -3,6 +3,9 @@
 #include "v2-snapshot.h"
 #include <string.h>
 #include <strings.h>
+#if !defined(V2_GENERATOR) && !defined(__PAL__)
+#include <stdatomic.h>
+#endif
 
 const uint32_t v2_stride[] = {1, sizeof(V2Atom), sizeof(V2File), sizeof(V2AstNode), 4,
                              sizeof(V2Symbol), sizeof(V2Declaration), 4, 2};
@@ -265,7 +268,39 @@ uint32_t v2_spaces(const V2Snapshot *s, const V2Symbol *sym, const uint64_t acti
 
 #ifndef V2_GENERATOR
 extern const unsigned char v2_image[], v2_image_end[];
+/* The image is immutable, so one successful validation holds for the whole
+   process. Synchronize one-time publication with C11 acquire/release atomics
+   so concurrent callers never race on `validated`. */
 bool v2_embedded(V2Snapshot *s) {
+  if (!s)
+    return false;
+#ifndef __PAL__
+  static _Atomic int state = 0; /* 0=uninit, 1=validating, 2=ready, -1=failed */
+  static V2Snapshot validated;
+  int st = atomic_load_explicit(&state, memory_order_acquire);
+  if (st == 0) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+      V2Snapshot tmp;
+      if (v2_snapshot_validate(&tmp, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image)) {
+        validated = tmp;
+        atomic_store_explicit(&state, 2, memory_order_release);
+        *s = validated;
+        return true;
+      }
+      atomic_store_explicit(&state, -1, memory_order_release);
+      return false;
+    }
+    st = expected;
+  }
+  if (st == 2) {
+    *s = validated;
+    return true;
+  }
+  if (st == -1)
+    return false;
+#endif
   return v2_snapshot_validate(s, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image);
 }
 #endif

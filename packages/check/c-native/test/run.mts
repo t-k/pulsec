@@ -16578,3 +16578,64 @@ declare module "node:async_hooks" { export * from "async_hooks"; }`,
   ].join('\n')
   project(t, mainSrc, solidFiles, solidCfg)('check', 0, '--v2')
 })
+
+/* 行番号の索引は改行だけを飛び飛びに探し、256バイトの窓で進む。改行の種類と
+   窓の境界をまたいでも、行と桁が素朴な数え方と一致することを確かめる。 */
+for (const row of readFileSync(join(import.meta.dirname, 'lines.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  const [newline, padding, bom, order, wide, files] = row.split('\t')
+  test(`diagnostic positions ${row}`, t => {
+    const breaks = { lf: ['\n'], crlf: ['\r\n'], cr: ['\r'], mixed: ['\n', '\r\n', '\r'] }[newline]
+    const widths = { short: [0, 3, 1], window: [252, 253, 254, 255, 256, 257, 508, 509], long: [700, 1, 1300] }[padding]
+    let used = 0
+    const end = () => breaks[used++ % breaks.length]
+    const filler = () => widths.map(n => (n < 2 ? ' '.repeat(n) : '/'.repeat(n)) + end()).join('')
+    const lead = wide === 'astral' ? '/*𝒳é*/ ' : ''
+    const late = order === 'backward'
+    let source = 'export {}' + end() + filler()
+    if (late) source += lead + 'const v: Late = { a: "x" };' + end() + filler() + 'interface Late { a: number }' + end()
+    source += filler() + lead + 'const e: number = "x";' + end() + filler() + lead + 'const f: string = 1;' + end()
+    const offsets = [late ? source.indexOf('a: "x"') : -1, source.indexOf('e: number ='), source.indexOf('f: string =')]
+      .filter(offset => offset >= 0)
+    const expected = offsets.map(offset => {
+      const lines = source.slice(0, offset).split(/\r\n|\r|\n/)
+      return `${lines.length}:${lines.at(-1).length + 1}`
+    })
+    const others = {}
+    if (files === 'pooled')
+      for (let i = 0; i < 12; i++) others[`src/other${i}.ts`] = `export const n${i}: number = [${i}].length;`
+    const run = cliProject(t, (bom === 'present' ? '\ufeff' : '') + source, others)
+    const { reports, stats } = run('check', 1, '--json')
+    assert.equal(stats.Unsupported, 0)
+    assert.deepEqual(reports.map(r => `${r.line}:${r.column}`).sort(), expected.sort())
+  })
+}
+
+/* unionの重複除去は id mod 4096 のビット表で線形探索を省き、リテラルの基底型の
+   検索は1回にまとめる。重複や基底型を含んでも受理する値は変わらない。 */
+test('large literal unions keep their members after deduplication', t => {
+  const names = Array.from({ length: 200 }, (_, i) => `'k${i}'`)
+  const source = `type A = ${names.join(' | ')};
+type B = A | ${names.slice(0, 70).join(' | ')} | A;
+type W = B | string;
+const first: B = 'k0';
+const last: B = 'k199';
+const open: W = 'anything';
+const bad: B = 'k200';
+const wrong: W = 1;
+export {};`
+  const { reports, stats } = cliProject(t, source)('check', 1, '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => `${r.line}:${r.code}`), ['7:2322', '8:2322'])
+})
+
+/* ビット表は id mod 4096 なので、別の型でもビットが一致すれば線形探索で確かめる
+   必要がある。間に4000個のリテラルを置き、ビットが衝突するunionを作る。 */
+test('union members whose ids collide in the dedup filter are all kept', t => {
+  const literals = (prefix, count) => Array.from({ length: count }, (_, i) => `'${prefix}${i}'`).join(' | ')
+  const reads = Array.from({ length: 100 }, (_, i) => `export const a${i}: C = 'a${i}'; export const b${i}: C = 'b${i}';`)
+  const source = [`export type A = ${literals('a', 100)};`, `export type F = ${literals('f', 4000)};`,
+    `export type B = ${literals('b', 100)};`, 'type C = A | B;', ...reads, "export const bad: C = 'f0';"].join('\n')
+  const { reports, stats } = cliProject(t, source)('check', 1, '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => `${r.line}:${r.code}`), [`${source.split('\n').length}:2322`])
+})

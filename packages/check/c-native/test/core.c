@@ -149,8 +149,12 @@ static void compare_text(const V2Snapshot *s) {
 }
 
 static void snapshot_invariants(void) {
-  V2Snapshot s, rejected;
+  V2Snapshot s, s2, rejected;
+  assert(!v2_embedded(NULL));
   assert(v2_embedded(&s));
+  assert(!v2_embedded(NULL));
+  assert(v2_embedded(&s2));
+  assert(s2.header == s.header);
   compare_text(&s);
   uint64_t active[2] = {0};
   assert(v2_activate(&s, "ES2022", active));

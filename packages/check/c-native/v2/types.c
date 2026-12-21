@@ -224,6 +224,9 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   TypeId display_buf[128], members_buf[128];
   TypeId *display = total <= 128 ? display_buf : alloc_zero(g->arena, total * sizeof *display);
   uint32_t n = 0;
+  /* One bit per id modulo 4096: a clear bit proves the id is new, so only
+     possible duplicates pay for the linear search. */
+  uint64_t seen[64] = {0};
   for (uint32_t i = 0; i < count; i++) {
     V2Type t = g->types[input[i]];
     bool nested = t.kind == TYPE_UNION;
@@ -233,16 +236,28 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
         return TYPE_UNKNOWN;
       if (id == TYPE_NEVER)
         continue;
-      if (v2_find_type_id(display, n, id) == n)
+      uint64_t bit = UINT64_C(1) << (id % 64u), *word = &seen[id / 64u % 64u];
+      if (!(*word & bit) || v2_find_type_id(display, n, id) == n) {
+        *word |= bit;
         display[n++] = id;
+      }
     }
   }
   uint32_t kept = 0;
+  /* Literal members usually share one primitive base. Compaction drops only
+     literals and templates, so one lookup answers for every later member. */
+  TypeId base = UINT32_MAX;
+  bool base_present = false;
   for (uint32_t i = 0; i < n; i++) {
     V2Type part = g->types[display[i]];
     bool redundant = false;
-    if (part.kind == TYPE_LITERAL || part.kind == TYPE_TEMPLATE)
-      redundant = v2_find_type_id(display, n, part.base) < n;
+    if (part.kind == TYPE_LITERAL || part.kind == TYPE_TEMPLATE) {
+      if (part.base != base) {
+        base = part.base;
+        base_present = v2_find_type_id(display, n, base) < n;
+      }
+      redundant = base_present;
+    }
     if (!redundant)
       display[kept++] = display[i];
   }
