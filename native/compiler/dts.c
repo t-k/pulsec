@@ -1658,7 +1658,15 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
         continue;
       }
     }
-    if (c == '/') return -1;
+    if (c == '/') {
+      /* Parameter lists may hold regex literals or division in default values; other brackets stay strict. */
+      if (open != '(' || size > 0x7fffffffU) return -1;
+      if (!slash_allows_regex(src, i)) { i++; continue; }
+      const int64_t re_end = skip_regex_literal(src, size, i);
+      if (re_end < 0) return -1;
+      i = (uint32_t)re_end;
+      continue;
+    }
     if (c == '"' || c == '\'') {
       const int64_t end = skip_string(src, size, i);
       if (end < 0) return -1;
@@ -2201,6 +2209,13 @@ static bool format_params(
           uint32_t next = i;
           if (!skip_block_comment(src, lim, &next, &(bool){false})) { ok = false; break; }
           i = next - 1U;
+          continue;
+        }
+        if (in_default && lim <= 0x7fffffffU && slash_allows_regex(src, i)) {
+          /* Braces, commas and quotes inside a regex default must not affect parameter splitting. */
+          const int64_t re_end = skip_regex_literal(src, lim, i);
+          if (re_end < 0) { ok = false; break; }
+          i = (uint32_t)re_end - 1U;
           continue;
         }
       }
@@ -3996,7 +4011,7 @@ static bool emit_class_decl(
     /* Parse member modifiers. */
     uint8_t vis = 0; /* 0=none, 1=public, 2=protected, 3=private */
     bool m_static = false, m_readonly = false, m_abstract = false, m_async = false;
-    bool m_get = false, m_set = false, m_override = false;
+    bool m_get = false, m_set = false, m_override = false, m_gen = false;
 
     for (;;) {
       const int64_t nt = skip_trivia(src, mlim, mp);
@@ -4037,8 +4052,19 @@ static bool emit_class_decl(
     /* Static initialization block `static { ... }` -> fallback */
     if (src[mp] == '{') { ok = false; break; }
 
+    /* Generator method `*name` / `async *name`: `*` and `async` are dropped from .d.ts. */
+    if (src[mp] == '*') {
+      if (m_abstract || m_readonly) { ok = false; break; }
+      const int64_t after_star = skip_trivia(src, mlim, mp + 1U);
+      if (after_star < 0 || (uint32_t)after_star >= mlim ||
+          (!is_id_start(src[after_star]) && src[after_star] != '#')) { ok = false; break; }
+      mp = (uint32_t)after_star;
+      m_gen = true;
+      *self_verified_io = false; /* `yield` bodies are validated by the caller's full syntax check. */
+    }
+
     /* Check `get` / `set` accessor prefix (only if followed by another identifier or `#private`). */
-    if ((match_kw(src, mlim, mp, "get", 3) || match_kw(src, mlim, mp, "set", 3)) && !m_readonly && !m_async) {
+    if ((match_kw(src, mlim, mp, "get", 3) || match_kw(src, mlim, mp, "set", 3)) && !m_readonly && !m_async && !m_gen) {
       const bool is_get = (src[mp] == 'g');
       const int64_t after_gs = skip_trivia(src, mlim, mp + 3U);
       if (after_gs > 0 && (uint32_t)after_gs < mlim &&
@@ -4056,6 +4082,7 @@ static bool emit_class_decl(
       const int64_t ap = skip_trivia(src, mlim, pname_end);
       if (ap < 0 || (uint32_t)ap >= mlim) { ok = false; break; }
       uint32_t qp = (uint32_t)ap;
+      if (m_gen && src[qp] != '<' && src[qp] != '(') { ok = false; break; }
       if (src[qp] == '<' || src[qp] == '(') {
         if (src[qp] == '<') {
           const int64_t tpe = skip_balanced(src, mlim, qp, '<', '>');
@@ -4088,7 +4115,7 @@ static bool emit_class_decl(
     const dts_span_t mname = { mname_start, mname_end - mname_start };
     const bool is_ctor = (!m_static && !m_readonly && !m_abstract && !m_async && !m_get && !m_set &&
                           mname.len == 11U && memcmp(src + mname.start, "constructor", 11) == 0);
-    if (is_ctor && m_override) { ok = false; break; }
+    if (is_ctor && (m_override || m_gen)) { ok = false; break; }
 
     int64_t after_name = skip_trivia(src, mlim, mname_end);
     if (after_name < 0 || (uint32_t)after_name >= mlim) { ok = false; break; }
@@ -4127,6 +4154,9 @@ static bool emit_class_decl(
       if (after_name < 0 || (uint32_t)after_name >= mlim) { ok = false; break; }
       mp = (uint32_t)after_name;
     }
+
+    /* A generator must be a non-optional method. */
+    if (m_gen && (src[mp] != '(' || m_opt || m_def_assign)) { ok = false; break; }
 
     if (src[mp] == '(') {
       /* Constructor, method, getter, or setter */
@@ -4270,7 +4300,7 @@ static bool emit_class_decl(
         }
         dts_span_t ret_type = { 0, 0 };
         const char *inferred_ret = NULL;
-        if (src[mp] == '{' && !m_abstract && !m_get && !m_async) {
+        if (src[mp] == '{' && !m_abstract && !m_get && !m_async && !m_gen) {
           const int64_t mbody_end = scan_and_verify_block(src, mlim, mp, false, true, self_verified_io);
           if (mbody_end < 0 || !infer_single_return_type(src, mp, (uint32_t)mbody_end, &ret_type, &inferred_ret, NULL)) {
             buf_free(&fparams);
@@ -5242,6 +5272,17 @@ static int64_t find_fn_body_brace(const uint8_t *src, uint32_t size, uint32_t st
         is_type_brace = true;
       }
     }
+    /* Type predicate with an object literal type: `[asserts] name is { ... }`. Only the whole
+     * return type prefix is matched, so a body brace after a named type is never skipped. */
+    if (!is_type_brace && bp > start && is_id_start(src[start])) {
+      uint32_t q = scan_ident_end(src, bp, start);
+      if (q - start == 7U && match_kw(src, bp, start, "asserts", 7)) {
+        const uint32_t n = skip_ws(src, bp, q);
+        if (n > q && n < bp && is_id_start(src[n])) q = scan_ident_end(src, bp, n);
+      }
+      const uint32_t is_at = skip_ws(src, bp, q);
+      if (is_at > q && is_at + 2U == bp && src[is_at] == 'i' && src[is_at + 1U] == 's') is_type_brace = true;
+    }
     if (is_type_brace) {
       const int64_t close = skip_balanced_code(src, size, (uint32_t)hit, '{', '}', 0);
       if (close < 0) return -1;
@@ -5531,14 +5572,14 @@ static bool emit_object_literal_type(
         if (all_num) prim = "number";
       } else if (find_top_as_type(src, vsp.start, vsp.start + vsp.len, &as_t)) {
         /* ok */
-      } else {
-        return false;
       }
       buf_append_cstr(out, "    ");
       buf_append(out, (const char *)(src + mstart), mend - mstart);
       buf_append_cstr(out, ": ");
       if (prim) buf_append_cstr(out, prim);
-      else buf_append(out, (const char *)(src + as_t.start), as_t.len);
+      else if (as_t.len > 0) buf_append(out, (const char *)(src + as_t.start), as_t.len);
+      /* Otherwise only an annotated arrow function can be typed; a partial `out` is discarded. */
+      else if (!emit_arrow_fn_type(src, vsp.start, vsp.start + vsp.len, out, tparams_set)) return false;
       buf_append_cstr(out, ";\n");
       p = (i < lim) ? i + 1U : lim;
       continue;
@@ -5771,8 +5812,9 @@ static bool verify_heritage_header_1pass(const uint8_t *src, uint32_t nend, uint
   return p == brace_at;
 }
 
-/* Sound-by-decline verifier for `declare class Name { ... }` member bodies. */
-static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, uint32_t body_end) {
+/* Sound-by-decline verifier for `declare class Name { ... }` member bodies.
+ * `exported` also accepts method/constructor signatures, and declines modifiers that tsc rewrites. */
+static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, uint32_t body_end, bool exported) {
   if (brace_start + 2U > body_end || src[brace_start] != '{' || src[body_end - 1U] != '}') return false;
   const uint32_t mlim = body_end - 1U;
   uint32_t p = brace_start + 1U;
@@ -5782,14 +5824,15 @@ static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, 
     p = (uint32_t)t;
     if (p >= mlim) break;
     if (src[p] == ';') { p++; continue; }
+    bool readonly_member = false;
     for (;;) {
-      if (match_kw(src, mlim, p, "public", 6)) p += 6U;
-      else if (match_kw(src, mlim, p, "private", 7)) p += 7U;
+      if (!exported && match_kw(src, mlim, p, "public", 6)) p += 6U;
+      else if (!exported && match_kw(src, mlim, p, "private", 7)) p += 7U;
       else if (match_kw(src, mlim, p, "protected", 9)) p += 9U;
-      else if (match_kw(src, mlim, p, "readonly", 8)) p += 8U;
+      else if (match_kw(src, mlim, p, "readonly", 8)) { readonly_member = true; p += 8U; }
       else if (match_kw(src, mlim, p, "static", 6)) p += 6U;
-      else if (match_kw(src, mlim, p, "abstract", 8)) p += 8U;
-      else if (match_kw(src, mlim, p, "override", 8)) p += 8U;
+      else if (!exported && match_kw(src, mlim, p, "abstract", 8)) p += 8U;
+      else if (!exported && match_kw(src, mlim, p, "override", 8)) p += 8U;
       else break;
       const int64_t nt = skip_trivia(src, mlim, p);
       if (nt < 0 || (uint32_t)nt >= mlim) return false;
@@ -5798,13 +5841,46 @@ static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, 
     if (!is_id_start(src[p])) return false;
     const uint32_t nend = scan_ident_end(src, mlim, p);
     if (nend < mlim && src[nend] >= 0x80U) return false;
+    /* Private or protected modifiers were consumed above; `private` members are declined when exported. */
+    const bool is_ctor = nend - p == 11U && match_kw(src, mlim, p, "constructor", 11);
     int64_t an = skip_trivia(src, mlim, nend);
     if (an < 0 || (uint32_t)an >= mlim) return false;
     p = (uint32_t)an;
     if (src[p] == '?') {
+      if (is_ctor) return false;
       an = skip_trivia(src, mlim, p + 1U);
       if (an < 0 || (uint32_t)an >= mlim) return false;
       p = (uint32_t)an;
+    }
+    if (exported && (src[p] == '<' || src[p] == '(')) {
+      if (readonly_member) return false;
+      if (src[p] == '<') {
+        const int64_t tp_end = skip_balanced(src, mlim, p, '<', '>');
+        if (is_ctor || tp_end < 0 || !verify_tparams_1pass(src, p, (uint32_t)tp_end)) return false;
+        an = skip_trivia(src, mlim, (uint32_t)tp_end);
+        if (an < 0 || (uint32_t)an >= mlim) return false;
+        p = (uint32_t)an;
+      }
+      const int64_t pe = skip_balanced(src, mlim, p, '(', ')');
+      if (pe < 0) return false;
+      /* Ambient signatures cannot have parameter initializers. */
+      for (uint32_t k = p + 1U; k + 1U < (uint32_t)pe; k++) {
+        if (src[k] == '=' && src[k + 1U] != '>') return false;
+      }
+      bool params_verified = true;
+      if (!format_params(src, p + 1U, (uint32_t)pe - 1U, false, NULL, NULL, &params_verified) || !params_verified) {
+        return false;
+      }
+      an = skip_trivia(src, mlim, (uint32_t)pe);
+      if (an < 0 || (uint32_t)an >= mlim) return false;
+      p = (uint32_t)an;
+      if (is_ctor) {
+        if (src[p] != ';') return false;
+        p++;
+        continue;
+      }
+    } else if (exported && is_ctor) {
+      return false;
     }
     if (src[p] != ':') return false;
     bool has_semi = false, used_asi = false;
@@ -6429,8 +6505,16 @@ static tmt_dts_result_t emit_dts_impl(
         continue;
       }
 
-      /* export declare const|let|var|function|... */
+      /* `export declare namespace` shares the `export namespace` path below. */
+      uint32_t ns_kw = p;
       if (match_kw(source, size, p, "declare", 7)) {
+        const int64_t ad = skip_trivia(source, size, p + 7U);
+        if (ad > 0 && (uint32_t)ad < size && match_kw(source, size, (uint32_t)ad, "namespace", 9)) ns_kw = (uint32_t)ad;
+      }
+      const bool ns_ambient = ns_kw != p;
+
+      /* export declare const|let|var|function|class ... */
+      if (!ns_ambient && match_kw(source, size, p, "declare", 7)) {
         CLEAR_PENDING_OVERLOADS();
         const int64_t dp64 = skip_trivia(source, size, p + 7U);
         if (dp64 < 0 || (uint32_t)dp64 >= size) { ok = false; break; }
@@ -6469,14 +6553,44 @@ static tmt_dts_result_t emit_dts_impl(
           pos = (uint32_t)end;
           continue;
         }
+        if (match_kw(source, size, dp, "class", 5)) {
+          /* Ambient classes are emitted verbatim; only fully annotated members tsc keeps as written. */
+          const int64_t ns = skip_trivia(source, size, dp + 5U);
+          if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
+          const uint32_t nstart = (uint32_t)ns;
+          const uint32_t nend = scan_ident_end(source, size, nstart);
+          if ((nend < size && source[nend] >= 0x80U) ||
+              !dts_is_valid_binding_ident(source, nstart, nend - nstart)) { ok = false; break; }
+          const int64_t after_n = skip_trivia(source, size, nend);
+          if (after_n > 0 && (uint32_t)after_n < size && source[after_n] == '<') {
+            const int64_t tp_end = skip_balanced(source, size, (uint32_t)after_n, '<', '>');
+            if (tp_end < 0 || !collect_type_param_names(source, (uint32_t)after_n, (uint32_t)tp_end, &tparams_set)) {
+              ok = false; break;
+            }
+          }
+          const int64_t brace_at = scan_type_end(source, size, nend, '{', 0);
+          if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
+          const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
+          if (body_end < 0 ||
+              !verify_heritage_header_1pass(source, nend, (uint32_t)brace_at, true) ||
+              !verify_ambient_class_body(source, (uint32_t)brace_at, (uint32_t)body_end, true)) {
+            ok = false; break;
+          }
+          self_verified = false;
+          const dts_span_t stmt = trim_span(source, pos, (uint32_t)body_end);
+          buf_append(&decls, (const char *)(source + stmt.start), stmt.len);
+          buf_append_char(&decls, '\n');
+          pos = (uint32_t)body_end;
+          continue;
+        }
         ok = false;
         break;
       }
 
-      /* export namespace Name { ... } (pure type/interface namespace -> `export declare namespace Name { ... }`) */
-      if (match_kw(source, size, p, "namespace", 9)) {
+      /* export [declare] namespace Name { ... } (pure type/interface namespace) */
+      if (match_kw(source, size, ns_kw, "namespace", 9)) {
         CLEAR_PENDING_OVERLOADS();
-        const int64_t ns = skip_trivia(source, size, p + 9U);
+        const int64_t ns = skip_trivia(source, size, ns_kw + 9U);
         if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
         const uint32_t nstart = (uint32_t)ns;
         const uint32_t nend = scan_ident_end(source, size, nstart);
@@ -6489,6 +6603,7 @@ static tmt_dts_result_t emit_dts_impl(
         const uint32_t nlim = (uint32_t)body_end - 1U;
         bool ns_pure_types = true;
         bool ns_has_private = false;
+        bool ns_has_export = false;
         while (np < nlim) {
           const int64_t nt = skip_trivia(source, nlim, np);
           if (nt < 0) { ns_pure_types = false; break; }
@@ -6496,6 +6611,7 @@ static tmt_dts_result_t emit_dts_impl(
           if (np >= nlim) break;
           if (source[np] == ';') { np++; continue; }
           if (match_kw(source, nlim, np, "export", 6)) {
+            ns_has_export = true;
             const int64_t ae = skip_trivia(source, nlim, np + 6U);
             if (ae < 0 || (uint32_t)ae >= nlim) { ns_pure_types = false; break; }
             np = (uint32_t)ae;
@@ -6526,7 +6642,42 @@ static tmt_dts_result_t emit_dts_impl(
         if (!ns_pure_types) { ok = false; break; }
         self_verified = false;
         buf_append_cstr(&decls, "export declare namespace ");
-        if (ns_has_private) {
+        /* Ambient members are implicitly exported, so tsc strips redundant inner `export` and adds no `export {}`. */
+        if (ns_ambient && ns_has_export) {
+          buf_append(&decls, (const char *)(source + nstart), (uint32_t)brace_at + 1U - nstart);
+          uint32_t ep2 = (uint32_t)brace_at + 1U;
+          uint32_t copy_from = ep2;
+          while (ep2 < nlim) {
+            const int64_t nt2 = skip_trivia(source, nlim, ep2);
+            if (nt2 < 0) break;
+            ep2 = (uint32_t)nt2;
+            if (ep2 >= nlim) break;
+            if (source[ep2] == ';') { ep2++; continue; }
+            if (match_kw(source, nlim, ep2, "export", 6)) {
+              const int64_t ae2 = skip_trivia(source, nlim, ep2 + 6U);
+              if (ae2 < 0 || (uint32_t)ae2 >= nlim) break;
+              buf_append(&decls, (const char *)(source + copy_from), ep2 - copy_from);
+              copy_from = (uint32_t)ae2;
+              ep2 = (uint32_t)ae2;
+            }
+            if (match_kw(source, nlim, ep2, "type", 4)) {
+              const int64_t eq2 = scan_type_end(source, nlim, ep2 + 4U, '=', 0);
+              const int64_t te2 = (eq2 >= 0 && (uint32_t)eq2 < nlim)
+                  ? scan_stmt_end_asi(source, nlim, (uint32_t)eq2 + 1U, true, true, NULL, NULL) : -1;
+              if (te2 < 0) break;
+              ep2 = (uint32_t)te2;
+            } else if (match_kw(source, nlim, ep2, "interface", 9)) {
+              const int64_t ib2 = scan_type_end(source, nlim, ep2 + 9U, '{', 0);
+              const int64_t ibe2 = (ib2 >= 0 && (uint32_t)ib2 < nlim)
+                  ? skip_balanced(source, nlim, (uint32_t)ib2, '{', '}') : -1;
+              if (ibe2 < 0) break;
+              ep2 = (uint32_t)ibe2;
+            } else {
+              break;
+            }
+          }
+          buf_append(&decls, (const char *)(source + copy_from), (uint32_t)body_end - copy_from);
+        } else if (ns_has_private && !ns_ambient) {
           buf_append(&decls, (const char *)(source + nstart), (uint32_t)brace_at + 1U - nstart);
           buf_append_cstr(&decls, " export {};");
           buf_append(&decls, (const char *)(source + (uint32_t)brace_at + 1U), (uint32_t)body_end - ((uint32_t)brace_at + 1U));
@@ -7368,7 +7519,7 @@ static tmt_dts_result_t emit_dts_impl(
         if (self_verified &&
             (!dts_is_valid_binding_ident(source, nstart, nend - nstart) ||
              !verify_heritage_header_1pass(source, nend, (uint32_t)brace_at, true) ||
-             !verify_ambient_class_body(source, (uint32_t)brace_at, (uint32_t)body_end))) {
+             !verify_ambient_class_body(source, (uint32_t)brace_at, (uint32_t)body_end, false))) {
           self_verified = false;
         }
         const dts_span_t stmt = trim_span(source, pos, (uint32_t)body_end);

@@ -579,3 +579,78 @@ test('emitDeclaration handles files without any export natively', () => {
     'foo(;\n',
   ]) assertNotNative(source);
 });
+
+test('emitDeclaration emits generator class methods natively', () => {
+  assertNativeMatchesTsc(`export class A<O> {
+  async *stream(size: number = 1): AsyncIterableIterator<O> {}
+  *values(): Generator<O> { yield* []; }
+  static *make<T>(): Generator<T> {}
+  protected async * each(): AsyncGenerator<O> {}
+  private *hidden() {}
+}
+`);
+  for (const source of [
+    'export class A { *f() {} }\n',
+    'export class A { *f: number; }\n',
+    'export class A { *f?(): Generator<number> {} }\n',
+    'export class A { *constructor() {} }\n',
+    'export abstract class A { abstract *f(): Generator<number>; }\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration skips regex literals in parameter defaults natively', () => {
+  for (const source of [
+    'export function template(str: string, regex: RegExp = /\\{\\{(.+?)\\}\\}/g): string { return str; }\n',
+    'export function f(a: RegExp = /[/)}\\]]+,=/, b: number = 1): void {}\n',
+    'export function f(a: RegExp = /\\)\\//g): void {}\n',
+    'export class A { f(re: RegExp = /[({]/): void {} }\n',
+    'export function f(a: number = 4 / 2): void {}\n',
+  ]) assertNativeMatchesTsc(source);
+});
+
+test('emitDeclaration keeps object literal types in type predicates natively', () => {
+  for (const source of [
+    'export function isBuffer(obj: unknown): obj is { length: number } { return true; }\n',
+    'export function check(obj: unknown): asserts obj is { a: string } {}\n',
+    'function isObject(v: unknown): boolean { return !!v; }\nexport function isFoo(v: unknown): v is { foo: string } { return isObject(v); }\n',
+  ]) assertNativeMatchesTsc(source);
+});
+
+test('emitDeclaration types arrow function properties of exported object literals natively', () => {
+  for (const source of [
+    'export const s = { cloneObject: <T extends object>(): T => { return null!; }, n: 1 };\n',
+    'export const s = { f: (a: string, b?: number): void => {}, g: async (): Promise<void> => {} };\n',
+  ]) assertNativeMatchesTsc(source);
+
+  for (const source of [
+    'export const s = { f: () => {} };\n',
+    'export const s = { f: <T, U>(a: T): U => null! };\n',
+    'export const s = { f: other };\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration keeps exported ambient classes and namespaces natively', () => {
+  for (const source of [
+    'export declare class TarnPool<R> {}\n',
+    'export declare class P<R> {\n  readonly size: number;\n  constructor(max: number);\n  acquire<T extends R>(value?: T): Promise<R>;\n  static create(): P<string>;\n}\n',
+    'export declare namespace N {\n  type A = string;\n  interface B { a: A }\n}\n',
+    'export declare namespace N {\n  export type A = string;\n  interface B { a: A }\n}\n',
+  ]) assertNativeMatchesTsc(source);
+
+  for (const source of [
+    'export declare class A { private f(): void; }\n',
+    'export declare class A { f(a): void; }\n',
+    'export declare class A { f(a: string = "x"): void; }\n',
+    'export declare class A { f(); }\n',
+    'export declare class A { readonly f(): void; }\n',
+    'export declare class A { constructor(private a: string); }\n',
+    'export declare namespace N { const a: 1; }\n',
+  ]) assertNotNative(source);
+});
+
+test('emitDeclaration preserves `const` type parameters', () => {
+  assertNativeMatchesTsc(`export class Foo<const N extends string = 'a'> {
+  add<const NS extends string>(value: NS): Foo<N | NS> { return null!; }
+}
+`);
+});
