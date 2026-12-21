@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/check",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "description": "TypeScript diagnostics and shared project snapshots for Pulsec",
   "type": "module",
   "license": "Apache-2.0",

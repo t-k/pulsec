@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-21
+
+### Added
+
+- **Solid Fast Refresh (State-Preserving HMR) in `@pulsec/vite@0.3.14`**:
+  - Enabled zero-dependency state-preserving Solid HMR during `vite dev` (`command === 'serve'`, non-SSR, non-test, `hot?: boolean` defaulting to `true` when `jsx: 'solid'`) via virtual runtime `virtual:pulsec-solid-refresh`.
+  - Wraps only real Solid components (PascalCase functions/arrows with `<= 1` parameter referencing `"solid-js/web"` imports), preserves parent component reactive state when only sibling/child components change, cleans up registry links on invalidation, and shifts VLQ source map generated columns accurately across inline insertions.
+- **Synchronized Workspace Dependency Gate (`scripts/check-workspace-deps.mts`)**:
+  - Synchronized all `@pulsec/*` internal `pulsec` and sibling `@pulsec/*` dependency ranges to the current release versions so `pnpm` lockfiles always upgrade transitive `pulsec` cleanly.
+  - Added automated `npm run check:workspace-deps` validation and unit tests in CI and Release workflows (including detection of stale ranges and unknown `@pulsec/*` package typos).
+
+### Fixed
+
+- **`pulsec-check-c` `compilerOptions.types` Resolution (`@pulsec/check@0.5.8`)**:
+  - Added `package.json` `"exports"` subpath & root conditional/string resolution (prioritized ahead of legacy file probing, with `realpath` containment checks blocking traversal) and DefinitelyTyped scoped mangling (`@scope/pkg` → `@types/scope__pkg`) for real-world app `tsconfig.json` `types` entries such as `"vite/client"` and `"@testing-library/jest-dom"`.
+
+### Changed
+
+- **100% TypeScript Repository Migration**:
+  - Migrated all remaining `.mjs`/`.cjs` scripts, tests, benchmarks, and VS Code extension files (217+ files) to `.mts`/`.cts` (0 tracked JavaScript files remaining across the repository).
+- Upgrade the companion packages together with `pulsec` 0.10.8 (`@pulsec/check` 0.5.8, `@pulsec/lint` 0.5.8, `@pulsec/bundler` 0.4.8, `@pulsec/analyzer` 0.4.10, `@pulsec/minifier` 0.2.10, `@pulsec/dts` 0.2.14, `@pulsec/vite` 0.3.14, `@pulsec/vitest` 0.3.14, `@pulsec/node` 0.1.17).
+
 ## [0.10.7] - 2026-12-21
 
 ### Fixed

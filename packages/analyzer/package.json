@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/analyzer",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "description": "Ultra-fast native C11+SIMD import/export and dependency graph analyzer for TypeScript, TSX, and JavaScript.",
   "keywords": [
     "typescript",
@@ -61,6 +61,6 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.10.7"
+    "pulsec": "^0.10.8"
   }
 }

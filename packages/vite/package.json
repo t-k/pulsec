@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/vite",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "description": "Ultra-fast Vite TypeScript/TSX/JSX transform plugin powered by pulsec.",
   "keywords": [
     "vite",
@@ -57,7 +57,7 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.10.7"
+    "pulsec": "^0.10.8"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"

@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/node",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Zero-IPC synchronous Node.js TypeScript/TSX/JSX module loader powered by pulsec and module.registerHooks.",
   "keywords": [
     "typescript",
@@ -60,6 +60,6 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.10.7"
+    "pulsec": "^0.10.8"
   }
 }
