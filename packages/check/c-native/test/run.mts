@@ -2622,7 +2622,7 @@ test('a shared this predicate splits both arms of a payload union', t => {
 test('case-only imports conflict with a default root on case-insensitive volumes', t => {
   const run = project(t, 'import { n } from "./Lib";', {'src/lib.ts':'export const n=1;'},
     {...waveOptions({forceConsistentCasingInFileNames:true}), include:undefined})
-  if (!existsSync(join(root, '..', 'TEST', 'run.mjs'))) {
+  if (!existsSync(join(root, '..', 'TEST', 'run.mts'))) {
     run('check', 2)
     return
   }

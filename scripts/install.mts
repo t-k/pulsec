@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const coreAddons = ['compiler.node', 'compiler-napi.node'];
@@ -23,7 +23,9 @@ export function sourceBuildNeeded(environment, openPrebuilt) {
 
 // Not a comparison of paths: a package manager can start this file through a link.
 if (import.meta.main) {
-  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const selfPath = fileURLToPath(import.meta.url);
+  const here = dirname(selfPath);
+  const rootDir = basename(dirname(here)) === 'dist' ? resolve(here, '..', '..') : resolve(here, '..');
   const addonLoaderPath = join(rootDir, 'dist', 'compiler-addon.cjs');
   const buildTsScript = join(rootDir, 'scripts', 'build-ts.mts');
   const addonLoaderSource = join(rootDir, 'src', 'compiler-addon.cts');
@@ -35,5 +37,7 @@ if (import.meta.main) {
     });
   }
   const { openPrebuilt } = createRequire(import.meta.url)(addonLoaderPath);
-  if (sourceBuildNeeded(process.env, openPrebuilt)) await import('./build-compiler.mts');
+  if (sourceBuildNeeded(process.env, openPrebuilt)) {
+    await import(selfPath.endsWith('.mjs') ? './build-compiler.mjs' : './build-compiler.mts');
+  }
 }

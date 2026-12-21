@@ -277,35 +277,39 @@ test('the install skips source builds when the ABI-independent Node-API addons l
   assert.equal(sourceBuildNeeded({}, () => undefined), true);
 });
 
-test('the published main package carries the install script, the lookup file and the sources of a fallback build', () => {
-  assert.equal(root.scripts.install, 'node scripts/install.mts');
-  for (const file of ['scripts/install.mts', 'scripts/build-compiler.mts', 'scripts/native-simd-source.mts',
-    'dist/', 'native/compiler/', 'native/runtime/']) {
+test('the published main package carries the compiled install script, the lookup file and the sources of a fallback build', () => {
+  assert.ok(root.scripts.install.includes('dist/scripts/install.mjs'));
+  for (const file of ['dist/', 'native/compiler/', 'native/runtime/']) {
     assert.ok(root.files.includes(file), file);
+  }
+  for (const compiled of ['dist/scripts/install.mjs', 'dist/scripts/build-compiler.mjs', 'dist/scripts/native-simd-source.mjs']) {
+    assert.ok(existsSync(join(repository, compiled)), compiled);
   }
   // The platform packages enter the manifest at publication, so that a development install does not ask for them.
   assert.equal('optionalDependencies' in root, false);
 });
 
-// pnpm and other linking package managers run the script through a path that is not the file's real one.
-test('the install script acts when it is started through a symbolic link', { skip: process.platform === 'win32' }, t => {
+// pnpm and other linking package managers run the script through a path that is not the file's real one,
+// and Node.js refuses to type-strip .mts files inside node_modules/ (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING).
+test('the compiled install script acts when started through a symbolic link inside node_modules', { skip: process.platform === 'win32' }, t => {
   const base = mkdtempSync(join(tmpdir(), 'pulsec-install-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
-  for (const file of ['scripts/install.mts', 'dist/compiler-addon.cjs']) {
-    mkdirSync(dirname(join(base, 'real', file)), { recursive: true });
-    writeFileSync(join(base, 'real', file), readFileSync(join(repository, file)));
+  const realPkg = join(base, 'real', 'node_modules', 'pulsec');
+  for (const file of ['dist/scripts/install.mjs', 'dist/compiler-addon.cjs']) {
+    mkdirSync(dirname(join(realPkg, file)), { recursive: true });
+    writeFileSync(join(realPkg, file), readFileSync(join(repository, file)));
   }
-  writeFileSync(join(base, 'real/package.json'), '{"type":"module"}');
-  // The build it must start is this stand-in, which leaves a mark.
-  writeFileSync(join(base, 'real/scripts/build-compiler.mts'),
-    `import { writeFileSync } from 'node:fs';\nwriteFileSync(new URL('../built', import.meta.url), '');\n`);
-  symlinkSync(join(base, 'real'), join(base, 'link'));
-  for (const directory of ['real', 'link']) {
-    rmSync(join(base, 'real/built'), { force: true });
-    const result = spawnSync(process.execPath, ['scripts/install.mts'], {
-      cwd: join(base, directory), encoding: 'utf8', env: { ...process.env, PULSEC_BUILD_FROM_SOURCE: '1' },
+  writeFileSync(join(realPkg, 'package.json'), '{"type":"module"}');
+  // The build it must start is this stand-in, which leaves a mark at the package root.
+  writeFileSync(join(realPkg, 'dist/scripts/build-compiler.mjs'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(new URL('../../built', import.meta.url), '');\n`);
+  symlinkSync(realPkg, join(base, 'link'));
+  for (const directory of [realPkg, join(base, 'link')]) {
+    rmSync(join(realPkg, 'built'), { force: true });
+    const result = spawnSync(process.execPath, ['dist/scripts/install.mjs'], {
+      cwd: directory, encoding: 'utf8', env: { ...process.env, PULSEC_BUILD_FROM_SOURCE: '1' },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(existsSync(join(base, 'real/built')), true, directory);
+    assert.equal(existsSync(join(realPkg, 'built')), true, directory);
   }
 });

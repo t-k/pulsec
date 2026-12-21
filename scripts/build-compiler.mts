@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { coldSource, simdSource } from './native-simd-source.mts';
@@ -43,7 +43,8 @@ const { values } = parseArgs({ options: {
 } });
 const usePgo = values.pgo || process.env.PULSEC_PGO === '1' || process.env.TMT_PGO === '1';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
+const _buildHere = dirname(fileURLToPath(import.meta.url));
+const root = basename(dirname(_buildHere)) === 'dist' ? resolve(_buildHere, '..', '..') : resolve(_buildHere, '..');
 const output = resolve(root, values.out ?? (values['audit-v8'] ? 'build/compiler-v8-audit' : 'build'));
 // Extra flags for the links the C++ driver makes, such as -static-libstdc++ for a binary that is shipped.
 const cxxLinkFlags = (process.env.PULSEC_CXX_LDFLAGS ?? '').split(' ').filter(Boolean);

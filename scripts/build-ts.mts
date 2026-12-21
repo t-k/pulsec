@@ -104,11 +104,11 @@ function collectAssetFiles(dir) {
   return out.sort();
 }
 
-function stageTarget({ srcDir, binDir, distDir }) {
+function stageTarget({ srcDir, binDir, distDir, scriptFiles = [] }) {
   const srcFiles = collectTsFiles(srcDir);
   const binFiles = collectTsFiles(binDir);
   const assetFiles = collectAssetFiles(srcDir);
-  if (srcFiles.length === 0 && binFiles.length === 0 && assetFiles.length === 0) return null;
+  if (srcFiles.length === 0 && binFiles.length === 0 && assetFiles.length === 0 && scriptFiles.length === 0) return null;
 
   const stagingDir = join(dirname(distDir), `dist.__staging_${process.pid}`);
   rmSync(stagingDir, { recursive: true, force: true });
@@ -145,6 +145,17 @@ function stageTarget({ srcDir, binDir, distDir }) {
       }
       count++;
     }
+    for (const relScript of scriptFiles) {
+      const srcPath = join(rootDir, relScript);
+      if (!existsSync(srcPath)) continue;
+      const outRel = toOutputRel(relScript);
+      const outPath = join(stagingDir, outRel);
+      mkdirSync(dirname(outPath), { recursive: true });
+      const outCode = transpileFile(srcPath, readFileSync(srcPath, 'utf8'))
+        .replaceAll('./native-simd-source.mts', './native-simd-source.mjs');
+      writeFileSync(outPath, outCode, 'utf8');
+      count++;
+    }
     return { distDir, stagingDir, count };
   } catch (err) {
     rmSync(stagingDir, { recursive: true, force: true });
@@ -158,6 +169,11 @@ const targets = [
     srcDir: join(rootDir, 'src'),
     binDir: join(rootDir, 'bin'),
     distDir: join(rootDir, 'dist'),
+    scriptFiles: [
+      'scripts/install.mts',
+      'scripts/build-compiler.mts',
+      'scripts/native-simd-source.mts',
+    ],
   },
 ];
 
