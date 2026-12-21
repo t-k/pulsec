@@ -16,6 +16,17 @@ npx pulsec-lint --watch --cache-dir .lint-cache src
 
 The default rules are `no-debugger` and `no-floating-promises`. The latter inspects expression statements, including thenables and arrays or tuples containing promises. It recognizes explicit void discards, assignments and callable rejection handlers. This rule approximates handling, and cannot establish that a rejection will ultimately be observed. Syntax errors suppress rule execution for that file. Semantic compiler errors are not reported.
 
+Two further type-aware rules are opt-in and included in the `strict` preset (`recommended` plus both). `await-thenable` reports `await` on a value that cannot be a thenable; `any`, `unknown`, unconstrained type parameters and anything with a `then` property are accepted. `no-misused-promises` covers boolean conditionals only (`if`, `while`, `do`, `for`, `?:`, `!`, and the operands of `&&` and `||`): it reports an operand whose every union member is a thenable, so `Promise<T> | undefined` and `??` are accepted.
+
+```js
+import { lintFiles, strict } from '@pulsec/lint'
+lintFiles(files, { rules: strict, tsconfig: 'tsconfig.json' })
+```
+
+The native engine implements a subset of these two rules: literals, identifiers and direct calls whose type cannot change the verdict through narrowing. For anything else it exits with status 2 without guessing, and the JavaScript engine takes over where a supported TypeScript is installed. One known difference remains: in unreachable code where control flow narrows a promise to `never` (`if (p) {} else if (!p) {}`), the native engine still reports it.
+
+`--rule` of `pulsec-check-c lint` accepts `no-debugger`, `no-floating-promises`, `await-thenable` and `no-misused-promises`, repeated or comma-separated.
+
 ## Native project lint
 
 For the two built-in rules, build the standalone pure C11 project runner with a C11 compiler (no Go required).

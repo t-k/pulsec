@@ -17,7 +17,7 @@ typedef struct {
   char *view;
   TmtPulseMemory_tape tape;
   unsigned pos, line, column;
-  bool directives;
+  bool directives, sites;
   Directive *last_directive, *pending;
   Name *names[512];
 } Lexer;
@@ -595,6 +595,13 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     }
     t->text = intern(l, s + start, at - start);
     advance(l, at);
+    if (l->sites && (t->kind == WORD || t->kind == SYMBOL) && !(prev && (eq(prev->text, ".") || eq(prev->text, "?."))) &&
+        (eq(t->text, "await") || eq(t->text, "if") || eq(t->text, "while") || eq(t->text, "for") ||
+         eq(t->text, "?") || eq(t->text, "!") || eq(t->text, "&&") || eq(t->text, "||"))) {
+      TokenRef *site = NEW(&m->arena, TokenRef);
+      *site = (TokenRef){t, m->sites};
+      m->sites = site;
+    }
     uint8_t close_delim = matching_close_delim(c);
     if (close_delim)
       t->child = tree(l, (char)close_delim, depth + 1);
@@ -848,6 +855,7 @@ static TmtPulseMemory_tape ambient_tape(Lexer *l, Token *head) {
 static void scan_module(Module *m, bool lint, bool trivia_only) {
   Arena scratch = {0};
   Lexer l = {.m = m, .scratch = &scratch,
+             .sites = lint,
              .line = 1,
              .column = 1,
              .tape = {.source = (uint8_t *)m->source,

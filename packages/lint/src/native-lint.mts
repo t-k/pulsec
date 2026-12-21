@@ -672,8 +672,9 @@ export function tryNativeLintC(
   if (ruleNames.length === 0) return []
 
   const hasNoDebugger = ruleNames.includes('no-debugger')
-  const hasFloatingPromises = ruleNames.includes('no-floating-promises')
-  if (!hasNoDebugger && !hasFloatingPromises) return null
+  const supported = ['no-debugger', 'no-floating-promises', 'await-thenable', 'no-misused-promises']
+  if (ruleNames.some((name) => !supported.includes(name))) return null
+  const typed = ruleNames.some((name) => name !== 'no-debugger')
 
   const resolvedFiles = Array.isArray(files) ? [...new Set(files.map((f) => resolve(cwd, f)))] : []
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
@@ -688,7 +689,7 @@ export function tryNativeLintC(
       // If an outside TS file needs type-aware checking and TS 6 might be available, let JS engine handle it.
       if (
         !options.ts7FallbackOnly &&
-        hasFloatingPromises &&
+        typed &&
         outsideFiles.some((f) => TS_EXT_RE.test(f))
       ) {
         return null
@@ -699,10 +700,9 @@ export function tryNativeLintC(
   let nativeDiags: unknown[] = []
   if (resolvedFiles.length === 0 || insideFiles.length > 0) {
     const args = ['lint', '-p', options.tsconfig, '--json']
-    if (hasNoDebugger && !hasFloatingPromises) {
-      args.push('--rule', 'no-debugger')
-    } else if (hasFloatingPromises && !hasNoDebugger) {
-      args.push('--rule', 'no-floating-promises')
+    // recommendedと同じ組は、--ruleを省いて以前のバイナリの呼び出し方を保つ。
+    if (ruleNames.length !== 2 || !hasNoDebugger || !ruleNames.includes('no-floating-promises')) {
+      args.push('--rule', ruleNames.join(','))
     }
     if (options.cacheDir) {
       args.push('--cache-dir', options.cacheDir)

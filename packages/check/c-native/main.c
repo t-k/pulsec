@@ -91,8 +91,8 @@ void run(Project *p) {
                                      m->path, line, col, m->unresolved_spec);
     } else if (m->unresolved) {
       m->unsupported_reason = "unresolved import";
-    } else if (p->lint && p->floating) {
-      m->unsupported_reason = "unresolved or unmodeled expression in no-floating-promises";
+    } else if (p->lint && p->typed) {
+      m->unsupported_reason = "unresolved or unmodeled expression in a type-aware lint rule";
     } else if (p->lint) {
       m->unsupported_reason = "unsupported lint syntax";
     } else {
@@ -164,7 +164,8 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->no_fallthrough << 31) |
       ((uint64_t)p->no_unchecked_indexed_access << 32) |
       ((uint64_t)p->exact_optional_property_types << 33) |
-      ((uint64_t)p->jsx_preserve << 34);
+      ((uint64_t)p->jsx_preserve << 34) | ((uint64_t)p->await_thenable << 35) |
+      ((uint64_t)p->misused_promises << 36) | ((uint64_t)p->loose_null << 37);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
@@ -230,7 +231,7 @@ static void emit_stats(const Project *p, int status, size_t independent, size_t 
           "{\"Reused\":0,\"Independent\":%zu,\"Ambient\":0,\"Augmentations\":0,\"Forwarded\":0,\"Semantic\":0,"
           "\"Shared\":0,\"FullFallback\":0,\"LocalInitializers\":0,\"TypedLint\":%zu,\"SyntaxOnly\":%zu,"
           "\"Unsupported\":%zu,\"Diagnostics\":%zu",
-          independent, p->floating ? independent : 0, p->lint && !p->floating ? independent : 0, unsupported, count);
+          independent, p->typed ? independent : 0, p->lint && !p->typed ? independent : 0, unsupported, count);
   if (unsupported > 0) {
     fputs(",\"DeclineReasons\":[", stderr);
     if (p->unsupported_config) {
@@ -377,7 +378,7 @@ static int usage(int code) {
 #else
         "check|lint [--v2|--v2-shadow|--v2-dump-ast|--v2-dump-symbols] "
 #endif
-        "[-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir path]\n",
+        "[-p tsconfig.json] [--rule no-debugger|no-floating-promises|await-thenable|no-misused-promises[,...]]... [--json] [--cache-dir path]\n",
         code ? stderr : stdout);
   return code;
 }
@@ -396,7 +397,8 @@ int main(int argc, char **argv) {
   if (!p.lint || (env && eq(env, "1")))
     return usage(2);
 #endif
-  const char *project = "tsconfig.json", *rule = "", *cache_dir = NULL;
+  const char *project = "tsconfig.json", *cache_dir = NULL;
+  bool selected = false;
   for (int i = 2; i < argc; i++) {
     char *flag = argv[i];
     if (*flag++ != '-')
@@ -435,17 +437,38 @@ int main(int argc, char **argv) {
       return usage(2);
     if (eq(flag, "p") || eq(flag, "project"))
       project = arg;
-    else if (eq(flag, "rule"))
-      rule = arg;
+    else if (eq(flag, "rule")) {
+      /* 繰り返し指定とカンマ区切りを受け付ける。 */
+      selected = true;
+      for (char *name = arg;;) {
+        char *comma = strchr(name, ',');
+        if (comma)
+          *comma = 0;
+        if (eq(name, "no-debugger"))
+          p.debugger = true;
+        else if (eq(name, "no-floating-promises"))
+          p.floating = true;
+        else if (eq(name, "await-thenable"))
+          p.await_thenable = true;
+        else if (eq(name, "no-misused-promises"))
+          p.misused_promises = true;
+        else
+          return usage(2);
+        if (!comma)
+          break;
+        name = comma + 1;
+      }
+    }
     else if (eq(flag, "cache-dir"))
       cache_dir = arg;
     else
       return usage(2);
   }
-  p.debugger = p.lint && (!*rule || eq(rule, "no-debugger"));
-  p.floating = p.lint && (!*rule || eq(rule, "no-floating-promises"));
-  if (*rule && !p.debugger && !p.floating)
+  if (selected && !p.lint)
     return usage(2);
+  if (!selected)
+    p.debugger = p.floating = p.lint;
+  p.typed = p.floating || p.await_thenable || p.misused_promises;
   const Summary *shadow = NULL;
 #ifndef PULSEC_LINT_ONLY
   Summary comparison;
@@ -463,7 +486,8 @@ int main(int argc, char **argv) {
   p.check_v2 = mode == V2;
   if (mode == SHADOW) {
     /* Reload from CLI options only. No modules, arenas or reports cross engines. */
-    Project other = {.check_v2 = true, .lint = p.lint, .debugger = p.debugger, .floating = p.floating, .json = p.json};
+    Project other = {.check_v2 = true, .lint = p.lint, .debugger = p.debugger, .floating = p.floating,
+                     .await_thenable = p.await_thenable, .misused_promises = p.misused_promises, .typed = p.typed, .json = p.json};
     shadow = &comparison;
     if (load_project(&other, project)) {
       v2_run_project(&other);
