@@ -380,7 +380,7 @@ typedef struct Checker {
   bool *checked, *used;
   TypeId *lint_types, *lint_expected;
   uint8_t *lint_flags;
-  V2LintUndo *lint_undo;
+  V2LintUndo **lint_undo_head;
   unsigned lint_undo_depth;
   uint8_t *heritage;
   uint8_t *tracked;
@@ -16167,17 +16167,19 @@ static bool related_factories(Checker *c, Signature *a, Signature *b) {
 }
 
 static void v2_lint_save_slot(Checker *c, uint32_t i) {
-  if (!c->lint_undo_depth || !c->lint_types)
+  if (!c->lint_undo_depth || !c->lint_types || !c->lint_undo_head)
     return;
   V2LintUndo *u = NEW(c->graph.arena, V2LintUndo);
-  *u = (V2LintUndo){i, c->lint_types[i], c->lint_expected[i], c->lint_flags[i], c->lint_undo};
-  c->lint_undo = u;
+  *u = (V2LintUndo){i, c->lint_types[i], c->lint_expected[i], c->lint_flags[i], *c->lint_undo_head};
+  *c->lint_undo_head = u;
 }
 
 static void v2_lint_rollback(Checker *c, V2LintUndo *mark) {
-  while (c->lint_undo != mark) {
-    V2LintUndo *u = c->lint_undo;
-    c->lint_undo = u->next;
+  if (!c->lint_undo_head)
+    return;
+  while (*c->lint_undo_head != mark) {
+    V2LintUndo *u = *c->lint_undo_head;
+    *c->lint_undo_head = u->next;
     c->lint_types[u->node] = u->type;
     c->lint_expected[u->node] = u->expected;
     c->lint_flags[u->node] = u->flag;
@@ -52495,12 +52497,12 @@ static bool bodies(Checker *c) {
             Checker local = *c;
             const char *saved_decline = c->modules[c->index].decline;
             Report *saved_reports = *c->tail;
-            V2LintUndo *lint_mark = local.lint_undo;
+            V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
             local.lint_undo_depth++;
             if (statement(&local, d)) {
               local.lint_undo_depth--;
-              if (local.lint_undo_depth == 0)
-                local.lint_undo = NULL;
+              if (local.lint_undo_depth == 0 && local.lint_undo_head)
+                *local.lint_undo_head = NULL;
               *c = local;
               c->checked[d] = true;
             } else {
@@ -52574,7 +52576,7 @@ static bool bodies(Checker *c) {
               Checker local = *c;
               const char *saved_decline = c->modules[c->index].decline;
               Report *saved_reports = *c->tail;
-              V2LintUndo *lint_mark = local.lint_undo;
+              V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
               local.lint_undo_depth++;
               bool fn_ok = true;
               bool ran_fn = false;
@@ -52584,8 +52586,8 @@ static bool bodies(Checker *c) {
               }
               if (fn_ok && statement(&local, d)) {
                 local.lint_undo_depth--;
-                if (local.lint_undo_depth == 0)
-                  local.lint_undo = NULL;
+                if (local.lint_undo_depth == 0 && local.lint_undo_head)
+                  *local.lint_undo_head = NULL;
                 *c = local;
                 if (ran_fn)
                   c->checked[fn_node] = true;
@@ -52608,13 +52610,13 @@ static bool bodies(Checker *c) {
               Checker local = *c;
               const char *saved_decline = c->modules[c->index].decline;
               Report *saved_reports = *c->tail;
-              V2LintUndo *lint_mark = local.lint_undo;
+              V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
               local.lint_undo_depth++;
               const char *vname = text(c, child(c, d, 0));
               if (statement(&local, d)) {
                 local.lint_undo_depth--;
-                if (local.lint_undo_depth == 0)
-                  local.lint_undo = NULL;
+                if (local.lint_undo_depth == 0 && local.lint_undo_head)
+                  *local.lint_undo_head = NULL;
                 *c = local;
                 Binding *val = find(c->values, vname);
                 if (val && !find(c->values->next, vname))
@@ -52661,10 +52663,17 @@ static bool bodies(Checker *c) {
           Checker local = *c;
           const char *saved_decline = c->modules[c->index].decline;
           Report *saved_reports = *c->tail;
+          V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
+          local.lint_undo_depth++;
           if (statement(&local, d)) {
+            local.lint_undo_depth--;
+            if (local.lint_undo_depth == 0 && local.lint_undo_head)
+              *local.lint_undo_head = NULL;
             *c = local;
             c->checked[d] = true;
           } else {
+            v2_lint_rollback(&local, lint_mark);
+            c->graph = local.graph;
             c->modules[c->index].decline = saved_decline;
             *c->tail = saved_reports;
           }
@@ -52697,7 +52706,7 @@ static bool bodies(Checker *c) {
         Checker local = *c;
         const char *saved_decline = c->modules[c->index].decline;
         Report *saved_reports = *c->tail;
-        V2LintUndo *lint_mark = local.lint_undo;
+        V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
         local.lint_undo_depth++;
         uint32_t mcount = node(c, i).child_count;
         TypeId *saved_results = alloc_zero(c->graph.arena, mcount * sizeof *saved_results);
@@ -52708,8 +52717,8 @@ static bool bodies(Checker *c) {
         }
         if (statement(&local, i)) {
           local.lint_undo_depth--;
-          if (local.lint_undo_depth == 0)
-            local.lint_undo = NULL;
+          if (local.lint_undo_depth == 0 && local.lint_undo_head)
+            *local.lint_undo_head = NULL;
           *c = local;
           c->checked[i] = true;
         } else {
@@ -52735,12 +52744,12 @@ static bool bodies(Checker *c) {
             Checker local = *c;
             const char *saved_decline = c->modules[c->index].decline;
             Report *saved_reports = *c->tail;
-            V2LintUndo *lint_mark = local.lint_undo;
+            V2LintUndo *lint_mark = local.lint_undo_head ? *local.lint_undo_head : NULL;
             local.lint_undo_depth++;
             if (statement(&local, d)) {
               local.lint_undo_depth--;
-              if (local.lint_undo_depth == 0)
-                local.lint_undo = NULL;
+              if (local.lint_undo_depth == 0 && local.lint_undo_head)
+                *local.lint_undo_head = NULL;
               *c = local;
               c->checked[d] = true;
             } else {
@@ -55508,6 +55517,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     c.lint_types = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_types);
     c.lint_expected = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_expected);
     c.lint_flags = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_flags);
+    c.lint_undo_head = NEW(graph->arena, V2LintUndo *);
   }
   c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);
   c.modules = modules;

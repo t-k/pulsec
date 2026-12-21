@@ -417,14 +417,11 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       if (pvt.kind == TYPE_UNION && !pvt.intersection) {
         if (pvt.count == 0)
           return 0u;
-        bool has_amb = false;
         for (uint32_t k = 0; k < pvt.count; k++) {
           TypeId mk = v2_lint_resolve_alias(c, pvt.members[k]);
           V2Type m = c->graph.types[mk];
-          if (m.kind == TYPE_ANY || m.kind == TYPE_UNKNOWN || m.kind == TYPE_DEFERRED || m.kind == TYPE_PARAMETER) {
-            has_amb = true;
-            continue;
-          }
+          if (m.kind == TYPE_ANY || m.kind == TYPE_UNKNOWN || m.kind == TYPE_DEFERRED || m.kind == TYPE_PARAMETER)
+            return 2u;
           if (!m.signature)
             return 0u;
           bool ok_sig = false;
@@ -437,7 +434,9 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
           if (!ok_sig)
             return 0u;
         }
-        return has_amb ? 2u : 1u;
+        /* All members are callable, but a union of functions only has a unified call signature
+           when parameter lists are compatible; decline to TS to avoid false positives on incompatible overloads. */
+        return 2u;
       }
       Signature *sig = pvt.signature;
       if (!sig)

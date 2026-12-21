@@ -298,24 +298,18 @@ test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-40
     ['no-floating-promises:3'],
   )
 
-  // 3. `!xs[0]` and `!(flag ? a[0] : b[0])` and `Record union .missing` must NEVER false-positive under --v2
-  const { tsconfig: negIdxCfg } = makeProject(t, {
-    'src/main.ts': [
-      'export function g(',
-      '  xs: { id: number }[],',
-      '  ys: { id: number }[],',
-      '  flag: boolean,',
-      '  rec: Record<string, { a: number }> | Record<string, { b: number }>,',
-      ') {',
-      '  if (!xs[0]) return;',
-      '  if (!(flag ? xs[0] : ys[0])) return;',
-      '  if (rec.missing) return;',
-      '}',
-    ].join('\n'),
-  })
-  const niRes = runV2(negIdxCfg, 'no-unnecessary-condition')
-  assert.notEqual(niRes.status, 1)
-  assert.deepEqual(niRes.reports, [])
+  // 3. `!xs[0]`, `!(flag ? xs[0] : ys[0])`, and `Record union .missing` each decline cleanly under --v2 (zero false positive)
+  for (const snippet of [
+    'export function g(xs: { id: number }[]) { if (!xs[0]) return; }',
+    'export function g(xs: { id: number }[], ys: { id: number }[], flag: boolean) { if (!(flag ? xs[0] : ys[0])) return; }',
+    'export function g(rec: Record<string, { a: number }> | Record<string, { b: number }>) { if (rec.missing) return; }',
+  ]) {
+    const { tsconfig: negIdxCfg } = makeProject(t, { 'src/main.ts': snippet })
+    const niRes = runV2(negIdxCfg, 'no-unnecessary-condition')
+    assert.equal(niRes.status, 2)
+    assert.equal(niRes.stats.Unsupported, 1)
+    assert.deepEqual(niRes.reports, [])
+  }
 
   // 4. `1e-400` underflows to 0 (always falsy), `5e-324` is non-zero (always truthy)
   const { tsconfig: expCfg } = makeProject(t, {
