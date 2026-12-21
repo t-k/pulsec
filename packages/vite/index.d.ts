@@ -3,6 +3,8 @@ import type { CompileOptions, SourceMapV3 } from 'pulsec';
 export type FilterPattern = string | RegExp | Array<string | RegExp> | ((id: string) => boolean);
 
 export interface PulsecViteOptions {
+  /** Enable Solid Fast Refresh in client dev mode (default: true). */
+  hot?: boolean;
   /** Compilation mode (default: `'transform'`). */
   mode?: CompileOptions['mode'];
   /** Enable the compiler's persistent local cache. */
@@ -68,15 +70,18 @@ export interface PulsecVitePlugin {
     root?: string;
     esbuild?: { exclude?: string | RegExp | Array<string | RegExp>; jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
     oxc?: { exclude?: string | RegExp | Array<string | RegExp>; jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
-  }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
+  }, env?: { command?: string; mode?: string; isSsrBuild?: boolean }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
   configResolved(config: {
     root?: string;
     command?: string;
+    mode?: string;
     build?: { sourcemap?: boolean | string };
     esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
     oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
   }): void;
-  transform(code: string, id: string): PulsecTransformResult | null;
+  resolveId(id: string): string | null;
+  load(id: string): string | null;
+  transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
 }
 
 export function createPulsecTransform(options?: PulsecViteOptions): PulsecTransformEngine;

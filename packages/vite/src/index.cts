@@ -1,5 +1,14 @@
 'use strict';
 
+const { refreshId, refreshRuntime, refreshSolid } = require('./solid-refresh.cjs') as {
+  refreshId: string;
+  refreshRuntime: string;
+  refreshSolid(
+    code: string,
+    parse?: (source: string) => unknown,
+    map?: PulsecTransformResult['map'] | null,
+  ): { code: string; map: PulsecTransformResult['map'] | null };
+};
 const nodePath = require('node:path') as typeof import('node:path');
 import type {
   FilterPattern,
@@ -36,6 +45,7 @@ const {
 type ExcludePattern = string | RegExp | Array<string | RegExp>;
 
 interface VitePluginContext {
+  parse?(code: string): unknown;
   meta?: {
     rolldownVersion?: string;
     viteVersion?: string;
@@ -86,6 +96,7 @@ interface ViteTestConfig {
 }
 
 interface ViteUserConfig {
+  mode?: string;
   root?: string;
   command?: string;
   build?: { sourcemap?: boolean | string };
@@ -132,6 +143,8 @@ type ConfigPatch = {
 };
 
 export interface PulsecViteOptions extends PulsecTransformOptions {
+  /** Enable Solid Fast Refresh in client dev mode (default: true). */
+  hot?: boolean;
   disableEsbuild?: boolean;
   disableBuiltinTransform?: boolean;
   include?: FilterPattern;
@@ -148,7 +161,9 @@ export interface PulsecVitePlugin {
     opts?: ViteEnvironmentOpts,
   ): { resolve: { conditions: string[] } } | undefined;
   configResolved(config: ViteUserConfig): void;
-  transform(this: VitePluginContext | void, code: string, id: string): PulsecTransformResult | null;
+  resolveId(id: string): string | null;
+  load(id: string): string | null;
+  transform(this: VitePluginContext | void, code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
 }
 
 type TransformError = Error & {
@@ -540,6 +555,8 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
 
     configResolved(config: ViteUserConfig): void {
       clearTsconfigCache();
+      resolvedEnvState.command = config.command ?? resolvedEnvState.command;
+      resolvedEnvState.mode = config.mode ?? resolvedEnvState.mode;
       if (config && config.root) {
         engine.setProjectRoot(nodePath.resolve(config.root));
       }
@@ -554,9 +571,22 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       }
     },
 
-    transform(this: VitePluginContext | void, code: string, id: string): PulsecTransformResult | null {
+    resolveId(id) {
+      return id === refreshId ? '\0' + refreshId : null;
+    },
+
+    load(id) {
+      return id === '\0' + refreshId ? refreshRuntime : null;
+    },
+
+    transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): PulsecTransformResult | null {
       try {
-        return engine.transform(code, id);
+        const result = engine.transform(code, id);
+        if (!result || options.jsx !== 'solid' || options.hot === false ||
+            resolvedEnvState.command !== 'serve' || resolvedEnvState.mode === 'test' ||
+            process.env.VITEST || transformOptions?.ssr || /(?:^|[\\/])node_modules[\\/]/i.test(id)) return result;
+        const refreshed = refreshSolid(result.code, this ? this.parse?.bind(this) : undefined, result.map);
+        return { ...result, code: refreshed.code, map: refreshed.map ?? result.map };
       } catch (err) {
         if (this && typeof this.error === 'function') {
           const e = err as TransformError | null | undefined;
