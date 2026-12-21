@@ -9146,25 +9146,40 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           is(name, "(") && is(name->next, "{")) {
         bool has_default = false;
         Token *body = name->next->child;
-        for (Token *cl = body; more(cl, NULL); cl = cl->next)
-          if (is(cl, "default") && is(cl->next, ":")) {
+        unsigned tern = 0;
+        Token *prev_cl = NULL;
+        for (Token *cl = body; more(cl, NULL); prev_cl = cl, cl = cl->next) {
+          if (is(cl, "?"))
+            tern++;
+          else if (is(cl, ":") && tern > 0)
+            tern--;
+          else if (tern == 0 && is(cl, "default") && is(cl->next, ":") &&
+                   (!prev_cl || is(prev_cl, ";") || is(prev_cl, ":") || is(prev_cl, "}"))) {
             has_default = true;
             break;
           }
+        }
         if (has_default) {
           if (switch_exhaustiveness_verdict(0u, 0u, true, false, false) == SITE_CLEAN)
             t->judged = true;
         } else if (more(name->child, NULL) && !c->opaque_names) {
           Token *cond = name->child;
+          bool hoisted = false;
+          for (const Context *scope = c; cond->kind == WORD && scope && !hoisted; scope = scope->parent)
+            for (Token *later = scope->block; more(later, NULL) && !hoisted; later = later->next)
+              if ((is(later, "const") || is(later, "let") || is(later, "var") || is(later, "class") ||
+                   is(later, "function")) && later->start > cond->start &&
+                  (is(later->next, cond->text) || (later->next->child && mentions(later->next->child, NULL, cond))))
+                hoisted = true;
           bool narrowable = false;
           Token *cond_end = NULL;
-          if (cond->kind == WORD && !more(cond->next, NULL)) {
+          if (!hoisted && cond->kind == WORD && !more(cond->next, NULL)) {
             Binding *b = lookup(c, cond->text, false);
             if (b && b->annotated) {
               narrowable = true;
               cond_end = cond->next;
             }
-          } else if (cond->kind == WORD && is(cond->next, "(") && !more(cond->next->child, NULL) &&
+          } else if (!hoisted && cond->kind == WORD && is(cond->next, "(") && !more(cond->next->child, NULL) &&
                      !more(cond->next->next, NULL)) {
             Binding *fb = lookup(c, cond->text, false);
             bool ov = !fb || fb->overloaded;

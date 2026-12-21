@@ -806,10 +806,41 @@ export const noMisusedPromises: Rule = defineRule({
   },
 })
 
+/** 単一リテラル/シングルトン型を制約・交差型から取り出す。 */
+function unwrapSingleton(checker: TsTypes.TypeChecker, type: TsTypes.Type): TsTypes.Type {
+  let cur = type
+  if ((cur.flags & ts.TypeFlags.Instantiable) !== 0) {
+    const constraint = checker.getBaseConstraintOfType(cur)
+    if (constraint && constraint !== cur) cur = constraint
+  }
+  if (cur.isIntersection()) {
+    for (const part of cur.types) {
+      const inner = unwrapSingleton(checker, part)
+      if (
+        (inner.flags &
+          (ts.TypeFlags.StringLiteral |
+            ts.TypeFlags.NumberLiteral |
+            ts.TypeFlags.BigIntLiteral |
+            ts.TypeFlags.BooleanLiteral |
+            ts.TypeFlags.Null |
+            ts.TypeFlags.Undefined |
+            ts.TypeFlags.UniqueESSymbol |
+            ts.TypeFlags.Enum)) !==
+        0
+      ) {
+        return inner
+      }
+    }
+  }
+  return cur
+}
+
 /** switchの判別式型から網羅すべきunion要素群を取り出す。非union/any/unknown/neverはnull。 */
 function switchUnionBranches(checker: TsTypes.TypeChecker, type: TsTypes.Type): TsTypes.Type[] | null {
-  const constrained =
-    (type.flags & ts.TypeFlags.Instantiable) !== 0 ? (checker.getBaseConstraintOfType(type) ?? type) : type
+  let constrained = type
+  if ((constrained.flags & ts.TypeFlags.Instantiable) !== 0) {
+    constrained = checker.getBaseConstraintOfType(constrained) ?? constrained
+  }
   if ((constrained.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return null
   if (!constrained.isUnion()) return null
   const out: TsTypes.Type[] = []
@@ -829,12 +860,16 @@ function switchUnionBranches(checker: TsTypes.TypeChecker, type: TsTypes.Type): 
 /** case式のシングルトン型が判別式のブランチ型を確実にカバーするか。 */
 function caseCoversBranch(
   checker: TsTypes.TypeChecker,
-  caseType: TsTypes.Type,
-  branchType: TsTypes.Type,
+  rawCaseType: TsTypes.Type,
+  rawBranchType: TsTypes.Type,
 ): boolean {
+  const caseType = unwrapSingleton(checker, rawCaseType)
+  const branchType = unwrapSingleton(checker, rawBranchType)
   if (caseType.isUnion()) return false
+  if ((caseType.flags & ts.TypeFlags.Enum) !== 0 && (branchType.flags & ts.TypeFlags.Enum) !== 0) {
+    return caseType === branchType
+  }
   if ((caseType.flags & ts.TypeFlags.StringLiteral) !== 0 && (branchType.flags & ts.TypeFlags.StringLiteral) !== 0) {
-    if ((branchType.flags & ts.TypeFlags.EnumLiteral) !== 0) return caseType === branchType
     return (caseType as TsTypes.StringLiteralType).value === (branchType as TsTypes.StringLiteralType).value
   }
   if ((caseType.flags & ts.TypeFlags.NumberLiteral) !== 0 && (branchType.flags & ts.TypeFlags.NumberLiteral) !== 0) {
@@ -851,12 +886,7 @@ function caseCoversBranch(
     )
   }
   if ((caseType.flags & ts.TypeFlags.Null) !== 0 && (branchType.flags & ts.TypeFlags.Null) !== 0) return true
-  if (
-    (caseType.flags & ts.TypeFlags.Undefined) !== 0 &&
-    (branchType.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
-  ) {
-    return true
-  }
+  if ((caseType.flags & ts.TypeFlags.Undefined) !== 0 && (branchType.flags & ts.TypeFlags.Undefined) !== 0) return true
   if (
     (caseType.flags & ts.TypeFlags.UniqueESSymbol) !== 0 &&
     (branchType.flags & ts.TypeFlags.UniqueESSymbol) !== 0

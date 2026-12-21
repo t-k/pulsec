@@ -167,6 +167,73 @@ test('switch-exhaustiveness-check handles narrowing, fallthrough, generics, cons
   // Null and undefined union
   compare(t, 'export function g(x: null | undefined) { switch (x) { case null: break; } }', 1, false)
   compare(t, 'export function g(x: null | undefined) { switch (x) { case null: break; case undefined: break; } }', 0, false)
+  // R1 regressions: void is NOT covered by undefined, string enum matches literal value, computed enum, narrowed generic, branded intersection, hoisted fn, property named default, nested switch
+  compare(
+    t,
+    'export function g(x: "a" | void) { switch (x) { case "a": break; case undefined: break; } }',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'enum E { A = "a", B = "b" } export function g(x: E) { switch (x) { case "a": break; case "b": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'enum E { A = Math.random(), B = Math.random() } export function g(x: E) { switch (x) { case E.A: break; case E.B: break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'enum E { A = Math.random(), B = Math.random() } export function g(x: E) { switch (x) { case E.A: break; } }',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function isAB(v: unknown): v is "a" | "b"; export function g<T extends "a" | "b" | "c">(x: T) { if (isAB(x)) { switch (x) { case "a": break; case "b": break; } } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function isA(v: unknown): v is "a"; export function g<T extends "a" | "b">(x: T) { if (isA(x)) { switch (x) { case "a": break; } } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'export function g<T extends "a">(x: "a" | "b", k: T) { switch (x) { case k: break; case "b": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'export function g(x: ("a" & { __brand: 1 }) | "b") { switch (x) { case "a": break; case "b": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(): "a" | "b"; export function g() { switch (f()) { case "a": break; case "b": break; } function f(): "a" | "b" | "c" { return "c"; } }',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(): "a" | "b"; declare const obj: { default: number }; export function g() { switch (f()) { case "a": true ? obj.default : 0; break; } }',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(): "a" | "b"; export function g(y: "x" | "y") { switch (f()) { case "a": switch (y) { case "x": break; } break; default: break; } }',
+    1,
+    false,
+  )
 })
 
 test('switch-exhaustiveness-check message format and RuleTester', () => {
