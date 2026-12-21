@@ -1,7 +1,7 @@
 name: Three-way exploration
 
 # Nightly random exploration of the three-way comparison (Node, a baseline build, main).
-# Every error is shrunk and uploaded as fixtures; see `node scripts/verify-three-way.mjs --help` for replaying one
+# Every error is shrunk and uploaded as fixtures; see `node scripts/verify-three-way.mts --help` for replaying one
 # and keeping it under test/fixtures/three-way.
 
 on:
@@ -71,7 +71,7 @@ jobs:
         run: |
           args=(--profile nightly --save-preexisting --scale "$SCALE" --save-failures three-way-failures --max-saved 60 --json three-way-report.json)
           if [ -n "$SEED" ]; then args+=(--seed "$SEED"); fi
-          node scripts/verify-three-way.mjs "${args[@]}"
+          node scripts/verify-three-way.mts "${args[@]}"
       - name: Upload shrunk failures
         if: always()
         uses: actions/upload-artifact@v7.0.2

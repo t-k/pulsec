@@ -58,19 +58,19 @@ jobs:
         if: (matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15') && matrix.node == '24'
         working-directory: packages/check/c-native
         run: |
-          node build.mjs --unit
+          node build.mts --unit
           ./build/core-test
-          node build.mjs
-          node test/run.mjs ../build/pulsec-check-c
-          PULSEC_C_OUT=build/check-san node build.mjs --sanitize
-          node test/run.mjs build/check-san
+          node build.mts
+          node test/run.mts ../build/pulsec-check-c
+          PULSEC_C_OUT=build/check-san node build.mts --sanitize
+          node test/run.mts build/check-san
           rm -rf build
       - name: Build the optional lint matcher
         if: runner.os != 'Windows'
-        run: node packages/lint/native/build.mjs
+        run: node packages/lint/native/build.mts
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler, @pulsec/check, @pulsec/lint)
         run: |
-          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs packages/analyzer/test/*.test.mjs packages/minifier/test/*.test.mjs packages/bundler/test/*.test.mjs packages/check/test/*.test.mjs packages/lint/test/*.test.mjs editors/vscode/extension.test.cjs
+          node --test packages/node/test/*.test.mts packages/vite/test/*.test.mts packages/vitest/test/*.test.mts packages/dts/test/*.test.mts packages/analyzer/test/*.test.mts packages/minifier/test/*.test.mts packages/bundler/test/*.test.mts packages/check/test/*.test.mts packages/lint/test/*.test.mts editors/vscode/extension.test.cts
       - name: Typecheck public declarations (ESM & CJS via @pulsec/check)
         run: npm run check
       - name: Lint repository sources and scripts (via @pulsec/lint)
@@ -80,9 +80,9 @@ jobs:
       - name: Smoke-test packed @pulsec/* tarballs (ESM, CJS, CLI & Vite/Vitest E2E)
         run: |
           if [ "${{ matrix.os }}" = "ubuntu-24.04" ] && [ "${{ matrix.node }}" = "26" ]; then
-            node scripts/smoke-packages.mjs --e2e
+            node scripts/smoke-packages.mts --e2e
           else
-            node scripts/smoke-packages.mjs
+            node scripts/smoke-packages.mts
           fi
       - name: Smoke-test packed tarball without optional typescript peer
         if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
@@ -129,7 +129,7 @@ jobs:
       - name: Compare (fixtures, PICT rows and fixed seeds)
         env:
           PULSEC_BASELINE: ${{ github.workspace }}/.three-way-baseline
-        run: node scripts/verify-three-way.mjs --profile pr --save-failures three-way-failures --json three-way-report.json
+        run: node scripts/verify-three-way.mts --profile pr --save-failures three-way-failures --json three-way-report.json
       - name: Upload shrunk failures
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -155,11 +155,11 @@ jobs:
         with:
           node-version: '24'
       - name: Run quality gate unit tests
-        run: node --test test/test-quality-gates.test.mjs
+        run: node --test test/test-quality-gates.test.mts
       - name: Check test companion requirement
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node scripts/check-test-companion.mjs --base "$BASE_SHA"
+        run: node scripts/check-test-companion.mts --base "$BASE_SHA"
 
   corpus-smoke:
     name: Check Corpus Smoke
@@ -176,13 +176,13 @@ jobs:
         run: npm ci --prefer-offline --ignore-scripts
       - name: Build pulsec-check-c
         working-directory: packages/check/c-native
-        run: node build.mjs
+        run: node build.mts
       - name: Cache pinned corpus fixtures
         uses: actions/cache@v5.0.3
         with:
           path: .corpus-smoke-fixtures
-          key: corpus-smoke-v1-${{ hashFiles('scripts/corpus-smoke.mjs') }}
+          key: corpus-smoke-v1-${{ hashFiles('scripts/corpus-smoke.mts') }}
           restore-keys: |
             corpus-smoke-v1-
       - name: Run 1-pass corpus smoke across all pinned projects
-        run: node scripts/corpus-smoke.mjs --all --concurrency 4 --fixtures-dir .corpus-smoke-fixtures
+        run: node scripts/corpus-smoke.mts --all --concurrency 4 --fixtures-dir .corpus-smoke-fixtures

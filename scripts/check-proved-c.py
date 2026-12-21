@@ -98,7 +98,7 @@ APPROVED_CHECK_REF_PREFIXES = (
     "verification/cbmc/",
     "scripts/verify-",
     "native/compiler/fuzz.c",
-    "packages/check/c-native/build.mjs",
+    "packages/check/c-native/build.mts",
     "packages/check/c-native/test/",
     "packages/check/test/",
     "packages/lint/test/",

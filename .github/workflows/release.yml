@@ -72,13 +72,13 @@ jobs:
       - run: npm test
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler, @pulsec/check, @pulsec/lint)
         run: |
-          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs packages/analyzer/test/*.test.mjs packages/minifier/test/*.test.mjs packages/bundler/test/*.test.mjs packages/check/test/*.test.mjs packages/lint/test/*.test.mjs
+          node --test packages/node/test/*.test.mts packages/vite/test/*.test.mts packages/vitest/test/*.test.mts packages/dts/test/*.test.mts packages/analyzer/test/*.test.mts packages/minifier/test/*.test.mts packages/bundler/test/*.test.mts packages/check/test/*.test.mts packages/lint/test/*.test.mts
       - name: Typecheck TypeScript sources & public declarations (ESM & CJS)
         run: |
           npm run typecheck:ts7
           ./node_modules/.bin/tsc -p tsconfig.declarations.json --noEmit
       - name: Smoke-test packed @pulsec/* tarballs (ESM, CJS & CLI)
-        run: node scripts/smoke-packages.mjs
+        run: node scripts/smoke-packages.mts
 
   publish:
     name: Publish to npm (Trusted Publisher)
@@ -102,6 +102,6 @@ jobs:
           pattern: prebuilt-*
           path: build/artifacts
       - name: Publish the platform packages, then the main package, with OIDC provenance
-        run: node scripts/publish-prebuilt.mjs --tarballs build/artifacts
+        run: node scripts/publish-prebuilt.mts --tarballs build/artifacts
       - name: Publish @pulsec/* workspace packages with OIDC provenance
-        run: node scripts/publish-packages.mjs --provenance
+        run: node scripts/publish-packages.mts --provenance
