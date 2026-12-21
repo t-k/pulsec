@@ -343,11 +343,13 @@ int main(void) {
   release(&m.arena);
   assert(!pulsec_check_stmt_caps(0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0));
   char *cases[] = {"const v: string = 42;", "const v: number = 42;", "const v = missing;", "Promise.reject(1);"};
+  Arena ws_arena = {0};
+  struct LegacyIR *ws = NULL;
   for (int i = 0; i < 4; i++) {
     Module file = {.source = cases[i], .size = strlen(cases[i])};
     Project p = {.lint = i == 3, .floating = i == 3};
     parse(&file, p.lint);
-    legacy_check_module(&p, &file);
+    legacy_check_module(&p, &file, &ws_arena, &ws);
     assert(!file.syntax_error);
     assert(file.unsupported == (i == 2));
     assert((file.reports != NULL) == (i == 0 || i == 3));
@@ -357,6 +359,7 @@ int main(void) {
       assert(eq(file.reports->rule, "no-floating-promises"));
     release(&file.arena);
   }
+  release(&ws_arena);
   Module jsx = {.tsx = true, .source = "const ui = <><x a={first}>😀{second}</x></>;\nnext;"};
   jsx.size = strlen(jsx.source);
   parse(&jsx, true);
