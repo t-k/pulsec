@@ -13,11 +13,15 @@ function solid(source, file = 'view.tsx', options = {}) {
 // Run the generated module against a minimal recording implementation of the web exports.
 function render(source, file, bindings = {}) {
   const { code } = solid(source, file);
+  const doc = { createComment: () => ({ nodeType: 8, data: '' }) };
   const web = {
     dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
-    template: html => () => ({ html }),
+    template: html => () => ({ html, childNodes: [], ownerDocument: doc, appendChild(n) { this.childNodes.push(n); } }),
     spread(node, props) { node.props = props; },
-    insert(node, children) { node.children = children; },
+    insert(node, children, marker) {
+      if (marker === undefined) node.children = children;
+      else (node.children ??= []).push(children);
+    },
     createComponent: (component, props) => component(props),
     mergeProps: (...parts) => Object.assign({}, ...parts.map(p => typeof p === 'function' ? p() : p)),
   };
@@ -113,7 +117,7 @@ test('Solid identifier refs receive the element and SVG descendants inherit the 
   result[0].props.ref(result[0]);
   assert.equal(result[1](), result[0]);
   assert.match(result[2].children[0].html, /^<svg><title>/);
-  assert.match(result[2].children[1].children[0].html, /^<div>/);
+  assert.match(result[2].children[1].children.html, /^<div>/);
 });
 
 test('Solid rejects suspension inside a synchronous DOM accessor', () => {
@@ -137,14 +141,16 @@ test('Solid inserts children before spreading props so <select value> binds to e
     'select.jsx',
   );
   const events = [];
+  const doc = { createComment: () => ({ nodeType: 8, data: '' }) };
   const web = {
     dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
-    template: html => () => ({ html, options: [], value: '' }),
-    insert(node, children) {
-      events.push([node.html, 'insert']);
-      node.children = children;
+    template: html => () => ({ html, options: [], value: '', childNodes: [], ownerDocument: doc, appendChild(n) { this.childNodes.push(n); } }),
+    insert(node, children, marker) {
+      events.push([node.html, 'insert', marker]);
+      if (marker === undefined) node.children = children;
+      else (node.children ??= []).push(children);
       if (node.html === '<select></select>') {
-        node.options = (Array.isArray(children) ? children : [children]).map(c => c.props.value);
+        for (const c of Array.isArray(children) ? children : [children]) node.options.push(c.props.value);
       }
     },
     spread(node, props, svg, skipChildren) {
@@ -161,8 +167,8 @@ test('Solid inserts children before spreading props so <select value> binds to e
     .replace('export default', 'return');
   const select = Function('web', body)(web);
   const selectEvents = events.filter(([html]) => html === '<select></select>');
-  assert.deepEqual(selectEvents.map(([, op]) => op), ['insert', 'spread']);
-  assert.equal(selectEvents[1][3], true);
+  assert.deepEqual(selectEvents.map(([, op]) => op), ['insert', 'insert', 'spread']);
+  assert.equal(selectEvents[2][3], true);
   assert.equal(select.value, 'b');
 });
 
@@ -229,7 +235,7 @@ test('Solid resets SVG namespace inside JSX attribute expressions while keeping 
   const body = code.replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
     .replace('export default', 'return');
   const root = Function('web', 'Tooltip', body)(web, props => ({ content: props.content, child: props.children }));
-  const [tooltip] = root.children;
+  const tooltip = root.children;
   assert.equal(tooltip.content.html, '<div></div>');
   assert.equal(tooltip.content.isSVG, false);
   assert.equal(tooltip.child.html, '<svg><path></path></svg>');
@@ -414,4 +420,373 @@ test('Solid ref={ident} ternary alternate does not inherit consequent arrow para
   const res = compile(deep, { file: 'ref-deep.tsx', jsx: 'solid' });
   assert.equal(res.code, null);
   assert.equal(res.diagnostics[0]?.code, 'SOLID_JSX_UNSUPPORTED');
+});
+
+// Minimal faithful simulation of solid-js reactive tracking + solid-js/web insert()/insertExpression()
+// so regressions that collapse tracking scopes (e.g. array-wrapped insert) fail loudly.
+function createSolidHarness() {
+  let activeEffect = null;
+  function createSignal(init) {
+    let val = init;
+    const subs = new Set();
+    const read = () => {
+      if (activeEffect) {
+        subs.add(activeEffect);
+        activeEffect.deps.add(subs);
+      }
+      return val;
+    };
+    const write = next => {
+      val = typeof next === 'function' ? next(val) : next;
+      for (const eff of [...subs]) eff.run();
+    };
+    return [read, write];
+  }
+  function createRenderEffect(fn, initial) {
+    let value = initial;
+    const eff = {
+      deps: new Set(),
+      children: [],
+      run() {
+        for (const s of eff.deps) s.delete(eff);
+        eff.deps.clear();
+        for (const c of eff.children) c.dispose();
+        eff.children.length = 0;
+        const prev = activeEffect;
+        activeEffect = eff;
+        try {
+          value = fn(value);
+        } finally {
+          activeEffect = prev;
+        }
+      },
+      dispose() {
+        for (const s of eff.deps) s.delete(eff);
+        eff.deps.clear();
+        for (const c of eff.children) c.dispose();
+        eff.children.length = 0;
+      },
+    };
+    if (activeEffect) activeEffect.children.push(eff);
+    eff.run();
+  }
+  const createNode = (nodeType, tagOrData) => ({
+    nodeType,
+    tag: tagOrData,
+    data: nodeType === 3 || nodeType === 8 ? String(tagOrData) : undefined,
+    parentNode: null,
+    childNodes: [],
+    ownerDocument: doc,
+    props: null,
+    appendChild(n) {
+      if (n.parentNode) {
+        const idx = n.parentNode.childNodes.indexOf(n);
+        if (idx >= 0) n.parentNode.childNodes.splice(idx, 1);
+      }
+      n.parentNode = this;
+      this.childNodes.push(n);
+      return n;
+    },
+    insertBefore(n, ref) {
+      if (n.parentNode) {
+        const idx = n.parentNode.childNodes.indexOf(n);
+        if (idx >= 0) n.parentNode.childNodes.splice(idx, 1);
+      }
+      n.parentNode = this;
+      if (ref == null) this.childNodes.push(n);
+      else {
+        const idx = this.childNodes.indexOf(ref);
+        this.childNodes.splice(idx >= 0 ? idx : this.childNodes.length, 0, n);
+      }
+      return n;
+    },
+    removeChild(n) {
+      const idx = this.childNodes.indexOf(n);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        n.parentNode = null;
+      }
+      return n;
+    },
+    get textContent() {
+      if (this.nodeType === 3) return this.data;
+      if (this.nodeType === 8) return '';
+      return this.childNodes.map(c => c.textContent).join('');
+    },
+    set textContent(v) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = v === '' ? [] : [doc.createTextNode(String(v))];
+      if (this.childNodes[0]) this.childNodes[0].parentNode = this;
+    },
+  });
+  const doc = {
+    createTextNode: text => createNode(3, text),
+    createComment: text => createNode(8, text),
+  };
+  const insertCalls = [];
+  function normalizeIncomingArray(normalized, array, unwrap) {
+    let dynamic = false;
+    for (let i = 0; i < array.length; i++) {
+      let item = array[i];
+      if (item == null || item === true || item === false) continue;
+      if (typeof item === 'object' && item.nodeType) normalized.push(item);
+      else if (Array.isArray(item)) {
+        if (normalizeIncomingArray(normalized, item, unwrap)) dynamic = true;
+      } else if (typeof item === 'function') {
+        if (unwrap) {
+          while (typeof item === 'function') item = item();
+          if (normalizeIncomingArray(normalized, Array.isArray(item) ? item : [item], false)) dynamic = true;
+        } else {
+          normalized.push(item);
+          dynamic = true;
+        }
+      } else {
+        normalized.push(doc.createTextNode(String(item)));
+      }
+    }
+    return dynamic;
+  }
+  function removeList(parent, current) {
+    if (Array.isArray(current)) {
+      for (const n of current) if (n?.parentNode === parent) parent.removeChild(n);
+    } else if (current?.parentNode === parent) {
+      parent.removeChild(current);
+    }
+  }
+  function insertExpression(parent, value, current, marker, unwrapArray) {
+    while (typeof current === 'function') current = current();
+    if (value === current) return current;
+    const t = typeof value;
+    const multi = marker !== undefined;
+    if (t === 'string' || t === 'number') {
+      const text = String(value);
+      if (multi) {
+        removeList(parent, current);
+        const node = doc.createTextNode(text);
+        parent.insertBefore(node, marker);
+        return [node];
+      }
+      parent.textContent = text;
+      return text;
+    }
+    if (value == null || t === 'boolean') {
+      if (multi) {
+        removeList(parent, current);
+        return [];
+      }
+      parent.textContent = '';
+      return '';
+    }
+    if (t === 'function') {
+      createRenderEffect(prev => {
+        let v = value();
+        while (typeof v === 'function') v = v();
+        current = insertExpression(parent, v, current, marker);
+        return prev;
+      });
+      return () => current;
+    }
+    if (Array.isArray(value)) {
+      const normalized = [];
+      if (normalizeIncomingArray(normalized, value, unwrapArray)) {
+        // Matches solid-js/web: single createRenderEffect with unwrap = true!
+        createRenderEffect(prev => insertExpression(parent, value, prev, marker, true), current);
+        return normalized;
+      }
+      removeList(parent, current);
+      if (normalized.length === 0 && !multi) {
+        parent.textContent = '';
+        return [];
+      }
+      for (const n of normalized) parent.insertBefore(n, marker ?? null);
+      return normalized;
+    }
+    if (value.nodeType) {
+      removeList(parent, current);
+      parent.insertBefore(value, marker ?? null);
+      return multi ? [value] : value;
+    }
+    return current;
+  }
+  const web = {
+    dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
+    template: html => () => createNode(1, html),
+    spread(node, props) { node.props = props; },
+    insert(parent, accessor, marker, initial) {
+      insertCalls.push({ parent, accessor, marker, isArray: Array.isArray(accessor) });
+      if (marker !== undefined && !initial) initial = [];
+      if (typeof accessor !== 'function') return insertExpression(parent, accessor, initial, marker);
+      createRenderEffect(prev => insertExpression(parent, accessor(), prev, marker), initial);
+    },
+    createComponent(component, props) {
+      const prev = activeEffect;
+      activeEffect = null;
+      try {
+        return component(props);
+      } finally {
+        activeEffect = prev;
+      }
+    },
+    mergeProps: (...parts) => Object.assign({}, ...parts.map(p => typeof p === 'function' ? p() : p)),
+  };
+  function Show(props) {
+    return () => props.when ? props.children : props.fallback;
+  }
+  function evaluate(source, file = 'app.tsx', extra = {}) {
+    const { code } = solid(source, file);
+    const body = code
+      .replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
+      .replace('export default', 'return');
+    const result = Function('web', 'createSignal', 'Show', ...Object.keys(extra), body)(
+      web, createSignal, Show, ...Object.values(extra),
+    );
+    return { code, result };
+  }
+  return { createSignal, Show, insertCalls, web, evaluate };
+}
+
+test('Solid single dynamic child does not wrap insert() in an array and mounts AsyncChild once', () => {
+  const h = createSolidHarness();
+  const state = { mounts: 0, setReady: null };
+  const { code, result } = h.evaluate(`
+    function Wrapper(props) {
+      return <div>{props.children}</div>;
+    }
+    function AsyncChild() {
+      state.mounts++;
+      const [ready, setReady] = createSignal(false);
+      state.setReady = setReady;
+      return <Show when={ready()} fallback={<span>loading</span>}><span>done</span></Show>;
+    }
+    export default <Wrapper><AsyncChild /></Wrapper>;
+  `, 'single-child.tsx', { state });
+  assert.doesNotMatch(code, /_pSolidDom\([^)]*,\s*\[\(\)=>\(props\.children\)\]/);
+  assert.ok(h.insertCalls.every(c => !c.isArray), `unexpected array passed to insert(): ${JSON.stringify(h.insertCalls.map(c => c.isArray))}`);
+  assert.equal(state.mounts, 1);
+  assert.equal(result.textContent, 'loading');
+  state.setReady(true);
+  assert.equal(state.mounts, 1, 'AsyncChild must not remount when inner signal updates');
+  assert.equal(result.textContent, 'done');
+  state.setReady(false);
+  assert.equal(state.mounts, 1, 'AsyncChild must not remount on subsequent updates');
+  assert.equal(result.textContent, 'loading');
+});
+
+test('Solid multiple children insert each dynamic slot individually with markers, preserve order, and mount AsyncChild once', () => {
+  const h = createSolidHarness();
+  const state = { mounts: 0, setReady: null };
+  const { result } = h.evaluate(`
+    function Wrapper(props) {
+      return <div><span>header</span>{props.children}<span>footer</span></div>;
+    }
+    function AsyncChild() {
+      state.mounts++;
+      const [ready, setReady] = createSignal(false);
+      state.setReady = setReady;
+      return <Show when={ready()} fallback={<span>loading</span>}><span>done</span></Show>;
+    }
+    export default <Wrapper><AsyncChild /></Wrapper>;
+  `, 'multi-child.tsx', { state });
+  assert.ok(h.insertCalls.every(c => !c.isArray), 'no insert() call may receive an array wrapper');
+  const divInserts = h.insertCalls.filter(c => c.parent === result);
+  assert.equal(divInserts.length, 3);
+  assert.equal(typeof divInserts[1].accessor, 'function');
+  assert.equal(divInserts[1].marker?.nodeType, 8, 'dynamic non-trailing slot must use a comment marker');
+  assert.equal(state.mounts, 1);
+  assert.equal(result.textContent, 'headerloadingfooter');
+  state.setReady(true);
+  assert.equal(state.mounts, 1, 'AsyncChild must not remount when inner signal updates');
+  assert.equal(result.textContent, 'headerdonefooter');
+  state.setReady(false);
+  assert.equal(state.mounts, 1);
+  assert.equal(result.textContent, 'headerloadingfooter');
+});
+
+test('Solid adjacent dynamic slots and fragment children isolate tracking scopes', () => {
+  const h = createSolidHarness();
+  const [a, setA] = h.createSignal('A1');
+  const [b, setB] = h.createSignal('B1');
+  let aReads = 0;
+  let bReads = 0;
+  const { result } = h.evaluate(
+    'export default <div>{readA()}{readB()}</div>',
+    'adjacent-dynamic.tsx',
+    {
+      readA: () => { aReads++; return a(); },
+      readB: () => { bReads++; return b(); },
+    },
+  );
+  assert.ok(h.insertCalls.every(c => !c.isArray));
+  assert.equal(h.insertCalls.length, 2);
+  assert.equal(h.insertCalls[0].marker?.nodeType, 8);
+  assert.equal(h.insertCalls[1].marker, null);
+  assert.equal(result.textContent, 'A1B1');
+  assert.equal(aReads, 1);
+  assert.equal(bReads, 1);
+  setA('A2');
+  assert.equal(result.textContent, 'A2B1');
+  assert.equal(aReads, 2);
+  assert.equal(bReads, 1, 'updating slot A must not re-run slot B');
+  setB(null);
+  assert.equal(result.textContent, 'A2', 'clearing trailing slot B must not wipe slot A');
+  assert.equal(aReads, 2);
+  assert.equal(bReads, 2);
+  setA(null);
+  assert.equal(result.textContent, '');
+  setB('B2');
+  assert.equal(result.textContent, 'B2');
+  setA('A3');
+  assert.equal(result.textContent, 'A3B2');
+
+  const h2 = createSolidHarness();
+  const state = { mounts: 0, setReady: null };
+  const frag = h2.evaluate(`
+    function Wrapper(props) {
+      return <div><>{props.children}<span/></></div>;
+    }
+    function AsyncChild() {
+      state.mounts++;
+      const [ready, setReady] = createSignal(false);
+      state.setReady = setReady;
+      return <Show when={ready()} fallback={<span>wait</span>}><span>ready</span></Show>;
+    }
+    export default <Wrapper><AsyncChild /></Wrapper>;
+  `, 'fragment-child.tsx', { state });
+  assert.ok(h2.insertCalls.every(c => !c.isArray), 'fragment children must not pass an array to insert()');
+  assert.equal(state.mounts, 1);
+  assert.equal(frag.result.textContent, 'wait');
+  state.setReady(true);
+  assert.equal(state.mounts, 1);
+  assert.equal(frag.result.textContent, 'ready');
+});
+
+test('Solid single child returning undefined still passes skipChildren=true to spread and handles falsy children', () => {
+  const spreadCalls = [];
+  const base = createSolidHarness();
+  const origSpread = base.web.spread;
+  base.web.spread = (node, props, svg, skipChildren) => {
+    spreadCalls.push({ tag: node.tag, skipChildren, props });
+    if (!skipChildren && props && props.children !== undefined) {
+      base.web.insert(node, props.children);
+    }
+    return origSpread(node, props, svg, skipChildren);
+  };
+
+  const { result } = base.evaluate(`
+    function EmptyComp() { return undefined; }
+    export default <div {...{ children: 'leaked' }}><EmptyComp /></div>;
+  `, 'undefined-child-spread.tsx');
+  assert.equal(spreadCalls.length, 1);
+  assert.equal(spreadCalls[0].skipChildren, true, 'explicit JSX child returning undefined must keep skipChildren=true');
+  assert.equal(result.textContent, '', 'spread.children must not leak when explicit JSX child returns undefined');
+
+  const h2 = createSolidHarness();
+  const zero = h2.evaluate(`export default <div>{0}</div>;`, 'zero-child.tsx');
+  assert.equal(zero.result.textContent, '0');
+  const emptyStr = h2.evaluate(`export default <div>{""}</div>;`, 'empty-str-child.tsx');
+  assert.equal(emptyStr.result.textContent, '');
+  const boolFalse = h2.evaluate(`export default <div>{false}</div>;`, 'false-child.tsx');
+  assert.equal(boolFalse.result.textContent, '');
+  const nul = h2.evaluate(`export default <div>{null}</div>;`, 'null-child.tsx');
+  assert.equal(nul.result.textContent, '');
 });

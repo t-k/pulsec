@@ -567,8 +567,13 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       cleanId = id.slice(0, qIdx);
     }
 
-    if (!includeNodeModules && cleanId.includes('node_modules') && (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\'))) {
-      return null;
+    let isSolidNmJsx = false;
+    if (!includeNodeModules && isInNodeModules(cleanId)) {
+      if (compileBase.jsx === 'solid' && isSolidJsxNodeModuleFile(cleanId)) {
+        isSolidNmJsx = true;
+      } else {
+        return null;
+      }
     }
 
     let virtualId = cleanId;
@@ -587,7 +592,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     if (includeFilter && !includeFilter(cleanId)) return null;
 
     let sem: TsconfigSemantics | null = null;
-    if (tsconfigOption !== false) {
+    if (!isSolidNmJsx && tsconfigOption !== false) {
       sem = resolveEffectiveTsconfig(cleanId);
       if (sem) {
         if (!explicitTarget && sem.unsupportedTarget) return null;
@@ -1047,9 +1052,273 @@ function hasIncompatibleProjectTsconfig(
   return false;
 }
 
+function stripQueryAndHash(id: string): string {
+  const qIdx = id.indexOf('?');
+  const hIdx = id.indexOf('#');
+  let end = id.length;
+  if (qIdx >= 0 && qIdx < end) end = qIdx;
+  if (hIdx >= 0 && hIdx < end) end = hIdx;
+  return end < id.length ? id.slice(0, end) : id;
+}
+
+function isInNodeModules(cleanId: string): boolean {
+  return cleanId.includes('node_modules') && (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\'));
+}
+
+function isSolidJsxSpecifier(value: string): boolean {
+  const lower = stripQueryAndHash(value).toLowerCase();
+  return (lower.endsWith('.jsx') || lower.endsWith('.tsx')) && !lower.endsWith('.d.tsx');
+}
+
+function exportsHasSolidJsx(node: unknown, insideSolid: boolean, depth: number): boolean {
+  if (depth > 16 || node === null || node === undefined) return false;
+  if (typeof node === 'string') {
+    return insideSolid && isSolidJsxSpecifier(node);
+  }
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      if (exportsHasSolidJsx(node[i], insideSolid, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (exportsHasSolidJsx(rec[k], insideSolid || k === 'solid', depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isCoreSolidRuntimeName(name: string): boolean {
+  return name === 'solid-js' || name.startsWith('solid-js/');
+}
+
+function hasSolidJsxEntry(pkgJson: Record<string, unknown>): boolean {
+  if (typeof pkgJson.name === 'string' && isCoreSolidRuntimeName(pkgJson.name)) {
+    return false;
+  }
+  if (typeof pkgJson.solid === 'string' && isSolidJsxSpecifier(pkgJson.solid)) {
+    return true;
+  }
+  if (pkgJson.exports !== undefined && exportsHasSolidJsx(pkgJson.exports, false, 0)) {
+    return true;
+  }
+  return false;
+}
+
+function readPackageJsonObject(pkgJsonPath: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+const solidDirCache = new Map<string, boolean>();
+const solidRootPkgsCache = new Map<string, string[]>();
+
+function isSolidJsxNodeModuleFile(id: string): boolean {
+  if (typeof id !== 'string' || id.length === 0) return false;
+  const cleanId = stripQueryAndHash(id);
+  if (!isInNodeModules(cleanId) || !isSolidJsxSpecifier(cleanId)) return false;
+
+  const startDir = path.dirname(cleanId);
+  const cached = solidDirCache.get(startDir);
+  if (cached !== undefined) return cached;
+
+  const visited: string[] = [];
+  let cur = startDir;
+  let result = false;
+  while (true) {
+    const hit = solidDirCache.get(cur);
+    if (hit !== undefined) {
+      result = hit;
+      break;
+    }
+    if (path.basename(cur) === 'node_modules') {
+      result = false;
+      break;
+    }
+    visited.push(cur);
+    const pkgJsonPath = path.join(cur, 'package.json');
+    if (fs.existsSync(pkgJsonPath)) {
+      const pkg = readPackageJsonObject(pkgJsonPath);
+      if (pkg) {
+        if (hasSolidJsxEntry(pkg)) {
+          result = true;
+          break;
+        }
+        // Skip bare subdirectory markers such as `{"type": "module"}` inside `dist/`.
+        if (typeof pkg.name === 'string' && pkg.name.length > 0) {
+          result = false;
+          break;
+        }
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  for (let i = 0; i < visited.length; i++) {
+    solidDirCache.set(visited[i], result);
+  }
+  return result;
+}
+
+function isSafePackageName(name: string): boolean {
+  if (!name || name.length === 0 || name.startsWith('/') || name.includes('\\')) return false;
+  const parts = name.split('/');
+  if (name.startsWith('@')) {
+    if (parts.length !== 2) return false;
+    const scope = parts[0];
+    const pkg = parts[1];
+    return scope.length > 1 && scope !== '@.' && scope !== '@..' && pkg.length > 0 && pkg !== '.' && pkg !== '..';
+  }
+  if (parts.length !== 1) return false;
+  const pkg = parts[0];
+  return pkg.length > 0 && pkg !== '.' && pkg !== '..';
+}
+
+const RUNTIME_DEP_FIELDS: readonly string[] = ['dependencies', 'optionalDependencies', 'peerDependencies'];
+const DEV_DEP_FIELDS: readonly string[] = ['devDependencies'];
+
+function collectDependencyNames(pkg: Record<string, unknown>, fields: readonly string[]): string[] {
+  const names: string[] = [];
+  for (let i = 0; i < fields.length; i++) {
+    const deps = pkg[fields[i]];
+    if (deps && typeof deps === 'object' && !Array.isArray(deps)) {
+      const keys = Object.keys(deps as Record<string, unknown>);
+      for (let j = 0; j < keys.length; j++) {
+        if (isSafePackageName(keys[j])) {
+          names.push(keys[j]);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+function resolveNodeModulePkgJson(fromDir: string, depName: string): string | null {
+  const segs = depName.split('/');
+  let cur = fromDir;
+  while (true) {
+    const candidate = path.join(cur, 'node_modules', ...segs, 'package.json');
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function detectSolidJsxPackages(rootDir: string | undefined): string[] {
+  const root = path.resolve(rootDir || process.cwd());
+  const cached = solidRootPkgsCache.get(root);
+  if (cached !== undefined) return cached.slice();
+
+  const rootPkgPath = path.join(root, 'package.json');
+  const rootPkg = readPackageJsonObject(rootPkgPath);
+  if (!rootPkg) {
+    solidRootPkgsCache.set(root, []);
+    return [];
+  }
+
+  const found = new Set<string>();
+  const visitedReal = new Set<string>();
+  // Prioritize runtime dependencies (and their transitive deps) ahead of devDependencies
+  // so large devDependency trees cannot exhaust MAX_VISITED before runtime Solid packages.
+  const runtimeQueue: Array<{ name: string; fromDir: string; depth: number }> = [];
+  const devQueue: Array<{ name: string; fromDir: string; depth: number }> = [];
+  const runtimeDeps = collectDependencyNames(rootPkg, RUNTIME_DEP_FIELDS);
+  for (let i = 0; i < runtimeDeps.length; i++) {
+    runtimeQueue.push({ name: runtimeDeps[i], fromDir: root, depth: 0 });
+  }
+  const devDeps = collectDependencyNames(rootPkg, DEV_DEP_FIELDS);
+  for (let i = 0; i < devDeps.length; i++) {
+    devQueue.push({ name: devDeps[i], fromDir: root, depth: 0 });
+  }
+
+  const MAX_DEPTH = 2;
+  const MAX_VISITED = 512;
+  let runtimeHead = 0;
+  let devHead = 0;
+  while ((runtimeHead < runtimeQueue.length || devHead < devQueue.length) && visitedReal.size < MAX_VISITED) {
+    const fromRuntime = runtimeHead < runtimeQueue.length;
+    const item = fromRuntime ? runtimeQueue[runtimeHead++] : devQueue[devHead++];
+    if (isCoreSolidRuntimeName(item.name)) continue;
+
+    const pkgJsonPath = resolveNodeModulePkgJson(item.fromDir, item.name);
+    if (!pkgJsonPath) continue;
+
+    let realPath: string;
+    try {
+      realPath = fs.realpathSync(pkgJsonPath);
+    } catch {
+      continue;
+    }
+    if (visitedReal.has(realPath)) continue;
+    visitedReal.add(realPath);
+
+    const pkg = readPackageJsonObject(realPath);
+    if (!pkg) continue;
+
+    if (hasSolidJsxEntry(pkg)) {
+      found.add(item.name);
+      if (typeof pkg.name === 'string' && isSafePackageName(pkg.name) && !isCoreSolidRuntimeName(pkg.name)) {
+        found.add(pkg.name);
+      }
+    }
+
+    if (item.depth < MAX_DEPTH) {
+      const nextFromDir = path.dirname(realPath);
+      const childDeps = collectDependencyNames(pkg, RUNTIME_DEP_FIELDS);
+      const targetQueue = fromRuntime ? runtimeQueue : devQueue;
+      for (let i = 0; i < childDeps.length; i++) {
+        targetQueue.push({ name: childDeps[i], fromDir: nextFromDir, depth: item.depth + 1 });
+      }
+    }
+  }
+
+  const result = Array.from(found).sort();
+  solidRootPkgsCache.set(root, result);
+  return result.slice();
+}
+
+function escapeRegExpSegment(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildSolidJsxPackageExcludeRegex(pkgNames: readonly string[]): RegExp | null {
+  if (!pkgNames || pkgNames.length === 0) return null;
+  const alternatives: string[] = [];
+  for (let i = 0; i < pkgNames.length; i++) {
+    const name = pkgNames[i];
+    if (!name || isCoreSolidRuntimeName(name)) continue;
+    alternatives.push(name.split('/').map(escapeRegExpSegment).join('(?:\\/|\\\\)'));
+  }
+  if (alternatives.length === 0) return null;
+  return new RegExp(
+    `(?:\\/|\\\\)node_modules(?:\\/|\\\\)(?:${alternatives.join('|')})(?:\\/|\\\\)(?:(?!node_modules(?:\\/|\\\\))[^/\\\\]+(?:\\/|\\\\))*[^/\\\\]*\\.(?:[jt]sx)(?:\\?|$)`,
+    'i',
+  );
+}
+
+function clearSolidPkgCache(): void {
+  solidDirCache.clear();
+  solidRootPkgsCache.clear();
+}
+
 function clearTsconfigCache(): void {
   tsconfigPathCache.clear();
   dirTsconfigCache.clear();
+  clearSolidPkgCache();
 }
 
 module.exports = {
@@ -1061,5 +1330,9 @@ module.exports = {
   getTsconfigSemanticsForPath,
   getTsconfigSemanticsForDir,
   hasIncompatibleProjectTsconfig,
+  isSolidJsxNodeModuleFile,
+  detectSolidJsxPackages,
+  buildSolidJsxPackageExcludeRegex,
+  clearSolidPkgCache,
   clearTsconfigCache,
 };

@@ -858,3 +858,372 @@ test('@pulsec/vite Solid mode configures browser resolve.conditions, resolve.ded
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vite Solid mode detects Solid JSX node_modules packages (standard and pnpm), transforms them, excludes from oxc/esbuild, and configures optimizeDeps/ssr', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-solid-nm-'));
+  const prevVitest = process.env.VITEST;
+  delete process.env.VITEST;
+  try {
+    // Root package.json with @solidjs/router, solid-js, react-pkg, nested-solid-wrapper, and a regex-special pkg name
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({
+      name: 'demo-app',
+      dependencies: {
+        '@solidjs/router': '1.0.0',
+        'solid-js': '1.9.0',
+        'some-react-pkg': '1.0.0',
+        'solid-wrapper': '1.0.0',
+        'top-level-solid.ui+pkg': '1.0.0',
+      },
+      devDependencies: {
+        '@solidjs/dev-jsx': '1.0.0',
+      },
+    }));
+
+    // Standard layout: @solidjs/router with exports["."].solid -> .jsx
+    const routerDir = path.join(tmp, 'node_modules', '@solidjs', 'router');
+    const routerDist = path.join(routerDir, 'dist');
+    fs.mkdirSync(routerDist, { recursive: true });
+    fs.writeFileSync(path.join(routerDir, 'package.json'), JSON.stringify({
+      name: '@solidjs/router',
+      exports: {
+        '.': {
+          types: './dist/index.d.ts',
+          solid: './dist/index.jsx',
+          default: './dist/index.js',
+        },
+      },
+    }));
+    // Bare {"type":"module"} marker inside dist/ must NOT hide parent package.json!
+    fs.writeFileSync(path.join(routerDist, 'package.json'), JSON.stringify({ type: 'module' }));
+    const routerFile = path.join(routerDist, 'components.jsx');
+    const routerCode = 'export const Link = (props) => <a class="link">{props.label}</a>;\n';
+    fs.writeFileSync(routerFile, routerCode);
+
+    // pnpm layout: node_modules/.pnpm/@solidjs+router@1.0.0/node_modules/@solidjs/router/dist/routers/components.jsx
+    const pnpmRouterDir = path.join(tmp, 'node_modules', '.pnpm', '@solidjs+router@1.0.0', 'node_modules', '@solidjs', 'router');
+    const pnpmRouterSub = path.join(pnpmRouterDir, 'dist', 'routers');
+    fs.mkdirSync(pnpmRouterSub, { recursive: true });
+    fs.writeFileSync(path.join(pnpmRouterDir, 'package.json'), JSON.stringify({
+      name: '@solidjs/router',
+      exports: {
+        '.': {
+          solid: {
+            import: './dist/index.jsx',
+            types: './dist/index.d.ts',
+          },
+        },
+      },
+    }));
+    const pnpmRouterFile = path.join(pnpmRouterSub, 'components.jsx');
+    fs.writeFileSync(pnpmRouterFile, routerCode);
+
+    // solid-js itself uses .js (NOT .jsx) and must NOT be classified as a Solid JSX package
+    const solidJsDir = path.join(tmp, 'node_modules', 'solid-js');
+    fs.mkdirSync(path.join(solidJsDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(solidJsDir, 'package.json'), JSON.stringify({
+      name: 'solid-js',
+      exports: {
+        '.': { solid: './dist/solid.js', default: './dist/solid.js' },
+      },
+    }));
+    const solidJsFile = path.join(solidJsDir, 'dist', 'solid.js');
+    const solidJsFakeJsx = path.join(solidJsDir, 'dist', 'fake.jsx');
+
+    // Non-Solid React package in node_modules must stay skipped
+    const reactPkgDir = path.join(tmp, 'node_modules', 'some-react-pkg');
+    fs.mkdirSync(reactPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(reactPkgDir, 'package.json'), JSON.stringify({
+      name: 'some-react-pkg',
+      exports: { '.': { import: './index.jsx', default: './index.jsx' } },
+    }));
+    const reactPkgFile = path.join(reactPkgDir, 'index.jsx');
+    fs.writeFileSync(reactPkgFile, 'export const Card = () => <div>react</div>;\n');
+
+    // Transitive Solid JSX package via solid-wrapper -> transitive-solid-ui
+    const wrapperDir = path.join(tmp, 'node_modules', 'solid-wrapper');
+    fs.mkdirSync(path.join(wrapperDir, 'node_modules', 'transitive-solid-ui'), { recursive: true });
+    fs.writeFileSync(path.join(wrapperDir, 'package.json'), JSON.stringify({
+      name: 'solid-wrapper',
+      dependencies: { 'transitive-solid-ui': '1.0.0' },
+    }));
+    const transitiveDir = path.join(wrapperDir, 'node_modules', 'transitive-solid-ui');
+    fs.writeFileSync(path.join(transitiveDir, 'package.json'), JSON.stringify({
+      name: 'transitive-solid-ui',
+      exports: { './widget': { solid: './dist/widget.jsx' } },
+    }));
+
+    // Top-level "solid": "./dist/index.jsx" with regex metacharacters in name
+    const topSolidDir = path.join(tmp, 'node_modules', 'top-level-solid.ui+pkg');
+    fs.mkdirSync(topSolidDir, { recursive: true });
+    fs.writeFileSync(path.join(topSolidDir, 'package.json'), JSON.stringify({
+      name: 'top-level-solid.ui+pkg',
+      solid: './dist/index.jsx',
+    }));
+
+    // devDependency Solid JSX package
+    const devSolidDir = path.join(tmp, 'node_modules', '@solidjs', 'dev-jsx');
+    fs.mkdirSync(devSolidDir, { recursive: true });
+    fs.writeFileSync(path.join(devSolidDir, 'package.json'), JSON.stringify({
+      name: '@solidjs/dev-jsx',
+      exports: { '.': { solid: ['./dist/index.jsx', './dist/index.js'] } },
+    }));
+
+    // Deep package with a local tsconfig.json containing useDefineForClassFields: false must still transform
+    const routerTcPath = path.join(routerDir, 'tsconfig.json');
+    fs.writeFileSync(routerTcPath, JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }));
+
+    // Vite 8 config check
+    const plugin = pulsec({ jsx: 'solid' });
+    const v8Cfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+
+    assert.ok(v8Cfg && v8Cfg.oxc && v8Cfg.oxc.exclude instanceof RegExp);
+    assert.equal(v8Cfg.oxc.exclude.test(routerFile), true);
+    assert.equal(v8Cfg.oxc.exclude.test(pnpmRouterFile), true);
+    assert.equal(v8Cfg.oxc.exclude.test(path.join(topSolidDir, 'dist', 'index.jsx')), true);
+    assert.equal(v8Cfg.oxc.exclude.test(path.join(tmp, 'node_modules', 'top-level-solidXui+pkg', 'dist', 'index.jsx')), false);
+    assert.equal(v8Cfg.oxc.exclude.test(path.join(tmp, 'node_modules', '@solidjs', 'router-extra', 'dist', 'index.jsx')), false);
+    assert.equal(v8Cfg.oxc.exclude.test(solidJsFile), false);
+    assert.equal(v8Cfg.oxc.exclude.test(solidJsFakeJsx), false);
+    assert.equal(v8Cfg.oxc.exclude.test(reactPkgFile), false);
+    assert.equal(v8Cfg.oxc.exclude.test(path.join(routerDist, 'index.js')), false);
+
+    assert.deepEqual(v8Cfg.optimizeDeps, {
+      exclude: ['@solidjs/dev-jsx', '@solidjs/router', 'top-level-solid.ui+pkg', 'transitive-solid-ui'],
+    });
+
+    // Nested node_modules inside a Solid JSX package must NOT be excluded from oxc/esbuild or transformed
+    const nestedReactDir = path.join(routerDir, 'node_modules', 'react-widget');
+    fs.mkdirSync(nestedReactDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedReactDir, 'package.json'), JSON.stringify({
+      name: 'react-widget',
+      main: './index.jsx',
+    }));
+    const nestedReactFile = path.join(nestedReactDir, 'index.jsx');
+    fs.writeFileSync(nestedReactFile, 'export const Widget = () => <div>react</div>;\n');
+    const nestedDistReactFile = path.join(routerDist, 'node_modules', 'react-widget', 'index.jsx');
+    assert.equal(v8Cfg.oxc.exclude.test(nestedReactFile), false);
+    assert.equal(v8Cfg.oxc.exclude.test(nestedDistReactFile), false);
+    assert.equal(v8Cfg.oxc.exclude.test(path.join(routerDist, 'my-node_modules-dir', 'index.jsx')), true);
+
+    assert.deepEqual(v8Cfg.ssr, {
+      noExternal: ['@solidjs/dev-jsx', '@solidjs/router', 'top-level-solid.ui+pkg', 'transitive-solid-ui'],
+    });
+    assert.equal(v8Cfg.ssr.noExternal.includes('solid-js'), false);
+    assert.equal(v8Cfg.ssr.noExternal.includes('some-react-pkg'), false);
+
+    // Non-test mode in @pulsec/vite does not inject test.server.deps.inline
+    assert.equal(v8Cfg.test, undefined);
+
+    // Empty root and disableBuiltinTransform: false must NOT inject optimizeDeps
+    const emptySolidCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: emptyRoot },
+      { command: 'build', mode: 'production' },
+    );
+    assert.equal(emptySolidCfg.optimizeDeps, undefined);
+    const keepBuiltinPlugin = pulsec({ jsx: 'solid', disableBuiltinTransform: false });
+    const keepBuiltinCfg = keepBuiltinPlugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.equal(keepBuiltinCfg.optimizeDeps, undefined);
+
+    // Respects user optimizeDeps.exclude (only emits missing) and ssr.noExternal: true
+    const respectCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      {
+        root: tmp,
+        optimizeDeps: { exclude: ['@solidjs/router', 'other-pkg'] },
+        ssr: { noExternal: true },
+      },
+      { command: 'build', mode: 'production' },
+    );
+    assert.deepEqual(respectCfg.optimizeDeps, {
+      exclude: ['@solidjs/dev-jsx', 'top-level-solid.ui+pkg', 'transitive-solid-ui'],
+    });
+    assert.equal(respectCfg.ssr, undefined);
+
+    // Merges existing ssr.noExternal string, RegExp, and array without duplicating existing entries
+    const mergeStrCfg = plugin.config(
+      { root: tmp, ssr: { noExternal: 'custom-pkg' } },
+      { command: 'build', mode: 'production' },
+    );
+    assert.deepEqual(mergeStrCfg.ssr.noExternal, ['@solidjs/dev-jsx', '@solidjs/router', 'top-level-solid.ui+pkg', 'transitive-solid-ui']);
+
+    const mergeExactStrCfg = plugin.config(
+      { root: tmp, ssr: { noExternal: '@solidjs/router' } },
+      { command: 'build', mode: 'production' },
+    );
+    assert.equal(mergeExactStrCfg.ssr.noExternal.includes('@solidjs/router'), false);
+
+    const stickyRe = /@solidjs\//g;
+    stickyRe.lastIndex = 3;
+    const mergeReCfg = plugin.config(
+      { root: tmp, ssr: { noExternal: stickyRe } },
+      { command: 'build', mode: 'production' },
+    );
+    assert.deepEqual(mergeReCfg.ssr.noExternal, ['top-level-solid.ui+pkg', 'transitive-solid-ui']);
+    assert.equal(stickyRe.lastIndex, 3);
+
+    const mergeArrCfg = plugin.config(
+      { root: tmp, ssr: { noExternal: ['@solidjs/router', 'custom-pkg'] } },
+      { command: 'build', mode: 'production' },
+    );
+    assert.deepEqual(mergeArrCfg.ssr.noExternal, ['@solidjs/dev-jsx', 'top-level-solid.ui+pkg', 'transitive-solid-ui']);
+
+    // Vite 7 esbuild.exclude also matches Solid JSX packages and sets optimizeDeps.exclude (not rolldownOptions)
+    const v7Cfg = plugin.config.call(
+      { meta: { viteVersion: '7.2.0' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.ok(v7Cfg && v7Cfg.esbuild && v7Cfg.esbuild.exclude instanceof RegExp);
+    assert.equal(v7Cfg.esbuild.exclude.test(routerFile), true);
+    assert.equal(v7Cfg.esbuild.exclude.test(pnpmRouterFile), true);
+    assert.equal(v7Cfg.esbuild.exclude.test(nestedReactFile), false);
+    assert.equal(v7Cfg.esbuild.exclude.test(reactPkgFile), false);
+    assert.deepEqual(v7Cfg.optimizeDeps, {
+      exclude: ['@solidjs/dev-jsx', '@solidjs/router', 'top-level-solid.ui+pkg', 'transitive-solid-ui'],
+    });
+
+    // options.include / options.exclude skip optimizeDeps, ssr.noExternal, and test.server.deps.inline consistently
+    for (const filterOpt of [{ include: /src/ }, { exclude: /vendor/ }]) {
+      const filteredPlugin = pulsec({ jsx: 'solid', ...filterOpt });
+      const filteredCfg = filteredPlugin.config.call(
+        { meta: { viteVersion: '8.3.5' } },
+        { root: tmp },
+        { command: 'serve', mode: 'test' },
+      );
+      assert.equal(filteredCfg.oxc, undefined);
+      assert.equal(filteredCfg.optimizeDeps, undefined);
+      assert.equal(filteredCfg.ssr, undefined);
+      assert.equal(filteredCfg.test, undefined);
+      assert.ok(filteredCfg.resolve && filteredCfg.resolve.conditions);
+    }
+
+    // Incompatible root tsconfig still excludes Solid JSX packages from oxc so React JSX never leaks in
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { useDefineForClassFields: false },
+    }));
+    const incompatCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.ok(incompatCfg && incompatCfg.oxc && incompatCfg.oxc.exclude instanceof RegExp);
+    assert.equal(incompatCfg.oxc.exclude.test(routerFile), true);
+    assert.equal(incompatCfg.oxc.exclude.test(pnpmRouterFile), true);
+    assert.equal(incompatCfg.oxc.exclude.test(nestedReactFile), false);
+    assert.equal(incompatCfg.oxc.exclude.test(path.join(tmp, 'src', 'app.ts')), false);
+
+    // Actual transform() compiles both standard and pnpm @solidjs/router .jsx files to Solid DOM output
+    const routerOut = plugin.transform(routerCode, routerFile);
+    assert.ok(routerOut, 'standard @solidjs/router/dist/components.jsx must be transformed');
+    assert.match(routerOut.code, /solid-js\/web/);
+    assert.doesNotMatch(routerOut.code, /react\/jsx-runtime/);
+
+    const pnpmOut = plugin.transform(routerCode, pnpmRouterFile);
+    assert.ok(pnpmOut, 'pnpm @solidjs/router/dist/routers/components.jsx must be transformed');
+    assert.match(pnpmOut.code, /solid-js\/web/);
+    assert.doesNotMatch(pnpmOut.code, /react\/jsx-runtime/);
+
+    // Class inside Solid JSX node_modules file still transforms despite router's local tsconfig.json
+    const routerClassOut = plugin.transform('export class Helper { x = 1; }\nexport const View = () => <div/>;\n', path.join(routerDist, 'helper.jsx'));
+    assert.ok(routerClassOut);
+    assert.match(routerClassOut.code, /solid-js\/web/);
+
+    // solid-js, nested react-widget, and non-Solid React node_modules files remain skipped
+    assert.equal(plugin.transform('export const x = 1;\n', solidJsFile), null);
+    assert.equal(plugin.transform('export const x = () => <div/>;\n', solidJsFakeJsx), null);
+    assert.equal(plugin.transform('export const Card = () => <div>react</div>;\n', reactPkgFile), null);
+    assert.equal(plugin.transform('export const Widget = () => <div>react</div>;\n', nestedReactFile), null);
+
+    // Non-solid plugin mode must NOT transform @solidjs/router/dist/components.jsx
+    const reactPlugin = pulsec();
+    assert.equal(reactPlugin.transform(routerCode, routerFile), null);
+
+    // Test mode in @pulsec/vite also populates test.server.deps.inline
+    const testModeCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: tmp },
+      { command: 'serve', mode: 'test' },
+    );
+    assert.deepEqual(testModeCfg.test, {
+      server: {
+        deps: {
+          inline: ['@solidjs/dev-jsx', '@solidjs/router', 'top-level-solid.ui+pkg', 'transitive-solid-ui'],
+        },
+      },
+    });
+  } finally {
+    if (prevVitest === undefined) delete process.env.VITEST;
+    else process.env.VITEST = prevVitest;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('@pulsec/vite Solid package detection rejects unsafe multi-segment names and prioritizes runtime deps over large devDependencies', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-solid-prio-'));
+  try {
+    const devDeps = {};
+    for (let i = 0; i < 520; i++) {
+      const name = `dev-noise-${i}`;
+      devDeps[name] = '1.0.0';
+      const dir = path.join(tmp, 'node_modules', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name }));
+    }
+    // Unsafe multi-segment names that look like Solid JSX packages must be ignored.
+    const unsafeDeps = {
+      'foo/bar': '1.0.0',
+      '@scope/pkg/sub': '1.0.0',
+      '@scope': '1.0.0',
+      '@/pkg': '1.0.0',
+    };
+    for (const rel of ['foo/bar', '@scope/pkg/sub', '@scope']) {
+      const dir = path.join(tmp, 'node_modules', ...rel.split('/'));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+        name: rel,
+        solid: './dist/index.jsx',
+      }));
+    }
+
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({
+      name: 'prio-app',
+      dependencies: {
+        'runtime-wrapper': '1.0.0',
+        ...unsafeDeps,
+      },
+      devDependencies: devDeps,
+    }));
+
+    const wrapperDir = path.join(tmp, 'node_modules', 'runtime-wrapper');
+    const transitiveDir = path.join(wrapperDir, 'node_modules', 'transitive-solid-runtime');
+    fs.mkdirSync(transitiveDir, { recursive: true });
+    fs.writeFileSync(path.join(wrapperDir, 'package.json'), JSON.stringify({
+      name: 'runtime-wrapper',
+      dependencies: { 'transitive-solid-runtime': '1.0.0' },
+    }));
+    fs.writeFileSync(path.join(transitiveDir, 'package.json'), JSON.stringify({
+      name: 'transitive-solid-runtime',
+      exports: { '.': { solid: './dist/index.jsx' } },
+    }));
+
+    const plugin = pulsec({ jsx: 'solid' });
+    const cfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.deepEqual(cfg.ssr, { noExternal: ['transitive-solid-runtime'] });
+    assert.deepEqual(cfg.optimizeDeps, { exclude: ['transitive-solid-runtime'] });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

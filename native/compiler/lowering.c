@@ -2909,8 +2909,11 @@ static bool jsx_children(lowering *lower, TmtGrammar_span tag, uint32_t depth, c
       if (!consume(lower, '>')) return false;
       if (lower->solid) {
         if (tag.first == tag.last) put(out, "]");
-        else if (props->dom) put(out, children ? "])" : ")");
-        else {
+        else if (props->dom) {
+          if (children == 1 && !out->failed) out->code[array_open] = ' ';
+          else if (children > 1) put(out, "]");
+          put(out, ")");
+        } else {
           if (children == 1) out->code[array_open] = ' ';
           if (children > 1) put(out, "]");
           put(out, props->spread ? "})))" : "}))");
@@ -2960,8 +2963,11 @@ static bool jsx_children(lowering *lower, TmtGrammar_span tag, uint32_t depth, c
     }
     if (lower->solid) {
       if (children) put(out, ",");
-      else if (props->dom) put(out, ",[");
-      else if (tag.first != tag.last) {
+      else if (props->dom) {
+        put(out, ",");
+        array_open = out->length;
+        put(out, "[");
+      } else if (tag.first != tag.last) {
         put(out, ",children:()=>");
         array_open = out->length;
         put(out, "[");
@@ -3372,7 +3378,7 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
   size_t token = at;
   while (token != 0 && (out->code[token - 1] == ' ' || out->code[token - 1] == '\t')) token--;
   const bool separate = token != 0 && out->code[token - 1] != ';' && out->code[token - 1] != '\n' && out->code[token - 1] != '\r';
-  char import[768];
+  char import[1024];
   /* Cache the template factory, never a live node. A null prototype permits custom element names. */
   const int size = lower->solid ? snprintf(import, sizeof(import),
     "%simport * as _pSolid from \"solid-js/web\";\n"
@@ -3381,7 +3387,13 @@ static bool inject_jsx_runtime(lowering *lower, size_t at) {
       "const _pSolidTemplates={__proto__:null};\n"
       "function _pSolidDom(t,svg,p,c){const s=svg&&t!==\"svg\",k=s?\":\"+t:t,"
       "f=_pSolidTemplates[k]||(_pSolidTemplates[k]=_pSolid.template(s?\"<svg><\"+t+\"></\"+t+\"></svg>\":\"<\"+t+\"></\"+t+\">\",false,s)),"
-      "e=f();if(c)_pSolid.insert(e,c);_pSolid.spread(e,p,svg,c!==undefined);return e}\n" : "")
+      "e=f(),h=arguments.length>3;if(h){if(!Array.isArray(c))_pSolid.insert(e,c);"
+      "else{const a=c.some(Array.isArray)?c.flat(Infinity):c,n=a.length;"
+      "if(n===1)_pSolid.insert(e,a[0]);"
+      "else for(let i=0;i<n;i++){const v=a[i],"
+      "m=i<n-1&&typeof v===\"function\"?e.ownerDocument.createComment(\"\"):null;"
+      "if(m)e.appendChild(m);_pSolid.insert(e,v,m)}}}"
+      "_pSolid.spread(e,p,svg,h);return e}\n" : "")
     : snprintf(import, sizeof(import), "%s%s%s%s%s%s%s%s%s", separate ? ";" : "",
     create_first ? create : "", one || many || fragment ? "import{" : "",
     one ? "jsx as _tmtJsx0" : "", one && many ? "," : "", many ? "jsxs as _tmtJsxs" : "",
