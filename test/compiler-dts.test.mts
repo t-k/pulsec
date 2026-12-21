@@ -606,6 +606,18 @@ test('emitDeclaration skips regex literals in parameter defaults natively', () =
     'export class A { f(re: RegExp = /[({]/): void {} }\n',
     'export function f(a: number = 4 / 2): void {}\n',
   ]) assertNativeMatchesTsc(source);
+
+  // Ambiguous `!` before `/` (postfix non-null assertion `4! / 2` vs prefix `!/x/`) must fall back safely.
+  for (const source of [
+    'export function f(a: number = 4! / 2, b: number = 6 / 3): void {}\n',
+    'export class A { f(a: number = 4! / 2, b: number = 6 / 3): void {} }\n',
+    'export function g(a: boolean = !/x/.test("x")): void {}\n',
+  ]) {
+    assertNotNative(source);
+    const out = emitDeclaration(source, { filename: 'test.ts', isolatedDeclarations: true });
+    assert.equal(out.diagnostics.length, 0);
+    if (source.includes('b: number')) assert.match(out.code, /\bb\?:/);
+  }
 });
 
 test('emitDeclaration keeps object literal types in type predicates natively', () => {

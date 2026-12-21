@@ -1661,6 +1661,12 @@ static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, ui
     if (c == '/') {
       /* Parameter lists may hold regex literals or division in default values; other brackets stay strict. */
       if (open != '(' || size > 0x7fffffffU) return -1;
+      /* Decline `/` immediately after `!` (ambiguous between postfix non-null assertion `4! / 2` and `!/re/`). */
+      {
+        uint32_t pb = i;
+        while (pb > 0U && (src[pb - 1U] == ' ' || src[pb - 1U] == '\t' || src[pb - 1U] == '\n' || src[pb - 1U] == '\r')) pb--;
+        if (pb > 0U && src[pb - 1U] == '!') return -1;
+      }
       if (!slash_allows_regex(src, i)) { i++; continue; }
       const int64_t re_end = skip_regex_literal(src, size, i);
       if (re_end < 0) return -1;
@@ -2211,12 +2217,17 @@ static bool format_params(
           i = next - 1U;
           continue;
         }
-        if (in_default && lim <= 0x7fffffffU && slash_allows_regex(src, i)) {
-          /* Braces, commas and quotes inside a regex default must not affect parameter splitting. */
-          const int64_t re_end = skip_regex_literal(src, lim, i);
-          if (re_end < 0) { ok = false; break; }
-          i = (uint32_t)re_end - 1U;
-          continue;
+        if (in_default && lim <= 0x7fffffffU) {
+          uint32_t pb = i;
+          while (pb > 0U && (src[pb - 1U] == ' ' || src[pb - 1U] == '\t' || src[pb - 1U] == '\n' || src[pb - 1U] == '\r')) pb--;
+          if (pb > 0U && src[pb - 1U] == '!') { ok = false; break; }
+          if (slash_allows_regex(src, i)) {
+            /* Braces, commas and quotes inside a regex default must not affect parameter splitting. */
+            const int64_t re_end = skip_regex_literal(src, lim, i);
+            if (re_end < 0) { ok = false; break; }
+            i = (uint32_t)re_end - 1U;
+            continue;
+          }
         }
       }
       if (c == '@') { ok = false; break; }
@@ -6647,15 +6658,16 @@ static tmt_dts_result_t emit_dts_impl(
           buf_append(&decls, (const char *)(source + nstart), (uint32_t)brace_at + 1U - nstart);
           uint32_t ep2 = (uint32_t)brace_at + 1U;
           uint32_t copy_from = ep2;
+          bool ns_emit_ok = true;
           while (ep2 < nlim) {
             const int64_t nt2 = skip_trivia(source, nlim, ep2);
-            if (nt2 < 0) break;
+            if (nt2 < 0) { ns_emit_ok = false; break; }
             ep2 = (uint32_t)nt2;
             if (ep2 >= nlim) break;
             if (source[ep2] == ';') { ep2++; continue; }
             if (match_kw(source, nlim, ep2, "export", 6)) {
               const int64_t ae2 = skip_trivia(source, nlim, ep2 + 6U);
-              if (ae2 < 0 || (uint32_t)ae2 >= nlim) break;
+              if (ae2 < 0 || (uint32_t)ae2 >= nlim) { ns_emit_ok = false; break; }
               buf_append(&decls, (const char *)(source + copy_from), ep2 - copy_from);
               copy_from = (uint32_t)ae2;
               ep2 = (uint32_t)ae2;
@@ -6664,18 +6676,20 @@ static tmt_dts_result_t emit_dts_impl(
               const int64_t eq2 = scan_type_end(source, nlim, ep2 + 4U, '=', 0);
               const int64_t te2 = (eq2 >= 0 && (uint32_t)eq2 < nlim)
                   ? scan_stmt_end_asi(source, nlim, (uint32_t)eq2 + 1U, true, true, NULL, NULL) : -1;
-              if (te2 < 0) break;
+              if (te2 < 0) { ns_emit_ok = false; break; }
               ep2 = (uint32_t)te2;
             } else if (match_kw(source, nlim, ep2, "interface", 9)) {
               const int64_t ib2 = scan_type_end(source, nlim, ep2 + 9U, '{', 0);
               const int64_t ibe2 = (ib2 >= 0 && (uint32_t)ib2 < nlim)
                   ? skip_balanced(source, nlim, (uint32_t)ib2, '{', '}') : -1;
-              if (ibe2 < 0) break;
+              if (ibe2 < 0) { ns_emit_ok = false; break; }
               ep2 = (uint32_t)ibe2;
             } else {
+              ns_emit_ok = false;
               break;
             }
           }
+          if (!ns_emit_ok) { ok = false; break; }
           buf_append(&decls, (const char *)(source + copy_from), (uint32_t)body_end - copy_from);
         } else if (ns_has_private && !ns_ambient) {
           buf_append(&decls, (const char *)(source + nstart), (uint32_t)brace_at + 1U - nstart);
