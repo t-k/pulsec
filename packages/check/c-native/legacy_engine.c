@@ -7590,7 +7590,8 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
     bool ternary = p->misused_promises && is(t, "?");
     bool negation = p->misused_promises && is(t, "!");
     bool statement = p->misused_promises && (is(t, "if") || is(t, "while") || is(t, "for"));
-    if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async") || is(t, "=")))
+    if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async") || is(t, "=") ||
+                                is(t, "?" "?=") || is(t, "||=") || is(t, "&&=")))
       decline(&local);
     if (!t->judged && !(prev && (is(prev, ".") || is(prev, "?."))) &&
         (await_site || spread_site || logical || ternary || negation || statement)) {

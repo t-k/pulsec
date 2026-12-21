@@ -325,4 +325,53 @@ test('review regressions: member calls, overloads, assignments, spread casts, co
     0,
     false,
   )
+  // R2 regressions: arity/union overload, tuple rest param spread, shorthand/paren discriminant, logical assignment, unique symbol key
+  compare(
+    t,
+    'declare function f(): void; declare function f(x: number): Promise<void>; export const g: () => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function f(x: "a"): void; declare function f(x: "b" | "c"): Promise<void>; export const g: (x: "a") => void = f;',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'declare function run(...args: [number, () => void, () => Promise<void>]): void; declare const args: [number, () => Promise<void>, () => Promise<void>]; run(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function run(...args: [() => void, () => void]): void; declare const args: [() => Promise<void>, () => Promise<void>]; run(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'type U = { kind: "a"; cb: () => void } | { kind: "b"; cb: () => Promise<void> }; const kind = "a"; export const u: U = { kind, async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'type U = { kind: "a"; cb: () => void } | { kind: "b"; cb: () => Promise<void> }; export const u: U = { kind: ("a"), async cb() {} };',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'let cb: (() => void) | undefined = undefined; cb ??= async () => {};',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare const cb: unique symbol; export const u: { [cb]: () => void } = { async [cb]() {} };',
+    1,
+    false,
+  )
 })
