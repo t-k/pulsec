@@ -270,3 +270,61 @@ test('R1 regressions: default auto-v2 mode runs directly on strict multi-file pr
   assert.equal(reports.length, 1)
   assert.equal(reports[0].ruleId, 'no-floating-promises')
 })
+
+test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-400/5e-324, Record union dot-access', (t) => {
+  // 1. Mixed `then` union (`number | ((cb: () => void) => void)`) must NOT trigger no-misused-promises
+  const { tsconfig: thenUnionCfg } = makeProject(t, {
+    'src/main.ts': 'export function f(x: { then: number | ((cb: () => void) => void) }) { if (x) {} }',
+  })
+  const tuRes = runV2(thenUnionCfg, 'no-misused-promises')
+  assert.equal(tuRes.status, 0)
+  assert.deepEqual(tuRes.reports, [])
+
+  // 2. `interface Task extends Promise<number>` must be recognized as thenable
+  const { tsconfig: heritageCfg } = makeProject(t, {
+    'src/main.ts': [
+      'interface Task extends Promise<number> { cancel(): void }',
+      'export async function run(task: Task) {',
+      '  task;',
+      '  await task;',
+      '}',
+    ].join('\n'),
+  })
+  const hRes = runV2(heritageCfg, 'no-floating-promises,await-thenable')
+  assert.equal(hRes.status, 1)
+  assert.equal(hRes.stats.Unsupported, 0)
+  assert.deepEqual(
+    hRes.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`),
+    ['no-floating-promises:3'],
+  )
+
+  // 3. `!xs[0]` and `!(flag ? a[0] : b[0])` and `Record union .missing` must NEVER false-positive under --v2
+  const { tsconfig: negIdxCfg } = makeProject(t, {
+    'src/main.ts': [
+      'export function g(',
+      '  xs: { id: number }[],',
+      '  ys: { id: number }[],',
+      '  flag: boolean,',
+      '  rec: Record<string, { a: number }> | Record<string, { b: number }>,',
+      ') {',
+      '  if (!xs[0]) return;',
+      '  if (!(flag ? xs[0] : ys[0])) return;',
+      '  if (rec.missing) return;',
+      '}',
+    ].join('\n'),
+  })
+  const niRes = runV2(negIdxCfg, 'no-unnecessary-condition')
+  assert.notEqual(niRes.status, 1)
+  assert.deepEqual(niRes.reports, [])
+
+  // 4. `1e-400` underflows to 0 (always falsy), `5e-324` is non-zero (always truthy)
+  const { tsconfig: expCfg } = makeProject(t, {
+    'src/main.ts': 'export function e() { if (1e-400) {} if (5e-324) {} }',
+  })
+  const eRes = runV2(expCfg, 'no-unnecessary-condition')
+  assert.equal(eRes.status, 1)
+  assert.equal(eRes.stats.Unsupported, 0)
+  assert.equal(eRes.reports.length, 2)
+  assert.match(eRes.reports[0].message, /always falsy/)
+  assert.match(eRes.reports[1].message, /always truthy/)
+})

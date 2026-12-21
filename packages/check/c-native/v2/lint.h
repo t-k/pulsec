@@ -387,7 +387,12 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     if (vt.incomplete || vt.lazy)
       return 2u;
     Property *then_prop = member(vt, "then");
-    /* TYPE_RECORD.base holds the string index signature value type, NOT a supertype! Only walk base on TYPE_CLASS. */
+    /* TYPE_RECORD.heritage holds `extends Promise<T>` interface inheritance; TYPE_RECORD.base holds index value type. */
+    if (!then_prop && vt.heritage && vt.heritage != t) {
+      uint8_t bs = v2_lint_classify_thenable(c, vt.heritage, all_members, any_then_prop, depth + 1);
+      if (bs != 0u)
+        return bs;
+    }
     if (!then_prop && vt.kind == TYPE_CLASS && vt.base && vt.base != t) {
       uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, any_then_prop, depth + 1);
       if (bs != 0u)
@@ -409,16 +414,32 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       V2Type pvt = c->graph.types[pt];
       if (pvt.kind == TYPE_ANY || pvt.kind == TYPE_UNKNOWN)
         return 2u;
-      Signature *sig = pvt.signature;
-      if (!sig && pvt.kind == TYPE_UNION) {
+      if (pvt.kind == TYPE_UNION && !pvt.intersection) {
+        if (pvt.count == 0)
+          return 0u;
+        bool has_amb = false;
         for (uint32_t k = 0; k < pvt.count; k++) {
-          V2Type m = c->graph.types[v2_lint_resolve_alias(c, pvt.members[k])];
-          if (m.signature) {
-            sig = m.signature;
-            break;
+          TypeId mk = v2_lint_resolve_alias(c, pvt.members[k]);
+          V2Type m = c->graph.types[mk];
+          if (m.kind == TYPE_ANY || m.kind == TYPE_UNKNOWN || m.kind == TYPE_DEFERRED || m.kind == TYPE_PARAMETER) {
+            has_amb = true;
+            continue;
           }
+          if (!m.signature)
+            return 0u;
+          bool ok_sig = false;
+          for (Signature *s = m.signature; s; s = s->overload) {
+            if (s->count >= 1 && v2_lint_is_then_callback_param(c, s->parameters[0], 0)) {
+              ok_sig = true;
+              break;
+            }
+          }
+          if (!ok_sig)
+            return 0u;
         }
+        return has_amb ? 2u : 1u;
       }
+      Signature *sig = pvt.signature;
       if (!sig)
         return 0u;
       for (Signature *s = sig; s; s = s->overload) {
@@ -755,17 +776,31 @@ static uint8_t v2_lint_classify_numeric_literal(const char *s, bool is_bigint) {
     }
     return has_digit ? (all_zero ? 1u : 0u) : 2u;
   }
-  /* Decimal (including 0.0, 0e0, 0_0) */
-  bool has_digit = false, all_zero = true;
-  for (size_t k = 0; k < len; k++) {
-    char ch = s[k];
-    if (ch == '_' || ch == '.') continue;
-    if (ch == 'e' || ch == 'E') break;
-    if (ch < '0' || ch > '9') return 2u;
-    has_digit = true;
-    if (ch != '0') all_zero = false;
+  /* Decimal (including 0.0, 0e0, 0_0, 1e-400 underflow to 0, 5e-324 non-zero) */
+  if (is_bigint) {
+    bool has_digit = false, all_zero = true;
+    for (size_t k = 0; k < len; k++) {
+      char ch = s[k];
+      if (ch == '_') continue;
+      if (ch < '0' || ch > '9') return 2u;
+      has_digit = true;
+      if (ch != '0') all_zero = false;
+    }
+    return has_digit ? (all_zero ? 1u : 0u) : 2u;
   }
-  return has_digit ? (all_zero ? 1u : 0u) : 2u;
+  char clean[128];
+  size_t out_len = 0;
+  for (size_t k = 0; k < len; k++) {
+    if (s[k] == '_') continue;
+    if (out_len + 1 >= sizeof clean) return 2u;
+    clean[out_len++] = s[k];
+  }
+  if (out_len == 0) return 2u;
+  clean[out_len] = '\0';
+  char *endptr = NULL;
+  double val = strtod(clean, &endptr);
+  if (!endptr || *endptr != '\0') return 2u;
+  return (val == 0.0 || val != val) ? 1u : 0u;
 }
 
 typedef struct {
@@ -933,6 +968,24 @@ static bool v2_lint_is_constant_true_literal(Checker *c, uint32_t expr) {
   return node(c, expr).kind == KTrueKeyword;
 }
 
+static bool v2_lint_receiver_has_unchecked_prop(Checker *c, TypeId rt, const char *prop_name, unsigned depth) {
+  if (depth > 16)
+    return true;
+  rt = v2_lint_resolve_alias(c, rt);
+  if (rt == TYPE_ERROR || rt == TYPE_POISON)
+    return false;
+  V2Type rvt = c->graph.types[rt];
+  if (rvt.kind == TYPE_UNION && !rvt.intersection) {
+    for (uint32_t k = 0; k < rvt.count; k++)
+      if (v2_lint_receiver_has_unchecked_prop(c, rvt.members[k], prop_name, depth + 1))
+        return true;
+    return false;
+  }
+  if (rvt.kind == TYPE_RECORD && rvt.base != 0)
+    return !prop_name || !member(rvt, prop_name);
+  return false;
+}
+
 static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u, unsigned depth) {
   if (c->project->no_unchecked_indexed_access)
     return false;
@@ -943,6 +996,8 @@ static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u, unsigned d
   if (n.kind == KElementAccessExpression)
     return true;
   if (n.kind == KNonNullExpression && n.child_count == 1)
+    return v2_lint_is_unchecked_index_access(c, child(c, u, 0), depth + 1);
+  if (n.kind == KPrefixUnaryExpression && n.child_count == 1 && c->source[c->ast->atoms[u].start] == '!')
     return v2_lint_is_unchecked_index_access(c, child(c, u, 0), depth + 1);
   if (n.kind == KConditionalExpression && n.child_count == 5)
     return v2_lint_is_unchecked_index_access(c, child(c, u, 2), depth + 1) ||
@@ -958,12 +1013,10 @@ static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u, unsigned d
   if (n.kind == KPropertyAccessExpression && n.child_count >= 2) {
     TypeId rt = v2_lint_type_of(c, child(c, u, 0));
     if (rt != TYPE_ERROR) {
-      V2Type rvt = c->graph.types[v2_lint_resolve_alias(c, rt)];
-      if (rvt.kind == TYPE_RECORD && rvt.base != 0) {
-        uint32_t prop = child(c, u, n.child_count - 1);
-        if (node(c, prop).kind != KIdentifier || !member(rvt, text(c, prop)))
-          return true;
-      }
+      uint32_t prop = child(c, u, n.child_count - 1);
+      const char *pname = node(c, prop).kind == KIdentifier ? text(c, prop) : NULL;
+      if (v2_lint_receiver_has_unchecked_prop(c, rt, pname, 0))
+        return true;
     }
   }
   return false;

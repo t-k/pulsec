@@ -347,6 +347,13 @@ typedef struct {
   uint64_t epoch;
 } FailedInference;
 
+typedef struct V2LintUndo {
+  uint32_t node;
+  TypeId type, expected;
+  uint8_t flag;
+  struct V2LintUndo *next;
+} V2LintUndo;
+
 typedef struct Checker {
   FailedInference *failed_inference;
   TypeMapper *inference_map;
@@ -373,6 +380,8 @@ typedef struct Checker {
   bool *checked, *used;
   TypeId *lint_types, *lint_expected;
   uint8_t *lint_flags;
+  V2LintUndo *lint_undo;
+  unsigned lint_undo_depth;
   uint8_t *heritage;
   uint8_t *tracked;
   FlowNode *flow;
@@ -398,6 +407,8 @@ typedef struct Checker {
   struct Checker *inference_owner;
   Binding *module_literals, *object_queries, *constant_keys, *function_queries, *namespace_exports;
 } Checker;
+
+static void v2_lint_save_slot(Checker *, uint32_t);
 
 static V2AstNode node(Checker *c, uint32_t i) { return c->ast->nodes[i]; }
 static uint32_t child(Checker *c, uint32_t i, uint32_t j) {
@@ -14961,8 +14972,10 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   if (n.kind == KCallExpression && n.child_count && node(c, child(c, i, 0)).kind == KIdentifier) {
     const char *name = text(c, child(c, i, 0));
     Binding *b = find(c->values, name);
-    if (c->lint_flags && !c->inferring && b && b->writable)
+    if (c->lint_flags && !c->inferring && b && b->writable) {
+      v2_lint_save_slot(c, i);
       c->lint_flags[i] |= 1u;
+    }
     if (!b)
       b = find(c->functions, name);
     Signature *sig = b ? c->graph.types[b->type].signature : NULL;
@@ -16153,13 +16166,35 @@ static bool related_factories(Checker *c, Signature *a, Signature *b) {
   return true;
 }
 
+static void v2_lint_save_slot(Checker *c, uint32_t i) {
+  if (!c->lint_undo_depth || !c->lint_types)
+    return;
+  V2LintUndo *u = NEW(c->graph.arena, V2LintUndo);
+  *u = (V2LintUndo){i, c->lint_types[i], c->lint_expected[i], c->lint_flags[i], c->lint_undo};
+  c->lint_undo = u;
+}
+
+static void v2_lint_rollback(Checker *c, V2LintUndo *mark) {
+  while (c->lint_undo != mark) {
+    V2LintUndo *u = c->lint_undo;
+    c->lint_undo = u->next;
+    c->lint_types[u->node] = u->type;
+    c->lint_expected[u->node] = u->expected;
+    c->lint_flags[u->node] = u->flag;
+  }
+}
+
 static TypeId check_expr_impl(Checker *, uint32_t, TypeId, uint32_t);
 static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
-  if (c->lint_expected && !c->inferring && want != TYPE_POISON)
+  if (c->lint_expected && !c->inferring && want != TYPE_POISON) {
+    v2_lint_save_slot(c, i);
     c->lint_expected[i] = want;
+  }
   TypeId result = check_expr_impl(c, i, want, at);
-  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR)
+  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR) {
+    v2_lint_save_slot(c, i);
     c->lint_types[i] = result;
+  }
   return result;
 }
 
@@ -37859,8 +37894,10 @@ static bool narrow_conjunction(Checker *c, uint32_t i, unsigned depth) {
       node(c, child(c, i, 0)).kind == KIdentifier) {
     const char *name = text(c, child(c, i, 0));
     Binding *b = find(c->values, name);
-    if (c->lint_flags && !c->inferring && b && b->writable)
+    if (c->lint_flags && !c->inferring && b && b->writable) {
+      v2_lint_save_slot(c, i);
       c->lint_flags[i] |= 1u;
+    }
     if (b && b->writable)
       narrow_binding(c, name, without(c, without(c, b->type, TYPE_UNDEFINED), TYPE_NULL));
   }
@@ -38503,8 +38540,10 @@ static TypeId synth(Checker *c, uint32_t i) {
   case KIdentifier: {
     const char *name = text(c, i);
     Binding *b = find(c->values, name);
-    if (c->lint_flags && !c->inferring && b && b->writable)
+    if (c->lint_flags && !c->inferring && b && b->writable) {
+      v2_lint_save_slot(c, i);
       c->lint_flags[i] |= 1u;
+    }
     if (!b)
       b = find(c->functions, name);
     if (!b && c->in_function)
@@ -43064,8 +43103,10 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     return TYPE_POISON;
   c->depth++;
   TypeId result = synth(c, i);
-  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR)
+  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR) {
+    v2_lint_save_slot(c, i);
     c->lint_types[i] = result;
+  }
   if (result == TYPE_POISON)
     decline(c, i, "unsupported expression");
   if (result == TYPE_POISON && c->trace)
@@ -52454,29 +52495,20 @@ static bool bodies(Checker *c) {
             Checker local = *c;
             const char *saved_decline = c->modules[c->index].decline;
             Report *saved_reports = *c->tail;
-            TypeId *saved_lt = NULL, *saved_le = NULL;
-            uint8_t *saved_lf = NULL;
-            if (c->lint_types) {
-              saved_lt = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lt);
-              saved_le = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_le);
-              saved_lf = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lf);
-              memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
-              memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
-              memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
-            }
+            V2LintUndo *lint_mark = local.lint_undo;
+            local.lint_undo_depth++;
             if (statement(&local, d)) {
+              local.lint_undo_depth--;
+              if (local.lint_undo_depth == 0)
+                local.lint_undo = NULL;
               *c = local;
               c->checked[d] = true;
             } else {
+              v2_lint_rollback(&local, lint_mark);
               c->graph = local.graph;
               (*c->graph.relations_epoch)++;
               c->modules[c->index].decline = saved_decline;
               *c->tail = saved_reports;
-              if (saved_lt) {
-                memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
-                memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
-                memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
-              }
             }
           }
         }
@@ -52542,6 +52574,8 @@ static bool bodies(Checker *c) {
               Checker local = *c;
               const char *saved_decline = c->modules[c->index].decline;
               Report *saved_reports = *c->tail;
+              V2LintUndo *lint_mark = local.lint_undo;
+              local.lint_undo_depth++;
               bool fn_ok = true;
               bool ran_fn = false;
               if (!local.checked[fn_node] && local.signatures[fn_node] && !local.signatures[fn_node]->result) {
@@ -52549,6 +52583,9 @@ static bool bodies(Checker *c) {
                 ran_fn = true;
               }
               if (fn_ok && statement(&local, d)) {
+                local.lint_undo_depth--;
+                if (local.lint_undo_depth == 0)
+                  local.lint_undo = NULL;
                 *c = local;
                 if (ran_fn)
                   c->checked[fn_node] = true;
@@ -52557,6 +52594,7 @@ static bool bodies(Checker *c) {
                   publish(c, vname, val->type, 0);
                 c->checked[d] = true;
               } else {
+                v2_lint_rollback(&local, lint_mark);
                 c->graph = local.graph;
                 (*c->graph.relations_epoch)++;
                 c->modules[c->index].decline = saved_decline;
@@ -52570,14 +52608,20 @@ static bool bodies(Checker *c) {
               Checker local = *c;
               const char *saved_decline = c->modules[c->index].decline;
               Report *saved_reports = *c->tail;
+              V2LintUndo *lint_mark = local.lint_undo;
+              local.lint_undo_depth++;
               const char *vname = text(c, child(c, d, 0));
               if (statement(&local, d)) {
+                local.lint_undo_depth--;
+                if (local.lint_undo_depth == 0)
+                  local.lint_undo = NULL;
                 *c = local;
                 Binding *val = find(c->values, vname);
                 if (val && !find(c->values->next, vname))
                   publish(c, vname, val->type, 0);
                 c->checked[d] = true;
               } else {
+                v2_lint_rollback(&local, lint_mark);
                 c->graph = local.graph;
                 (*c->graph.relations_epoch)++;
                 c->modules[c->index].decline = saved_decline;
@@ -52653,16 +52697,8 @@ static bool bodies(Checker *c) {
         Checker local = *c;
         const char *saved_decline = c->modules[c->index].decline;
         Report *saved_reports = *c->tail;
-        TypeId *saved_lt = NULL, *saved_le = NULL;
-        uint8_t *saved_lf = NULL;
-        if (c->lint_types) {
-          saved_lt = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lt);
-          saved_le = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_le);
-          saved_lf = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lf);
-          memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
-          memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
-          memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
-        }
+        V2LintUndo *lint_mark = local.lint_undo;
+        local.lint_undo_depth++;
         uint32_t mcount = node(c, i).child_count;
         TypeId *saved_results = alloc_zero(c->graph.arena, mcount * sizeof *saved_results);
         for (uint32_t h = 0; h < mcount; h++) {
@@ -52671,18 +52707,17 @@ static bool bodies(Checker *c) {
             saved_results[h] = c->signatures[m]->result;
         }
         if (statement(&local, i)) {
+          local.lint_undo_depth--;
+          if (local.lint_undo_depth == 0)
+            local.lint_undo = NULL;
           *c = local;
           c->checked[i] = true;
         } else {
+          v2_lint_rollback(&local, lint_mark);
           c->graph = local.graph;
           (*c->graph.relations_epoch)++;
           c->modules[c->index].decline = saved_decline;
           *c->tail = saved_reports;
-          if (saved_lt) {
-            memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
-            memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
-            memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
-          }
           for (uint32_t h = 0; h < mcount; h++) {
             uint32_t m = child(c, i, h);
             if (c->signatures[m])
@@ -52700,10 +52735,16 @@ static bool bodies(Checker *c) {
             Checker local = *c;
             const char *saved_decline = c->modules[c->index].decline;
             Report *saved_reports = *c->tail;
+            V2LintUndo *lint_mark = local.lint_undo;
+            local.lint_undo_depth++;
             if (statement(&local, d)) {
+              local.lint_undo_depth--;
+              if (local.lint_undo_depth == 0)
+                local.lint_undo = NULL;
               *c = local;
               c->checked[d] = true;
             } else {
+              v2_lint_rollback(&local, lint_mark);
               c->graph = local.graph;
               (*c->graph.relations_epoch)++;
               c->modules[c->index].decline = saved_decline;
@@ -53149,8 +53190,10 @@ static bool check_statement(Checker *c, uint32_t i) {
     if (n.child_count == 3) {
       Binding *oq = !c->in_function && !writable ? find(c->object_queries, name) : NULL;
       type = (oq && oq->declaration == id + 1) ? oq->type : annotation(c, child(c, i, 1));
-      if (c->lint_expected && !c->inferring && type != TYPE_POISON)
+      if (c->lint_expected && !c->inferring && type != TYPE_POISON) {
+        v2_lint_save_slot(c, init);
         c->lint_expected[init] = type;
+      }
       V2Type declared = c->graph.types[type];
       if (declared.kind == TYPE_COLLECTION && eq(declared.literal, "IterableIterator") &&
           node(c, init).kind == KObjectLiteralExpression && node(c, init).child_count == 2) {
@@ -54280,8 +54323,10 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     uint32_t expression = child(c, i, 0);
     TypeId expected = c->expected;
-    if (c->lint_expected && !c->inferring && expected != TYPE_POISON)
+    if (c->lint_expected && !c->inferring && expected != TYPE_POISON) {
+      v2_lint_save_slot(c, expression);
       c->lint_expected[expression] = expected;
+    }
     if (node(c, expression).kind == KArrayLiteralExpression && c->graph.types[expected].kind == TYPE_UNION) {
       TypeId tuple = without(c, expected, TYPE_NULL);
       if (c->graph.types[tuple].kind == TYPE_TUPLE)
