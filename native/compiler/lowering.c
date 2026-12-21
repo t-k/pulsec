@@ -4879,6 +4879,7 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
   /* The enum bodies inside, in order: from the opening brace to the end of the declaration. */
   uint32_t enum_member = index + 1;
   TmtGrammar_span enum_body = { 0, 0 };
+  bool skipped_colon_key = false;
   for (uint32_t at = body_first; accepted && at < body_last;) {
     const uint8_t byte = input.source[at];
     if (byte < 128 && !TmtGrammar_identifier_continue(byte)) { at++; continue; }
@@ -4909,7 +4910,10 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
       uint32_t before = first;
       while (before > body_first && (input.source[before - 1] == ' ' || input.source[before - 1] == '\t' ||
           input.source[before - 1] == '\n' || input.source[before - 1] == '\r')) before--;
-      if (before > body_first && (input.source[before - 1] == '{' || input.source[before - 1] == ',')) continue;
+      if (before > body_first && (input.source[before - 1] == '{' || input.source[before - 1] == ',')) {
+        skipped_colon_key = true;
+        continue;
+      }
     }
     /* The enum whose body holds the word, if any. */
     while (enum_body.last <= first && enum_member < tail) {
@@ -4928,7 +4932,7 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
     }
     words[slots[slot] - 1]++;
   }
-  bool reading = false;
+  bool reading = skipped_colon_key;
   for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) if (words[ordinal] != 1) reading = true;
   if (accepted && reading) {
     accepted = read_references(scope, input.size);
@@ -4940,7 +4944,7 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
       if (slots[slot]) reads[slots[slot] - 1]++;
     }
     for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) {
-      if (words[ordinal] != 1 && words[ordinal] != 1 + reads[ordinal]) accepted = false;
+      if ((words[ordinal] != 1 || skipped_colon_key) && words[ordinal] != 1 + reads[ordinal]) accepted = false;
     }
   }
   free(slots);

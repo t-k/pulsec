@@ -124,3 +124,15 @@ test('a const enum inside a namespace beside a same-named key stays native', () 
     'export function f() { return { count: m }; }\n}\n';
   assert.equal(sameAsTypeScript(source), 'pulse');
 });
+
+test('case comma expressions ending in an exported namespace variable are never misclassified as property keys', () => {
+  for (const body of [
+    'export function f() { switch (1) { case 0, s: return 42; default: return 0; } }\nexport const r = f();',
+    'export function f() { switch (1) { case sideEffect(), s: return 42; default: return 0; } }\nexport const r = f();',
+  ]) {
+    const source = `namespace N {\nexport const s = 1;\n${body}\n}\n`;
+    const result = compile(Buffer.from(source), { file: 'x.ts' });
+    assert.notEqual(result.backend, 'pulse', 'must decline case comma expression referencing namespace export');
+    assert.match(result.code, /\bN\.s\b/, 'output must rewrite s to N.s');
+  }
+});
