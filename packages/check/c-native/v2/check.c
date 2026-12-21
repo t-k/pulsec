@@ -18175,9 +18175,9 @@ static TypeId inverse_record(Checker *c, V2Type map, TypeId parameter, V2Type so
 }
 
 static TypeId expand_alias(Checker *c, TypeId id) {
-  V2Type ref = c->graph.types[id];
-  if (ref.kind != TYPE_DEFERRED || !ref.parameter)
+  if (c->graph.types[id].kind != TYPE_DEFERRED || !c->graph.types[id].parameter)
     return id;
+  V2Type ref = c->graph.types[id];
   V2Type alias = c->graph.types[ref.parameter];
   V2Type body = c->graph.types[alias.base];
   if (ref.aliasCount == 1 && alias.parameter && body.conditional && body.aliasCount == 4 &&

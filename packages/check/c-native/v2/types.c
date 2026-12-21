@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 /* 型グラフのコピー間で未変更のページを共有する。 */
-enum { INSTANCE_PAGES = 128, INSTANCE_SLOTS = 512 };
+enum { INSTANCE_PAGES = 512, INSTANCE_SLOTS = 512 };
 struct InstancePage {
   Instantiated *slots[INSTANCE_SLOTS];
 };
@@ -124,7 +124,7 @@ static uint32_t v2_find_type_id(_array const TypeId *arr, uint32_t n, TypeId id)
 }
 
 static void v2_instance_slot(unsigned hash, _out unsigned *out_page, _out unsigned *out_slot)
-  _ensures(*out_page < 128u && *out_slot < 512u)
+  _ensures(*out_page < 512u && *out_slot < 512u)
 {
   *out_page = (hash / INSTANCE_SLOTS) % INSTANCE_PAGES;
   *out_slot = hash % INSTANCE_SLOTS;
@@ -290,14 +290,15 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     return source;
   if (tp->incomplete)
     return TYPE_POISON;
+  /* 同じ実引数を異なる仮引数に渡す場合も分散させ、登録時にも同じハッシュを使う。 */
+  unsigned hash = 0;
+  for (const TypeMapper *m = &mapper; m; m = m->next)
+    hash = (hash ^ m->argument ^ (m->parameter * 16777619u)) * 2654435761u;
+  hash ^= source;
   bool cache_def = (tp->kind == TYPE_DEFERRED || tp->kind == TYPE_INDEXED) && !tp->incomplete;
   if (tp->kind == TYPE_UNION || tp->kind == TYPE_ARRAY || tp->kind == TYPE_PROMISE ||
       tp->kind == TYPE_FUNCTION || tp->kind == TYPE_CLASS || tp->kind == TYPE_TUPLE || tp->kind == TYPE_COLLECTION ||
       (tp->kind == TYPE_RECORD && !tp->application) || tp->kind == TYPE_APPLICATION || cache_def) {
-    unsigned hash = 0;
-    for (const TypeMapper *m = &mapper; m; m = m->next)
-      hash = (hash ^ m->argument) * 2654435761u;
-    hash ^= source;
     unsigned page = 0, slot = 0;
     v2_instance_slot(hash, &page, &slot);
     uint32_t source_uid = tp->uid;
@@ -402,12 +403,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       return TYPE_POISON;
     TypeId res = v2_type(g, t);
     if (res != TYPE_POISON) {
-      unsigned h = 0;
-      for (const TypeMapper *m = &mapper; m; m = m->next)
-        h = (h ^ m->argument) * 2654435761u;
-      h ^= source;
       unsigned pg = 0, sl = 0;
-      v2_instance_slot(h, &pg, &sl);
+      v2_instance_slot(hash, &pg, &sl);
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
@@ -435,7 +432,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     V2Type target = g->types[t.base];
     if (!t.count || t.count != target.parameter_count || !target.parameters)
       return TYPE_POISON;
-    TypeMapper *args = alloc_zero(g->arena, t.count * sizeof *args);
+    TypeMapper local_args[4];
+    TypeMapper *args = t.count <= 4 ? local_args : alloc_zero(g->arena, t.count * sizeof *args);
     for (uint32_t j = 0; j < t.count; j++) {
       TypeId arg = substitute(g, t.members[j], mapper, pending, depth + 1);
       if (arg == TYPE_POISON)
@@ -471,12 +469,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
         t.members[j] = args[j].argument;
       TypeId res = v2_type(g, t);
       if (res != TYPE_POISON) {
-        unsigned h = 0;
-        for (const TypeMapper *m = &mapper; m; m = m->next)
-          h = (h ^ m->argument) * 2654435761u;
-        h ^= source;
         unsigned pg = 0, sl = 0;
-        v2_instance_slot(h, &pg, &sl);
+        v2_instance_slot(hash, &pg, &sl);
         Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
         Instantiated *en = NEW(g->arena, Instantiated);
         *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
@@ -775,12 +769,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
     t.aliasTypeArguments = args;
     TypeId res = v2_type(g, t);
     if (res != TYPE_POISON) {
-      unsigned h = 0;
-      for (const TypeMapper *m = &mapper; m; m = m->next)
-        h = (h ^ m->argument) * 2654435761u;
-      h ^= source;
       unsigned pg = 0, sl = 0;
-      v2_instance_slot(h, &pg, &sl);
+      v2_instance_slot(hash, &pg, &sl);
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
@@ -876,12 +866,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
       t.base = args[0];
     TypeId res = v2_type(g, t);
     if (res != TYPE_POISON) {
-      unsigned h = 0;
-      for (const TypeMapper *m = &mapper; m; m = m->next)
-        h = (h ^ m->argument) * 2654435761u;
-      h ^= source;
       unsigned pg = 0, sl = 0;
-      v2_instance_slot(h, &pg, &sl);
+      v2_instance_slot(hash, &pg, &sl);
       Instantiated *hd = (g->instances && g->instances[pg]) ? g->instances[pg]->slots[sl] : NULL;
       Instantiated *en = NEW(g->arena, Instantiated);
       *en = (Instantiated){source, res, g->types[source].uid, g->types[res].uid, mapper, hd};
@@ -910,11 +896,6 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instanc
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_CLASS && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
-  /* 先頭の引数が共通でも後続の型引数で分散させ、同一性はチェーン全体で判定する。 */
-  unsigned hash = 0;
-  for (const TypeMapper *m = &mapper; m; m = m->next)
-    hash = (hash ^ m->argument) * 2654435761u;
-  hash ^= source;
   unsigned page = 0, slot = 0;
   v2_instance_slot(hash, &page, &slot);
   uint32_t source_uid = t.uid;
