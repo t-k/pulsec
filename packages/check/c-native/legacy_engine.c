@@ -7810,11 +7810,19 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                     mask |= ARM_PLAIN;
                     if (ir->kinds[arm] == PULSEC_TK_RECORD && ir->b[arm] == 0)
                       tmask |= TRUTH_FALSY | TRUTH_TRUTHY;
-                    else if (ir->kinds[arm] == PULSEC_TK_RECORD &&
-                             (property(ir, arm, "length") || property(ir, arm, "toString") ||
-                              property(ir, arm, "valueOf") || property(ir, arm, "toLocaleString")))
-                      tmask |= TRUTH_UNSURE;
-                    else
+                    else if (ir->kinds[arm] == PULSEC_TK_RECORD) {
+                      bool prim_like = false;
+                      for (unsigned k = ir->a[arm]; k < ir->a[arm] + ir->b[arm]; k++) {
+                        Type pt = ir->props[k];
+                        if (ir->keys[k] == PULSEC_KEY_INDEX_STRING ||
+                            (ir->key_names[k] && eq(ir->key_names[k], "length")) ||
+                            (pt && ir->kinds[pt] == PULSEC_TK_FUNCTION)) {
+                          prim_like = true;
+                          break;
+                        }
+                      }
+                      tmask |= prim_like ? TRUTH_UNSURE : TRUTH_TRUTHY;
+                    } else
                       tmask |= TRUTH_TRUTHY;
                   } else {
                     mask |= ARM_UNSURE;

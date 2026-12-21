@@ -964,19 +964,21 @@ function acceptsFalsyPrimitive(checker: TsTypes.TypeChecker, type: TsTypes.Type)
   if (
     type.getCallSignatures().length > 0 ||
     type.getConstructSignatures().length > 0 ||
-    checker.getIndexTypeOfType(type, ts.IndexKind.Number) !== undefined ||
     checker.getIndexTypeOfType(type, ts.IndexKind.String) !== undefined
   ) {
     return false
   }
+  const hasNumIndex = checker.getIndexTypeOfType(type, ts.IndexKind.Number) !== undefined
   const reqProps = type.getProperties().filter((p) => (p.flags & ts.SymbolFlags.Optional) === 0)
-  if (reqProps.length === 0) return true
-  const prims = [
-    checker.getStringType(),
-    checker.getNumberType(),
-    checker.getBooleanType(),
-    checker.getBigIntType(),
-  ]
+  if (reqProps.length === 0 && !hasNumIndex) return true
+  const prims = hasNumIndex
+    ? [checker.getStringType()]
+    : [
+        checker.getStringType(),
+        checker.getNumberType(),
+        checker.getBooleanType(),
+        checker.getBigIntType(),
+      ]
   for (const prim of prims) {
     const apparent = checker.getApparentType(prim)
     if (reqProps.every((p) => checker.getPropertyOfType(apparent, p.name) !== undefined)) return true
@@ -984,10 +986,32 @@ function acceptsFalsyPrimitive(checker: TsTypes.TypeChecker, type: TsTypes.Type)
   return false
 }
 
-/** 要素アクセスが未検査インデックスにより実行時undefinedになり得るか。 */
+/** 式が未検査インデックスアクセスにより実行時undefinedになり得るか。 */
 function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Expression): boolean {
   let cur = expr
   while (ts.isParenthesizedExpression(cur)) cur = cur.expression
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return isPossiblyUncheckedIndex(checker, cur.left) || isPossiblyUncheckedIndex(checker, cur.right)
+    }
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+      return isPossiblyUncheckedIndex(checker, cur.right)
+    }
+  }
+  if (ts.isConditionalExpression(cur)) {
+    return isPossiblyUncheckedIndex(checker, cur.whenTrue) || isPossiblyUncheckedIndex(checker, cur.whenFalse)
+  }
+  if (ts.isPropertyAccessExpression(cur)) {
+    const objType = checker.getNonNullableType(checker.getTypeAtLocation(cur.expression))
+    if (
+      checker.getPropertyOfType(objType, cur.name.text) === undefined &&
+      checker.getIndexTypeOfType(objType, ts.IndexKind.String) !== undefined
+    ) {
+      return true
+    }
+    return false
+  }
   if (!ts.isElementAccessExpression(cur)) return false
   const objType = checker.getNonNullableType(checker.getTypeAtLocation(cur.expression))
   if (checker.isTupleType(objType)) {
@@ -999,11 +1023,24 @@ function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Ex
     }
     return true
   }
-  return (
+  if (
     checker.isArrayType(objType) ||
     checker.getIndexTypeOfType(objType, ts.IndexKind.Number) !== undefined ||
     checker.getIndexTypeOfType(objType, ts.IndexKind.String) !== undefined
-  )
+  ) {
+    return true
+  }
+  const argType = checker.getTypeAtLocation(cur.argumentExpression)
+  if ((argType.flags & ts.TypeFlags.ESSymbolLike) !== 0) {
+    if ((argType.flags & ts.TypeFlags.UniqueESSymbol) !== 0) {
+      const symName = (argType as TsTypes.UniqueESSymbolType).escapedName
+      if (objType.getProperties().some((p) => p.escapedName === symName)) return false
+    }
+    if (checker.getIndexInfosOfType(objType).some((info) => (info.keyType.flags & ts.TypeFlags.ESSymbolLike) !== 0)) {
+      return true
+    }
+  }
+  return false
 }
 
 function truthinessOfType(
@@ -1145,12 +1182,24 @@ function nullishnessOfType(
   return 'never-nullish'
 }
 
-/** 連続オプショナルチェーン(x?.a?.b)の非短絡時のプロパティ型を取得する。 */
+/** 連続オプショナルチェーン(x?.a?.b / x?.a()?.b / x?.a[0]?.b)の非短絡時の型を取得する。 */
 function nonShortCircuitedType(checker: TsTypes.TypeChecker, expr: TsTypes.Expression): TsTypes.Type {
-  if (ts.isOptionalChain(expr) && ts.isPropertyAccessExpression(expr)) {
-    const base = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
-    const sym = checker.getPropertyOfType(base, expr.name.text)
-    if (sym) return checker.getTypeOfSymbolAtLocation(sym, expr)
+  if (ts.isOptionalChain(expr)) {
+    if (ts.isPropertyAccessExpression(expr)) {
+      const base = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
+      const sym = checker.getPropertyOfType(base, expr.name.text)
+      if (sym) return checker.getTypeOfSymbolAtLocation(sym, expr)
+    } else if (ts.isCallExpression(expr)) {
+      const calleeType = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
+      const sigs = calleeType.getCallSignatures()
+      if (sigs.length === 1) return sigs[0].getReturnType()
+    } else if (ts.isElementAccessExpression(expr)) {
+      const base = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
+      if (checker.isTupleType(base) && ts.isNumericLiteral(expr.argumentExpression)) {
+        const elem = tupleElementAt(checker, base as TsTypes.TypeReference, Number(expr.argumentExpression.text))
+        if (elem) return elem
+      }
+    }
   }
   return checker.getTypeAtLocation(expr)
 }

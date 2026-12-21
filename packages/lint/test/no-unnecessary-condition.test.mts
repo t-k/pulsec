@@ -150,6 +150,14 @@ test('no-unnecessary-condition allows constant loops and handles literals, narro
   compare(t, 'export function g() { if ({}) {} }', 1, true)
   compare(t, 'export function g(x?: { a: { b: number } }) { return x?.a?.b; }', 1, false)
   compare(t, 'export function g(x?: { a: { b: number } }) { return (x?.a)?.b; }', 0, false)
+  // R2 regressions: primitive method structural type, numeric index type, unchecked index in &&/??, symbol/dot index signature, chained call/tuple ?.
+  compare(t, 'export function g(x: { charAt(i: number): string }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(x: { [i: number]: string }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(xs: { x: number }[], i: number) { if (xs[i] && true) {} return (xs[i] && 1) ?? 2; }', 0, false)
+  compare(t, 'export function g(x: { [s: symbol]: { a: number } }, s: symbol) { return x[s]?.a; }', 0, false)
+  compare(t, 'export function g(x: Record<string, { a: number }>) { return x.missing?.a; }', 0, false)
+  compare(t, 'export function g(x?: { a(): { b: number } }) { return x?.a()?.b; }', 1, false)
+  compare(t, 'export function g(x?: { a: [{ b: number }] }) { return x?.a[0]?.b; }', 1, false)
 })
 
 test('no-unnecessary-condition messages and RuleTester', () => {
