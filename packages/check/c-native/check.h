@@ -98,6 +98,10 @@ struct Module {
   Report *reports;
   Directive *directives;
   Arena arena;
+#ifndef PULSEC_LINT_ONLY
+  void *v2_ast;
+  bool v2_parsed_ok;
+#endif
 };
 typedef struct {
   Arena arena;
@@ -133,8 +137,9 @@ void parse(Module *, bool lint);
 #ifndef PULSEC_LINT_ONLY
 void scan_directives(Module *);
 #endif
-void legacy_check_module(Project *p, Module *m);
-typedef enum { DISCOVER, PARSE, CHECK } Phase;
+struct LegacyIR;
+void legacy_check_module(Project *p, Module *m, Arena *arena, struct LegacyIR **workspace);
+typedef enum { DISCOVER, PARSE, CHECK, V2_PARSE } Phase;
 void run_phase(Project *, Phase);
 void run(Project *);
 int emit(const Project *);

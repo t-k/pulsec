@@ -1,4 +1,7 @@
 #include "check.h"
+#ifndef PULSEC_LINT_ONLY
+#include "v2/ast.h"
+#endif
 #include "analyzer.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/ast.h"
@@ -765,6 +768,11 @@ static bool match(const char *pat, const char *path) {
   if (strncmp(pat, path, star - pat))
     return false;
   path += star - pat;
+  /* 再帰パターンの末尾が単純な拡張子指定なら最後の要素だけを照合する。 */
+  if (star[3] == '*' && star[4] == '.' && !strpbrk(star + 4, "/*?[\\")) {
+    const char *leaf = strrchr(path, '/');
+    return ends(leaf ? leaf + 1 : path, star + 4);
+  }
   do {
     if (!fnmatch(star + 3, path, FNM_PATHNAME))
       return true;
@@ -1305,6 +1313,8 @@ typedef struct {
 static void *worker(void *data) {
   Pool *pool = data;
   Project *p = pool->project;
+  Arena arena = {0};
+  struct LegacyIR *workspace = NULL;
   for (;;) {
     size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
     if (i >= p->count)
@@ -1314,9 +1324,19 @@ static void *worker(void *data) {
       discover(p, m);
     else if (pool->phase == PARSE)
       parse(m, p->lint);
+#ifndef PULSEC_LINT_ONLY
+    else if (pool->phase == V2_PARSE) {
+      V2Ast *ast = calloc(1, sizeof *ast);
+      if (ast) {
+        m->v2_parsed_ok = v2_parse(ast, m->source, m->size, m->tsx, m->declaration);
+        m->v2_ast = ast;
+      }
+    }
+#endif
     else if (!p->lint || m->root)
-      legacy_check_module(p, m);
+      legacy_check_module(p, m, &arena, &workspace);
   }
+  release(&arena);
   return NULL;
 }
 static size_t worker_thread_count(size_t file_count, int64_t cpus)
