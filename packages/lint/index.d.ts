@@ -62,6 +62,7 @@ export const noFloatingPromises: Rule
 export const awaitThenable: Rule
 export const noMisusedPromises: Rule
 export const switchExhaustivenessCheck: Rule
+export const noUnnecessaryCondition: Rule
 export const recommended: readonly Rule[]
 export const strict: readonly Rule[]
 export const nativeAvailable: boolean

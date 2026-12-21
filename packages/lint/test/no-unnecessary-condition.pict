@@ -1,0 +1,5 @@
+Context: if, while, ternary, and, or, nullish, opt-chain
+Type: boolean, true-lit, false-lit, object, empty-object, string, number, null-only, undef-only, obj-or-undef, any, unknown
+Form: identifier, call
+
+IF [Context] = "opt-chain" THEN [Type] IN {"object", "obj-or-undef", "null-only", "undef-only", "any", "unknown"};

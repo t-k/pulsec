@@ -598,7 +598,7 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
     if (l->sites && (t->kind == WORD || t->kind == SYMBOL) && !(prev && (eq(prev->text, ".") || eq(prev->text, "?."))) &&
         (eq(t->text, "await") || eq(t->text, "if") || eq(t->text, "while") || eq(t->text, "for") ||
          eq(t->text, "switch") || eq(t->text, "?") || eq(t->text, "!") || eq(t->text, "&&") ||
-         eq(t->text, "||") || eq(t->text, "..."))) {
+         eq(t->text, "||") || eq(t->text, "??") || eq(t->text, "?.") || eq(t->text, "..."))) {
       TokenRef *site = NEW(&m->arena, TokenRef);
       *site = (TokenRef){t, m->sites};
       m->sites = site;
