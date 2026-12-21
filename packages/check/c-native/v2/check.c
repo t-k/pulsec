@@ -341,6 +341,7 @@ typedef struct NamespaceScope {
 } NamespaceScope;
 typedef struct {
   TypeId formal, actual, arguments[8];
+  TypeId self;
   unsigned depth;
   uint32_t formal_uid, actual_uid;
   uint64_t epoch;
@@ -3958,20 +3959,23 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
       return false;
     }
   }
-  if (!c->constraint_memo)
-    c->constraint_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
-  unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
-  ConstraintMemo *entry = &c->constraint_memo[key % 8192];
-  /* 祖先と部分木が交わる可能性があれば再検査する。 */
-  if (entry->epoch && entry->epoch == c->graph.relations_epoch && entry->self == c->self &&
-      entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
-      (depth == 0) == (entry->depth == 0) &&
-      (entry->result ? depth <= entry->depth : depth >= entry->depth) &&
-      entry->arg == arg && entry->constraint == constraint &&
-      (!entry->result || !(entry->visited & ancestors))) {
-    if (parent && entry->result)
-      parent->visited |= entry->visited;
-    return entry->result;
+  uint64_t entry_epoch = c->graph.relations_epoch;
+  ConstraintMemo *entry = NULL;
+  if (!c->active_records && !c->active_methods) {
+    if (!c->constraint_memo)
+      c->constraint_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
+    unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
+    entry = &c->constraint_memo[key % 8192];
+    /* 祖先と部分木が交わる可能性があれば再検査する。 */
+    if (entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
+        entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
+        entry->depth == depth &&
+        entry->arg == arg && entry->constraint == constraint &&
+        (!entry->result || !(entry->visited & ancestors))) {
+      if (parent && entry->result)
+        parent->visited |= entry->visited;
+      return entry->result;
+    }
   }
   /* 同じ別名の異なる実引数も再帰判定に使うため、経路の印には仮引数側のIDを使う。 */
   const V2Type *a = &c->graph.types[arg], *b = &c->graph.types[constraint];
@@ -3987,9 +3991,9 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
     if (!result)
       parent->cyclic |= frame.cyclic;
   }
-  if (!frame.cyclic || result)
+  if (entry && entry_epoch == c->graph.relations_epoch && (!frame.cyclic || result))
     *entry = (ConstraintMemo){arg, constraint, depth, c->graph.types[arg].uid, c->graph.types[constraint].uid,
-                              c->self, c->graph.relations_epoch, frame.visited, result};
+                              c->self, entry_epoch, frame.visited, result};
   return result;
 }
 
@@ -19893,9 +19897,11 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         args[n++] = m->argument;
         m = m->next ? m + 1 : NULL;
       }
-      FailedInference *entry = q && map && map == c->inference_map && !m ?
+      uint64_t entry_epoch = c->graph.relations_epoch;
+      bool can_memo = !c->active_records && !c->active_constraints && !c->active_methods;
+      FailedInference *entry = can_memo && q && map && map == c->inference_map && !m ?
           &c->failed_inference[(p->type * 31u + q->type + depth) % 256] : NULL;
-      if (entry && entry->epoch && entry->epoch == c->graph.relations_epoch &&
+      if (entry && entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
           entry->formal == p->type && entry->actual == q->type && entry->depth == depth &&
           entry->formal_uid == c->graph.types[p->type].uid && entry->actual_uid == c->graph.types[q->type].uid &&
           !memcmp(args, entry->arguments, n * sizeof(TypeId))) {
@@ -19912,7 +19918,7 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
         }
       }
       if (!prop_ok) {
-        bool same = entry != NULL;
+        bool same = entry != NULL && entry_epoch == c->graph.relations_epoch;
         for (unsigned j = 0; same && j < n; j++)
           same = args[j] == map[j].argument;
         if (same) {
@@ -19920,8 +19926,9 @@ static bool infer_argument(Checker *c, TypeMapper *map, TypeId formal, TypeId ac
           entry->actual_uid = c->graph.types[q->type].uid;
           entry->formal = p->type;
           entry->actual = q->type;
+          entry->self = c->self;
           entry->depth = depth;
-          entry->epoch = c->graph.relations_epoch;
+          entry->epoch = entry_epoch;
           memcpy(entry->arguments, args, n * sizeof(TypeId));
         }
         fits = false;
@@ -21234,7 +21241,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   uint32_t record_count = 0;
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD && !x.incomplete && !y.incomplete &&
       !y.signature && !y.construct && !y.base && !y.number_index && y.properties) {
-    bool record_failed = true;
+    bool record_failed = !x.heritage && !x.other_bases && !x.application && !x.base;
     ConstraintFrame frame = {source, target, rec_parent, rec_bit, rec_anc | rec_bit, false};
     c->active_records = &frame;
     bool all_ok = true;
@@ -21257,11 +21264,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       rec_parent->visited |= frame.visited;
       rec_parent->cyclic |= frame.cyclic;
     }
-    if (all_ok) {
-      if (memo && !frame.cyclic)
-        *memo = (ConstraintMemo){source, target, depth, x.uid, y.uid, c->self, c->graph.relations_epoch, 0, true};
+    c->rec_visited |= frame.visited;
+    c->rec_cyclic |= frame.cyclic;
+    if (all_ok)
       AA_RETURN(true);
-    }
     if (record_failed) {
       record_epoch = c->graph.relations_epoch;
       record_count = c->graph.count;
@@ -21657,8 +21663,6 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       if (expanded == failed_source && epoch_source && epoch_source == c->graph.relations_epoch && count_source == c->graph.count)
         AA_RETURN(false);
       bool result = accepts_argument(c, expanded, target, depth + 1);
-      if (memo && !rec_parent)
-        *memo = (ConstraintMemo){source, target, depth, x.uid, y.uid, c->self, c->graph.relations_epoch, 0, result};
       AA_RETURN(result);
     }
   }
@@ -21668,8 +21672,6 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       if (expanded == failed_target && epoch_target && epoch_target == c->graph.relations_epoch && count_target == c->graph.count)
         AA_RETURN(false);
       bool result = accepts_argument(c, source, expanded, depth + 1);
-      if (memo && !rec_parent)
-        *memo = (ConstraintMemo){source, target, depth, x.uid, y.uid, c->self, c->graph.relations_epoch, 0, result};
       AA_RETURN(result);
     }
   }
@@ -21700,8 +21702,8 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       rec_parent->visited |= frame.visited;
       rec_parent->cyclic |= frame.cyclic;
     }
-    if (memo && !frame.cyclic)
-      *memo = (ConstraintMemo){source, target, depth, x.uid, y.uid, c->self, c->graph.relations_epoch, fits ? 0 : frame.visited, fits};
+    c->rec_visited |= frame.visited;
+    c->rec_cyclic |= frame.cyclic;
     AA_RETURN(fits);
   }
   if (x.kind == TYPE_FUNCTION && y.kind == TYPE_FUNCTION && !x.signature->generic && !y.signature->generic &&
@@ -47141,12 +47143,13 @@ static bool erased_tuple_map(Checker *c, V2Type application, V2Type target) {
 static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (depth >= 64 || a == TYPE_POISON || b == TYPE_POISON)
     return false;
+  uint64_t entry_epoch = c->graph.relations_epoch;
   ConstraintMemo *memo = NULL;
   if (!c->active_records && !c->active_constraints && !c->active_methods) {
     if (!c->overload_memo)
       c->overload_memo = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
     memo = &c->overload_memo[(a * 31u + b + depth * 137u) % 1024];
-    if (memo->epoch && memo->epoch == c->graph.relations_epoch && memo->self == c->self &&
+    if (memo->epoch && memo->epoch == entry_epoch && memo->self == c->self &&
         memo->arg_uid == c->graph.types[a].uid && memo->constraint_uid == c->graph.types[b].uid &&
         memo->depth == depth && memo->arg == a && memo->constraint == b)
       return memo->result;
@@ -47732,8 +47735,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
           break;
       }
     }
-    if (memo)
-      *memo = (ConstraintMemo){a, b, depth, x.uid, y.uid, c->self, c->graph.relations_epoch, 0, result};
+    if (memo && entry_epoch == c->graph.relations_epoch)
+      *memo = (ConstraintMemo){a, b, depth, x.uid, y.uid, c->self, entry_epoch, 0, result};
     return result;
   }
   if (x.kind == TYPE_TUPLE && y.kind == TYPE_ARRAY && (!x.readonly || y.readonly)) {

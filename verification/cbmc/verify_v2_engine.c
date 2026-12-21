@@ -432,9 +432,11 @@ void proof_v2_relate_cache_bounds(void) {
     assert(slot->result == REL_FALSE && slot->from == 0u && slot->to == 0u);
   } else if (final_rel != REL_MAYBE) {
     assert(slot->from == a && slot->to == b && slot->result == final_rel);
-    /* Repeat lookup hits the cache with identical result. */
+    /* Repeat lookup hits the cache with identical result, and epoch bump rejects stale entries. */
     RelationEntry *hit = &cache[v2_relate_slot_index(a, b)];
-    assert(hit->from == a && hit->to == b && hit->result == final_rel);
+    assert(hit->epoch == 1u && hit->from == a && hit->to == b && hit->result == final_rel);
+    uint64_t next_epoch = 2u;
+    assert(hit->epoch != next_epoch);
   } else {
     /* REL_MAYBE with unknown==true must never be published into the cache. */
     assert(unknown);

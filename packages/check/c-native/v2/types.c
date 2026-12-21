@@ -909,7 +909,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
         g->types[args[0]].kind == TYPE_DEFERRED && g->types[args[0]].literal &&
         eq(g->types[args[0]].literal, "Partial") && g->types[args[0]].aliasCount == 1)
       return args[0];
-    if (t.aliasCount && t.base == tp->base && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
+    if (t.aliasCount && t.base == g->types[source].base && !memcmp(t.aliasTypeArguments, args, t.aliasCount * sizeof *args))
       return source;
     if (args == local_args) {
       TypeId *heap_args = alloc_zero(g->arena, t.aliasCount * sizeof *heap_args);
