@@ -9487,7 +9487,8 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
         m->unsupported = true;
     return;
   }
-  if (p->lint && !p->typed && !strstr(m->source, "debugger"))
+  if (p->lint && !(p->typed || p->floating || p->await_thenable || p->misused_promises) &&
+      !strstr(m->source, "debugger"))
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = ir};
   /* Only the builtin prefix is live. Local entries start zeroed in scratch. */
