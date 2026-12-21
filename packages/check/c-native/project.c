@@ -6,6 +6,7 @@
 #include "check.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/ast.h"
+#include "v2/snapshot.h"
 #endif
 #include "analyzer.h"
 #ifndef PULSEC_LINT_ONLY
@@ -996,11 +997,13 @@ static Module *add(Project *p, const char *path, bool root, Edge *edge) {
   }
   return file;
 }
-static bool walk(Project *p, Config *c, const char *dir, int depth) {
+/* resolved: dir is already its own realpath, as for a real child of one. */
+static bool walk(Project *p, Config *c, const char *dir, int depth, bool resolved) {
   if (depth > 80)
     return false;
-  char canonical[PATH_MAX];
-  if (!realpath(dir, canonical))
+  char real[PATH_MAX];
+  const char *canonical = resolved ? dir : realpath(dir, real);
+  if (!canonical)
     return false;
   DIR *d = opendir(dir);
   if (!d)
@@ -1032,7 +1035,7 @@ static bool walk(Project *p, Config *c, const char *dir, int depth) {
     if (link)
       p->unsupported_config = true;
     else if (subdir)
-      ok = walk(p, c, path, depth + 1);
+      ok = walk(p, c, path, depth + 1, eq(dir, canonical));
     else if ((ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts")) &&
              (!c->include || matches(c->include, path)))
       ok = add_canonical(p, eq(dir, canonical) ? path : join(&p->arena, canonical, e->d_name), true) != NULL;
@@ -1397,6 +1400,7 @@ static void discover(const Project *p, Module *m) {
 typedef struct {
   Project *project;
   atomic_size_t next;
+  atomic_flag lib_claimed;
   Phase phase;
 } Pool;
 static void *worker(void *data) {
@@ -1404,6 +1408,15 @@ static void *worker(void *data) {
   Project *p = pool->project;
   Arena arena = {0};
   struct LegacyIR *workspace = NULL;
+#ifndef PULSEC_LINT_ONLY
+  /* The v2 check validates the embedded lib image after discovery. Exactly one
+     worker does it here, alongside the file reads; run_phase joins it first. */
+  if (pool->phase == DISCOVER && p->check_v2 && !p->lint &&
+      !atomic_flag_test_and_set_explicit(&pool->lib_claimed, memory_order_relaxed)) {
+    V2Snapshot lib;
+    (void)v2_embedded(&lib);
+  }
+#endif
   for (;;) {
     size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
     if (i >= p->count)
@@ -1443,7 +1456,7 @@ static size_t worker_thread_count(size_t file_count, int64_t cpus)
 void run_phase(Project *p, Phase phase) {
   long cpus = p->count <= 8 ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
   size_t n = p->count == 0 ? 0 : worker_thread_count(p->count, (int64_t)cpus);
-  Pool pool = {.project = p, .phase = phase};
+  Pool pool = {.project = p, .lib_claimed = ATOMIC_FLAG_INIT, .phase = phase};
   atomic_init(&pool.next, 0);
   pthread_t threads[8];
   size_t count = 0;
@@ -1585,7 +1598,7 @@ bool load_project(Project *p, const char *path) {
     if (!add(p, j->value, true, NULL))
       return false;
   size_t explicit_count = p->count;
-  if (!c.include && !c.files && !walk(p, &c, parent(a, real), 0))
+  if (!c.include && !c.files && !walk(p, &c, parent(a, real), 0, false))
     return false;
   for (Json *j = c.include ? c.include->child : NULL; j; j = j->next) {
     const char *pattern = j->value;
@@ -1596,7 +1609,7 @@ bool load_project(Project *p, const char *path) {
       continue;
     }
     const char *root = wild ? parent(a, format(a, "%.*s", (int)(wild - pattern), pattern)) : pattern;
-    if (directory(root) && !walk(p, &c, root, 0))
+    if (directory(root) && !walk(p, &c, root, 0, false))
       return false;
   }
   if (!p->count)

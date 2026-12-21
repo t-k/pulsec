@@ -390,7 +390,6 @@ typedef struct Checker {
   struct ConstraintFrame *active_constraints, *active_methods, *active_records;
   uint64_t rec_visited;
   bool rec_cyclic;
-  uint32_t last_line, last_start;
   bool in_function, terminated, async, switch_break, break_targets_switch;
   PendingArrow *arrows;
   Signature *inferring_signature;
@@ -533,8 +532,9 @@ static const char *display_at(Checker *c, TypeId id, unsigned depth) {
 }
 static const char *display(Checker *c, TypeId id) { return display_at(c, id, 0); }
 
-/* Library declarations have separate checkers but share immutable snapshot
-   text. Index each visited prefix once, including out-of-order references. */
+/* Declarations are visited out of order, and library declarations have
+   separate checkers over shared snapshot text. Index each visited prefix of
+   any immutable source once. */
 struct LibraryLines {
   const char *source;
   uint32_t *starts, count, capacity, scanned;
@@ -551,9 +551,24 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
     lines->next = c->graph.library_lines;
     c->graph.library_lines = lines;
   }
-  for (uint32_t j = lines->scanned; j < pos; j++) {
-    uint8_t ch = (uint8_t)c->source[j];
-    if (!v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)c->source[j + 1] : 0u))
+  /* Only '\n' and '\r' can end a line, so memchr skips ordinary text. The
+     bounded window keeps a source with only '\r' endings linear. */
+  uint32_t j = lines->scanned;
+  while (j < pos) {
+    uint32_t stop = pos - j > 256u ? j + 256u : pos;
+    const char *lf = memchr(c->source + j, '\n', stop - j);
+    if (lf)
+      stop = (uint32_t)(lf - c->source);
+    const char *cr = memchr(c->source + j, '\r', stop - j);
+    if (cr)
+      stop = (uint32_t)(cr - c->source);
+    else if (!lf) {
+      j = stop;
+      continue;
+    }
+    uint8_t ch = (uint8_t)c->source[stop];
+    j = stop + 1;
+    if (!v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)c->source[j] : 0u))
       continue;
     if (lines->count == lines->capacity) {
       lines->capacity = v2_check_lines_next_cap(lines->capacity);
@@ -562,7 +577,7 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
         memcpy(starts, lines->starts, lines->count * sizeof *starts);
       lines->starts = starts;
     }
-    lines->starts[lines->count++] = j + 1;
+    lines->starts[lines->count++] = j;
   }
   if (pos > lines->scanned)
     lines->scanned = pos;
@@ -572,24 +587,8 @@ static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
 }
 
 static V2Diag *location(Checker *c, uint32_t i) {
-  uint32_t pos = c->ast->atoms[i].start, start = 0, line = 1;
-  if (c->lib && c->ast->atoms == c->lib->atoms) {
-    line = library_line(c, pos, &start);
-  } else {
-    if (c->last_line && c->last_start <= pos) {
-      start = c->last_start;
-      line = c->last_line;
-    }
-    for (uint32_t j = start; j < pos; j++) {
-      uint8_t ch = (uint8_t)c->source[j];
-      if (v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)c->source[j + 1] : 0u)) {
-        line++;
-        start = j + 1;
-      }
-    }
-    c->last_start = start;
-    c->last_line = line;
-  }
+  uint32_t pos = c->ast->atoms[i].start, start = 0;
+  uint32_t line = library_line(c, pos, &start);
   V2Diag *d = NEW(c->graph.arena, V2Diag);
   *d = (V2Diag){.file_name = c->module->path, .line = line,
                 .column = 1 + v2_utf16(c->source + start, pos - start)};
@@ -3970,10 +3969,12 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   uint64_t entry_epoch = (*c->graph.relations_epoch);
   ConstraintMemo *entry = NULL;
   if (!c->active_records && !c->active_methods) {
+    /* Every checker zeroes its own memo, so the slot count trades that cost
+       against recomputation. Lookups compare the whole key. */
     if (!c->constraint_memo)
-      c->constraint_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
+      c->constraint_memo = alloc_zero(c->graph.arena, 2048 * sizeof(ConstraintMemo));
     unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
-    entry = &c->constraint_memo[key % 8192];
+    entry = &c->constraint_memo[key % 2048];
     /* 祖先と部分木が交わる可能性があれば再検査する。 */
     if (entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
         entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
@@ -20786,8 +20787,8 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   uint64_t aa_epoch = (*c->graph.relations_epoch);
   if (!c->active_constraints && !c->active_methods) {
     if (!c->argument_memo)
-      c->argument_memo = alloc_zero(c->graph.arena, 4096 * sizeof(ConstraintMemo));
-    memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 4096];
+      c->argument_memo = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
+    memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 1024];
     if (memo->epoch && memo->epoch == aa_epoch && memo->self == c->self &&
         memo->arg_uid == aa_x_uid && memo->constraint_uid == aa_y_uid &&
         memo->arg == source && memo->constraint == target &&
@@ -55348,8 +55349,10 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   if (!strncmp(c.source, "\xef\xbb\xbf", 3))
     c.source += 3;
   /* Only leading single-line pragmas apply. An ordinary string or a
-     comment after the first token must never disable body checking. */
-  if (strstr(c.source, "@ts-nocheck")) {
+     comment after the first token must never disable body checking.
+     Every pragma starts with "@ts-", so one search covers all of them. */
+  const char *pragma = strstr(c.source, "@ts-");
+  if (pragma && strstr(pragma, "@ts-nocheck")) {
     const char *cursor = c.source;
     for (;;) {
       cursor += strspn(cursor, " \t\r\n");
@@ -55380,7 +55383,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     c.tracked = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.tracked);
     c.used = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.used);
   }
-  if (strstr(m->source, "@ts-ignore") || strstr(m->source, "@ts-expect-error")) {
+  if (pragma && (strstr(pragma, "@ts-ignore") || strstr(pragma, "@ts-expect-error"))) {
     /* Reuse the trivia scanner without adding legacy exports to the v2 module. */
     Module trivia = {.tsx = m->tsx, .source = m->source, .size = m->size, .path = m->path, .declaration = m->declaration};
     scan_directives(&trivia);

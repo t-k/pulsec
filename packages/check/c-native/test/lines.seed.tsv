@@ -1,0 +1,5 @@
+Newline	Padding	Bom	Order	Wide	Files
+lf	short	absent	forward	ascii	single
+lf	short	absent	forward	ascii	pooled
+cr	long	absent	backward	ascii	single
+crlf	window	present	backward	astral	pooled

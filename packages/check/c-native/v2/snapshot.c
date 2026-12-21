@@ -265,7 +265,15 @@ uint32_t v2_spaces(const V2Snapshot *s, const V2Symbol *sym, const uint64_t acti
 
 #ifndef V2_GENERATOR
 extern const unsigned char v2_image[], v2_image_end[];
+/* The image is immutable, so one successful validation holds for the whole
+   process. Calls must not overlap: a discovery worker may make the first one,
+   and the caller reads the result only after joining it. */
 bool v2_embedded(V2Snapshot *s) {
-  return v2_snapshot_validate(s, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image);
+  static V2Snapshot validated;
+  if (!validated.header &&
+      !v2_snapshot_validate(&validated, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image))
+    return false;
+  *s = validated;
+  return true;
 }
 #endif

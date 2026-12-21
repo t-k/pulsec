@@ -575,10 +575,35 @@ typedef struct Checker {
   const char *source;
 } Checker;
 
+/* CBMC has no memchr body on every platform. The model reads exactly the bytes
+   the C library may read, so the bounds checks still cover the caller. */
+static const void *model_memchr(const void *data, int value, size_t size) {
+  const uint8_t *bytes = (const uint8_t *)data;
+  for (size_t i = 0; i < size; i++)
+    if (bytes[i] == (uint8_t)value)
+      return bytes + i;
+  return NULL;
+}
+
 static uint32_t library_line_step(struct LibraryLines *lines, const char *source, uint32_t pos, uint32_t *start) {
-  for (uint32_t j = lines->scanned; j < pos; j++) {
-    uint8_t ch = (uint8_t)source[j];
-    if (!v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)source[j + 1] : 0u))
+  /* Only '\n' and '\r' can end a line, so memchr skips ordinary text. The
+     bounded window keeps a source with only '\r' endings linear. */
+  uint32_t j = lines->scanned;
+  while (j < pos) {
+    uint32_t stop = pos - j > 256u ? j + 256u : pos;
+    const char *lf = model_memchr(source + j, '\n', stop - j);
+    if (lf)
+      stop = (uint32_t)(lf - source);
+    const char *cr = model_memchr(source + j, '\r', stop - j);
+    if (cr)
+      stop = (uint32_t)(cr - source);
+    else if (!lf) {
+      j = stop;
+      continue;
+    }
+    uint8_t ch = (uint8_t)source[stop];
+    j = stop + 1;
+    if (!v2_check_is_line_end(ch, ch == '\r' ? (uint8_t)source[j] : 0u))
       continue;
     if (lines->count == lines->capacity) {
       uint32_t next_cap = v2_check_lines_next_cap(lines->capacity);
@@ -591,7 +616,7 @@ static uint32_t library_line_step(struct LibraryLines *lines, const char *source
       lines->capacity = next_cap;
       lines->starts = starts;
     }
-    lines->starts[lines->count++] = j + 1;
+    lines->starts[lines->count++] = j;
   }
   if (pos > lines->scanned)
     lines->scanned = pos;

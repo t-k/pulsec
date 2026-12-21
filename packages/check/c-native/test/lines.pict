@@ -1,0 +1,6 @@
+Newline: lf, crlf, cr, mixed
+Padding: short, window, long
+Bom: absent, present
+Order: forward, backward
+Wide: ascii, astral
+Files: single, pooled
