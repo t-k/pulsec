@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/bundler",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Ultra-fast native C11+SIMD JavaScript/TypeScript bundler with Tree Shaking, Scope Hoisting, Code Splitting, Minifier, and HMR.",
   "keywords": [
     "bundler",
@@ -61,8 +61,8 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.10.8",
-    "@pulsec/analyzer": "^0.4.10",
-    "@pulsec/minifier": "^0.2.10"
+    "pulsec": "^0.10.9",
+    "@pulsec/analyzer": "^0.4.11",
+    "@pulsec/minifier": "^0.2.11"
   }
 }

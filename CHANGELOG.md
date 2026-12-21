@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.9] - 2026-12-21
+
+### Performance
+
+- **25/25 Real-World Sweep vs `tsc 7.1.2` & Biome on Both Linux and macOS (`@pulsec/check@0.5.9`, `@pulsec/lint@0.5.9`)**:
+  - Added O(1) `ground`-type short-circuit, copy-on-write `Property`/`Signature` lists, shared `TypeMapper` chains, tail-slot reclamation, and rollback index truncation without 512KB `UnionIndex` reallocation in `v2/types.c`.
+  - Compacted `V2Type` layout (216B → 176B), added exponential arena chunk growth (256KiB → 4MiB) with Linux `MADV_HUGEPAGE`, skipped normal-exit arena `free()` outside sanitizers, enabled `-O3` + LTO in `packages/check/c-native/build.mts`, added pointer/first-byte `eq()` short-circuiting, precomputed lexer keyword lengths + ASCII fast paths, `Property` name hashing, partial `UnionProof` initialization, and safe `ConstraintMemo` reuse.
+  - CI Benchmark vs `tsc 7.1.2`: **25/25 WIN on both Linux and macOS** (`kysely` `1.20x` Linux / `1.07x` macOS, `hono` `1.08x` Linux / `1.15x` macOS, `valibot` `1.39x` / `1.51x`, `zod` `1.80x` / `1.93x`, up to `8.10x` on `date-fns`) and **25/25 WIN vs Biome on Type-Aware Lint**.
+
+### Fixed
+
+- **Soundness & Memory Safety in `pulsec-check-c` (`@pulsec/check@0.5.9`)**:
+  - Fixed heap-buffer-overflow in `v2/check.c` `alias_reference()` where a `TypeId` was passed as an AST node index to `deferred()`.
+  - Made `relations_epoch` a shared monotonic pointer and added `from_uid`/`to_uid` validation to `RelationEntry` and `UnionEntry` caches so speculative rollbacks can never return stale relation results when a `TypeId` slot is reused.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.10.9 (`@pulsec/check` 0.5.9, `@pulsec/lint` 0.5.9, `@pulsec/bundler` 0.4.9, `@pulsec/analyzer` 0.4.11, `@pulsec/minifier` 0.2.11, `@pulsec/dts` 0.2.15, `@pulsec/vite` 0.3.15, `@pulsec/vitest` 0.3.15, `@pulsec/node` 0.1.18).
+
 ## [0.10.8] - 2026-12-21
 
 ### Added
