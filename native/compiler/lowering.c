@@ -4879,7 +4879,8 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
   /* The enum bodies inside, in order: from the opening brace to the end of the declaration. */
   uint32_t enum_member = index + 1;
   TmtGrammar_span enum_body = { 0, 0 };
-  bool skipped_colon_key = false;
+  uint32_t skipped_keys[16];
+  uint32_t skipped_count = 0;
   for (uint32_t at = body_first; accepted && at < body_last;) {
     const uint8_t byte = input.source[at];
     if (byte < 128 && !TmtGrammar_identifier_continue(byte)) { at++; continue; }
@@ -4906,12 +4907,12 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
      * counts below would differ and decline.
      */
     const uint32_t colon = behind_trivia(input, end, body_last);
-    if (colon < body_last && input.source[colon] == ':') {
+    if (colon < body_last && input.source[colon] == ':' && skipped_count < 16) {
       uint32_t before = first;
       while (before > body_first && (input.source[before - 1] == ' ' || input.source[before - 1] == '\t' ||
           input.source[before - 1] == '\n' || input.source[before - 1] == '\r')) before--;
       if (before > body_first && (input.source[before - 1] == '{' || input.source[before - 1] == ',')) {
-        skipped_colon_key = true;
+        skipped_keys[skipped_count++] = first;
         continue;
       }
     }
@@ -4932,19 +4933,22 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
     }
     words[slots[slot] - 1]++;
   }
-  bool reading = skipped_colon_key;
+  bool reading = skipped_count > 0;
   for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) if (words[ordinal] != 1) reading = true;
   if (accepted && reading) {
     accepted = read_references(scope, input.size);
     for (uint32_t reference = 0; accepted && reference < scope->reference_count; reference++) {
       const TmtGrammar_span read = scope->references[reference];
       if (read.first < body_first || read.last > body_last) continue;
+      for (uint32_t k = 0; k < skipped_count; k++) {
+        if (skipped_keys[k] == read.first) accepted = false;
+      }
       uint32_t slot = name_hash(input.source + read.first, read.last - read.first) & (capacity - 1);
       while (slots[slot] && !same_name(input, names[slots[slot] - 1], read)) slot = (slot + 1) & (capacity - 1);
       if (slots[slot]) reads[slots[slot] - 1]++;
     }
     for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) {
-      if ((words[ordinal] != 1 || skipped_colon_key) && words[ordinal] != 1 + reads[ordinal]) accepted = false;
+      if ((words[ordinal] != 1 || skipped_count > 0) && words[ordinal] != 1 + reads[ordinal]) accepted = false;
     }
   }
   free(slots);

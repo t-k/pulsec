@@ -135,4 +135,7 @@ test('case comma expressions ending in an exported namespace variable are never 
     assert.notEqual(result.backend, 'pulse', 'must decline case comma expression referencing namespace export');
     assert.match(result.code, /\bN\.s\b/, 'output must rewrite s to N.s');
   }
+  // Parameter shadowing + case comma expression must not cancel word/read counts.
+  const shadowed = 'namespace N {\nexport const s = 1;\nexport function f(s: number) { switch (1) { case 0, s: return 42; default: return 0; } }\nexport const r = f(5);\n}\n';
+  assert.notEqual(sameAsTypeScript(shadowed), 'pulse');
 });
