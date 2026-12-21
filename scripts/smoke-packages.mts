@@ -5,6 +5,7 @@
  * temp directory outside the monorepo, and verifies ESM/CJS imports, CLI binaries, and (with --e2e)
  * real `vite build` and `vitest run` execution.
  */
+import { hasLinker } from '../packages/wasm/native/toolchain.mts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -34,6 +35,8 @@ const appDir = path.join(tmp, 'app');
 fs.mkdirSync(packDir, { recursive: true });
 fs.mkdirSync(appDir, { recursive: true });
 
+const includeWasm = hasLinker || fs.existsSync(path.join(rootDir, 'packages/wasm/dist/pulsec.wasm'));
+if (!includeWasm) console.warn('Skipping @pulsec/wasm because both wasm-ld and pulsec.wasm are missing');
 try {
   // 1. Pack root `pulsec` and all 9 `@pulsec/*` packages.
   const pkgDirs = [
@@ -45,6 +48,7 @@ try {
     path.join(rootDir, 'packages/dts'),
     path.join(rootDir, 'packages/analyzer'),
     path.join(rootDir, 'packages/minifier'),
+    ...(includeWasm ? [path.join(rootDir, 'packages/wasm')] : []),
     path.join(rootDir, 'packages/bundler'),
     path.join(rootDir, 'packages/check'),
     path.join(rootDir, 'packages/lint'),
@@ -66,7 +70,7 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
+  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
@@ -85,11 +89,13 @@ try {
       import { emitDeclaration, bundleEntries } from '@pulsec/dts';
       import pulsecDts from '@pulsec/dts/vite';
       import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
+      ${includeWasm ? `import { init } from '@pulsec/wasm';` : ''}
       import { minify } from '@pulsec/minifier';
       import { bundle, createBundler } from '@pulsec/bundler';
       import { createProject as createCheckProject, checkFiles, checkText } from '@pulsec/check';
       import { createProject as createLintProject, lintText, defineRule, noDebugger, recommended } from '@pulsec/lint';
 
+      ${includeWasm ? `assert.equal((await init()).minify('export const n: number = 1;', { typescript: true }).code, 'export const n=1;');` : ''}
       const vp = pulsecVite({ sourceMap: true });
       const vr = vp.transform('export enum E { A = 1 } export class C { constructor(public x: E = E.A) {} }\\n', '/app/src/a.ts');
       assert.ok(vr && vr.code.includes('this.x = x') && vr.map);
@@ -155,6 +161,7 @@ try {
       const pulsecNode = require('@pulsec/node');
       const pulsecDts = require('@pulsec/dts');
       const pulsecAnalyzer = require('@pulsec/analyzer');
+      ${includeWasm ? `require('@pulsec/wasm').init().then(api => assert.equal(api.minify('let n = 1;').code.includes('n=1'), true)).catch(err => { console.error(err); process.exitCode = 1; });` : ''}
       const pulsecMinifier = require('@pulsec/minifier');
       const pulsecBundler = require('@pulsec/bundler');
       assert.equal(typeof pulsecVite, 'function');

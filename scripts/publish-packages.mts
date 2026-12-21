@@ -50,6 +50,7 @@ const PACKAGES = [
   'packages/dts',
   'packages/analyzer',
   'packages/minifier',
+  'packages/wasm',
   'packages/bundler',
   'packages/check',
   'packages/lint',

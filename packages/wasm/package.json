@@ -1,0 +1,50 @@
+{
+  "name": "@pulsec/wasm",
+  "version": "0.1.0",
+  "description": "Standalone WebAssembly TypeScript transforms and module analysis",
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/wasm"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./pulsec.wasm": "./dist/pulsec.wasm"
+  },
+  "files": [
+    "dist/index.mjs",
+    "dist/index.cjs",
+    "dist/pulsec.wasm",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "build": "node native/build.mts",
+    "prepack": "node native/build.mts --prepack",
+    "test": "node --test test/*.test.mts"
+  }
+}

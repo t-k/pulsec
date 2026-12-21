@@ -2,10 +2,13 @@
 #include "pal.h"
 #include "tmt_simd_scan.h"
 
+#ifndef __wasm__
 #include <errno.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef __wasm__
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -15,6 +18,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #endif
 
 /* -------------------------------------------------------------------------
@@ -8903,6 +8907,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
  * Parallel C11 batch analyzer (in-memory & disk-backed)
  * ------------------------------------------------------------------------- */
 
+#ifndef __wasm__
 static uint8_t *an_read_file(const char *path, uint32_t *out_len, int32_t *out_err) {
   *out_len = 0;
   *out_err = 0;
@@ -9093,3 +9098,4 @@ void tmt_analyze_batch_free(tmt_an_batch_item_t *items, size_t count) {
     items[i].loaded_size = 0;
   }
 }
+#endif
