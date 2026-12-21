@@ -131,7 +131,7 @@ for (const jsx of ['react-jsx', 'react-jsxdev', 'preserve']) {
 check('react-jsx', '<F>{1}text</F>', -1, undefined, declarations + 'declare function F(p: {children:string[] | number[]}): JSX.Element;\n', true);
 check('react-jsx', '<F>{1}{2}</F>', -1, undefined, declarations + 'declare function F<T>(p: {children:T[]}): JSX.Element;\n');
 check('react-jsx', '<F prop:value={1} />', 0, undefined, declarations + 'declare function F<T>(p: {"prop:value":T}): JSX.Element;\n');
-check('react-jsx', '<F />', -1, undefined, declarations.replace('interface Element {}', 'interface Element {} interface ElementType { (): Element }') + 'declare function F(): unknown;\n', true);
+check('react-jsx', '<F />', -1, undefined, declarations.replace('interface Element {}', 'interface Element {} type ElementType = () => Element;') + 'declare function F(): unknown;\n', true);
 
 const onlyDiv = declarations.replace('interface Element {}', 'interface Element {} type ElementType = "div";') +
   'declare function F(p: { count: number }): JSX.Element;\n';
