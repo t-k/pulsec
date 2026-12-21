@@ -1,0 +1,6 @@
+Root: once, twice, namespace, forward, missing
+Member: number, string, fraction, absent
+Use: direct, operator, chained
+Place: module, namespace, function, shadowed
+Exported: yes, no
+Const: yes, no

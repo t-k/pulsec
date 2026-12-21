@@ -944,35 +944,48 @@ static uint32_t scan_punct_len(_array const uint8_t *src, uint32_t len, uint32_t
   uint8_t n2 = (pos + 2U < len) ? src[pos + 2U] : 0;
   uint8_t n3 = (pos + 3U < len) ? src[pos + 3U] : 0;
 
-  if (c == '>' && n1 == '>' && n2 == '>' && n3 == '=') return 4U;
-  if ((c == '=' && n1 == '=' && n2 == '=') ||
-      (c == '!' && n1 == '=' && n2 == '=') ||
-      (c == '>' && n1 == '>' && n2 == '>') ||
-      (c == '<' && n1 == '<' && n2 == '=') ||
-      (c == '>' && n1 == '>' && n2 == '=') ||
-      (c == '*' && n1 == '*' && n2 == '=') ||
-      (c == '&' && n1 == '&' && n2 == '=') ||
-      (c == '|' && n1 == '|' && n2 == '=') ||
-      (c == '?' && n1 == '?' && n2 == '=') ||
-      (c == '.' && n1 == '.' && n2 == '.')) {
-    return 3U;
+  /* Dispatch on the first byte: most punctuators are a lone `(`, `)`, `;`, `,` or `{`. */
+  switch (c) {
+    case '=':
+      if (n1 == '=') return n2 == '=' ? 3U : 2U;
+      return n1 == '>' ? 2U : 1U;
+    case '!':
+      if (n1 == '=') return n2 == '=' ? 3U : 2U;
+      return 1U;
+    case '>':
+      if (n1 == '>') {
+        if (n2 == '>') return n3 == '=' ? 4U : 3U;
+        return n2 == '=' ? 3U : 2U;
+      }
+      return n1 == '=' ? 2U : 1U;
+    case '<':
+      if (n1 == '<') return n2 == '=' ? 3U : 2U;
+      return n1 == '=' ? 2U : 1U;
+    case '*':
+      if (n1 == '*') return n2 == '=' ? 3U : 2U;
+      return n1 == '=' ? 2U : 1U;
+    case '&':
+      if (n1 == '&') return n2 == '=' ? 3U : 2U;
+      return n1 == '=' ? 2U : 1U;
+    case '|':
+      if (n1 == '|') return n2 == '=' ? 3U : 2U;
+      return n1 == '=' ? 2U : 1U;
+    case '?':
+      if (n1 == '?') return n2 == '=' ? 3U : 2U;
+      return (n1 == '.' && !is_digit(n2)) ? 2U : 1U;
+    case '.':
+      return (n1 == '.' && n2 == '.') ? 3U : 1U;
+    case '+':
+      return (n1 == '+' || n1 == '=') ? 2U : 1U;
+    case '-':
+      return (n1 == '-' || n1 == '=') ? 2U : 1U;
+    case '/':
+    case '%':
+    case '^':
+      return n1 == '=' ? 2U : 1U;
+    default:
+      return 1U;
   }
-  if ((c == '=' && (n1 == '=' || n1 == '>')) ||
-      (c == '!' && n1 == '=') ||
-      (c == '<' && (n1 == '=' || n1 == '<')) ||
-      (c == '>' && (n1 == '=' || n1 == '>')) ||
-      (c == '+' && (n1 == '+' || n1 == '=')) ||
-      (c == '-' && (n1 == '-' || n1 == '=')) ||
-      (c == '*' && (n1 == '*' || n1 == '=')) ||
-      (c == '/' && n1 == '=') ||
-      (c == '%' && n1 == '=') ||
-      (c == '&' && (n1 == '&' || n1 == '=')) ||
-      (c == '|' && (n1 == '|' || n1 == '=')) ||
-      (c == '^' && n1 == '=') ||
-      (c == '?' && (n1 == '?' || (n1 == '.' && !is_digit(n2))))) {
-    return 2U;
-  }
-  return 1U;
 }
 
 /* -------------------------------------------------------------------------

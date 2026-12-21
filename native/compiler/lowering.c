@@ -22,6 +22,14 @@ typedef struct {
   tmt_run_log *runs;
 } writer;
 
+/* A constant member of a module level enum that is already written, for `Other.Member` of a later enum. */
+typedef struct {
+  TmtGrammar_span root, key;
+  int64_t value;
+} earlier_member;
+
+enum { earlier_capacity = 128 };
+
 typedef struct {
   TmtPulseMemory_tape input;
   uint32_t at;
@@ -46,6 +54,11 @@ typedef struct {
 #endif
   /* JSX is kept as written: the elements are walked as for lowering, then copied from the source. */
   bool preserve, solid, svg;
+  /* Members beyond the capacity are not kept; a reference to one of them declines. */
+  uint32_t earlier_count;
+  /* The start, plus one, of the last enum name found to be declared once. */
+  uint32_t single_root;
+  earlier_member earlier[earlier_capacity];
 } lowering;
 
 enum { jsx_one = 1, jsx_many = 2, jsx_fragment = 4, jsx_create = 8 };
@@ -303,6 +316,7 @@ typedef struct {
   enum_member *items;
   size_t count, capacity;
   TmtGrammar_span binding;
+  bool module_level;
   /* Most enums fit here, so the common case allocates nothing. */
   enum_member inline_items[enum_inline_members];
 } enum_scope;
@@ -427,6 +441,8 @@ static bool enum_reserved(_array const uint8_t *word, uint32_t width)
   }
 }
 
+static uint32_t keyword_declarations(const lowering *lower, const uint8_t *name, uint32_t width, bool enum_only);
+
 static bool enum_reference(lowering *lower, const enum_scope *scope, int64_t *value) {
   const uint8_t *source = lower->input.source;
   uint32_t first = lower->at;
@@ -434,13 +450,40 @@ static bool enum_reference(lowering *lower, const enum_scope *scope, int64_t *va
   uint32_t last = lower->at;
   const uint32_t binding = scope->binding.last - scope->binding.first;
   const bool qualified = last - first == binding && !memcmp(source + first, source + scope->binding.first, binding) && peek(lower) == '.';
+  const TmtGrammar_span root = { first, last };
+  /* A member of an earlier enum, seen from module level where no local can hide its name. */
+  const bool other = !qualified && peek(lower) == '.' && scope->module_level && lower->earlier_count != 0;
   if (!qualified && enum_reserved(source + first, last - first)) return false;
-  if (qualified) {
+  if (qualified || other) {
     lower->at++;
     first = lower->at;
     if (!TmtGrammar_identifier_start(peek(lower))) return false;
     do { lower->at++; } while (TmtGrammar_identifier_continue(peek(lower)));
     last = lower->at;
+  }
+  if (other) {
+    /* A member of this enum that has the root's name would be meant instead. */
+    for (size_t index = 0; index < scope->count; index++) {
+      const TmtGrammar_span key = scope->items[index].key;
+      if (key.last - key.first == root.last - root.first && !memcmp(source + key.first, source + root.first, root.last - root.first)) return false;
+    }
+    for (uint32_t index = 0; index < lower->earlier_count; index++) {
+      const earlier_member member = lower->earlier[index];
+      if (member.root.last - member.root.first != root.last - root.first || member.key.last - member.key.first != last - first ||
+          memcmp(source + member.root.first, source + root.first, root.last - root.first) ||
+          memcmp(source + member.key.first, source + first, last - first)) continue;
+      /*
+       * The source must declare the name as this enum alone: a second declaration, a namespace or an alias of
+       * the name could change what `Name.Member` means. The answer is kept for the last enum asked about.
+       */
+      if (lower->single_root != member.root.first + 1) {
+        if (!lower->whole || keyword_declarations(lower, source + root.first, root.last - root.first, false) != 1) return false;
+        lower->single_root = member.root.first + 1;
+      }
+      *value = member.value;
+      return true;
+    }
+    return false;
   }
   for (size_t index = scope->count; index-- > 0;) {
     const enum_member member = scope->items[index];
@@ -611,7 +654,14 @@ static bool emit_enum(lowering *lower, TmtGrammar_span binding, bool exported, b
   scope.count = 0;
   scope.capacity = enum_inline_members;
   scope.binding = binding;
+  scope.module_level = !local && !lower->in_namespace && lower->owner.first == lower->owner.last;
   const bool emitted = emit_enum_members(lower, binding, exported, local, &scope);
+  if (emitted && scope.module_level) {
+    for (size_t index = 0; index < scope.count && lower->earlier_count < earlier_capacity; index++) {
+      if (!scope.items[index].numeric) continue;
+      lower->earlier[lower->earlier_count++] = (earlier_member){ binding, scope.items[index].key, scope.items[index].value };
+    }
+  }
   if (scope.items != scope.inline_items) free(scope.items);
   return emitted;
 }
@@ -4777,6 +4827,8 @@ static void release_namespace_tables(namespace_scope *scope) {
   scope->shorthands = NULL;
 }
 
+static uint32_t behind_trivia(TmtPulseMemory_tape input, uint32_t at, uint32_t last);
+
 /*
  * Whether every occurrence of the variables that a namespace exports, besides their declarations, is a
  * reference that the parser read as an expression: then none of them is a declaration that hides the variable,
@@ -4827,6 +4879,8 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
   /* The enum bodies inside, in order: from the opening brace to the end of the declaration. */
   uint32_t enum_member = index + 1;
   TmtGrammar_span enum_body = { 0, 0 };
+  uint32_t skipped_keys[16];
+  uint32_t skipped_count = 0;
   for (uint32_t at = body_first; accepted && at < body_last;) {
     const uint8_t byte = input.source[at];
     if (byte < 128 && !TmtGrammar_identifier_continue(byte)) { at++; continue; }
@@ -4847,6 +4901,21 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
     if (first > body_first + 1 && input.source[first - 1] == '.' && input.source[first - 2] != '.') continue;
     const uint8_t quote = first > body_first ? input.source[first - 1] : 0;
     if ((quote == '\'' || quote == '"' || quote == '`') && end < body_last && input.source[end] == quote) continue;
+    /*
+     * A property key, `{ name: value }`: behind `{` or `,` and before a colon. The body holds no types here, so
+     * a binding is never followed by a colon. Were such a word a reference after all (`case a, name:`), the
+     * counts below would differ and decline.
+     */
+    const uint32_t colon = behind_trivia(input, end, body_last);
+    if (colon < body_last && input.source[colon] == ':' && skipped_count < 16) {
+      uint32_t before = first;
+      while (before > body_first && (input.source[before - 1] == ' ' || input.source[before - 1] == '\t' ||
+          input.source[before - 1] == '\n' || input.source[before - 1] == '\r')) before--;
+      if (before > body_first && (input.source[before - 1] == '{' || input.source[before - 1] == ',')) {
+        skipped_keys[skipped_count++] = first;
+        continue;
+      }
+    }
     /* The enum whose body holds the word, if any. */
     while (enum_body.last <= first && enum_member < tail) {
       const TmtGrammar_candidate inside = input.output[enum_member++];
@@ -4864,19 +4933,22 @@ static bool exported_variables_only_read(namespace_scope *scope, TmtPulseMemory_
     }
     words[slots[slot] - 1]++;
   }
-  bool reading = false;
+  bool reading = skipped_count > 0;
   for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) if (words[ordinal] != 1) reading = true;
   if (accepted && reading) {
     accepted = read_references(scope, input.size);
     for (uint32_t reference = 0; accepted && reference < scope->reference_count; reference++) {
       const TmtGrammar_span read = scope->references[reference];
       if (read.first < body_first || read.last > body_last) continue;
+      for (uint32_t k = 0; k < skipped_count; k++) {
+        if (skipped_keys[k] == read.first) accepted = false;
+      }
       uint32_t slot = name_hash(input.source + read.first, read.last - read.first) & (capacity - 1);
       while (slots[slot] && !same_name(input, names[slots[slot] - 1], read)) slot = (slot + 1) & (capacity - 1);
       if (slots[slot]) reads[slots[slot] - 1]++;
     }
     for (uint32_t ordinal = 0; accepted && ordinal < count; ordinal++) {
-      if (words[ordinal] != 1 && words[ordinal] != 1 + reads[ordinal]) accepted = false;
+      if ((words[ordinal] != 1 || skipped_count > 0) && words[ordinal] != 1 + reads[ordinal]) accepted = false;
     }
   }
   free(slots);

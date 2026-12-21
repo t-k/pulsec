@@ -1,0 +1,9 @@
+Root	Member	Use	Place	Exported	Const
+once	number	direct	module	no	yes
+once	number	operator	module	no	yes
+once	number	chained	module	yes	no
+twice	number	operator	module	no	yes
+namespace	number	operator	module	no	no
+forward	number	direct	module	no	no
+once	number	operator	function	no	yes
+once	number	operator	shadowed	no	yes
