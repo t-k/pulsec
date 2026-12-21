@@ -145,7 +145,7 @@ static uint64_t pack_module_cache_flags(bool root, bool tsx, bool declaration, b
          (unsupported ? 8ULL : 0ULL) + (unresolved ? 16ULL : 0ULL);
 }
 
-static void compute_cache_key(const Project *p, uint8_t key[32]) {
+static void compute_cache_key(const Project *p, bool explicit_v2, uint8_t key[32]) {
   PulsecSha256 ctx;
   pulsec_sha256_init(&ctx);
   pulsec_sha256_str(&ctx, PULSEC_CACHE_VERSION);
@@ -166,7 +166,8 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->exact_optional_property_types << 33) |
       ((uint64_t)p->jsx_preserve << 34) | ((uint64_t)p->await_thenable << 35) |
       ((uint64_t)p->misused_promises << 36) | ((uint64_t)p->loose_null << 37) |
-      ((uint64_t)p->switch_exhaustiveness << 38) | ((uint64_t)p->unnecessary_condition << 39);
+      ((uint64_t)p->switch_exhaustiveness << 38) | ((uint64_t)p->unnecessary_condition << 39) |
+      ((uint64_t)(p->lint && p->typed && explicit_v2) << 40);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
@@ -511,7 +512,11 @@ int main(int argc, char **argv) {
     bool use_cache = mode != SHADOW && cache_dir && *cache_dir && !p.unsupported_config;
     bool hit = false;
     if (use_cache) {
-      compute_cache_key(&p, cache_key);
+#ifndef PULSEC_LINT_ONLY
+      compute_cache_key(&p, explicit_v2, cache_key);
+#else
+      compute_cache_key(&p, false, cache_key);
+#endif
       uint64_t indep = 0, diags = 0;
       char *payload = NULL;
       size_t plen = 0;
@@ -565,13 +570,36 @@ int main(int argc, char **argv) {
   } else if (p.error)
     status = emit_impl(&p, NULL, NULL, NULL, shadow);
   else {
-    if (p.load_error)
-      fprintf(stderr, "Unsupported or unreadable project: %s (%s)\n", project, p.load_error);
-    else
-      fprintf(stderr, "Unsupported or unreadable project: %s\n", project);
-    status = 2;
-    if (shadow && stats_enabled())
-      emit_stats(&p, status, 0, 0, 0, shadow);
+    bool fallback_ok = false;
+#ifndef PULSEC_LINT_ONLY
+    if (mode == V2 && p.lint && p.typed && !explicit_v2) {
+      Project fallback = {.lint = true, .debugger = p.debugger, .floating = p.floating,
+                          .await_thenable = p.await_thenable, .misused_promises = p.misused_promises,
+                          .switch_exhaustiveness = p.switch_exhaustiveness,
+                          .unnecessary_condition = p.unnecessary_condition, .typed = true, .json = p.json};
+      if (load_project(&fallback, project)) {
+        run(&fallback);
+        bool fb_declined = fallback.unsupported_config;
+        for (size_t i = 0; !fb_declined && i < fallback.count; i++)
+          if (fallback.files[i]->root && (fallback.files[i]->unsupported || fallback.files[i]->syntax_error))
+            fb_declined = true;
+        if (!fb_declined) {
+          status = emit_impl(&fallback, NULL, NULL, NULL, shadow);
+          fallback_ok = true;
+        }
+      }
+      release_project(&fallback);
+    }
+#endif
+    if (!fallback_ok) {
+      if (p.load_error)
+        fprintf(stderr, "Unsupported or unreadable project: %s (%s)\n", project, p.load_error);
+      else
+        fprintf(stderr, "Unsupported or unreadable project: %s\n", project);
+      status = 2;
+      if (shadow && stats_enabled())
+        emit_stats(&p, status, 0, 0, 0, shadow);
+    }
   }
 #if defined(PULSEC_SANITIZE) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
   release_project(&p);

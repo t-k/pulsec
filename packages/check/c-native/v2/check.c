@@ -52454,6 +52454,16 @@ static bool bodies(Checker *c) {
             Checker local = *c;
             const char *saved_decline = c->modules[c->index].decline;
             Report *saved_reports = *c->tail;
+            TypeId *saved_lt = NULL, *saved_le = NULL;
+            uint8_t *saved_lf = NULL;
+            if (c->lint_types) {
+              saved_lt = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lt);
+              saved_le = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_le);
+              saved_lf = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lf);
+              memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
+              memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
+              memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
+            }
             if (statement(&local, d)) {
               *c = local;
               c->checked[d] = true;
@@ -52462,6 +52472,11 @@ static bool bodies(Checker *c) {
               (*c->graph.relations_epoch)++;
               c->modules[c->index].decline = saved_decline;
               *c->tail = saved_reports;
+              if (saved_lt) {
+                memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
+                memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
+                memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
+              }
             }
           }
         }
@@ -52638,6 +52653,16 @@ static bool bodies(Checker *c) {
         Checker local = *c;
         const char *saved_decline = c->modules[c->index].decline;
         Report *saved_reports = *c->tail;
+        TypeId *saved_lt = NULL, *saved_le = NULL;
+        uint8_t *saved_lf = NULL;
+        if (c->lint_types) {
+          saved_lt = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lt);
+          saved_le = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_le);
+          saved_lf = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *saved_lf);
+          memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
+          memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
+          memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
+        }
         uint32_t mcount = node(c, i).child_count;
         TypeId *saved_results = alloc_zero(c->graph.arena, mcount * sizeof *saved_results);
         for (uint32_t h = 0; h < mcount; h++) {
@@ -52653,6 +52678,11 @@ static bool bodies(Checker *c) {
           (*c->graph.relations_epoch)++;
           c->modules[c->index].decline = saved_decline;
           *c->tail = saved_reports;
+          if (saved_lt) {
+            memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
+            memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
+            memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
+          }
           for (uint32_t h = 0; h < mcount; h++) {
             uint32_t m = child(c, i, h);
             if (c->signatures[m])
@@ -56163,6 +56193,16 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
         Checker snapshot = *c;
         bool *saved_checked = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_checked);
         memcpy(saved_checked, c->checked, c->ast->nodes_len * sizeof *saved_checked);
+        TypeId *saved_lt = NULL, *saved_le = NULL;
+        uint8_t *saved_lf = NULL;
+        if (c->lint_types) {
+          saved_lt = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_lt);
+          saved_le = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_le);
+          saved_lf = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_lf);
+          memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
+          memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
+          memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
+        }
         TypeId *saved_sig_results = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_sig_results);
         for (uint32_t n = 0; n < c->ast->nodes_len; n++)
           if (c->signatures[n])
@@ -56180,6 +56220,11 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
           *c = snapshot;
           c->graph = *graph;
           memcpy(c->checked, saved_checked, c->ast->nodes_len * sizeof *saved_checked);
+          if (saved_lt) {
+            memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
+            memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
+            memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
+          }
           for (uint32_t n = 0; n < c->ast->nodes_len; n++)
             if (c->signatures[n])
               c->signatures[n]->result = saved_sig_results[n];

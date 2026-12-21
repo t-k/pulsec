@@ -160,3 +160,113 @@ test('syntax-only no-debugger stays on fast syntax-only path by default', (t) =>
   assert.equal(stats.TypedLint, 0)
   assert.equal(stats.Unsupported, 0)
 })
+
+test('R1 regressions: cache separation between auto-v2 fallback and explicit --v2', (t) => {
+  const { dir, tsconfig } = makeProject(t, {
+    'src/main.ts': 'export async function g(f: () => Promise<void>) { for (; f(); ) {} }',
+  })
+  const cacheDir = join(dir, '.cache')
+  // 1. Explicit --v2 declines (status 2) on 2-child `for (; f(); ) {}`
+  const before = runV2(tsconfig, 'no-misused-promises', ['--cache-dir', cacheDir])
+  assert.equal(before.status, 2)
+  // 2. Default auto-v2 falls back to legacy and succeeds (status 1)
+  const autoRes = spawnSync(
+    bin,
+    ['lint', '-p', tsconfig, '--rule', 'no-misused-promises', '--json', '--cache-dir', cacheDir],
+    { encoding: 'utf8' },
+  )
+  assert.equal(autoRes.status, 1)
+  // 3. Explicit --v2 with the SAME cacheDir must STILL return status 2 (never poisoned by fallback cache)
+  const after = runV2(tsconfig, 'no-misused-promises', ['--cache-dir', cacheDir])
+  assert.equal(after.status, 2)
+  // 4. PULSEC_C_V2=1 must also return status 2
+  const envV2 = spawnSync(
+    bin,
+    ['lint', '-p', tsconfig, '--rule', 'no-misused-promises', '--json', '--cache-dir', cacheDir],
+    { env: { ...process.env, PULSEC_C_V2: '1' }, encoding: 'utf8' },
+  )
+  assert.equal(envV2.status, 2)
+})
+
+test('R1 regressions: Record<string, Promise<void>>, { then: number }, mixed spread, zero literals, compound unchecked index', (t) => {
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': [
+      'export async function checks(',
+      '  values: Record<string, Promise<void>>,',
+      '  a: { id: number }[],',
+      '  b: { id: number }[],',
+      '  flag: boolean,',
+      '  pl: PromiseLike<number>,',
+      ') {',
+      '  values;',
+      '  if (values) {}',
+      '  if (0.0) {}',
+      '  if (0x0) {}',
+      '  if (0x0n) {}',
+      '  if (flag ? a[0] : b[0]) {}',
+      '  await pl;',
+      '}',
+    ].join('\n'),
+  })
+  const rules = 'no-floating-promises,await-thenable,no-misused-promises,no-unnecessary-condition'
+  // Check Record<string, Promise<void>> + PromiseLike under --v2
+  const res = runV2(tsconfig, 'no-floating-promises,await-thenable,no-misused-promises')
+  assert.equal(res.status, 0)
+  assert.equal(res.stats.Unsupported, 0)
+  assert.deepEqual(res.reports, [])
+
+  // Check { then: number } under await-thenable: never false-positives (declines to TS -> clean)
+  const { tsconfig: thenNumCfg } = makeProject(t, {
+    'src/main.ts': 'export async function tn(x: { then: number }) { await x; }',
+  })
+  const tnV2 = runV2(thenNumCfg, 'await-thenable')
+  assert.notEqual(tnV2.status, 1)
+  const tnDiags = lintFiles([join(dirname(thenNumCfg), 'src/main.ts')], {
+    tsconfig: thenNumCfg,
+    rules: strict.filter((r) => r.name === 'await-thenable'),
+  })
+  assert.deepEqual(tnDiags, [])
+
+  // Check zero literals (0.0, 0x0, 0x0n) report always falsy
+  const { tsconfig: zeroCfg } = makeProject(t, {
+    'src/main.ts': 'export function z() { if (0.0) {} if (0x0) {} if (0x0n) {} }',
+  })
+  const zRes = runV2(zeroCfg, 'no-unnecessary-condition')
+  assert.equal(zRes.status, 1)
+  assert.equal(zRes.stats.Unsupported, 0)
+  assert.equal(zRes.reports.length, 3)
+  assert.ok(zRes.reports.every((r: { message: string }) => r.message.includes('always falsy')))
+
+  // Check compound unchecked index access and mixed spread match TS (clean, zero false positive)
+  const tsDiags = lintFiles([join(dirname(tsconfig), 'src/main.ts')], {
+    tsconfig,
+    rules: strict.filter((r) => rules.split(',').includes(r.name)),
+  })
+  assert.equal(
+    tsDiags.filter((d) => d.line === 13).length,
+    0,
+  )
+  const { tsconfig: spreadCfg } = makeProject(t, {
+    'src/main.ts': 'export function sp(mixed: Promise<void> | { id: number }) { return { ...mixed }; }',
+  })
+  const spDiags = lintFiles([join(dirname(spreadCfg), 'src/main.ts')], {
+    tsconfig: spreadCfg,
+    rules: strict.filter((r) => r.name === 'no-misused-promises'),
+  })
+  assert.deepEqual(spDiags, [])
+})
+
+test('R1 regressions: default auto-v2 mode runs directly on strict multi-file project', (t) => {
+  const { tsconfig } = makeProject(t, {
+    'src/lib.ts': 'export async function go(): Promise<void> {}',
+    'src/main.ts': 'import { go } from "./lib"; go();',
+  })
+  const res = spawnSync(bin, ['lint', '-p', tsconfig, '--rule', 'no-floating-promises', '--json'], {
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 1)
+  const reports = JSON.parse(res.stdout.trim())
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].ruleId, 'no-floating-promises')
+})

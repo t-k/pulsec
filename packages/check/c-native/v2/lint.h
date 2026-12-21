@@ -316,8 +316,9 @@ static bool v2_lint_known_non_thenable_lib(const char *name) {
          eq(name, "Generator") || eq(name, "AsyncGenerator");
 }
 
-/* Returns 0 = not thenable, 1 = thenable (or union containing thenable when !all_members), 2 = ambiguous (decline). */
-static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, unsigned depth) {
+/* Returns 0 = not thenable, 1 = thenable (or union containing thenable when !all_members), 2 = ambiguous (decline).
+   When any_then_prop is true (await-thenable), any `then` property counts as may-be-thenable (matching TS engine.mts). */
+static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, bool any_then_prop, unsigned depth) {
   if (depth > 20)
     return 2u;
   t = v2_lint_resolve_alias(c, t);
@@ -335,14 +336,14 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
   if (vt.kind == TYPE_PARAMETER) {
     if (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY)
       return 0u;
-    return v2_lint_classify_thenable(c, vt.base, all_members, depth + 1);
+    return v2_lint_classify_thenable(c, vt.base, all_members, any_then_prop, depth + 1);
   }
   if (vt.kind == TYPE_UNION) {
     if (vt.count == 0)
       return 0u;
     bool has_yes = false, has_no = false, has_amb = false;
     for (uint32_t k = 0; k < vt.count; k++) {
-      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], all_members, depth + 1);
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], all_members, any_then_prop, depth + 1);
       if (s == 1u) has_yes = true;
       else if (s == 0u) has_no = true;
       else has_amb = true;
@@ -367,13 +368,15 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       return 0u;
     TypeId exp = expand_alias(c, t);
     if (exp != TYPE_POISON && exp != t)
-      return v2_lint_classify_thenable(c, exp, all_members, depth + 1);
+      return v2_lint_classify_thenable(c, exp, all_members, any_then_prop, depth + 1);
     TypeId conc = concrete_record(c, t, 0);
     if (conc != TYPE_POISON && conc != t)
-      return v2_lint_classify_thenable(c, conc, all_members, depth + 1);
+      return v2_lint_classify_thenable(c, conc, all_members, any_then_prop, depth + 1);
     return 2u;
   }
   if (vt.kind == TYPE_COLLECTION) {
+    if (vt.literal && eq(vt.literal, "PromiseLike"))
+      return 1u;
     if (vt.literal && v2_lint_known_non_thenable_lib(vt.literal))
       return 0u;
     return 2u;
@@ -384,19 +387,22 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     if (vt.incomplete || vt.lazy)
       return 2u;
     Property *then_prop = member(vt, "then");
-    if (!then_prop && vt.base && vt.base != t) {
-      uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, depth + 1);
+    /* TYPE_RECORD.base holds the string index signature value type, NOT a supertype! Only walk base on TYPE_CLASS. */
+    if (!then_prop && vt.kind == TYPE_CLASS && vt.base && vt.base != t) {
+      uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, any_then_prop, depth + 1);
       if (bs != 0u)
         return bs;
     }
     for (InterfaceBase *ib = vt.other_bases; !then_prop && ib; ib = ib->next) {
       if (ib->type && ib->type != t) {
-        uint8_t bs = v2_lint_classify_thenable(c, ib->type, all_members, depth + 1);
+        uint8_t bs = v2_lint_classify_thenable(c, ib->type, all_members, any_then_prop, depth + 1);
         if (bs != 0u)
           return bs;
       }
     }
     if (then_prop) {
+      if (any_then_prop)
+        return 1u;
       if (then_prop->optional && all_members)
         return 0u;
       TypeId pt = v2_lint_resolve_alias(c, then_prop->type);
@@ -458,11 +464,11 @@ static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {
     return has_amb ? 2u : 0u;
   }
   if (vt.kind == TYPE_ARRAY)
-    return v2_lint_classify_thenable(c, vt.base, false, 0);
+    return v2_lint_classify_thenable(c, vt.base, false, false, 0);
   if (vt.kind == TYPE_TUPLE) {
     bool has_amb = false;
     for (uint32_t k = 0; k < vt.count; k++) {
-      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], false, 0);
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], false, false, 0);
       if (s == 1u) return 1u;
       if (s == 2u) has_amb = true;
     }
@@ -524,7 +530,7 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
   uint8_t cp = v2_lint_contains_promise(c, t, 0);
   if (cp != 0u)
     return cp;
-  uint8_t state = v2_lint_classify_thenable(c, t, false, 0);
+  uint8_t state = v2_lint_classify_thenable(c, t, false, false, 0);
   if (state != 1u)
     return state;
   if (n.kind == KCallExpression && n.child_count >= 1) {
@@ -533,7 +539,7 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
     if (cn.kind == KPropertyAccessExpression && cn.child_count >= 2) {
       uint32_t recv = child(c, callee, 0);
       TypeId rt = v2_lint_type_of(c, recv);
-      if (rt != TYPE_ERROR && v2_lint_classify_thenable(c, rt, false, 0) == 1u) {
+      if (rt != TYPE_ERROR && v2_lint_classify_thenable(c, rt, false, false, 0) == 1u) {
         uint32_t prop = child(c, callee, cn.child_count - 1);
         if (node(c, prop).kind == KIdentifier) {
           const char *name = text(c, prop);
@@ -589,7 +595,7 @@ static bool v2_lint_check_misused_cond(Checker *c, uint8_t *seen, uint32_t expr,
   TypeId t = v2_lint_type_of(c, expr);
   if (t == TYPE_ERROR)
     return decline(c, expr, "missing condition type for no-misused-promises");
-  uint8_t state = v2_lint_classify_thenable(c, t, true, 0);
+  uint8_t state = v2_lint_classify_thenable(c, t, true, false, 0);
   uint8_t verdict = v2_lint_misused_verdict(state);
   if (verdict == 2u)
     return decline(c, expr, "ambiguous condition type for no-misused-promises");
@@ -671,7 +677,7 @@ static uint8_t v2_lint_fn_returns_thenable(Checker *c, TypeId actual, unsigned d
     return 2u;
   if (sig->async)
     return 1u;
-  return v2_lint_classify_thenable(c, sig->result, false, 0);
+  return v2_lint_classify_thenable(c, sig->result, false, false, 0);
 }
 
 static bool v2_lint_has_async_keyword(Checker *c, uint32_t expr) {
@@ -722,6 +728,44 @@ static bool v2_lint_check_void_return_node(Checker *c, uint32_t expr, TypeId exp
     v2_lint_report(c, expr, "no-misused-promises",
                    format(c->graph.arena, "Promise-returning function provided to %s where a void return was expected.", place));
   return true;
+}
+
+/* Returns: 0 = non-zero numeric/bigint literal, 1 = zero or NaN (falsy), 2 = unparseable (decline). */
+static uint8_t v2_lint_classify_numeric_literal(const char *s, bool is_bigint) {
+  if (!s || !*s)
+    return 2u;
+  if (eq(s, "NaN"))
+    return 1u;
+  if (*s == '+' || *s == '-')
+    s++;
+  size_t len = strlen(s);
+  if (is_bigint) {
+    if (len > 0 && s[len - 1] == 'n')
+      len--;
+  }
+  if (len == 0)
+    return 2u;
+  /* Handle 0x / 0b / 0o prefixed literals */
+  if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B' || s[1] == 'o' || s[1] == 'O')) {
+    bool has_digit = false, all_zero = true;
+    for (size_t k = 2; k < len; k++) {
+      if (s[k] == '_') continue;
+      has_digit = true;
+      if (s[k] != '0') all_zero = false;
+    }
+    return has_digit ? (all_zero ? 1u : 0u) : 2u;
+  }
+  /* Decimal (including 0.0, 0e0, 0_0) */
+  bool has_digit = false, all_zero = true;
+  for (size_t k = 0; k < len; k++) {
+    char ch = s[k];
+    if (ch == '_' || ch == '.') continue;
+    if (ch == 'e' || ch == 'E') break;
+    if (ch < '0' || ch > '9') return 2u;
+    has_digit = true;
+    if (ch != '0') all_zero = false;
+  }
+  return has_digit ? (all_zero ? 1u : 0u) : 2u;
 }
 
 typedef struct {
@@ -804,17 +848,17 @@ static void v2_lint_classify_truth(Checker *c, TypeId t, V2LintTruth *out, unsig
       return;
     }
     if (vt.base == TYPE_NUMBER) {
-      if (vt.literal && (eq(vt.literal, "0") || eq(vt.literal, "-0") || eq(vt.literal, "NaN")))
-        out->falsy = true;
-      else
-        out->truthy = true;
+      uint8_t nz = v2_lint_classify_numeric_literal(vt.literal, false);
+      if (nz == 1u) out->falsy = true;
+      else if (nz == 0u) out->truthy = true;
+      else out->ambiguous = true;
       return;
     }
     if (vt.base == TYPE_BIGINT) {
-      if (vt.literal && (eq(vt.literal, "0n") || eq(vt.literal, "0")))
-        out->falsy = true;
-      else
-        out->truthy = true;
+      uint8_t nz = v2_lint_classify_numeric_literal(vt.literal, true);
+      if (nz == 1u) out->falsy = true;
+      else if (nz == 0u) out->truthy = true;
+      else out->ambiguous = true;
       return;
     }
     out->ambiguous = true;
@@ -889,12 +933,28 @@ static bool v2_lint_is_constant_true_literal(Checker *c, uint32_t expr) {
   return node(c, expr).kind == KTrueKeyword;
 }
 
-static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u) {
+static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u, unsigned depth) {
   if (c->project->no_unchecked_indexed_access)
     return false;
+  if (depth > 16)
+    return true;
+  u = v2_lint_unwrap(c, u);
   V2AstNode n = node(c, u);
   if (n.kind == KElementAccessExpression)
     return true;
+  if (n.kind == KNonNullExpression && n.child_count == 1)
+    return v2_lint_is_unchecked_index_access(c, child(c, u, 0), depth + 1);
+  if (n.kind == KConditionalExpression && n.child_count == 5)
+    return v2_lint_is_unchecked_index_access(c, child(c, u, 2), depth + 1) ||
+           v2_lint_is_unchecked_index_access(c, child(c, u, 4), depth + 1);
+  if (n.kind == KBinaryExpression && n.child_count == 3) {
+    uint16_t op = node(c, child(c, u, 1)).kind;
+    if (v2_lint_is_logical_cond_op(op) || op == KQuestionQuestionToken)
+      return v2_lint_is_unchecked_index_access(c, child(c, u, 0), depth + 1) ||
+             v2_lint_is_unchecked_index_access(c, child(c, u, 2), depth + 1);
+    if (op == KCommaToken || v2_lint_is_assignment_op(op))
+      return v2_lint_is_unchecked_index_access(c, child(c, u, 2), depth + 1);
+  }
   if (n.kind == KPropertyAccessExpression && n.child_count >= 2) {
     TypeId rt = v2_lint_type_of(c, child(c, u, 0));
     if (rt != TYPE_ERROR) {
@@ -911,7 +971,7 @@ static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u) {
 
 static bool v2_lint_check_unnecessary_cond(Checker *c, uint32_t expr, bool is_loop) {
   uint32_t u = v2_lint_unwrap(c, expr);
-  if (v2_lint_is_unchecked_index_access(c, u))
+  if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, expr, "unchecked index access in no-unnecessary-condition");
   if (node(c, u).kind == KObjectLiteralExpression || node(c, u).kind == KArrayLiteralExpression ||
       node(c, u).kind == KFunctionExpression || node(c, u).kind == KArrowFunction) {
@@ -956,7 +1016,7 @@ static bool v2_lint_check_unnecessary_cond(Checker *c, uint32_t expr, bool is_lo
 
 static bool v2_lint_check_nullish_lhs(Checker *c, uint32_t lhs) {
   uint32_t u = v2_lint_unwrap(c, lhs);
-  if (v2_lint_is_unchecked_index_access(c, u))
+  if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, lhs, "unchecked index access in nullish coalescing");
   TypeId t = v2_lint_type_of(c, lhs);
   if (t == TYPE_ERROR)
@@ -993,7 +1053,7 @@ static bool v2_lint_has_optional_chain_ancestor(Checker *c, uint32_t u) {
 
 static bool v2_lint_check_optional_chain(Checker *c, uint32_t expr, uint32_t base_node) {
   uint32_t u = v2_lint_unwrap(c, base_node);
-  if (v2_lint_is_unchecked_index_access(c, u))
+  if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, expr, "unchecked index access in optional chain");
   if (v2_lint_has_optional_chain_ancestor(c, u))
     return decline(c, expr, "chained optional access in no-unnecessary-condition");
@@ -1150,7 +1210,7 @@ static bool v2_lint_for_cond_node(Checker *c, uint32_t for_node, uint32_t *cond_
     return true;
   uint32_t body = child(c, for_node, fn.child_count - 1);
   V2LexerState l = {.s = c->source, .size = node(c, body).pos, .end = c->ast->atoms[for_node].start};
-  int paren = 0;
+  int paren = 0, brace = 0;
   uint32_t semi1 = 0, semi2 = 0;
   for (;;) {
     v2_next(&l);
@@ -1162,7 +1222,11 @@ static bool v2_lint_for_cond_node(Checker *c, uint32_t for_node, uint32_t *cond_
       paren--;
       if (paren <= 0)
         break;
-    } else if (paren == 1 && l.kind == KSemicolonToken) {
+    } else if (l.kind == KOpenBraceToken)
+      brace++;
+    else if (l.kind == KCloseBraceToken)
+      brace--;
+    else if (paren == 1 && brace == 0 && l.kind == KSemicolonToken) {
       if (!semi1)
         semi1 = l.end;
       else if (!semi2) {
@@ -1184,7 +1248,9 @@ static bool v2_lint_for_cond_node(Checker *c, uint32_t for_node, uint32_t *cond_
   return true;
 }
 
-static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
+static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) {
+  if (depth > 256)
+    return decline(c, i, "lint AST depth limit exceeded");
   V2AstNode n = node(c, i);
   const Project *p = c->project;
   switch (n.kind) {
@@ -1209,11 +1275,11 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
       if (!skip && c->lint_flags && (c->lint_flags[op] & 1u)) {
         TypeId rt = v2_lint_resolve_alias(c, t);
         if (c->graph.types[rt].kind == TYPE_UNION && !c->graph.types[rt].intersection &&
-            v2_lint_classify_thenable(c, rt, false, 0) == 1u &&
-            v2_lint_classify_thenable(c, rt, true, 0) == 0u)
+            v2_lint_classify_thenable(c, rt, false, true, 0) == 1u &&
+            v2_lint_classify_thenable(c, rt, true, true, 0) == 0u)
           return decline(c, i, "mutable union variable in await-thenable");
       }
-      uint8_t state = skip ? 0u : v2_lint_classify_thenable(c, t, false, 0);
+      uint8_t state = skip ? 0u : v2_lint_classify_thenable(c, t, false, true, 0);
       uint8_t verdict = v2_lint_await_verdict(skip, state);
       if (verdict == 2u)
         return decline(c, i, "ambiguous thenable type in await-thenable");
@@ -1478,7 +1544,7 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
       TypeId t = v2_lint_type_of(c, op);
       if (t == TYPE_ERROR)
         return decline(c, i, "missing spread operand type for no-misused-promises");
-      uint8_t state = v2_lint_classify_thenable(c, t, false, 0);
+      uint8_t state = v2_lint_classify_thenable(c, t, true, false, 0);
       uint8_t verdict = v2_lint_misused_verdict(state);
       if (verdict == 2u)
         return decline(c, i, "ambiguous spread operand type for no-misused-promises");
@@ -1499,7 +1565,7 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
     /* Do not descend into type-only declarations. */
     if (ck == KInterfaceDeclaration || ck == KTypeAliasDeclaration)
       continue;
-    if (!v2_lint_walk(c, seen, ch))
+    if (!v2_lint_walk(c, seen, ch, depth + 1))
       return false;
   }
   return true;
@@ -1507,5 +1573,5 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
 
 static bool v2_lint_module(Checker *c) {
   uint8_t *seen = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *seen);
-  return v2_lint_walk(c, seen, c->ast->root);
+  return v2_lint_walk(c, seen, c->ast->root, 0);
 }
