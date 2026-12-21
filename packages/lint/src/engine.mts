@@ -856,6 +856,23 @@ function switchUnionBranches(checker: TsTypes.TypeChecker, type: TsTypes.Type): 
         continue
       }
     }
+    if (cur.isIntersection() && !seen.has(cur) && unwrapSingleton(checker, cur) === cur) {
+      seen.add(cur)
+      const unionPart = cur.types.find((part) => {
+        const b = (part.flags & ts.TypeFlags.Instantiable) !== 0 ? checker.getBaseConstraintOfType(part) : part
+        return !!b && b.isUnion()
+      })
+      if (unionPart) {
+        const b =
+          (unionPart.flags & ts.TypeFlags.Instantiable) !== 0
+            ? checker.getBaseConstraintOfType(unionPart)!
+            : unionPart
+        if (b.isUnion()) {
+          for (let i = b.types.length - 1; i >= 0; i--) stack.push(b.types[i])
+          continue
+        }
+      }
+    }
     if ((cur.flags & ts.TypeFlags.Never) !== 0) continue
     if (cur.isUnion()) {
       for (let i = cur.types.length - 1; i >= 0; i--) stack.push(cur.types[i])
@@ -927,11 +944,10 @@ export const switchExhaustivenessCheck: Rule = defineRule({
           (branch) => !caseTypes.some((ct) => caseCoversBranch(checker, ct, branch)),
         )
         if (missing.length > 0) {
+          const names = [...new Set(missing.map((t) => checker.typeToString(t)))]
           ctx.report({
             node: sw.expression,
-            message: `Switch is not exhaustive. Cases not matched: ${missing
-              .map((t) => checker.typeToString(t))
-              .join(' | ')}`,
+            message: `Switch is not exhaustive. Cases not matched: ${names.join(' | ')}`,
           })
         }
       },

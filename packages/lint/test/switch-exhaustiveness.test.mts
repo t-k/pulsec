@@ -259,6 +259,19 @@ test('switch-exhaustiveness-check handles narrowing, fallthrough, generics, cons
     1,
     false,
   )
+  // R3 regressions: branded generic intersection union & deduplicated missing branch names
+  compare(
+    t,
+    'type Brand = { readonly brand: unique symbol }; export function g<T extends "a" | "b">(x: (T & Brand) | "c") { switch (x) { case "a": break; case "b": break; case "c": break; } }',
+    0,
+    false,
+  )
+  compare(
+    t,
+    'type Brand = { readonly brand: unique symbol }; export function g<T extends "a" | "b">(x: (T & Brand) | "c") { switch (x) { case "a": break; case "c": break; } }',
+    1,
+    false,
+  )
 })
 
 test('switch-exhaustiveness-check message format and RuleTester', () => {
@@ -266,6 +279,11 @@ test('switch-exhaustiveness-check message format and RuleTester', () => {
   assert.equal(diags.length, 1)
   assert.equal(diags[0].ruleId, 'switch-exhaustiveness-check')
   assert.equal(diags[0].message, 'Switch is not exhaustive. Cases not matched: "b" | "c"')
+  const dedup = lintText(
+    'export function g<T extends "a" | "b", U extends "b" | "c">(x: T | U) { switch (x) { case "a": break; } }',
+    { rules },
+  )
+  assert.equal(dedup[0].message, 'Switch is not exhaustive. Cases not matched: "b" | "c"')
 
   const tester = new RuleTester()
   tester.run(switchExhaustivenessCheck, {
