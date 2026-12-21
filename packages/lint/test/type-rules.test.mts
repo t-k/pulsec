@@ -9,6 +9,7 @@ import {
   builtinRuleNames,
   noMisusedPromises,
   switchExhaustivenessCheck,
+  noUnnecessaryCondition,
   noFloatingPromises,
   noDebugger,
   recommended,
@@ -183,13 +184,21 @@ test('CLI --rule accepts repeated and comma-separated names', { skip }, (t) => {
     assert.equal(run('--rule', bad).status, 2, bad)
 })
 
-test('strict preset runs all five rules and recommended is unchanged', { skip }, (t) => {
+test('strict preset runs all six rules and recommended is unchanged', { skip }, (t) => {
   assert.deepEqual(recommended, [noDebugger, noFloatingPromises])
-  assert.deepEqual(strict, [noDebugger, noFloatingPromises, awaitThenable, noMisusedPromises, switchExhaustivenessCheck])
+  assert.deepEqual(strict, [
+    noDebugger,
+    noFloatingPromises,
+    awaitThenable,
+    noMisusedPromises,
+    switchExhaustivenessCheck,
+    noUnnecessaryCondition,
+  ])
   assert.equal(api.strict, strict)
   assert.equal(api.awaitThenable, awaitThenable)
   assert.equal(api.noMisusedPromises, noMisusedPromises)
   assert.equal(api.switchExhaustivenessCheck, switchExhaustivenessCheck)
+  assert.equal(api.noUnnecessaryCondition, noUnnecessaryCondition)
   const names = builtinRuleNames(strict)!
   assert.deepEqual(names, [
     'no-debugger',
@@ -197,13 +206,14 @@ test('strict preset runs all five rules and recommended is unchanged', { skip },
     'await-thenable',
     'no-misused-promises',
     'switch-exhaustiveness-check',
+    'no-unnecessary-condition',
   ])
   const { tsconfig, file } = project(
     t,
     'declare const p: Promise<void>; export async function g() {\n  debugger\n  p\n  await 1\n  if (p) {}\n}',
   )
   const ts = lintFiles([file], { rules: strict, tsconfig }).map(key).sort()
-  assert.equal(ts.length, 4)
+  assert.equal(ts.length, 5)
   // 親ディレクトリの@pulsec/checkに解決される配置でも、このツリーのバイナリを使う。
   const previous = process.env.PULSEC_CHECK_C_BIN
   process.env.PULSEC_CHECK_C_BIN = bin

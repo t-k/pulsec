@@ -8,6 +8,7 @@ export {
   awaitThenable,
   noMisusedPromises,
   switchExhaustivenessCheck,
+  noUnnecessaryCondition,
   strict,
   RuleTester,
   applyFixes,

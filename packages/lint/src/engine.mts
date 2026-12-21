@@ -955,12 +955,222 @@ export const switchExhaustivenessCheck: Rule = defineRule({
   },
 })
 
+type Truthiness = 'always-truthy' | 'always-falsy' | 'both' | 'unknown'
+type Nullishness = 'always-nullish' | 'never-nullish' | 'nullable' | 'unknown'
+
+/** `{}`（空オブジェクト型）はTSではプリミティブ(0, "", false等)も代入可能なためtruthinessではbothにする。 */
+function isEmptyObjectType(checker: TsTypes.TypeChecker, type: TsTypes.Type): boolean {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return false
+  return (
+    type.getProperties().length === 0 &&
+    type.getCallSignatures().length === 0 &&
+    type.getConstructSignatures().length === 0 &&
+    checker.getIndexTypeOfType(type, ts.IndexKind.Number) === undefined &&
+    checker.getIndexTypeOfType(type, ts.IndexKind.String) === undefined
+  )
+}
+
+function truthinessOfType(
+  checker: TsTypes.TypeChecker,
+  type: TsTypes.Type,
+  seen = new Set<TsTypes.Type>(),
+): Truthiness {
+  if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return 'unknown'
+  if ((type.flags & ts.TypeFlags.Instantiable) !== 0) {
+    if (seen.has(type)) return 'unknown'
+    seen.add(type)
+    const constraint = checker.getBaseConstraintOfType(type)
+    return constraint && constraint !== type ? truthinessOfType(checker, constraint, seen) : 'unknown'
+  }
+  if (type.isUnion()) {
+    let hasTruthy = false
+    let hasFalsy = false
+    for (const part of type.types) {
+      const k = truthinessOfType(checker, part, seen)
+      if (k === 'unknown') return 'unknown'
+      if (k === 'both') return 'both'
+      if (k === 'always-truthy') hasTruthy = true
+      if (k === 'always-falsy') hasFalsy = true
+    }
+    if (hasTruthy && hasFalsy) return 'both'
+    if (hasTruthy) return 'always-truthy'
+    if (hasFalsy) return 'always-falsy'
+    return 'unknown'
+  }
+  if (type.isIntersection()) {
+    let hasTruthy = false
+    for (const part of type.types) {
+      const k = truthinessOfType(checker, part, seen)
+      if (k === 'always-falsy') return 'always-falsy'
+      if (k === 'always-truthy') hasTruthy = true
+    }
+    return hasTruthy ? 'always-truthy' : 'both'
+  }
+  if ((type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) return 'always-falsy'
+  if ((type.flags & ts.TypeFlags.BooleanLiteral) !== 0) {
+    return type === checker.getTrueType() ? 'always-truthy' : 'always-falsy'
+  }
+  if ((type.flags & ts.TypeFlags.StringLiteral) !== 0) {
+    return (type as TsTypes.StringLiteralType).value === '' ? 'always-falsy' : 'always-truthy'
+  }
+  if ((type.flags & ts.TypeFlags.NumberLiteral) !== 0) {
+    const v = (type as TsTypes.NumberLiteralType).value
+    return v === 0 || Number.isNaN(v) ? 'always-falsy' : 'always-truthy'
+  }
+  if ((type.flags & ts.TypeFlags.BigIntLiteral) !== 0) {
+    return (type as TsTypes.BigIntLiteralType).value.base10Value === '0' ? 'always-falsy' : 'always-truthy'
+  }
+  if ((type.flags & ts.TypeFlags.UniqueESSymbol) !== 0) return 'always-truthy'
+  if (
+    (type.flags &
+      (ts.TypeFlags.Boolean |
+        ts.TypeFlags.String |
+        ts.TypeFlags.Number |
+        ts.TypeFlags.BigInt |
+        ts.TypeFlags.ESSymbol |
+        ts.TypeFlags.TemplateLiteral |
+        ts.TypeFlags.StringMapping |
+        ts.TypeFlags.Enum)) !==
+    0
+  ) {
+    return 'both'
+  }
+  if ((type.flags & ts.TypeFlags.NonPrimitive) !== 0) return 'always-truthy'
+  if ((type.flags & ts.TypeFlags.Object) !== 0) {
+    return isEmptyObjectType(checker, type) ? 'both' : 'always-truthy'
+  }
+  return 'unknown'
+}
+
+function nullishnessOfType(
+  checker: TsTypes.TypeChecker,
+  type: TsTypes.Type,
+  seen = new Set<TsTypes.Type>(),
+): Nullishness {
+  if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return 'unknown'
+  if ((type.flags & ts.TypeFlags.Instantiable) !== 0) {
+    if (seen.has(type)) return 'unknown'
+    seen.add(type)
+    const constraint = checker.getBaseConstraintOfType(type)
+    return constraint && constraint !== type ? nullishnessOfType(checker, constraint, seen) : 'unknown'
+  }
+  if (type.isUnion()) {
+    let hasNullish = false
+    let hasNonNullish = false
+    for (const part of type.types) {
+      const k = nullishnessOfType(checker, part, seen)
+      if (k === 'unknown') return 'unknown'
+      if (k === 'nullable') return 'nullable'
+      if (k === 'always-nullish') hasNullish = true
+      if (k === 'never-nullish') hasNonNullish = true
+    }
+    if (hasNullish && hasNonNullish) return 'nullable'
+    if (hasNullish) return 'always-nullish'
+    if (hasNonNullish) return 'never-nullish'
+    return 'unknown'
+  }
+  if (type.isIntersection()) {
+    let hasNonNullish = false
+    for (const part of type.types) {
+      const k = nullishnessOfType(checker, part, seen)
+      if (k === 'always-nullish') return 'always-nullish'
+      if (k === 'never-nullish') hasNonNullish = true
+    }
+    return hasNonNullish ? 'never-nullish' : 'nullable'
+  }
+  if ((type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) return 'always-nullish'
+  return 'never-nullish'
+}
+
+function isTrueLiteralExpr(expr: TsTypes.Expression): boolean {
+  let cur = expr
+  while (ts.isParenthesizedExpression(cur)) cur = cur.expression
+  return cur.kind === ts.SyntaxKind.TrueKeyword
+}
+
+export const noUnnecessaryCondition: Rule = defineRule({
+  name: 'no-unnecessary-condition',
+  create(ctx) {
+    const checker = ctx.ts.checker!
+    // strictNullChecksが無効な場合は全型がnull/undefinedを含み得るためスキップする。
+    const strictNullChecks = (checker.getNonNullableType(checker.getNullType()).flags & ts.TypeFlags.Never) !== 0
+    if (!strictNullChecks) return {}
+    function checkBooleanCondition(expr: TsTypes.Expression): void {
+      const kind = truthinessOfType(checker, checker.getTypeAtLocation(expr))
+      if (kind === 'always-truthy') {
+        ctx.report({ node: expr, message: 'Unnecessary conditional, value is always truthy.' })
+      } else if (kind === 'always-falsy') {
+        ctx.report({ node: expr, message: 'Unnecessary conditional, value is always falsy.' })
+      }
+    }
+    function checkOptionalChain(expr: TsTypes.Expression): void {
+      const kind = nullishnessOfType(checker, checker.getTypeAtLocation(expr))
+      if (kind === 'never-nullish') {
+        ctx.report({ node: expr, message: 'Unnecessary optional chain on a non-nullish value.' })
+      }
+    }
+    return {
+      IfStatement(node) {
+        checkBooleanCondition((node as TsTypes.IfStatement).expression)
+      },
+      WhileStatement(node) {
+        const expr = (node as TsTypes.WhileStatement).expression
+        if (!isTrueLiteralExpr(expr)) checkBooleanCondition(expr)
+      },
+      DoStatement(node) {
+        const expr = (node as TsTypes.DoStatement).expression
+        if (!isTrueLiteralExpr(expr)) checkBooleanCondition(expr)
+      },
+      ForStatement(node) {
+        const expr = (node as TsTypes.ForStatement).condition
+        if (expr && !isTrueLiteralExpr(expr)) checkBooleanCondition(expr)
+      },
+      ConditionalExpression(node) {
+        checkBooleanCondition((node as TsTypes.ConditionalExpression).condition)
+      },
+      BinaryExpression(node) {
+        const bin = node as TsTypes.BinaryExpression
+        const op = bin.operatorToken.kind
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+          checkBooleanCondition(bin.left)
+        } else if (op === ts.SyntaxKind.QuestionQuestionToken) {
+          const kind = nullishnessOfType(checker, checker.getTypeAtLocation(bin.left))
+          if (kind === 'never-nullish') {
+            ctx.report({
+              node: bin.left,
+              message: 'Unnecessary conditional, expected left-hand side of `??` operator to be possibly null or undefined.',
+            })
+          } else if (kind === 'always-nullish') {
+            ctx.report({
+              node: bin.left,
+              message: 'Unnecessary conditional, left-hand side of `??` operator is always null or undefined.',
+            })
+          }
+        }
+      },
+      PropertyAccessExpression(node) {
+        const access = node as TsTypes.PropertyAccessExpression
+        if (access.questionDotToken) checkOptionalChain(access.expression)
+      },
+      ElementAccessExpression(node) {
+        const access = node as TsTypes.ElementAccessExpression
+        if (access.questionDotToken) checkOptionalChain(access.expression)
+      },
+      CallExpression(node) {
+        const call = node as TsTypes.CallExpression
+        if (call.questionDotToken) checkOptionalChain(call.expression)
+      },
+    }
+  },
+})
+
 export const recommended: readonly Rule[] = Object.freeze([noDebugger, noFloatingPromises])
 export const strict: readonly Rule[] = Object.freeze([
   ...recommended,
   awaitThenable,
   noMisusedPromises,
   switchExhaustivenessCheck,
+  noUnnecessaryCondition,
 ])
 
 export async function loadConfig(path: string): Promise<ProjectOptions> {
@@ -1132,6 +1342,7 @@ export function builtinRuleNames(rules: readonly Rule[] = recommended): string[]
     else if (r === awaitThenable) names.push('await-thenable')
     else if (r === noMisusedPromises) names.push('no-misused-promises')
     else if (r === switchExhaustivenessCheck) names.push('switch-exhaustiveness-check')
+    else if (r === noUnnecessaryCondition) names.push('no-unnecessary-condition')
     else return null
   }
   return [...new Set(names)]

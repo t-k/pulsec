@@ -166,7 +166,7 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->exact_optional_property_types << 33) |
       ((uint64_t)p->jsx_preserve << 34) | ((uint64_t)p->await_thenable << 35) |
       ((uint64_t)p->misused_promises << 36) | ((uint64_t)p->loose_null << 37) |
-      ((uint64_t)p->switch_exhaustiveness << 38);
+      ((uint64_t)p->switch_exhaustiveness << 38) | ((uint64_t)p->unnecessary_condition << 39);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
@@ -379,7 +379,7 @@ static int usage(int code) {
 #else
         "check|lint [--v2|--v2-shadow|--v2-dump-ast|--v2-dump-symbols] "
 #endif
-        "[-p tsconfig.json] [--rule no-debugger|no-floating-promises|await-thenable|no-misused-promises|switch-exhaustiveness-check[,...]]... [--json] [--cache-dir path]\n",
+        "[-p tsconfig.json] [--rule no-debugger|no-floating-promises|await-thenable|no-misused-promises|switch-exhaustiveness-check|no-unnecessary-condition[,...]]... [--json] [--cache-dir path]\n",
         code ? stderr : stdout);
   return code;
 }
@@ -455,6 +455,8 @@ int main(int argc, char **argv) {
           p.misused_promises = true;
         else if (eq(name, "switch-exhaustiveness-check"))
           p.switch_exhaustiveness = true;
+        else if (eq(name, "no-unnecessary-condition"))
+          p.unnecessary_condition = true;
         else
           return usage(2);
         if (!comma)
@@ -471,7 +473,7 @@ int main(int argc, char **argv) {
     return usage(2);
   if (!selected)
     p.debugger = p.floating = p.lint;
-  p.typed = p.floating || p.await_thenable || p.misused_promises || p.switch_exhaustiveness;
+  p.typed = p.floating || p.await_thenable || p.misused_promises || p.switch_exhaustiveness || p.unnecessary_condition;
   const Summary *shadow = NULL;
 #ifndef PULSEC_LINT_ONLY
   Summary comparison;
@@ -491,7 +493,8 @@ int main(int argc, char **argv) {
     /* Reload from CLI options only. No modules, arenas or reports cross engines. */
     Project other = {.check_v2 = true, .lint = p.lint, .debugger = p.debugger, .floating = p.floating,
                      .await_thenable = p.await_thenable, .misused_promises = p.misused_promises,
-                     .switch_exhaustiveness = p.switch_exhaustiveness, .typed = p.typed, .json = p.json};
+                     .switch_exhaustiveness = p.switch_exhaustiveness,
+                     .unnecessary_condition = p.unnecessary_condition, .typed = p.typed, .json = p.json};
     shadow = &comparison;
     if (load_project(&other, project)) {
       v2_run_project(&other);

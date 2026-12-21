@@ -1,0 +1,170 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { noUnnecessaryCondition } from '../dist/engine.mjs'
+import { lintFiles, lintText, RuleTester } from '../dist/index.mjs'
+
+const bin = resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
+const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
+const rules = [noUnnecessaryCondition]
+
+function project(t: import('node:test').TestContext, source: string, compilerOptions: object = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-unnec-cond-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'src'))
+  const tsconfig = join(dir, 'tsconfig.json')
+  writeFileSync(
+    tsconfig,
+    JSON.stringify({
+      compilerOptions: { strict: true, target: 'ES2022', types: [], ...compilerOptions },
+      include: ['src/**/*.ts'],
+    }),
+  )
+  const file = join(dir, 'src/a.ts')
+  writeFileSync(file, source + '\n')
+  return { dir, tsconfig, file }
+}
+
+const key = (d: { ruleId: string; line: number; column: number }) => `${d.ruleId}:${d.line}:${d.column}`
+
+function native(tsconfig: string) {
+  const result = spawnSync(bin, ['lint', '-p', tsconfig, '--json', '--rule', 'no-unnecessary-condition'], {
+    encoding: 'utf8',
+  })
+  if (result.status === 2) return null
+  assert.ok(result.status === 0 || result.status === 1, result.stderr)
+  return (JSON.parse(result.stdout || '[]') as { ruleId: string; line: number; column: number }[])
+    .map(key)
+    .sort()
+}
+
+function compare(
+  t: import('node:test').TestContext,
+  source: string,
+  expected: number,
+  handled: boolean,
+  options: object = {},
+) {
+  const { tsconfig, file } = project(t, source, options)
+  const tsDiags = lintFiles([file], { rules, tsconfig })
+  assert.equal(tsDiags.length, expected, source + ' ' + JSON.stringify(tsDiags))
+  if (skip) return
+  const actual = native(tsconfig)
+  if (handled) assert.notEqual(actual, null, 'native declined: ' + source)
+  if (actual !== null) assert.deepEqual(actual, tsDiags.map(key).sort(), source)
+}
+
+const typeDecls: Record<string, string> = {
+  boolean: 'boolean',
+  'true-lit': 'true',
+  'false-lit': 'false',
+  object: '{ a: number }',
+  'empty-object': '{}',
+  string: 'string',
+  number: 'number',
+  'null-only': 'null',
+  'undef-only': 'undefined',
+  'obj-or-undef': '{ a: number } | undefined',
+  any: 'any',
+  unknown: 'unknown',
+}
+
+function buildCase(ctx: string, typ: string, form: string) {
+  const x = form === 'call' ? 'f()' : 'v'
+  const decl = form === 'call' ? `declare function f(): ${typeDecls[typ]};` : `declare const v: ${typeDecls[typ]};`
+  let body = ''
+  if (ctx === 'if') body = `if (${x}) {}`
+  else if (ctx === 'while') body = `while (${x}) { break; }`
+  else if (ctx === 'ternary') body = `const r = ${x} ? 1 : 2;`
+  else if (ctx === 'and') body = `const r = ${x} && 1;`
+  else if (ctx === 'or') body = `const r = ${x} || 1;`
+  else if (ctx === 'nullish') body = `const r = ${x} ?? 1;`
+  else body = `const r = ${x}?.a;`
+
+  let expected = 0
+  if (ctx === 'nullish') {
+    if (['boolean', 'true-lit', 'false-lit', 'object', 'empty-object', 'string', 'number', 'null-only', 'undef-only'].includes(typ)) {
+      expected = 1
+    }
+  } else if (ctx === 'opt-chain') {
+    if (typ === 'object') expected = 1
+  } else {
+    if (['true-lit', 'false-lit', 'object', 'null-only', 'undef-only'].includes(typ)) {
+      expected = 1
+    }
+  }
+
+  const handled =
+    (typ === 'object' || typ === 'null-only' || typ === 'undef-only') ||
+    (form === 'call' && (typ === 'boolean' || typ === 'obj-or-undef'))
+  return { source: `${decl} export function g() { ${body} }`, expected, handled }
+}
+
+// PICTで作った組み合わせ(no-unnecessary-condition.pict、必須の組み合わせはno-unnecessary-condition.seed.tsv)
+for (const row of readFileSync(join(import.meta.dirname, 'no-unnecessary-condition.tsv'), 'utf8')
+  .trim()
+  .split(/\r?\n/)
+  .slice(1)) {
+  const [ctx, typ, form] = row.split('\t')
+  test('no-unnecessary-condition: ' + row.replaceAll('\t', ' '), (t) => {
+    const { source, expected, handled } = buildCase(ctx, typ, form)
+    compare(t, source, expected, handled)
+  })
+}
+
+test('no-unnecessary-condition allows constant loops and handles literals, narrowing, optional calls/elements, and strictNullChecks: false', (t) => {
+  // Constant loops allowed
+  compare(t, 'export function g() { while (true) { break; } }', 0, true)
+  compare(t, 'export function g() { for (; true; ) { break; } }', 0, true)
+  compare(t, 'export function g() { do { break; } while (true); }', 0, true)
+  // Always truthy / falsy literals
+  compare(t, 'export function g() { if ("nonempty") {} }', 1, false)
+  compare(t, 'export function g() { if ("") {} }', 1, false)
+  compare(t, 'export function g() { if (0) {} }', 1, false)
+  compare(t, 'export function g() { if (1) {} }', 1, false)
+  compare(t, 'export function g() { if (0n) {} }', 1, false)
+  compare(t, 'export function g() { if (1n) {} }', 1, false)
+  compare(t, 'declare const s: unique symbol; export function g() { if (s) {} }', 1, false)
+  // Narrowed before condition
+  compare(t, 'export function g(x: { a: number } | undefined) { if (!x) return; if (x) {} }', 1, false)
+  // Optional call and optional element access
+  compare(t, 'export function g(fn: () => void) { fn?.(); }', 1, false)
+  compare(t, 'export function g(fn?: () => void) { fn?.(); }', 0, false)
+  compare(t, 'export function g(arr: number[]) { return arr?.[0]; }', 1, false)
+  compare(t, 'export function g(arr?: number[]) { return arr?.[0]; }', 0, false)
+  // strictNullChecks: false disables rule cleanly
+  compare(t, 'export function g(x: { a: number }) { if (x) {} return x?.a; }', 0, true, { strict: false })
+  compare(t, 'export function g(x: { a: number }) { if (x) {} return x?.a; }', 0, true, { strictNullChecks: false })
+})
+
+test('no-unnecessary-condition messages and RuleTester', () => {
+  assert.equal(
+    lintText('export function g(x: { a: number }) { if (x) {} }', { rules })[0]?.message,
+    'Unnecessary conditional, value is always truthy.',
+  )
+  assert.equal(
+    lintText('export function g(x: null) { if (x) {} }', { rules })[0]?.message,
+    'Unnecessary conditional, value is always falsy.',
+  )
+  assert.equal(
+    lintText('export function g(x: number) { return x ?? 1; }', { rules })[0]?.message,
+    'Unnecessary conditional, expected left-hand side of `??` operator to be possibly null or undefined.',
+  )
+  assert.equal(
+    lintText('export function g(x: undefined) { return x ?? 1; }', { rules })[0]?.message,
+    'Unnecessary conditional, left-hand side of `??` operator is always null or undefined.',
+  )
+  assert.equal(
+    lintText('export function g(x: { a: number }) { return x?.a; }', { rules })[0]?.message,
+    'Unnecessary optional chain on a non-nullish value.',
+  )
+
+  const tester = new RuleTester()
+  tester.run(noUnnecessaryCondition, {
+    valid: ['export function g(x: boolean) { if (x) {} }'],
+    invalid: [{ code: 'export function g(x: { a: number }) { if (x) {} }', errors: 1 }],
+  })
+})

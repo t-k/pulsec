@@ -496,6 +496,36 @@ static unsigned switch_exhaustiveness_verdict(uint32_t expected_mask, uint32_t m
   return narrowable ? 0u : 2u;
 }
 
+/* 条件式の真偽値/nullish不要判定。
+   mask: TRUTH_FALSY=1, TRUTH_TRUTHY=2, TRUTH_NULLISH=4, TRUTH_UNSURE=8 */
+enum { TRUTH_FALSY = 1, TRUTH_TRUTHY = 2, TRUTH_NULLISH = 4, TRUTH_UNSURE = 8 };
+static unsigned unnecessary_condition_verdict(unsigned mask, bool is_nullish_op,
+                                              bool narrowable, bool loose_null)
+  _ensures(loose_null ==> return == 1u)
+  _ensures(!loose_null && (mask == 0u || mask >= 8u) ==> return == 0u)
+  _ensures(!loose_null && mask > 0u && mask < 8u && is_nullish_op &&
+           (mask & 4u) != 0u && (mask & 3u) != 0u ==> return == (narrowable ? 0u : 1u))
+  _ensures(!loose_null && mask > 0u && mask < 8u && is_nullish_op &&
+           ((mask & 4u) == 0u || (mask & 3u) == 0u) ==> return == 2u)
+  _ensures(!loose_null && mask > 0u && mask < 8u && !is_nullish_op &&
+           (mask & 2u) != 0u && (mask & 5u) != 0u ==> return == (narrowable ? 0u : 1u))
+  _ensures(!loose_null && mask > 0u && mask < 8u && !is_nullish_op &&
+           ((mask & 2u) == 0u || (mask & 5u) == 0u) ==> return == 2u)
+{
+  if (loose_null)
+    return 1u;
+  if (mask == 0u || mask >= 8u)
+    return 0u;
+  if (is_nullish_op) {
+    if ((mask & 4u) != 0u && (mask & 3u) != 0u)
+      return narrowable ? 0u : 1u;
+    return 2u;
+  }
+  if ((mask & 2u) != 0u && (mask & 5u) != 0u)
+    return narrowable ? 0u : 1u;
+  return 2u;
+}
+
 static unsigned merge_collection_promise_flags(unsigned base_flags, unsigned child_flags)
   _ensures(return == (base_flags | ((child_flags & 8u) != 0u ? 16u : 0u) |
                       ((child_flags & 2u) != 0u ? 4u : 0u)))
@@ -7605,15 +7635,16 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
     const Project *p = local.project;
     bool await_site = p->await_thenable && is(t, "await");
     bool spread_site = p->misused_promises && is(t, "...") && local.in_object;
-    bool logical = p->misused_promises && (is(t, "&&") || is(t, "||"));
-    bool ternary = p->misused_promises && is(t, "?");
+    bool logical = (p->misused_promises || p->unnecessary_condition) && (is(t, "&&") || is(t, "||"));
+    bool nullish_op = p->unnecessary_condition && (is(t, "?" "?") || is(t, "?."));
+    bool ternary = (p->misused_promises || p->unnecessary_condition) && is(t, "?");
     bool negation = p->misused_promises && is(t, "!");
-    bool statement = p->misused_promises && (is(t, "if") || is(t, "while") || is(t, "for"));
+    bool statement = (p->misused_promises || p->unnecessary_condition) && (is(t, "if") || is(t, "while") || is(t, "for"));
     if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async") || is(t, "=") ||
                                 is(t, "?" "?=") || is(t, "||=") || is(t, "&&=")))
       decline(&local);
     if (!t->judged && !(prev && (is(prev, ".") || is(prev, "?."))) &&
-        (await_site || spread_site || logical || ternary || negation || statement)) {
+        (await_site || spread_site || logical || nullish_op || ternary || negation || statement)) {
       Token *from = NULL, *to = NULL;
       /* operandは単項演算子の直後の1個。それ以外は[from, to)の条件式。 */
       bool operand = false, known = false;
@@ -7654,6 +7685,12 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
             } else
               known = true, from = NULL;
           }
+          /* while (true) / for (; true; ) は定数ループとして許容。 */
+          if (from && (is(t, "while") || is(t, "for")) && is(from, "true") &&
+              (to ? from->next == to : !more(from->next, NULL))) {
+            known = true;
+            from = NULL;
+          }
         }
       } else if (ternary && (!more(t->next, NULL) || is(t->next, ":") || is(t->next, ",") || is(t->next, ")") ||
                              is(t->next, ";") || is(t->next, "="))) {
@@ -7661,12 +7698,13 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       } else if (prev) {
         bool call = is(prev, "(") && prev2 && prev2->kind == WORD;
         Token *head = call ? prev2 : prev, *boundary = call ? prev3 : prev2;
-        if (boundary && (is(boundary, "!") || is(boundary, "===") || is(boundary, "!==") || is(boundary, "==") ||
-                         is(boundary, "!=") || is(boundary, "<=") || is(boundary, ">=") || is(boundary, "instanceof")))
-          known = true;
+        if (!nullish_op && boundary &&
+            (is(boundary, "!") || is(boundary, "===") || is(boundary, "!==") || is(boundary, "==") ||
+             is(boundary, "!=") || is(boundary, "<=") || is(boundary, ">=") || is(boundary, "instanceof")))
+          known = !p->unnecessary_condition;
         else if (!boundary || is(boundary, "=") || is(boundary, "return") || is(boundary, ";") ||
                  is(boundary, ",") || is(boundary, "=>") || is(boundary, "?") || is(boundary, ":") ||
-                 (logical && (is(boundary, "&&") || is(boundary, "||"))))
+                 ((logical || nullish_op) && (is(boundary, "&&") || is(boundary, "||") || is(boundary, "?" "?"))))
           from = head, to = t;
       }
       if (from) {
@@ -7701,15 +7739,25 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                   hoisted = true;
             bool narrowable = false;
             unsigned mask = 0;
+            unsigned tmask = 0;
             Token *tail = x->next;
             bool literal = x->kind == NUMBER || x->kind == STRING ||
                 x->kind == TEMPLATE || is(x, "true") || is(x, "false") || is(x, "null") ||
                 (is(x, "undefined") && !lookup(&local, "undefined", false));
-            if (literal)
+            if (literal) {
               mask = is(x, "null") || is(x, "undefined") ? ARM_NULLISH : ARM_PRIMITIVE;
-            else if (is(x, "{") && !more(x->child, NULL))
+              if (is(x, "null") || is(x, "undefined"))
+                tmask = TRUTH_NULLISH;
+              else if (is(x, "true"))
+                tmask = TRUTH_TRUTHY;
+              else if (is(x, "false"))
+                tmask = TRUTH_FALSY;
+              else
+                tmask = TRUTH_UNSURE;
+            } else if (is(x, "{") && !more(x->child, NULL)) {
               mask = ARM_PLAIN;
-            else if (x->kind == WORD && !local.opaque_names && !hoisted && !is(x, "this") && !is(x, "super") &&
+              tmask = TRUTH_TRUTHY;
+            } else if (x->kind == WORD && !local.opaque_names && !hoisted && !is(x, "this") && !is(x, "super") &&
                      !is(x, "new") && !is(x, "async") && !is(x, "function") && !is(x, "class") &&
                      !is(x, "await") && !is(x, "yield")) {
               narrowable = !is(tail, "(");
@@ -7721,33 +7769,59 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
               while (wn) {
                 Type arm = work[--wn];
                 IR *ir = local.ir;
-                if (!arm)
+                if (!arm) {
                   mask |= ARM_UNSURE;
-                else if (ir->kinds[arm] == PULSEC_TK_UNION && wn + ir->b[arm] <= 16)
+                  tmask |= TRUTH_UNSURE;
+                } else if (ir->kinds[arm] == PULSEC_TK_UNION && wn + ir->b[arm] <= 16) {
                   for (unsigned i = 0; i < ir->b[arm]; i++)
                     work[wn++] = ir->elements[ir->a[arm] + i];
-                else if (is_nullish_type(arm))
+                } else if (is_nullish_type(arm)) {
                   mask |= ARM_NULLISH;
-                else if (arm == OBJECT)
-                  mask |= ARM_PLAIN;
-                else if (arm == VOID || ir->kinds[arm] == PULSEC_TK_PRIM || ir->kinds[arm] == PULSEC_TK_LITERAL)
+                  tmask |= TRUTH_NULLISH;
+                } else if (arm == VOID) {
                   mask |= ARM_PRIMITIVE;
-                else {
+                  tmask |= TRUTH_NULLISH;
+                } else if (arm == OBJECT) {
+                  mask |= ARM_PLAIN;
+                  tmask |= TRUTH_TRUTHY;
+                } else if (arm == TRUE_TYPE) {
+                  mask |= ARM_PRIMITIVE;
+                  tmask |= TRUTH_TRUTHY;
+                } else if (arm == FALSE_TYPE) {
+                  mask |= ARM_PRIMITIVE;
+                  tmask |= TRUTH_FALSY;
+                } else if (arm == BOOLEAN || arm == STR || arm == NUMBER_TYPE || arm == BIGINT) {
+                  mask |= ARM_PRIMITIVE;
+                  tmask |= TRUTH_FALSY | TRUTH_TRUTHY;
+                } else if (ir->kinds[arm] == PULSEC_TK_PRIM || ir->kinds[arm] == PULSEC_TK_LITERAL) {
+                  mask |= ARM_PRIMITIVE;
+                  tmask |= TRUTH_UNSURE;
+                } else {
                   unsigned flags = promise_flags(ir, arm, 0);
-                  if (flags & INCOMPLETE)
+                  if (flags & INCOMPLETE) {
                     mask |= ARM_UNSURE;
-                  else if (flags & THENABLE)
+                    tmask |= TRUTH_UNSURE;
+                  } else if (flags & THENABLE) {
                     mask |= ir->kinds[arm] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
-                  else if ((ir->kinds[arm] == PULSEC_TK_RECORD && !property(ir, arm, "then")) ||
+                    tmask |= ir->kinds[arm] == PULSEC_TK_UNION ? TRUTH_UNSURE : TRUTH_TRUTHY;
+                  } else if ((ir->kinds[arm] == PULSEC_TK_RECORD && !property(ir, arm, "then")) ||
                            ir->kinds[arm] == PULSEC_TK_ARRAY || ir->kinds[arm] == PULSEC_TK_TUPLE ||
-                           ir->kinds[arm] == PULSEC_TK_FUNCTION)
+                           ir->kinds[arm] == PULSEC_TK_FUNCTION) {
                     mask |= ARM_PLAIN;
-                  else
+                    if (ir->kinds[arm] == PULSEC_TK_RECORD && ir->b[arm] == 0)
+                      tmask |= TRUTH_FALSY | TRUTH_TRUTHY;
+                    else
+                      tmask |= TRUTH_TRUTHY;
+                  } else {
                     mask |= ARM_UNSURE;
+                    tmask |= TRUTH_UNSURE;
+                  }
                 }
               }
-            } else
+            } else {
               mask = ARM_UNSURE;
+              tmask = TRUTH_UNSURE;
+            }
             /* 項が1個の式でなければ(改行を挟むメンバー参照・呼び出し・タグ付きテンプレート等が続けば)判定しない。 */
             if (spread_site
                     ? !(!more(tail, NULL) || is(tail, ","))
@@ -7759,29 +7833,59 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                         (tail->line > x->line && tail->kind != TEMPLATE &&
                          !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
                          !is(tail, "(") && !is(tail, "<") && !is(tail, "!")))
-                    : tail != stop && !(is(tail, ";") && !more(tail->next, to)))
+                    : tail != stop && !(is(tail, ";") && !more(tail->next, to))) {
               mask = ARM_UNSURE;
-            unsigned verdict = await_site ? await_verdict(mask, narrowable)
-                                          : condition_verdict(mask, narrowable, p->loose_null);
-            /* 識別子を指摘する根拠は型注釈に限る。 */
-            if (verdict == SITE_REPORT && narrowable) {
-              Binding *named = lookup(&local, x->text, false);
-              if (!named || !named->annotated)
-                verdict = SITE_DECLINE;
+              tmask = TRUTH_UNSURE;
             }
-            if (verdict == SITE_DECLINE)
-              known = false;
-            else if (verdict == SITE_REPORT) {
-              if (await_site)
-                diagnostic(&local, t, 0, "await-thenable",
-                           "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
-              else if (spread_site)
-                diagnostic(&local, x, 0, "no-misused-promises",
-                           "Expected a non-Promise value to be spread in an object.");
-              else
-                diagnostic(&local, x, 0, "no-misused-promises",
-                           "Expected non-Promise value in a boolean conditional.");
+            bool check_mp = !nullish_op && (await_site || (p->misused_promises && (spread_site || logical || ternary || negation || statement)));
+            bool check_uc = p->unnecessary_condition && (nullish_op || logical || ternary || statement);
+            if (check_mp) {
+              unsigned verdict = await_site ? await_verdict(mask, narrowable)
+                                            : condition_verdict(mask, narrowable, p->loose_null);
+              /* 識別子を指摘する根拠は型注釈に限る。 */
+              if (verdict == SITE_REPORT && narrowable) {
+                Binding *named = lookup(&local, x->text, false);
+                if (!named || !named->annotated)
+                  verdict = SITE_DECLINE;
+              }
+              if (verdict == SITE_DECLINE)
+                known = false;
+              else if (verdict == SITE_REPORT) {
+                if (await_site)
+                  diagnostic(&local, t, 0, "await-thenable",
+                             "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
+                else if (spread_site)
+                  diagnostic(&local, x, 0, "no-misused-promises",
+                             "Expected a non-Promise value to be spread in an object.");
+                else
+                  diagnostic(&local, x, 0, "no-misused-promises",
+                             "Expected non-Promise value in a boolean conditional.");
+              }
             }
+            if (check_uc) {
+              /* 論理演算子を含む複合条件式(if (a && b))は左辺/右辺の二重判定を避けてdecline。 */
+              if (statement && more(stop, to)) {
+                known = false;
+              } else {
+                unsigned uverdict = unnecessary_condition_verdict(tmask, nullish_op, narrowable, p->loose_null);
+                if (uverdict == SITE_REPORT && narrowable) {
+                  Binding *named = lookup(&local, x->text, false);
+                  if (!named || !named->annotated)
+                    uverdict = SITE_DECLINE;
+                }
+                /* ?. で always-nullish は TS では報告しないため clean/decline と区別。 */
+                if (is(t, "?.") && (tmask & TRUTH_NULLISH) != 0 && (tmask & (TRUTH_FALSY | TRUTH_TRUTHY)) == 0)
+                  uverdict = SITE_CLEAN;
+                if (uverdict == SITE_DECLINE)
+                  known = false;
+                else if (uverdict == SITE_REPORT)
+                  diagnostic(&local, x, 0, "no-unnecessary-condition",
+                             is(t, "?.") ? "Unnecessary optional chain on a non-nullish value."
+                                         : "Unnecessary conditional.");
+              }
+            }
+          } else if (p->unnecessary_condition && compared) {
+            known = false;
           }
           if (operand)
             break;
@@ -8805,7 +8909,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           continue;
         }
       }
-      if (p->misused_promises)
+      if (p->misused_promises || p->unnecessary_condition)
         nested(c, t, body);
       Context yes = *c, no = *c;
       if (!p->lint) {
@@ -9043,7 +9147,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       Context loop = *c;
       loop.loop = true;
       statements(&loop, body, stop);
-      if (p->misused_promises)
+      if (p->misused_promises || p->unnecessary_condition)
         nested(c, post ? stop : t, condition->next);
       else if (p->lint)
         nested(c, condition->child, NULL);
@@ -9284,7 +9388,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           (is(t, "for") && (is(name->child, "const") || is(name->child, "let") || is(name->child, "var"))))
         c->opaque_names = true;
       if (is(name, "(")) {
-        if (p->lint && p->misused_promises && is(t, "for"))
+        if (p->lint && (p->misused_promises || p->unnecessary_condition) && is(t, "for"))
           nested(c, t, name->next);
         else if (p->lint)
           nested(c, name->child, NULL);
@@ -9813,7 +9917,7 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
         m->unsupported = true;
     return;
   }
-  if (p->lint && !(p->typed || p->floating || p->await_thenable || p->misused_promises || p->switch_exhaustiveness) &&
+  if (p->lint && !(p->typed || p->floating || p->await_thenable || p->misused_promises || p->switch_exhaustiveness || p->unnecessary_condition) &&
       !strstr(m->source, "debugger"))
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = ir};
@@ -9872,8 +9976,12 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
   /* 走査が届かなかった条件式やawaitがあれば、指摘漏れを避けてTSの実装へ戻す。 */
   for (TokenRef *site = m->sites; site; site = site->next) {
     Token *t = site->token, *next = t->next;
-    if (t->judged || (is(t, "await") ? !p->await_thenable :
-                      is(t, "switch") ? !p->switch_exhaustiveness : !p->misused_promises))
+    bool need = is(t, "await") ? p->await_thenable :
+                is(t, "switch") ? p->switch_exhaustiveness :
+                (is(t, "?" "?") || is(t, "?.")) ? p->unnecessary_condition :
+                (is(t, "!") || is(t, "...")) ? p->misused_promises :
+                (p->misused_promises || p->unnecessary_condition);
+    if (t->judged || !need)
       continue;
     /* 省略可能を表す`?`と、非nullアサーションの`!`。 */
     if (is(t, "?") && (!more(next, NULL) || is(next, ":") || is(next, ",") || is(next, ")") || is(next, ";") ||
