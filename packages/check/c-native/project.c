@@ -1,4 +1,7 @@
 #include "check.h"
+#ifndef PULSEC_LINT_ONLY
+#include "v2/ast.h"
+#endif
 #include "analyzer.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/ast.h"
@@ -1321,6 +1324,15 @@ static void *worker(void *data) {
       discover(p, m);
     else if (pool->phase == PARSE)
       parse(m, p->lint);
+#ifndef PULSEC_LINT_ONLY
+    else if (pool->phase == V2_PARSE) {
+      V2Ast *ast = calloc(1, sizeof *ast);
+      if (ast) {
+        m->v2_parsed_ok = v2_parse(ast, m->source, m->size, m->tsx, m->declaration);
+        m->v2_ast = ast;
+      }
+    }
+#endif
     else if (!p->lint || m->root)
       legacy_check_module(p, m, &arena, &workspace);
   }

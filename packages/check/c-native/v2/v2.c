@@ -306,7 +306,15 @@ static bool add_binding(void *data, V2Binding binding) {
 static bool bind_unit(Unit *u, Program *program, Module *m) {
   u->program = program;
   u->module = m;
-  if (!v2_parse(&u->ast, m->source, m->size, m->tsx, m->declaration))
+  if (m->v2_ast) {
+    V2Ast *parsed = (V2Ast *)m->v2_ast;
+    u->ast = *parsed;
+    bool ok = m->v2_parsed_ok;
+    free(parsed);
+    m->v2_ast = NULL;
+    if (!ok)
+      return false;
+  } else if (!v2_parse(&u->ast, m->source, m->size, m->tsx, m->declaration))
     return false;
   for (uint32_t i = 0; i < u->ast.nodes_len; i++) {
     uint16_t k = u->ast.nodes[i].kind;
@@ -443,6 +451,8 @@ void v2_run_project(Project *p) {
   Program program = {.p = p};
   bool ready = activate(&program);
   Unit *units = alloc_zero(&p->arena, (p->count + 1) * sizeof *units);
+  if (ready && p->count > 0)
+    run_phase(p, V2_PARSE);
   for (size_t i = 0; i < p->count; i++) {
     Module *m = p->files[i];
     if (!ready) {
