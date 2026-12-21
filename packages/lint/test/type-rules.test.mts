@@ -8,6 +8,7 @@ import {
   awaitThenable,
   builtinRuleNames,
   noMisusedPromises,
+  switchExhaustivenessCheck,
   noFloatingPromises,
   noDebugger,
   recommended,
@@ -182,14 +183,21 @@ test('CLI --rule accepts repeated and comma-separated names', { skip }, (t) => {
     assert.equal(run('--rule', bad).status, 2, bad)
 })
 
-test('strict preset runs all four rules and recommended is unchanged', { skip }, (t) => {
+test('strict preset runs all five rules and recommended is unchanged', { skip }, (t) => {
   assert.deepEqual(recommended, [noDebugger, noFloatingPromises])
-  assert.deepEqual(strict, [noDebugger, noFloatingPromises, awaitThenable, noMisusedPromises])
+  assert.deepEqual(strict, [noDebugger, noFloatingPromises, awaitThenable, noMisusedPromises, switchExhaustivenessCheck])
   assert.equal(api.strict, strict)
   assert.equal(api.awaitThenable, awaitThenable)
   assert.equal(api.noMisusedPromises, noMisusedPromises)
+  assert.equal(api.switchExhaustivenessCheck, switchExhaustivenessCheck)
   const names = builtinRuleNames(strict)!
-  assert.deepEqual(names, ['no-debugger', 'no-floating-promises', 'await-thenable', 'no-misused-promises'])
+  assert.deepEqual(names, [
+    'no-debugger',
+    'no-floating-promises',
+    'await-thenable',
+    'no-misused-promises',
+    'switch-exhaustiveness-check',
+  ])
   const { tsconfig, file } = project(
     t,
     'declare const p: Promise<void>; export async function g() {\n  debugger\n  p\n  await 1\n  if (p) {}\n}',

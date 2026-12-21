@@ -806,8 +806,107 @@ export const noMisusedPromises: Rule = defineRule({
   },
 })
 
+/** switchの判別式型から網羅すべきunion要素群を取り出す。非union/any/unknown/neverはnull。 */
+function switchUnionBranches(checker: TsTypes.TypeChecker, type: TsTypes.Type): TsTypes.Type[] | null {
+  const constrained =
+    (type.flags & ts.TypeFlags.Instantiable) !== 0 ? (checker.getBaseConstraintOfType(type) ?? type) : type
+  if ((constrained.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return null
+  if (!constrained.isUnion()) return null
+  const out: TsTypes.Type[] = []
+  const stack: TsTypes.Type[] = [...constrained.types].reverse()
+  while (stack.length > 0) {
+    const cur = stack.pop()!
+    if ((cur.flags & ts.TypeFlags.Never) !== 0) continue
+    if (cur.isUnion()) {
+      for (let i = cur.types.length - 1; i >= 0; i--) stack.push(cur.types[i])
+    } else {
+      out.push(cur)
+    }
+  }
+  return out.length > 0 ? out : null
+}
+
+/** case式のシングルトン型が判別式のブランチ型を確実にカバーするか。 */
+function caseCoversBranch(
+  checker: TsTypes.TypeChecker,
+  caseType: TsTypes.Type,
+  branchType: TsTypes.Type,
+): boolean {
+  if (caseType.isUnion()) return false
+  if ((caseType.flags & ts.TypeFlags.StringLiteral) !== 0 && (branchType.flags & ts.TypeFlags.StringLiteral) !== 0) {
+    if ((branchType.flags & ts.TypeFlags.EnumLiteral) !== 0) return caseType === branchType
+    return (caseType as TsTypes.StringLiteralType).value === (branchType as TsTypes.StringLiteralType).value
+  }
+  if ((caseType.flags & ts.TypeFlags.NumberLiteral) !== 0 && (branchType.flags & ts.TypeFlags.NumberLiteral) !== 0) {
+    return (caseType as TsTypes.NumberLiteralType).value === (branchType as TsTypes.NumberLiteralType).value
+  }
+  if ((caseType.flags & ts.TypeFlags.BigIntLiteral) !== 0 && (branchType.flags & ts.TypeFlags.BigIntLiteral) !== 0) {
+    return checker.typeToString(caseType) === checker.typeToString(branchType)
+  }
+  if ((caseType.flags & ts.TypeFlags.BooleanLiteral) !== 0 && (branchType.flags & ts.TypeFlags.BooleanLiteral) !== 0) {
+    return (
+      caseType === branchType ||
+      (caseType === checker.getTrueType() && branchType === checker.getTrueType()) ||
+      (caseType === checker.getFalseType() && branchType === checker.getFalseType())
+    )
+  }
+  if ((caseType.flags & ts.TypeFlags.Null) !== 0 && (branchType.flags & ts.TypeFlags.Null) !== 0) return true
+  if (
+    (caseType.flags & ts.TypeFlags.Undefined) !== 0 &&
+    (branchType.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
+  ) {
+    return true
+  }
+  if (
+    (caseType.flags & ts.TypeFlags.UniqueESSymbol) !== 0 &&
+    (branchType.flags & ts.TypeFlags.UniqueESSymbol) !== 0
+  ) {
+    return (
+      (caseType as TsTypes.UniqueESSymbolType).escapedName ===
+      (branchType as TsTypes.UniqueESSymbolType).escapedName
+    )
+  }
+  return false
+}
+
+export const switchExhaustivenessCheck: Rule = defineRule({
+  name: 'switch-exhaustiveness-check',
+  create(ctx) {
+    const checker = ctx.ts.checker!
+    return {
+      SwitchStatement(node) {
+        const sw = node as TsTypes.SwitchStatement
+        const branches = switchUnionBranches(checker, checker.getTypeAtLocation(sw.expression))
+        if (!branches) return
+        const clauses = sw.caseBlock.clauses
+        if (clauses.some((c) => ts.isDefaultClause(c))) return
+        const caseTypes: TsTypes.Type[] = []
+        for (const clause of clauses) {
+          if (ts.isCaseClause(clause)) caseTypes.push(checker.getTypeAtLocation(clause.expression))
+        }
+        const missing = branches.filter(
+          (branch) => !caseTypes.some((ct) => caseCoversBranch(checker, ct, branch)),
+        )
+        if (missing.length > 0) {
+          ctx.report({
+            node: sw.expression,
+            message: `Switch is not exhaustive. Cases not matched: ${missing
+              .map((t) => checker.typeToString(t))
+              .join(' | ')}`,
+          })
+        }
+      },
+    }
+  },
+})
+
 export const recommended: readonly Rule[] = Object.freeze([noDebugger, noFloatingPromises])
-export const strict: readonly Rule[] = Object.freeze([...recommended, awaitThenable, noMisusedPromises])
+export const strict: readonly Rule[] = Object.freeze([
+  ...recommended,
+  awaitThenable,
+  noMisusedPromises,
+  switchExhaustivenessCheck,
+])
 
 export async function loadConfig(path: string): Promise<ProjectOptions> {
   return ((await import(pathToFileURL(resolve(path)).href)) as { default: ProjectOptions }).default
@@ -977,6 +1076,7 @@ export function builtinRuleNames(rules: readonly Rule[] = recommended): string[]
     else if (r === noFloatingPromises) names.push('no-floating-promises')
     else if (r === awaitThenable) names.push('await-thenable')
     else if (r === noMisusedPromises) names.push('no-misused-promises')
+    else if (r === switchExhaustivenessCheck) names.push('switch-exhaustiveness-check')
     else return null
   }
   return [...new Set(names)]

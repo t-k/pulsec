@@ -477,6 +477,25 @@ static unsigned void_return_verdict(bool expected_void, unsigned actual_ret_mask
   return (actual_ret_mask & 4u) != 0u ? 2u : 1u;
 }
 
+/* switch網羅性の判定表。narrowableな識別子で欠落がある場合は事前絞り込みの可能性があるためdeclineする。 */
+static unsigned switch_exhaustiveness_verdict(uint32_t expected_mask, uint32_t matched_mask,
+                                              bool has_default, bool incomplete, bool narrowable)
+  _ensures(has_default ==> return == 1u)
+  _ensures(!has_default && (incomplete || expected_mask == 0u) ==> return == 0u)
+  _ensures(!has_default && !incomplete && expected_mask != 0u &&
+           (expected_mask & ~matched_mask) == 0u ==> return == 1u)
+  _ensures(!has_default && !incomplete && expected_mask != 0u &&
+           (expected_mask & ~matched_mask) != 0u ==> return == (narrowable ? 0u : 2u))
+{
+  if (has_default)
+    return 1u;
+  if (incomplete || expected_mask == 0u)
+    return 0u;
+  if ((expected_mask & ~matched_mask) == 0u)
+    return 1u;
+  return narrowable ? 0u : 2u;
+}
+
 static unsigned merge_collection_promise_flags(unsigned base_flags, unsigned child_flags)
   _ensures(return == (base_flags | ((child_flags & 8u) != 0u ? 16u : 0u) |
                       ((child_flags & 2u) != 0u ? 4u : 0u)))
@@ -9123,6 +9142,119 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (is(t, "for") || is(t, "switch") || is(t, "catch") || is(t, "try") ||
         is(t, "finally")) {
+      if (p->lint && p->switch_exhaustiveness && is(t, "switch") && !t->judged &&
+          is(name, "(") && is(name->next, "{")) {
+        bool has_default = false;
+        Token *body = name->next->child;
+        for (Token *cl = body; more(cl, NULL); cl = cl->next)
+          if (is(cl, "default") && is(cl->next, ":")) {
+            has_default = true;
+            break;
+          }
+        if (has_default) {
+          if (switch_exhaustiveness_verdict(0u, 0u, true, false, false) == SITE_CLEAN)
+            t->judged = true;
+        } else if (more(name->child, NULL) && !c->opaque_names) {
+          Token *cond = name->child;
+          bool narrowable = false;
+          Token *cond_end = NULL;
+          if (cond->kind == WORD && !more(cond->next, NULL)) {
+            Binding *b = lookup(c, cond->text, false);
+            if (b && b->annotated) {
+              narrowable = true;
+              cond_end = cond->next;
+            }
+          } else if (cond->kind == WORD && is(cond->next, "(") && !more(cond->next->child, NULL) &&
+                     !more(cond->next->next, NULL)) {
+            Binding *fb = lookup(c, cond->text, false);
+            bool ov = !fb || fb->overloaded;
+            if (!ov)
+              for (Binding *other = fb->next; other; other = other->next)
+                if (eq(other->name, cond->text)) {
+                  ov = true;
+                  break;
+                }
+            if (!ov) {
+              narrowable = false;
+              cond_end = cond->next->next;
+            }
+          }
+          if (cond_end) {
+            Type dt = expression(c, cond, cond_end);
+            Type arms[32];
+            unsigned n_arms = 0;
+            bool incomplete = false;
+            if (dt == BOOLEAN) {
+              arms[0] = FALSE_TYPE;
+              arms[1] = TRUE_TYPE;
+              n_arms = 2;
+            } else if (dt && c->ir->kinds[dt] == PULSEC_TK_UNION) {
+              Type work[32];
+              unsigned wn = 0;
+              work[wn++] = dt;
+              while (wn && !incomplete) {
+                Type cur = work[--wn];
+                if (!cur)
+                  incomplete = true;
+                else if (c->ir->kinds[cur] == PULSEC_TK_UNION) {
+                  if (wn + c->ir->b[cur] > 32)
+                    incomplete = true;
+                  else
+                    for (unsigned i = 0; i < c->ir->b[cur]; i++)
+                      work[wn++] = c->ir->elements[c->ir->a[cur] + i];
+                } else if (n_arms >= 32) {
+                  incomplete = true;
+                } else if (c->ir->kinds[cur] == PULSEC_TK_LITERAL && c->ir->strings[cur]) {
+                  arms[n_arms++] = cur;
+                } else if (cur == TRUE_TYPE || cur == FALSE_TYPE) {
+                  arms[n_arms++] = cur;
+                } else {
+                  incomplete = true;
+                }
+              }
+            } else {
+              incomplete = true;
+            }
+            uint32_t expected_mask = (!incomplete && n_arms >= 2 && n_arms <= 32)
+                                         ? (n_arms == 32 ? 0xffffffffu : ((1u << n_arms) - 1u))
+                                         : 0u;
+            uint32_t matched_mask = 0u;
+            if (!incomplete && expected_mask != 0u) {
+              for (Token *cl = body; more(cl, NULL) && !incomplete; cl = cl->next) {
+                if (!is(cl, "case"))
+                  continue;
+                Token *val = cl->next;
+                if (!more(val, NULL) || !is(val->next, ":")) {
+                  incomplete = true;
+                  break;
+                }
+                Type ct = BAD;
+                if (val->kind == STRING)
+                  ct = literal_type(c, val, NULL);
+                else if (is(val, "true"))
+                  ct = TRUE_TYPE;
+                else if (is(val, "false"))
+                  ct = FALSE_TYPE;
+                else {
+                  incomplete = true;
+                  break;
+                }
+                for (unsigned i = 0; i < n_arms; i++)
+                  if (arms[i] == ct)
+                    matched_mask |= (1u << i);
+              }
+            }
+            unsigned v = switch_exhaustiveness_verdict(expected_mask, matched_mask, false, incomplete, narrowable);
+            if (v == SITE_CLEAN) {
+              t->judged = true;
+            } else if (v == SITE_REPORT) {
+              diagnostic(c, cond, 0, "switch-exhaustiveness-check",
+                         "Switch is not exhaustive.");
+              t->judged = true;
+            }
+          }
+        }
+      }
       unmodeled(c);
       /* ここで導入される名前は束縛しないので、以後の識別子は判定しない。 */
       if (is(t, "switch") || (is(t, "catch") && is(name, "(")) ||
@@ -9658,7 +9790,7 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
         m->unsupported = true;
     return;
   }
-  if (p->lint && !(p->typed || p->floating || p->await_thenable || p->misused_promises) &&
+  if (p->lint && !(p->typed || p->floating || p->await_thenable || p->misused_promises || p->switch_exhaustiveness) &&
       !strstr(m->source, "debugger"))
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = ir};
@@ -9717,7 +9849,8 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
   /* 走査が届かなかった条件式やawaitがあれば、指摘漏れを避けてTSの実装へ戻す。 */
   for (TokenRef *site = m->sites; site; site = site->next) {
     Token *t = site->token, *next = t->next;
-    if (t->judged || (is(t, "await") ? !p->await_thenable : !p->misused_promises))
+    if (t->judged || (is(t, "await") ? !p->await_thenable :
+                      is(t, "switch") ? !p->switch_exhaustiveness : !p->misused_promises))
       continue;
     /* 省略可能を表す`?`と、非nullアサーションの`!`。 */
     if (is(t, "?") && (!more(next, NULL) || is(next, ":") || is(next, ",") || is(next, ")") || is(next, ";") ||
