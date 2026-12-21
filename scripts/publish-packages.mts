@@ -46,6 +46,7 @@ const PACKAGES = [
   'packages/vite',
   'packages/vitest',
   'packages/node',
+  'packages/test',
   'packages/dts',
   'packages/analyzer',
   'packages/minifier',

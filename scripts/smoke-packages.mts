@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * End-to-end tarball installation smoke test for @pulsec/node, @pulsec/vite, @pulsec/vitest, and @pulsec/dts.
- * Packs root `pulsec` and all 4 `@pulsec/*` packages into tarballs, installs them into an isolated
+ * End-to-end tarball installation smoke test for @pulsec/test, @pulsec/node, @pulsec/vite, @pulsec/vitest, and @pulsec/dts.
+ * Packs root `pulsec` and all `@pulsec/*` packages into tarballs, installs them into an isolated
  * temp directory outside the monorepo, and verifies ESM/CJS imports, CLI binaries, and (with --e2e)
  * real `vite build` and `vitest run` execution.
  */
@@ -41,6 +41,7 @@ try {
     path.join(rootDir, 'packages/vite'),
     path.join(rootDir, 'packages/vitest'),
     path.join(rootDir, 'packages/node'),
+    path.join(rootDir, 'packages/test'),
     path.join(rootDir, 'packages/dts'),
     path.join(rootDir, 'packages/analyzer'),
     path.join(rootDir, 'packages/minifier'),
@@ -65,7 +66,7 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
+  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
@@ -77,6 +78,8 @@ try {
     `
       import assert from 'node:assert/strict';
       import pulsecVite from '@pulsec/vite';
+      import { expect, runTests } from '@pulsec/test';
+      expect(typeof runTests).toBe('function');
       import pulsecVitest from '@pulsec/vitest';
       import { register, transformFile } from '@pulsec/node';
       import { emitDeclaration, bundleEntries } from '@pulsec/dts';
@@ -146,6 +149,8 @@ try {
     `
       const assert = require('node:assert/strict');
       const pulsecVite = require('@pulsec/vite');
+      const { expect, vi } = require('@pulsec/test');
+      expect(vi.fn(() => 42)()).toBe(42);
       const pulsecVitest = require('@pulsec/vitest');
       const pulsecNode = require('@pulsec/node');
       const pulsecDts = require('@pulsec/dts');
@@ -180,6 +185,15 @@ try {
     `const c = new Calc(10);\n` +
     `console.log(String(c.run(Op.Add, 5) + c.run(Op.Mul, 3)));\n`,
   );
+  fs.writeFileSync(path.join(appDir, 'runner.test.ts'), `
+    import { test, expect } from '@pulsec/test';
+    enum Answer { value = 42 }
+    test('installed runner', () => expect(Answer.value).toBe(42));
+  `);
+  const runnerOut = run(npxBin, ['--no-install', 'pulsec-test', '--reporter', 'tap', 'runner.test.ts'], appDir);
+  assert.match(runnerOut, /ok 1 - installed runner/);
+  fs.unlinkSync(path.join(appDir, 'runner.test.ts'));
+
   const regOut = run(process.execPath, ['--import', '@pulsec/node/register', 'src/cli-entry.ts'], appDir).trim();
   assert.equal(regOut, '45', `Expected 45 from @pulsec/node/register, got ${regOut}`);
 
