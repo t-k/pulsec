@@ -553,7 +553,7 @@ test('v2 resolves compilerOptions.types ambient declarations and declines unknow
 
   // types: ["vite/client"] with unsupported ambient syntax declines soundly
   const unsupDir = makeTempProject(t, typesCfg(['vite/client']), {
-    'node_modules/vite/client.d.ts': 'declare module "*.css" {}\n',
+    'node_modules/vite/client.d.ts': 'declare module "**.css" {}\n',
     'a.ts': 'export const ok: number = 1;\n',
   });
   const unsupRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(unsupDir, 'tsconfig.json'), '--json'], {

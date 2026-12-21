@@ -159,8 +159,15 @@ struct Local {
 typedef struct {
   Local *buckets[128];
 } Scope;
+typedef struct AmbientPattern {
+  struct AmbientPattern *next;
+  Module *owner;
+  const uint8_t *bytes;
+  size_t len;
+} AmbientPattern;
 typedef struct {
   Project *p;
+  AmbientPattern *patterns;
   V2Snapshot lib;
   Scope global;
   Property *symbol_members;
@@ -232,9 +239,13 @@ static bool add_binding(void *data, V2Binding binding) {
       sym->spaces = v2_spaces(&program->lib, sym->frozen, program->p->active_libs);
     }
   }
-  if (v2_cross_file_merge_conflict(scope == &program->global, sym->first != NULL,
-                                   sym->first != NULL && sym->first->owner == u->module,
-                                   sym->spaces, binding.spaces)) {
+  bool meta = u->module->declaration && !u->module->is_module &&
+      (eq(name, "ImportMeta") || eq(name, "ImportMetaEnv")) &&
+      u->ast.nodes[binding.node].kind == KInterfaceDeclaration;
+  bool merge_meta = meta && sym->first && sym->first->owner->declaration && sym->first->node.kind == KInterfaceDeclaration;
+  if (!merge_meta && v2_cross_file_merge_conflict(scope == &program->global, sym->first != NULL,
+                                                 sym->first != NULL && sym->first->owner == u->module,
+                                                 sym->spaces, binding.spaces)) {
     /* Cross-file merges need a single checked body before either file can complete. */
     sym->first->owner->unsupported = true;
     if (!sym->first->owner->unsupported_reason)
@@ -246,7 +257,7 @@ static bool add_binding(void *data, V2Binding binding) {
   /* Global interface extensions are checked with the module declarations. */
   bool extension = scope == &program->global && u->ast.nodes[binding.node].kind == KInterfaceDeclaration &&
       ((u->module->is_module && eq(name, "SymbolConstructor")) ||
-       (u->module->declaration && !u->module->is_module && eq(name, "JSON")));
+       (u->module->declaration && !u->module->is_module && (meta || eq(name, "JSON"))));
   /* A global augmentation may be declared in a later component. Collect
      plain symbols during binding and validate the full declaration in reserve_namespace. */
   if (extension && eq(name, "SymbolConstructor")) {
@@ -463,6 +474,78 @@ void v2_run_project(Project *p) {
       m->unsupported = true;
       if (!m->unsupported_reason)
         m->unsupported_reason = units[i].ast.diag_len ? "parse failed" : "binding failed";
+    }
+  }
+  /* 全ファイルの構文解析後に、通常の解決で残った依存だけを補う。 */
+  for (size_t i = p->count; i > 0; i--) {
+    Module *m = p->files[i - 1];
+    if (!m->declaration || m->is_module || m->unsupported)
+      continue;
+    V2Ast *a = &units[i - 1].ast;
+    const char *src = m->source + (!strncmp(m->source, "\xef\xbb\xbf", 3) ? 3 : 0);
+    V2AstNode root = a->nodes[a->root];
+    for (uint32_t j = 0; j < root.child_count; j++) {
+      V2AstNode n = a->nodes[a->children[root.first_child + j]];
+      if (n.kind != KModuleDeclaration || n.child_count != 3)
+        continue;
+      uint32_t *h = a->children + n.first_child;
+      if (a->nodes[h[0]].kind != KDeclareKeyword || a->nodes[h[1]].kind != KStringLiteral ||
+          a->nodes[h[2]].kind != KModuleBlock)
+        continue;
+      V2Atom atom = a->atoms[h[1]];
+      if (atom.length < 3)
+        continue;
+      const uint8_t *bytes = (const uint8_t *)src + atom.start + 1;
+      if (*bytes == '.' || *bytes == '/')
+        continue;
+      if (!memchr(bytes, '*', atom.length - 2) || v2_wildcard_pattern_valid(bytes, atom.length - 2)) {
+        AmbientPattern *pat = NEW(&p->arena, AmbientPattern);
+        *pat = (AmbientPattern){program.patterns, m, bytes, atom.length - 2};
+        program.patterns = pat;
+      }
+    }
+  }
+  for (size_t i = 0; i < p->count; i++) {
+    Module *m = p->files[i];
+    for (Edge *e = m->edges; e; e = e->next) {
+      if (e->reference || e->start == UINT32_MAX)
+        continue;
+      if (p->node_types && (eq(e->spec, "node:async_hooks") || (p->node_path && eq(e->spec, "node:path")) ||
+                            (p->node_util && eq(e->spec, "node:util"))))
+        continue;
+      AmbientPattern *selected = NULL;
+      size_t best = 0, len = strlen(e->spec);
+      bool ambiguous = false;
+      for (AmbientPattern *pat = program.patterns; pat; pat = pat->next) {
+        size_t star = v2_wildcard_star(pat->bytes, pat->len);
+        bool exact = star == pat->len;
+        if (e->target && !exact)
+          continue;
+        if (exact ? (len != pat->len || memcmp(pat->bytes, e->spec, len))
+                  : !v2_wildcard_match(pat->bytes, pat->len, (const uint8_t *)e->spec, len))
+          continue;
+        size_t rank = exact ? SIZE_MAX : star;
+        if (!selected || rank > best) {
+          selected = pat;
+          best = rank;
+          ambiguous = false;
+        } else if (rank == best) {
+          ambiguous = true;
+        }
+      }
+      if (ambiguous)
+        e->target = NULL;
+      if (selected && !ambiguous) {
+        e->target = selected->owner;
+        e->ambient_pattern = format(&p->arena, "%.*s", (int)selected->len, selected->bytes);
+      }
+      if (!e->target) {
+        m->unresolved = true;
+        if (!m->unresolved_spec || e->start < m->unresolved_offset) {
+          m->unresolved_spec = e->spec;
+          m->unresolved_offset = e->start;
+        }
+      }
     }
   }
   TypeGraph graph;

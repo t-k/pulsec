@@ -41,6 +41,7 @@ struct Edge {
   Edge *next;
   bool reexport, reference;
   const char *case_path;
+  const char *ambient_pattern;
   unsigned start;
 };
 typedef struct Report Report;
@@ -96,6 +97,7 @@ struct Module {
   char *source;
   size_t size;
   bool imported;
+  bool disallow_import_meta;
   unsigned incoming;
   bool root, tsx, declaration, is_module, syntax_error, unresolved, unsupported;
   const char *unsupported_reason;

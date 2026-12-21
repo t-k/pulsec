@@ -4,6 +4,7 @@
 #include <unistd.h>
 #endif
 #include "check.h"
+#include "v2/v2.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/ast.h"
 #include "v2/snapshot.h"
@@ -121,6 +122,75 @@ static bool directory(const char *path) {
   struct stat st;
   return !stat(path, &st) && S_ISDIR(st.st_mode);
 }
+size_t v2_wildcard_star(_array const uint8_t *pat, size_t len)
+  _requires(pat._length == len)
+  _ensures(_forall(size_t k, k < len && pat[k] == 42u &&
+      _forall(size_t j, j < len ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == k))) ==> return == k))
+  _ensures(return <= len)
+  _ensures(return < len ==> pat[return] == 42u)
+  _ensures(return < len ==> _forall(size_t j, j < len ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == return))))
+{
+  size_t star = len;
+  size_t i = 0;
+  while (i < len)
+    _invariant(_live(i) && _live(star))
+    _invariant(i <= len && pat._length == len && (star == len || star < i))
+    _invariant(star < len ==> pat[star] == 42u)
+    _invariant(_forall(size_t j, j < i ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == star))))
+    _decreases(len - i)
+  {
+    if (pat[i] < 32u || pat[i] == 127u)
+      return len;
+    if (pat[i] == 42u) {
+      if (star != len)
+        return len;
+      star = i;
+    }
+    i++;
+  }
+  return star;
+}
+
+bool v2_wildcard_pattern_valid(_array const uint8_t *pat, size_t len)
+  _requires(pat._length == len)
+  _ensures(_forall(size_t k, k < len && pat[k] == 42u &&
+      _forall(size_t j, j < len ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == k))) ==> return))
+  _ensures(return ==> (len > 0u && _exists(size_t k, k < len && pat[k] == 42u)))
+  _ensures(return ==> _forall(size_t j, j < len ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] == 42u ==> _forall(size_t k, k < len && pat[k] == 42u ==> k == j)))))
+{
+  return v2_wildcard_star(pat, len) < len;
+}
+
+bool v2_wildcard_match(_array const uint8_t *pat, size_t plen, _array const uint8_t *spec, size_t slen)
+  _requires(pat._length == plen && spec._length == slen)
+  _ensures(_forall(size_t k, k < plen && plen - 1u <= slen && pat[k] == 42u &&
+      _forall(size_t j, j < plen ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == k))) &&
+      _forall(size_t j, j < plen ==> ((j < k ==> pat[j] == spec[j]) && (j > k ==> pat[j] == spec[slen - (plen - j)]))) ==> return))
+  _ensures(return ==> (plen > 0u && plen - 1u <= slen && _exists(size_t k, k < plen && pat[k] == 42u)))
+  _ensures(return ==> _forall(size_t k, k < plen && pat[k] == 42u ==> _forall(size_t j, j < plen ==> (pat[j] >= 32u && pat[j] != 127u && (j != k ==> pat[j] != 42u) && (j < k ==> pat[j] == spec[j]) && (j > k ==> pat[j] == spec[slen - (plen - j)])))))
+{
+  size_t star = v2_wildcard_star(pat, plen);
+  if (star == plen || plen - 1u > slen)
+    return false;
+  size_t i = 0;
+  while (i < plen)
+    _invariant(_live(i))
+    _invariant(i <= plen && pat._length == plen && spec._length == slen && star < plen && plen - 1u <= slen)
+    _invariant(_forall(size_t k, k < plen && pat[k] == 42u ==> k == star))
+    _invariant(pat[star] == 42u)
+    _invariant(_forall(size_t j, j < plen ==> (pat[j] >= 32u && pat[j] != 127u && (pat[j] != 42u || j == star))))
+    _invariant(_forall(size_t j, j < i ==> ((j < star ==> pat[j] == spec[j]) && (j > star ==> pat[j] == spec[slen - (plen - j)]))))
+    _decreases(plen - i)
+  {
+    if (i < star && pat[i] != spec[i])
+      return false;
+    if (i > star && pat[i] != spec[slen - (plen - i)])
+      return false;
+    i++;
+  }
+  return true;
+}
+
 static bool ends_bytes(_array const uint8_t *s, size_t a, _array const uint8_t *suffix, size_t b)
   _requires(s._length == a && suffix._length == b)
   _ensures(return ==> a >= b)
@@ -376,6 +446,9 @@ typedef struct {
   size_t unsupported_opt_count;
   const char *jsx_runtime;
   bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references;
+  bool declaration, composite, declaration_map, declaration_only, inline_sources, source_map, inline_map;
+  Json *preserve_const_enums;
+  bool source_root, map_root, declaration_disabled;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
   bool relative = spec[0] == '.' || spec[0] == '/';
@@ -612,7 +685,9 @@ static bool supported_option(Json *j) {
     return j->kind == '"' &&
            (!strcasecmp(j->value, "react") || !strcasecmp(j->value, "preserve") ||
             !strcasecmp(j->value, "react-jsx") || !strcasecmp(j->value, "react-jsxdev"));
-  if (eq(j->key, "jsxImportSource"))
+  if (eq(j->key, "newLine"))
+    return j->kind == '"' && (!strcasecmp(j->value, "lf") || !strcasecmp(j->value, "crlf"));
+  if (eq(j->key, "sourceRoot") || eq(j->key, "mapRoot") || eq(j->key, "jsxImportSource"))
     return j->kind == '"';
   if (eq(j->key, "jsxFactory") || eq(j->key, "jsxFragmentFactory"))
     return j->kind == '"' && is_valid_jsx_factory_bytes((const uint8_t *)j->value, strlen(j->value));
@@ -627,6 +702,7 @@ static bool supported_option(Json *j) {
       "noUncheckedIndexedAccess", "exactOptionalPropertyTypes",
       "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
+      "declarationMap", "inlineSources", "inlineSourceMap", "emitDeclarationOnly", "preserveConstEnums",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
       "allowImportingTsExtensions", "resolveJsonModule", NULL};
   for (int i = 0; bools[i]; i++)
@@ -783,9 +859,21 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
       c->target = value(opts, "target");
     const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
                           "forceConsistentCasingInFileNames", "noFallthroughCasesInSwitch",
-                          "noUncheckedIndexedAccess", "exactOptionalPropertyTypes"};
+                          "noUncheckedIndexedAccess", "exactOptionalPropertyTypes", "declaration", "composite",
+                          "declarationMap", "emitDeclarationOnly", "inlineSources", "sourceMap", "inlineSourceMap"};
     bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case,
-                     &p->no_fallthrough, &p->no_unchecked_indexed_access, &p->exact_optional_property_types};
+                     &p->no_fallthrough, &p->no_unchecked_indexed_access, &p->exact_optional_property_types,
+                     &c->declaration, &c->composite, &c->declaration_map, &c->declaration_only,
+                     &c->inline_sources, &c->source_map, &c->inline_map};
+    Json *source_root = get(opts, "sourceRoot"), *map_root = get(opts, "mapRoot");
+    if (source_root)
+      c->source_root = source_root->kind == '"' && *source_root->value;
+    if (map_root)
+      c->map_root = map_root->kind == '"' && *map_root->value;
+    if (get(opts, "declaration"))
+      c->declaration_disabled = get(opts, "declaration")->kind == 'f';
+    if (get(opts, "preserveConstEnums"))
+      c->preserve_const_enums = get(opts, "preserveConstEnums");
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
       Json *option = get(opts, keys[i]);
       if (option)
@@ -1307,6 +1395,8 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   if (!edge->target) {
     if (edge->start == UINT32_MAX)
       return;
+    if (p->check_v2 && !edge->reference)
+      return;
     m->unresolved = true;
     if (!m->unresolved_spec) {
       m->unresolved_spec = edge->spec;
@@ -1511,6 +1601,12 @@ bool load_project(Project *p, const char *path) {
   p->loose_null = true;
   if (!config(p, &c, real, 0))
     return false;
+  if (((c.declaration_only || c.declaration_map) && !c.declaration && !c.composite) ||
+      (c.composite && c.declaration_disabled) ||
+      (c.map_root && (c.inline_map || (!c.source_map && !c.declaration_map))) ||
+      ((c.inline_sources || c.source_root) && !c.source_map && !c.inline_map) || (c.source_map && c.inline_map) ||
+      ((p->isolated || p->verbatim) && c.preserve_const_enums && c.preserve_const_enums->kind == 'f'))
+    p->unsupported_config = true;
   if (c.unsupported_opt_count == 1)
     p->unsupported_reason = format(a, "unsupported compilerOptions.%s", c.unsupported_opts);
   else if (c.unsupported_opt_count > 1)
@@ -1659,13 +1755,21 @@ bool load_project(Project *p, const char *path) {
     Module *m = p->files[i++];
     if (p->root_dir && m->root && !m->declaration && strncmp(p->root_dir, m->path, strlen(p->root_dir)))
       p->unsupported_config = true;
-    if (node_esm && !ends(m->path, ".mts")) {
+    if (!m->root)
+      discover(p, m);
+    bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
+    m->disallow_import_meta = (node_format && ends(m->path, ".cts")) ||
+                              (c.module && (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "es2015") ||
+                                            !strcasecmp(c.module, "es6")));
+    if (node_format && !ends(m->path, ".mts") && (node_esm || (m->source && strstr(m->source, "import")))) {
       const char *dir = parent(a, m->path);
       for (;;) {
         const char *pkg = join(a, dir, "package.json");
         if (regular(pkg) || eq(dir, "/")) {
           const char *kind = value(read_json(a, pkg), "type");
-          if (!kind || !eq(kind, "module")) {
+          if (!kind || !eq(kind, "module"))
+            m->disallow_import_meta = true;
+          if (node_esm && m->disallow_import_meta) {
             m->unsupported = true;
             if (!m->unsupported_reason)
               m->unsupported_reason = "non-ESM package under nodenext";
@@ -1680,8 +1784,6 @@ bool load_project(Project *p, const char *path) {
       if (!m->unsupported_reason)
         m->unsupported_reason = "CommonJS .cts under verbatimModuleSyntax";
     }
-    if (!m->root)
-      discover(p, m);
     if (!m->source) {
       if (!p->load_error) {
         FILE *f = fopen(m->path, "rb");

@@ -1,4 +1,4 @@
-#include "types.h"
+#include "v2.h"
 #include "diag.h"
 #include "pal.h"
 #include <ctype.h>
@@ -409,6 +409,8 @@ typedef struct Checker {
   Module *module;
   size_t index;
   V2Exports *modules;
+  Binding *wildcards;
+  TypeId import_meta;
   const V2Ast *ast;
   const V2Snapshot *lib;
   const char *source;
@@ -32604,9 +32606,18 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       if (node(c, call).kind == KCallExpression && node(c, call).child_count == 2) {
         uint32_t fn = child(c, call, 0);
         if (node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 3 &&
-            node(c, child(c, fn, 1)).kind == KQuestionDotToken && eq(text(c, child(c, fn, 2)), "split"))
+            node(c, child(c, fn, 1)).kind == KQuestionDotToken && eq(text(c, child(c, fn, 2)), "split")) {
+          if (c->project->no_unchecked_indexed_access && (chain != receiver || node(c, target).child_count == 2))
+            diagnostic(c, chain, 2532, "Object is possibly 'undefined'.");
           return base;
+        }
       }
+    }
+    if (c->project->no_unchecked_indexed_access && node(c, target).child_count == 2 &&
+        node(c, receiver).kind == KElementAccessExpression && node(c, receiver).child_count == 2 &&
+        c->graph.types[base].kind == TYPE_UNION && v2_relate(&c->graph, TYPE_UNDEFINED, base) == REL_TRUE) {
+      diagnostic(c, receiver, 2532, "Object is possibly 'undefined'.");
+      return TYPE_STRING;
     }
   }
   if (argc == 2 && eq(name, "replace") && without(c, base, TYPE_UNDEFINED) == TYPE_STRING &&
@@ -38508,7 +38519,13 @@ static Signature *error_constructor(Checker *c) {
 static TypeId jsx_check_prop(Checker *c, uint32_t value, uint32_t at, Property *p, TypeId owner, const char **eopt_prop_name,
                              TypeId *eopt_owner_type) {
   Report **before = c->tail;
-  TypeId actual = check_expr(c, value, v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type), at);
+  TypeId expected = v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type);
+  uint16_t kind = node(c, value).kind;
+  if ((kind == KNumericLiteral || kind == KStringLiteral || kind == KTrueKeyword || kind == KFalseKeyword) &&
+      c->graph.types[without(c, expected, TYPE_UNDEFINED)].kind == TYPE_FUNCTION)
+    return diagnostic(c, at, 2322, format(c->graph.arena, "Type '%s' is not assignable to a function type.",
+        kind == KNumericLiteral ? "number" : kind == KStringLiteral ? "string" : "boolean"));
+  TypeId actual = check_expr(c, value, expected, at);
   if (p->forbids_undefined && actual == TYPE_ERROR && *before && *before == c->assignment_error &&
       !(*before)->next && (*before)->code == 2322 && v2_relate(&c->graph, c->assignment_source, p->type) == REL_TRUE) {
     V2Diag *outer = location(c, at);
@@ -38663,6 +38680,8 @@ static TypeId synth(Checker *c, uint32_t i) {
       .base = n.kind == KNumericLiteral ? TYPE_NUMBER : n.kind == KStringLiteral ? TYPE_STRING : TYPE_BOOLEAN});
   case KNoSubstitutionTemplateLiteral: return TYPE_STRING;
   case KMetaProperty:
+    if (eq(text(c, i), "import.meta"))
+      return !c->module->disallow_import_meta && c->import_meta ? c->import_meta : TYPE_POISON;
     if (eq(text(c, i), "new.target")) {
       for (uint32_t parent = n.parent; parent != V2_NONE; parent = node(c, parent).parent) {
         if (node(c, parent).kind == KConstructor && c->self && c->signatures[parent]) {
@@ -49744,6 +49763,14 @@ static bool link_module(Checker *c, uint32_t i) {
   bool early = c->modules[c->index].state == V2_CHECKING || c->forwarding;
   c->checked[i] = !pending || !early;
   V2Entry *entries = c->modules[k].entries;
+  Checker *owner = c->modules[k].checker;
+  const char *pattern = edge->ambient_pattern;
+  if (pattern) {
+    Binding *binding = owner ? find(owner->wildcards, pattern) : NULL;
+    if (!binding)
+      return decline(c, spec, "missing ambient module binding");
+    entries = binding->namespace_entries;
+  }
   bool types = type_only(c, i);
   if (c->trace)
     fprintf(stderr, "Linking %s (type-only %u)\n", path, types);
@@ -55086,6 +55113,12 @@ static bool ambient_constants(Checker *c) {
         node(c, child(c, stmt, 0)).kind == KIdentifier &&
         (node(c, stmt).child_count == 1 || node(c, child(c, stmt, 1)).kind != KTypeParameter)) {
       const char *name = text(c, child(c, stmt, 0));
+      if ((eq(name, "ImportMeta") || eq(name, "ImportMetaEnv")) && !find(c->types, name))
+        for (size_t h = 0; h < c->project->count; h++)
+          if (c->modules[h].state == V2_CHECKED && c->project->files[h]->declaration && !c->project->files[h]->is_module)
+            for (V2Entry *e = c->modules[h].entries; e; e = e->next)
+              if (e->type && eq(e->name, name))
+                push(c, &c->types, name, e->type, false);
       if (!find(c->types, name)) {
         TypeId id = v2_type(&c->graph, (V2Type){.kind = TYPE_RECORD, .literal = name, .incomplete = true});
         if (id == TYPE_POISON || !publish(c, name, 0, id))
@@ -55106,9 +55139,101 @@ static bool ambient_constants(Checker *c) {
       TypeId body = record(c, stmt, 1);
       if (body == TYPE_POISON)
         return false;
+      V2Type *previous = &c->graph.types[existing->type];
+      if (eq(name, "ImportMeta") || eq(name, "ImportMetaEnv")) {
+        V2Type part = c->graph.types[body];
+        if ((!previous->incomplete && (part.signature || part.construct || part.heritage)) ||
+            (previous->base && part.base) || (previous->number_index && part.number_index))
+          return false;
+        TypeId idx = part.base ? part.base : previous->base;
+        TypeId numeric = part.number_index ? part.number_index : previous->number_index;
+        if (idx && numeric && v2_relate(&c->graph, numeric, idx) != REL_TRUE)
+          return false;
+        if ((previous->base || previous->number_index) && (part.base || part.number_index) &&
+            previous->readonly != part.readonly)
+          return false;
+        Property *groups[] = {previous->properties, part.properties};
+        for (unsigned group = 0; group < 2; group++)
+          for (Property *p = groups[group]; p; p = p->next) {
+            TypeId present = v2_eopt_expected_type(p->forbids_undefined, p->exact_type, p->type);
+            if (idx && v2_relate(&c->graph, present, idx) != REL_TRUE)
+              return false;
+            if (numeric && v2_check_is_canonical_safe_uint_str((const uint8_t *)p->name, strlen(p->name), &(uint64_t){0}) &&
+                v2_relate(&c->graph, present, numeric) != REL_TRUE)
+              return false;
+          }
+        if (previous->incomplete) {
+          *previous = part;
+          previous->literal = name;
+          previous->incomplete = false;
+          continue;
+        }
+        previous->base = idx;
+        previous->number_index = numeric;
+        previous->readonly |= part.readonly;
+        for (Property *p = part.properties; p; p = p->next) {
+          if (member(*previous, p->name))
+            return false;
+          Property *copy = NEW(c->graph.arena, Property);
+          *copy = *p;
+          copy->next = previous->properties;
+          previous->properties = copy;
+        }
+        (*c->graph.relations_epoch)++;
+        continue;
+      }
       c->graph.types[existing->type] = c->graph.types[body];
       c->graph.types[existing->type].literal = name;
       c->graph.types[existing->type].incomplete = false;
+      continue;
+    }
+    if (node(c, stmt).kind == KModuleDeclaration && node(c, stmt).child_count == 3 &&
+        node(c, child(c, stmt, 0)).kind == KDeclareKeyword && node(c, child(c, stmt, 1)).kind == KStringLiteral) {
+      const char *pat = slice(c, child(c, stmt, 1), 1, 1);
+      uint32_t block = child(c, stmt, 2);
+      if (!pat || *pat == '.' || *pat == '/' || strchr(pat, '\\') || !*pat ||
+          (strchr(pat, '*') && !v2_wildcard_pattern_valid((const uint8_t *)pat, strlen(pat))) ||
+          node(c, block).kind != KModuleBlock || find(c->wildcards, pat))
+        return false;
+      Binding *locals = NULL;
+      push(c, &c->wildcards, pat, 0, false);
+      V2Exports *out = c->modules + c->index;
+      V2Entry *globals = out->entries;
+      out->entries = NULL;
+      for (uint32_t h = 0; h < node(c, block).child_count; h++) {
+        uint32_t d = child(c, block, h);
+        V2AstNode n = node(c, d);
+        bool exported = n.child_count && node(c, child(c, d, 0)).kind == KExportKeyword;
+        if (n.kind == KVariableStatement && n.child_count == 1u + exported) {
+          uint32_t list = child(c, d, exported);
+          if (node(c, list).kind != KVariableDeclarationList || (node(c, list).flags & 7) != 2)
+            return false;
+          for (uint32_t q = 0; q < node(c, list).child_count; q++) {
+            uint32_t decl = child(c, list, q);
+            if (node(c, decl).child_count != 2 || node(c, child(c, decl, 0)).kind != KIdentifier)
+              return false;
+            const char *key = text(c, child(c, decl, 0));
+            TypeId id = annotation(c, child(c, decl, 1));
+            if (id == TYPE_POISON || find(locals, key) || (exported && !publish(c, key, id, 0)))
+              return false;
+            push(c, &locals, key, id, false);
+          }
+        } else if (n.kind == KExportAssignment && n.child_count == 1 && node(c, child(c, d, 0)).kind == KIdentifier) {
+          V2LexerState l = {.s = c->source, .size = n.end, .end = c->ast->atoms[d].start};
+          v2_next(&l);
+          v2_next(&l);
+          Binding *b = find(locals, text(c, child(c, d, 0)));
+          if (!b || l.kind != KDefaultKeyword || !publish(c, "default", b->type, 0))
+            return false;
+        } else if (n.kind == KTypeAliasDeclaration && exported && n.child_count == 3) {
+          if (!publish(c, text(c, child(c, d, 1)), 0, annotation(c, child(c, d, 2))))
+            return false;
+        } else
+          return false;
+      }
+      c->wildcards->namespace_entries = out->entries;
+      out->entries = globals;
+      c->checked[stmt] = true;
       continue;
     }
     if (node(c, stmt).kind == KClassDeclaration && node(c, stmt).child_count >= 2 &&
@@ -55764,8 +55889,11 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
         for (V2Entry *e = modules[j].entries; e; e = e->next) {
           if (e->value)
             push(&c, &c.values, e->name, e->value, false);
-          if (e->type)
+          if (e->type) {
             push(&c, &c.types, e->name, e->type, false);
+            if (eq(e->name, "ImportMeta"))
+              c.import_meta = e->type;
+          }
         }
     c.scope = c.values;
     ok = reserve_types(&c);
