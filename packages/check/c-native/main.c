@@ -486,7 +486,8 @@ int main(int argc, char **argv) {
     release_project(&p);
     return result;
   }
-  if (mode == LEGACY && (!p.lint || (env && eq(env, "1"))))
+  bool explicit_v2 = (mode == V2) || (env && eq(env, "1"));
+  if (mode == LEGACY && (!p.lint || (p.typed && (!env || !eq(env, "0"))) || (env && eq(env, "1"))))
     mode = V2;
   p.check_v2 = mode == V2;
   if (mode == SHADOW) {
@@ -529,12 +530,37 @@ int main(int argc, char **argv) {
     }
     if (!hit) {
 #ifndef PULSEC_LINT_ONLY
-      if (mode == V2)
+      if (mode == V2) {
         v2_run_project(&p);
-      else
+        bool v2_declined = p.unsupported_config;
+        for (size_t i = 0; !v2_declined && i < p.count; i++)
+          if ((!p.lint || p.files[i]->root) && (p.files[i]->unsupported || p.files[i]->syntax_error))
+            v2_declined = true;
+        if (v2_declined && p.lint && p.typed && !explicit_v2) {
+          Project fallback = {.lint = true, .debugger = p.debugger, .floating = p.floating,
+                              .await_thenable = p.await_thenable, .misused_promises = p.misused_promises,
+                              .switch_exhaustiveness = p.switch_exhaustiveness,
+                              .unnecessary_condition = p.unnecessary_condition, .typed = true, .json = p.json};
+          if (load_project(&fallback, project)) {
+            run(&fallback);
+            bool fb_declined = fallback.unsupported_config;
+            for (size_t i = 0; !fb_declined && i < fallback.count; i++)
+              if (fallback.files[i]->root && (fallback.files[i]->unsupported || fallback.files[i]->syntax_error))
+                fb_declined = true;
+            if (!fb_declined) {
+              status = emit_impl(&fallback, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL, NULL, shadow);
+              release_project(&fallback);
+              hit = true;
+            }
+          }
+          if (!hit)
+            release_project(&fallback);
+        }
+      } else
 #endif
         run(&p);
-      status = emit_impl(&p, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL, NULL, shadow);
+      if (!hit)
+        status = emit_impl(&p, use_cache ? cache_dir : NULL, use_cache ? cache_key : NULL, NULL, shadow);
     }
   } else if (p.error)
     status = emit_impl(&p, NULL, NULL, NULL, shadow);

@@ -1,0 +1,1511 @@
+#pragma once
+/* Type-aware lint pass over the v2 AST, TypeGraph, and recorded node types.
+   Included by v2/check.c right before finish_module(). */
+
+/* ===== PAL-proved pure verdict & classification kernels ===== */
+
+static bool v2_lint_is_assignment_op(uint16_t op)
+  _ensures(return == (op == KEqualsToken || op == KPlusEqualsToken ||
+                      op == KMinusEqualsToken || op == KAsteriskEqualsToken ||
+                      op == KAsteriskAsteriskEqualsToken || op == KSlashEqualsToken ||
+                      op == KPercentEqualsToken || op == KLessThanLessThanEqualsToken ||
+                      op == KGreaterThanGreaterThanEqualsToken ||
+                      op == KGreaterThanGreaterThanGreaterThanEqualsToken ||
+                      op == KAmpersandEqualsToken || op == KBarEqualsToken ||
+                      op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
+                      op == KQuestionQuestionEqualsToken || op == KCaretEqualsToken))
+{
+  return op == KEqualsToken || op == KPlusEqualsToken ||
+         op == KMinusEqualsToken || op == KAsteriskEqualsToken ||
+         op == KAsteriskAsteriskEqualsToken || op == KSlashEqualsToken ||
+         op == KPercentEqualsToken || op == KLessThanLessThanEqualsToken ||
+         op == KGreaterThanGreaterThanEqualsToken ||
+         op == KGreaterThanGreaterThanGreaterThanEqualsToken ||
+         op == KAmpersandEqualsToken || op == KBarEqualsToken ||
+         op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
+         op == KQuestionQuestionEqualsToken || op == KCaretEqualsToken;
+}
+
+static bool v2_lint_is_logical_cond_op(uint16_t op)
+  _ensures(return == (op == KAmpersandAmpersandToken || op == KBarBarToken))
+{
+  return op == KAmpersandAmpersandToken || op == KBarBarToken;
+}
+
+static bool v2_lint_is_non_value_call_child(uint16_t ck)
+  _ensures(return == (ck == KQuestionDotToken || ck == KTypeReference || ck == KTypeLiteral ||
+                      ck == KUnionType || ck == KIntersectionType || ck == KArrayType ||
+                      ck == KTupleType || ck == KFunctionType || ck == KIndexedAccessType ||
+                      ck == KTypeQuery || ck == KParenthesizedType || ck == KLiteralType ||
+                      ck == KAnyKeyword || ck == KUnknownKeyword || ck == KNumberKeyword ||
+                      ck == KStringKeyword || ck == KBooleanKeyword || ck == KVoidKeyword ||
+                      ck == KUndefinedKeyword || ck == KNeverKeyword || ck == KObjectKeyword ||
+                      ck == KSymbolKeyword || ck == KBigIntKeyword))
+{
+  return ck == KQuestionDotToken || ck == KTypeReference || ck == KTypeLiteral ||
+         ck == KUnionType || ck == KIntersectionType || ck == KArrayType ||
+         ck == KTupleType || ck == KFunctionType || ck == KIndexedAccessType ||
+         ck == KTypeQuery || ck == KParenthesizedType || ck == KLiteralType ||
+         ck == KAnyKeyword || ck == KUnknownKeyword || ck == KNumberKeyword ||
+         ck == KStringKeyword || ck == KBooleanKeyword || ck == KVoidKeyword ||
+         ck == KUndefinedKeyword || ck == KNeverKeyword || ck == KObjectKeyword ||
+         ck == KSymbolKeyword || ck == KBigIntKeyword;
+}
+
+static bool v2_lint_is_always_non_thenable_kind(uint32_t kind)
+  _ensures(return == (kind == TYPE_VOID || kind == TYPE_UNDEFINED || kind == TYPE_NULL ||
+                      kind == TYPE_BOOLEAN || kind == TYPE_NUMBER || kind == TYPE_STRING ||
+                      kind == TYPE_SYMBOL || kind == TYPE_BIGINT || kind == TYPE_LITERAL ||
+                      kind == TYPE_TEMPLATE || kind == TYPE_ENUM || kind == TYPE_UNIQUE ||
+                      kind == TYPE_ARRAY || kind == TYPE_TUPLE || kind == TYPE_FUNCTION ||
+                      kind == TYPE_REGEXP || kind == TYPE_DATE || kind == TYPE_STRINGS ||
+                      kind == TYPE_MATCH || kind == TYPE_MATCH_GROUPS || kind == TYPE_GROUPS ||
+                      kind == TYPE_EXCEPTION || kind == TYPE_CONSTRUCTOR || kind == TYPE_OBJECT))
+{
+  return kind == TYPE_VOID || kind == TYPE_UNDEFINED || kind == TYPE_NULL ||
+         kind == TYPE_BOOLEAN || kind == TYPE_NUMBER || kind == TYPE_STRING ||
+         kind == TYPE_SYMBOL || kind == TYPE_BIGINT || kind == TYPE_LITERAL ||
+         kind == TYPE_TEMPLATE || kind == TYPE_ENUM || kind == TYPE_UNIQUE ||
+         kind == TYPE_ARRAY || kind == TYPE_TUPLE || kind == TYPE_FUNCTION ||
+         kind == TYPE_REGEXP || kind == TYPE_DATE || kind == TYPE_STRINGS ||
+         kind == TYPE_MATCH || kind == TYPE_MATCH_GROUPS || kind == TYPE_GROUPS ||
+         kind == TYPE_EXCEPTION || kind == TYPE_CONSTRUCTOR || kind == TYPE_OBJECT;
+}
+
+/* Returns: 0 = ok, 1 = report floating, 2 = decline. */
+static uint8_t v2_lint_floating_verdict(bool handled, uint8_t thenable_state)
+  _requires(thenable_state <= 2u)
+  _ensures(return <= 2u)
+  _ensures(handled ==> return == 0u)
+  _ensures((!handled && thenable_state == 0u) ==> return == 0u)
+  _ensures((!handled && thenable_state == 1u) ==> return == 1u)
+  _ensures((!handled && thenable_state == 2u) ==> return == 2u)
+{
+  if (handled)
+    return 0u;
+  return thenable_state;
+}
+
+/* Returns: 0 = ok, 1 = report await-thenable, 2 = decline. */
+static uint8_t v2_lint_await_verdict(bool is_any_unknown_never, uint8_t thenable_state)
+  _requires(thenable_state <= 2u)
+  _ensures(return <= 2u)
+  _ensures(is_any_unknown_never ==> return == 0u)
+  _ensures((!is_any_unknown_never && thenable_state == 1u) ==> return == 0u)
+  _ensures((!is_any_unknown_never && thenable_state == 0u) ==> return == 1u)
+  _ensures((!is_any_unknown_never && thenable_state == 2u) ==> return == 2u)
+{
+  if (is_any_unknown_never)
+    return 0u;
+  if (thenable_state == 1u)
+    return 0u;
+  if (thenable_state == 0u)
+    return 1u;
+  return 2u;
+}
+
+/* Returns: 0 = ok, 1 = report misused-promises, 2 = decline. */
+static uint8_t v2_lint_misused_verdict(uint8_t thenable_state)
+  _requires(thenable_state <= 2u)
+  _ensures(return <= 2u)
+  _ensures((thenable_state == 0u) ==> return == 0u)
+  _ensures((thenable_state == 1u) ==> return == 1u)
+  _ensures((thenable_state == 2u) ==> return == 2u)
+{
+  return thenable_state;
+}
+
+/* Returns: 0 = ok, 1 = report void-return, 2 = decline. */
+static uint8_t v2_lint_void_return_verdict(uint8_t expects_void, uint8_t returns_thenable)
+  _requires(expects_void <= 2u && returns_thenable <= 2u)
+  _ensures(return <= 2u)
+  _ensures((expects_void == 0u) ==> return == 0u)
+  _ensures((expects_void == 2u) ==> return == 2u)
+  _ensures((expects_void == 1u && returns_thenable == 0u) ==> return == 0u)
+  _ensures((expects_void == 1u && returns_thenable == 1u) ==> return == 1u)
+  _ensures((expects_void == 1u && returns_thenable == 2u) ==> return == 2u)
+{
+  if (expects_void == 0u)
+    return 0u;
+  if (expects_void == 2u)
+    return 2u;
+  return returns_thenable;
+}
+
+/* Returns: 0 = ok, 1 = report non-exhaustive. */
+static uint8_t v2_lint_switch_verdict(bool has_default, uint32_t total_members, uint32_t missing_count)
+  _ensures(return <= 1u)
+  _ensures((has_default || total_members == 0u || missing_count == 0u) ==> return == 0u)
+  _ensures((!has_default && total_members > 0u && missing_count > 0u) ==> return == 1u)
+{
+  if (has_default || total_members == 0u || missing_count == 0u)
+    return 0u;
+  return 1u;
+}
+
+/* Returns: 0 = ok, 1 = always truthy, 2 = always falsy, 3 = decline. */
+static uint8_t v2_lint_truthiness_verdict(bool skip_any_unknown, bool has_ambiguous,
+                                          bool has_truthy, bool has_falsy,
+                                          bool is_constant_loop)
+  _ensures(return <= 3u)
+  _ensures(skip_any_unknown ==> return == 0u)
+  _ensures((!skip_any_unknown && has_ambiguous) ==> return == 3u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_truthy && has_falsy) ==> return == 0u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_truthy && !has_falsy && is_constant_loop) ==> return == 0u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_truthy && !has_falsy && !is_constant_loop) ==> return == 1u)
+  _ensures((!skip_any_unknown && !has_ambiguous && !has_truthy && has_falsy) ==> return == 2u)
+  _ensures((!skip_any_unknown && !has_ambiguous && !has_truthy && !has_falsy) ==> return == 0u)
+{
+  if (skip_any_unknown)
+    return 0u;
+  if (has_ambiguous)
+    return 3u;
+  if (has_truthy && has_falsy)
+    return 0u;
+  if (has_truthy)
+    return is_constant_loop ? 0u : 1u;
+  if (has_falsy)
+    return 2u;
+  return 0u;
+}
+
+/* Returns: 0 = ok, 1 = never nullish, 2 = always nullish, 3 = decline. */
+static uint8_t v2_lint_nullish_verdict(bool skip_any_unknown, bool has_ambiguous,
+                                       bool has_nullish, bool has_non_nullish)
+  _ensures(return <= 3u)
+  _ensures(skip_any_unknown ==> return == 0u)
+  _ensures((!skip_any_unknown && has_ambiguous) ==> return == 3u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_nullish && has_non_nullish) ==> return == 0u)
+  _ensures((!skip_any_unknown && !has_ambiguous && !has_nullish && has_non_nullish) ==> return == 1u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_nullish && !has_non_nullish) ==> return == 2u)
+  _ensures((!skip_any_unknown && !has_ambiguous && !has_nullish && !has_non_nullish) ==> return == 0u)
+{
+  if (skip_any_unknown)
+    return 0u;
+  if (has_ambiguous)
+    return 3u;
+  if (has_nullish && has_non_nullish)
+    return 0u;
+  if (has_non_nullish)
+    return 1u;
+  if (has_nullish)
+    return 2u;
+  return 0u;
+}
+
+/* Returns: 0 = ok, 1 = unnecessary optional chain, 2 = decline. */
+static uint8_t v2_lint_opt_chain_verdict(bool skip_any_unknown, bool has_ambiguous, bool has_nullish)
+  _ensures(return <= 2u)
+  _ensures(skip_any_unknown ==> return == 0u)
+  _ensures((!skip_any_unknown && has_ambiguous) ==> return == 2u)
+  _ensures((!skip_any_unknown && !has_ambiguous && has_nullish) ==> return == 0u)
+  _ensures((!skip_any_unknown && !has_ambiguous && !has_nullish) ==> return == 1u)
+{
+  if (skip_any_unknown)
+    return 0u;
+  if (has_ambiguous)
+    return 2u;
+  return has_nullish ? 0u : 1u;
+}
+
+/* ===== AST & TypeGraph traversal glue (calls PAL-proved verdicts above) ===== */
+
+static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char *msg) {
+  V2Diag *d = location(c, i);
+  Token *at = NEW(c->graph.arena, Token);
+  at->line = d->line;
+  at->column = d->column;
+  Report *r = NEW(c->graph.arena, Report);
+  *r = (Report){.at = at, .rule = rule, .message = msg, .diagnostic = NULL};
+  *c->tail = r;
+  c->tail = &r->next;
+}
+
+static uint32_t v2_lint_unwrap(Checker *c, uint32_t i) {
+  while (node(c, i).kind == KParenthesizedExpression && node(c, i).child_count == 1)
+    i = child(c, i, 0);
+  return i;
+}
+
+static TypeId v2_lint_type_of(Checker *c, uint32_t i) {
+  if (!c->lint_types)
+    return TYPE_POISON;
+  TypeId t = c->lint_types[i];
+  if (t == TYPE_ERROR) {
+    uint32_t u = v2_lint_unwrap(c, i);
+    if (u != i)
+      t = c->lint_types[u];
+  }
+  return t;
+}
+
+static TypeId v2_lint_resolve_alias(Checker *c, TypeId t) {
+  for (unsigned d = 0; d < 24 && t >= TYPE_LITERAL && c->graph.types[t].kind == TYPE_ALIAS && c->graph.types[t].base; d++)
+    t = c->graph.types[t].base;
+  return t;
+}
+
+/* For `then(cb)` callback parameter: non-nullable part must have a call signature; `any`/`unknown` do NOT. */
+static bool v2_lint_is_then_callback_param(Checker *c, TypeId t, unsigned depth) {
+  if (depth > 12)
+    return false;
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_ERROR || t == TYPE_POISON)
+    return false;
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_FUNCTION)
+    return true;
+  if (vt.kind == TYPE_RECORD && vt.signature)
+    return true;
+  if (vt.kind == TYPE_UNION && !vt.intersection) {
+    bool has_non_null = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      TypeId mk = v2_lint_resolve_alias(c, vt.members[k]);
+      if (mk == TYPE_NULL || mk == TYPE_UNDEFINED)
+        continue;
+      has_non_null = true;
+      if (!v2_lint_is_then_callback_param(c, mk, depth + 1))
+        return false;
+    }
+    return has_non_null;
+  }
+  return false;
+}
+
+/* For `.catch(h)` / `.then(a, h)` rejection handler: ALL union members must be callable (no null/undefined/any). */
+static bool v2_lint_is_handler_callable(Checker *c, uint32_t expr, TypeId t, unsigned depth) {
+  if (depth == 0) {
+    uint32_t u = v2_lint_unwrap(c, expr);
+    if (node(c, u).kind == KArrowFunction || node(c, u).kind == KFunctionExpression)
+      return true;
+  }
+  if (depth > 12)
+    return false;
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_ERROR || t == TYPE_POISON ||
+      t == TYPE_NULL || t == TYPE_UNDEFINED)
+    return false;
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_FUNCTION)
+    return true;
+  if (vt.kind == TYPE_RECORD && vt.signature)
+    return true;
+  if (vt.kind == TYPE_UNION && !vt.intersection) {
+    if (vt.count == 0)
+      return false;
+    for (uint32_t k = 0; k < vt.count; k++)
+      if (!v2_lint_is_handler_callable(c, expr, vt.members[k], depth + 1))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+static bool v2_lint_known_non_thenable_lib(const char *name) {
+  if (!name)
+    return false;
+  return eq(name, "Array") || eq(name, "ReadonlyArray") || eq(name, "Map") || eq(name, "Set") ||
+         eq(name, "WeakMap") || eq(name, "WeakSet") || eq(name, "ReadonlyMap") || eq(name, "ReadonlySet") ||
+         eq(name, "RegExp") || eq(name, "Date") || eq(name, "Error") || eq(name, "TypeError") ||
+         eq(name, "RangeError") || eq(name, "SyntaxError") || eq(name, "Function") || eq(name, "Object") ||
+         eq(name, "Number") || eq(name, "String") || eq(name, "Boolean") || eq(name, "Symbol") ||
+         eq(name, "BigInt") || eq(name, "Uint8Array") || eq(name, "Int32Array") || eq(name, "ArrayBuffer") ||
+         eq(name, "URL") || eq(name, "Headers") || eq(name, "Response") || eq(name, "Request") ||
+         eq(name, "AbortController") || eq(name, "AbortSignal") || eq(name, "Event") || eq(name, "EventTarget") ||
+         eq(name, "Iterable") || eq(name, "Iterator") || eq(name, "AsyncIterable") || eq(name, "AsyncIterator") ||
+         eq(name, "Generator") || eq(name, "AsyncGenerator");
+}
+
+/* Returns 0 = not thenable, 1 = thenable (or union containing thenable when !all_members), 2 = ambiguous (decline). */
+static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, unsigned depth) {
+  if (depth > 20)
+    return 2u;
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_POISON)
+    return 2u;
+  if (t == TYPE_ERROR || t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_NEVER)
+    return 0u;
+  V2Type vt = c->graph.types[t];
+  if (v2_lint_is_always_non_thenable_kind((uint32_t)vt.kind))
+    return 0u;
+  if (vt.kind == TYPE_PROMISE)
+    return 1u;
+  if (vt.kind == TYPE_DEFERRED || vt.kind == TYPE_INDEXED)
+    return 2u;
+  if (vt.kind == TYPE_PARAMETER) {
+    if (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY)
+      return 0u;
+    return v2_lint_classify_thenable(c, vt.base, all_members, depth + 1);
+  }
+  if (vt.kind == TYPE_UNION) {
+    if (vt.count == 0)
+      return 0u;
+    bool has_yes = false, has_no = false, has_amb = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], all_members, depth + 1);
+      if (s == 1u) has_yes = true;
+      else if (s == 0u) has_no = true;
+      else has_amb = true;
+    }
+    if (vt.intersection || !all_members) {
+      if (has_yes) return 1u;
+      if (has_amb) return 2u;
+      return 0u;
+    }
+    if (has_no) return 0u;
+    if (has_amb) return 2u;
+    return has_yes ? 1u : 0u;
+  }
+  if (vt.kind == TYPE_APPLICATION) {
+    TypeId base = v2_lint_resolve_alias(c, vt.base);
+    V2Type bt = c->graph.types[base];
+    if (bt.kind == TYPE_PROMISE || (bt.literal && (eq(bt.literal, "Promise") || eq(bt.literal, "PromiseLike"))))
+      return 1u;
+    if (bt.literal && v2_lint_known_non_thenable_lib(bt.literal))
+      return 0u;
+    if (v2_lint_is_always_non_thenable_kind((uint32_t)bt.kind))
+      return 0u;
+    TypeId exp = expand_alias(c, t);
+    if (exp != TYPE_POISON && exp != t)
+      return v2_lint_classify_thenable(c, exp, all_members, depth + 1);
+    TypeId conc = concrete_record(c, t, 0);
+    if (conc != TYPE_POISON && conc != t)
+      return v2_lint_classify_thenable(c, conc, all_members, depth + 1);
+    return 2u;
+  }
+  if (vt.kind == TYPE_COLLECTION) {
+    if (vt.literal && v2_lint_known_non_thenable_lib(vt.literal))
+      return 0u;
+    return 2u;
+  }
+  if (vt.kind == TYPE_RECORD || vt.kind == TYPE_CLASS || vt.kind == TYPE_LIB) {
+    if (vt.kind == TYPE_LIB && vt.literal && (eq(vt.literal, "Promise") || eq(vt.literal, "PromiseLike")))
+      return 1u;
+    if (vt.incomplete || vt.lazy)
+      return 2u;
+    Property *then_prop = member(vt, "then");
+    if (!then_prop && vt.base && vt.base != t) {
+      uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, depth + 1);
+      if (bs != 0u)
+        return bs;
+    }
+    for (InterfaceBase *ib = vt.other_bases; !then_prop && ib; ib = ib->next) {
+      if (ib->type && ib->type != t) {
+        uint8_t bs = v2_lint_classify_thenable(c, ib->type, all_members, depth + 1);
+        if (bs != 0u)
+          return bs;
+      }
+    }
+    if (then_prop) {
+      if (then_prop->optional && all_members)
+        return 0u;
+      TypeId pt = v2_lint_resolve_alias(c, then_prop->type);
+      V2Type pvt = c->graph.types[pt];
+      if (pvt.kind == TYPE_ANY || pvt.kind == TYPE_UNKNOWN)
+        return 2u;
+      Signature *sig = pvt.signature;
+      if (!sig && pvt.kind == TYPE_UNION) {
+        for (uint32_t k = 0; k < pvt.count; k++) {
+          V2Type m = c->graph.types[v2_lint_resolve_alias(c, pvt.members[k])];
+          if (m.signature) {
+            sig = m.signature;
+            break;
+          }
+        }
+      }
+      if (!sig)
+        return 0u;
+      for (Signature *s = sig; s; s = s->overload) {
+        if (s->count >= 1 && v2_lint_is_then_callback_param(c, s->parameters[0], 0))
+          return 1u;
+      }
+      return 0u;
+    }
+    if (vt.kind == TYPE_LIB && !vt.properties) {
+      if (vt.literal && v2_lint_known_non_thenable_lib(vt.literal))
+        return 0u;
+      return 2u;
+    }
+    return 0u;
+  }
+  return 2u;
+}
+
+static bool v2_lint_is_any_unknown_never(Checker *c, TypeId t) {
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_NEVER)
+    return true;
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_PARAMETER && (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY))
+    return true;
+  return false;
+}
+
+static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {
+  if (depth > 16)
+    return 2u;
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_POISON)
+    return 2u;
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_UNION && !vt.intersection) {
+    bool has_amb = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      uint8_t s = v2_lint_contains_promise(c, vt.members[k], depth + 1);
+      if (s == 1u) return 1u;
+      if (s == 2u) has_amb = true;
+    }
+    return has_amb ? 2u : 0u;
+  }
+  if (vt.kind == TYPE_ARRAY)
+    return v2_lint_classify_thenable(c, vt.base, false, 0);
+  if (vt.kind == TYPE_TUPLE) {
+    bool has_amb = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], false, 0);
+      if (s == 1u) return 1u;
+      if (s == 2u) has_amb = true;
+    }
+    return has_amb ? 2u : 0u;
+  }
+  return 0u;
+}
+
+static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
+  expr = v2_lint_unwrap(c, expr);
+  V2AstNode n = node(c, expr);
+  if (n.kind == KVoidExpression)
+    return 0u;
+  if (n.kind == KAwaitExpression) {
+    TypeId at = v2_lint_type_of(c, expr);
+    if (at == TYPE_ERROR)
+      return 2u;
+    return v2_lint_contains_promise(c, at, 0);
+  }
+  if (n.kind == KBinaryExpression && n.child_count == 3) {
+    uint16_t op = node(c, child(c, expr, 1)).kind;
+    if (v2_lint_is_assignment_op(op))
+      return 0u;
+    if (op == KCommaToken || v2_lint_is_logical_cond_op(op) || op == KQuestionQuestionToken) {
+      uint8_t l = v2_lint_is_floating_expr(c, child(c, expr, 0));
+      if (l == 1u) return 1u;
+      uint8_t r = v2_lint_is_floating_expr(c, child(c, expr, 2));
+      if (r == 1u) return 1u;
+      return (l == 2u || r == 2u) ? 2u : 0u;
+    }
+  }
+  if (n.kind == KConditionalExpression && n.child_count == 5) {
+    uint8_t t = v2_lint_is_floating_expr(c, child(c, expr, 2));
+    if (t == 1u) return 1u;
+    uint8_t f = v2_lint_is_floating_expr(c, child(c, expr, 4));
+    if (f == 1u) return 1u;
+    return (t == 2u || f == 2u) ? 2u : 0u;
+  }
+  TypeId t = v2_lint_type_of(c, expr);
+  if (t == TYPE_ERROR)
+    return 2u;
+  /* Guard against control-flow widening on unannotated mutable `let` bindings typed as `any`. */
+  if (t == TYPE_ANY && c->lint_flags && (c->lint_flags[expr] & 1u))
+    return 2u;
+  if (n.kind == KCallExpression && n.child_count >= 1 && (t == TYPE_ANY || t == TYPE_VOID)) {
+    uint32_t cu = v2_lint_unwrap(c, child(c, expr, 0));
+    if (node(c, cu).kind == KNonNullExpression && node(c, cu).child_count == 1 &&
+        c->lint_flags && (c->lint_flags[child(c, cu, 0)] & 1u))
+      return 2u;
+    if (node(c, cu).kind == KIdentifier) {
+      TypeId ct = v2_lint_type_of(c, cu);
+      if (ct == TYPE_ERROR || ct == TYPE_ANY)
+        return 2u;
+      Signature *cs = c->graph.types[v2_lint_resolve_alias(c, ct)].signature;
+      if (cs && cs->async)
+        return 1u;
+    }
+  }
+  uint8_t cp = v2_lint_contains_promise(c, t, 0);
+  if (cp != 0u)
+    return cp;
+  uint8_t state = v2_lint_classify_thenable(c, t, false, 0);
+  if (state != 1u)
+    return state;
+  if (n.kind == KCallExpression && n.child_count >= 1) {
+    uint32_t callee = v2_lint_unwrap(c, child(c, expr, 0));
+    V2AstNode cn = node(c, callee);
+    if (cn.kind == KPropertyAccessExpression && cn.child_count >= 2) {
+      uint32_t recv = child(c, callee, 0);
+      TypeId rt = v2_lint_type_of(c, recv);
+      if (rt != TYPE_ERROR && v2_lint_classify_thenable(c, rt, false, 0) == 1u) {
+        uint32_t prop = child(c, callee, cn.child_count - 1);
+        if (node(c, prop).kind == KIdentifier) {
+          const char *name = text(c, prop);
+          if (eq(name, "finally"))
+            return v2_lint_is_floating_expr(c, recv);
+          uint32_t argc = 0, first_arg = V2_NONE, second_arg = V2_NONE;
+          for (uint32_t k = 1; k < n.child_count; k++) {
+            uint32_t ch = child(c, expr, k);
+            if (v2_lint_is_non_value_call_child(node(c, ch).kind))
+              continue;
+            argc++;
+            if (argc == 1) first_arg = ch;
+            else if (argc == 2) second_arg = ch;
+          }
+          uint32_t handler = eq(name, "catch") ? first_arg : eq(name, "then") ? second_arg : V2_NONE;
+          if (handler != V2_NONE) {
+            TypeId ht = v2_lint_type_of(c, handler);
+            if (v2_lint_is_handler_callable(c, handler, ht, 0))
+              return v2_lint_floating_verdict(true, state);
+          }
+        }
+      }
+    }
+  }
+  return v2_lint_floating_verdict(false, state);
+}
+
+static bool v2_lint_check_floating_expr(Checker *c, uint32_t stmt_expr) {
+  uint8_t verdict = v2_lint_is_floating_expr(c, stmt_expr);
+  if (verdict == 2u)
+    return decline(c, stmt_expr, "ambiguous thenable type in no-floating-promises");
+  if (verdict == 1u)
+    v2_lint_report(c, stmt_expr, "no-floating-promises", "Handle this promise or explicitly discard it with void.");
+  return true;
+}
+
+static bool v2_lint_check_misused_cond(Checker *c, uint8_t *seen, uint32_t expr, bool is_test) {
+  expr = v2_lint_unwrap(c, expr);
+  V2AstNode n = node(c, expr);
+  if (n.kind == KBinaryExpression && n.child_count == 3) {
+    uint16_t op = node(c, child(c, expr, 1)).kind;
+    if (v2_lint_is_logical_cond_op(op)) {
+      if (!v2_lint_check_misused_cond(c, seen, child(c, expr, 0), true))
+        return false;
+      if (is_test)
+        return v2_lint_check_misused_cond(c, seen, child(c, expr, 2), true);
+      return true;
+    }
+  }
+  if (!is_test || (seen[expr] & 1u))
+    return true;
+  seen[expr] |= 1u;
+  TypeId t = v2_lint_type_of(c, expr);
+  if (t == TYPE_ERROR)
+    return decline(c, expr, "missing condition type for no-misused-promises");
+  uint8_t state = v2_lint_classify_thenable(c, t, true, 0);
+  uint8_t verdict = v2_lint_misused_verdict(state);
+  if (verdict == 2u)
+    return decline(c, expr, "ambiguous condition type for no-misused-promises");
+  if (verdict == 1u)
+    v2_lint_report(c, expr, "no-misused-promises", "Expected non-Promise value in a boolean conditional.");
+  return true;
+}
+
+/* Returns 0 = does not expect void fn, 1 = expects void fn, 2 = ambiguous (decline). */
+static uint8_t v2_lint_expects_void_fn(Checker *c, TypeId expected, unsigned depth) {
+  if (depth > 12)
+    return 2u;
+  expected = v2_lint_resolve_alias(c, expected);
+  if (expected == TYPE_ERROR || expected == TYPE_ANY || expected == TYPE_UNKNOWN || expected == TYPE_NEVER)
+    return 0u;
+  if (expected == TYPE_POISON)
+    return 2u;
+  V2Type vt = c->graph.types[expected];
+  if (vt.kind == TYPE_DEFERRED || vt.kind == TYPE_INDEXED || vt.kind == TYPE_PARAMETER)
+    return 2u;
+  if (vt.kind == TYPE_UNION) {
+    if (vt.intersection)
+      return 2u;
+    bool has_void = false, has_non_void_fn = false, has_amb = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      TypeId mk = v2_lint_resolve_alias(c, vt.members[k]);
+      if (mk == TYPE_UNDEFINED || mk == TYPE_NULL)
+        continue;
+      V2Type m = c->graph.types[mk];
+      if (m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature)) {
+        uint8_t s = v2_lint_expects_void_fn(c, mk, depth + 1);
+        if (s == 1u) has_void = true;
+        else if (s == 2u) has_amb = true;
+        else has_non_void_fn = true;
+      }
+    }
+    if (has_amb) return 2u;
+    if (has_void && has_non_void_fn) return 0u;
+    return has_void ? 1u : 0u;
+  }
+  Signature *sig = vt.signature;
+  if (!sig)
+    return 0u;
+  if (sig->overload)
+    return 2u;
+  TypeId res = v2_lint_resolve_alias(c, sig->result);
+  if (res == TYPE_VOID)
+    return 1u;
+  if (res == TYPE_POISON)
+    return 2u;
+  return 0u;
+}
+
+static uint8_t v2_lint_fn_returns_thenable(Checker *c, TypeId actual, unsigned depth) {
+  if (depth > 12)
+    return 2u;
+  actual = v2_lint_resolve_alias(c, actual);
+  if (actual == TYPE_ERROR || actual == TYPE_ANY || actual == TYPE_UNKNOWN || actual == TYPE_NEVER)
+    return 0u;
+  if (actual == TYPE_POISON)
+    return 2u;
+  V2Type vt = c->graph.types[actual];
+  if (vt.kind == TYPE_DEFERRED || vt.kind == TYPE_INDEXED || vt.kind == TYPE_PARAMETER)
+    return 2u;
+  if (vt.kind == TYPE_UNION) {
+    bool has_yes = false, has_amb = false;
+    for (uint32_t k = 0; k < vt.count; k++) {
+      uint8_t s = v2_lint_fn_returns_thenable(c, vt.members[k], depth + 1);
+      if (s == 1u) has_yes = true;
+      else if (s == 2u) has_amb = true;
+    }
+    if (has_yes) return 1u;
+    return has_amb ? 2u : 0u;
+  }
+  Signature *sig = vt.signature;
+  if (!sig)
+    return 0u;
+  if (sig->overload)
+    return 2u;
+  if (sig->async)
+    return 1u;
+  return v2_lint_classify_thenable(c, sig->result, false, 0);
+}
+
+static bool v2_lint_has_async_keyword(Checker *c, uint32_t expr) {
+  V2AstNode n = node(c, expr);
+  if (n.kind != KArrowFunction && n.kind != KFunctionExpression)
+    return false;
+  for (uint32_t k = 0; k < n.child_count; k++)
+    if (node(c, child(c, expr, k)).kind == KAsyncKeyword)
+      return true;
+  return false;
+}
+
+static bool v2_lint_check_void_return_node(Checker *c, uint32_t expr, TypeId expected, const char *place, bool unwrap_async) {
+  expr = v2_lint_unwrap(c, expr);
+  if (node(c, expr).kind == KConditionalExpression && node(c, expr).child_count == 5)
+    return v2_lint_check_void_return_node(c, child(c, expr, 2), expected, place, unwrap_async) &&
+           v2_lint_check_void_return_node(c, child(c, expr, 4), expected, place, unwrap_async);
+  if (expected == TYPE_ERROR || expected == 0)
+    return true;
+  /* Fast path: non-function expressions (literals, primitives, plain records) can never violate checksVoidReturn. */
+  uint8_t rt;
+  if (v2_lint_has_async_keyword(c, expr)) {
+    rt = 1u;
+  } else {
+    TypeId actual = v2_lint_type_of(c, expr);
+    if (actual != TYPE_ERROR) {
+      if (unwrap_async) {
+        TypeId ra = v2_lint_resolve_alias(c, actual);
+        if (c->graph.types[ra].kind == TYPE_PROMISE && c->graph.types[ra].base)
+          actual = c->graph.types[ra].base;
+      }
+      rt = v2_lint_fn_returns_thenable(c, actual, 0);
+      if (rt == 0u)
+        return true;
+    } else {
+      rt = 2u;
+    }
+  }
+  uint8_t ev = v2_lint_expects_void_fn(c, expected, 0);
+  if (ev == 0u)
+    return true;
+  if (rt == 2u && v2_lint_type_of(c, expr) == TYPE_ERROR)
+    return decline(c, expr, "missing actual type for void-return check");
+  uint8_t verdict = v2_lint_void_return_verdict(ev, rt);
+  if (verdict == 2u)
+    return decline(c, expr, "ambiguous void-return callback in no-misused-promises");
+  if (verdict == 1u)
+    v2_lint_report(c, expr, "no-misused-promises",
+                   format(c->graph.arena, "Promise-returning function provided to %s where a void return was expected.", place));
+  return true;
+}
+
+typedef struct {
+  bool any_unknown;
+  bool ambiguous;
+  bool truthy;
+  bool falsy;
+  bool nullish;
+  bool non_nullish;
+} V2LintTruth;
+
+static void v2_lint_classify_truth(Checker *c, TypeId t, V2LintTruth *out, unsigned depth) {
+  if (depth > 20) {
+    out->ambiguous = true;
+    return;
+  }
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_POISON) {
+    out->ambiguous = true;
+    return;
+  }
+  if (t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_ERROR) {
+    out->any_unknown = true;
+    return;
+  }
+  if (t == TYPE_NEVER)
+    return;
+  V2Type vt = c->graph.types[t];
+  switch (vt.kind) {
+  case TYPE_VOID:
+    out->any_unknown = true;
+    return;
+  case TYPE_UNDEFINED:
+  case TYPE_NULL:
+    out->falsy = true;
+    out->nullish = true;
+    return;
+  case TYPE_BOOLEAN:
+    out->truthy = true;
+    out->falsy = true;
+    out->non_nullish = true;
+    return;
+  case TYPE_NUMBER:
+  case TYPE_STRING:
+  case TYPE_BIGINT:
+    out->truthy = true;
+    out->falsy = true;
+    out->non_nullish = true;
+    return;
+  case TYPE_SYMBOL:
+  case TYPE_UNIQUE:
+  case TYPE_FUNCTION:
+  case TYPE_ARRAY:
+  case TYPE_TUPLE:
+  case TYPE_PROMISE:
+  case TYPE_REGEXP:
+  case TYPE_DATE:
+  case TYPE_EXCEPTION:
+  case TYPE_CONSTRUCTOR:
+  case TYPE_OBJECT:
+  case TYPE_COLLECTION:
+    out->truthy = true;
+    out->non_nullish = true;
+    return;
+  case TYPE_LITERAL:
+    out->non_nullish = true;
+    if (vt.base == TYPE_BOOLEAN) {
+      if (vt.literal && eq(vt.literal, "false"))
+        out->falsy = true;
+      else
+        out->truthy = true;
+      return;
+    }
+    if (vt.base == TYPE_STRING) {
+      if (vt.literal && (vt.literal[0] == '\0' ||
+          (vt.fresh && (eq(vt.literal, "\"\"") || eq(vt.literal, "''")))))
+        out->falsy = true;
+      else
+        out->truthy = true;
+      return;
+    }
+    if (vt.base == TYPE_NUMBER) {
+      if (vt.literal && (eq(vt.literal, "0") || eq(vt.literal, "-0") || eq(vt.literal, "NaN")))
+        out->falsy = true;
+      else
+        out->truthy = true;
+      return;
+    }
+    if (vt.base == TYPE_BIGINT) {
+      if (vt.literal && (eq(vt.literal, "0n") || eq(vt.literal, "0")))
+        out->falsy = true;
+      else
+        out->truthy = true;
+      return;
+    }
+    out->ambiguous = true;
+    return;
+  case TYPE_RECORD:
+  case TYPE_CLASS:
+  case TYPE_LIB:
+    if (vt.incomplete || vt.lazy) {
+      out->ambiguous = true;
+      return;
+    }
+    /* An empty record `{}`, a number-indexed record without required non-proto members (accepts `""`),
+       or a record whose required members are all primitive-prototype properties can accept falsy primitives in TS! */
+    if (vt.kind == TYPE_RECORD) {
+      if (!vt.properties && !vt.signature && !vt.construct && !vt.base && !vt.number_index) {
+        out->truthy = true;
+        out->falsy = true;
+        out->non_nullish = true;
+        return;
+      }
+      if (!vt.signature && !vt.construct && !vt.base) {
+        bool has_non_proto_required = false;
+        for (Property *pr = vt.properties; pr; pr = pr->next) {
+          if (pr->optional)
+            continue;
+          if (!pr->name || !(eq(pr->name, "length") || eq(pr->name, "constructor") ||
+                             eq(pr->name, "toString") || eq(pr->name, "valueOf") ||
+                             eq(pr->name, "toLocaleString") || eq(pr->name, "charAt") || eq(pr->name, "charCodeAt") ||
+                             eq(pr->name, "codePointAt") || eq(pr->name, "concat") || eq(pr->name, "at") ||
+                             eq(pr->name, "slice") || eq(pr->name, "substring") || eq(pr->name, "substr") ||
+                             eq(pr->name, "trim") || eq(pr->name, "trimStart") || eq(pr->name, "trimEnd") ||
+                             eq(pr->name, "padStart") || eq(pr->name, "padEnd") || eq(pr->name, "repeat") ||
+                             eq(pr->name, "split") || eq(pr->name, "match") || eq(pr->name, "matchAll") ||
+                             eq(pr->name, "search") || eq(pr->name, "normalize") || eq(pr->name, "localeCompare") ||
+                             eq(pr->name, "indexOf") || eq(pr->name, "lastIndexOf") || eq(pr->name, "includes") ||
+                             eq(pr->name, "startsWith") || eq(pr->name, "endsWith") ||
+                             eq(pr->name, "replace") || eq(pr->name, "replaceAll") ||
+                             eq(pr->name, "toLowerCase") || eq(pr->name, "toUpperCase") ||
+                             eq(pr->name, "toLocaleLowerCase") || eq(pr->name, "toLocaleUpperCase") ||
+                             eq(pr->name, "toFixed") || eq(pr->name, "toExponential") ||
+                             eq(pr->name, "toPrecision") || eq(pr->name, "hasOwnProperty") ||
+                             eq(pr->name, "isPrototypeOf") || eq(pr->name, "propertyIsEnumerable"))) {
+            has_non_proto_required = true;
+            break;
+          }
+        }
+        if (!has_non_proto_required) {
+          out->ambiguous = true;
+          return;
+        }
+      }
+    }
+    out->truthy = true;
+    out->non_nullish = true;
+    return;
+  case TYPE_UNION:
+    if (vt.intersection) {
+      out->ambiguous = true;
+      return;
+    }
+    for (uint32_t k = 0; k < vt.count; k++)
+      v2_lint_classify_truth(c, vt.members[k], out, depth + 1);
+    return;
+  default:
+    out->ambiguous = true;
+    return;
+  }
+}
+
+static bool v2_lint_is_constant_true_literal(Checker *c, uint32_t expr) {
+  expr = v2_lint_unwrap(c, expr);
+  return node(c, expr).kind == KTrueKeyword;
+}
+
+static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u) {
+  if (c->project->no_unchecked_indexed_access)
+    return false;
+  V2AstNode n = node(c, u);
+  if (n.kind == KElementAccessExpression)
+    return true;
+  if (n.kind == KPropertyAccessExpression && n.child_count >= 2) {
+    TypeId rt = v2_lint_type_of(c, child(c, u, 0));
+    if (rt != TYPE_ERROR) {
+      V2Type rvt = c->graph.types[v2_lint_resolve_alias(c, rt)];
+      if (rvt.kind == TYPE_RECORD && rvt.base != 0) {
+        uint32_t prop = child(c, u, n.child_count - 1);
+        if (node(c, prop).kind != KIdentifier || !member(rvt, text(c, prop)))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool v2_lint_check_unnecessary_cond(Checker *c, uint32_t expr, bool is_loop) {
+  uint32_t u = v2_lint_unwrap(c, expr);
+  if (v2_lint_is_unchecked_index_access(c, u))
+    return decline(c, expr, "unchecked index access in no-unnecessary-condition");
+  if (node(c, u).kind == KObjectLiteralExpression || node(c, u).kind == KArrayLiteralExpression ||
+      node(c, u).kind == KFunctionExpression || node(c, u).kind == KArrowFunction) {
+    v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary conditional, value is always truthy.");
+    return true;
+  }
+  if (node(c, u).kind == KPrefixUnaryExpression && node(c, u).child_count == 1 &&
+      c->source[c->ast->atoms[u].start] == '!') {
+    uint32_t inner = v2_lint_unwrap(c, child(c, u, 0));
+    TypeId it = v2_lint_type_of(c, inner);
+    if (it != TYPE_ERROR) {
+      V2LintTruth itr = {0};
+      v2_lint_classify_truth(c, it, &itr, 0);
+      if (!itr.any_unknown && !itr.ambiguous && (itr.truthy != itr.falsy)) {
+        /* Negating an always-truthy value is always falsy, and vice versa. */
+        bool negated_truthy = itr.falsy;
+        bool negated_falsy = itr.truthy;
+        uint8_t verdict = v2_lint_truthiness_verdict(false, false, negated_truthy, negated_falsy, false);
+        if (verdict == 1u)
+          v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary conditional, value is always truthy.");
+        else if (verdict == 2u)
+          v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary conditional, value is always falsy.");
+        return true;
+      }
+    }
+  }
+  TypeId t = v2_lint_type_of(c, expr);
+  if (t == TYPE_ERROR)
+    return decline(c, expr, "missing type in no-unnecessary-condition");
+  V2LintTruth tr = {0};
+  v2_lint_classify_truth(c, t, &tr, 0);
+  bool const_loop = is_loop && v2_lint_is_constant_true_literal(c, expr);
+  uint8_t verdict = v2_lint_truthiness_verdict(tr.any_unknown, tr.ambiguous, tr.truthy, tr.falsy, const_loop);
+  if (verdict == 3u)
+    return decline(c, expr, "ambiguous truthiness in no-unnecessary-condition");
+  if (verdict == 1u)
+    v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary conditional, value is always truthy.");
+  else if (verdict == 2u)
+    v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary conditional, value is always falsy.");
+  return true;
+}
+
+static bool v2_lint_check_nullish_lhs(Checker *c, uint32_t lhs) {
+  uint32_t u = v2_lint_unwrap(c, lhs);
+  if (v2_lint_is_unchecked_index_access(c, u))
+    return decline(c, lhs, "unchecked index access in nullish coalescing");
+  TypeId t = v2_lint_type_of(c, lhs);
+  if (t == TYPE_ERROR)
+    return decline(c, lhs, "missing type for nullish coalescing");
+  V2LintTruth tr = {0};
+  v2_lint_classify_truth(c, t, &tr, 0);
+  uint8_t verdict = v2_lint_nullish_verdict(tr.any_unknown, tr.ambiguous, tr.nullish, tr.non_nullish);
+  if (verdict == 3u)
+    return decline(c, lhs, "ambiguous nullish type in no-unnecessary-condition");
+  if (verdict == 1u)
+    v2_lint_report(c, lhs, "no-unnecessary-condition",
+                   "Unnecessary conditional, expected left-hand side of `??` operator to be possibly null or undefined.");
+  else if (verdict == 2u)
+    v2_lint_report(c, lhs, "no-unnecessary-condition",
+                   "Unnecessary conditional, left-hand side of `??` operator is always null or undefined.");
+  return true;
+}
+
+static bool v2_lint_has_optional_chain_ancestor(Checker *c, uint32_t u) {
+  for (unsigned d = 0; d < 32; d++) {
+    u = v2_lint_unwrap(c, u);
+    V2AstNode n = node(c, u);
+    if (n.kind != KPropertyAccessExpression && n.kind != KElementAccessExpression &&
+        n.kind != KCallExpression && n.kind != KNonNullExpression)
+      return false;
+    if (n.child_count >= 2 && node(c, child(c, u, 1)).kind == KQuestionDotToken)
+      return true;
+    if (n.child_count == 0)
+      return false;
+    u = child(c, u, 0);
+  }
+  return true;
+}
+
+static bool v2_lint_check_optional_chain(Checker *c, uint32_t expr, uint32_t base_node) {
+  uint32_t u = v2_lint_unwrap(c, base_node);
+  if (v2_lint_is_unchecked_index_access(c, u))
+    return decline(c, expr, "unchecked index access in optional chain");
+  if (v2_lint_has_optional_chain_ancestor(c, u))
+    return decline(c, expr, "chained optional access in no-unnecessary-condition");
+  TypeId t = v2_lint_type_of(c, base_node);
+  if (t == TYPE_ERROR)
+    return decline(c, expr, "missing receiver type for optional chain");
+  V2LintTruth tr = {0};
+  v2_lint_classify_truth(c, t, &tr, 0);
+  uint8_t verdict = v2_lint_opt_chain_verdict(tr.any_unknown, tr.ambiguous, tr.nullish);
+  if (verdict == 2u)
+    return decline(c, expr, "ambiguous receiver type in optional chain");
+  if (verdict == 1u)
+    v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary optional chain on a non-nullish value.");
+  return true;
+}
+
+static const char *v2_lint_switch_atom_name(Checker *c, TypeId t) {
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_UNDEFINED) return "undefined";
+  if (t == TYPE_NULL) return "null";
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_LITERAL && vt.literal) {
+    if (vt.base == TYPE_STRING) {
+      size_t len = strlen(vt.literal);
+      if (vt.fresh && len >= 2 && (vt.literal[0] == '"' || vt.literal[0] == '\'') && vt.literal[len - 1] == vt.literal[0])
+        return format(c->graph.arena, "\"%.*s\"", (int)(len - 2), vt.literal + 1);
+      return format(c->graph.arena, "\"%s\"", vt.literal);
+    }
+    return vt.literal;
+  }
+  if (vt.kind == TYPE_ENUM && vt.literal)
+    return vt.literal;
+  return NULL;
+}
+
+static bool v2_lint_collect_switch_members(Checker *c, TypeId t, const char **names, uint32_t *count, uint32_t cap, unsigned depth) {
+  if (depth > 12)
+    return false;
+  t = v2_lint_resolve_alias(c, t);
+  if (t == TYPE_NEVER)
+    return true;
+  if (t == TYPE_BOOLEAN) {
+    if (*count + 2 > cap)
+      return false;
+    names[(*count)++] = "false";
+    names[(*count)++] = "true";
+    return true;
+  }
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_PARAMETER && vt.base && vt.base != TYPE_UNKNOWN && vt.base != TYPE_ANY)
+    return v2_lint_collect_switch_members(c, vt.base, names, count, cap, depth + 1);
+  if (vt.kind == TYPE_UNION && !vt.intersection) {
+    for (uint32_t k = 0; k < vt.count; k++)
+      if (!v2_lint_collect_switch_members(c, vt.members[k], names, count, cap, depth + 1))
+        return false;
+    return true;
+  }
+  const char *name = v2_lint_switch_atom_name(c, t);
+  if (!name)
+    return false;
+  for (uint32_t k = 0; k < *count; k++)
+    if (eq(names[k], name))
+      return true;
+  if (*count >= cap)
+    return false;
+  names[(*count)++] = name;
+  return true;
+}
+
+static bool v2_lint_check_switch(Checker *c, uint32_t sw) {
+  V2AstNode n = node(c, sw);
+  if (n.child_count < 2)
+    return decline(c, sw, "malformed switch statement");
+  uint32_t disc = child(c, sw, 0), block = child(c, sw, 1);
+  if (node(c, block).kind != KCaseBlock)
+    return decline(c, sw, "malformed switch case block");
+  TypeId dt = v2_lint_type_of(c, disc);
+  if (dt == TYPE_ERROR)
+    return decline(c, sw, "missing switch discriminant type");
+  dt = v2_lint_resolve_alias(c, dt);
+  V2Type dvt = c->graph.types[dt];
+  if (dvt.kind == TYPE_ENUM && !dvt.parameter)
+    return decline(c, sw, "enum container discriminant in switch");
+  /* Only union / boolean / enum / constrained-parameter discriminants are checked. */
+  bool is_candidate = (dt == TYPE_BOOLEAN) || (dvt.kind == TYPE_UNION && !dvt.intersection) ||
+                      (dvt.kind == TYPE_ENUM) || (dvt.kind == TYPE_PARAMETER && dvt.base && dvt.base != TYPE_UNKNOWN);
+  if (!is_candidate)
+    return true;
+  const char *expected[64];
+  uint32_t expected_count = 0;
+  if (!v2_lint_collect_switch_members(c, dt, expected, &expected_count, 64, 0))
+    return decline(c, sw, "unmodeled switch discriminant type");
+  bool has_default = false;
+  bool matched[64] = {0};
+  for (uint32_t k = 0; k < node(c, block).child_count; k++) {
+    uint32_t clause = child(c, block, k);
+    if (node(c, clause).kind == KDefaultClause) {
+      has_default = true;
+      continue;
+    }
+    if (node(c, clause).kind != KCaseClause || node(c, clause).child_count < 1)
+      return decline(c, clause, "unsupported switch clause");
+    uint32_t case_expr = child(c, clause, 0);
+    TypeId ct = v2_lint_type_of(c, case_expr);
+    const char *cname = NULL;
+    if (ct != TYPE_ERROR) {
+      cname = v2_lint_switch_atom_name(c, ct);
+    } else {
+      uint32_t cu = v2_lint_unwrap(c, case_expr);
+      V2AstNode cn = node(c, cu);
+      if (cn.kind == KStringLiteral) {
+        const char *s = slice(c, cu, 1, 1);
+        if (s) cname = format(c->graph.arena, "\"%s\"", s);
+      } else if (cn.kind == KNumericLiteral || cn.kind == KBigIntLiteral) {
+        cname = text(c, cu);
+      } else if (cn.kind == KTrueKeyword) {
+        cname = "true";
+      } else if (cn.kind == KFalseKeyword) {
+        cname = "false";
+      } else if (cn.kind == KNullKeyword) {
+        cname = "null";
+      } else if (cn.kind == KIdentifier && eq(text(c, cu), "undefined")) {
+        cname = "undefined";
+      }
+    }
+    if (!cname)
+      return decline(c, case_expr, "non-literal switch case expression");
+    for (uint32_t m = 0; m < expected_count; m++)
+      if (eq(expected[m], cname))
+        matched[m] = true;
+  }
+  uint32_t missing_count = 0;
+  for (uint32_t m = 0; m < expected_count; m++)
+    if (!matched[m])
+      missing_count++;
+  if (v2_lint_switch_verdict(has_default, expected_count, missing_count) == 1u) {
+    char *msg = NULL;
+    for (uint32_t m = 0; m < expected_count; m++) {
+      if (matched[m])
+        continue;
+      msg = msg ? format(c->graph.arena, "%s | %s", msg, expected[m])
+                : format(c->graph.arena, "Switch is not exhaustive. Cases not matched: %s", expected[m]);
+    }
+    v2_lint_report(c, disc, "switch-exhaustiveness-check", msg);
+  }
+  return true;
+}
+
+static bool v2_lint_for_cond_node(Checker *c, uint32_t for_node, uint32_t *cond_out) {
+  /* Identify the condition slot of a KForStatement by scanning tokens between ';' and ';'. */
+  *cond_out = V2_NONE;
+  V2AstNode fn = node(c, for_node);
+  if (fn.child_count <= 1)
+    return true;
+  uint32_t body = child(c, for_node, fn.child_count - 1);
+  V2LexerState l = {.s = c->source, .size = node(c, body).pos, .end = c->ast->atoms[for_node].start};
+  int paren = 0;
+  uint32_t semi1 = 0, semi2 = 0;
+  for (;;) {
+    v2_next(&l);
+    if (l.kind == KEndOfFile || l.start >= node(c, body).pos)
+      break;
+    if (l.kind == KOpenParenToken)
+      paren++;
+    else if (l.kind == KCloseParenToken) {
+      paren--;
+      if (paren <= 0)
+        break;
+    } else if (paren == 1 && l.kind == KSemicolonToken) {
+      if (!semi1)
+        semi1 = l.end;
+      else if (!semi2) {
+        semi2 = l.start;
+        break;
+      }
+    }
+  }
+  if (!semi1 || !semi2)
+    return false;
+  for (uint32_t k = 0; k + 1 < fn.child_count; k++) {
+    uint32_t ch = child(c, for_node, k);
+    uint32_t st = c->ast->atoms[ch].start;
+    if (st >= semi1 && st < semi2) {
+      *cond_out = ch;
+      return true;
+    }
+  }
+  return true;
+}
+
+static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i) {
+  V2AstNode n = node(c, i);
+  const Project *p = c->project;
+  switch (n.kind) {
+  case KDebuggerStatement:
+    if (p->debugger)
+      v2_lint_report(c, i, "no-debugger", "Unexpected debugger statement.");
+    return true;
+  case KExpressionStatement:
+    if (p->floating && n.child_count == 1) {
+      if (!v2_lint_check_floating_expr(c, child(c, i, 0)))
+        return false;
+    }
+    break;
+  case KAwaitExpression:
+    if (p->await_thenable && n.child_count == 1) {
+      uint32_t op = v2_lint_unwrap(c, child(c, i, 0));
+      TypeId t = v2_lint_type_of(c, op);
+      if (t == TYPE_ERROR)
+        return decline(c, i, "missing operand type for await-thenable");
+      bool skip = v2_lint_is_any_unknown_never(c, t);
+      /* Mutable let variables with mixed thenable/non-thenable union may have been narrowed by assignment in TS. */
+      if (!skip && c->lint_flags && (c->lint_flags[op] & 1u)) {
+        TypeId rt = v2_lint_resolve_alias(c, t);
+        if (c->graph.types[rt].kind == TYPE_UNION && !c->graph.types[rt].intersection &&
+            v2_lint_classify_thenable(c, rt, false, 0) == 1u &&
+            v2_lint_classify_thenable(c, rt, true, 0) == 0u)
+          return decline(c, i, "mutable union variable in await-thenable");
+      }
+      uint8_t state = skip ? 0u : v2_lint_classify_thenable(c, t, false, 0);
+      uint8_t verdict = v2_lint_await_verdict(skip, state);
+      if (verdict == 2u)
+        return decline(c, i, "ambiguous thenable type in await-thenable");
+      if (verdict == 1u)
+        v2_lint_report(c, i, "await-thenable", "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
+    }
+    break;
+  case KIfStatement:
+    if (n.child_count >= 2) {
+      uint32_t cond = child(c, i, 0);
+      if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, cond, true))
+        return false;
+      if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, cond, false))
+        return false;
+    }
+    break;
+  case KWhileStatement:
+    if (n.child_count >= 2) {
+      uint32_t cond = child(c, i, 0);
+      if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, cond, true))
+        return false;
+      if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, cond, true))
+        return false;
+    }
+    break;
+  case KDoStatement:
+    if (n.child_count >= 2) {
+      uint32_t cond = child(c, i, 1);
+      if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, cond, true))
+        return false;
+      if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, cond, true))
+        return false;
+    }
+    break;
+  case KForStatement:
+    if (p->misused_promises || p->unnecessary_condition) {
+      uint32_t cond = V2_NONE;
+      if (!v2_lint_for_cond_node(c, i, &cond))
+        return decline(c, i, "could not locate for-statement condition");
+      if (cond != V2_NONE) {
+        if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, cond, true))
+          return false;
+        if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, cond, true))
+          return false;
+      }
+    }
+    break;
+  case KConditionalExpression:
+    if (n.child_count == 5) {
+      uint32_t cond = child(c, i, 0);
+      if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, cond, true))
+        return false;
+      if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, cond, false))
+        return false;
+    }
+    break;
+  case KPrefixUnaryExpression:
+    if (p->misused_promises && n.child_count == 1 && c->source[c->ast->atoms[i].start] == '!') {
+      if (!v2_lint_check_misused_cond(c, seen, child(c, i, 0), true))
+        return false;
+    }
+    break;
+  case KBinaryExpression:
+    if (n.child_count == 3) {
+      uint16_t op = node(c, child(c, i, 1)).kind;
+      uint32_t lhs = child(c, i, 0), rhs = child(c, i, 2);
+      if (v2_lint_is_logical_cond_op(op)) {
+        if (p->misused_promises && !v2_lint_check_misused_cond(c, seen, lhs, true))
+          return false;
+        if (p->unnecessary_condition && !v2_lint_check_unnecessary_cond(c, lhs, false))
+          return false;
+      } else if (op == KQuestionQuestionToken) {
+        if (p->unnecessary_condition && !v2_lint_check_nullish_lhs(c, lhs))
+          return false;
+      } else if (p->misused_promises && (op == KEqualsToken || op == KQuestionQuestionEqualsToken ||
+                                         op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken)) {
+        TypeId expected = c->lint_expected ? c->lint_expected[rhs] : TYPE_ERROR;
+        if (expected == TYPE_ERROR)
+          expected = v2_lint_type_of(c, lhs);
+        if (!v2_lint_check_void_return_node(c, rhs, expected, "variable", false))
+          return false;
+      }
+    }
+    break;
+  case KPropertyAccessExpression:
+  case KElementAccessExpression:
+  case KCallExpression:
+    if (p->unnecessary_condition && n.child_count >= 2 && node(c, child(c, i, 1)).kind == KQuestionDotToken) {
+      if (!v2_lint_check_optional_chain(c, i, child(c, i, 0)))
+        return false;
+    }
+    if (p->misused_promises && n.kind == KCallExpression && c->lint_expected) {
+      Signature *callee_sig = NULL;
+      TypeId ct = v2_lint_type_of(c, child(c, i, 0));
+      if (ct != TYPE_ERROR) {
+        V2Type cvt = c->graph.types[v2_lint_resolve_alias(c, ct)];
+        callee_sig = cvt.signature;
+      }
+      uint32_t arg_idx = 0;
+      for (uint32_t k = 1; k < n.child_count; k++) {
+        uint32_t arg = child(c, i, k);
+        if (v2_lint_is_non_value_call_child(node(c, arg).kind))
+          continue;
+        if (node(c, arg).kind == KSpreadElement)
+          return decline(c, arg, "spread argument in no-misused-promises");
+        TypeId exp = c->lint_expected[arg];
+        if (exp == TYPE_ERROR && callee_sig) {
+          if (callee_sig->overload)
+            return decline(c, arg, "overloaded call in no-misused-promises");
+          if (callee_sig->rest && callee_sig->count > 0 && arg_idx >= callee_sig->count - 1) {
+            TypeId rt = v2_lint_resolve_alias(c, callee_sig->parameters[callee_sig->count - 1]);
+            if (c->graph.types[rt].kind == TYPE_ARRAY)
+              exp = c->graph.types[rt].base;
+            else
+              return decline(c, arg, "non-array rest parameter in no-misused-promises");
+          } else if (arg_idx < callee_sig->count) {
+            exp = callee_sig->parameters[arg_idx];
+          }
+        }
+        arg_idx++;
+        if (exp == TYPE_ERROR && !callee_sig) {
+          uint32_t au = v2_lint_unwrap(c, arg);
+          TypeId at = v2_lint_type_of(c, au);
+          if (v2_lint_has_async_keyword(c, au) ||
+              (at != TYPE_ERROR && v2_lint_fn_returns_thenable(c, at, 0) != 0u))
+            return decline(c, arg, "unresolved callee signature for promise-returning callback");
+        }
+        if (exp != TYPE_ERROR && !v2_lint_check_void_return_node(c, arg, exp, "argument", false))
+          return false;
+      }
+    }
+    break;
+  case KNewExpression:
+    if (p->misused_promises && c->lint_expected) {
+      Signature *ctor_sig = NULL;
+      if (n.child_count >= 1) {
+        TypeId ct = v2_lint_type_of(c, child(c, i, 0));
+        if (ct != TYPE_ERROR) {
+          V2Type cvt = c->graph.types[v2_lint_resolve_alias(c, ct)];
+          ctor_sig = cvt.construct ? c->graph.types[cvt.construct].signature : cvt.signature;
+        }
+      }
+      uint32_t arg_idx = 0;
+      for (uint32_t k = 1; k < n.child_count; k++) {
+        uint32_t arg = child(c, i, k);
+        if (v2_lint_is_non_value_call_child(node(c, arg).kind))
+          continue;
+        if (node(c, arg).kind == KSpreadElement)
+          return decline(c, arg, "spread argument in new expression");
+        TypeId exp = c->lint_expected[arg];
+        if (exp == TYPE_ERROR && ctor_sig) {
+          if (ctor_sig->overload)
+            return decline(c, arg, "overloaded constructor in no-misused-promises");
+          if (ctor_sig->rest && ctor_sig->count > 0 && arg_idx >= ctor_sig->count - 1) {
+            TypeId rt = v2_lint_resolve_alias(c, ctor_sig->parameters[ctor_sig->count - 1]);
+            if (c->graph.types[rt].kind == TYPE_ARRAY)
+              exp = c->graph.types[rt].base;
+            else
+              return decline(c, arg, "non-array rest constructor parameter in no-misused-promises");
+          } else if (arg_idx < ctor_sig->count) {
+            exp = ctor_sig->parameters[arg_idx];
+          }
+        }
+        arg_idx++;
+        if (exp == TYPE_ERROR && !ctor_sig) {
+          uint32_t au = v2_lint_unwrap(c, arg);
+          TypeId at = v2_lint_type_of(c, au);
+          if (v2_lint_has_async_keyword(c, au) ||
+              (at != TYPE_ERROR && v2_lint_fn_returns_thenable(c, at, 0) != 0u))
+            return decline(c, arg, "unresolved constructor signature for promise-returning callback");
+        }
+        if (exp != TYPE_ERROR && !v2_lint_check_void_return_node(c, arg, exp, "argument", false))
+          return false;
+      }
+    }
+    break;
+  case KVariableDeclaration:
+    if (p->misused_promises && c->lint_expected && n.child_count >= 2) {
+      uint32_t init = child(c, i, n.child_count - 1);
+      TypeId exp = c->lint_expected[init];
+      if (exp != TYPE_ERROR && !v2_lint_check_void_return_node(c, init, exp, "variable", false))
+        return false;
+    }
+    break;
+  case KArrowFunction:
+    if (p->misused_promises && c->lint_expected && n.child_count >= 2) {
+      uint32_t body = child(c, i, n.child_count - 1);
+      if (node(c, body).kind != KBlock) {
+        TypeId fn_exp = c->lint_expected[i];
+        if (fn_exp != TYPE_ERROR) {
+          V2Type fvt = c->graph.types[v2_lint_resolve_alias(c, fn_exp)];
+          if (fvt.signature && !fvt.signature->overload && fvt.signature->result != TYPE_ERROR) {
+            bool is_async = v2_lint_has_async_keyword(c, i);
+            TypeId ret_exp = fvt.signature->result;
+            if (is_async) {
+              TypeId r = v2_lint_resolve_alias(c, ret_exp);
+              if (c->graph.types[r].kind == TYPE_PROMISE && c->graph.types[r].base)
+                ret_exp = c->graph.types[r].base;
+            }
+            if (!v2_lint_check_void_return_node(c, body, ret_exp, "return value", is_async))
+              return false;
+          }
+        }
+      }
+    }
+    break;
+  case KReturnStatement:
+    if (p->misused_promises && c->lint_expected && n.child_count == 1) {
+      uint32_t val = child(c, i, 0);
+      TypeId exp = c->lint_expected[val];
+      if (exp != TYPE_ERROR && !v2_lint_check_void_return_node(c, val, exp, "return value", true))
+        return false;
+    }
+    break;
+  case KPropertyAssignment:
+    if (p->misused_promises && c->lint_expected && n.child_count == 2) {
+      uint32_t key = child(c, i, 0), val = child(c, i, 1);
+      TypeId exp = c->lint_expected[val];
+      if (exp == TYPE_ERROR && n.parent != V2_NONE && node(c, n.parent).kind == KObjectLiteralExpression) {
+        TypeId obj_exp = c->lint_expected[n.parent];
+        if (obj_exp != TYPE_ERROR) {
+          V2Type ovt = c->graph.types[v2_lint_resolve_alias(c, obj_exp)];
+          if (ovt.kind == TYPE_RECORD && node(c, key).kind == KIdentifier) {
+            Property *prop = member(ovt, text(c, key));
+            if (prop) exp = prop->type;
+          } else if (ovt.kind == TYPE_UNION || node(c, key).kind == KComputedPropertyName) {
+            return decline(c, i, "complex object property expected type in no-misused-promises");
+          }
+        }
+      }
+      if (exp != TYPE_ERROR && !v2_lint_check_void_return_node(c, val, exp, "property", false))
+        return false;
+    }
+    break;
+  case KShorthandPropertyAssignment:
+  case KMethodDeclaration:
+    if (p->misused_promises && n.parent != V2_NONE && node(c, n.parent).kind == KObjectLiteralExpression) {
+      TypeId obj_exp = c->lint_expected ? c->lint_expected[n.parent] : TYPE_ERROR;
+      if (obj_exp != TYPE_ERROR) {
+        V2Type ovt = c->graph.types[v2_lint_resolve_alias(c, obj_exp)];
+        uint32_t key = n.child_count > 0 ? child(c, i, 0) : V2_NONE;
+        if (ovt.kind == TYPE_RECORD && key != V2_NONE && node(c, key).kind == KIdentifier) {
+          Property *prop = member(ovt, text(c, key));
+          TypeId pt = prop ? prop->type : ovt.base;
+          if (!pt)
+            break;
+          uint8_t ev = v2_lint_expects_void_fn(c, pt, 0);
+          if (ev == 0u)
+            break;
+        }
+        return decline(c, i, "shorthand or method property in object literal for no-misused-promises");
+      }
+    }
+    break;
+  case KJsxAttribute:
+    if (p->misused_promises)
+      return decline(c, i, "jsx attribute in no-misused-promises");
+    break;
+  case KSpreadAssignment:
+    if (p->misused_promises && n.child_count == 1) {
+      uint32_t op = child(c, i, 0);
+      TypeId t = v2_lint_type_of(c, op);
+      if (t == TYPE_ERROR)
+        return decline(c, i, "missing spread operand type for no-misused-promises");
+      uint8_t state = v2_lint_classify_thenable(c, t, false, 0);
+      uint8_t verdict = v2_lint_misused_verdict(state);
+      if (verdict == 2u)
+        return decline(c, i, "ambiguous spread operand type for no-misused-promises");
+      if (verdict == 1u)
+        v2_lint_report(c, op, "no-misused-promises", "Expected a non-Promise value to be spread in an object.");
+    }
+    break;
+  case KSwitchStatement:
+    if (p->switch_exhaustiveness && !v2_lint_check_switch(c, i))
+      return false;
+    break;
+  default:
+    break;
+  }
+  for (uint32_t k = 0; k < n.child_count; k++) {
+    uint32_t ch = child(c, i, k);
+    uint16_t ck = node(c, ch).kind;
+    /* Do not descend into type-only declarations. */
+    if (ck == KInterfaceDeclaration || ck == KTypeAliasDeclaration)
+      continue;
+    if (!v2_lint_walk(c, seen, ch))
+      return false;
+  }
+  return true;
+}
+
+static bool v2_lint_module(Checker *c) {
+  uint8_t *seen = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *seen);
+  return v2_lint_walk(c, seen, c->ast->root);
+}

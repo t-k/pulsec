@@ -59,10 +59,10 @@ test('default check reports unresolved types like explicit v2', t => {
 })
 
 {
-  // Shadow mode exposes the legacy check results asserted by this suite.
+  // Shadow mode exposes the legacy check/lint results asserted by this legacy suite.
   function project(t, ...inputs) {
     const run = cliProject(t, ...inputs)
-    return (mode, status, ...args) => mode === 'check'
+    return (mode, status, ...args) => (mode === 'check' || mode === 'lint')
       ? run(mode, status, '--v2-shadow', ...args)
       : run(mode, status, ...args)
   }

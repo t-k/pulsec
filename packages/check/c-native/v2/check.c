@@ -371,6 +371,8 @@ typedef struct Checker {
   Binding *values, *types, *functions, *library_records;
   Signature **signatures, *super_ctor;
   bool *checked, *used;
+  TypeId *lint_types, *lint_expected;
+  uint8_t *lint_flags;
   uint8_t *heritage;
   uint8_t *tracked;
   FlowNode *flow;
@@ -618,6 +620,8 @@ static void related(Checker *c, Report *r, const V2Diag *origin, int code, const
 }
 
 static TypeId diagnostic(Checker *c, uint32_t i, int code, const char *message) {
+  if (c->project->lint)
+    return TYPE_ERROR;
   V2Diag *d = location(c, i);
   d->code = code;
   d->message = message;
@@ -14957,6 +14961,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   if (n.kind == KCallExpression && n.child_count && node(c, child(c, i, 0)).kind == KIdentifier) {
     const char *name = text(c, child(c, i, 0));
     Binding *b = find(c->values, name);
+    if (c->lint_flags && !c->inferring && b && b->writable)
+      c->lint_flags[i] |= 1u;
     if (!b)
       b = find(c->functions, name);
     Signature *sig = b ? c->graph.types[b->type].signature : NULL;
@@ -16147,7 +16153,17 @@ static bool related_factories(Checker *c, Signature *a, Signature *b) {
   return true;
 }
 
+static TypeId check_expr_impl(Checker *, uint32_t, TypeId, uint32_t);
 static TypeId check_expr(Checker *c, uint32_t i, TypeId want, uint32_t at) {
+  if (c->lint_expected && !c->inferring && want != TYPE_POISON)
+    c->lint_expected[i] = want;
+  TypeId result = check_expr_impl(c, i, want, at);
+  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR)
+    c->lint_types[i] = result;
+  return result;
+}
+
+static TypeId check_expr_impl(Checker *c, uint32_t i, TypeId want, uint32_t at) {
   if (c->depth >= 128 || want == TYPE_POISON)
     return TYPE_POISON;
   if (node(c, i).kind == KCallExpression &&
@@ -37843,6 +37859,8 @@ static bool narrow_conjunction(Checker *c, uint32_t i, unsigned depth) {
       node(c, child(c, i, 0)).kind == KIdentifier) {
     const char *name = text(c, child(c, i, 0));
     Binding *b = find(c->values, name);
+    if (c->lint_flags && !c->inferring && b && b->writable)
+      c->lint_flags[i] |= 1u;
     if (b && b->writable)
       narrow_binding(c, name, without(c, without(c, b->type, TYPE_UNDEFINED), TYPE_NULL));
   }
@@ -38485,6 +38503,8 @@ static TypeId synth(Checker *c, uint32_t i) {
   case KIdentifier: {
     const char *name = text(c, i);
     Binding *b = find(c->values, name);
+    if (c->lint_flags && !c->inferring && b && b->writable)
+      c->lint_flags[i] |= 1u;
     if (!b)
       b = find(c->functions, name);
     if (!b && c->in_function)
@@ -43044,6 +43064,8 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     return TYPE_POISON;
   c->depth++;
   TypeId result = synth(c, i);
+  if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR)
+    c->lint_types[i] = result;
   if (result == TYPE_POISON)
     decline(c, i, "unsupported expression");
   if (result == TYPE_POISON && c->trace)
@@ -46466,8 +46488,10 @@ static bool switch_statement(Checker *c, uint32_t i) {
     group = TYPE_NEVER;
   }
   c->values = before;
-  if ((!fallback && remaining != TYPE_NEVER) || group != TYPE_NEVER)
+  if ((!fallback && !c->project->lint && remaining != TYPE_NEVER) || group != TYPE_NEVER)
     return false;
+  if (!fallback && c->project->lint && remaining != TYPE_NEVER)
+    c->terminated = false;
   c->switches--;
   c->break_targets_switch = outer_break_targets_switch;
   c->terminated = c->terminated && !c->switch_break;
@@ -52791,6 +52815,7 @@ static bool check_statement(Checker *c, uint32_t i) {
   }
   switch (n.kind) {
   case KEndOfFile: case KEmptyStatement: return true;
+  case KDebuggerStatement: return c->project->lint;
   case KLabeledStatement:
     if (n.child_count != 2 || node(c, child(c, i, 0)).kind != KIdentifier)
       return false;
@@ -53094,6 +53119,8 @@ static bool check_statement(Checker *c, uint32_t i) {
     if (n.child_count == 3) {
       Binding *oq = !c->in_function && !writable ? find(c->object_queries, name) : NULL;
       type = (oq && oq->declaration == id + 1) ? oq->type : annotation(c, child(c, i, 1));
+      if (c->lint_expected && !c->inferring && type != TYPE_POISON)
+        c->lint_expected[init] = type;
       V2Type declared = c->graph.types[type];
       if (declared.kind == TYPE_COLLECTION && eq(declared.literal, "IterableIterator") &&
           node(c, init).kind == KObjectLiteralExpression && node(c, init).child_count == 2) {
@@ -54223,6 +54250,8 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     uint32_t expression = child(c, i, 0);
     TypeId expected = c->expected;
+    if (c->lint_expected && !c->inferring && expected != TYPE_POISON)
+      c->lint_expected[expression] = expected;
     if (node(c, expression).kind == KArrayLiteralExpression && c->graph.types[expected].kind == TYPE_UNION) {
       TypeId tuple = without(c, expected, TYPE_NULL);
       if (c->graph.types[tuple].kind == TYPE_TUPLE)
@@ -55343,7 +55372,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     fprintf(stderr, "Checking %s (unresolved %u)\n", m->path, m->unresolved);
   if (!active_references(p, lib, m))
     return false;
-  if (p->lint || m->unresolved || (m->tsx && !p->jsx_factory) || !p->strict || (!p->active_libs[0] && !p->active_libs[1]))
+  if (m->unresolved || (m->tsx && !p->jsx_factory) || !p->strict || p->loose_null || (!p->active_libs[0] && !p->active_libs[1]))
     return false;
   Checker c = {.project = p, .module = m, .ast = ast, .lib = lib, .source = m->source, .tail = &m->reports};
   if (!strncmp(c.source, "\xef\xbb\xbf", 3))
@@ -55351,7 +55380,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   /* Only leading single-line pragmas apply. An ordinary string or a
      comment after the first token must never disable body checking.
      Every pragma starts with "@ts-", so one search covers all of them. */
-  const char *pragma = strstr(c.source, "@ts-");
+  const char *pragma = p->lint ? NULL : strstr(c.source, "@ts-");
   if (pragma && strstr(pragma, "@ts-nocheck")) {
     const char *cursor = c.source;
     for (;;) {
@@ -55379,7 +55408,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   c.trace = getenv("PULSEC_V2_TRACE") != NULL;
   if (!global(&c, "Array", SYM_TYPE) || !global(&c, "String", SYM_TYPE) || !global(&c, "Object", SYM_TYPE))
     return false;
-  if (!m->declaration && (p->unused_locals || p->unused_parameters)) {
+  if (!p->lint && !m->declaration && (p->unused_locals || p->unused_parameters)) {
     c.tracked = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.tracked);
     c.used = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.used);
   }
@@ -55400,6 +55429,11 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   }
   c.graph = *graph;
   c.checked = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.checked);
+  if (p->lint && p->typed) {
+    c.lint_types = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_types);
+    c.lint_expected = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_expected);
+    c.lint_flags = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_flags);
+  }
   c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);
   c.modules = modules;
   c.index = index;
@@ -55805,6 +55839,8 @@ static bool validate_pending(Checker *c, bool tracing) {
   return !failed;
 }
 
+#include "lint.h"
+
 static bool finish_module(V2Exports *module, TypeGraph *graph) {
   Checker *c = module->checker;
   if (c->module->declaration && !c->module->is_module)
@@ -55816,6 +55852,10 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
     uint32_t i = child(c, c->ast->root, k);
     if (!c->checked[i] && node(c, i).kind == KExportDeclaration)
       ok = link_module(c, i);
+  }
+  if (ok && c->project->lint && c->module->root && !c->module->declaration) {
+    if (!v2_lint_module(c))
+      c->module->unsupported = true;
   }
   /* Apply directives even to partial reports, but only check unused directives after success. */
   finish_diagnostics(c, ok);
