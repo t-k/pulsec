@@ -140,25 +140,79 @@ function mayBeThenable(checker: TsTypes.TypeChecker, type: TsTypes.Type): boolea
   return !!checker.getPropertyOfType(type, 'then')
 }
 
+/** 単一型要素がコールバックを受け取る`then`を持つか。 */
+function isThenablePart(checker: TsTypes.TypeChecker, part: TsTypes.Type, node: TsTypes.Node): boolean {
+  if (part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) return false
+  const then = checker.getPropertyOfType(part, 'then')
+  if (!then) return false
+  return checker
+    .getTypeOfSymbolAtLocation(then, node)
+    .getCallSignatures()
+    .some((signature) => {
+      const callback = signature.getParameters()[0]
+      return (
+        !!callback &&
+        checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(callback, node)).getCallSignatures()
+          .length > 0
+      )
+    })
+}
+
 /** unionの全要素がコールバックを受け取る`then`を持つか(nullishを含めばfalse)。 */
 function isAlwaysThenable(checker: TsTypes.TypeChecker, node: TsTypes.Expression): boolean {
   const type = checker.getApparentType(checker.getTypeAtLocation(node))
   const parts = type.isUnion() ? type.types : [type]
-  return parts.every((part) => {
-    const then = checker.getPropertyOfType(part, 'then')
-    if (!then) return false
-    return checker
-      .getTypeOfSymbolAtLocation(then, node)
-      .getCallSignatures()
-      .some((signature) => {
-        const callback = signature.getParameters()[0]
-        return (
-          !!callback &&
-          checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(callback, node)).getCallSignatures()
-            .length > 0
-        )
-      })
-  })
+  return parts.length > 0 && parts.every((part) => isThenablePart(checker, part, node))
+}
+
+/** 型（またはunionのいずれかの要素）がThenableか。 */
+function containsThenable(checker: TsTypes.TypeChecker, type: TsTypes.Type, node: TsTypes.Node): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) return false
+  const apparent = checker.getApparentType(type)
+  const parts = apparent.isUnion() ? apparent.types : [apparent]
+  return parts.some((part) => isThenablePart(checker, part, node))
+}
+
+/** 関数型がThenableを返し得るか。 */
+function returnsThenable(checker: TsTypes.TypeChecker, type: TsTypes.Type, node: TsTypes.Node): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) return false
+  const parts = type.isUnion() ? type.types : [type]
+  return parts.some((part) =>
+    part.getCallSignatures().some((sig) => containsThenable(checker, sig.getReturnType(), node)),
+  )
+}
+
+/** 戻り値型がPromise/Thenableやany/unknownを許容するか。 */
+function allowsThenableReturn(checker: TsTypes.TypeChecker, type: TsTypes.Type, node: TsTypes.Node): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return true
+  if (type.isUnion()) return type.types.some((part) => allowsThenableReturn(checker, part, node))
+  return containsThenable(checker, type, node)
+}
+
+/** 期待型がvoid戻り値関数を期待しており、Promise返しを許容しないか。 */
+function voidFunctionExpected(
+  checker: TsTypes.TypeChecker,
+  expected: TsTypes.Type | undefined,
+  node: TsTypes.Node,
+): boolean {
+  if (!expected || (expected.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) return false
+  const parts = expected.isUnion() ? expected.types : [expected]
+  if (parts.some((p) => (p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)) return false
+  let hasVoidSig = false
+  for (const part of parts) {
+    for (const sig of part.getCallSignatures()) {
+      const ret = sig.getReturnType()
+      if (allowsThenableReturn(checker, ret, node)) return false
+      if ((ret.flags & ts.TypeFlags.Void) !== 0) hasVoidSig = true
+    }
+  }
+  return hasVoidSig
+}
+
+/** オブジェクトプロパティ名から静的キー文字列を取り出す。 */
+function staticPropertyName(name: TsTypes.PropertyName): string | undefined {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text
+  return undefined
 }
 
 export const awaitThenable: Rule = defineRule({
@@ -196,6 +250,46 @@ export const noMisusedPromises: Rule = defineRule({
       if (isAlwaysThenable(checker, node))
         ctx.report({ node, message: 'Expected non-Promise value in a boolean conditional.' })
     }
+    function checkVoidReturn(
+      targetNode: TsTypes.Node,
+      expected: TsTypes.Type | undefined,
+      actualType: TsTypes.Type,
+      place: 'argument' | 'attribute' | 'property' | 'return value' | 'variable',
+    ): void {
+      if (!voidFunctionExpected(checker, expected, targetNode)) return
+      if (returnsThenable(checker, actualType, targetNode))
+        ctx.report({
+          node: targetNode,
+          message: `Promise-returning function provided to ${place} where a void return was expected.`,
+        })
+    }
+    function checkCallArgs(call: TsTypes.CallExpression | TsTypes.NewExpression): void {
+      const args = call.arguments
+      if (!args || args.length === 0) return
+      const sig = checker.getResolvedSignature(call)
+      const params = sig?.getParameters() ?? []
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]
+        if (ts.isSpreadElement(arg)) continue
+        let expected = checker.getContextualType(arg)
+        if (!expected && params.length > 0) {
+          const lastParam = params[params.length - 1]
+          const lastDecl = lastParam.valueDeclaration
+          const isRest = !!lastDecl && ts.isParameter(lastDecl) && !!lastDecl.dotDotDotToken
+          const param = i < params.length ? params[i] : isRest ? lastParam : undefined
+          if (param) {
+            const pType = checker.getTypeOfSymbolAtLocation(param, arg)
+            if (isRest && i >= params.length - 1) {
+              const elem = checker.getIndexTypeOfType(pType, ts.IndexKind.Number)
+              expected = elem
+            } else {
+              expected = pType
+            }
+          }
+        }
+        checkVoidReturn(arg, expected, checker.getTypeAtLocation(arg), 'argument')
+      }
+    }
     const test = (node: TsTypes.Node) =>
       condition((node as TsTypes.IfStatement | TsTypes.WhileStatement | TsTypes.DoStatement).expression, true)
     return {
@@ -214,7 +308,91 @@ export const noMisusedPromises: Rule = defineRule({
         if (unary.operator === ts.SyntaxKind.ExclamationToken) condition(unary.operand, true)
       },
       BinaryExpression(node) {
-        condition(node as TsTypes.BinaryExpression, false)
+        const bin = node as TsTypes.BinaryExpression
+        if (bin.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          checkVoidReturn(
+            bin.right,
+            checker.getTypeAtLocation(bin.left),
+            checker.getTypeAtLocation(bin.right),
+            'variable',
+          )
+          return
+        }
+        condition(bin, false)
+      },
+      CallExpression(node) {
+        checkCallArgs(node as TsTypes.CallExpression)
+      },
+      NewExpression(node) {
+        checkCallArgs(node as TsTypes.NewExpression)
+      },
+      VariableDeclaration(node) {
+        const decl = node as TsTypes.VariableDeclaration
+        if (!decl.initializer) return
+        checkVoidReturn(
+          decl.initializer,
+          checker.getTypeAtLocation(decl.name),
+          checker.getTypeAtLocation(decl.initializer),
+          'variable',
+        )
+      },
+      ReturnStatement(node) {
+        const ret = node as TsTypes.ReturnStatement
+        if (!ret.expression) return
+        let expected = checker.getContextualType(ret.expression)
+        if (!expected) {
+          let cur: TsTypes.Node | undefined = ret.parent
+          while (cur && !ts.isFunctionLike(cur)) cur = cur.parent
+          if (cur) {
+            const sig = checker.getSignatureFromDeclaration(cur as TsTypes.SignatureDeclaration)
+            if (sig) expected = sig.getReturnType()
+          }
+        }
+        checkVoidReturn(ret.expression, expected, checker.getTypeAtLocation(ret.expression), 'return value')
+      },
+      ObjectLiteralExpression(node) {
+        const obj = node as TsTypes.ObjectLiteralExpression
+        const rawObjType = checker.getContextualType(obj)
+        if (!rawObjType) return
+        const objType = checker.getNonNullableType(rawObjType)
+        for (const prop of obj.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const name = staticPropertyName(prop.name)
+            const sym = name !== undefined ? checker.getPropertyOfType(objType, name) : undefined
+            const expected =
+              checker.getContextualType(prop.initializer) ??
+              (sym ? checker.getTypeOfSymbolAtLocation(sym, prop) : undefined)
+            checkVoidReturn(
+              prop.initializer,
+              expected,
+              checker.getTypeAtLocation(prop.initializer),
+              'property',
+            )
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            const sym = checker.getPropertyOfType(objType, prop.name.text)
+            const expected = sym ? checker.getTypeOfSymbolAtLocation(sym, prop) : undefined
+            checkVoidReturn(prop.name, expected, checker.getTypeAtLocation(prop.name), 'property')
+          } else if (ts.isMethodDeclaration(prop)) {
+            const name = staticPropertyName(prop.name)
+            const sym = name !== undefined ? checker.getPropertyOfType(objType, name) : undefined
+            const expected = sym ? checker.getTypeOfSymbolAtLocation(sym, prop) : undefined
+            checkVoidReturn(prop, expected, checker.getTypeAtLocation(prop), 'property')
+          }
+        }
+      },
+      JsxAttribute(node) {
+        const attr = node as TsTypes.JsxAttribute
+        if (!attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) return
+        const expr = attr.initializer.expression
+        checkVoidReturn(expr, checker.getContextualType(expr), checker.getTypeAtLocation(expr), 'attribute')
+      },
+      SpreadAssignment(node) {
+        const spread = node as TsTypes.SpreadAssignment
+        if (isAlwaysThenable(checker, spread.expression))
+          ctx.report({
+            node: spread.expression,
+            message: 'Expected a non-Promise value to be spread in an object.',
+          })
       },
     }
   },

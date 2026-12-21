@@ -141,7 +141,7 @@ struct Context {
   Binding *env, *scope, *globals;
   Binding **usage;
   Token *block, *stream_object, *method_object, *function_body;
-  bool opaque_names;
+  bool opaque_names, in_object;
   Token *callee, *call_args, *contextual_member;
   Type call_context;
   bool catch_scope;
@@ -461,6 +461,20 @@ static unsigned condition_verdict(unsigned mask, bool narrowable, bool loose_nul
   if ((mask & 4u) == 0u)
     return (narrowable && (mask & 8u) != 0u) ? 0u : 1u;
   return (narrowable || loose_null) ? 0u : 1u;
+}
+
+/* void戻り値が期待される関数位置に、戻り値マスクactual_ret_maskの関数を渡したときの判定。 */
+static unsigned void_return_verdict(bool expected_void, unsigned actual_ret_mask)
+  _ensures(!expected_void ==> return == 1u)
+  _ensures(expected_void && (actual_ret_mask == 0u || actual_ret_mask >= 16u) ==> return == 0u)
+  _ensures(expected_void && actual_ret_mask > 0u && actual_ret_mask < 16u && (actual_ret_mask & 4u) != 0u ==> return == 2u)
+  _ensures(expected_void && actual_ret_mask > 0u && actual_ret_mask < 16u && (actual_ret_mask & 4u) == 0u ==> return == 1u)
+{
+  if (!expected_void)
+    return 1u;
+  if (actual_ret_mask == 0u || actual_ret_mask >= 16u)
+    return 0u;
+  return (actual_ret_mask & 4u) != 0u ? 2u : 1u;
 }
 
 static unsigned merge_collection_promise_flags(unsigned base_flags, unsigned child_flags)
@@ -7571,12 +7585,15 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
        check_moduleの最後でモジュール全体をunsupportedにする。 */
     const Project *p = local.project;
     bool await_site = p->await_thenable && is(t, "await");
+    bool spread_site = p->misused_promises && is(t, "...") && local.in_object;
     bool logical = p->misused_promises && (is(t, "&&") || is(t, "||"));
     bool ternary = p->misused_promises && is(t, "?");
     bool negation = p->misused_promises && is(t, "!");
     bool statement = p->misused_promises && (is(t, "if") || is(t, "while") || is(t, "for"));
+    if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async")))
+      decline(&local);
     if (!t->judged && !(prev && (is(prev, ".") || is(prev, "?."))) &&
-        (await_site || logical || ternary || negation || statement)) {
+        (await_site || spread_site || logical || ternary || negation || statement)) {
       Token *from = NULL, *to = NULL;
       /* operandは単項演算子の直後の1個。それ以外は[from, to)の条件式。 */
       bool operand = false, known = false;
@@ -7585,6 +7602,8 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
           known = true;
         else
           from = t->next, operand = true;
+      } else if (spread_site) {
+        from = t->next, operand = true;
       } else if (negation) {
         bool postfix = prev && prev->line == t->line &&
             ((prev->kind == WORD && !is(prev, "return") && !is(prev, "typeof") && !is(prev, "void") &&
@@ -7734,6 +7753,9 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
               if (await_site)
                 diagnostic(&local, t, 0, "await-thenable",
                            "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
+              else if (spread_site)
+                diagnostic(&local, x, 0, "no-misused-promises",
+                           "Expected a non-Promise value to be spread in an object.");
               else
                 diagnostic(&local, x, 0, "no-misused-promises",
                            "Expected non-Promise value in a boolean conditional.");
@@ -7906,6 +7928,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
         if (is(prev, "=>") || recursive || is(start, "function"))
           initial = BAD;
       }
+      body.in_object = false;
       body.function_body = t->child;
       statements(&body, t->child, NULL);
       params = NULL;
@@ -7925,14 +7948,20 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       }
     } else if (is(t, "{") && is(prev, ",") && c->callee && c->call_args && c->call_context) {
       Context method = local;
+      method.in_object = true;
       method.callback = argument_context(c, c->callee, c->call_args, t, c->call_context);
       method.method_object = method.callback ? t : NULL;
+      if (p->misused_promises && more(t->child, NULL) && !is(t->child, "..."))
+        decline(&local);
       nested(&method, t->child, NULL);
     } else if (c->callback && ((t == start && is(t, "{") && t->next == end) ||
                (t == start->next && contextual_wrapper(c, start, end)))) {
       Context method = local;
+      method.in_object = true;
       method.method_object = t == start ? t : t->child;
       method.callback = c->callback;
+      if (p->misused_promises && more(method.method_object->child, NULL) && !is(method.method_object->child, "..."))
+        decline(&local);
       nested(&method, method.method_object->child, NULL);
     } else if (t == stream_args && is(t, "(") && is(t->child, "{") &&
                (!more(t->child->next, NULL) || is(t->child->next, ","))) {
@@ -7953,6 +7982,58 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       nested_call(&local, t->child, NULL, array_type(c->ir, init) ? init : BAD, false);
     } else if (t->child) {
       Context child = local;
+      child.in_object = is(t, "{");
+      if (p->misused_promises && is(t, "{") && more(t->child, NULL)) {
+        for (Token *prop = t->child; more(prop, NULL); prop = find(prop, NULL, ",")->next)
+          if (!is(prop, "..."))
+            decline(&local);
+      }
+      if (p->misused_promises && is(t, "(") && more(t->child, NULL) && prev && prev->kind == WORD &&
+          !is(prev, "if") && !is(prev, "while") && !is(prev, "for") && !is(prev, "switch") && !is(prev, "catch")) {
+        /* 1引数の関数呼び出しで期待型・実引数型がともに単一関数型ならPAL証明済み判定を適用、それ以外は安全にdecline。 */
+        bool handled_call = false;
+        Token *arg = t->child;
+        if (arg->kind == WORD && !more(arg->next, NULL) && !local.opaque_names) {
+          Binding *cb_bind = lookup(&local, prev->text, false);
+          Binding *arg_bind = lookup(&local, arg->text, false);
+          if (cb_bind && cb_bind->type && local.ir->kinds[cb_bind->type] == PULSEC_TK_FUNCTION &&
+              local.ir->b[cb_bind->type] >= 1 && arg_bind && arg_bind->type) {
+            Type param0 = local.ir->elements[local.ir->a[cb_bind->type]];
+            if (local.ir->kinds[arg_bind->type] == PULSEC_TK_FUNCTION &&
+                local.ir->kinds[param0] == PULSEC_TK_FUNCTION) {
+              Type ret = returns(local.ir, arg_bind->type);
+              unsigned rmask = 0;
+              if (ret == VOID || local.ir->kinds[ret] == PULSEC_TK_PRIM || local.ir->kinds[ret] == PULSEC_TK_LITERAL)
+                rmask = ARM_PRIMITIVE;
+              else if (is_nullish_type(ret))
+                rmask = ARM_NULLISH;
+              else if (ret) {
+                unsigned fl = promise_flags(local.ir, ret, 0);
+                if (fl & INCOMPLETE)
+                  rmask = ARM_UNSURE;
+                else if (fl & THENABLE)
+                  rmask = local.ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
+                else
+                  rmask = ARM_PLAIN;
+              }
+              unsigned v = void_return_verdict(returns(local.ir, param0) == VOID, rmask);
+              if (v == SITE_REPORT) {
+                diagnostic(&local, arg, 0, "no-misused-promises",
+                           "Promise-returning function provided to argument where a void return was expected.");
+                handled_call = true;
+              } else if (v == SITE_CLEAN) {
+                handled_call = true;
+              }
+            } else if (local.ir->kinds[arg_bind->type] != PULSEC_TK_FUNCTION &&
+                       local.ir->kinds[arg_bind->type] != PULSEC_TK_UNION &&
+                       arg_bind->type != ANY && arg_bind->type != UNKNOWN) {
+              handled_call = true;
+            }
+          }
+        }
+        if (!handled_call)
+          decline(&local);
+      }
       if (is(t, "(")) {
         child.callback = contextual_callback(c, start, t);
         if (t == start && is(t->next, "as") && is(t->child, "(") && is(t->child->child, "...") &&
@@ -9241,6 +9322,43 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
             !guarded_service(c, name, stop, end))
           unmodeled(c);
       }
+      if (p->lint && p->misused_promises && is(init, "=")) {
+        if ((expected && c->ir->kinds[expected] == PULSEC_TK_FUNCTION) ||
+            (actual && c->ir->kinds[actual] == PULSEC_TK_FUNCTION)) {
+          bool handled_var = false;
+          if (expected && c->ir->kinds[expected] == PULSEC_TK_FUNCTION &&
+              init->next->kind == WORD && init->next->next == stop && !c->opaque_names) {
+            Binding *rhs = lookup(c, init->next->text, false);
+            if (rhs && rhs->type && c->ir->kinds[rhs->type] == PULSEC_TK_FUNCTION) {
+              Type ret = returns(c->ir, rhs->type);
+              unsigned rmask = 0;
+              if (ret == VOID || c->ir->kinds[ret] == PULSEC_TK_PRIM || c->ir->kinds[ret] == PULSEC_TK_LITERAL)
+                rmask = ARM_PRIMITIVE;
+              else if (is_nullish_type(ret))
+                rmask = ARM_NULLISH;
+              else if (ret) {
+                unsigned fl = promise_flags(c->ir, ret, 0);
+                if (fl & INCOMPLETE)
+                  rmask = ARM_UNSURE;
+                else if (fl & THENABLE)
+                  rmask = c->ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
+                else
+                  rmask = ARM_PLAIN;
+              }
+              unsigned v = void_return_verdict(returns(c->ir, expected) == VOID, rmask);
+              if (v == SITE_REPORT) {
+                diagnostic(c, init->next, 0, "no-misused-promises",
+                           "Promise-returning function provided to variable where a void return was expected.");
+                handled_var = true;
+              } else if (v == SITE_CLEAN) {
+                handled_var = true;
+              }
+            }
+          }
+          if (!handled_var)
+            decline(c);
+        }
+      }
       Binding *var = bind(c, name, expected ? expected : actual, false, is(t, "let"));
       if (var) {
         var->declared = var->annotated = is(colon, ":");
@@ -9274,6 +9392,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       if (!c->in_function)
         unmodeled(c);
       if (p->lint) {
+        if (p->misused_promises && more(name, stop)) {
+          if (c->result && c->ir->kinds[c->result] == PULSEC_TK_FUNCTION)
+            decline(c);
+          else if (name->kind == WORD && name->next == stop) {
+            Binding *rb = lookup(c, name->text, false);
+            if (!rb || !rb->type || c->ir->kinds[rb->type] == PULSEC_TK_FUNCTION)
+              decline(c);
+          }
+        }
         Context hint = *c;
         hint.callback = c->result;
         nested(&hint, name, stop);
@@ -9339,6 +9466,10 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
         fresh_collection(c, t, stop, end);
       if (is(name, "=")) {
         Binding *var = lookup(c, t->text, false);
+        if (p->misused_promises && (!var || !var->type || c->ir->kinds[var->type] == PULSEC_TK_FUNCTION ||
+                                    c->ir->kinds[var->type] == PULSEC_TK_UNION ||
+                                    var->type == ANY || var->type == UNKNOWN))
+          decline(c);
         if (var && var->mutable && !var->declared) {
           Type value = expression(c, name->next, stop);
           Binding *write = bind(c, t, value, false, true);
@@ -9536,6 +9667,11 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
             "File '%s' is not under 'rootDir' '%.*s'. 'rootDir' is expected to contain all source files.",
             e->target->path, (int)strlen(p->root_dir) - 1, p->root_dir));
     }
+  }
+  if (p->lint && p->misused_promises && m->path) {
+    size_t plen = strlen(m->path);
+    if (plen >= 4 && eq(m->path + plen - 4, ".tsx"))
+      decline(&c);
   }
   statements(&c, m->tokens, NULL);
   /* 走査が届かなかった条件式やawaitがあれば、指摘漏れを避けてTSの実装へ戻す。 */
