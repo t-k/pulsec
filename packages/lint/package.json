@@ -50,6 +50,6 @@
     }
   },
   "dependencies": {
-    "@pulsec/check": "^0.5.3"
+    "@pulsec/check": "^0.5.7"
   }
 }

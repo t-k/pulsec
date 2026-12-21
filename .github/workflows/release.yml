@@ -69,6 +69,8 @@ jobs:
           path: pulsec.cdx.json
           if-no-files-found: error
           retention-days: 3
+      - name: Verify internal workspace dependency versions
+        run: npm run check:workspace-deps && node --test test/check-workspace-deps.test.mjs
       - run: npm test
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler, @pulsec/check, @pulsec/lint)
         run: |
