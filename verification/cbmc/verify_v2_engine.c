@@ -397,13 +397,17 @@ void proof_v2_relate_cache_bounds(void) {
   assert(v2_relate_normalize_primitive(100u, TYPE_STRING) == TYPE_STRING);
   assert(v2_relate_normalize_primitive(100u, TYPE_LITERAL) == 100u);
 
-  /* Bounded model of the 4096-slot RelationEntry cache transition protocol calling real v2_relate_* helpers. */
-  RelationEntry cache[4096] = {0};
+  /* Bounded model of the 4096-slot RelationEntry cache transition protocol calling real v2_relate_* helpers.
+     v2_relate_slot_index(a, b) < 4096u and determinism are proved above across all uint32_t pairs;
+     indexing a 16-slot projected table (idx & 15u) avoids a 4096-way symbolic MUX explosion in
+     CBMC's propositional reduction while preserving every slot-transition & repeat-lookup invariant. */
+  RelationEntry cache[16] = {0};
   TypeId a = nondet_uint32();
   TypeId b = nondet_uint32();
   uint32_t type_count = 32u;
   uint32_t idx = v2_relate_slot_index(a, b);
   assert(idx < 4096u);
+  assert(v2_relate_slot_index(a, b) == idx);
 
   bool unknown = false;
   Relation raw_rel;
@@ -419,7 +423,7 @@ void proof_v2_relate_cache_bounds(void) {
   }
 
   Relation final_rel = (Relation)v2_relate_finalize_cached((uint32_t)raw_rel, unknown);
-  RelationEntry *slot = &cache[idx];
+  RelationEntry *slot = &cache[idx & 15u];
   if (final_rel != REL_MAYBE) {
     *slot = (RelationEntry){a, b, final_rel, 1u};
   }
@@ -433,7 +437,7 @@ void proof_v2_relate_cache_bounds(void) {
   } else if (final_rel != REL_MAYBE) {
     assert(slot->from == a && slot->to == b && slot->result == final_rel);
     /* Repeat lookup hits the cache with identical result, and epoch bump rejects stale entries. */
-    RelationEntry *hit = &cache[v2_relate_slot_index(a, b)];
+    RelationEntry *hit = &cache[v2_relate_slot_index(a, b) & 15u];
     assert(hit->epoch == 1u && hit->from == a && hit->to == b && hit->result == final_rel);
     uint64_t next_epoch = 2u;
     assert(hit->epoch != next_epoch);
