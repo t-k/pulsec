@@ -1,0 +1,7 @@
+Discriminant: string-union, number-union, boolean, enum, discriminated-prop, nullable-union, non-union-string, any, unknown, never
+Cases: all, missing-one, empty
+Default: yes, no
+Form: identifier, call
+
+IF [Discriminant] = "discriminated-prop" THEN [Form] = "identifier";
+IF [Discriminant] IN {"non-union-string", "any", "unknown", "never"} THEN [Cases] <> "all";

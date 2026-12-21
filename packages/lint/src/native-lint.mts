@@ -672,7 +672,13 @@ export function tryNativeLintC(
   if (ruleNames.length === 0) return []
 
   const hasNoDebugger = ruleNames.includes('no-debugger')
-  const supported = ['no-debugger', 'no-floating-promises', 'await-thenable', 'no-misused-promises']
+  const supported = [
+    'no-debugger',
+    'no-floating-promises',
+    'await-thenable',
+    'no-misused-promises',
+    'switch-exhaustiveness-check',
+  ]
   if (ruleNames.some((name) => !supported.includes(name))) return null
   const typed = ruleNames.some((name) => name !== 'no-debugger')
 

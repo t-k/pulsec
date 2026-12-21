@@ -7,6 +7,7 @@ export {
   noFloatingPromises,
   awaitThenable,
   noMisusedPromises,
+  switchExhaustivenessCheck,
   strict,
   RuleTester,
   applyFixes,
