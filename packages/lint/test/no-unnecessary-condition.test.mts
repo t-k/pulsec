@@ -135,9 +135,21 @@ test('no-unnecessary-condition allows constant loops and handles literals, narro
   compare(t, 'export function g(fn?: () => void) { fn?.(); }', 0, false)
   compare(t, 'export function g(arr: number[]) { return arr?.[0]; }', 1, false)
   compare(t, 'export function g(arr?: number[]) { return arr?.[0]; }', 0, false)
-  // strictNullChecks: false disables rule cleanly
+  // strictNullChecks: false disables rule cleanly (including member expressions)
   compare(t, 'export function g(x: { a: number }) { if (x) {} return x?.a; }', 0, true, { strict: false })
-  compare(t, 'export function g(x: { a: number }) { if (x) {} return x?.a; }', 0, true, { strictNullChecks: false })
+  compare(t, 'export function g(x: { a: number }) { if (x.a) {} return x?.a; }', 0, true, { strictNullChecks: false })
+  // R1 regressions: void return, structural/intersection types accepting falsy primitives, unchecked index access, chained &&/??, negated condition, literal {}, chained ?. vs (x?.a)?.b
+  compare(t, 'declare function f(): void; export const x = f() ?? 1;', 0, false)
+  compare(t, 'export function g(x: { length: number }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(x: { toString(): string }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(x: string & { readonly length: number }) { if (x) {} }', 0, false)
+  compare(t, 'export function g(xs: { x: number }[], i: number) { const a = xs[i]?.x; const b = xs[i] ?? { x: 0 }; return [a, b]; }', 0, false)
+  compare(t, 'declare function f(): boolean; export function g() { return f() && true && 1; }', 0, false)
+  compare(t, 'export function g() { return true ?? null ?? false; }', 2, false)
+  compare(t, 'export function g() { if (!false) {} }', 1, false)
+  compare(t, 'export function g() { if ({}) {} }', 1, true)
+  compare(t, 'export function g(x?: { a: { b: number } }) { return x?.a?.b; }', 1, false)
+  compare(t, 'export function g(x?: { a: { b: number } }) { return (x?.a)?.b; }', 0, false)
 })
 
 test('no-unnecessary-condition messages and RuleTester', () => {

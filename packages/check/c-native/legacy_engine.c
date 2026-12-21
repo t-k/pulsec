@@ -7704,7 +7704,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
           known = !p->unnecessary_condition;
         else if (!boundary || is(boundary, "=") || is(boundary, "return") || is(boundary, ";") ||
                  is(boundary, ",") || is(boundary, "=>") || is(boundary, "?") || is(boundary, ":") ||
-                 ((logical || nullish_op) && (is(boundary, "&&") || is(boundary, "||") || is(boundary, "?" "?"))))
+                 (!p->unnecessary_condition && logical && (is(boundary, "&&") || is(boundary, "||"))))
           from = head, to = t;
       }
       if (from) {
@@ -7780,7 +7780,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                   tmask |= TRUTH_NULLISH;
                 } else if (arm == VOID) {
                   mask |= ARM_PRIMITIVE;
-                  tmask |= TRUTH_NULLISH;
+                  tmask |= TRUTH_UNSURE;
                 } else if (arm == OBJECT) {
                   mask |= ARM_PLAIN;
                   tmask |= TRUTH_TRUTHY;
@@ -7810,6 +7810,10 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                     mask |= ARM_PLAIN;
                     if (ir->kinds[arm] == PULSEC_TK_RECORD && ir->b[arm] == 0)
                       tmask |= TRUTH_FALSY | TRUTH_TRUTHY;
+                    else if (ir->kinds[arm] == PULSEC_TK_RECORD &&
+                             (property(ir, arm, "length") || property(ir, arm, "toString") ||
+                              property(ir, arm, "valueOf") || property(ir, arm, "toLocaleString")))
+                      tmask |= TRUTH_UNSURE;
                     else
                       tmask |= TRUTH_TRUTHY;
                   } else {
@@ -7873,8 +7877,8 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                   if (!named || !named->annotated)
                     uverdict = SITE_DECLINE;
                 }
-                /* ?. で always-nullish は TS では報告しないため clean/decline と区別。 */
-                if (is(t, "?.") && (tmask & TRUTH_NULLISH) != 0 && (tmask & (TRUTH_FALSY | TRUTH_TRUTHY)) == 0)
+                /* ?. で純粋な always-nullish は TS では報告しないため clean とする。 */
+                if (is(t, "?.") && tmask == TRUTH_NULLISH)
                   uverdict = SITE_CLEAN;
                 if (uverdict == SITE_DECLINE)
                   known = false;
@@ -7884,7 +7888,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                                          : "Unnecessary conditional.");
               }
             }
-          } else if (p->unnecessary_condition && compared) {
+          } else if (p->unnecessary_condition && (compared || is(x, "!"))) {
             known = false;
           }
           if (operand)
@@ -9976,11 +9980,12 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
   /* 走査が届かなかった条件式やawaitがあれば、指摘漏れを避けてTSの実装へ戻す。 */
   for (TokenRef *site = m->sites; site; site = site->next) {
     Token *t = site->token, *next = t->next;
+    bool need_uc = p->unnecessary_condition && !p->loose_null;
     bool need = is(t, "await") ? p->await_thenable :
                 is(t, "switch") ? p->switch_exhaustiveness :
-                (is(t, "?" "?") || is(t, "?.")) ? p->unnecessary_condition :
+                (is(t, "?" "?") || is(t, "?.")) ? need_uc :
                 (is(t, "!") || is(t, "...")) ? p->misused_promises :
-                (p->misused_promises || p->unnecessary_condition);
+                (p->misused_promises || need_uc);
     if (t->judged || !need)
       continue;
     /* 省略可能を表す`?`と、非nullアサーションの`!`。 */
