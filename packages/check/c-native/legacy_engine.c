@@ -112,6 +112,8 @@ struct Binding {
   Module *module;
   Token *type_name, *declaration, *import_keyword, *literal, *open_params, *payload, *alias_end;
   bool namespace_import, binary_import, local_class, type_only_value, optional_number;
+  /* 型注釈を持つ宣言。推論した型は欠けることがあるので指摘の根拠にしない。 */
+  bool annotated;
   struct Field *methods;
 };
 typedef struct Refinement Refinement;
@@ -139,6 +141,7 @@ struct Context {
   Binding *env, *scope, *globals;
   Binding **usage;
   Token *block, *stream_object, *method_object, *function_body;
+  bool opaque_names;
   Token *callee, *call_args, *contextual_member;
   Type call_context;
   bool catch_scope;
@@ -194,8 +197,12 @@ static void diagnostic(Context *c, Token *at, int code, const char *rule, const 
   Report **tail = &c->m->reports;
   while (*tail && (*tail)->at->start < at->start)
     tail = &(*tail)->next;
-  if (*tail && (*tail)->at == at && (*tail)->code == code)
+  /* lintの指摘はcodeが共通なので、ルール名が違えば同じトークンでも残す。 */
+  if (!rule && *tail && (*tail)->at == at && (*tail)->code == code)
     return;
+  for (Report *same = *tail; rule && same && same->at == at; same = same->next)
+    if (same->rule && eq(same->rule, rule))
+      return;
   Report *r = NEW(&c->m->arena, Report);
   *r = (Report){at, code, rule, message, *tail};
   *tail = r;
@@ -208,6 +215,8 @@ static Binding *lookup(const Context *c, const char *name, bool alias) {
 }
 static Binding *bind(Context *c, Token *name, Type type, bool alias, bool mutable) {
   if (!name || name->kind != WORD) {
+    /* 束縛できない分割パターンの名前は、外側の名前に解決されてしまう。 */
+    c->opaque_names = true;
     unmodeled(c);
     return NULL;
   }
@@ -417,6 +426,41 @@ static unsigned nominal_promise_flags(uint32_t nominal_id)
   if (nominal_id == OPAQUE || nominal_id == PROJECTION)
     return COMPUTED | INCOMPLETE;
   return COMPUTED;
+}
+
+/* 型を見るlintルールの判定表。maskは型の構成要素の種類の和。
+   判断できない要素(any・unknown・型パラメータなど)はARM_UNSUREに入れる。 */
+enum { ARM_PRIMITIVE = 1, ARM_NULLISH = 2, ARM_THENABLE = 4, ARM_PLAIN = 8, ARM_UNSURE = 16 };
+enum { SITE_DECLINE, SITE_CLEAN, SITE_REPORT };
+
+/* narrowableは、対象が識別子で、フロー解析により型が絞られ得ることを表す。
+   絞り込みで結果が変わり得る型はSITE_DECLINEにしてTSの実装へ戻す。 */
+static unsigned await_verdict(unsigned mask, bool narrowable)
+  _ensures(mask == 0u || mask >= 16u ==> return == 0u)
+  _ensures(mask > 0u && mask < 16u && (mask & 4u) != 0u ==> return == ((narrowable && mask != 4u) ? 0u : 1u))
+  _ensures(mask > 0u && mask < 16u && (mask & 4u) == 0u ==> return == ((narrowable && (mask & 8u) != 0u) ? 0u : 2u))
+{
+  if (mask == 0u || mask >= 16u)
+    return 0u;
+  if ((mask & 4u) != 0u)
+    return (narrowable && mask != 4u) ? 0u : 1u;
+  return (narrowable && (mask & 8u) != 0u) ? 0u : 2u;
+}
+
+/* strictNullChecksがないとnullishがunionから落ちるので、混在型を判定しない。 */
+static unsigned condition_verdict(unsigned mask, bool narrowable, bool loose_null)
+  _ensures(mask == 0u || mask >= 16u ==> return == 0u)
+  _ensures(mask == 4u ==> return == 2u)
+  _ensures(mask > 0u && mask < 16u && (mask & 4u) == 0u ==> return == ((narrowable && (mask & 8u) != 0u) ? 0u : 1u))
+  _ensures(mask > 4u && mask < 16u && (mask & 4u) != 0u ==> return == ((narrowable || loose_null) ? 0u : 1u))
+{
+  if (mask == 0u || mask >= 16u)
+    return 0u;
+  if (mask == 4u)
+    return 2u;
+  if ((mask & 4u) == 0u)
+    return (narrowable && (mask & 8u) != 0u) ? 0u : 1u;
+  return (narrowable || loose_null) ? 0u : 1u;
 }
 
 static unsigned merge_collection_promise_flags(unsigned base_flags, unsigned child_flags)
@@ -2990,6 +3034,13 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
     }
     if (opt && type && (inner->project->lint || type != UNKNOWN))
       type = pair(inner, type, UNDEFINED, false);
+    /* 配列・入れ子・改名の分割パターンや、修飾子の付いた仮引数は一部の名前を束縛しない。 */
+    if (is(p, "[") || (p->kind == WORD && p->next->kind == WORD))
+      inner->opaque_names = true;
+    else if (is(p, "{"))
+      for (Token *key = p->child; more(key, NULL); key = key->next)
+        if (is(key, ":") || is(key, "{") || is(key, "["))
+          inner->opaque_names = true;
     if (inner->project->lint && is(p, "{") && type) {
       for (Token *key = p->child; more(key, NULL); key = find(key, NULL, ",")->next)
         bind(inner, key, projected_member(inner, type, key, 0), false, false);
@@ -3006,6 +3057,7 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
     Binding *arg = bind(inner, p, type, false, writable);
     if (arg) {
       arg->open_table = open_table;
+      arg->annotated = is(colon, ":");
       Type plain = without_undefined(inner->ir, type);
       arg->optional_number = defaults && opt && (plain == NUMBER_TYPE || plain == BIGINT);
     }
@@ -7509,7 +7561,192 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
   Token *stream_args = NULL;
   Type controller = BAD;
   Token *params = NULL, *before_arrow = NULL, *promise_args = NULL;
-  for (Token *prev = NULL; more(t, end); prev = t, t = t->next) {
+  Token *prev2 = NULL, *prev3 = NULL;
+  for (Token *prev = NULL; more(t, end); prev3 = prev2, prev2 = prev, prev = t, t = t->next) {
+    /* 束縛されない仮引数は外側の名前に解決されるので、以後の識別子は判定しない。 */
+    if (is(t, "=>") && !(prev && is(prev, "(") && !more(prev->child, NULL)) &&
+        (!is(t->next, "{") || (prev && prev->kind == WORD && !params)))
+      local.opaque_names = true;
+    /* await-thenableとno-misused-promisesの判定。ここで判定できなかった候補は、
+       check_moduleの最後でモジュール全体をunsupportedにする。 */
+    const Project *p = local.project;
+    bool await_site = p->await_thenable && is(t, "await");
+    bool logical = p->misused_promises && (is(t, "&&") || is(t, "||"));
+    bool ternary = p->misused_promises && is(t, "?");
+    bool negation = p->misused_promises && is(t, "!");
+    bool statement = p->misused_promises && (is(t, "if") || is(t, "while") || is(t, "for"));
+    if (!t->judged && !(prev && (is(prev, ".") || is(prev, "?."))) &&
+        (await_site || logical || ternary || negation || statement)) {
+      Token *from = NULL, *to = NULL;
+      /* operandは単項演算子の直後の1個。それ以外は[from, to)の条件式。 */
+      bool operand = false, known = false;
+      if (await_site) {
+        if (is(prev, "for") || (is(t->next, "using") && t->next->next->kind == WORD))
+          known = true;
+        else
+          from = t->next, operand = true;
+      } else if (negation) {
+        bool postfix = prev && prev->line == t->line &&
+            ((prev->kind == WORD && !is(prev, "return") && !is(prev, "typeof") && !is(prev, "void") &&
+              !is(prev, "await") && !is(prev, "case") && !is(prev, "else") && !is(prev, "throw") &&
+              !is(prev, "delete") && !is(prev, "in") && !is(prev, "of") && !is(prev, "yield") &&
+              !is(prev, "new") && !is(prev, "do")) ||
+             ((is(prev, "(") || is(prev, "[")) && !is(prev2, "if") && !is(prev2, "while") && !is(prev2, "for")));
+        if (postfix)
+          known = true;
+        else if (is(t->next, "(")) {
+          Token *after = t->next->next;
+          if (!more(after, NULL) ||
+              (after->kind == SYMBOL && !is(after, ".") && !is(after, "?.") && !is(after, "[") &&
+               !is(after, "(") && !is(after, "<") && !is(after, "!")))
+            from = t->next->child;
+        } else
+          from = t->next, operand = true;
+      } else if (statement) {
+        Token *group = t->next;
+        if (is(group, "(")) {
+          from = group->child;
+          if (is(t, "for")) {
+            Token *first = find(from, NULL, ";");
+            if (is(first, ";")) {
+              from = first->next;
+              to = find(from, NULL, ";");
+              known = from == to;
+            } else
+              known = true, from = NULL;
+          }
+        }
+      } else if (ternary && (!more(t->next, NULL) || is(t->next, ":") || is(t->next, ",") || is(t->next, ")") ||
+                             is(t->next, ";") || is(t->next, "="))) {
+        known = true;
+      } else if (prev) {
+        bool call = is(prev, "(") && prev2 && prev2->kind == WORD;
+        Token *head = call ? prev2 : prev, *boundary = call ? prev3 : prev2;
+        if (boundary && (is(boundary, "!") || is(boundary, "===") || is(boundary, "!==") || is(boundary, "==") ||
+                         is(boundary, "!=") || is(boundary, "<=") || is(boundary, ">=") || is(boundary, "instanceof")))
+          known = true;
+        else if (!boundary || is(boundary, "=") || is(boundary, "return") || is(boundary, ";") ||
+                 is(boundary, ",") || is(boundary, "=>") || is(boundary, "?") || is(boundary, ":") ||
+                 (logical && (is(boundary, "&&") || is(boundary, "||"))))
+          from = head, to = t;
+      }
+      if (from) {
+        known = true;
+        for (Token *x = from; known && (operand ? x == from : more(x, to));) {
+          Token *stop = x;
+          bool compared = false;
+          if (operand)
+            stop = x->next;
+          else
+            while (more(stop, to) && !is(stop, "&&") && !is(stop, "||")) {
+              if (is(stop, "===") || is(stop, "!==") || is(stop, "==") || is(stop, "!=") ||
+                  is(stop, "<=") || is(stop, ">=") || is(stop, "instanceof"))
+                compared = true;
+              if (is(stop, "?") || is(stop, "??") || is(stop, "=") || is(stop, ",")) {
+                known = false;
+                break;
+              }
+              stop = stop->next;
+            }
+          if (!known)
+            break;
+          /* 比較の結果はboolean。条件式の`!`はその`!`で判定するが、`await !expr`はスキップしない。 */
+          if (!compared && (!is(x, "!") || await_site)) {
+            /* 後ろで宣言される同名の束縛はまだ環境にないので、外側の名前に解決されてしまう。 */
+            bool hoisted = false;
+            for (const Context *scope = &local; x->kind == WORD && scope && !hoisted; scope = scope->parent)
+              for (Token *later = scope->block; more(later, NULL) && !hoisted; later = later->next)
+                if ((is(later, "const") || is(later, "let") || is(later, "var") || is(later, "class") ||
+                     is(later, "function")) && later->start > x->start &&
+                    (is(later->next, x->text) || (later->next->child && mentions(later->next->child, NULL, x))))
+                  hoisted = true;
+            bool narrowable = false;
+            unsigned mask = 0;
+            Token *tail = x->next;
+            bool literal = x->kind == NUMBER || x->kind == STRING ||
+                x->kind == TEMPLATE || is(x, "true") || is(x, "false") || is(x, "null") ||
+                (is(x, "undefined") && !lookup(&local, "undefined", false));
+            if (literal)
+              mask = is(x, "null") || is(x, "undefined") ? ARM_NULLISH : ARM_PRIMITIVE;
+            else if (is(x, "{") && !more(x->child, NULL))
+              mask = ARM_PLAIN;
+            else if (x->kind == WORD && !local.opaque_names && !hoisted && !is(x, "this") && !is(x, "super") &&
+                     !is(x, "new") && !is(x, "async") && !is(x, "function") && !is(x, "class") &&
+                     !is(x, "await") && !is(x, "yield")) {
+              narrowable = !is(tail, "(");
+              if (!narrowable)
+                tail = tail->next;
+              Type work[16];
+              unsigned wn = 0;
+              work[wn++] = expression(&local, x, tail);
+              while (wn) {
+                Type arm = work[--wn];
+                IR *ir = local.ir;
+                if (!arm)
+                  mask |= ARM_UNSURE;
+                else if (ir->kinds[arm] == PULSEC_TK_UNION && wn + ir->b[arm] <= 16)
+                  for (unsigned i = 0; i < ir->b[arm]; i++)
+                    work[wn++] = ir->elements[ir->a[arm] + i];
+                else if (is_nullish_type(arm))
+                  mask |= ARM_NULLISH;
+                else if (arm == OBJECT)
+                  mask |= ARM_PLAIN;
+                else if (arm == VOID || ir->kinds[arm] == PULSEC_TK_PRIM || ir->kinds[arm] == PULSEC_TK_LITERAL)
+                  mask |= ARM_PRIMITIVE;
+                else {
+                  unsigned flags = promise_flags(ir, arm, 0);
+                  if (flags & INCOMPLETE)
+                    mask |= ARM_UNSURE;
+                  else if (flags & THENABLE)
+                    mask |= ir->kinds[arm] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
+                  else if ((ir->kinds[arm] == PULSEC_TK_RECORD && !property(ir, arm, "then")) ||
+                           ir->kinds[arm] == PULSEC_TK_ARRAY || ir->kinds[arm] == PULSEC_TK_TUPLE ||
+                           ir->kinds[arm] == PULSEC_TK_FUNCTION)
+                    mask |= ARM_PLAIN;
+                  else
+                    mask |= ARM_UNSURE;
+                }
+              }
+            } else
+              mask = ARM_UNSURE;
+            /* 項が1個の式でなければ(改行を挟むメンバー参照・呼び出し・タグ付きテンプレート等が続けば)判定しない。 */
+            if (operand
+                    ? !(!more(tail, NULL) || is(tail, "as") || is(tail, "satisfies") ||
+                        is(tail, "instanceof") || is(tail, "in") ||
+                        (tail->kind == SYMBOL && !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
+                         !is(tail, "(") && !is(tail, "<") && !is(tail, "!")) ||
+                        (tail->line > x->line && tail->kind != TEMPLATE &&
+                         !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
+                         !is(tail, "(") && !is(tail, "<") && !is(tail, "!")))
+                    : tail != stop && !(is(tail, ";") && !more(tail->next, to)))
+              mask = ARM_UNSURE;
+            unsigned verdict = await_site ? await_verdict(mask, narrowable)
+                                          : condition_verdict(mask, narrowable, p->loose_null);
+            /* 識別子を指摘する根拠は型注釈に限る。 */
+            if (verdict == SITE_REPORT && narrowable) {
+              Binding *named = lookup(&local, x->text, false);
+              if (!named || !named->annotated)
+                verdict = SITE_DECLINE;
+            }
+            if (verdict == SITE_DECLINE)
+              known = false;
+            else if (verdict == SITE_REPORT) {
+              if (await_site)
+                diagnostic(&local, t, 0, "await-thenable",
+                           "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
+              else
+                diagnostic(&local, x, 0, "no-misused-promises",
+                           "Expected non-Promise value in a boolean conditional.");
+            }
+          }
+          if (operand)
+            break;
+          x = more(stop, to) ? stop->next : stop;
+        }
+      }
+      if (known)
+        t->judged = true;
+    }
     if (is(t, "function") && t->next->kind == WORD && is(t->next->next, "(")) {
       recursive = t->next;
       recursive_async = is(prev, "async");
@@ -8438,6 +8675,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           continue;
         }
       }
+      if (p->misused_promises)
+        nested(c, t, body);
       Context yes = *c, no = *c;
       if (!p->lint) {
         narrow(&yes, name->child, true);
@@ -8674,7 +8913,9 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       Context loop = *c;
       loop.loop = true;
       statements(&loop, body, stop);
-      if (p->lint)
+      if (p->misused_promises)
+        nested(c, post ? stop : t, condition->next);
+      else if (p->lint)
         nested(c, condition->child, NULL);
       else if (!expression(c, condition->child, NULL))
         decline(c);
@@ -8721,12 +8962,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       continue;
     }
     bool for_await = p->lint && is(t, "for") && is(name, "await") && is(name->next, "(");
-    if (for_await)
+    if (for_await) {
+      name->judged = true;
       name = name->next;
+    }
     if (p->lint && is(t, "for") && is(name, "(") && (is(name->child, "const") || is(name->child, "let")) &&
         is(name->child->next->next, "of") && (is(name->next, "{") ||
           (name->child->next->kind == WORD && is(name->next, name->child->next->text) &&
            is(name->next->next, "(") && is(name->next->next->next, ";")))) {
+      t->judged = true;
       Token *item = name->child->next;
       Type src = expression(c, item->next->next, NULL);
       Context local = *c;
@@ -8756,6 +9000,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (p->lint && is(t, "for") && is(name, "(") && (is(name->child, "const") || is(name->child, "let")) &&
         name->child->next->kind == WORD && is(name->child->next->next, "in") && is(name->next, "{")) {
+      t->judged = true;
       Context local = *c;
       Binding *key = bind(&local, name->child->next, STR, false, false);
       if (key)
@@ -8768,8 +9013,14 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     if (is(t, "for") || is(t, "switch") || is(t, "catch") || is(t, "try") ||
         is(t, "finally")) {
       unmodeled(c);
+      /* ここで導入される名前は束縛しないので、以後の識別子は判定しない。 */
+      if (is(t, "switch") || (is(t, "catch") && is(name, "(")) ||
+          (is(t, "for") && (is(name->child, "const") || is(name->child, "let") || is(name->child, "var"))))
+        c->opaque_names = true;
       if (is(name, "(")) {
-        if (p->lint)
+        if (p->lint && p->misused_promises && is(t, "for"))
+          nested(c, t, name->next);
+        else if (p->lint)
           nested(c, name->child, NULL);
         name = name->next;
       }
@@ -8992,7 +9243,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       }
       Binding *var = bind(c, name, expected ? expected : actual, false, is(t, "let"));
       if (var) {
-        var->declared = is(colon, ":");
+        var->declared = var->annotated = is(colon, ":");
         if (!p->lint && is(t, "const") && name->next == init && is(init, "=") &&
             init->next->kind == STRING && init->next->next == stop)
           var->literal = init->next;
@@ -9236,7 +9487,7 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
         m->unsupported = true;
     return;
   }
-  if (p->lint && !p->floating && !strstr(m->source, "debugger"))
+  if (p->lint && !p->typed && !strstr(m->source, "debugger"))
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = ir};
   /* Only the builtin prefix is live. Local entries start zeroed in scratch. */
@@ -9286,6 +9537,20 @@ static void check_module(const Project *p, Module *m, Arena *scratch, IR *ir) {
     }
   }
   statements(&c, m->tokens, NULL);
+  /* 走査が届かなかった条件式やawaitがあれば、指摘漏れを避けてTSの実装へ戻す。 */
+  for (TokenRef *site = m->sites; site; site = site->next) {
+    Token *t = site->token, *next = t->next;
+    if (t->judged || (is(t, "await") ? !p->await_thenable : !p->misused_promises))
+      continue;
+    /* 省略可能を表す`?`と、非nullアサーションの`!`。 */
+    if (is(t, "?") && (!more(next, NULL) || is(next, ":") || is(next, ",") || is(next, ")") || is(next, ";") ||
+                       is(next, "=")))
+      continue;
+    if (is(t, "!") && (!more(next, NULL) || is(next, ".") || is(next, "?.") || is(next, ":") || is(next, ";") ||
+                       is(next, ",") || is(next, "=") || is(next, ")")))
+      continue;
+    decline(&c);
+  }
   if (!factory_contracts(&c))
     decline(&c);
   for (PendingBound *b = c.ir->bounds; b; b = b->next)

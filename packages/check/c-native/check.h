@@ -30,6 +30,8 @@ struct Token {
   unsigned start, line, column;
   enum { WORD, NUMBER, STRING, TEMPLATE, REGEX, JSX, SYMBOL, END } kind;
   Token *next, *child, *parts;
+  /* 型を見るlintルールが、この候補トークンを判定したか。 */
+  bool judged;
 };
 typedef struct Module Module;
 typedef struct Edge Edge;
@@ -102,7 +104,7 @@ struct Module {
   Token *tokens;
   Edge *edges;
   Export *exports, *stars;
-  TokenRef *types[TYPE_BUCKETS], *imports, *named_exports;
+  TokenRef *types[TYPE_BUCKETS], *imports, *named_exports, *sites;
   Module *hash_next, *pending_next;
   Report *reports;
   Directive *directives;
@@ -116,7 +118,7 @@ typedef struct {
   Arena arena;
   Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
-  bool lint, debugger, floating, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
+  bool lint, debugger, floating, await_thenable, misused_promises, typed, loose_null, null_checks_set, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
   bool strict, property_init, property_init_set;
   bool verbatim, isolated, implicit_returns, implicit_override, consistent_case, no_fallthrough;
   bool no_unchecked_indexed_access, exact_optional_property_types, jsx_preserve;

@@ -1,0 +1,16 @@
+Context	Type	Form
+if	promise	identifier
+if	promise-or-undefined	identifier
+if	promise-or-undefined	call
+nullish	promise-or-undefined	identifier
+await	number	call
+await	promise	call
+await	any	identifier
+await	unknown	identifier
+await	generic	identifier
+await	number-or-promise	identifier
+await	thenable	identifier
+and	promise	identifier
+or	promise	identifier
+not	promise	call
+if	number	identifier

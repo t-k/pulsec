@@ -129,7 +129,99 @@ export const noFloatingPromises: Rule = defineRule({
   message: 'Handle this promise or explicitly discard it with void.',
 })
 
+/** `await` の対象がthenableになり得るか。判断できない型はtrueに倒す。 */
+function mayBeThenable(checker: TsTypes.TypeChecker, type: TsTypes.Type): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) return true
+  if (type.isUnion()) return type.types.some((part) => mayBeThenable(checker, part))
+  if (type.flags & ts.TypeFlags.Instantiable) {
+    const constraint = checker.getBaseConstraintOfType(type)
+    return !constraint || constraint === type || mayBeThenable(checker, constraint)
+  }
+  return !!checker.getPropertyOfType(type, 'then')
+}
+
+/** unionの全要素がコールバックを受け取る`then`を持つか(nullishを含めばfalse)。 */
+function isAlwaysThenable(checker: TsTypes.TypeChecker, node: TsTypes.Expression): boolean {
+  const type = checker.getApparentType(checker.getTypeAtLocation(node))
+  const parts = type.isUnion() ? type.types : [type]
+  return parts.every((part) => {
+    const then = checker.getPropertyOfType(part, 'then')
+    if (!then) return false
+    return checker
+      .getTypeOfSymbolAtLocation(then, node)
+      .getCallSignatures()
+      .some((signature) => {
+        const callback = signature.getParameters()[0]
+        return (
+          !!callback &&
+          checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(callback, node)).getCallSignatures()
+            .length > 0
+        )
+      })
+  })
+}
+
+export const awaitThenable: Rule = defineRule({
+  name: 'await-thenable',
+  create(ctx) {
+    const checker = ctx.ts.checker!
+    return {
+      AwaitExpression(node) {
+        const { expression } = node as TsTypes.AwaitExpression
+        if (!mayBeThenable(checker, checker.getTypeAtLocation(expression)))
+          ctx.report({ node, message: 'Unexpected `await` of a non-Promise (non-"Thenable") value.' })
+      },
+    }
+  },
+})
+
+export const noMisusedPromises: Rule = defineRule({
+  name: 'no-misused-promises',
+  create(ctx) {
+    const checker = ctx.ts.checker!
+    const checked = new Set<TsTypes.Node>()
+    // `&&`・`||`の左辺は常に真偽値として評価される。右辺は全体が条件の位置にあるときだけ。
+    function condition(node: TsTypes.Expression, isTest: boolean): void {
+      while (ts.isParenthesizedExpression(node)) node = node.expression
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+          condition(node.left, true)
+          if (isTest) condition(node.right, true)
+          return
+        }
+      }
+      if (!isTest || checked.has(node)) return
+      checked.add(node)
+      if (isAlwaysThenable(checker, node))
+        ctx.report({ node, message: 'Expected non-Promise value in a boolean conditional.' })
+    }
+    const test = (node: TsTypes.Node) =>
+      condition((node as TsTypes.IfStatement | TsTypes.WhileStatement | TsTypes.DoStatement).expression, true)
+    return {
+      IfStatement: test,
+      WhileStatement: test,
+      DoStatement: test,
+      ForStatement(node) {
+        const { condition: expression } = node as TsTypes.ForStatement
+        if (expression) condition(expression, true)
+      },
+      ConditionalExpression(node) {
+        condition((node as TsTypes.ConditionalExpression).condition, true)
+      },
+      PrefixUnaryExpression(node) {
+        const unary = node as TsTypes.PrefixUnaryExpression
+        if (unary.operator === ts.SyntaxKind.ExclamationToken) condition(unary.operand, true)
+      },
+      BinaryExpression(node) {
+        condition(node as TsTypes.BinaryExpression, false)
+      },
+    }
+  },
+})
+
 export const recommended: readonly Rule[] = Object.freeze([noDebugger, noFloatingPromises])
+export const strict: readonly Rule[] = Object.freeze([...recommended, awaitThenable, noMisusedPromises])
 
 export async function loadConfig(path: string): Promise<ProjectOptions> {
   return ((await import(pathToFileURL(resolve(path)).href)) as { default: ProjectOptions }).default
@@ -297,6 +389,8 @@ export function builtinRuleNames(rules: readonly Rule[] = recommended): string[]
   for (const r of rules) {
     if (r === noDebugger) names.push('no-debugger')
     else if (r === noFloatingPromises) names.push('no-floating-promises')
+    else if (r === awaitThenable) names.push('await-thenable')
+    else if (r === noMisusedPromises) names.push('no-misused-promises')
     else return null
   }
   return [...new Set(names)]

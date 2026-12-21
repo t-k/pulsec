@@ -1,0 +1,3 @@
+Context: if, while, do, for, ternary, not, and, or, nullish, await
+Type: promise, promise-or-undefined, promise-or-null, thenable, number, number-or-promise, any, unknown, generic
+Form: identifier, call

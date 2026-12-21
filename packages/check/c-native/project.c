@@ -736,6 +736,12 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *catch_type = get(opts, "useUnknownInCatchVariables");
   if (catch_type)
     p->catch_any = catch_type->kind == 'f';
+  /* strictNullChecksの明示指定はstrictより優先する。 */
+  if (get(opts, "strictNullChecks")) {
+    p->null_checks_set = true;
+    p->loose_null = get(opts, "strictNullChecks")->kind != 't';
+  } else if (get(opts, "strict") && !p->null_checks_set)
+    p->loose_null = get(opts, "strict")->kind != 't';
   if (!p->lint) {
     if (value(opts, "rootDir")) {
       char canonical[PATH_MAX];
@@ -1294,7 +1300,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
       m->unresolved_offset = edge->start;
     }
   }
-  else if (p->floating && !edge->target->imported) {
+  else if (p->typed && !edge->target->imported) {
     /* Queue each target once, including cycles and repeated imports. */
     edge->target->imported = true;
     if (p->pending_tail)
@@ -1377,7 +1383,7 @@ static void discover(const Project *p, Module *m) {
       continue;
     /* Lint visits roots only. A re-export creates no local binding, and
        the debugger rule never needs dependency types. */
-    if (p->lint && !p->floating)
+    if (p->lint && !p->typed)
       continue;
     /* A computed import has no static dependency. Its expression is checked by v2. */
     if (p->check_v2 && kind == TMT_AN_REC_DYNAMIC_IMPORT && (r[0] >> 8 & TMT_AN_FLAG_DYNAMIC) &&
@@ -1488,6 +1494,8 @@ bool load_project(Project *p, const char *path) {
     return false;
   }
   Config c = {0};
+  /* 指定がないときの既定値はTypeScriptの版で異なるので、nullish混在型を判定しない側に倒す。 */
+  p->loose_null = true;
   if (!config(p, &c, real, 0))
     return false;
   if (c.unsupported_opt_count == 1)
