@@ -35,10 +35,10 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
-    "build": "node ../../scripts/build-ts.mjs --package lint",
-    "prepack": "node ../../scripts/build-ts.mjs --package lint --clean",
-    "test": "node --test test/*.test.mjs",
-    "build:native": "node native/build.mjs"
+    "build": "node ../../scripts/build-ts.mts --package lint",
+    "prepack": "node ../../scripts/build-ts.mts --package lint --clean",
+    "test": "node --test test/*.test.mts",
+    "build:native": "node native/build.mts"
   },
   "peerDependencies": {
     "typescript": ">=5.9.3 <8",

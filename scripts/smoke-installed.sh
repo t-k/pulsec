@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs the given tarballs into a fresh project with the node and npm on PATH, as a user would,
-# and checks the result with scripts/smoke-installed.mjs. Usage: smoke-installed.sh <tarball>...
+# and checks the result with scripts/smoke-installed.mts. Usage: smoke-installed.sh <tarball>...
 set -eu
-smoke="$(cd "$(dirname "$0")" && pwd)/smoke-installed.mjs"
+smoke="$(cd "$(dirname "$0")" && pwd)/smoke-installed.mts"
 project="$(mktemp -d)"
 trap 'rm -rf "$project"' EXIT
 for tarball in "$@"; do

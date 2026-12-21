@@ -49,9 +49,9 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
-    "build": "node ../../scripts/build-ts.mjs --package vitest",
-    "prepack": "node ../../scripts/build-ts.mjs --package vitest --clean",
-    "test": "node --test test/*.test.mjs"
+    "build": "node ../../scripts/build-ts.mts --package vitest",
+    "prepack": "node ../../scripts/build-ts.mts --package vitest --clean",
+    "test": "node --test test/*.test.mts"
   },
   "dependencies": {
     "@pulsec/vite": "^0.3.13",

@@ -262,7 +262,7 @@ INC_CHECK="-Ipackages/check/c-native -Inative/compiler -Inative/runtime"
 INC_V2="-Ipackages/check/c-native -Ipackages/check/c-native/v2 -Inative/compiler"
 
 # Refresh dual Custard.c / Custard.simd.c slice for patch-equivalence proofs.
-node scripts/slice-custard-patches.mjs . build/cbmc-gen
+node scripts/slice-custard-patches.mts . build/cbmc-gen
 
 # Schedule heaviest proofs first (LPT order) to minimize parallel makespan.
 schedule_proof "custard_trivia_from" "Custard.simd.c (trivia_from ASCII fast-path == unmodified Custard.c)" \

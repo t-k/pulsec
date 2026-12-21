@@ -27,11 +27,11 @@
     "!c-native/build/"
   ],
   "scripts": {
-    "build": "node ../../scripts/build-ts.mjs --package check",
-    "test": "node --test test/*.test.mjs",
-    "build:native": "node c-native/build.mjs",
-    "prepack": "node ../../scripts/build-ts.mjs --package check --clean && node c-native/build.mjs --stage-vendor",
-    "postpack": "node c-native/build.mjs --clean-vendor"
+    "build": "node ../../scripts/build-ts.mts --package check",
+    "test": "node --test test/*.test.mts",
+    "build:native": "node c-native/build.mts",
+    "prepack": "node ../../scripts/build-ts.mts --package check --clean && node c-native/build.mts --stage-vendor",
+    "postpack": "node c-native/build.mts --clean-vendor"
   },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"

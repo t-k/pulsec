@@ -58,7 +58,7 @@ jobs:
           package-manager-cache: false
       - name: Build on the runner
         if: ${{ !matrix.image }}
-        run: node scripts/build-prebuilt.mjs
+        run: node scripts/build-prebuilt.mts
       # The glibc image has no Node.js, so the runner's is mounted. The musl image brings its own.
       - name: Build in the target's container
         if: ${{ matrix.image }}
@@ -66,14 +66,14 @@ jobs:
           node_root=$(dirname "$(dirname "$(command -v node)")")
           podman run --rm -v "$PWD:/work" -w /work -v "$node_root:/opt/runner-node:ro" "$IMAGE" sh -ec '
             if command -v apk >/dev/null; then apk add --no-cache build-base; else PATH=/opt/runner-node/bin:$PATH; fi
-            node scripts/build-prebuilt.mjs'
+            node scripts/build-prebuilt.mts'
       - name: Check that the package is for this target
         run: test -f "build/prebuilt/$TARGET/package.json"
       - name: Pack the main package and this platform package as they are published
-        run: node scripts/publish-prebuilt.mjs --pack-only --target "$TARGET"
+        run: node scripts/publish-prebuilt.mts --pack-only --target "$TARGET"
       - name: Install and run on every supported Node.js ABI
         if: ${{ !endsWith(matrix.target, '-musl') }}
-        run: node scripts/smoke-prebuilt.mjs build/publish/pulsec-*.tgz
+        run: node scripts/smoke-prebuilt.mts build/publish/pulsec-*.tgz
       # Official Node.js builds need glibc, so musl is checked in the Alpine image of each release.
       - name: Install and run on every supported Node.js ABI (musl)
         if: ${{ endsWith(matrix.target, '-musl') }}
@@ -85,8 +85,8 @@ jobs:
       - name: Check that the full parser refuses another ABI
         if: ${{ !matrix.image }}
         run: |
-          node scripts/build-compiler.mjs
-          node --test test/compiler-addon-loader.test.mjs
+          node scripts/build-compiler.mts
+          node --test test/compiler-addon-loader.test.mts
       # The tarballs that were just installed are the files the release publishes, byte for byte. They
       # are kept for as long as a failed release can be rerun.
       - uses: actions/upload-artifact@v7.0.2

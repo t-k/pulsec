@@ -52,9 +52,9 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
-    "build": "node ../../scripts/build-ts.mjs --package vite",
-    "prepack": "node ../../scripts/build-ts.mjs --package vite --clean",
-    "test": "node --test test/*.test.mjs"
+    "build": "node ../../scripts/build-ts.mts --package vite",
+    "prepack": "node ../../scripts/build-ts.mts --package vite --clean",
+    "test": "node --test test/*.test.mts"
   },
   "dependencies": {
     "pulsec": "^0.10.7"

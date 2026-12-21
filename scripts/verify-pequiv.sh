@@ -9,7 +9,7 @@ if [ ! -f "$PEQUIV_ROOT/tools/pequiv-suite.py" ]; then
   exit 1
 fi
 
-node "$ROOT/scripts/slice-custard-patches.mjs" "$ROOT" "$ROOT/build/pequiv-gen"
+node "$ROOT/scripts/slice-custard-patches.mts" "$ROOT" "$ROOT/build/pequiv-gen"
 
 python3 "$PEQUIV_ROOT/tools/pequiv-suite.py" \
   "$ROOT/verification/pequiv.json" \
