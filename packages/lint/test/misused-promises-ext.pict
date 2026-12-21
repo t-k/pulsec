@@ -1,0 +1,7 @@
+Site: call-arg, var-init, assign, return, obj-prop, obj-method, spread-obj, spread-arr
+Expected: void-fn, promise-fn, void-or-promise-fn, any-fn, unknown-fn, number-fn, na
+Actual: async-arrow, async-fn-ref, sync-promise-arrow, sync-void-arrow, union-promise-void-fn, promise-val, promise-or-undef-val, plain-obj
+
+IF [Site] IN {"spread-obj", "spread-arr"} THEN [Expected] = "na" AND [Actual] IN {"promise-val", "promise-or-undef-val", "plain-obj"};
+IF NOT ([Site] IN {"spread-obj", "spread-arr"}) THEN [Expected] <> "na" AND NOT ([Actual] IN {"promise-val", "promise-or-undef-val", "plain-obj"});
+IF [Site] = "obj-method" THEN [Actual] IN {"async-arrow", "sync-promise-arrow", "sync-void-arrow"};
