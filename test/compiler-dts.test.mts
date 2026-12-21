@@ -618,6 +618,9 @@ test('emitDeclaration skips regex literals in parameter defaults natively', () =
     'export class A { f(a: number = 4!\f/ 2, b: number = 6 / 3): void {} }\n',
     'export function f(a: number = 4!\v/ 2, b: number = 6 / 3): void {}\n',
     'export class A { f(a: number = 4!\v/ 2, b: number = 6 / 3): void {} }\n',
+    'export function f(a: number = 4! // comment\n / 2, b: number = 6 / 3): void {}\n',
+    'export function f(a: number = ({return: 4}). /* comment */ return / 2, b: number = 6 / 3): void {}\n',
+    'export class A { f(a: number = ({return: 4}). /* comment */ return / 2, b: number = 6 / 3): void {} }\n',
     'export function g(a: boolean = !/x/.test("x")): void {}\n',
   ]) {
     assertNotNative(source);
