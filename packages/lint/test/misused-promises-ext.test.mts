@@ -227,3 +227,102 @@ test('no-misused-promises handles overloads, unions, shorthand, new, and JSX att
   compare(t, 'declare function f(): Promise<number> | undefined; export const x = { ...f() };', 0, true)
   compare(t, 'declare function f(): { a: number }; export const x = { ...f() };', 0, true)
 })
+
+test('review regressions: member calls, overloads, assignments, spread casts, conditionals, arrow returns, computed keys, tuple spreads', (t) => {
+  // Member call vs local function of same name
+  compare(
+    t,
+    'declare function run(cb: () => void): void; declare const obj: { run(cb: () => Promise<void>): void }; declare function f(): Promise<void>; obj.run(f);',
+    0,
+    false,
+  )
+  // Array.prototype.push with Promise-returning callback into (() => void)[]
+  compare(
+    t,
+    'declare const xs: Array<() => void>; declare function f(): Promise<void>; xs.push(f);',
+    1,
+    false,
+  )
+  // Overloaded function with same void return: first overload selected
+  compare(
+    t,
+    'function run(cb: () => void): void; function run(cb: () => Promise<void>): void; function run(cb: () => void): void {} declare function f(): Promise<void>; run(f);',
+    1,
+    false,
+  )
+  // Member assignment & indexed assignment
+  compare(
+    t,
+    'declare const obj: { cb: () => void }; declare function f(): Promise<void>; obj.cb = f;',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare const obj: { cb: () => void }; declare function f(): Promise<void>; obj["cb"] = f;',
+    1,
+    false,
+  )
+  // Object spread with type assertion `as object`
+  compare(
+    t,
+    'declare function f(): Promise<void>; export const x = { ...f() as object };',
+    0,
+    false,
+  )
+  // Callable overload where only uncallable overload returns Promise
+  compare(
+    t,
+    'declare function f(x: 1): void; declare function f(x: 2): Promise<void>; export const g: (x: 1) => void = f;',
+    0,
+    false,
+  )
+  // Conditional expression returning Promise in one branch
+  compare(
+    t,
+    'declare const b: boolean; declare function f(): Promise<void>; export const cb: () => void = b ? f : () => {};',
+    1,
+    false,
+  )
+  // Concise arrow returning async arrow where () => () => void is expected
+  compare(
+    t,
+    'export const make: () => () => void = () => async () => {};',
+    1,
+    false,
+  )
+  // Async function returning Promise<() => Promise<void>> where Promise<() => void> is expected
+  compare(
+    t,
+    'declare function f(): Promise<() => Promise<void>>; export async function make(): Promise<() => void> { return f(); }',
+    1,
+    false,
+  )
+  // Discriminated union object literal method
+  compare(
+    t,
+    'type U = { kind: "a"; cb: () => void } | { kind: "b"; cb: () => Promise<void> }; export const u: U = { kind: "a", async cb() {} };',
+    1,
+    false,
+  )
+  // Computed property name method
+  compare(
+    t,
+    'const key = "cb"; export const h: { cb: () => void } = { async [key]() {} };',
+    1,
+    false,
+  )
+  // Tuple argument spread
+  compare(
+    t,
+    'declare function register(cb: () => void): void; declare const args: [() => Promise<void>]; register(...args);',
+    1,
+    false,
+  )
+  compare(
+    t,
+    'declare function register(cb: () => void): void; declare const args: [() => void]; register(...args);',
+    0,
+    false,
+  )
+})

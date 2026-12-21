@@ -113,7 +113,7 @@ struct Binding {
   Token *type_name, *declaration, *import_keyword, *literal, *open_params, *payload, *alias_end;
   bool namespace_import, binary_import, local_class, type_only_value, optional_number;
   /* 型注釈を持つ宣言。推論した型は欠けることがあるので指摘の根拠にしない。 */
-  bool annotated;
+  bool annotated, overloaded;
   struct Field *methods;
 };
 typedef struct Refinement Refinement;
@@ -7590,7 +7590,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
     bool ternary = p->misused_promises && is(t, "?");
     bool negation = p->misused_promises && is(t, "!");
     bool statement = p->misused_promises && (is(t, "if") || is(t, "while") || is(t, "for"));
-    if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async")))
+    if (p->misused_promises && (is(t, "=>") || is(t, "function") || is(t, "async") || is(t, "=")))
       decline(&local);
     if (!t->judged && !(prev && (is(prev, ".") || is(prev, "?."))) &&
         (await_site || spread_site || logical || ternary || negation || statement)) {
@@ -7729,7 +7729,9 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
             } else
               mask = ARM_UNSURE;
             /* 項が1個の式でなければ(改行を挟むメンバー参照・呼び出し・タグ付きテンプレート等が続けば)判定しない。 */
-            if (operand
+            if (spread_site
+                    ? !(!more(tail, NULL) || is(tail, ","))
+                    : operand
                     ? !(!more(tail, NULL) || is(tail, "as") || is(tail, "satisfies") ||
                         is(tail, "instanceof") || is(tail, "in") ||
                         (tail->kind == SYMBOL && !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
@@ -7965,18 +7967,26 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       nested(&method, method.method_object->child, NULL);
     } else if (t == stream_args && is(t, "(") && is(t->child, "{") &&
                (!more(t->child->next, NULL) || is(t->child->next, ","))) {
+      if (p->misused_promises)
+        decline(&local);
       Context source = local;
       source.stream_object = t->child;
       source.controller = controller;
       nested(&source, t->child->child, NULL);
       nested(&local, t->child->next, NULL);
     } else if (is(t, "(") && t == promise_args) {
+      if (p->misused_promises && more(t->child, NULL))
+        decline(&local);
       nested_call(&local, t->child, NULL, BAD, true);
     } else if (is(t, "(") && is(prev, "push") && dot && dot->next == prev) {
+      if (p->misused_promises && more(t->child, NULL))
+        decline(&local);
       Type list = expression(c, start, dot);
       Type item = c->ir->kinds[list] == PULSEC_TK_ARRAY ? c->ir->a[list] : BAD;
       nested_call(&local, t->child, NULL, callback_input(c, item, 0), false);
     } else if (is(t, "(") && is(prev, "reduce")) {
+      if (p->misused_promises && more(t->child, NULL))
+        decline(&local);
       Token *comma = find(t->child, NULL, ",");
       Type init = is(comma, ",") ? expression(c, comma->next, NULL) : BAD;
       nested_call(&local, t->child, NULL, array_type(c->ir, init) ? init : BAD, false);
@@ -7990,39 +8000,56 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
       }
       if (p->misused_promises && is(t, "(") && more(t->child, NULL) && prev && prev->kind == WORD &&
           !is(prev, "if") && !is(prev, "while") && !is(prev, "for") && !is(prev, "switch") && !is(prev, "catch")) {
-        /* 1引数の関数呼び出しで期待型・実引数型がともに単一関数型ならPAL証明済み判定を適用、それ以外は安全にdecline。 */
+        /* 直接呼び出しの1引数で期待型・実引数型がともに単一関数型（オーバーロードなし）ならPAL証明済み判定を適用。 */
         bool handled_call = false;
+        bool is_member_call = dot && dot->next == prev;
         Token *arg = t->child;
-        if (arg->kind == WORD && !more(arg->next, NULL) && !local.opaque_names) {
+        if (!is_member_call && arg->kind == WORD && !more(arg->next, NULL) && !local.opaque_names) {
           Binding *cb_bind = lookup(&local, prev->text, false);
           Binding *arg_bind = lookup(&local, arg->text, false);
-          if (cb_bind && cb_bind->type && local.ir->kinds[cb_bind->type] == PULSEC_TK_FUNCTION &&
+          bool overloaded = (cb_bind && cb_bind->overloaded) || (arg_bind && arg_bind->overloaded);
+          if (cb_bind && !overloaded)
+            for (Binding *other = cb_bind->next; other; other = other->next)
+              if (eq(other->name, prev->text)) {
+                overloaded = true;
+                break;
+              }
+          if (arg_bind && !overloaded)
+            for (Binding *other = arg_bind->next; other; other = other->next)
+              if (eq(other->name, arg->text)) {
+                overloaded = true;
+                break;
+              }
+          if (cb_bind && !overloaded && cb_bind->type && local.ir->kinds[cb_bind->type] == PULSEC_TK_FUNCTION &&
               local.ir->b[cb_bind->type] >= 1 && arg_bind && arg_bind->type) {
             Type param0 = local.ir->elements[local.ir->a[cb_bind->type]];
             if (local.ir->kinds[arg_bind->type] == PULSEC_TK_FUNCTION &&
                 local.ir->kinds[param0] == PULSEC_TK_FUNCTION) {
-              Type ret = returns(local.ir, arg_bind->type);
-              unsigned rmask = 0;
-              if (ret == VOID || local.ir->kinds[ret] == PULSEC_TK_PRIM || local.ir->kinds[ret] == PULSEC_TK_LITERAL)
-                rmask = ARM_PRIMITIVE;
-              else if (is_nullish_type(ret))
-                rmask = ARM_NULLISH;
-              else if (ret) {
-                unsigned fl = promise_flags(local.ir, ret, 0);
-                if (fl & INCOMPLETE)
-                  rmask = ARM_UNSURE;
-                else if (fl & THENABLE)
-                  rmask = local.ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
-                else
-                  rmask = ARM_PLAIN;
-              }
-              unsigned v = void_return_verdict(returns(local.ir, param0) == VOID, rmask);
-              if (v == SITE_REPORT) {
-                diagnostic(&local, arg, 0, "no-misused-promises",
-                           "Promise-returning function provided to argument where a void return was expected.");
-                handled_call = true;
-              } else if (v == SITE_CLEAN) {
-                handled_call = true;
+              Type expected_ret = returns(local.ir, param0);
+              if (expected_ret && expected_ret != ANY && expected_ret != UNKNOWN) {
+                Type ret = returns(local.ir, arg_bind->type);
+                unsigned rmask = 0;
+                if (ret == VOID || local.ir->kinds[ret] == PULSEC_TK_PRIM || local.ir->kinds[ret] == PULSEC_TK_LITERAL)
+                  rmask = ARM_PRIMITIVE;
+                else if (is_nullish_type(ret))
+                  rmask = ARM_NULLISH;
+                else if (ret) {
+                  unsigned fl = promise_flags(local.ir, ret, 0);
+                  if (fl & INCOMPLETE)
+                    rmask = ARM_UNSURE;
+                  else if (fl & THENABLE)
+                    rmask = local.ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
+                  else
+                    rmask = ARM_PLAIN;
+                }
+                unsigned v = void_return_verdict(expected_ret == VOID, rmask);
+                if (v == SITE_REPORT) {
+                  diagnostic(&local, arg, 0, "no-misused-promises",
+                             "Promise-returning function provided to argument where a void return was expected.");
+                  handled_call = true;
+                } else if (v == SITE_CLEAN) {
+                  handled_call = true;
+                }
               }
             } else if (local.ir->kinds[arg_bind->type] != PULSEC_TK_FUNCTION &&
                        local.ir->kinds[arg_bind->type] != PULSEC_TK_UNION &&
@@ -8225,6 +8252,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
     c->pending_overload = type;
     return next;
   }
+  bool had_overload = c->project->lint && c->pending_overload != BAD;
   if (c->project->lint && c->pending_overload) {
     type = c->pending_overload;
     c->pending_overload = BAD;
@@ -8264,6 +8292,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
           f->type = type;
     Binding *fn = bind(c, name, type, false, false);
     if (fn && c->project->lint) {
+      fn->overloaded = had_overload;
       if (c->depth == 1)
         fn->module = c->origin;
       if (type && is(name->next, "<") && is(name->next->next->next, ">")) {
@@ -9329,29 +9358,39 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           if (expected && c->ir->kinds[expected] == PULSEC_TK_FUNCTION &&
               init->next->kind == WORD && init->next->next == stop && !c->opaque_names) {
             Binding *rhs = lookup(c, init->next->text, false);
-            if (rhs && rhs->type && c->ir->kinds[rhs->type] == PULSEC_TK_FUNCTION) {
-              Type ret = returns(c->ir, rhs->type);
-              unsigned rmask = 0;
-              if (ret == VOID || c->ir->kinds[ret] == PULSEC_TK_PRIM || c->ir->kinds[ret] == PULSEC_TK_LITERAL)
-                rmask = ARM_PRIMITIVE;
-              else if (is_nullish_type(ret))
-                rmask = ARM_NULLISH;
-              else if (ret) {
-                unsigned fl = promise_flags(c->ir, ret, 0);
-                if (fl & INCOMPLETE)
-                  rmask = ARM_UNSURE;
-                else if (fl & THENABLE)
-                  rmask = c->ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
-                else
-                  rmask = ARM_PLAIN;
-              }
-              unsigned v = void_return_verdict(returns(c->ir, expected) == VOID, rmask);
-              if (v == SITE_REPORT) {
-                diagnostic(c, init->next, 0, "no-misused-promises",
-                           "Promise-returning function provided to variable where a void return was expected.");
-                handled_var = true;
-              } else if (v == SITE_CLEAN) {
-                handled_var = true;
+            bool rhs_overloaded = rhs && rhs->overloaded;
+            if (rhs && !rhs_overloaded)
+              for (Binding *other = rhs->next; other; other = other->next)
+                if (eq(other->name, init->next->text)) {
+                  rhs_overloaded = true;
+                  break;
+                }
+            if (rhs && !rhs_overloaded && rhs->type && c->ir->kinds[rhs->type] == PULSEC_TK_FUNCTION) {
+              Type expected_ret = returns(c->ir, expected);
+              if (expected_ret && expected_ret != ANY && expected_ret != UNKNOWN) {
+                Type ret = returns(c->ir, rhs->type);
+                unsigned rmask = 0;
+                if (ret == VOID || c->ir->kinds[ret] == PULSEC_TK_PRIM || c->ir->kinds[ret] == PULSEC_TK_LITERAL)
+                  rmask = ARM_PRIMITIVE;
+                else if (is_nullish_type(ret))
+                  rmask = ARM_NULLISH;
+                else if (ret) {
+                  unsigned fl = promise_flags(c->ir, ret, 0);
+                  if (fl & INCOMPLETE)
+                    rmask = ARM_UNSURE;
+                  else if (fl & THENABLE)
+                    rmask = c->ir->kinds[ret] == PULSEC_TK_UNION ? ARM_UNSURE : ARM_THENABLE;
+                  else
+                    rmask = ARM_PLAIN;
+                }
+                unsigned v = void_return_verdict(expected_ret == VOID, rmask);
+                if (v == SITE_REPORT) {
+                  diagnostic(c, init->next, 0, "no-misused-promises",
+                             "Promise-returning function provided to variable where a void return was expected.");
+                  handled_var = true;
+                } else if (v == SITE_CLEAN) {
+                  handled_var = true;
+                }
               }
             }
           }
