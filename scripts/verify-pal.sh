@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
       shift
       target_shard=${1:-}
       if [ -z "$target_shard" ]; then
-        echo "--shard requires a shard name (all|wasm|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+        echo "--shard requires a shard name (all|wasm|css|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
         exit 1
       fi
       ;;
@@ -187,6 +187,7 @@ verify_kernel_bg() {
 
 # Prepare header wrappers before spawning background jobs
 printf '#include "source-map.h"\n' > "$scratch/source_map_pal.c"
+printf '#include "css.h"\n' > "$scratch/css_pal.c"
 printf '#include "dts-verify.h"\n' > "$scratch/dts_verify_pal.c"
 printf '#include "bundler-internal.h"\n' > "$scratch/bundler_pal.c"
 printf '#include "bundler-internal.h"\ntypedef struct { bnd_mod_t *mods; uint32_t mod_count; } bnd_graph_t;\n#include "bundler-split-order.h"\n' > "$scratch/bundler_split_order_pal.c"
@@ -202,6 +203,8 @@ COUNT=0
 register_kernel() {
   shard=$1
   shift
+  # CSS runs in the minifier CI job and can also be selected independently.
+  if [ "$target_shard" = css ] && [ "$1" = css.h ]; then shard=css; fi
   if [ "$target_shard" = wasm ]; then
     [ "$1" = wasm_libc.c ] || return 0
   elif [ "$target_shard" != "all" ] && [ "$target_shard" != "$shard" ]; then
@@ -258,6 +261,8 @@ register_kernel dts-1 "dts.c#2" "native/compiler/dts.c" is_id_start is_id_part d
 register_kernel dts-2 "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_trivia dts_span_last_line_start dts_scan_line_for_comment_or_template
 register_kernel dts-2 "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
 register_kernel dts-2 "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
+
+register_kernel minifier-1 "css.h" "$scratch/css_pal.c" css_is_space css_is_hex css_is_ident_start css_is_ident_cont css_skip_ws css_scan_string css_scan_comment css_can_shorten_hex6
 
 # Shard 6: minifier-1 (minifier #1-#4)
 register_kernel minifier-1 "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
@@ -346,7 +351,7 @@ for pid in $PIDS; do
 done
 
 if [ "$COUNT" -eq 0 ]; then
-  echo "Unknown --shard '$target_shard' (supported: all|wasm|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
+  echo "Unknown --shard '$target_shard' (supported: all|wasm|css|lint|check-core|runtime-compiler-1|fast-strip|dts-1|dts-2|minifier-1|minifier-2|analyzer-lowering|bundler-1|bundler-2|c-native|c-native-v2)" >&2
   exit 1
 fi
 

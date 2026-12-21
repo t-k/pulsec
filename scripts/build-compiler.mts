@@ -171,6 +171,11 @@ try {
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/minifier.c', '-o', minifierObj];
+  const cssObj = resolve(scratch, 'css.o');
+  const cssArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/css.c', '-o', cssObj];
   const bundlerParseObj = resolve(scratch, 'bundler-parse.o');
   const bundlerParseArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
@@ -188,7 +193,7 @@ try {
     '-c', 'native/compiler/generated/validator/TmtPulseValidator.c', '-o', validatorObj];
 
   // Stage 1: Compile all independent C/C++ object files in parallel across all available CPU cores.
-  const [checked, fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt] =
+  const [checked, fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, cssBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt] =
     await runPool([
       () => spawnAsync(cpp, [...validatorSources, '-c', '-o', validator], { cwd: root }),
       () => spawnAsync(compiler, fastStripArgs, { cwd: root }),
@@ -196,6 +201,7 @@ try {
       () => spawnAsync(compiler, dtsBatchArgs, { cwd: root }),
       () => spawnAsync(compiler, analyzerArgs, { cwd: root }),
       () => spawnAsync(compiler, minifierArgs, { cwd: root }),
+      () => spawnAsync(compiler, cssArgs, { cwd: root }),
       () => spawnAsync(compiler, bundlerParseArgs, { cwd: root }),
       () => spawnAsync(compiler, bundlerArgs, { cwd: root }),
       () => spawnAsync(compiler, validatorArgs, { cwd: root }),
@@ -205,11 +211,11 @@ try {
     throw new Error((checked.stderr || checked.error?.message) + (/STL1000/.test(checked.stderr ?? '') ?
       '\nThis clang is older than the MSVC standard library expects. Update LLVM, or set PULSEC_ALLOW_STL_MISMATCH=1 to build with this pair.' : ''));
   }
-  for (const res of [fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt]) {
+  for (const res of [fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, cssBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt]) {
     if (res.status !== 0) throw new Error(res.stderr || res.error?.message);
   }
   const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
-  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, minifierObj, bundlerParseObj, bundlerObj, validatorObj, ...pthreadFlag];
+  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, minifierObj, cssObj, bundlerParseObj, bundlerObj, validatorObj, ...pthreadFlag];
   const moduleFlags = [
     ...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, validator] : []),
     ...napiModuleFlags,

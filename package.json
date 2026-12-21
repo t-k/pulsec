@@ -82,6 +82,16 @@
         "default": "./dist/minifier.cjs"
       }
     },
+    "./css": {
+      "import": {
+        "types": "./css.d.ts",
+        "default": "./dist/css.mjs"
+      },
+      "require": {
+        "types": "./css.d.cts",
+        "default": "./dist/css.cjs"
+      }
+    },
     "./bundler": {
       "import": {
         "types": "./bundler.d.ts",
@@ -103,6 +113,8 @@
     "analyzer.d.cts",
     "minifier.d.ts",
     "minifier.d.cts",
+    "css.d.ts",
+    "css.d.cts",
     "bundler.d.ts",
     "bundler.d.cts",
     "native/compiler/",

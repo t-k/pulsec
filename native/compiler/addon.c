@@ -30,6 +30,7 @@ typedef struct TmtGrammar_span_s {
 #include "TmtPulseValidator.h"
 #include "analyzer.h"
 #include "minifier.h"
+#include "css.h"
 #include "bundler.h"
 #include "dts.h"
 #include "dts-batch.h"
@@ -2866,6 +2867,84 @@ error: {
 #endif
 
 #ifndef TMT_DIRECT
+typedef struct {
+  napi_env env;
+  napi_value read;
+} CssReader;
+
+static char *css_copy_string(napi_env env, napi_value value) {
+  size_t n;
+  if (napi_get_value_string_utf8(env, value, NULL, 0, &n) != napi_ok || n == SIZE_MAX) return NULL;
+  char *s = malloc(n + 1);
+  if (!s) return NULL;
+  if (napi_get_value_string_utf8(env, value, s, n + 1, NULL) != napi_ok || memchr(s, 0, n)) {
+    free(s);
+    return NULL;
+  }
+  return s;
+}
+
+static char *css_read_file(void *ctx, const char *path) {
+  CssReader *reader = ctx;
+  napi_env env = reader->env;
+  napi_handle_scope scope;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) return NULL;
+  napi_value arg, recv, value;
+  char *source = NULL;
+  if (napi_create_string_utf8(env, path, NAPI_AUTO_LENGTH, &arg) == napi_ok &&
+      napi_get_undefined(env, &recv) == napi_ok &&
+      napi_call_function(env, recv, reader->read, 1, &arg, &value) == napi_ok)
+    source = css_copy_string(env, value);
+  napi_close_handle_scope(env, scope);
+  return source;
+}
+
+typedef enum { CSS_PARSE, CSS_MINIFY, CSS_BUNDLE } CssOp;
+static CssOp css_parse_op = CSS_PARSE, css_minify_op = CSS_MINIFY, css_bundle_op = CSS_BUNDLE;
+
+static napi_value css_export(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value args[4], result;
+  void *data;
+  int32_t flags = 6;
+  char *source = NULL, *outdir = NULL, *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, &data));
+  CssOp op = *(CssOp *)data;
+  if (!argc || !(source = css_copy_string(env, args[0]))) goto error;
+  if (op == CSS_PARSE) {
+    output = tmt_css_parse(source, strlen(source));
+  } else if (op == CSS_MINIFY) {
+    if (argc > 1) NAPI(napi_get_value_int32(env, args[1], &flags));
+    output = tmt_css_minify(source, strlen(source), flags);
+  } else {
+    if (argc < 4 || !(outdir = css_copy_string(env, args[2]))) goto error;
+    NAPI(napi_get_value_int32(env, args[3], &flags));
+    CssReader reader = { env, args[1] };
+    output = tmt_css_bundle(source, css_read_file, &reader, outdir, flags);
+  }
+  if (!output) {
+    bool pending = false;
+    napi_is_exception_pending(env, &pending);
+    if (!pending) napi_throw_error(env, NULL, op == CSS_BUNDLE ?
+      "CSS bundle failed (unsupported import condition, import cycle or unreadable file)" : "CSS processing failed");
+    goto error;
+  }
+  NAPI(napi_create_string_utf8(env, output, NAPI_AUTO_LENGTH, &result));
+  free(output);
+  free(outdir);
+  free(source);
+  return result;
+
+error:
+  free(output);
+  free(outdir);
+  free(source);
+  bool pending = false;
+  napi_is_exception_pending(env, &pending);
+  if (!pending) napi_throw_type_error(env, NULL, "Invalid CSS arguments or allocation failure");
+  return NULL;
+}
+
 /*
  * minifyJs(source, flags?, defineKeys?, defineVals?) -> string
  */
@@ -3583,6 +3662,12 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "analyzeBatchRaw", entry));
   NAPI(napi_create_function(env, "analyzeFilesRaw", NAPI_AUTO_LENGTH, analyze_files_raw, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "analyzeFilesRaw", entry));
+  NAPI(napi_create_function(env, "parseCss", NAPI_AUTO_LENGTH, css_export, &css_parse_op, &entry));
+  NAPI(napi_set_named_property(env, exports, "parseCss", entry));
+  NAPI(napi_create_function(env, "minifyCss", NAPI_AUTO_LENGTH, css_export, &css_minify_op, &entry));
+  NAPI(napi_set_named_property(env, exports, "minifyCss", entry));
+  NAPI(napi_create_function(env, "bundleCss", NAPI_AUTO_LENGTH, css_export, &css_bundle_op, &entry));
+  NAPI(napi_set_named_property(env, exports, "bundleCss", entry));
   NAPI(napi_create_function(env, "minifyJs", NAPI_AUTO_LENGTH, minify_js_export, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "minifyJs", entry));
   NAPI(napi_create_function(env, "bundleNative", NAPI_AUTO_LENGTH, bundle_native_export, NULL, &entry));

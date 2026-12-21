@@ -1078,7 +1078,7 @@ function createDevServer(options: DevServerOptionsExt = {}, bundleFn: BundleFn):
     const urlPath = (req.url || '/').split('?')[0];
     const key = urlPath === '/' ? 'bundle.js' : urlPath.replace(/^\/+/, '');
     if (latestChunks.has(key)) {
-      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+      res.writeHead(200, { 'content-type': key.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' });
       res.end(latestChunks.get(key));
       return;
     }

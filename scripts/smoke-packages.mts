@@ -49,6 +49,7 @@ try {
     path.join(rootDir, 'packages/analyzer'),
     path.join(rootDir, 'packages/minifier'),
     ...(includeWasm ? [path.join(rootDir, 'packages/wasm')] : []),
+    path.join(rootDir, 'packages/css'),
     path.join(rootDir, 'packages/bundler'),
     path.join(rootDir, 'packages/check'),
     path.join(rootDir, 'packages/lint'),
@@ -70,7 +71,7 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
+  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/css', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
@@ -90,6 +91,7 @@ try {
       import pulsecDts from '@pulsec/dts/vite';
       import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
       ${includeWasm ? `import { init } from '@pulsec/wasm';` : ''}
+      import { minifyCss } from '@pulsec/css';
       import { minify } from '@pulsec/minifier';
       import { bundle, createBundler } from '@pulsec/bundler';
       import { createProject as createCheckProject, checkFiles, checkText } from '@pulsec/check';
@@ -124,6 +126,7 @@ try {
       assert.equal(g.findUnusedImports().length, 1);
       assert.equal(g.findUnusedExports({ checkSymbolUsage: true }).length, 1);
 
+      assert.equal(minifyCss('a { color: #aabbcc; }'), 'a{color:#abc}');
       const minRes = minify('export function add(alpha, beta) { return alpha + beta; }\\n', { identifiers: true });
       const minNoMangle = minify('export function add(alpha, beta) { return alpha + beta; }\\n', { identifiers: false });
       assert.ok(minRes && typeof minRes.code === 'string' && minRes.code.length < minNoMangle.code.length);
@@ -162,6 +165,7 @@ try {
       const pulsecDts = require('@pulsec/dts');
       const pulsecAnalyzer = require('@pulsec/analyzer');
       ${includeWasm ? `require('@pulsec/wasm').init().then(api => assert.equal(api.minify('let n = 1;').code.includes('n=1'), true)).catch(err => { console.error(err); process.exitCode = 1; });` : ''}
+      assert.equal(typeof require('@pulsec/css').bundleCss, 'function');
       const pulsecMinifier = require('@pulsec/minifier');
       const pulsecBundler = require('@pulsec/bundler');
       assert.equal(typeof pulsecVite, 'function');

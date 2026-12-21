@@ -348,7 +348,7 @@ static const vfile_entry_t *resolver_find_vfile(const bnd_resolver_t *r, const c
 
 static bool resolver_file_exists(bnd_resolver_t *r, const char *p) {
   if (path_is_decl_file(p)) return false; /* Runtime-only policy: NEVER resolve .d.ts! */
-  if (r->count > 0) return resolver_find_vfile(r, p) != NULL;
+  if (r->count > 0 && !(r->opts->flags & TMT_BND_OPT_DISK_OVERLAY)) return resolver_find_vfile(r, p) != NULL;
   uint64_t h = bnd_fnv1a_cstr(p);
   int8_t cached = bool_cache_get(&r->stat_cache, h);
   if (cached >= 0) return cached != 0;
@@ -359,8 +359,8 @@ static bool resolver_file_exists(bnd_resolver_t *r, const char *p) {
 }
 
 static uint8_t *resolver_read_file(const bnd_resolver_t *r, const char *p, uint32_t *out_len) {
-  if (r->count > 0) {
-    const vfile_entry_t *ve = resolver_find_vfile(r, p);
+  const vfile_entry_t *ve = r->count ? resolver_find_vfile(r, p) : NULL;
+  if (ve || (r->count && !(r->opts->flags & TMT_BND_OPT_DISK_OVERLAY))) {
     if (!ve) return NULL;
     uint8_t *buf = (uint8_t *)malloc((size_t)ve->data_len + 1U);
     if (!buf) return NULL;
@@ -2545,7 +2545,7 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
     if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory while parsing module");
   }
   /* Parallel relative-import disk probing: eliminates sequential stat() syscalls on main thread! */
-  if (!m->parse_failed && g->resolver.count == 0 && m->req_count > 0) {
+  if (!m->parse_failed && (g->resolver.count == 0 || (g->opts->flags & TMT_BND_OPT_DISK_OVERLAY)) && m->req_count > 0) {
     char *dir = path_dirname(m->path);
     if (dir) {
       for (uint32_t r = 0; r < m->req_count; r++) {
