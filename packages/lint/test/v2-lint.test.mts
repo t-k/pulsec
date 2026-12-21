@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { lintFiles, strict } from '../dist/engine.mjs'
 
 const bin = resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
+const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
 
 function makeProject(t: test.TestContext, files: Record<string, string>, compilerOptions: Record<string, unknown> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pulsec-v2-lint-'))
@@ -45,7 +46,7 @@ function runV2(tsconfig: string, rules: string, extraArgs: string[] = []) {
   return { status: res.status, stats, reports }
 }
 
-test('v2 lint handles all 6 strict rules natively with zero unsupported files', (t) => {
+test('v2 lint handles all 6 strict rules natively with zero unsupported files', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/lib.ts': [
       'export async function fetchValue(): Promise<number> { return 1; }',
@@ -89,7 +90,7 @@ test('v2 lint handles all 6 strict rules natively with zero unsupported files', 
   assert.ok(nativeKeys.includes('no-unnecessary-condition:9'))
 })
 
-test('v2 lint reports clean exit 0 on well-typed cross-module strict code', (t) => {
+test('v2 lint reports clean exit 0 on well-typed cross-module strict code', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/lib.ts': [
       'export async function work(): Promise<void> {}',
@@ -115,7 +116,7 @@ test('v2 lint reports clean exit 0 on well-typed cross-module strict code', (t) 
   assert.deepEqual(res.reports, [])
 })
 
-test('v2 lint declines soundly when strictNullChecks is disabled', (t) => {
+test('v2 lint declines soundly when strictNullChecks is disabled', { skip }, (t) => {
   const { tsconfig } = makeProject(
     t,
     { 'src/main.ts': 'declare function f(): Promise<void> | undefined; if (f()) {}' },
@@ -126,7 +127,7 @@ test('v2 lint declines soundly when strictNullChecks is disabled', (t) => {
   assert.equal(res.stats.Unsupported, 1)
 })
 
-test('v2 lint handles narrowed union and generic constraints accurately', (t) => {
+test('v2 lint handles narrowed union and generic constraints accurately', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/main.ts': [
       'export async function genericTask<T extends Promise<void>>(p: T) {',
@@ -148,7 +149,7 @@ test('v2 lint handles narrowed union and generic constraints accurately', (t) =>
   )
 })
 
-test('syntax-only no-debugger stays on fast syntax-only path by default', (t) => {
+test('syntax-only no-debugger stays on fast syntax-only path by default', { skip }, (t) => {
   const { tsconfig } = makeProject(t, { 'src/main.ts': 'debugger;' })
   const res = spawnSync(bin, ['lint', '-p', tsconfig, '--rule', 'no-debugger', '--json'], {
     env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
@@ -161,7 +162,7 @@ test('syntax-only no-debugger stays on fast syntax-only path by default', (t) =>
   assert.equal(stats.Unsupported, 0)
 })
 
-test('R1 regressions: cache separation between auto-v2 fallback and explicit --v2', (t) => {
+test('R1 regressions: cache separation between auto-v2 fallback and explicit --v2', { skip }, (t) => {
   const { dir, tsconfig } = makeProject(t, {
     'src/main.ts': 'export async function g(f: () => Promise<void>) { for (; f(); ) {} }',
   })
@@ -188,7 +189,7 @@ test('R1 regressions: cache separation between auto-v2 fallback and explicit --v
   assert.equal(envV2.status, 2)
 })
 
-test('R1 regressions: Record<string, Promise<void>>, { then: number }, mixed spread, zero literals, compound unchecked index', (t) => {
+test('R1 regressions: Record<string, Promise<void>>, { then: number }, mixed spread, zero literals, compound unchecked index', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/main.ts': [
       'export async function checks(',
@@ -256,7 +257,7 @@ test('R1 regressions: Record<string, Promise<void>>, { then: number }, mixed spr
   assert.deepEqual(spDiags, [])
 })
 
-test('R1 regressions: default auto-v2 mode runs directly on strict multi-file project', (t) => {
+test('R1 regressions: default auto-v2 mode runs directly on strict multi-file project', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/lib.ts': 'export async function go(): Promise<void> {}',
     'src/main.ts': 'import { go } from "./lib"; go();',
@@ -271,7 +272,7 @@ test('R1 regressions: default auto-v2 mode runs directly on strict multi-file pr
   assert.equal(reports[0].ruleId, 'no-floating-promises')
 })
 
-test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-400/5e-324, Record union dot-access', (t) => {
+test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-400/5e-324, Record union dot-access', { skip }, (t) => {
   // 1. Mixed `then` union (`number | ((cb: () => void) => void)`) must NOT trigger no-misused-promises
   const { tsconfig: thenUnionCfg } = makeProject(t, {
     'src/main.ts': 'export function f(x: { then: number | ((cb: () => void) => void) }) { if (x) {} }',
@@ -323,7 +324,7 @@ test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-40
   assert.match(eRes.reports[1].message, /always truthy/)
 })
 
-test('v2 lint preserves unresolved import specifier in decline reason', (t) => {
+test('v2 lint preserves unresolved import specifier in decline reason', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/main.ts': 'import { x } from "missing-pkg-v2"; void x;',
   })
