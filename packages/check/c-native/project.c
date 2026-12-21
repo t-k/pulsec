@@ -368,6 +368,77 @@ static const char *locate(Arena *a, const char *dir, const char *spec, bool conf
       if (regular(path))
         return path;
     } else {
+      if (!relative) {
+        const char *slash = strchr(spec, '/');
+        if (slash && spec[0] == '@')
+          slash = strchr(slash + 1, '/');
+        char *nm_dir = join(a, dir, "node_modules");
+        char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : base;
+        if (directory(pkg_root)) {
+          Json *pkg = read_json(a, join(a, pkg_root, "package.json"));
+          Json *exports = get(pkg, "exports");
+          if (exports) {
+            const char *sub_key = slash ? format(a, ".%s", slash) : ".";
+            Json *target = NULL;
+            if (exports->kind == '"') {
+              if (!slash)
+                target = exports;
+            } else if (exports->kind == '{') {
+              target = get(exports, sub_key);
+              if (!target && !slash) {
+                bool has_subpath_keys = false;
+                for (Json *k = exports->child; k; k = k->next) {
+                  if (k->key && k->key[0] == '.') {
+                    has_subpath_keys = true;
+                    break;
+                  }
+                }
+                if (!has_subpath_keys)
+                  target = exports;
+              }
+            }
+            const char *entry = NULL;
+            if (target && target->kind == '"') {
+              entry = target->value;
+            } else if (target && target->kind == '{') {
+              entry = value(target, "types");
+              const char *fallback = NULL;
+              for (Json *k = target->child; k && !entry; k = k->next) {
+                if (!k->key)
+                  continue;
+                if (!eq(k->key, "import") && !eq(k->key, "require") && !eq(k->key, "default") && !eq(k->key, "node"))
+                  continue;
+                if (k->kind == '{') {
+                  entry = value(k, "types");
+                  if (!entry && !fallback)
+                    fallback = value(k, "default");
+                } else if (k->kind == '"' && !fallback) {
+                  fallback = k->value;
+                }
+              }
+              if (!entry)
+                entry = fallback;
+            }
+            if (entry && entry[0]) {
+              bool invalid_entry = entry[0] == '/' || strchr(entry, '\\') != NULL || eq(entry, "..") ||
+                                   !strncmp(entry, "../", 3) || strstr(entry, "/../") != NULL || ends(entry, "/..");
+              for (const unsigned char *s = (const unsigned char *)entry; !invalid_entry && *s; s++)
+                invalid_entry = is_control_byte(*s);
+              if (!invalid_entry) {
+                char *joined = join(a, pkg_root, entry);
+                char real_base[PATH_MAX], real_entry[PATH_MAX];
+                if (realpath(pkg_root, real_base) && realpath(joined, real_entry)) {
+                  size_t base_len = strlen(real_base);
+                  bool inside = !strncmp(real_entry, real_base, base_len) &&
+                                (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
+                  if (inside && regular(real_entry))
+                    return format(a, "%s", real_entry);
+                }
+              }
+            }
+          }
+        }
+      }
       if (ends(base, ".js") || ends(base, ".mjs") || ends(base, ".cjs"))
         *strrchr(base, '.') = 0;
       if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
@@ -1422,7 +1493,13 @@ bool load_project(Project *p, const char *path) {
             bad_reason = "unsupported compilerOptions.types entry 'node'";
         } else {
 #ifndef PULSEC_LINT_ONLY
-          const char *entry = p->check_v2 ? locate(a, cfg_dir, format(a, "@types/%s", name), false) : NULL;
+          const char *dt_name = name;
+          if (name[0] == '@') {
+            const char *slash = strchr(name + 1, '/');
+            if (slash)
+              dt_name = format(a, "%.*s__%s", (int)(slash - (name + 1)), name + 1, slash + 1);
+          }
+          const char *entry = p->check_v2 ? locate(a, cfg_dir, format(a, "@types/%s", dt_name), false) : NULL;
           if (!entry && p->check_v2)
             entry = locate(a, cfg_dir, name, false);
           if (!entry) {

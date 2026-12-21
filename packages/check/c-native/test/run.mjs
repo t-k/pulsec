@@ -16461,3 +16461,120 @@ test('wave2 merge: Hono coinductive variance independence keeps leaf parameter c
   )
   assert.notEqual(project(t, honoBadParam, {}, cfg)('check', 2, '--v2', '--json').stats.Unsupported, 0)
 })
+
+test('v2 resolves compilerOptions.types via package.json exports, DT scoped mangling, and blocks traversal', t => {
+  const baseOpts = { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', noEmit: true }
+
+  // 1. Direct subpath file (e.g. node_modules/vite/client.d.ts)
+  project(t, 'export const x: string = VITE_CLIENT_ENV;', {
+    'node_modules/vite/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 0, '--v2')
+
+  // 2. package.json exports object { types }
+  project(t, 'export const x: string = VITE_CLIENT_ENV;', {
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': { types: './types/client.d.ts' } } }),
+    'node_modules/vite/types/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 0, '--v2')
+
+  // 3. package.json exports string target
+  project(t, 'export const x: string = VITE_CLIENT_ENV;', {
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': './types/client.d.ts' } }),
+    'node_modules/vite/types/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 0, '--v2')
+
+  // 4. package.json exports nested import.types condition
+  project(t, 'export const x: string = VITE_CLIENT_ENV;', {
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': { import: { types: './types/client.d.ts' } } } }),
+    'node_modules/vite/types/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 0, '--v2')
+
+  // 4b. root conditional exports without "." key
+  project(t, 'export const x: string = ROOT_COND_ENV;', {
+    'node_modules/root-cond/package.json': JSON.stringify({ name: 'root-cond', exports: { types: './dist/index.d.ts', import: './dist/index.js' } }),
+    'node_modules/root-cond/dist/index.d.ts': 'declare const ROOT_COND_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['root-cond'] } })('check', 0, '--v2')
+
+  // 4c. root string exports
+  project(t, 'export const x: string = ROOT_STR_ENV;', {
+    'node_modules/root-str/package.json': JSON.stringify({ name: 'root-str', exports: './index.d.ts' }),
+    'node_modules/root-str/index.d.ts': 'declare const ROOT_STR_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['root-str'] } })('check', 0, '--v2')
+
+  // 4d. exports takes precedence over direct file
+  project(t, 'export const x: number = EXPORTED_NUM;', {
+    'node_modules/prio/package.json': JSON.stringify({ name: 'prio', exports: { './sub': { types: './dist/sub.d.ts' } } }),
+    'node_modules/prio/sub.d.ts': 'declare const EXPORTED_NUM: string;',
+    'node_modules/prio/dist/sub.d.ts': 'declare const EXPORTED_NUM: number;',
+  }, { compilerOptions: { ...baseOpts, types: ['prio/sub'] } })('check', 0, '--v2')
+
+  // 4e. conditional exports respect JSON declaration order (require before import)
+  project(t, 'export const x: number = COND_ORDER_VAL;', {
+    'node_modules/cond-order/package.json': JSON.stringify({
+      name: 'cond-order',
+      exports: {
+        '.': {
+          require: { types: './cjs.d.ts' },
+          import: { types: './esm.d.ts' },
+        },
+      },
+    }),
+    'node_modules/cond-order/cjs.d.ts': 'declare const COND_ORDER_VAL: number;',
+    'node_modules/cond-order/esm.d.ts': 'declare const COND_ORDER_VAL: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['cond-order'] } })('check', 0, '--v2')
+
+  // 5. Negative: type error against resolved exports declaration is still caught (TS2322)
+  const bad = project(t, 'export const x: number = VITE_CLIENT_ENV;', {
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': { types: './types/client.d.ts' } } }),
+    'node_modules/vite/types/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 1, '--v2', '--json')
+  assert.deepEqual(bad.reports.map(r => r.code), [2322])
+
+  // 6. Negative: path traversal in package.json exports is rejected
+  const traversal = project(t, 'export const x: number = 1;', {
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': { types: '../escape.d.ts' } } }),
+    'node_modules/escape.d.ts': 'declare const ESCAPED: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['vite/client'] } })('check', 2, '--v2', '--json')
+  assert.equal(traversal.stats.Unsupported, 1)
+  assert.match(traversal.stats.DeclineReasons.join(' '), /unresolved compilerOptions\.types entry 'vite\/client'/)
+
+  // 7. Scoped package resolved via DefinitelyTyped mangling (@types/testing-library__jest-dom)
+  project(t, 'export const x: string = JEST_DOM_FLAG;', {
+    'node_modules/@types/testing-library__jest-dom/index.d.ts': 'declare const JEST_DOM_FLAG: string;',
+  }, { compilerOptions: { ...baseOpts, types: ['@testing-library/jest-dom'] } })('check', 0, '--v2')
+
+  // 8. Combined Solid/Vite compilerOptions with .tsx + node + vite/client + DT scoped package
+  const solidCfg = {
+    compilerOptions: {
+      ...baseOpts,
+      skipLibCheck: true,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+      jsx: 'preserve',
+      jsxImportSource: 'solid-js',
+      types: ['node', 'vite/client', '@testing-library/jest-dom'],
+    },
+    include: ['src/**/*'],
+  }
+  const solidFiles = {
+    'node_modules/@types/node/index.d.ts': '/// <reference path="async_hooks.d.ts" />\n',
+    'node_modules/@types/node/async_hooks.d.ts': `declare module "async_hooks" {
+  class AsyncLocalStorage<T> {
+    getStore(): T | undefined;
+    run<R>(store: T, callback: () => R): R;
+  }
+}
+declare module "node:async_hooks" { export * from "async_hooks"; }`,
+    'node_modules/vite/package.json': JSON.stringify({ name: 'vite', exports: { './client': { types: './types/client.d.ts' } } }),
+    'node_modules/vite/types/client.d.ts': 'declare const VITE_CLIENT_ENV: string;',
+    'node_modules/@types/testing-library__jest-dom/index.d.ts': 'declare const JEST_DOM_FLAG: string;',
+    'src/App.tsx': 'export const label: string = VITE_CLIENT_ENV + JEST_DOM_FLAG;',
+  }
+  const mainSrc = [
+    'import { AsyncLocalStorage } from "node:async_hooks";',
+    'const storage = new AsyncLocalStorage<string>();',
+    'const xs: number[] = [1, 2];',
+    'const first: number | undefined = xs[0];',
+    'export const ok = [storage.getStore(), first, VITE_CLIENT_ENV, JEST_DOM_FLAG];',
+  ].join('\n')
+  project(t, mainSrc, solidFiles, solidCfg)('check', 0, '--v2')
+})

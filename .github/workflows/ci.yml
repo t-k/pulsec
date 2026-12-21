@@ -77,6 +77,8 @@ jobs:
         run: npm run lint
       - name: Check relative imports and dependency cycles (via @pulsec/analyzer)
         run: npm run check:deps
+      - name: Check internal workspace dependency versions
+        run: npm run check:workspace-deps && node --test test/check-workspace-deps.test.mjs
       - name: Smoke-test packed @pulsec/* tarballs (ESM, CJS, CLI & Vite/Vitest E2E)
         run: |
           if [ "${{ matrix.os }}" = "ubuntu-24.04" ] && [ "${{ matrix.node }}" = "26" ]; then
