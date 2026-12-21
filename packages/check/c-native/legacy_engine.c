@@ -7594,9 +7594,13 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
              ((is(prev, "(") || is(prev, "[")) && !is(prev2, "if") && !is(prev2, "while") && !is(prev2, "for")));
         if (postfix)
           known = true;
-        else if (is(t->next, "("))
-          from = t->next->child;
-        else
+        else if (is(t->next, "(")) {
+          Token *after = t->next->next;
+          if (!more(after, NULL) ||
+              (after->kind == SYMBOL && !is(after, ".") && !is(after, "?.") && !is(after, "[") &&
+               !is(after, "(") && !is(after, "<") && !is(after, "!")))
+            from = t->next->child;
+        } else
           from = t->next, operand = true;
       } else if (statement) {
         Token *group = t->next;
@@ -7646,8 +7650,8 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
             }
           if (!known)
             break;
-          /* 比較の結果はboolean。`!`で始まる項はその`!`で判定する。 */
-          if (!compared && !is(x, "!")) {
+          /* 比較の結果はboolean。条件式の`!`はその`!`で判定するが、`await !expr`はスキップしない。 */
+          if (!compared && (!is(x, "!") || await_site)) {
             /* 後ろで宣言される同名の束縛はまだ環境にないので、外側の名前に解決されてしまう。 */
             bool hoisted = false;
             for (const Context *scope = &local; x->kind == WORD && scope && !hoisted; scope = scope->parent)
@@ -7705,11 +7709,14 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
               }
             } else
               mask = ARM_UNSURE;
-            /* 項が1個の式でなければ(メンバー参照や演算が続けば)判定しない。 */
+            /* 項が1個の式でなければ(改行を挟むメンバー参照・呼び出し・タグ付きテンプレート等が続けば)判定しない。 */
             if (operand
-                    ? !(!more(tail, NULL) || tail->line > x->line || is(tail, "as") || is(tail, "satisfies") ||
+                    ? !(!more(tail, NULL) || is(tail, "as") || is(tail, "satisfies") ||
                         is(tail, "instanceof") || is(tail, "in") ||
                         (tail->kind == SYMBOL && !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
+                         !is(tail, "(") && !is(tail, "<") && !is(tail, "!")) ||
+                        (tail->line > x->line && tail->kind != TEMPLATE &&
+                         !is(tail, ".") && !is(tail, "?.") && !is(tail, "[") &&
                          !is(tail, "(") && !is(tail, "<") && !is(tail, "!")))
                     : tail != stop && !(is(tail, ";") && !more(tail->next, to)))
               mask = ARM_UNSURE;

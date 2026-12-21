@@ -144,6 +144,13 @@ test('native declines rather than guessing at narrowed, shadowed or incomplete t
     [p + 'export function g() { for (let x = p; x; ) {} }', 1],
     [p + 'export class C { constructor(private x: Promise<number>) { !x } }', 1],
     [p + 'export function g() { function h() { if (x) {} } const x = p; h() }', 1],
+    ['export async function g(b: boolean) { await !b }', 1],
+    ['export async function g(b: boolean) { await !!b }', 1],
+    ['export function g(p: Promise<number>) { return !(p).then }', 0],
+    ['export function g(o: { p: Promise<number> }) { return !(o).p }', 1],
+    ['export async function g(p: Promise<number>) { await p\n  .then }', 1],
+    ['export async function g(p: Promise<number>) { await p\n  .then(x => x) }', 0],
+    ['export function g(p: Promise<number>) { return !p\n  .then }', 0],
   ] as const)
     compare(t, source, expected, false)
 })
