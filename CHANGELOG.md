@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-22
+
+### Changed
+
+- Ensure `clang` and `lld` (`wasm-ld`) are installed in the GitHub Actions `Release` publish job so `@pulsec/wasm` builds and publishes via npm Trusted Publisher (OIDC) provenance.
+- Patch release across `pulsec` 0.12.1 and all `@pulsec/*` packages (`@pulsec/css` 0.1.1, `@pulsec/wasm` 0.1.1, `@pulsec/test` 0.1.1, `@pulsec/lsp` 0.1.1, `@pulsec/check` 0.7.1, `@pulsec/lint` 0.6.2, `@pulsec/bundler` 0.5.1, `@pulsec/analyzer` 0.4.15, `@pulsec/minifier` 0.2.15, `@pulsec/dts` 0.2.19, `@pulsec/vite` 0.3.19, `@pulsec/vitest` 0.3.19, `@pulsec/node` 0.1.22) to validate OIDC Trusted Publisher configuration for the four newly added packages.
+
 ## [0.12.0] - 2026-12-22
 
 ### Added

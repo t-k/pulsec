@@ -105,5 +105,11 @@ jobs:
           path: build/artifacts
       - name: Publish the platform packages, then the main package, with OIDC provenance
         run: node scripts/publish-prebuilt.mts --tarballs build/artifacts
+      - name: Ensure clang and lld are available for @pulsec/wasm prepack
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang lld
+          fi
       - name: Publish @pulsec/* workspace packages with OIDC provenance
         run: node scripts/publish-packages.mts --provenance
