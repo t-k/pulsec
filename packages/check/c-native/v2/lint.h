@@ -1708,7 +1708,8 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
 
 static bool v2_lint_module(Checker *c) {
   uint32_t len = c->ast->nodes_len;
-  uint8_t *seen = alloc_zero(c->graph.arena, len * sizeof *seen);
+  /* Only no-misused-promises reads or writes the marks. */
+  uint8_t *seen = c->project->misused_promises ? alloc_zero(c->graph.arena, len * sizeof *seen) : NULL;
   bool any_write = false;
   uint8_t *written = NULL;
   if (c->project->unnecessary_condition && c->lint_flags) {

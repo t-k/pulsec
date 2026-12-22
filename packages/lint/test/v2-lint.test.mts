@@ -324,6 +324,40 @@ test('R2 regressions: mixed then union, interface extends Promise, !xs[0], 1e-40
   assert.match(eRes.reports[1].message, /always truthy/)
 })
 
+test('v2 lint types an optional conditional callback whose mismatch is hidden by @ts-ignore', { skip }, (t) => {
+  // Same shape as the `validate` option in kysely's mssql-driver.ts. Type errors never matter to lint,
+  // so the result must not depend on the directive.
+  const source = (directive: string, result: string) =>
+    [
+      'interface Resource { ok(): Promise<boolean> }',
+      `interface Options { size?: number; validate?(resource: Resource): ${result} }`,
+      'declare function work(): Promise<void>;',
+      'export function make(base: { size?: number }, enabled: boolean): Options {',
+      '  work();',
+      '  const options: Options = {',
+      '    ...base,',
+      `    ${directive}`,
+      '    validate: enabled ? undefined : (resource) => resource.ok(),',
+      '  };',
+      '  return options;',
+      '}',
+    ].join('\n')
+  for (const directive of ['// @ts-ignore', '// no directive']) {
+    const { tsconfig } = makeProject(t, { 'src/main.ts': source(directive, 'boolean') })
+    const res = runV2(tsconfig, 'no-debugger,no-floating-promises')
+    assert.equal(res.status, 1, JSON.stringify(res.stats))
+    assert.equal(res.stats.Unsupported, 0)
+    assert.deepEqual(
+      res.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`),
+      ['no-floating-promises:5'],
+    )
+  }
+
+  // A promise-returning callback where void is expected must be reported or declined, never accepted.
+  const { tsconfig: voidCfg } = makeProject(t, { 'src/main.ts': source('// no directive', 'void') })
+  assert.notEqual(runV2(voidCfg, 'no-misused-promises').status, 0)
+})
+
 test('v2 lint preserves unresolved import specifier in decline reason', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/main.ts': 'import { x } from "missing-pkg-v2"; void x;',
