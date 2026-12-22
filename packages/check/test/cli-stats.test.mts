@@ -77,23 +77,42 @@ test('--stats still reports when the fallback fails', (t) => {
 
 test('--watch --stats prints once per change', { timeout: 20000 }, async (t) => {
   const { cwd, base } = project(t, 'export const x: number = 1\n')
-  const child = spawn(process.execPath, [cli, '--watch', '--json', '--stats'], { cwd, env: base })
-  t.after(() => child.kill())
-  let out = '', err = ''
-  child.stderr.on('data', (d) => (err += d))
-  const seen = (count: number) =>
-    new Promise<void>((done) => {
-      const check = () => out.split('\n').length > count && (child.stdout.off('data', check), done())
-      child.stdout.on('data', check)
-      check()
-    })
-  child.stdout.on('data', (d) => (out += d))
-  await seen(1)
-  await new Promise((r) => setTimeout(r, 700))
-  writeFileSync(join(cwd, 'a.ts'), 'export const x: number = "bad"\n')
-  await seen(2)
-  assert.equal(err.match(/backend: tsc/g)?.length, 2, err)
-  assert.match(err, /--watch uses the TypeScript session/)
+  const child = spawn(process.execPath, [cli, '--watch', '--json', '--stats'], {
+    cwd,
+    env: base,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const stopChild = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2000)
+        timer.unref()
+        child.once('exit', () => { clearTimeout(timer); resolve() })
+      })
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+  }
+  try {
+    let out = '', err = ''
+    child.stderr.on('data', (d) => (err += d))
+    const seen = (count: number) =>
+      new Promise<void>((done) => {
+        const check = () => out.split('\n').length > count && (child.stdout.off('data', check), done())
+        child.stdout.on('data', check)
+        check()
+      })
+    child.stdout.on('data', (d) => (out += d))
+    await seen(1)
+    await new Promise((r) => setTimeout(r, 700))
+    writeFileSync(join(cwd, 'a.ts'), 'export const x: number = "bad"\n')
+    await seen(2)
+    assert.equal(err.match(/backend: tsc/g)?.length, 2, err)
+    assert.match(err, /--watch uses the TypeScript session/)
+  } finally {
+    await stopChild()
+  }
 })
 
 test('--help documents --stats and --verbose', () => {
