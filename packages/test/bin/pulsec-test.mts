@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { runTests } from '@pulsec/test';
 
 try {
   const { values, positionals } = parseArgs({
@@ -27,7 +26,8 @@ try {
   } else {
     const { reporter } = values;
     if (reporter !== undefined && reporter !== 'spec' && reporter !== 'tap' && reporter !== 'dot' && reporter !== 'junit') throw Error('Invalid --reporter');
-    process.exitCode = await runTests({
+    const { runCli } = (await import(new URL('../runner.mjs', import.meta.url).href)) as typeof import('../src/runner.mjs');
+    await runCli({
       ...values, reporter, patterns: positionals,
       concurrency: values.concurrency === undefined ? undefined : Number(values.concurrency),
     });

@@ -2,10 +2,12 @@
 import { readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { checkText, type Diagnostic as CheckDiagnostic } from '@pulsec/check'
+import type TsTypes from 'typescript'
+import { compiler } from '@pulsec/check/runtime'
 import { lintText, recommended, type ProjectOptions as LintProjectOptions } from '@pulsec/lint'
 import { TextDocument, type Range } from './document.mjs'
 import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
+import { ProgramCache, programDiagnostics } from './program.mjs'
 
 export interface LspDiagnostic {
   range: Range
@@ -66,13 +68,25 @@ function findUp(from: string, name: string, stopAt: string | undefined): string 
   }
 }
 
-const SEVERITY = { error: 1, warning: 2, message: 3, suggestion: 4 } as const
+/** By `ts.DiagnosticCategory`: warning, error, suggestion, message. */
+const SEVERITY = [2, 1, 4, 3] as const
+
+const messageOf = (d: TsTypes.DiagnosticRelatedInformation): string =>
+  compiler().flattenDiagnosticMessageText(d.messageText, '\n')
+
+/** An unreadable tsconfig is thrown as an error that carries the diagnostics. */
+function carriedDiagnostics(error: unknown): readonly TsTypes.Diagnostic[] {
+  const diagnostics = (error as { diagnostics?: readonly TsTypes.Diagnostic[] } | null)?.diagnostics
+  if (!diagnostics) throw error
+  return diagnostics
+}
 
 export function createDiagnosticsEngine(options: EngineOptions = {}) {
   const log = options.log ?? (() => {})
   const roots = (options.roots ?? []).map((root) => resolve(root))
   const graphs = new Map<string, ProjectGraph>()
   const overlays = new Map<string, string>()
+  const programs = new ProgramCache()
 
   const rootOf = (file: string): string | undefined =>
     roots.filter((root) => contains(root, file)).sort((a, b) => b.length - a.length)[0]
@@ -110,14 +124,14 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
   }
 
   function relatedInformation(
-    items: readonly CheckDiagnostic[] | undefined,
+    items: readonly TsTypes.DiagnosticRelatedInformation[] | undefined,
     document: TextDocument,
     file: string,
   ): LspDiagnostic['relatedInformation'] {
     const result: NonNullable<LspDiagnostic['relatedInformation']> = []
     for (const item of items ?? []) {
-      if (!item.fileName) continue
-      const path = resolve(item.fileName)
+      if (!item.file) continue
+      const path = resolve(item.file.fileName)
       let target = path === file ? document : undefined
       if (!target) {
         const text = overlays.get(path) ?? (isFile(path) ? readFileSync(path, 'utf8') : undefined)
@@ -130,7 +144,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
           uri: path === file ? document.uri : pathToFileURL(path).href,
           range: target.rangeAt(start, start + (item.length ?? 0)),
         },
-        message: item.message,
+        message: messageOf(item),
       })
     }
     return result.length ? result : undefined
@@ -143,29 +157,50 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     tsconfig: string | undefined,
   ): { covered: boolean; diagnostics: LspDiagnostic[] } {
     let covered = true
-    const found = checkText(document.text, { fileName: file, tsconfig }).filter((d) => {
+    let all: readonly TsTypes.Diagnostic[]
+    try {
+      all = programDiagnostics(programs.programFor(file, document.text, tsconfig), file)
+    } catch (error) {
+      all = carriedDiagnostics(error)
+    }
+    const found = all.filter((d) => {
       // Checking a JavaScript buffer makes it a root file, which a project without `allowJs`
       // rejects with TS6504. That is an artifact of the request, not a problem of the project.
-      if (d.code === 6504 && /\.[cm]?jsx?$/i.test(file) && toPosix(d.message).includes(`'${toPosix(file)}'`)) {
+      if (d.code === 6504 && /\.[cm]?jsx?$/i.test(file) && toPosix(messageOf(d)).includes(`'${toPosix(file)}'`)) {
         covered = false
         return false
       }
-      return !d.fileName || resolve(d.fileName) === file
+      return true
     })
     const diagnostics = found.map((d): LspDiagnostic => {
-      const start =
-        d.start ?? document.offsetAt({ line: (d.line ?? 1) - 1, character: (d.column ?? 1) - 1 })
-      const related = relatedInformation(d.related, document, file)
+      const start = d.start ?? 0
+      const related = relatedInformation(d.relatedInformation, document, file)
       return {
         range: document.rangeAt(start, start + (d.length ?? 0)),
         severity: SEVERITY[d.category],
         code: 'TS' + d.code,
         source: 'pulsec-check',
-        message: d.message,
+        message: messageOf(d),
         ...(related ? { relatedInformation: related } : {}),
       }
     })
     return { covered, diagnostics }
+  }
+
+  function lint(document: TextDocument, file: string, tsconfig: string | undefined): ReturnType<typeof lintText> {
+    const config: (LintProjectOptions & { program?: TsTypes.Program }) | undefined = options.lintOptions
+    const rules = config?.rules ?? recommended
+    const project = options.tsconfig ?? config?.tsconfig ?? tsconfig
+    let program = config?.program
+    if (!program && rules.some((rule) => !('typed' in rule) || rule.typed !== false)) {
+      try {
+        // After a type check with the same tsconfig, this is the program that was just checked.
+        program = programs.programFor(file, document.text, project)
+      } catch {
+        // `lintText` fails the same way, and knows what it can do without a compiler.
+      }
+    }
+    return lintText(document.text, { ...config, rules, tsconfig: project, fileName: file, program })
   }
 
   return {
@@ -187,6 +222,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     },
     reset(): void {
       for (const graph of graphs.values()) graph.reset()
+      programs.clear()
     },
 
     /** Type and lint diagnostics. They depend on this buffer and on the files on disk. */
@@ -206,14 +242,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       }
       if (options.lint !== false) {
         isolated('pulsec-lint', () => {
-          const config = options.lintOptions
-          const found = lintText(document.text, {
-            ...config,
-            rules: config?.rules ?? recommended,
-            tsconfig: options.tsconfig ?? config?.tsconfig ?? tsconfig,
-            fileName: file,
-          })
-          for (const item of found) {
+          for (const item of lint(document, file, tsconfig)) {
             // The type checker already reports syntax errors.
             if (checked && item.ruleId === 'parse-error') continue
             const diagnostic: LspDiagnostic = {

@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
+  createDiagnosticsEngine,
   createMessageReader,
   diagnoseDocument,
   encodeMessage,
@@ -706,4 +707,93 @@ test('reading diagnostics never changes which buffer of a file is active', async
   assert.deepEqual(await pull(c, bUri), [])
   c.notify('textDocument/didClose', { textDocument: { uri } })
   assert.deepEqual(codes(await pull(c, bUri)), cycle)
+})
+
+/** Every step must report what a new engine, which has nothing to reuse, reports. */
+function reusingEngine(ws, options = {}) {
+  const engine = createDiagnosticsEngine({ roots: [ws.dir], analyzer: false, ...options })
+  return (name, text) => {
+    const found = engine.source(new TextDocument(ws.uri(name), 0, text)).diagnostics
+    assert.deepEqual(found, diagnoseDocument(ws.uri(name), text, { roots: [ws.dir], analyzer: false, ...options }))
+    return codes(found)
+  }
+}
+
+const tsconfig = (compilerOptions = {}) =>
+  JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [], ...compilerOptions }, include: ['**/*.ts'] })
+
+test('a reused program follows edits and everything it read from disk', (t) => {
+  const ws = workspace(t, { 'tsconfig.json': tsconfig(), 'a.ts': '', 'b.ts': 'export const b: number = 1\n' })
+  const write = (name, text) => {
+    mkdirSync(dirname(join(ws.dir, name)), { recursive: true })
+    writeFileSync(join(ws.dir, name), text)
+  }
+  const diagnose = reusingEngine(ws)
+  const main = 'import { b } from "./b"\nexport const a: number = b\n'
+  assert.deepEqual(diagnose('a.ts', main), [])
+  assert.deepEqual(diagnose('a.ts', main + 'debugger\n'), ['no-debugger'])
+  // The same size within the same instant.
+  write('b.ts', 'export const b: string = ""\n')
+  assert.deepEqual(diagnose('a.ts', main), ['TS2322'])
+  write('b.ts', 'export const b: number = 1\n')
+  assert.deepEqual(diagnose('a.ts', main), [])
+  // An import that did not resolve, although the text of the importer stays the same.
+  const importer = 'import { c } from "./sub/c"\nexport const a: number = c\n'
+  assert.deepEqual(diagnose('a.ts', importer), ['TS2307'])
+  write('sub/c.ts', 'export const c = 1\n')
+  assert.deepEqual(diagnose('a.ts', importer), [])
+  rmSync(join(ws.dir, 'sub/c.ts'))
+  assert.deepEqual(diagnose('a.ts', importer), ['TS2307'])
+  // A new project file that nothing imports.
+  assert.deepEqual(diagnose('a.ts', 'export const a = ambient\n'), ['TS2304'])
+  write('types/ambient.d.ts', 'declare const ambient: string\n')
+  assert.deepEqual(diagnose('a.ts', 'export const a = ambient\n'), [])
+  write('tsconfig.json', tsconfig({ strict: false }))
+  assert.deepEqual(diagnose('a.ts', 'export const a: number = null\n'), [])
+  write('tsconfig.json', tsconfig())
+  assert.deepEqual(diagnose('a.ts', 'export const a: number = null\n'), ['TS2322'])
+  write('tsconfig.json', '{')
+  // Errors inside the tsconfig belong to that file.
+  assert.deepEqual(diagnose('a.ts', ''), [])
+  write('tsconfig.json', tsconfig())
+  assert.deepEqual(diagnose('a.ts', main), [])
+})
+
+test('a file that is replaced with its old timestamps is read again', (t) => {
+  const ws = workspace(t, { 'tsconfig.json': tsconfig(), 'a.ts': '', 'b.ts': 'export const b: number = 1\n' })
+  const b = join(ws.dir, 'b.ts')
+  const past = new Date(Date.now() - 60_000)
+  utimesSync(b, past, past)
+  const diagnose = reusingEngine(ws)
+  const main = 'import { b } from "./b"\nexport const a: number = b\n'
+  assert.deepEqual(diagnose('a.ts', main), [])
+  const { size } = statSync(b)
+  writeFileSync(b, 'export const b: string = ""'.padEnd(size))
+  utimesSync(b, past, past)
+  assert.equal(statSync(b).size, size)
+  assert.deepEqual(diagnose('a.ts', main), ['TS2322'])
+})
+
+test('type diagnostics never see the unsaved text of another document', (t) => {
+  const ws = workspace(t, { 'tsconfig.json': tsconfig(), 'a.ts': '', 'b.ts': 'export const b: number = 1\n' })
+  const diagnose = reusingEngine(ws)
+  const main = 'import { b } from "./b"\nimport { n } from "./new"\nexport const a: number = b + n\n'
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual(diagnose('a.ts', main), ['TS2307'])
+    assert.deepEqual(diagnose('b.ts', 'export const b: number = ""\n'), ['TS2322'])
+    // This file exists only in the editor.
+    assert.deepEqual(diagnose('new.ts', 'export const n = 1\n'), [])
+  }
+})
+
+test('lint uses its own tsconfig when it has one, and works without the type check', (t) => {
+  const ws = workspace(t, {
+    'tsconfig.json': tsconfig(),
+    'lint.json': tsconfig({ lib: ['es5'] }),
+    'a.ts': '',
+  })
+  const text = 'export async function f(): Promise<void> {}\nf()\n'
+  assert.deepEqual(reusingEngine(ws, { check: false })('a.ts', text), ['no-floating-promises'])
+  const diagnose = reusingEngine(ws, { lintOptions: { tsconfig: join(ws.dir, 'lint.json') } })
+  for (const edit of ['', '// 1\n', '// 2\n']) assert.ok(!diagnose('a.ts', text + edit).some((code) => code.startsWith('TS')))
 })
