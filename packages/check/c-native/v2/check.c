@@ -573,6 +573,9 @@ typedef struct V2LintUndo {
 typedef struct Suspended {
   uint32_t syntax;
   Binding *values;
+  uint32_t var_init;
+  uint32_t var_id;
+  TypeId var_type;
   struct Suspended *next;
 } Suspended;
 
@@ -26265,7 +26268,8 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
   /* TS2684: 名前だけで呼ぶとthisはvoidになり、変数を通した呼び出しではその変数の型になる。 */
   if (sig && sig->this_type && node(c, i).kind == KCallExpression && !c->project->lint) {
     uint32_t fn = child(c, i, 0);
-    while (node(c, fn).kind == KParenthesizedExpression && node(c, fn).child_count == 1)
+    while ((node(c, fn).kind == KParenthesizedExpression || node(c, fn).kind == KNonNullExpression) &&
+           node(c, fn).child_count == 1)
       fn = child(c, fn, 0);
     TypeId receiver = node(c, fn).kind == KIdentifier ? TYPE_VOID : 0;
     if (node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 2 &&
@@ -43664,7 +43668,36 @@ static bool operands_disjoint(Checker *c, uint32_t left, uint32_t right, TypeId 
             continue;
           bool assigned = kind == KElementAccessExpression;
           const char *name = text(c, kind == KIdentifier ? ref : child(c, ref, node(c, ref).child_count - 1));
-          for (uint32_t u = 0; !assigned && u < c->ast->nodes_len; u++) {
+          uint32_t scan_lo = 0, scan_hi = c->ast->nodes_len;
+          if (kind == KIdentifier && narrowed) {
+            uint32_t scope_root = ref;
+            while (scope_root != V2_NONE && scope_root != c->ast->root) {
+              uint16_t sk = node(c, scope_root).kind;
+              if (sk == KFunctionDeclaration || sk == KFunctionExpression || sk == KArrowFunction ||
+                  sk == KMethodDeclaration || sk == KConstructor || sk == KGetAccessor || sk == KSetAccessor)
+                break;
+              scope_root = node(c, scope_root).parent;
+            }
+            if (scope_root != V2_NONE && scope_root != c->ast->root) {
+              uint32_t low = scope_root;
+              while (node(c, low).child_count)
+                low = child(c, low, 0);
+              bool declared_locally = false;
+              for (uint32_t u = low; !declared_locally && u <= scope_root; u++) {
+                uint16_t uk = node(c, u).kind;
+                if ((uk == KParameter || uk == KVariableDeclaration) && node(c, u).child_count > 0) {
+                  uint32_t id = child(c, u, 0);
+                  if (node(c, id).kind == KIdentifier && eq(text(c, id), name))
+                    declared_locally = true;
+                }
+              }
+              if (declared_locally) {
+                scan_lo = low;
+                scan_hi = scope_root + 1;
+              }
+            }
+          }
+          for (uint32_t u = scan_lo; !assigned && u < scan_hi; u++) {
             if (node(c, u).kind != KIdentifier || node(c, u).parent == V2_NONE ||
                 (!eq(text(c, u), name) && !eq(text(c, u), text(c, base))))
               continue;
@@ -44128,8 +44161,23 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
           uint32_t low = scan;
           while (node(c, low).child_count)
             low = child(c, low, 0);
-          for (uint32_t u = low; !used && u <= scan; u++)
-            used = node(c, u).kind == KIdentifier && eq(text(c, u), name);
+          bool prop_test = node(c, i).kind == KPropertyAccessExpression;
+          const char *recv_name = prop_test && node(c, child(c, i, 0)).kind == KIdentifier ? text(c, child(c, i, 0)) : NULL;
+          for (uint32_t u = low; !used && u <= scan; u++) {
+            if (node(c, u).kind != KIdentifier || !eq(text(c, u), name))
+              continue;
+            uint32_t p = node(c, u).parent;
+            uint16_t pk = p == V2_NONE ? KUnknown : node(c, p).kind;
+            if (!prop_test) {
+              if (pk == KPropertyAccessExpression && node(c, p).child_count == 2 && child(c, p, 1) == u)
+                continue;
+              if (pk == KPropertyAssignment && node(c, p).child_count >= 1 && child(c, p, 0) == u)
+                continue;
+              used = true;
+            } else if (pk == KPropertyAccessExpression && node(c, p).child_count == 2 && child(c, p, 1) == u) {
+              used = !recv_name || (node(c, child(c, p, 0)).kind == KIdentifier && eq(text(c, child(c, p, 0)), recv_name));
+            }
+          }
         }
         at = up;
         up = node(c, up).parent;
@@ -44140,7 +44188,14 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
         bool nullable = node(c, i).kind == KIdentifier ? binding && binding->assignment_type && binding->assignment_type != result :
             binding != NULL;
         if (!nullable && node(c, i).kind == KPropertyAccessExpression) {
-          Property *field = instance_member(c, synth_expr(c, child(c, i, 0)), name);
+          /* レシーバはaccess(c, i)で既に検査済みなので、診断を重複させずに型だけ再取得する。 */
+          Report **saved_tail = c->tail;
+          const char *saved_decline = c->modules[c->index].decline;
+          TypeId recv_type = synth_expr(c, child(c, i, 0));
+          c->tail = saved_tail;
+          *c->tail = NULL;
+          c->modules[c->index].decline = saved_decline;
+          Property *field = instance_member(c, recv_type, name);
           nullable = !field || field->optional;
         }
         if (!nullable) {
@@ -54104,8 +54159,8 @@ static bool suspend_class(Checker *c, uint32_t i, uint32_t j) {
   return ok;
 }
 
-/* 型が注釈だけで決まるconstなら、束縛を先に作る。再開したときのKVariableDeclarationは、宣言済みの束縛に対して初期化子を検査する。 */
-static bool suspend_variable(Checker *c, uint32_t i, uint32_t j) {
+/* 型が注釈だけで決まるconstなら、束縛を先に作る。再開時は確定済みの型に対して初期化子だけを検査する。 */
+static bool suspend_variable(Checker *c, uint32_t i, uint32_t j, uint32_t *var_init, uint32_t *var_id, TypeId *var_type) {
   uint32_t list = child(c, i, node(c, i).child_count - 1);
   if (node(c, i).child_count != j + 1 || node(c, list).kind != KVariableDeclarationList ||
       (node(c, list).flags & 7) != 2 || node(c, list).child_count != 1)
@@ -54133,12 +54188,18 @@ static bool suspend_variable(Checker *c, uint32_t i, uint32_t j) {
     return false;
   Report **tail = c->tail;
   const char *saved_decline = c->modules[c->index].decline;
+  PendingConstraint *saved_constraints = c->constraints;
+  PendingConstraint *saved_projections = c->projections;
+  PendingConstraint *saved_instantiations = c->instantiations;
   TypeId type = annotation(c, child(c, d, 1));
   if (type <= TYPE_POISON || c->tail != tail || (c->graph.types[type].kind == TYPE_COLLECTION &&
       eq(c->graph.types[type].literal, "IterableIterator"))) {
     c->tail = tail;
     *c->tail = NULL;
     c->modules[c->index].decline = saved_decline;
+    c->constraints = saved_constraints;
+    c->projections = saved_projections;
+    c->instantiations = saved_instantiations;
     (*c->graph.relations_epoch)++;
     return false;
   }
@@ -54148,6 +54209,9 @@ static bool suspend_variable(Checker *c, uint32_t i, uint32_t j) {
   c->values->declaration = id + 1;
   track(c, c->values, id, LOCAL_VALUE);
   flow(c, FLOW_ASSIGN, d, NULL);
+  *var_init = init;
+  *var_id = id;
+  *var_type = type;
   return true;
 }
 
@@ -54156,6 +54220,8 @@ static bool suspend_statement(Checker *c, uint32_t i) {
   if (!c->suspending || c->terminated || !node(c, i).child_count)
     return false;
   Binding *saved_values = c->values;
+  uint32_t var_init = 0, var_id = 0;
+  TypeId var_type = 0;
   uint32_t j = node(c, child(c, i, 0)).kind == KExportKeyword;
   switch (node(c, i).kind) {
   case KFunctionDeclaration: {
@@ -54170,13 +54236,13 @@ static bool suspend_statement(Checker *c, uint32_t i) {
       return false;
     break;
   case KVariableStatement:
-    if (!suspend_variable(c, i, j))
+    if (!suspend_variable(c, i, j, &var_init, &var_id, &var_type))
       return false;
     break;
   default: return false;
   }
   Suspended *item = NEW(c->graph.arena, Suspended);
-  *item = (Suspended){i, saved_values, c->suspended};
+  *item = (Suspended){i, saved_values, var_init, var_id, var_type, c->suspended};
   c->suspended = item;
   return true;
 }
@@ -58103,7 +58169,13 @@ bool v2_finish_module(V2Exports *module, TypeGraph *graph) {
   bool ok = true;
   for (Suspended *item = list; ok && item; item = item->next) {
     c->values = item->values;
-    ok = statement(c, item->syntax);
+    if (item->var_type) {
+      ok = check_expr(c, item->var_init, item->var_type, item->var_id) != TYPE_POISON;
+      if (!ok)
+        decline(c, item->syntax, "unsupported statement");
+    } else {
+      ok = statement(c, item->syntax);
+    }
   }
   c->values = values;
   ok = ok && validate_pending(c, false);

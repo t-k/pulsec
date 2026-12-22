@@ -337,3 +337,44 @@ for (const [context, wrap] of Object.entries(contexts))
     assert.deepEqual(falseAlarms, [], 'native reports an error that tsc does not')
     assert.equal(errors, Object.keys(injected).filter((name) => !name.startsWith('valid')).length)
   })
+
+test('review regressions: TS2367 unrelated same-name write, TS2684 non-null call, TS2774 property-name collision & non-duplicate receiver diag', { skip }, (t) => {
+  // TS2367: unrelated function writing to a variable with the same name must not defeat narrowing disjointness
+  {
+    const dir = makeProject(t, [
+      'export function unrelated(a: number): void { a = 1 }',
+      'export function f(a: "x" | "y"): boolean { if (a === "x") { return a === "y" } return false }',
+    ].join('\n'))
+    assert.ok(tscCodes(dir).includes(2367))
+    assert.notEqual(native(dir).status, 0, 'TS2367 with unrelated write must not exit 0')
+  }
+  // TS2684: non-null assertion on function requiring explicit this
+  {
+    const dir = makeProject(t, [
+      'function f(this: { a: number }): number { return this.a }',
+      'export const n = f!()',
+    ].join('\n'))
+    assert.ok(tscCodes(dir).includes(2684))
+    assert.notEqual(native(dir).status, 0, 'TS2684 with f!() must not exit 0')
+  }
+  // TS2774: property access o.g must not count as using function g
+  {
+    const dir = makeProject(t, [
+      'const g = (): boolean => true',
+      'export function f(o: { g: number }): number { if (g) { return o.g } return 0 }',
+    ].join('\n'))
+    assert.ok(tscCodes(dir).includes(2774))
+    assert.notEqual(native(dir).status, 0, 'TS2774 with o.g must not exit 0')
+  }
+  // TS2774: receiver expression with type error must not emit duplicate diagnostics
+  {
+    const dir = makeProject(t, [
+      'function getObj(n: number) { return { fn() {} } }',
+      'export function f() { if (getObj("bad").fn) {} }',
+    ].join('\n'))
+    const res = native(dir)
+    assert.notEqual(res.status, 0)
+    const count = res.codes.filter((c) => c === 2345).length
+    assert.ok(count <= 1, `expected at most 1 TS2345, got ${count}: ${res.output}`)
+  }
+})

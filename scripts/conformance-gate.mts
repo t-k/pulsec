@@ -754,7 +754,7 @@ function evaluate(
   });
 
   return {
-    ok: falseNegatives.length === 0 && crashes.length === 0 && cleanRegressions.length === 0,
+    ok: falseNegatives.length === 0 && crashes.length === 0 && cleanRegressions.length === 0 && oracleMismatches.length === 0,
     summary: {
       total: cases.length,
       tscErrors,

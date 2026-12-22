@@ -12,6 +12,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 static uint32_t v2_combine_node_flags(uint16_t low, uint16_t high)
@@ -112,6 +115,7 @@ static bool v2_should_isolate(size_t modules, size_t weight)
   return modules >= 4u && weight >= 120000u;
 }
 
+#if !defined(_WIN32) || defined(C2PULSE)
 /* 組の数は入力だけで決める。CPU数で変えると、同じ組の中で先に作った型の番号が変わり、出力が環境に依存し得る。 */
 static size_t v2_batch_count(size_t queued)
   _requires(queued > 0)
@@ -145,6 +149,7 @@ static bool v2_wire_length_ok(size_t length)
 {
   return length <= 268435456u;
 }
+#endif
 
 typedef struct {
   uint32_t node, parent;
@@ -536,6 +541,24 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
 }
 
 #ifndef _WIN32
+enum { V2_MAX_BATCHES = 8 };
+static volatile sig_atomic_t g_v2_child_pids[V2_MAX_BATCHES];
+static volatile sig_atomic_t g_v2_child_count;
+
+/* 親がSIGTERM/SIGINTを受けたとき、fork済みの全子プロセスを即座に終了させて孤児化を防ぐ。 */
+static void v2_forward_termination_signal(int sig) {
+  sig_atomic_t n = g_v2_child_count;
+  if (n > V2_MAX_BATCHES)
+    n = V2_MAX_BATCHES;
+  for (sig_atomic_t k = 0; k < n; k++) {
+    pid_t pid = (pid_t)g_v2_child_pids[k];
+    if (pid > 0)
+      kill(pid, SIGKILL);
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
 /* 子プロセスの検査結果を運ぶパイプ。書き手と読み手が同じ関数を通るので、項目の順序は必ず一致する。 */
 typedef struct {
   FILE *file;
@@ -544,7 +567,23 @@ typedef struct {
 } Wire;
 
 static bool wire_bytes(Wire *w, void *data, size_t size) {
-  return (w->writing ? fwrite(data, 1, size, w->file) : fread(data, 1, size, w->file)) == size;
+  uint8_t *p = data;
+  size_t left = size;
+  while (left > 0) {
+    errno = 0;
+    size_t n = w->writing ? fwrite(p, 1, left, w->file) : fread(p, 1, left, w->file);
+    if (n > 0) {
+      p += n;
+      left -= n;
+      continue;
+    }
+    if (ferror(w->file) && errno == EINTR) {
+      clearerr(w->file);
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 static bool wire_text(Wire *w, const char **text) {
@@ -619,11 +658,11 @@ static void check_deferred(Traversal *t) {
   for (size_t i = 0; i < t->queued; i++)
     t->modules[t->queue[i]].suspend = false;
 #ifndef _WIN32
-  enum { MAX_BATCHES = 8 };
-  size_t loads[MAX_BATCHES] = {0}, weight = 0;
+  size_t loads[V2_MAX_BATCHES] = {0}, weight = 0;
   for (size_t i = 0; i < t->queued; i++)
     weight += t->units[t->queue[i]].ast.nodes_len;
-  if (v2_should_isolate(t->queued, weight))
+  bool no_isolate = getenv("PULSEC_V2_NO_ISOLATE") != NULL;
+  if (!no_isolate && v2_should_isolate(t->queued, weight))
     t->batches = v2_batch_count(t->queued);
   /* 重い階級から順に、そのとき最も軽い組へ入れる。重いモジュールが最後に残って全体を待たせるのを防ぐ。 */
   for (uint32_t lower = t->batches ? UINT32_C(1) << 31 : 0; lower; lower >>= 1)
@@ -636,12 +675,24 @@ static void check_deferred(Traversal *t) {
           batch[i] = b;
       loads[batch[i]] += nodes;
     }
-  pid_t pids[MAX_BATCHES] = {0};
-  FILE *inputs[MAX_BATCHES] = {0};
+  pid_t pids[V2_MAX_BATCHES] = {0};
+  FILE *inputs[V2_MAX_BATCHES] = {0};
   bool sequential = getenv("PULSEC_SINGLE_THREAD") || getenv("PULSEC_V2_TRACE");
   size_t jobs = t->batches ? v2_batch_jobs(sequential ? 1 : (int64_t)sysconf(_SC_NPROCESSORS_ONLN), t->batches) : 0;
   size_t done = 0;
   bool forking = true;
+  struct sigaction prev_term, prev_int, sa = {0};
+  bool sigs_installed = false;
+  if (t->batches) {
+    for (size_t k = 0; k < V2_MAX_BATCHES; k++)
+      g_v2_child_pids[k] = 0;
+    g_v2_child_count = 0;
+    sa.sa_handler = v2_forward_termination_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, &prev_term);
+    sigaction(SIGINT, &sa, &prev_int);
+    sigs_installed = true;
+  }
   while (done < started || (forking && started < t->batches)) {
     while (forking && started < t->batches && started - done < jobs) {
       int ends[2];
@@ -650,8 +701,20 @@ static void check_deferred(Traversal *t) {
         break;
       }
       FILE *input = fdopen(ends[0], "r");
+      if (input)
+        fflush(NULL);
+      pid_t parent_pid = getpid();
       pid_t pid = input ? fork() : -1;
       if (!pid) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid)
+          _exit(1);
+#else
+        (void)parent_pid;
+#endif
         /* 兄弟の読み口を持ち続けると、親が消えたときに兄弟がSIGPIPEで終われない。 */
         for (size_t k = done; k < started; k++)
           close(fileno(inputs[k]));
@@ -667,7 +730,7 @@ static void check_deferred(Traversal *t) {
           ok = wire_module(&out, &t->units[index], &t->modules[index]);
         }
         if (!ok || fflush(out.file))
-          abort();
+          _exit(2);
         _exit(0);
       }
       close(ends[1]);
@@ -680,7 +743,9 @@ static void check_deferred(Traversal *t) {
         break;
       }
       pids[started] = pid;
+      g_v2_child_pids[started] = (sig_atomic_t)pid;
       inputs[started++] = input;
+      g_v2_child_count = (sig_atomic_t)started;
     }
     if (done == started)
       break;
@@ -692,25 +757,55 @@ static void check_deferred(Traversal *t) {
         ok = wire_module(&in, &t->units[t->queue[i]], &t->modules[t->queue[i]]);
     fclose(inputs[done]);
     int status = 0;
-    while (waitpid(pids[done], &status, 0) < 0 && errno == EINTR)
-      continue;
+    pid_t waited;
+    do {
+      waited = waitpid(pids[done], &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    pid_t expected_pid = pids[done];
+    g_v2_child_pids[done] = 0;
     done++;
-    if (ok && !status)
+    if (ok && waited == expected_pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
       continue;
     /* 検査できなかった組を「問題なし」と扱わない。同じプロセスで落ちた場合と同じ終わり方にそろえる。 */
     for (size_t k = done; k < started; k++) {
       kill(pids[k], SIGKILL);
-      waitpid(pids[k], NULL, 0);
+      while (waitpid(pids[k], NULL, 0) < 0 && errno == EINTR)
+        continue;
+      g_v2_child_pids[k] = 0;
+    }
+    g_v2_child_count = 0;
+    if (sigs_installed) {
+      sigaction(SIGTERM, &prev_term, NULL);
+      sigaction(SIGINT, &prev_int, NULL);
     }
     fputs("pulsec-check-c: a checker process ended without a result\n", stderr);
-    if (WIFSIGNALED(status)) {
+    if (ok && waited == expected_pid && WIFSIGNALED(status)) {
       signal(WTERMSIG(status), SIG_DFL);
       raise(WTERMSIG(status));
     }
-    exit(WIFEXITED(status) && WEXITSTATUS(status) ? WEXITSTATUS(status) : 2);
+    exit(waited == expected_pid && WIFEXITED(status) && WEXITSTATUS(status) ? WEXITSTATUS(status) : 2);
+  }
+  if (sigs_installed) {
+    g_v2_child_count = 0;
+    sigaction(SIGTERM, &prev_term, NULL);
+    sigaction(SIGINT, &prev_int, NULL);
+  }
+  /* forkが途中で失敗した場合、残りを親プロセスで連続実行するとバッチ間隔離が崩れる。辞退してtscへ回す。 */
+  if (t->batches && started < t->batches) {
+    for (size_t i = 0; i < t->queued; i++) {
+      if (batch[i] < started)
+        continue;
+      Module *m = t->units[t->queue[i]].module;
+      if (m) {
+        m->unsupported = true;
+        if (!m->unsupported_reason)
+          m->unsupported_reason = "parallel worker creation failed";
+      }
+    }
+    return;
   }
 #endif
-  /* 隔離しない場合と、forkできなくなった残りは、このプロセスで順に検査する。 */
+  /* 隔離しない場合は、このプロセスで順に検査する。 */
   for (size_t i = 0; i < t->queued; i++) {
     if (batch[i] < started)
       continue;
@@ -832,7 +927,7 @@ void v2_run_project(Project *p) {
   for (size_t i = 0; i < p->count; i++) {
     Module *m = p->files[i];
     for (Edge *e = m->edges; e; e = e->next)
-      if (e->target && e->target->v2_index < p->count)
+      if (e->target && e->target->v2_index < p->count && units[e->target->v2_index].module == e->target)
         imported[e->target->v2_index] = true;
     if (m->unsupported)
       continue;
@@ -850,7 +945,7 @@ void v2_run_project(Project *p) {
       /* declare moduleの拡張先は、拡張する側より先に検査を終えていなければならない。 */
       Module *target = augmentation_target(p, &p->arena, m,
           format(&p->arena, "%.*s", (int)a->atoms[name].length, src + a->atoms[name].start));
-      if (target && target->v2_index < p->count)
+      if (target && target->v2_index < p->count && units[target->v2_index].module == target)
         imported[target->v2_index] = true;
     }
   }
@@ -864,7 +959,7 @@ void v2_run_project(Project *p) {
     bodies += modules[i].suspend;
     weight += modules[i].suspend ? units[i].ast.nodes_len : 0;
   }
-  if (!v2_should_isolate(bodies, weight))
+  if (getenv("PULSEC_V2_NO_ISOLATE") || !v2_should_isolate(bodies, weight))
     for (size_t i = 0; i < p->count; i++)
       modules[i].suspend = false;
   for (size_t i = 0; i < p->count; i++)

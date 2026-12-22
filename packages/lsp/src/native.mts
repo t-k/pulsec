@@ -1,10 +1,10 @@
 // Diagnostics of saved documents from `pulsec-check-c`, which checks the project on disk in a process
 // of its own. Whatever this module cannot vouch for is declined, and a TypeScript program decides.
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { hash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type TsTypes from 'typescript'
 import { compiler, parseProject, resolveNativeCheckCBin } from '@pulsec/check/runtime'
@@ -93,7 +93,7 @@ export function parseNativeOutput(stdout: string, status: unknown): RawDiagnosti
   return entries.every(isLocated) ? entries : undefined
 }
 
-/** A process that the documents of one flush share. It is killed when none of them waits any more. */
+/** A process that the documents of one flush share. It is killed (along with any forked workers) when none of them waits any more. */
 class SharedRun {
   readonly output: Promise<RawDiagnostic[] | undefined>
   private readonly controller = new AbortController()
@@ -101,22 +101,80 @@ class SharedRun {
 
   constructor(bin: string, args: readonly string[]) {
     this.output = new Promise((settle) => {
+      let settled = false
+      const finish = (value: RawDiagnostic[] | undefined): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.controller.signal.removeEventListener('abort', onAbort)
+        settle(value)
+      }
+      const detached = process.platform !== 'win32'
+      let child: ReturnType<typeof spawn>
       try {
-        execFile(
-          bin,
-          args,
-          {
-            encoding: 'utf8',
-            maxBuffer: MAX_OUTPUT_BYTES,
-            signal: this.controller.signal,
-            timeout: TIMEOUT_MS,
-            windowsHide: true,
-          },
-          (error, stdout) => settle(parseNativeOutput(stdout, error ? error.code : 0)),
-        )
+        child = spawn(bin, args, {
+          detached,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
       } catch {
         settle(undefined)
+        return
       }
+      const killTree = (): void => {
+        if (child.exitCode !== null || child.signalCode !== null) return
+        const pid = child.pid
+        try {
+          if (detached && pid !== undefined) process.kill(-pid, 'SIGTERM')
+          else child.kill('SIGTERM')
+        } catch {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            // Already exited.
+          }
+        }
+        if (detached && pid !== undefined) {
+          const force = setTimeout(() => {
+            try {
+              process.kill(-pid, 'SIGKILL')
+            } catch {
+              // Process group already gone.
+            }
+          }, 500)
+          force.unref()
+        }
+      }
+      const onAbort = (): void => {
+        killTree()
+        finish(undefined)
+      }
+      this.controller.signal.addEventListener('abort', onAbort, { once: true })
+      const timer = setTimeout(() => {
+        killTree()
+        finish(undefined)
+      }, TIMEOUT_MS)
+      timer.unref()
+
+      const chunks: Buffer[] = []
+      let totalBytes = 0
+      child.stdout?.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length
+        if (totalBytes > MAX_OUTPUT_BYTES) {
+          killTree()
+          finish(undefined)
+          return
+        }
+        chunks.push(chunk)
+      })
+      child.on('error', () => finish(undefined))
+      child.on('close', (code, signal) => {
+        if (signal !== null || code === null) {
+          finish(undefined)
+          return
+        }
+        finish(parseNativeOutput(Buffer.concat(chunks).toString('utf8'), code))
+      })
     })
   }
 
@@ -211,9 +269,19 @@ function isSaved(file: string, text: string): boolean {
  */
 function rootFiles(tsconfig: string): Set<string> | undefined {
   try {
-    const { rootNames, configFileParsingDiagnostics } = parseProject([], { tsconfig })
+    const { rootNames, options, configFileParsingDiagnostics } = parseProject([], { tsconfig })
     if (configFileParsingDiagnostics?.length) return undefined
-    return new Set(rootNames.map((name) => pathKey(resolve(name))))
+    // The native checker always excludes `outDir`, whereas TypeScript keeps files under `outDir`
+    // when `exclude` is explicitly specified. Never vouch for files under `outDir`.
+    const outKey = typeof options?.outDir === 'string' && options.outDir ? canonicalKey(options.outDir) : undefined
+    const outPrefix = outKey ? (outKey.endsWith(sep) ? outKey : `${outKey}${sep}`) : undefined
+    const roots = new Set<string>()
+    for (const name of rootNames) {
+      const key = canonicalKey(name)
+      if (outKey && (key === outKey || key.startsWith(outPrefix!))) continue
+      roots.add(key)
+    }
+    return roots
   } catch {
     return undefined
   }
@@ -244,7 +312,8 @@ function relatedLocations(entry: RawDiagnostic, document: TextDocument, isDocume
     let target = document
     if (!isDocument(item.fileName)) {
       try {
-        target = new TextDocument(pathToFileURL(path).href, 0, readFileSync(path, 'utf8'))
+        const raw = readFileSync(path, 'utf8')
+        target = new TextDocument(pathToFileURL(path).href, 0, raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw)
       } catch {
         continue
       }
@@ -338,7 +407,7 @@ export class NativeChecker {
       lint && this.start(bin, 'lint', lint.tsconfig, '--rule', lint.rules.map(({ name }) => name).join(','))
     const runs = [checking, linting].filter((run) => run !== undefined)
     const leave = (): void => runs.forEach((run) => run.leave())
-    const key = pathKey(file)
+    const key = canonicalKey(file)
     if (![check, lint?.tsconfig].every((tsconfig) => tsconfig === undefined || this.rootsOf(tsconfig)?.has(key))) {
       leave()
       return undefined

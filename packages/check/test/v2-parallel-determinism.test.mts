@@ -61,10 +61,11 @@ function project(t: import('node:test').TestContext, isBroken: (index: number) =
   return dir
 }
 
-function run(dir: string, args: string[], singleThread: boolean) {
+function run(dir: string, args: string[], mode: 'single' | 'parallel' | 'no-isolate') {
   const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const name of ['PULSEC_SINGLE_THREAD', 'PULSEC_NATIVE_STATS', 'PULSEC_C_V2']) delete env[name]
-  if (singleThread) env.PULSEC_SINGLE_THREAD = '1'
+  for (const name of ['PULSEC_SINGLE_THREAD', 'PULSEC_V2_NO_ISOLATE', 'PULSEC_NATIVE_STATS', 'PULSEC_C_V2']) delete env[name]
+  if (mode === 'single') env.PULSEC_SINGLE_THREAD = '1'
+  if (mode === 'no-isolate') env.PULSEC_V2_NO_ISOLATE = '1'
   const result = spawnSync(bin, [...args, '-p', join(dir, 'tsconfig.json')], { env })
   assert.equal(result.error, undefined)
   assert.equal(result.signal, null, `${args.join(' ')} was killed by ${result.signal}`)
@@ -86,21 +87,21 @@ for (const { name, args } of commands) {
   test(`${name} is byte-identical with and without PULSEC_SINGLE_THREAD on mixed modules`, { skip }, (t) => {
     const isBroken = (index: number) => index % 3 === 1
     const dir = project(t, isBroken)
-    const expected = run(dir, args, true)
+    const expected = run(dir, args, 'single')
     const stdout = text(expected.stdout)
     assert.equal(expected.status, 1, `stdout: ${stdout}\nstderr: ${text(expected.stderr)}`)
     // Guard against comparing two empty or declined outputs.
     for (let i = 0; i < moduleCount; i++) {
       assert.equal(stdout.includes(`${moduleName(i)}.ts`), isBroken(i), `${moduleName(i)} in: ${stdout}`)
     }
-    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
   })
 
   test(`${name} is byte-identical with and without PULSEC_SINGLE_THREAD on clean modules`, { skip }, (t) => {
     const dir = project(t, () => false)
-    const expected = run(dir, args, true)
+    const expected = run(dir, args, 'single')
     assert.equal(expected.status, 0, `stdout: ${text(expected.stdout)}\nstderr: ${text(expected.stderr)}`)
-    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
   })
 }
 
@@ -158,25 +159,27 @@ for (const { name, args } of commands) {
   test(`${name} is byte-identical when ${leafCount} leaf modules run in forked batches`, { skip }, (t) => {
     const isBroken = (index: number) => index % 3 === 1
     const dir = leafProject(t, (index) => (isBroken(index) ? 'broken' : 'clean'))
-    const expected = run(dir, args, true)
+    const expected = run(dir, args, 'single')
     const stdout = text(expected.stdout)
     assert.equal(expected.status, 1, `stdout: ${stdout}\nstderr: ${text(expected.stderr)}`)
     for (let i = 0; i < leafCount; i++) {
       assert.equal(stdout.includes(`${moduleName(i)}.ts`), isBroken(i), `${moduleName(i)} in: ${stdout}`)
     }
-    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+    assert.deepEqual(run(dir, args, 'no-isolate'), expected)
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
   })
 
   test(`${name} reports declined leaf modules identically from forked batches`, { skip }, (t) => {
     const isDeclined = (index: number) => index % 5 === 2
     const dir = leafProject(t, (index) => (isDeclined(index) ? 'declined' : 'clean'))
-    const expected = run(dir, args, true)
+    const expected = run(dir, args, 'single')
     const stderr = text(expected.stderr)
     assert.equal(expected.status, 2, `stdout: ${text(expected.stdout)}\nstderr: ${stderr}`)
     for (let i = 0; i < leafCount; i++) {
       assert.equal(stderr.includes(`${moduleName(i)}.ts`), isDeclined(i), `${moduleName(i)} in: ${stderr}`)
     }
-    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+    assert.deepEqual(run(dir, args, 'no-isolate'), expected)
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
   })
 }
 
@@ -193,7 +196,10 @@ function forkStats(dir: string) {
 
 test('the leaf project really uses forked batches', { skip }, (t) => {
   // base.ts is imported, so only its annotated function bodies are deferred.
-  assert.deepEqual(forkStats(leafProject(t, () => 'clean')), { deferred: leafCount + 1, batches: 8 })
+  assert.deepEqual(forkStats(leafProject(t, () => 'clean')), {
+    deferred: leafCount + 1,
+    batches: process.platform === 'win32' ? 0 : 8,
+  })
 })
 
 // index.ts re-exports every other module, so index.ts is the only module that
@@ -256,13 +262,14 @@ for (const { name, args } of commands) {
   test(`${name} is byte-identical when a barrel re-exports ${barrelModules} modules`, { skip }, (t) => {
     const isBroken = (index: number) => index % 3 === 1
     const dir = barrelProject(t, (index) => (isBroken(index) ? 'broken' : 'clean'))
-    const expected = run(dir, args, true)
+    const expected = run(dir, args, 'single')
     const stdout = text(expected.stdout)
     assert.equal(expected.status, 1, `stdout: ${stdout}\nstderr: ${text(expected.stderr)}`)
     for (let i = 0; i < barrelModules; i++) {
       assert.equal(stdout.includes(`${moduleName(i)}.ts`), isBroken(i), `${moduleName(i)} in: ${stdout}`)
     }
-    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+    assert.deepEqual(run(dir, args, 'no-isolate'), expected)
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
   })
 }
 
@@ -270,16 +277,23 @@ test('a body declined in a forked batch is reported identically and still exits 
   const isDeclined = (index: number) => index % 5 === 2
   const dir = barrelProject(t, (index) => (isDeclined(index) ? 'declined' : 'clean'))
   const args = ['check', '--v2']
-  const expected = run(dir, args, true)
+  const expected = run(dir, args, 'single')
   const stderr = text(expected.stderr)
   assert.equal(expected.status, 2, `stdout: ${text(expected.stdout)}\nstderr: ${stderr}`)
   // Importers stay checked because the exported types were known before the body failed.
   for (let i = 0; i < barrelModules; i++) {
     assert.equal(stderr.includes(`${moduleName(i)}.ts`), isDeclined(i), `${moduleName(i)} in: ${stderr}`)
   }
-  for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+  // Without suspension, importers also cascade-decline on stderr, while exit status and stdout still match.
+  const noIsolate = run(dir, args, 'no-isolate')
+  assert.equal(noIsolate.status, 2)
+  assert.equal(noIsolate.stdout, expected.stdout)
+  for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, 'parallel'), expected)
 })
 
 test('the barrel project defers every module', { skip }, (t) => {
-  assert.deepEqual(forkStats(barrelProject(t, () => 'clean')), { deferred: barrelModules + 1, batches: 8 })
+  assert.deepEqual(forkStats(barrelProject(t, () => 'clean')), {
+    deferred: barrelModules + 1,
+    batches: process.platform === 'win32' ? 0 : 8,
+  })
 })

@@ -189,6 +189,17 @@ export function startServer(options: ServerOptions): LanguageServer {
     state.asked = false
   }
 
+  let flushQueued = false
+
+  function scheduleFlushAgain(): void {
+    if (flushQueued || done || shuttingDown || blocked || timer !== undefined || pulls()) return
+    flushQueued = true
+    queueMicrotask(() => {
+      flushQueued = false
+      flushAgain()
+    })
+  }
+
   /**
    * The native run to wait for before `compute(state)`. Undefined when there is nothing to wait for:
    * `source` is current, or only a TypeScript program can make it so.
@@ -206,6 +217,7 @@ export function startServer(options: ServerOptions): LanguageServer {
       if (state.run !== run) return
       state.run = undefined
       if (source) setSource(state, source)
+      scheduleFlushAgain()
     }
     const run: NativeRun = {
       abort: () => controller.abort(),
@@ -250,8 +262,11 @@ export function startServer(options: ServerOptions): LanguageServer {
   function flush(): void {
     timer = undefined
     // All runs start in the same turn, so that documents of one project share a process.
-    const runs = blocked ? [] : [...documents.values()].map((state) => (state.path ? nativeRun(state) : undefined))
-    for (const over of runs) void over?.then(flushAgain)
+    if (!blocked) {
+      for (const state of documents.values()) {
+        if (state.path) nativeRun(state)
+      }
+    }
     for (const [uri, state] of documents) {
       // `onDrain` schedules the rest.
       if (blocked) return

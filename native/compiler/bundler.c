@@ -11029,7 +11029,8 @@ _Static_assert(TMT_MIN_WHITESPACE == 1 && (TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX |
 static bool bnd_has_unsupported_ext(const char *path) {
   const char *slash = strrchr(path, '/');
   const char *bslash = strrchr(path, '\\');
-  const char *base = slash > bslash ? slash + 1 : (bslash ? bslash + 1 : path);
+  const char *sep = slash && bslash ? (slash > bslash ? slash : bslash) : (slash ? slash : bslash);
+  const char *base = sep ? sep + 1 : path;
   const char *dot = strrchr(base, '.');
   return dot && dot != base && !bnd_ext_is_supported_n((const uint8_t *)dot, strlen(dot));
 }
