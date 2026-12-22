@@ -4075,8 +4075,16 @@ static bool emit_class_decl(
     const int64_t ns = skip_trivia(src, mlim, mp);
     if (ns < 0 || (uint32_t)ns >= mlim) { ok = false; break; }
     mp = (uint32_t)ns;
-    /* Static initialization block `static { ... }` -> fallback */
-    if (src[mp] == '{') { ok = false; break; }
+    /* Static initialization block `static { ... }` declares nothing and is dropped from .d.ts.
+     * Its body has its own `await`/`return`/`arguments` rules, so the caller's full syntax check decides. */
+    if (src[mp] == '{') {
+      if (!m_static || vis != 0 || m_readonly || m_abstract || m_async || m_override) { ok = false; break; }
+      const int64_t sb_end = skip_balanced_code(src, mlim, mp, '{', '}', 0);
+      if (sb_end < 0) { ok = false; break; }
+      *self_verified_io = false;
+      mp = (uint32_t)sb_end;
+      continue;
+    }
 
     /* Generator method `*name` / `async *name`: `*` and `async` are dropped from .d.ts. */
     if (src[mp] == '*') {
@@ -4229,8 +4237,8 @@ static bool emit_class_decl(
       mp = (uint32_t)rp;
 
       if (is_ctor) {
-        /* `private constructor(...)` drops parameters in TS .d.ts -> decline conservatively. */
-        if (vis == 3 || src[mp] != '{') {
+        /* Constructor overload signatures have no body -> decline. */
+        if (src[mp] != '{') {
           buf_free(&fparams);
           buf_free(&pprops);
           ok = false;
@@ -4248,7 +4256,8 @@ static bool emit_class_decl(
         if (vis == 2) buf_append_cstr(&members, "protected ");
         else if (vis == 3) buf_append_cstr(&members, "private ");
         buf_append_cstr(&members, "constructor(");
-        buf_append(&members, fparams.data, fparams.len);
+        /* tsc drops the parameters of a private constructor but keeps its parameter properties. */
+        if (vis != 3) buf_append(&members, fparams.data, fparams.len);
         buf_append_cstr(&members, ");\n");
         mp = (uint32_t)cbody_end;
       } else if (m_set) {
@@ -4265,26 +4274,22 @@ static bool emit_class_decl(
           ok = false;
           break;
         }
-        if (vis == 3) {
-          /* Private setters are emitted as `private set name(value);` in TS -> decline conservatively. */
-          buf_free(&fparams);
-          buf_free(&pprops);
-          ok = false;
-          break;
-        }
         buf_append_cstr(&members, "    ");
         if (vis == 2) buf_append_cstr(&members, "protected ");
+        else if (vis == 3) buf_append_cstr(&members, "private ");
         if (m_static) buf_append_cstr(&members, "static ");
         buf_append_cstr(&members, "set ");
         buf_append(&members, (const char *)(src + mname.start), mname.len);
         buf_append_char(&members, '(');
-        buf_append(&members, fparams.data, fparams.len);
+        /* tsc replaces the parameter of a private setter with an untyped `value`. */
+        if (vis == 3) buf_append_cstr(&members, "value");
+        else buf_append(&members, fparams.data, fparams.len);
         buf_append_cstr(&members, ");\n");
         mp = (uint32_t)sbody_end;
       } else {
-        /* Regular method or getter: private methods emit `private name;` in TS .d.ts. */
+        /* Regular method or getter: TS emits `private name;` for methods and `private get name();` for getters. */
         if (vis == 3) {
-          if (m_abstract || m_get) {
+          if (m_abstract) {
             buf_free(&fparams);
             buf_free(&pprops);
             ok = false;
@@ -4295,6 +4300,15 @@ static bool emit_class_decl(
             brace_at = (int64_t)mp;
           } else if (src[mp] == ':') {
             brace_at = scan_type_end(src, mlim, mp + 1U, '{', ';');
+            /* The first `{` may open an object type literal in the return type. The body found past it counts
+             * only if everything before it is one valid type: a body-less signature ended by ASI must not
+             * swallow the next member. */
+            const int64_t prs = skip_trivia(src, mlim, mp + 1U);
+            const int64_t past_type = (prs > 0 && (uint32_t)prs < mlim) ? find_fn_body_brace(src, mlim, (uint32_t)prs) : -1;
+            if (past_type != brace_at) {
+              const dts_span_t otp = trim_span(src, mp + 1U, (past_type > 0) ? (uint32_t)past_type : mp + 1U);
+              brace_at = (otp.len > 0 && verify_type_1pass(src, otp.start, otp.start + otp.len)) ? past_type : -1;
+            }
             if (brace_at > 0 && (uint32_t)brace_at < mlim && src[brace_at] == '{') {
               const dts_span_t rtp = trim_span(src, mp + 1U, (uint32_t)brace_at);
               if (rtp.len == 0 || (*self_verified_io && !verify_type_1pass(src, rtp.start, rtp.start + rtp.len))) {
@@ -4317,8 +4331,9 @@ static bool emit_class_decl(
           }
           buf_append_cstr(&members, "    private ");
           if (m_static) buf_append_cstr(&members, "static ");
+          if (m_get) buf_append_cstr(&members, "get ");
           buf_append(&members, (const char *)(src + mname.start), mname.len);
-          buf_append_cstr(&members, ";\n");
+          buf_append_cstr(&members, m_get ? "();\n" : ";\n");
           mp = (uint32_t)mbody_end;
           buf_free(&fparams);
           buf_free(&pprops);
@@ -4843,6 +4858,21 @@ static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t
                        j < len && (is_id_start(body[j]) || body[j] == '[')) {
               /* `readonly prop: T` or `readonly T[]` modifier keyword is not an import reference. */
               is_prop_or_param_key = true;
+            } else if (j < len && body[j] == '(' && st >= 4U && body[st - 1U] == ' ' &&
+                       (memcmp(body + st - 4U, "get", 3) == 0 || memcmp(body + st - 4U, "set", 3) == 0) &&
+                       (st == 4U || !is_id_part(body[st - 5U]))) {
+              /* Accessor name in `get name(` / `set name(` is a member name, not a reference. */
+              is_prop_or_param_key = true;
+            } else if (id_len == 5U && memcmp(body + st, "value", 5) == 0 &&
+                       j < len && body[j] == ')' && st > 0 && body[st - 1U] == '(') {
+              /* Untyped parameter of an emitted `private set name(value);`. Parenthesized types such as
+               * `keyof (value)` have no `set name` in front of the parenthesis and stay references. */
+              uint32_t an = st - 1U;
+              while (an > 0 && is_id_part(body[an - 1U])) an--;
+              if (an + 1U < st && an >= 4U && body[an - 1U] == ' ' && memcmp(body + an - 4U, "set", 3) == 0 &&
+                  (an == 4U || !is_id_part(body[an - 5U]))) {
+                is_prop_or_param_key = true;
+              }
             }
             if (!is_prop_or_param_key) {
               slot->flags |= TGT_F_USED;
