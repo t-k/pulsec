@@ -6,8 +6,8 @@
 
 Measured across all production C/C++ sources in `native/` and `packages/` (excluding `test/`, `bench/`, `vendor/`, and verification harnesses):
 
-- **Total production C functions**: **2,967** (`2,326` handwritten C + `641` F\*/Pulse KaRaMeL-extracted)
-- **Formally proved (unbounded)**: **1,229 / 2,967 (41.4%)** — `641` F\*/Pulse KaRaMeL-extracted + `588` PAL-proved handwritten C (`25.3%` of handwritten C)
+- **Total production C functions**: **3,093** (`2,452` handwritten C + `641` F\*/Pulse KaRaMeL-extracted)
+- **Formally proved (unbounded)**: **1,273 / 3,093 (41.2%)** — `641` F\*/Pulse KaRaMeL-extracted + `632` PAL-proved handwritten C (`25.8%` of handwritten C)
 - **Explicitly accounted exceptions (`verification/unproved-c.tsv`)**: **1,738** (`0` unreviewed legacy functions)
   - **Permanent TCB boundaries** (`FFI`, `IO`, `STUB`, `WRAPPER`): **303** functions
   - **Reducible verification debt** (`PTR_GRAPH`, `ALLOC`, `RECURSION`, `CSTR`, `SIMD`, etc.): **1,435** functions (every non-TCB exception is required by `scripts/check-proved-c.py` to reference a CI-registered formal alternative: CBMC/TMC harness, TLA+ model, Z3 SMT check, or libFuzzer target, and pure/PAL-provable functions are mechanically rejected from being excepted)

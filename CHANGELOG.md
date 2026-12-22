@@ -17,9 +17,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `--stats` and `--verbose` CLI flags that print the active backend (native `pulsec-check-c` vs fallback), elapsed time, and decline reasons to stderr without requiring environment variables.
 - **Vite CSS Minification via `@pulsec/css` (`@pulsec/vite@0.3.19`)**:
   - Added `cssMinify?: boolean` (default `false`) option to `@pulsec/vite` to minify emitted CSS assets using `@pulsec/css` (optional peerDependency).
+- **Vitest Compatibility Matchers (`@pulsec/test@0.1.1`)**:
+  - Added `toMatchObject`, `toBeCloseTo`, `toHaveBeenLastCalledWith`, and asymmetric matchers (`expect.any`, `expect.anything`, `expect.objectContaining`, `expect.arrayContaining`, `expect.stringContaining`, `expect.stringMatching`), and aligned `toEqual` with Vitest semantics (`{ a: 1, b: undefined }` equals `{ a: 1 }`, while `toStrictEqual` distinguishes them).
+- **Distinct `@import` Diagnostics (`@pulsec/css@0.1.1`)**:
+  - Separated CSS bundling errors into distinct causes (circular `@import` chain, missing/unreadable file, unsupported `layer()`/`supports()` conditions, syntax, and late external `@import`).
+- **Security Policy (`SECURITY.md`)**:
+  - Added `SECURITY.md` with private vulnerability reporting instructions via GitHub Security Advisories, supported versions, and scope.
 
 ### Fixed
 
+- **`pulsec-check-c` v2 Soundness Fixes (`@pulsec/check@0.7.1`)**:
+  - Closed false-negative misses in `pulsec-check-c` v2 across `TS2564` (uninitialized class properties under `strictPropertyInitialization`), `TS2454` (use before definite assignment), `TS2449` (class used before declaration), `TS2729` (property used before initialization), `TS18013` (private `#name` outside enclosing class), `TS2542` (readonly index signatures across dot/bracket/union/intersection/generic/`delete`), `TS2310` (recursive base types including `Partial<I>`), `TS2511` (`new` on abstract classes), and guarded conditional array element projections (`T extends readonly any[] ? T[number] : never`).
+  - Added `packages/check/test/v2-soundness.test.mts` (100 tests including a 36×5 error-injection matrix against `tsc`) and enabled default-v2 rejection checks across legacy error tests in `packages/check/c-native/test/run.mts`.
+- **Named JSON Imports in `@pulsec/bundler` (`@pulsec/bundler@0.5.1`)**:
+  - Emit named exports for top-level JSON object keys alongside `export default` across ESM, CJS, and IIFE, and report a build error when importing a missing JSON export instead of emitting an undefined identifier. Added undefined-identifier output verification in `packages/bundler/test/json-named-exports.test.mts`.
+- **Pure-JS Source Build Scripts (`@pulsec/check@0.7.1`, `@pulsec/lint@0.6.2`)**:
+  - Shipped pure-JS `packages/check/c-native/build.mjs` and `packages/lint/native/build.mjs` so source-build fallback commands work inside `node_modules/` without Node.js rejecting `.mts` type-stripping.
 - **`no-unnecessary-condition` Across `await` Boundaries (`@pulsec/lint@0.6.2`, `@pulsec/check@0.7.1`)**:
   - Fixed false positives in both the TypeScript lint engine and native C11 `pulsec-check-c` v2 engine when a mutable `let` variable is reassigned inside a closure that may execute across an `await` boundary (e.g. `let active = true; ... await fetch(); if (!active) return;`), backed by 3 new PAL-proved C kernels (`0 legacy`).
 

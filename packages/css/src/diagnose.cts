@@ -1,6 +1,6 @@
 'use strict';
 
-import type { CssBundleOptions, CssParseResult, CssRule } from '../index.cjs';
+import type { CssBundleOptions, CssParseResult, CssRule } from '../index.d.cts';
 
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
