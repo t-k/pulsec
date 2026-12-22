@@ -197,7 +197,8 @@ const pathKey = (path: string): string => {
   return process.platform === 'win32' ? posix.toLowerCase() : posix
 }
 
-const samePath = (a: string, b: string): boolean => pathKey(a) === pathKey(b)
+const samePathSet = (a: readonly string[], b: readonly string[]): boolean =>
+  sameNames([...new Set(a.map(pathKey))].sort(), [...new Set(b.map(pathKey))].sort())
 
 const parentKey = (path: string): string => pathKey(dirname(path))
 
@@ -205,7 +206,7 @@ const probeRealpath: Probe<string> = (path, directory) => {
   const location = directory.realpath()
   const { value, found } = realpath(path)
   // An entry that is a link never has its own path as its real path.
-  return { value, settled: found && samePath(value, join(location, basename(path))) }
+  return { value, settled: found && pathKey(value) === pathKey(join(location, basename(path))) }
 }
 
 function memoize<T>(memo: Map<string, T>, path: string, create: (path: string) => T): T {
@@ -282,7 +283,7 @@ class DiskView {
     const directory = memoize(this.parents, parentKey(path), () => new ProbedDirectory(parent))
     const { value, settled } = probe(path, directory)
     // `dirname` only names the directory that holds the entry when the path is normalized.
-    const normalized = samePath(resolve(path), path)
+    const normalized = pathKey(resolve(path)) === pathKey(path)
     return { path, value, vouchedBy: settled && normalized ? directory : undefined }
   }
 
@@ -375,7 +376,7 @@ class IncrementalProject {
   private hasSameFilesWith(file: string): boolean {
     if (this.file === file) return true
     if (!this.program || !this.disk.isFile(this.file) || !this.disk.isFile(file)) return false
-    return sameNames(this.parse(file).rootNames, this.config!.rootNames)
+    return samePathSet(this.parse(file).rootNames, this.config!.rootNames)
   }
 
   private host(): TsTypes.CompilerHost {
