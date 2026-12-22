@@ -16,7 +16,7 @@ import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -233,7 +233,11 @@ async function benchWasm() {
   }
   const loaderUrl = fromRoot('packages/wasm/dist/index.mjs');
   const binary = fs.readFileSync(wasm.file);
-  const size = { raw: binary.length, gzip: gzipSync(binary).length };
+  const size = {
+    raw: binary.length,
+    gzip: gzipSync(binary).length,
+    brotli: brotliCompressSync(binary).length,
+  };
 
   // A fresh process per sample: V8 reuses compiled modules for identical bytes within one process.
   const probe = 'const m = await import(process.argv[1]); const t = performance.now(); await m.init(); process.stdout.write(String(performance.now() - t));';
@@ -241,12 +245,15 @@ async function benchWasm() {
   coldMs();
   const initMs = median(Array.from({ length: rounds }, coldMs));
   results.wasm = { size, initMs };
+  const kb = (b) => `${(b / 1024).toFixed(1)} KiB (${b.toLocaleString('en-US')} B)`;
   table(
-    '`@pulsec/wasm` cold start and size',
+    '`@pulsec/wasm` cold start and binary size',
     ['Metric', 'Value'],
     [
       ['`init()` in a fresh process (median)', fmt(initMs)],
-      ['`pulsec.wasm` size (raw / gzip)', `${size.raw} / ${size.gzip} bytes`],
+      ['`pulsec.wasm` raw size', kb(size.raw)],
+      ['`pulsec.wasm` gzip size', kb(size.gzip)],
+      ['`pulsec.wasm` brotli size', kb(size.brotli)],
     ],
   );
 

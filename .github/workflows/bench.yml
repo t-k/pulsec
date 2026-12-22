@@ -128,12 +128,21 @@ jobs:
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
             --summary "$BENCH_TMP/bench-summary.md"
+      - name: Ensure wasm-ld is available for @pulsec/wasm benchmark (Ubuntu)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang lld
+          fi
       - name: Run new package benchmarks (@pulsec/css, @pulsec/wasm, @pulsec/test, @pulsec/lsp)
         shell: bash
         run: |
           node scripts/bench-new-packages.mts \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
+            --json "$BENCH_TMP/new-packages-results.json" \
             --summary "$BENCH_TMP/bench-summary.md"
       - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
         shell: bash
@@ -180,6 +189,7 @@ jobs:
           path: |
             ${{ env.BENCH_TMP }}/bench-summary.md
             ${{ env.BENCH_TMP }}/bench-metadata.json
+            ${{ env.BENCH_TMP }}/new-packages-results.json
             ${{ env.BENCH_TMP }}/realworld-results.json
           if-no-files-found: ignore
           retention-days: 3
