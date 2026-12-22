@@ -70,6 +70,10 @@ try {
     JSON.stringify({ name: 'pulsec-smoke-app', private: true, type: 'module' }, null, 2) + '\n',
   );
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
+  // Local `npm pack` does not include a prebuilt `@pulsec/<platform>` optionalDependency,
+  // and `pulsec` intentionally omits a root `install` lifecycle script (avoiding pnpm v10+
+  // build-script warnings), so trigger the explicit source-build fallback here.
+  run(process.execPath, [path.join(appDir, 'node_modules/pulsec/dist/scripts/install.mjs')], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
   for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/css', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint', '@pulsec/lsp']) {
