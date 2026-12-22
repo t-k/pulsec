@@ -8,9 +8,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.12.1] - 2026-12-22
 
+### Added
+
+- **`pulsec-lint` CLI DX (`@pulsec/lint@0.6.2`)**:
+  - Automatically discovers `pulsec-lint.config.{mjs,js,cjs,mts,ts}` in the current working directory (with `--no-config` to opt out).
+  - Added `--preset <recommended|strict>` and repeatable/comma-separated `--rule <name>` CLI flags so simple projects can run typed lint without a config file.
+- **`pulsec-check` Backend Observability (`@pulsec/check@0.7.1`)**:
+  - Added `--stats` and `--verbose` CLI flags that print the active backend (native `pulsec-check-c` vs fallback), elapsed time, and decline reasons to stderr without requiring environment variables.
+- **Vite CSS Minification via `@pulsec/css` (`@pulsec/vite@0.3.19`)**:
+  - Added `cssMinify?: boolean` (default `false`) option to `@pulsec/vite` to minify emitted CSS assets using `@pulsec/css` (optional peerDependency).
+
+### Fixed
+
+- **`no-unnecessary-condition` Across `await` Boundaries (`@pulsec/lint@0.6.2`, `@pulsec/check@0.7.1`)**:
+  - Fixed false positives in both the TypeScript lint engine and native C11 `pulsec-check-c` v2 engine when a mutable `let` variable is reassigned inside a closure that may execute across an `await` boundary (e.g. `let active = true; ... await fetch(); if (!active) return;`), backed by 3 new PAL-proved C kernels (`0 legacy`).
+
 ### Changed
 
-- Ensure `clang` and `lld` (`wasm-ld`) are installed in the GitHub Actions `Release` publish job so `@pulsec/wasm` builds and publishes via npm Trusted Publisher (OIDC) provenance.
+- **Clean `pnpm v10+` Installs (`pulsec@0.12.1`)**:
+  - Removed the root `package.json` `"install"` lifecycle script (previously only a fallback for platforms without prebuilt `@pulsec/<platform>` binaries) so `pnpm install` produces zero `Ignored build scripts: pulsec` warnings. Non-prebuilt platforms can build from source explicitly via `npm run build:native`.
+- **Faster CI & Release Pipelines**:
+  - Parallelized `verify`, `prebuilt`, and `formal` jobs in `.github/workflows/release.yml`, parallelized Alpine musl container builds in `.github/workflows/prebuilt.yml`, and scoped PAL cache keys per shard in `.github/workflows/formal.yml`.
+  - Installed `clang` and `lld` (`wasm-ld`) in the `Release` publish job so `@pulsec/wasm` builds and publishes via npm Trusted Publisher (OIDC) provenance.
 - Patch release across `pulsec` 0.12.1 and all `@pulsec/*` packages (`@pulsec/css` 0.1.1, `@pulsec/wasm` 0.1.1, `@pulsec/test` 0.1.1, `@pulsec/lsp` 0.1.1, `@pulsec/check` 0.7.1, `@pulsec/lint` 0.6.2, `@pulsec/bundler` 0.5.1, `@pulsec/analyzer` 0.4.15, `@pulsec/minifier` 0.2.15, `@pulsec/dts` 0.2.19, `@pulsec/vite` 0.3.19, `@pulsec/vitest` 0.3.19, `@pulsec/node` 0.1.22) to validate OIDC Trusted Publisher configuration for the four newly added packages.
 
 ## [0.12.0] - 2026-12-22
