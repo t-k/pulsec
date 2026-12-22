@@ -191,11 +191,21 @@ function realpath(path: string): { value: string; found: boolean } {
   }
 }
 
+const samePath = (a: string, b: string): boolean =>
+  process.platform === 'win32'
+    ? toPosix(a).toLowerCase() === toPosix(b).toLowerCase()
+    : toPosix(a) === toPosix(b)
+
+const parentKey = (path: string): string => {
+  const dir = toPosix(dirname(path))
+  return process.platform === 'win32' ? dir.toLowerCase() : dir
+}
+
 const probeRealpath: Probe<string> = (path, directory) => {
   const location = directory.realpath()
   const { value, found } = realpath(path)
   // An entry that is a link never has its own path as its real path.
-  return { value, settled: found && value === join(location, basename(path)) }
+  return { value, settled: found && samePath(value, join(location, basename(path))) }
 }
 
 function memoize<T>(memo: Map<string, T>, path: string, create: (path: string) => T): T {
@@ -267,10 +277,11 @@ class DiskView {
   }
 
   private ask<T>(probe: Probe<T>, path: string): Answer<T> {
-    const directory = memoize(this.parents, dirname(path), (parent) => new ProbedDirectory(parent))
+    const parent = dirname(path)
+    const directory = memoize(this.parents, parentKey(path), () => new ProbedDirectory(parent))
     const { value, settled } = probe(path, directory)
     // `dirname` only names the directory that holds the entry when the path is normalized.
-    const normalized = toPosix(resolve(path)) === toPosix(path)
+    const normalized = samePath(resolve(path), path)
     return { value, vouchedBy: settled && normalized ? directory : undefined }
   }
 
