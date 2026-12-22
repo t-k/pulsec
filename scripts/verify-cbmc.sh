@@ -264,9 +264,45 @@ INC_V2="-Ipackages/check/c-native -Ipackages/check/c-native/v2 -Inative/compiler
 # Refresh dual Custard.c / Custard.simd.c slice for patch-equivalence proofs.
 node scripts/slice-custard-patches.mts . build/cbmc-gen
 
+# 名前付きimportだけのグラフなので、名前空間の処理に入ればその時点で失敗させる。
+# 条件とelse側は本体のまま残し、キューの初期容量だけを変更できるようにする。
+ts_slice=build/cbmc-gen/bundler-tree-shaking.c
+sed -n '/^static bool run_tree_shaking(/,/^}/p' native/compiler/bundler.c |
+  sed 's/uint32_t wcap = 256U;/uint32_t wcap = TS_WQ_CAP;/
+    /if (ib->is_namespace) {/,/^      } else if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {/ {
+      /if (ib->is_namespace) {/a\
+        assert(0);
+      /if (ib->is_namespace) {/b
+      /^      } else if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {/b
+      d
+    }' >"$SCRATCH/tree-shaking.c"
+if [ "$(grep -Fc '        assert(0);' "$SCRATCH/tree-shaking.c")" != "1" ] ||
+   [ "$(grep -c 'uint32_t wcap = TS_WQ_CAP;' "$SCRATCH/tree-shaking.c")" != "1" ] ||
+   [ "$(grep -c '^static bool run_tree_shaking(' "$SCRATCH/tree-shaking.c")" != "1" ] ||
+   [ "$(tail -n 1 "$SCRATCH/tree-shaking.c")" != "}" ]; then
+  echo "cannot slice run_tree_shaking out of native/compiler/bundler.c" >&2
+  exit 1
+fi
+mv "$SCRATCH/tree-shaking.c" "$ts_slice"
+INC_TS="-Ibuild/cbmc-gen $INC_STD -DBND_VERIFY_TREE_SHAKING"
+
+# 各スコープに束縛が1つある場合の候補選択と伝播を本体から抽出する。
+sed -n '/} fast_mangle_entry_t;/,/^    };/p
+  /uint64_t used = sc->scopes\[sid\].used_mask;/,/int32_t cchild =/p
+  /uint64_t avail = ~(blocked_mask | used);/,/^          }$/p' native/compiler/minifier.c >"$SCRATCH/mangle.c"
+for marker in 'fast_tab[64]' 'sym_ref_head[idx];' 'sym->mangled_len ='; do
+  grep -Fq "$marker" "$SCRATCH/mangle.c" || exit 1
+done
+mv "$SCRATCH/mangle.c" build/cbmc-gen/minifier-mangle.c
+schedule_proof "minifier_capture" "minifier.c (nested mangled names and catch pinning)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD -Ibuild/cbmc-gen -DMIN_VERIFY_CAPTURE" "--function proof_min_capture --unwind 5 --object-bits 12"
+
 # Schedule heaviest proofs first (LPT order) to minimize parallel makespan.
 schedule_proof "custard_trivia_from" "Custard.simd.c (trivia_from ASCII fast-path == unmodified Custard.c)" \
   "verification/cbmc/verify_custard_patches.c" "$INC_CUSTARD" "--function proof_custard_trivia_from --unwind 5 --object-bits 12"
+
+schedule_proof "bundler_ts_2x2" "bundler.c (run_tree_shaking: 2 modules x 2 statements, cross-module cycles)" \
+  "verification/cbmc/verify_bundler.c" "$INC_TS -DTS_MODS=2U -DTS_STMTS=2U" "--function proof_bnd_tree_shaking --unwind 5 --object-bits 12"
 
 schedule_proof "custard_patches_core" "Custard.simd.c (LUT/word/same_bytes/clear_marks/name_seen == Custard.c)" \
   "verification/cbmc/verify_custard_patches.c" "$INC_CUSTARD" "--function proof_custard_patches_core --unwind 9 --object-bits 12"
@@ -291,6 +327,26 @@ schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
 
 schedule_proof "dts_utf8_equiv" "dts.c (tmt_dts_valid_utf8 == RFC 3629 spec)" \
   "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_utf8_equivalence --unwind 14 --object-bits 12"
+
+# Shadowing: every nesting of 3 scopes; `var` runs also vary which scope is a function.
+for shape in 1:0:false 0:0:false 1:1:false 0:1:false 1:1:true; do
+  parent2=${shape%%:*}
+  rest=${shape#*:}
+  vars=${rest%%:*}
+  fn1=${rest#*:}
+  schedule_proof "minifier_shadow_p${parent2}_v${vars}_${fn1}" "minifier.c (scope lookup keeps shadowing: parent=$parent2 var=$vars fn=$fn1)" \
+    "verification/cbmc/verify_minifier.c" "$INC_STD -DMIN_VERIFY_SCOPE -DP_PARENT2=$parent2 -DP_VARS=$vars -DP_FN1=$fn1 -DP_FN2=false" \
+    "--function proof_min_scope_shadowing --unwind 4 --object-bits 12"
+done
+
+schedule_proof "bundler_ts_1x4" "bundler.c (run_tree_shaking: 1 module x 4 statements, reachability & leaks)" \
+  "verification/cbmc/verify_bundler.c" "$INC_TS -DTS_MODS=1U -DTS_STMTS=4U" "--function proof_bnd_tree_shaking --unwind 5 --object-bits 12"
+
+schedule_proof "bundler_ts_1x3_grow" "bundler.c (run_tree_shaking: 1x3, exact live set, worklist growth/OOM)" \
+  "verification/cbmc/verify_bundler.c" "$INC_TS -DTS_MODS=1U -DTS_STMTS=3U -DTS_WQ_CAP=1U" "--function proof_bnd_tree_shaking --unwind 4 --object-bits 12"
+
+schedule_proof "bundler_ts_2x1_grow" "bundler.c (run_tree_shaking: 2x1, exact live set, worklist growth/OOM)" \
+  "verification/cbmc/verify_bundler.c" "$INC_TS -DTS_MODS=2U -DTS_STMTS=1U -DTS_WQ_CAP=1U" "--function proof_bnd_tree_shaking --unwind 4 --object-bits 12"
 
 schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
   "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_verify_lexer_bounds --unwind 7 --object-bits 12"
@@ -318,6 +374,27 @@ schedule_proof "lowering_enum_mul" "lowering.c (enum_apply mul/div/mod no-UB)" \
 
 schedule_proof "minifier_buf" "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
   "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_buf_lifecycle --unwind 8 --object-bits 12"
+
+schedule_proof "minifier_taint" "minifier.c (scope_mark_taint reaches exactly the descendant scopes)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD -DMIN_VERIFY_SCOPE" "--function proof_min_scope_taint --unwind 5 --object-bits 12"
+
+schedule_proof "minifier_sym_ht_grow" "minifier.c (sym_ht_grow rehash keeps bindings; OOM keeps the old table)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_sym_ht_grow --unwind 9 --object-bits 12"
+
+schedule_proof "minifier_mangled_injective" "minifier.c (encode_mangled_name: distinct ordinals, distinct names)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_mangled_injective --unwind 5 --object-bits 12"
+
+schedule_proof "minifier_mangled_reserved" "minifier.c (is_js_reserved rejects every word that cannot be a binding)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_mangled_reserved --unwind 12 --object-bits 12"
+
+schedule_proof "minifier_token_separation" "minifier.c (needs_space_between: no fused words, ++, --, comments)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_token_separation --unwind 3 --object-bits 12"
+
+schedule_proof "bundler_mark_live" "bundler-internal.h (bnd_ts_mark_live_bit monotone & idempotent)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_ts_mark_live_bit --unwind 5 --object-bits 12"
+
+schedule_proof "bundler_hoist_rules" "bundler.c (hoist predicates: ESM/lazy/CJS-star, TDZ & const rules)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_HOIST" "--function proof_bnd_hoist_rules --unwind 2 --object-bits 12"
 
 schedule_proof "bundler_ht_init" "bundler-internal.h (bnd_u64_set_t init/add/OOM)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_u64_set_init_add --unwind 3 --object-bits 12"
