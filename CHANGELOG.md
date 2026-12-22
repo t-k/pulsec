@@ -41,8 +41,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Clean `pnpm v10+` Installs (`pulsec@0.12.1`)**:
   - Removed the root `package.json` `"install"` lifecycle script (previously only a fallback for platforms without prebuilt `@pulsec/<platform>` binaries) so `pnpm install` produces zero `Ignored build scripts: pulsec` warnings. Non-prebuilt platforms can build from source explicitly via `npm run build:native`.
 - **Faster CI & Release Pipelines**:
-  - Parallelized `verify`, `prebuilt`, and `formal` jobs in `.github/workflows/release.yml`, parallelized Alpine musl container builds in `.github/workflows/prebuilt.yml`, and scoped PAL cache keys per shard in `.github/workflows/formal.yml`.
+  - Parallelized `verify`, `prebuilt`, and `formal` jobs in `.github/workflows/release.yml`, parallelized Alpine musl container builds in `.github/workflows/prebuilt.yml`, scoped PAL cache keys per shard in `.github/workflows/formal.yml`, and cached benchmark corpora in `.github/workflows/bench.yml`.
   - Installed `clang` and `lld` (`wasm-ld`) in the `Release` publish job so `@pulsec/wasm` builds and publishes via npm Trusted Publisher (OIDC) provenance.
+- **Type-Checker, Lint, LSP, and DTS Performance (`@pulsec/check@0.7.1`, `@pulsec/lint@0.6.2`, `@pulsec/lsp@0.1.1`, `@pulsec/dts@0.2.19`)**:
+  - Skipped redundant pending constraint validation during `pulsec-check-c lint`, cached per-module line tables (`Module.lines_cache`), and indexed modules in O(1) (`Module.v2_index`) to eliminate quadratic scans at multi-thousand-file scale.
+  - Coalesced check/lint disk validation, cached directory stats, and reused `ts.Program` across open project documents in `@pulsec/lsp`.
+  - Expanded native `.d.ts` emission in `native/compiler/dts.c` to handle `private constructor`, private getters/setters, object-returning private methods, and `static {}` blocks without falling back to TypeScript.
 - Patch release across `pulsec` 0.12.1 and all `@pulsec/*` packages (`@pulsec/css` 0.1.1, `@pulsec/wasm` 0.1.1, `@pulsec/test` 0.1.1, `@pulsec/lsp` 0.1.1, `@pulsec/check` 0.7.1, `@pulsec/lint` 0.6.2, `@pulsec/bundler` 0.5.1, `@pulsec/analyzer` 0.4.15, `@pulsec/minifier` 0.2.15, `@pulsec/dts` 0.2.19, `@pulsec/vite` 0.3.19, `@pulsec/vitest` 0.3.19, `@pulsec/node` 0.1.22) to validate OIDC Trusted Publisher configuration for the four newly added packages.
 
 ## [0.12.0] - 2026-12-22
