@@ -133,6 +133,7 @@
     "build:prebuilt": "node scripts/build-prebuilt.mts",
     "test": "node --test test/compiler*.test.mts",
     "test:corpus-smoke": "node scripts/corpus-smoke.mts",
+    "test:conformance": "node scripts/conformance-gate.mts",
     "check:test-companion": "node scripts/check-test-companion.mts",
     "check:diff-coverage": "node scripts/check-diff-coverage.mts",
     "check": "node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.json && node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.declarations.json",
