@@ -1,0 +1,501 @@
+// LSP 3.17 lifecycle, document synchronization, diagnostics, and code actions.
+import { readFileSync } from 'node:fs'
+import { join, sep } from 'node:path'
+import type { ProjectOptions as LintProjectOptions } from '@pulsec/lint'
+import {
+  createDiagnosticsEngine,
+  uriToPath,
+  type DiagnosticsEngine,
+  type LspDiagnostic,
+  type SourceResult,
+} from './diagnostics.mjs'
+import { TextDocument, type ContentChange, type Range, type Position } from './document.mjs'
+import { isExcludedPath } from './graph.mjs'
+import { createMessageReader, encodeMessage, ErrorCodes } from './protocol.mjs'
+
+export interface ServerOptions {
+  input: NodeJS.ReadableStream
+  output: NodeJS.WritableStream
+  check?: boolean
+  lint?: boolean
+  analyzer?: boolean
+  tsconfig?: string
+  lintOptions?: LintProjectOptions
+  debounceMs?: number
+  /** Called once, after `exit` or when the input ends. */
+  onExit?: (code: number) => void
+}
+
+export interface LanguageServer {
+  dispose(): void
+  /** Resolves with the exit code the protocol prescribes. */
+  readonly closed: Promise<number>
+}
+
+interface State {
+  document: TextDocument
+  path: string | undefined
+  /** What has to be computed again. */
+  dirty: 'all' | 'modules' | undefined
+  source: SourceResult
+  diagnostics: LspDiagnostic[]
+  published: string | undefined
+  /** When the client last opened or changed it. The latest URI of a path is its active buffer. */
+  touched: number
+}
+
+interface Params {
+  rootUri?: string | null
+  rootPath?: string | null
+  workspaceFolders?: { uri: string }[] | null
+  capabilities?: {
+    textDocument?: { diagnostic?: unknown }
+    workspace?: {
+      workspaceEdit?: { documentChanges?: boolean }
+      didChangeWatchedFiles?: { dynamicRegistration?: boolean }
+      diagnostics?: { refreshSupport?: boolean }
+    }
+  }
+  textDocument?: { uri?: string; version?: number; text?: string }
+  contentChanges?: ContentChange[]
+  text?: string
+  changes?: { uri: string }[]
+  settings?: unknown
+  range?: Range
+  context?: { only?: string[] }
+}
+
+const FIX_ALL = 'source.fixAll.pulsec'
+
+const version = (): string =>
+  (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
+
+const before = (a: Position, b: Position): boolean =>
+  a.line < b.line || (a.line === b.line && a.character < b.character)
+
+const overlaps = (a: Range, b: Range): boolean => !before(a.end, b.start) && !before(b.end, a.start)
+
+export function startServer(options: ServerOptions): LanguageServer {
+  const { input, output } = options
+  const settings = {
+    check: options.check !== false,
+    lint: options.lint !== false,
+    analyzer: options.analyzer !== false,
+    debounceMs: options.debounceMs ?? 0,
+  }
+  const documents = new Map<string, State>()
+  let roots: string[] = []
+  let engine: DiagnosticsEngine | undefined
+  let client: NonNullable<Params['capabilities']> = {}
+  let initialized = false
+  let shuttingDown = false
+  let done = false
+  let timer: NodeJS.Timeout | undefined
+  let requestId = 0
+  let touches = 0
+  let resolveClosed: (code: number) => void
+  const closed = new Promise<number>((resolve) => (resolveClosed = resolve))
+
+  // Messages wait here while the output is full.
+  const inbox: (() => void)[] = []
+  let blocked = false
+  let inputEnded = false
+
+  const send = (message: object): void => {
+    if (done || output.write(encodeMessage({ jsonrpc: '2.0', ...message })) || blocked) return
+    blocked = true
+    input.pause()
+    output.once('drain', onDrain)
+  }
+
+  function pump(): void {
+    while (!done && !blocked && inbox.length) inbox.shift()!()
+    if (inputEnded && !inbox.length) finish(shuttingDown ? 0 : 1)
+  }
+
+  function onDrain(): void {
+    blocked = false
+    pump()
+    if (done || blocked) return
+    input.resume()
+    schedule()
+  }
+  const fail = (id: unknown, code: number, message: string): void => send({ id, error: { code, message } })
+  let toldAboutTypeScript = false
+  function log(message: string): void {
+    send({ method: 'window/logMessage', params: { type: 2, message } })
+    // Without a usable compiler there are no type or lint diagnostics, which looks like clean code.
+    if (!toldAboutTypeScript && /TypeScript \S+ is required/.test(message)) {
+      toldAboutTypeScript = true
+      send({ method: 'window/showMessage', params: { type: 1, message } })
+    }
+  }
+  const request = (method: string, params?: unknown): void =>
+    send({ id: `pulsec-${++requestId}`, method, params })
+
+  const createEngine = (): DiagnosticsEngine => {
+    const next = createDiagnosticsEngine({
+      ...settings,
+      tsconfig: options.tsconfig,
+      lintOptions: options.lintOptions,
+      roots,
+      log,
+    })
+    // In the order of the last change, so that the active URI of a path wins.
+    for (const state of [...documents.values()].sort((a, b) => a.touched - b.touched)) {
+      if (state.path) next.setOverlay(state.path, state.document.text)
+    }
+    return next
+  }
+
+  function compute(state: State): void {
+    if (!state.dirty || !engine) return
+    if (state.dirty === 'all') state.source = engine.source(state.document)
+    state.diagnostics = [...state.source.diagnostics, ...engine.modules(state.document)]
+    state.dirty = undefined
+  }
+
+  function flush(): void {
+    timer = undefined
+    for (const [uri, state] of documents) {
+      // `onDrain` schedules the rest.
+      if (blocked) return
+      if (!state.path) continue
+      compute(state)
+      const { version } = state.document
+      const key = JSON.stringify([version, state.diagnostics])
+      if (key === state.published) continue
+      state.published = key
+      send({ method: 'textDocument/publishDiagnostics', params: { uri, version, diagnostics: state.diagnostics } })
+    }
+  }
+
+  // Clients that pull would show pushed diagnostics a second time.
+  const pulls = (): boolean => !!client.textDocument?.diagnostic
+
+  function schedule(): void {
+    // Nothing may follow the response to `shutdown`.
+    if (shuttingDown || pulls()) return
+    clearTimeout(timer)
+    timer = setTimeout(flush, settings.debounceMs)
+  }
+
+  /** `changed` needs everything again; other documents only depend on it through the module graph. */
+  function invalidate(changed?: State): void {
+    for (const state of documents.values()) {
+      if (!changed || state === changed) state.dirty = 'all'
+      else state.dirty ??= 'modules'
+    }
+    schedule()
+  }
+
+  // Pulling clients learn only this way that documents they did not touch have changed.
+  function refresh(): void {
+    if (pulls() && client.workspace?.diagnostics?.refreshSupport) request('workspace/diagnostic/refresh')
+  }
+
+  function finish(code: number): void {
+    if (done) return
+    done = true
+    clearTimeout(timer)
+    inbox.length = 0
+    input.removeListener('data', onData)
+    input.removeListener('end', onEnd)
+    input.removeListener('close', onClose)
+    output.removeListener('drain', onDrain)
+    input.pause()
+    resolveClosed(code)
+    options.onExit?.(code)
+  }
+
+  function initialize(params: Params): object {
+    client = params.capabilities ?? {}
+    const uris = params.workspaceFolders?.map((folder) => folder.uri) ?? (params.rootUri ? [params.rootUri] : [])
+    roots = uris.map(uriToPath).filter((path): path is string => !!path)
+    if (!roots.length && !uris.length && params.rootPath) roots = [params.rootPath]
+    engine = createEngine()
+    return {
+      capabilities: {
+        positionEncoding: 'utf-16',
+        textDocumentSync: { openClose: true, change: 2, save: { includeText: true } },
+        codeActionProvider: { codeActionKinds: ['quickfix', 'source.fixAll', FIX_ALL] },
+        diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false },
+      },
+      serverInfo: { name: 'pulsec-lsp', version: version() },
+    }
+  }
+
+  const activeState = (path: string): State | undefined =>
+    [...documents.values()].filter((open) => open.path === path).sort((a, b) => b.touched - a.touched)[0]
+
+  function didOpen({ textDocument }: Params): void {
+    const { uri, version, text } = textDocument ?? {}
+    if (typeof uri !== 'string' || typeof text !== 'string') return
+    const state: State = {
+      document: new TextDocument(uri, version ?? 0, text),
+      path: uriToPath(uri),
+      dirty: 'all',
+      source: { diagnostics: [], fixes: [] },
+      diagnostics: [],
+      published: undefined,
+      touched: ++touches,
+    }
+    state.published = documents.get(uri)?.published
+    documents.set(uri, state)
+    if (state.path) engine!.setOverlay(state.path, text)
+    invalidate(state)
+  }
+
+  function didChange({ textDocument, contentChanges }: Params): void {
+    const state = documents.get(textDocument?.uri ?? '')
+    const next = textDocument?.version
+    if (!state || typeof next !== 'number' || next <= state.document.version || !Array.isArray(contentChanges)) return
+    state.document.update(contentChanges, next)
+    // Only the version moved: publish it, there is nothing to compute.
+    if (!contentChanges.length) return schedule()
+    state.touched = ++touches
+    if (state.path) engine!.setOverlay(state.path, state.document.text)
+    invalidate(state)
+    refresh()
+  }
+
+  function didSave({ textDocument, text }: Params): void {
+    const state = documents.get(textDocument?.uri ?? '')
+    if (!state) return
+    if (typeof text === 'string' && text !== state.document.text) {
+      state.document.update([{ text }], state.document.version)
+      // Saving does not change which URI of the file is active.
+      if (state.path && activeState(state.path) === state) engine!.setOverlay(state.path, text)
+    }
+    // Type diagnostics of the other documents read the saved file from disk.
+    invalidate()
+    refresh()
+  }
+
+  function didClose({ textDocument }: Params): void {
+    const uri = textDocument?.uri ?? ''
+    const state = documents.get(uri)
+    if (!state) return
+    documents.delete(uri)
+    if (state.path) {
+      // Another URI of the same file may still be open.
+      const other = activeState(state.path)
+      if (other) engine!.setOverlay(state.path, other.document.text)
+      else engine!.removeOverlay(state.path)
+    }
+    if (state.published !== undefined) {
+      send({ method: 'textDocument/publishDiagnostics', params: { uri, diagnostics: [] } })
+    }
+    for (const other of documents.values()) other.dirty ??= 'modules'
+    schedule()
+    refresh()
+  }
+
+  function watchedFilesChanged({ changes }: Params): void {
+    const paths: string[] = []
+    for (const { uri } of changes ?? []) {
+      const path = uriToPath(uri)
+      if (!path) continue
+      // The innermost workspace folder that holds the file decides what is excluded.
+      const root = roots
+        .filter((folder) => path.startsWith(join(folder, sep)))
+        .sort((a, b) => b.length - a.length)[0]
+      if (!isExcludedPath(path, root)) paths.push(path)
+    }
+    if (!paths.length) return
+    if (paths.some((path) => /[\\/](package|[jt]sconfig[^\\/]*)\.json$/.test(path))) engine!.reset()
+    else engine!.filesChanged(paths)
+    invalidate()
+    refresh()
+  }
+
+  function configurationChanged(params: Params): void {
+    const root = params.settings as { pulsec?: unknown } | null | undefined
+    const next = (root?.pulsec ?? root) as Record<string, unknown> | null | undefined
+    // Paths are not accepted here: a lint configuration is executable code.
+    for (const key of ['check', 'lint', 'analyzer'] as const) {
+      if (typeof next?.[key] === 'boolean') settings[key] = next[key] as boolean
+    }
+    const debounce = next?.debounceMs
+    if (typeof debounce === 'number' && debounce >= 0 && debounce <= 60_000) settings.debounceMs = debounce
+    engine = createEngine()
+    invalidate()
+    refresh()
+  }
+
+  function pullDiagnostics({ textDocument }: Params): object {
+    const state = documents.get(textDocument?.uri ?? '')
+    if (state) compute(state)
+    return { kind: 'full', items: state?.diagnostics ?? [] }
+  }
+
+  function codeActions({ textDocument, range, context }: Params): object[] {
+    const uri = textDocument?.uri ?? ''
+    const state = documents.get(uri)
+    if (!state || !range) return []
+    // Fix offsets are only valid for the text they were computed from.
+    if (state.dirty === 'all') {
+      compute(state)
+      schedule()
+    }
+    const wants = (kind: string): boolean =>
+      !context?.only || context.only.some((only) => kind === only || kind.startsWith(only + '.'))
+    const { document, source } = state
+    const workspaceEdit = (fixes: SourceResult['fixes']): object => {
+      const edits = fixes.map((fix) => ({ range: document.rangeAt(fix.start, fix.end), newText: fix.newText }))
+      return client.workspace?.workspaceEdit?.documentChanges
+        ? { documentChanges: [{ textDocument: { uri, version: document.version }, edits }] }
+        : { changes: { [uri]: edits } }
+    }
+    const actions: object[] = []
+    if (wants('quickfix')) {
+      for (const fix of source.fixes) {
+        if (!overlaps(fix.diagnostic.range, range)) continue
+        actions.push({
+          title: `Fix ${fix.diagnostic.code}`,
+          kind: 'quickfix',
+          diagnostics: [fix.diagnostic],
+          edit: workspaceEdit([fix]),
+        })
+      }
+    }
+    if (wants(FIX_ALL)) {
+      const applied: SourceResult['fixes'] = []
+      let end = -1
+      let start = -1
+      for (const fix of [...source.fixes].sort((a, b) => a.start - b.start || a.end - b.end)) {
+        if (fix.start < end || fix.start === start) continue
+        applied.push(fix)
+        start = fix.start
+        end = fix.end
+      }
+      if (applied.length) {
+        actions.push({ title: 'Fix all Pulsec lint problems', kind: FIX_ALL, edit: workspaceEdit(applied.reverse()) })
+      }
+    }
+    return actions
+  }
+
+  const requests: Record<string, (params: Params) => unknown> = {
+    'textDocument/diagnostic': pullDiagnostics,
+    'textDocument/codeAction': codeActions,
+  }
+  const notifications: Record<string, (params: Params) => void> = {
+    initialized() {
+      if (client.workspace?.didChangeWatchedFiles?.dynamicRegistration) {
+        request('client/registerCapability', {
+          registrations: [
+            {
+              id: 'pulsec-watched-files',
+              method: 'workspace/didChangeWatchedFiles',
+              registerOptions: { watchers: [{ globPattern: '**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,json}' }] },
+            },
+          ],
+        })
+      }
+    },
+    'textDocument/didOpen': didOpen,
+    'textDocument/didChange': didChange,
+    'textDocument/didSave': didSave,
+    'textDocument/didClose': didClose,
+    'workspace/didChangeWatchedFiles': watchedFilesChanged,
+    'workspace/didChangeConfiguration': configurationChanged,
+  }
+
+  function handle(message: unknown): void {
+    if (done) return
+    if (typeof message !== 'object' || message === null || Array.isArray(message)) {
+      return fail(null, ErrorCodes.InvalidRequest, 'Invalid request')
+    }
+    const { jsonrpc, id, method, params } = message as {
+      jsonrpc?: unknown
+      id?: unknown
+      method?: unknown
+      params?: unknown
+    }
+    const validId = id === undefined || id === null || typeof id === 'string' || Number.isFinite(id)
+    if (jsonrpc !== '2.0' || !validId) {
+      return fail(validId ? (id ?? null) : null, ErrorCodes.InvalidRequest, 'Invalid request')
+    }
+    if (typeof method !== 'string') {
+      // A response to one of our requests needs no action.
+      if (method === undefined && ('result' in message || 'error' in message)) return
+      return fail(id ?? null, ErrorCodes.InvalidRequest, 'Invalid request')
+    }
+    // Structured or absent. `null` counts as absent because clients send it for `shutdown` and `exit`.
+    if (params !== undefined && typeof params !== 'object') {
+      return fail(id ?? null, ErrorCodes.InvalidRequest, 'Invalid request')
+    }
+    const args = (params ?? {}) as Params
+    const isRequest = id !== undefined
+    try {
+      if (method === 'exit') {
+        if (isRequest) return fail(id, ErrorCodes.InvalidRequest, 'exit is a notification')
+        return finish(shuttingDown ? 0 : 1)
+      }
+      if (shuttingDown) {
+        if (isRequest) fail(id, ErrorCodes.InvalidRequest, 'Server is shutting down')
+        return
+      }
+      if (method === 'initialize' && isRequest) {
+        if (initialized) return fail(id, ErrorCodes.InvalidRequest, 'Already initialized')
+        const result = initialize(args)
+        initialized = true
+        return send({ id, result })
+      }
+      if (!initialized) {
+        if (isRequest) fail(id, ErrorCodes.ServerNotInitialized, 'Server not initialized')
+        return
+      }
+      if (method === 'shutdown' && isRequest) {
+        shuttingDown = true
+        clearTimeout(timer)
+        return send({ id, result: null })
+      }
+      const table = isRequest ? requests : notifications
+      if (!Object.hasOwn(table, method)) {
+        if (isRequest) fail(id, ErrorCodes.MethodNotFound, `Method not found: ${method}`)
+        return
+      }
+      const result = table[method](args)
+      if (isRequest) send({ id, result })
+    } catch (error) {
+      const text = `${method}: ${error instanceof Error ? error.message : String(error)}`
+      if (isRequest) fail(id, ErrorCodes.InternalError, text)
+      else log(text)
+    }
+  }
+
+  const reader = createMessageReader({
+    onMessage: (message) => inbox.push(() => handle(message)),
+    onError(reason, fatal) {
+      inbox.push(() => {
+        fail(null, ErrorCodes.ParseError, `Parse error: ${reason}`)
+        if (fatal) finish(1)
+      })
+    },
+  })
+  const onData = (chunk: Buffer | string): void => {
+    reader.push(chunk)
+    pump()
+  }
+  // Messages that arrived before the end are still answered.
+  const onEnd = (): void => {
+    inputEnded = true
+    pump()
+  }
+  // A destroyed stream closes without ending.
+  const onClose = (): void => {
+    if (!inputEnded) finish(shuttingDown ? 0 : 1)
+  }
+  input.on('data', onData)
+  input.on('end', onEnd)
+  input.on('close', onClose)
+  // These stay attached: a later `error` event without a listener would crash the process.
+  input.on('error', () => finish(1))
+  // The client may go away while a response is being written.
+  output.on('error', () => finish(1))
+  output.on('close', () => finish(shuttingDown ? 0 : 1))
+
+  return { dispose: () => finish(shuttingDown ? 0 : 1), closed }
+}

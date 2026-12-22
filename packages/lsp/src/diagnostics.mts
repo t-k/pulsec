@@ -1,0 +1,289 @@
+// One diagnostic list from the type checker, the linter, and the module graph.
+import { readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { checkText, type Diagnostic as CheckDiagnostic } from '@pulsec/check'
+import { lintText, recommended, type ProjectOptions as LintProjectOptions } from '@pulsec/lint'
+import { TextDocument, type Range } from './document.mjs'
+import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
+
+export interface LspDiagnostic {
+  range: Range
+  severity: 1 | 2 | 3 | 4
+  code: string
+  source: 'pulsec-check' | 'pulsec-lint' | 'pulsec-analyzer'
+  message: string
+  tags?: 1[]
+  relatedInformation?: { location: { uri: string; range: Range }; message: string }[]
+}
+
+export interface LintFix {
+  diagnostic: LspDiagnostic
+  /** Offsets into the document text. */
+  start: number
+  end: number
+  newText: string
+}
+
+export interface EngineOptions {
+  check?: boolean
+  lint?: boolean
+  analyzer?: boolean
+  tsconfig?: string
+  lintOptions?: LintProjectOptions
+  roots?: readonly string[]
+  log?: (message: string) => void
+}
+
+export interface SourceResult {
+  diagnostics: LspDiagnostic[]
+  fixes: LintFix[]
+}
+
+/** Returns the path of a `file:` URI. Every other scheme is left alone. */
+export function uriToPath(uri: string): string | undefined {
+  if (!/^file:/i.test(uri)) return undefined
+  try {
+    const path = fileURLToPath(uri)
+    return path.includes('\0') ? undefined : resolve(path)
+  } catch {
+    return undefined
+  }
+}
+
+const contains = (root: string, file: string): boolean => {
+  const path = relative(root, file)
+  return path !== '..' && !path.startsWith('..' + sep) && resolve(root, path) === file
+}
+
+const isFile = (path: string): boolean => !!statSync(path, { throwIfNoEntry: false })?.isFile()
+
+function findUp(from: string, name: string, stopAt: string | undefined): string | undefined {
+  for (let dir = from; ; dir = dirname(dir)) {
+    const candidate = join(dir, name)
+    if (isFile(candidate)) return candidate
+    if (dir === stopAt || dir === dirname(dir)) return undefined
+  }
+}
+
+const SEVERITY = { error: 1, warning: 2, message: 3, suggestion: 4 } as const
+
+export function createDiagnosticsEngine(options: EngineOptions = {}) {
+  const log = options.log ?? (() => {})
+  const roots = (options.roots ?? []).map((root) => resolve(root))
+  const graphs = new Map<string, ProjectGraph>()
+  const overlays = new Map<string, string>()
+
+  const rootOf = (file: string): string | undefined =>
+    roots.filter((root) => contains(root, file)).sort((a, b) => b.length - a.length)[0]
+
+  function graphFor(file: string): ProjectGraph {
+    // Outside every workspace folder, the nearest package or project directory is the root.
+    let root = rootOf(file)
+    if (!root && !roots.length) {
+      const marker =
+        findUp(dirname(file), 'tsconfig.json', undefined) ?? findUp(dirname(file), 'package.json', undefined)
+      root = marker && dirname(marker)
+    }
+    const key = root ?? ''
+    let graph = graphs.get(key)
+    if (!graph) {
+      graph = new ProjectGraph(root, options.tsconfig)
+      graphs.set(key, graph)
+      for (const [path, text] of overlays) graph.setOverlay(path, text)
+    }
+    return graph
+  }
+
+  function isolated(engine: string, run: () => void): boolean {
+    try {
+      run()
+      return true
+    } catch (error) {
+      log(`${engine}: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  }
+
+  function tsconfigFor(file: string): string | undefined {
+    return options.tsconfig ?? findUp(dirname(file), 'tsconfig.json', rootOf(file))
+  }
+
+  function relatedInformation(
+    items: readonly CheckDiagnostic[] | undefined,
+    document: TextDocument,
+    file: string,
+  ): LspDiagnostic['relatedInformation'] {
+    const result: NonNullable<LspDiagnostic['relatedInformation']> = []
+    for (const item of items ?? []) {
+      if (!item.fileName) continue
+      const path = resolve(item.fileName)
+      let target = path === file ? document : undefined
+      if (!target) {
+        const text = overlays.get(path) ?? (isFile(path) ? readFileSync(path, 'utf8') : undefined)
+        if (text === undefined) continue
+        target = new TextDocument('', 0, text)
+      }
+      const start = item.start ?? 0
+      result.push({
+        location: {
+          uri: path === file ? document.uri : pathToFileURL(path).href,
+          range: target.rangeAt(start, start + (item.length ?? 0)),
+        },
+        message: item.message,
+      })
+    }
+    return result.length ? result : undefined
+  }
+
+  /** `covered` is false when the project leaves the file out of type checking. */
+  function check(
+    document: TextDocument,
+    file: string,
+    tsconfig: string | undefined,
+  ): { covered: boolean; diagnostics: LspDiagnostic[] } {
+    let covered = true
+    const found = checkText(document.text, { fileName: file, tsconfig }).filter((d) => {
+      // Checking a JavaScript buffer makes it a root file, which a project without `allowJs`
+      // rejects with TS6504. That is an artifact of the request, not a problem of the project.
+      if (d.code === 6504 && /\.[cm]?jsx?$/i.test(file) && toPosix(d.message).includes(`'${toPosix(file)}'`)) {
+        covered = false
+        return false
+      }
+      return !d.fileName || resolve(d.fileName) === file
+    })
+    const diagnostics = found.map((d): LspDiagnostic => {
+      const start =
+        d.start ?? document.offsetAt({ line: (d.line ?? 1) - 1, character: (d.column ?? 1) - 1 })
+      const related = relatedInformation(d.related, document, file)
+      return {
+        range: document.rangeAt(start, start + (d.length ?? 0)),
+        severity: SEVERITY[d.category],
+        code: 'TS' + d.code,
+        source: 'pulsec-check',
+        message: d.message,
+        ...(related ? { relatedInformation: related } : {}),
+      }
+    })
+    return { covered, diagnostics }
+  }
+
+  return {
+    /** Keep the module graph in step with an editor buffer. */
+    setOverlay(file: string, text: string): void {
+      overlays.set(file, text)
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.setOverlay(file, text))
+    },
+    removeOverlay(file: string): void {
+      overlays.delete(file)
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.removeOverlay(file))
+    },
+    fileChanged(file: string): void {
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.refresh(file))
+    },
+    /** Like `fileChanged`, with one graph update for the whole batch. */
+    filesChanged(files: readonly string[]): void {
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.refresh(...files))
+    },
+    reset(): void {
+      for (const graph of graphs.values()) graph.reset()
+    },
+
+    /** Type and lint diagnostics. They depend on this buffer and on the files on disk. */
+    source(document: TextDocument): SourceResult {
+      const result: SourceResult = { diagnostics: [], fixes: [] }
+      const file = uriToPath(document.uri)
+      if (!file || !isSourceFile(file)) return result
+      let tsconfig: string | undefined
+      isolated('tsconfig', () => (tsconfig = tsconfigFor(file)))
+      let checked = false
+      if (options.check !== false) {
+        isolated('pulsec-check', () => {
+          const { covered, diagnostics } = check(document, file, tsconfig)
+          result.diagnostics.push(...diagnostics)
+          checked = covered
+        })
+      }
+      if (options.lint !== false) {
+        isolated('pulsec-lint', () => {
+          const config = options.lintOptions
+          const found = lintText(document.text, {
+            ...config,
+            rules: config?.rules ?? recommended,
+            tsconfig: options.tsconfig ?? config?.tsconfig ?? tsconfig,
+            fileName: file,
+          })
+          for (const item of found) {
+            // The type checker already reports syntax errors.
+            if (checked && item.ruleId === 'parse-error') continue
+            const diagnostic: LspDiagnostic = {
+              range: document.rangeAt(item.start, item.end),
+              severity: item.ruleId === 'parse-error' ? 1 : 2,
+              code: item.ruleId,
+              source: 'pulsec-lint',
+              message: item.message,
+            }
+            result.diagnostics.push(diagnostic)
+            if (item.fix) {
+              const { start, end, text } = item.fix
+              result.fixes.push({ diagnostic, start, end, newText: text })
+            }
+          }
+        })
+      }
+      return result
+    },
+
+    /**
+     * Module graph diagnostics. They follow unsaved changes of every buffer registered with
+     * `setOverlay`, and this query changes none of them. When `document` differs from the registered
+     * buffer of its file (another URI of the same file), ranges refer to the registered one.
+     */
+    modules(document: TextDocument): LspDiagnostic[] {
+      const file = uriToPath(document.uri)
+      const diagnostics: LspDiagnostic[] = []
+      if (options.analyzer === false || !file || !isSourceFile(file)) return diagnostics
+      const active = overlays.get(file)
+      const target =
+        active === undefined || active === document.text ? document : new TextDocument(document.uri, 0, active)
+      const add = (code: string, start: number, end: number, severity: 2 | 4, message: string) =>
+        diagnostics.push({
+          range: target.rangeAt(start, end),
+          severity,
+          code,
+          source: 'pulsec-analyzer',
+          message,
+          ...(severity === 4 ? { tags: [1 as const] } : {}),
+        })
+      isolated('pulsec-analyzer', () => {
+        const graph = graphFor(file)
+        for (const cycle of graph.cycles(file)) {
+          const path = cycle.files.map((f) => graph.displayName(f)).join(' -> ')
+          add('pulsec/no-circular-dependency', cycle.start, cycle.end, 2, `Circular dependency: ${path}`)
+        }
+        for (const { name, start, end } of graph.unusedImports(file)) {
+          add('pulsec/no-unused-import', start, end, 4, `'${name}' is imported but never used.`)
+        }
+        for (const { name, start, end } of graph.unusedExports(file)) {
+          add('pulsec/no-unused-export', start, end, 4, `Export '${name}' is not imported by any module.`)
+        }
+      })
+      return diagnostics
+    },
+  }
+}
+
+export type DiagnosticsEngine = ReturnType<typeof createDiagnosticsEngine>
+
+/** One-shot diagnostics of a buffer that stands for `uri`. */
+export function diagnoseDocument(
+  uri: string,
+  text: string,
+  options: EngineOptions = {},
+): LspDiagnostic[] {
+  const engine = createDiagnosticsEngine(options)
+  const document = new TextDocument(uri, 0, text)
+  const file = uriToPath(uri)
+  if (file) engine.setOverlay(file, text)
+  return [...engine.source(document).diagnostics, ...engine.modules(document)]
+}

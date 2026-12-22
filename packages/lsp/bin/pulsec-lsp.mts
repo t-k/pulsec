@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+
+const HELP = `Usage: pulsec-language-server [options]
+
+Language server for Pulsec type, lint, and module graph diagnostics.
+
+Options:
+  --stdio            Use stdin and stdout (default)
+  --tsconfig <path>  Use this tsconfig for every document
+  --config <path>    Lint configuration module (it is executed)
+  --no-check         Disable type diagnostics
+  --no-lint          Disable lint diagnostics
+  --no-analyzer      Disable module graph diagnostics
+  --debounce <ms>    Delay before diagnostics after a change (default 0)
+  -h, --help         Show this help
+  -v, --version      Show the version
+`
+
+function usageError(message: string): never {
+  process.stderr.write(`pulsec-language-server: ${message}\n`)
+  process.exit(2)
+}
+
+function parse() {
+  try {
+    return parseArgs({
+      options: {
+        stdio: { type: 'boolean' },
+        tsconfig: { type: 'string' },
+        config: { type: 'string' },
+        'no-check': { type: 'boolean' },
+        'no-lint': { type: 'boolean' },
+        'no-analyzer': { type: 'boolean' },
+        debounce: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' },
+      },
+    }).values
+  } catch (error) {
+    return usageError((error as Error).message)
+  }
+}
+
+const values = parse()
+if (values.help) {
+  process.stdout.write(HELP)
+} else if (values.version) {
+  const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    version: string
+  }
+  process.stdout.write(manifest.version + '\n')
+} else {
+  const debounce = values.debounce ?? '0'
+  if (!/^\d+$/.test(debounce) || Number(debounce) > 60_000) usageError('--debounce expects 0 to 60000')
+  for (const key of ['tsconfig', 'config'] as const) {
+    const path = values[key]
+    if (path !== undefined && (!path || !existsSync(path))) usageError(`--${key}: no such file: ${path}`)
+  }
+  // Only protocol messages may reach stdout, also when a configuration or plugin logs.
+  console.log = console.info = console.debug = console.error
+
+  const { startServer } = (await import(new URL('../index.mjs', import.meta.url).href)) as typeof import('../src/index.mjs')
+  let lintOptions
+  if (values.config && !values['no-lint']) {
+    const { loadConfig } = await import('@pulsec/lint')
+    try {
+      lintOptions = await loadConfig(values.config)
+    } catch (error) {
+      usageError(`--config: ${(error as Error).message}`)
+    }
+  }
+  startServer({
+    input: process.stdin,
+    output: process.stdout,
+    check: !values['no-check'],
+    lint: !values['no-lint'],
+    analyzer: !values['no-analyzer'],
+    tsconfig: values.tsconfig === undefined ? undefined : resolve(values.tsconfig),
+    lintOptions,
+    debounceMs: Number(debounce),
+    // Exit after the last response has been flushed.
+    onExit: (code) => process.stdout.write('', () => process.exit(code)),
+  })
+}

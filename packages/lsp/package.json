@@ -1,0 +1,35 @@
+{
+  "name": "@pulsec/lsp",
+  "version": "0.1.0",
+  "description": "Language Server Protocol server for Pulsec type, lint, and module graph diagnostics",
+  "type": "module",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/lsp"
+  },
+  "bugs": { "url": "https://github.com/t-k/pulsec/issues" },
+  "license": "Apache-2.0",
+  "publishConfig": { "access": "public" },
+  "engines": { "node": "^22.18.0 || >=24.11.0" },
+  "bin": { "pulsec-language-server": "dist/bin/pulsec-lsp.mjs" },
+  "types": "./index.d.ts",
+  "dependencies": {
+    "@pulsec/analyzer": "^0.4.13",
+    "@pulsec/check": "^0.6.0",
+    "@pulsec/lint": "^0.6.0"
+  },
+  "exports": {
+    ".": {
+      "import": { "types": "./index.d.ts", "default": "./dist/index.mjs" },
+      "require": { "types": "./index.d.cts", "default": "./dist/index.cjs" }
+    }
+  },
+  "files": ["dist/", "index.d.ts", "index.d.cts", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "node ../../scripts/build-ts.mts --package lsp",
+    "prepack": "node ../../scripts/build-ts.mts --package lsp --clean",
+    "test": "node --test test/*.test.mts"
+  }
+}
