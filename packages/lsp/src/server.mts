@@ -264,7 +264,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     // All runs start in the same turn, so that documents of one project share a process.
     if (!blocked) {
       for (const state of documents.values()) {
-        if (state.path) nativeRun(state)
+        if (state.path) void nativeRun(state)
       }
     }
     for (const [uri, state] of documents) {
