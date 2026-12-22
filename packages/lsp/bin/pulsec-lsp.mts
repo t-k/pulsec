@@ -11,9 +11,11 @@ Options:
   --stdio            Use stdin and stdout (default)
   --tsconfig <path>  Use this tsconfig for every document
   --config <path>    Lint configuration module (it is executed)
+  --preset <name>    Built-in lint rules: recommended (default) or strict
   --no-check         Disable type diagnostics
   --no-lint          Disable lint diagnostics
   --no-analyzer      Disable module graph diagnostics
+  --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
   -h, --help         Show this help
   -v, --version      Show the version
@@ -31,9 +33,11 @@ function parse() {
         stdio: { type: 'boolean' },
         tsconfig: { type: 'string' },
         config: { type: 'string' },
+        preset: { type: 'string' },
         'no-check': { type: 'boolean' },
         'no-lint': { type: 'boolean' },
         'no-analyzer': { type: 'boolean' },
+        'no-native': { type: 'boolean' },
         debounce: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
@@ -59,12 +63,18 @@ if (values.help) {
     const path = values[key]
     if (path !== undefined && (!path || !existsSync(path))) usageError(`--${key}: no such file: ${path}`)
   }
+  if (values.preset !== undefined) {
+    if (!['recommended', 'strict'].includes(values.preset)) usageError('--preset expects recommended or strict')
+    if (values.config !== undefined) usageError('--preset cannot be combined with --config')
+  }
   // Only protocol messages may reach stdout, also when a configuration or plugin logs.
   console.log = console.info = console.debug = console.error
 
   const { startServer } = (await import(new URL('../index.mjs', import.meta.url).href)) as typeof import('../src/index.mjs')
   let lintOptions
-  if (values.config && !values['no-lint']) {
+  if (values.preset === 'strict' && !values['no-lint']) {
+    lintOptions = { rules: (await import('@pulsec/lint')).strict }
+  } else if (values.config && !values['no-lint']) {
     const { loadConfig } = await import('@pulsec/lint')
     try {
       lintOptions = await loadConfig(values.config)
@@ -78,6 +88,7 @@ if (values.help) {
     check: !values['no-check'],
     lint: !values['no-lint'],
     analyzer: !values['no-analyzer'],
+    native: !values['no-native'],
     tsconfig: values.tsconfig === undefined ? undefined : resolve(values.tsconfig),
     lintOptions,
     debounceMs: Number(debounce),

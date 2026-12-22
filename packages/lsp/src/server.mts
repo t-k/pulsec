@@ -5,6 +5,7 @@ import type { ProjectOptions as LintProjectOptions } from '@pulsec/lint'
 import {
   createDiagnosticsEngine,
   uriToPath,
+  type Backend,
   type DiagnosticsEngine,
   type LspDiagnostic,
   type SourceResult,
@@ -21,9 +22,19 @@ export interface ServerOptions {
   analyzer?: boolean
   tsconfig?: string
   lintOptions?: LintProjectOptions
+  /** Ask `pulsec-check-c` about documents without unsaved changes. Defaults to true. */
+  native?: boolean
   debounceMs?: number
+  /** Called whenever the type and lint diagnostics of a document have been computed. */
+  onSource?: (event: SourceEvent) => void
   /** Called once, after `exit` or when the input ends. */
   onExit?: (code: number) => void
+}
+
+export interface SourceEvent {
+  uri: string
+  version: number
+  backend: Backend
 }
 
 export interface LanguageServer {
@@ -37,11 +48,21 @@ interface State {
   path: string | undefined
   /** What has to be computed again. */
   dirty: 'all' | 'modules' | undefined
+  /** The native run that may make `source` current. Whatever outdates `source` ends it. */
+  run: NativeRun | undefined
+  /** The native checker had its chance since `source` was outdated. */
+  asked: boolean
   source: SourceResult
   diagnostics: LspDiagnostic[]
   published: string | undefined
   /** When the client last opened or changed it. The latest URI of a path is its active buffer. */
   touched: number
+}
+
+interface NativeRun {
+  abort(): void
+  /** Resolves when the run is over, for whatever reason. Never rejects. */
+  readonly over: Promise<void>
 }
 
 interface Params {
@@ -70,6 +91,9 @@ const FIX_ALL = 'source.fixAll.pulsec'
 const version = (): string =>
   (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 
+const failure = (method: string, error: unknown): string =>
+  `${method}: ${error instanceof Error ? error.message : String(error)}`
+
 const before = (a: Position, b: Position): boolean =>
   a.line < b.line || (a.line === b.line && a.character < b.character)
 
@@ -81,6 +105,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     check: options.check !== false,
     lint: options.lint !== false,
     analyzer: options.analyzer !== false,
+    native: options.native !== false,
     debounceMs: options.debounceMs ?? 0,
   }
   const documents = new Map<string, State>()
@@ -100,6 +125,8 @@ export function startServer(options: ServerOptions): LanguageServer {
   const inbox: (() => void)[] = []
   let blocked = false
   let inputEnded = false
+  /** The requests that wait for a native run. */
+  const waiting = new Set<{ id: unknown }>()
 
   const send = (message: object): void => {
     if (done || output.write(encodeMessage({ jsonrpc: '2.0', ...message })) || blocked) return
@@ -110,7 +137,7 @@ export function startServer(options: ServerOptions): LanguageServer {
 
   function pump(): void {
     while (!done && !blocked && inbox.length) inbox.shift()!()
-    if (inputEnded && !inbox.length) finish(shuttingDown ? 0 : 1)
+    if (inputEnded && !inbox.length && !waiting.size) finish(shuttingDown ? 0 : 1)
   }
 
   function onDrain(): void {
@@ -148,19 +175,88 @@ export function startServer(options: ServerOptions): LanguageServer {
     return next
   }
 
+  function setSource(state: State, source: SourceResult): void {
+    state.source = source
+    state.dirty = 'modules'
+    const { uri, version } = state.document
+    options.onSource?.({ uri, version, backend: source.backend ?? 'ts' })
+  }
+
+  /** Forget the native run and its answer, because the document or the disk has changed. */
+  function stopRun(state: State): void {
+    state.run?.abort()
+    state.run = undefined
+    state.asked = false
+  }
+
+  /**
+   * The native run to wait for before `compute(state)`. Undefined when there is nothing to wait for:
+   * `source` is current, or only a TypeScript program can make it so.
+   */
+  function nativeRun(state: State): Promise<void> | undefined {
+    if (state.dirty !== 'all' || !engine) return undefined
+    if (state.run) return state.run.over
+    if (state.asked) return undefined
+    state.asked = true
+    const controller = new AbortController()
+    const result = engine.nativeSource(state.document, controller.signal)
+    if (!result) return undefined
+    const settle = (source?: SourceResult): void => {
+      // An outdated run may neither store its answer nor end the run that replaced it.
+      if (state.run !== run) return
+      state.run = undefined
+      if (source) setSource(state, source)
+    }
+    const run: NativeRun = {
+      abort: () => controller.abort(),
+      over: result.then(settle, () => settle()),
+    }
+    state.run = run
+    return run.over
+  }
+
   function compute(state: State): void {
     if (!state.dirty || !engine) return
-    if (state.dirty === 'all') state.source = engine.source(state.document)
+    if (state.dirty === 'all') setSource(state, engine.source(state.document))
     state.diagnostics = [...state.source.diagnostics, ...engine.modules(state.document)]
     state.dirty = undefined
   }
 
+  /** Answer once nothing about the document is being computed. It may be closed or replaced by then. */
+  function whenSettled(uri: string, answer: (state: State | undefined) => object): object | Promise<object> {
+    const state = documents.get(uri)
+    const over = state && nativeRun(state)
+    if (!over) return answer(state)
+    // After `shutdown` the request has been answered already, so nothing is computed for it.
+    return over.then(() => (done || shuttingDown ? {} : whenSettled(uri, answer)))
+  }
+
+  /** Answers through the inbox, so that a full output holds the answer back like any other message. */
+  function answerLater(id: unknown, method: string, result: Promise<object>): void {
+    const waiter = { id }
+    waiting.add(waiter)
+    const respond = (answer: () => void): void => {
+      inbox.push(() => {
+        if (waiting.delete(waiter)) answer()
+      })
+      pump()
+    }
+    result.then(
+      (value) => respond(() => send({ id, result: value })),
+      (error) => respond(() => fail(id, ErrorCodes.InternalError, failure(method, error))),
+    )
+  }
+
   function flush(): void {
     timer = undefined
+    // All runs start in the same turn, so that documents of one project share a process.
+    const runs = blocked ? [] : [...documents.values()].map((state) => (state.path ? nativeRun(state) : undefined))
+    for (const over of runs) void over?.then(flushAgain)
     for (const [uri, state] of documents) {
       // `onDrain` schedules the rest.
       if (blocked) return
-      if (!state.path) continue
+      // `flushAgain` publishes it.
+      if (!state.path || state.run) continue
       compute(state)
       const { version } = state.document
       const key = JSON.stringify([version, state.diagnostics])
@@ -173,6 +269,11 @@ export function startServer(options: ServerOptions): LanguageServer {
   // Clients that pull would show pushed diagnostics a second time.
   const pulls = (): boolean => !!client.textDocument?.diagnostic
 
+  /** After a native run. A pending timer or a drained output flushes anyway. */
+  function flushAgain(): void {
+    if (!done && !shuttingDown && !blocked && timer === undefined && !pulls()) flush()
+  }
+
   function schedule(): void {
     // Nothing may follow the response to `shutdown`.
     if (shuttingDown || pulls()) return
@@ -183,8 +284,10 @@ export function startServer(options: ServerOptions): LanguageServer {
   /** `changed` needs everything again; other documents only depend on it through the module graph. */
   function invalidate(changed?: State): void {
     for (const state of documents.values()) {
-      if (!changed || state === changed) state.dirty = 'all'
-      else state.dirty ??= 'modules'
+      if (!changed || state === changed) {
+        stopRun(state)
+        state.dirty = 'all'
+      } else state.dirty ??= 'modules'
     }
     schedule()
   }
@@ -198,6 +301,8 @@ export function startServer(options: ServerOptions): LanguageServer {
     if (done) return
     done = true
     clearTimeout(timer)
+    for (const state of documents.values()) stopRun(state)
+    waiting.clear()
     inbox.length = 0
     input.removeListener('data', onData)
     input.removeListener('end', onEnd)
@@ -235,12 +340,16 @@ export function startServer(options: ServerOptions): LanguageServer {
       document: new TextDocument(uri, version ?? 0, text),
       path: uriToPath(uri),
       dirty: 'all',
+      run: undefined,
+      asked: false,
       source: { diagnostics: [], fixes: [] },
       diagnostics: [],
       published: undefined,
       touched: ++touches,
     }
-    state.published = documents.get(uri)?.published
+    const replaced = documents.get(uri)
+    if (replaced) stopRun(replaced)
+    state.published = replaced?.published
     documents.set(uri, state)
     if (state.path) engine!.setOverlay(state.path, text)
     invalidate(state)
@@ -277,6 +386,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     const state = documents.get(uri)
     if (!state) return
     documents.delete(uri)
+    stopRun(state)
     if (state.path) {
       // Another URI of the same file may still be open.
       const other = activeState(state.path)
@@ -313,7 +423,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     const root = params.settings as { pulsec?: unknown } | null | undefined
     const next = (root?.pulsec ?? root) as Record<string, unknown> | null | undefined
     // Paths are not accepted here: a lint configuration is executable code.
-    for (const key of ['check', 'lint', 'analyzer'] as const) {
+    for (const key of ['check', 'lint', 'analyzer', 'native'] as const) {
       if (typeof next?.[key] === 'boolean') settings[key] = next[key] as boolean
     }
     const debounce = next?.debounceMs
@@ -323,16 +433,21 @@ export function startServer(options: ServerOptions): LanguageServer {
     refresh()
   }
 
-  function pullDiagnostics({ textDocument }: Params): object {
-    const state = documents.get(textDocument?.uri ?? '')
-    if (state) compute(state)
-    return { kind: 'full', items: state?.diagnostics ?? [] }
+  function pullDiagnostics({ textDocument }: Params): object | Promise<object> {
+    return whenSettled(textDocument?.uri ?? '', (state) => {
+      if (state) compute(state)
+      return { kind: 'full', items: state?.diagnostics ?? [] }
+    })
   }
 
-  function codeActions({ textDocument, range, context }: Params): object[] {
-    const uri = textDocument?.uri ?? ''
-    const state = documents.get(uri)
-    if (!state || !range) return []
+  function codeActions(params: Params): object | Promise<object> {
+    if (!params.range) return []
+    return whenSettled(params.textDocument?.uri ?? '', (state) => (state ? actionsFor(state, params) : []))
+  }
+
+  function actionsFor(state: State, { range, context }: Params): object[] {
+    if (!range) return []
+    const { uri } = state.document
     // Fix offsets are only valid for the text they were computed from.
     if (state.dirty === 'all') {
       compute(state)
@@ -450,6 +565,9 @@ export function startServer(options: ServerOptions): LanguageServer {
       if (method === 'shutdown' && isRequest) {
         shuttingDown = true
         clearTimeout(timer)
+        for (const waiter of waiting) fail(waiter.id, ErrorCodes.InvalidRequest, 'Server is shutting down')
+        waiting.clear()
+        for (const state of documents.values()) stopRun(state)
         return send({ id, result: null })
       }
       const table = isRequest ? requests : notifications
@@ -458,9 +576,11 @@ export function startServer(options: ServerOptions): LanguageServer {
         return
       }
       const result = table[method](args)
-      if (isRequest) send({ id, result })
+      if (!isRequest) return
+      if (result instanceof Promise) answerLater(id, method, result)
+      else send({ id, result })
     } catch (error) {
-      const text = `${method}: ${error instanceof Error ? error.message : String(error)}`
+      const text = failure(method, error)
       if (isRequest) fail(id, ErrorCodes.InternalError, text)
       else log(text)
     }

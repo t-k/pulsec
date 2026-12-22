@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Native Fast Path for Saved Documents (`@pulsec/lsp`)**: Opened and saved documents without unsaved changes get their type and lint diagnostics from `pulsec-check-c` in separate processes, without a `ts.Program`. Unsaved changes, declined projects and platforms without the binary use the TypeScript program as before. `--no-native` turns it off, and `SourceResult.backend` and `ServerOptions.onSource` tell which backend was used.
+- **`--preset <recommended|strict>` (`@pulsec/lsp`)**: Selects the built-in lint rules of `pulsec-language-server` without a configuration module.
+- **VS Code Extension (`editors/vscode`)**: Starts `pulsec-language-server` instead of the lint-only server, with settings for the server path, lint and its preset, and a restart command.
+
 ## [0.12.4] - 2026-12-22
 
 ### Fixed

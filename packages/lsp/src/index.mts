@@ -1,8 +1,9 @@
-export { startServer, type LanguageServer, type ServerOptions } from './server.mjs'
+export { startServer, type LanguageServer, type ServerOptions, type SourceEvent } from './server.mjs'
 export {
   createDiagnosticsEngine,
   diagnoseDocument,
   uriToPath,
+  type Backend,
   type DiagnosticsEngine,
   type EngineOptions,
   type LintFix,

@@ -44,9 +44,14 @@ export interface LintFix {
   newText: string
 }
 
+/** `native` is `pulsec-check-c`, and `ts` a TypeScript program. */
+export type Backend = 'native' | 'ts'
+
 export interface SourceResult {
   diagnostics: LspDiagnostic[]
   fixes: LintFix[]
+  /** What produced the result. */
+  backend?: Backend
 }
 
 export interface EngineOptions {
@@ -55,6 +60,8 @@ export interface EngineOptions {
   analyzer?: boolean
   tsconfig?: string
   lintOptions?: LintProjectOptions
+  /** Whether `nativeSource` may run `pulsec-check-c`. Defaults to true. */
+  native?: boolean
   /** Workspace directories. */
   roots?: readonly string[]
   log?: (message: string) => void
@@ -67,12 +74,23 @@ export interface DiagnosticsEngine {
   filesChanged(files: readonly string[]): void
   reset(): void
   source(document: TextDocument): SourceResult
+  /**
+   * What `source` reports, from `pulsec-check-c` and without blocking, for a document without unsaved
+   * changes. Undefined, at once or later, means that `source` has to be asked.
+   */
+  nativeSource(document: TextDocument, signal?: AbortSignal): Promise<SourceResult | undefined> | undefined
   modules(document: TextDocument): LspDiagnostic[]
 }
 
 export function createDiagnosticsEngine(options?: EngineOptions): DiagnosticsEngine
 export function diagnoseDocument(uri: string, text: string, options?: EngineOptions): LspDiagnostic[]
 export function uriToPath(uri: string): string | undefined
+
+export interface SourceEvent {
+  uri: string
+  version: number
+  backend: Backend
+}
 
 export interface ServerOptions {
   input: NodeJS.ReadableStream
@@ -82,7 +100,11 @@ export interface ServerOptions {
   analyzer?: boolean
   tsconfig?: string
   lintOptions?: LintProjectOptions
+  /** Ask `pulsec-check-c` about documents without unsaved changes. Defaults to true. */
+  native?: boolean
   debounceMs?: number
+  /** Called whenever the type and lint diagnostics of a document have been computed. */
+  onSource?: (event: SourceEvent) => void
   onExit?: (code: number) => void
 }
 

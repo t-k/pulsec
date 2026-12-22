@@ -27,15 +27,17 @@ pulsec-language-server [options]
   --stdio            Use stdin and stdout (default)
   --tsconfig <path>  Use this tsconfig for every document
   --config <path>    Lint configuration module (it is executed)
+  --preset <name>    Built-in lint rules: recommended (default) or strict
   --no-check         Disable type diagnostics
   --no-lint          Disable lint diagnostics
   --no-analyzer      Disable module graph diagnostics
+  --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
   -h, --help         Show this help
   -v, --version      Show the version
 ```
 
-Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Without `--config`, the `recommended` lint rules are used. A configuration module is never discovered automatically, and it cannot be set through editor settings, because loading it executes code. The `check`, `lint`, `analyzer` and `debounceMs` settings can be changed with `workspace/didChangeConfiguration` under the `pulsec` key.
+Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Without `--config`, the `recommended` lint rules are used. A configuration module is never discovered automatically, and it cannot be set through editor settings, because loading it executes code. The `check`, `lint`, `analyzer`, `native` and `debounceMs` settings can be changed with `workspace/didChangeConfiguration` under the `pulsec` key.
 
 ## Behavior
 
@@ -51,7 +53,18 @@ Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Witho
 
 Only the edited document is type checked and linted. The TypeScript program is reused from one edit to the next, and also when another document of the same tsconfig is edited, provided that both files are saved on disk and included in the tsconfig. Creating, deleting or changing any other file that the program depends on rebuilds it.
 
-The published `didChange` latency of a few milliseconds is measured on a 5-module workspace (`scripts/bench-new-packages.mts`). In real projects an edit takes longer, depending on the size of the project and on the types that the document uses: TypeScript creates a new type checker for every edit, and the files that the program read are compared with the disk. Use `--debounce` to wait for a pause in typing. The native `pulsec-check-c` runner is not used here, because it reads files from disk and cannot check an unsaved buffer.
+The published `didChange` latency of a few milliseconds is measured on a 5-module workspace (`scripts/bench-new-packages.mts`). In real projects an edit takes longer, depending on the size of the project and on the types that the document uses: TypeScript creates a new type checker for every edit, and the files that the program read are compared with the disk. Use `--debounce` to wait for a pause in typing.
+
+### Saved documents
+
+A document whose text equals its file, as after opening or saving it, is first given to the native `pulsec-check-c`, which checks and lints the project on disk in separate processes. The server keeps answering in the meantime, and an edit discards the run. No TypeScript program is created unless one of these holds:
+
+- The document has unsaved changes. The checker reads files from disk, and the server never writes to them.
+- `pulsec-check-c` is not available for the platform, does not support something in the project, or fails.
+- The document is not a TypeScript file that the tsconfig includes, is a declaration file, starts with a byte order mark, or has unusual line terminators.
+- Lint uses custom rules.
+
+`--no-native`, `PULSEC_CHECK_NO_NATIVE=1`, `PULSEC_LINT_NO_NATIVE=1` and `PULSEC_TS_PATH` turn it off. TypeScript is still loaded, to determine the files of the project and the extent of lint problems. The checker reports only where a type error starts, so the marked range is the first token until the document is edited. The same goes for `no-misused-promises` and `no-unnecessary-condition`. Results are cached in a private directory below the system's temporary directory.
 
 ## Editor setup
 
@@ -86,7 +99,7 @@ require('lspconfig').pulsec.setup({})
 
 ### VS Code
 
-VS Code starts language servers from extensions. A minimal local extension needs these two files and `npm install vscode-languageclient`.
+The repository contains an [extension](https://github.com/t-k/pulsec/tree/main/editors/vscode#readme) that finds and starts this server. To write your own, a minimal local extension needs these two files and `npm install vscode-languageclient`.
 
 `package.json`:
 
@@ -220,7 +233,7 @@ server.closed.then((code) => process.exit(code))
 const diagnostics = diagnoseDocument(pathToFileURL('src/a.ts').href, 'debugger\n', { roots: [process.cwd()] })
 ```
 
-`createDiagnosticsEngine()` keeps the module graph between calls. Register unsaved buffers with `setOverlay()`; `modules()` only reads the graph. `TextDocument`, `encodeMessage` and `createMessageReader` are exported for tests and custom transports.
+`createDiagnosticsEngine()` keeps the module graph between calls. Register unsaved buffers with `setOverlay()`; `modules()` only reads the graph. `nativeSource()` asks `pulsec-check-c` about a saved document, and `source()` a TypeScript program; the `backend` of their results tells them apart. `diagnoseDocument()` always uses a program. The `onSource` option of `startServer()` reports the backend of every computation. `TextDocument`, `encodeMessage` and `createMessageReader` are exported for tests and custom transports.
 
 ## License
 
