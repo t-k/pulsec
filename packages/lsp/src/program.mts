@@ -160,6 +160,7 @@ interface Finding<T> {
 }
 
 interface Answer<T> {
+  path: string
   value: T
   /** Without one, the disk has to be asked again every time. */
   vouchedBy: ProbedDirectory | undefined
@@ -191,15 +192,14 @@ function realpath(path: string): { value: string; found: boolean } {
   }
 }
 
-const samePath = (a: string, b: string): boolean =>
-  process.platform === 'win32'
-    ? toPosix(a).toLowerCase() === toPosix(b).toLowerCase()
-    : toPosix(a) === toPosix(b)
-
-const parentKey = (path: string): string => {
-  const dir = toPosix(dirname(path))
-  return process.platform === 'win32' ? dir.toLowerCase() : dir
+const pathKey = (path: string): string => {
+  const posix = toPosix(path)
+  return process.platform === 'win32' ? posix.toLowerCase() : posix
 }
+
+const samePath = (a: string, b: string): boolean => pathKey(a) === pathKey(b)
+
+const parentKey = (path: string): string => pathKey(dirname(path))
 
 const probeRealpath: Probe<string> = (path, directory) => {
   const location = directory.realpath()
@@ -241,11 +241,12 @@ class DiskView {
   }
 
   text(path: string): string | undefined {
+    const key = pathKey(path)
     return memoize(
       this.texts,
-      path,
+      key,
       () =>
-        this.earlierTexts?.get(path) ??
+        this.earlierTexts?.get(key) ??
         new Stamped(path, readText, (a, b) => a === b, (text) => text !== undefined),
     ).value
   }
@@ -253,7 +254,7 @@ class DiskView {
   listing(path: string): Listing {
     return memoize(
       this.listings,
-      path,
+      pathKey(path),
       () =>
         new Stamped(
           path,
@@ -265,15 +266,15 @@ class DiskView {
   }
 
   isFile(path: string): boolean {
-    return memoize(this.files, path, () => this.ask(probeFile, path)).value
+    return memoize(this.files, pathKey(path), () => this.ask(probeFile, path)).value
   }
 
   isDirectory(path: string): boolean {
-    return memoize(this.directories, path, () => this.ask(probeDirectory, path)).value
+    return memoize(this.directories, pathKey(path), () => this.ask(probeDirectory, path)).value
   }
 
   realpath(path: string): string {
-    return memoize(this.realpaths, path, () => this.ask(probeRealpath, path)).value
+    return memoize(this.realpaths, pathKey(path), () => this.ask(probeRealpath, path)).value
   }
 
   private ask<T>(probe: Probe<T>, path: string): Answer<T> {
@@ -282,16 +283,16 @@ class DiskView {
     const { value, settled } = probe(path, directory)
     // `dirname` only names the directory that holds the entry when the path is normalized.
     const normalized = samePath(resolve(path), path)
-    return { value, vouchedBy: settled && normalized ? directory : undefined }
+    return { path, value, vouchedBy: settled && normalized ? directory : undefined }
   }
 
   /** Ask again for whatever no unchanged directory vouches for. Returns false when an answer changed. */
   private askAgain<T>(answers: Map<string, Answer<T>>, probe: Probe<T>): boolean {
     let unchanged = true
-    for (const [path, before] of answers) {
+    for (const [key, before] of answers) {
       if (before.vouchedBy?.unchanged) continue
-      const now = this.ask(probe, path)
-      answers.set(path, now)
+      const now = this.ask(probe, before.path)
+      answers.set(key, now)
       if (now.value !== before.value) unchanged = false
     }
     return unchanged
