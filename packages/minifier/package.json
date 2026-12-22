@@ -58,6 +58,6 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.12.1"
+    "pulsec": "^0.12.2"
   }
 }

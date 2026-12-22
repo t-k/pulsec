@@ -45,8 +45,8 @@ jobs:
             exit 1
           fi
       - run: npm ci
-      - name: Build TypeScript sources
-        run: npm run build:ts
+      - name: Build native compiler and TypeScript sources
+        run: npm run build
       - name: Verify registry signatures and provenance of installed dependencies
         run: |
           # npm treats semver references to the unpublished root as registry

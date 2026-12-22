@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-22
+
+### Fixed
+
+- **Release Workflow Native Build**: Run `npm run build` (native compiler + TypeScript) in `.github/workflows/release.yml` `verify` job after removing the root `install` lifecycle script. Includes all changes from `0.12.1` (whose npm publish was skipped when `verify` failed) and publishes all 14 packages (`pulsec` 0.12.2 and all `@pulsec/*` packages) via OIDC Trusted Publisher provenance.
+
 ## [0.12.1] - 2026-12-22
 
 ### Added
