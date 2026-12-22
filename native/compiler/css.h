@@ -88,6 +88,26 @@ static inline size_t css_scan_comment(_array const uint8_t *buf, size_t len, siz
   return len;
 }
 
+/* End of the run of identifier bytes that starts at pos; callers copy or skip the run at once. */
+static inline size_t css_scan_ident(_array const uint8_t *buf, size_t len, size_t pos)
+  _requires(buf._length >= len && pos <= len)
+  _ensures(return >= pos && return <= len)
+  _ensures(_forall(size_t k, (pos <= k && k < return) ==> ((buf[k] >= 65 && buf[k] <= 90) || (buf[k] >= 97 && buf[k] <= 122) || buf[k] == 95 || buf[k] == 45 || buf[k] >= 128 || (buf[k] >= 48 && buf[k] <= 57))))
+  _ensures(return < len ==> !((buf[return] >= 65 && buf[return] <= 90) || (buf[return] >= 97 && buf[return] <= 122) || buf[return] == 95 || buf[return] == 45 || buf[return] >= 128 || (buf[return] >= 48 && buf[return] <= 57)))
+{
+  size_t i = pos;
+  while (i < len)
+    _invariant(_live(i))
+    _invariant(pos <= i && i <= len)
+    _invariant(_forall(size_t k, (pos <= k && k < i) ==> ((buf[k] >= 65 && buf[k] <= 90) || (buf[k] >= 97 && buf[k] <= 122) || buf[k] == 95 || buf[k] == 45 || buf[k] >= 128 || (buf[k] >= 48 && buf[k] <= 57))))
+    _decreases(len - i)
+  {
+    if (!css_is_ident_cont(buf[i])) return i;
+    i++;
+  }
+  return i;
+}
+
 static inline bool css_can_shorten_hex6(_array const uint8_t *buf, size_t len, size_t pos)
   _requires(buf._length >= len && pos <= len)
   _ensures(return == (len - pos >= 7 && buf[pos] == 35 && buf[pos + 1] == buf[pos + 2] && buf[pos + 3] == buf[pos + 4] && buf[pos + 5] == buf[pos + 6] && ((buf[pos + 1] >= 48 && buf[pos + 1] <= 57) || (buf[pos + 1] >= 65 && buf[pos + 1] <= 70) || (buf[pos + 1] >= 97 && buf[pos + 1] <= 102)) && ((buf[pos + 3] >= 48 && buf[pos + 3] <= 57) || (buf[pos + 3] >= 65 && buf[pos + 3] <= 70) || (buf[pos + 3] >= 97 && buf[pos + 3] <= 102)) && ((buf[pos + 5] >= 48 && buf[pos + 5] <= 57) || (buf[pos + 5] >= 65 && buf[pos + 5] <= 70) || (buf[pos + 5] >= 97 && buf[pos + 5] <= 102))))

@@ -113,6 +113,11 @@ static size_t atom(Sheet *d, size_t i, bool urls) {
   const char *s = d->s;
   size_t n = d->n;
   const uint8_t *u = (const uint8_t *)s;
+  // Almost every byte starts no atom; reject those before any comparison.
+  char first = s[i];
+  if (first != '\\' && first != '/' && first != '\'' && first != '"' &&
+      !(urls && (first == 'u' || first == 'U')))
+    return i;
   if (urls && matches(s + i, n - i, "url(") && (!i || !css_is_ident_cont(s[i - 1]))) {
     size_t j = css_skip_ws(u, n, i + 4);
     if (j < n && (s[j] == '"' || s[j] == '\''))
@@ -216,6 +221,15 @@ static void compact(Sheet *d, size_t a, size_t e, bool value, bool keys) {
     append(b, &c, 1);
     prev = c;
     i++;
+    // The rest of an identifier needs no per-byte handling: copy it at once.
+    if (css_is_ident_cont(c)) {
+      j = css_scan_ident((const uint8_t *)s, e, i);
+      if (j > i) {
+        append(b, s + i, j - i);
+        prev = s[j - 1];
+        i = j;
+      }
+    }
   }
 }
 static void rules(Sheet *d, unsigned level, bool keys) {
@@ -261,6 +275,11 @@ static void rules(Sheet *d, unsigned level, bool keys) {
         continue;
       }
       char c = s[i];
+      // No url() can start inside an identifier, and none of its bytes delimit.
+      if (css_is_ident_cont(c)) {
+        i = css_scan_ident((const uint8_t *)s, n, i + 1);
+        continue;
+      }
       if (c == '(' || c == '[')
         depth++;
       else if (c == ')' || c == ']') {
@@ -354,7 +373,7 @@ static void rules(Sheet *d, unsigned level, bool keys) {
         while (stop > a && css_is_space(s[stop - 1])) stop--;
         bool length = false;
         for (size_t k = 0; k < sizeof lengths / sizeof *lengths; k++)
-          if (strlen(lengths[k]) == stop - a && matches(s + a, stop - a, lengths[k])) {
+          if (lengths[k][0] == (s[a] | 32) && strlen(lengths[k]) == stop - a && matches(s + a, stop - a, lengths[k])) {
             length = true;
             break;
           }
@@ -396,6 +415,9 @@ char *tmt_css_parse(const char *s, size_t n) {
 }
 char *tmt_css_minify(const char *s, size_t n, int flags) {
   Sheet d = {.s = s, .n = n, .flags = flags};
+  // Minified output rarely exceeds the input; append() still grows if it does.
+  if (n < SIZE_MAX - 16 && (d.out.p = malloc(n + 16)))
+    d.out.cap = n + 16;
   rules(&d, 0, false);
   return finish(&d.out);
 }
@@ -477,20 +499,22 @@ static bool expand(Graph *g, const char *file, size_t depth) {
       continue;
     }
     size_t token = i;
-    bool imp = matches(s + i, n - i, "@import") &&
+    bool imp = s[i] == '@' && matches(s + i, n - i, "@import") &&
                (i + 7 == n || !css_is_ident_cont(s[i + 7]));
     size_t p = imp ? css_skip_ws(u, n, i + 7) : i;
     if (!imp && !css_is_space(s[i])) g->prior_rule = true;
     while (imp && n - p >= 2 && s[p] == '/' && s[p + 1] == '*')
       p = css_skip_ws(u, n, css_scan_comment(u, n, p));
-    bool url = matches(s + p, n - p, "url(") &&
+    bool url = p < n && (s[p] == 'u' || s[p] == 'U') &&
+               matches(s + p, n - p, "url(") &&
                (imp || !i || !css_is_ident_cont(s[i - 1]));
     if (url)
       p = css_skip_ws(u, n, p + 4);
     bool quote = p < n && (s[p] == '"' || s[p] == '\'');
     if (imp && !url && !quote) { ok = false; break; }
     if (!url && !quote) {
-      i++;
+      // Neither url() nor @import can start inside an identifier.
+      i = css_is_ident_cont(s[i]) ? css_scan_ident(u, n, i + 1) : i + 1;
       continue;
     }
     size_t start = p + quote, end = start, after;
