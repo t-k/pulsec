@@ -309,7 +309,7 @@ register_kernel bundler-2 "bundler.c#2" "native/compiler/bundler.c" bnd_is_id_st
 register_kernel bundler-2 "bundler.c#3" "native/compiler/bundler.c" bnd_uni_ws_len bnd_skip_ws_and_comments bnd_is_call_ref bnd_cjs_skip_trivia
 register_kernel bundler-2 "bundler.c#4" "native/compiler/bundler.c" advance_line_and_utf16_col advance_emit_line_col bnd_kn_skip_ws bnd_kn_skip_group
 register_kernel bundler-2 "bundler.c#5" "native/compiler/bundler.c" bnd_path_is_abs_n bnd_is_relative_spec_n bnd_is_simple_ident_n bnd_path_is_typescript_n bnd_id_end bnd_is_block_prefix_kw
-register_kernel bundler-2 "bundler.c#6" "native/compiler/bundler.c" bnd_is_regex_prefix_kw bnd_is_builtin_reserved_n bnd_is_js_reserved_n bnd_is_reserved_binding_word bnd_global_name_is_valid_n
+register_kernel bundler-2 "bundler.c#6" "native/compiler/bundler.c" bnd_is_regex_prefix_kw bnd_is_builtin_reserved_n bnd_is_js_reserved_n bnd_is_reserved_binding_word bnd_global_name_is_valid_n bnd_can_hoist_ns_check bnd_hoisted_kind_has_tdz bnd_hoist_list_kind_ok
 
 # Shard 9: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress

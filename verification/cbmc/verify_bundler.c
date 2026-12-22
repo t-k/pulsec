@@ -85,3 +85,288 @@ void proof_bnd_bitset_words(void) {
     assert((uint64_t)(w - 1U) * 64ULL < (uint64_t)roots);
   }
 }
+
+/* Marking sets exactly one flag, keeps every other one, and reports true only on the first mark. */
+void proof_bnd_ts_mark_live_bit(void) {
+  uint8_t live[4], before[4];
+  uint32_t idx;
+  __CPROVER_assume(idx < 4U);
+  for (uint32_t i = 0; i < 4U; i++) {
+    uint8_t v;
+    __CPROVER_assume(v <= 1U);
+    live[i] = v;
+    before[i] = v;
+  }
+  bool fresh = bnd_ts_mark_live_bit(live, 4U, idx);
+  assert(fresh == (before[idx] == 0U));
+  for (uint32_t i = 0; i < 4U; i++) assert(live[i] == (i == idx ? 1U : before[i]));
+  assert(!bnd_ts_mark_live_bit(live, 4U, idx));
+  for (uint32_t i = 0; i < 4U; i++) assert(live[i] == (i == idx ? 1U : before[i]));
+}
+
+/* 本体から抽出する際にキューの初期容量を変更し、名前空間専用の処理への到達を検査する。 */
+#ifdef BND_VERIFY_TREE_SHAKING
+/* Graph shape: TS_MODS modules of TS_STMTS statements. */
+#ifndef TS_MODS
+#define TS_MODS 1U
+#define TS_STMTS 4U
+#endif
+/* First worklist capacity: 1 makes the worklist grow, TS_NODES never does (and is much cheaper to check). */
+#ifndef TS_WQ_CAP
+#define TS_WQ_CAP TS_NODES
+#endif
+/* Never arrays of one element: the checker takes those for flexible array members. */
+#define TS_DIM (TS_STMTS > 1U ? TS_STMTS : 2U)
+#define TS_NODES (TS_MODS * TS_STMTS)
+typedef struct {
+  uint32_t stmt_idx, ext_reexport_idx_plus1;
+  bnd_decl_kind_t kind;
+  bool has_write_ref, from_ns_prop, ext_multi_star, ext_needs_ns_check;
+} ts_decl_t;
+typedef struct {
+  uint32_t ref_decls[TS_DIM], ref_imports[TS_DIM], ref_decl_count, ref_import_count;
+  bool is_live, has_side_effect, is_external_import;
+} ts_stmt_t;
+typedef struct {
+  uint32_t origin_mod, origin_decl_sym, req_idx;
+  bool is_namespace, ns_direct_only;
+} ts_import_t;
+typedef struct { const char *ename; uint32_t mod_id, decl_idx; } ts_ns_export_t;
+typedef struct {
+  int32_t target_mod;
+  bnd_req_kind_t kind;
+  const char *ns_alias;
+  bool is_star_reexport, is_external;
+} ts_req_t;
+typedef struct { int32_t reexport_req; const char *reexport_imported; } ts_export_t;
+typedef struct {
+  uint32_t stmt_count, decl_count, import_count, req_count, resolved_export_count, export_count, ref_count, js_len;
+  bool eval_live, any_live, side_effects, is_cjs, has_tla, has_ext_star, has_int_cjs_star, has_direct_eval, has_eval_or_with;
+  ts_stmt_t *stmts;
+  ts_decl_t *decls;
+  ts_import_t *imports;
+  ts_req_t *reqs;
+  ts_ns_export_t *resolved_exports;
+  ts_export_t *exports;
+  bnd_ref_t *refs;
+  const uint8_t *js;
+} ts_mod_t;
+typedef struct { ts_mod_t *mods; uint32_t mod_count; const tmt_bnd_options_t *opts; } ts_graph_t;
+typedef struct { uint32_t mod_id, stmt_idx; } work_item_t;
+static bool failed;
+
+/* Callees: export tables are given by the proof; the graph has no namespace import and no source reference. */
+static bool ensure_resolved_exports(ts_graph_t *g, uint32_t mid, uint8_t *star_vis, uint8_t *res_vis) {
+  (void)star_vis; (void)res_vis;
+  assert(mid < g->mod_count);
+  bool ok;
+  if (!ok) failed = true;
+  return ok;
+}
+static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t len, uint32_t s, uint32_t e, uint32_t flags) {
+  (void)js; (void)len; (void)s; (void)e; (void)flags;
+  assert(0);
+  return false;
+}
+static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t len, uint32_t s, uint32_t e, uint32_t flags,
+                                     uint32_t *ps, uint32_t *pe, bool *is_call) {
+  (void)js; (void)len; (void)s; (void)e; (void)flags; (void)ps; (void)pe; (void)is_call;
+  assert(0);
+  return false;
+}
+static const ts_ns_export_t *bnd_find_resolved_export(const ts_mod_t *m, const uint8_t *prop, uint32_t len) {
+  (void)m; (void)prop; (void)len;
+  assert(0);
+  return NULL;
+}
+static bool bnd_decl_call_may_use_this(const ts_mod_t *m, uint32_t d) { (void)m; (void)d; assert(0); return true; }
+
+/* Count live blocks, so a leak or a double free on any OOM path is an assertion failure. */
+static int32_t live_blocks;
+static void *counted_malloc(size_t n) { void *p = malloc(n); if (p) live_blocks++; else failed = true; return p; }
+static void *counted_calloc(size_t c, size_t n) { void *p = calloc(c, n); if (p) live_blocks++; else failed = true; return p; }
+/* The only realloc is the worklist growth from 1 to 256 items, needed at most once here. The grown block is modeled by
+ * one of TS_NODES items, all the graph can queue: a smaller block only makes the bounds checks stricter. */
+static work_item_t grown[TS_NODES];
+static bool grown_used, grown_freed;
+static void *counted_realloc(void *o, size_t n) {
+#if TS_WQ_CAP > 1U
+  (void)o; (void)n;
+  assert(0);
+  return NULL;
+#else
+  assert(o && !grown_used && n == 256U * sizeof(work_item_t));
+  bool fails;
+  if (fails) { failed = true; return NULL; }
+  grown_used = true;
+  grown[0] = *(work_item_t *)o;
+  free(o);
+  return grown;
+#endif
+}
+static void counted_free(void *p) {
+  if (p) live_blocks--;
+  if (p == (void *)grown) {
+    assert(!grown_freed);
+    grown_freed = true;
+  } else {
+    free(p);
+  }
+}
+#define malloc(n) counted_malloc(n)
+#define calloc(c, n) counted_calloc(c, n)
+#define realloc(p, n) counted_realloc(p, n)
+#define free(p) counted_free(p)
+#define bnd_mod_t ts_mod_t
+#define bnd_stmt_t ts_stmt_t
+#define bnd_decl_t ts_decl_t
+#define bnd_import_binding_t ts_import_t
+#define bnd_req_t ts_req_t
+#define bnd_export_t ts_export_t
+#define bnd_graph_t ts_graph_t
+#define bnd_ns_export_t ts_ns_export_t
+#include "bundler-tree-shaking.c"
+#undef malloc
+#undef calloc
+#undef realloc
+#undef free
+#undef bnd_mod_t
+#undef bnd_stmt_t
+#undef bnd_decl_t
+#undef bnd_import_binding_t
+#undef bnd_req_t
+#undef bnd_export_t
+#undef bnd_graph_t
+#undef bnd_ns_export_t
+/* run_tree_shaking on every graph of this shape. Statement s of a module declares decl s; edges inside a module go
+ * through ref_decls, edges to the other module through imports, so every cycle is included. Module 0 is the entry;
+ * with two modules they import each other. */
+void proof_bnd_tree_shaking(void) {
+  ts_mod_t mods[TS_MODS] = { 0 };
+  ts_stmt_t stmts[TS_MODS][TS_DIM] = { 0 };
+  ts_decl_t decls[TS_MODS][TS_DIM] = { 0 };
+  ts_import_t imports[TS_MODS][TS_DIM] = { 0 };
+  ts_req_t reqs[2] = { 0 };
+  ts_ns_export_t exports[2] = { 0 };
+  uint32_t edges[TS_NODES] = { 0U };
+  uint32_t roots = 0U, before = 0U;
+
+  for (uint32_t m = 0; m < TS_MODS; m++) {
+    bool side_effects;
+    const uint32_t other = TS_MODS - 1U - m;
+    mods[m].stmt_count = mods[m].decl_count = TS_STMTS;
+    mods[m].import_count = (TS_MODS - 1U) * TS_STMTS;
+    mods[m].req_count = mods[m].resolved_export_count = 1U;
+    mods[m].side_effects = side_effects;
+    mods[m].stmts = stmts[m];
+    mods[m].decls = decls[m];
+    mods[m].imports = imports[m];
+    mods[m].reqs = &reqs[m];
+    mods[m].resolved_exports = &exports[m];
+    reqs[m].kind = BND_REQ_IMPORT;
+    reqs[m].target_mod = (int32_t)other;
+    for (uint32_t s = 0; s < TS_STMTS; s++) {
+      bool effect, live;
+      const uint32_t node = TS_STMTS * m + s;
+      stmts[m][s].ref_decl_count = TS_STMTS;
+      stmts[m][s].ref_import_count = mods[m].import_count;
+      stmts[m][s].has_side_effect = effect;
+      stmts[m][s].is_live = live;
+      decls[m][s].kind = BND_DECL_LET;
+      decls[m][s].stmt_idx = s;
+      imports[m][s].origin_mod = other;
+      imports[m][s].origin_decl_sym = s;
+      for (uint32_t t = 0; t < TS_STMTS; t++) {
+        bool local, cross;
+        /* TS_STMTS is out of range: no edge. */
+        stmts[m][s].ref_decls[t] = local ? t : TS_STMTS;
+        stmts[m][s].ref_imports[t] = cross ? t : TS_STMTS;
+        if (local) edges[node] |= 1U << (TS_STMTS * m + t);
+        if (cross && TS_MODS > 1U) edges[node] |= 1U << (TS_STMTS * other + t);
+      }
+      /* The pass does not queue a statement that is live beforehand, so such a one must have no edges. */
+      __CPROVER_assume(!live || edges[node] == 0U);
+      if (live) before |= 1U << node;
+      if (effect && (m == 0U || side_effects)) roots |= 1U << node;
+    }
+  }
+
+  /* The entry exports one declaration of any module. */
+  uint32_t em, ed;
+  __CPROVER_assume(em < TS_MODS && ed < TS_STMTS);
+  exports[0].mod_id = em;
+  exports[0].decl_idx = ed;
+  roots |= 1U << (TS_STMTS * em + ed);
+
+  tmt_bnd_options_t opts = { 0 };
+  ts_graph_t g = { mods, TS_MODS, &opts };
+  const uint32_t entry[1] = { 0U };
+
+  failed = false;
+  live_blocks = 0;
+  grown_used = false;
+  grown_freed = false;
+  bool ok = run_tree_shaking(&g, entry, 1U, true);
+  assert(live_blocks == 0);
+  if (!failed) assert(ok);
+  for (uint32_t m = 0; m < TS_MODS; m++) {
+    for (uint32_t i = 0; i < mods[m].import_count; i++) assert(!imports[m][i].ns_direct_only);
+  }
+
+  uint32_t after = 0U;
+  for (uint32_t n = 0; n < TS_NODES; n++) {
+    if (stmts[n / TS_STMTS][n % TS_STMTS].is_live) after |= 1U << n;
+  }
+  assert((after & before) == before);  /* never cleared */
+  if (ok) {
+    /* The live set holds the roots and is closed under the edges, so everything reachable is live. */
+    assert((after & roots) == roots);
+    for (uint32_t n = 0; n < TS_NODES; n++) {
+      if (after & (1U << n)) assert((after & edges[n]) == edges[n]);
+    }
+  }
+
+  /* Nothing else is marked, also on failure. */
+  uint32_t reach = roots;
+  for (uint32_t step = 1; step < TS_NODES; step++) {
+    uint32_t next = reach;
+    for (uint32_t n = 0; n < TS_NODES; n++) {
+      if (reach & (1U << n)) next |= edges[n];
+    }
+    reach = next;
+  }
+  assert((after & ~(reach | before)) == 0U);
+  if (ok) {
+    assert(after == (reach | before));
+    for (uint32_t m = 0; m < TS_MODS; m++) {
+      uint32_t mask = ((1U << TS_STMTS) - 1U) << (m * TS_STMTS);
+      bool evaluated = m == 0U || mods[m].side_effects;
+      assert(mods[m].eval_live == evaluated);
+      assert(mods[m].any_live == (evaluated || (reach & ~before & mask) != 0U));
+    }
+  }
+}
+#endif
+
+/* The real bundler.c, for the predicates its emitter uses. */
+#ifdef BND_VERIFY_HOIST
+#include "bundler.c"
+
+/* The three predicates the emitter uses for hoisting, against the ECMA-262 properties of each kind. */
+void proof_bnd_hoist_rules(void) {
+  bool esm, lazy, cjs_star, ext_star;
+  bool hoist = bnd_can_hoist_ns_check(esm, lazy, cjs_star, ext_star);
+  if (!esm || lazy || cjs_star || !ext_star) assert(!hoist);
+  else assert(hoist);
+
+  bnd_decl_kind_t kind;
+  __CPROVER_assume(kind >= BND_DECL_VAR && kind <= BND_DECL_DEFAULT_EXPR);
+  bool tdz = bnd_hoisted_kind_has_tdz((uint32_t)kind);
+  bool list_ok = bnd_hoist_list_kind_ok((uint32_t)kind);
+  if (kind == BND_DECL_LET || kind == BND_DECL_CLASS) assert(tdz);
+  if (kind == BND_DECL_VAR || kind == BND_DECL_FUNCTION) assert(!tdz);
+  assert(list_ok == (kind == BND_DECL_VAR || kind == BND_DECL_LET));
+  /* A list may be hoisted without a sentinel only when it is a `var`. */
+  if (list_ok && !tdz) assert(kind == BND_DECL_VAR);
+}
+#endif

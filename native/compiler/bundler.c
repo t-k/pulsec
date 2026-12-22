@@ -3012,6 +3012,30 @@ typedef struct {
   uint32_t stmt_idx;
 } work_item_t;
 
+/* A namespace check may move to the top of the chunk only in ESM output and only when its target is evaluated
+ * eagerly, gets no names from a CommonJS `export *` (known only at run time) and has an external `export *`. */
+static bool bnd_can_hoist_ns_check(bool is_esm_fmt, bool is_lazy, bool has_int_cjs_star, bool has_ext_star)
+  _ensures(return == (is_esm_fmt && !is_lazy && !has_int_cjs_star && has_ext_star))
+{
+  return is_esm_fmt && !is_lazy && !has_int_cjs_star && has_ext_star;
+}
+
+/* `kind` is a `bnd_decl_kind_t` (2 = LET, 5 = CLASS). The chunk-top slot of such a declaration starts as
+ * `__esmR.tdz` and every read of it goes through `__esmR.g`; `var` and `function` have no TDZ. */
+static bool bnd_hoisted_kind_has_tdz(uint32_t kind)
+  _ensures(return == (kind == 2U || kind == 5U))
+{
+  return kind == 2U || kind == 5U;
+}
+
+/* Kinds a (possibly multi-binding) declaration list may hoist (1 = VAR, 2 = LET). `const` stays in place: hoisting
+ * it to a `let` slot would lose the TypeError on reassignment. */
+static bool bnd_hoist_list_kind_ok(uint32_t kind)
+  _ensures(return == (kind == 1U || kind == 2U))
+{
+  return kind == 1U || kind == 2U;
+}
+
 /* Forward declaration for JSON string escaping */
 static void bnd_json_append_escaped(tmt_min_buf_t *b, const uint8_t *data, size_t len);
 
@@ -4463,8 +4487,7 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
       bnd_json_append_escaped(buf, (const uint8_t *)prop, strlen(prop));
       tmt_min_buf_push(buf, ']');
     } else if (g->mods[tmod].decls[dIdx].hoist_to_chunk_top &&
-               (g->mods[tmod].decls[dIdx].kind == BND_DECL_LET ||
-                g->mods[tmod].decls[dIdx].kind == BND_DECL_CLASS)) {
+               bnd_hoisted_kind_has_tdz((uint32_t)g->mods[tmod].decls[dIdx].kind)) {
       bnd_rt(buf, &g->hn, "__esmR.g(");
       buf_cstr(buf, cn);
       buf_cstr(buf, ", ");
@@ -5598,7 +5621,7 @@ static void emit_consumer_ns_checks(tmt_min_buf_t *buf, const bnd_graph_t *g, co
         mod_to_chunk[tm] != cur_chunk && cplans[mod_to_chunk[tm]].entry_mod == tm &&
         g->mods[tm].has_ext_star && !g->mods[tm].has_int_cjs_star) continue;
     bool is_lazy = (!splitting && lazy_mods && lazy_mods[tm]);
-    bool can_hoist = (is_esm_fmt && !is_lazy && !g->mods[tm].has_int_cjs_star && g->mods[tm].has_ext_star);
+    bool can_hoist = bnd_can_hoist_ns_check(is_esm_fmt, is_lazy, g->mods[tm].has_int_cjs_star, g->mods[tm].has_ext_star);
     if ((mode == 1 && !can_hoist) || (mode == 2 && can_hoist)) continue;
     char hdr[160];
     int hl = is_lazy
@@ -5624,7 +5647,7 @@ static void emit_consumer_ns_checks(tmt_min_buf_t *buf, const bnd_graph_t *g, co
         mod_to_chunk[tm] != cur_chunk && cplans[mod_to_chunk[tm]].entry_mod == tm &&
         g->mods[tm].has_ext_star && !g->mods[tm].has_int_cjs_star) continue;
     bool is_lazy = (!splitting && lazy_mods && lazy_mods[tm]);
-    bool can_hoist = (is_esm_fmt && !is_lazy && !g->mods[tm].has_int_cjs_star && g->mods[tm].has_ext_star);
+    bool can_hoist = bnd_can_hoist_ns_check(is_esm_fmt, is_lazy, g->mods[tm].has_int_cjs_star, g->mods[tm].has_ext_star);
     if ((mode == 1 && !can_hoist) || (mode == 2 && can_hoist)) continue;
     char hdr[160];
     int hl = is_lazy
@@ -9383,7 +9406,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       }
     } else {
       bnd_decl_t *dc = &m->decls[rf->target_idx];
-      if (dc->hoist_to_chunk_top && (dc->kind == BND_DECL_LET || dc->kind == BND_DECL_CLASS) && dc->canonical_name) {
+      if (dc->hoist_to_chunk_top && bnd_hoisted_kind_has_tdz((uint32_t)dc->kind) && dc->canonical_name) {
         /* Inside a hoisted class expression body, self-reference `C` refers to the inner immutable class binding. */
         bool is_inner_class_self = false;
         if (dc->kind == BND_DECL_CLASS && rf->stmt_idx == dc->stmt_idx && m->js) {
@@ -12750,8 +12773,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               const bnd_decl_t *dc = &emod->decls[di];
               if (dc->stmt_idx != s) continue;
               if (dc->is_exported) any_exp = true;
-              if (dc->name_start == UINT32_MAX ||
-                  (dc->kind != BND_DECL_LET && dc->kind != BND_DECL_VAR)) {
+              if (dc->name_start == UINT32_MAX || !bnd_hoist_list_kind_ok((uint32_t)dc->kind)) {
                 all_hoistable = false; break;
               }
             }
@@ -14268,7 +14290,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               if (m->decls[di].hoist_to_chunk_top && m->decls[di].canonical_name) {
                 buf_cstr(&buf, "let ");
                 buf_cstr(&buf, m->decls[di].canonical_name);
-                if (m->decls[di].kind == BND_DECL_LET || m->decls[di].kind == BND_DECL_CLASS) bnd_rt(&buf, &g.hn, " = __esmR.tdz");
+                if (bnd_hoisted_kind_has_tdz((uint32_t)m->decls[di].kind)) bnd_rt(&buf, &g.hn, " = __esmR.tdz");
                 buf_cstr(&buf, ";\n");
                 SM_SYNC_LINES(-1, 0);
               }
