@@ -518,6 +518,8 @@ static bool v2_check_is_return_annotation(uint16_t kind)
   return kind != KParameter && kind != KTypeParameter && kind != KAsyncKeyword;
 }
 
+/* メンバーがない、または値がunknownだと診断した識別子の印。TypeScriptはこの式全体をエラー型（any）として扱う。 */
+enum { V2_LINT_ERROR_TYPE = 16 };
 typedef struct Binding Binding;
 struct Binding {
   const char *name;
@@ -610,7 +612,8 @@ typedef struct Checker {
   bool *checked, *used;
   /* lint_declared holds the type a writable binding had before narrowing. */
   TypeId *lint_types, *lint_expected, *lint_declared;
-  /* Bit 1: writable binding. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module. */
+  /* Bit 1: writable binding. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module.
+     Bit 16: V2_LINT_ERROR_TYPE set by diagnostic. */
   uint8_t *lint_flags;
   V2LintUndo **lint_undo_head;
   unsigned lint_undo_depth;
@@ -645,6 +648,7 @@ typedef struct Checker {
 } Checker;
 
 static void v2_lint_save_slot(Checker *, uint32_t);
+static bool v2_lint_can_skip_body(Checker *, uint32_t);
 
 static V2AstNode node(Checker *c, uint32_t i) { return c->ast->nodes[i]; }
 static uint32_t child(Checker *c, uint32_t i, uint32_t j) {
@@ -874,8 +878,15 @@ static void related(Checker *c, Report *r, const V2Diag *origin, int code, const
 }
 
 static TypeId diagnostic(Checker *c, uint32_t i, int code, const char *message) {
-  if (c->project->lint)
+  if (c->project->lint) {
+    c->modules[c->index].diagnosed = true;
+    /* メンバーがない式とunknownの式はエラー型になる。lintが型の記録漏れと区別できるように印を残す。 */
+    if ((code == 2339 || code == 18046) && c->lint_flags && !c->inferring) {
+      v2_lint_save_slot(c, i);
+      c->lint_flags[i] |= V2_LINT_ERROR_TYPE;
+    }
     return TYPE_ERROR;
+  }
   V2Diag *d = location(c, i);
   d->code = code;
   d->message = message;
@@ -887,6 +898,11 @@ static TypeId diagnostic(Checker *c, uint32_t i, int code, const char *message) 
   *c->tail = r;
   c->tail = &r->next;
   return TYPE_ERROR;
+}
+
+/* TYPE_ERRORが、診断を伴うエラー型か。lintは診断を出力しないので、モジュールに残した印で見分ける。 */
+static bool has_diagnosed(Checker *c) {
+  return c->module->reports || (c->project->lint && c->modules[c->index].diagnosed);
 }
 
 static TypeId annotation(Checker *, uint32_t);
@@ -17665,7 +17681,13 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
     c->expected = awaited(c, c->expected);
   c->inferred = TYPE_NEVER;
   bool ok;
-  if (node(c, body).kind == KBlock)
+  /* 戻る型は文脈のシグネチャで決まる。ただし呼び出しの引数では、本体の型でオーバーロードを選ぶことがあるので、
+     どんな値も受け取るコールバックに限って省く。 */
+  bool settled = context->result == TYPE_VOID || context->result == TYPE_ANY || context->result == TYPE_UNKNOWN ||
+      (node(c, i).parent != V2_NONE && context->result > TYPE_POISON && node(c, node(c, i).parent).kind == KBinaryExpression);
+  if (settled && v2_lint_can_skip_body(c, body))
+    ok = true;
+  else if (node(c, body).kind == KBlock)
     ok = statement(c, body) && (c->terminated || (async && (c->expected == TYPE_VOID || v2_relate(&c->graph, TYPE_VOID, expand_alias(c, c->expected)) == REL_TRUE)) || sig->result == TYPE_ANY || sig->result == TYPE_VOID || sig->result == TYPE_UNDEFINED ||
         v2_relate(&c->graph, TYPE_VOID, expand_alias(c, sig->result)) == REL_TRUE);
   else {
@@ -26872,7 +26894,7 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     }
     return optional_callee ? pair(c, result, TYPE_UNDEFINED) : result;
   }
-  if (callee == TYPE_ERROR && c->module->reports) {
+  if (callee == TYPE_ERROR && has_diagnosed(c)) {
     for (uint32_t k = 0; k < argc; k++) {
       uint32_t arg = child(c, i, k + 1);
       if ((node(c, arg).kind == KTypeReference ? annotation(c, arg) : synth_expr(c, arg)) == TYPE_POISON)
@@ -32357,7 +32379,7 @@ static TypeId builtin_call(Checker *c, uint32_t i, uint32_t target) {
       return sig->result;
     }
   }
-  if (base == TYPE_ERROR && c->module->reports) {
+  if (base == TYPE_ERROR && has_diagnosed(c)) {
     if (arg == TYPE_POISON)
       return TYPE_POISON;
     for (uint32_t j = 2; j <= argc; j++)
@@ -34081,7 +34103,7 @@ static TypeId access(Checker *c, uint32_t i) {
     if (owner.kind == TYPE_RECORD && p && !p->owner)
       return pair(c, p->type, TYPE_UNDEFINED);
   }
-  if (receiver == TYPE_ERROR && c->module->reports)
+  if (receiver == TYPE_ERROR && has_diagnosed(c))
     return TYPE_ERROR;
   TypeId base = widen(c, c->jsx_factory ? resolve_context(c, receiver) : expand_alias(c, receiver));
   V2Type choice = c->graph.types[base];
@@ -35340,6 +35362,13 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
       if (self_fn != TYPE_POISON)
         push(&local, &local.values, self_name, self_fn, false);
     }
+  }
+  /* 注釈した戻り値の型は本体で変わらない。generatorの印は本体の検査で付くので省かない。 */
+  if (!header && sig->result > TYPE_POISON && !local.graph.types[sig->result].incomplete &&
+      (arrow || node(c, child(c, i, async)).kind != KAsteriskToken) && v2_lint_can_skip_body(c, child(c, i, n - 1))) {
+    c->graph = local.graph;
+    c->tail = local.tail;
+    return v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = sig, .fresh = !arrow});
   }
   if (header && !sig->result && node(c, child(c, i, n - 1)).kind == KArrowFunction) {
     sig->result = typed_arrow(&local, child(c, i, n - 1), true);
@@ -38856,8 +38885,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
   }
   /* Error recovery uses the same union behavior as any, but only after
      both branches have been checked and the diagnostic is recorded. */
-  if ((a == TYPE_ERROR || b == TYPE_ERROR) && a != TYPE_POISON && b != TYPE_POISON && c->module->reports)
-    return TYPE_ANY;
+  if ((a == TYPE_ERROR || b == TYPE_ERROR) && a != TYPE_POISON && b != TYPE_POISON && has_diagnosed(c))
+    return c->project->lint ? TYPE_ERROR : TYPE_ANY;
   if (c->graph.types[a].kind == TYPE_ARRAY && c->graph.types[b].kind == TYPE_ARRAY && c->graph.types[a].base == TYPE_NEVER)
     return b;
   const char *left_literal = literal_key(c, a), *right_literal = literal_key(c, b);
@@ -40093,7 +40122,7 @@ static TypeId synth_call_global(Checker *c, uint32_t i, uint32_t target) {
         return call(c, i);
     }
     if (node(c, target).kind == KPropertyAccessExpression && suppressed_line(c, i) && n.child_count == 1 &&
-        synth_expr(c, target) == TYPE_ERROR && c->module->reports)
+        synth_expr(c, target) == TYPE_ERROR && has_diagnosed(c))
       return TYPE_ERROR;
     if ((n.child_count == 1 || n.child_count == 2) &&
         (builtin(c, target, "Error") || builtin(c, target, "TypeError") || builtin(c, target, "RangeError") ||
@@ -43763,7 +43792,7 @@ static bool operands_disjoint(Checker *c, uint32_t left, uint32_t right, TypeId 
 static TypeId synth_binary_result(Checker *c, uint32_t i, uint32_t left, uint32_t right, uint16_t op, TypeId a, TypeId b) {
     if (op == KInstanceOfKeyword && b == TYPE_ANY && a != TYPE_POISON)
       return TYPE_BOOLEAN;
-    if (op == KInstanceOfKeyword && b == TYPE_ERROR && c->module->reports && suppressed_line(c, i) && a != TYPE_POISON)
+    if (op == KInstanceOfKeyword && b == TYPE_ERROR && has_diagnosed(c) && suppressed_line(c, i) && a != TYPE_POISON)
       return TYPE_BOOLEAN;
     if (op == KInstanceOfKeyword && c->graph.types[b].kind == TYPE_CLASS && c->graph.types[b].signature &&
         (a == TYPE_OBJECT || (c->graph.types[a].kind == TYPE_UNION && without(c, a, c->graph.types[b].signature->result) != a)))
@@ -49985,7 +50014,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
     sig->overload = c->graph.types[old->type].signature;
     if (sig->overload->implementation || (!sig->result && !sig->implementation))
       return false;
-    if (sig->implementation)
+    /* オーバーロードと実装の整合は、型エラーを見つけるためだけに調べる。呼び出しは宣言した型を読むので、lintでは省く。 */
+    if (sig->implementation && !c->project->lint)
       for (Signature *s = sig->overload; s; s = s->overload) {
         if (omitted_configuration(c, s, sig)) {
           Binding *first = old;
@@ -50212,6 +50242,15 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
   Signature *sig = c->signatures[i];
   if (!sig)
     return false;
+  /* 戻り値の型が決まっていれば、本体の検査は呼び出し側から見える型を変えない。 */
+  if (sig->implementation && sig->result > TYPE_POISON && !c->graph.types[sig->result].incomplete &&
+      v2_lint_can_skip_body(c, i)) {
+    if (!c->in_function) {
+      c->async = c->terminated = false;
+      c->yielded = 0;
+    }
+    return true;
+  }
   if (c->in_function) {
     Checker local = *c;
     local.in_function = local.terminated = local.async = local.switch_break = local.break_targets_switch = false;
@@ -50408,7 +50447,7 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
       c->infer_yields = 0;
     } else
       sig->result = c->async ? promise(c, inferred) : inferred;
-    for (Signature *s = sig->overload; s; s = s->overload) {
+    for (Signature *s = c->project->lint ? NULL : sig->overload; s; s = s->overload) {
       TypeId sres = s->result;
       if (s->type_count && sig->type_count && s->type_params && sig->type_params) {
         uint32_t shared = s->type_count < sig->type_count ? s->type_count : sig->type_count;
@@ -50633,7 +50672,8 @@ static bool link_module(Checker *c, uint32_t i) {
   Edge *edge = c->module->edges;
   while (edge && !eq(edge->spec, path))
     edge = edge->next;
-  if (edge && !edge->target && c->project->node_types &&
+  /* lintはtypesを読み込まない。v2.cは、@types/nodeがあると確かめたnode:async_hooksだけを未解決のまま通す。 */
+  if (edge && !edge->target && (c->project->node_types || (c->project->lint && eq(path, "node:async_hooks"))) &&
       (eq(path, "node:async_hooks") || (c->project->node_path && eq(path, "node:path")) ||
        (c->project->node_util && eq(path, "node:util"))) &&
       importing && !type_only(c, i) && n.child_count == 2) {
@@ -54219,6 +54259,10 @@ static bool suspend_variable(Checker *c, uint32_t i, uint32_t j, uint32_t *var_i
 static bool suspend_statement(Checker *c, uint32_t i) {
   if (!c->suspending || c->terminated || !node(c, i).child_count)
     return false;
+  /* 報告し得る場所がない文は、後で再開する必要もない。 */
+  bool skip = v2_lint_can_skip_body(c, i);
+  if (!skip && !c->modules[c->index].suspend)
+    return false;
   Binding *saved_values = c->values;
   uint32_t var_init = 0, var_id = 0;
   TypeId var_type = 0;
@@ -54241,6 +54285,8 @@ static bool suspend_statement(Checker *c, uint32_t i) {
     break;
   default: return false;
   }
+  if (skip)
+    return true;
   Suspended *item = NEW(c->graph.arena, Suspended);
   *item = (Suspended){i, saved_values, var_init, var_id, var_type, c->suspended};
   c->suspended = item;
@@ -55043,7 +55089,7 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     for (; j < n.child_count; j++) {
       uint32_t m = child(c, i, j);
-      if (node(c, m).kind == KConstructor && c->signatures[m]) {
+      if (node(c, m).kind == KConstructor && c->signatures[m] && !v2_lint_can_skip_body(c, m)) {
         Binding *outer = c->values;
         for (uint32_t k = 0; k < c->signatures[m]->count; k++) {
           uint32_t param = child(c, m, k + c->signatures[m]->protected_constructor);
@@ -55138,7 +55184,11 @@ static bool check_statement(Checker *c, uint32_t i) {
       if (node(c, m).kind == KPropertyDeclaration && c->signatures[m]) {
         uint32_t init = child(c, m, node(c, m).child_count - 1);
         TypeId expected = c->signatures[m]->result;
-        if (c->signatures[m]->implementation) {
+        Signature *arrow = c->signatures[m]->implementation ? c->graph.types[expected].signature : NULL;
+        TypeId known = c->signatures[m]->implementation ? (arrow ? arrow->result : TYPE_ERROR) : expected;
+        if (known > TYPE_POISON && !c->graph.types[known].incomplete && v2_lint_can_skip_body(c, init)) {
+          /* フィールドの型は宣言から決まっている。 */
+        } else if (c->signatures[m]->implementation) {
           TypeId fn = typed_arrow(c, init, false);
           if (fn != TYPE_POISON && !c->graph.types[expected].signature->result)
             c->graph.types[expected].signature->result = c->graph.types[fn].signature->result;
@@ -56160,8 +56210,9 @@ static bool check_statement(Checker *c, uint32_t i) {
         }
       }
     }
-    bool diagnosed = node(c, expression).kind == KAsExpression && *before && (*before)->code == 2352 &&
-        (*before)->diagnostic->line == location(c, i)->line && suppressed_line(c, i);
+    /* lintは診断を残さないので、型表明の行に抑止の目印があれば、戻り値の関係は調べ終えたものとする。 */
+    bool diagnosed = node(c, expression).kind == KAsExpression && (c->project->lint ||
+        (*before && (*before)->code == 2352 && (*before)->diagnostic->line == location(c, i)->line)) && suppressed_line(c, i);
     if (!application && !diagnosed && expected && c->graph.types[expected].kind == TYPE_DEFERRED && c->graph.types[expected].parameter) {
       TypeId expanded = expand_alias(c, expected);
       if (expanded != TYPE_POISON && expanded != expected)
@@ -56919,14 +56970,31 @@ enum { DA_SET = 1, DA_BREAK = 2, DA_CONTINUE = 4, DA_LABEL = 8, DA_TARGET = 16, 
    (kind) == KArrowFunction || (kind) == KMethodDeclaration || (kind) == KClassStaticBlockDeclaration || \
    (kind) == KConstructor || (kind) == KGetAccessor || (kind) == KSetAccessor)
 
+/* v2が扱える設定とモジュールか。検査を省くモジュールも、辞退の条件は同じにする。 */
+static bool module_admissible(const Project *p, const V2Snapshot *lib, const Module *m) {
+  return active_references(p, lib, m) && !m->unresolved && !(m->tsx && !p->jsx_factory) && p->strict && !p->loose_null &&
+         (p->active_libs[0] || p->active_libs[1]);
+}
+
+/* モジュール全体を検査しなくても、lintの結果が変わらないか。importされないモジュールだけに使う。 */
+bool v2_lint_module_skippable(Project *p, Module *m, const V2Ast *ast, const V2Snapshot *lib, Arena *arena) {
+  Checker c = {.project = p, .module = m, .ast = ast, .lib = lib, .source = m->source};
+  if (!p->lint || !module_admissible(p, lib, m))
+    return false;
+  if (!strncmp(c.source, "\xef\xbb\xbf", 3))
+    c.source += 3;
+  if (m->tsx && !jsx_factory(arena, c.source, p->jsx_factory, p->jsx_import_source))
+    return false;
+  return global(&c, "Array", SYM_TYPE) && global(&c, "String", SYM_TYPE) && global(&c, "Object", SYM_TYPE) &&
+         v2_lint_can_skip_body(&c, ast->root);
+}
+
 bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *graph,
                        const V2Ast *ast, const V2Snapshot *lib) {
   Module *m = p->files[index];
   if (getenv("PULSEC_V2_TRACE"))
     fprintf(stderr, "Checking %s (unresolved %u)\n", m->path, m->unresolved);
-  if (!active_references(p, lib, m))
-    return false;
-  if (m->unresolved || (m->tsx && !p->jsx_factory) || !p->strict || p->loose_null || (!p->active_libs[0] && !p->active_libs[1]))
+  if (!module_admissible(p, lib, m))
     return false;
   Checker c = {.project = p, .module = m, .ast = ast, .lib = lib, .source = m->source, .tail = &m->reports};
   if (!strncmp(c.source, "\xef\xbb\xbf", 3))
@@ -56934,8 +57002,9 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   /* Only leading single-line pragmas apply. An ordinary string or a
      comment after the first token must never disable body checking.
      Every pragma starts with "@ts-", so one search covers all of them. */
-  const char *pragma = p->lint ? NULL : strstr(c.source, "@ts-");
-  if (pragma && strstr(pragma, "@ts-nocheck")) {
+  const char *pragma = strstr(c.source, "@ts-");
+  /* lintは@ts-nocheckのファイルにも報告する。 */
+  if (!p->lint && pragma && strstr(pragma, "@ts-nocheck")) {
     const char *cursor = c.source;
     for (;;) {
       cursor += strspn(cursor, " \t\r\n");
@@ -56972,13 +57041,14 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     scan_directives(&trivia);
     bool valid = !trivia.syntax_error && !trivia.unsupported;
     Directive **tail = &m->directives;
-    for (Directive *d = trivia.directives; d; d = d->next) {
+    /* lintは指示を、型エラーを許す行の目印としてだけ使う。読み取れなければ、目印なしで続ける。 */
+    for (Directive *d = valid || !p->lint ? trivia.directives : NULL; d; d = d->next) {
       *tail = NEW(graph->arena, Directive);
       **tail = *d;
       tail = &(*tail)->next;
     }
     release(&trivia.arena);
-    if (!valid)
+    if (!valid && !p->lint)
       return false;
   }
   c.graph = *graph;
@@ -57775,7 +57845,8 @@ static void finish_diagnostics(Checker *c, bool complete) {
       diagnostic(c, i, type ? 6196 : 6133, format(c->graph.arena, type ?
           "'%s' is declared but never used." : "'%s' is declared but its value is never read.", text(c, i)));
     }
-  for (Directive *d = m->directives; d; d = d->next) {
+  /* 指示が抑止するのは型エラーだけで、lintの報告は抑止しない。 */
+  for (Directive *d = c->project->lint ? NULL : m->directives; d; d = d->next) {
     Report **cursor = &m->reports;
     while (*cursor) {
       if ((*cursor)->at->line == d->target) {
@@ -58197,7 +58268,9 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
   c->graph = *graph;
   /* never_callsの判定は、その時点で読み込み済みのモジュールだけを見る。モジュールの拡張は、検査を終えてから公開する。
      どちらも中断すると結果が変わるので、最後まで続けて検査する。 */
-  c->suspending = module->suspend && !c->no_check && !c->never_calls && !c->augmentation;
+  bool skippable = v2_lint_rules_body_skippable(c->project->lint, c->project->misused_promises,
+                                                c->project->switch_exhaustiveness, c->project->unnecessary_condition);
+  c->suspending = (module->suspend || skippable) && !c->no_check && !c->never_calls && !c->augmentation;
   for (uint32_t k = 0; c->suspending && k < node(c, c->ast->root).child_count; k++) {
     uint32_t i = child(c, c->ast->root, k);
     V2AstNode n = node(c, i);

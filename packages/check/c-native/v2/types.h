@@ -137,9 +137,12 @@ typedef struct {
   bool suspend;
   /* 中断した検査を再開するときの状態。残りがなければNULL。 */
   struct Checker *resume;
+  /* lintで型エラーを診断した。lintは診断を出力しないので、エラー型が正しく生じたことをここに残す。 */
+  bool diagnosed;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
+bool v2_lint_module_skippable(Project *, Module *, const V2Ast *, const V2Snapshot *, Arena *);
 bool v2_check_component(V2Exports *, const size_t *, size_t, TypeGraph *);
 /* resumeのあるモジュールについて、中断した本体、型を使うlint、診断の整理を終える。 */
 bool v2_finish_module(V2Exports *, TypeGraph *);

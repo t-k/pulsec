@@ -415,3 +415,161 @@ test('v2 lint preserves unresolved import specifier in decline reason', { skip }
     JSON.stringify(res.stats),
   )
 })
+
+const demandRules = 'no-debugger,no-floating-promises'
+
+/** v2 must decide `source` on its own, and agree with both `expected` and the TypeScript engine. */
+function agrees(
+  t: test.TestContext,
+  source: string,
+  expected: string[],
+  { rules = demandRules, options = {}, files = {} }: { rules?: string; options?: Record<string, unknown>; files?: Record<string, string> } = {},
+) {
+  const { dir, tsconfig } = makeProject(t, { 'src/main.ts': source, ...files }, options)
+  const res = runV2(tsconfig, rules)
+  assert.equal(res.stats.Unsupported, 0, `${source}\n${JSON.stringify(res.stats)}`)
+  const native = res.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`)
+  assert.deepEqual(native, expected, source)
+  assert.equal(res.status, expected.length ? 1 : 0, source)
+  const roots = ['src/main.ts', ...Object.keys(files)].filter((f) => f.startsWith('src/')).map((f) => join(dir, f))
+  const ts = lintFiles(roots, { tsconfig, rules: strict.filter((r) => rules.split(',').includes(r.name)) })
+  assert.deepEqual(ts.map((d) => `${d.ruleId}:${d.line}`).sort(), [...expected].sort(), `TypeScript engine: ${source}`)
+}
+
+/** v2 may decline, but it must never call `source` clean. */
+function neverClean(t: test.TestContext, source: string, options: Record<string, unknown> = {}) {
+  const { tsconfig } = makeProject(t, { 'src/main.ts': source }, options)
+  const res = runV2(tsconfig, demandRules)
+  assert.notEqual(res.status, 0, source)
+}
+
+const job = 'declare function job(): Promise<void>;'
+
+test('lint reports survive @ts-ignore, @ts-expect-error and @ts-nocheck', { skip }, (t) => {
+  for (const pragma of ['// @ts-ignore', '// @ts-expect-error', '/* @ts-expect-error */']) {
+    agrees(t, `${job}\n${pragma}\njob();\n${pragma}\ndebugger;`, ['no-floating-promises:3', 'no-debugger:5'])
+  }
+  agrees(t, `// @ts-nocheck\n${job}\njob();`, ['no-floating-promises:3'])
+})
+
+test('type errors behind @ts-expect-error leave an error type, not a missing one', { skip }, (t) => {
+  agrees(t, 'export function f(d: { value: unknown }): void {\n  // @ts-expect-error\n  d.value.push(1);\n}', [])
+  agrees(t, 'export function f(d: { issues?: undefined }): void {\n  // @ts-expect-error\n  d.issues?.push(1);\n}', [])
+  // Reading on through an error type must not stop the rest of the body from being checked.
+  for (const tail of ['.c', '.c(1)', '.c.e()']) {
+    agrees(t, `${job}\nexport function f(d: { a: number }): void {\n  // @ts-expect-error\n  const v = d.b${tail};\n  job();\n}`, ['no-floating-promises:5'])
+  }
+  // A bad argument keeps the declared return type, so the promise still floats.
+  neverClean(t, 'declare const api: { send(n: number): Promise<void> };\n// @ts-expect-error\napi.send("x");')
+})
+
+test('bodies without a lint site are skipped, and nested sites are not missed', { skip }, (t) => {
+  agrees(t, `${job}\nexport function f(a: number): number { const b = a + 1; return b; }\nexport class C {\n  m(a: number): number { return a; }\n  n(): void { job(); }\n  get g(): number { return 1; }\n  constructor(readonly z: number) {}\n}`, ['no-floating-promises:5'])
+  const nested = [
+    'export function f(): void { const g = () => { job(); }; g(); }',
+    'export function f(): number { class K { m(): void { job(); } } return new K() ? 1 : 0; }',
+    'export function f(xs: number[]): number[] { return xs.map((x) => { job(); return x; }); }',
+    'export const f = (): number => { [1].forEach(() => { job(); }); return 1; };',
+    'export const f: () => void = () => { if (1 > 0) { job(); } };',
+    'export class C { p: () => void = () => { job(); }; }',
+    'export class C { constructor() { job(); } }',
+    'export class C { get s(): number { return 1; } set s(v: number) { job(); } }',
+    'export function f(cb: () => void = () => { job(); }): void { cb(); }',
+    'export const o = { m(): number { job(); return 1; } };',
+  ]
+  for (const line of nested) {
+    agrees(t, `${job}\n${line.replace('job();', 'job(); debugger;')}`, ['no-floating-promises:2', 'no-debugger:2'])
+  }
+})
+
+test('a skipped callback does not pick another overload', { skip }, (t) => {
+  agrees(
+    t,
+    [
+      'declare function pick(cb: () => string): void;',
+      'declare function pick(cb: () => number): Promise<void>;',
+      'pick(() => 1);',
+      'pick(() => "a");',
+      'pick((): number => { return 1; });',
+    ].join('\n'),
+    ['no-floating-promises:3', 'no-floating-promises:5'],
+  )
+})
+
+test('leaf modules without a site are skipped, imported and declining ones are not', { skip }, (t) => {
+  agrees(t, 'import { run } from "./dep";\nrun();', ['no-floating-promises:2'], {
+    files: {
+      'src/dep.ts': 'export const run = () => Promise.resolve(1);',
+      'src/leaf.ts': 'import { run } from "./dep";\nexport const x: Promise<number> = run();\nexport default x;',
+    },
+  })
+  const { tsconfig } = makeProject(t, { 'src/main.ts': 'export const x = 1;' }, { strict: false })
+  assert.equal(runV2(tsconfig, demandRules).status, 2)
+})
+
+test('await-thenable treats a body without await as skippable only for its own rule', { skip }, (t) => {
+  agrees(t, `${job}\nexport async function f(): Promise<void> { job(); }\nexport async function g(): Promise<void> { await 1; }`, ['await-thenable:3'], { rules: 'await-thenable' })
+  agrees(t, 'export function f(o: { a: number }): number { if (o) { return 1; } return 2; }', ['no-unnecessary-condition:1'], { rules: 'no-debugger,no-unnecessary-condition' })
+})
+
+test('known non-thenable calls are decided without a decline', { skip }, (t) => {
+  const dom = { lib: ['ES2022', 'DOM', 'DOM.Iterable'] }
+  const clean = [
+    'let id: ReturnType<typeof setTimeout> | undefined; clearTimeout(id);',
+    'queueMicrotask(() => {});',
+    'export class E extends Error { constructor() { super("x"); Object.setPrototypeOf(this, E.prototype); } }',
+    'export function f(a: { x: number }, b: { y: number }): void { Object.assign(a, b); }',
+    'export function f(it: Iterator<number>): void { it.return?.(); }',
+    'export function f<T>(v: T): T[keyof T] { return v[Object.keys(v as object)[0] as keyof T]; } export function g<T>(v: T): void { f(v); }',
+    'export function f(head: HTMLElement, el: HTMLElement): void { head.appendChild(el); head.insertBefore(el, null); }',
+    'export const f = (({ cb }: any) => { const r: any = {}; r.x = () => { cb?.(); return 1; }; return r; }) as any;',
+    'export function f(o: any): void { const { list } = o; for (const fn of list) { fn(); } }',
+    'export function f(): void { let r: (() => void) | undefined; r = () => {}; r!(); }',
+    'export class R<T> { list: T[] = []; add(v: T): this { this.list.push(v); return this; } } export function f(r: R<string>): void { r.add("a"); }',
+  ]
+  for (const line of clean) agrees(t, line, [], { options: dom })
+})
+
+test('look-alikes of the known calls still report or decline', { skip }, (t) => {
+  const promised = [
+    'function clearTimeout(n: number): Promise<number> { return Promise.resolve(n); }\nclearTimeout(1);\nexport {};',
+    'const Object = { setPrototypeOf(a: unknown, b: unknown): Promise<unknown> { return Promise.resolve([a, b]); } };\nObject.setPrototypeOf(1, 2);\nexport {};',
+    'export function f(p: Promise<void>, b: { y: number }): void {\n  Object.assign(p, b); }',
+    'export function f(it: AsyncIterator<number>): void {\n  it.return?.(); }',
+    'export function f<T extends { k: Promise<void> }>(v: T): void {\n  v.k; }',
+    'export function f(m: { get(): (() => Promise<void>) | undefined }): void { let x: (() => Promise<void>) | undefined; x = m.get();\n  x!(); }',
+    'type Maybe<T> = T | Promise<T>; declare function m(): Maybe<void>;\nm();\nexport {};',
+    'export class R<T> { then(cb: (v: T) => void): void { cb(undefined as T); } add(): this { return this; } } export function f(r: R<string>): void {\n  r.add(); }',
+  ]
+  for (const source of promised) neverClean(t, source, { lib: ['ES2022', 'DOM'] })
+  // An evolving `any` binding is not a declared one.
+  neverClean(t, 'export function f(): void { let g; g = () => Promise.resolve(1);\n  g(); }')
+})
+
+test('discarded calls use the return type inferred later, not a provisional void', { skip }, (t) => {
+  const members = 'async w(m: { a: string }) { }\n  x() { return this.w({ a: "" }); }\n  y() { return 1; }\n  z(s: string) { s.trim(); }'
+  const rules = `${demandRules},await-thenable`
+  const cases: [string, string[]][] = [
+    [`export class A {\n  go(): void {\n    this.w({ a: "" });\n    this.x();\n    this.y();\n    this.z("");\n  }\n  ${members}\n}`, ['no-floating-promises:3', 'no-floating-promises:4']],
+    [`export class A {\n  go(o?: A): void {\n    o?.w({ a: "" });\n    o?.y();\n  }\n  ${members}\n}`, ['no-floating-promises:3']],
+    [`export class A {\n  async go(o?: A): Promise<void> {\n    await this.w({ a: "" });\n    await this.x();\n    await o?.w({ a: "" });\n    await this.y();\n  }\n  ${members}\n}`, ['await-thenable:6']],
+    ['export const rec = async (n: number) => {\n  if (n) {\n    rec(n - 1);\n    await rec(n - 1);\n  }\n};', ['no-floating-promises:3']],
+    ['export async function rec(n: number) {\n  if (n) {\n    rec(n - 1);\n    await rec(n - 1);\n  }\n}', ['no-floating-promises:3']],
+    ['export function first(): void {\n  later(1);\n  viaLater();\n  plain();\n}\nasync function later(n: number) { return n; }\nfunction viaLater() { return later(1); }\nfunction plain() { return 1; }', ['no-floating-promises:2', 'no-floating-promises:3']],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected, { rules })
+})
+
+test('switch over typeof covers all eight type names', { skip }, (t) => {
+  const rules = 'switch-exhaustiveness-check'
+  const all = ['string', 'number', 'bigint', 'boolean', 'symbol', 'undefined', 'object', 'function']
+  const over = (names: string[], tail = '') =>
+    `export function f(x: unknown): number {\n  let n = 0;\n  switch (typeof x) { ${names.map((v) => `case "${v}": n = 1; break;`).join(' ')} ${tail} }\n  return n;\n}`
+  agrees(t, over(all), [], { rules })
+  agrees(t, over(['string'], 'default: n = 2;'), [], { rules })
+  for (const gone of all) agrees(t, over(all.filter((v) => v !== gone)), ['switch-exhaustiveness-check:3'], { rules })
+  agrees(t, 'export function f(x: string): number { let n = 0; switch (x) { case "string": n = 1; } return n; }', [], { rules })
+  // Through a variable the union may have been narrowed, so v2 leaves it to a fallback.
+  const { tsconfig } = makeProject(t, { 'src/main.ts': 'export function f(x: unknown): number { const k = typeof x; let n = 0; switch (k) { case "string": n = 1; } return n; }' })
+  assert.notEqual(runV2(tsconfig, rules).status, 0)
+})

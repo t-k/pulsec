@@ -456,6 +456,14 @@ typedef struct {
   size_t *queue, queued, batches;
 } Traversal;
 
+/* pathから上のどこかに@types/nodeがあるか。 */
+static bool has_node_declarations(Arena *arena, const char *path) {
+  for (size_t n = strlen(path); n; n--)
+    if (path[n - 1] == '/' && !access(format(arena, "%.*snode_modules/@types/node/package.json", (int)n, path), R_OK))
+      return true;
+  return false;
+}
+
 /* Visit dependencies first. Only members of the same strongly connected
    component need to share a declaration pass. */
 static void check_unit(Traversal *t, size_t index, unsigned depth) {
@@ -501,7 +509,11 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   if (t->deferred && t->deferred[index]) {
     t->top--;
     u->stacked = false;
-    t->queue[t->queued++] = index;
+    /* 公開する型を誰も読まず、lintの対象もないので、宣言も本体も検査しない。 */
+    if (v2_lint_module_skippable(p, m, &u->ast, &t->program->lib, &p->arena))
+      t->modules[index].state = V2_CHECKED;
+    else
+      t->queue[t->queued++] = index;
     return;
   }
   size_t end = t->top;
@@ -873,6 +885,8 @@ void v2_run_project(Project *p) {
         continue;
       if (p->node_types && (eq(e->spec, "node:async_hooks") || (p->node_path && eq(e->spec, "node:path")) ||
                             (p->node_util && eq(e->spec, "node:util"))))
+        continue;
+      if (p->lint && eq(e->spec, "node:async_hooks") && has_node_declarations(&p->arena, m->path))
         continue;
       AmbientPattern *selected = NULL;
       size_t best = 0, len = strlen(e->spec);

@@ -72,6 +72,57 @@ static bool v2_lint_is_always_non_thenable_kind(uint32_t kind)
          kind == TYPE_EXCEPTION || kind == TYPE_CONSTRUCTOR || kind == TYPE_OBJECT;
 }
 
+/* 本体の型を見るルールが、下の3つの構文だけに報告する組み合わせかどうか。
+   残りの3ルールは条件式・代入・引数なども見るので、対象の構文がないことを理由に本体を省けない。 */
+static bool v2_lint_rules_body_skippable(bool lint, bool misused, bool switches, bool conditions)
+  _ensures(return == (lint && !misused && !switches && !conditions))
+{
+  return lint && !misused && !switches && !conditions;
+}
+
+/* 節の種類だけで、ルールが報告し得る場所を分ける。
+   戻り値: 0 = 対象外、1 = 対象、2 = 式文（中の式を見て決める）。 */
+static uint8_t v2_lint_site_kind(uint16_t kind, bool debugger, bool floating, bool await_thenable)
+  _ensures(return <= 2u)
+  _ensures((return == 1u) == ((debugger && kind == KDebuggerStatement) || (await_thenable && kind == KAwaitExpression)))
+  _ensures((return == 2u) == (floating && kind == KExpressionStatement))
+{
+  if ((debugger && kind == KDebuggerStatement) || (await_thenable && kind == KAwaitExpression))
+    return 1u;
+  if (floating && kind == KExpressionStatement)
+    return 2u;
+  return 0u;
+}
+
+/* 値がPromiseにならないことが、オペランドの型によらず構文だけで決まる式。
+   opは二項演算子の種類で、二項式以外では読まない。calleeは呼び出し先の種類で、呼び出し以外では読まない。 */
+static bool v2_lint_is_settled_expr_kind(uint16_t kind, uint16_t op, uint16_t callee)
+  _ensures(return == (kind == KVoidExpression || kind == KDeleteExpression || kind == KTypeOfExpression ||
+                      kind == KPrefixUnaryExpression || kind == KPostfixUnaryExpression ||
+                      kind == KStringLiteral || kind == KNumericLiteral || kind == KBigIntLiteral ||
+                      kind == KNoSubstitutionTemplateLiteral || kind == KTemplateExpression ||
+                      kind == KTrueKeyword || kind == KFalseKeyword || kind == KNullKeyword ||
+                      (kind == KCallExpression && callee == KSuperKeyword) ||
+                      (kind == KBinaryExpression &&
+                       (op == KEqualsToken || op == KPlusEqualsToken ||
+                        op == KMinusEqualsToken || op == KAsteriskEqualsToken ||
+                        op == KAsteriskAsteriskEqualsToken || op == KSlashEqualsToken ||
+                        op == KPercentEqualsToken || op == KLessThanLessThanEqualsToken ||
+                        op == KGreaterThanGreaterThanEqualsToken ||
+                        op == KGreaterThanGreaterThanGreaterThanEqualsToken ||
+                        op == KAmpersandEqualsToken || op == KBarEqualsToken ||
+                        op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
+                        op == KQuestionQuestionEqualsToken || op == KCaretEqualsToken))))
+{
+  return kind == KVoidExpression || kind == KDeleteExpression || kind == KTypeOfExpression ||
+         kind == KPrefixUnaryExpression || kind == KPostfixUnaryExpression ||
+         kind == KStringLiteral || kind == KNumericLiteral || kind == KBigIntLiteral ||
+         kind == KNoSubstitutionTemplateLiteral || kind == KTemplateExpression ||
+         kind == KTrueKeyword || kind == KFalseKeyword || kind == KNullKeyword ||
+         (kind == KCallExpression && callee == KSuperKeyword) ||
+         (kind == KBinaryExpression && v2_lint_is_assignment_op(op));
+}
+
 /* Returns: 0 = ok, 1 = report floating, 2 = decline. */
 static uint8_t v2_lint_floating_verdict(bool handled, uint8_t thenable_state)
   _requires(thenable_state <= 2u)
@@ -312,10 +363,43 @@ static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char 
    TYPE: the declared type differs at all, which matters to members read through the binding. */
 enum { V2_LINT_STALE_VERDICT = 4, V2_LINT_STALE_TYPE = 8 };
 
+
 static uint32_t v2_lint_unwrap(Checker *c, uint32_t i) {
   while (node(c, i).kind == KParenthesizedExpression && node(c, i).child_count == 1)
     i = child(c, i, 0);
   return i;
+}
+
+/* 式文の値がPromiseにならないと構文だけで分かるか。本体を省く判定と報告の判定の両方が使うので、
+   省いた本体の式文が「型の記録がない」という理由で辞退されることはない。 */
+static bool v2_lint_is_settled_expr(Checker *c, uint32_t expr) {
+  expr = v2_lint_unwrap(c, expr);
+  V2AstNode n = node(c, expr);
+  uint16_t op = n.kind == KBinaryExpression && n.child_count == 3 ? node(c, child(c, expr, 1)).kind : KUnknown;
+  uint16_t callee = n.kind == KCallExpression && n.child_count ? node(c, child(c, expr, 0)).kind : KUnknown;
+  return v2_lint_is_settled_expr_kind(n.kind, op, callee);
+}
+
+/* rootの部分木に、有効なルールが報告し得る場所があるか。
+   構文木は後順なので部分木は[low, root]に連続して並び、入れ子の関数やクラスも漏れなく含む。 */
+static bool v2_lint_subtree_has_site(Checker *c, uint32_t root) {
+  const Project *p = c->project;
+  uint32_t low = root;
+  while (node(c, low).child_count)
+    low = child(c, low, 0);
+  for (uint32_t i = low; i <= root; i++) {
+    uint8_t site = v2_lint_site_kind(c->ast->nodes[i].kind, p->debugger, p->floating, p->await_thenable);
+    if (site == 1u || (site == 2u && (node(c, i).child_count != 1 || !v2_lint_is_settled_expr(c, child(c, i, 0)))))
+      return true;
+  }
+  return false;
+}
+
+/* 型が確定した宣言の本体を検査しなくても、lintの結果が変わらないか。 */
+static bool v2_lint_can_skip_body(Checker *c, uint32_t i) {
+  const Project *p = c->project;
+  return v2_lint_rules_body_skippable(p->lint, p->misused_promises, p->switch_exhaustiveness, p->unnecessary_condition) &&
+         !v2_lint_subtree_has_site(c, i);
 }
 
 static TypeId v2_lint_type_of(Checker *c, uint32_t i) {
@@ -407,6 +491,61 @@ static bool v2_lint_known_non_thenable_lib(const char *name) {
          eq(name, "Generator") || eq(name, "AsyncGenerator");
 }
 
+/* libのインターフェースと基底のすべてを読み、`then`がないと確かめられたら真。読めない基底があれば偽。 */
+static bool v2_lint_lib_lacks_then(Checker *c, const char *name, unsigned depth) {
+  const V2Snapshot *s = c->lib;
+  const V2Symbol *sym = name && depth < 16 ? v2_lookup(s, name) : NULL;
+  bool found = false;
+  if (!sym || lib_member(c, name, "then"))
+    return false;
+  for (uint32_t k = sym->first_decl; k != V2_NONE; k = s->decls[k].next) {
+    V2Declaration d = s->decls[k];
+    V2AstNode n = s->nodes[d.node];
+    if (!(c->project->active_libs[d.file / 64] & (UINT64_C(1) << (d.file % 64))))
+      continue;
+    if (n.kind == KTypeAliasDeclaration || n.kind == KClassDeclaration)
+      return false;
+    if (n.kind != KInterfaceDeclaration)
+      continue;
+    found = true;
+    for (uint32_t j = 0; j < n.child_count; j++) {
+      V2AstNode clause = s->nodes[s->children[n.first_child + j]];
+      for (uint32_t b = 0; clause.kind == KHeritageClause && b < clause.child_count; b++)
+        if (!v2_lint_lib_lacks_then(c, lib_reference(c, d.file, s->children[clause.first_child + b]), depth + 1))
+          return false;
+    }
+  }
+  return found;
+}
+
+/* どの部分にも呼び出しシグネチャがないと言い切れる型か。 */
+static bool v2_lint_is_never_callable(Checker *c, TypeId t, unsigned depth) {
+  t = v2_lint_resolve_alias(c, t);
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_UNION && vt.count && depth < 8) {
+    for (uint32_t k = 0; k < vt.count; k++)
+      if (!v2_lint_is_never_callable(c, vt.members[k], depth + 1))
+        return false;
+    return true;
+  }
+  return t == TYPE_UNDEFINED || t == TYPE_NULL || t == TYPE_BOOLEAN || t == TYPE_NUMBER || t == TYPE_STRING ||
+         vt.kind == TYPE_LITERAL || (vt.kind == TYPE_RECORD && !vt.incomplete && !vt.signature && !vt.heritage && !vt.other_bases);
+}
+
+/* `then`を持つ部分があっても、そのどれも関数ではないか。交差の相手が何でも、相手に`then`がない限り呼び出せない。 */
+static bool v2_lint_then_is_never_callable(Checker *c, TypeId t, unsigned depth) {
+  t = v2_lint_resolve_alias(c, t);
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_UNION && vt.count && depth < 8) {
+    for (uint32_t k = 0; k < vt.count; k++)
+      if (!v2_lint_then_is_never_callable(c, vt.members[k], depth + 1))
+        return false;
+    return true;
+  }
+  Property *then_prop = vt.kind == TYPE_RECORD && !vt.incomplete ? member(vt, "then") : NULL;
+  return then_prop ? v2_lint_is_never_callable(c, then_prop->type, 0) : v2_lint_is_always_non_thenable_kind((uint32_t)vt.kind);
+}
+
 /* Returns 0 = not thenable, 1 = thenable (or union containing thenable when !all_members), 2 = ambiguous (decline).
    When any_then_prop is true (await-thenable), any `then` property counts as may-be-thenable (matching TS engine.mts). */
 static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, bool any_then_prop, unsigned depth) {
@@ -422,8 +561,46 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     return 0u;
   if (vt.kind == TYPE_PROMISE)
     return 1u;
-  if (vt.kind == TYPE_DEFERRED || vt.kind == TYPE_INDEXED)
-    return 2u;
+  /* 制約のない型引数Tは、T[K]も{ [K in keyof T]: ... }も、`then`を持つと分かるメンバーがない。 */
+  if (vt.kind == TYPE_INDEXED) {
+    const V2Type *owner = &c->graph.types[v2_lint_resolve_alias(c, vt.base)];
+    return v2_lint_is_unconstrained_param(owner->kind, owner->base) ? 0u : 2u;
+  }
+  if (vt.kind == TYPE_DEFERRED && vt.intersection && vt.aliasCount) {
+    bool has_yes = false, has_amb = false;
+    for (uint32_t k = 0; k < vt.aliasCount; k++) {
+      /* `then`があるのに呼び出せない部分は、ほかの部分と合わさると呼び出せる型になり得る。 */
+      uint8_t part = v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], all_members, any_then_prop, depth + 1);
+      if (part == 0u && !any_then_prop && v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], false, true, depth + 1) != 0u &&
+          !v2_lint_then_is_never_callable(c, vt.aliasTypeArguments[k], 0))
+        part = 2u;
+      has_yes |= part == 1u;
+      has_amb |= part == 2u;
+    }
+    return has_yes ? 1u : has_amb ? 2u : 0u;
+  }
+  if (vt.kind == TYPE_DEFERRED) {
+    if (vt.binder && vt.binder->kind == KMappedType && vt.aliasCount == 2 && !vt.conditional) {
+      const V2Type *domain = &c->graph.types[c->graph.types[vt.aliasTypeArguments[0]].base];
+      if (domain->literal && eq(domain->literal, "keyof") && domain->aliasCount == 1) {
+        const V2Type *owner = &c->graph.types[v2_lint_resolve_alias(c, domain->aliasTypeArguments[0])];
+        if (v2_lint_is_unconstrained_param(owner->kind, owner->base))
+          return 0u;
+      }
+    }
+    TypeId open = expand_alias(c, t);
+    /* 展開できないエイリアスも、型引数がすべて制約のない型引数なら、本体をそのまま調べた結果と変わらない。 */
+    const V2Type *alias = &c->graph.types[vt.parameter];
+    bool generic = vt.parameter && vt.aliasCount && alias->kind == TYPE_ALIAS && alias->base;
+    for (uint32_t k = 0; generic && k < vt.aliasCount; k++) {
+      const V2Type *arg = &c->graph.types[v2_lint_resolve_alias(c, vt.aliasTypeArguments[k])];
+      generic = v2_lint_is_unconstrained_param(arg->kind, arg->base);
+    }
+    if (open == t && generic)
+      return v2_lint_classify_thenable(c, c->graph.types[vt.parameter].base, all_members, any_then_prop, depth + 1);
+    return open == TYPE_POISON || open == t ? 2u :
+        v2_lint_classify_thenable(c, open, all_members, any_then_prop, depth + 1);
+  }
   if (vt.kind == TYPE_PARAMETER) {
     if (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY)
       return 0u;
@@ -457,6 +634,9 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       return 0u;
     if (v2_lint_is_always_non_thenable_kind((uint32_t)bt.kind))
       return 0u;
+    /* 基底に`then`がなければ、型引数を当てはめても増えない。 */
+    if (bt.kind == TYPE_RECORD && v2_lint_classify_thenable(c, base, false, true, depth + 1) == 0u)
+      return 0u;
     TypeId exp = expand_alias(c, t);
     if (exp != TYPE_POISON && exp != t)
       return v2_lint_classify_thenable(c, exp, all_members, any_then_prop, depth + 1);
@@ -468,14 +648,15 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
   if (vt.kind == TYPE_COLLECTION) {
     if (vt.literal && eq(vt.literal, "PromiseLike"))
       return 1u;
-    if (vt.literal && v2_lint_known_non_thenable_lib(vt.literal))
+    if (vt.literal && (v2_lint_known_non_thenable_lib(vt.literal) || eq(vt.literal, "IteratorResult")))
       return 0u;
     return 2u;
   }
   if (vt.kind == TYPE_RECORD || vt.kind == TYPE_CLASS || vt.kind == TYPE_LIB) {
     if (vt.kind == TYPE_LIB && vt.literal && (eq(vt.literal, "Promise") || eq(vt.literal, "PromiseLike")))
       return 1u;
-    if (vt.incomplete || vt.lazy)
+    /* lazyは型引数の当てはめを遅らせる印で、継承したメンバーはlintより前に揃っている。 */
+    if (vt.incomplete)
       return 2u;
     Property *then_prop = member(vt, "then");
     /* TYPE_RECORD.heritage holds `extends Promise<T>` interface inheritance; TYPE_RECORD.base holds index value type. */
@@ -539,7 +720,7 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       return 0u;
     }
     if (vt.kind == TYPE_LIB && !vt.properties) {
-      if (vt.literal && v2_lint_known_non_thenable_lib(vt.literal))
+      if (vt.literal && (v2_lint_known_non_thenable_lib(vt.literal) || v2_lint_lib_lacks_then(c, vt.literal, 0)))
         return 0u;
       return 2u;
     }
@@ -584,11 +765,248 @@ static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {
   return 0u;
 }
 
-static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
+/* 宣言の名前（分割代入なら中の名前）がnameと同じなら、その宣言か束縛要素を返す。 */
+static uint32_t v2_lint_named_binding(Checker *c, uint32_t decl, const char *name) {
+  V2AstNode n = node(c, decl);
+  for (uint32_t k = 0; k < n.child_count; k++) {
+    uint32_t at = child(c, decl, k);
+    uint16_t kind = node(c, at).kind;
+    if (kind == KIdentifier) {
+      bool renamed = n.kind == KBindingElement && k + 1 < n.child_count && node(c, child(c, decl, k + 1)).kind == KIdentifier &&
+          c->source[node(c, at).end] == ':';
+      if (!renamed)
+        return eq(text(c, at), name) ? decl : V2_NONE;
+    } else if (kind == KObjectBindingPattern || kind == KArrayBindingPattern) {
+      for (uint32_t j = 0; j < node(c, at).child_count; j++) {
+        uint32_t found = v2_lint_named_binding(c, child(c, at, j), name);
+        if (found != V2_NONE)
+          return found;
+      }
+      return V2_NONE;
+    }
+  }
+  return V2_NONE;
+}
+
+/* thisと引数の有効範囲を作る関数の節。 */
+static bool v2_lint_is_function_node(uint16_t kind)
+  _ensures(return == (kind == KFunctionDeclaration || kind == KFunctionExpression || kind == KArrowFunction ||
+                      kind == KMethodDeclaration || kind == KConstructor || kind == KGetAccessor || kind == KSetAccessor))
+{
+  return kind == KFunctionDeclaration || kind == KFunctionExpression || kind == KArrowFunction ||
+         kind == KMethodDeclaration || kind == KConstructor || kind == KGetAccessor || kind == KSetAccessor;
+}
+
+/* 識別子iから外側へたどり、最も近い宣言を返す。見つからない、または種類が分からない宣言ならV2_NONE。 */
+static uint32_t v2_lint_find_declaration(Checker *c, uint32_t i, const char *name) {
+  for (uint32_t up = node(c, i).parent; up != V2_NONE; up = node(c, up).parent) {
+    V2AstNode scope = node(c, up);
+    for (uint32_t k = 0; k < scope.child_count; k++) {
+      uint32_t at = child(c, up, k), found = V2_NONE;
+      V2AstNode n = node(c, at);
+      if (n.kind == KParameter && v2_lint_is_function_node(scope.kind))
+        found = v2_lint_named_binding(c, at, name);
+      else if (n.kind == KVariableStatement || n.kind == KVariableDeclarationList) {
+        uint32_t list = at;
+        for (uint32_t j = 0; n.kind == KVariableStatement && j < n.child_count; j++)
+          if (node(c, child(c, at, j)).kind == KVariableDeclarationList)
+            list = child(c, at, j);
+        for (uint32_t j = 0; found == V2_NONE && j < node(c, list).child_count; j++)
+          found = v2_lint_named_binding(c, child(c, list, j), name);
+      } else if (n.kind == KFunctionDeclaration || n.kind == KClassDeclaration || n.kind == KEnumDeclaration) {
+        for (uint32_t j = 0; j < n.child_count; j++)
+          if (node(c, child(c, at, j)).kind == KIdentifier) {
+            found = eq(text(c, child(c, at, j)), name) ? at : V2_NONE;
+            break;
+          }
+      }
+      if (found != V2_NONE)
+        return found;
+    }
+  }
+  return V2_NONE;
+}
+
+/* 宣言の型注釈として読む節の種類。挙げていない種類は「注釈がない」と扱い、辞退する側に倒す。 */
+static bool v2_lint_is_type_node(uint16_t kind)
+  _ensures(return == (kind == KAnyKeyword || kind == KTypeReference || kind == KUnionType || kind == KIntersectionType ||
+                      kind == KParenthesizedType || kind == KFunctionType || kind == KArrayType || kind == KTupleType ||
+                      kind == KTypeLiteral))
+{
+  return kind == KAnyKeyword || kind == KTypeReference || kind == KUnionType || kind == KIntersectionType ||
+         kind == KParenthesizedType || kind == KFunctionType || kind == KArrayType || kind == KTupleType || kind == KTypeLiteral;
+}
+
+/* 変数か引数に付いた型注釈の節点。注釈がないか、知らない書き方ならV2_NONE。 */
+static uint32_t v2_lint_annotation_of(Checker *c, uint32_t decl) {
+  V2AstNode n = node(c, decl);
+  if (n.kind != KParameter && n.kind != KVariableDeclaration)
+    return V2_NONE;
+  for (uint32_t k = 1; k < n.child_count; k++)
+    if (v2_lint_is_type_node(node(c, child(c, decl, k)).kind))
+      return child(c, decl, k);
+  return V2_NONE;
+}
+
+/* 注釈が、voidを返す関数・undefined・nullだけからなるか。代入で絞り込まれても、呼び出しの結果はvoidのまま。 */
+static bool v2_lint_returns_only_void(Checker *c, uint32_t type) {
+  V2AstNode n = node(c, type);
+  if (n.kind == KUndefinedKeyword || (n.kind == KLiteralType && n.child_count == 1 && node(c, child(c, type, 0)).kind == KNullKeyword))
+    return true;
+  if (n.kind == KFunctionType)
+    return n.child_count && node(c, child(c, type, n.child_count - 1)).kind == KVoidKeyword;
+  if ((n.kind != KUnionType && n.kind != KParenthesizedType) || !n.child_count)
+    return false;
+  for (uint32_t k = 0; k < n.child_count; k++)
+    if (!v2_lint_returns_only_void(c, child(c, type, k)))
+      return false;
+  return true;
+}
+
+/* 式の型が、書かれた型注釈だけから決まるか。anyと推論した変数は後の代入で型が変わり得るが、
+   注釈から来たanyは変わらない。 */
+static bool v2_lint_has_declared_origin(Checker *c, uint32_t expr, unsigned depth) {
+  if (depth > 16)
+    return false;
   expr = v2_lint_unwrap(c, expr);
   V2AstNode n = node(c, expr);
-  if (n.kind == KVoidExpression)
+  switch (n.kind) {
+  case KAsExpression: return true;
+  case KNonNullExpression: case KPropertyAccessExpression: case KElementAccessExpression: case KCallExpression:
+    return n.child_count && v2_lint_has_declared_origin(c, child(c, expr, 0), depth + 1);
+  case KBinaryExpression: {
+    uint16_t op = n.child_count == 3 ? node(c, child(c, expr, 1)).kind : KUnknown;
+    uint32_t right = n.child_count == 3 ? child(c, expr, 2) : expr;
+    return (op == KBarBarToken || op == KQuestionQuestionToken || op == KBarBarEqualsToken || op == KQuestionQuestionEqualsToken) &&
+        v2_lint_has_declared_origin(c, child(c, expr, 0), depth + 1) &&
+        ((node(c, right).kind == KArrayLiteralExpression && !node(c, right).child_count) ||
+         v2_lint_has_declared_origin(c, right, depth + 1));
+  }
+  case KConditionalExpression:
+    return n.child_count == 5 && v2_lint_has_declared_origin(c, child(c, expr, 2), depth + 1) &&
+        v2_lint_has_declared_origin(c, child(c, expr, 4), depth + 1);
+  case KThisKeyword:
+    for (uint32_t up = n.parent; up != V2_NONE; up = node(c, up).parent) {
+      uint16_t kind = node(c, up).kind;
+      if (!v2_lint_is_function_node(kind) || kind == KArrowFunction)
+        continue;
+      for (uint32_t k = 0; k < node(c, up).child_count; k++) {
+        uint32_t param = child(c, up, k);
+        if (node(c, param).kind == KParameter && node(c, param).child_count &&
+            !strncmp(c->source + c->ast->atoms[child(c, param, 0)].start, "this", 4))
+          return v2_lint_annotation_of(c, param) != V2_NONE;
+      }
+      return false;
+    }
+    return false;
+  case KIdentifier: {
+    uint32_t decl = v2_lint_find_declaration(c, expr, text(c, expr));
+    while (decl != V2_NONE && node(c, decl).kind == KBindingElement) {
+      /* 既定値は型を広げるので、注釈だけからは決まらない。 */
+      for (uint32_t k = 1; k < node(c, decl).child_count; k++)
+        if (node(c, child(c, decl, k)).kind != KIdentifier)
+          return false;
+      decl = node(c, node(c, decl).parent).parent;
+    }
+    if (decl == V2_NONE)
+      return false;
+    if (v2_lint_annotation_of(c, decl) != V2_NONE)
+      return true;
+    if (node(c, decl).kind == KFunctionDeclaration) {
+      uint32_t count = node(c, decl).child_count;
+      return count >= 2 && v2_lint_is_type_node(node(c, child(c, decl, count - 2)).kind);
+    }
+    uint32_t list = node(c, decl).parent;
+    if (node(c, decl).kind != KVariableDeclaration || node(c, list).kind != KVariableDeclarationList ||
+        strncmp(c->source + c->ast->atoms[list].start, "const", 5))
+      return false;
+    uint32_t loop = node(c, list).parent;
+    if (node(c, loop).kind == KForOfStatement)
+      return v2_lint_has_declared_origin(c, child(c, loop, node(c, loop).child_count - 2), depth + 1);
+    return node(c, decl).child_count == 2 && v2_lint_has_declared_origin(c, child(c, decl, 1), depth + 1);
+  }
+  default: return false;
+  }
+}
+
+/* yield式の値はnext()に渡された値で、型は囲む関数の文脈からしか決まらない。注釈も文脈もなければany。 */
+static bool v2_lint_yields_any(Checker *c, uint32_t expr) {
+  uint32_t fn = node(c, expr).parent;
+  while (fn != V2_NONE && !v2_lint_is_function_node(node(c, fn).kind))
+    fn = node(c, fn).parent;
+  if (fn == V2_NONE)
+    return false;
+  V2AstNode n = node(c, fn);
+  if (n.child_count < 2 || v2_lint_is_type_node(node(c, child(c, fn, n.child_count - 2)).kind))
+    return false;
+  if (n.kind == KFunctionDeclaration)
+    return true;
+  if (n.kind != KFunctionExpression || n.parent == V2_NONE || node(c, n.parent).kind != KCallExpression)
+    return false;
+  const V2Type *callee = &c->graph.types[v2_lint_resolve_alias(c, v2_lint_type_of(c, child(c, n.parent, 0)))];
+  const Signature *sig = callee->signature;
+  for (uint32_t k = 1; sig && !sig->overload && k <= sig->count && k < node(c, n.parent).child_count; k++)
+    if (child(c, n.parent, k) == fn) {
+      const V2Type *want = &c->graph.types[v2_lint_resolve_alias(c, sig->parameters[k - 1])];
+      return v2_lint_is_unconstrained_param(want->kind, want->base);
+    }
+  return false;
+}
+
+/* 標準のObject.<name>を呼ぶ式か。名前が隠されていれば偽。 */
+static bool v2_lint_is_object_call(Checker *c, uint32_t callee, const char *name) {
+  if (node(c, callee).kind != KPropertyAccessExpression || node(c, callee).child_count != 2)
+    return false;
+  uint32_t owner = child(c, callee, 0);
+  return builtin(c, owner, "Object") && v2_lint_find_declaration(c, owner, "Object") == V2_NONE &&
+         eq(text(c, child(c, callee, 1)), name);
+}
+
+/* 型が記録されていない呼び出しが、エラー型（any）だと分かるか。引数の誤りだけなら戻り値の型は残るので、
+   呼び出し先のメンバーを引けなかった場合に限る。 */
+static bool v2_lint_is_error_call(Checker *c, uint32_t callee) {
+  V2AstNode n = node(c, callee);
+  return c->lint_flags && n.kind == KPropertyAccessExpression && n.child_count >= 2 &&
+      ((c->lint_flags[child(c, callee, 0)] | c->lint_flags[child(c, callee, n.child_count - 1)]) & V2_LINT_ERROR_TYPE);
+}
+
+/* 結果を捨てる呼び出しは、戻り値の推論より先に調べると仮のvoidで型が付き（synth_call_global）、`o?.f()`では
+   未推論の印のTYPE_ERRORを含むunionになる。
+   lintは推論がすべて済んでから走るので、呼び出し先の署名から本来の結果を読み直す。分からなければTYPE_ERRORを返す。 */
+static TypeId v2_lint_call_result(Checker *c, uint32_t expr, TypeId t) {
+  if (node(c, expr).kind != KCallExpression || !node(c, expr).child_count)
+    return t;
+  V2Type own = c->graph.types[t];
+  bool provisional = t == TYPE_VOID, unknown = false;
+  for (uint32_t k = 0; own.kind == TYPE_UNION && !own.intersection && k < own.count; k++)
+    provisional |= own.members[k] == TYPE_VOID || own.members[k] == TYPE_ERROR, unknown |= own.members[k] == TYPE_ERROR;
+  if (!provisional)
+    return t;
+  uint32_t fn = v2_lint_unwrap(c, child(c, expr, 0));
+  TypeId callee = v2_lint_type_of(c, fn);
+  if (callee == TYPE_ERROR && node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 3) {
+    /* `o?.f()`は呼び出し先の型を記録しないので、受け手の型から引く。 */
+    TypeId owner = v2_lint_type_of(c, v2_lint_unwrap(c, child(c, fn, 0)));
+    owner = without(c, without(c, v2_lint_resolve_alias(c, owner), TYPE_UNDEFINED), TYPE_NULL);
+    Property *method = owner == TYPE_ERROR || owner == TYPE_POISON ? NULL : instance_member(c, owner, text(c, child(c, fn, 2)));
+    if (method)
+      callee = method->type;
+  }
+  if (callee == TYPE_ERROR)
+    return unknown ? TYPE_ERROR : t;
+  Signature *sig = c->graph.types[v2_lint_resolve_alias(c, callee)].signature;
+  if (!sig || !sig->implementation || sig->overload || sig->generic)
+    return unknown ? TYPE_ERROR : t;
+  if (sig->async && (!sig->result || c->graph.types[sig->result].kind != TYPE_PROMISE))
+    return promise(c, TYPE_VOID);
+  return sig->result;
+}
+
+static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
+  if (v2_lint_is_settled_expr(c, expr))
     return 0u;
+  expr = v2_lint_unwrap(c, expr);
+  V2AstNode n = node(c, expr);
   if (n.kind == KAwaitExpression) {
     TypeId at = v2_lint_type_of(c, expr);
     if (at == TYPE_ERROR)
@@ -597,8 +1015,6 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
   }
   if (n.kind == KBinaryExpression && n.child_count == 3) {
     uint16_t op = node(c, child(c, expr, 1)).kind;
-    if (v2_lint_is_assignment_op(op))
-      return 0u;
     if (op == KCommaToken || v2_lint_is_logical_cond_op(op) || op == KQuestionQuestionToken) {
       uint8_t l = v2_lint_is_floating_expr(c, child(c, expr, 0));
       if (l == 1u) return 1u;
@@ -614,19 +1030,39 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
     if (f == 1u) return 1u;
     return (t == 2u || f == 2u) ? 2u : 0u;
   }
-  TypeId t = v2_lint_type_of(c, expr);
+  TypeId t = v2_lint_call_result(c, expr, v2_lint_type_of(c, expr));
   if (t == TYPE_ERROR)
-    return 2u;
+    return (n.kind == KYieldExpression && v2_lint_yields_any(c, expr)) ||
+        (n.kind == KCallExpression && n.child_count && v2_lint_is_error_call(c, v2_lint_unwrap(c, child(c, expr, 0)))) ? 0u : 2u;
+  /* ライブラリの宣言ではanyを返す。型付けは便宜上、渡された型を返している。 */
+  if (n.kind == KCallExpression && n.child_count == 3 && v2_lint_is_object_call(c, v2_lint_unwrap(c, child(c, expr, 0)), "setPrototypeOf"))
+    return 0u;
+  t = v2_lint_resolve_alias(c, t);
+  for (unsigned d = 0; d < 16 && c->graph.types[t].kind == TYPE_DEFERRED; d++) {
+    TypeId open = expand_alias(c, t);
+    if (open == TYPE_POISON || open == t)
+      break;
+    t = v2_lint_resolve_alias(c, open);
+  }
   /* Guard against control-flow widening on unannotated mutable `let` bindings typed as `any`. */
   if (t == TYPE_ANY && c->lint_flags && (c->lint_flags[expr] & 1u))
     return 2u;
   if (n.kind == KCallExpression && n.child_count >= 1 && (t == TYPE_ANY || t == TYPE_VOID)) {
     uint32_t cu = v2_lint_unwrap(c, child(c, expr, 0));
     if (node(c, cu).kind == KNonNullExpression && node(c, cu).child_count == 1 &&
-        c->lint_flags && (c->lint_flags[child(c, cu, 0)] & 1u))
-      return 2u;
+        c->lint_flags && (c->lint_flags[child(c, cu, 0)] & 1u)) {
+      uint32_t target = v2_lint_unwrap(c, child(c, cu, 0));
+      uint32_t decl = node(c, target).kind == KIdentifier ? v2_lint_find_declaration(c, target, text(c, target)) : V2_NONE;
+      uint32_t type = decl == V2_NONE ? V2_NONE : v2_lint_annotation_of(c, decl);
+      return t == TYPE_VOID && type != V2_NONE && v2_lint_returns_only_void(c, type) ? 0u : 2u;
+    }
     if (node(c, cu).kind == KIdentifier) {
       TypeId ct = v2_lint_type_of(c, cu);
+      if (ct == TYPE_ERROR && t == TYPE_VOID && builtin(c, cu, text(c, cu)) &&
+          v2_lint_find_declaration(c, cu, text(c, cu)) == V2_NONE)
+        return 0u;
+      if (ct == TYPE_ANY && t == TYPE_ANY && v2_lint_has_declared_origin(c, cu, 0))
+        return 0u;
       if (ct == TYPE_ERROR || ct == TYPE_ANY)
         return 2u;
       Signature *cs = c->graph.types[v2_lint_resolve_alias(c, ct)].signature;
@@ -1283,13 +1719,30 @@ static bool v2_lint_check_switch(Checker *c, uint32_t sw) {
   if (dvt.kind == TYPE_ENUM && !dvt.parameter)
     return decline(c, sw, "enum container discriminant in switch");
   /* Only union / boolean / enum / constrained-parameter discriminants are checked. */
-  bool is_candidate = (dt == TYPE_BOOLEAN) || (dvt.kind == TYPE_UNION && !dvt.intersection) ||
+  bool type_name = false;
+  if (dt == TYPE_STRING) {
+    /* `typeof x`の型はTypeScriptでは8個の文字列リテラルのunionだが、ここではstringになっている。
+       変数を経由したときは途中で絞り込まれている可能性があるので辞退する。 */
+    uint32_t source = v2_lint_unwrap(c, disc);
+    type_name = node(c, source).kind == KTypeOfExpression;
+    if (node(c, source).kind == KIdentifier) {
+      uint32_t decl = v2_lint_find_declaration(c, source, text(c, source));
+      if (decl != V2_NONE && node(c, decl).kind == KVariableDeclaration && node(c, decl).child_count == 2 &&
+          node(c, v2_lint_unwrap(c, child(c, decl, 1))).kind == KTypeOfExpression)
+        return decline(c, sw, "typeof variable discriminant in switch");
+    }
+  }
+  bool is_candidate = type_name || (dt == TYPE_BOOLEAN) || (dvt.kind == TYPE_UNION && !dvt.intersection) ||
                       (dvt.kind == TYPE_ENUM) || (dvt.kind == TYPE_PARAMETER && dvt.base && dvt.base != TYPE_UNKNOWN);
   if (!is_candidate)
     return true;
+  static const char *const type_names[] = {"\"string\"", "\"number\"", "\"bigint\"", "\"boolean\"",
+                                           "\"symbol\"", "\"undefined\"", "\"object\"", "\"function\""};
   const char *expected[64];
   uint32_t expected_count = 0;
-  if (!v2_lint_collect_switch_members(c, dt, expected, &expected_count, 64, 0))
+  while (type_name && expected_count < sizeof type_names / sizeof *type_names)
+    expected[expected_count] = type_names[expected_count], expected_count++;
+  if (!type_name && !v2_lint_collect_switch_members(c, dt, expected, &expected_count, 64, 0))
     return decline(c, sw, "unmodeled switch discriminant type");
   bool has_default = false;
   bool matched[64] = {0};
@@ -1412,7 +1865,7 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
   case KAwaitExpression:
     if (p->await_thenable && n.child_count == 1) {
       uint32_t op = v2_lint_unwrap(c, child(c, i, 0));
-      TypeId t = v2_lint_type_of(c, op);
+      TypeId t = v2_lint_call_result(c, op, v2_lint_type_of(c, op));
       if (t == TYPE_ERROR)
         return decline(c, i, "missing operand type for await-thenable");
       bool skip = v2_lint_is_any_unknown_never(c, t);
