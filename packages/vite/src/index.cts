@@ -460,6 +460,14 @@ function getSolidEnvironmentResolveConfig(
 
 // `@pulsec/css` is an optional peer dependency, so it is loaded only for `cssMinify`.
 function loadMinifyCss(): MinifyCss {
+  if (!__dirname.includes(`${nodePath.sep}node_modules${nodePath.sep}`)) {
+    try {
+      return (require('../../css/dist/index.cjs') as { minifyCss: MinifyCss }).minifyCss;
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      if (e.code !== 'MODULE_NOT_FOUND') throw err;
+    }
+  }
   try {
     return (require('@pulsec/css') as { minifyCss: MinifyCss }).minifyCss;
   } catch (err) {
