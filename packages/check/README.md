@@ -136,7 +136,7 @@ On type-aware lint (`no-debugger` + `no-floating-promises`), `pulsec-check-c lin
 
 To reproduce the `tsc`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --binary packages/check/build/pulsec-check-c --lint-binary packages/check/build/pulsec-check-c --tsc <tsc-bin> --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
 
-Set `PULSEC_NATIVE_STATS=1` to print JSON counters (`Reused`, `Independent`, `Unsupported`, `Diagnostics`) on stderr. Use a trusted `--cache-dir` outside the source tree. The native CLI returns 0 for success, 1 for errors or lint findings, and 2 for unsupported configs/files or invalid arguments. JSON locations use one-based lines and UTF-16 columns.
+Set `PULSEC_NATIVE_STATS=1` to print JSON counters (`Reused`, `Independent`, `Unsupported`, `Diagnostics`) on stderr. Set `PULSEC_SINGLE_THREAD` to any value to disable worker threads. The v2 checker uses them to read and parse files, and always checks types on one thread. Use a trusted `--cache-dir` outside the source tree. The native CLI returns 0 for success, 1 for errors or lint findings, and 2 for unsupported configs/files or invalid arguments. JSON locations use one-based lines and UTF-16 columns.
 
 ## CLI
 

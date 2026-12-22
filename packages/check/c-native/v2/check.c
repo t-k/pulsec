@@ -28765,8 +28765,12 @@ static TypeId project_property(Checker *, TypeId, const char *, unsigned);
 static TypeId access(Checker *, uint32_t);
 
 static bool suppressed_line(Checker *c, uint32_t i) {
+  if (!c->module->directives)
+    return false;
+  /* 行番号は全directiveで共通なので一度だけ求める。locationは呼ぶたびに診断を確保し、桁も数える。 */
+  uint32_t start = 0, line = library_line(c, c->ast->atoms[i].start, &start);
   for (Directive *d = c->module->directives; d; d = d->next)
-    if (d->target == location(c, i)->line)
+    if (d->target == line)
       return true;
   return false;
 }

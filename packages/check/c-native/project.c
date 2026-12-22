@@ -1573,7 +1573,7 @@ static size_t worker_thread_count(size_t file_count, int64_t cpus)
   return n;
 }
 void run_phase(Project *p, Phase phase) {
-  long cpus = p->count <= 8 ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
+  long cpus = p->count <= 8 || getenv("PULSEC_SINGLE_THREAD") ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
   size_t n = p->count == 0 ? 0 : worker_thread_count(p->count, (int64_t)cpus);
   Pool pool = {.project = p, .lib_claimed = ATOMIC_FLAG_INIT, .phase = phase};
   atomic_init(&pool.next, 0);
