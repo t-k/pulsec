@@ -280,6 +280,20 @@ static uint8_t v2_lint_write_step(uint16_t parent, uint16_t op, bool first, bool
   return 0u;
 }
 
+static bool v2_lint_is_opaque_type(TypeId id)
+  _ensures(return == (id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_NEVER))
+{
+  return id == TYPE_ANY || id == TYPE_UNKNOWN || id == TYPE_NEVER;
+}
+
+/* A type parameter whose constraint is missing, unknown or any says nothing about its values. */
+static bool v2_lint_is_unconstrained_param(uint32_t kind, TypeId base)
+  _ensures(return == (kind == TYPE_PARAMETER &&
+                      (base == 0u || base == TYPE_UNKNOWN || base == TYPE_ANY)))
+{
+  return kind == TYPE_PARAMETER && (base == 0u || base == TYPE_UNKNOWN || base == TYPE_ANY);
+}
+
 /* ===== AST & TypeGraph traversal glue (calls PAL-proved verdicts above) ===== */
 
 static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char *msg) {
@@ -536,12 +550,8 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
 
 static bool v2_lint_is_any_unknown_never(Checker *c, TypeId t) {
   t = v2_lint_resolve_alias(c, t);
-  if (t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_NEVER)
-    return true;
-  V2Type vt = c->graph.types[t];
-  if (vt.kind == TYPE_PARAMETER && (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY))
-    return true;
-  return false;
+  const V2Type *resolved = &c->graph.types[t];
+  return v2_lint_is_opaque_type(t) || v2_lint_is_unconstrained_param(resolved->kind, resolved->base);
 }
 
 static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {

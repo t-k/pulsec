@@ -96,6 +96,38 @@ static uint32_t v2_relate_finalize_cached(uint32_t result, bool unknown)
   return (result == REL_MAYBE && !unknown) ? REL_TRUE : result;
 }
 
+/* 0は「ハッシュを記録していない」を表すので、名前の比較に進ませる。 */
+static bool v2_relate_name_hash_may_match(uint32_t left, uint32_t right)
+  _ensures(return == (left == 0u || right == 0u || left == right))
+{
+  return left == 0u || right == 0u || left == right;
+}
+
+static uint32_t v2_relate_app_hash_seed(TypeId base, uint32_t count)
+  _ensures(return == ((base * 2654435761u) ^ count))
+{
+  return (base * 2654435761u) ^ count;
+}
+
+static uint32_t v2_relate_app_hash_step(uint32_t hash, TypeId member)
+  _ensures(return == ((hash ^ member) * 2654435761u))
+{
+  return (hash ^ member) * 2654435761u;
+}
+
+static uint32_t v2_relate_app_bucket(uint32_t hash)
+  _ensures(return < REL_APP_BUCKETS && return == (hash % REL_APP_BUCKETS))
+{
+  return hash % REL_APP_BUCKETS;
+}
+
+/* 両方が組み込み型の組は、キャッシュに載せない。 */
+static bool v2_relate_is_cacheable(TypeId from, TypeId to, uint32_t count)
+  _ensures(return == (from < count && to < count && (from >= TYPE_LITERAL || to >= TYPE_LITERAL)))
+{
+  return from < count && to < count && (from >= TYPE_LITERAL || to >= TYPE_LITERAL);
+}
+
 /* An active pair is a provisional success only within this proof. No
    descendant result is published, even if it returns before a failing sibling. */
 typedef struct RelationEntry {
@@ -501,7 +533,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
         continue;
       Property *own = NULL;
       for (Property *q = a->properties; q; q = q->next)
-        if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) { own = q; break; }
+        if (p->name == q->name || (v2_relate_name_hash_may_match(p->name_hash, q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) { own = q; break; }
       ok = own && !own->owner && !(own->optional && !p->optional) &&
            !(p->forbids_undefined && own->optional && !own->forbids_undefined) &&
            relate(g, (p->forbids_undefined && own->forbids_undefined) ? own->exact_type : own->type,
@@ -545,12 +577,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
             ok = false;
         }
         if (ok) {
-          uint32_t ah = (result * 2654435761u) ^ rt.parameter_count;
+          uint32_t ah = v2_relate_app_hash_seed(result, rt.parameter_count);
           for (uint32_t j = 0; j < rt.parameter_count; j++)
-            ah = (ah ^ def[j]) * 2654435761u;
+            ah = v2_relate_app_hash_step(ah, def[j]);
           TypeId cached = 0;
           if (g->applications) {
-            for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+            for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
               if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
                 const V2Type *ex = &g->types[e->id];
                 if (ex->kind == TYPE_APPLICATION && ex->base == result && ex->count == rt.parameter_count &&
@@ -570,8 +602,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
                 g->applications = alloc_zero(g->arena, sizeof *g->applications);
               ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
               *e = (ApplicationEntry){result, g->types[result].uid, ah,
-                                      g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-              g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                      g->applications->buckets[v2_relate_app_bucket(ah)]};
+              g->applications->buckets[v2_relate_app_bucket(ah)] = e;
             }
             a = &g->types[from];
             b = &g->types[to];
@@ -744,7 +776,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
+          if (p->name == q->name || (v2_relate_name_hash_may_match(p->name_hash, q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -779,7 +811,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
+              if (p->name == q->name || (v2_relate_name_hash_may_match(p->name_hash, q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -823,7 +855,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (a->kind == TYPE_RECORD && !a->incomplete) {
         bool found = false;
         for (Property *q = a->properties; all_opt && q; q = q->next)
-          if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
+          if (p->name == q->name || (v2_relate_name_hash_may_match(p->name_hash, q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
             found = true;
             if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
               return REL_FALSE;
@@ -858,7 +890,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           V2Type arm = g->types[arm_id];
           if (arm.kind == TYPE_RECORD && !arm.incomplete) {
             for (Property *q = arm.properties; all_opt && q; q = q->next)
-              if (p->name == q->name || ((!p->name_hash || !q->name_hash || p->name_hash == q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
+              if (p->name == q->name || (v2_relate_name_hash_may_match(p->name_hash, q->name_hash) && p->name[0] == q->name[0] && eq(q->name, p->name))) {
                 if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined))
                   return REL_FALSE;
                 TypeId qtype = (p->forbids_undefined && q->forbids_undefined) ? q->exact_type : q->type;
@@ -1189,12 +1221,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           ok = false;
       }
       if (ok) {
-        uint32_t ah = (hi->source * 2654435761u) ^ base_cls.parameter_count;
+        uint32_t ah = v2_relate_app_hash_seed(hi->source, base_cls.parameter_count);
         for (uint32_t j = 0; j < base_cls.parameter_count; j++)
-          ah = (ah ^ sm[j]) * 2654435761u;
+          ah = v2_relate_app_hash_step(ah, sm[j]);
         TypeId cached = 0;
         if (g->applications) {
-          for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+          for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
             if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
               const V2Type *ex = &g->types[e->id];
               if (ex->kind == TYPE_APPLICATION && ex->base == hi->source && ex->count == base_cls.parameter_count &&
@@ -1214,8 +1246,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
               g->applications = alloc_zero(g->arena, sizeof *g->applications);
             ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
             *e = (ApplicationEntry){super_id, g->types[super_id].uid, ah,
-                                    g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-            g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                    g->applications->buckets[v2_relate_app_bucket(ah)]};
+            g->applications->buckets[v2_relate_app_bucket(ah)] = e;
           }
         }
         a = &g->types[from];
@@ -1308,12 +1340,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
             ok = false;
         }
         if (ok) {
-          uint32_t ah = (ai->source * 2654435761u) ^ base_cls.parameter_count;
+          uint32_t ah = v2_relate_app_hash_seed(ai->source, base_cls.parameter_count);
           for (uint32_t j = 0; j < base_cls.parameter_count; j++)
-            ah = (ah ^ sm[j]) * 2654435761u;
+            ah = v2_relate_app_hash_step(ah, sm[j]);
           TypeId cached = 0;
           if (g->applications) {
-            for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+            for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
               if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
                 const V2Type *ex = &g->types[e->id];
                 if (ex->kind == TYPE_APPLICATION && ex->base == ai->source && ex->count == base_cls.parameter_count &&
@@ -1333,8 +1365,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
                 g->applications = alloc_zero(g->arena, sizeof *g->applications);
               ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
               *e = (ApplicationEntry){a_app, g->types[a_app].uid, ah,
-                                      g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-              g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                      g->applications->buckets[v2_relate_app_bucket(ah)]};
+              g->applications->buckets[v2_relate_app_bucket(ah)] = e;
             }
           }
         }
@@ -1355,12 +1387,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
             ok = false;
         }
         if (ok) {
-          uint32_t ah = (bi->source * 2654435761u) ^ base_cls.parameter_count;
+          uint32_t ah = v2_relate_app_hash_seed(bi->source, base_cls.parameter_count);
           for (uint32_t j = 0; j < base_cls.parameter_count; j++)
-            ah = (ah ^ sm[j]) * 2654435761u;
+            ah = v2_relate_app_hash_step(ah, sm[j]);
           TypeId cached = 0;
           if (g->applications) {
-            for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+            for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
               if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
                 const V2Type *ex = &g->types[e->id];
                 if (ex->kind == TYPE_APPLICATION && ex->base == bi->source && ex->count == base_cls.parameter_count &&
@@ -1380,8 +1412,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
                 g->applications = alloc_zero(g->arena, sizeof *g->applications);
               ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
               *e = (ApplicationEntry){b_app, g->types[b_app].uid, ah,
-                                      g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-              g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                      g->applications->buckets[v2_relate_app_bucket(ah)]};
+              g->applications->buckets[v2_relate_app_bucket(ah)] = e;
             }
           }
         }
@@ -1439,12 +1471,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
             ok = false;
         }
         if (ok) {
-          uint32_t ah = (sa.base * 2654435761u) ^ sa.count;
+          uint32_t ah = v2_relate_app_hash_seed(sa.base, sa.count);
           for (uint32_t j = 0; j < sa.count; j++)
-            ah = (ah ^ sm[j]) * 2654435761u;
+            ah = v2_relate_app_hash_step(ah, sm[j]);
           TypeId cached = 0;
           if (g->applications) {
-            for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+            for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
               if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
                 const V2Type *ex = &g->types[e->id];
                 if (ex->kind == TYPE_APPLICATION && ex->base == sa.base && ex->count == sa.count &&
@@ -1464,8 +1496,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
                 g->applications = alloc_zero(g->arena, sizeof *g->applications);
               ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
               *e = (ApplicationEntry){inst_super, g->types[inst_super].uid, ah,
-                                      g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-              g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                      g->applications->buckets[v2_relate_app_bucket(ah)]};
+              g->applications->buckets[v2_relate_app_bucket(ah)] = e;
             }
           }
         }
@@ -1484,12 +1516,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
             ok = false;
         }
         if (ok) {
-          uint32_t ah = (hi->source * 2654435761u) ^ base_cls.parameter_count;
+          uint32_t ah = v2_relate_app_hash_seed(hi->source, base_cls.parameter_count);
           for (uint32_t j = 0; j < base_cls.parameter_count; j++)
-            ah = (ah ^ sm[j]) * 2654435761u;
+            ah = v2_relate_app_hash_step(ah, sm[j]);
           TypeId cached = 0;
           if (g->applications) {
-            for (ApplicationEntry *e = g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]; e; e = e->next) {
+            for (ApplicationEntry *e = g->applications->buckets[v2_relate_app_bucket(ah)]; e; e = e->next) {
               if (e->hash == ah && e->id < g->count && g->types[e->id].uid == e->uid) {
                 const V2Type *ex = &g->types[e->id];
                 if (ex->kind == TYPE_APPLICATION && ex->base == hi->source && ex->count == base_cls.parameter_count &&
@@ -1509,8 +1541,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
                 g->applications = alloc_zero(g->arena, sizeof *g->applications);
               ApplicationEntry *e = NEW(g->arena, ApplicationEntry);
               *e = (ApplicationEntry){inst_super, g->types[inst_super].uid, ah,
-                                      g->applications->buckets[ah & (REL_APP_BUCKETS - 1)]};
-              g->applications->buckets[ah & (REL_APP_BUCKETS - 1)] = e;
+                                      g->applications->buckets[v2_relate_app_bucket(ah)]};
+              g->applications->buckets[v2_relate_app_bucket(ah)] = e;
             }
           }
         }
@@ -1729,7 +1761,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     Relation result = REL_TRUE;
     for (Property *p = b->properties; p; p = p->next) {
       Property *q = a->properties;
-      while (q && p->name != q->name && (p->name[0] != q->name[0] || !eq(p->name, q->name)))
+      while (q && p->name != q->name && (!v2_relate_name_hash_may_match(p->name_hash, q->name_hash) ||
+                                           p->name[0] != q->name[0] || !eq(p->name, q->name)))
         q = q->next;
       if (!q && p->optional) {
         if (source_indexed) {
@@ -1756,7 +1789,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     if (a->fresh && b->base != TYPE_UNKNOWN)
       for (Property *p = a->properties; p; p = p->next) {
         Property *q = b->properties;
-        while (q && p->name != q->name && (p->name[0] != q->name[0] || !eq(p->name, q->name)))
+        while (q && p->name != q->name && (!v2_relate_name_hash_may_match(p->name_hash, q->name_hash) ||
+                                           p->name[0] != q->name[0] || !eq(p->name, q->name)))
           q = q->next;
         if (!q)
           return REL_FALSE;
@@ -1958,13 +1992,26 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     }
     epoch = *g->relations_epoch;
   }
-  bool cacheable = from < g->count && to < g->count && (from >= TYPE_LITERAL || to >= TYPE_LITERAL);
+  bool cacheable = v2_relate_is_cacheable(from, to, g->count);
   if (cacheable && !g->relations)
     g->relations = alloc_zero(g->arena, 4096 * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
   if (slot && slot->epoch == epoch && slot->from == from && slot->to == to &&
       slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid)
     return slot->result;
+  /* relate()の先頭の判定だけで決まる組は、証明の作業領域を用意せずに答える。
+     表を引いた後に置き、結果も同じように載せるので、キャッシュの中身は変わらない。 */
+  if (v2_relate_pair_in_bounds(from, to, g->count, 0)) {
+    TypeId x = v2_relate_normalize_primitive(from, g->types[from].kind);
+    TypeId y = v2_relate_normalize_primitive(to, g->types[to].kind);
+    bool any = x == TYPE_ANY || y == TYPE_ANY;
+    if (x != TYPE_POISON && y != TYPE_POISON && (any || v2_relate_is_trivial_true(x, y))) {
+      Relation direct = any ? (Relation)v2_relate_any_result(y) : REL_TRUE;
+      if (slot)
+        *slot = (RelationEntry){from, to, direct, epoch, g->types[from].uid, g->types[to].uid};
+      return direct;
+    }
+  }
   UnionProof proof;
   memset(&proof, 0, offsetof(UnionProof, active));
   proof.active[0] = 0;
