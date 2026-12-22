@@ -16336,7 +16336,8 @@ static void v2_lint_save_slot(Checker *c, uint32_t i) {
   if (!c->lint_undo_depth || !c->lint_types || !c->lint_undo_head)
     return;
   V2LintUndo *u = NEW(c->graph.arena, V2LintUndo);
-  *u = (V2LintUndo){i, c->lint_types[i], c->lint_expected[i], c->lint_flags[i], *c->lint_undo_head};
+  *u = (V2LintUndo){i, c->lint_types[i], c->lint_expected ? c->lint_expected[i] : TYPE_ERROR,
+                    c->lint_flags[i], *c->lint_undo_head};
   *c->lint_undo_head = u;
 }
 
@@ -16347,7 +16348,8 @@ static void v2_lint_rollback(Checker *c, V2LintUndo *mark) {
     V2LintUndo *u = *c->lint_undo_head;
     *c->lint_undo_head = u->next;
     c->lint_types[u->node] = u->type;
-    c->lint_expected[u->node] = u->expected;
+    if (c->lint_expected)
+      c->lint_expected[u->node] = u->expected;
     c->lint_flags[u->node] = u->flag;
   }
 }
@@ -35834,9 +35836,18 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
     TypeId type;
     if (c->mapped_literal == i + 1 && context && node(c, value).kind == KFunctionExpression)
       type = contextual_method(c, value, parent, field_type) ? field_type : TYPE_POISON;
+    /* lintは型エラーを報告せず、@ts-ignoreも読まない。注釈のない1引数の矢印関数は文脈がないと必ず辞退するので、
+       その形に限り、抑制の有無によらず文脈の引数型を渡す。 */
     else if (context && context->count == 1 && node(c, value).kind == KConditionalExpression &&
         node(c, value).child_count == 5 && node(c, child(c, value, 4)).kind == KArrowFunction &&
-        node(c, child(c, value, 2)).kind == KIdentifier && field->optional && suppressed_line(c, p)) {
+        node(c, child(c, value, 2)).kind == KIdentifier && field->optional &&
+        (suppressed_line(c, p) ||
+         (c->project->lint && !context->overload && !context->rest && !context->type_count &&
+          node(c, child(c, value, 4)).child_count == 3 &&
+          node(c, child(c, child(c, value, 4), 0)).kind == KParameter &&
+          node(c, child(c, child(c, value, 4), 0)).child_count == 1 &&
+          /* ブロック本体のreturnには期待型が付かないので、それを読むno-misused-promisesでは辞退を保つ。 */
+          (!c->project->misused_promises || node(c, child(c, child(c, value, 4), 2)).kind != KBlock)))) {
       if (synth_expr(c, child(c, value, 0)) == TYPE_POISON || synth_expr(c, child(c, value, 2)) != TYPE_UNDEFINED)
         return TYPE_POISON;
       TypeId actual = callback_result(c, child(c, value, 4), context->parameters[0]);
@@ -35846,6 +35857,13 @@ static TypeId object_literal_arm(Checker *c, uint32_t i, uint32_t selected, Type
         diagnostic(c, p, 2322, "Incompatible callback return type.");
       else if (v2_relate(&c->graph, actual, context->result) != REL_TRUE)
         return TYPE_POISON;
+      /* voidを期待するコールバックを、no-misused-promisesが見逃さないようにする。 */
+      if (c->lint_expected && !c->inferring) {
+        v2_lint_save_slot(c, value);
+        c->lint_expected[value] = field->type;
+        v2_lint_save_slot(c, child(c, value, 4));
+        c->lint_expected[child(c, value, 4)] = field_type;
+      }
       type = field->type;
     }
     else if (context && context->count == 1 &&
@@ -55966,7 +55984,9 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   c.checked = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.checked);
   if (p->lint && p->typed) {
     c.lint_types = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_types);
-    c.lint_expected = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_expected);
+    /* 期待型を読むのはno-misused-promisesだけなので、無効なら記録しない。 */
+    if (p->misused_promises)
+      c.lint_expected = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_expected);
     c.lint_flags = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_flags);
     if (p->unnecessary_condition)
       c.lint_declared = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_declared);
@@ -57371,10 +57391,12 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
         uint8_t *saved_lf = NULL;
         if (c->lint_types) {
           saved_lt = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_lt);
-          saved_le = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_le);
           saved_lf = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_lf);
           memcpy(saved_lt, c->lint_types, c->ast->nodes_len * sizeof *saved_lt);
-          memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
+          if (c->lint_expected) {
+            saved_le = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_le);
+            memcpy(saved_le, c->lint_expected, c->ast->nodes_len * sizeof *saved_le);
+          }
           memcpy(saved_lf, c->lint_flags, c->ast->nodes_len * sizeof *saved_lf);
         }
         TypeId *saved_sig_results = alloc_zero(graph->arena, c->ast->nodes_len * sizeof *saved_sig_results);
@@ -57396,7 +57418,8 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
           memcpy(c->checked, saved_checked, c->ast->nodes_len * sizeof *saved_checked);
           if (saved_lt) {
             memcpy(c->lint_types, saved_lt, c->ast->nodes_len * sizeof *saved_lt);
-            memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
+            if (saved_le)
+              memcpy(c->lint_expected, saved_le, c->ast->nodes_len * sizeof *saved_le);
             memcpy(c->lint_flags, saved_lf, c->ast->nodes_len * sizeof *saved_lf);
           }
           for (uint32_t n = 0; n < c->ast->nodes_len; n++)
