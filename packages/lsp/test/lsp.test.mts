@@ -1,8 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import fs, {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -783,6 +792,155 @@ test('type diagnostics never see the unsaved text of another document', (t) => {
     assert.deepEqual(diagnose('b.ts', 'export const b: number = ""\n'), ['TS2322'])
     // This file exists only in the editor.
     assert.deepEqual(diagnose('new.ts', 'export const n = 1\n'), [])
+  }
+})
+
+/** Moves the clock ahead, so that the timestamps of files written just now count as old enough. */
+function trustTimestamps(t) {
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now.call(Date) + 60_000)
+}
+
+/** Runs `run` and returns how often it called `[statSync, lstatSync]` for a path. */
+function countDiskCalls(t, run) {
+  const mocks = ['statSync', 'lstatSync'].map((name) => t.mock.method(fs, name).mock)
+  // The named imports of the server follow only after this.
+  syncBuiltinESMExports()
+  let calls
+  try {
+    run()
+    calls = mocks.map((mock) => mock.calls.map((call) => String(call.arguments[0]).replaceAll('\\', '/')))
+  } finally {
+    for (const mock of mocks) mock.restore()
+    syncBuiltinESMExports()
+  }
+  return (path) => calls.map((paths) => paths.filter((other) => other === path.replaceAll('\\', '/')).length)
+}
+
+test('type check and lint of one edit look at an unchanged file once', (t) => {
+  const ws = workspace(t, { 'tsconfig.json': tsconfig(), 'a.ts': '', 'b.ts': 'export const b: number = 1\n' })
+  trustTimestamps(t)
+  const engine = createDiagnosticsEngine({ roots: [ws.dir], analyzer: false })
+  const edit = (text) => codes(engine.source(new TextDocument(ws.uri('a.ts'), 0, text)).diagnostics)
+  const main = 'import { b } from "./b"\nexport const a: string = b\n'
+  assert.deepEqual(edit(main), ['TS2322'])
+  let found
+  const calls = countDiskCalls(t, () => (found = edit(main + 'debugger\n')))
+  assert.deepEqual(found, ['TS2322', 'no-debugger'])
+  // For its text. That it exists follows from its directory.
+  assert.deepEqual(calls(join(ws.dir, 'b.ts')), [1, 0])
+})
+
+test('another document of the same project takes over the program', (t) => {
+  const ws = workspace(t, {
+    'tsconfig.json': tsconfig(),
+    'a.ts': 'import { c } from "./c"\nexport const a = c\n',
+    'b.ts': 'import { c } from "./c"\nexport const b = c\n',
+    'c.ts': 'export const c: number = 1\n',
+  })
+  trustTimestamps(t)
+  const engine = createDiagnosticsEngine({ roots: [ws.dir], analyzer: false })
+  const edit = (name, text) => codes(engine.source(new TextDocument(ws.uri(name), 0, text)).diagnostics)
+  assert.deepEqual(edit('a.ts', 'import { c } from "./c"\nexport const a: string = c\n'), ['TS2322'])
+  let found
+  const calls = countDiskCalls(t, () => {
+    found = edit('b.ts', 'import { a } from "./a"\nimport { c } from "./c"\nexport const b: string = a + c\n')
+  })
+  // The type of `a` comes from the disk again, not from the buffer that was checked before.
+  assert.deepEqual(found, ['TS2322'])
+  // A program built from scratch would have to find the file again.
+  assert.deepEqual(calls(join(ws.dir, 'c.ts')), [1, 0])
+})
+
+test('a document that the project does not include is not left behind in the program', (t) => {
+  const ws = workspace(t, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['src'] }),
+    'src/a.ts': '',
+    'src/b.ts': 'export const b: number = 1\n',
+    'extra.ts': 'declare const leaked: number\n',
+  })
+  const diagnose = reusingEngine(ws)
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual(diagnose('src/a.ts', 'export const a = leaked\n'), ['TS2304'])
+    assert.deepEqual(diagnose('extra.ts', 'declare const leaked: number\n'), [])
+    assert.deepEqual(diagnose('src/b.ts', 'export const b: string = leaked\n'), ['TS2304'])
+    assert.deepEqual(diagnose('src/a.ts', 'import { b } from "./b"\nexport const a: number = b\n'), [])
+  }
+})
+
+test('an unchanged directory vouches for its entries, but not for the targets of links', {
+  skip: process.platform === 'win32' && 'links need privileges',
+}, (t) => {
+  // Only `*.ts` is listed, so changes in the directories are noticed through module resolution alone.
+  const ws = workspace(t, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['*.ts'] }),
+    'a.ts': '',
+    'lib/other.ts': '',
+    'away/other.ts': '',
+    'v1/m.ts': 'export const m: number = 1\n',
+    'v2/m.ts': 'export const m: string = ""\n',
+  })
+  const at = (name) => join(ws.dir, name)
+  symlinkSync(at('away/x.ts'), at('lib/x.ts'))
+  symlinkSync(at('v1'), at('lib/current'))
+  trustTimestamps(t)
+  const diagnose = reusingEngine(ws)
+  const main = (name) => `import { m } from "./lib/${name}"\nexport const a: number = m\n`
+  /** The second edit relies on what the first one found out. */
+  const twice = (name, expected) => {
+    assert.deepEqual(diagnose('a.ts', main(name)), expected, name)
+    assert.deepEqual(diagnose('a.ts', main(name) + '// edit\n'), expected, name)
+  }
+  // `x.ts` is a link to a file that comes and goes, and `new.ts` an entry that does.
+  for (const [name, file] of [['x', 'away/x.ts'], ['new', 'lib/new.ts']]) {
+    twice(name, ['TS2307'])
+    writeFileSync(at(file), 'export const m = 1\n')
+    twice(name, [])
+    rmSync(at(file))
+    twice(name, ['TS2307'])
+  }
+  twice('current/m', [])
+  rmSync(at('lib/current'))
+  symlinkSync(at('v2'), at('lib/current'))
+  twice('current/m', ['TS2322'])
+})
+
+test('incremental changes publish what a new server would', async (t) => {
+  const text = 'import { pong } from "./pong"\nexport const count: number = pong\n'
+  const ws = workspace(t, {
+    'tsconfig.json': tsconfig(),
+    'main.ts': text,
+    'pong.ts': 'export const pong = 1\nexport const spare = 2\n',
+    'loop.ts': 'import { count } from "./main"\nexport const loop = count\n',
+  })
+  const c = await open(t, ws)
+  const uri = ws.uri('main.ts')
+  const mirror = new TextDocument(uri, 1, text)
+  const verify = async (expected) => {
+    const found = await c.published(uri)
+    assert.deepEqual(codes(found), expected)
+    assert.deepEqual(found, JSON.parse(JSON.stringify(diagnoseDocument(uri, mirror.text, { roots: [ws.dir] }))))
+  }
+  didOpen(c, uri, text)
+  await verify([])
+  let version = 1
+  for (const [change, expected] of [
+    [{ range: range(2, 0, 2, 0), text: 'debugger\n' }, ['no-debugger']],
+    [{ range: range(1, 20, 1, 26), text: 'string' }, ['TS2322', 'no-debugger']],
+    [{ range: range(0, 13, 0, 13), text: ', spare' }, ['TS2322', 'no-debugger', 'pulsec/no-unused-import']],
+    [
+      { range: range(2, 0, 3, 0), text: 'export const lonely = 1\n' },
+      ['TS2322', 'pulsec/no-unused-export', 'pulsec/no-unused-import'],
+    ],
+    [{ text }, []],
+    [
+      { range: range(0, 0, 0, 0), text: 'import { loop } from "./loop"\nexport const again = loop\n' },
+      ['pulsec/no-circular-dependency', 'pulsec/no-unused-export'],
+    ],
+  ]) {
+    mirror.update([change], ++version)
+    didChange(c, uri, version, [change])
+    await verify(expected)
   }
 })
 

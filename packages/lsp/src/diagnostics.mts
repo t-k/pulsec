@@ -230,6 +230,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       const result: SourceResult = { diagnostics: [], fixes: [] }
       const file = uriToPath(document.uri)
       if (!file || !isSourceFile(file)) return result
+      programs.beginRequest()
       let tsconfig: string | undefined
       isolated('tsconfig', () => (tsconfig = tsconfigFor(file)))
       let checked = false

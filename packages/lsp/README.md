@@ -47,6 +47,12 @@ Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Witho
 - Circular dependencies that exist only through type imports are not reported.
 - `node_modules`, `dist`, `build`, `out`, `coverage` and hidden directories are not scanned, and watched file events inside them are ignored.
 
+## Performance
+
+Only the edited document is type checked and linted. The TypeScript program is reused from one edit to the next, and also when another document of the same tsconfig is edited, provided that both files are saved on disk and included in the tsconfig. Creating, deleting or changing any other file that the program depends on rebuilds it.
+
+The published `didChange` latency of a few milliseconds is measured on a 5-module workspace (`scripts/bench-new-packages.mts`). In real projects an edit takes longer, depending on the size of the project and on the types that the document uses: TypeScript creates a new type checker for every edit, and the files that the program read are compared with the disk. Use `--debounce` to wait for a pause in typing. The native `pulsec-check-c` runner is not used here, because it reads files from disk and cannot check an unsaved buffer.
+
 ## Editor setup
 
 ### Neovim 0.11+
