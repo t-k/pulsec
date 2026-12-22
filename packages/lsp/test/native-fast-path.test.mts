@@ -101,10 +101,16 @@ ${body}
   )
   chmodSync(script, 0o755)
   setEnv(t, { PULSEC_CHECK_C_BIN: script })
-  return () =>
-    existsSync(log)
-      ? readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-      : []
+  return () => {
+    if (!existsSync(log)) return []
+    const text = readFileSync(log, 'utf8')
+    if (!text.endsWith('\n')) return []
+    return text
+      .slice(0, -1)
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+  }
 }
 
 const entry = (fileName, line, column, rest) => ({ fileName, line, column, message: 'from the checker', ...rest })
