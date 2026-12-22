@@ -1,6 +1,7 @@
 #include "snapshot.h"
 #include "pal.h"
 #include "v2-snapshot.h"
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #if !defined(V2_GENERATOR) && !defined(__PAL__)
@@ -205,30 +206,42 @@ bool v2_snapshot_validate(V2Snapshot *out, const void *data, size_t length) {
   }
   if (node != COUNT(NODES) || edge != COUNT(CHILDREN) || edge + COUNT(FILES) != node)
     return false;
+  uint8_t local_seen[64] = {0};
+  uint8_t *seen = COUNT(DECLARATIONS) <= sizeof local_seen ? local_seen : calloc(COUNT(DECLARATIONS), 1);
+  if (!seen)
+    return false;
   uint32_t symbols = 0, decls = 0;
   for (uint32_t i = 0; i < COUNT(GLOBALS); i++) {
     for (uint32_t j = s.globals[i]; j != V2_NONE; j = s.symbols[j].next) {
       if (j >= COUNT(SYMBOLS) || ++symbols > COUNT(SYMBOLS))
-        return false;
+        goto invalid;
       V2Symbol sym = s.symbols[j];
       if (!valid_string(&s, sym.name) || v2_bucket_index(v2_hash_name(s.strings + sym.name), COUNT(GLOBALS)) != i ||
           sym.first_decl == V2_NONE || (sym.next != V2_NONE && sym.next >= j))
-        return false;
+        goto invalid;
       for (uint32_t k = sym.first_decl; k != V2_NONE; k = s.decls[k].next) {
-        if (k >= COUNT(DECLARATIONS) || ++decls > COUNT(DECLARATIONS))
-          return false;
+        if (k >= COUNT(DECLARATIONS) || seen[k])
+          goto invalid;
+        seen[k] = 1;
+        decls++;
         V2Declaration d = s.decls[k];
         if (d.file >= COUNT(FILES) ||
             !v2_decl_in_file_valid(d.file, COUNT(FILES), d.node, s.files[d.file].first, s.files[d.file].count, d.spaces) ||
             (d.next != V2_NONE && d.next >= k))
-          return false;
+          goto invalid;
       }
     }
   }
   if (symbols != COUNT(SYMBOLS) || decls != COUNT(DECLARATIONS))
-    return false;
+    goto invalid;
+  if (seen != local_seen)
+    free(seen);
   *out = s;
   return true;
+invalid:
+  if (seen != local_seen)
+    free(seen);
+  return false;
 #undef PART
 #undef COUNT
 }

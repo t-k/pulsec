@@ -172,7 +172,7 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   bool any = false;
   size_t total = 0;
   for (uint32_t i = 0; i < count; i++) {
-    if (input[i] == TYPE_POISON || input[i] >= g->count)
+    if (input[i] == TYPE_POISON || input[i] >= g->count || g->types[input[i]].kind == TYPE_POISON)
       return TYPE_POISON;
     any |= input[i] == TYPE_ANY;
     V2Type t = g->types[input[i]];

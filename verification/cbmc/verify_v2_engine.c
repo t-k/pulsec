@@ -354,6 +354,12 @@ static void *v2_relate_test_alloc_zero(Arena *a, size_t size) {
   __CPROVER_assume(p != NULL);
   return p;
 }
+/* 文字列定数は使い回しのポインタなので、eq()はポインタ比較で正確(strcmpの展開を避ける)。 */
+static inline bool v2_relate_test_eq(const char *a, const char *b) {
+  return a == b;
+}
+#undef eq
+#define eq(a, b) v2_relate_test_eq((a), (b))
 #define alloc_zero v2_relate_test_alloc_zero
 #include "v2/relate.c"
 #undef alloc_zero
@@ -446,6 +452,87 @@ void proof_v2_relate_cache_bounds(void) {
     assert(unknown);
     assert(slot->from == 0u && slot->to == 0u);
   }
+}
+
+/* 実物のv2_relate()に対するキャッシュ健全性。 */
+void proof_v2_relate_cache_soundness(void) {
+  static const char K_B[] = "b";
+  static const char K_A[] = "a";
+  static const char K_TAG[] = "t";
+  enum {
+    ID_NUMS = TYPE_LITERAL + 0, ID_STRS, ID_ARR_POISON,
+    ID_A, ID_B, ID_C, ID_D, NSLOTS
+  };
+  /* A{b:B, t:string} B{a:A} / C{b:D, t:number} D{a:C} */
+  Property a_tag = {.name = K_TAG, .type = TYPE_STRING};
+  Property a_b = {.name = K_B, .type = ID_B, .next = &a_tag};
+  Property b_a = {.name = K_A, .type = ID_A};
+  Property c_tag = {.name = K_TAG, .type = TYPE_NUMBER};
+  Property c_b = {.name = K_B, .type = ID_D, .next = &c_tag};
+  Property d_a = {.name = K_A, .type = ID_C};
+  V2Type types_buf[NSLOTS] = {
+    [TYPE_ERROR] = {.kind = TYPE_ERROR},
+    [TYPE_POISON] = {.kind = TYPE_POISON},
+    [TYPE_NUMBER] = {.kind = TYPE_NUMBER},
+    [TYPE_STRING] = {.kind = TYPE_STRING},
+    [ID_NUMS] = {.kind = TYPE_ARRAY, .base = TYPE_NUMBER},
+    [ID_STRS] = {.kind = TYPE_ARRAY, .base = TYPE_STRING},
+    [ID_ARR_POISON] = {.kind = TYPE_ARRAY, .base = TYPE_POISON},
+    [ID_A] = {.kind = TYPE_RECORD, .properties = &a_b},
+    [ID_B] = {.kind = TYPE_RECORD, .properties = &b_a},
+    [ID_C] = {.kind = TYPE_RECORD, .properties = &c_b},
+    [ID_D] = {.kind = TYPE_RECORD, .properties = &d_a},
+  };
+  Arena arena = {0};
+  RelationEntry rel_cache[4096];
+  memset(rel_cache, 0, sizeof(rel_cache));
+  uint64_t epoch = 1u;
+  TypeGraph g = {0};
+  g.arena = &arena;
+  g.types = types_buf;
+  g.count = NSLOTS;
+  g.capacity = NSLOTS;
+  g.relations = rel_cache;
+  g.relations_epoch = &epoch;
+
+  /* 1. 嘘のTRUEを仕込む。世代が非零で世代と両側のuidが一致するときだけ再生する。 */
+  uint32_t slot_idx = v2_relate_slot_index(ID_NUMS, ID_STRS);
+  uint64_t entry_epoch = ((uint64_t)nondet_uint32() << 32) | nondet_uint32();
+  uint64_t now = ((uint64_t)nondet_uint32() << 32) | nondet_uint32();
+  uint32_t entry_uid = nondet_uint32();
+  epoch = now;
+  uint32_t to_uid = nondet_uint32();
+  rel_cache[slot_idx] = (RelationEntry){ID_NUMS, ID_STRS, REL_TRUE, entry_epoch, entry_uid, to_uid};
+  Relation r = v2_relate(&g, ID_NUMS, ID_STRS);
+  if (!now) {
+    assert(r == REL_FALSE && epoch == 1u &&
+           rel_cache[slot_idx].result == REL_FALSE && rel_cache[slot_idx].epoch == 1u);
+  } else if (entry_epoch == now && entry_uid == 0u && to_uid == 0u) {
+    assert(r == REL_TRUE);
+  } else {
+    assert(r == REL_FALSE);
+    assert(rel_cache[slot_idx].result == REL_FALSE && rel_cache[slot_idx].epoch == now);
+  }
+  /* 明示的な世代の繰り上げと折り返し(UINT64_MAX -> 0 -> 1で旧世代1エントリが再生されない)。 */
+  rel_cache[slot_idx] = (RelationEntry){ID_NUMS, ID_STRS, REL_TRUE, 1u, 0u, 0u};
+  uint32_t other_slot = v2_relate_slot_index(ID_A, ID_C);
+  rel_cache[other_slot] = (RelationEntry){ID_A, ID_C, REL_TRUE, 1u, 0u, 0u};
+  epoch = UINT64_MAX;
+  epoch++;
+  assert(v2_relate(&g, ID_NUMS, ID_STRS) == REL_FALSE);
+  assert(epoch == 1u);
+  assert(v2_relate(&g, ID_A, ID_C) == REL_FALSE);
+
+  /* 2. REL_MAYBEは保存も再生もされない。 */
+  assert(v2_relate(&g, ID_ARR_POISON, ID_NUMS) == REL_MAYBE);
+  assert(rel_cache[v2_relate_slot_index(ID_ARR_POISON, ID_NUMS)].from != ID_ARR_POISON);
+  assert(v2_relate(&g, ID_ARR_POISON, ID_NUMS) == REL_MAYBE);
+
+  /* 3. 仮定(A,C)の下で評価した内側の組(B,D)は公開されず、後で聞いてもTRUEにならない。 */
+  assert(v2_relate(&g, ID_A, ID_C) == REL_FALSE);
+  RelationEntry *inner = &rel_cache[v2_relate_slot_index(ID_B, ID_D)];
+  assert(inner->from != ID_B || inner->to != ID_D);
+  assert(v2_relate(&g, ID_B, ID_D) == REL_FALSE);
 }
 
 #elif defined(VERIFY_V2_CHECK)

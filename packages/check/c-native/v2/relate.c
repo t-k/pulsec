@@ -237,6 +237,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   /* Forward references retain their slot when a union reduces to a primitive. */
   from = v2_relate_normalize_primitive(from, g->types[from].kind);
   to = v2_relate_normalize_primitive(to, g->types[to].kind);
+  if (from == TYPE_POISON || to == TYPE_POISON)
+    return incomplete(unknown);
   if (from == TYPE_ANY || to == TYPE_ANY)
     return (Relation)v2_relate_any_result(to);
   if (v2_relate_is_trivial_true(from, to))
@@ -1941,11 +1943,20 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
 Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   g->comparison_overflow = false;
   bool unknown = false;
+  uint64_t epoch = 1u;
+  if (g->relations_epoch) {
+    if (*g->relations_epoch == 0u) {
+      if (g->relations)
+        memset(g->relations, 0, 4096 * sizeof *g->relations);
+      g->union_scratch = NULL;
+      *g->relations_epoch = 1u;
+    }
+    epoch = *g->relations_epoch;
+  }
   bool cacheable = from < g->count && to < g->count && (from >= TYPE_LITERAL || to >= TYPE_LITERAL);
   if (cacheable && !g->relations)
     g->relations = alloc_zero(g->arena, 4096 * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
-  uint64_t epoch = *g->relations_epoch ? *g->relations_epoch : 1;
   if (slot && slot->epoch == epoch && slot->from == from && slot->to == to &&
       slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid)
     return slot->result;
@@ -1954,14 +1965,12 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   proof.active[0] = 0;
   Pair root = {.proof = &proof};
   Relation result = relate(g, from, to, &root, 0, &unknown);
-  if (!slot)
-    return result;
   if (proof.scratch) {
     proof.scratch->next = g->union_scratch;
     g->union_scratch = proof.scratch;
   }
   result = (Relation)v2_relate_finalize_cached(result, unknown);
-  if (result != REL_MAYBE)
+  if (slot && result != REL_MAYBE)
     *slot = (RelationEntry){from, to, result, epoch, g->types[from].uid, g->types[to].uid};
   return result;
 }
