@@ -188,7 +188,8 @@ static int32_t mod_add_stmt(bnd_mod_t *m, bnd_stmt_kind_t kind, uint32_t start, 
   s->kind = kind;
   s->start = start;
   s->end = end;
-  s->has_side_effect = has_side_effect;
+  /* A JSON module holds only data and reads of its own properties, which the expression scan cannot tell are pure. */
+  s->has_side_effect = has_side_effect && !m->is_json;
   return (int32_t)(m->stmt_count - 1U);
 }
 
@@ -308,18 +309,178 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
     m->has_esm = true;
-    const char *prefix = "export default ";
-    size_t plen = strlen(prefix);
-    size_t total = plen + (size_t)m->raw_len + 2U;
-    uint8_t *buf = (uint8_t *)malloc(total + 1U);
-    if (!buf) return false;
-    memcpy(buf, prefix, plen);
-    if (m->raw_len > 0) memcpy(buf + plen, m->raw_src, m->raw_len);
-    buf[plen + m->raw_len] = ';';
-    buf[plen + m->raw_len + 1U] = '\n';
-    buf[total] = '\0';
-    m->js = buf;
-    m->js_len = (uint32_t)total;
+    /* The value is the default export. When the root is an object, every top-level key that is an identifier and not a
+     * reserved word is also a named export that reads the value. Other keys, and every key of a file that is not
+     * well-formed, export nothing: the link check then reports an import of such a name. */
+#define BND_JSON_LIT(b, lit) tmt_min_buf_append((b), (const uint8_t *)(lit), sizeof(lit) - 1U)
+    static const char def_name[] = "__pulsec_json_default";
+    /* Words that cannot name a binding in an ES module. `__proto__` is here because an object literal takes it as the
+     * prototype, not as a property. */
+    static const char *const unexportable[] = {
+      "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+      "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
+      "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static",
+      "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "__proto__"
+    };
+    /* Valid export names that get a local of another name: contextual keywords, names that are special in strict or
+     * CommonJS code, and globals that code reads without a declaration. */
+    static const char *const aliased[] = {
+      "as", "async", "from", "get", "meta", "of", "set", "target", "arguments", "eval", "undefined", "NaN", "Infinity",
+      "exports", "module", "require"
+    };
+    const char *s = (const char *)m->raw_src;
+    const size_t len = (size_t)m->raw_len;
+    tmt_min_buf_t out, key;
+    tmt_min_buf_init(&out);
+    tmt_min_buf_init(&key);
+    bnd_u64_set_t seen = { NULL, 0, 0 };
+    bnd_ts_run_t *runs = NULL;
+    uint32_t run_count = 0U, run_cap = 0U, alias_count = 0U;
+    BND_JSON_LIT(&out, "var __pulsec_json_default = ");
+    if (want_sm) {
+      runs = (bnd_ts_run_t *)malloc(16U * sizeof(bnd_ts_run_t));
+      if (!runs) { tmt_min_buf_free(&out); return false; }
+      run_cap = 16U;
+      runs[run_count++] = (bnd_ts_run_t){ (uint32_t)out.len, 0U, m->raw_len };
+    }
+    tmt_min_buf_append(&out, m->raw_src, len);
+    BND_JSON_LIT(&out, ";\nexport { __pulsec_json_default as default };\n");
+    const size_t base_len = out.len;
+    const uint32_t base_runs = run_count;
+
+    bool ok = bnd_u64_set_add(&seen, bnd_fnv1a_cstr(def_name));
+    bool well_formed = false;
+    size_t pos = (len >= 3U && m->raw_src[0] == 0xEFU && m->raw_src[1] == 0xBBU && m->raw_src[2] == 0xBFU) ? 3U : 0U;
+    bool more = json_skip_ws(s, len, &pos) && s[pos] == '{';
+    if (more) {
+      pos++;
+      if (json_skip_ws(s, len, &pos) && s[pos] == '}') {
+        more = false; /* `{}` */
+        well_formed = true;
+      }
+    }
+    while (more && ok && json_skip_ws(s, len, &pos) && s[pos] == '"') {
+      /* `"key" : value` and then `,` or the `}` that ends the file */
+      const size_t key_start = pos;
+      json_skip_string(s, len, &pos);
+      if (pos - key_start < 2U || s[pos - 1U] != '"') break;
+      const size_t key_end = pos - 1U;
+      if (!json_skip_ws(s, len, &pos) || s[pos] != ':') break;
+      pos++;
+      if (!json_skip_ws(s, len, &pos)) break;
+      const size_t value_start = pos;
+      json_skip_value(s, len, &pos);
+      if (pos == value_start || !json_skip_ws(s, len, &pos)) break;
+      if (s[pos] == '}') {
+        pos++;
+        well_formed = !json_skip_ws(s, len, &pos);
+        more = false;
+      } else if (s[pos] == ',') {
+        pos++;
+      } else {
+        break;
+      }
+
+      /* Decode the key. The only escape that can spell an identifier character is `\uXXXX`. Characters outside ASCII
+       * count as identifier characters, as in the tokenizer; such a name is only ever written as a string. */
+      bool exportable = key_end > key_start + 1U;
+      bool ascii = true;
+      key.len = 0;
+      for (size_t p = key_start + 1U; exportable && p < key_end;) {
+        uint32_t c = (uint8_t)s[p++];
+        if (c == '\\') {
+          exportable = key_end - p >= 5U && s[p] == 'u';
+          c = 0U;
+          for (size_t h = 1U; exportable && h <= 4U; h++) {
+            const int hv = json_hex_val(s[p + h]);
+            if (hv < 0) exportable = false;
+            else c = (c << 4) | (uint32_t)hv;
+          }
+          if (!exportable || (c >= 0xD800U && c <= 0xDFFFU)) { exportable = false; break; }
+          p += 5U;
+          if (c >= 0x80U) {
+            ascii = false;
+            if (c >= 0x800U) {
+              tmt_min_buf_push(&key, (uint8_t)(0xE0U | (c >> 12)));
+              tmt_min_buf_push(&key, (uint8_t)(0x80U | ((c >> 6) & 0x3FU)));
+            } else {
+              tmt_min_buf_push(&key, (uint8_t)(0xC0U | (c >> 6)));
+            }
+            tmt_min_buf_push(&key, (uint8_t)(0x80U | (c & 0x3FU)));
+            continue;
+          }
+        }
+        if (c >= 0x80U) ascii = false;
+        else if ((tmt_id_lut[c] & (key.len == 0U ? 1U : 2U)) == 0U) { exportable = false; break; }
+        tmt_min_buf_push(&key, (uint8_t)c);
+      }
+      if (key.oom) { ok = false; break; }
+      for (size_t i = 0; exportable && i < sizeof(unexportable) / sizeof(unexportable[0]); i++) {
+        if (strlen(unexportable[i]) == key.len && memcmp(key.data, unexportable[i], key.len) == 0) exportable = false;
+      }
+      if (!exportable) continue;
+      /* A repeated key has one export, which reads the last value, as `JSON.parse` does. */
+      const uint64_t kh = bnd_fnv1a(key.data, key.len);
+      if (bnd_u64_set_has(&seen, kh)) continue;
+      if (!bnd_u64_set_add(&seen, kh)) { ok = false; break; }
+
+      if (want_sm) {
+        if (run_count >= run_cap) {
+          bnd_ts_run_t *nr = run_cap > UINT32_MAX / 2U ? NULL
+            : (bnd_ts_run_t *)realloc(runs, (size_t)run_cap * 2U * sizeof(bnd_ts_run_t));
+          if (!nr) { ok = false; break; }
+          runs = nr;
+          run_cap *= 2U;
+        }
+        runs[run_count++] = (bnd_ts_run_t){ (uint32_t)out.len, (uint32_t)key_start, 1U };
+      }
+      bool direct = ascii;
+      for (size_t i = 0; direct && i < sizeof(aliased) / sizeof(aliased[0]); i++) {
+        if (strlen(aliased[i]) == key.len && memcmp(key.data, aliased[i], key.len) == 0) direct = false;
+      }
+      if (direct) {
+        BND_JSON_LIT(&out, "export var ");
+        tmt_min_buf_append(&out, key.data, key.len);
+        BND_JSON_LIT(&out, " = __pulsec_json_default.");
+        tmt_min_buf_append(&out, key.data, key.len);
+        BND_JSON_LIT(&out, ";\n");
+      } else {
+        char local[32];
+        int ll;
+        uint64_t lh;
+        do { /* apart from the keys read so far; a later key of this spelling then exports nothing */
+          ll = snprintf(local, sizeof(local), "__pulsec_json_%u", alias_count++);
+          lh = bnd_fnv1a((const uint8_t *)local, (size_t)ll);
+        } while (bnd_u64_set_has(&seen, lh));
+        if (!bnd_u64_set_add(&seen, lh)) { ok = false; break; }
+        BND_JSON_LIT(&out, "var ");
+        tmt_min_buf_append(&out, (const uint8_t *)local, (size_t)ll);
+        BND_JSON_LIT(&out, " = __pulsec_json_default[\"");
+        tmt_min_buf_append(&out, key.data, key.len);
+        BND_JSON_LIT(&out, "\"];\nexport { ");
+        tmt_min_buf_append(&out, (const uint8_t *)local, (size_t)ll);
+        BND_JSON_LIT(&out, " as \"");
+        tmt_min_buf_append(&out, key.data, key.len);
+        BND_JSON_LIT(&out, "\" };\n");
+      }
+    }
+#undef BND_JSON_LIT
+    if (!well_formed && !out.oom) {
+      out.len = base_len;
+      run_count = base_runs;
+    }
+    tmt_min_buf_push(&out, '\0');
+    tmt_min_buf_free(&key);
+    bnd_u64_set_free(&seen);
+    if (!ok || out.oom || out.len > (size_t)UINT32_MAX) {
+      tmt_min_buf_free(&out);
+      free(runs);
+      return false;
+    }
+    m->js = out.data;
+    m->js_len = (uint32_t)(out.len - 1U);
+    m->ts_runs = runs;
+    m->ts_run_count = run_count;
     return true;
   }
 

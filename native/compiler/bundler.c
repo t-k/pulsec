@@ -583,33 +583,6 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   return NULL;
 }
 
-static bool json_skip_ws(_array const char *s, size_t len, size_t *pos)
-  _requires(s._length == len && *pos <= len)
-  _ensures(*pos <= len && (return == (*pos < len)))
-{
-  size_t p = *pos;
-  while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
-    _invariant(_live(p) && p <= len && s._length == len)
-  {
-    p++;
-  }
-  *pos = p;
-  return p < len;
-}
-
-static int json_hex_val(char c)
-  _ensures(return >= -1 && return <= 15)
-  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
-  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
-  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
-  _ensures((return == -1) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
-{
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-  return -1;
-}
-
 static void json_append_utf8(tmt_min_buf_t *out, uint32_t cp) {
   if (cp == 0U) {
     /* Encode embedded NUL as modified UTF-8 (`\xC0\x80`, invalid in standard UTF-8) so C strings never truncate
@@ -680,68 +653,6 @@ static char *json_read_string(const char *s, size_t len, size_t *pos) {
   tmt_min_buf_push(&out, '\0');
   if (out.oom) { tmt_min_buf_free(&out); return NULL; }
   return (char *)out.data;
-}
-
-static void json_skip_string(_array const char *s, size_t len, size_t *pos)
-  _requires(s._length == len && *pos <= len)
-  _ensures(*pos >= _old(*pos) && *pos <= len)
-{
-  size_t p = *pos;
-  if (p >= len || s[p] != '"') return;
-  p++;
-  while (p < len && s[p] != '"')
-    _invariant(_live(p) && p >= _old(*pos) && p <= len && s._length == len)
-  {
-    if (s[p] == '\\' && len - p > 1U) p += 2U;
-    else p++;
-  }
-  if (p < len && s[p] == '"') p++;
-  *pos = p;
-}
-
-static void json_skip_value(_array const char *s, size_t len, size_t *pos)
-  _requires(s._length == len && *pos <= len)
-  _ensures(*pos <= len)
-{
-  if (!json_skip_ws(s, len, pos)) return;
-  size_t p = *pos;
-  char c = s[p];
-  if (c == '"') {
-    json_skip_string(s, len, pos);
-    return;
-  }
-  if (c == '{' || c == '[') {
-    char open = c, close = (c == '{') ? '}' : ']';
-    size_t depth = 1U;
-    p++;
-    while (p < len && depth > 0U)
-      _invariant(_live(p) && _live(depth) && p <= len && depth <= p && s._length == len)
-    {
-      if (s[p] == '"') {
-        *pos = p;
-        json_skip_string(s, len, pos);
-        p = *pos;
-        continue;
-      }
-      if (s[p] == open)
-        _ensures(depth <= p + 1U && s._length == len)
-      {
-        depth++;
-      } else if (s[p] == close) {
-        depth--;
-      }
-      p++;
-    }
-    *pos = p;
-    return;
-  }
-  while (p < len && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
-         s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r')
-    _invariant(_live(p) && p <= len && s._length == len)
-  {
-    p++;
-  }
-  *pos = p;
 }
 
 static bool is_env_condition_key(const char *key) {
@@ -2882,8 +2793,9 @@ static bool res_queue_push(res_node_t **q, uint32_t *qt, uint32_t *qcap, res_nod
 
 /* For a name that `resolve_export_rec` did not find: 1 when no module can provide it, so that linking the
  * importer fails in every ES module implementation; 0 when it may still exist at run time or nothing is
- * known (the search reaches a CommonJS, JSON or external module, or a file that is only treated as an ES
- * module); -1 when out of memory. Follows the same edges as the resolver, over (module, name) pairs. */
+ * known (the search reaches a CommonJS or external module, or a file that is only treated as an ES module); -1
+ * when out of memory. The names of a JSON module are its identifier keys, all known here. Follows the same edges
+ * as the resolver, over (module, name) pairs. */
 static int bnd_export_is_provably_missing(const bnd_graph_t *g, uint32_t mod_id, const char *name) {
   if (!g || mod_id >= g->mod_count || !name) return 0;
   res_vis_slot_t stack_slots[64];
@@ -2901,7 +2813,7 @@ static int bnd_export_is_provably_missing(const bnd_graph_t *g, uint32_t mod_id,
     res_node_t cur = q[qh++];
     const bnd_mod_t *m = &g->mods[cur.mod_id];
     bool is_default_q = (strcmp(cur.name, "default") == 0);
-    if (m->is_cjs || m->is_json || m->parse_failed || m->exports_incomplete || !m->js ||
+    if (m->is_cjs || m->parse_failed || m->exports_incomplete || !m->js ||
         (!is_default_q && (m->has_int_cjs_star || m->has_ext_star)) || !bnd_mod_is_known_esm(m)) {
       result = 0;
       break;
@@ -11613,7 +11525,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         ib->origin_mod = t.mod_id;
         ib->origin_decl_sym = t.decl_idx;
         if (t.is_namespace) ib->is_namespace = true;
-      } else if ((!m_is_ts || bnd_import_is_read_as_value(m, ii)) &&
+      } else if ((!m_is_ts || g.mods[rq->target_mod].is_json /* has no types */ || bnd_import_is_read_as_value(m, ii)) &&
                  !bnd_check_export_exists(&g, m, (uint32_t)rq->target_mod, ib->imported_name, out)) {
         free(s2_cache);
         free(vis);
@@ -11623,12 +11535,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
     /* `export { name } from` must link like an import, whether or not anything reads the name. */
-    for (uint32_t ei = 0; ei < m->export_count && !m_is_ts && !m->is_cjs; ei++) {
+    for (uint32_t ei = 0; ei < m->export_count && !m->is_cjs; ei++) {
       const bnd_export_t *ex = &m->exports[ei];
       if (ex->decl_idx >= 0 || ex->reexport_req < 0 || (uint32_t)ex->reexport_req >= m->req_count) continue;
       if (ex->is_star_synth || ex->is_ns_reexport || !ex->reexport_imported || strcmp(ex->reexport_imported, "*") == 0) continue;
       const bnd_req_t *erq = &m->reqs[ex->reexport_req];
       if (erq->target_mod < 0 || erq->ns_alias || g.mods[erq->target_mod].is_cjs) continue;
+      if (m_is_ts && !g.mods[erq->target_mod].is_json) continue; /* may name a type, which a JSON module has none of */
       export_target_t et = resolve_export_rec(&g, (uint32_t)erq->target_mod, ex->reexport_imported, vis, 0);
       bool et_ok = !et.oom && (et.found || et.ambiguous);
       if (et.oom) out->error_message = bnd_strdup("Out of memory during export resolution");
