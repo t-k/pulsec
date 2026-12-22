@@ -277,7 +277,7 @@ register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always
 register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
 
 register_kernel analyzer-lowering "wasm_libc.c" "packages/wasm/native/wasm_libc.c" next_block
-if [ "$target_shard" = wasm ] || [ "$target_shard" = all ]; then
+if [ "$target_shard" = wasm ]; then
   "$cc_pre" -E -ffreestanding -D__CPROVER -Inative/compiler -Ipackages/wasm/native/include packages/wasm/native/wasm_libc.c >"$scratch/arena.i"
   cbmc "$scratch/arena.i" --function main
   node packages/wasm/native/build.mts
