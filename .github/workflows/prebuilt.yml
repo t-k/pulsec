@@ -78,10 +78,34 @@ jobs:
       - name: Install and run on every supported Node.js ABI (musl)
         if: ${{ endsWith(matrix.target, '-musl') }}
         run: |
-          for version in 22.18.0 22 24.11.0 24 26.0.0 26; do
-            podman run --rm -v "$PWD:/work:ro" -w /work "docker.io/library/node:$version-alpine" \
-              sh -ec 'sh scripts/smoke-installed.sh build/publish/pulsec-*.tgz'
+          versions=(22.18.0 22 24.11.0 24 26.0.0 26)
+          limit=3
+          logs=$(mktemp -d)
+          failed=()
+          # The containers only read the checkout. Each one logs to its own file, and every exit
+          # status is collected before the step fails.
+          for ((start = 0; start < ${#versions[@]}; start += limit)); do
+            batch=("${versions[@]:start:limit}")
+            pids=()
+            for version in "${batch[@]}"; do
+              podman run --rm -v "$PWD:/work:ro" -w /work "docker.io/library/node:$version-alpine" \
+                sh -ec 'sh scripts/smoke-installed.sh build/publish/pulsec-*.tgz' >"$logs/$version.log" 2>&1 &
+              pids+=("$!")
+            done
+            for i in "${!pids[@]}"; do
+              status=0
+              wait "${pids[i]}" || status=$?
+              echo "::group::node:${batch[i]}-alpine (exit $status)"
+              cat "$logs/${batch[i]}.log"
+              echo "::endgroup::"
+              if [ "$status" -ne 0 ]; then failed+=("${batch[i]}"); fi
+            done
           done
+          rm -rf "$logs"
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "Smoke test failed on Alpine for Node.js: ${failed[*]}" >&2
+            exit 1
+          fi
       - name: Check that the full parser refuses another ABI
         if: ${{ !matrix.image }}
         run: |

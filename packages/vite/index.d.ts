@@ -39,6 +39,10 @@ export interface PulsecViteOptions {
   /** Alias for `disableEsbuild` covering both Vite 5-7 (`esbuild`) and Vite 8+ (`oxc`). */
   disableBuiltinTransform?: boolean;
   /**
+   * Minify emitted `.css` assets with `@pulsec/css`, an optional peer dependency (default: `false`).
+   */
+  cssMinify?: boolean;
+  /**
    * Automatically read `tsconfig.json` (`extends` chain included) to align `jsx`, `jsxImportSource`,
    * `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`,
    * `useDefineForClassFields`, and `target` (default: `true`; pass `false` to disable or a file path).
@@ -82,6 +86,10 @@ export interface PulsecVitePlugin {
   resolveId(id: string): string | null;
   load(id: string): string | null;
   transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+  generateBundle?: {
+    order: 'post';
+    handler(outputOptions: unknown, bundle: Record<string, { type: 'asset' | 'chunk'; fileName: string; source?: string | Uint8Array }>): void;
+  };
 }
 
 export function createPulsecTransform(options?: PulsecViteOptions): PulsecTransformEngine;
