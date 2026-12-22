@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/lsp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Language Server Protocol server for Pulsec type, lint, and module graph diagnostics",
   "type": "module",
   "homepage": "https://github.com/t-k/pulsec#readme",
@@ -24,7 +24,7 @@
   },
   "types": "./index.d.ts",
   "dependencies": {
-    "@pulsec/analyzer": "^0.4.15",
+    "@pulsec/analyzer": "^0.4.16",
     "@pulsec/check": "^0.7.2",
     "@pulsec/lint": "^0.6.3"
   },

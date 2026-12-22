@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-22
+
+### Fixed
+
+- **Synchronized `@pulsec/*` Patch Bumps**: Bumped patch versions of all workspace packages whose `pulsec` / `@pulsec/check` / `@pulsec/lint` dependency ranges updated for `0.12.4` (`@pulsec/analyzer@0.4.16`, `@pulsec/bundler@0.5.2`, `@pulsec/check@0.7.2`, `@pulsec/css@0.1.2`, `@pulsec/dts@0.2.20`, `@pulsec/lint@0.6.3`, `@pulsec/lsp@0.1.2`, `@pulsec/minifier@0.2.16`, `@pulsec/node@0.1.23`, `@pulsec/vite@0.3.20`, `@pulsec/vitest@0.3.20`) so `scripts/publish-packages.mts` publishes every updated package cleanly with OIDC provenance. Includes all fixes and optimizations from `0.12.3`.
+
 ## [0.12.3] - 2026-12-22
 
 ### Fixed
