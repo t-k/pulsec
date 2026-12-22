@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Idempotently publishes the 10 `@pulsec/*` workspace packages to npm in dependency order:
+ * Idempotently publishes the `@pulsec/*` workspace packages to npm in dependency order:
  *   1. @pulsec/vite
  *   2. @pulsec/vitest (depends on @pulsec/vite)
  *   3. @pulsec/node
@@ -11,6 +11,7 @@
  *   8. @pulsec/bundler (depends on @pulsec/analyzer, @pulsec/css and @pulsec/minifier)
  *   9. @pulsec/check
  *   10. @pulsec/lint (depends on @pulsec/check)
+ *   11. @pulsec/lsp (depends on @pulsec/analyzer, @pulsec/check and @pulsec/lint)
  *
  * Skips any package whose exact `<name>@<version>` is already present on the npm registry
  * with matching `dist.integrity` (failing if the published tarball differs),
@@ -56,6 +57,7 @@ const PACKAGES = [
   'packages/bundler',
   'packages/check',
   'packages/lint',
+  'packages/lsp',
 ];
 
 function publishedIntegrity(name, version) {

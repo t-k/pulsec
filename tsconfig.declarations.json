@@ -43,6 +43,8 @@
     "packages/css/index.d.cts",
     "packages/bundler/index.d.ts",
     "packages/bundler/index.d.cts",
+    "packages/lsp/index.d.ts",
+    "packages/lsp/index.d.cts",
     "packages/check/test/api.mts",
     "packages/lint/test/api.mts"
   ]

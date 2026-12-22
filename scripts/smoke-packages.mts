@@ -53,6 +53,7 @@ try {
     path.join(rootDir, 'packages/bundler'),
     path.join(rootDir, 'packages/check'),
     path.join(rootDir, 'packages/lint'),
+    path.join(rootDir, 'packages/lsp'),
   ];
   const tarballs = [];
   for (const dir of pkgDirs) {
@@ -71,7 +72,7 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/css', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
+  for (const pkg of ['@pulsec/test', '@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', ...(includeWasm ? ['@pulsec/wasm'] : []), '@pulsec/css', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint', '@pulsec/lsp']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
@@ -91,6 +92,7 @@ try {
       import pulsecDts from '@pulsec/dts/vite';
       import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
       ${includeWasm ? `import { init } from '@pulsec/wasm';` : ''}
+      import { startServer, diagnoseDocument } from '@pulsec/lsp';
       import { minifyCss } from '@pulsec/css';
       import { minify } from '@pulsec/minifier';
       import { bundle, createBundler } from '@pulsec/bundler';
@@ -146,6 +148,11 @@ try {
       assert.equal(typeof createCheckProject, 'function');
       assert.equal(typeof checkFiles, 'function');
       assert.equal(typeof checkText, 'function');
+      assert.equal(typeof startServer, 'function');
+      // The installed TypeScript may be newer than the type engines support; the module graph needs none.
+      const lspUri = new URL('lsp-smoke.ts', 'file://' + process.cwd() + '/').href;
+      const lspFound = diagnoseDocument(lspUri, 'import { x } from "./none";\\n', { check: false, lint: false });
+      assert.ok(lspFound.some((d) => d.code === 'pulsec/no-unused-import'));
       assert.equal(typeof createLintProject, 'function');
       assert.equal(typeof lintText, 'function');
       assert.equal(typeof defineRule, 'function');
@@ -176,8 +183,12 @@ try {
       assert.equal(typeof pulsecAnalyzer.buildDependencyGraph, 'function');
       assert.equal(typeof pulsecMinifier.minify, 'function');
       assert.equal(typeof pulsecBundler.bundle, 'function');
+      assert.equal(typeof require('@pulsec/lsp').startServer, 'function');
     `,
   ], appDir);
+
+  // The command name must not collide with the `pulsec-lsp` bin of `@pulsec/lint`.
+  assert.match(run(npxBin, ['--no-install', 'pulsec-language-server', '--version'], appDir), /^\d+\.\d+\.\d+/);
 
   // 4. Smoke-test @pulsec/node register hook & CLI binary.
   const srcDir = path.join(appDir, 'src');
