@@ -424,7 +424,9 @@ typedef struct Checker {
   Binding *values, *types, *functions, *library_records;
   Signature **signatures, *super_ctor;
   bool *checked, *used;
-  TypeId *lint_types, *lint_expected;
+  /* lint_declared holds the type a writable binding had before narrowing. */
+  TypeId *lint_types, *lint_expected, *lint_declared;
+  /* Bit 1: writable binding. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module. */
   uint8_t *lint_flags;
   V2LintUndo **lint_undo_head;
   unsigned lint_undo_depth;
@@ -38741,6 +38743,8 @@ static TypeId synth(Checker *c, uint32_t i) {
     if (c->lint_flags && !c->inferring && b && b->writable) {
       v2_lint_save_slot(c, i);
       c->lint_flags[i] |= 1u;
+      if (c->lint_declared)
+        c->lint_declared[i] = b->assignment_type ? b->assignment_type : b->type;
     }
     if (!b)
       b = find(c->functions, name);
@@ -55873,6 +55877,8 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     c.lint_types = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_types);
     c.lint_expected = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_expected);
     c.lint_flags = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_flags);
+    if (p->unnecessary_condition)
+      c.lint_declared = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_declared);
     c.lint_undo_head = NEW(graph->arena, V2LintUndo *);
   }
   c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);

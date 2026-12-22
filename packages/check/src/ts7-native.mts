@@ -1173,11 +1173,42 @@ export function resolveNativeCheckCBin(options: string | ResolveNativeCheckCBinO
   return null
 }
 
-export function tryNativeCheckC(options: Ts7Options = {}, cwd = process.cwd()): Diagnostic[] | null {
-  if (process.env.PULSEC_CHECK_NO_NATIVE === '1' || process.env.PULSEC_TS_PATH) return null
-  if (!options.tsconfig) return null
+/** ネイティブ実行の経緯。`tryNativeCheckC`へ渡すと書き込まれる。 */
+export interface NativeCheckReport {
+  binPath?: string
+  /** `pulsec-check-c`がstderrへ出す集計(JSON)。 */
+  stats?: Record<string, unknown>
+  /** ネイティブを使わなかった理由。空なら`pulsec-check-c`の結果を採用した。 */
+  declineReasons: string[]
+}
+
+function parseNativeStats(stderr: string): Record<string, unknown> | undefined {
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.startsWith('{')) continue
+    try {
+      return JSON.parse(line) as Record<string, unknown>
+    } catch {
+      // 集計以外の行は読み飛ばす。
+    }
+  }
+  return undefined
+}
+
+export function tryNativeCheckC(
+  options: Ts7Options = {},
+  cwd = process.cwd(),
+  report?: NativeCheckReport,
+): Diagnostic[] | null {
+  function decline(...reasons: string[]): null {
+    report?.declineReasons.push(...reasons)
+    return null
+  }
+  if (process.env.PULSEC_CHECK_NO_NATIVE === '1') return decline('disabled by PULSEC_CHECK_NO_NATIVE=1')
+  if (process.env.PULSEC_TS_PATH) return decline('PULSEC_TS_PATH selects a TypeScript compiler')
+  if (!options.tsconfig) return decline('no tsconfig')
   const binPath = resolveNativeCheckCBin(cwd)
-  if (!binPath) return null
+  if (!binPath) return decline('pulsec-check-c binary not found')
+  if (report) report.binPath = binPath
 
   const args = ['check', '-p', options.tsconfig, '--json']
   if (options.cacheDir) args.push('--cache-dir', options.cacheDir)
@@ -1186,17 +1217,24 @@ export function tryNativeCheckC(options: Ts7Options = {}, cwd = process.cwd()): 
     cwd,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
+    ...(report && { env: { ...process.env, PULSEC_NATIVE_STATS: '1' } }),
   })
-  if (res.error || res.signal) return null
-  if (res.status === 2) return null
-  if (res.status !== 0 && res.status !== 1) return null
+  if (report) report.stats = parseNativeStats(res.stderr || '')
+  if (res.error) return decline(`failed to run pulsec-check-c: ${res.error.message}`)
+  if (res.signal) return decline(`pulsec-check-c terminated by signal ${res.signal}`)
+  if (res.status !== 0 && res.status !== 1) {
+    const reasons = report?.stats?.DeclineReasons
+    if (Array.isArray(reasons) && reasons.length) return decline(...reasons.map(String))
+    return decline((res.stderr || '').trim().split(/\r?\n/, 1)[0] || `pulsec-check-c exited with status ${res.status}`)
+  }
 
   const trimmed = (res.stdout || '').trim()
   if (!trimmed && res.status === 0) return []
   try {
     const parsed: unknown = JSON.parse(trimmed)
-    return Array.isArray(parsed) ? (parsed as Diagnostic[]) : null
+    if (Array.isArray(parsed)) return parsed as Diagnostic[]
   } catch {
-    return null
+    // 下でまとめて扱う。
   }
+  return decline('pulsec-check-c printed invalid JSON')
 }

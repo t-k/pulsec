@@ -1,0 +1,5 @@
+Binding: let, var, param
+Write: assign, logical, array-pattern, object-pattern, shorthand, for-of
+Writer: arrow, function-decl, function-expr, method, same-function, shadowed
+Read: if, not, while, ternary, and, nullish, opt-chain, member
+Timing: await, call
