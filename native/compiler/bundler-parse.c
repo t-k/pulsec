@@ -2,7 +2,6 @@
 #include "lowering.h"
 #include "tmt_simd_scan.h"
 
-#include <ctype.h>
 #include <stdio.h>
 
 /* -------------------------------------------------------------------------
@@ -251,14 +250,32 @@ static bool stmt_add_ref_import(bnd_stmt_t *st, uint32_t imp_idx, uint32_t *imp_
  * Extension check & TS/TSX fast-strip into an immutable module-owned buffer
  * ------------------------------------------------------------------------- */
 
-static bool ends_with_ci(const char *s, const char *suf) {
-  size_t sl = strlen(s);
-  size_t fl = strlen(suf);
-  if (sl < fl) return false;
-  for (size_t i = 0; i < fl; i++) {
-    if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i])) return false;
+/* True when `s[0..n)` ends with `suf[0..m)`, where an ASCII letter matches its other case. */
+static bool b_ends_with_ci_n(_array const uint8_t *s, size_t n, _array const uint8_t *suf, size_t m)
+  _requires(s._length >= n && suf._length >= m)
+  _ensures(m > n ==> !return)
+  _ensures(m == 0U ==> return)
+  _ensures((return && m <= n) ==>
+           _forall(size_t j, j < m ==> (s[n - m + j] == suf[j] ||
+                                        (uint32_t)s[n - m + j] + 32U == (uint32_t)suf[j] ||
+                                        (uint32_t)suf[j] + 32U == (uint32_t)s[n - m + j])))
+{
+  if (m > n) return false;
+  const size_t from = n - m;
+  for (size_t i = 0; i < m; i++)
+    _invariant(_live(i) && _live(from) && i <= m && m <= n && from == n - m && s._length >= n && suf._length >= m)
+    _invariant(_forall(size_t j, (j < m && j < i) ==> (s[n - m + j] == suf[j] ||
+                                                      (uint32_t)s[n - m + j] + 32U == (uint32_t)suf[j] ||
+                                                      (uint32_t)suf[j] + 32U == (uint32_t)s[n - m + j])))
+    _decreases(m - i)
+  {
+    if (bnd_ascii_lower(s[from + i]) != bnd_ascii_lower(suf[i])) return false;
   }
   return true;
+}
+
+static bool ends_with_ci(const char *s, const char *suf) {
+  return b_ends_with_ci_n((const uint8_t *)s, strlen(s), (const uint8_t *)suf, strlen(suf));
 }
 
 /* The full native TypeScript compiler (its proved parser takes at most 1 MiB). Returns 1 and sets `m->js` on success,
@@ -967,10 +984,26 @@ static inline bool b_is_p(_array const uint8_t *s, const bnd_tok_t *t, uint8_t c
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
-static bool b_bytes_have(const uint8_t *s, uint32_t len, const char *w) {
-  uint32_t wl = (uint32_t)strlen(w);
-  for (uint32_t i = 0; i + wl <= len; i++) if (memcmp(s + i, w, wl) == 0) return true;
+/* True when `w[0..wl)`, which is not empty, occurs in `s[0..len)`. */
+static bool b_bytes_have_n(_array const uint8_t *s, uint32_t len, _array const char *w, uint32_t wl)
+  _requires(s._length >= len && w._length >= wl && wl > 0U)
+  _ensures(wl > len ==> !return)
+  _ensures(return ==> _exists(uint32_t j, j < len && s[j] == (uint8_t)w[0]))
+{
+  if (wl > len) return false;
+  const uint32_t starts = len - wl + 1U;
+  for (uint32_t i = 0; i < starts; i++)
+    _invariant(_live(i) && _live(starts) && i <= starts && wl > 0U && wl <= len && starts == len - wl + 1U)
+    _invariant(s._length >= len && w._length >= wl)
+    _decreases(starts - i)
+  {
+    if (s[i] == (uint8_t)w[0] && memcmp(s + i, w, wl) == 0) return true;
+  }
   return false;
+}
+
+static bool b_bytes_have(const uint8_t *s, uint32_t len, const char *w) {
+  return b_bytes_have_n(s, len, w, (uint32_t)strlen(w));
 }
 
 static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint32_t cp) {
@@ -5264,15 +5297,31 @@ static void cjs_names_add(bnd_cjs_names_t *out, char *name) {
   out->names[out->count++] = name;
 }
 
-/* Was the identifier at `start` written with a Unicode escape? */
-static bool cjs_ident_was_escaped(const bnd_mod_t *m, uint32_t start) {
-  uint32_t lo = 0, hi = m->esc_ident_count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2U;
-    if (m->esc_ident_starts[mid] < start) lo = mid + 1U;
+/* First position of the ascending `list[0..n)` whose value is not below `v`, or `n`. */
+static uint32_t b_u32_lower_bound(_array const uint32_t *list, uint32_t n, uint32_t v)
+  _requires(list._length >= n)
+  _ensures(return <= n)
+  _ensures((return > 0U && return <= n) ==> list[return - 1U] < v)
+  _ensures(return < n ==> list[return] >= v)
+{
+  uint32_t lo = 0, hi = n;
+  while (lo < hi)
+    _invariant(_live(lo) && _live(hi) && lo <= hi && hi <= n && list._length >= n)
+    _invariant((lo > 0U && lo <= n) ==> list[lo - 1U] < v)
+    _invariant(hi < n ==> list[hi] >= v)
+    _decreases(hi - lo)
+  {
+    const uint32_t mid = lo + (hi - lo) / 2U;
+    if (list[mid] < v) lo = mid + 1U;
     else hi = mid;
   }
-  return lo < m->esc_ident_count && m->esc_ident_starts[lo] == start;
+  return lo;
+}
+
+/* Was the identifier at `start` written with a Unicode escape? */
+static bool cjs_ident_was_escaped(const bnd_mod_t *m, uint32_t start) {
+  const uint32_t at = b_u32_lower_bound(m->esc_ident_starts, m->esc_ident_count, start);
+  return at < m->esc_ident_count && m->esc_ident_starts[at] == start;
 }
 
 /* The kind that bnd_scan_cjs_export_names gives an identifier written with an escape. */
@@ -5299,8 +5348,8 @@ static void cjs_names_add_reexport(bnd_cjs_names_t *out, uint32_t require_start)
 }
 
 static inline bool cjs_tok_is(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i, const char *lit) {
-  return i < n && toks[i].len == strlen(lit) && memcmp(src + toks[i].start, lit, toks[i].len) == 0 &&
-         (toks[i].kind == BT_PUNCT || toks[i].kind == BT_IDENT);
+  return i < n && (toks[i].kind == BT_PUNCT || toks[i].kind == BT_IDENT) &&
+         b_tok_eq(src, &toks[i], lit, (uint32_t)strlen(lit));
 }
 
 static inline bool cjs_tok_kind(_array const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind)

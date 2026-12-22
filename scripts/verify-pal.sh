@@ -302,6 +302,7 @@ register_kernel bundler-1 "bundler-parse.c#4" "native/compiler/bundler-parse.c" 
 register_kernel bundler-1 "bundler-parse.c#5" "native/compiler/bundler-parse.c" b_literal_escapes_nul_range b_literal_escapes_nul
 register_kernel bundler-1 "bundler-parse.c#6" "native/compiler/bundler-parse.c" bnd_kw_begins_expression
 register_kernel bundler-1 "bundler-parse.c#7" "native/compiler/bundler-parse.c" find_close bnd_is_stmt_decl_start bnd_is_asi_stmt_kw bnd_is_asi_prev_cont bnd_find_import_stmt_end find_stmt_end_flat
+register_kernel bundler-1 "bundler-parse.c#8" "native/compiler/bundler-parse.c" bnd_ascii_lower b_ends_with_ci_n b_bytes_have_n b_u32_lower_bound
 
 # Shard 8: bundler-2 (bundler.c)
 register_kernel bundler-2 "bundler.c#1" "native/compiler/bundler.c" bnd_ident_byte json_skip_ws json_hex_val json_skip_string json_skip_value bnd_kn_id_byte
@@ -310,6 +311,11 @@ register_kernel bundler-2 "bundler.c#3" "native/compiler/bundler.c" bnd_uni_ws_l
 register_kernel bundler-2 "bundler.c#4" "native/compiler/bundler.c" advance_line_and_utf16_col advance_emit_line_col bnd_kn_skip_ws bnd_kn_skip_group
 register_kernel bundler-2 "bundler.c#5" "native/compiler/bundler.c" bnd_path_is_abs_n bnd_is_relative_spec_n bnd_is_simple_ident_n bnd_path_is_typescript_n bnd_id_end bnd_is_block_prefix_kw
 register_kernel bundler-2 "bundler.c#6" "native/compiler/bundler.c" bnd_is_regex_prefix_kw bnd_is_builtin_reserved_n bnd_is_js_reserved_n bnd_is_reserved_binding_word bnd_global_name_is_valid_n bnd_can_hoist_ns_check bnd_hoisted_kind_has_tdz bnd_hoist_list_kind_ok
+register_kernel bundler-2 "bundler.c#7" "native/compiler/bundler.c" bnd_grow_cap bnd_probe_table_cap bnd_u32_index bnd_u32_list_has bnd_any_set bnd_any_flagged
+register_kernel bundler-2 "bundler.c#8" "native/compiler/bundler.c" bnd_line_end bnd_newline_len bnd_ascii_lower bnd_ext_is_supported_n bnd_find_reexport_stmt bnd_chunk_minify_flags
+register_kernel bundler-2 "bundler.c#9" "native/compiler/bundler.c" bnd_reqs_have_static bnd_sm_anchors_upto bnd_ts_runs_upto bnd_export_of_decl bnd_stmt_is_export_list bnd_refs_read_import
+register_kernel bundler-2 "bundler.c#10" "native/compiler/bundler.c" bnd_kn_word_at_n bnd_snap_pair_key bnd_patch_order bnd_bool_cache_probe
+register_kernel bundler-2 "bundler.c#11" "native/compiler/bundler.c" bnd_path_is_decl_file_n bnd_path_is_node_modules_n bnd_is_env_condition_n bnd_is_node_builtin_n
 
 # Shard 9: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress

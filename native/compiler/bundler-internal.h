@@ -30,6 +30,14 @@ static inline uint64_t bnd_fnv1a(_array const uint8_t *p, size_t n)
   return h ? h : 1ULL;
 }
 
+static inline uint8_t bnd_ascii_lower(uint8_t ch)
+  _ensures((ch >= 65U && ch <= 90U) ==> (uint32_t)return == (uint32_t)ch + 32U)
+  _ensures((ch < 65U || ch > 90U) ==> return == ch)
+{
+  if (ch >= 65U && ch <= 90U) return (uint8_t)((uint32_t)ch + 32U);
+  return ch;
+}
+
 static inline uint64_t bnd_fnv1a_cstr(const char *s) {
   return bnd_fnv1a((const uint8_t *)s, strlen(s));
 }
