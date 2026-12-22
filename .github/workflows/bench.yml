@@ -11,6 +11,7 @@ on:
       - 'scripts/native-simd-source.mts'
       - 'scripts/bench-ci.mts'
       - 'scripts/bench-packages.mts'
+      - 'scripts/bench-new-packages.mts'
       - 'scripts/bench-realworld.mts'
       - 'scripts/bench-metrics.mts'
       - 'scripts/bench-project.mts'
@@ -27,6 +28,7 @@ on:
       - 'scripts/native-simd-source.mts'
       - 'scripts/bench-ci.mts'
       - 'scripts/bench-packages.mts'
+      - 'scripts/bench-new-packages.mts'
       - 'scripts/bench-realworld.mts'
       - 'scripts/bench-metrics.mts'
       - 'scripts/bench-project.mts'
@@ -76,7 +78,7 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx es-module-lexer rs-module-lexer oxc-parser oxc-resolver oxc-minify rolldown @rspack/core >/dev/null
+            npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx es-module-lexer rs-module-lexer oxc-parser oxc-resolver oxc-minify rolldown @rspack/core lightningcss >/dev/null
           )
           BENCH_TMP="$bench_tmp" node <<'EOF'
             const fs = require("node:fs");
@@ -86,7 +88,7 @@ jobs:
             const pkgs = [
               "oxc-transform", "@swc-next/core", "esbuild", "tsx",
               "es-module-lexer", "rs-module-lexer", "oxc-parser", "oxc-resolver",
-              "oxc-minify", "rolldown", "@rspack/core"
+              "oxc-minify", "rolldown", "@rspack/core", "lightningcss"
             ];
             const versions = {};
             for (const p of pkgs) {
@@ -123,6 +125,13 @@ jobs:
         shell: bash
         run: |
           node scripts/bench-packages.mts \
+            --competitors-dir "$BENCH_TMP" \
+            --rounds 7 \
+            --summary "$BENCH_TMP/bench-summary.md"
+      - name: Run new package benchmarks (@pulsec/css, @pulsec/wasm, @pulsec/test, @pulsec/lsp)
+        shell: bash
+        run: |
+          node scripts/bench-new-packages.mts \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
             --summary "$BENCH_TMP/bench-summary.md"
