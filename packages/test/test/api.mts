@@ -12,6 +12,20 @@ describe('types', () => {
     // @ts-expect-error Return values must match the implementation.
     fn.mockReturnValue('bad');
   });
+  test('matcher types', () => {
+    expect({ a: 1.5 }).toMatchObject({ a: expect.any(Number) });
+    expect(1.5).not.toBeCloseTo(2);
+    expect(1.5).toBeCloseTo(1.5, 3);
+    expect(fn).toHaveBeenLastCalledWith(expect.anything());
+    const nested: { list: number[]; name: string; id: symbol } = {
+      list: expect.arrayContaining([1]),
+      name: expect.stringMatching(/a/),
+      id: expect.any(Symbol),
+    };
+    cjs.expect(nested).toEqual(cjs.expect.objectContaining({ name: cjs.expect.stringContaining('a') }));
+    // @ts-expect-error The digit count is a number.
+    expect(1).toBeCloseTo(1, '2');
+  });
   test('async', async () => {
     const result: Expectation = expect(Promise.resolve(1));
     const matchers: Matchers<Promise<void>> = result.resolves;

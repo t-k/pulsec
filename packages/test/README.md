@@ -24,7 +24,15 @@ Run `npx pulsec-test [patterns...] [options]`. Pass files, directories or quoted
 - `-w, --watch` reruns discovered files using Node watch mode.
 - `-h, --help` prints usage.
 
-Use `test`, `it`, `describe`, `beforeAll`, `afterAll`, `beforeEach` and `afterEach` with Node test semantics. Assertions use strict equality for `toBe` and deep strict equality for both `toEqual` and `toStrictEqual`. Chain `.not` or await promise assertions such as `await expect(result).resolves.toBe(42)` and `await expect(result).rejects.toThrow(/invalid/)`.
+Use `test`, `it`, `describe`, `beforeAll`, `afterAll`, `beforeEach` and `afterEach` with Node test semantics. Chain `.not` or await promise assertions such as `await expect(result).resolves.toBe(42)` and `await expect(result).rejects.toThrow(/invalid/)`.
+
+`toBe` uses `Object.is`. `toEqual` compares deeply and treats a property holding `undefined`, or an array hole, the same as a missing one, so `{ a: 1, b: undefined }` equals `{ a: 1 }`. `toStrictEqual` tells them apart. Both also require matching prototypes, so unlike Vitest, `toEqual` does not equate a class instance with a plain object. `toMatchObject(subset)` checks only the properties named by the subset, while arrays must have the same length. `toBeCloseTo(value, numDigits = 2)` passes when the difference is below `10 ** -numDigits / 2`.
+
+`toEqual`, `toStrictEqual`, `toMatchObject`, `toHaveBeenCalledWith` and `toHaveBeenLastCalledWith` accept `expect.any(Constructor)`, `expect.anything()`, `expect.objectContaining(object)`, `expect.arrayContaining(array)`, `expect.stringContaining(string)` and `expect.stringMatching(pattern)` anywhere inside the expected value.
+
+```ts
+expect(user).toMatchObject({ id: expect.any(Number), name: expect.stringMatching(/^a/) });
+```
 
 Use `vi.fn(impl?)` or `vi.spyOn(object, method)` to record argument lists in `.mock.calls`. Override behavior with `.mockReturnValue(value)` or `.mockImplementation(fn)`. Use `.mockReset()` to clear calls and reset behavior, and `.mockRestore()` or `vi.restoreAllMocks()` to restore spied methods.
 
