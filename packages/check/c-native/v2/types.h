@@ -133,7 +133,13 @@ typedef struct {
   V2Entry *entries;
   struct Checker *checker;
   const char *decline, *global_name;
+  /* 公開する型に影響しない本体の検査を、中断してよい。 */
+  bool suspend;
+  /* 中断した検査を再開するときの状態。残りがなければNULL。 */
+  struct Checker *resume;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_check_component(V2Exports *, const size_t *, size_t, TypeGraph *);
+/* resumeのあるモジュールについて、中断した本体、型を使うlint、診断の整理を終える。 */
+bool v2_finish_module(V2Exports *, TypeGraph *);

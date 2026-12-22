@@ -104,10 +104,10 @@ for (const { name, args } of commands) {
   })
 }
 
-// Leaf modules are checked in forked batches only above 20,000 syntax nodes, so
+// Leaf modules are checked in forked batches only above 120,000 syntax nodes, so
 // these modules are large enough to cross that threshold.
 const leafCount = 32
-const functionsPerLeaf = 60
+const functionsPerLeaf = 130
 
 type LeafKind = 'clean' | 'broken' | 'declined'
 
@@ -180,8 +180,7 @@ for (const { name, args } of commands) {
   })
 }
 
-test('the leaf project really uses forked batches', { skip }, (t) => {
-  const dir = leafProject(t, () => 'clean')
+function forkStats(dir: string) {
   const result = spawnSync(bin, ['check', '--v2', '-p', join(dir, 'tsconfig.json')], {
     env: { ...process.env, PULSEC_V2_TYPE_STATS: '1' },
     encoding: 'utf8',
@@ -189,6 +188,98 @@ test('the leaf project really uses forked batches', { skip }, (t) => {
   assert.equal(result.status, 0, result.stderr)
   const stats = /deferred=(\d+) batches=(\d+)/.exec(result.stderr)
   assert.ok(stats, result.stderr)
-  assert.equal(Number(stats[1]), leafCount)
-  assert.ok(Number(stats[2]) > 1 && Number(stats[2]) <= 12, result.stderr)
+  return { deferred: Number(stats[1]), batches: Number(stats[2]) }
+}
+
+test('the leaf project really uses forked batches', { skip }, (t) => {
+  // base.ts is imported, so only its annotated function bodies are deferred.
+  assert.deepEqual(forkStats(leafProject(t, () => 'clean')), { deferred: leafCount + 1, batches: 8 })
+})
+
+// index.ts re-exports every other module, so index.ts is the only module that
+// nothing imports. The other modules can only be deferred body by body.
+const barrelModules = 31
+
+type BarrelKind = 'clean' | 'broken' | 'declined'
+
+function barrelSource(index: number, kind: BarrelKind) {
+  const id = moduleName(index)
+  const lines = [
+    `export interface Sized_${id} { size(): number }`,
+    `export interface Circle_${id} { kind: 'circle'; radius: number }`,
+    `export interface Square_${id} { kind: 'square'; side: number }`,
+    `export type Shape_${id} = Circle_${id} | Square_${id}`,
+  ]
+  // The next module needs this inferred return type, so it cannot be deferred.
+  if (index > 0) lines.unshift(`import { next_${moduleName(index - 1)} as previous } from './${moduleName(index - 1)}'`)
+  lines.push(`export function next_${id}(value: number) { return ${index > 0 ? 'previous(value)' : 'value'} + 1 }`)
+  // Modules differ in size, so the batches are not balanced by count alone.
+  for (let i = 0; i < functionsPerLeaf + index * 3; i++) {
+    lines.push(
+      `export function measure${i}_${id}(shape: Shape_${id}): number {`,
+      `  if (shape.kind === 'circle') return shape.radius + ${index + i}`,
+      `  return next_${id}(shape.side) * ${i}`,
+      '}',
+    )
+  }
+  lines.push(
+    `export class Box_${id} implements Sized_${id} {`,
+    '  constructor(readonly side: number) {}',
+    '  size(): number { return this.side }',
+    '}',
+    `export async function work_${id}(): Promise<void> {}`,
+    `export const total_${id}: number = measure0_${id}({ kind: 'square', side: ${index} })`,
+    '// @ts-ignore',
+    `export const suppressed_${id}: string = measure0_${id}({ kind: 'square', side: ${index} })`,
+  )
+  if (kind === 'broken') {
+    lines.push(
+      `export function wrong_${id}(): string { return total_${id} }`,
+      `export function start_${id}(): void { work_${id}() }`,
+    )
+  }
+  // check declines a debugger statement, here only after the module's exports are known.
+  if (kind === 'declined') lines.push(`export function stop_${id}(): void { debugger }`)
+  return lines.join('\n') + '\n'
+}
+
+function barrelProject(t: import('node:test').TestContext, kindOf: (index: number) => BarrelKind) {
+  const dir = project(t, () => false)
+  for (let i = 0; i < moduleCount; i++) rmSync(join(dir, `${moduleName(i)}.ts`))
+  const names = Array.from({ length: barrelModules }, (_, index) => moduleName(index))
+  names.forEach((name, index) => writeFileSync(join(dir, `${name}.ts`), barrelSource(index, kindOf(index))))
+  writeFileSync(join(dir, 'index.ts'), names.map((name) => `export * from './${name}'\n`).join(''))
+  return dir
+}
+
+for (const { name, args } of commands) {
+  test(`${name} is byte-identical when a barrel re-exports ${barrelModules} modules`, { skip }, (t) => {
+    const isBroken = (index: number) => index % 3 === 1
+    const dir = barrelProject(t, (index) => (isBroken(index) ? 'broken' : 'clean'))
+    const expected = run(dir, args, true)
+    const stdout = text(expected.stdout)
+    assert.equal(expected.status, 1, `stdout: ${stdout}\nstderr: ${text(expected.stderr)}`)
+    for (let i = 0; i < barrelModules; i++) {
+      assert.equal(stdout.includes(`${moduleName(i)}.ts`), isBroken(i), `${moduleName(i)} in: ${stdout}`)
+    }
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+  })
+}
+
+test('a body declined in a forked batch is reported identically and still exits with 2', { skip }, (t) => {
+  const isDeclined = (index: number) => index % 5 === 2
+  const dir = barrelProject(t, (index) => (isDeclined(index) ? 'declined' : 'clean'))
+  const args = ['check', '--v2']
+  const expected = run(dir, args, true)
+  const stderr = text(expected.stderr)
+  assert.equal(expected.status, 2, `stdout: ${text(expected.stdout)}\nstderr: ${stderr}`)
+  // Importers stay checked because the exported types were known before the body failed.
+  for (let i = 0; i < barrelModules; i++) {
+    assert.equal(stderr.includes(`${moduleName(i)}.ts`), isDeclined(i), `${moduleName(i)} in: ${stderr}`)
+  }
+  for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+})
+
+test('the barrel project defers every module', { skip }, (t) => {
+  assert.deepEqual(forkStats(barrelProject(t, () => 'clean')), { deferred: barrelModules + 1, batches: 8 })
 })
