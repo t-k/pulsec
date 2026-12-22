@@ -3,9 +3,9 @@ import { parseArgs } from 'node:util'
 import { readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs'
 import { resolve, join, relative } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import type { LintDiagnostic, ProjectOptions } from '../src/engine.mjs'
+import type { LintDiagnostic, ProjectOptions, Rule } from '../src/engine.mjs'
 
-const { createProject, applyFixes, loadConfig, noDebugger, recommended } = (await import(
+const { createProject, applyFixes, loadConfig, noDebugger, recommended, strict } = (await import(
   new URL('../index.mjs', import.meta.url).href
 )) as typeof import('../src/index.mjs')
 const { builtinRuleNames } = (await import(
@@ -14,6 +14,53 @@ const { builtinRuleNames } = (await import(
 const { tryNativeLintC, isTsUnavailableError } = (await import(
   new URL('../native-lint.mjs', import.meta.url).href
 )) as typeof import('../src/native-lint.mjs')
+
+const CONFIG_NAMES = ['mjs', 'js', 'cjs', 'mts', 'ts'].map((ext) => 'pulsec-lint.config.' + ext)
+const PRESETS = new Map<string, readonly Rule[]>([
+  ['recommended', recommended],
+  ['strict', strict],
+])
+const RULES = new Map(strict.map((rule) => [rule.name, rule]))
+
+const HELP = `pulsec-lint [files or directories] [options]
+
+  --config <path>       load rules and options from a module
+  --no-config           do not look for pulsec-lint.config.{mjs,js,cjs,mts,ts} in the working directory
+  --preset <name>       use a built-in rule set: ${[...PRESETS.keys()].join(', ')}
+  --rule <name[,name]>  use built-in rules, repeatable: ${[...RULES.keys()].join(', ')}
+  --tsconfig <path>     use this TypeScript project
+  --syntax              run no-debugger only, without type information
+  --assume-valid        with --syntax, skip files without the keyword
+  --fix                 apply fixes once and lint the result
+  --watch               lint again when files change
+  --cache-dir <path>    reuse results across runs
+  --changed <ref>       lint files changed since a Git revision
+  --affected            lint files affected by changes since --changed or HEAD
+  --json                print diagnostics as JSON
+  --help                show this help
+
+--preset and --rule add up and replace the rules of a config file. Its other options still apply.`
+
+function findConfig(): string | undefined {
+  return CONFIG_NAMES.find((name) => statSync(name, { throwIfNoEntry: false })?.isFile())
+}
+
+/** `--preset`と`--rule`で選んだルール。どちらもなければundefined。 */
+function selectRules(preset: string | undefined, names: readonly string[]): Rule[] | undefined {
+  if (preset === undefined && !names.length) return undefined
+  const selected = new Set<Rule>()
+  if (preset !== undefined) {
+    const rules = PRESETS.get(preset)
+    if (!rules) throw new Error(`Unknown preset '${preset}'. Use one of: ${[...PRESETS.keys()].join(', ')}`)
+    for (const rule of rules) selected.add(rule)
+  }
+  for (const name of names.flatMap((value) => value.split(',')).map((value) => value.trim())) {
+    const rule = RULES.get(name)
+    if (!rule) throw new Error(`Unknown rule '${name}'. Use one of: ${[...RULES.keys()].join(', ')}`)
+    selected.add(rule)
+  }
+  return [...selected]
+}
 
 function list(path: string): string[] {
   if (!statSync(path).isDirectory()) return [resolve(path)]
@@ -35,6 +82,9 @@ async function main(): Promise<void> {
     options: {
       tsconfig: { type: 'string' },
       config: { type: 'string' },
+      'no-config': { type: 'boolean' },
+      preset: { type: 'string' },
+      rule: { type: 'string', multiple: true },
       'cache-dir': { type: 'string' },
       changed: { type: 'string' },
       help: { type: 'boolean' },
@@ -47,15 +97,18 @@ async function main(): Promise<void> {
     },
   })
   if (v.help) {
-    console.log(
-      'pulsec-lint [files or directories] [--config path] [--tsconfig path] [--syntax] [--assume-valid] [--fix] [--watch] [--cache-dir path] [--changed ref] [--affected] [--json]',
-    )
+    console.log(HELP)
     return
   }
   if (v.watch && v.fix) throw new Error('Use --fix separately from --watch')
-  const options: ProjectOptions = v.config ? { ...(await loadConfig(v.config)) } : {}
+  if (v.config !== undefined && v['no-config']) throw new Error('Use --config separately from --no-config')
+  const rules = selectRules(v.preset, v.rule ?? [])
+  if (rules && v.syntax) throw new Error('Use --syntax separately from --preset and --rule')
+  const config = v.config ?? (v['no-config'] ? undefined : findConfig())
+  const options: ProjectOptions = config ? { ...(await loadConfig(config)) } : {}
   if (v.tsconfig) options.tsconfig = v.tsconfig
   if (v['assume-valid']) options.assumeValid = true
+  if (rules) options.rules = rules
   if (v.syntax) options.rules = [noDebugger]
   if (v['cache-dir']) options.cacheDir = v['cache-dir']
   const project = createProject(options)
@@ -130,7 +183,7 @@ async function main(): Promise<void> {
     try {
       return activeProject.lint(files)
     } catch (error: unknown) {
-      if (!v.tsconfig && !v.config && !v.syntax && isTsUnavailableError(error)) {
+      if (!v.tsconfig && !config && !rules && !v.syntax && isTsUnavailableError(error)) {
         return createProject({ ...options, rules: [noDebugger] }).lint(files)
       }
       throw error

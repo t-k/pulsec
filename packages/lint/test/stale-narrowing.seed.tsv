@@ -1,0 +1,7 @@
+Binding	Write	Writer	Read	Timing
+let	assign	arrow	not	await
+let	assign	arrow	if	await
+let	assign	same-function	if	await
+let	assign	shadowed	if	await
+param	assign	arrow	opt-chain	await
+param	assign	arrow	nullish	await

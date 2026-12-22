@@ -208,6 +208,78 @@ static uint8_t v2_lint_opt_chain_verdict(bool skip_any_unknown, bool has_ambiguo
   return has_nullish ? 0u : 1u;
 }
 
+/* Nodes whose body runs separately from the code around it. */
+static bool v2_lint_is_closure_kind(uint16_t kind)
+  _ensures(return == (kind == KFunctionDeclaration || kind == KFunctionExpression ||
+                      kind == KArrowFunction || kind == KMethodDeclaration ||
+                      kind == KConstructor || kind == KGetAccessor ||
+                      kind == KSetAccessor || kind == KPropertyDeclaration))
+{
+  return kind == KFunctionDeclaration || kind == KFunctionExpression ||
+         kind == KArrowFunction || kind == KMethodDeclaration ||
+         kind == KConstructor || kind == KGetAccessor ||
+         kind == KSetAccessor || kind == KPropertyDeclaration;
+}
+
+/* Whether a node of this kind bounds the visibility of a `var` (block_scoped = false) or of a `let`. */
+static bool v2_lint_is_scope_kind(uint16_t kind, bool block_scoped)
+  _ensures(return == (kind == KSourceFile || kind == KModuleBlock || kind == KClassStaticBlockDeclaration ||
+                      kind == KFunctionDeclaration || kind == KFunctionExpression ||
+                      kind == KArrowFunction || kind == KMethodDeclaration ||
+                      kind == KConstructor || kind == KGetAccessor || kind == KSetAccessor ||
+                      (block_scoped && (kind == KBlock || kind == KCaseBlock || kind == KCatchClause ||
+                                        kind == KForStatement || kind == KForInStatement ||
+                                        kind == KForOfStatement))))
+{
+  return kind == KSourceFile || kind == KModuleBlock || kind == KClassStaticBlockDeclaration ||
+         kind == KFunctionDeclaration || kind == KFunctionExpression ||
+         kind == KArrowFunction || kind == KMethodDeclaration ||
+         kind == KConstructor || kind == KGetAccessor || kind == KSetAccessor ||
+         (block_scoped && (kind == KBlock || kind == KCaseBlock || kind == KCatchClause ||
+                           kind == KForStatement || kind == KForInStatement ||
+                           kind == KForOfStatement));
+}
+
+/* Classifies one step from an expression to its parent while looking for an assignment to it.
+   Returns: 0 = not a write target, 1 = written here, 2 = decided by the parent (parentheses, patterns). */
+static uint8_t v2_lint_write_step(uint16_t parent, uint16_t op, bool first, bool last, bool increment)
+  _ensures(return <= 2u)
+  _ensures((parent == KPostfixUnaryExpression) ==> return == 1u)
+  _ensures((parent == KPrefixUnaryExpression) ==> return == (increment ? 1u : 0u))
+  _ensures((parent == KBinaryExpression) ==>
+           return == ((first && (op == KEqualsToken || op == KPlusEqualsToken ||
+                                 op == KMinusEqualsToken || op == KAsteriskEqualsToken ||
+                                 op == KAsteriskAsteriskEqualsToken || op == KSlashEqualsToken ||
+                                 op == KPercentEqualsToken || op == KLessThanLessThanEqualsToken ||
+                                 op == KGreaterThanGreaterThanEqualsToken ||
+                                 op == KGreaterThanGreaterThanGreaterThanEqualsToken ||
+                                 op == KAmpersandEqualsToken || op == KBarEqualsToken ||
+                                 op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
+                                 op == KQuestionQuestionEqualsToken || op == KCaretEqualsToken)) ? 1u : 0u))
+  _ensures((parent == KForInStatement || parent == KForOfStatement) ==> (return == 1u || return == 0u))
+  _ensures((parent == KPropertyAssignment) ==> return == (last ? 2u : 0u))
+  _ensures((parent == KShorthandPropertyAssignment) ==> return == (first ? 2u : 0u))
+  _ensures((parent == KPropertyAccessExpression || parent == KElementAccessExpression ||
+            parent == KCallExpression) ==> return == 0u)
+{
+  if (parent == KPostfixUnaryExpression)
+    return 1u;
+  if (parent == KPrefixUnaryExpression)
+    return increment ? 1u : 0u;
+  if (parent == KBinaryExpression)
+    return first && v2_lint_is_assignment_op(op) ? 1u : 0u;
+  if (parent == KForInStatement || parent == KForOfStatement)
+    return first ? 1u : 0u;
+  if (parent == KPropertyAssignment)
+    return last ? 2u : 0u;
+  if (parent == KShorthandPropertyAssignment || parent == KAsExpression || parent == KSatisfiesExpression)
+    return first ? 2u : 0u;
+  if (parent == KParenthesizedExpression || parent == KNonNullExpression || parent == KSpreadElement ||
+      parent == KSpreadAssignment || parent == KArrayLiteralExpression || parent == KObjectLiteralExpression)
+    return 2u;
+  return 0u;
+}
+
 /* ===== AST & TypeGraph traversal glue (calls PAL-proved verdicts above) ===== */
 
 static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char *msg) {
@@ -220,6 +292,11 @@ static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char 
   *c->tail = r;
   c->tail = &r->next;
 }
+
+/* lint_flags bits for expressions that read a binding some closure assigns, so control-flow narrowing may be
+   out of date by the time they run. VERDICT: the declared type gives another truthiness or nullishness.
+   TYPE: the declared type differs at all, which matters to members read through the binding. */
+enum { V2_LINT_STALE_VERDICT = 4, V2_LINT_STALE_TYPE = 8 };
 
 static uint32_t v2_lint_unwrap(Checker *c, uint32_t i) {
   while (node(c, i).kind == KParenthesizedExpression && node(c, i).child_count == 1)
@@ -1023,6 +1100,8 @@ static bool v2_lint_is_unchecked_index_access(Checker *c, uint32_t u, unsigned d
 
 static bool v2_lint_check_unnecessary_cond(Checker *c, uint32_t expr, bool is_loop) {
   uint32_t u = v2_lint_unwrap(c, expr);
+  if (c->lint_flags[u] & V2_LINT_STALE_VERDICT)
+    return true;
   if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, expr, "unchecked index access in no-unnecessary-condition");
   if (node(c, u).kind == KObjectLiteralExpression || node(c, u).kind == KArrayLiteralExpression ||
@@ -1068,6 +1147,8 @@ static bool v2_lint_check_unnecessary_cond(Checker *c, uint32_t expr, bool is_lo
 
 static bool v2_lint_check_nullish_lhs(Checker *c, uint32_t lhs) {
   uint32_t u = v2_lint_unwrap(c, lhs);
+  if (c->lint_flags[u] & V2_LINT_STALE_VERDICT)
+    return true;
   if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, lhs, "unchecked index access in nullish coalescing");
   TypeId t = v2_lint_type_of(c, lhs);
@@ -1105,6 +1186,8 @@ static bool v2_lint_has_optional_chain_ancestor(Checker *c, uint32_t u) {
 
 static bool v2_lint_check_optional_chain(Checker *c, uint32_t expr, uint32_t base_node) {
   uint32_t u = v2_lint_unwrap(c, base_node);
+  if (c->lint_flags[u] & V2_LINT_STALE_VERDICT)
+    return true;
   if (v2_lint_is_unchecked_index_access(c, u, 0))
     return decline(c, expr, "unchecked index access in optional chain");
   if (v2_lint_has_optional_chain_ancestor(c, u))
@@ -1624,6 +1707,130 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
 }
 
 static bool v2_lint_module(Checker *c) {
-  uint8_t *seen = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *seen);
+  uint32_t len = c->ast->nodes_len;
+  uint8_t *seen = alloc_zero(c->graph.arena, len * sizeof *seen);
+  bool any_write = false;
+  uint8_t *written = NULL;
+  if (c->project->unnecessary_condition && c->lint_flags) {
+    written = alloc_zero(c->graph.arena, len * sizeof *written);
+    for (uint32_t i = 0; i < len; i++) {
+      if (node(c, i).kind != KIdentifier)
+        continue;
+      uint8_t step = 2u;
+      for (uint32_t cur = i, p = node(c, i).parent; step == 2u && p != V2_NONE; cur = p, p = node(c, p).parent) {
+        V2AstNode pn = node(c, p);
+        uint16_t op = pn.kind == KBinaryExpression && pn.child_count == 3 ? node(c, child(c, p, 1)).kind : 0;
+        const char *at = c->source + c->ast->atoms[p].start;
+        bool increment = (at[0] == '+' || at[0] == '-') && at[1] == at[0];
+        step = v2_lint_write_step(pn.kind, op, child(c, p, 0) == cur, child(c, p, pn.child_count - 1) == cur, increment);
+      }
+      written[i] = step == 1u;
+      any_write |= step == 1u;
+    }
+  }
+  if (any_write) {
+    /* Index value declarations by name. scope[d] is the node that bounds the visibility of declaration d. */
+    enum { BUCKETS = 1024 };
+    uint32_t *head = alloc_zero(c->graph.arena, BUCKETS * sizeof *head);
+    uint32_t *next = alloc_zero(c->graph.arena, len * sizeof *next);
+    uint32_t *scope = alloc_zero(c->graph.arena, len * sizeof *scope);
+    bool *captured = alloc_zero(c->graph.arena, len * sizeof *captured);
+    for (uint32_t i = 0; i < len; i++) {
+      uint32_t p = node(c, i).parent;
+      if (node(c, i).kind != KIdentifier || p == V2_NONE)
+        continue;
+      V2AstNode pn = node(c, p);
+      bool nested_name = pn.kind == KFunctionDeclaration || pn.kind == KClassDeclaration || pn.kind == KEnumDeclaration;
+      if (!nested_name && pn.kind != KVariableDeclaration && pn.kind != KParameter && pn.kind != KBindingElement)
+        continue;
+      uint32_t name = V2_NONE;
+      for (uint32_t k = 0; name == V2_NONE && k < pn.child_count; k++) {
+        uint32_t ch = child(c, p, k);
+        uint16_t kind = node(c, ch).kind;
+        if (kind != KIdentifier && kind != KObjectBindingPattern && kind != KArrayBindingPattern)
+          continue;
+        /* `{ key: name }` puts the property name first. */
+        if (pn.kind == KBindingElement && k + 1 < pn.child_count &&
+            c->source[node(c, child(c, p, k + 1)).pos - 1] == ':')
+          continue;
+        name = ch;
+      }
+      if (name != i)
+        continue;
+      bool block_scoped = true, parameter = false;
+      uint32_t s = nested_name ? pn.parent : p;
+      while (s != V2_NONE && !parameter && !v2_lint_is_scope_kind(node(c, s).kind, block_scoped)) {
+        if (node(c, s).kind == KVariableDeclarationList)
+          block_scoped = (node(c, s).flags & 7u) != 0;
+        parameter = node(c, s).kind == KParameter;
+        s = node(c, s).parent;
+      }
+      if (s == V2_NONE)
+        continue;
+      uint32_t bucket = v2_hash_name(text(c, i)) % BUCKETS;
+      scope[i] = s;
+      next[i] = head[bucket];
+      head[bucket] = i + 1;
+    }
+    /* Pass 0 marks declarations assigned inside a closure. Pass 1 marks the reads of those declarations. */
+    for (unsigned pass = 0; pass < 2; pass++)
+      for (uint32_t i = 0; i < len; i++) {
+        V2AstNode n = node(c, i);
+        if (n.kind != KIdentifier || (pass == 0 ? !written[i] : c->lint_types[i] == TYPE_ERROR))
+          continue;
+        const char *name = text(c, i);
+        uint32_t decl = V2_NONE;
+        for (uint32_t d = head[v2_hash_name(name) % BUCKETS]; d; d = next[d - 1]) {
+          V2AstNode s = node(c, scope[d - 1]);
+          if (s.pos > n.pos || s.end < n.end || !eq(text(c, d - 1), name))
+            continue;
+          if (decl == V2_NONE || s.end - s.pos < node(c, scope[decl]).end - node(c, scope[decl]).pos)
+            decl = d - 1;
+        }
+        if (decl == V2_NONE)
+          continue;
+        if (pass == 0) {
+          for (uint32_t p = n.parent; p != V2_NONE && p != scope[decl]; p = node(c, p).parent)
+            captured[decl] |= v2_lint_is_closure_kind(node(c, p).kind);
+          continue;
+        }
+        if (!captured[decl])
+          continue;
+        TypeId narrowed = v2_lint_resolve_alias(c, c->lint_types[i]);
+        TypeId declared = v2_lint_resolve_alias(c, c->lint_declared[i]);
+        if (narrowed == declared)
+          continue;
+        c->lint_flags[i] |= V2_LINT_STALE_TYPE;
+        V2LintTruth now = {0}, any = {0};
+        v2_lint_classify_truth(c, narrowed, &now, 0);
+        if (declared != TYPE_ERROR)
+          v2_lint_classify_truth(c, declared, &any, 0);
+        if (declared == TYPE_ERROR || any.any_unknown || any.ambiguous || now.truthy != any.truthy ||
+            now.falsy != any.falsy || now.nullish != any.nullish || now.non_nullish != any.non_nullish)
+          c->lint_flags[i] |= V2_LINT_STALE_VERDICT;
+      }
+    /* Children precede parents, so one forward pass carries the marks up to the tested expression. */
+    for (uint32_t i = 0; i < len; i++) {
+      V2AstNode n = node(c, i);
+      uint8_t stale = 0;
+      if ((n.kind == KParenthesizedExpression || n.kind == KNonNullExpression) && n.child_count == 1)
+        stale = c->lint_flags[child(c, i, 0)] & (V2_LINT_STALE_VERDICT | V2_LINT_STALE_TYPE);
+      else if (n.kind == KPrefixUnaryExpression && n.child_count == 1 && c->source[c->ast->atoms[i].start] == '!')
+        stale = c->lint_flags[child(c, i, 0)] & V2_LINT_STALE_VERDICT;
+      else if (n.kind == KBinaryExpression && n.child_count == 3) {
+        uint16_t op = node(c, child(c, i, 1)).kind;
+        if (v2_lint_is_logical_cond_op(op) || op == KQuestionQuestionToken)
+          stale = (c->lint_flags[child(c, i, 0)] | c->lint_flags[child(c, i, 2)]) & V2_LINT_STALE_VERDICT;
+        else if (op == KCommaToken)
+          stale = c->lint_flags[child(c, i, 2)] & V2_LINT_STALE_VERDICT;
+      } else if (n.kind == KConditionalExpression && n.child_count == 5)
+        stale = (c->lint_flags[child(c, i, 2)] | c->lint_flags[child(c, i, 4)]) & V2_LINT_STALE_VERDICT;
+      else if ((n.kind == KPropertyAccessExpression || n.kind == KElementAccessExpression ||
+                n.kind == KCallExpression) && n.child_count &&
+               (c->lint_flags[child(c, i, 0)] & (V2_LINT_STALE_VERDICT | V2_LINT_STALE_TYPE)))
+        stale = V2_LINT_STALE_VERDICT | V2_LINT_STALE_TYPE;
+      c->lint_flags[i] |= stale;
+    }
+  }
   return v2_lint_walk(c, seen, c->ast->root, 0);
 }

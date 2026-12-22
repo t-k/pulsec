@@ -12,11 +12,26 @@ npm install --save-dev @pulsec/lint typescript
 npx pulsec-lint --tsconfig tsconfig.json src
 npx pulsec-lint --syntax --fix src
 npx pulsec-lint --watch --cache-dir .lint-cache src
+npx pulsec-lint --preset strict --tsconfig tsconfig.json src
+npx pulsec-lint --rule await-thenable,no-misused-promises --rule no-debugger src
 ```
+
+Without `--config`, the CLI loads the first of `pulsec-lint.config.mjs`, `.js`, `.cjs`, `.mts` and `.ts` in the working directory. Parent directories are not searched. The config is an executable module, so pass `--no-config` when linting a directory you do not trust.
+
+`--preset recommended` or `--preset strict` selects a built-in rule set. `--rule` selects built-in rules by name and can be repeated or comma-separated. The two add up. They replace the `rules` of a config file, whose other options still apply. Unknown names exit with status 2.
 
 The default rules are `no-debugger` and `no-floating-promises`. The latter inspects expression statements, including thenables and arrays or tuples containing promises. It recognizes explicit void discards, assignments and callable rejection handlers. This rule approximates handling, and cannot establish that a rejection will ultimately be observed. Syntax errors suppress rule execution for that file. Semantic compiler errors are not reported.
 
 Four further type-aware rules are opt-in and included in the `strict` preset (`recommended` plus all four). `await-thenable` reports `await` on a value that cannot be a thenable; `any`, `unknown`, unconstrained type parameters and anything with a `then` property are accepted. `no-misused-promises` covers boolean conditionals (`if`, `while`, `do`, `for`, `?:`, `!`, and the operands of `&&` and `||`), `void`-returning function positions (arguments, variables, assignments, returns, object properties/methods, and JSX attributes), and object spreads (`{ ...promise }`): conditionals and object spreads report an operand whose every union member is a thenable (so `Promise<T> | undefined` and `??` are accepted under `strictNullChecks`), and `void`-return checks report a Promise-returning function provided where a `void` return is expected without allowing a Promise/thenable or `any`/`unknown`. `switch-exhaustiveness-check` reports `switch` statements over union types (including `boolean` and multi-member enums) that lack a `default` clause and leave one or more union members unmatched. `no-unnecessary-condition` reports always-truthy or always-falsy conditionals (`if`, `while`, `do`, `for`, `?:`, `&&`, `||`), unnecessary `??` operands, and unnecessary optional chains (`?.`) under `strictNullChecks`.
+
+TypeScript keeps a variable narrowed across `await` and calls even when a closure assigns it in the meantime. `no-unnecessary-condition` therefore ignores a narrowed type if the variable is assigned inside a function other than the one that declares it and its declared type would change the verdict. This applies to both engines.
+
+```ts
+let active = true
+const cancel = () => { active = false }
+await load()
+if (!active) return // not reported
+```
 
 ```js
 import { lintFiles, strict } from '@pulsec/lint'
@@ -42,7 +57,7 @@ With `--cache-dir`, native typed lint caches exact project snapshots across runs
 
 ## Custom rules
 
-Save the following as `lint.config.ts` in a workspace with the package linked and pass `--config lint.config.ts`. The config is an executable module. Load trusted configs only. Use erasable TypeScript syntax for Node's built-in loader. Node paths are relative to the working directory.
+Save the following as `pulsec-lint.config.ts` in a workspace with the package linked. The CLI finds it in the working directory, or pass another path with `--config`. The config is an executable module. Load trusted configs only. Use erasable TypeScript syntax for Node's built-in loader. Node paths are relative to the working directory.
 
 ```ts
 import { defineRule, recommended } from '@pulsec/lint'

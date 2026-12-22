@@ -1222,6 +1222,103 @@ function isTrueLiteralExpr(expr: TsTypes.Expression): boolean {
   return cur.kind === ts.SyntaxKind.TrueKeyword
 }
 
+/** 本体が周囲のコードと別のタイミングで実行されるノード。 */
+function isClosure(node: TsTypes.Node): boolean {
+  return ts.isFunctionLike(node) || ts.isPropertyDeclaration(node)
+}
+
+function enclosingClosure(node: TsTypes.Node): TsTypes.Node | undefined {
+  let cur: TsTypes.Node | undefined = node.parent
+  while (cur && !isClosure(cur)) cur = cur.parent
+  return cur
+}
+
+/** 代入先(`x = 1`、`x++`、`[x] = ...`、`for (x of ...)`など)に現れる識別子か。 */
+function isWriteTarget(id: TsTypes.Identifier): boolean {
+  let cur: TsTypes.Node = id
+  for (;;) {
+    const p: TsTypes.Node = cur.parent
+    if (ts.isPostfixUnaryExpression(p)) return true
+    if (ts.isPrefixUnaryExpression(p)) {
+      return p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken
+    }
+    if (ts.isBinaryExpression(p)) {
+      const op = p.operatorToken.kind
+      return p.left === cur && op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment
+    }
+    if (ts.isForInStatement(p) || ts.isForOfStatement(p)) return p.initializer === cur
+    const decidedByParent =
+      ts.isPropertyAssignment(p) ? p.initializer === cur
+      : ts.isShorthandPropertyAssignment(p) ? p.name === cur
+      : ts.isAsExpression(p) || ts.isSatisfiesExpression(p) ? p.expression === cur
+      : ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isSpreadElement(p) ||
+        ts.isSpreadAssignment(p) || ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p)
+    if (!decidedByParent) return false
+    cur = p
+  }
+}
+
+/** 宣言された関数とは別のクロージャの中で代入される変数を集める。 */
+function closureAssignedSymbols(checker: TsTypes.TypeChecker, source: TsTypes.SourceFile): Set<TsTypes.Symbol> {
+  const symbols = new Set<TsTypes.Symbol>()
+  function visit(node: TsTypes.Node): void {
+    if (ts.isIdentifier(node) && isWriteTarget(node)) {
+      const symbol = ts.isShorthandPropertyAssignment(node.parent)
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node)
+      const declaration = symbol?.valueDeclaration
+      if (symbol && declaration && enclosingClosure(node) !== enclosingClosure(declaration)) symbols.add(symbol)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return symbols
+}
+
+/**
+ * 式の判定が、クロージャから代入される変数の絞り込み結果に依存しているか。
+ * TypeScriptは`await`や関数呼び出しの後も絞り込みを保つので、宣言時の型なら判定が変わる場合は信用できない。
+ */
+function dependsOnStaleNarrowing(
+  checker: TsTypes.TypeChecker,
+  assigned: ReadonlySet<TsTypes.Symbol>,
+  expr: TsTypes.Expression,
+  asReceiver = false,
+): boolean {
+  const recur = (e: TsTypes.Expression, receiver = false) => dependsOnStaleNarrowing(checker, assigned, e, receiver)
+  if (ts.isIdentifier(expr)) {
+    const symbol = checker.getSymbolAtLocation(expr)
+    if (!symbol || !assigned.has(symbol)) return false
+    const narrowed = checker.getTypeAtLocation(expr)
+    const declared = checker.getTypeOfSymbol(symbol)
+    if (narrowed === declared) return false
+    return (
+      asReceiver ||
+      truthinessOfType(checker, narrowed) !== truthinessOfType(checker, declared) ||
+      nullishnessOfType(checker, narrowed) !== nullishnessOfType(checker, declared)
+    )
+  }
+  if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) return recur(expr.expression, asReceiver)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return expr.operator === ts.SyntaxKind.ExclamationToken && recur(expr.operand)
+  }
+  if (ts.isConditionalExpression(expr)) return recur(expr.whenTrue) || recur(expr.whenFalse)
+  if (ts.isBinaryExpression(expr)) {
+    const op = expr.operatorToken.kind
+    if (op === ts.SyntaxKind.CommaToken) return recur(expr.right)
+    return (
+      (op === ts.SyntaxKind.AmpersandAmpersandToken ||
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken) &&
+      (recur(expr.left) || recur(expr.right))
+    )
+  }
+  if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr) || ts.isCallExpression(expr)) {
+    return recur(expr.expression, true)
+  }
+  return false
+}
+
 export const noUnnecessaryCondition: Rule = defineRule({
   name: 'no-unnecessary-condition',
   create(ctx) {
@@ -1229,6 +1326,12 @@ export const noUnnecessaryCondition: Rule = defineRule({
     // strictNullChecksが無効な場合は全型がnull/undefinedを含み得るためスキップする。
     const strictNullChecks = (checker.getNonNullableType(checker.getNullType()).flags & ts.TypeFlags.Never) !== 0
     if (!strictNullChecks) return {}
+    let assigned: Set<TsTypes.Symbol> | undefined
+    // 走査は報告候補が出たときだけ、ファイルごとに1回行う。
+    function isStale(expr: TsTypes.Expression): boolean {
+      assigned ??= closureAssignedSymbols(checker, ctx.sourceFile)
+      return assigned.size > 0 && dependsOnStaleNarrowing(checker, assigned, expr)
+    }
     function checkBooleanCondition(expr: TsTypes.Expression): void {
       let unwrapped = expr
       while (ts.isParenthesizedExpression(unwrapped)) unwrapped = unwrapped.expression
@@ -1238,6 +1341,7 @@ export const noUnnecessaryCondition: Rule = defineRule({
       }
       if (isPossiblyUncheckedIndex(checker, expr)) return
       const kind = truthinessOfType(checker, checker.getTypeAtLocation(expr))
+      if ((kind === 'always-truthy' || kind === 'always-falsy') && isStale(expr)) return
       if (kind === 'always-truthy') {
         ctx.report({ node: expr, message: 'Unnecessary conditional, value is always truthy.' })
       } else if (kind === 'always-falsy') {
@@ -1248,7 +1352,7 @@ export const noUnnecessaryCondition: Rule = defineRule({
       if (isPossiblyUncheckedIndex(checker, expr)) return
       const targetType = ts.isOptionalChain(expr) ? nonShortCircuitedType(checker, expr) : checker.getTypeAtLocation(expr)
       const kind = nullishnessOfType(checker, targetType)
-      if (kind === 'never-nullish') {
+      if (kind === 'never-nullish' && !isStale(expr)) {
         ctx.report({ node: expr, message: 'Unnecessary optional chain on a non-nullish value.' })
       }
     }
@@ -1279,6 +1383,7 @@ export const noUnnecessaryCondition: Rule = defineRule({
         } else if (op === ts.SyntaxKind.QuestionQuestionToken) {
           if (isPossiblyUncheckedIndex(checker, bin.left)) return
           const kind = nullishnessOfType(checker, checker.getTypeAtLocation(bin.left))
+          if ((kind === 'never-nullish' || kind === 'always-nullish') && isStale(bin.left)) return
           if (kind === 'never-nullish') {
             ctx.report({
               node: bin.left,

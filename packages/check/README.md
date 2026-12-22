@@ -144,6 +144,7 @@ Set `PULSEC_NATIVE_STATS=1` to print JSON counters (`Reused`, `Independent`, `Un
 npx pulsec-check -p tsconfig.json
 npx pulsec-check --project . --cache-dir .check-cache --json
 npx pulsec-check -p tsconfig.json --watch
+npx pulsec-check -p tsconfig.json --stats
 ```
 
 With no project or files, the CLI checks tsconfig.json in the working directory. A project can be a config path or its directory. Explicit files are added to the configured root set. With only file paths, the defaults include strict checking, ESNext target, NodeNext resolution, JS support, preserved JSX and no automatic ambient type packages. Checking never emits JS, declarations or build info. It checks one program and consumes referenced projects through their declarations. Build referenced projects separately if needed.
@@ -151,6 +152,15 @@ With no project or files, the CLI checks tsconfig.json in the working directory.
 JSON diagnostics have numeric TypeScript codes, categories and flattened messages. When present, paths are absolute, lines and columns are one-based and start offsets are zero-based UTF-16 positions in TypeScript's BOM-free view. The CLI exits with 0 on success, 1 on compiler errors or 2 on invocation or runtime failure. Watch polls every 300ms and prints changed diagnostic sets.
 
 For single-project invocations without `--watch` or positional files, `pulsec-check` tries `pulsec-check-c` first when present (local build or `@pulsec/<platform>` prebuilt binary) and cleanly falls through on exit code 2. When the project has `typescript@7.x` installed, uses a TypeScript 7.x alias (`typescript-native` or `typescript-7`), or sets `PULSEC_TS_PATH` to a TypeScript 7.x package or directory (with a `tsc` binary and without in-memory overlays or `getProgram()`), uncached checks delegate to native `tsc --noEmit --pretty false` while preserving `--cache-dir` / `cacheDir` incremental replay so warm runs avoid spawning `tsc`.
+
+Pass `--stats` to see on stderr which backend ran, how long the check took and, after a fallback, why the native checker declined. Diagnostics on stdout and the exit code stay the same.
+
+```text
+pulsec-check: backend: tsc 6.0.3 (JavaScript API), elapsed: 412.7 ms
+pulsec-check: native declined: /app/src/view.tsx:1:21 unsupported jsx
+```
+
+`--verbose` adds the path of the binary or compiler, every reported decline reason and the native counters. With `--watch`, the lines appear whenever the diagnostics change.
 
 ## API
 
