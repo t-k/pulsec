@@ -137,7 +137,7 @@
     "check:test-companion": "node scripts/check-test-companion.mts",
     "check:diff-coverage": "node scripts/check-diff-coverage.mts",
     "check": "node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.json && node packages/check/dist/bin/pulsec-check.mjs -p tsconfig.declarations.json",
-    "lint": "node packages/lint/dist/bin/pulsec-lint.mjs src packages/analyzer/src packages/bundler/src packages/check/src packages/dts/src packages/lint/src packages/minifier/src packages/node/src packages/vite/src packages/vitest/src scripts",
+    "lint": "node packages/lint/dist/bin/pulsec-lint.mjs src packages/analyzer/src packages/bundler/src packages/check/src packages/css/src packages/dts/src packages/lint/src packages/lsp/src packages/minifier/src packages/node/src packages/test/src packages/vite/src packages/vitest/src packages/wasm/src scripts",
     "check:deps": "node scripts/check-deps.mts",
     "check:workspace-deps": "node scripts/check-workspace-deps.mts",
     "verify:fstar": "sh scripts/verify-compiler.sh",

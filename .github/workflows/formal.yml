@@ -107,7 +107,7 @@ jobs:
         uses: actions/cache@v5.0.3
         with:
           path: build/pal-proof
-          key: pal-proof-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/check/*.c', 'native/check/*.h', 'native/compiler/*.c', 'native/compiler/*.h', 'native/runtime/tmt_simd_scan.h', 'packages/lint/native/matcher.c', 'packages/check/c-native/*.c', 'packages/check/c-native/*.h', 'packages/check/c-native/v2/*.c', 'packages/check/c-native/v2/*.h', 'scripts/verify-pal.sh') }}
+          key: pal-proof-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/check/*.c', 'native/check/*.h', 'native/compiler/*.c', 'native/compiler/*.h', 'native/runtime/tmt_simd_scan.h', 'packages/lint/native/matcher.c', 'packages/wasm/native/*.c', 'packages/wasm/native/*.h', 'packages/check/c-native/*.c', 'packages/check/c-native/*.h', 'packages/check/c-native/v2/*.c', 'packages/check/c-native/v2/*.h', 'scripts/verify-pal.sh') }}
           restore-keys: |
             pal-proof-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-
       - name: Verify C kernels with PAL (${{ matrix.shard }})
@@ -141,7 +141,7 @@ jobs:
             build/cbmc-cache
             build/smt-cache
             build/tla-cache
-          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/addon.c', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'native/compiler/bundler.c', 'native/compiler/bundler-parse.c', 'native/runtime/**', 'packages/check/c-native/**') }}
+          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/addon.c', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/css.c', 'native/compiler/css.h', 'native/compiler/bundler-internal.h', 'native/compiler/bundler.c', 'native/compiler/bundler-parse.c', 'native/runtime/**', 'packages/wasm/native/**', 'packages/check/c-native/**') }}
           restore-keys: |
             formal-results-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned TLA+ tools (v1.8.0)

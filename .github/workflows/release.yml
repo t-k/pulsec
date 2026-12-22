@@ -72,9 +72,9 @@ jobs:
       - name: Verify internal workspace dependency versions
         run: npm run check:workspace-deps && node --test test/check-workspace-deps.test.mts
       - run: npm test
-      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler, @pulsec/check, @pulsec/lint)
+      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/css, @pulsec/bundler, @pulsec/check, @pulsec/lint, @pulsec/lsp, @pulsec/test, @pulsec/wasm)
         run: |
-          node --test packages/node/test/*.test.mts packages/vite/test/*.test.mts packages/vitest/test/*.test.mts packages/dts/test/*.test.mts packages/analyzer/test/*.test.mts packages/minifier/test/*.test.mts packages/bundler/test/*.test.mts packages/check/test/*.test.mts packages/lint/test/*.test.mts
+          node --test packages/node/test/*.test.mts packages/vite/test/*.test.mts packages/vitest/test/*.test.mts packages/dts/test/*.test.mts packages/analyzer/test/*.test.mts packages/minifier/test/*.test.mts packages/css/test/*.test.mts packages/bundler/test/*.test.mts packages/check/test/*.test.mts packages/lint/test/*.test.mts packages/lsp/test/*.test.mts packages/test/test/*.test.mts packages/wasm/test/*.test.mts
       - name: Typecheck TypeScript sources & public declarations (ESM & CJS)
         run: |
           npm run typecheck:ts7
