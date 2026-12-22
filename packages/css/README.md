@@ -19,6 +19,10 @@ Each rule contains nested rules and declarations in its `rules` array. The minif
 
 Bundling joins entries in order. Relative paths resolve from `cwd`, which defaults to the current directory. When `vfiles` is provided, imports resolve exclusively within that map and never read the host filesystem. Relative asset URLs use `outdir` as their base, defaulting to `cwd`. The API returns the CSS without writing files. Only bundle trusted stylesheets because imports can read files from disk.
 
+A media query on a local `@import` becomes an `@media` block. Local imports with `layer`, `layer()` or `supports()` are not supported and make bundling fail. External imports are kept as written, and must precede all style rules.
+
+A failed bundle reports its cause: a circular `@import` with the chain of files, an unresolved or unreadable file with the file that imports it, or unsupported `@import` syntax, condition or position. The original error is available as `cause`.
+
 ```sh
 pulsec-css --minify --keep-legal -o dist/site.css src/site.css
 ```

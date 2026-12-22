@@ -13,4 +13,18 @@ function loadCss(): typeof import('../index.cjs') {
   return require('pulsec/css');
 }
 
-module.exports = loadCss();
+const css = loadCss();
+const { explainBundleError } = require('./diagnose.cjs') as {
+  explainBundleError(error: unknown, options: Parameters<typeof css.bundleCss>[0], parseCss: typeof css.parseCss): unknown;
+};
+
+/** A successful bundle goes straight through; only a failure is examined for its cause. */
+function bundleCss(options: Parameters<typeof css.bundleCss>[0]): { code: string } {
+  try {
+    return css.bundleCss(options);
+  } catch (error) {
+    throw explainBundleError(error, options, css.parseCss);
+  }
+}
+
+module.exports = { ...css, bundleCss };

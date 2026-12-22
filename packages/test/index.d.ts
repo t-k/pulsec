@@ -5,6 +5,8 @@ export interface Matchers<R = void> {
   toBe(expected: unknown): R;
   toEqual(expected: unknown): R;
   toStrictEqual(expected: unknown): R;
+  toMatchObject(subset: object): R;
+  toBeCloseTo(expected: number, numDigits?: number): R;
   toBeTruthy(): R;
   toBeFalsy(): R;
   toBeNull(): R;
@@ -22,6 +24,7 @@ export interface Matchers<R = void> {
   toHaveBeenCalled(): R;
   toHaveBeenCalledTimes(count: number): R;
   toHaveBeenCalledWith(...args: unknown[]): R;
+  toHaveBeenLastCalledWith(...args: unknown[]): R;
 }
 
 export interface Expectation extends Matchers {
@@ -29,7 +32,16 @@ export interface Expectation extends Matchers {
   readonly resolves: Matchers<Promise<void>>;
   readonly rejects: Matchers<Promise<void>>;
 }
-export function expect(actual: unknown): Expectation;
+/** Matchers that stand in for a value inside an expected structure. */
+export interface AsymmetricMatchers {
+  any(constructor: (abstract new (...args: any[]) => unknown) | ((...args: any[]) => unknown)): any;
+  anything(): any;
+  objectContaining(object: object): any;
+  arrayContaining(array: readonly unknown[]): any;
+  stringContaining(substring: string): any;
+  stringMatching(pattern: string | RegExp): any;
+}
+export const expect: ((actual: unknown) => Expectation) & AsymmetricMatchers;
 
 type Callable = (...args: any[]) => any;
 export interface Mock<F extends Callable = Callable> {

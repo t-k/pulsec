@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { inspect, isDeepStrictEqual } from 'node:util';
+import { inspect } from 'node:util';
 
 import type { Expectation } from '../index.js';
+import { asymmetric, equals } from './equals.mjs';
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as { then?: unknown } | null)?.then === 'function';
@@ -41,8 +42,17 @@ function throws(value: unknown, expected?: unknown, rejected = false): boolean {
 
 const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBe: Object.is,
-  toEqual: isDeepStrictEqual,
-  toStrictEqual: isDeepStrictEqual,
+  toEqual: (x, expected) => equals(x, expected, 'equal'),
+  toStrictEqual: (x, expected) => equals(x, expected, 'strict'),
+  toMatchObject: (x, subset) => {
+    if (typeof x !== 'object' || !x || typeof subset !== 'object' || !subset) throw new TypeError('toMatchObject requires objects');
+    return equals(x, subset, 'subset');
+  },
+  toBeCloseTo: (x, expected, numDigits = 2) => {
+    if (typeof x !== 'number' || typeof expected !== 'number') throw new TypeError('toBeCloseTo requires numbers');
+    // Equality first: the difference of two equal infinities is NaN.
+    return x === expected || Math.abs(expected - x) < 10 ** -numDigits / 2;
+  },
   toBeTruthy: Boolean,
   toBeFalsy: x => !x,
   toBeNull: x => x === null,
@@ -61,7 +71,11 @@ const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBeInstanceOf: (x, ctor) => x instanceof ctor,
   toHaveBeenCalled: x => calls(x).length > 0,
   toHaveBeenCalledTimes: (x, n) => calls(x).length === n,
-  toHaveBeenCalledWith: (x, ...args) => calls(x).some(call => isDeepStrictEqual(call, args)),
+  toHaveBeenCalledWith: (x, ...args) => calls(x).some(call => equals(call, args, 'equal')),
+  toHaveBeenLastCalledWith: (x, ...args) => {
+    const last = calls(x).at(-1);
+    return last !== undefined && equals(last, args, 'equal');
+  },
   toThrow: throws,
 };
 
@@ -90,6 +104,4 @@ function matchers(actual: unknown, negate = false, mode: '' | 'resolves' | 'reje
   return result as unknown as Expectation;
 }
 
-export function expect(actual: unknown): Expectation {
-  return matchers(actual);
-}
+export const expect = Object.assign((actual: unknown): Expectation => matchers(actual), asymmetric);
