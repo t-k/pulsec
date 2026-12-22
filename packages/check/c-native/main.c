@@ -167,7 +167,9 @@ static void compute_cache_key(const Project *p, bool explicit_v2, uint8_t key[32
       ((uint64_t)p->jsx_preserve << 34) | ((uint64_t)p->await_thenable << 35) |
       ((uint64_t)p->misused_promises << 36) | ((uint64_t)p->loose_null << 37) |
       ((uint64_t)p->switch_exhaustiveness << 38) | ((uint64_t)p->unnecessary_condition << 39) |
-      ((uint64_t)(p->lint && p->typed && explicit_v2) << 40);
+      ((uint64_t)(p->lint && p->typed && explicit_v2) << 40) |
+      /* path・util・globalsの宣言は中身をハッシュしない。判定に使うのは、対応する宣言があったかどうかだけになる。 */
+      ((uint64_t)p->node_path << 41) | ((uint64_t)p->node_util << 42) | ((uint64_t)p->node_stream << 43);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);

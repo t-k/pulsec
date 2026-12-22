@@ -1697,8 +1697,11 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
   for (uint32_t k = 0; k < n.child_count; k++) {
     uint32_t ch = child(c, i, k);
     uint16_t ck = node(c, ch).kind;
-    /* Do not descend into type-only declarations. */
-    if (ck == KInterfaceDeclaration || ck == KTypeAliasDeclaration)
+    /* Do not descend into type-only declarations or type annotations. No rule looks at their nodes. */
+    if (ck == KInterfaceDeclaration || ck == KTypeAliasDeclaration || v2_lint_is_non_value_call_child(ck))
+      continue;
+    /* `debugger` is the only childless node a rule reports. Past the depth limit the call still declines. */
+    if (!node(c, ch).child_count && ck != KDebuggerStatement && depth < 256)
       continue;
     if (!v2_lint_walk(c, seen, ch, depth + 1))
       return false;
