@@ -1,0 +1,10 @@
+.vscode/**
+src/**
+extension.*
+tsconfig.json
+package-lock.json
+dist/**/*.map
+node_modules/.bin/**
+node_modules/**/*.d.ts
+node_modules/**/*.map
+*.vsix

@@ -4,9 +4,10 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type TsTypes from 'typescript'
 import { compiler } from '@pulsec/check/runtime'
-import { lintText, recommended, type ProjectOptions as LintProjectOptions } from '@pulsec/lint'
+import { lintText, recommended, type ProjectOptions as LintProjectOptions, type Rule } from '@pulsec/lint'
 import { TextDocument, type Range } from './document.mjs'
 import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
+import { NativeChecker, type NativeFindings, type NativeLintDiagnostic } from './native.mjs'
 import { ProgramCache, programDiagnostics } from './program.mjs'
 
 export interface LspDiagnostic {
@@ -33,13 +34,20 @@ export interface EngineOptions {
   analyzer?: boolean
   tsconfig?: string
   lintOptions?: LintProjectOptions
+  /** Whether `nativeSource` may run `pulsec-check-c`. Defaults to true. */
+  native?: boolean
   roots?: readonly string[]
   log?: (message: string) => void
 }
 
+/** `native` is `pulsec-check-c`, and `ts` a TypeScript program. */
+export type Backend = 'native' | 'ts'
+
 export interface SourceResult {
   diagnostics: LspDiagnostic[]
   fixes: LintFix[]
+  /** What produced the result. */
+  backend?: Backend
 }
 
 /** Returns the path of a `file:` URI. Every other scheme is left alone. */
@@ -71,6 +79,39 @@ function findUp(from: string, name: string, stopAt: string | undefined): string 
 /** By `ts.DiagnosticCategory`: warning, error, suggestion, message. */
 const SEVERITY = [2, 1, 4, 3] as const
 
+const needsTypes = (rule: Rule): boolean => !('typed' in rule) || rule.typed !== false
+
+function addLint(result: SourceResult, document: TextDocument, item: NativeLintDiagnostic): void {
+  const diagnostic: LspDiagnostic = {
+    range: document.rangeAt(item.start, item.end),
+    severity: item.ruleId === 'parse-error' ? 1 : 2,
+    code: item.ruleId,
+    source: 'pulsec-lint',
+    message: item.message,
+  }
+  result.diagnostics.push(diagnostic)
+  if (item.fix) {
+    const { start, end, text } = item.fix
+    result.fixes.push({ diagnostic, start, end, newText: text })
+  }
+}
+
+function nativeResult(document: TextDocument, { types, lint }: NativeFindings): SourceResult {
+  const result: SourceResult = { diagnostics: [], fixes: [], backend: 'native' }
+  for (const { start, end, code, severity, message, related } of types) {
+    result.diagnostics.push({
+      range: document.rangeAt(start, end),
+      severity,
+      code: 'TS' + code,
+      source: 'pulsec-check',
+      message,
+      ...(related.length ? { relatedInformation: related } : {}),
+    })
+  }
+  for (const item of lint) addLint(result, document, item)
+  return result
+}
+
 const messageOf = (d: TsTypes.DiagnosticRelatedInformation): string =>
   compiler().flattenDiagnosticMessageText(d.messageText, '\n')
 
@@ -87,6 +128,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
   const graphs = new Map<string, ProjectGraph>()
   const overlays = new Map<string, string>()
   const programs = new ProgramCache()
+  const native = new NativeChecker()
 
   const rootOf = (file: string): string | undefined =>
     roots.filter((root) => contains(root, file)).sort((a, b) => b.length - a.length)[0]
@@ -192,7 +234,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     const rules = config?.rules ?? recommended
     const project = options.tsconfig ?? config?.tsconfig ?? tsconfig
     let program = config?.program
-    if (!program && rules.some((rule) => !('typed' in rule) || rule.typed !== false)) {
+    if (!program && rules.some(needsTypes)) {
       try {
         // After a type check with the same tsconfig, this is the program that was just checked.
         program = programs.programFor(file, document.text, project)
@@ -225,9 +267,46 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       programs.clear()
     },
 
+    /**
+     * What `source` reports, from `pulsec-check-c` and without blocking. It reads the disk, so this
+     * only works for a document without unsaved changes. Undefined, at once or later, means that
+     * `source` has to be asked: the document is not eligible, the checker is missing or declined the
+     * project, or `signal` was aborted. Type diagnostics start where `source` puts them, but span
+     * only the first token.
+     */
+    nativeSource(
+      document: TextDocument,
+      signal: AbortSignal = new AbortController().signal,
+    ): Promise<SourceResult | undefined> | undefined {
+      const file = uriToPath(document.uri)
+      const config: (LintProjectOptions & { program?: TsTypes.Program }) | undefined = options.lintOptions
+      if (options.native === false || !file || config?.program) return undefined
+      const check = options.check !== false
+      const rules = options.lint === false ? [] : (config?.rules ?? recommended)
+      // Without types, `source` only parses the document.
+      if (!check && !rules.some(needsTypes)) return undefined
+      let tsconfig: string | undefined
+      isolated('tsconfig', () => (tsconfig = tsconfigFor(file)))
+      const lintProject = options.tsconfig ?? config?.tsconfig ?? tsconfig
+      if ((check && !tsconfig) || (rules.length && !lintProject)) return undefined
+      // The caller may update its document in the meantime.
+      const snapshot = new TextDocument(document.uri, document.version, document.text)
+      return native
+        .inspect(
+          {
+            document: snapshot,
+            file,
+            ...(check ? { check: tsconfig } : {}),
+            ...(rules.length ? { lint: { tsconfig: lintProject!, rules } } : {}),
+          },
+          signal,
+        )
+        ?.then((findings) => findings && nativeResult(snapshot, findings))
+    },
+
     /** Type and lint diagnostics. They depend on this buffer and on the files on disk. */
     source(document: TextDocument): SourceResult {
-      const result: SourceResult = { diagnostics: [], fixes: [] }
+      const result: SourceResult = { diagnostics: [], fixes: [], backend: 'ts' }
       const file = uriToPath(document.uri)
       if (!file || !isSourceFile(file)) return result
       programs.beginRequest()
@@ -246,18 +325,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
           for (const item of lint(document, file, tsconfig)) {
             // The type checker already reports syntax errors.
             if (checked && item.ruleId === 'parse-error') continue
-            const diagnostic: LspDiagnostic = {
-              range: document.rangeAt(item.start, item.end),
-              severity: item.ruleId === 'parse-error' ? 1 : 2,
-              code: item.ruleId,
-              source: 'pulsec-lint',
-              message: item.message,
-            }
-            result.diagnostics.push(diagnostic)
-            if (item.fix) {
-              const { start, end, text } = item.fix
-              result.fixes.push({ diagnostic, start, end, newText: text })
-            }
+            addLint(result, document, item)
           }
         })
       }

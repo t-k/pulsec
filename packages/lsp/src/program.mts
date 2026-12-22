@@ -192,13 +192,16 @@ function realpath(path: string): { value: string; found: boolean } {
   }
 }
 
-const pathKey = (path: string): string => {
+/** Equal for every spelling of a path that the platform treats alike. */
+export const pathKey = (path: string, platform: string = process.platform): string => {
   const posix = toPosix(path)
-  return process.platform === 'win32' ? posix.toLowerCase() : posix
+  return platform === 'win32' ? posix.toLowerCase() : posix
 }
 
-const samePathSet = (a: readonly string[], b: readonly string[]): boolean =>
-  sameNames([...new Set(a.map(pathKey))].sort(), [...new Set(b.map(pathKey))].sort())
+const samePathSet = (a: readonly string[], b: readonly string[]): boolean => {
+  const keys = (paths: readonly string[]): string[] => [...new Set(paths.map((path) => pathKey(path)))].sort()
+  return sameNames(keys(a), keys(b))
+}
 
 const parentKey = (path: string): string => pathKey(dirname(path))
 

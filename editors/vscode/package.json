@@ -1,42 +1,96 @@
 {
-  "name": "pulsec-lint",
-  "displayName": "Pulsec Lint",
-  "description": "Type-aware Pulsec diagnostics and quick fixes for JavaScript and TypeScript.",
-  "version": "0.1.0",
+  "name": "pulsec",
+  "displayName": "Pulsec",
+  "description": "TypeScript, lint and module graph diagnostics from the Pulsec language server.",
+  "version": "0.2.0",
   "publisher": "pulsec",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "editors/vscode"
+  },
   "engines": { "vscode": "^1.96.0" },
-  "categories": ["Linters"],
-  "main": "./extension.cjs",
+  "categories": ["Programming Languages", "Linters"],
+  "main": "./dist/extension.js",
   "activationEvents": [
     "onLanguage:typescript",
     "onLanguage:typescriptreact",
     "onLanguage:javascript",
     "onLanguage:javascriptreact"
   ],
-  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "The language server is started from the workspace."
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
+    "commands": [
+      { "command": "pulsec.restartServer", "title": "Restart Language Server", "category": "Pulsec" }
+    ],
     "configuration": {
-      "title": "Pulsec Lint",
+      "title": "Pulsec",
       "properties": {
+        "pulsec.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run the Pulsec language server."
+        },
+        "pulsec.lsp.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Absolute path to `pulsec-language-server`, or to its script `pulsec-lsp.mjs`. It is used when `@pulsec/lsp` is not installed in the workspace. Without it, the command is looked up on `PATH`."
+        },
+        "pulsec.lint.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Report lint problems."
+        },
+        "pulsec.lint.preset": {
+          "type": "string",
+          "enum": ["recommended", "strict"],
+          "default": "recommended",
+          "markdownDescription": "The built-in lint rules to use. `#pulsec.config#` takes precedence."
+        },
         "pulsec.config": {
           "type": "string",
           "default": "",
-          "scope": "application",
-          "description": "Absolute path to a trusted executable rule configuration. Leave empty to use the built-in rules. Reload the window after changing."
+          "scope": "machine",
+          "description": "Absolute path to a trusted lint configuration module. It is executed."
         },
         "pulsec.tsconfig": {
           "type": "string",
           "default": "",
-          "scope": "application",
-          "description": "Absolute path to the tsconfig file. Reload the window after changing."
+          "scope": "machine",
+          "markdownDescription": "Absolute path to the tsconfig file for every document. By default the nearest `tsconfig.json` is used."
+        },
+        "pulsec.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "scope": "window",
+          "description": "Log the messages between the editor and the language server."
         }
       }
     }
   },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -p . --watch",
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package",
+    "test": "node --test extension.test.cts"
+  },
   "dependencies": {
-    "@pulsec/lint": "file:../../packages/lint",
-    "typescript": "^6.0.3",
     "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.96.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^6.0.3"
   }
 }
