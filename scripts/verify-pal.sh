@@ -262,7 +262,7 @@ register_kernel dts-2 "dts.c#3" "native/compiler/dts.c" skip_block_comment skip_
 register_kernel dts-2 "dts.c#4" "native/compiler/dts.c" parse_enum_int find_top_comma is_safe_toplevel_asi_next dts_prev_byte_allows_regex dts_prev_word_allows_regex dts_brace_depth_step
 register_kernel dts-2 "dts.c#5" "native/compiler/dts.c" dts_strip_line_comment_back dts_skip_block_comment_back slash_allows_regex
 
-register_kernel minifier-1 "css.h" "$scratch/css_pal.c" css_is_space css_is_hex css_is_ident_start css_is_ident_cont css_skip_ws css_scan_string css_scan_comment css_can_shorten_hex6
+register_kernel minifier-1 "css.h" "$scratch/css_pal.c" css_is_space css_is_hex css_is_ident_start css_is_ident_cont css_skip_ws css_scan_string css_scan_comment css_scan_ident css_can_shorten_hex6
 
 # Shard 6: minifier-1 (minifier #1-#4)
 register_kernel minifier-1 "minifier.c#1" "native/compiler/minifier.c" min_next_buf_cap is_nl is_utf8_ls_ps is_utf8_bom scan_string_end scan_line_comment_end is_punct_ch is_postfix_update
