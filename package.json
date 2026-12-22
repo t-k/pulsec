@@ -126,7 +126,6 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
-    "install": "node -e \"const fs=require('fs'),cp=require('child_process');process.exitCode=cp.spawnSync(process.execPath,[fs.existsSync('dist/scripts/install.mjs')?'dist/scripts/install.mjs':'scripts/install.mts'],{stdio:'inherit'}).status??1\"",
     "prepack": "node scripts/build-ts.mts --package pulsec --clean",
     "build": "node scripts/build-compiler.mts && node scripts/build-ts.mts",
     "build:pgo": "node scripts/build-compiler.mts --pgo",

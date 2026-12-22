@@ -35,7 +35,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes across all packages and [VERI
 npm install pulsec
 ```
 
-`pulsec` installs prebuilt native addons for these systems, with no C/C++ compiler needed when a matching platform package is installed (an `install` script runs only as a fallback when no prebuilt package matches or `PULSEC_BUILD_FROM_SOURCE=1` is set):
+`pulsec` installs prebuilt native addons for these systems via `optionalDependencies` with **zero install/postinstall lifecycle scripts** (so `pnpm` v10+ installs cleanly without `Ignored build scripts` warnings and no C/C++ compiler is needed):
 
 | System | Package |
 | --- | --- |
@@ -44,7 +44,7 @@ npm install pulsec
 | Linux, musl (Alpine), arm64 / x64 | `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl` |
 | Windows, arm64 / x64 | `@pulsec/win32-arm64-msvc`, `@pulsec/win32-x64-msvc` |
 
-The matching package is an optional dependency that your package manager selects. Each one carries V8-accelerated binaries for Node.js 22, 24 and 26 alongside ABI-independent Node-API binaries (`compiler.node` and `compiler-napi.node`). On newer Node.js releases whose ABI is not yet prebuilt, `pulsec` automatically runs natively through the ABI-independent Node-API binaries without requiring a local C/C++ compiler. On any other system without a matching platform package, the install script compiles the addons from source with your local C11/C++20 toolchain (on Windows, clang with the MSVC libraries, and the headers and import library of your Node.js release are downloaded); `PULSEC_BUILD_FROM_SOURCE=1` asks for that build everywhere, and a build from source takes precedence over a prebuilt package.
+The matching package is an optional dependency that your package manager selects. Each one carries V8-accelerated binaries for Node.js 22, 24 and 26 alongside ABI-independent Node-API binaries (`compiler.node` and `compiler-napi.node`). On newer Node.js releases whose ABI is not yet prebuilt, `pulsec` automatically runs natively through the ABI-independent Node-API binaries without requiring a local C/C++ compiler. On any other system without a matching platform package (or to force a local source build), run `PULSEC_BUILD_FROM_SOURCE=1 node node_modules/pulsec/dist/scripts/install.mjs` with your local C11/C++20 toolchain; a build from source takes precedence over a prebuilt package.
 
 `typescript` is an optional peer dependency (`>=5.9.3 <8`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed (or resolves to TypeScript 7.x without the JS compiler API), `pulsec` returns a structured `TYPESCRIPT_REQUIRED` / `TYPESCRIPT_UNSUPPORTED_VERSION` diagnostic instead of throwing an internal error.
 

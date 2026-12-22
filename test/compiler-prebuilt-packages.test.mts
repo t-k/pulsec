@@ -278,7 +278,9 @@ test('the install skips source builds when the ABI-independent Node-API addons l
 });
 
 test('the published main package carries the compiled install script, the lookup file and the sources of a fallback build', () => {
-  assert.ok(root.scripts.install.includes('dist/scripts/install.mjs'));
+  // No lifecycle install script in package.json so pnpm v10+ installs cleanly with zero build-script warnings.
+  assert.equal(root.scripts.install, undefined);
+  assert.equal(root.scripts.postinstall, undefined);
   for (const file of ['dist/', 'native/compiler/', 'native/runtime/']) {
     assert.ok(root.files.includes(file), file);
   }
