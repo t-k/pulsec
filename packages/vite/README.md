@@ -20,3 +20,27 @@ export default defineConfig({
   plugins: [pulsec()],
 });
 ```
+
+## CSS minification
+
+`cssMinify: true` minifies the `.css` assets of a build with [`@pulsec/css`](../css/README.md). It is off by default, and `@pulsec/css` is an optional peer dependency that you install yourself.
+
+```sh
+npm install -D @pulsec/css
+```
+
+```ts
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vite';
+import pulsec from '@pulsec/vite';
+
+export default defineConfig({
+  plugins: [tailwindcss(), pulsec({ cssMinify: true })],
+});
+```
+
+With `@tailwindcss/vite`, Tailwind generates the utilities and `@pulsec/vite` minifies the stylesheets that the build emits, including CSS that Tailwind did not process. Legal comments (`/*! ... */`) are kept.
+
+- This step runs after Vite's own CSS processing and does not replace `build.cssMinify`. Set `build.cssMinify: false` to use `@pulsec/css` as the only minifier of Vite. `@tailwindcss/vite` has its own `optimize` option.
+- CSS inlined into JavaScript (`?inline`, or styles of a JS chunk) is not an emitted `.css` asset and is left as is.
+- Vite computes the content hash in a file name before this step. When you turn the option on or off, or upgrade `@pulsec/css`, a file can change its content and keep its name, so purge long-lived caches.

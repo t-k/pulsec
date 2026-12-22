@@ -147,6 +147,8 @@ export interface PulsecViteOptions extends PulsecTransformOptions {
   hot?: boolean;
   disableEsbuild?: boolean;
   disableBuiltinTransform?: boolean;
+  /** Minify emitted `.css` assets with `@pulsec/css` (default: false). */
+  cssMinify?: boolean;
   include?: FilterPattern;
   exclude?: FilterPattern;
 }
@@ -164,7 +166,19 @@ export interface PulsecVitePlugin {
   resolveId(id: string): string | null;
   load(id: string): string | null;
   transform(this: VitePluginContext | void, code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+  generateBundle?: {
+    order: 'post';
+    handler(outputOptions: unknown, bundle: Record<string, OutputBundleItem>): void;
+  };
 }
+
+interface OutputBundleItem {
+  type: 'asset' | 'chunk';
+  fileName: string;
+  source?: string | Uint8Array;
+}
+
+type MinifyCss = (source: string, options?: { legalComments?: 'inline' }) => string;
 
 type TransformError = Error & {
   id?: string;
@@ -444,6 +458,27 @@ function getSolidEnvironmentResolveConfig(
   return { resolve: { conditions } };
 }
 
+// `@pulsec/css` is an optional peer dependency, so it is loaded only for `cssMinify`.
+function loadMinifyCss(): MinifyCss {
+  try {
+    return (require('@pulsec/css') as { minifyCss: MinifyCss }).minifyCss;
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e.code !== 'MODULE_NOT_FOUND' || !e.message.includes("'@pulsec/css'")) throw err;
+    throw new Error('[pulsec:vite] `cssMinify: true` requires `@pulsec/css`. Install it with `npm install -D @pulsec/css`.', { cause: err });
+  }
+}
+
+function minifyCssAssets(bundle: Record<string, OutputBundleItem>): void {
+  let minifyCss: MinifyCss | undefined;
+  for (const item of Object.values(bundle)) {
+    if (item.type !== 'asset' || !item.fileName.endsWith('.css') || item.source === undefined) continue;
+    minifyCss ??= loadMinifyCss();
+    const source = typeof item.source === 'string' ? item.source : Buffer.from(item.source).toString('utf8');
+    item.source = minifyCss(source, { legalComments: 'inline' });
+  }
+}
+
 /**
  * Vite plugin for ultra-fast TypeScript, TSX, and JSX transformation powered by pulsec.
  * Supports Vite 5-7 (`esbuild`) and Vite 8+ (`oxc` / Rolldown) natively.
@@ -605,6 +640,16 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
   if (options.jsx === 'solid') {
     plugin.configEnvironment = function configEnvironment(name, config, opts) {
       return getSolidEnvironmentResolveConfig(name, config, opts, resolvedEnvState, false);
+    };
+  }
+
+  if (options.cssMinify) {
+    // `post`: Vite's own CSS plugin emits some stylesheets in its `generateBundle`.
+    plugin.generateBundle = {
+      order: 'post',
+      handler(_outputOptions, bundle) {
+        minifyCssAssets(bundle);
+      },
     };
   }
 

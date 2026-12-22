@@ -24,3 +24,13 @@ pulsec-css --minify --keep-legal -o dist/site.css src/site.css
 ```
 
 Omit `-o` to write to standard output.
+
+## Vite
+
+[`@pulsec/vite`](../vite/README.md#css-minification) minifies the `.css` assets of a Vite build with this package when you pass `cssMinify: true`. It works alongside `@tailwindcss/vite`: Tailwind generates the CSS, and this package minifies the emitted stylesheets.
+
+```ts
+export default defineConfig({
+  plugins: [tailwindcss(), pulsec({ cssMinify: true })],
+});
+```

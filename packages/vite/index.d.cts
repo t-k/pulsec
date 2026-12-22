@@ -23,6 +23,8 @@ declare namespace pulsec {
     exclude?: FilterPattern;
     disableEsbuild?: boolean;
     disableBuiltinTransform?: boolean;
+    /** Minify emitted `.css` assets with `@pulsec/css`, an optional peer dependency (default: `false`). */
+    cssMinify?: boolean;
     tsconfig?: boolean | string;
     maxCacheSize?: number;
   }
@@ -61,6 +63,10 @@ declare namespace pulsec {
     resolveId(id: string): string | null;
     load(id: string): string | null;
     transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+    generateBundle?: {
+      order: 'post';
+      handler(outputOptions: unknown, bundle: Record<string, { type: 'asset' | 'chunk'; fileName: string; source?: string | Uint8Array }>): void;
+    };
   }
 
   export function createPulsecTransform(options?: PulsecViteOptions): PulsecTransformEngine;
