@@ -6,11 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Added
 
-- **Native Fast Path for Saved Documents (`@pulsec/lsp`)**: Opened and saved documents without unsaved changes get their type and lint diagnostics from `pulsec-check-c` in separate processes, without a `ts.Program`. Unsaved changes, declined projects and platforms without the binary use the TypeScript program as before. `--no-native` turns it off, and `SourceResult.backend` and `ServerOptions.onSource` tell which backend was used.
-- **`--preset <recommended|strict>` (`@pulsec/lsp`)**: Selects the built-in lint rules of `pulsec-language-server` without a configuration module.
-- **VS Code Extension (`editors/vscode`)**: Starts `pulsec-language-server` instead of the lint-only server, with settings for the server path, lint and its preset, and a restart command.
+- **CoW `fork()` Parallel Checking & Statement-Level Body Suspension (`@pulsec/check@0.8.0`, `@pulsec/lint@0.7.0`)**:
+  - Large projects (≥4 modules and ≥120,000 syntax nodes) resolve exported signatures and types in the parent, suspend heavy bodies (annotated-return functions, resolved classes, annotated `const` initializers), and check deferred leaf modules and suspended bodies across up to 8 CoW-forked child processes with deterministic LPT batch scheduling and canonical diagnostic ordering.
+  - Formally modeled in TLA+ (`V2ParallelCheck.tla` positive + 3 fault-injection negative configs, `ForkPool.tla` positive + `ForkPoolUnsafe.cfg` negative; 39/39 TLA+ specs verified by TLC) and proved with 11 new PAL-verified scheduling/suspension kernels.
+  - Hardened signal/process lifecycle: parent `SIGTERM`/`SIGINT` forwards `SIGKILL` to active children (plus `PR_SET_PDEATHSIG` on Linux), `EINTR`-safe pipe I/O and `waitpid`, strict exit/signal validation, and deterministic fallback if `fork()` fails mid-way.
+- **371-Case TypeScript Conformance Soundness CI Gate (`@pulsec/check@0.8.0`)**:
+  - Added `scripts/conformance-gate.mts` and `packages/check/test/conformance-soundness.test.mts` to enforce zero false negatives, zero crashes, zero clean regressions, and zero oracle mismatches against `tsc` on every PR and push.
+- **Native Fast Path for Saved Documents (`@pulsec/lsp@0.2.0`)**:
+  - Opened and saved documents without unsaved changes get their type and lint diagnostics from `pulsec-check-c` in separate detached process groups (cleanly terminated on cancel/timeout), without a `ts.Program`. Unsaved changes, declined projects, files under `outDir`, and platforms without the binary fall back to TypeScript. `--no-native` turns it off, and `SourceResult.backend` and `ServerOptions.onSource` report which backend was used.
+  - Added `--preset <recommended|strict>` to `pulsec-language-server`.
+- **VS Code Extension (`editors/vscode`)**: Starts `pulsec-language-server` instead of the lint-only server, with settings for the server path, lint and its preset, workspace trust enforcement, and a restart command.
+
+### Fixed
+
+- **15+ Type Checker Soundness Bugs (`@pulsec/check@0.8.0`)**: Fixed false-negative soundness edge cases uncovered by the 371-case conformance gate and 3-model review, including `TemplateStringsArray` mutating the interned `string[]` type in place, implicit-else disjunction narrowing in `branch()`, TS2367 write-scan scoping for local/parameter bindings, TS2684 non-null assertion (`f!()`) `this`-receiver checks, and TS2774 property-name collisions and duplicate receiver diagnostics.
+- **`@pulsec/lsp@0.2.0` Robustness**: Coalesced native-run completion flushes to prevent exponential callback registration across multi-project workspaces, stripped UTF-8 BOMs in `relatedLocations`, aligned `rootsOf` / `inspect` via `canonicalKey`, and excluded `outDir` files from native vouching.
+- **Bundler Pointer Comparison UB (`@pulsec/bundler@0.6.0`)**: Fixed NULL pointer ordering comparison in `bnd_has_unsupported_ext`.
+
+### Changed
+
+- **Modularization & Expanded PAL Proofs (`@pulsec/bundler@0.6.0`, `@pulsec/check@0.8.0`)**:
+  - Decomposed `native/compiler/bundler.c` `tmt_bundle_run` (`5,537 → 68` lines) and `packages/check/c-native/v2/check.c` `synth()` (`4,815 → 51` lines) into focused phase/expression helpers, expanding formal C-with-PAL proof coverage to **693 PAL-proved handwritten C functions (26.7%)** and **1,334 / 3,237 total proved C functions (41.2%)** with `0` legacy functions.
+- **Synchronized Workspace Package Bumps**: Updated `@pulsec/analyzer@0.4.17`, `@pulsec/bundler@0.6.0`, `@pulsec/check@0.8.0`, `@pulsec/css@0.1.3`, `@pulsec/dts@0.2.21`, `@pulsec/lint@0.7.0`, `@pulsec/lsp@0.2.0`, `@pulsec/minifier@0.2.17`, `@pulsec/node@0.1.24`, `@pulsec/test@0.1.3`, `@pulsec/vite@0.3.21`, and `@pulsec/vitest@0.3.21`.
 
 ## [0.12.4] - 2026-12-22
 
