@@ -171,3 +171,34 @@ test('inherited spies track and restore independently', t => {
   assert.equal(child.f, parent);
   assert.equal(child.f(), 2);
 });
+
+test('the environment, output and exit code do not depend on where the runner works', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pulsec-env-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, 'env.test.ts'), `import { test } from 'node:test';
+    enum Mode { A = 'transform' }
+    test('env', () => {
+      const { PULSEC_NODE_MODE: mode, PULSEC_NODE_SOURCEMAP: map } = process.env;
+      if (mode !== Mode.A || map !== '1') throw Error('env ' + mode + ' ' + map);
+    });
+    test('fails', () => { throw Error('here'); });`);
+  writeFileSync(join(cwd, 'strip.test.ts'), `import { test } from 'node:test';
+    test('strip', () => {
+      if (process.env.PULSEC_NODE_MODE !== 'strip' || 'PULSEC_NODE_SOURCEMAP' in process.env) throw Error('env');
+    });`);
+  const run = (args: string[], env = {}, execArgv: string[] = []) => {
+    const cli = join(import.meta.dirname, '../dist/bin/pulsec-test.mjs');
+    const { status, stdout } = spawnSync(process.execPath, [...execArgv, cli, '--reporter', 'tap', ...args], {
+      cwd, encoding: 'utf8', env: { ...process.env, PULSEC_NODE_SOURCEMAP: '1', ...env },
+    });
+    return { status, stdout: stdout.replace(/duration_ms:? [\d.]+/g, '') };
+  };
+  for (const [args, status] of [[['env.test.ts'], 1], [['-t', 'env', 'env.test.ts'], 0], [['--strip', 'strip.test.ts'], 0]] as const) {
+    const here = run([...args]);
+    assert.equal(here.status, status, here.stdout);
+    // Options for the runner itself need a separate `node --test` process.
+    assert.deepEqual(run([...args], { NODE_OPTIONS: '--test-shard=1/1' }), here);
+    assert.deepEqual(run([...args], {}, ['--no-warnings']), here);
+  }
+  assert.match(run(['env.test.ts']).stdout, /env\.test\.ts:7:/);
+});
