@@ -1195,9 +1195,10 @@ static bool declaration_atom(const V2Ast *ast, const char *src, uint32_t id, con
 }
 
 /* Validate the ambient class and its re-export once, outside the project roots.
-   Only the two supported overloads are modeled by the v2 expression checker. */
+   Only the two supported overloads are modeled by the v2 expression checker.
+   Either spelling may hold the class, as long as the other one re-exports it. */
 static bool async_storage_declaration(const char *src, const V2Ast *ast) {
-  bool storage = false, reexport = false;
+  bool storage[2] = {false, false}, reexport[2] = {false, false};
   for (uint32_t i = 0; i < ast->nodes_len; i++) {
     V2AstNode module = ast->nodes[i];
     if (module.parent != ast->root || module.kind != KModuleDeclaration || module.child_count != 3)
@@ -1206,17 +1207,18 @@ static bool async_storage_declaration(const char *src, const V2Ast *ast) {
     V2AstNode block = ast->nodes[parts[2]];
     if (ast->nodes[parts[0]].kind != KDeclareKeyword || block.kind != KModuleBlock)
       continue;
-    bool alias = declaration_atom(ast, src, parts[1], "\"node:async_hooks\"");
-    if (!alias && !declaration_atom(ast, src, parts[1], "\"async_hooks\""))
+    bool prefixed = declaration_atom(ast, src, parts[1], "\"node:async_hooks\"");
+    if (!prefixed && !declaration_atom(ast, src, parts[1], "\"async_hooks\""))
       continue;
     for (uint32_t j = 0; j < block.child_count; j++) {
       V2AstNode decl = ast->nodes[ast->children[block.first_child + j]];
       if (!decl.child_count)
         continue;
       const uint32_t *items = ast->children + decl.first_child;
-      if (alias) {
-        if (decl.kind == KExportDeclaration && decl.child_count == 1 && declaration_atom(ast, src, items[0], "\"async_hooks\""))
-          reexport = true;
+      if (decl.kind == KExportDeclaration) {
+        if (decl.child_count == 1 &&
+            declaration_atom(ast, src, items[0], prefixed ? "\"async_hooks\"" : "\"node:async_hooks\""))
+          reexport[prefixed] = true;
         continue;
       }
       if (decl.kind != KClassDeclaration || decl.child_count < 4 || !declaration_atom(ast, src, items[0], "AsyncLocalStorage") ||
@@ -1236,10 +1238,10 @@ static bool async_storage_declaration(const char *src, const V2Ast *ast) {
             declaration_atom(ast, src, args[3], "callback: () => R") && declaration_atom(ast, src, args[4], "R"))
           run = true;
       }
-      storage |= get && run;
+      storage[prefixed] |= get && run;
     }
   }
-  return storage && reexport;
+  return (storage[0] && reexport[1]) || (storage[1] && reexport[0]);
 }
 
 static bool node_declarations(Project *p, const char *dir) {
@@ -1249,7 +1251,10 @@ static bool node_declarations(Project *p, const char *dir) {
   char *index = entry ? read_all(a, entry, &index_size) : NULL;
   if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
     return false;
-  dir = parent(a, entry);
+  /* pnpmの@types/nodeはsymlinkで、undici-typesは実体の隣にだけ置かれる。TypeScriptと同じく実体の位置から探す。 */
+  char real_buf[PATH_MAX];
+  const char *real_entry = realpath(entry, real_buf) ? format(a, "%s", real_buf) : entry;
+  dir = parent(a, real_entry);
   const char *undici = NULL;
   char *undici_src = NULL;
   size_t undici_size = 0;
@@ -1260,39 +1265,44 @@ static bool node_declarations(Project *p, const char *dir) {
     undici_src = read_all(a, undici, &undici_size);
   }
   char *async_path = join(a, dir, "async_hooks.d.ts");
-  size_t size = 0;
-  char *src = read_all(a, async_path, &size);
+  size_t async_size = 0;
+  char *async_src = read_all(a, async_path, &async_size);
   V2Ast ast = {0};
-  bool ok = src && v2_parse(&ast, src, size, false, true) && !ast.diag_len && async_storage_declaration(src, &ast);
+  bool ok = async_src && v2_parse(&ast, async_src, async_size, false, true) && !ast.diag_len &&
+            async_storage_declaration(async_src, &ast);
   v2_free_ast(&ast);
   if (ok) {
     /* 対応する宣言と再エクスポートを構文木で確認し、存在する機能だけを有効にする。 */
     const char *files[] = {"path.d.ts", "util.d.ts", "globals.d.ts"};
-    const char *modules[] = {"\"path\"", "\"util\"", "NodeJS"};
+    /* 本体を持つモジュール名は"path"と"node:path"のどちらでもよい。もう一方が再エクスポートになる。 */
+    const char *modules[][2] = {{"\"path\"", "\"node:path\""}, {"\"util\"", "\"node:util\""}, {"NodeJS", "NodeJS"}};
+    const char *reexports[][2] = {{"import path = require(\"node:path\");", "import path = require(\"path\");"},
+        {"export * from \"node:util\";", "export * from \"util\";"}};
     const char *signatures[] = {"resolve(...paths: string[]): string;",
         "export function parseArgs<T extends ParseArgsConfig>(config?: T): ParsedResults<T>;",
         "setEncoding(encoding: BufferEncoding): this;"};
     for (unsigned k = 0; k < 3; k++) {
       if (!strstr(index, format(a, "/// <reference path=\"%s\"", files[k])))
         continue;
-      src = read_all(a, join(a, dir, files[k]), &size);
+      size_t size = 0;
+      char *src = read_all(a, join(a, dir, files[k]), &size);
       V2Ast declarations = {0};
       bool valid = src && v2_parse(&declarations, src, size, false, true) && !declarations.diag_len;
-      bool found = false, alias = k == 2;
+      /* 添字は接頭辞node:の有無で、signatureを持つ側と再エクスポートする側を別々に記録する。 */
+      bool found[2] = {false, false}, alias[2] = {k == 2, k == 2};
       for (uint32_t j = 0; valid && j < declarations.nodes_len; j++) {
         V2AstNode item = declarations.nodes[j];
         if (item.kind != KMethodSignature && item.kind != KFunctionDeclaration && item.kind != KModuleDeclaration)
           continue;
         if (item.parent == declarations.root && item.kind == KModuleDeclaration && item.child_count == 3 && k < 2) {
           const uint32_t *parts = declarations.children + item.first_child;
-          if (declaration_atom(&declarations, src, parts[1], k ? "\"node:util\"" : "\"node:path\"")) {
-            V2AstNode block = declarations.nodes[parts[2]];
-            if (block.kind == KModuleBlock && block.child_count == (k ? 1 : 2)) {
-              const uint32_t *body = declarations.children + block.first_child;
-              alias = k ? declaration_atom(&declarations, src, body[0], "export * from \"util\";") :
-                  declaration_atom(&declarations, src, body[0], "import path = require(\"path\");") &&
-                  declaration_atom(&declarations, src, body[1], "export = path;");
-            }
+          V2AstNode block = declarations.nodes[parts[2]];
+          bool prefixed = declaration_atom(&declarations, src, parts[1], modules[k][1]);
+          if ((prefixed || declaration_atom(&declarations, src, parts[1], modules[k][0])) &&
+              block.kind == KModuleBlock && block.child_count == (k ? 1 : 2)) {
+            const uint32_t *body = declarations.children + block.first_child;
+            alias[prefixed] = declaration_atom(&declarations, src, body[0], reexports[k][prefixed]) &&
+                              (k || declaration_atom(&declarations, src, body[1], "export = path;"));
           }
         }
         if (!declaration_atom(&declarations, src, j, signatures[k]))
@@ -1307,25 +1317,25 @@ static bool node_declarations(Project *p, const char *dir) {
         while (owner != declarations.root && declarations.nodes[owner].parent != declarations.root)
           owner = declarations.nodes[owner].parent;
         V2AstNode module = declarations.nodes[owner];
-        if (module.kind == KModuleDeclaration && module.child_count == 3 &&
-            declaration_atom(&declarations, src, declarations.children[module.first_child + 1], modules[k]))
-          found = true;
+        if (module.kind == KModuleDeclaration && module.child_count == 3)
+          for (unsigned q = 0; q < 2; q++)
+            found[q] |= declaration_atom(&declarations, src, declarations.children[module.first_child + 1], modules[k][q]);
       }
       v2_free_ast(&declarations);
+      bool complete = (found[0] && alias[1]) || (found[1] && alias[0]);
       if (k == 0)
-        p->node_path = found && alias;
+        p->node_path = complete;
       else if (k == 1)
-        p->node_util = found && alias;
+        p->node_util = complete;
       else
-        p->node_stream = found;
+        p->node_stream = complete;
     }
-    char real_buf[PATH_MAX];
-    p->node_index_path = realpath(entry, real_buf) ? format(a, "%s", real_buf) : entry;
+    p->node_index_path = real_entry;
     p->node_index_source = index;
     p->node_index_size = index_size;
     p->node_async_path = realpath(async_path, real_buf) ? format(a, "%s", real_buf) : async_path;
-    p->node_async_source = src;
-    p->node_async_size = size;
+    p->node_async_source = async_src;
+    p->node_async_size = async_size;
     if (undici) {
       p->node_undici_path = realpath(undici, real_buf) ? format(a, "%s", real_buf) : undici;
       p->node_undici_source = undici_src;

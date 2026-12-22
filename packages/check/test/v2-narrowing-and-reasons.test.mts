@@ -588,6 +588,84 @@ test('v2 resolves compilerOptions.types ambient declarations and declines unknow
   assert.match(JSON.parse(travRes.stderr).DeclineReasons[0], /\.\.\/evil/);
 });
 
+test('v2 resolves types: ["node"] through a pnpm symlink and in either module spelling', { skip: skipIfNoBin }, (t) => {
+  const storage = [
+    '  class AsyncLocalStorage<T> {',
+    '    getStore(): T | undefined;',
+    '    run<R>(store: T, callback: () => R): R;',
+    '  }',
+  ];
+  const asyncHooks = (primary, alias) => [
+    `declare module "${primary}" {`, ...storage, '}',
+    `declare module "${alias}" {`, `  export * from "${primary}";`, '}',
+  ].join('\n') + '\n';
+  const pathDecl = (primary, alias) => [
+    `declare module "${primary}" {`,
+    '  namespace path {',
+    '    interface PlatformPath {',
+    '      resolve(...paths: string[]): string;',
+    '    }',
+    '  }',
+    '  const path: path.PlatformPath;',
+    '  export = path;',
+    '}',
+    `declare module "${alias}" {`, `  import path = require("${primary}");`, '  export = path;', '}',
+  ].join('\n') + '\n';
+  const store = 'node_modules/.pnpm/@types+node@26.4.0/node_modules';
+  const run = ({ primary = 'async_hooks', alias = 'node:async_hooks', pathNames = ['path', 'node:path'], manifest = false, undici = true, body }) => {
+    const dir = makeTempProject(t, {
+      ...baseConfig,
+      compilerOptions: { ...baseConfig.compilerOptions, skipLibCheck: true, types: ['node'] },
+    }, {
+      [`${store}/@types/node/index.d.ts`]: [
+        '/// <reference path="web-globals/fetch.d.ts" />',
+        '/// <reference path="async_hooks.d.ts" />',
+        '/// <reference path="path.d.ts" />',
+      ].join('\n') + '\n',
+      [`${store}/@types/node/async_hooks.d.ts`]: asyncHooks(primary, alias),
+      [`${store}/@types/node/path.d.ts`]: pathDecl(pathNames[0], pathNames[1]),
+      ...(manifest ? { [`${store}/@types/node/package.json`]: '{"name":"@types/node","types":"index.d.ts"}\n' } : {}),
+      ...(undici ? { [`${store}/undici-types/index.d.ts`]: 'export {};\n' } : {}),
+      'a.ts': body,
+    });
+    const link = path.join(dir, 'node_modules/@types/node');
+    const target = path.join(dir, store, '@types/node');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    // Windowsのjunctionは絶対パスを要する。それ以外はpnpmと同じ相対リンクにする。
+    if (process.platform === 'win32') fs.symlinkSync(target, link, 'junction');
+    else fs.symlinkSync(path.relative(path.dirname(link), target), link, 'dir');
+    return spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir, 'tsconfig.json'), '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
+    });
+  };
+  const body = [
+    'import { AsyncLocalStorage } from "node:async_hooks";',
+    'import { resolve } from "node:path";',
+    'export const als = new AsyncLocalStorage<string>();',
+    'export const root: string = resolve("a", "b");',
+  ].join('\n') + '\n';
+  const flipped = { primary: 'node:async_hooks', alias: 'async_hooks', pathNames: ['node:path', 'path'] };
+
+  // package.jsonの有無で、宣言ファイルの探し方がrealpath済みかどうかが変わる。
+  for (const options of [{}, { manifest: true }, flipped, { ...flipped, manifest: true }]) {
+    const ok = run({ ...options, body });
+    assert.equal(ok.status, 0, `${JSON.stringify(options)}\nstdout: ${ok.stdout}\nstderr: ${ok.stderr}`);
+    assert.doesNotMatch(ok.stderr, /unsupported compilerOptions\.types entry/);
+
+    const bad = run({ ...options, body: body.replace('root: string', 'root: number') });
+    assert.equal(bad.status, 1, `${JSON.stringify(options)}\nstdout: ${bad.stdout}\nstderr: ${bad.stderr}`);
+    assert.deepEqual(JSON.parse(bad.stdout).map((d) => [d.line, d.code]), [[4, 2322]]);
+  }
+
+  // undici-typesがどこにもない場合と、再エクスポート先が食い違う場合は、これまでどおり辞退する。
+  for (const options of [{ undici: false }, { primary: 'async_hooks', alias: 'async_hooks' }]) {
+    const declined = run({ ...options, body });
+    assert.equal(declined.status, 2, `${JSON.stringify(options)}\nstdout: ${declined.stdout}\nstderr: ${declined.stderr}`);
+    assert.match(JSON.parse(declined.stderr).DeclineReasons[0], /unsupported compilerOptions\.types entry 'node'/);
+  }
+});
+
 test('v2 typechecks .tsx elements, attributes, children, fragments, and component props under solid-js jsx: preserve', { skip: skipIfNoBin }, (t) => {
   const solidCfg = {
     ...baseConfig,

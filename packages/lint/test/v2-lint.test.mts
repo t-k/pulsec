@@ -358,6 +358,51 @@ test('v2 lint types an optional conditional callback whose mismatch is hidden by
   assert.notEqual(runV2(voidCfg, 'no-misused-promises').status, 0)
 })
 
+test('v2 lint does not decline on declaration errors that only the checker reports', { skip }, (t) => {
+  // `in T` is wrong here (TS2636). Lint reads the declared types and must still find the floating promise.
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': [
+      'export interface Sink<in T> { value: T }',
+      'declare function work(): Promise<void>;',
+      'export function run(sink: Sink<string>): void {',
+      '  work();',
+      '}',
+    ].join('\n'),
+  })
+  const res = runV2(tsconfig, 'no-debugger,no-floating-promises')
+  assert.equal(res.status, 1, JSON.stringify(res.stats))
+  assert.equal(res.stats.Unsupported, 0)
+  assert.deepEqual(
+    res.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`),
+    ['no-floating-promises:4'],
+  )
+
+  // The checker must keep rejecting or declining the same project.
+  const check = spawnSync(bin, ['check', '--v2', '-p', tsconfig, '--json'], { encoding: 'utf8' })
+  assert.notEqual(check.status, 0)
+})
+
+test('v2 lint finds statements nested below typed declarations and childless siblings', { skip }, (t) => {
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': [
+      'declare function work(): Promise<void>;',
+      'export class Job {',
+      '  run(input: { id: string } | undefined, list: string[]): void {',
+      '    if (input) { debugger; work(); }',
+      '    for (const item of list) { ; debugger; }',
+      '  }',
+      '}',
+    ].join('\n'),
+  })
+  const res = runV2(tsconfig, 'no-debugger,no-floating-promises')
+  assert.equal(res.status, 1, JSON.stringify(res.stats))
+  assert.equal(res.stats.Unsupported, 0)
+  assert.deepEqual(
+    res.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`),
+    ['no-debugger:4', 'no-floating-promises:4', 'no-debugger:5'],
+  )
+})
+
 test('v2 lint preserves unresolved import specifier in decline reason', { skip }, (t) => {
   const { tsconfig } = makeProject(t, {
     'src/main.ts': 'import { x } from "missing-pkg-v2"; void x;',

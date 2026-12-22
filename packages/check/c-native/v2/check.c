@@ -13876,6 +13876,13 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
   }
   if (!from || !to)
     return TYPE_POISON;
+  /* lintは型エラーを報告しないので、文面だけを組み立てる残りの処理を省く。
+     辞退や戻り方が変わり得る型引数とレコード同士の組は、下の判定に任せる。 */
+  if (c->project->lint && source.kind != TYPE_PARAMETER && (source.kind != TYPE_RECORD || target.kind != TYPE_RECORD)) {
+    c->assignment_error = *c->tail;
+    c->assignment_source = got;
+    return TYPE_ERROR;
+  }
   const char *message = format(c->graph.arena, argument ?
       "Argument of type '%s' is not assignable to parameter of type '%s'." :
       "Type '%s' is not assignable to type '%s'.", from, to);
@@ -28869,10 +28876,12 @@ static TypeId written_elements(Checker *c, Binding *b, uint32_t read) {
     return TYPE_POISON;
   V2AstNode block = node(c, scope);
   TypeId result = TYPE_NEVER;
+  size_t length = strlen(b->name);
   for (uint32_t k = 0; k < c->ast->nodes_len; k++) {
     V2AstNode ref = node(c, k);
+    /* 長さが違う綴りは、文字列を確保する前に除く。 */
     if (ref.kind != KIdentifier || ref.pos < block.pos || ref.end > block.end ||
-        k + 1 == b->declaration || !eq(text(c, k), b->name))
+        k + 1 == b->declaration || c->ast->atoms[k].length != length || !eq(text(c, k), b->name))
       continue;
     for (uint32_t p = ref.parent; p != scope; p = node(c, p).parent) {
       if (p == V2_NONE || node(c, p).kind == KFunctionDeclaration || node(c, p).kind == KFunctionExpression ||
@@ -38634,7 +38643,7 @@ static bool stable_property_reads(Checker *c, uint32_t assignment, uint32_t rece
   for (uint32_t k = 0; k < c->ast->nodes_len; k++) {
     V2AstNode ref = node(c, k);
     if (ref.kind != KIdentifier || ref.pos < node(c, stmt).end || ref.end > node(c, block).end ||
-        !eq(text(c, k), name))
+        c->ast->atoms[k].length != c->ast->atoms[receiver].length || !eq(text(c, k), name))
       continue;
     uint32_t field = ref.parent;
     if (field == V2_NONE || node(c, field).kind != KPropertyAccessExpression || child(c, field, 0) != k)
@@ -49835,10 +49844,9 @@ static bool link_module(Checker *c, uint32_t i) {
   }
   if (!edge || !edge->target)
     return decline(c, spec, "unresolved module specifier");
-  size_t k = 0;
-  while (k < c->project->count && c->project->files[k] != edge->target)
-    k++;
-  if (k == c->project->count || c->modules[k].state == V2_UNCHECKED)
+  /* files外のモジュールは位置を持たないので、範囲と一致を確かめてから使う。 */
+  size_t k = edge->target->v2_index;
+  if (k >= c->project->count || c->project->files[k] != edge->target || c->modules[k].state == V2_UNCHECKED)
     return decline(c, spec, format(c->graph.arena, "dependency declined: %s", path));
   bool pending = c->modules[k].state != V2_CHECKED;
   if (importing && c->forwarding && pending && c->modules[k].state != V2_DECLARED)
@@ -53534,9 +53542,9 @@ static bool check_statement(Checker *c, uint32_t i) {
         if (!find(c->values, ref) && !find(c->functions, ref) && !global(c, ref, SYM_VALUE | SYM_TYPE) &&
             !eq(ref, "undefined") && (!t || (!type_use && t->declaration))) {
           bool single = true;
-          for (uint32_t k = 0; k < c->ast->nodes_len; k++)
-            if (k != use && node(c, k).kind == KIdentifier && eq(text(c, k), ref) &&
-                (!t || k + 1 != t->declaration))
+          for (uint32_t k = 0; single && k < c->ast->nodes_len; k++)
+            if (k != use && node(c, k).kind == KIdentifier && c->ast->atoms[k].length == c->ast->atoms[use].length &&
+                eq(text(c, k), ref) && (!t || k + 1 != t->declaration))
               single = false;
           if (single) {
             if (type_use && synth_expr(c, init) == TYPE_POISON)
@@ -56754,6 +56762,10 @@ static bool validate_pending(Checker *c, bool tracing) {
       return decline(c, p->syntax, "unresolved callable constraint");
   }
   c->return_queries = NULL;
+  /* 述語・オーバーロード・変性の宣言どうしの整合は、型エラーを見つけるためだけに調べる。
+     判定の結果は型グラフに書かず、使う側は宣言された型を読むので、lintでは省く。 */
+  if (c->project->lint)
+    c->predicate_checks = c->overload_results = c->overload_checks = c->input_checks = NULL;
   for (PendingConstraint *p = c->predicate_checks; p; p = p->next)
     if (v2_relate(&c->graph, p->argument, p->constraint) != REL_TRUE)
       return decline(c, p->syntax, "invalid predicate");
