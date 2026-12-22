@@ -412,17 +412,16 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   for (Edge *e = m->edges; e; e = e->next) {
     if (!e->target)
       continue;
-    for (size_t j = 0; j < p->count; j++) {
-      Unit *v = &t->units[j];
-      if (v->module != e->target)
-        continue;
-      bool visited = v->order != 0;
-      if (!visited)
-        check_unit(t, j, depth + 1);
-      size_t low = visited ? v->order : v->low;
-      u->low = v2_scc_min_low(u->low, low, v->stacked);
-      break;
-    }
+    /* files外のモジュールは位置を持たないので、範囲と一致を確かめてから使う。 */
+    size_t j = e->target->v2_index;
+    if (j >= p->count || t->units[j].module != e->target)
+      continue;
+    Unit *v = &t->units[j];
+    bool visited = v->order != 0;
+    if (!visited)
+      check_unit(t, j, depth + 1);
+    size_t low = visited ? v->order : v->low;
+    u->low = v2_scc_min_low(u->low, low, v->stacked);
   }
   if (u->low != u->order)
     return;
@@ -466,6 +465,9 @@ void v2_run_project(Project *p) {
     run_phase(p, V2_PARSE);
   for (size_t i = 0; i < p->count; i++) {
     Module *m = p->files[i];
+    /* 型グラフを作り直すたびに、前回のグラフの行表を捨てる。 */
+    m->v2_index = i;
+    m->lines_cache = NULL;
     if (!ready) {
       m->unsupported = true;
       if (!m->unsupported_reason)

@@ -404,6 +404,8 @@ typedef struct Checker {
   uint32_t mapped_literal;
   PendingConstraint *return_queries, *alias_bases, *return_aliases, *inferred_bounds, *constraints, *instantiations, *projections, *input_checks, *predicate_checks;
   PendingConstraint *overload_checks, *overload_results;
+  /* 確定代入の判定で、戻らないと仮定した呼び出し文。argumentに観測した型を残し、finish_moduleで確かめる。 */
+  PendingConstraint *never_calls;
   TypeGraph graph;
   Project *project;
   Module *module;
@@ -605,14 +607,21 @@ struct LibraryLines {
 };
 
 static uint32_t library_line(Checker *c, uint32_t pos, uint32_t *start) {
-  struct LibraryLines *lines = c->graph.library_lines;
-  while (lines && lines->source != c->source)
-    lines = lines->next;
-  if (!lines) {
-    lines = NEW(c->graph.arena, struct LibraryLines);
-    lines->source = c->source;
-    lines->next = c->graph.library_lines;
-    c->graph.library_lines = lines;
+  struct LibraryLines *lines = c->module->lines_cache;
+  /* 標準ライブラリの宣言は、利用側のモジュールのままソースだけを差し替えて検査することがある。 */
+  if (!lines || lines->source != c->source) {
+    lines = c->graph.library_lines;
+    while (lines && lines->source != c->source)
+      lines = lines->next;
+    if (!lines) {
+      lines = NEW(c->graph.arena, struct LibraryLines);
+      lines->source = c->source;
+      lines->next = c->graph.library_lines;
+      c->graph.library_lines = lines;
+    }
+    const char *own = c->module->source;
+    if (own && (c->source == own || (!strncmp(own, "\xef\xbb\xbf", 3) && c->source == own + 3)))
+      c->module->lines_cache = lines;
   }
   /* Only '\n' and '\r' can end a line, so memchr skips ordinary text. The
      bounded window keeps a source with only '\r' endings linear. */
@@ -53866,6 +53875,10 @@ static bool check_statement(Checker *c, uint32_t i) {
       if (sig && sig->predicate && sig->first_name && !sig->generic && !sig->overload)
         narrow_binding(c, text(c, child(c, call, 1)), sig->predicate);
     }
+    /* 同じ文を複数回検査することがある。一度でもnever以外になれば、以後はneverに戻さない。 */
+    for (PendingConstraint *use = c->never_calls; use; use = use->next)
+      if (use->syntax == i && type > TYPE_POISON)
+        use->argument = use->argument && use->argument != type ? TYPE_POISON : type;
     if (type == TYPE_NEVER && node(c, child(c, i, 0)).kind == KCallExpression)
       c->terminated = true;
     return type != TYPE_POISON;
@@ -55877,6 +55890,16 @@ static bool active_references(const Project *p, const V2Snapshot *lib, const Mod
   return true;
 }
 
+/* 確定代入（TS2454）の判定で、構文木の節ごとに持つ印。
+   SETは「この節が正常に終わったなら代入済み」で、必ず抜ける文にも付く。
+   BREAK・CONTINUE・LABELは「代入前かもしれない位置から外へ飛ぶ文を含む」、TARGETは「代入先に変数を含む」。 */
+enum { DA_SET = 1, DA_BREAK = 2, DA_CONTINUE = 4, DA_LABEL = 8, DA_TARGET = 16, DA_JUMP = DA_BREAK | DA_CONTINUE | DA_LABEL };
+/* varの有効範囲を区切る節。 */
+#define DA_VAR_SCOPE(kind) \
+  ((kind) == KSourceFile || (kind) == KModuleBlock || (kind) == KFunctionDeclaration || (kind) == KFunctionExpression || \
+   (kind) == KArrowFunction || (kind) == KMethodDeclaration || (kind) == KClassStaticBlockDeclaration || \
+   (kind) == KConstructor || (kind) == KGetAccessor || (kind) == KSetAccessor)
+
 bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *graph,
                        const V2Ast *ast, const V2Snapshot *lib) {
   Module *m = p->files[index];
@@ -55961,7 +55984,8 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   /* 評価順序、private名の可視範囲、継承の循環は、後段の型検査では診断しない。
      構文だけで安全と言い切れない形は、誤って受理しないようにここで辞退する。 */
   if (!p->lint && !m->declaration && !c.no_check) {
-    uint32_t heirs = 0;
+    uint32_t heirs = 0, *uses = NULL;
+    uint8_t *da = NULL;
     for (uint32_t i = 0; i < ast->nodes_len; i++) {
       V2AstNode n = node(&c, i);
       if (n.kind == KClassDeclaration || n.kind == KClassExpression || n.kind == KInterfaceDeclaration)
@@ -56091,7 +56115,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
           }
         }
       }
-      /* TS2454: 初期化子のないletとvar。最初の読み取りより前に、必ず通る代入があるときだけ受理する。 */
+      /* TS2454: 初期化子のないletとvar。すべての読み取りで、必ず先に通る代入があるときだけ受理する。 */
       if (n.kind == KVariableDeclaration && n.child_count == 2 && n.parent != V2_NONE &&
           node(&c, n.parent).kind == KVariableDeclarationList && !(node(&c, n.parent).flags & 6) &&
           node(&c, child(&c, i, 0)).kind == KIdentifier) {
@@ -56107,25 +56131,135 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
           uint16_t part = node(&c, child(&c, type, k)).kind;
           skip = part == KUndefinedKeyword || part == KAnyKeyword || part == KUnknownKeyword;
         }
-        uint32_t scope = skip ? V2_NONE : node(&c, stmt).parent, pending = V2_NONE;
-        /* 入れ子の関数からの読み取りは、どこかに確定代入があればTS2454にならない。
-           1巡目で入れ子の関数の中の代入を探し、2巡目で読み取りを調べる。 */
-        bool assigned = false, captured = false, captured_write = false, shadowed = false;
-        for (size_t visit = 0; !skip && !assigned && visit < 2 * (size_t)ast->nodes_len; visit++) {
-          bool collecting = visit < ast->nodes_len;
-          uint32_t u = (uint32_t)(collecting ? visit : visit - ast->nodes_len);
+        if (skip)
+          continue;
+        /* letの有効範囲はブロック（case節ではcaseの並び全体）、varの有効範囲は関数全体になる。 */
+        bool lexical = node(&c, n.parent).flags & 1;
+        uint32_t scope = node(&c, stmt).parent;
+        for (;; scope = node(&c, scope).parent) {
+          uint16_t at = node(&c, scope).kind;
+          if (lexical ? at != KCaseClause && at != KDefaultClause : DA_VAR_SCOPE(at))
+            break;
+        }
+        /* 構文木は後順なので、scopeの部分木はlowからscopeまでの連続した添字に並ぶ。 */
+        uint32_t low = scope, found = 0, shadows = 0;
+        while (node(&c, low).child_count)
+          low = child(&c, low, 0);
+        if (!uses) {
+          uses = alloc_zero(graph->arena, ast->nodes_len * sizeof *uses);
+          da = alloc_zero(graph->arena, ast->nodes_len * sizeof *da);
+        }
+        /* 同じ綴りの識別子を集める。usesの先頭側に値としての使用を、末尾側に別の宣言の有効範囲を置く。 */
+        for (uint32_t u = low; u < scope; u++) {
           if (u == id || node(&c, u).kind != KIdentifier || ast->atoms[u].length != ast->atoms[id].length ||
               memcmp(c.source + ast->atoms[u].start, c.source + ast->atoms[id].start, ast->atoms[u].length))
             continue;
-          uint32_t up = node(&c, u).parent, step = u;
-          if ((node(&c, up).kind == KPropertyAccessExpression || node(&c, up).kind == KPropertyAssignment) &&
-              (child(&c, up, 0) == u) == (node(&c, up).kind == KPropertyAssignment))
+          uint32_t up = node(&c, u).parent, at = 0;
+          V2AstNode holder = node(&c, up);
+          while (child(&c, up, at) != u)
+            at++;
+          uint16_t before = at ? node(&c, child(&c, up, at - 1)).kind : KUnknown;
+          bool declares = false;
+          switch (holder.kind) {
+          /* 型の中の名前、メンバー名、ラベル、再エクスポートは値を読まない。 */
+          case KTypeReference: case KQualifiedName: case KTypeQuery: case KTypeParameter: case KTypePredicate:
+          case KNamedTupleMember: case KInterfaceDeclaration: case KTypeAliasDeclaration: case KPropertySignature:
+          case KMethodSignature: case KMethodDeclaration: case KGetAccessor: case KSetAccessor: case KExportSpecifier:
+          case KLabeledStatement: case KBreakStatement: case KContinueStatement: case KMetaProperty:
+          case KJsxNamespacedName:
             continue;
-          while (step != V2_NONE && node(&c, step).parent != scope)
-            step = node(&c, step).parent;
+          case KPropertyAccessExpression:
+            if (at)
+              continue;
+            break;
+          case KPropertyAssignment:
+            if (at + 1 < holder.child_count)
+              continue;
+            break;
+          case KPropertyDeclaration: case KEnumMember: case KJsxAttribute:
+            if (!at)
+              continue;
+            break;
+          case KFunctionDeclaration: case KFunctionExpression: case KClassDeclaration: case KClassExpression:
+          case KEnumDeclaration: case KModuleDeclaration:
+            declares = true;
+            break;
+          case KVariableDeclaration:
+            declares = !at;
+            break;
+          case KParameter:
+            declares = !at || before == KDotDotDotToken || before == KDecorator || before == KReadonlyKeyword ||
+                before == KOverrideKeyword || v2_check_is_access_modifier(before);
+            break;
+          case KBindingElement: {
+            /* 分割代入の{ key: name }では、コロンの前がプロパティ名、後ろが変数名になる。 */
+            V2LexerState colon = {.s = c.source, .size = holder.end, .end = node(&c, u).end};
+            v2_next(&colon);
+            if (colon.kind == KColonToken)
+              continue;
+            declares = !at || before == KDotDotDotToken;
+            if (!declares) {
+              colon = (V2LexerState){.s = c.source, .size = holder.end, .end = node(&c, child(&c, up, at - 1)).end};
+              v2_next(&colon);
+              declares = colon.kind == KColonToken;
+            }
+            break;
+          }
+          default: break;
+          }
+          if (!declares) {
+            uses[found++] = u;
+            continue;
+          }
+          uint32_t region = up;
+          while (node(&c, region).kind == KBindingElement || node(&c, region).kind == KObjectBindingPattern ||
+                 node(&c, region).kind == KArrayBindingPattern)
+            region = node(&c, region).parent;
+          uint16_t owner = node(&c, region).kind;
+          bool hoisted = false;
+          if (owner == KVariableDeclaration && node(&c, node(&c, region).parent).kind == KVariableDeclarationList) {
+            region = node(&c, region).parent;
+            hoisted = !(node(&c, region).flags & 7);
+          }
+          if (owner != KFunctionExpression && owner != KClassExpression)
+            region = node(&c, region).parent;
+          for (;; region = node(&c, region).parent) {
+            uint16_t kind_at = node(&c, region).kind;
+            if (hoisted ? DA_VAR_SCOPE(kind_at)
+                        : kind_at != KVariableStatement && kind_at != KCaseClause && kind_at != KDefaultClause)
+              break;
+          }
+          /* 同じ有効範囲での再宣言は同じ変数なので、隠す宣言として扱わない。 */
+          if (region < scope)
+            uses[ast->nodes_len - ++shadows] = region;
+        }
+        /* 値としての使用を、代入と読み取りに分ける。入れ子の関数からの読み取りは、
+           どこかに確定代入があればTS2454にならない。 */
+        memset(da + low, 0, scope - low);
+        uint32_t reads = 0, missing = id;
+        bool captured = false, written = false;
+        for (uint32_t k = 0; k < found; k++) {
+          uint32_t u = uses[k], up = node(&c, u).parent;
+          bool other = false;
+          for (uint32_t h = 1; !other && h <= shadows; h++) {
+            uint32_t region = uses[ast->nodes_len - h], via = u, w = up;
+            if (node(&c, region).pos > node(&c, u).pos || node(&c, region).end < node(&c, u).end)
+              continue;
+            for (; w < region; w = node(&c, w).parent)
+              via = w;
+            if (w != region)
+              continue;
+            /* 計算されたキー、デコレータ、for-ofの右辺は、宣言の有効範囲の外で評価される。 */
+            uint16_t at = node(&c, via).kind, owner = node(&c, region).kind;
+            other = at != KComputedPropertyName && at != KDecorator &&
+                ((owner != KForInStatement && owner != KForOfStatement) ||
+                 child(&c, region, node(&c, region).child_count - 2) != via);
+          }
+          if (other)
+            continue;
           /* その場で呼ばれる関数式、計算されたキー、デコレータは、外側の流れの中で評価される。 */
           bool inner = false, eager = false;
-          for (uint32_t w = up; step != V2_NONE && !inner && w != scope; w = node(&c, w).parent) {
+          for (uint32_t w = up; !inner && w != scope; w = node(&c, w).parent) {
             uint16_t at = node(&c, w).kind;
             bool boundary = at == KFunctionDeclaration || at == KMethodDeclaration || at == KConstructor ||
                 at == KGetAccessor || at == KSetAccessor;
@@ -56144,55 +56278,260 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
               eager = false;
             }
           }
-          if (collecting) {
-            uint16_t at = node(&c, up).kind;
-            /* 同名の宣言があると、入れ子の代入がこの変数のものとは限らない。 */
-            shadowed |= step != V2_NONE && (at == KParameter || at == KBindingElement || at == KFunctionDeclaration ||
-                at == KFunctionExpression || at == KClassDeclaration || at == KClassExpression || at == KEnumDeclaration ||
-                (at == KVariableDeclaration && child(&c, up, 0) == u));
-            if (inner && at == KBinaryExpression && node(&c, up).child_count == 3 && child(&c, up, 0) == u) {
-              uint16_t op = node(&c, child(&c, up, 1)).kind;
-              captured_write |= op == KEqualsToken || op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
-                  op == KQuestionQuestionEqualsToken;
-            }
+          /* 分割代入のパターンをたどり、=の左辺かfor-of・for-inの変数なら代入とみなす。 */
+          uint32_t part = u, to = up;
+          while (node(&c, to).kind == KParenthesizedExpression || node(&c, to).kind == KArrayLiteralExpression ||
+                 node(&c, to).kind == KObjectLiteralExpression || node(&c, to).kind == KSpreadElement ||
+                 node(&c, to).kind == KSpreadAssignment ||
+                 (node(&c, to).kind == KShorthandPropertyAssignment && child(&c, to, 0) == part) ||
+                 (node(&c, to).kind == KPropertyAssignment && child(&c, to, node(&c, to).child_count - 1) == part)) {
+            part = to;
+            to = node(&c, to).parent;
+          }
+          V2AstNode target = node(&c, to);
+          uint16_t op = target.kind == KBinaryExpression && child(&c, to, 0) == part ? node(&c, child(&c, to, 1)).kind : KUnknown;
+          bool assigns = op == KEqualsToken || ((target.kind == KForOfStatement || target.kind == KForInStatement) &&
+              child(&c, to, target.child_count - 3) == part);
+          written |= assigns || op == KBarBarEqualsToken || op == KAmpersandAmpersandEqualsToken ||
+              op == KQuestionQuestionEqualsToken;
+          if (assigns) {
+            da[u] = DA_TARGET;
             continue;
           }
-          if (step == V2_NONE) {
-            /* varは宣言したブロックの外から、case節のletは他の節からも読める。 */
-            if ((!(node(&c, n.parent).flags & 1) || node(&c, scope).kind == KCaseClause ||
-                 node(&c, scope).kind == KDefaultClause) && node(&c, u).pos >= n.end)
-              return decline(&c, u, "variable used outside its declaring block");
+          /* TypeScriptは、x!の形の読み取りを代入済みとみなす。 */
+          if (node(&c, up).kind == KNonNullExpression)
             continue;
-          }
-          if (pending != V2_NONE && step != pending) {
-            assigned = true;
-            break;
-          }
-          if (node(&c, step).kind == KFunctionDeclaration || (inner && captured_write && !shadowed)) {
+          if (inner)
             captured = true;
-            continue;
-          }
-          if (node(&c, u).end <= n.end || node(&c, up).kind == KPropertySignature || node(&c, up).kind == KMethodSignature)
-            continue;
-          uint32_t expr = up == V2_NONE ? V2_NONE : node(&c, up).parent;
-          bool covered = assigns_field(&c, step, text(&c, id), 0);
-          /* tryで代入し、catchが代入するか必ず抜けるなら、後続の文では代入済みになる。 */
-          if (!covered && node(&c, step).kind == KTryStatement && node(&c, step).child_count >= 2 &&
-              node(&c, child(&c, step, 1)).kind == KCatchClause && node(&c, child(&c, step, 1)).child_count &&
-              assigns_field(&c, child(&c, step, 0), text(&c, id), 0)) {
-            uint32_t handler = child(&c, child(&c, step, 1), node(&c, child(&c, step, 1)).child_count - 1);
-            uint32_t count = node(&c, handler).kind == KBlock ? node(&c, handler).child_count : 0;
-            uint16_t last = count ? node(&c, child(&c, handler, count - 1)).kind : KSourceFile;
-            covered = last == KReturnStatement || last == KThrowStatement || assigns_field(&c, handler, text(&c, id), 0);
-          }
-          if (node(&c, up).kind != KBinaryExpression || child(&c, up, 0) != u ||
-              node(&c, child(&c, up, 1)).kind != KEqualsToken || expr == V2_NONE ||
-              node(&c, expr).kind != KExpressionStatement || !covered)
-            return decline(&c, u, "variable may be used before being assigned");
-          pending = step;
+          else
+            uses[reads++] = u;
         }
-        if (captured && !(captured_write && !shadowed) && !assigned && pending == V2_NONE)
+        if (captured && !written)
           return decline(&c, i, "captured variable is never assigned");
+        /* 1巡目は構文だけで判定する。足りなければ2巡目で、分岐の末尾にある呼び出しが戻らないと仮定する。 */
+        bool covered = !reads;
+        for (unsigned round = 0; !covered && round < 2; round++) {
+          for (uint32_t w = low; w < scope; w++) {
+            V2AstNode m = node(&c, w);
+            if (m.kind == KIdentifier)
+              continue;
+            uint32_t count = m.child_count;
+            uint8_t first = count ? da[child(&c, w, 0)] : 0, last = count ? da[child(&c, w, count - 1)] : 0, bits = 0;
+            switch (m.kind) {
+            case KBlock: case KCaseClause: case KDefaultClause:
+              for (uint32_t k = m.kind == KCaseClause; k < count && !(bits & DA_SET); k++)
+                bits |= da[child(&c, w, k)] & (DA_SET | DA_JUMP);
+              break;
+            case KReturnStatement: case KThrowStatement:
+              bits = DA_SET;
+              break;
+            case KBreakStatement:
+              bits = DA_SET | (count ? DA_LABEL : DA_BREAK);
+              break;
+            case KContinueStatement:
+              bits = DA_SET | (count ? DA_LABEL : DA_CONTINUE);
+              break;
+            case KIfStatement:
+              if (first & DA_SET)
+                bits = DA_SET;
+              else {
+                uint8_t then = da[child(&c, w, 1)];
+                bits = (then | last) & DA_JUMP;
+                if (count == 3)
+                  bits |= then & last & DA_SET;
+              }
+              break;
+            case KWhileStatement:
+              bits = last & DA_LABEL;
+              if (first & DA_SET)
+                bits = DA_SET;
+              else if (node(&c, child(&c, w, 0)).kind == KTrueKeyword && !(last & (DA_BREAK | DA_LABEL)))
+                bits = DA_SET;
+              break;
+            case KDoStatement:
+              bits = first & DA_LABEL;
+              if (!(first & (DA_BREAK | DA_LABEL)) &&
+                  ((last & DA_SET) || ((first & DA_SET) && !(first & DA_CONTINUE))))
+                bits = DA_SET;
+              break;
+            case KForStatement: {
+              uint32_t head = child(&c, w, 0);
+              bool init = count > 1 && c.source[node(&c, head).pos - 1] == '(';
+              V2LexerState semi = {.s = c.source, .size = m.end, .end = init ? node(&c, head).end : m.pos};
+              if (!init) {
+                v2_next(&semi);
+                v2_next(&semi);
+              }
+              v2_next(&semi);
+              v2_next(&semi);
+              bits = last & DA_LABEL;
+              if ((init && (first & DA_SET)) || (semi.kind == KSemicolonToken && !(last & (DA_BREAK | DA_LABEL))))
+                bits = DA_SET;
+              break;
+            }
+            case KForInStatement: case KForOfStatement:
+              bits = da[child(&c, w, count - 2)] & DA_SET ? DA_SET : last & DA_LABEL;
+              break;
+            case KSwitchStatement:
+              bits = first & DA_SET ? DA_SET : last & (DA_SET | DA_CONTINUE | DA_LABEL);
+              break;
+            case KCaseBlock: {
+              /* defaultがあり、末尾の節の終わりとすべてのbreakで代入済みなら、switchの後でも代入済みになる。 */
+              bool fallback = false;
+              for (uint32_t k = 0; k < count; k++) {
+                bits |= da[child(&c, w, k)] & DA_JUMP;
+                fallback |= node(&c, child(&c, w, k)).kind == KDefaultClause;
+              }
+              if (fallback && (last & DA_SET) && !(bits & DA_BREAK))
+                bits |= DA_SET;
+              bits &= DA_SET | DA_CONTINUE | DA_LABEL;
+              break;
+            }
+            case KLabeledStatement:
+              bits = last & DA_LABEL ? last & DA_JUMP : last & (DA_SET | DA_JUMP);
+              break;
+            case KCatchClause:
+              bits = last & (DA_SET | DA_JUMP);
+              break;
+            case KTryStatement: {
+              bool handled = count > 1 && node(&c, child(&c, w, 1)).kind == KCatchClause;
+              bool finally = count > 1 && node(&c, child(&c, w, count - 1)).kind == KBlock;
+              uint8_t handler = handled ? da[child(&c, w, 1)] : DA_SET;
+              bits = ((first | handler) & DA_JUMP) | (first & handler & DA_SET);
+              if (finally)
+                bits = last & DA_SET ? last & (DA_SET | DA_JUMP) : bits | (last & DA_JUMP);
+              break;
+            }
+            case KBinaryExpression: {
+              uint32_t left = child(&c, w, 0);
+              uint16_t op = node(&c, child(&c, w, 1)).kind;
+              if (op == KEqualsToken) {
+                /* パターンの中の既定値は評価されるとは限らないので、左辺がパターンなら代入先だけを数える。 */
+                bool pattern = node(&c, left).kind == KArrayLiteralExpression || node(&c, left).kind == KObjectLiteralExpression;
+                bits = first & DA_TARGET;
+                if ((first & DA_TARGET) || (last & DA_SET) || (!pattern && (first & DA_SET)))
+                  bits |= DA_SET;
+              } else if (op == KAmpersandAmpersandToken || op == KBarBarToken || op == KQuestionQuestionToken ||
+                         op == KAmpersandAmpersandEqualsToken || op == KBarBarEqualsToken || op == KQuestionQuestionEqualsToken)
+                bits = first & DA_SET;
+              else
+                bits = (first | last) & DA_SET;
+              break;
+            }
+            case KConditionalExpression:
+              bits = (first | (da[child(&c, w, 2)] & last)) & DA_SET;
+              break;
+            case KParenthesizedExpression: case KSpreadElement: case KSpreadAssignment:
+              bits = first & (DA_SET | DA_TARGET);
+              break;
+            case KArrayLiteralExpression: case KObjectLiteralExpression: case KPropertyAssignment:
+              /* 直下のa = bは、パターンの既定値かもしれないので代入先だけを数える。 */
+              for (uint32_t k = 0; k < count; k++) {
+                uint32_t item = child(&c, w, k);
+                bool fallback = node(&c, item).kind == KBinaryExpression && node(&c, child(&c, item, 1)).kind == KEqualsToken;
+                bits |= da[item] & (fallback ? DA_TARGET : DA_SET | DA_TARGET);
+              }
+              break;
+            case KShorthandPropertyAssignment:
+              bits = first & DA_TARGET;
+              break;
+            /* 後で実行される本体、条件付きで評価される既定値、名前空間の中の代入は数えない。 */
+            case KFunctionDeclaration: case KFunctionExpression: case KArrowFunction: case KMethodDeclaration:
+            case KClassStaticBlockDeclaration: case KConstructor: case KGetAccessor: case KSetAccessor:
+            case KClassDeclaration: case KClassExpression: case KModuleDeclaration: case KEnumDeclaration:
+            case KBindingElement: case KParameter: case KDecorator: case KWithStatement:
+              break;
+            case KExpressionStatement: {
+              bits = first & DA_SET;
+              uint32_t call = child(&c, w, 0);
+              if (!round || bits || node(&c, call).kind != KCallExpression || (node(&c, call).flags & 32))
+                break;
+              uint32_t callee = child(&c, call, 0);
+              while (node(&c, callee).kind == KPropertyAccessExpression && !(node(&c, callee).flags & 32))
+                callee = child(&c, callee, 0);
+              V2AstNode holder = node(&c, m.parent);
+              V2AstNode outer = holder.parent == V2_NONE ? holder : node(&c, holder.parent);
+              bool exits = (node(&c, callee).kind == KIdentifier || node(&c, callee).kind == KThisKeyword) &&
+                  (holder.kind == KIfStatement ? holder.child_count == 3
+                   : child(&c, m.parent, holder.child_count - 1) == w &&
+                     (holder.kind == KCaseClause || holder.kind == KDefaultClause ||
+                      (holder.kind == KBlock && (outer.kind == KCatchClause || outer.kind == KTryStatement ||
+                       outer.kind == KCaseClause || outer.kind == KDefaultClause ||
+                       (outer.kind == KIfStatement && outer.child_count == 3)))));
+              /* 手前の文で代入済みなら、仮定は要らない。 */
+              for (uint32_t k = 0; exits && holder.kind != KIfStatement && k + 1 < holder.child_count; k++)
+                exits = !(da[child(&c, m.parent, k)] & DA_SET);
+              for (uint32_t q = m.parent; exits && q < scope; q = node(&c, q).parent)
+                exits = !DA_VAR_SCOPE(node(&c, q).kind);
+              if (!exits)
+                break;
+              PendingConstraint *assumed = NEW(graph->arena, PendingConstraint);
+              *assumed = (PendingConstraint){.syntax = w, .next = c.never_calls};
+              c.never_calls = assumed;
+              bits = DA_SET;
+              break;
+            }
+            case KPropertyAccessExpression: case KElementAccessExpression: case KCallExpression:
+            case KTaggedTemplateExpression:
+              /* ?.を含む連鎖では、先頭だけが必ず評価される。 */
+              if (m.flags & 32) {
+                bits = first & DA_SET;
+                break;
+              }
+              /* fallthrough */
+            default:
+              for (uint32_t k = 0; k < count; k++)
+                bits |= da[child(&c, w, k)] & DA_SET;
+              break;
+            }
+            da[w] = bits;
+          }
+          covered = true;
+          for (uint32_t k = 0; covered && k < reads; k++) {
+            /* 読み取りから外側へたどり、必ず先に評価される兄弟のどれかで代入済みになるかを調べる。 */
+            covered = false;
+            missing = uses[k];
+            for (uint32_t part = missing; !covered && part != scope; part = node(&c, part).parent) {
+              uint32_t up = node(&c, part).parent, at = 0;
+              V2AstNode m = node(&c, up);
+              while (child(&c, up, at) != part)
+                at++;
+              uint8_t first = da[child(&c, up, 0)];
+              switch (m.kind) {
+              case KBlock: case KModuleBlock: case KSourceFile: case KCaseClause: case KDefaultClause:
+              case KVariableDeclarationList: case KCallExpression: case KNewExpression: case KElementAccessExpression:
+              case KTaggedTemplateExpression: case KTemplateExpression: case KObjectLiteralExpression:
+              case KJsxElement: case KJsxFragment: case KJsxOpeningElement: case KJsxSelfClosingElement: case KJsxAttributes:
+                /* letの宣言より前にある兄弟は数えない。case節の式は、fallthroughでは評価されない。 */
+                for (uint32_t h = m.kind == KCaseClause; !covered && h < at; h++)
+                  covered = (!lexical || child(&c, up, h) > i) && (da[child(&c, up, h)] & DA_SET);
+                break;
+              case KIfStatement: case KWhileStatement: case KSwitchStatement:
+                covered = at && (first & DA_SET);
+                break;
+              case KConditionalExpression:
+                covered = at > 1 && (first & DA_SET);
+                break;
+              case KDoStatement:
+                covered = at && (first & DA_SET) && !(first & (DA_CONTINUE | DA_LABEL));
+                break;
+              case KForStatement:
+                covered = at && (first & DA_SET) && c.source[node(&c, child(&c, up, 0)).pos - 1] == '(';
+                break;
+              case KForInStatement: case KForOfStatement:
+                covered = at + 1 == m.child_count &&
+                    ((da[child(&c, up, at - 1)] & DA_SET) || (da[child(&c, up, at - 2)] & DA_TARGET));
+                break;
+              case KBinaryExpression:
+                covered = at == 2 && node(&c, child(&c, up, 1)).kind != KEqualsToken && (first & DA_SET);
+                break;
+              default: break;
+              }
+            }
+          }
+        }
+        if (!covered)
+          return decline(&c, missing, "variable may be used before being assigned");
       }
     }
     /* TS2310とTS2506: 基底がすべて解決済みの宣言を順に外し、残った循環を辞退する。 */
@@ -56431,6 +56770,12 @@ static bool validate_pending(Checker *c, bool tracing) {
       (*c->graph.relations_epoch)++;
     } else
       c->graph.types[p->argument].default_type = domain;
+  }
+  /* 型引数の制約違反は型エラーで、lintは報告しない。上の射影は型グラフを書き換え、
+     本体の型付けとlintの判定がその結果を読むので、lintでも省かない。 */
+  if (c->project->lint) {
+    c->projections = c->constraints = NULL;
+    return !failed;
   }
   for (PendingConstraint *p = c->constraints; p; p = p->next) {
     TypeId raw_constraint = p->forward_parameter ? c->graph.types[p->constraint].base : p->constraint;
@@ -56676,6 +57021,37 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
   c->graph = *graph;
   bool ok = (c->no_check || statement(c, c->ast->root)) && v2_bind(c->ast, c->module->source, export_binding, c) &&
             validate_pending(c, false);
+  /* TypeScriptが到達不能とみなすのは、戻り値にneverを明記した関数の呼び出しだけになる。
+     推論でneverになった関数を除くため、同じ名前の宣言がすべてneverを明記していることも確かめる。 */
+  for (PendingConstraint *use = c->never_calls; ok && use; use = use->next) {
+    uint32_t callee = child(c, child(c, use->syntax, 0), 0);
+    if (node(c, callee).kind == KPropertyAccessExpression)
+      callee = child(c, callee, node(c, callee).child_count - 1);
+    V2Atom name = c->ast->atoms[callee];
+    bool proven = use->argument == TYPE_NEVER, declared = false;
+    for (size_t k = 0; proven && k < c->project->count; k++) {
+      Checker *owner = c->modules[k].checker;
+      for (uint32_t u = 0; owner && proven && u < owner->ast->nodes_len; u++) {
+        V2Atom same = owner->ast->atoms[u];
+        if (node(owner, u).kind != KIdentifier || same.length != name.length ||
+            memcmp(owner->source + same.start, c->source + name.start, name.length))
+          continue;
+        uint32_t up = node(owner, u).parent;
+        V2AstNode use_at = node(owner, up);
+        if (use_at.kind == KFunctionDeclaration || use_at.kind == KMethodDeclaration) {
+          proven = false;
+          for (uint32_t h = 0; h < use_at.child_count; h++)
+            proven |= node(owner, child(owner, up, h)).kind == KNeverKeyword;
+          declared = true;
+        } else
+          proven = (use_at.kind == KCallExpression && child(owner, up, 0) == u) ||
+              (use_at.kind == KPropertyAccessExpression && child(owner, up, 0) != u) ||
+              ((use_at.kind == KImportSpecifier || use_at.kind == KExportSpecifier) && use_at.child_count == 1);
+      }
+    }
+    if (!proven || !declared)
+      ok = decline(c, use->syntax, "variable may be used before being assigned");
+  }
   for (uint32_t k = 0; ok && k < node(c, c->ast->root).child_count; k++) {
     uint32_t i = child(c, c->ast->root, k);
     if (!c->checked[i] && node(c, i).kind == KExportDeclaration)
