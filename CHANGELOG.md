@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-22
+
+### Fixed
+
+- **pnpm Symlinked `@types/node` Resolution (`@pulsec/check@0.7.2`)**: Resolve `realpath` on `@types/node/index.d.ts` before locating sibling `undici-types`, accept both `"node:<mod>"` and `"<mod>"` primary module declarations (supporting `@types/node@26.x`), preserve `async_hooks.d.ts` source in `node_async_source`, and include Node capability flags in the `pulsec-check-c` cache key. Unblocks `types: ["node"]` in pnpm strict layouts (such as `fireemu/ui`).
+- **Native `kysely` Type-Aware Lint Coverage (`@pulsec/check@0.7.2`, `@pulsec/lint@0.6.3`)**: Fixed `@ts-ignore` conditional callback decline in `v2/check.c` so `kysely` (305 files) runs 100% natively in `pulsec-check-c lint` without falling back (Ubuntu CI median `283.8ms` → `228.8ms`).
+
+### Performance
+
+- **Type-Aware Lint Hot-Path Optimizations (`@pulsec/check@0.7.2`, `@pulsec/lint@0.6.3`)**: Skip unused `lint_expected` / `seen` allocations when `no-misused-promises` is disabled, skip checker-only predicate/overload/`in`-variance pending validations and assignment error formatting in `lint` mode, skip type-annotation and childless subtrees during `v2_lint_walk`, add length pre-checks before identifier comparisons, and replace linear module lookup in `link_module` with O(1) `v2_index`.
+
 ## [0.12.2] - 2026-12-22
 
 ### Fixed
