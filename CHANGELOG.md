@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+### Added
+
+- **Four New `@pulsec/*` Packages**:
+  - **`@pulsec/css@0.1.0`**: Native C11 CSS parser, minifier, and bundler (9 PAL-proved scanning kernels, `0 legacy`) with full `@pulsec/bundler` CSS extraction/asset integration — `6.77x` faster than `lightningcss` on `minifyCss` (`0.100 ms` / `261.2 MB/s`) and `3.83x` faster on `bundleCss` (`0.234 ms`) on Ubuntu 24.04 CI.
+  - **`@pulsec/wasm@0.1.0`**: Zero-dependency freestanding `wasm32-unknown-unknown` compiler binary (**349.1 KiB raw / 126.8 KiB gzip / 107.9 KiB brotli**, 0 WASI / 0 external imports) covering `strip`, `dts`, `analyze`, and `minify` for browsers and Edge runtimes, with PAL+CBMC-verified arena allocator and zero-copy `TextEncoder.encodeInto` JS↔WASM bridge (`14.11x` faster than native `esbuild` on `strip`, `8.92x` on `minify`).
+  - **`@pulsec/test@0.1.0`**: Zero-config TypeScript/TSX test runner (`pulsec-test`) with `expect()` matchers, WeakMap-scoped `vi.fn`/`vi.spyOn`, and in-process native `@pulsec/node` hook execution — `1.21x–1.30x` faster than `node --test` on cold CLI runs.
+  - **`@pulsec/lsp@0.1.0`**: Unified LSP 3.17 language server (`pulsec-language-server`) combining `@pulsec/check` type diagnostics, `@pulsec/lint` type-aware lint + quickfix/fixAll, and `@pulsec/analyzer` circular dependency and unused import/export detection for VS Code, Neovim, and Zed, with incremental `ts.Program` reuse (`4.61 ms` `didChange` → `publishDiagnostics`, `0.101 ms` `codeAction`).
+- **Full App Support in `pulsec-check-c` (`@pulsec/check@0.7.0`)**:
+  - Native `.tsx` / JSX type checking (`react-jsx` / `react-jsxdev` runtime resolution, JSX spreads, generic components, namespaced attributes, `JSX.ElementType` / `IntrinsicAttributes`, TS2322/TS2741/TS2375).
+  - `noUncheckedIndexedAccess: true` and `exactOptionalPropertyTypes: true` parity (with PAL-proved `v2_check_is_canonical_safe_uint_str`).
+  - Wildcard and exact ambient modules (`*.css`, `*.svg`, `*?raw`, `vite/modulepreload-polyfill`) with 3 PAL-proved matcher kernels (`v2_wildcard_star`, `v2_wildcard_pattern_valid`, `v2_wildcard_match`), `ImportMeta`/`ImportMetaEnv` merging, and emit-only `compilerOptions` validation.
+  - Expanded pinned real-world corpus in `scripts/corpus-smoke.mts` from 28 to **38 OSS repositories** (adding `preact-devtools` TSX, `remeda`, `option-t`, `type-fest`, `typebox`, `ts-toolbelt`, `decode-formdata`, `fxts`, `react-resizable-panels`, `tldts-core`).
+- **Formal Verification Expansion**:
+  - **PulseEquiv**: Proved equivalence of all 13 post-extraction Custard rewrites (`scripts/native-simd-source.mts`, 47/47 checks including 19B `U+2028` NEON public entry and newline mutant).
+  - **CBMC & PAL**: Expanded CBMC/TMC proofs for `v2` type checker invariants (40 proofs), `bundler` tree-shaking/hoisting (3 new PAL-proved hoist predicates), and `minifier` binding/mangling/reserved-word invariants (47 proofs).
+- **CI Benchmarks**: Added `scripts/bench-new-packages.mts` to `.github/workflows/bench.yml` recording `@pulsec/css`, `@pulsec/wasm` (including raw/gzip/brotli binary sizes), `@pulsec/test`, and `@pulsec/lsp` metrics on every push.
+
+### Fixed
+
+- **Soundness Fixes Found by Formal Verification (`@pulsec/check@0.7.0`)**:
+  - Re-check `TYPE_POISON` after `v2_relate_normalize_primitive` in `v2/relate.c` and guard poisoned forward-reference slots in `v2_union` (`v2/types.c`).
+  - Clear relation and union caches on `epoch == 0` wrap-around and always return `UnionScratch` in `v2/relate.c`.
+  - Reject snapshots where multiple symbols share the same declaration index in `v2/snapshot.c`.
+- **Windows Virtual CSS Paths (`@pulsec/bundler@0.5.0`)**: Use POSIX path normalization for virtual CSS imports so Windows bundles resolve virtual stylesheets identically to Linux/macOS.
+
+### Changed
+
+- Upgrade companion packages together with `pulsec` 0.12.0 (`@pulsec/check` 0.7.0, `@pulsec/lint` 0.6.1, `@pulsec/bundler` 0.5.0, `@pulsec/analyzer` 0.4.14, `@pulsec/minifier` 0.2.14, `@pulsec/dts` 0.2.18, `@pulsec/vite` 0.3.18, `@pulsec/vitest` 0.3.18, `@pulsec/node` 0.1.21) and publish initial `0.1.0` releases of `@pulsec/css`, `@pulsec/wasm`, `@pulsec/test`, and `@pulsec/lsp`.
+
 ## [0.11.0] - 2026-12-21
 
 ### Added

@@ -8,19 +8,41 @@
     "url": "git+https://github.com/t-k/pulsec.git",
     "directory": "packages/test"
   },
-  "bugs": { "url": "https://github.com/t-k/pulsec/issues" },
+  "bugs": {
+    "url": "https://github.com/t-k/pulsec/issues"
+  },
   "license": "Apache-2.0",
-  "publishConfig": { "access": "public" },
-  "engines": { "node": "^22.18.0 || >=24.11.0" },
-  "bin": { "pulsec-test": "dist/bin/pulsec-test.mjs" },
-  "dependencies": { "@pulsec/node": "^0.1.20" },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "bin": {
+    "pulsec-test": "dist/bin/pulsec-test.mjs"
+  },
+  "dependencies": {
+    "@pulsec/node": "^0.1.21"
+  },
   "exports": {
     ".": {
-      "import": { "types": "./index.d.ts", "default": "./dist/index.mjs" },
-      "require": { "types": "./index.d.cts", "default": "./dist/index.cjs" }
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     }
   },
-  "files": ["dist/", "index.d.ts", "index.d.cts", "README.md", "LICENSE"],
+  "files": [
+    "dist/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "node ../../scripts/build-ts.mts --package test",
     "prepack": "node ../../scripts/build-ts.mts --package test --clean",

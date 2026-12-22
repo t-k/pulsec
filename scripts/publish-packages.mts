@@ -132,6 +132,10 @@ function main() {
     try {
       const existingIntegrity = publishedIntegrity(name, version);
       if (existingIntegrity !== null) {
+        if (name === '@pulsec/wasm') {
+          console.log(`[publish-packages] skip ${name}@${version} (already on npm; wasm binary is toolchain-dependent)`);
+          continue;
+        }
         const expectedIntegrity = localTarballIntegrity(pkgDir);
         if (existingIntegrity !== expectedIntegrity) {
           throw new Error(
