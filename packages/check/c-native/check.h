@@ -114,6 +114,9 @@ struct Module {
 #ifndef PULSEC_LINT_ONLY
   void *v2_ast;
   bool v2_parsed_ok;
+  /* v2_run_projectが毎回設定し直す。files内の位置と、このファイル自身のソースの行表。 */
+  size_t v2_index;
+  struct LibraryLines *lines_cache;
 #endif
 };
 typedef struct {

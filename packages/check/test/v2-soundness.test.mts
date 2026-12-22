@@ -113,6 +113,17 @@ const rejected: Case[] = [
   { name: 'catch that returns on one branch only', code: 2454, source: 'export function f(g: () => number, b: boolean): number { let r: number; try { r = g() } catch { if (b) { return 0 } } return r }' },
   { name: 'direct read after a nested assignment', code: 2454, source: 'export function f(): number { let r: number; const g = (): void => { r = 1 }; g(); return r }' },
   { name: 'read in an immediately invoked arrow', code: 2454, source: 'export function f(): number { let r: number; const g = (): void => { r = 1 }; g(); return (() => r)() }' },
+  { name: 'break before the assignment in a case', code: 2454, source: 'export function f(k: string, b: boolean): number { let r: number; switch (k) { case "a": if (b) { break } r = 1; break; default: r = 2 } return r }' },
+  { name: 'last clause without an assignment', code: 2454, source: 'export function f(k: string): number { let r: number; switch (k) { default: r = 1; break; case "a": } return r }' },
+  { name: 'labeled break before the assignment', code: 2454, source: 'export function f(b: boolean): number { let r: number; done: { if (b) { break done } r = 1 } return r }' },
+  { name: 'continue before the assignment in do-while', code: 2454, source: 'export function f(b: boolean): number { let r: number; do { if (b) { continue } r = 1 } while (b); return r }' },
+  { name: 'break before the assignment in an endless loop', code: 2454, source: 'export function f(b: boolean): number { let r: number; while (true) { if (b) { break } r = 1; break } return r }' },
+  { name: 'assignment behind a short circuit', code: 2454, source: 'export function f(b: boolean): number { let r: number; if (b && (r = 1)) { } return r }' },
+  { name: 'assignment to a shadowing parameter only', code: 2454, source: 'export function f(): () => number { let r: number; const g = (r: number): number => { r = 1; return r }; g(1); return () => r }' },
+  { name: 'closure read without any assignment', code: 2454, source: 'export function f(): () => number { let r: number; return () => r }' },
+  { name: 'else branch calling a function that returns', code: 2454, source: 'function log(): void { } export function f(b: boolean): number { let r: number; if (b) { r = 1 } else { log() } return r }' },
+  { name: 'else branch calling an inferred never arrow', code: 2454, source: 'const fail = () => { throw new Error() }; export function f(b: boolean): number { let r: number; if (b) { r = 1 } else { fail() } return r }' },
+  { name: 'hoisted var read after a one-armed if', code: 2454, source: 'export function f(b: boolean): number { if (b) { var r: number; r = 1 } return r }' },
 
   // TS2322: 別名の適用時に、制約ではなく実引数で評価する
   { name: 'element of a guarded array argument', code: 2322, source: 'type V<T> = T extends readonly any[] ? T[number] : never; declare const a: V<readonly string[]>; export const n: number = a;' },
@@ -197,6 +208,18 @@ const accepted: Case[] = [
   { name: 'variable including undefined', source: 'export function f(): number | undefined { let r: number | undefined; return r }' },
   { name: 'variable assigned in try with a returning catch', source: 'export function f(g: () => number): number { let r: number; try { r = g() } catch { return 0 } return r }' },
   { name: 'captured variable assigned in the same function', source: 'let cached: number; export function get(): number { return cached ||= 1 }' },
+  // 実プロジェクトで誤って辞退していた、正しい確定代入の形
+  { name: 'switch with a default clause', source: 'export function f(k: string, b: boolean): string { let r: string; switch (k) { case "a": r = "x"; break; case "b": if (b) { r = "y" } else { r = "z" } break; default: r = "w" } return r }' },
+  { name: 'switch with a throwing default clause', source: 'export function f(k: string): number { let r: number; switch (k) { case "a": r = 1; break; default: throw new Error("k") } return r }' },
+  { name: 'closure read before a later assignment', source: 'export function f(): () => number { let r: number; const get = (): number => r; r = 1; return get }' },
+  { name: 'closure read next to a type parameter of the same name', source: 'export function f(): () => number { let r: number; type G = (r: number) => void; const g: G = (n) => { n.toFixed() }; const get = (): number => r; r = 1; g(r); return get }' },
+  { name: 'assignment inside an initializer', source: 'export function f(): number { let r: number; const get = (): number => r; const first = (r = 1); return first + get() }' },
+  { name: 'early return before the assignment', source: 'export function f(b: boolean): number { let r: number; if (b) { return 0 } r = 1; return r }' },
+  { name: 'else-if chain where every path assigns or throws', source: 'export function f(n: number): number { let r: number; if (n > 2) { r = 1 } else if (n > 1) { r = 2 } else { throw new Error("n") } return r }' },
+  { name: 'non-null read after a callback assignment', source: 'export function f(): number { let r: number; const g = (): void => { r = 1 }; g(); return r! }' },
+  { name: 'assignment in a for initializer', source: 'export function f(n: number): number { let i: number; for (i = n; i > 0; i--) { } return i }' },
+  { name: 'else branch calling an explicit never function', source: 'function fail(): never { throw new Error() } export function f(b: boolean): number { let r: number; if (b) { r = 1 } else { fail() } return r }' },
+  { name: 'variables returned by shorthand', source: 'export function f(b: boolean): { p: number; q: number } { let p: number; let q: number; if (b) { p = 1; q = 2 } else { p = 3; q = 4 } return { p, q } }' },
   { name: 'enum member named like a later class', source: 'export enum X { A } export class A { x = 1 }' },
   { name: 'class used after its declaration', source: 'class C {} export const c = new C();' },
   { name: 'class used as a type before its declaration', source: 'export function f(c: C): C { return c } class C {}' },
@@ -215,6 +238,31 @@ for (const { name, source, options } of accepted)
     assert.deepEqual(tscCodes(dir), [], source)
     const actual = native(dir)
     assert.equal(actual.status, 0, `native must accept without falling back:\n${source}\n${actual.output}`)
+  })
+
+// strictNullChecksがオフならTS2454は存在しない。v2はこの設定を対象外として辞退するので、
+// ネイティブが誤ってエラーを報告しないことと、フォールバックを含めたCLIが受理することを確かめる。
+test('strictNullChecks off never reports TS2454', { skip }, (t) => {
+  const source = 'export function f(): number { let r: number; return r }'
+  const dir = makeProject(t, source, { strictNullChecks: false, strictPropertyInitialization: false })
+  assert.deepEqual(tscCodes(dir), [], source)
+  assert.notEqual(native(dir).status, 1)
+  const res = spawnSync(process.execPath, [cli, '-p', join(dir, 'tsconfig.json'), '--json'], { cwd: dir, encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stdout + res.stderr)
+})
+
+// 分割代入とfor-ofの代入先は、本体の検査が未対応で辞退することがある。確定代入の判定では辞退しないことだけを確かめる。
+for (const source of [
+  'export function f(): number { let a: number; let b: number; [a, b] = [1, 2]; return a + b }',
+  'export function f(o: { a: number; b: number }): number { let a: number; let q: number; ({ a, b: q } = o); return a + q }',
+  'export function f(xs: number[]): number { let s = 0; let x: number; for (x of xs) { s += x } return s }',
+])
+  test(`definite assignment sees the target: ${source}`, { skip }, (t) => {
+    const dir = makeProject(t, source)
+    assert.deepEqual(tscCodes(dir), [], source)
+    const actual = native(dir)
+    assert.notEqual(actual.status, 1, actual.output)
+    assert.doesNotMatch(actual.output, /before being assigned|never assigned/)
   })
 
 // 誤りを1つずつ埋め込んだ文を、文脈と組み合わせる。正しい文も混ぜ、誤検出がないことも確かめる。
