@@ -1,10 +1,11 @@
 // TypeScript programs that survive from one edit to the next. A program contains one unsaved buffer;
 // every other file comes from disk. Whatever a program read from disk is recorded and compared with
 // the disk before the program is used again, so no file watcher has to be trusted.
-import { readdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import type TsTypes from 'typescript'
 import { compiler, compilerHost, parseProject, stripBom } from '@pulsec/check/runtime'
+import { toPosix } from './graph.mjs'
 
 type TsModule = typeof TsTypes
 
@@ -44,6 +45,14 @@ const stat = (path: string): Stats | undefined => {
   }
 }
 
+/** Identifies the state of a file or directory. Undefined when it is missing or too young to tell. */
+function stampOf(path: string): string | undefined {
+  const now = Date.now()
+  const info = stat(path)
+  if (!info || Math.max(info.mtimeMs, info.ctimeMs) > now - TIMESTAMP_GRANULARITY_MS) return undefined
+  return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join()
+}
+
 /** A value read from disk, with a cheap way to find out whether it is still what the disk says. */
 class Stamped<T> {
   value: T
@@ -64,21 +73,14 @@ class Stamped<T> {
     this.same = same
     this.stampable = stampable
     // The stamp is taken before reading: a write in between makes it outdated, not wrong.
-    const stamp = this.currentStamp()
+    const stamp = stampOf(path)
     this.value = read(path)
     this.stamp = stampable(this.value) ? stamp : undefined
   }
 
-  private currentStamp(): string | undefined {
-    const now = Date.now()
-    const info = stat(this.path)
-    if (!info || Math.max(info.mtimeMs, info.ctimeMs) > now - TIMESTAMP_GRANULARITY_MS) return undefined
-    return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join()
-  }
-
   /** Whether the value is unchanged. A changed one is replaced. */
   revalidate(): boolean {
-    const stamp = this.currentStamp()
+    const stamp = stampOf(this.path)
     if (stamp !== undefined && stamp === this.stamp) return true
     const value = this.read(this.path)
     const unchanged = this.same(this.value, value)
@@ -124,14 +126,76 @@ function readListing(path: string): Listing {
 
 const sameNames = (a: string[], b: string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
 
-const isFile = (path: string): boolean => !!stat(path)?.isFile()
-const isDirectory = (path: string): boolean => !!stat(path)?.isDirectory()
-const realpath = (path: string): string => {
-  try {
-    return realpathSync.native(path)
-  } catch {
-    return path
+/** The directory of probed paths: one look at it vouches for what was found out about its entries. */
+class ProbedDirectory {
+  /** Whether the entries were the same at the last two revalidations. */
+  unchanged = false
+  private readonly path: string
+  private stamp: string | undefined
+  private location: string | undefined
+
+  constructor(path: string) {
+    this.path = path
+    // Taken before any entry is probed, for the same reason as in `Stamped`.
+    this.stamp = stampOf(path)
   }
+
+  realpath(): string {
+    return (this.location ??= realpath(this.path).value)
+  }
+
+  revalidate(): void {
+    const { stamp, location } = this
+    this.stamp = stampOf(this.path)
+    this.location = undefined
+    this.unchanged =
+      stamp !== undefined && stamp === this.stamp && (location === undefined || location === this.realpath())
+  }
+}
+
+interface Finding<T> {
+  value: T
+  /** Whether it stays the same for as long as the directory of the path does. */
+  settled: boolean
+}
+
+interface Answer<T> {
+  value: T
+  /** Without one, the disk has to be asked again every time. */
+  vouchedBy: ProbedDirectory | undefined
+}
+
+type Probe<T> = (path: string, directory: ProbedDirectory) => Finding<T>
+
+/** What a link points to can change without changing the directory of the link. */
+function probeKind(path: string, matches: (info: Stats) => boolean): Finding<boolean> {
+  let info: Stats | undefined
+  try {
+    info = lstatSync(path, { throwIfNoEntry: false })
+  } catch {
+    return { value: false, settled: false }
+  }
+  const linked = !!info?.isSymbolicLink()
+  if (linked) info = stat(path)
+  return { value: !!info && matches(info), settled: !linked }
+}
+
+const probeFile: Probe<boolean> = (path) => probeKind(path, (info) => info.isFile())
+const probeDirectory: Probe<boolean> = (path) => probeKind(path, (info) => info.isDirectory())
+
+function realpath(path: string): { value: string; found: boolean } {
+  try {
+    return { value: realpathSync.native(path), found: true }
+  } catch {
+    return { value: path, found: false }
+  }
+}
+
+const probeRealpath: Probe<string> = (path, directory) => {
+  const location = directory.realpath()
+  const { value, found } = realpath(path)
+  // An entry that is a link never has its own path as its real path.
+  return { value, settled: found && value === join(location, basename(path)) }
 }
 
 function memoize<T>(memo: Map<string, T>, path: string, create: (path: string) => T): T {
@@ -145,9 +209,11 @@ class DiskView {
   private readonly texts = new Map<string, Stamped<string | undefined>>()
   private earlierTexts: ReadonlyMap<string, Stamped<string | undefined>> | undefined
   private readonly listings = new Map<string, Stamped<Listing>>()
-  private readonly files = new Map<string, boolean>()
-  private readonly directories = new Map<string, boolean>()
-  private readonly realpaths = new Map<string, string>()
+  private readonly files = new Map<string, Answer<boolean>>()
+  private readonly directories = new Map<string, Answer<boolean>>()
+  private readonly realpaths = new Map<string, Answer<string>>()
+  /** The directories of the paths in the three maps above. */
+  private readonly parents = new Map<string, ProbedDirectory>()
 
   /** An empty view that takes texts from `earlier`, which has just been revalidated, instead of the disk. */
   static after(earlier: DiskView): DiskView {
@@ -189,15 +255,35 @@ class DiskView {
   }
 
   isFile(path: string): boolean {
-    return memoize(this.files, path, isFile)
+    return memoize(this.files, path, () => this.ask(probeFile, path)).value
   }
 
   isDirectory(path: string): boolean {
-    return memoize(this.directories, path, isDirectory)
+    return memoize(this.directories, path, () => this.ask(probeDirectory, path)).value
   }
 
   realpath(path: string): string {
-    return memoize(this.realpaths, path, realpath)
+    return memoize(this.realpaths, path, () => this.ask(probeRealpath, path)).value
+  }
+
+  private ask<T>(probe: Probe<T>, path: string): Answer<T> {
+    const directory = memoize(this.parents, dirname(path), (parent) => new ProbedDirectory(parent))
+    const { value, settled } = probe(path, directory)
+    // `dirname` only names the directory that holds the entry when the path is normalized.
+    const normalized = toPosix(resolve(path)) === toPosix(path)
+    return { value, vouchedBy: settled && normalized ? directory : undefined }
+  }
+
+  /** Ask again for whatever no unchanged directory vouches for. Returns false when an answer changed. */
+  private askAgain<T>(answers: Map<string, Answer<T>>, probe: Probe<T>): boolean {
+    let unchanged = true
+    for (const [path, before] of answers) {
+      if (before.vouchedBy?.unchanged) continue
+      const now = this.ask(probe, path)
+      answers.set(path, now)
+      if (now.value !== before.value) unchanged = false
+    }
+    return unchanged
   }
 
   /** Bring every answer up to date. Returns false when one of them changed. */
@@ -206,19 +292,10 @@ class DiskView {
     for (const memo of [this.texts, this.listings]) {
       for (const entry of memo.values()) if (!entry.revalidate()) unchanged = false
     }
-    const probes: [Map<string, unknown>, (path: string) => unknown][] = [
-      [this.files, isFile],
-      [this.directories, isDirectory],
-      [this.realpaths, realpath],
-    ]
-    for (const [memo, probe] of probes) {
-      for (const [path, before] of memo) {
-        const now = probe(path)
-        if (now === before) continue
-        memo.set(path, now)
-        unchanged = false
-      }
-    }
+    for (const directory of this.parents.values()) directory.revalidate()
+    if (!this.askAgain(this.files, probeFile)) unchanged = false
+    if (!this.askAgain(this.directories, probeDirectory)) unchanged = false
+    if (!this.askAgain(this.realpaths, probeRealpath)) unchanged = false
     return unchanged
   }
 }
@@ -243,23 +320,26 @@ class IncrementalProject {
   private program: TsTypes.Program | undefined
   private file = ''
   private text = ''
+  /** The request for which `disk` was last brought up to date. */
+  private request = -1
 
   constructor(ts: TsModule, tsconfig: string | undefined) {
     this.ts = ts
     this.tsconfig = tsconfig
   }
 
-  update(file: string, text: string): TsTypes.Program {
-    // Resolved modules may only be taken over while the disk and the overlaid path stay the same.
-    const reusable = this.disk.revalidate() && this.file === file
-    if (reusable && this.program && this.text === text) return this.program
+  update(file: string, text: string, request: number): TsTypes.Program {
+    const diskUnchanged = this.request === request || this.disk.revalidate()
+    this.request = request
+    if (diskUnchanged && this.program && this.file === file && this.text === text) return this.program
     const crowded = this.disk.size > this.initialAnswers + MAX_EXTRA_ANSWERS
-    const previous = reusable && !crowded ? this.program : undefined
+    // Resolved modules may only be taken over while the same files exist.
+    const previous = diskUnchanged && !crowded && this.hasSameFilesWith(file) ? this.program : undefined
     this.file = file
     this.text = text
     if (!previous) {
       this.disk = DiskView.after(this.disk)
-      this.config = parseProject([file], { tsconfig: this.tsconfig }, this.track({ ...this.ts.sys }))
+      this.config = this.parse(file)
       const optionsKey = JSON.stringify(this.config.options)
       if (optionsKey !== this.optionsKey) this.sources.clear()
       this.optionsKey = optionsKey
@@ -270,6 +350,20 @@ class IncrementalProject {
       this.initialAnswers = this.disk.size
     }
     return this.program
+  }
+
+  private parse(file: string): ReturnType<typeof parseProject> {
+    return parseProject([file], { tsconfig: this.tsconfig }, this.track({ ...this.ts.sys }))
+  }
+
+  /**
+   * Whether replacing the current buffer with one for `file` only changes the content of files, given
+   * an unchanged disk. A buffer always counts as an existing root file, so both have to be that anyway.
+   */
+  private hasSameFilesWith(file: string): boolean {
+    if (this.file === file) return true
+    if (!this.program || !this.disk.isFile(this.file) || !this.disk.isFile(file)) return false
+    return sameNames(this.parse(file).rootNames, this.config!.rootNames)
   }
 
   private host(): TsTypes.CompilerHost {
@@ -340,6 +434,12 @@ class IncrementalProject {
 
 export class ProgramCache {
   private readonly projects = new Map<string, IncrementalProject>()
+  private request = 0
+
+  /** Look at the disk again. The programs of one request share a single, consistent view of it. */
+  beginRequest(): void {
+    this.request++
+  }
 
   /** The program of `tsconfig` in which `file` has the content `text`. It is valid until the next call. */
   programFor(file: string, text: string, tsconfig: string | undefined): TsTypes.Program {
@@ -348,7 +448,7 @@ export class ProgramCache {
     const project = this.projects.get(key) ?? new IncrementalProject(ts, tsconfig)
     // Reinserted last, and only when it did not fail: the state of a failed update is unknown.
     this.projects.delete(key)
-    const program = project.update(file, text)
+    const program = project.update(file, text, this.request)
     this.projects.set(key, project)
     if (this.projects.size > MAX_PROJECTS) this.projects.delete(this.projects.keys().next().value!)
     return program
