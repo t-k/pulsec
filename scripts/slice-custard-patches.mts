@@ -25,7 +25,11 @@ const seeds = [
   'TmtPulseParser_string_end',
   'TmtPulseParser_trivia_from',
   'TmtPulseParser_name_seen',
+  'TmtPulseParser_template_body',
+  'TmtPulseParser_parse_attempt',
 ];
+
+const originals = new Map<string, string>();
 
 function sliceCustard(filePath, includeSimdHeader, renamePrefix) {
   const src = readFileSync(filePath, 'utf8');
@@ -73,10 +77,23 @@ function sliceCustard(filePath, includeSimdHeader, renamePrefix) {
 
   const byName = new Map(defs.map((d) => [d.name, d]));
   const needed = new Set();
-  const queue = [...seeds];
+  // CBMC用の切り出しにはPulseEquiv専用のスタブを持ち込まない。
+  const queue = renamePrefix ? seeds.filter(name => !['TmtPulseParser_template_body', 'TmtPulseParser_parse_attempt'].includes(name)) : [...seeds];
+  for (const seed of queue) {
+    if (!byName.has(seed)) throw new Error(`Missing Custard definition: ${seed}`);
+  }
+  if (!renamePrefix) {
+    for (const name of seeds) {
+      const code = byName.get(name)!.code;
+      const body = code.slice(code.indexOf('{')).replace(/\s+/g, '');
+      if (!includeSimdHeader) originals.set(name, body);
+      else if (originals.get(name) === body) throw new Error(`Unchanged Custard patch: ${name}`);
+    }
+  }
   while (queue.length) {
     const name = queue.pop();
     if (needed.has(name)) continue;
+    if (['TmtPulseParser_comparison', 'TmtPulseParser_module_sequence', 'TmtPulseParser_valid_private_log'].includes(name)) continue;
     const def = byName.get(name);
     if (!def) continue;
     needed.add(name);
@@ -110,6 +127,59 @@ function sliceCustard(filePath, includeSimdHeader, renamePrefix) {
         if (!/^static\b/.test(code)) {
           code = `static ${code}`;
         }
+      }
+      if (!renamePrefix) {
+        if (d.name === 'TmtPulseParser_parse_attempt') out.push('#define TmtPulseParser_source_start(t) 0U\n#define TmtPulseParser_skip(t, s) (s)\n#define TmtPulseParser_strict_directive(t, at) false\n#define TmtPulseParser_keyword(t, ...) (t).private_possible');
+        // 同じ位置で呼ぶ共通処理の戻り値は、両版で共有する記号表から読む。
+        // コメント開始記号の後には最大14バイトしか残らず、SIMDには入らない。
+        if (['TmtPulseParser_trivia_from', 'tmt_trivia_from_slow'].includes(d.name)) {
+          code = code.replaceAll('TmtPulseParser_line_comment(input, where, input.size)', 'cursor_result(input, where - 2U)')
+            .replaceAll('TmtPulseParser_block_comment(input, where, false, input.size)', 'cursor_result(input, where - 2U)');
+        }
+        if (['TmtPulseParser_string_end', 'TmtPulseParser_template_body'].includes(d.name)) {
+          code = code.replace(/TmtPulseParser_escape_end\(input, at, [^)]*\)/g, 'cursor_result(input, at)');
+        }
+        // ハーネスはused0=2、floor0=0。構造体配列の動的参照を等価な定数添字の選択にする。
+        if (includeSimdHeader && d.name === 'TmtPulseParser_name_seen') {
+          const lookup = 'const TmtPulseMemory_binding_name entry = table[cur];';
+          if (!code.includes(lookup)) throw new Error('Missing name_seen table lookup');
+          code = code.replace(lookup, 'const TmtPulseMemory_binding_name entry = cur == 0U ? table[0] : table[1];');
+        }
+        // 最大17回消費して終了条件を調べる。19バイトのケースは初回にU+2028の3バイトを消費する。
+        // 上限超過は左右で異なる結果にし、等価性の成立を妨げる。
+        if (/^TmtPulseParser_(line_comment|block_comment|string_end|trivia_from|template_body)$|^tmt_trivia_from_slow$/.test(d.name)) {
+          const sentinel = includeSimdHeader ? '0x20000000U' : '0x10000000U';
+          const overflow = d.name === 'TmtPulseParser_template_body'
+            ? `(TmtPulseParser_parser_state){ .status = ${sentinel} }`
+            : `(TmtPulseParser_cursor){ .at = ${sentinel} }`;
+          code = code.replace('while (true)', `for (unsigned step = 0; ; ++step)\n    if (step >= 18) return ${overflow};\n    else`);
+        }
+        if (['TmtPulseParser_trivia_from', 'tmt_trivia_from_slow'].includes(d.name)) {
+          if (d.name === 'tmt_trivia_from_slow') {
+            const call = 'tmt_space_run(input.source + at, &newline)';
+            if (!code.includes(call)) throw new Error('Missing trivia SIMD call');
+            code = code.replace(call, `
+#ifdef PEQUIV_DROP_NEWLINE
+          tmt_space_run(input.source + at, &(bool){false})
+#else
+          ${call}
+#endif
+`);
+          }
+          code = code.replace('for (unsigned step', '#pragma clang loop unroll(full)\n  for (unsigned step')
+            .replace('while (at0 < input0.size', '#pragma clang loop unroll(full)\n  while (at0 < input0.size');
+        }
+        // 16バイトの入力では、SIMDが16バイト進むと残りは0になる。
+        if (d.name === 'TmtPulseScan_scan_class') {
+          code = code.replaceAll('while (cursor < size && size - cursor >= 16U', 'if (cursor < size && size - cursor >= 16U');
+        }
+        // 大きな構造体の隠れた戻り先引数を避け、観測する2フィールドを直接返す。
+        if (d.name === 'TmtPulseParser_template_body') {
+          out.push('#define TmtPulseParser_consume(t, s, b) PEQUIV_CONSUME(t, s, b)');
+          code = code.replace('TmtPulseParser_parser_state\nTmtPulseParser_template_body(', 'uint64_t\npequiv_template_body(')
+            .replace(/\breturn\s+([^;]+);/g, 'return pack_state($1);');
+        }
+        code = '__attribute__((always_inline)) ' + code;
       }
       out.push(code);
     }
