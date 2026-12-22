@@ -119,6 +119,14 @@ run_one_proof() {
   key=$2
   label=$3
   src=$4
+  units=""
+  tmc_units=""
+  if [ "$key" = v2_snapshot_contracts ]; then
+    units="native/check/v2-snapshot.c native/check/generated/PulsecV2Snapshot.c"
+    for unit in $units; do
+      tmc_units="$tmc_units --unit $unit"
+    done
+  fi
   cpp_flags=$5
   cbmc_args=$6
 
@@ -134,7 +142,7 @@ run_one_proof() {
       printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nkey=%s\n' \
         "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$cpp_flags" "$cbmc_args" "$key"
       # shellcheck disable=SC2086
-      "$cc_pre" -E -P $cpp_flags "$src"
+      "$cc_pre" -E -P $cpp_flags "$src" $units
     } | sha256_stdin
   )
   short_dig=$(printf '%.12s' "$digest")
@@ -149,7 +157,31 @@ run_one_proof() {
   fi
 
   t0=$(date +%s)
-  if [ "$use_tmc" = "1" ]; then
+  # tmc's own engines ignore --unwindset, so per-loop bounds go straight to CBMC.
+  use_passthrough=0
+  case "$cbmc_args" in
+    *--unwindset*) use_passthrough=1 ;;
+  esac
+  if [ "$use_tmc" = "1" ] && [ "$use_passthrough" = "1" ]; then
+    # shellcheck disable=SC2086
+    if "$tmc_bin" --cbmc $solver_flags "$src" $units $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+      t1=$(date +%s)
+      dt=$((t1 - t0))
+      rm -f "${CACHE_DIR}/${key}_"*.ok
+      printf 'ok\n' >"$stamp"
+      printf '[tmc  %02d] %-68s OK (%ss, tmc-cbmc-passthrough)\n' "$idx" "$label" "$dt" | tee "$logf"
+      rm -f "${logf}.raw"
+      echo 0 >"$rcf"
+    else
+      rc=$?
+      {
+        printf '[tmc  %02d] %-68s FAILED (exit=%d, tmc-cbmc-passthrough)\n' "$idx" "$label" "$rc"
+        tail -n 30 "${logf}.raw"
+      } | tee "$logf" >&2
+      rm -f "${logf}.raw"
+      echo "$rc" >"$rcf"
+    fi
+  elif [ "$use_tmc" = "1" ]; then
     tmc_fn="main"
     tmc_unwind="8"
     tmc_extra=""
@@ -167,21 +199,21 @@ run_one_proof() {
     tmc_rc=0
     tmc_used="tmc-independent"
     # shellcheck disable=SC2086
-    if "$tmc_bin" --engine independent --timeout-ms 20000 --unwind "$tmc_unwind" $tmc_extra $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
+    if "$tmc_bin" --engine independent --timeout-ms 20000 --unwind "$tmc_unwind" $tmc_extra $tmc_units $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
       tmc_rc=0
     else
       tmc_rc=$?
       if [ "$tmc_rc" -eq 124 ] || grep -qi 'UNKNOWN' "${logf}.raw"; then
         tmc_used="tmc-cbmc"
         # shellcheck disable=SC2086
-        if "$tmc_bin" --engine cbmc --unwind "$tmc_unwind" $tmc_extra $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
+        if "$tmc_bin" --engine cbmc --unwind "$tmc_unwind" $tmc_extra $tmc_units $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
           tmc_rc=0
         else
           tmc_rc=$?
           if [ "$tmc_rc" -eq 2 ] && grep -q 'object-bits' "${logf}.raw"; then
             tmc_used="tmc-cbmc-passthrough"
             # shellcheck disable=SC2086
-            if "$tmc_bin" --cbmc $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+            if "$tmc_bin" --cbmc $solver_flags "$src" $units $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
               tmc_rc=0
             else
               tmc_rc=$?
@@ -207,7 +239,7 @@ run_one_proof() {
       echo "$tmc_rc" >"$rcf"
     fi
   # shellcheck disable=SC2086
-  elif "$cbmc_bin" $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+  elif "$cbmc_bin" $solver_flags "$src" $units $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
     t1=$(date +%s)
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${key}_"*.ok
@@ -260,6 +292,9 @@ INC_LOW="-Inative/compiler -Inative/compiler/generated -Inative/runtime"
 INC_CUSTARD="-Ibuild/cbmc-gen -Inative/compiler/generated -Inative/runtime"
 INC_CHECK="-Ipackages/check/c-native -Inative/compiler -Inative/runtime"
 INC_V2="-Ipackages/check/c-native -Ipackages/check/c-native/v2 -Inative/compiler"
+INC_V2_SNAPSHOT="$INC_V2 -Inative/check -Inative/check/generated -Inative/compiler/generated -Inative/runtime"
+# v2_snapshot_validate()のループ番号は`cbmc --show-loops`の順。番号がずれるとunwinding assertionで落ちる。
+SNAP_LOOPS="strlen.0:10,v2_snapshot_validate.0:10,v2_snapshot_validate.1:129,v2_snapshot_validate.2:3,v2_snapshot_validate.3:4,v2_snapshot_validate.4:3,v2_snapshot_validate.5:3,v2_snapshot_validate.6:3,v2_snapshot_validate.7:3,pulsec_v2_validate_layout.0:10,v2_checksum_update_bytes.0:24,v2_checksum_update_bytes.1:8"
 
 # Refresh dual Custard.c / Custard.simd.c slice for patch-equivalence proofs.
 node scripts/slice-custard-patches.mts . build/cbmc-gen
@@ -277,6 +312,9 @@ schedule_proof "custard_scan_class" "Custard.simd.c (scan_class 17B window == un
 schedule_proof "v2_soundness_types" "v2/types.c (TYPE_POISON/OOB non-absorption in v2_union & v2_instantiate)" \
   "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_TYPES" "--function proof_v2_soundness_types --unwind 3 --object-bits 12"
 
+schedule_proof "v2_soundness_relate_poison_slot" "v2/relate.c (normalized POISON slots)" \
+  "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate_poison_slot --unwind 3 --object-bits 12"
+
 # Full 15-way recursive relate() soundness proofs run in ~1s under TMC's LLVM+Z3 engine
 # (plain CBMC MiniSAT2 takes >15m on 15-way recursion; opt in via PULSEC_CBMC_FULL=1).
 if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
@@ -285,6 +323,20 @@ if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
 
   schedule_proof "v2_soundness_relate_struct" "v2/relate.c (Array<POISON>, incomplete record & coinductive cycle)" \
     "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate_struct --unwind 3 --object-bits 12"
+
+  for v2_case in \
+    "unsupported:unknown V2TypeKind never REL_TRUE" \
+    "union_poison:union<POISON> is MAYBE & uncached" \
+    "mutual:mutually recursive records terminate with REL_TRUE" \
+    "cycle_mismatch:mismatching recursive records are REL_FALSE" \
+    "cycle_poison:poisoned recursive records are REL_MAYBE"; do
+    schedule_proof "v2_soundness_relate_${v2_case%%:*}" "v2/relate.c (${v2_case#*:})" \
+      "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" \
+      "--function proof_v2_soundness_relate_${v2_case%%:*} --unwind 10 --object-bits 12"
+  done
+
+  schedule_proof "v2_relate_cache_soundness" "v2/relate.c (stale epoch/uid, MAYBE & assumption-dependent cache)" \
+    "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_RELATE" "--function proof_v2_relate_cache_soundness --unwind 10 --object-bits 12"
 fi
 schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
@@ -354,6 +406,16 @@ schedule_proof "v2_relate_cache_bounds" "v2/relate.c (coinductive cache slot, pa
 
 schedule_proof "v2_check_lines_arena" "v2/check.c (bounded model: library_line growth/bsearch & arena)" \
   "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_CHECK" "--function proof_v2_check_lines_and_arena --unwind 5 --object-bits 12"
+
+schedule_proof "v2_snapshot_contracts" "v2-snapshot.c (header/layout/count/mask128 contracts)" \
+  "verification/cbmc/verify_v2_snapshot.c" "$INC_V2_SNAPSHOT" "--function proof_v2_snapshot_validator --unwind 4 --object-bits 12"
+
+schedule_proof "v2_snapshot_ref_helpers" "v2/snapshot.c (reference range validators, no u32 wraparound)" \
+  "verification/cbmc/verify_v2_snapshot_refs.c" "$INC_V2_SNAPSHOT" "--function proof_v2_snapshot_ref_helpers --unwind 5 --object-bits 12"
+
+schedule_proof "v2_snapshot_corrupt_refs" "v2/snapshot.c (v2_snapshot_validate over symbolic corrupt refs)" \
+  "verification/cbmc/verify_v2_snapshot_refs.c" "$INC_V2_SNAPSHOT" \
+  "--function proof_v2_snapshot_corrupt_refs --unwind 3 --unwindset $SNAP_LOOPS --object-bits 12"
 
 schedule_proof "dts_batch_free" "dts-batch.c (tmt_dts_batch_free_items ownership, NULL & double-free)" \
   "verification/cbmc/verify_dts_batch_free.c" "$INC_STD" "--function proof_dts_batch_free_items --unwind 5 --object-bits 12"
