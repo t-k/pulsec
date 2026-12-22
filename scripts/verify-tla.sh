@@ -57,6 +57,8 @@ run_one_tlc() {
   cfg=$3
   spec=$4
   check_deadlock=$5
+  # Set only for negative configs: the invariant that TLC must report as violated.
+  expect_violation=${6:-}
 
   case "$cfg" in */*) cfg_path="$cfg" ;; *) cfg_path="verification/tla/$cfg" ;; esac
   case "$spec" in */*) spec_path="$spec" ;; *) spec_path="verification/tla/$spec" ;; esac
@@ -65,6 +67,9 @@ run_one_tlc() {
   digest=$(
     {
       printf 'name=%s\ncfg=%s\nspec=%s\ndeadlock=%s\n' "$name" "$cfg_path" "$spec_path" "$check_deadlock"
+      if [ -n "$expect_violation" ]; then
+        printf 'expect_violation=%s\n' "$expect_violation"
+      fi
       cat "$cfg_path" "$spec_path"
     } | sha256_stdin
   )
@@ -75,6 +80,9 @@ run_one_tlc() {
   dl_tag=""
   if [ "$check_deadlock" = "1" ]; then
     dl_tag=", deadlock-checked"
+  fi
+  if [ -n "$expect_violation" ]; then
+    dl_tag=", must violate ${expect_violation}"
   fi
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
@@ -92,14 +100,27 @@ run_one_tlc() {
   if [ "$check_deadlock" = "1" ]; then
     dl_flag=""
   fi
+  te_flag=""
 
   # shellcheck disable=SC2086
   if [ -n "$tla_jar" ]; then
-    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
+    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers 2 $dl_flag $te_flag -metadir "$tmp/meta_$name" \
       -config "$cfg_path" "$spec_path" >"${logf}.raw" 2>&1 && status=0 || status=$?
   else
-    "$tla" -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
+    "$tla" -workers 2 $dl_flag $te_flag -metadir "$tmp/meta_$name" \
       -config "$cfg_path" "$spec_path" >"${logf}.raw" 2>&1 && status=0 || status=$?
+  fi
+
+  # A negative config passes only if TLC fails with the named invariant. A clean run, a parse error,
+  # a deadlock or a different invariant is a failure.
+  if [ -n "$expect_violation" ]; then
+    if [ "$status" -ne 0 ] && grep -q "Invariant ${expect_violation} is violated" "${logf}.raw"; then
+      status=0
+    else
+      printf 'Expected a violation of %s, but TLC exited with %d without reporting it.\n' \
+        "$expect_violation" "$status" >>"${logf}.raw"
+      status=1
+    fi
   fi
 
   if [ "$status" -eq 0 ]; then
@@ -139,13 +160,20 @@ schedule_tlc() {
   cfg=$2
   spec=$3
   check_deadlock=$4
+  expect_violation=${5:-}
   MODEL_COUNT=$((MODEL_COUNT + 1))
   while [ "$ACTIVE" -ge "$JOBS" ]; do
     wait_oldest_pid
   done
-  run_one_tlc "$MODEL_COUNT" "$name" "$cfg" "$spec" "$check_deadlock" &
+  run_one_tlc "$MODEL_COUNT" "$name" "$cfg" "$spec" "$check_deadlock" "$expect_violation" &
   PIDS="${PIDS:+$PIDS }$!"
   ACTIVE=$((ACTIVE + 1))
+}
+
+# Negative config: removes one protection and must violate the given invariant.
+# Names must not start with "<other model>_", because a passing model deletes "<name>_*.ok" stamps.
+schedule_tlc_negative() {
+  schedule_tlc "$1" "$2" "$3" 1 "$4"
 }
 
 schedule_tlc "BatchHistory" "BatchHistory.cfg" "BatchHistory.tla" 0
@@ -170,6 +198,10 @@ schedule_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.t
 schedule_tlc "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla" 1
 schedule_tlc "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla" 1
 schedule_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "BundlerLazyDynamicImportNs.tla" 0
+schedule_tlc "V2ParallelCheck" "V2ParallelCheck.cfg" "V2ParallelCheck.tla" 1
+schedule_tlc_negative "V2ParallelCheckNegativeRace" "V2ParallelCheck_negative_race.cfg" "V2ParallelCheck.tla" "NoSharedDataRace"
+schedule_tlc_negative "V2ParallelCheckNegativeDep" "V2ParallelCheck_negative_dep.cfg" "V2ParallelCheck.tla" "DependencySoundness"
+schedule_tlc_negative "V2ParallelCheckNegativeOrder" "V2ParallelCheck_negative_order.cfg" "V2ParallelCheck.tla" "DeterministicOutput"
 schedule_tlc "CNativeAstRollback" "packages/check/c-native/test/AstRollback.cfg" "packages/check/c-native/test/AstRollback.tla" 0
 schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/CoinductiveCache.cfg" "packages/check/c-native/test/CoinductiveCache.tla" 0
 schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0
