@@ -13,6 +13,7 @@ node "$ROOT/scripts/slice-custard-patches.mts" "$ROOT" "$ROOT/build/pequiv-gen"
 
 python3 "$PEQUIV_ROOT/tools/pequiv-suite.py" \
   "$ROOT/verification/pequiv.json" \
+  --jobs 2 \
   --cache-dir "$ROOT/build/pequiv-cache" \
   --report "$ROOT/build/pequiv-report.json" \
   --markdown "$ROOT/build/pequiv-summary.md"
