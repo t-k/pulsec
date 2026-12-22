@@ -1,10 +1,18 @@
 #include "v2.h"
 #include "ast.h"
+#include "diag.h"
 #include "../json.h"
 #include "pal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static uint32_t v2_combine_node_flags(uint16_t low, uint16_t high)
   _ensures(return == ((uint32_t)low | ((uint32_t)high << 16u)))
@@ -88,6 +96,54 @@ static bool v2_frozen_space_conflict(bool is_extension, bool has_frozen,
   _ensures(return == (!is_extension && has_frozen && (frozen_spaces & binding_spaces) != 0u))
 {
   return !is_extension && has_frozen && (frozen_spaces & binding_spaces) != 0u;
+}
+
+/* どのファイルからもimportされず、他のファイルの型やグローバルを変えないモジュールだけを後回しにできる。 */
+static bool v2_can_defer(bool is_module, bool declaration, bool unsupported, bool imported, bool extends_scope)
+  _ensures(return == (is_module && !declaration && !unsupported && !imported && !extends_scope))
+{
+  return is_module && !declaration && !unsupported && !imported && !extends_scope;
+}
+
+/* 隔離の要否は入力だけで決め、CPU数や環境変数には依存させない。小さなプロジェクトではforkの費用が勝る。 */
+static bool v2_should_isolate(size_t modules, size_t weight)
+  _ensures(return == (modules >= 4u && weight >= 120000u))
+{
+  return modules >= 4u && weight >= 120000u;
+}
+
+/* 組の数は入力だけで決める。CPU数で変えると、同じ組の中で先に作った型の番号が変わり、出力が環境に依存し得る。 */
+static size_t v2_batch_count(size_t queued)
+  _requires(queued > 0)
+  _ensures(return >= 1 && return <= 8 && return <= queued)
+  _ensures(queued >= 8 ==> return == 8)
+{
+  return queued < 8 ? queued : 8;
+}
+
+/* 重い順に割り当てるための階級。重みがlower以上で、その2倍に届かないものを1つの階級にする。 */
+static bool v2_batch_in_class(uint32_t weight, uint32_t lower)
+  _ensures(return == (weight >= lower && weight - lower < lower))
+{
+  return weight >= lower && weight - lower < lower;
+}
+
+static size_t v2_batch_jobs(int64_t cpus, size_t batches)
+  _requires(batches > 0)
+  _ensures(return >= 1 && return <= 8 && return <= batches)
+  _ensures(cpus < 1 ==> return == 1)
+{
+  size_t n = cpus < 1 ? 1 : cpus > 8 ? 8 : (size_t)cpus;
+  if (n > batches)
+    n = batches;
+  return n;
+}
+
+/* 文字列は長さに1を足して送り、0をNULLに使う。 */
+static bool v2_wire_length_ok(size_t length)
+  _ensures(return == (length <= 268435456u))
+{
+  return length <= 268435456u;
 }
 
 typedef struct {
@@ -180,7 +236,7 @@ typedef struct {
   Module *module;
   V2Ast ast;
   size_t order, low;
-  bool stacked;
+  bool stacked, prepared;
 } Unit;
 
 static bool activate(Program *program) {
@@ -389,6 +445,10 @@ typedef struct {
   V2Exports *modules;
   TypeGraph *graph;
   size_t *stack, top, order;
+  /* 丸ごと後回しにできるモジュールの印。後回し分を検査する間はNULLにする。 */
+  bool *deferred;
+  /* 丸ごと後回しにしたモジュールと、本体の検査を中断したモジュール。どのモジュールも高々1回だけ入る。 */
+  size_t *queue, queued, batches;
 } Traversal;
 
 /* Visit dependencies first. Only members of the same strongly connected
@@ -398,6 +458,13 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   Module *m = u->module;
   if (!m || m->unsupported || u->order)
     return;
+  /* 公開する型は確定しているので、残りが失敗してもimportする側の結果は有効なまま使える。stateは戻さない。 */
+  if (t->modules[index].resume) {
+    u->order = 1;
+    if (!v2_finish_module(&t->modules[index], t->graph))
+      m->unsupported = true;
+    return;
+  }
   if (!v2_scc_depth_ok(depth)) {
     m->unsupported = true;
     if (!m->unsupported_reason)
@@ -425,13 +492,21 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   }
   if (u->low != u->order)
     return;
+  /* importされないモジュールは循環に入らないので、スタックの先頭は必ず自分になる。 */
+  if (t->deferred && t->deferred[index]) {
+    t->top--;
+    u->stacked = false;
+    t->queue[t->queued++] = index;
+    return;
+  }
   size_t end = t->top;
   bool ok = true;
   do {
     size_t j = t->stack[--t->top];
     Unit *v = &t->units[j];
     v->stacked = false;
-    if (!v2_prepare_module(p, j, t->modules, t->graph, &v->ast, &t->program->lib))
+    v->prepared = v2_prepare_module(p, j, t->modules, t->graph, &v->ast, &t->program->lib);
+    if (!v->prepared)
       ok = false;
   } while (t->stack[t->top] != index);
   if (ok)
@@ -450,8 +525,197 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
       t->modules[j].decline = format(t->graph->arena, "%s:1:1 KindSourceFile dependency declined: %s",
                                     p->files[j]->path, cause);
     t->modules[j].state = ok ? V2_CHECKED : V2_UNCHECKED;
-    if (!ok)
+    if (!ok) {
       p->files[j]->unsupported = true;
+      /* 循環の別のモジュールが失敗しても、途中までの診断は表示される。@ts-ignoreなどの適用まで済ませておく。 */
+      if (t->modules[j].resume)
+        v2_finish_module(&t->modules[j], t->graph);
+    } else if (t->modules[j].resume)
+      t->queue[t->queued++] = j;
+  }
+}
+
+#ifndef _WIN32
+/* 子プロセスの検査結果を運ぶパイプ。書き手と読み手が同じ関数を通るので、項目の順序は必ず一致する。 */
+typedef struct {
+  FILE *file;
+  Arena *arena;
+  bool writing;
+} Wire;
+
+static bool wire_bytes(Wire *w, void *data, size_t size) {
+  return (w->writing ? fwrite(data, 1, size, w->file) : fread(data, 1, size, w->file)) == size;
+}
+
+static bool wire_text(Wire *w, const char **text) {
+  size_t stored = w->writing && *text ? strlen(*text) + 1 : 0;
+  if (!wire_bytes(w, &stored, sizeof stored) || !v2_wire_length_ok(stored))
+    return false;
+  if (w->writing)
+    return !stored || wire_bytes(w, (void *)*text, stored - 1);
+  *text = NULL;
+  if (!stored)
+    return true;
+  char *copy = alloc_zero(w->arena, stored);
+  *text = copy;
+  return wire_bytes(w, copy, stored - 1);
+}
+
+/* 1モジュールの検査が呼び出し元へ残すものは、判定、理由、診断だけになる。 */
+static bool wire_module(Wire *w, Unit *u, V2Exports *exports) {
+  Module *m = u->module;
+  bool state[] = {m->unsupported, u->prepared};
+  if (!wire_bytes(w, state, sizeof state) || !wire_text(w, &exports->decline) || !wire_text(w, &m->unsupported_reason))
+    return false;
+  m->unsupported = state[0];
+  u->prepared = state[1];
+  for (Report **link = &m->reports;; link = &(*link)->next) {
+    Report *r = w->writing ? *link : NULL;
+    V2Diag *d = r ? r->diagnostic : NULL;
+    size_t notes = d ? d->related_count : 0;
+    bool shape[] = {r != NULL, d != NULL};
+    if (!wire_bytes(w, shape, sizeof shape) || !wire_bytes(w, &notes, sizeof notes) || !v2_wire_length_ok(notes))
+      return false;
+    if (!w->writing) {
+      r = shape[0] ? NEW(w->arena, Report) : NULL;
+      *link = r;
+    }
+    if (!r)
+      return true;
+    if (!w->writing) {
+      r->at = NEW(w->arena, Token);
+      if (shape[1]) {
+        d = NEW(w->arena, V2Diag);
+        d->related = notes ? alloc_zero(w->arena, notes * sizeof *d->related) : NULL;
+        d->related_count = notes;
+        r->diagnostic = d;
+      }
+    }
+    if (!wire_bytes(w, &r->at->line, sizeof r->at->line) || !wire_bytes(w, &r->at->column, sizeof r->at->column) ||
+        !wire_bytes(w, &r->code, sizeof r->code) || !wire_text(w, &r->rule) || !wire_text(w, &r->message))
+      return false;
+    for (size_t k = 0; d && k <= notes; k++) {
+      V2Diag *part = k ? (V2Diag *)&d->related[k - 1] : d;
+      /* v2の検査は、入れ子のメッセージも、関連情報の中の関連情報も作らない。作るようになったら黙って捨てずに失敗させる。 */
+      if (part->child_count || (k && part->related_count))
+        return false;
+      if (!wire_bytes(w, &part->code, sizeof part->code) || !wire_bytes(w, &part->category, sizeof part->category) ||
+          !wire_bytes(w, &part->line, sizeof part->line) || !wire_bytes(w, &part->column, sizeof part->column) ||
+          !wire_text(w, &part->rule) || !wire_text(w, &part->message) || !wire_text(w, &part->file_name))
+        return false;
+    }
+  }
+}
+#endif
+
+/* 後回しにしたモジュールを検査し、中断した本体を再開する。検査は型グラフだけでなく、依存先のChecker、Signature、
+   instance表にも書き込むので、スレッドでは共有できない。組ごとにforkし、copy-on-writeで全体を隔離する。
+   どの組も同じ凍結済みの状態から始まり、組の分け方は入力だけで決まるので、結果は並列数にも完了順にも依存しない。 */
+static void check_deferred(Traversal *t) {
+  size_t started = 0;
+  size_t *batch = alloc_zero(&t->program->p->arena, (t->queued + 1) * sizeof *batch);
+  t->deferred = NULL;
+  /* ここから先に中断しても、再開する機会がない。 */
+  for (size_t i = 0; i < t->queued; i++)
+    t->modules[t->queue[i]].suspend = false;
+#ifndef _WIN32
+  enum { MAX_BATCHES = 8 };
+  size_t loads[MAX_BATCHES] = {0}, weight = 0;
+  for (size_t i = 0; i < t->queued; i++)
+    weight += t->units[t->queue[i]].ast.nodes_len;
+  if (v2_should_isolate(t->queued, weight))
+    t->batches = v2_batch_count(t->queued);
+  /* 重い階級から順に、そのとき最も軽い組へ入れる。重いモジュールが最後に残って全体を待たせるのを防ぐ。 */
+  for (uint32_t lower = t->batches ? UINT32_C(1) << 31 : 0; lower; lower >>= 1)
+    for (size_t i = 0; i < t->queued; i++) {
+      uint32_t nodes = t->units[t->queue[i]].ast.nodes_len;
+      if (!v2_batch_in_class(nodes, lower))
+        continue;
+      for (size_t b = 1; b < t->batches; b++)
+        if (loads[b] < loads[batch[i]])
+          batch[i] = b;
+      loads[batch[i]] += nodes;
+    }
+  pid_t pids[MAX_BATCHES] = {0};
+  FILE *inputs[MAX_BATCHES] = {0};
+  bool sequential = getenv("PULSEC_SINGLE_THREAD") || getenv("PULSEC_V2_TRACE");
+  size_t jobs = t->batches ? v2_batch_jobs(sequential ? 1 : (int64_t)sysconf(_SC_NPROCESSORS_ONLN), t->batches) : 0;
+  size_t done = 0;
+  bool forking = true;
+  while (done < started || (forking && started < t->batches)) {
+    while (forking && started < t->batches && started - done < jobs) {
+      int ends[2];
+      if (pipe(ends)) {
+        forking = false;
+        break;
+      }
+      FILE *input = fdopen(ends[0], "r");
+      pid_t pid = input ? fork() : -1;
+      if (!pid) {
+        /* 兄弟の読み口を持ち続けると、親が消えたときに兄弟がSIGPIPEで終われない。 */
+        for (size_t k = done; k < started; k++)
+          close(fileno(inputs[k]));
+        close(ends[0]);
+        Wire out = {fdopen(ends[1], "w"), t->graph->arena, true};
+        bool ok = out.file != NULL;
+        for (size_t i = 0; ok && i < t->queued; i++) {
+          if (batch[i] != started)
+            continue;
+          size_t index = t->queue[i];
+          t->units[index].order = 0;
+          check_unit(t, index, 0);
+          ok = wire_module(&out, &t->units[index], &t->modules[index]);
+        }
+        if (!ok || fflush(out.file))
+          abort();
+        _exit(0);
+      }
+      close(ends[1]);
+      if (pid < 0) {
+        if (input)
+          fclose(input);
+        else
+          close(ends[0]);
+        forking = false;
+        break;
+      }
+      pids[started] = pid;
+      inputs[started++] = input;
+    }
+    if (done == started)
+      break;
+    /* 組の番号順に読む。後の組は、パイプが詰まっても順番が来るまで待つだけになる。 */
+    Wire in = {inputs[done], &t->program->p->arena, false};
+    bool ok = true;
+    for (size_t i = 0; ok && i < t->queued; i++)
+      if (batch[i] == done)
+        ok = wire_module(&in, &t->units[t->queue[i]], &t->modules[t->queue[i]]);
+    fclose(inputs[done]);
+    int status = 0;
+    while (waitpid(pids[done], &status, 0) < 0 && errno == EINTR)
+      continue;
+    done++;
+    if (ok && !status)
+      continue;
+    /* 検査できなかった組を「問題なし」と扱わない。同じプロセスで落ちた場合と同じ終わり方にそろえる。 */
+    for (size_t k = done; k < started; k++) {
+      kill(pids[k], SIGKILL);
+      waitpid(pids[k], NULL, 0);
+    }
+    fputs("pulsec-check-c: a checker process ended without a result\n", stderr);
+    if (WIFSIGNALED(status)) {
+      signal(WTERMSIG(status), SIG_DFL);
+      raise(WTERMSIG(status));
+    }
+    exit(WIFEXITED(status) && WEXITSTATUS(status) ? WEXITSTATUS(status) : 2);
+  }
+#endif
+  /* 隔離しない場合と、forkできなくなった残りは、このプロセスで順に検査する。 */
+  for (size_t i = 0; i < t->queued; i++) {
+    if (batch[i] < started)
+      continue;
+    t->units[t->queue[i]].order = 0;
+    check_unit(t, t->queue[i], 0);
   }
 }
 
@@ -559,12 +823,56 @@ void v2_run_project(Project *p) {
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
   for (size_t i = 0; i < p->count; i++)
     modules[i].decline = "";
-  Traversal traversal = {&program, units, modules, &graph, alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
+  Traversal traversal = {.program = &program, .units = units, .modules = modules, .graph = &graph,
+                         .stack = alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t)),
+                         .deferred = alloc_zero(&p->arena, (p->count + 1) * sizeof(bool)),
+                         .queue = alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
+  bool *imported = alloc_zero(&p->arena, (p->count + 1) * sizeof *imported);
+  bool *extends_scope = alloc_zero(&p->arena, (p->count + 1) * sizeof *extends_scope);
+  for (size_t i = 0; i < p->count; i++) {
+    Module *m = p->files[i];
+    for (Edge *e = m->edges; e; e = e->next)
+      if (e->target && e->target->v2_index < p->count)
+        imported[e->target->v2_index] = true;
+    if (m->unsupported)
+      continue;
+    const V2Ast *a = &units[i].ast;
+    const char *src = m->source + (!strncmp(m->source, "\xef\xbb\xbf", 3) ? 3 : 0);
+    V2AstNode root = a->nodes[a->root];
+    for (uint32_t j = 0; j < root.child_count; j++) {
+      V2AstNode n = a->nodes[a->children[root.first_child + j]];
+      if (n.kind != KModuleDeclaration)
+        continue;
+      extends_scope[i] = true;
+      uint32_t name = n.child_count > 1 ? a->children[n.first_child + 1] : V2_NONE;
+      if (name == V2_NONE || a->nodes[name].kind != KStringLiteral)
+        continue;
+      /* declare moduleの拡張先は、拡張する側より先に検査を終えていなければならない。 */
+      Module *target = augmentation_target(p, &p->arena, m,
+          format(&p->arena, "%.*s", (int)a->atoms[name].length, src + a->atoms[name].start));
+      if (target && target->v2_index < p->count)
+        imported[target->v2_index] = true;
+    }
+  }
+  for (size_t i = 0; i < p->count; i++)
+    traversal.deferred[i] = v2_can_defer(p->files[i]->is_module, p->files[i]->declaration, p->files[i]->unsupported,
+                                         imported[i], extends_scope[i]);
+  /* 小さなプロジェクトでは隔離しないので、本体の検査も中断しない。 */
+  size_t bodies = 0, weight = 0;
+  for (size_t i = 0; i < p->count; i++) {
+    modules[i].suspend = !p->files[i]->declaration && !p->files[i]->unsupported;
+    bodies += modules[i].suspend;
+    weight += modules[i].suspend ? units[i].ast.nodes_len : 0;
+  }
+  if (!v2_should_isolate(bodies, weight))
+    for (size_t i = 0; i < p->count; i++)
+      modules[i].suspend = false;
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
       check_unit(&traversal, i, 0);
   for (size_t i = 0; i < p->count; i++)
     check_unit(&traversal, i, 0);
+  check_deferred(&traversal);
   for (size_t i = 0; i < p->count; i++) {
     if (!p->files[i]->unsupported)
       continue;
@@ -574,10 +882,11 @@ void v2_run_project(Project *p) {
       p->files[i]->unsupported_reason = p->files[i]->unresolved && p->files[i]->unresolved_spec
                                       ? format(&p->arena, "unresolved import '%s'", p->files[i]->unresolved_spec)
                                       : units[i].ast.diag_len ? "parse failed"
-                                      : modules[i].checker ? "component failed" : "module preparation failed";
+                                      : units[i].prepared ? "component failed" : "module preparation failed";
   }
   if (getenv("PULSEC_V2_TYPE_STATS"))
-    fprintf(stderr, "types=%u size=%zu\n", graph.count, sizeof(V2Type));
+    fprintf(stderr, "types=%u size=%zu modules=%zu deferred=%zu batches=%zu\n", graph.count, sizeof(V2Type),
+            p->count, traversal.queued, traversal.batches);
   if (tracing) {
     for (size_t i = 0; i < p->count; i++) {
       if (!p->files[i]->unsupported)
@@ -586,7 +895,7 @@ void v2_run_project(Project *p) {
         fprintf(stderr, "[v2-decline] %s\n", modules[i].decline);
       else
         fprintf(stderr, "[v2-decline] %s:1:1 KindSourceFile %s\n", p->files[i]->path,
-                units[i].ast.diag_len ? "parse failed" : modules[i].checker ? "component failed" : "module preparation failed");
+                units[i].ast.diag_len ? "parse failed" : units[i].prepared ? "component failed" : "module preparation failed");
     }
   }
   for (size_t i = 0; i < p->count; i++)

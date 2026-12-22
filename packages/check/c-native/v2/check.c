@@ -488,6 +488,36 @@ static uint8_t v2_check_delete_verdict(bool optional, bool readonly, bool owned)
   return 2u;
 }
 
+/* 最上位にこの種類の文だけが並ぶモジュールでは、後の文が前の文の束縛を絞り込んだり書き換えたりしない。 */
+static bool v2_check_is_inert_root_kind(uint16_t kind)
+  _ensures(return == (kind == KImportDeclaration || kind == KExportDeclaration || kind == KExportAssignment ||
+                      kind == KInterfaceDeclaration || kind == KTypeAliasDeclaration || kind == KEnumDeclaration ||
+                      kind == KModuleDeclaration || kind == KFunctionDeclaration || kind == KClassDeclaration ||
+                      kind == KVariableStatement || kind == KEmptyStatement || kind == KEndOfFile))
+{
+  return kind == KImportDeclaration || kind == KExportDeclaration || kind == KExportAssignment ||
+         kind == KInterfaceDeclaration || kind == KTypeAliasDeclaration || kind == KEnumDeclaration ||
+         kind == KModuleDeclaration || kind == KFunctionDeclaration || kind == KClassDeclaration ||
+         kind == KVariableStatement || kind == KEmptyStatement || kind == KEndOfFile;
+}
+
+/* 注釈のあるconstで、束縛の型が注釈だけで決まり、初期化子の検査を後に回せる式。 */
+static bool v2_check_is_suspendable_init(uint16_t kind)
+  _ensures(return == (kind == KCallExpression || kind == KNewExpression || kind == KArrowFunction ||
+                      kind == KFunctionExpression || kind == KObjectLiteralExpression ||
+                      kind == KArrayLiteralExpression))
+{
+  return kind == KCallExpression || kind == KNewExpression || kind == KArrowFunction ||
+         kind == KFunctionExpression || kind == KObjectLiteralExpression || kind == KArrayLiteralExpression;
+}
+
+/* アロー関数の=>の直前の子が、引数でも型引数でもasyncでもなければ、戻り値の注釈になる。 */
+static bool v2_check_is_return_annotation(uint16_t kind)
+  _ensures(return == (kind != KParameter && kind != KTypeParameter && kind != KAsyncKeyword))
+{
+  return kind != KParameter && kind != KTypeParameter && kind != KAsyncKeyword;
+}
+
 typedef struct Binding Binding;
 struct Binding {
   const char *name;
@@ -538,6 +568,13 @@ typedef struct V2LintUndo {
   uint8_t flag;
   struct V2LintUndo *next;
 } V2LintUndo;
+
+/* 公開する型に影響しない本体の検査を中断した、最上位の文。valuesには、その文の位置で見えていた束縛を残す。 */
+typedef struct Suspended {
+  uint32_t syntax;
+  Binding *values;
+  struct Suspended *next;
+} Suspended;
 
 typedef struct Checker {
   FailedInference *failed_inference;
@@ -600,6 +637,8 @@ typedef struct Checker {
   Signature *inferring_signature;
   struct Checker *inference_owner;
   Binding *module_literals, *object_queries, *constant_keys, *function_queries, *namespace_exports;
+  Suspended *suspended;
+  bool suspending;
 } Checker;
 
 static void v2_lint_save_slot(Checker *, uint32_t);
@@ -10028,8 +10067,10 @@ other_intersection:
       if (n.child_count == 1 && eq(ref, "TemplateStringsArray")) {
         TypeId id = array_of(c, TYPE_STRING);
         if (id != TYPE_POISON) {
-          c->graph.types[id].readonly = true;
-          c->graph.types[id].literal = ref;
+          V2Type t = c->graph.types[id];
+          t.readonly = true;
+          t.literal = ref;
+          id = v2_type(&c->graph, t);
         }
         return id;
       }
@@ -46735,9 +46776,11 @@ static bool branch(Checker *c, uint32_t i) {
   if (!name && exits && node(c, test).kind == KBinaryExpression && node(c, test).child_count == 3 &&
       node(c, child(c, test, 1)).kind == KBarBarToken && !narrow_disjunction_false(c, test, 0))
     return false;
-  if (!exits && node(c, i).child_count == 3 && node(c, test).kind == KBinaryExpression &&
+  if (!exits && (node(c, i).child_count == 3 || node(c, i).child_count == 2) &&
+      node(c, test).kind == KBinaryExpression &&
       node(c, test).child_count == 3 && node(c, child(c, test, 1)).kind == KBarBarToken &&
       (node(c, child(c, test, 0)).kind == KPrefixUnaryExpression ||
+       node(c, child(c, test, 0)).kind == KBinaryExpression ||
        node(c, child(c, test, 2)).kind == KPrefixUnaryExpression) &&
       !narrow_disjunction_false(c, test, 0))
     return false;
@@ -46863,6 +46906,10 @@ static bool branch(Checker *c, uint32_t i) {
     }
     if (agreed && !c->terminated)
       narrow_binding(c, name, from->type);
+    else if (!c->terminated && !name && node(c, i).child_count == 2 &&
+             node(c, test).kind == KBinaryExpression && node(c, test).child_count == 3 &&
+             node(c, child(c, test, 1)).kind == KBarBarToken && else_values != before)
+      join_defined(c, then_values, else_values, before);
     if (node(c, i).child_count == 2 && node(c, test).kind == KBinaryExpression &&
         node(c, child(c, test, 0)).kind == KIdentifier && node(c, child(c, test, 1)).kind == KExclamationEqualsEqualsToken &&
         eq(text(c, child(c, test, 2)), "undefined") && !find(before, "undefined")) {
@@ -53983,6 +54030,157 @@ static bool assigned_properties(Checker *c, uint32_t block, uint32_t id, Propert
   return true;
 }
 
+/* implementsの契約を確かめ、importする側も読むimplementedを記録する。clsは検査を始めたときのクラスの型。 */
+static bool implement_contracts(Checker *c, uint32_t clause, const V2Type *cls) {
+  for (uint32_t k = 0; k < node(c, clause).child_count; k++) {
+    uint32_t base = child(c, clause, k);
+    if (node(c, base).kind != KTypeReference)
+      continue;
+    TypeId target = annotation(c, base);
+    if (c->graph.types[target].kind == TYPE_LIB && eq(c->graph.types[target].literal, "URL"))
+      target = library_record(c, "URL");
+    if (cls->thenable && c->graph.types[target].kind == TYPE_COLLECTION &&
+        eq(c->graph.types[target].literal, "PromiseLike")) {
+      Property *then = member(*cls, "then");
+      Signature *sig = then && !then->owner ? c->graph.types[then->type].signature : NULL;
+      if (!sig || sig->count != 2 || sig->required || !sig->implementation)
+        return false;
+      continue;
+    }
+    if (v2_relate(&c->graph, c->self, target) != REL_TRUE && !implements_methods(c, c->self, target))
+      return decline(c, base, "incompatible heritage");
+    V2Type contract = c->graph.types[target];
+    if (contract.application)
+      contract = c->graph.types[contract.application];
+    if (cls->parameter_count && contract.kind == TYPE_APPLICATION && contract.count == cls->parameter_count &&
+        !memcmp(contract.members, cls->parameters, contract.count * sizeof(TypeId)))
+      c->graph.types[c->self].implemented = contract.base;
+    else if (!cls->parameter_count && contract.kind == TYPE_RECORD && !c->graph.types[c->self].implemented)
+      c->graph.types[c->self].implemented = target;
+  }
+  return true;
+}
+
+/* メンバーの型がすべて決まったクラスなら、公開する型に残るimplementsの契約だけを先に確かめる。 */
+static bool suspend_class(Checker *c, uint32_t i, uint32_t j) {
+  uint32_t count = node(c, i).child_count;
+  if (j == 1 && count > 2 && node(c, child(c, i, j)).kind == KDefaultKeyword)
+    j++;
+  if (j < count && node(c, child(c, i, j)).kind == KAbstractKeyword)
+    j++;
+  if (c->checked[i] || j >= count || node(c, child(c, i, j)).kind != KIdentifier)
+    return false;
+  Binding *binding = find(c->types, text(c, child(c, i, j++)));
+  if (!binding || c->graph.types[binding->type].incomplete)
+    return false;
+  for (uint32_t k = j; k < count; k++) {
+    uint32_t m = child(c, i, k);
+    uint16_t kind = node(c, m).kind;
+    Signature *sig = c->signatures[m];
+    if (!sig || (kind != KMethodDeclaration && kind != KGetAccessor && kind != KPropertyDeclaration))
+      continue;
+    TypeId result = sig->result;
+    if (kind == KPropertyDeclaration && sig->implementation && result > TYPE_POISON) {
+      Signature *field = c->graph.types[result].signature;
+      result = field ? field->result : TYPE_ERROR;
+    }
+    if (result <= TYPE_POISON || c->graph.types[result].incomplete)
+      return false;
+  }
+  Binding *types = c->types;
+  TypeId self = c->self;
+  V2Type cls = c->graph.types[binding->type];
+  c->self = binding->type;
+  for (uint32_t k = 0; k < cls.parameter_count; k++)
+    push(c, &c->types, c->graph.types[cls.parameters[k]].literal, cls.parameters[k], false);
+  bool ok = true;
+  for (uint32_t k = j; ok && k < count; k++) {
+    uint32_t clause = child(c, i, k);
+    if (node(c, clause).kind == KHeritageClause)
+      ok = c->checked[clause] = implement_contracts(c, clause, &cls);
+  }
+  c->self = self;
+  c->types = types;
+  return ok;
+}
+
+/* 型が注釈だけで決まるconstなら、束縛を先に作る。再開したときのKVariableDeclarationは、宣言済みの束縛に対して初期化子を検査する。 */
+static bool suspend_variable(Checker *c, uint32_t i, uint32_t j) {
+  uint32_t list = child(c, i, node(c, i).child_count - 1);
+  if (node(c, i).child_count != j + 1 || node(c, list).kind != KVariableDeclarationList ||
+      (node(c, list).flags & 7) != 2 || node(c, list).child_count != 1)
+    return false;
+  uint32_t d = child(c, list, 0), count = node(c, d).child_count;
+  if (c->checked[d] || count < 2 || count > 3 || node(c, child(c, d, 0)).kind != KIdentifier)
+    return false;
+  uint32_t id = child(c, d, 0), init = child(c, d, count - 1);
+  uint32_t parts = node(c, init).child_count;
+  if (c->signatures[d]) {
+    TypeId result = c->signatures[d]->result;
+    return node(c, init).kind == KArrowFunction && parts >= 3 &&
+        v2_check_is_return_annotation(node(c, child(c, init, parts - 3)).kind) &&
+        result > TYPE_POISON && !c->graph.types[result].incomplete;
+  }
+  const char *name = text(c, id);
+  for (Binding *b = c->values; b && b != c->scope; b = b->next)
+    if (eq(b->name, name))
+      return false;
+  if (count != 3 || !v2_check_is_suspendable_init(node(c, init).kind) ||
+      node(c, child(c, d, 1)).kind == KExclamationToken || find(c->functions, name) || find(c->object_queries, name))
+    return false;
+  /* Array.isArray(x)の結果は、条件として束縛に残る。 */
+  if (node(c, init).kind == KCallExpression && parts == 2 && node(c, child(c, init, 1)).kind == KIdentifier)
+    return false;
+  Report **tail = c->tail;
+  const char *saved_decline = c->modules[c->index].decline;
+  TypeId type = annotation(c, child(c, d, 1));
+  if (type <= TYPE_POISON || c->tail != tail || (c->graph.types[type].kind == TYPE_COLLECTION &&
+      eq(c->graph.types[type].literal, "IterableIterator"))) {
+    c->tail = tail;
+    *c->tail = NULL;
+    c->modules[c->index].decline = saved_decline;
+    (*c->graph.relations_epoch)++;
+    return false;
+  }
+  if (c->lint_expected)
+    c->lint_expected[init] = type;
+  push(c, &c->values, name, type, false);
+  c->values->declaration = id + 1;
+  track(c, c->values, id, LOCAL_VALUE);
+  flow(c, FLOW_ASSIGN, d, NULL);
+  return true;
+}
+
+/* 本体の検査が公開する型を変えない文だけを後に回す。戻り値を推論する関数などは、これまでどおりその場で検査する。 */
+static bool suspend_statement(Checker *c, uint32_t i) {
+  if (!c->suspending || c->terminated || !node(c, i).child_count)
+    return false;
+  Binding *saved_values = c->values;
+  uint32_t j = node(c, child(c, i, 0)).kind == KExportKeyword;
+  switch (node(c, i).kind) {
+  case KFunctionDeclaration: {
+    Signature *sig = c->signatures[i];
+    if (c->checked[i] || !sig || !sig->implementation || sig->result <= TYPE_POISON ||
+        c->graph.types[sig->result].incomplete)
+      return false;
+    break;
+  }
+  case KClassDeclaration:
+    if (!suspend_class(c, i, j))
+      return false;
+    break;
+  case KVariableStatement:
+    if (!suspend_variable(c, i, j))
+      return false;
+    break;
+  default: return false;
+  }
+  Suspended *item = NEW(c->graph.arena, Suspended);
+  *item = (Suspended){i, saved_values, c->suspended};
+  c->suspended = item;
+  return true;
+}
+
 static bool statement(Checker *c, uint32_t i) {
   bool ok = check_statement(c, i);
   if (!ok)
@@ -54176,6 +54374,8 @@ static bool check_statement(Checker *c, uint32_t i) {
         deferred_fns = true;
         continue;
       }
+      if (n.kind == KSourceFile && suspend_statement(c, stmt))
+        continue;
       if (!statement(c, stmt))
         return false;
     }
@@ -54725,33 +54925,9 @@ static bool check_statement(Checker *c, uint32_t i) {
     }
     /* Validate implemented interfaces before inferring static factory results. */
     for (; j < n.child_count && node(c, child(c, i, j)).kind == KHeritageClause; j++) {
-      uint32_t m = child(c, i, j);
-      for (uint32_t k = 0; k < node(c, m).child_count; k++) {
-        uint32_t base = child(c, m, k);
-        if (node(c, base).kind != KTypeReference)
-          continue;
-        TypeId target = annotation(c, base);
-        if (c->graph.types[target].kind == TYPE_LIB && eq(c->graph.types[target].literal, "URL"))
-          target = library_record(c, "URL");
-        if (cls.thenable && c->graph.types[target].kind == TYPE_COLLECTION &&
-            eq(c->graph.types[target].literal, "PromiseLike")) {
-          Property *then = member(cls, "then");
-          Signature *sig = then && !then->owner ? c->graph.types[then->type].signature : NULL;
-          if (!sig || sig->count != 2 || sig->required || !sig->implementation)
-            return false;
-          continue;
-        }
-        if (v2_relate(&c->graph, c->self, target) != REL_TRUE && !implements_methods(c, c->self, target))
-          return decline(c, base, "incompatible heritage");
-        V2Type contract = c->graph.types[target];
-        if (contract.application)
-          contract = c->graph.types[contract.application];
-        if (cls.parameter_count && contract.kind == TYPE_APPLICATION && contract.count == cls.parameter_count &&
-            !memcmp(contract.members, cls.parameters, contract.count * sizeof(TypeId)))
-          c->graph.types[c->self].implemented = contract.base;
-        else if (!cls.parameter_count && contract.kind == TYPE_RECORD && !c->graph.types[c->self].implemented)
-          c->graph.types[c->self].implemented = target;
-      }
+      uint32_t clause = child(c, i, j);
+      if (!c->checked[clause] && !implement_contracts(c, clause, &cls))
+        return false;
     }
     for (uint32_t k = j; k < n.child_count; k++) {
       uint32_t m = child(c, i, k);
@@ -57910,11 +58086,52 @@ static bool validate_pending(Checker *c, bool tracing) {
 
 #include "lint.h"
 
+bool v2_finish_module(V2Exports *module, TypeGraph *graph) {
+  Checker *c = module->checker;
+  /* 中断した後に、他のモジュールが宣言を解決するためにこのCheckerを使うことがある。その跡を引き継がない。 */
+  *c = *module->resume;
+  module->resume = NULL;
+  c->graph = *graph;
+  Binding *values = c->values;
+  Suspended *list = NULL;
+  while (c->suspended) {
+    Suspended *item = c->suspended;
+    c->suspended = item->next;
+    item->next = list;
+    list = item;
+  }
+  bool ok = true;
+  for (Suspended *item = list; ok && item; item = item->next) {
+    c->values = item->values;
+    ok = statement(c, item->syntax);
+  }
+  c->values = values;
+  ok = ok && validate_pending(c, false);
+  if (ok && c->project->lint && c->module->root && !c->module->declaration) {
+    if (!v2_lint_module(c))
+      c->module->unsupported = true;
+  }
+  /* Apply directives even to partial reports, but only check unused directives after success. */
+  finish_diagnostics(c, ok);
+  *graph = c->graph;
+  return ok;
+}
+
+/* 公開する型を確定させる。中断した本体が残ればresumeを置き、残らなければ最後まで検査する。 */
 static bool finish_module(V2Exports *module, TypeGraph *graph) {
   Checker *c = module->checker;
   if (c->module->declaration && !c->module->is_module)
     return true;
   c->graph = *graph;
+  /* never_callsの判定は、その時点で読み込み済みのモジュールだけを見る。モジュールの拡張は、検査を終えてから公開する。
+     どちらも中断すると結果が変わるので、最後まで続けて検査する。 */
+  c->suspending = module->suspend && !c->no_check && !c->never_calls && !c->augmentation;
+  for (uint32_t k = 0; c->suspending && k < node(c, c->ast->root).child_count; k++) {
+    uint32_t i = child(c, c->ast->root, k);
+    V2AstNode n = node(c, i);
+    c->suspending = v2_check_is_inert_root_kind(n.kind) && (n.kind != KVariableStatement ||
+        (n.child_count && (node(c, child(c, i, n.child_count - 1)).flags & 7) == 2));
+  }
   bool ok = (c->no_check || statement(c, c->ast->root)) && v2_bind(c->ast, c->module->source, export_binding, c) &&
             validate_pending(c, false);
   /* TypeScriptが到達不能とみなすのは、戻り値にneverを明記した関数の呼び出しだけになる。
@@ -57953,14 +58170,15 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
     if (!c->checked[i] && node(c, i).kind == KExportDeclaration)
       ok = link_module(c, i);
   }
-  if (ok && c->project->lint && c->module->root && !c->module->declaration) {
-    if (!v2_lint_module(c))
-      c->module->unsupported = true;
-  }
-  /* Apply directives even to partial reports, but only check unused directives after success. */
-  finish_diagnostics(c, ok);
+  c->suspending = false;
+  if (!ok)
+    finish_diagnostics(c, false);
   *graph = c->graph;
-  return ok;
+  if (!ok)
+    return false;
+  module->resume = NEW(graph->arena, Checker);
+  *module->resume = *c;
+  return c->suspended || v2_finish_module(module, graph);
 }
 
 /* A chain of barrels can carry an export through at most count - 1
