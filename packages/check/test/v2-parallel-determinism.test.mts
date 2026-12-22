@@ -103,3 +103,92 @@ for (const { name, args } of commands) {
     for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
   })
 }
+
+// Leaf modules are checked in forked batches only above 20,000 syntax nodes, so
+// these modules are large enough to cross that threshold.
+const leafCount = 32
+const functionsPerLeaf = 60
+
+type LeafKind = 'clean' | 'broken' | 'declined'
+
+function leafSource(index: number, kind: LeafKind) {
+  const lines = [`import type { Shape } from './base'`, `import { area, work } from './base'`]
+  if (kind === 'declined') lines.push(`import { missing } from './missing'`, 'export const lost = missing')
+  for (let i = 0; i < functionsPerLeaf; i++) {
+    lines.push(
+      `export function measure${i}(shape: Shape): number {`,
+      `  if (shape.kind === 'circle') return shape.radius + ${index + i}`,
+      `  return area(shape) + shape.side * ${i}`,
+      '}',
+    )
+  }
+  lines.push(
+    'export async function run(): Promise<void> { await work() }',
+    '// @ts-ignore',
+    `export const suppressed: string = measure0({ kind: 'square', side: ${index} })`,
+  )
+  if (kind === 'broken') {
+    lines.push(
+      `export const wrong: string = measure1({ kind: 'circle', radius: ${index} })`,
+      'export function start(): void { work() }',
+    )
+  }
+  return lines.join('\n') + '\n'
+}
+
+function leafProject(t: import('node:test').TestContext, kindOf: (index: number) => LeafKind) {
+  const dir = project(t, () => false)
+  for (let i = 0; i < moduleCount; i++) rmSync(join(dir, `${moduleName(i)}.ts`))
+  writeFileSync(
+    join(dir, 'base.ts'),
+    [
+      `export interface Circle { kind: 'circle'; radius: number }`,
+      `export interface Square { kind: 'square'; side: number }`,
+      'export type Shape = Circle | Square',
+      `export function area(shape: Shape): number { return shape.kind === 'circle' ? shape.radius : shape.side }`,
+      'export async function work(): Promise<void> {}',
+      '',
+    ].join('\n'),
+  )
+  for (let i = 0; i < leafCount; i++) writeFileSync(join(dir, `${moduleName(i)}.ts`), leafSource(i, kindOf(i)))
+  return dir
+}
+
+for (const { name, args } of commands) {
+  test(`${name} is byte-identical when ${leafCount} leaf modules run in forked batches`, { skip }, (t) => {
+    const isBroken = (index: number) => index % 3 === 1
+    const dir = leafProject(t, (index) => (isBroken(index) ? 'broken' : 'clean'))
+    const expected = run(dir, args, true)
+    const stdout = text(expected.stdout)
+    assert.equal(expected.status, 1, `stdout: ${stdout}\nstderr: ${text(expected.stderr)}`)
+    for (let i = 0; i < leafCount; i++) {
+      assert.equal(stdout.includes(`${moduleName(i)}.ts`), isBroken(i), `${moduleName(i)} in: ${stdout}`)
+    }
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+  })
+
+  test(`${name} reports declined leaf modules identically from forked batches`, { skip }, (t) => {
+    const isDeclined = (index: number) => index % 5 === 2
+    const dir = leafProject(t, (index) => (isDeclined(index) ? 'declined' : 'clean'))
+    const expected = run(dir, args, true)
+    const stderr = text(expected.stderr)
+    assert.equal(expected.status, 2, `stdout: ${text(expected.stdout)}\nstderr: ${stderr}`)
+    for (let i = 0; i < leafCount; i++) {
+      assert.equal(stderr.includes(`${moduleName(i)}.ts`), isDeclined(i), `${moduleName(i)} in: ${stderr}`)
+    }
+    for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, args, false), expected)
+  })
+}
+
+test('the leaf project really uses forked batches', { skip }, (t) => {
+  const dir = leafProject(t, () => 'clean')
+  const result = spawnSync(bin, ['check', '--v2', '-p', join(dir, 'tsconfig.json')], {
+    env: { ...process.env, PULSEC_V2_TYPE_STATS: '1' },
+    encoding: 'utf8',
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const stats = /deferred=(\d+) batches=(\d+)/.exec(result.stderr)
+  assert.ok(stats, result.stderr)
+  assert.equal(Number(stats[1]), leafCount)
+  assert.ok(Number(stats[2]) > 1 && Number(stats[2]) <= 12, result.stderr)
+})

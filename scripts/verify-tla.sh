@@ -173,6 +173,7 @@ schedule_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "Bund
 schedule_tlc "CNativeAstRollback" "packages/check/c-native/test/AstRollback.cfg" "packages/check/c-native/test/AstRollback.tla" 0
 schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/CoinductiveCache.cfg" "packages/check/c-native/test/CoinductiveCache.tla" 0
 schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0
+schedule_tlc "CNativeForkPool" "packages/check/c-native/test/ForkPool.cfg" "packages/check/c-native/test/ForkPool.tla" 1
 schedule_tlc "CNativeFresh" "packages/check/c-native/test/Fresh.cfg" "packages/check/c-native/test/Fresh.tla" 0
 schedule_tlc "CNativeGuard" "packages/check/c-native/test/Guard.cfg" "packages/check/c-native/test/Guard.tla" 0
 schedule_tlc "CNativeHeritage" "packages/check/c-native/test/Heritage.cfg" "packages/check/c-native/test/Heritage.tla" 0
