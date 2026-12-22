@@ -2455,6 +2455,40 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
   if (n.kind != KTypeParameter || !count || count > 3 ||
       node(c, child(c, i, first)).kind != KIdentifier)
     return TYPE_POISON;
+  /* strictFunctionTypesでは、プロパティの関数型の引数は反変になる。メソッドの引数は双変なので数えない。
+     条件型や他の型の型引数を通る使用は、向きを決められないので数えない。 */
+  bool input_use = false;
+  if (variance == VAR_DEFAULT && n.parent != V2_NONE &&
+      (node(c, n.parent).kind == KInterfaceDeclaration || node(c, n.parent).kind == KClassDeclaration)) {
+    const char *formal = text(c, child(c, i, first));
+    uint32_t low = n.parent;
+    while (node(c, low).child_count)
+      low = child(c, low, 0);
+    for (uint32_t u = low; u < n.parent && !input_use; u++) {
+      if (node(c, u).kind != KIdentifier || !reference_to(c, node(c, u).parent, formal))
+        continue;
+      bool known = true, input = false;
+      uint32_t up = node(c, node(c, u).parent).parent;
+      for (; known && up != V2_NONE && up != n.parent; up = node(c, up).parent) {
+        uint16_t kind = node(c, up).kind;
+        if (kind == KParameter) {
+          uint16_t owner = node(c, node(c, up).parent).kind;
+          known = owner == KFunctionType || owner == KCallSignature;
+          input = !input;
+        } else if (kind == KFunctionType || kind == KCallSignature || kind == KMethodSignature) {
+          /* 同じ名前の型引数を宣言する関数型の内側では、別の型を指す。 */
+          for (uint32_t k = 0; k < node(c, up).child_count; k++) {
+            uint32_t own = child(c, up, k);
+            for (uint32_t h = 0; node(c, own).kind == KTypeParameter && h < node(c, own).child_count; h++)
+              known &= node(c, child(c, own, h)).kind != KIdentifier || !eq(text(c, child(c, own, h)), formal);
+          }
+        } else
+          known = kind == KUnionType || kind == KArrayType || kind == KTupleType || kind == KParenthesizedType ||
+              kind == KTypeLiteral || kind == KPropertySignature || kind == KPropertyDeclaration;
+      }
+      input_use = known && input;
+    }
+  }
   V2LexerState l = {.s = c->source, .size = n.end, .end = node(c, child(c, i, first)).end};
   if (count > 1)
     v2_next(&l);
@@ -2480,7 +2514,7 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
       }
     }
     if (recursive) {
-      TypeId type = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN, .literal = name, .variance = variance});
+      TypeId type = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = TYPE_UNKNOWN, .literal = name, .input_use = input_use, .variance = variance});
       if (type == TYPE_POISON)
         return TYPE_POISON;
       push(c, &c->types, name, type, false);
@@ -2535,7 +2569,7 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
   }
   if (constraint == TYPE_POISON)
     return TYPE_POISON;
-  TypeId type = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = constraint, .default_type = fallback, .variance = variance, .binder = &c->ast->nodes[i], .literal = text(c, child(c, i, first))});
+  TypeId type = v2_type(&c->graph, (V2Type){.kind = TYPE_PARAMETER, .base = constraint, .default_type = fallback, .input_use = input_use, .variance = variance, .binder = &c->ast->nodes[i], .literal = text(c, child(c, i, first))});
   V2Type domain = c->graph.types[constraint];
   if (type != TYPE_POISON && domain.kind == TYPE_DEFERRED && domain.literal && eq(domain.literal, "keyof") &&
       domain.aliasCount == 1 && c->graph.types[domain.aliasTypeArguments[0]].kind == TYPE_PARAMETER)
@@ -5403,6 +5437,9 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
         if (variance != VAR_IN && !satisfies_constraint(c, t.members[k], target.members[k], depth + 1))
           return false;
         if ((variance & VAR_IN) && !satisfies_constraint(c, target.members[k], t.members[k], depth + 1))
+          return false;
+        if (variance == VAR_DEFAULT && c->graph.types[c->graph.types[t.base].parameters[k]].input_use &&
+            v2_relate(&c->graph, target.members[k], t.members[k]) == REL_FALSE)
           return false;
       }
       return true;
@@ -11471,6 +11508,19 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
     got = resolve_context(c, got);
   if (got == TYPE_POISON || want == TYPE_POISON)
     return TYPE_POISON;
+  /* 同じ宣言の適用どうしで、関数の引数の位置に現れる型引数の逆向きが成り立たないなら、
+     後段の個別の近似で受理しないようにここで辞退する。 */
+  V2Type from_app = c->graph.types[c->graph.types[got].application ? c->graph.types[got].application : got];
+  V2Type to_app = c->graph.types[c->graph.types[want].application ? c->graph.types[want].application : want];
+  if (!c->project->lint && from_app.kind == TYPE_APPLICATION && to_app.kind == TYPE_APPLICATION &&
+      from_app.base == to_app.base && from_app.count == to_app.count &&
+      c->graph.types[to_app.base].parameters && c->graph.types[to_app.base].parameter_count == to_app.count)
+    for (uint32_t k = 0; k < to_app.count; k++) {
+      V2Type formal = c->graph.types[c->graph.types[to_app.base].parameters[k]];
+      if (formal.input_use && formal.variance == VAR_DEFAULT &&
+          v2_relate(&c->graph, to_app.members[k], from_app.members[k]) == REL_FALSE)
+        return TYPE_POISON;
+    }
   if (((c->graph.types[got].kind == TYPE_RECORD && (c->graph.types[got].application || c->graph.types[got].heritage)) ||
        c->graph.types[got].kind == TYPE_UNION || c->graph.types[got].kind == TYPE_APPLICATION) &&
       c->graph.types[want].kind == TYPE_APPLICATION) {
@@ -21343,6 +21393,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         ok = false;
       if ((variance & VAR_IN) && !accepts_argument(c, ay.members[k], ax.members[k], depth + 1))
         ok = false;
+      if (ok && variance == VAR_DEFAULT && k < owner.parameter_count &&
+          c->graph.types[owner.parameters[k]].input_use &&
+          v2_relate(&c->graph, ay.members[k], ax.members[k]) == REL_FALSE)
+        ok = false;
     }
     if (ok)
       AA_RETURN(true);
@@ -26025,6 +26079,25 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
   if (c->graph.types[callee].kind == TYPE_APPLICATION && c->graph.types[c->graph.types[callee].base].signature)
     callee = concrete_record(c, callee, 0);
   Signature *sig = c->graph.types[bound(c, callee)].signature;
+  /* TS2684: 名前だけで呼ぶとthisはvoidになり、変数を通した呼び出しではその変数の型になる。 */
+  if (sig && sig->this_type && node(c, i).kind == KCallExpression && !c->project->lint) {
+    uint32_t fn = child(c, i, 0);
+    while (node(c, fn).kind == KParenthesizedExpression && node(c, fn).child_count == 1)
+      fn = child(c, fn, 0);
+    TypeId receiver = node(c, fn).kind == KIdentifier ? TYPE_VOID : 0;
+    if (node(c, fn).kind == KPropertyAccessExpression && node(c, fn).child_count == 2 &&
+        node(c, child(c, fn, 0)).kind == KIdentifier && !sig->type_count) {
+      Binding *owner = find(c->values, text(c, child(c, fn, 0)));
+      if (owner && c->graph.types[owner->type].kind == TYPE_RECORD && !c->graph.types[owner->type].incomplete)
+        receiver = owner->type;
+    }
+    bool fits = !receiver;
+    for (Signature *s = sig; !fits && s; s = s->overload)
+      fits = !s->this_type || (receiver == TYPE_VOID ? v2_relate(&c->graph, TYPE_VOID, bound(c, s->this_type)) == REL_TRUE :
+          v2_relate(&c->graph, receiver, s->this_type) != REL_FALSE || accepts_argument(c, receiver, s->this_type, 0));
+    if (!fits)
+      return decline(c, i, "call with an incompatible this"), TYPE_POISON;
+  }
   if (sig && sig->type_count == 2 && sig->count == 1 && sig->required == 1 && !sig->rest &&
       !sig->overload && !sig->this_type && node(c, i).child_count == 2 && node(c, child(c, i, 1)).kind == KIdentifier &&
       c->graph.types[sig->parameters[0]].kind == TYPE_ARRAY) {
@@ -35036,6 +35109,17 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
       sig->first_name = text(c, child(c, ret, 0));
       if (sig->predicate == TYPE_POISON)
         return TYPE_POISON;
+      /* TS2677: 述語の型は引数の型に代入できなければならない。宣言の途中では型が揃わないので、本体の検査時に調べる。 */
+      if (!header && !c->inferring && !c->project->lint && !predicate_subset(&local, sig->predicate, sig->parameters[0], 0)) {
+        TypeId pred_t = expand_alias(&local, sig->predicate);
+        TypeId param_t = expand_alias(&local, sig->parameters[0]);
+        if (pred_t != TYPE_POISON && param_t != TYPE_POISON &&
+            local.graph.types[pred_t].kind != TYPE_DEFERRED && local.graph.types[param_t].kind != TYPE_DEFERRED &&
+            local.graph.types[pred_t].kind != TYPE_PARAMETER && local.graph.types[param_t].kind != TYPE_PARAMETER &&
+            v2_relate(&local.graph, pred_t, param_t) == REL_FALSE &&
+            !accepts_argument(&local, pred_t, param_t, 0))
+          return decline(&local, ret, "invalid type predicate"), TYPE_POISON;
+      }
       sig->result = TYPE_BOOLEAN;
     } else {
       uint32_t result = ret;
@@ -35141,6 +35225,11 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
           (c->project->implicit_returns || local.inferred == TYPE_NEVER ||
            v2_relate(&local.graph, TYPE_UNDEFINED, sig->result) != REL_TRUE)))
         return TYPE_POISON;
+      /* TS7030: 戻り値の注釈がなく、値を返す経路と末尾に抜ける経路が混ざる。 */
+      if (!sig->result && !local.terminated && c->project->implicit_returns && !c->project->lint && !c->no_check &&
+          local.inferred > TYPE_NEVER && local.inferred != TYPE_ANY && local.inferred != TYPE_UNDEFINED &&
+          without(&local, local.inferred, TYPE_VOID) == local.inferred)
+        return decline(&local, i, "not all code paths return a value"), TYPE_POISON;
       if (!sig->result)
         sig->result = local.terminated ? local.inferred : local.inferred == TYPE_NEVER ? TYPE_VOID :
             pair(&local, local.inferred, TYPE_UNDEFINED);
@@ -35194,6 +35283,10 @@ static TypeId closure(Checker *c, uint32_t i) {
     local.inferred = TYPE_NEVER;
     if (!statement(&local, child(c, i, 2)))
       return TYPE_POISON;
+    if (!local.terminated && c->project->implicit_returns && !c->project->lint && !c->no_check &&
+        local.inferred > TYPE_NEVER && local.inferred != TYPE_ANY && local.inferred != TYPE_UNDEFINED &&
+        without(&local, local.inferred, TYPE_VOID) == local.inferred)
+      return decline(&local, i, "not all code paths return a value"), TYPE_POISON;
     if (!local.terminated)
       local.inferred = local.inferred == TYPE_NEVER ? TYPE_VOID : pair(&local, local.inferred, TYPE_UNDEFINED);
     c->graph = local.graph;
@@ -35288,6 +35381,10 @@ static TypeId closure(Checker *c, uint32_t i) {
   FlowNode *before = c->flow;
   if (!statement(c, body))
     return TYPE_POISON;
+  if (!c->terminated && c->project->implicit_returns && !c->project->lint && !c->no_check &&
+      c->inferred > TYPE_NEVER && c->inferred != TYPE_ANY && c->inferred != TYPE_UNDEFINED &&
+      without(c, c->inferred, TYPE_VOID) == c->inferred)
+    return decline(c, i, "not all code paths return a value"), TYPE_POISON;
   c->flow = before;
   Signature *sig = NEW(c->graph.arena, Signature);
   sig->result = c->terminated ? c->inferred : TYPE_VOID;
@@ -39592,6 +39689,9 @@ static TypeId synth(Checker *c, uint32_t i) {
       if (!sig || sig->generic || sig->overload || sig->rest || n.child_count - 2 < sig->required ||
           n.child_count - 2 > sig->count)
         return TYPE_POISON;
+      if (sig->this_type && node(c, target).kind == KIdentifier && !c->project->lint &&
+          v2_relate(&c->graph, TYPE_VOID, bound(c, sig->this_type)) != REL_TRUE)
+        return decline(c, i, "call with an incompatible this"), TYPE_POISON;
       for (uint32_t k = 2; k < n.child_count; k++) {
         uint32_t arg = child(c, i, k);
         if (check_expr(c, arg, sig->parameters[k - 2], arg) == TYPE_POISON)
@@ -41543,6 +41643,16 @@ static TypeId synth(Checker *c, uint32_t i) {
       return TYPE_POISON;
     TypeId value = synth_expr(c, target);
     V2Type entry = c->graph.types[value];
+    /* TS2704: readonlyのプロパティは、a.b、a?.b、a["b"]のどの形でも削除できない。 */
+    if (value != TYPE_POISON && !c->project->lint) {
+      uint32_t key = child(c, target, node(c, target).child_count - 1);
+      const char *name = node(c, target).kind == KPropertyAccessExpression ? text(c, key) :
+          literal_key(c, synth_expr(c, key));
+      TypeId receiver = without(c, without(c, synth_expr(c, child(c, target, 0)), TYPE_UNDEFINED), TYPE_NULL);
+      Property *fixed = name && receiver > TYPE_POISON ? instance_member(c, receiver, name) : NULL;
+      if (fixed && fixed->readonly)
+        return decline(c, i, "delete of a readonly property"), TYPE_POISON;
+    }
     if (value != TYPE_POISON && node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2) {
       TypeId owner = synth_expr(c, child(c, target, 0));
       Property *field = instance_member(c, owner, text(c, child(c, target, 1)));
@@ -42882,7 +42992,9 @@ static TypeId synth(Checker *c, uint32_t i) {
     }
     if (op == KEqualsToken || op == KPlusEqualsToken)
       return assignment(c, i, left, right, op == KPlusEqualsToken);
-    TypeId a = widen(c, synth_expr(c, left));
+    /* リテラル型の重なりを調べるので、広げる前の型も残す。 */
+    TypeId raw[2] = {synth_expr(c, left), TYPE_POISON};
+    TypeId a = widen(c, raw[0]);
     if (a == TYPE_POISON)
       return TYPE_POISON;
     if (op == KBarBarToken && c->graph.types[a].kind == TYPE_UNION &&
@@ -43115,11 +43227,114 @@ static TypeId synth(Checker *c, uint32_t i) {
       b = string_type(c, TYPE_LITERAL, slice(c, right, 1, 1));
     else if (fallback && (node(c, right).kind == KIdentifier || node(c, right).kind == KNumericLiteral))
       b = synth_expr(c, right);
-    else
-      b = widen(c, synth_expr(c, right));
+    else {
+      raw[1] = synth_expr(c, right);
+      b = widen(c, raw[1]);
+    }
     c->values = saved;
     if (b == TYPE_POISON)
       return TYPE_POISON;
+    /* TS2367: プリミティブとリテラルだけからなる型どうしで、共通する値がない比較。
+       それ以外の型は重なりを言い切れないので、後段の判定に任せる。 */
+    if (v2_check_is_equality_op(op) && !c->project->lint && raw[0] != TYPE_POISON && raw[1] != TYPE_POISON) {
+      uint32_t operands[2] = {left, right};
+      const char *spelled[2] = {NULL, NULL};
+      bool disjoint = true;
+      for (unsigned s = 0; s < 2; s++) {
+        while ((node(c, operands[s]).kind == KParenthesizedExpression || node(c, operands[s]).kind == KNonNullExpression) &&
+               node(c, operands[s]).child_count == 1)
+          operands[s] = child(c, operands[s], 0);
+        uint16_t kind = node(c, operands[s]).kind;
+        if (kind == KStringLiteral || kind == KNumericLiteral) {
+          spelled[s] = kind == KStringLiteral ? slice(c, operands[s], 1, 1) : text(c, operands[s]);
+          raw[s] = kind == KStringLiteral ? TYPE_STRING : TYPE_NUMBER;
+          disjoint &= spelled[s] != NULL;
+        } else
+          disjoint &= kind == KIdentifier || kind == KPropertyAccessExpression || kind == KElementAccessExpression ||
+              kind == KAsExpression || kind == KCallExpression || kind == KTrueKeyword || kind == KFalseKeyword;
+      }
+      /* 1巡目は絞り込んだ型で調べる。重ならなければ、別の場所の代入で古くなり得る絞り込みを外して調べ直す。 */
+      for (unsigned round = 0; disjoint && round < 2; round++) {
+        for (unsigned s = 0; round && disjoint && s < 2; s++) {
+          uint32_t ref = operands[s];
+          uint16_t kind = node(c, ref).kind;
+          if (kind != KIdentifier && kind != KPropertyAccessExpression && kind != KElementAccessExpression)
+            continue;
+          uint32_t base = ref;
+          while (node(c, base).child_count)
+            base = child(c, base, 0);
+          Binding *narrowed = find(c->values, text(c, ref)), *owner = find(c->values, text(c, base));
+          if (kind == KIdentifier ? !narrowed || !narrowed->assignment_type : !narrowed && (!owner || !owner->assignment_type))
+            continue;
+          bool assigned = kind == KElementAccessExpression;
+          const char *name = text(c, kind == KIdentifier ? ref : child(c, ref, node(c, ref).child_count - 1));
+          for (uint32_t u = 0; !assigned && u < c->ast->nodes_len; u++) {
+            if (node(c, u).kind != KIdentifier || node(c, u).parent == V2_NONE ||
+                (!eq(text(c, u), name) && !eq(text(c, u), text(c, base))))
+              continue;
+            uint32_t target = u, up = node(c, u).parent;
+            if (node(c, up).kind == KPropertyAccessExpression && child(c, up, 0) != u) {
+              target = up;
+              up = node(c, up).parent;
+            }
+            while (up != V2_NONE && (node(c, up).kind == KParenthesizedExpression || node(c, up).kind == KNonNullExpression)) {
+              target = up;
+              up = node(c, up).parent;
+            }
+            uint16_t holder = up == V2_NONE ? KUnknown : node(c, up).kind;
+            if (holder == KBinaryExpression && child(c, up, 0) == target) {
+              const char *sign = text(c, child(c, up, 1));
+              size_t length = strlen(sign);
+              assigned = length && sign[length - 1] == '=' && !v2_check_is_equality_op(node(c, child(c, up, 1)).kind) &&
+                  !v2_check_is_relational_op(node(c, child(c, up, 1)).kind);
+            } else
+              assigned = holder == KPrefixUnaryExpression || holder == KPostfixUnaryExpression ||
+                  holder == KArrayLiteralExpression || holder == KShorthandPropertyAssignment ||
+                  holder == KPropertyAssignment || holder == KSpreadElement || holder == KSpreadAssignment ||
+                  holder == KForOfStatement || holder == KForInStatement;
+          }
+          if (assigned && kind == KIdentifier)
+            raw[s] = narrowed->assignment_type;
+          else if (assigned)
+            disjoint = false;
+        }
+        V2Type x = c->graph.types[raw[0]], y = c->graph.types[raw[1]];
+        uint32_t xs = x.kind == TYPE_UNION ? x.count : 1, ys = y.kind == TYPE_UNION ? y.count : 1;
+        disjoint &= xs && ys;
+        for (uint32_t k = 0; disjoint && k < xs; k++)
+          for (uint32_t h = 0; disjoint && h < ys; h++) {
+            TypeId ids[2] = {x.kind == TYPE_UNION ? x.members[k] : raw[0], y.kind == TYPE_UNION ? y.members[h] : raw[1]};
+            const char *value[2] = {spelled[0], spelled[1]};
+            bool nullish[2], exact = true;
+            for (unsigned s = 0; s < 2; s++) {
+              V2Type t = c->graph.types[ids[s]];
+              if (t.kind == TYPE_LITERAL) {
+                ids[s] = t.base;
+                disjoint &= !t.enum_value;
+                /* 新しいリテラルと、推論した戻り値の単独のリテラルは、tscでは広げた型になり得る。 */
+                value[s] = t.fresh || (node(c, operands[s]).kind == KCallExpression && (s ? ys : xs) == 1) ? NULL : t.literal;
+              } else if (t.kind < TYPE_LITERAL)
+                ids[s] = (TypeId)t.kind;
+              nullish[s] = ids[s] == TYPE_NULL || ids[s] == TYPE_UNDEFINED;
+              disjoint &= nullish[s] ? (s ? ys : xs) > 1 :
+                  ids[s] == TYPE_STRING || ids[s] == TYPE_NUMBER || ids[s] == TYPE_BOOLEAN ||
+                  ids[s] == TYPE_BIGINT || ids[s] == TYPE_SYMBOL;
+              /* 綴りが違っても同じ値になり得る形（エスケープ、0x10、1.0、1_000）は、重なるとみなす。 */
+              if (value[s] && (ids[s] == TYPE_NUMBER || ids[s] == TYPE_BIGINT)) {
+                const char *digits = value[s] + (*value[s] == '-');
+                size_t span = strspn(digits, "0123456789");
+                exact &= span && span < 16 && (*digits != '0' || (span == 1 && digits == value[s])) &&
+                    (!digits[span] || (ids[s] == TYPE_BIGINT && digits[span] == 'n' && !digits[span + 1]));
+              } else if (value[s])
+                exact &= !strchr(value[s], '\\');
+            }
+            disjoint &= !(nullish[0] && nullish[1]) &&
+                (ids[0] != ids[1] || (value[0] && value[1] && exact && !eq(value[0], value[1])));
+          }
+      }
+      if (disjoint)
+        return decline(c, i, "comparison without overlap"), TYPE_POISON;
+    }
     if (op == KInstanceOfKeyword && b == TYPE_ANY && a != TYPE_POISON)
       return TYPE_BOOLEAN;
     if (op == KInstanceOfKeyword && b == TYPE_ERROR && c->module->reports && suppressed_line(c, i) && a != TYPE_POISON)
@@ -43415,6 +43630,73 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     return TYPE_POISON;
   c->depth++;
   TypeId result = synth(c, i);
+  /* 条件の位置にある式だけを調べる。void型の値はTS1345、呼ばれない関数はTS2774になる。 */
+  bool callable = c->graph.types[result].kind == TYPE_FUNCTION &&
+      (node(c, i).kind == KIdentifier ||
+       (node(c, i).kind == KPropertyAccessExpression && node(c, i).child_count == 2));
+  if ((result == TYPE_VOID || callable) && !c->project->lint) {
+    uint32_t at = i, up = node(c, i).parent;
+    while (up != V2_NONE && node(c, up).kind == KParenthesizedExpression) {
+      at = up;
+      up = node(c, up).parent;
+    }
+    uint16_t kind = up == V2_NONE ? KUnknown : node(c, up).kind;
+    uint16_t op = kind == KBinaryExpression && node(c, up).child_count == 3 ? node(c, child(c, up, 1)).kind : KUnknown;
+    bool logical = op == KAmpersandAmpersandToken || op == KBarBarToken || op == KQuestionQuestionToken;
+    if (result == TYPE_VOID) {
+      if (((kind == KIfStatement || kind == KWhileStatement || kind == KConditionalExpression) && child(c, up, 0) == at) ||
+          (kind == KDoStatement && child(c, up, node(c, up).child_count - 1) == at) ||
+          (kind == KPrefixUnaryExpression && *text(c, up) == '!') ||
+          ((op == KAmpersandAmpersandToken || op == KBarBarToken) && child(c, up, 0) == at)) {
+        decline(c, i, "void expression tested for truthiness");
+        result = TYPE_POISON;
+      }
+    } else if (logical || kind == KIfStatement || kind == KConditionalExpression) {
+      /* 条件の後で同じ名前を使うなら、存在を確かめる書き方なので受理する。 */
+      const char *name = text(c, node(c, i).kind == KIdentifier ? i : child(c, i, 1));
+      bool tested = false, rightmost = true, used = false;
+      uint32_t body = V2_NONE;
+      while (up != V2_NONE && body == V2_NONE) {
+        uint32_t scan = V2_NONE;
+        kind = node(c, up).kind;
+        op = kind == KBinaryExpression && node(c, up).child_count == 3 ? node(c, child(c, up, 1)).kind : KUnknown;
+        if (op == KAmpersandAmpersandToken || op == KBarBarToken || op == KQuestionQuestionToken) {
+          bool lhs = child(c, up, 0) == at;
+          rightmost &= !lhs;
+          tested |= lhs && op == KAmpersandAmpersandToken;
+          if (lhs)
+            scan = child(c, up, 2);
+        } else if ((kind == KIfStatement || kind == KConditionalExpression) && child(c, up, 0) == at) {
+          tested |= kind == KIfStatement || rightmost;
+          scan = body = child(c, up, kind == KIfStatement ? 1 : 2);
+        } else if (kind != KParenthesizedExpression)
+          break;
+        if (scan != V2_NONE) {
+          uint32_t low = scan;
+          while (node(c, low).child_count)
+            low = child(c, low, 0);
+          for (uint32_t u = low; !used && u <= scan; u++)
+            used = node(c, u).kind == KIdentifier && eq(text(c, u), name);
+        }
+        at = up;
+        up = node(c, up).parent;
+      }
+      if (tested && !used) {
+        /* 省略可能なメンバーと、絞り込みで関数になった変数は、undefinedになり得る。 */
+        Binding *binding = find(c->values, text(c, i));
+        bool nullable = node(c, i).kind == KIdentifier ? binding && binding->assignment_type && binding->assignment_type != result :
+            binding != NULL;
+        if (!nullable && node(c, i).kind == KPropertyAccessExpression) {
+          Property *field = instance_member(c, synth_expr(c, child(c, i, 0)), name);
+          nullable = !field || field->optional;
+        }
+        if (!nullable) {
+          decline(c, i, "uncalled function tested for truthiness");
+          result = TYPE_POISON;
+        }
+      }
+    }
+  }
   if (c->lint_types && !c->inferring && result != TYPE_POISON && c->lint_types[i] == TYPE_ERROR) {
     v2_lint_save_slot(c, i);
     c->lint_types[i] = result;
@@ -49428,6 +49710,27 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
     c->tail = local.tail;
     return true;
   }
+  /* TS2677: 述語の型は、対象の引数の型に代入できなければならない。 */
+  if (sig->predicate && sig->count && !c->project->lint && !c->no_check)
+    for (uint32_t k = 0; k < node(c, i).child_count; k++) {
+      uint32_t ret = child(c, i, k);
+      if (node(c, ret).kind != KTypePredicate || node(c, ret).child_count < 2)
+        continue;
+      uint32_t subject = child(c, ret, node(c, ret).child_count - 2);
+      for (uint32_t h = 0; node(c, subject).kind == KIdentifier && h < sig->count; h++)
+        if (sig->parameters_at && sig->parameters_at[h].message && eq(text(c, subject), sig->parameters_at[h].message) &&
+            !(sig->rest && h + 1 == sig->count) &&
+            !predicate_subset(c, sig->predicate, sig->parameters[h], 0)) {
+          TypeId pred_t = expand_alias(c, sig->predicate);
+          TypeId param_t = expand_alias(c, sig->parameters[h]);
+          if (pred_t != TYPE_POISON && param_t != TYPE_POISON &&
+              c->graph.types[pred_t].kind != TYPE_DEFERRED && c->graph.types[param_t].kind != TYPE_DEFERRED &&
+              c->graph.types[pred_t].kind != TYPE_PARAMETER && c->graph.types[param_t].kind != TYPE_PARAMETER &&
+              v2_relate(&c->graph, pred_t, param_t) == REL_FALSE &&
+              !accepts_argument(c, pred_t, param_t, 0))
+            return decline(c, ret, "invalid type predicate");
+        }
+    }
   if (sig->result && !sig->implementation)
     return true;
 
@@ -50937,6 +51240,9 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
             "This member must have an 'override' modifier because it overrides a member in the base class '%s'.",
             c->graph.types[parent].literal));
       Property *previous = member(c->graph.types[owner], prop);
+      if (previous && extends_error && !previous->origin && !c->project->lint &&
+          (access == KPrivateKeyword || access == KProtectedKeyword))
+        return decline(c, m, "narrowed member visibility in subclass");
       if (error_override && previous && !previous->origin && field.kind == KGetAccessor && field.child_count == index + 2) {
         if (!declare_function(c, m, index) || c->signatures[m]->count || c->signatures[m]->result)
           return false;
@@ -51286,6 +51592,9 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
         /* Private identifiers are scoped to the declaring class. */
         if (own && p->name[0] == '#')
           continue;
+        /* TS2415: 派生クラスは、継承したメンバーの可視性を狭められない。 */
+        if (own && !c->project->lint && own->owner && (!p->owner || (p->protected_member && !own->protected_member)))
+          return decline(c, i, "narrowed member visibility in subclass");
         if (own) {
           Signature *method = c->graph.types[own->type].signature;
           TypeId required = p->optional ? without(c, p->type, TYPE_UNDEFINED) : p->type;
@@ -51327,6 +51636,32 @@ static bool nominal_declaration(Checker *c, uint32_t i, uint32_t j) {
         pending->property->type = pending->property->readonly ? value : widen(c, value);
       }
     }
+    /* TS2417: 静的側も基底クラスの静的側に代入できなければならない。
+       推論前の戻り値があるので、メソッドはインスタンス側と同じく本体の検査後に比べる。 */
+    if (parent_static && !ambient && !c->project->lint)
+      for (Property *p = c->graph.types[parent_static].properties; p; p = p->next) {
+        /* private名は宣言したクラスに閉じ、prototypeはインスタンス側で比べる。 */
+        if (p->name[0] == '#' || eq(p->name, "prototype"))
+          continue;
+        Property *own = member(c->graph.types[constructor], p->name);
+        if (!own || own->type == p->type)
+          continue;
+        if (own->owner && (!p->owner || (p->protected_member && !own->protected_member)))
+          return decline(c, i, "narrowed static member visibility in subclass");
+        /* 本体の検査後の比較はメソッド宣言だけを見るので、関数を持つフィールドはここで比べる。 */
+        Signature *method = NULL;
+        for (uint32_t k = 0; !method && k < n.child_count; k++) {
+          uint32_t m = child(c, i, k);
+          if (node(c, m).kind == KMethodDeclaration && c->signatures[m] &&
+              c->signatures[m] == c->graph.types[own->type].signature)
+            method = c->signatures[m];
+        }
+        TypeId required = p->optional ? without(c, p->type, TYPE_UNDEFINED) : p->type;
+        if (method && method->implementation && c->graph.types[required].signature)
+          method->overridden = required;
+        else if (v2_relate(&c->graph, own->type, p->type) != REL_TRUE)
+          return decline(c, i, "unsupported static override");
+      }
   }
   c->graph.types[id].incomplete = false;
   c->self = 0;
@@ -56018,8 +56353,75 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
   if (!p->lint && !m->declaration && !c.no_check) {
     uint32_t heirs = 0, *uses = NULL;
     uint8_t *da = NULL;
+    /* 値として読まれ得る識別子を、綴りのハッシュごとに新しい順でつなぐ。0は終端で、節の番号に1を足して持つ。 */
+    enum { READ_BUCKETS = 4096 };
+    uint32_t *latest = alloc_zero(graph->arena, READ_BUCKETS * sizeof *latest);
+    uint32_t *earlier = alloc_zero(graph->arena, ast->nodes_len * sizeof *earlier);
     for (uint32_t i = 0; i < ast->nodes_len; i++) {
       V2AstNode n = node(&c, i);
+      if (n.kind == KIdentifier && n.parent != V2_NONE) {
+        uint16_t holder = node(&c, n.parent).kind;
+        bool leading = child(&c, n.parent, 0) == i;
+        if (holder != KTypeReference && holder != KQualifiedName && holder != KTypeParameter && holder != KPropertySignature &&
+            holder != KImportSpecifier && holder != KExportSpecifier && holder != KMethodDeclaration &&
+            (leading ? holder != KVariableDeclaration && holder != KPropertyAssignment && holder != KParameter
+                     : holder != KPropertyAccessExpression)) {
+          uint32_t hash = 0;
+          for (uint32_t k = 0; k < ast->atoms[i].length; k++)
+            hash = hash * 31 + (unsigned char)c.source[ast->atoms[i].start + k];
+          earlier[i] = latest[hash % READ_BUCKETS];
+          latest[hash % READ_BUCKETS] = i + 1;
+        }
+      }
+      /* TS2706: 既定値を持つ型引数の後ろに、既定値のない型引数は置けない。 */
+      bool defaulted = false, type_params = false;
+      for (uint32_t k = 0; k < n.child_count; k++) {
+        uint32_t param = child(&c, i, k);
+        V2AstNode tp = node(&c, param);
+        if (tp.kind != KTypeParameter)
+          continue;
+        type_params = true;
+        bool has_default = false;
+        if (tp.child_count > 1) {
+          V2LexerState l = {.s = c.source, .size = tp.end, .end = node(&c, child(&c, param, tp.child_count - 2)).end};
+          v2_next(&l);
+          has_default = l.kind == KEqualsToken;
+        }
+        if (defaulted && !has_default)
+          return decline(&c, param, "required type parameter after an optional one");
+        defaulted |= has_default;
+      }
+      /* TS2302: staticメンバーは、クラスの型引数を参照できない。 */
+      if (type_params && (n.kind == KClassDeclaration || n.kind == KClassExpression)) {
+        uint32_t low = i;
+        while (node(&c, low).child_count)
+          low = child(&c, low, 0);
+        for (uint32_t u = low; u < i; u++) {
+          if (node(&c, u).kind != KIdentifier || node(&c, node(&c, u).parent).kind != KTypeReference ||
+              child(&c, node(&c, u).parent, 0) != u)
+            continue;
+          /* 参照から外側へたどり、同じ名前の型引数を最初に宣言する節を探す。 */
+          uint32_t mem = u, at = node(&c, u).parent;
+          bool found = false;
+          for (;; mem = at, at = node(&c, at).parent) {
+            for (uint32_t k = 0; !found && k < node(&c, at).child_count; k++) {
+              uint32_t param = child(&c, at, k);
+              for (uint32_t h = 0; node(&c, param).kind == KTypeParameter && h < node(&c, param).child_count; h++)
+                if (node(&c, child(&c, param, h)).kind == KIdentifier) {
+                  found = eq(text(&c, child(&c, param, h)), text(&c, u));
+                  break;
+                }
+            }
+            if (found || at == i)
+              break;
+          }
+          bool is_static = node(&c, mem).kind == KClassStaticBlockDeclaration;
+          for (uint32_t k = 0; found && at == i && !is_static && k < node(&c, mem).child_count; k++)
+            is_static = node(&c, child(&c, mem, k)).kind == KStaticKeyword;
+          if (found && at == i && is_static)
+            return decline(&c, u, "static member references a class type parameter");
+        }
+      }
       if (n.kind == KClassDeclaration || n.kind == KClassExpression || n.kind == KInterfaceDeclaration)
         for (uint32_t k = 0; k < n.child_count; k++)
           if (node(&c, child(&c, i, k)).kind == KHeritageClause) {
@@ -56147,26 +56549,27 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
           }
         }
       }
-      /* TS2454: 初期化子のないletとvar。すべての読み取りで、必ず先に通る代入があるときだけ受理する。 */
-      if (n.kind == KVariableDeclaration && n.child_count == 2 && n.parent != V2_NONE &&
-          node(&c, n.parent).kind == KVariableDeclarationList && !(node(&c, n.parent).flags & 6) &&
-          node(&c, child(&c, i, 0)).kind == KIdentifier) {
-        uint32_t id = child(&c, i, 0), type = child(&c, i, 1), stmt = node(&c, n.parent).parent;
+      /* TS2454: 初期化子のないletとvar。すべての読み取りで、必ず先に通る代入があるときだけ受理する。
+         TS2448: それ以外のconst・let・usingは、宣言が終わる前に評価される使用だけを調べる。 */
+      if (n.kind == KVariableDeclaration && n.child_count && n.parent != V2_NONE &&
+          node(&c, n.parent).kind == KVariableDeclarationList && node(&c, child(&c, i, 0)).kind == KIdentifier) {
+        uint32_t id = child(&c, i, 0), type = child(&c, i, n.child_count - 1), stmt = node(&c, n.parent).parent;
         V2LexerState l = {.s = c.source, .size = n.end, .end = node(&c, id).end};
         v2_next(&l);
         uint16_t kind = node(&c, type).kind;
-        bool skip = l.kind != KColonToken || stmt == V2_NONE || node(&c, stmt).kind != KVariableStatement ||
-            kind == KAnyKeyword || kind == KUnknownKeyword || kind == KUndefinedKeyword || kind == KVoidKeyword;
+        bool skip = stmt == V2_NONE || node(&c, stmt).kind != KVariableStatement;
         for (uint32_t k = 0; !skip && k < node(&c, stmt).child_count; k++)
           skip = node(&c, child(&c, stmt, k)).kind == KDeclareKeyword;
-        for (uint32_t k = 0; !skip && kind == KUnionType && k < node(&c, type).child_count; k++) {
+        /* constとletとusingの有効範囲はブロック（case節ではcaseの並び全体）、varの有効範囲は関数全体になる。 */
+        bool lexical = node(&c, n.parent).flags & 7;
+        bool order_only = n.child_count != 2 || (node(&c, n.parent).flags & 6) || l.kind != KColonToken ||
+            kind == KAnyKeyword || kind == KUnknownKeyword || kind == KUndefinedKeyword || kind == KVoidKeyword;
+        for (uint32_t k = 0; !order_only && kind == KUnionType && k < node(&c, type).child_count; k++) {
           uint16_t part = node(&c, child(&c, type, k)).kind;
-          skip = part == KUndefinedKeyword || part == KAnyKeyword || part == KUnknownKeyword;
+          order_only = part == KUndefinedKeyword || part == KAnyKeyword || part == KUnknownKeyword;
         }
-        if (skip)
+        if (skip || (order_only && !lexical))
           continue;
-        /* letの有効範囲はブロック（case節ではcaseの並び全体）、varの有効範囲は関数全体になる。 */
-        bool lexical = node(&c, n.parent).flags & 1;
         uint32_t scope = node(&c, stmt).parent;
         for (;; scope = node(&c, scope).parent) {
           uint16_t at = node(&c, scope).kind;
@@ -56177,6 +56580,32 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
         uint32_t low = scope, found = 0, shadows = 0;
         while (node(&c, low).child_count)
           low = child(&c, low, 0);
+        if (order_only) {
+          /* 有効範囲の全走査を避けるため、手前に遅延されない同名の使用がある宣言だけを先へ進める。 */
+          uint32_t hash = 0;
+          for (uint32_t k = 0; k < ast->atoms[id].length; k++)
+            hash = hash * 31 + (unsigned char)c.source[ast->atoms[id].start + k];
+          bool early = false;
+          for (uint32_t link = latest[hash % READ_BUCKETS]; !early && link > low; link = earlier[link - 1]) {
+            uint32_t u = link - 1;
+            if (ast->atoms[u].length != ast->atoms[id].length ||
+                memcmp(c.source + ast->atoms[u].start, c.source + ast->atoms[id].start, ast->atoms[u].length))
+              continue;
+            early = true;
+            for (uint32_t w = node(&c, u).parent; early && w != scope; w = node(&c, w).parent) {
+              uint16_t at = node(&c, w).kind;
+              if (at == KComputedPropertyName || at == KDecorator)
+                break;
+              uint32_t outer = node(&c, w).parent;
+              early = at != KFunctionDeclaration && at != KMethodDeclaration && at != KConstructor && at != KGetAccessor &&
+                  at != KSetAccessor && at != KInterfaceDeclaration && at != KTypeAliasDeclaration &&
+                  ((at != KArrowFunction && at != KFunctionExpression) || node(&c, outer).kind == KParenthesizedExpression ||
+                   (node(&c, outer).kind == KCallExpression && child(&c, outer, 0) == w));
+            }
+          }
+          if (!early)
+            continue;
+        }
         if (!uses) {
           uses = alloc_zero(graph->arena, ast->nodes_len * sizeof *uses);
           da = alloc_zero(graph->arena, ast->nodes_len * sizeof *da);
@@ -56198,8 +56627,14 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
           case KNamedTupleMember: case KInterfaceDeclaration: case KTypeAliasDeclaration: case KPropertySignature:
           case KMethodSignature: case KMethodDeclaration: case KGetAccessor: case KSetAccessor: case KExportSpecifier:
           case KLabeledStatement: case KBreakStatement: case KContinueStatement: case KMetaProperty:
-          case KJsxNamespacedName:
+          case KJsxNamespacedName: case KImportSpecifier: case KImportClause: case KNamespaceImport: case KNamespaceExport:
+          case KImportEqualsDeclaration: case KNamespaceExportDeclaration: case KImportType:
             continue;
+          /* 小文字で始まるJSXのタグ名は組み込みの要素で、変数を読まない。 */
+          case KJsxOpeningElement: case KJsxSelfClosingElement: case KJsxClosingElement:
+            if (islower((unsigned char)c.source[ast->atoms[u].start]))
+              continue;
+            break;
           case KPropertyAccessExpression:
             if (at)
               continue;
@@ -56209,7 +56644,8 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
               continue;
             break;
           case KPropertyDeclaration: case KEnumMember: case KJsxAttribute:
-            if (!at)
+            if (!at || v2_check_is_method_prefix_modifier(before) || before == KReadonlyKeyword || before == KDecorator ||
+                before == KDeclareKeyword || before == KAbstractKeyword || before == KAccessorKeyword)
               continue;
             break;
           case KFunctionDeclaration: case KFunctionExpression: case KClassDeclaration: case KClassExpression:
@@ -56304,11 +56740,21 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
                 outer = node(&c, outer).parent;
               }
               boundary = outer == V2_NONE || node(&c, outer).kind != KCallExpression || child(&c, outer, 0) != callee;
+            } else if (order_only && (at == KPropertyDeclaration || at == KInterfaceDeclaration || at == KTypeAliasDeclaration)) {
+              /* インスタンスのフィールドはコンストラクタで評価され、型の宣言は評価されない。 */
+              boundary = true;
+              for (uint32_t h = 0; h < node(&c, w).child_count; h++)
+                boundary &= node(&c, child(&c, w, h)).kind != KStaticKeyword;
             }
             if (boundary) {
               inner = !eager;
               eager = false;
             }
+          }
+          if (order_only) {
+            if (!inner && u < i)
+              return decline(&c, u, "block-scoped variable used before its declaration");
+            continue;
           }
           /* 分割代入のパターンをたどり、=の左辺かfor-of・for-inの変数なら代入とみなす。 */
           uint32_t part = u, to = up;
@@ -56338,6 +56784,8 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
           else
             uses[reads++] = u;
         }
+        if (order_only)
+          continue;
         if (captured && !written)
           return decline(&c, i, "captured variable is never assigned");
         /* 1巡目は構文だけで判定する。足りなければ2巡目で、分岐の末尾にある呼び出しが戻らないと仮定する。 */
@@ -57374,6 +57822,103 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
   }
   if (count > 1 && !forward_exports(modules, indices, count, graph))
     return false;
+  /* TS2310: モジュールをまたぐ基底の循環。基底がすべて解決済みの宣言を順に外し、残った循環を辞退する。
+     同じモジュールの中の循環は、v2_prepare_moduleで調べ終えている。 */
+  if (count > 1) {
+    PendingConstraint *open = NULL;
+    for (size_t k = 0; k < count; k++) {
+      Checker *c = modules[indices[k]].checker;
+      if (c->project->lint || c->module->declaration || c->no_check)
+        continue;
+      for (uint32_t j = 0; j < node(c, c->ast->root).child_count; j++) {
+        uint32_t decl = child(c, c->ast->root, j), name = V2_NONE;
+        if (node(c, decl).kind != KInterfaceDeclaration && node(c, decl).kind != KClassDeclaration)
+          continue;
+        bool heir = false;
+        for (uint32_t h = 0; h < node(c, decl).child_count; h++) {
+          uint16_t kind = node(c, child(c, decl, h)).kind;
+          heir |= kind == KHeritageClause;
+          if (kind == KIdentifier && name == V2_NONE)
+            name = child(c, decl, h);
+        }
+        Binding *self = heir && name != V2_NONE ? find(c->types, text(c, name)) : NULL;
+        if (!self || self->type <= TYPE_POISON)
+          continue;
+        PendingConstraint *item = NEW(graph->arena, PendingConstraint);
+        *item = (PendingConstraint){.argument = self->type, .constraint = (TypeId)k, .syntax = decl, .next = open};
+        open = item;
+      }
+    }
+    for (bool changed = true; open && changed;) {
+      changed = false;
+      for (PendingConstraint **at = &open; *at;) {
+        Checker *c = modules[indices[(*at)->constraint]].checker;
+        uint32_t decl = (*at)->syntax;
+        bool blocked = false;
+        for (uint32_t h = 0; !blocked && h < node(c, decl).child_count; h++) {
+          uint32_t clause = child(c, decl, h);
+          if (node(c, clause).kind != KHeritageClause)
+            continue;
+          for (uint32_t r = 0; !blocked && r < node(c, clause).child_count; r++) {
+            uint32_t ref = child(c, clause, r);
+            if (!node(c, ref).child_count ||
+                (node(c, ref).kind != KExpressionWithTypeArguments &&
+                 (node(c, ref).kind != KTypeReference || node(c, decl).kind != KInterfaceDeclaration)))
+              continue;
+            uint32_t low = ref;
+            while (node(c, low).child_count)
+              low = child(c, low, 0);
+            /* 組み込みの写像型は型引数のメンバーを要求するので、渡した型も基底と同じに扱う。 */
+            for (uint32_t w = low; !blocked && w <= ref; w++) {
+              if (w != ref && (node(c, w).kind != KTypeReference || !node(c, w).child_count))
+                continue;
+              bool demanded = true;
+              for (uint32_t up = w; demanded && up != ref;) {
+                uint32_t from = up;
+                up = node(c, up).parent;
+                uint16_t kind = node(c, up).kind;
+                if (up == ref || kind == KTypeReference) {
+                  const char *outer = text(c, child(c, up, 0));
+                  demanded = eq(outer, "Pick") || eq(outer, "Omit") || eq(outer, "Partial") || eq(outer, "Required") ||
+                      eq(outer, "Readonly") || eq(outer, "Exclude") || eq(outer, "Extract") ||
+                      (eq(outer, "Record") && child(c, up, 1) == from);
+                } else
+                  demanded = kind == KIntersectionType || kind == KUnionType || kind == KParenthesizedType ||
+                      kind == KTypeOperator || kind == KIndexedAccessType;
+              }
+              if (!demanded)
+                continue;
+              uint32_t target = child(c, w, 0);
+              TypeId base = 0;
+              if (node(c, target).kind == KIdentifier) {
+                Binding *found = find(c->types, text(c, target));
+                base = found ? found->type : 0;
+              } else if (node(c, target).child_count == 2 && node(c, child(c, target, 0)).kind == KIdentifier) {
+                /* ns.Baseの形は、名前空間の公開名から引く。 */
+                Binding *ns = find(c->types, text(c, child(c, target, 0)));
+                if (!ns || !ns->namespace_entries)
+                  ns = find(c->values, text(c, child(c, target, 0)));
+                for (V2Entry *e = ns ? ns->namespace_entries : NULL; !base && e; e = e->next)
+                  if (eq(e->name, text(c, child(c, target, 1))))
+                    base = e->type;
+              }
+              /* 自分自身の型は待たない。直接の自己参照は同じモジュールの検査が見つける。 */
+              for (PendingConstraint *q = open; base > TYPE_POISON && base != (*at)->argument && !blocked && q; q = q->next)
+                blocked = q->argument == base;
+            }
+          }
+        }
+        if (blocked)
+          at = &(*at)->next;
+        else {
+          *at = (*at)->next;
+          changed = true;
+        }
+      }
+    }
+    if (open)
+      return decline(modules[indices[open->constraint]].checker, open->syntax, "circular base type");
+  }
   /* Resolve inherited fields throughout the component before inferring any body. */
   for (size_t k = 0; k < count; k++) {
     Checker *c = modules[indices[k]].checker;

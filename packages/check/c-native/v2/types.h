@@ -68,6 +68,8 @@ typedef struct {
   V2TypeKind kind;
   TypeId base, parameter, default_type, thenable, excluded, number_index, construct, asserted_type;
   bool fresh : 1, readonly : 1, inferred : 1, incomplete : 1, lazy : 1, intersection : 1, conditional : 1, all_keys : 1, array_interface : 1, trailing_rest : 1, all_spreads : 1, module_function : 1, projected_keys : 1, readonly_output : 1, optional_map : 1, predicate_refinement : 1, ground : 1;
+  /* 型引数が、メソッドではない関数型の引数の位置に現れる。varianceの注釈がなくても、逆向きの代入可能性が要る。 */
+  bool input_use : 1;
   enum { VAR_DEFAULT, VAR_IN, VAR_OUT, VAR_BOTH } variance : 2;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping : 2;
   TypeId heritage, application, closed_alias, implemented;

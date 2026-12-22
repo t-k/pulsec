@@ -1159,6 +1159,11 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if ((variance != VAR_IN && relate(g, a->members[i], b->members[i], &current, depth + 1, unknown) != REL_TRUE) ||
           ((variance & VAR_IN) && relate(g, b->members[i], a->members[i], &current, depth + 1, unknown) != REL_TRUE))
         return incomplete(unknown);
+      /* 注釈のない型引数は共変とみなすが、関数の引数の位置にも現れるなら、逆向きが成り立たない組を受理しない。 */
+      bool ignored = false;
+      if (variance == VAR_DEFAULT && i < owner.parameter_count && g->types[owner.parameters[i]].input_use &&
+          relate(g, b->members[i], a->members[i], &current, depth + 1, &ignored) == REL_FALSE)
+        return incomplete(unknown);
     }
     return REL_TRUE;
   }
