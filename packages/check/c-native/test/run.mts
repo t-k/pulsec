@@ -7448,6 +7448,50 @@ test('v2 declines circular generic interface bases', t => {
   assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
 
+{
+  // tscがエラーにする形。v2は診断を実装していないので、受理せずtscへ回す(終了コード2)。
+  const strictReturns = { compilerOptions: { strict: true, target: 'ES2022', types: [], noImplicitReturns: true } }
+  const unsound: [string, string, Record<string, string>?, object?][] = [
+    ['TS2367 literal', "export const f = (a: 'a' | 'b'): boolean => a === 'c';"],
+    ['TS2367 narrowed', "export function f(a: 'x' | 'y'): boolean { if (a === 'x') { return a === 'y'; } return false; }"],
+    ['TS2322 invariant', 'interface Cell<T> { get: () => T; set: (v: T) => void } export const f = (c: Cell<string>): Cell<string | number> => c;'],
+    ['TS2706', 'export interface P<A = string, B> { a: A; b: B }'],
+    ['TS2302', 'export class C<T> { static v: T | undefined; }'],
+    ['TS2677', "export const g = (v: string): v is number => v === 'a';"],
+    ['TS2448', 'export const a = b; const b = 1;'],
+    ['TS2417', "class A { static s(): number { return 1; } } export class B extends A { static s(): string { return ''; } }"],
+    ['TS2415', 'class A { a = 1 } export class B extends A { private a = 2; }'],
+    ['TS2684', 'function f(this: { a: number }): number { return this.a; } export const n = f();'],
+    ['TS1345', 'const v = (): void => {}; if (v()) { } export {};'],
+    ['TS2704', 'export const f = (o: { readonly a?: number }): boolean => delete o.a;'],
+    ['TS2774', 'const g = (): boolean => true; export function f(): number { if (g) { return 1; } return 2; }'],
+    ['TS2310', "import type { A } from './a'; export interface B extends A { b: number }",
+      { 'src/a.ts': "import type { B } from './main'; export interface A extends B { a: number }" }],
+    ['TS7030', 'export const f = (b: boolean) => { if (b) { return 1; } };', {}, strictReturns]
+  ]
+  for (const [name, source, files, config] of unsound)
+    test('v2 never accepts a program tsc rejects: ' + name, t => {
+      assert.ok(project(t, source, files, config)('check', 2, '--v2', '--json').stats.Unsupported >= 1)
+    })
+  // 上の検査の隣にある正しい形。辞退が広がりすぎていないことを確かめる。
+  const sound: [string, string, Record<string, string>?, object?][] = [
+    ['overlapping literals', "export const f = (a: 'a' | 'b'): boolean => a === 'b';"],
+    ['covariant interface', 'interface Source<T> { get: () => T } export const f = (c: Source<string>): Source<string | number> => c;'],
+    ['trailing type parameter default', 'export interface P<A, B = string> { a: A; b: B }'],
+    ['instance member type parameter', 'export class C<T> { v: T | undefined; }'],
+    ['deferred use before const', 'export function f(): number { return b; } const b = 1;'],
+    ['shadowed use before const', 'export function f(b: number): number { return b; } const b = 1; export const c = b;'],
+    ['optional callback test', 'export function f(cb?: () => void): number { if (cb) { return 1; } return 2; }'],
+    ['cross-module base', "import type { A } from './a'; export interface B extends A { b: number }",
+      { 'src/a.ts': "import type { B } from './main'; export interface A { next: B | null }" }],
+    ['every path returns', 'export const f = (b: boolean) => { if (b) { return 1; } return 2; };', {}, strictReturns]
+  ]
+  for (const [name, source, files, config] of sound)
+    test('v2 still accepts the valid counterpart: ' + name, t => {
+      assert.equal(project(t, source, files, config)('check', 0, '--v2', '--json').stats.Unsupported, 0)
+    })
+}
+
 test('v2 instantiates a generic base across an ambient import cycle', t => {
   const run = project(t, 'import { x } from "./derived"; const wrong: number = x.value;', {
     'src/derived.d.ts': 'import { Base } from "./base"; export interface Row<T> extends Base<T> { id: number } export declare const x: Row<string>;',
