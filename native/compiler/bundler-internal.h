@@ -174,6 +174,99 @@ static inline bool bnd_u64_set_has(const bnd_u64_set_t *s, uint64_t h) {
 }
 
 /* -------------------------------------------------------------------------
+ * JSON scanning (package.json fields and the top-level keys of a bundled .json module)
+ * ------------------------------------------------------------------------- */
+
+static inline bool json_skip_ws(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len && (return == (*pos < len)))
+{
+  size_t p = *pos;
+  while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
+  }
+  *pos = p;
+  return p < len;
+}
+
+static inline int json_hex_val(char c)
+  _ensures(return >= -1 && return <= 15)
+  _ensures((c >= 48 && c <= 57) ==> return == (int)(c - 48))
+  _ensures((c >= 97 && c <= 102) ==> return == (int)(c - 87))
+  _ensures((c >= 65 && c <= 70) ==> return == (int)(c - 55))
+  _ensures((return == -1) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static inline void json_skip_string(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos >= _old(*pos) && *pos <= len)
+{
+  size_t p = *pos;
+  if (p >= len || s[p] != '"') return;
+  p++;
+  while (p < len && s[p] != '"')
+    _invariant(_live(p) && p >= _old(*pos) && p <= len && s._length == len)
+  {
+    if (s[p] == '\\' && len - p > 1U) p += 2U;
+    else p++;
+  }
+  if (p < len && s[p] == '"') p++;
+  *pos = p;
+}
+
+static inline void json_skip_value(_array const char *s, size_t len, size_t *pos)
+  _requires(s._length == len && *pos <= len)
+  _ensures(*pos <= len)
+{
+  if (!json_skip_ws(s, len, pos)) return;
+  size_t p = *pos;
+  char c = s[p];
+  if (c == '"') {
+    json_skip_string(s, len, pos);
+    return;
+  }
+  if (c == '{' || c == '[') {
+    char open = c, close = (c == '{') ? '}' : ']';
+    size_t depth = 1U;
+    p++;
+    while (p < len && depth > 0U)
+      _invariant(_live(p) && _live(depth) && p <= len && depth <= p && s._length == len)
+    {
+      if (s[p] == '"') {
+        *pos = p;
+        json_skip_string(s, len, pos);
+        p = *pos;
+        continue;
+      }
+      if (s[p] == open)
+        _ensures(depth <= p + 1U && s._length == len)
+      {
+        depth++;
+      } else if (s[p] == close) {
+        depth--;
+      }
+      p++;
+    }
+    *pos = p;
+    return;
+  }
+  while (p < len && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
+         s[p] != ' ' && s[p] != '\t' && s[p] != '\n' && s[p] != '\r')
+    _invariant(_live(p) && p <= len && s._length == len)
+  {
+    p++;
+  }
+  *pos = p;
+}
+
+/* -------------------------------------------------------------------------
  * Module Intermediate Representation (Zero Full-AST, Flat Arrays)
  * ------------------------------------------------------------------------- */
 
