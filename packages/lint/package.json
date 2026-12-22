@@ -38,7 +38,7 @@
     "build": "node ../../scripts/build-ts.mts --package lint",
     "prepack": "node ../../scripts/build-ts.mts --package lint --clean",
     "test": "node --test test/*.test.mts",
-    "build:native": "node native/build.mts"
+    "build:native": "node native/build.mjs"
   },
   "peerDependencies": {
     "typescript": ">=5.9.3 <8",

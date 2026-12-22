@@ -233,7 +233,7 @@ To reproduce locally:
 ```bash
 tmp=$(mktemp -d)
 (cd "$tmp" && npm init -y && npm install oxc-transform @swc-next/core)
-node scripts/bench-ci.mjs --competitors-dir "$tmp" --rounds 7
+node scripts/bench-ci.mts --competitors-dir "$tmp" --rounds 7
 rm -rf "$tmp"
 ```
 
@@ -244,17 +244,17 @@ For real-world comparisons, prepare the SHA-256-pinned corpus once, then pass th
 ```bash
 competitors_dir=$(mktemp -d)
 (cd "$competitors_dir" && npm init -y && npm install oxc-transform @swc-next/core oxc-minify esbuild rolldown)
-node scripts/fetch-realworld-benchmarks.mjs --cache-dir build/benchmarks/realworld
-node scripts/bench-realworld.mjs --cache-dir build/benchmarks/realworld --competitors-dir "$competitors_dir" --rounds 7
-node scripts/bench-batch-schedule.mjs --cache-dir build/benchmarks/realworld --rounds 45
-node scripts/bench-project.mjs build/benchmarks/realworld/vscode-base/files
+node scripts/fetch-realworld-benchmarks.mts --cache-dir build/benchmarks/realworld
+node scripts/bench-realworld.mts --cache-dir build/benchmarks/realworld --competitors-dir "$competitors_dir" --rounds 7
+node scripts/bench-batch-schedule.mts --cache-dir build/benchmarks/realworld --rounds 45
+node scripts/bench-project.mts build/benchmarks/realworld/vscode-base/files
 ```
 
 Pass `--suite <id>` more than once to investigate individual workloads. Omit it for the full real-world comparison.
 
 ### Native Type Check & Type-Aware Lint (`@pulsec/check`, `@pulsec/lint`)
 
-Across **38 pinned real-world TypeScript/TSX projects** (`scripts/corpus-smoke.mts`, including `zod`, `kysely`, `hono`, `valibot`, `drizzle-orm`, `effect`, `rxjs`, `xstate`, `trpc`, `preact`, `preact-devtools` `.tsx`, `remeda`, `typebox`, `ts-toolbelt`, `type-fest`, etc.), the pure C11 `pulsec-check-c` runner (zero Go, zero Node.js startup) achieves 100% pass with diagnostic parity:
+Across **38 pinned real-world TypeScript/TSX projects** (`scripts/corpus-smoke.mts`, including `zod`, `kysely`, `hono`, `valibot`, `drizzle-orm`, `effect`, `rxjs`, `xstate`, `trpc`, `preact`, `preact-devtools` [5 `.tsx` files], `remeda`, `typebox`, `ts-toolbelt`, `type-fest`, etc. — note that a few large repos check curated file subsets and `corpus-smoke` verifies zero false-positive errors on error-free code, while false-negative soundness is tested separately in `packages/check/test/`), the pure C11 `pulsec-check-c` runner (zero Go, zero Node.js startup) achieves 100% pass on the corpus:
 
 - **Type check vs `tsc 7.1.2`**: **1.13x–6.06x** faster across 28 benchmarked OSS projects on both Linux and macOS.
 - **Type-aware lint (`no-debugger` + `no-floating-promises`)**: up to **8.8x** faster than `Biome`, up to **44.4x** faster than `oxlint --type-aware` (`oxlint-tsgolint`), and **26x–71x** faster than `ESLint + typescript-eslint`.
@@ -280,7 +280,7 @@ npm run build       # or: npm run build:pgo
 npm test
 ```
 
-`npm run build:prebuilt` builds the platform package for the machine it runs on into `build/prebuilt/`. A release publishes every platform package and then the main package (`scripts/publish-prebuilt.mjs`); the version in `package.json`, `src/compiler.cjs` and `src/compiler-addon.cjs` must agree. The root development dependency `pulsec: file:.` lets workspace dependencies use the checkout during `npm ci` before the release reaches npm.
+`npm run build:prebuilt` builds the platform package for the machine it runs on into `build/prebuilt/`. A release publishes every platform package and then the main package (`scripts/publish-prebuilt.mts`); the version in `package.json`, `src/compiler.cjs` and `src/compiler-addon.cjs` must agree. The root development dependency `pulsec: file:.` lets workspace dependencies use the checkout during `npm ci` before the release reaches npm.
 
 - `native/compiler/` — Native C/C++ implementation (`fast-strip.c`, `lowering.c`, `addon.c`, `validate-js.cc`, `source-map.h`) and KaRaMeL-extracted parser (`generated/`).
 - `native/runtime/` — Runtime headers and SIMD scan helpers (`tmt_simd_scan.h`, `tmt_krml_runtime.h`).

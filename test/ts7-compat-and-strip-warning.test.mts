@@ -174,7 +174,7 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
     assert.equal(doctorAlias.status, 0, doctorAlias.stderr);
 
     // 9. c-native/build.mjs reports detected TypeScript version when no lib.*.d.ts files exist
-    const buildMjs = path.join(repoRoot, 'packages/check/c-native/build.mts');
+    const buildMjs = path.join(repoRoot, 'packages/check/c-native/build.mjs');
     const buildFail = spawnSync(process.execPath, [buildMjs], {
       cwd: tmp,
       env: { ...process.env, PULSEC_TS_LIB: path.join(tmp, 'node_modules', 'typescript', 'lib') },

@@ -165,12 +165,17 @@ jobs:
             --competitors-dir "$BENCH_TMP" \
             --rounds 5 \
             --summary "$BENCH_TMP/bench-summary.md"
+      - name: Cache real-world benchmark corpus
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/.cache/pulsec-bench-realworld
+          key: bench-realworld-v1-${{ hashFiles('verification/benchmarks/realworld.json', 'scripts/fetch-realworld-benchmarks.mts') }}
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
         shell: bash
         run: |
           node scripts/bench-realworld.mts \
             --competitors-dir "$BENCH_TMP" \
-            --cache-dir "$BENCH_TMP/realworld-cache" \
+            --cache-dir "$HOME/.cache/pulsec-bench-realworld" \
             --rounds 7 \
             --json "$BENCH_TMP/realworld-results.json" \
             --summary "$BENCH_TMP/bench-summary.md"
@@ -236,6 +241,11 @@ jobs:
         shell: bash
         run: |
           (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/node_modules/typescript/lib" node build.mts)
+      - name: Cache check & lint benchmark fixtures
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/.cache/pulsec-check-bench-fixtures
+          key: check-bench-fixtures-v1-${{ hashFiles('packages/check/bench/bench-ci.mts', 'scripts/corpus-smoke.mts') }}
       - name: Run @pulsec/check & type-aware lint benchmarks (vs tsc 7.x, Biome, oxlint --type-aware, ESLint)
         shell: bash
         run: |
@@ -244,7 +254,7 @@ jobs:
             --lint-binary packages/check/build/pulsec-check-c \
             --ts7-dir "$CHECK_BENCH_TMP/ts7" \
             --competitors-dir "$CHECK_BENCH_TMP" \
-            --fixtures-dir "$CHECK_BENCH_TMP/fixtures" \
+            --fixtures-dir "$HOME/.cache/pulsec-check-bench-fixtures" \
             --rounds 5 \
             --eslint-rounds 3 \
             --summary "$CHECK_BENCH_TMP/check-bench-summary.md" \
