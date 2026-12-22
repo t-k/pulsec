@@ -108,7 +108,7 @@ for (const splitting of [false, true]) {
     const result = bundle({ entries: ['a.js', 'b.js'], splitting, files: {
       'a.js': "import './sub/x.js'; import './a.css'",
       'b.js': "import './sub/x.js'; import './b.css'",
-      './sub/x.js': "import './shared.css'",
+      './sub\\x.js': "import './shared.css'",
       'sub\\shared.css': 's{x:y}',
       'a.css': 'a{x:y}',
       'b.css': 'b{x:y}',

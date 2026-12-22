@@ -448,7 +448,10 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
       if (edge.isTypeOnly || edge.isResolve) continue;
       if (edge.kind === 'import' && isStyle(edge.specifier) && !external(edge.specifier)) {
         if (edge.bindings?.length) throw new Error('CSS imports must be side-effect only: ' + edge.specifier);
-        styles.add(path.isAbsolute(edge.specifier) ? edge.specifier : path.join(path.dirname(file), edge.specifier));
+        const stylePath = virtual
+          ? (path.posix.isAbsolute(edge.specifier) ? path.posix.normalize(edge.specifier) : path.posix.join(path.posix.dirname(file), edge.specifier))
+          : (path.isAbsolute(edge.specifier) ? edge.specifier : path.join(path.dirname(file), edge.specifier));
+        styles.add(stylePath);
       } else if (edge.to) visit(edge.to);
     }
   }
@@ -466,7 +469,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
   // Overlay only edited modules so native disk resolution retains package metadata.
   const sources = new Map<string, string | Uint8Array>();
   if (virtual) {
-    for (const [name, source] of Object.entries(options.files!)) sources.set(path.normalize(name), source);
+    for (const [name, source] of Object.entries(options.files!)) sources.set(path.posix.normalize(name.replaceAll('\\', '/')), source);
   } else {
     cfg.entries = graph.entries;
     cfg.flags |= 1 << 8; // TMT_BND_OPT_DISK_OVERLAY
@@ -502,7 +505,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
  */
 function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes.BundleResult {
   if (options.files) {
-    const normalize = (name: string) => path.normalize(name.replaceAll('\\', '/'));
+    const normalize = (name: string) => path.posix.normalize(name.replaceAll('\\', '/'));
     options = {
       ...options,
       files: Object.fromEntries(Object.entries(options.files).map(([name, source]) => [normalize(name), source])),
@@ -526,7 +529,7 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
     cssAssets = [];
     for (const entry of res.chunks) {
       if (!entry.isEntry || !entry.entryPoint) continue;
-      const entries = styles.get(entry.entryPoint);
+      const entries = styles.get(entry.entryPoint) ?? styles.get(path.posix.normalize(entry.entryPoint.replaceAll('\\', '/')));
       if (!entries) continue;
       const fileName = entry.fileName.replace(/\.[^.]+$/, '.css');
       const { code } = css.bundleCss({
