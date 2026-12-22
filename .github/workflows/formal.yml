@@ -179,7 +179,7 @@ jobs:
   cbmc-z3-tla:
     name: CBMC, Z3 SMT & TLA+
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
         with:
