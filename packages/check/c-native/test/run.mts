@@ -21,7 +21,7 @@ function projectDirectory(t, source, files = {}, config = {}) {
 }
 function cliProject(t, ...inputs) {
   const dir = projectDirectory(t, ...inputs)
-  return (mode, status, ...args) => {
+  const run = (mode, status, ...args) => {
     const result = spawnSync(bin, [mode, '-p', dir, ...args], {
       env: { ...process.env, PULSEC_NATIVE_STATS: '1' }, encoding: 'utf8'
     })
@@ -32,6 +32,7 @@ function cliProject(t, ...inputs) {
     if (reports) assert.equal(stats.Diagnostics, reports.length)
     return { reports, stats, file: join(dir, 'src/main.ts'), output: result.stdout }
   }
+  return Object.assign(run, { dir })
 }
 const project = cliProject
 const rows = readFileSync(join(import.meta.dirname, 'cli.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
@@ -62,9 +63,17 @@ test('default check reports unresolved types like explicit v2', t => {
   // Shadow mode exposes the legacy check/lint results asserted by this legacy suite.
   function project(t, ...inputs) {
     const run = cliProject(t, ...inputs)
-    return (mode, status, ...args) => (mode === 'check' || mode === 'lint')
-      ? run(mode, status, '--v2-shadow', ...args)
-      : run(mode, status, ...args)
+    return (mode, status, ...args) => {
+      // シャドー実行は旧エンジンの終了コードを返す。エラーを期待するケースは、既定のv2が受理しないことも確かめる。
+      if (mode === 'check' && status === 1 && !args.some(arg => arg.startsWith('--v2'))) {
+        const result = spawnSync(bin, ['check', '-p', run.dir, ...args], { encoding: 'utf8' })
+        assert.ok(result.status === 1 || result.status === 2,
+          'default v2 must reject what the legacy engine rejects: ' + JSON.stringify(result))
+      }
+      return (mode === 'check' || mode === 'lint')
+        ? run(mode, status, '--v2-shadow', ...args)
+        : run(mode, status, ...args)
+    }
   }
 
 test('JSONC inheritance, exclusion, relative and package edges', t => {
