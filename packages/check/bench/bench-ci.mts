@@ -6,9 +6,14 @@
  *   - `oxlint --type-aware` (`oxlint-tsgolint`, `no-debugger` + `typescript/no-floating-promises`)
  *   - `eslint` + `typescript-eslint` (`no-debugger` + `@typescript-eslint/no-floating-promises`)
  *
- * Pass --wave1 to run only the six shared Wave 1 fixtures.
+ * Every linter runs in a staged copy of the fixture that holds the TypeScript program files and one normalized
+ * tsconfig.json, and receives the same explicit file list. `oxlint --type-aware` ignores --tsconfig and discovers the
+ * nearest tsconfig.json, so the repository's own configs must not be reachable from the linted files.
+ * Every run, including the timed ones, emits JSON that must cover all files and contain only the two compared rules.
+ *
+ * Pass --wave1 to run only the six shared Wave 1 fixtures, or --projects a,b to select fixtures by name.
  * Usage:
- *   node packages/check/bench/bench-ci.mjs \
+ *   node packages/check/bench/bench-ci.mts \
  *     --ts7-dir /tmp/ts7 \
  *     --competitors-dir /tmp/bench \
  *     --fixtures-dir /tmp/fixtures \
@@ -20,9 +25,11 @@ import { spawnSync } from 'node:child_process';
 import { compilerVersion, resolveCompiler } from './reference.mts';
 import { wave1 } from './wave1.mts';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -35,15 +42,13 @@ function argValue(flag, fallback = null) {
 const binary = path.resolve(argValue('--binary', path.join(rootDir, 'packages/check/build/pulsec-check-c')));
 const competitorsDir = argValue('--competitors-dir');
 const lintBinary = path.resolve(argValue('--lint-binary', binary));
-const tsgo = resolveCompiler(argValue('--tsgo'), argValue('--ts7-dir', rootDir));
-const referenceVersion = compilerVersion(tsgo);
 const fixturesDir = path.resolve(argValue('--fixtures-dir', path.join(os.tmpdir(), 'pulsec-check-bench-fixtures')));
 const rounds = Number.parseInt(argValue('--rounds', '5'), 10);
 const eslintRounds = Number.parseInt(argValue('--eslint-rounds', '3'), 10);
 const summaryPath = argValue('--summary');
 const jsonPath = argValue('--json');
 
-const FIXTURES = [
+export const FIXTURES = [
   {
     name: 'mitt',
     repo: 'https://github.com/developit/mitt.git',
@@ -64,7 +69,6 @@ const FIXTURES = [
         include: ['src/**/*.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -88,7 +92,6 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts', 'src/**/*.spec.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -96,7 +99,6 @@ const FIXTURES = [
     repo: 'https://github.com/gvergnaud/ts-pattern.git',
     sha: '05e20b6698228090ed3d86039db75a81eca2a673',
     tsconfig: 'tsconfig.json',
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -104,7 +106,11 @@ const FIXTURES = [
     repo: 'https://github.com/panva/jose.git',
     sha: '58bb92ae61193d83eb6cb7dc4a538b435d9eb822',
     tsconfig: 'tsconfig.json',
-    lintTarget: 'src',
+    // The build config lists only the src/index.ts barrel, which holds nothing to lint.
+    lintTsconfig: 'tsconfig.lint.json',
+    extraFiles: {
+      'tsconfig.lint.json': JSON.stringify({ extends: './tsconfig.json', files: [], include: ['src/**/*.ts'] }, null, 2),
+    },
     eslint: true,
   },
   {
@@ -119,7 +125,6 @@ const FIXTURES = [
         exclude: ['**/*.spec.ts', '**/*.bench.ts', 'src/server/**', 'src/util/hash/node.ts', 'src/compat/**', 'src/browser.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -143,7 +148,6 @@ const FIXTURES = [
         exclude: ['src/**/tests/**', 'src/**/benchmarks/**', '**/*.test.ts', '**/*.spec.ts'],
       }, null, 2),
     },
-    lintTarget: 'packages/zod/src',
     eslint: false,
   },
   {
@@ -168,7 +172,6 @@ const FIXTURES = [
         include: ['src/**/*.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -176,7 +179,6 @@ const FIXTURES = [
     repo: 'https://github.com/kysely-org/kysely.git',
     sha: '5f4c40d288e083e2db6fd011ea859f0969671eaf',
     tsconfig: 'tsconfig.pulsec.json',
-    lintTsconfig: 'tsconfig.lint.json',
     extraFiles: {
       'pulsec-buffer.d.ts': 'declare class Buffer extends Uint8Array {\n  static isBuffer(obj: unknown): obj is Buffer;\n  static compare(buf1: Uint8Array, buf2: Uint8Array): number;\n}\n',
       'tsconfig.pulsec.json': JSON.stringify({
@@ -192,24 +194,7 @@ const FIXTURES = [
         },
         include: ['src/**/*.ts', 'pulsec-buffer.d.ts'],
       }, null, 2),
-      'tsconfig.lint.json': JSON.stringify({
-        extends: './tsconfig.pulsec.json',
-        exclude: [
-          'src/dialect/mssql/mssql-adapter.ts',
-          'src/dialect/mssql/mssql-driver.ts',
-          'src/dialect/mssql/mssql-introspector.ts',
-          'src/dialect/mssql/mssql-query-compiler.ts',
-          'src/dialect/mysql/mysql-adapter.ts',
-          'src/dialect/mysql/mysql-driver.ts',
-          'src/dialect/mysql/mysql-introspector.ts',
-          'src/dialect/postgres/postgres-adapter.ts',
-          'src/dialect/postgres/postgres-driver.ts',
-          'src/dialect/postgres/postgres-introspector.ts',
-          'src/dialect/sqlite/sqlite-introspector.ts',
-        ],
-      }, null, 2),
     },
-    lintTarget: 'src',
     eslint: true,
   },
   {
@@ -235,7 +220,6 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: true,
   },
   {
@@ -262,7 +246,8 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts', 'src/tests/**'],
       }, null, 2),
     },
-    lintTarget: 'src',
+    // Biome rejects these comments (removed rule names, missing reasons). None of them concerns the compared rules.
+    dropBiomeSuppressions: true,
     eslint: true,
   },
   {
@@ -285,7 +270,6 @@ const FIXTURES = [
         include: ['src/**/*.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -309,7 +293,6 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -333,7 +316,6 @@ const FIXTURES = [
         exclude: ['src/**/*.spec.ts', 'src/**/*.bench.ts'],
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -364,7 +346,6 @@ const FIXTURES = [
         exclude: ['./**/*.test.tsx', './**/*.test-d.tsx'],
       }, null, 2),
     },
-    lintTarget: 'test/ts',
     eslint: false,
   },
   {
@@ -389,7 +370,6 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts', 'src/**/*.test-d.ts', 'src/vitest/**'],
       }, null, 2),
     },
-    lintTarget: 'library/src',
     eslint: false,
   },
   {
@@ -398,7 +378,6 @@ const FIXTURES = [
     sha: 'f6e5ce1473781ffa1fa245c78c4767a78988515c',
     tsconfig: 'tsconfig.build.json',
     npmPackages: ['@types/node@24.13.6', 'undici-types@7.18.2'],
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -427,7 +406,6 @@ const FIXTURES = [
         exclude: ['src/**/*.test.ts', 'src/__tests__/**', 'src/adapters/**'],
       }, null, 2),
     },
-    lintTarget: 'packages/server/src',
     eslint: false,
   },
   {
@@ -455,7 +433,6 @@ const FIXTURES = [
         },
       }, null, 2),
     },
-    lintTarget: 'src',
     eslint: false,
   },
   {
@@ -488,7 +465,6 @@ const FIXTURES = [
         files: ['src/vanilla.ts'],
       }, null, 2),
     },
-    lintTarget: 'src/vanilla.ts',
     eslint: false,
   },
   ...wave1,
@@ -500,6 +476,190 @@ function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+/** Rotate the order by one position per round, so that no tool always runs first or after the same neighbor. */
+export function rotated(items, round) {
+  const shift = items.length ? round % items.length : 0;
+  return [...items.slice(shift), ...items.slice(0, shift)];
+}
+
+const LINT_RULES = {
+  pulsec: { 'no-debugger': 'no-debugger', 'no-floating-promises': 'no-floating-promises' },
+  biome: { 'lint/suspicious/noDebugger': 'no-debugger', 'lint/nursery/noFloatingPromises': 'no-floating-promises' },
+  oxlint: { 'eslint(no-debugger)': 'no-debugger', 'typescript(no-floating-promises)': 'no-floating-promises' },
+  eslint: { 'no-debugger': 'no-debugger', '@typescript-eslint/no-floating-promises': 'no-floating-promises' },
+};
+
+/** Normalize one tool's JSON output to its linted file count and diagnostics, throwing on incomplete runs. */
+function readLintOutput(tool, run, declarations) {
+  const output = JSON.parse(run.stdout);
+  const list = (value) => {
+    if (!Array.isArray(value)) throw new Error('unexpected JSON shape');
+    return value;
+  };
+  if (tool === 'pulsec') {
+    const line = run.stderr.trim().split('\n').at(-1);
+    if (!line.startsWith('{')) throw new Error('missing PULSEC_NATIVE_STATS statistics');
+    const stats = JSON.parse(line);
+    if (stats.Unsupported !== 0) throw new Error(`${stats.Unsupported} unsupported files: ${stats.DeclineReasons}`);
+    return {
+      // Declaration roots supply ambient types. pulsec counts them, the other tools never receive them.
+      files: stats.TypedLint - declarations,
+      diagnostics: list(output).map((d) => ({ rule: d.ruleId ?? `TS${d.code}`, message: d.message, error: true })),
+    };
+  }
+  if (tool === 'biome') {
+    const { changed, unchanged, skipped, diagnosticsNotPrinted } = output.summary ?? {};
+    if (skipped) throw new Error(`${skipped} files skipped`);
+    if (diagnosticsNotPrinted) throw new Error(`${diagnosticsNotPrinted} diagnostics not printed`);
+    return {
+      files: changed + unchanged,
+      diagnostics: list(output.diagnostics).map((d) => ({
+        rule: d.category, message: d.message, error: d.severity === 'error' || d.severity === 'fatal',
+      })),
+    };
+  }
+  if (tool === 'oxlint') {
+    const diagnostics = list(output.diagnostics).map((d) => ({
+      rule: d.code,
+      message: [d.filename, d.message, d.help].filter(Boolean).join(': '),
+      // A tsconfig error skips type checking for its files, whatever its severity.
+      error: d.severity === 'error' || /tsconfig/.test(d.code),
+    }));
+    if (output.number_of_rules !== 2) throw new Error(`ran ${output.number_of_rules} rules instead of 2`);
+    return { files: output.number_of_files, diagnostics };
+  }
+  return {
+    files: list(output).length,
+    diagnostics: output.flatMap((file) => file.messages.map((m) => ({
+      rule: m.ruleId, message: `${file.filePath}: ${m.message}`,
+      error: m.severity === 2 || m.fatal === true || /^File ignored/.test(m.message),
+    }))),
+  };
+}
+
+/**
+ * Prove that a lint run linted every expected file and reported nothing but the two compared rules.
+ * Exit code 1 alone means "findings" as well as "gave up on the tsconfig", so it is never sufficient.
+ */
+export function validateLintRun(tool, run, expected) {
+  const fail = (reason) => {
+    throw new Error(`${tool}: ${reason}\n${(run.stderr || run.stdout).slice(0, 2000)}`);
+  };
+  if (run.status !== 0 && run.status !== 1) fail(`failed with rc=${run.status}`);
+  let result;
+  try {
+    result = readLintOutput(tool, run, expected.declarations);
+  } catch (cause) {
+    fail(`incomplete or unparsable output (${cause.message})`);
+  }
+  const rules = { 'no-debugger': 0, 'no-floating-promises': 0 };
+  for (const { rule, message, error } of result.diagnostics) {
+    const known = Object.hasOwn(LINT_RULES[tool], rule ?? '') ? LINT_RULES[tool][rule] : null;
+    if (known) rules[known]++;
+    else if (error) fail(`unexpected diagnostic ${rule ?? '(no rule)'}: ${message}`);
+  }
+  if (!(result.files > 0) || result.files !== expected.files) {
+    fail(`linted ${result.files} files, expected ${expected.files}`);
+  }
+  const findings = rules['no-debugger'] + rules['no-floating-promises'];
+  if ((run.status === 1) !== findings > 0) fail(`rc=${run.status} contradicts ${findings} findings`);
+  return { files: result.files, findings, rules };
+}
+
+/** Merge the compilerOptions of an `extends` chain. Bases must share the directory so relative paths keep their meaning. */
+function flattenCompilerOptions(ts, configPath, seen = []) {
+  if (seen.includes(configPath)) throw new Error(`Circular tsconfig extends: ${configPath}`);
+  const { config, error } = ts.readConfigFile(configPath, ts.sys.readFile);
+  if (error) throw new Error(`Cannot read tsconfig ${configPath}: ${ts.flattenDiagnosticMessageText(error.messageText, '\n')}`);
+  const options = {};
+  for (const base of [config.extends ?? []].flat()) {
+    if (!/^\.\.?\//.test(base)) throw new Error(`Unsupported tsconfig extends '${base}' in ${configPath}`);
+    const file = path.resolve(path.dirname(configPath), base.endsWith('.json') ? base : `${base}.json`);
+    if (path.dirname(file) !== path.dirname(configPath)) {
+      throw new Error(`tsconfig ${configPath} extends '${base}' from another directory`);
+    }
+    Object.assign(options, flattenCompilerOptions(ts, file, [...seen, configPath]));
+  }
+  return Object.assign(options, config.compilerOptions);
+}
+
+function parseTsconfig(ts, configPath) {
+  const { config } = ts.readConfigFile(configPath, ts.sys.readFile);
+  const parsed = ts.parseJsonConfigFileContent(config, ts.sys, path.dirname(configPath), { noEmit: true }, configPath);
+  const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options });
+  const errors = [...parsed.errors, ...program.getOptionsDiagnostics()]
+    .filter((d) => d.category === ts.DiagnosticCategory.Error)
+    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+  if (errors.length) throw new Error(`Invalid tsconfig ${configPath}: ${errors.join('; ')}`);
+  return { fileNames: parsed.fileNames, options: parsed.options, program };
+}
+
+/**
+ * Copy the program of `dir/tsconfig` into `target` with a single flattened tsconfig.json that lists the exact roots.
+ * Returns the paths of the lintable roots and of the tsconfig, relative to `target`.
+ */
+export function prepareLintStage(ts, { name, dir, tsconfig, target, dropBiomeSuppressions = false }) {
+  const configPath = path.join(dir, tsconfig);
+  const configDir = path.dirname(configPath);
+  // Like `tsc --noEmit` in the check benchmark. Output layout settings are irrelevant to every tool here.
+  const compilerOptions = { ...flattenCompilerOptions(ts, configPath), noEmit: true };
+  const { fileNames, options, program } = parseTsconfig(ts, configPath);
+  const isDeclaration = (file) => /\.d\.(?:[^./]+\.)?[mc]?ts$/.test(file);
+  const files = fileNames.filter((file) => /\.(?:[mc]?ts|tsx)$/.test(file) && !isDeclaration(file));
+  if (!files.length) throw new Error(`${name}: ${tsconfig} selects no lintable files`);
+
+  const relative = (file) => {
+    const rel = path.relative(dir, file);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`${name}: ${file} is outside the fixture`);
+    return rel;
+  };
+  const copied = new Set();
+  const copy = (rel) => {
+    if (copied.has(rel) || !fs.existsSync(path.join(dir, rel))) return;
+    copied.add(rel);
+    fs.mkdirSync(path.dirname(path.join(target, rel)), { recursive: true });
+    fs.copyFileSync(path.join(dir, rel), path.join(target, rel), fs.constants.COPYFILE_FICLONE);
+  };
+  for (const source of program.getSourceFiles()) {
+    if (program.isSourceFileDefaultLibrary(source)) continue;
+    const rel = relative(source.fileName);
+    copy(rel);
+    // Module format and package entry points depend on the enclosing package.json files.
+    for (let parent = path.dirname(rel); ; parent = path.dirname(parent)) {
+      copy(path.join(parent, 'package.json'));
+      if (parent === '.') break;
+    }
+  }
+
+  if (dropBiomeSuppressions) {
+    for (const rel of files.map(relative)) {
+      const file = path.join(target, rel);
+      const source = fs.readFileSync(file, 'utf8');
+      if (source.includes('biome-ignore')) fs.writeFileSync(file, source.replaceAll('biome-ignore', 'biome-former'));
+    }
+  }
+
+  const stagedConfig = path.join(path.dirname(path.join(target, tsconfig)), 'tsconfig.json');
+  const roots = fileNames.map((file) => `./${path.relative(configDir, file).split(path.sep).join('/')}`);
+  fs.writeFileSync(stagedConfig, JSON.stringify({ compilerOptions, files: roots }, null, 2));
+
+  // The staged project must resolve to the same options, roots and program as the original.
+  const staged = parseTsconfig(ts, stagedConfig);
+  const describe = (base, project) => JSON.parse(JSON.stringify({
+    options: { ...project.options, configFilePath: undefined },
+    roots: [...project.fileNames].sort(),
+    program: project.program.getSourceFiles().map((source) => source.fileName).sort(),
+  }).replaceAll(`${base}/`, '<root>/').replaceAll(`"${base}"`, '"<root>"'));
+  if (!isDeepStrictEqual(describe(dir, { fileNames, options, program }), describe(target, staged))) {
+    throw new Error(`${name}: the staged project differs from ${tsconfig}`);
+  }
+  return {
+    files: files.map(relative),
+    declarations: fileNames.length - files.length,
+    tsconfig: path.relative(target, stagedConfig),
+  };
+}
+
 function runTimed(cmd, args, opts = {}) {
   const t0 = process.hrtime.bigint();
   const res = spawnSync(cmd, args, {
@@ -508,10 +668,10 @@ function runTimed(cmd, args, opts = {}) {
     ...opts,
   });
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-  return { ms, status: res.status ?? -1, stdout: res.stdout || '', stderr: res.stderr || '' };
+  return { ms, status: res.status ?? -1, stdout: res.stdout || '', stderr: res.stderr || res.error?.message || '' };
 }
 
-function ensureFixture(spec) {
+function ensureFixture(spec, canonicalFixturesDir) {
   const dir = path.join(canonicalFixturesDir, spec.name);
   if (!fs.existsSync(path.join(dir, 'package.json'))) {
     fs.mkdirSync(dir, { recursive: true });
@@ -565,7 +725,7 @@ function ensureFixture(spec) {
 
 function binPath(name) {
   if (!competitorsDir) return null;
-  const p = path.join(competitorsDir, 'node_modules', '.bin', name);
+  const p = path.join(path.resolve(competitorsDir), 'node_modules', '.bin', name);
   return fs.existsSync(p) ? p : null;
 }
 
@@ -579,75 +739,75 @@ function pkgVersion(pkgName) {
   }
 }
 
-if (!fs.existsSync(tsgo)) throw new Error(`Pass --tsgo <path> (missing ${tsgo})`);
-if (!fs.existsSync(binary)) {
-  throw new Error(`pulsec-check-c binary not found at ${binary}`);
-}
-if (!fs.existsSync(lintBinary)) {
-  throw new Error(`pulsec lint binary not found at ${lintBinary}`);
+/** TypeScript 7 ships no JavaScript API, so the project files are resolved with TypeScript 5 or 6. */
+function loadTypeScriptApi() {
+  for (const base of [competitorsDir, rootDir]) {
+    if (!base) continue;
+    try {
+      const ts = createRequire(path.resolve(base, 'package.json'))('typescript');
+      if (typeof ts.parseJsonConfigFileContent === 'function') return ts;
+    } catch {
+      // Try the next location.
+    }
+  }
+  throw new Error('Install typescript@6 in --competitors-dir or in the repository to resolve the linted files');
 }
 
-fs.mkdirSync(fixturesDir, { recursive: true });
-const canonicalFixturesDir = fs.realpathSync(fixturesDir);
+function writeLintConfigs(cfgDir) {
+  fs.writeFileSync(
+    path.join(cfgDir, 'biome.json'),
+    JSON.stringify(
+      {
+        linter: {
+          enabled: true,
+          rules: {
+            preset: 'none',
+            suspicious: { noDebugger: 'error' },
+            nursery: { noFloatingPromises: 'error' },
+          },
+        },
+        formatter: { enabled: false },
+        assist: { enabled: false },
+      },
+      null,
+      2,
+    ),
+  );
 
-// Write shared linter configs into a temp directory.
-const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-check-bench-cfg-'));
-const biomeCfg = path.join(cfgDir, 'biome.json');
-fs.writeFileSync(
-  biomeCfg,
-  JSON.stringify(
-    {
-      $schema: 'https://biomejs.dev/schemas/2.0.0/schema.json',
-      linter: {
-        enabled: true,
+  const oxlintCfg = path.join(cfgDir, 'oxlint.json');
+  fs.writeFileSync(
+    oxlintCfg,
+    JSON.stringify(
+      {
+        categories: {
+          correctness: 'off',
+          suspicious: 'off',
+          pedantic: 'off',
+          perf: 'off',
+          style: 'off',
+          restriction: 'off',
+          nursery: 'off',
+        },
+        plugins: ['typescript'],
         rules: {
-          recommended: false,
-          suspicious: { noDebugger: 'error' },
-          nursery: { noFloatingPromises: 'error' },
+          'no-debugger': 'error',
+          'typescript/no-floating-promises': 'error',
         },
       },
-      formatter: { enabled: false },
-      assist: { enabled: false },
-    },
-    null,
-    2,
-  ),
-);
+      null,
+      2,
+    ),
+  );
 
-const oxlintCfg = path.join(cfgDir, 'oxlint.json');
-fs.writeFileSync(
-  oxlintCfg,
-  JSON.stringify(
-    {
-      categories: {
-        correctness: 'off',
-        suspicious: 'off',
-        pedantic: 'off',
-        perf: 'off',
-        style: 'off',
-        restriction: 'off',
-        nursery: 'off',
-      },
-      plugins: ['typescript'],
-      rules: {
-        'no-debugger': 'error',
-        'typescript/no-floating-promises': 'error',
-      },
-    },
-    null,
-    2,
-  ),
-);
-
-const eslintCfg = path.join(cfgDir, 'eslint.config.mjs');
-if (competitorsDir) {
-  const tsEslintEntry = path.join(competitorsDir, 'node_modules/typescript-eslint/dist/index.js');
-  fs.writeFileSync(
-    eslintCfg,
-    `import tseslint from ${JSON.stringify(tsEslintEntry)};
+  const eslintCfg = path.join(cfgDir, 'eslint.config.mjs');
+  if (competitorsDir) {
+    const tsEslintEntry = path.resolve(competitorsDir, 'node_modules/typescript-eslint/dist/index.js');
+    fs.writeFileSync(
+      eslintCfg,
+      `import tseslint from ${JSON.stringify(tsEslintEntry)};
 export default [
   {
-    files: ['**/*.ts', '**/*.tsx'],
+    files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],
     languageOptions: {
       parser: tseslint.parser,
       parserOptions: {
@@ -663,167 +823,255 @@ export default [
   },
 ];
 `,
-  );
+    );
+  }
+  return { cfgDir, oxlintCfg, eslintCfg };
 }
 
-const biomeBin = binPath('biome');
-const oxlintBin = binPath('oxlint');
-const eslintBin = binPath('eslint');
+/** Build the runners for one staged project. Each call runs the tool once, validates its output and returns timing. */
+function lintRunners(stageDir, stage, configs) {
+  // Run the npm launchers of every competitor, including the tsgolint one, on the current Node executable.
+  const env = { ...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` };
+  const runner = (tool, cmd, args, extraEnv = {}) => () => {
+    const run = runTimed(cmd, args, { cwd: stageDir, env: { ...env, ...extraEnv } });
+    return { ms: run.ms, ...validateLintRun(tool, run, { files: stage.files.length, declarations: stage.declarations }) };
+  };
+  const runners = {};
+  const pulsec = (...flags) => runner('pulsec', lintBinary, ['lint', ...flags, '-p', stage.tsconfig, '--json'], { PULSEC_NATIVE_STATS: '1' });
+  runners.pulsec = pulsec();
+  const biome = binPath('biome');
+  if (biome) {
+    runners.biome = runner('biome', biome, [
+      'lint', '--config-path', configs.cfgDir, '--reporter=json', '--max-diagnostics=none', ...stage.files,
+    ]);
+  }
+  const oxlint = binPath('oxlint');
+  if (oxlint) {
+    const tsgolint = binPath('tsgolint');
+    if (!tsgolint) throw new Error('oxlint --type-aware needs oxlint-tsgolint in --competitors-dir');
+    // oxlint looks for tsgolint from the working directory, which is not the directory it was installed in.
+    runners.oxlint = runner('oxlint', oxlint, ['--type-aware', '-c', configs.oxlintCfg, '--format=json', ...stage.files], {
+      OXLINT_TSGOLINT_PATH: tsgolint,
+    });
+  }
+  const eslintBin = binPath('eslint');
+  const eslint = eslintBin && runner('eslint', eslintBin, [
+    '--config', configs.eslintCfg, '--no-ignore', '--format', 'json', ...stage.files,
+  ], { PULSEC_ESLINT_TSCONFIG: `./${stage.tsconfig}` });
+  // An explicit --v2 disables the fallback to the v1 engine.
+  return { runners, eslint, pulsecV2: pulsec('--v2') };
+}
 
-const results = {
-  meta: {
-    platform: `${process.platform}-${process.arch}`,
-    cpus: os.cpus().length,
-    rounds,
-    eslintRounds,
-    versions: {
-      typescript: referenceVersion,
-      biome: pkgVersion('@biomejs/biome'),
-      oxlint: pkgVersion('oxlint'),
-      'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),
-      eslint: pkgVersion('eslint'),
-      'typescript-eslint': pkgVersion('typescript-eslint'),
+/** Positive control: every tool must report a known debugger statement and a promise that needs type information. */
+function verifyLintersDetectFindings(ts, cfgDir, configs) {
+  const dir = path.join(cfgDir, 'canary');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'dep.ts'), 'export async function work(): Promise<void> {}\n');
+  fs.writeFileSync(path.join(dir, 'main.ts'), "import { work } from './dep';\nwork();\ndebugger;\n");
+  fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', types: [] },
+  }));
+  const target = path.join(cfgDir, 'canary-stage');
+  const stage = prepareLintStage(ts, { name: 'canary', dir, tsconfig: 'tsconfig.json', target });
+  const { runners, eslint } = lintRunners(target, stage, configs);
+  for (const [tool, run] of Object.entries({ ...runners, ...(eslint ? { eslint } : {}) })) {
+    const { rules } = run();
+    if (rules['no-debugger'] !== 1 || rules['no-floating-promises'] !== 1) {
+      throw new Error(`${tool} missed the positive control: ${JSON.stringify(rules)}`);
+    }
+  }
+}
+
+function main() {
+  const tsgo = resolveCompiler(argValue('--tsgo'), argValue('--ts7-dir', rootDir));
+  if (!fs.existsSync(tsgo)) throw new Error(`Pass --tsgo <path> (missing ${tsgo})`);
+  const referenceVersion = compilerVersion(tsgo);
+  if (!fs.existsSync(binary)) {
+    throw new Error(`pulsec-check-c binary not found at ${binary}`);
+  }
+  if (!fs.existsSync(lintBinary)) {
+    throw new Error(`pulsec lint binary not found at ${lintBinary}`);
+  }
+  const ts = loadTypeScriptApi();
+  const names = argValue('--projects')?.split(',');
+  const specs = (process.argv.includes('--wave1') ? wave1 : FIXTURES).filter((spec) => !names || names.includes(spec.name));
+  const unknown = names?.filter((name) => !specs.some((spec) => spec.name === name)) ?? [];
+  if (unknown.length || !specs.length) throw new Error(`Unknown --projects: ${unknown.join(', ')}`);
+
+  fs.mkdirSync(fixturesDir, { recursive: true });
+  const canonicalFixturesDir = fs.realpathSync(fixturesDir);
+
+  const results = {
+    meta: {
+      platform: `${process.platform}-${process.arch}`,
+      cpus: os.cpus().length,
+      rounds,
+      eslintRounds,
+      versions: {
+        typescript: referenceVersion,
+        biome: pkgVersion('@biomejs/biome'),
+        oxlint: pkgVersion('oxlint'),
+        'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),
+        eslint: pkgVersion('eslint'),
+        'typescript-eslint': pkgVersion('typescript-eslint'),
+      },
     },
-  },
-  projects: [],
-};
+    projects: [],
+  };
 
-try {
-  for (const spec of process.argv.includes('--wave1') ? wave1 : FIXTURES) {
-    const lintTargets = Array.isArray(spec.lintTarget) ? spec.lintTarget : [spec.lintTarget];
-    const dir = ensureFixture(spec);
-    const tsconfigPath = path.join(dir, spec.tsconfig);
-    const lintTsconfigPath = path.join(dir, spec.lintTsconfig ?? spec.tsconfig);
+  // Shared linter configs and the staged lint projects. tsconfig discovery needs the path without symlinks.
+  const cfgDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-check-bench-cfg-')));
+  try {
+    const configs = writeLintConfigs(cfgDir);
+    verifyLintersDetectFindings(ts, cfgDir, configs);
 
-    function measure(cmd, args, allowed = [0]) {
-      const run = runTimed(cmd, args);
-      if (!allowed.includes(run.status)) {
-        throw new Error(`${cmd} failed on ${spec.name} (rc=${run.status}): ${run.stderr || run.stdout}`);
+    for (const spec of specs) {
+      const dir = ensureFixture(spec, canonicalFixturesDir);
+      const tsconfigPath = path.join(dir, spec.tsconfig);
+
+      function measure(cmd, args) {
+        const run = runTimed(cmd, args);
+        if (run.status !== 0) {
+          throw new Error(`${cmd} failed on ${spec.name} (rc=${run.status}): ${run.stderr || run.stdout}`);
+        }
+        return run.ms;
       }
-      return run.ms;
-    }
-    const check = () => measure(binary, ['check', '-p', tsconfigPath]);
-    const reference = () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]);
-    const lint = () => measure(lintBinary, ['lint', '-p', lintTsconfigPath], [0, 1]);
-    check();
-    reference();
-    // Interleaved check benchmark
-    const checkPulsec = [];
-    const checkTsgo = [];
-    for (let i = 0; i < rounds; i++) {
-      if (i % 2 === 0) {
-        checkPulsec.push(check());
-        checkTsgo.push(reference());
-      } else {
-        checkTsgo.push(reference());
-        checkPulsec.push(check());
+      const check = () => measure(binary, ['check', '-p', tsconfigPath]);
+      const reference = () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]);
+      check();
+      reference();
+      // Interleaved check benchmark
+      const checkPulsec = [];
+      const checkTsgo = [];
+      for (let i = 0; i < rounds; i++) {
+        if (i % 2 === 0) {
+          checkPulsec.push(check());
+          checkTsgo.push(reference());
+        } else {
+          checkTsgo.push(reference());
+          checkPulsec.push(check());
+        }
       }
-    }
 
-    lint();
-
-    // Warmup external linters once (0 = clean, 1 = findings; any other exit code is a runner/config failure)
-    function checkLinterRun(label, res) {
-      if (res.status !== 0 && res.status !== 1) {
-        throw new Error(`${label} failed (rc=${res.status}) on ${spec.name}: ${res.stderr || res.stdout}`);
+      const stageDir = path.join(cfgDir, 'projects', spec.name);
+      const stage = prepareLintStage(ts, {
+        name: spec.name, dir, tsconfig: spec.lintTsconfig ?? spec.tsconfig, target: stageDir,
+        dropBiomeSuppressions: spec.dropBiomeSuppressions,
+      });
+      const { runners, eslint, pulsecV2 } = lintRunners(stageDir, stage, configs);
+      const findings = {};
+      const times = {};
+      const runLint = (tool, run) => {
+        let result;
+        try {
+          result = run();
+        } catch (cause) {
+          throw new Error(`Lint failed on ${spec.name}: ${cause.message}`);
+        }
+        findings[tool] ??= result.findings;
+        if (findings[tool] !== result.findings) {
+          throw new Error(`${tool} is unstable on ${spec.name}: ${findings[tool]} then ${result.findings} findings`);
+        }
+        return result.ms;
+      };
+      const tools = Object.keys(runners);
+      for (const tool of tools) {
+        runLint(tool, runners[tool]); // warmup
+        times[tool] = [];
       }
-      return res.ms;
-    }
-    if (biomeBin) {
-      checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, ...lintTargets], { cwd: dir }));
-    }
-    if (oxlintBin) {
-      checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, ...lintTargets], { cwd: dir }));
-    }
-
-    const lintPulsec = [];
-    const lintBiome = [];
-    const lintOxlint = [];
-    for (let i = 0; i < rounds; i++) {
-      lintPulsec.push(lint());
-      if (biomeBin) {
-        lintBiome.push(checkLinterRun('Biome', runTimed(biomeBin, ['lint', '--config-path', cfgDir, ...lintTargets], { cwd: dir })));
+      let pulsecV2Only = true;
+      try {
+        pulsecV2Only = pulsecV2().findings === findings.pulsec;
+      } catch (error) {
+        pulsecV2Only = false;
+        console.warn(`[check-bench] ${spec.name}: pulsec needs the v1 lint engine: ${error.message.slice(0, 500)}`);
       }
-      if (oxlintBin) {
-        lintOxlint.push(checkLinterRun('oxlint', runTimed(oxlintBin, ['--type-aware', '-c', oxlintCfg, ...lintTargets], { cwd: dir })));
+      for (let i = 0; i < rounds; i++) {
+        for (const tool of rotated(tools, i)) times[tool].push(runLint(tool, runners[tool]));
       }
+
+      // Optional ESLint + typescript-eslint benchmark on representative projects
+      if (eslint && spec.eslint) {
+        runLint('eslint', eslint);
+        times.eslint = Array.from({ length: eslintRounds }, () => runLint('eslint', eslint));
+      }
+      fs.rmSync(stageDir, { recursive: true, force: true });
+
+      const lintMs = (tool) => (times[tool]?.length ? median(times[tool]) : null);
+      const entry = {
+        name: spec.name,
+        checkPulsecMs: median(checkPulsec),
+        checkTsgoMs: median(checkTsgo),
+        lintFiles: stage.files.length,
+        lintPulsecMs: lintMs('pulsec'),
+        lintBiomeMs: lintMs('biome'),
+        lintOxlintMs: lintMs('oxlint'),
+        lintEslintMs: lintMs('eslint'),
+        findings,
+        pulsecV2Only,
+      };
+      results.projects.push(entry);
+      const lintLog = (label, tool, ms) => (ms == null ? '' : ` ${label}=${ms.toFixed(1)}ms/${findings[tool]}`);
+      console.log(
+        `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsc ${referenceVersion}=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x) | ` +
+          `lint (${entry.lintFiles} files, ms/findings)` +
+          lintLog('pulsec', 'pulsec', entry.lintPulsecMs) +
+          lintLog('biome', 'biome', entry.lintBiomeMs) +
+          lintLog('oxlint-TA', 'oxlint', entry.lintOxlintMs) +
+          lintLog('eslint', 'eslint', entry.lintEslintMs) +
+          (pulsecV2Only ? '' : ' (pulsec used v1)'),
+      );
     }
 
-    // 3. Optional ESLint + typescript-eslint benchmark on representative projects
-    let eslintMs = null;
-    if (eslintBin && spec.eslint) {
-      const eslintEnv = { ...process.env, PULSEC_ESLINT_TSCONFIG: './' + spec.tsconfig };
-      checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', ...lintTargets], { cwd: dir, env: eslintEnv }));
-      const esTimes = [];
-      for (let i = 0; i < eslintRounds; i++) {
-        esTimes.push(checkLinterRun('ESLint', runTimed(eslintBin, ['--config', eslintCfg, '--no-ignore', ...lintTargets], { cwd: dir, env: eslintEnv })));
-      }
-      eslintMs = median(esTimes);
-    }
-
-    const entry = {
-      name: spec.name,
-      checkPulsecMs: median(checkPulsec),
-      checkTsgoMs: median(checkTsgo),
-      lintPulsecMs: median(lintPulsec),
-      lintBiomeMs: lintBiome.length ? median(lintBiome) : null,
-      lintOxlintMs: lintOxlint.length ? median(lintOxlint) : null,
-      lintEslintMs: eslintMs,
-    };
-    results.projects.push(entry);
-    console.log(
-      `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsc ${referenceVersion}=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x) | ` +
-        `lint=${entry.lintPulsecMs.toFixed(1)}ms` +
-        (entry.lintBiomeMs ? ` biome=${entry.lintBiomeMs.toFixed(1)}ms` : '') +
-        (entry.lintOxlintMs ? ` oxlint-TA=${entry.lintOxlintMs.toFixed(1)}ms` : '') +
-        (entry.lintEslintMs ? ` eslint=${entry.lintEslintMs.toFixed(1)}ms` : ''),
-    );
-  }
-
-  const md = [];
-  md.push(`## @pulsec/check & Type-Aware Lint Benchmarks (${results.meta.platform}, ${results.meta.cpus} CPUs, ${rounds} rounds median)`);
-  md.push('');
-  const v = results.meta.versions;
-  const verParts = Object.entries(v)
-    .filter(([, val]) => val)
-    .map(([k, val]) => `\`${k}@${val}\``);
-  if (verParts.length) {
-    md.push(`Competitors: ${verParts.join(', ')} (same 2 rules: \`no-debugger\` + \`no-floating-promises\`).`);
+    const md = [];
+    md.push(`## @pulsec/check & Type-Aware Lint Benchmarks (${results.meta.platform}, ${results.meta.cpus} CPUs, ${rounds} rounds median)`);
     md.push('');
-  }
+    const v = results.meta.versions;
+    const verParts = Object.entries(v)
+      .filter(([, val]) => val)
+      .map(([k, val]) => `\`${k}@${val}\``);
+    if (verParts.length) {
+      md.push(`Competitors: ${verParts.join(', ')} (same 2 rules: \`no-debugger\` + \`no-floating-promises\`).`);
+      md.push('');
+    }
 
-  const tsLabel = v.typescript ? `tsc ${v.typescript}` : 'tsgo';
-  md.push(`### Type Check (\`pulsec-check-c check\` vs \`${tsLabel}\`, zero errors required)`);
-  md.push('');
-  md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | Speedup |`);
-  md.push('| --- | ---: | ---: | ---: |');
-  for (const p of results.projects) {
-    md.push(
-      `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** |`,
-    );
-  }
-  md.push('');
+    const tsLabel = v.typescript ? `tsc ${v.typescript}` : 'tsgo';
+    md.push(`### Type Check (\`pulsec-check-c check\` vs \`${tsLabel}\`, zero errors required)`);
+    md.push('');
+    md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | Speedup |`);
+    md.push('| --- | ---: | ---: | ---: |');
+    for (const p of results.projects) {
+      md.push(
+        `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** |`,
+      );
+    }
+    md.push('');
 
-  md.push('### Type-Aware Lint (`no-debugger` + `no-floating-promises`)');
-  md.push('');
-  md.push('| Project | `pulsec` (ms) | `Biome` (ms) | `oxlint-TA` (ms) | `ESLint` (ms) | vs `Biome` | vs `oxlint-TA` | vs `ESLint` |');
-  md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
-  for (const p of results.projects) {
-    const fmt = (val) => (val == null ? '-' : val.toFixed(1));
-    const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
-    md.push(
-      `| \`${p.name}\` | **${p.lintPulsecMs.toFixed(1)}** | ${fmt(p.lintBiomeMs)} | ${fmt(p.lintOxlintMs)} | ${fmt(p.lintEslintMs)} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} |`,
-    );
-  }
-  md.push('');
+    md.push('### Type-Aware Lint (`no-debugger` + `no-floating-promises`)');
+    md.push('');
+    md.push('Every tool lints the same files under the same tsconfig, and every run is checked for completeness. Each cell shows milliseconds / reported findings. `v2 only` tells whether pulsec finished without its v1 engine.');
+    md.push('');
+    md.push('| Project | Files | `pulsec` | `Biome` | `oxlint-TA` | `ESLint` | vs `Biome` | vs `oxlint-TA` | vs `ESLint` | v2 only |');
+    md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+    for (const p of results.projects) {
+      const fmt = (val, tool) => (val == null ? '-' : `${val.toFixed(1)} / ${p.findings[tool]}`);
+      const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
+      md.push(
+        `| \`${p.name}\` | ${p.lintFiles} | **${p.lintPulsecMs.toFixed(1)}** / ${p.findings.pulsec} | ${fmt(p.lintBiomeMs, 'biome')} | ${fmt(p.lintOxlintMs, 'oxlint')} | ${fmt(p.lintEslintMs, 'eslint')} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} | ${p.pulsecV2Only ? 'yes' : 'no'} |`,
+      );
+    }
+    md.push('');
 
-  const mdText = md.join('\n');
-  if (summaryPath) {
-    fs.appendFileSync(summaryPath, mdText);
+    const mdText = md.join('\n');
+    if (summaryPath) {
+      fs.appendFileSync(summaryPath, mdText);
+    }
+    if (jsonPath) {
+      fs.writeFileSync(jsonPath, JSON.stringify(results, null, 2) + '\n');
+    }
+  } finally {
+    fs.rmSync(cfgDir, { recursive: true, force: true });
   }
-  if (jsonPath) {
-    fs.writeFileSync(jsonPath, JSON.stringify(results, null, 2) + '\n');
-  }
-} finally {
-  fs.rmSync(cfgDir, { recursive: true, force: true });
 }
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) main();
