@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-23
+
+### Performance
+
+- **Demand-Driven Type-Aware Lint & Zero v1 Fallback Double-Execution (`@pulsec/check@0.8.1`, `@pulsec/lint@0.7.1`)**:
+  - Scan `@ts-ignore` / `@ts-expect-error` directives during `v2` lint type inference (while keeping `finish_diagnostics()` guarded by `!c->project->lint` so TS directives never suppress lint rules) and resolved false `ambiguous thenable` declines on `void`/`any` calls so `es-toolkit`, `hono`, `valibot`, and `zod` complete 100% natively in `v2` without falling back to `v1` double-execution.
+  - Added demand-driven lint body skipping (when only `no-debugger` / `no-floating-promises` / `await-thenable` are enabled) for functions, methods, constructors, fields, top-level statements, and leaf modules whose AST subtrees contain zero lint-relevant sites.
+  - Real-world CI type-aware lint speedups (`no-debugger` + `no-floating-promises`): `es-toolkit` **2.19x faster** (`48.3 → 22.1ms`, beating `oxlint --type-aware` 1.70x and `Biome` 7.50x), `hono` **1.91x faster** (`115.7 → 60.6ms`, beating `Biome` 1.93x and matching `oxlint-TA` on macOS), `valibot` **1.59x faster** (`118.7 → 74.6ms`, beating `Biome` 1.76x), `zod` **1.65x faster** (`278.1 → 169.0ms`), and `kysely` **1.60x faster** (`254.8 → 159.4ms`).
+
+### Fixed
+
+- **Type-Aware Lint Soundness Fixes (`@pulsec/check@0.8.1`, `@pulsec/lint@0.7.1`)**:
+  - Fixed forward async method calls (`this.w()`), awaited Promise arrays from forward async calls, `async function*` / `async *m()` generator classification in `no-floating-promises` and `no-misused-promises`, `await-thenable` on unconstrained type parameters / `T[K]` / unexpanded generic aliases, `yield*` and non-enumerated generator return annotations, nested/whitespace destructuring shadowing, exact first-parameter `this` matching, `switch (typeof x)` alias chains, recursive async arrow return types, and `@types/node` lint cache-key invalidation.
+  - Expanded formal C-with-PAL proof coverage to **702 PAL-proved handwritten C functions (26.7%)** and **1,343 / 3,274 total proved C functions (41.0%)** with `0` legacy functions.
+- **Synchronized Workspace Package Bumps**: Updated `@pulsec/analyzer@0.4.18`, `@pulsec/bundler@0.6.1`, `@pulsec/check@0.8.1`, `@pulsec/css@0.1.4`, `@pulsec/dts@0.2.22`, `@pulsec/lint@0.7.1`, `@pulsec/lsp@0.2.1`, `@pulsec/minifier@0.2.18`, `@pulsec/node@0.1.25`, `@pulsec/test@0.1.4`, `@pulsec/vite@0.3.22`, and `@pulsec/vitest@0.3.22`.
+
 ## [0.13.0] - 2026-12-23
 
 ### Added
