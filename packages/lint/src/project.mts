@@ -5,18 +5,33 @@ import { join, resolve } from 'node:path'
 import { createSession, checkSession, type Diagnostic, type Stats } from '@pulsec/check/runtime'
 import {
   lintFiles,
-  noDebugger,
-  noFloatingPromises,
   recommended,
+  strict,
   builtinRuleNames,
   type LintDiagnostic,
   type ProjectOptions,
 } from './engine.mjs'
-import { isTsUnavailableError, nativeLintOrThrow } from './native-lint.mjs'
+import { isTsUnavailableError, nativeLintOrThrow, reportOutsideFiles } from './native-lint.mjs'
 
 const digest = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex')
-const builtins = new Set([noDebugger, noFloatingPromises])
-const schema = 'pulsec-lint-1'
+/** strictは組み込みルールをすべて含む。 */
+const builtins = new Set(strict)
+/** ルールの判定や位置は版ごとに変わるので、別の版が書いた結果は使わない。 */
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
+const schema = 'pulsec-lint-2/' + version
+
+/** 型検査の対象にならないJavaScriptは、セッションが変更を追わない。内容をキャッシュのキーに含める。 */
+function scriptDigests(files: readonly string[]): string[] {
+  return files
+    .filter((file) => /\.[cm]?jsx?$/i.test(file))
+    .map((file) => {
+      try {
+        return digest(readFileSync(file))
+      } catch {
+        return ''
+      }
+    })
+}
 
 interface MemoryCache {
   key: string
@@ -85,12 +100,24 @@ export function createProject(options: ProjectOptions = {}): LintProject {
     const mode = [schema, options.assumeValid, options.cacheKey, rules.map((rule) => rule.name)]
     if (typed) {
       try {
-        return session.run(
+        // 範囲外のファイルも一緒に残し、キャッシュから返すときにも同じように知らせる。
+        const [{ results, outside }] = session.run(
           files,
-          mode,
-          (program) => lintFiles(files, { ...options, rules, program }),
+          [...mode, scriptDigests(files)],
+          (program) => {
+            const skipped: string[] = []
+            const found = lintFiles(files, {
+              ...options,
+              rules,
+              program,
+              onOutsideProgram: (file) => skipped.push(file),
+            })
+            return [{ results: found, outside: skipped }]
+          },
           cacheable,
         )
+        reportOutsideFiles(outside, options.onOutsideProgram)
+        return results
       } catch (error: unknown) {
         if (isTsUnavailableError(error)) return nativeLintOrThrow(error, files, builtinRuleNames(rules), options)
         throw error

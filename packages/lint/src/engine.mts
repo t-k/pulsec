@@ -12,6 +12,7 @@ import {
   scanDebuggerStatements,
   isTsUnavailableError,
   nativeLintOrThrow,
+  reportOutsideFiles,
   withNativeLintHint,
   type LintDiagnostic,
 } from './native-lint.mjs'
@@ -69,6 +70,9 @@ export interface LintOptions {
   program?: TsTypes.Program
   readFile?: (path: string) => string
   onOutsideProgram?: (file: string) => void
+  /** CLIの`--stats`用。公開の型には載せない。 */
+  onDecline?: (reason: string, details?: readonly string[]) => void
+  onNativeRun?: (binPath: string) => void
   cacheDir?: string
   fix?: boolean
 }
@@ -1351,12 +1355,13 @@ export const noUnnecessaryCondition: Rule = defineRule({
         ctx.report({ node: expr, message: 'Unnecessary conditional, value is always falsy.' })
       }
     }
-    function checkOptionalChain(expr: TsTypes.Expression): void {
+    // 連鎖した`x?.a?.b`は式の開始位置がすべて同じになるので、式ではなく`?.`の位置を指摘する。
+    function checkOptionalChain(expr: TsTypes.Expression, token: TsTypes.QuestionDotToken): void {
       if (isPossiblyUncheckedIndex(checker, expr)) return
       const targetType = ts.isOptionalChain(expr) ? nonShortCircuitedType(checker, expr) : checker.getTypeAtLocation(expr)
       const kind = nullishnessOfType(checker, targetType)
       if (kind === 'never-nullish' && !isStale(expr)) {
-        ctx.report({ node: expr, message: 'Unnecessary optional chain on a non-nullish value.' })
+        ctx.report({ node: token, message: 'Unnecessary optional chain on a non-nullish value.' })
       }
     }
     return {
@@ -1402,15 +1407,15 @@ export const noUnnecessaryCondition: Rule = defineRule({
       },
       PropertyAccessExpression(node) {
         const access = node as TsTypes.PropertyAccessExpression
-        if (access.questionDotToken) checkOptionalChain(access.expression)
+        if (access.questionDotToken) checkOptionalChain(access.expression, access.questionDotToken)
       },
       ElementAccessExpression(node) {
         const access = node as TsTypes.ElementAccessExpression
-        if (access.questionDotToken) checkOptionalChain(access.expression)
+        if (access.questionDotToken) checkOptionalChain(access.expression, access.questionDotToken)
       },
       CallExpression(node) {
         const call = node as TsTypes.CallExpression
-        if (call.questionDotToken) checkOptionalChain(call.expression)
+        if (call.questionDotToken) checkOptionalChain(call.expression, call.questionDotToken)
       },
     }
   },
@@ -1474,11 +1479,6 @@ function runner(
   const checker = program?.getTypeChecker()
   const query = checker && typeQueries(checker)
   let syntaxRun: ((fileName: string, text?: string) => LintDiagnostic[]) | undefined
-  const onOutsideProgram =
-    options.onOutsideProgram ??
-    ((file: string) => {
-      console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
-    })
   return (fileName: string, text?: string): LintDiagnostic[] => {
     const raw = program ? text : (text ?? readFile(fileName))
     const source = program
@@ -1486,7 +1486,7 @@ function runner(
       : ts.createSourceFile(fileName, (raw ?? '').replace(/^\uFEFF/, ''), ts.ScriptTarget.Latest, true)
     if (!source) {
       const fallbackText = text ?? readFile(fileName)
-      onOutsideProgram(fileName)
+      reportOutsideFiles([fileName], options.onOutsideProgram)
       syntaxRun ??= runner(
         undefined,
         rules.filter((r) => r.typed === false),
@@ -1634,8 +1634,14 @@ export function lintFiles(files: readonly string[], options: LintOptions = {}): 
   }
   if (!paths.length) return []
   try {
-    const run = runner(programFor(paths, options), rules, options.readFile, options)
-    return paths.flatMap((path) => run(path))
+    const outside: string[] = []
+    const run = runner(programFor(paths, options), rules, options.readFile, {
+      ...options,
+      onOutsideProgram: options.onOutsideProgram ?? ((file) => outside.push(file)),
+    })
+    const results = paths.flatMap((path) => run(path))
+    reportOutsideFiles(outside)
+    return results
   } catch (error: unknown) {
     if (isTsUnavailableError(error)) {
       if (rules.every((r) => r === noDebugger)) {

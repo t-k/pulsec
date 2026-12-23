@@ -1,6 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -253,4 +253,122 @@ test('package entries cannot leave the package or carry control bytes', { skip }
     }
   const dotted = { 'node_modules/p/package.json': json({ types: './..a/b..d.ts' }), 'node_modules/p/..a/b..d.ts': 'export type N = number\n' }
   assert.equal(agree({ ...dotted, 'src/a.ts': source }), 0)
+})
+
+// PICTで作った組み合わせ(ts-extensions.pict、必須の組み合わせはts-extensions.seed.tsv)
+const extensions = readFileSync(join(import.meta.dirname, 'ts-extensions.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
+test('import specifiers with TypeScript extensions agree with tsc', { skip }, () => {
+  let accepted = 0
+  for (const row of extensions) {
+    const [ext, option, emit, form, jsx, module, body] = row.split('\t')
+    const target = {
+      js: 'b.ts', ts: 'b.ts', mts: 'b.mts', cts: 'b.cts', tsx: 'b.tsx', dts: 'b.d.ts', dmts: 'b.d.mts', none: 'b.ts',
+      missing: 'other.ts', folder: 'b.ts/index.ts',
+    }[ext]!
+    const spec = { js: './b.js', none: './b', missing: './b.ts', folder: './b.ts' }[ext] ?? './' + target
+    const type = body === 'bad' ? 'string' : 'number'
+    const use = {
+      value: `import { x } from '${spec}'\nexport const y: ${type} = x\n`,
+      type: `import type { X } from '${spec}'\nexport const y: X = ${body === 'bad' ? "'s'" : 1}\n`,
+      reexport: `export { x } from '${spec}'\nexport const y: ${type} = 1\n`,
+      dynamic: `export async function y(): Promise<${type}> {\n  const m = await import('${spec}')\n  return m.x\n}\n`,
+      side: `import '${spec}'\nexport const y: ${type} = 1\n`,
+    }[form]!
+    const declaration = ext === 'dts' || ext === 'dmts'
+    const files = {
+      'package.json': '{"type":"module"}',
+      'src/a.ts': use,
+      ['src/' + target]: `export ${declaration ? 'declare const x: number' : 'const x: number = 1'}\nexport type X = number\n`,
+    }
+    const options = {
+      module: module === 'nodenext' ? 'NodeNext' : 'ESNext', moduleResolution: module, verbatimModuleSyntax: true,
+      noEmit: emit === 'noEmit', allowImportingTsExtensions: option === 'on',
+      ...(emit === 'declarationOnly' ? { declaration: true, emitDeclarationOnly: true } : {}),
+      ...(jsx === 'on' ? { jsx: 'preserve' } : {}),
+    }
+    // bundlerでの5096と5097、.d.tsの2846は、この変更の前から報告していない。
+    const dir = project(files, options)
+    const expected = oracle(dir)
+    const known = expected.some((code) => code === 2846 || (module === 'bundler' && [5096, 5097, 6142].includes(code)))
+    const { status, codes, stderr } = native(dir)
+    if (status !== 2 && !known) assert.deepEqual(codes, expected, row)
+    const allowed = module === 'nodenext' && option === 'on' && emit !== 'neither'
+    if (allowed && (ext === 'ts' || ext === 'mts' || (ext === 'tsx' && jsx === 'on'))) {
+      assert.notEqual(status, 2, row + ': ' + stderr)
+      accepted++
+    }
+    if (module === 'nodenext' && !allowed && ['ts', 'mts', 'cts', 'tsx'].includes(ext)) assert.equal(status, 2, row)
+  }
+  assert.ok(accepted >= 5, String(accepted))
+})
+
+test('moduleDetection: force makes every source file a module', { skip }, () => {
+  const force = { moduleDetection: 'force' }
+  // ファイルどうしで同じ名前を宣言しても、別々のモジュールなので衝突しない。
+  const twins = { 'src/a.ts': 'const x = 1\nvoid x\n', 'src/b.ts': "const x = 's'\nvoid x\n" }
+  assert.equal(agree(twins, force), 0)
+  assert.equal(agree(twins, { moduleDetection: 'Force' }), 0)
+  assert.notEqual(agree(twins), 0)
+  const cases: Record<string, Files> = {
+    'a value of another file is not global': { 'src/a.ts': 'const shared = 1\nvoid shared\n', 'src/b.ts': 'export const y = shared\n' },
+    'a type of another file is not global': { 'src/a.ts': 'interface Shared { a: 1 }\nexport {}\n', 'src/b.ts': 'export const y: Shared = { a: 1 }\n' },
+    'a name that is not exported cannot be imported': { 'src/a.ts': 'const shared = 1\nvoid shared\n', 'src/b.ts': "import { shared } from './a'\nexport const y = shared\n" },
+    'a file without exports can be imported': { 'src/a.ts': 'const shared = 1\nvoid shared\n', 'src/b.ts': "import './a'\nimport * as n from './a'\nexport const y = n\n" },
+    'top-level await': { 'src/a.ts': 'const v = await Promise.resolve(1)\nconst s: string = v\nvoid s\n' },
+    'an interface does not extend the global one': { 'src/a.ts': 'interface Array<T> { foo: T }\nconst q: Array<number> = { foo: 1 }\nvoid q\n', 'src/b.ts': 'export const y = [1].foo\n' },
+    'declare global still reaches other files': { 'src/a.ts': 'declare global { interface Extra { a: 1 } }\nconst q = 1\nvoid q\n', 'src/b.ts': 'export const y: Extra = { a: 1 }\n' },
+    'a declaration file stays global': { 'src/g.d.ts': 'declare const G: number\n', 'src/a.ts': 'const y: string = G\nvoid y\n' },
+    'a declared module is an augmentation': { 'src/a.ts': "declare module 'foo' { export const z: number }\nconst q = 1\nvoid q\n", 'src/b.ts': "import { z } from 'foo'\nexport const y = z\n" },
+    'a local may shadow a lib name': { 'src/a.ts': "const name = 'x'\nconst n: number = name\nvoid n\n" },
+    'var in two files': { 'src/a.ts': 'var v = 1\nv = 2\n', 'src/b.ts': "var v = 's'\nv = 't'\n" },
+  }
+  for (const [label, files] of Object.entries(cases)) agree(files, force, label)
+  agree({ 'src/a.ts': 'const x = 1\n' }, { ...force, noUnusedLocals: true }, 'an unused local of a module')
+  for (const value of ['auto', 'legacy', true])
+    assert.equal(native(project(clean, { moduleDetection: value })).status, 2, String(value))
+  // 継承した値も、上書きした値も使う。
+  const child = (compilerOptions: object) => json({ extends: './base.json', compilerOptions, include: ['src'] })
+  const parent = json({ compilerOptions: { ...base, ...force } })
+  const inherited = native(project({ ...twins, 'base.json': parent, 'tsconfig.json': child({}) }))
+  assert.equal(inherited.status, 0, inherited.stderr)
+  assert.equal(native(project({ ...twins, 'base.json': parent, 'tsconfig.json': child({ moduleDetection: 'auto' }) })).status, 2)
+})
+
+test('the cache tells moduleDetection: force from the default', { skip }, () => {
+  const files = { 'src/a.ts': 'const x = 1\n' }
+  const cache = join(root, 'force-cache')
+  const dir = project(files, { noUnusedLocals: true })
+  const run = () => spawnSync(bin, ['check', '-p', dir, '--json', '--cache-dir', cache], { encoding: 'utf8' }).status
+  assert.equal(run(), 0)
+  writeFileSync(join(dir, 'tsconfig.json'), json({ compilerOptions: { ...base, noUnusedLocals: true, moduleDetection: 'force' }, include: ['src'] }))
+  assert.equal(run(), 1)
+  assert.equal(run(), 1)
+})
+
+test('unsupported compilerOptions decline before any source file is read', { skip }, () => {
+  // 読めないソースがあっても、設定の理由だけで辞退する。読んでいれば別の理由になる。
+  const files = { 'src/a.ts': 'export const a = 1\n', 'src/b.ts': 'export const b = "\0"\n' }
+  assert.match(native(project(files)).stderr, /raw NUL byte/)
+  for (const [command, options, reason] of [
+    ['check', { allowJs: true }, 'allowJs=true'],
+    ['check', { allowJs: true, types: ['node'] }, 'allowJs=true'],
+    ['check', { moduleDetection: 'auto' }, 'moduleDetection="auto"'],
+    ['lint', { allowJs: true }, 'allowJs=true'],
+  ] as const) {
+    const args = [command, '-p', project(files, options), '--json']
+    const plain = spawnSync(bin, args, { encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '' } })
+    assert.equal(plain.status, 2, plain.stderr)
+    assert.equal(plain.stdout, '[]\n')
+    assert.equal(plain.stderr, `unsupported ${command} (unsupported compilerOptions.${reason}; 2 files skipped)\n`)
+    const stats = spawnSync(bin, args, { encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '1' } })
+    const report = JSON.parse(stats.stderr) as { Unsupported: number; Independent: number; DeclineReasons: string[] }
+    assert.deepEqual([stats.status, report.Unsupported, report.Independent], [2, 2, 0])
+    assert.deepEqual(report.DeclineReasons, ['unsupported compilerOptions.' + reason])
+  }
+  const shadow = spawnSync(bin, ['check', '--v2-shadow', '-p', project(clean, { allowJs: true })], { encoding: 'utf8' })
+  assert.equal(shadow.status, 2, shadow.stderr)
+  // 構文木の出力は、検査できない設定でもソースを読む。
+  const dump = spawnSync(bin, ['check', '--v2-dump-ast', '-p', project(clean, { allowJs: true })], { encoding: 'utf8' })
+  assert.equal(dump.status, 0, dump.stderr)
+  assert.match(dump.stdout, /a\.ts/)
 })

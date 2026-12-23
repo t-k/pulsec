@@ -1,4 +1,29 @@
-export { describe, it, test, before as beforeAll, after as afterAll, beforeEach, afterEach } from 'node:test';
+import type { describe as nodeDescribe, it as nodeIt, test as nodeTest, TestOptions } from 'node:test';
+
+export { before as beforeAll, after as afterAll, beforeEach, afterEach } from 'node:test';
+
+type Awaitable = void | Promise<void>;
+/** Registers one test or suite per row. `options` is a `node:test` options object or a timeout in milliseconds. */
+export interface EachRegister<Args extends readonly any[]> {
+  (name: string, fn: (...args: Args) => Awaitable, options?: TestOptions | number): void;
+  (name: string, options: TestOptions, fn: (...args: Args) => Awaitable): void;
+}
+/**
+ * Titles accept `%s`, `%d`, `%i`, `%f`, `%j`, `%o` and `%O` for the arguments in order, `%#` and `%$` for the
+ * row number from 0 and from 1, `%%` for a percent sign, and `$prop` or `$prop.nested` for object rows.
+ */
+export interface Each {
+  /** Array rows are spread over the arguments. */
+  <const T extends readonly [any, ...any[]]>(cases: Iterable<T>): EachRegister<{ -readonly [K in keyof T]: T[K] }>;
+  <T extends readonly any[]>(cases: Iterable<T>): EachRegister<T>;
+  /** Other rows are passed as the only argument. */
+  <T>(cases: Iterable<T>): EachRegister<[T]>;
+  /** A table whose first line names the columns: a | b | expected */
+  (header: TemplateStringsArray, ...values: any[]): EachRegister<[Record<string, any>]>;
+}
+export const describe: typeof nodeDescribe & { readonly each: Each };
+export const it: typeof nodeIt & { readonly each: Each };
+export const test: typeof nodeTest & { readonly each: Each };
 
 export interface Matchers<R = void> {
   readonly not: Matchers<R>;
@@ -21,6 +46,7 @@ export interface Matchers<R = void> {
   toBeLessThan(value: number | bigint): R;
   toBeLessThanOrEqual(value: number | bigint): R;
   toBeInstanceOf(ctor: abstract new (...args: any[]) => unknown): R;
+  toBeTypeOf(type: 'bigint' | 'boolean' | 'function' | 'number' | 'object' | 'string' | 'symbol' | 'undefined'): R;
   toHaveBeenCalled(): R;
   toHaveBeenCalledTimes(count: number): R;
   toHaveBeenCalledWith(...args: unknown[]): R;
@@ -41,7 +67,10 @@ export interface AsymmetricMatchers {
   stringContaining(substring: string): any;
   stringMatching(pattern: string | RegExp): any;
 }
-export const expect: ((actual: unknown) => Expectation) & AsymmetricMatchers;
+export const expect: ((actual: unknown) => Expectation) & AsymmetricMatchers & {
+  /** Always throws an AssertionError. Marks code that a correct run never gets to. */
+  unreachable(message?: string): never;
+};
 
 type Callable = (...args: any[]) => any;
 export interface Mock<F extends Callable = Callable> {

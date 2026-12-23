@@ -1991,8 +1991,9 @@ static bool v2_lint_check_optional_chain(Checker *c, uint32_t expr, uint32_t bas
   uint8_t verdict = v2_lint_opt_chain_verdict(tr.any_unknown, tr.ambiguous, tr.nullish);
   if (verdict == 2u)
     return decline(c, expr, "ambiguous receiver type in optional chain");
+  /* 連鎖した`x?.a?.b`は式の開始位置がすべて同じになるので、式ではなく`?.`の位置を指摘する。 */
   if (verdict == 1u)
-    v2_lint_report(c, expr, "no-unnecessary-condition", "Unnecessary optional chain on a non-nullish value.");
+    v2_lint_report(c, child(c, expr, 1), "no-unnecessary-condition", "Unnecessary optional chain on a non-nullish value.");
   return true;
 }
 

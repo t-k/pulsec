@@ -1,6 +1,7 @@
 import type { RunOptions } from '../index.js';
 
-export { describe, it, test, before as beforeAll, after as afterAll, beforeEach, afterEach } from 'node:test';
+export { before as beforeAll, after as afterAll, beforeEach, afterEach } from 'node:test';
+export { describe, it, test } from './each.mjs';
 export { expect } from './expect.mjs';
 export { vi } from './mock.mjs';
 

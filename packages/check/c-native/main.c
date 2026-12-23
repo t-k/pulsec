@@ -169,7 +169,8 @@ static void compute_cache_key(Project *p, bool explicit_v2, uint8_t key[32]) {
       ((uint64_t)p->switch_exhaustiveness << 38) | ((uint64_t)p->unnecessary_condition << 39) |
       ((uint64_t)(p->lint && p->typed && explicit_v2) << 40) |
       /* path・util・globalsの宣言は中身をハッシュしない。判定に使うのは、対応する宣言があったかどうかだけになる。 */
-      ((uint64_t)p->node_path << 41) | ((uint64_t)p->node_util << 42) | ((uint64_t)p->node_stream << 43);
+      ((uint64_t)p->node_path << 41) | ((uint64_t)p->node_util << 42) | ((uint64_t)p->node_stream << 43) |
+      ((uint64_t)p->force_modules << 44);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_str(&ctx, p->target);
@@ -491,6 +492,7 @@ int main(int argc, char **argv) {
       return usage(2);
     if (p.lint || mode != LEGACY)
       return usage(2);
+    p.keep_sources = true;
     int result = load_project(&p, project) ? (dump_ast ? v2_dump_ast(&p) : v2_dump_symbols(&p)) : 2;
     release_project(&p);
     return result;
@@ -507,7 +509,8 @@ int main(int argc, char **argv) {
                      .unnecessary_condition = p.unnecessary_condition, .typed = p.typed, .json = p.json};
     shadow = &comparison;
     if (load_project(&other, project)) {
-      v2_run_project(&other);
+      if (!other.declined)
+        v2_run_project(&other);
       emit_impl(&other, NULL, NULL, &comparison, NULL);
     } else
       comparison = (Summary){.status = other.error ? 1 : 2, .diagnostics = other.error != 0};
@@ -541,7 +544,9 @@ int main(int argc, char **argv) {
         hit = true;
       }
     }
-    if (!hit) {
+    if (p.declined)
+      status = emit_impl(&p, NULL, NULL, NULL, shadow);
+    else if (!hit) {
 #ifndef PULSEC_LINT_ONLY
       if (mode == V2) {
         v2_run_project(&p);

@@ -15,9 +15,10 @@ npx pulsec-lint --syntax --fix src
 npx pulsec-lint --watch --cache-dir .lint-cache src
 npx pulsec-lint --preset strict --tsconfig tsconfig.json src
 npx pulsec-lint --rule await-thenable,no-misused-promises --rule no-debugger src
+npx pulsec-lint --preset strict --stats src
 ```
 
-Type-aware rules use `tsconfig.json` in the working directory unless `--tsconfig` or a config file names another one. Parent directories are not searched. `--no-tsconfig` turns this off and selects the default options listed under [Running and testing rules](#running-and-testing-rules). Files the project does not cover, such as JavaScript without `allowJs`, get a warning on stderr and only the syntax rules. If the discovered `tsconfig.json` covers none of the files, for example because it only lists project references, the CLI exits with status 2 and asks for `--tsconfig`.
+Type-aware rules use `tsconfig.json` in the working directory unless `--tsconfig` or a config file names another one. Parent directories are not searched. `--no-tsconfig` turns this off and selects the default options listed under [Running and testing rules](#running-and-testing-rules). Files the project does not cover, such as JavaScript without `allowJs`, get only the syntax rules. One line on stderr names the file, or gives the count if there are several. If the discovered `tsconfig.json` covers none of the files, for example because it only lists project references, the CLI exits with status 2 and asks for `--tsconfig`.
 
 On TypeScript 7, or without TypeScript, the type-aware rules run only through the native `pulsec-check-c`, which needs a tsconfig. When it cannot run them, the CLI exits with status 2 and prints the reason, such as `unsupported compilerOptions.allowJs=true`. It never drops requested or default rules to report success. Pass `--syntax` if `no-debugger` alone is enough.
 
@@ -30,6 +31,8 @@ The default rules are `no-debugger` and `no-floating-promises`. The latter inspe
 Four further type-aware rules are opt-in and included in the `strict` preset (`recommended` plus all four). `await-thenable` reports `await` on a value that cannot be a thenable; `any`, `unknown`, unconstrained type parameters and anything with a `then` property are accepted. `no-misused-promises` covers boolean conditionals (`if`, `while`, `do`, `for`, `?:`, `!`, and the operands of `&&` and `||`), `void`-returning function positions (arguments, variables, assignments, returns, object properties/methods, and JSX attributes), and object spreads (`{ ...promise }`): conditionals and object spreads report an operand whose every union member is a thenable (so `Promise<T> | undefined` and `??` are accepted under `strictNullChecks`), and `void`-return checks report a Promise-returning function provided where a `void` return is expected without allowing a Promise/thenable or `any`/`unknown`. `switch-exhaustiveness-check` reports `switch` statements over union types (including `boolean` and multi-member enums) that lack a `default` clause and leave one or more union members unmatched. `no-unnecessary-condition` reports always-truthy or always-falsy conditionals (`if`, `while`, `do`, `for`, `?:`, `&&`, `||`), unnecessary `??` operands, and unnecessary optional chains (`?.`) under `strictNullChecks`.
 
 TypeScript keeps a variable narrowed across `await` and calls even when a closure assigns it in the meantime. `no-unnecessary-condition` therefore ignores a narrowed type if the variable is assigned inside a function other than the one that declares it and its declared type would change the verdict. This applies to both engines.
+
+An unnecessary optional chain is reported at its `?.`, so each `?.` in `a?.b?.c` has its own position.
 
 ```ts
 let active = true
@@ -112,6 +115,9 @@ new RuleTester().run(noDebugger, {
 
 - `--json` emits diagnostics. Exit codes are 0 for clean, 1 for diagnostics and 2 for execution errors.
 - `--syntax` selects only no-debugger. With `--assume-valid` it skips files without the keyword. Only enable this if another step already checked syntax.
+- `--stats` prints on stderr which backend ran, how long the run took and, when the native engine was not used, why. `--verbose` adds the path of the binary or compiler, every decline reason and the cache counters. Diagnostics on stdout and the exit code stay the same.
+- `--cache-dir PATH` reuses the results of the built-in rules across runs, whichever of them you select. Results from another version of this package are not reused.
+- `-V`, `--version` prints the package name and version.
 - `--changed REF` selects working tree changes against a Git revision, including untracked files. `--affected` defaults to HEAD and conservatively selects all inputs for typed changes because declarations and resolution can affect unrelated files.
 - `createProject(options).lint(paths)` reuses unchanged source trees and caches results by project snapshot. The optional `cacheDir` must be a trusted local directory. Supply a unique `cacheKey` for pure custom rules and change it whenever implementations or external inputs change. Otherwise custom diagnostics are recalculated. Watch uses polling and emits changes in diagnostics. Call `close()` on the handle returned by `project.watch(paths, callback)`.
 - The separate [ESLint adapter](ESLINT.md) executes flat configurations through the optional ESLint peer. Run `pulsec-lsp --stdio` for editor diagnostics and versioned quick fixes. Open documents are checked individually against on-disk dependencies.

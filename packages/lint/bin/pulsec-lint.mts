@@ -11,7 +11,7 @@ const { createProject, applyFixes, loadConfig, noDebugger, recommended, strict }
 const { builtinRuleNames } = (await import(
   new URL('../engine.mjs', import.meta.url).href
 )) as typeof import('../src/engine.mjs')
-const { tryNativeLintC, isTsUnavailableError, scanDebuggerStatements } = (await import(
+const { tryNativeLintC, isTsUnavailableError, scanDebuggerStatements, describeOutsideFiles } = (await import(
   new URL('../native-lint.mjs', import.meta.url).href
 )) as typeof import('../src/native-lint.mjs')
 
@@ -38,9 +38,59 @@ const HELP = `pulsec-lint [files or directories] [options]
   --changed <ref>       lint files changed since a Git revision
   --affected            lint files affected by changes since --changed or HEAD
   --json                print diagnostics as JSON
+  --stats               print the backend, elapsed time and decline reason on stderr
+  --verbose             --stats plus the binary or compiler path, every decline reason and cache counters
   --help                show this help
+  -V, --version         show the version
 
 --preset and --rule add up and replace the rules of a config file. Its other options still apply.`
+
+/** このCLIが属するパッケージの名前と版。 */
+function versionLine(): string {
+  const { name, version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    name: string
+    version: string
+  }
+  return `${name} ${version}`
+}
+
+/** `--stats`で出す内容。1回の実行ごとに作り直す。 */
+interface RunReport {
+  start: number
+  nativePath?: string
+  declined?: { reason: string; details: readonly string[] }
+}
+
+function printStats(
+  report: RunReport,
+  verbose: boolean,
+  compilerInfo: () => { version: string; path: string },
+  outcome: { empty: boolean; failed: boolean; cache: { hits: number; misses: number } },
+): void {
+  const elapsed = performance.now() - report.start
+  // 理由にはソースやパス由来の文字列が入るので、制御文字を端末へ出さない。
+  const log = (line: string) => console.error('pulsec-lint: ' + line.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' '))
+  let backend: { name: string; path?: string }
+  if (outcome.empty) backend = { name: 'none (no files to lint)' }
+  else if (report.nativePath) backend = { name: 'pulsec-check-c (native)', path: report.nativePath }
+  else {
+    try {
+      const info = compilerInfo()
+      backend = { name: `tsc ${info.version} (JavaScript API)`, path: info.path }
+    } catch {
+      backend = { name: `${outcome.failed ? 'none' : 'built-in debugger scanner'} (TypeScript unavailable)` }
+    }
+  }
+  log(`backend: ${backend.name}, elapsed: ${elapsed.toFixed(1)} ms`)
+  if (report.declined && !report.nativePath) {
+    const { reason, details } = report.declined
+    log(`native declined: ${reason.replace(/^it declined this project: /, '')}`)
+    if (verbose && details.length > 1) for (const line of details) log(`native declined: ${line}`)
+  }
+  if (!verbose) return
+  if (backend.path) log(`backend path: ${backend.path}`)
+  log(`cache: ${outcome.cache.hits} hit(s), ${outcome.cache.misses} miss(es)`)
+}
 
 function findConfig(): string | undefined {
   return CONFIG_NAMES.find((name) => statSync(name, { throwIfNoEntry: false })?.isFile())
@@ -115,10 +165,17 @@ async function main(): Promise<void> {
       'assume-valid': { type: 'boolean' },
       syntax: { type: 'boolean' },
       affected: { type: 'boolean' },
+      stats: { type: 'boolean' },
+      verbose: { type: 'boolean' },
+      version: { type: 'boolean', short: 'V' },
     },
   })
   if (v.help) {
     console.log(HELP)
+    return
+  }
+  if (v.version) {
+    console.log(versionLine())
     return
   }
   if (v.watch && v.fix) throw new Error('Use --fix separately from --watch')
@@ -133,17 +190,31 @@ async function main(): Promise<void> {
   if (rules) options.rules = rules
   if (v.syntax) options.rules = [noDebugger]
   if (v['cache-dir']) options.cacheDir = v['cache-dir']
+  const wantsStats = Boolean(v.stats || v.verbose)
+  let report: RunReport = { start: performance.now() }
+  function decline(reason: string, details: readonly string[] = []): void {
+    // 後の試行の理由は最初の理由の繰り返しになるので、最初のものを残す。
+    report.declined ??= { reason, details }
+  }
+  const compilerInfo = wantsStats ? (await import('@pulsec/check/runtime')).compilerInfo : undefined
+  if (wantsStats) {
+    options.onDecline = decline
+    options.onNativeRun = (path) => {
+      report.nativePath = path
+    }
+  }
+  // 型を使うルールから外れたファイル。実行ごとに1行へまとめて知らせる。
+  const outside = new Set<string>()
+  options.onOutsideProgram ??= (file) => {
+    outside.add(file)
+  }
   // 対象のファイル数と、そのうちtsconfigに含まれなかった数。
   let selected = 0
   let uncovered = 0
   const typed = (options.rules ?? recommended).some((rule) => rule.typed !== false)
   if (typed && !options.tsconfig && !options.program && !v['no-tsconfig'] && findTsconfig()) {
     options.tsconfig = findTsconfig()
-    const notify =
-      options.onOutsideProgram ??
-      ((file: string) => {
-        console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
-      })
+    const notify = options.onOutsideProgram
     // 自動で選んだtsconfigがどのファイルも含まない(参照だけの構成など)なら、型を使うルールを外さずに失敗させる。
     options.onOutsideProgram = (file) => {
       if (++uncovered >= selected)
@@ -156,6 +227,9 @@ async function main(): Promise<void> {
   }
   const project = createProject(options)
   function targets(): string[] {
+    report = { start: performance.now() }
+    outside.clear()
+    if (v.watch) decline('--watch uses the TypeScript session')
     let files = [...new Set((positionals.length ? positionals : ['.']).flatMap(list))]
     if (v.changed || v.affected) {
       const git = (...args: string[]) =>
@@ -187,11 +261,19 @@ async function main(): Promise<void> {
     return files
   }
   function print(results: LintDiagnostic[] | undefined, error?: unknown): void {
+    process.exitCode = error ? 2 : results?.length ? 1 : 0
+    // フォールバックが失敗したときこそ理由が要るので、エラーでも出す。
+    if (compilerInfo)
+      printStats(report, Boolean(v.verbose), compilerInfo, {
+        empty: !selected && !error,
+        failed: Boolean(error),
+        cache: project.stats,
+      })
     if (error) {
       console.error(describe(error))
-      process.exitCode = 2
       return
     }
+    if (outside.size) console.error(describeOutsideFiles([...outside]))
     const items = results ?? []
     if (v.json) console.log(JSON.stringify(items))
     else
@@ -207,47 +289,54 @@ async function main(): Promise<void> {
             ' ' +
             d.message,
         )
-    process.exitCode = items.length ? 1 : 0
   }
   if (v.watch) {
     project.watch(targets, print)
     return
   }
-  const files = targets()
-  // 対象が空のとき、pulsec-check-cはプロジェクト全体を対象にしてしまう。
-  if (!files.length) {
-    print([])
-    return
+  try {
+    run()
+  } catch (error: unknown) {
+    print(undefined, error)
   }
-  if (!v.fix && options.tsconfig) {
+  function run(): void {
+    const files = targets()
+    // 対象が空のとき、pulsec-check-cはプロジェクト全体を対象にしてしまう。
+    if (!files.length) {
+      print([])
+      return
+    }
     const names = builtinRuleNames(options.rules ?? recommended)
-    if (names) {
+    if (v.fix) decline('--fix uses the TypeScript JavaScript API')
+    else if (!options.tsconfig) decline('it needs a tsconfig and none was given or found')
+    else if (!names) decline('it only runs the built-in rules')
+    else {
       const nativeResults = tryNativeLintC(files, { ...options, builtinRuleNames: names })
       if (nativeResults !== null) {
         print(nativeResults)
         return
       }
     }
-  }
-  function lint(): LintDiagnostic[] {
-    uncovered = 0
-    return project.lint(files)
-  }
-  if (v.fix) {
-    const originals = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]))
-    const results = lint()
-    const edits = Map.groupBy(
-      files.flatMap((file) => withDebuggerFixes(file, originals.get(file)!, results)).filter((d) => d.fix),
-      (d) => d.fileName,
-    )
-    const outputs = Array.from(edits, ([file, ds]) => [file, applyFixes(originals.get(file)!, ds)] as const)
-    for (const [file, text] of outputs) {
-      if (readFileSync(file, 'utf8') !== originals.get(file))
-        throw new Error('File changed during lint: ' + file)
-      writeFileSync(file, text)
+    function lint(): LintDiagnostic[] {
+      uncovered = 0
+      return project.lint(files)
     }
+    if (v.fix) {
+      const originals = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]))
+      const results = lint()
+      const edits = Map.groupBy(
+        files.flatMap((file) => withDebuggerFixes(file, originals.get(file)!, results)).filter((d) => d.fix),
+        (d) => d.fileName,
+      )
+      const outputs = Array.from(edits, ([file, ds]) => [file, applyFixes(originals.get(file)!, ds)] as const)
+      for (const [file, text] of outputs) {
+        if (readFileSync(file, 'utf8') !== originals.get(file))
+          throw new Error('File changed during lint: ' + file)
+        writeFileSync(file, text)
+      }
+    }
+    print(lint())
   }
-  print(lint())
 }
 
 main().catch((error: unknown) => {

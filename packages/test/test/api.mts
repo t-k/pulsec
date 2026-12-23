@@ -32,5 +32,28 @@ describe('types', () => {
     await matchers.not.toBe(2);
   });
 });
+test.each([[1, 'a'], [2, 'b']] as const)('%i %s', (n, s) => {
+  const x: 1 | 2 = n;
+  const y: 'a' | 'b' = s;
+  expect(x).toBeTypeOf('number');
+  expect(y).not.toBeTypeOf('number');
+  // @ts-expect-error Not a typeof result.
+  expect(y).toBeTypeOf('text');
+});
+test.each([[1, 'a'], [2, 'b']])('%i %s', (n: number, s: string) => { void n; void s; }, 1000);
+it.each([{ a: 1, b: 'x' }])('$a', { timeout: 10 }, async ({ a, b }) => {
+  const x: number = a;
+  const y: string = b;
+  void x; void y;
+});
+describe.each(['a', 'b'])('%s', name => { const s: string = name; void s; });
+cjs.test.each`a | b
+  ${1} | ${2}`('$a', ({ a, b }) => { void a; void b; });
+test.skip('still there', t => { t.diagnostic('x'); });
+function reach(x: 'a'): string {
+  if (x === 'a') return x;
+  return expect.unreachable('b');
+}
+void reach;
 const options: RunOptions = { patterns: ['*.ts'], filter: 'unit', reporter: 'tap', concurrency: 1 };
 const run: () => Promise<number> = () => runTests(options);

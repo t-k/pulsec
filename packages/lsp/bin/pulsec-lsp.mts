@@ -18,7 +18,7 @@ Options:
   --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
   -h, --help         Show this help
-  -v, --version      Show the version
+  -v, -V, --version  Show the version
 `
 
 function usageError(message: string): never {
@@ -41,6 +41,8 @@ function parse() {
         debounce: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
+        // ほかのpulsec系CLIと同じ-Vも受け付ける。parseArgsは1つの項目に短縮形を1つしか持てない。
+        'version-upper': { type: 'boolean', short: 'V' },
       },
     }).values
   } catch (error) {
@@ -51,7 +53,7 @@ function parse() {
 const values = parse()
 if (values.help) {
   process.stdout.write(HELP)
-} else if (values.version) {
+} else if (values.version || values['version-upper']) {
   const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
     version: string
   }

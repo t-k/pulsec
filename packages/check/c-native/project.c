@@ -448,7 +448,7 @@ typedef struct {
   bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references;
   bool declaration, composite, declaration_map, declaration_only, inline_sources, source_map, inline_map;
   Json *preserve_const_enums;
-  bool source_root, map_root, declaration_disabled;
+  bool source_root, map_root, declaration_disabled, ts_extensions, no_emit;
   /* strictが既に有効にする指定のうち、trueと明示された最後の名前。 */
   const char *strict_member;
   bool synthetic_default, es_interop;
@@ -503,6 +503,34 @@ static size_t js_extension_len(_array const uint8_t *s, size_t n)
   if ((s[n - 3u] == 109u || s[n - 3u] == 99u) && s[n - 2u] == 106u && s[n - 1u] == 115u)
     return 4u;
   return 0u;
+}
+
+/* nodenextの相対指定子の末尾。1u: .jsか.d.ts、2u: .ts・.mts・.cts、3u: .tsx、0u: それ以外(.d.mtsと.d.ctsを含む)。
+   2uと3uはallowImportingTsExtensionsがなければTypeScriptがエラーにする。 */
+#define SPEC_TS(s, n) (n >= 3u && s[n - 3u] == 46u && s[n - 2u] == 116u && s[n - 1u] == 115u)
+#define SPEC_JS(s, n) (n >= 3u && s[n - 3u] == 46u && s[n - 2u] == 106u && s[n - 1u] == 115u)
+#define SPEC_DTS(s, n) (n >= 5u && s[n - 5u] == 46u && s[n - 4u] == 100u && SPEC_TS(s, n))
+#define SPEC_MCTS(s, n) \
+  (n >= 4u && s[n - 4u] == 46u && (s[n - 3u] == 109u || s[n - 3u] == 99u) && s[n - 2u] == 116u && s[n - 1u] == 115u)
+#define SPEC_DMCTS(s, n) (n >= 6u && s[n - 6u] == 46u && s[n - 5u] == 100u && SPEC_MCTS(s, n))
+#define SPEC_TSX(s, n) (n >= 4u && s[n - 4u] == 46u && s[n - 3u] == 116u && s[n - 2u] == 115u && s[n - 1u] == 120u)
+static unsigned nodenext_spec_kind(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return <= 3u)
+  _ensures((return == 1u) == (n > 0u && s[0] == 46u && (SPEC_JS(s, n) || SPEC_DTS(s, n))))
+  _ensures((return == 2u) == (n > 0u && s[0] == 46u && ((SPEC_TS(s, n) && !SPEC_DTS(s, n)) ||
+                                                       (SPEC_MCTS(s, n) && !SPEC_DMCTS(s, n)))))
+  _ensures((return == 3u) == (n > 0u && s[0] == 46u && SPEC_TSX(s, n)))
+{
+  if (n == 0u || s[0] != 46u)
+    return 0u;
+  if (SPEC_JS(s, n) || SPEC_DTS(s, n))
+    return 1u;
+  if (SPEC_TS(s, n))
+    return 2u;
+  if (SPEC_MCTS(s, n))
+    return SPEC_DMCTS(s, n) ? 0u : 2u;
+  return SPEC_TSX(s, n) ? 3u : 0u;
 }
 
 /* typesVersionsの範囲のうち、対応する最古のTypeScript 5.9に当たらないと言い切れる形。
@@ -820,6 +848,9 @@ static bool supported_option(Json *j) {
         return true;
     return false;
   }
+  /* forceだけを受け付ける。ほかの値は、モジュールとスクリプトの区別が既定と変わり得る。 */
+  if (eq(j->key, "moduleDetection"))
+    return j->kind == '"' && !strcasecmp(j->value, "force");
   if (eq(j->key, "jsx"))
     return j->kind == '"' &&
            (!strcasecmp(j->value, "react") || !strcasecmp(j->value, "preserve") ||
@@ -971,6 +1002,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->strict = get(opts, "strict")->kind == 't';
   if (value(opts, "target"))
     c->target = value(opts, "target");
+  if (value(opts, "moduleDetection"))
+    p->force_modules = !strcasecmp(value(opts, "moduleDetection"), "force");
   if (get(opts, "noUncheckedIndexedAccess"))
     p->no_unchecked_indexed_access = get(opts, "noUncheckedIndexedAccess")->kind == 't';
   if (get(opts, "exactOptionalPropertyTypes"))
@@ -1006,11 +1039,13 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
                           "forceConsistentCasingInFileNames", "noFallthroughCasesInSwitch",
                           "noUncheckedIndexedAccess", "exactOptionalPropertyTypes", "declaration", "composite",
-                          "declarationMap", "emitDeclarationOnly", "inlineSources", "sourceMap", "inlineSourceMap"};
+                          "declarationMap", "emitDeclarationOnly", "inlineSources", "sourceMap", "inlineSourceMap",
+                          "allowImportingTsExtensions", "noEmit"};
     bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case,
                      &p->no_fallthrough, &p->no_unchecked_indexed_access, &p->exact_optional_property_types,
                      &c->declaration, &c->composite, &c->declaration_map, &c->declaration_only,
-                     &c->inline_sources, &c->source_map, &c->inline_map};
+                     &c->inline_sources, &c->source_map, &c->inline_map,
+                     &c->ts_extensions, &c->no_emit};
     Json *source_root = get(opts, "sourceRoot"), *map_root = get(opts, "mapRoot");
     if (source_root)
       c->source_root = source_root->kind == '"' && *source_root->value;
@@ -1640,7 +1675,7 @@ static void discover(const Project *p, Module *m) {
   tmt_an_result_init(&res);
   if (!tmt_analyze_module((uint8_t *)m->source, (uint32_t)m->size, m->tsx ? TMT_AN_OPT_TSX : 0, &res))
     m->unresolved = true;
-  m->is_module = (res.module_flags & TMT_AN_MOD_HAS_ESM) != 0;
+  m->is_module = (res.module_flags & TMT_AN_MOD_HAS_ESM) != 0 || (p->force_modules && !m->declaration);
   for (uint32_t k = 0; k < res.buf.count; k++) {
     uint32_t *r = res.buf.data + k * TMT_AN_RECORD_WORDS;
     unsigned kind = r[0] & 255;
@@ -1794,6 +1829,8 @@ bool load_project(Project *p, const char *path) {
   p->explicit_types = c.types != NULL;
   if (!p->lint && c.types && c.types->child) {
     const char *cfg_dir = parent(a, real);
+    /* 既に辞退が決まっていれば、@types/nodeの宣言は読まない。ほかの項目は、理由を示すために有無だけを確かめる。 */
+    bool probe = !p->unsupported_config;
     for (Json *item = c.types->child; item; item = item->next) {
       const char *bad_reason = NULL;
       if (item->kind != '"' || !item->value || !item->value[0]) {
@@ -1809,6 +1846,8 @@ bool load_project(Project *p, const char *path) {
         if (invalid) {
           bad_reason = format(a, "unsupported compilerOptions.types entry '%s'", name);
         } else if (eq(name, "node")) {
+          if (!probe)
+            continue;
 #ifndef PULSEC_LINT_ONLY
           if (p->check_v2 && p->skip_lib_check && node_declarations(p, cfg_dir))
             p->node_types = true;
@@ -1906,6 +1945,13 @@ bool load_project(Project *p, const char *path) {
   }
   if (!p->count)
     return false;
+  /* compilerOptionsで辞退が決まったら、ソースを1つも読まずに返す。 */
+  if (p->unsupported_config && !p->keep_sources) {
+    p->declined = true;
+    return true;
+  }
+  /* noEmitもemitDeclarationOnlyもないallowImportingTsExtensionsは、TypeScriptが設定のエラーにする。 */
+  bool ts_specs = c.ts_extensions && (c.no_emit || c.declaration_only);
   qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
   run_phase(p, DISCOVER);
   size_t i = 0;
@@ -1987,7 +2033,14 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || p->check_v2 || !edge->reexport)
         resolve_edge(p, &c, m, edge);
-      if (node_esm && !edge->reference && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts")))) {
+      unsigned kind = node_esm && !edge->reference ? nodenext_spec_kind((const uint8_t *)edge->spec, strlen(edge->spec)) : 1u;
+      bool accepted = kind == 1u;
+      if (ts_specs && (kind == 2u || (kind == 3u && c.has_jsx))) {
+        /* 指定子が指すファイルそのものに解決できたときだけ受け付ける。nodenextはディレクトリや別の拡張子を補わない。 */
+        const char *file = strrchr(edge->spec, '/');
+        accepted = file && edge->target && ends(edge->target->path, file);
+      }
+      if (!accepted) {
         m->unsupported = true;
         if (!m->unsupported_reason)
           m->unsupported_reason = "unsupported nodenext import specifier";

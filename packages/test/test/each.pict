@@ -1,0 +1,6 @@
+# test.each・it.each・describe.eachの、行の形・呼び出し方・題名の組み合わせ
+Api: test, it, describe
+Rows: array, object, scalar, table, iterable
+Call: plain, optionsFirst, optionsLast, timeoutLast
+Title: printf, prop, index, plain
+Body: sync, async

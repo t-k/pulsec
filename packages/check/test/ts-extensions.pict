@@ -1,0 +1,8 @@
+# nodenextでの相対指定子の拡張子と、allowImportingTsExtensions・出力の設定・importの形の組み合わせ
+Ext: js, ts, mts, cts, tsx, dts, dmts, none, missing, folder
+Option: on, off
+Emit: noEmit, declarationOnly, neither
+Form: value, type, reexport, dynamic, side
+Jsx: off, on
+Module: nodenext, bundler
+Body: clean, bad

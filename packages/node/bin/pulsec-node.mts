@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -19,8 +20,13 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--help' || arg === '-h') {
     console.log(
       'Usage:\n' +
-      '  pulsec-node [--strip] [--sourcemap] <entry.ts> [args...]',
+      '  pulsec-node [--strip] [--sourcemap] <entry.ts> [args...]\n' +
+      '  pulsec-node --version',
     );
+    process.exit(0);
+  } else if (arg === '--version' || arg === '-V') {
+    const { name, version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { name: string; version: string };
+    console.log(`${name} ${version}`);
     process.exit(0);
   } else if (arg === '--strip') {
     mode = 'strip';
