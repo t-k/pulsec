@@ -61,7 +61,7 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.13.2",
+    "pulsec": "^0.13.3",
     "@pulsec/analyzer": "^0.4.19",
     "@pulsec/css": "^0.1.5",
     "@pulsec/minifier": "^0.2.19"

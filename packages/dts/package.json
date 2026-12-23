@@ -65,7 +65,7 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.13.2"
+    "pulsec": "^0.13.3"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"
