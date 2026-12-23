@@ -22,6 +22,8 @@ struct Signature {
   bool implementation, ambient, abstract, protected_constructor, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean, method;
   /* resultは本体を調べる前に置いた仮の型。本体の検査は省けない。 */
   bool speculative_result;
+  /* asserts述語と、そのうち引数を対象にして型も書いたもの（`asserts x is T`）。resultはvoidになる。 */
+  bool asserts, asserts_argument;
   TypeId *type_params;
   uint32_t type_count;
   TypeId receiver;
@@ -128,6 +130,8 @@ struct V2Entry {
   const char *name;
   TypeId value, type;
   V2Entry *next;
+  /* nameのハッシュ値。0は未計算。 */
+  uint32_t name_hash;
   TypeId keyof_target;
 };
 typedef struct {
@@ -143,6 +147,10 @@ typedef struct {
   bool diagnosed;
   /* 節ごとのLINT_SITE_*の和。モジュールを省けるか調べたときに作り、検査するときに使い回す。 */
   uint8_t *lint_site_mask;
+  /* 制約と引数の判定のメモ。Checkerは関数ごとに複製するので、最初に使ったときに作ったものをここで共有する。 */
+  struct ConstraintMemo *constraint_memo, *argument_memo;
+  /* @ts-ignoreなどの指示があり、まだ読み取っていない。 */
+  bool directives_pending;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
