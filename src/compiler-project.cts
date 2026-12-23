@@ -112,7 +112,7 @@ function readConfig(file: string): ParsedProjectConfig {
   };
   for (const [key, value] of Object.entries(config.options)) {
     if (key === 'configFilePath' || value === undefined) continue;
-    if (['sourceMap', 'experimentalDecorators', 'emitDecoratorMetadata', 'useDefineForClassFields'].includes(key)) {
+    if (['sourceMap', 'experimentalDecorators', 'emitDecoratorMetadata', 'useDefineForClassFields', 'verbatimModuleSyntax'].includes(key)) {
       options[key] = value;
     } else if (Object.hasOwn(mappings, key) && mappings[key](value) !== undefined) {
       options[key] = mappings[key](value);

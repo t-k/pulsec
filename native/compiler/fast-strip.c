@@ -1157,6 +1157,63 @@ static bool parse_type_params(fs_t *p, uint32_t depth) {
   return consume_gt(p);
 }
 
+/* What the token after a complete type-argument list makes of `expr<T>`. */
+enum {
+  FS_INST_COMPARE = 0, /* the token is an operand of `>`, so the text is the comparison `a < b > c` */
+  FS_INST_ERASE = 1,   /* the token is no operand of `>`: erase `<T>` and go on with the same expression */
+  FS_INST_ASI = 2,     /* a line break ends the statement: erase `<T>` and start a new statement */
+};
+
+/* Single-character punctuators that cannot start an operand: , ) ] } ; . : ? * % & | ^ */
+#define FS_INST_END_PUNC(c) ((c) == 44 || (c) == 41 || (c) == 93 || (c) == 125 || (c) == 59 || (c) == 46 || (c) == 58 || \
+                             (c) == 63 || (c) == 42 || (c) == 37 || (c) == 38 || (c) == 124 || (c) == 94)
+/* Tokens that start an operand on the same line and a statement on the next one: { ! ~ @ # and prefix ++ -- */
+#define FS_INST_LINE_PUNC(c) ((c) == 123 || (c) == 33 || (c) == 126 || (c) == 64 || (c) == 35)
+
+/* TypeScript's canFollowTypeArgumentsInExpression over fast-strip tokens. `adjacent` is set when the token
+ * touches the closing `>`: `>=`, `>>` and their longer forms are then one operator, not a closer. A line break
+ * before `(` or a template is decided by the caller, and `<`, `>`, `+`, `-`, `/` keep the comparison reading. */
+static inline uint8_t fs_inst_follow(uint8_t kind, uint8_t ch, uint8_t kw, bool had_nl, bool adjacent)
+  _ensures(return <= 2U)
+  _ensures((kind == TOK_EOF || kind == TOK_QDOT) ==> return == 1U)
+  _ensures((kind == TOK_NUM || kind == TOK_STR) ==> return == (had_nl ? 2U : 0U))
+  _ensures((kind == TOK_ID && (kw == KW_IN || kw == KW_INSTANCEOF)) ==> return == 1U)
+  _ensures((kind == TOK_ID && (kw == KW_AS || kw == KW_SATISFIES)) ==> return == (had_nl ? 2U : 1U))
+  _ensures((kind == TOK_ID && kw != KW_IN && kw != KW_INSTANCEOF && kw != KW_AS && kw != KW_SATISFIES) ==>
+           return == (had_nl ? 2U : 0U))
+  _ensures((kind == TOK_PUNC && FS_INST_END_PUNC(ch)) ==> return == 1U)
+  _ensures((kind == TOK_PUNC && ch == 61) ==> return == (adjacent ? 0U : 1U))
+  _ensures((kind == TOK_PUNC && FS_INST_LINE_PUNC(ch)) ==> return == (had_nl ? 2U : 0U))
+  _ensures((kind == TOK_PUNC && ch == 91) ==> return == (had_nl ? 1U : 0U))
+  _ensures((kind == TOK_PUNC && !FS_INST_END_PUNC(ch) && !FS_INST_LINE_PUNC(ch) && ch != 61 && ch != 91) ==> return == 0U)
+  _ensures((kind == TOK_OP2 && (ch == 80 || ch == 77)) ==> return == (had_nl ? 2U : 0U))
+  _ensures((kind == TOK_OP2 && (ch == 61 || ch == 62)) ==> return == (adjacent ? 0U : 1U))
+  _ensures((kind == TOK_OP2 && ch == 47) ==> return == 0U)
+  _ensures((kind == TOK_OP2 && ch != 80 && ch != 77 && ch != 61 && ch != 62 && ch != 47) ==> return == 1U)
+  _ensures((kind != TOK_EOF && kind != TOK_QDOT && kind != TOK_NUM && kind != TOK_STR && kind != TOK_ID &&
+            kind != TOK_PUNC && kind != TOK_OP2) ==> return == 0U)
+{
+  if (kind == TOK_EOF || kind == TOK_QDOT) return FS_INST_ERASE;
+  if (kind == TOK_NUM || kind == TOK_STR) return had_nl ? FS_INST_ASI : FS_INST_COMPARE;
+  if (kind == TOK_ID) {
+    if (kw == KW_IN || kw == KW_INSTANCEOF) return FS_INST_ERASE;
+    if (had_nl) return FS_INST_ASI;
+    return (kw == KW_AS || kw == KW_SATISFIES) ? FS_INST_ERASE : FS_INST_COMPARE;
+  }
+  if (kind == TOK_PUNC) {
+    if (FS_INST_END_PUNC(ch)) return FS_INST_ERASE;
+    if (ch == '=') return adjacent ? FS_INST_COMPARE : FS_INST_ERASE;
+    if (ch == '[') return had_nl ? FS_INST_ERASE : FS_INST_COMPARE; /* an index on the next line: `a<T>\n[1]` */
+    return (had_nl && FS_INST_LINE_PUNC(ch)) ? FS_INST_ASI : FS_INST_COMPARE;
+  }
+  if (kind == TOK_OP2) {
+    if (ch == 'P' || ch == 'M') return had_nl ? FS_INST_ASI : FS_INST_COMPARE;
+    if (ch == '=' || ch == '>') return adjacent ? FS_INST_COMPARE : FS_INST_ERASE;
+    return ch == '/' ? FS_INST_COMPARE : FS_INST_ERASE;
+  }
+  return FS_INST_COMPARE;
+}
+
 static bool parse_type_args(fs_t *p, uint32_t depth) {
   if (depth > 48 || !tok_is_punc(p, '<')) return false;
   if (!next_tok(p)) return false;
@@ -4722,14 +4779,12 @@ normal_tok:
             }
             return false;
           }
-          /* TS 4.7+ instantiation expression `expr<T>` followed by a non-operand token (`,` `)` `]` `}` `;` `.` EOF or ASI stmt start) */
-          const bool inst_asi_stmt = (p->tok.had_nl && p->tok.kind == TOK_ID && p->tok.kw != KW_IN &&
-                                      p->tok.kw != KW_INSTANCEOF && p->tok.kw != KW_AS && p->tok.kw != KW_SATISFIES);
-          if (tok_is_punc(p, ',') || tok_is_punc(p, ')') || tok_is_punc(p, ']') ||
-              tok_is_punc(p, '}') || tok_is_punc(p, ';') || tok_is_punc(p, '.') ||
-              p->tok.kind == TOK_EOF || inst_asi_stmt) {
+          /* TS 4.7+ instantiation expression `expr<T>`: the next token tells it from the comparison `a < b > c` */
+          const uint8_t follow = fs_inst_follow(p->tok.kind, p->tok.ch, p->tok.kw, p->tok.had_nl,
+                                                p->tok.start == p->prev_end);
+          if (follow != FS_INST_COMPARE) {
             blank_span(p, m.tok.start, p->prev_end, false);
-            if (inst_asi_stmt) {
+            if (follow == FS_INST_ASI) {
               stmt_start = true;
               prev_kind = TOK_PUNC;
               prev_ch = ';';

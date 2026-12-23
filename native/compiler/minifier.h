@@ -21,6 +21,7 @@ enum {
   TMT_MIN_KEEP_LEGAL      = 1U << 3, /* preserve bang and @license/@preserve comments */
   TMT_MIN_MODULE          = 1U << 4, /* ES module mode (safe to mangle non-exported top-level decls) */
   TMT_MIN_KEEP_NAMES      = 1U << 5, /* preserve function/class .name bindings */
+  TMT_MIN_DEFINE_FOLD     = 1U << 6, /* without TMT_MIN_SYNTAX: fold conditions that a `define` made constant */
 };
 
 typedef struct {

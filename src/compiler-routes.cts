@@ -53,8 +53,14 @@ interface CompileOptions {
   experimentalDecorators?: boolean;
   emitDecoratorMetadata?: boolean;
   useDefineForClassFields?: boolean;
+  verbatimModuleSyntax?: boolean;
   fallback?: string;
   [commonJsDeclined]?: boolean;
+  [typeScriptOnly]?: boolean;
+}
+
+interface ImportElisionModule {
+  withoutUnusedImports(result: CompileResult, input: string | Buffer | ArrayBufferView, jsx: string | undefined, marked: boolean): CompileResult | null;
 }
 
 interface CompatTransformOptions {
@@ -67,6 +73,7 @@ interface CompatTransformOptions {
   emitDecoratorMetadata?: boolean;
   useDefineForClassFields?: boolean;
   verifyExports?: boolean;
+  verbatimModuleSyntax?: boolean;
 }
 
 interface AnnotatedModuleObject {
@@ -282,6 +289,8 @@ function hasSplitDeclare(source: string, code?: string): boolean {
 }
 
 let disallowFallback = false;
+// Set by `verbatimModuleSyntax: false`: an import that only types read is not written.
+let elideImports = false;
 let activeMeta: CompileMeta | null = null;
 
 function fallbackDisallowed(backend: string, file: string): CompileResult {
@@ -297,7 +306,8 @@ function fallbackDisallowed(backend: string, file: string): CompileResult {
 
 function transformCompatibility(source: string, options: CompatTransformOptions): CompileResult {
   if (disallowFallback) return fallbackDisallowed('typescript', options.file);
-  return (require('./compiler-compat.cjs') as CompatModule).transform(source, options, verifyRuntimeExports, fail);
+  return (require('./compiler-compat.cjs') as CompatModule).transform(
+    source, elideImports ? { ...options, verbatimModuleSyntax: false } : options, verifyRuntimeExports, fail);
 }
 
 // Node's erasure blanks a type in place, so the erased text shows what now stands behind each blanked assertion.
@@ -1732,6 +1742,7 @@ const otherSpace = /[\x0b\x0c]|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa
 const doubtfulEscape = /\\(?:[0-9]|x(?![0-9a-fA-F]{2})|u(?![0-9a-fA-F]{4}))/;
 
 const commonJsDeclined = Symbol('commonJsDeclined');
+const typeScriptOnly = Symbol('typeScriptOnly');
 
 // Whether a source holds none of the forms that TypeScript writes differently for a target of that year.
 function writtenAsNewest(input: string | Buffer | ArrayBufferView, jsxFile: boolean, year: number, allowStage3 = false): boolean {
@@ -1816,6 +1827,14 @@ function compile(input: string | Buffer | ArrayBufferView, options: CompileOptio
     return { backend: 'pulse', code, diagnostics: [],
       sourceMap: sourceMap ? (require('./compiler-maps.cjs') as MapsModule).sourceMapObject(file, (result as [string, string])[1], text) : null };
   }
+  if (options[typeScriptOnly]) {
+    const text = compilerSource(input);
+    if (text !== null) {
+      return transformCompatibility(text, {
+        file, target, outputModule: format, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields,
+      });
+    }
+  }
   const preserveJsx = jsxFile && jsx === 'preserve';
   // Honor explicit `useDefineForClassFields` when it differs from ES2022+ native class-field semantics.
   if (useDefineForClassFields !== undefined && mode === 'transform') {
@@ -1854,7 +1873,14 @@ function compile(input: string | Buffer | ArrayBufferView, options: CompileOptio
   if (format === 'cjs' && mode === 'transform' && !options[commonJsDeclined]) {
     const stable = snapshot(input);
     const innerFile = file.replace(/\.[cm]([jt]s)$/i, '.$1');
-    const written = compile(stable, { ...options, file: innerFile, module: 'preserve' });
+    let written = compile(stable, { ...options, file: innerFile, module: 'preserve' });
+    const elide = elideImports && /\.tsx?$/i.test(innerFile);
+    if (elide) {
+      const elided = (require('./compiler-import-elision.cjs') as ImportElisionModule).withoutUnusedImports(
+        written, stable, jsxFile ? jsx : undefined, true);
+      if (elided === null) return compile(stable, { ...options, [typeScriptOnly]: true });
+      written = elided;
+    }
     // An exported ambient value declaration leaves no text, yet TypeScript reads its name through `exports`.
     // Type-only `export declare interface/type` or unreferenced single-name ambient declarations do not change CJS output.
     const rawOrigin = Buffer.isBuffer(stable) ? (stable as NodeBuffer).latin1Slice() : typeof stable === 'string' ? stable : '';
@@ -1981,7 +2007,7 @@ function compile(input: string | Buffer | ArrayBufferView, options: CompileOptio
         }
       }
     }
-    return compile(stable, { ...options, [commonJsDeclined]: true });
+    return compile(stable, { ...options, [elide ? typeScriptOnly : commonJsDeclined]: true });
   }
   if (targetYears.has(target) && mode === 'transform' && !experimentalDecorators) {
     const year = targetYears.get(target)!;
@@ -2630,15 +2656,21 @@ function mappedJavaScript(source: string, file: string, format: string): Compile
 // Strip mode keeps every position of its input, the carriage return included.
 exports.compile = (input: string | Buffer | ArrayBufferView, options?: CompileOptions, declinedNative = false, meta: CompileMeta | null = null): CompileResult => {
   const prevDisallow = disallowFallback;
+  const prevElide = elideImports;
   const prevMeta = activeMeta;
   disallowFallback = options?.fallback === 'none';
+  elideImports = options?.verbatimModuleSyntax === false;
   activeMeta = meta;
   try {
     const res = compile(input, options, declinedNative);
     return options?.mode === 'strip' ? res : unixHashbang(res);
   } finally {
     disallowFallback = prevDisallow;
+    elideImports = prevElide;
     activeMeta = prevMeta;
   }
 };
+// TypeScript's own output, for what cannot be decided on the native output.
+exports.compileCompatibility = (input: string | Buffer | ArrayBufferView, options: CompileOptions): CompileResult =>
+  exports.compile(input, { ...options, [typeScriptOnly]: true });
 exports.unixHashbang = unixHashbang;

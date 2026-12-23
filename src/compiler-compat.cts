@@ -68,6 +68,7 @@ interface TransformOptions {
   emitDecoratorMetadata?: boolean;
   useDefineForClassFields?: boolean;
   verifyExports?: boolean;
+  verbatimModuleSyntax?: boolean;
 }
 
 interface CompatOutput {
@@ -124,6 +125,7 @@ function transform(
     emitDecoratorMetadata = false,
     useDefineForClassFields = undefined,
     verifyExports = true,
+    verbatimModuleSyntax = true,
   }: TransformOptions,
   verifyRuntimeExports: (output: CompatOutput, file: string) => unknown,
   fail: (backend: string, diagnostics: CompileDiagnostic[]) => unknown,
@@ -164,7 +166,7 @@ function transform(
         target: scriptTarget,
         module: { preserve: ts.ModuleKind.Preserve, esm: ts.ModuleKind.ESNext, cjs: ts.ModuleKind.CommonJS }[outputModule],
         jsx: { automatic: ts.JsxEmit.ReactJSX, classic: ts.JsxEmit.React, preserve: ts.JsxEmit.Preserve }[jsx],
-        verbatimModuleSyntax: true,
+        verbatimModuleSyntax,
         // The file is handed over under a plain extension, so a module extension has to be stated: an .mts file
         // without imports or exports is still a module and receives no "use strict".
         ...(/\.m[jt]s$/i.test(file) ? { moduleDetection: ts.ModuleDetectionKind.Force } : {}),

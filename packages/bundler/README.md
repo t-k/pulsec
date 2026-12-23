@@ -63,6 +63,10 @@ To mutate the update path after building locally, use `targeted-mutation analyze
 
 ## Semantics and known limitations
 
+### `define` is applied after linking
+
+`pulsec-bundle --define:process.env.NODE_ENV='"production"'` removes the branches that the define rules out, with and without `--minify`. The modules of the bundle are chosen before that, so a module that only a removed branch requires is still part of the bundle.
+
 The bundle is meant to behave like the unbundled program run by Node.js. The differences below are deliberate. When an output format cannot express what a source needs, the build fails with a diagnostic that names the file and position.
 
 ### CommonJS interop follows bundler conventions

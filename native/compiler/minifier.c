@@ -458,6 +458,8 @@ typedef enum {
   MT_PUNCT,
   MT_LEGAL_COMMENT,
   MT_SHEBANG,
+  MT_FALSE, /* a condition that folded to `false` or `true` */
+  MT_TRUE,
 } min_tok_kind_t;
 
 enum {
@@ -5115,14 +5117,549 @@ static bool literal_value_position(const uint8_t *src, const min_tok_t *toks, ui
          tok_eq(src, prev, "typeof", 6U) || tok_eq(src, prev, "void", 4U);
 }
 
+/* -------------------------------------------------------------------------
+ * Constant conditions: `if ("production" === "production")`, `"a" !== "b" ? x : y`, `if (DEBUG)`
+ *
+ * Works on the token stream before Pass 3. Everything it drops is marked MTF_SKIP and removed at the end, so
+ * the emitter never sees a gap. Only strings without escapes and `true`/`false` are constants here: they have
+ * no side effects, and their comparison does not depend on anything else. Whatever is not recognized stays.
+ * ------------------------------------------------------------------------- */
+
+enum { MIN_CONST_NONE = 0, MIN_CONST_FALSE = 1, MIN_CONST_TRUE = 2, MIN_CONST_STRING = 3 };
+enum { MIN_EQ_NONE = 0, MIN_EQ_LOOSE = 1, MIN_NE_LOOSE = 2, MIN_EQ_STRICT = 3, MIN_NE_STRICT = 4 };
+
+#define MIN_PLAIN_STRING_BYTE(c, q) ((c) != (q) && (c) != 92U && (c) != 10U && (c) != 13U)
+
+/* True when s[start, start + len) is one string literal whose value is the bytes between its quotes. */
+static bool min_is_plain_string(_array const uint8_t *s, uint32_t start, uint32_t len)
+  _requires(start <= s._length && len <= s._length - start && s._length <= 0x7fffffffU)
+  _ensures(return == (len >= 2U && (s[start] == 34U || s[start] == 39U) && s[start + len - 1U] == s[start] &&
+                      _forall(uint32_t j, (j > start && j < start + len - 1U) ==> MIN_PLAIN_STRING_BYTE(s[j], s[start]))))
+{
+  if (len < 2U) return false;
+  const uint8_t q = s[start];
+  if (q != '"' && q != '\'') return false;
+  const uint32_t last = start + len - 1U;
+  if (s[last] != q) return false;
+  for (uint32_t i = start + 1U; i < last; i++)
+    _invariant(_live(i))
+    _invariant(i > start && i <= last && last < s._length && last == start + len - 1U)
+    _invariant(q == s[start] && s[last] == q && (q == 34U || q == 39U))
+    _invariant(_forall(uint32_t j, (j > start && j < i) ==> MIN_PLAIN_STRING_BYTE(s[j], q)))
+    _decreases(last - i)
+  {
+    if (!MIN_PLAIN_STRING_BYTE(s[i], q)) return false;
+  }
+  return true;
+}
+
+/* 1 for the text `false`, 2 for `true`, 0 for anything else. */
+static uint32_t min_boolean_text(_array const uint8_t *s, uint32_t start, uint32_t len)
+  _requires(start <= s._length && len <= s._length - start && s._length <= 0x7fffffffU)
+  _ensures((return == 2U) == (len == 4U && s[start] == 116U && s[start + 1U] == 114U && s[start + 2U] == 117U && s[start + 3U] == 101U))
+  _ensures((return == 1U) == (len == 5U && s[start] == 102U && s[start + 1U] == 97U && s[start + 2U] == 108U && s[start + 3U] == 115U && s[start + 4U] == 101U))
+  _ensures(return <= 2U)
+{
+  if (len == 4U) {
+    if (s[start] == 't' && s[start + 1U] == 'r' && s[start + 2U] == 'u' && s[start + 3U] == 'e') return MIN_CONST_TRUE;
+    return MIN_CONST_NONE;
+  }
+  if (len == 5U) {
+    if (s[start] == 'f' && s[start + 1U] == 'a' && s[start + 2U] == 'l' && s[start + 3U] == 's' && s[start + 4U] == 'e') return MIN_CONST_FALSE;
+    return MIN_CONST_NONE;
+  }
+  return MIN_CONST_NONE;
+}
+
+static bool min_same_bytes(_array const uint8_t *a, uint32_t a_at, _array const uint8_t *b, uint32_t b_at, uint32_t len)
+  _requires(a_at <= a._length && len <= a._length - a_at && a._length <= 0x7fffffffU)
+  _requires(b_at <= b._length && len <= b._length - b_at && b._length <= 0x7fffffffU)
+  _ensures(return == _forall(uint32_t j, j < len ==> a[a_at + j] == b[b_at + j]))
+{
+  for (uint32_t i = 0; i < len; i++)
+    _invariant(_live(i))
+    _invariant(i <= len)
+    _invariant(_forall(uint32_t j, j < i ==> a[a_at + j] == b[b_at + j]))
+    _decreases(len - i)
+  {
+    if (a[a_at + i] != b[b_at + i]) return false;
+  }
+  return true;
+}
+
+/* The value of `<left> <op> <right>` for two constants. `same` tells whether two strings have the same content.
+ * A string and a boolean differ under `===`; under `==` they would be converted first, so that is left alone. */
+static uint32_t min_fold_equality(uint32_t left, uint32_t right, bool same, uint32_t op)
+  _ensures((left == 0U || left > 3U || right == 0U || right > 3U || op == 0U || op > 4U) ==> return == 0U)
+  _ensures((left == 3U && right == 3U && (op == 1U || op == 3U)) ==> return == (same ? 2U : 1U))
+  _ensures((left == 3U && right == 3U && (op == 2U || op == 4U)) ==> return == (same ? 1U : 2U))
+  _ensures((left >= 1U && left <= 2U && right >= 1U && right <= 2U && (op == 1U || op == 3U)) ==> return == (left == right ? 2U : 1U))
+  _ensures((left >= 1U && left <= 2U && right >= 1U && right <= 2U && (op == 2U || op == 4U)) ==> return == (left == right ? 1U : 2U))
+  _ensures((((left == 3U && right >= 1U && right <= 2U) || (right == 3U && left >= 1U && left <= 2U)) && op <= 2U) ==> return == 0U)
+  _ensures((((left == 3U && right >= 1U && right <= 2U) || (right == 3U && left >= 1U && left <= 2U)) && op == 3U) ==> return == 1U)
+  _ensures((((left == 3U && right >= 1U && right <= 2U) || (right == 3U && left >= 1U && left <= 2U)) && op == 4U) ==> return == 2U)
+{
+  if (left == MIN_CONST_NONE || left > MIN_CONST_STRING || right == MIN_CONST_NONE || right > MIN_CONST_STRING ||
+      op == MIN_EQ_NONE || op > MIN_NE_STRICT) return MIN_CONST_NONE;
+  bool equal = false;
+  if (left == MIN_CONST_STRING && right == MIN_CONST_STRING) equal = same;
+  else if (left != MIN_CONST_STRING && right != MIN_CONST_STRING) equal = left == right;
+  else if (op == MIN_EQ_LOOSE || op == MIN_NE_LOOSE) return MIN_CONST_NONE;
+  const bool wants_equal = op == MIN_EQ_LOOSE || op == MIN_EQ_STRICT;
+  return equal == wants_equal ? MIN_CONST_TRUE : MIN_CONST_FALSE;
+}
+
+static uint32_t min_equality_op(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start && src._length <= 0x7fffffffU)
+  _ensures(return <= 4U)
+  _ensures((return == 1U) == (t->kind == MT_PUNCT && t->len == 2U && src[t->start] == 61U && src[t->start + 1U] == 61U))
+  _ensures((return == 2U) == (t->kind == MT_PUNCT && t->len == 2U && src[t->start] == 33U && src[t->start + 1U] == 61U))
+  _ensures((return == 3U) == (t->kind == MT_PUNCT && t->len == 3U && src[t->start] == 61U && src[t->start + 1U] == 61U && src[t->start + 2U] == 61U))
+  _ensures((return == 4U) == (t->kind == MT_PUNCT && t->len == 3U && src[t->start] == 33U && src[t->start + 1U] == 61U && src[t->start + 2U] == 61U))
+{
+  if (t->kind != MT_PUNCT || (t->len != 2U && t->len != 3U)) return MIN_EQ_NONE;
+  const uint8_t c = src[t->start];
+  if ((c != '=' && c != '!') || src[t->start + 1U] != '=') return MIN_EQ_NONE;
+  if (t->len == 2U) return c == '=' ? MIN_EQ_LOOSE : MIN_NE_LOOSE;
+  if (src[t->start + 2U] != '=') return MIN_EQ_NONE;
+  return c == '=' ? MIN_EQ_STRICT : MIN_NE_STRICT;
+}
+
+/* The first token after `i` that is not dropped, or `n`. A kept comment is a token here: a fold must not lose it. */
+static uint32_t min_live_next(_array const min_tok_t *toks, uint32_t n, uint32_t i)
+  _requires(toks._length >= n && i < n)
+  _ensures(return > i && return <= n)
+  _ensures(return < n ==> (toks[return].flags & MTF_SKIP) == 0U)
+  _ensures(_forall(uint32_t j, (j > i && j < return) ==> (toks[j].flags & MTF_SKIP) != 0U))
+{
+  uint32_t k = i + 1U;
+  while (k < n && (toks[k].flags & MTF_SKIP) != 0U)
+    _invariant(_live(k))
+    _invariant(k > i && k <= n && toks._length >= n)
+    _invariant(_forall(uint32_t j, (j > i && j < k) ==> (toks[j].flags & MTF_SKIP) != 0U))
+    _decreases(n - k)
+  {
+    k++;
+  }
+  return k;
+}
+
+/* The last token before `i` that is neither dropped nor a comment, or UINT32_MAX. */
+static uint32_t min_live_prev(_array const min_tok_t *toks, uint32_t i)
+  _requires(toks._length >= i)
+  _ensures(return == UINT32_MAX || return < i)
+  _ensures(return != UINT32_MAX ==> ((toks[return].flags & MTF_SKIP) == 0U && toks[return].kind != MT_LEGAL_COMMENT &&
+                                     toks[return].kind != MT_SHEBANG))
+{
+  uint32_t k = i;
+  while (k > 0U)
+    _invariant(_live(k))
+    _invariant(k <= i && toks._length >= i)
+    _decreases(k)
+  {
+    k--;
+    if ((toks[k].flags & MTF_SKIP) == 0U && toks[k].kind != MT_LEGAL_COMMENT && toks[k].kind != MT_SHEBANG) return k;
+  }
+  return UINT32_MAX;
+}
+
+#define MIN_OPENS_VALUE(c) ((c) == 40U || (c) == 44U || (c) == 91U || (c) == 61U || (c) == 63U || (c) == 58U)
+#define MIN_ENDS_VALUE(c) ((c) == 41U || (c) == 44U || (c) == 93U || (c) == 125U || (c) == 63U || (c) == 58U || (c) == 59U)
+
+/* `( , [ = ? :`, `=>` and assignment operators, `return`, `throw`, `case`, `default`: a whole conditional
+ * expression can start after the token `t`. */
+static bool min_opens_conditional(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start && t->len >= 1U && src._length <= 0x7fffffffU)
+  _requires(t->first_ch == src[t->start])
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> return == (MIN_OPENS_VALUE(t->first_ch) != 0))
+  _ensures((t->kind != MT_PUNCT && t->kind != MT_IDENT) ==> !return)
+  _ensures((t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) ==> !return)
+  _ensures((t->kind == MT_PUNCT && t->len == 2U && ((t->first_ch == 43U && src[t->start + 1U] == 43U) ||
+                                                    (t->first_ch == 45U && src[t->start + 1U] == 45U))) ==> !return)
+{
+  if (t->kind == MT_IDENT) {
+    if ((t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) return false;
+    return tok_eq(src, t, "return", 6U) || tok_eq(src, t, "throw", 5U) || tok_eq(src, t, "case", 4U) ||
+           tok_eq(src, t, "default", 7U);
+  }
+  if (t->kind != MT_PUNCT) return false;
+  if (t->len == 1U) return MIN_OPENS_VALUE(t->first_ch);
+  if (t->len == 2U && ((t->first_ch == '+' && src[t->start + 1U] == '+') || (t->first_ch == '-' && src[t->start + 1U] == '-'))) return false;
+  return is_assign_or_update_punct(src, t);
+}
+
+/* `&&`, `||` and `??` bind looser than equality on both sides of it. */
+static bool min_is_logical_op(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start && src._length <= 0x7fffffffU)
+  _ensures(return == (t->kind == MT_PUNCT && t->len == 2U && src[t->start] == src[t->start + 1U] &&
+                      (src[t->start] == 38U || src[t->start] == 124U || src[t->start] == 63U)))
+{
+  if (t->kind != MT_PUNCT || t->len != 2U) return false;
+  const uint8_t c = src[t->start];
+  return c == src[t->start + 1U] && (c == '&' || c == '|' || c == '?');
+}
+
+/* The token `t` cannot continue an operand of `===` or `!`: it closes the expression, or binds looser. */
+static bool min_ends_operand(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start && src._length <= 0x7fffffffU)
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==> return == (MIN_ENDS_VALUE(t->first_ch) != 0))
+  _ensures((t->kind == MT_PUNCT && t->len != 1U && t->len != 2U) ==> !return)
+  _ensures((t->kind != MT_PUNCT && t->kind != MT_IDENT) ==> !return)
+  _ensures((t->kind == MT_IDENT && (t->flags & MTF_HAD_NL) == 0U) ==> !return)
+{
+  if (t->kind == MT_IDENT) {
+    return (t->flags & MTF_HAD_NL) != 0U && !tok_eq(src, t, "in", 2U) && !tok_eq(src, t, "instanceof", 10U);
+  }
+  if (t->kind != MT_PUNCT) return false;
+  if (t->len == 1U) return MIN_ENDS_VALUE(t->first_ch);
+  return min_is_logical_op(src, t);
+}
+
+typedef struct {
+  uint32_t kind;      /* MIN_CONST_* */
+  uint32_t end;       /* its last token */
+  bool from_define;   /* its text comes from a `define`, directly or through an earlier fold */
+  const uint8_t *text;
+  uint32_t len;       /* the text of a string, with its quotes */
+} min_const_t;
+
+typedef struct {
+  const uint8_t *src;
+  min_tok_t *toks;
+  uint32_t n;
+  const tmt_minify_opts_t *opts;
+  min_define_hit_t *hits; /* or NULL */
+  uint64_t budget;        /* tokens that searches may still visit, so that nested conditions stay linear */
+  uint32_t before;        /* the live token before the one being folded, or UINT32_MAX */
+  bool all;               /* fold what the source spells out too, not only what a `define` produced */
+  bool changed;
+} min_fold_t;
+
+static void min_fold_drop(min_fold_t *f, uint32_t from, uint32_t to) {
+  for (uint32_t k = from; k < to; k++) f->toks[k].flags |= MTF_SKIP;
+  f->changed = true;
+}
+
+/* The bracket that closes the one at `open`, or `n` when there is none within the budget. */
+static uint32_t min_fold_close(min_fold_t *f, uint32_t open, char open_ch, char close_ch) {
+  const uint32_t limit = f->budget < f->n - open ? open + (uint32_t)f->budget : f->n;
+  const uint32_t close = find_matching_delim(f->src, f->toks, limit, open, open_ch, close_ch);
+  f->budget -= (close < limit ? close : limit) - open;
+  return close < limit ? close : f->n;
+}
+
+static min_const_t min_const_at(const min_fold_t *f, uint32_t i) {
+  min_const_t c = { MIN_CONST_NONE, i, false, NULL, 0U };
+  if (i >= f->n) return c;
+  const min_tok_t *t = &f->toks[i];
+  if (t->kind == MT_FALSE || t->kind == MT_TRUE) {
+    c.kind = t->kind == MT_TRUE ? MIN_CONST_TRUE : MIN_CONST_FALSE;
+    c.from_define = true; /* only an allowed fold makes these */
+    return c;
+  }
+  if (f->hits && f->hits[i].define_idx >= 0) {
+    const tmt_min_define_t *def = &f->opts->defines[f->hits[i].define_idx];
+    if (f->hits[i].define_span_toks == 0U || f->hits[i].define_span_toks > f->n - i || def->value_len > TMT_MIN_MAX_SOURCE_SIZE) return c;
+    c.text = (const uint8_t *)def->value;
+    c.len = def->value_len;
+    c.end = i + f->hits[i].define_span_toks - 1U;
+    c.from_define = true;
+  } else if (t->kind == MT_STRING || (t->kind == MT_IDENT && t->sym_id < 0 &&
+                                      !(t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY | MTF_SHORTHAND | MTF_HAS_ESCAPE)))) {
+    c.text = f->src + t->start;
+    c.len = t->len;
+  } else {
+    return c;
+  }
+  if (c.len == 0U) return c;
+  c.kind = min_is_plain_string(c.text, 0U, c.len) ? MIN_CONST_STRING : min_boolean_text(c.text, 0U, c.len);
+  return c;
+}
+
+/* `<constant> === <constant>` and `!<boolean>` that start at token `i` become one MT_TRUE or MT_FALSE token. */
+static bool min_fold_operator_at(min_fold_t *f, uint32_t i) {
+  const uint32_t n = f->n;
+  const bool negate = is_punct_ch(f->src, &f->toks[i], '!');
+  const uint32_t operand = negate ? min_live_next(f->toks, n, i) : i;
+  const min_const_t left = min_const_at(f, operand);
+  if (left.kind == MIN_CONST_NONE) return false;
+  uint32_t end = left.end, value = MIN_CONST_NONE;
+  bool from_define = left.from_define;
+  if (negate) {
+    if (left.kind == MIN_CONST_STRING) return false;
+    value = left.kind == MIN_CONST_TRUE ? MIN_CONST_FALSE : MIN_CONST_TRUE;
+  } else {
+    const uint32_t op_at = min_live_next(f->toks, n, end);
+    const uint32_t op = op_at < n ? min_equality_op(f->src, &f->toks[op_at]) : MIN_EQ_NONE;
+    if (op == MIN_EQ_NONE) return false;
+    const min_const_t right = min_const_at(f, min_live_next(f->toks, n, op_at));
+    if (right.kind == MIN_CONST_NONE) return false;
+    const bool same = left.kind == MIN_CONST_STRING && right.kind == MIN_CONST_STRING && left.len == right.len &&
+                      min_same_bytes(left.text, 1U, right.text, 1U, left.len - 2U);
+    value = min_fold_equality(left.kind, right.kind, same, op);
+    end = right.end;
+    from_define = from_define || right.from_define;
+  }
+  if (value == MIN_CONST_NONE || !(f->all || from_define)) return false;
+
+  const uint32_t before = f->before;
+  if (before != UINT32_MAX) {
+    const min_tok_t *b = &f->toks[before];
+    const bool stmt = is_punct_ch(f->src, b, ';') || is_punct_ch(f->src, b, '{') || is_punct_ch(f->src, b, '}');
+    if (!stmt && !min_opens_conditional(f->src, b) && !min_is_logical_op(f->src, b)) return false;
+  }
+  const uint32_t after = min_live_next(f->toks, n, end);
+  if (after < n && !min_ends_operand(f->src, &f->toks[after])) return false;
+
+  min_fold_drop(f, i + 1U, end + 1U);
+  f->toks[i].kind = value == MIN_CONST_TRUE ? MT_TRUE : MT_FALSE;
+  f->toks[i].flags |= MTF_EXPR_VALUE;
+  if (f->hits) f->hits[i].define_idx = -1;
+  return true;
+}
+
+/* The token after the `else` body that starts at `at` when that body is a block or a chain of `if` statements
+ * whose bodies are blocks, or UINT32_MAX. */
+static uint32_t min_else_end(min_fold_t *f, uint32_t at) {
+  const uint32_t n = f->n;
+  while (at < n) {
+    if (is_punct_ch(f->src, &f->toks[at], '{')) {
+      const uint32_t close = min_fold_close(f, at, '{', '}');
+      return close < n ? close + 1U : UINT32_MAX;
+    }
+    if (f->toks[at].kind != MT_IDENT || !tok_eq(f->src, &f->toks[at], "if", 2U)) return UINT32_MAX;
+    const uint32_t lp = next_code_idx(f->toks, n, at);
+    if (lp >= n || !is_punct_ch(f->src, &f->toks[lp], '(')) return UINT32_MAX;
+    const uint32_t rp = min_fold_close(f, lp, '(', ')');
+    const uint32_t body = rp < n ? next_code_idx(f->toks, n, rp) : n;
+    if (body >= n || !is_punct_ch(f->src, &f->toks[body], '{')) return UINT32_MAX;
+    const uint32_t close = min_fold_close(f, body, '{', '}');
+    if (close >= n) return UINT32_MAX;
+    const uint32_t other = next_code_idx(f->toks, n, close);
+    if (other >= n || f->toks[other].kind != MT_IDENT || !tok_eq(f->src, &f->toks[other], "else", 4U)) return close + 1U;
+    at = next_code_idx(f->toks, n, other);
+  }
+  return UINT32_MAX;
+}
+
+/* `if (<constant>) { ... } [else ...]` keeps the branch that runs. A dropped branch with a `var` or a function
+ * stays, because its names are visible outside of it. */
+static bool min_fold_if_at(min_fold_t *f, uint32_t i) {
+  const uint8_t *src = f->src;
+  min_tok_t *toks = f->toks;
+  const uint32_t n = f->n;
+  const uint32_t lp = min_live_next(toks, n, i);
+  if (lp >= n || !is_punct_ch(src, &toks[lp], '(')) return false;
+  const min_const_t c = min_const_at(f, min_live_next(toks, n, lp));
+  if ((c.kind != MIN_CONST_TRUE && c.kind != MIN_CONST_FALSE) || !(f->all || c.from_define)) return false;
+  const uint32_t rp = min_live_next(toks, n, c.end);
+  if (rp >= n || !is_punct_ch(src, &toks[rp], ')')) return false;
+  const uint32_t body = min_live_next(toks, n, rp);
+  if (body >= n || !is_punct_ch(src, &toks[body], '{')) return false;
+  const uint32_t close = min_fold_close(f, body, '{', '}');
+  if (close >= n) return false;
+  const uint32_t after = next_code_idx(toks, n, close);
+  const bool has_else = after < n && toks[after].kind == MT_IDENT && tok_eq(src, &toks[after], "else", 4U);
+  const uint32_t other = has_else ? next_code_idx(toks, n, after) : n;
+  const uint16_t line = (uint16_t)(toks[i].flags & MTF_HAD_NL);
+
+  if (c.kind == MIN_CONST_TRUE) {
+    if (has_else) {
+      const uint32_t end = min_else_end(f, other);
+      if (end == UINT32_MAX) return false;
+      if (range_has_hoisted_decl(src, toks, after, end)) return false;
+      min_fold_drop(f, after, end);
+    }
+    toks[body].flags = (uint16_t)((toks[body].flags & (uint16_t)~MTF_HAD_NL) | line);
+    min_fold_drop(f, i, body);
+    return true;
+  }
+
+  if (range_has_hoisted_decl(src, toks, body, close)) return false;
+  if (has_else) {
+    /* What follows `else` takes the place of the whole statement. */
+    if (other >= n || !(is_punct_ch(src, &toks[other], '{') ||
+                        (toks[other].kind == MT_IDENT && tok_eq(src, &toks[other], "if", 2U)))) return false;
+    toks[other].flags = (uint16_t)((toks[other].flags & (uint16_t)~MTF_HAD_NL) | line);
+    min_fold_drop(f, i, other);
+    return true;
+  }
+  const uint32_t before = f->before;
+  const bool is_else_if = before != UINT32_MAX && toks[before].kind == MT_IDENT && tok_eq(src, &toks[before], "else", 4U);
+  if (!is_else_if && prev_requires_statement(src, toks, before)) return false;
+  if (after < n) {
+    const min_tok_t *a = &toks[after];
+    /* Removing the branch must never expose a string statement as part of a directive prologue: at the top of a
+     * script, a function body or anywhere a prologue may still be running, a new `"use strict"` changes meaning
+     * (and is a SyntaxError behind a non-simple parameter list). Which statements came first is not tracked
+     * here, so the branch stays before any string. */
+    if (a->kind == MT_STRING) return false;
+    /* `x = f\nif (false) {}\n(g)()`: the `if` separates two expressions that would join without it. */
+    const bool joins = a->kind == MT_TEMPLATE || a->kind == MT_REGEX ||
+                       (a->kind == MT_PUNCT && strchr("([+-/*", a->first_ch) != NULL);
+    const uint32_t left = is_else_if ? min_live_prev(toks, before) : before;
+    if (joins && left != UINT32_MAX && !is_punct_ch(src, &toks[left], ';') && !is_punct_ch(src, &toks[left], '{')) return false;
+    toks[after].flags |= line;
+  }
+  min_fold_drop(f, is_else_if ? before : i, close + 1U);
+  if (is_else_if) f->before = min_live_prev(toks, before);
+  return true;
+}
+
+/* Finds the `:` of the conditional whose `?` is at `q`, and the token after its last operand. */
+static bool min_conditional_spans(min_fold_t *f, uint32_t q, uint32_t *colon, uint32_t *end) {
+  const uint8_t *src = f->src;
+  const min_tok_t *toks = f->toks;
+  const bool is_mod = (f->opts->flags & TMT_MIN_MODULE) != 0;
+  uint32_t depth = 0, nested = 0;
+  *colon = 0;
+  for (uint32_t k = q + 1U; k < f->n; k++) {
+    if (f->budget == 0U) return false;
+    f->budget--;
+    const min_tok_t *t = &toks[k];
+    if (t->kind == MT_TEMPLATE) {
+      if (tmpl_closes_subst(src, t)) {
+        if (depth == 0U) { *end = k; return *colon != 0U; }
+        depth--;
+      }
+      if (tmpl_opens_subst(src, t)) depth++;
+      continue;
+    }
+    if (depth == 0U && *colon != 0U && is_concise_arrow_asi_end(src, toks, k, *colon + 1U, true, is_mod)) {
+      *end = k;
+      return true;
+    }
+    if (t->kind == MT_IDENT) {
+      /* `in` is an operator everywhere but in the head of a `for`, where the first operand could hold it. */
+      if (depth == 0U && *colon == 0U && !(t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) && tok_eq(src, t, "in", 2U)) return false;
+      continue;
+    }
+    if (t->kind != MT_PUNCT || t->len != 1U) continue;
+    const uint8_t c = t->first_ch;
+    if (c == '(' || c == '[' || c == '{') {
+      depth++;
+    } else if (c == ')' || c == ']' || c == '}') {
+      if (depth == 0U) { *end = k; return *colon != 0U; }
+      depth--;
+    } else if (depth == 0U && c == '?') {
+      nested++;
+    } else if (depth == 0U && c == ':') {
+      if (nested > 0U) nested--;
+      else if (*colon == 0U) *colon = k;
+      else { *end = k; return true; }
+    } else if (depth == 0U && (c == ',' || c == ';')) {
+      *end = k;
+      return *colon != 0U;
+    }
+  }
+  *end = f->n;
+  return *colon != 0U;
+}
+
+/* `<constant> ? a : b` keeps the operand that is evaluated. */
+static bool min_fold_conditional_at(min_fold_t *f, uint32_t i) {
+  const uint8_t *src = f->src;
+  min_tok_t *toks = f->toks;
+  const uint32_t n = f->n;
+  const min_const_t c = min_const_at(f, i);
+  if ((c.kind != MIN_CONST_TRUE && c.kind != MIN_CONST_FALSE) || !(f->all || c.from_define)) return false;
+  const uint32_t q = min_live_next(toks, n, c.end);
+  if (q >= n || !is_punct_ch(src, &toks[q], '?')) return false;
+  const uint32_t before = f->before;
+  if (before == UINT32_MAX || !min_opens_conditional(src, &toks[before])) return false;
+  const min_tok_t *b = &toks[before];
+  /* After a label or `case x:` the operand would start a statement. */
+  if (is_punct_ch(src, b, ':') && !(b->flags & MTF_NO_STMT_START)) return false;
+
+  uint32_t colon = 0, end = 0;
+  if (!min_conditional_spans(f, q, &colon, &end)) return false;
+  const uint32_t keep = min_live_next(toks, n, c.kind == MIN_CONST_TRUE ? q : colon);
+  const uint32_t keep_end = c.kind == MIN_CONST_TRUE ? colon : end;
+  if (keep >= keep_end || toks[keep].kind == MT_LEGAL_COMMENT) return false;
+  const min_tok_t *k = &toks[keep];
+  const uint32_t second = min_live_next(toks, n, keep);
+
+  if (tok_eq(src, b, "=>", 2U) && is_punct_ch(src, k, '{')) return false;
+  /* An anonymous function takes the name of what it is assigned to, but not through a conditional. */
+  const bool functional = is_punct_ch(src, k, '(') || tok_eq(src, k, "function", 8U) || tok_eq(src, k, "class", 5U) ||
+                          tok_eq(src, k, "async", 5U) || (second < n && tok_eq(src, &toks[second], "=>", 2U));
+  if (functional && !is_punct_ch(src, b, ',') && !is_punct_ch(src, b, '[') && !tok_eq(src, b, "return", 6U) &&
+      !tok_eq(src, b, "=>", 2U)) return false;
+  if (is_punct_ch(src, b, '(')) {
+    /* `(true ? o.f : g)()` calls `f` without `this`, and `(o.f)()` does not; `typeof` and `delete` also tell a
+     * reference from its value. */
+    uint32_t p = before;
+    while (p != UINT32_MAX && is_punct_ch(src, &toks[p], '(')) p = min_live_prev(toks, p);
+    if (p != UINT32_MAX && (tok_eq(src, &toks[p], "typeof", 6U) || tok_eq(src, &toks[p], "delete", 6U))) return false;
+    uint32_t e = end;
+    while (e < n && is_punct_ch(src, &toks[e], ')')) e = next_code_idx(toks, n, e);
+    if (e < n && e != end && (is_punct_ch(src, &toks[e], '(') || toks[e].kind == MT_TEMPLATE || tok_eq(src, &toks[e], "?.", 2U))) return false;
+  }
+
+  /* `return true ?\n a : b`: the line break after `?` must not end the statement. */
+  toks[keep].flags = (uint16_t)((toks[keep].flags & (uint16_t)~MTF_HAD_NL) | (toks[i].flags & MTF_HAD_NL));
+  min_fold_drop(f, i, keep);
+  if (c.kind == MIN_CONST_TRUE) min_fold_drop(f, colon, end);
+  return true;
+}
+
+/* Moves `before` past the token `i` when that is still there. */
+static void min_fold_advance(min_fold_t *f, uint32_t i) {
+  const min_tok_t *t = &f->toks[i];
+  if (!(t->flags & MTF_SKIP) && t->kind != MT_LEGAL_COMMENT && t->kind != MT_SHEBANG) f->before = i;
+}
+
+static void min_fold_conditions(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_opts_t *opts, const min_scope_ctx_t *sc) {
+  min_fold_t f = {
+    .src = src, .toks = tv->items, .n = tv->count, .opts = opts,
+    .hits = (sc && opts->defines) ? sc->define_hits : NULL,
+    .budget = 16ULL * tv->count + 1024ULL,
+    .before = UINT32_MAX,
+    .all = (opts->flags & TMT_MIN_SYNTAX) != 0,
+    .changed = false,
+  };
+  if (!f.all && !f.hits) return;
+  for (uint32_t i = 0; i < f.n; i++) {
+    const min_tok_t *t = &f.toks[i];
+    if (t->flags & MTF_SKIP) continue;
+    if (t->kind == MT_STRING || t->kind == MT_IDENT || is_punct_ch(src, t, '!')) (void)min_fold_operator_at(&f, i);
+    min_fold_advance(&f, i);
+  }
+  f.before = UINT32_MAX;
+  for (uint32_t i = 0; i < f.n; i++) {
+    const min_tok_t *t = &f.toks[i];
+    if (t->flags & MTF_SKIP) continue;
+    if (t->kind != MT_IDENT && t->kind != MT_TRUE && t->kind != MT_FALSE) {
+      min_fold_advance(&f, i);
+      continue;
+    }
+    if (t->kind == MT_IDENT && !(t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) && tok_eq(src, t, "if", 2U)) {
+      (void)min_fold_if_at(&f, i);
+    } else {
+      (void)min_fold_conditional_at(&f, i);
+    }
+    min_fold_advance(&f, i);
+  }
+  if (!f.changed) return;
+  uint32_t w = 0;
+  for (uint32_t i = 0; i < f.n; i++) {
+    if (f.toks[i].flags & MTF_SKIP) continue;
+    f.toks[w] = f.toks[i];
+    if (f.hits) f.hits[w] = f.hits[i];
+    w++;
+  }
+  tv->count = w;
+}
+
 static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_opts_t *opts,
                         const min_scope_ctx_t *sc, tmt_min_buf_t *out, tmt_min_map_t *out_map) {
+  if ((opts->flags & (TMT_MIN_SYNTAX | TMT_MIN_DEFINE_FOLD)) != 0) min_fold_conditions(src, tv, opts, sc);
   min_tok_t *toks = tv->items;
   uint32_t n = tv->count;
   bool do_syntax = (opts->flags & TMT_MIN_SYNTAX) != 0;
   bool do_mangle = (opts->flags & TMT_MIN_IDENTIFIERS) != 0;
 
-  /* Safe dead-branch elimination for `if (false) { ... }` and single-stmt brace stripping */
+  /* Single-use `const` inlining and single-stmt brace stripping */
   if (do_syntax) {
     uint8_t cls_brace_stk[64];
     uint32_t cls_bd = 0;
@@ -5158,39 +5695,6 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       bool in_cls_body = (cls_bd > 0 && cls_bd <= 64U && cls_brace_stk[cls_bd - 1U] != 0U);
       if (in_cls_body) continue;
       if (tlen != 2U && tlen != 3U && tlen != 5U) continue;
-      if (tlen == 2U && c0 == 'i' && src[toks[i].start + 1U] == 'f' &&
-          is_punct_ch(src, &toks[i + 1U], '(') &&
-          toks[i + 2U].kind == MT_IDENT &&
-          is_punct_ch(src, &toks[i + 3U], ')') &&
-          is_punct_ch(src, &toks[i + 4U], '{') &&
-          tok_eq(src, &toks[i + 2U], "false", 5U)) {
-        uint32_t pi = prev_code_idx(toks, i);
-        bool is_else_if = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "else", 4U));
-        if (!is_else_if && prev_requires_statement(src, toks, pi)) continue;
-        uint32_t close_then = find_matching_delim(src, toks, n, i + 4U, '{', '}');
-        if (close_then >= n) continue;
-        if (range_has_hoisted_decl(src, toks, i + 5U, close_then)) continue;
-        uint32_t after = next_code_idx(toks, n, close_then);
-        bool has_else = (after < n && toks[after].kind == MT_IDENT && tok_eq(src, &toks[after], "else", 4U));
-        if (!has_else) {
-          /* Removing the branch must never expose a string statement as part of a directive prologue: at
-           * the top of a script, a function body or anywhere a prologue may still be running, a new
-           * `"use strict"` changes meaning (and is a SyntaxError behind a non-simple parameter list). Which
-           * statements came first is not tracked here, so the branch stays before any string. */
-          if (after < n && toks[after].kind == MT_STRING) continue;
-          uint32_t drop_start = is_else_if ? pi : i;
-          for (uint32_t k = drop_start; k <= close_then; k++) toks[k].flags |= MTF_SKIP;
-          i = close_then;
-          continue;
-        } else {
-          uint32_t else_body = next_code_idx(toks, n, after);
-          if (else_body < n && is_punct_ch(src, &toks[else_body], '{')) {
-            for (uint32_t k = i; k <= after; k++) toks[k].flags |= MTF_SKIP;
-            i = after;
-            continue;
-          }
-        }
-      }
       /* Inline single-use `const/let x = <expr>; return x` -> `return <expr>` */
       if (sc && ((tlen == 5U && c0 == 'c' && memcmp(src + toks[i].start, "const", 5U) == 0) ||
                  (tlen == 3U && c0 == 'l' && memcmp(src + toks[i].start, "let", 3U) == 0)) &&
@@ -5498,6 +6002,12 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       consume_extra = sc->define_hits[i].define_span_toks > 0 ? sc->define_hits[i].define_span_toks - 1U : 0;
       wrap_parens = define_value_needs_parens((const uint8_t *)def->value, def->value_len);
       cur_kind = (emit_len > 0 && is_digit(emit_ptr[0])) ? MT_NUMBER : MT_IDENT;
+      cur_num_has_dot = false;
+    } else if (cur_kind == MT_TRUE || cur_kind == MT_FALSE) {
+      const bool value = cur_kind == MT_TRUE;
+      emit_ptr = (const uint8_t *)(do_syntax ? (value ? "!0" : "!1") : (value ? "true" : "false"));
+      emit_len = do_syntax ? 2U : (value ? 4U : 5U);
+      cur_kind = do_syntax ? MT_NUMBER : MT_IDENT;
       cur_num_has_dot = false;
     } else if (do_syntax && cur_kind == MT_NUMBER && emit_len >= 3U && emit_len < sizeof(num_scratch)) {
       /* Shorten `0.5` -> `.5` and `1.0` -> `1` (when not followed by `.` member access) */

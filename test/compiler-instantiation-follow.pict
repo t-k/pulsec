@@ -1,0 +1,7 @@
+Follower: colon, nullish, or, and, strictEqual, strictUnequal, equal, unequal, as, satisfies, asThenNullish, conditional, optionalCall, comma, closeParen, closeBracket, member, semicolon, instanceof, bitOr
+Arguments: one, two, nested, multiline, arrow
+Break: none, before
+Callee: name, member, call
+File: ts, tsx
+
+IF [Follower] IN {"as", "satisfies", "asThenNullish"} THEN [Break] = "none";

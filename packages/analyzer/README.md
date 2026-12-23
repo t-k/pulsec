@@ -37,6 +37,10 @@ console.log(graph.findUnusedExports());
 console.log(graph.getAffectedModules('src/math.ts'));
 ```
 
+## Resolution of `./file.js`
+
+`./file.js` resolves to `file.ts` or `file.tsx`, then to `file.js`, and to `file.d.ts` only when none of them exists (`.jsx`, `.mjs` and `.cjs` work the same way). An import inside a declaration file prefers the declaration.
+
 ## Side-effect status and its limits
 
 `sideEffectStatus` is `pure`, `unknown` or `effectful`. Top-level declarations, classes, enums, and CommonJS export values are parsed into a bump-arena AST with TypeScript type-expression separation, canonical Unicode/string escape decoding, lexical scope tracking (including parameter, block, arrow, and hoisted `var`/`function` shadowing of CommonJS bindings), and module-level value-shape propagation:
