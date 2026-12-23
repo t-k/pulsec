@@ -749,3 +749,86 @@ test('the result cache notices when @types/node goes away', { skip }, (t) => {
   assert.equal(cached.stats.Reused, 0)
   assert.equal(cached.status, fresh.status)
 })
+
+test('v2 lint reports debugger-only bodies without typing them', { skip }, (t) => {
+  // The body cannot be typed (missing name), so a decision proves that typing was skipped.
+  const wrap: Record<string, (body: string) => string> = {
+    function: (b) => `export function f(): number {${b}}`,
+    arrow: (b) => `export const f = (): number => {${b}};`,
+    method: (b) => `export class C { m(): number {${b}} }`,
+    constructor: (b) => `export class C { constructor() {${b}} }`,
+    field: (b) => `export class C { f = (): number => {${b}}; }`,
+    nested: (b) => `export function outer(): void { function inner(): number {${b}} }`,
+  }
+  for (const [name, make] of Object.entries(wrap)) {
+    const tail = name === 'constructor' ? 'const v = missing;' : 'return missing;'
+    for (const rules of ['no-debugger,no-floating-promises', 'no-debugger,await-thenable', `${demandRules},await-thenable`]) {
+      const { tsconfig } = makeProject(t, { 'src/main.ts': make(`\n  debugger;\n  if (1) { debugger; }\n  ${tail}\n`) })
+      const res = runV2(tsconfig, rules)
+      assert.equal(res.stats.Unsupported, 0, `${name} ${rules} ${JSON.stringify(res.stats)}`)
+      assert.deepEqual(
+        res.reports.map((r: { ruleId: string; line: number; column: number }) => `${r.ruleId}:${r.line}`),
+        ['no-debugger:2', 'no-debugger:3'],
+        `${name} ${rules}`,
+      )
+    }
+    // One site that needs a type brings the whole body back.
+    neverClean(t, `${job}\n${make(`\n  debugger;\n  job();\n  ${tail}\n`)}`)
+  }
+})
+
+test('debugger next to a site that needs types keeps both reports in source order', { skip }, (t) => {
+  agrees(t, `${job}\nexport function f(): void {\n  debugger;\n  job();\n  debugger;\n}`, [
+    'no-debugger:3', 'no-floating-promises:4', 'no-debugger:5',
+  ])
+  // The site sits in a nested function, a class member or a parenthesized call.
+  agrees(t, `${job}\nexport function f(): void {\n  debugger;\n  function g(): void { (job()); }\n  void g;\n}`, [
+    'no-debugger:3', 'no-floating-promises:4',
+  ])
+  agrees(t, `export async function f(): Promise<void> {\n  debugger;\n  await 1;\n}`, ['no-debugger:2', 'await-thenable:3'], {
+    rules: `${demandRules},await-thenable`,
+  })
+  // An await is not a site while await-thenable is off.
+  agrees(t, 'export async function f(): Promise<void> {\n  debugger;\n  const v = await 1;\n  void v;\n}', ['no-debugger:2'])
+})
+
+test('a debugger statement does not hide a function whose result is inferred', { skip }, (t) => {
+  agrees(t, `${job}\nexport function f() {\n  debugger;\n  return job();\n}\nf();`, ['no-debugger:3', 'no-floating-promises:6'])
+  agrees(t, `${job}\nexport const f = () => {\n  debugger;\n  return job();\n};\nf();`, ['no-debugger:3', 'no-floating-promises:6'])
+  agrees(t, `${job}\nexport class C {\n  m() {\n    debugger;\n    return job();\n  }\n}\nnew C().m();`, ['no-debugger:4', 'no-floating-promises:8'])
+})
+
+test('interface lookups keep declaration order across namespaces and large members', { skip }, (t) => {
+  const check = (source: string) => {
+    const { tsconfig } = makeProject(t, { 'src/main.ts': source })
+    const res = spawnSync(bin, ['check', '-p', tsconfig, '--json'], { encoding: 'utf8' })
+    assert.doesNotMatch(res.stderr, /Sanitizer|runtime error:/)
+    return { status: res.status, codes: res.stdout.trim() ? JSON.parse(res.stdout).map((r: { code: number }) => r.code) : [] }
+  }
+  // A namespace block numbers its statements on its own. The references after it must not be taken for declarations.
+  const scoped = (pad: number, own: boolean, value: string) =>
+    [
+      ...Array.from({ length: pad }, (_, k) => `export type P${k} = ${k};`),
+      'export interface B { x: number }',
+      'export interface First<T> extends B { t: T }',
+      `export namespace N { export interface D<T> extends B { y: T } ${own ? 'export interface B { x: number }' : ''} }`,
+      `export type Refs = [${Array(80).fill('B').join(', ')}];`,
+      `export const u: N.D<string> = { x: ${value}, y: '' };`,
+    ].join('\n')
+  for (const own of [true, false]) {
+    for (const pad of [20, 100]) assert.deepEqual(check(scoped(pad, own, '1')), { status: 0, codes: [] }, `${pad} ${own}`)
+    assert.deepEqual(check(scoped(20, own, '"no"')), { status: 1, codes: [2322] })
+  }
+
+  // Both sides of the size where members become indexed. "Aa" and "BB" share a hash.
+  for (const size of [3, 14, 15, 16, 17, 40, 200]) {
+    const fields = ['Aa: string', 'BB: number', ...Array.from({ length: size - 2 }, (_, k) => `m${k}: number`)]
+    const source = (extra: string, own: string) =>
+      `export interface Base { ${fields.join('; ')}${extra} }\nexport interface Derived extends Base { ${own} }\n` +
+      'export function read(d: Derived): [string, number, number] { return [d.Aa, d.BB, d.m0]; }'
+    assert.deepEqual(check(source('', 'own: 1')), { status: 0, codes: [] }, `inherited ${size}`)
+    assert.deepEqual(check(source('', 'm0: 1')), { status: 0, codes: [] }, `override ${size}`)
+    assert.notEqual(check(source('', 'm0: string')).status, 0, `incompatible override ${size}`)
+    assert.notEqual(check(source('; m0: number', 'own: 1')).status, 0, `duplicate member ${size}`)
+  }
+})

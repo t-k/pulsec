@@ -509,7 +509,7 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
     t->top--;
     u->stacked = false;
     /* 公開する型を誰も読まず、lintの対象もないので、宣言も本体も検査しない。 */
-    if (v2_lint_module_skippable(p, m, &u->ast, &t->program->lib, &p->arena))
+    if (v2_lint_module_skippable(p, m, &t->modules[index], &u->ast, &t->program->lib, &p->arena))
       t->modules[index].state = V2_CHECKED;
     else
       t->queue[t->queued++] = index;
