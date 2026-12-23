@@ -372,6 +372,42 @@ static bool v2_check_name_hash_may_match(uint32_t stored, uint32_t wanted)
   return stored == 0u || stored == wanted;
 }
 
+/* 開番地法の索引で、ハッシュ値から最初に調べる位置を決める。 */
+static uint32_t v2_check_index_start(uint32_t hash, uint32_t capacity)
+  _requires(capacity > 0u)
+  _ensures(return < capacity && return == hash % capacity)
+{
+  return hash % capacity;
+}
+
+/* 衝突したときに次に調べる位置。末尾の次は先頭に戻る。 */
+static uint32_t v2_check_index_next(uint32_t slot, uint32_t capacity)
+  _requires(slot < capacity)
+  _ensures(return < capacity)
+  _ensures((slot < capacity - 1u ==> return == slot + 1u) && (slot == capacity - 1u ==> return == 0u))
+{
+  if (slot < capacity - 1u)
+    return slot + 1u;
+  return 0u;
+}
+
+/* count件を入れる索引の大きさ。0は索引を作らず、連結リストをたどることを表す。 */
+static uint32_t v2_check_index_capacity(uint32_t count)
+  _ensures((count >= 16u && count <= 0x3fffffffu) ==> return == count * 4u)
+  _ensures((count < 16u || count > 0x3fffffffu) ==> return == 0u)
+{
+  if (count < 16u || count > 0x3fffffffu)
+    return 0u;
+  return count * 4u;
+}
+
+/* 半分より多く埋まる索引は作り直す。空きが必ず残るので、探索は止まる。 */
+static bool v2_check_index_overfull(uint32_t count, uint32_t capacity)
+  _ensures(return == (count > capacity / 2u))
+{
+  return count > capacity / 2u;
+}
+
 static bool v2_check_is_receiver_barrier(uint16_t kind)
   _ensures(return == (kind == KFunctionExpression || kind == KFunctionDeclaration ||
                       kind == KClassDeclaration || kind == KClassExpression ||
@@ -526,8 +562,10 @@ typedef struct Binding Binding;
 struct Binding {
   const char *name;
   TypeId type;
-  bool writable;
+  /* 名前のハッシュ値。0は未計算を表し、findは文字列を比べる。 */
+  uint32_t name_hash;
   Binding *next;
+  bool writable;
   bool interface_decl;
   uint32_t declaration;
   uint32_t usage, condition;
@@ -617,9 +655,12 @@ typedef struct Checker {
   /* Bit 1: writable binding. Bit 2: V2_LINT_PROVISIONAL set by synth_call_global. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module.
      Bit 16: V2_LINT_ERROR_TYPE set by diagnostic. */
   uint8_t *lint_flags;
+  /* 節ごとに、部分木にあるLINT_SITE_*の和。本体を省けないルールが有効ならNULL。 */
+  uint8_t *lint_site_mask;
   V2LintUndo **lint_undo_head;
   unsigned lint_undo_depth;
   uint8_t *heritage;
+  struct InterfaceIndex *interfaces;
   uint8_t *tracked;
   FlowNode *flow;
   Report **tail;
@@ -651,6 +692,8 @@ typedef struct Checker {
 
 static void v2_lint_save_slot(Checker *, uint32_t);
 static bool v2_lint_can_skip_body(Checker *, uint32_t);
+static bool v2_lint_subtree_has_site(Checker *, uint32_t);
+static bool v2_lint_prepare_sites(Checker *, V2Exports *, Arena *);
 static bool v2_lint_is_bound_within(Checker *, uint32_t, uint32_t);
 static bool v2_lint_is_opaque_object(Checker *, TypeId);
 
@@ -668,15 +711,25 @@ static const char *text(Checker *c, uint32_t i) {
     c->spellings[i] = s;
   return s;
 }
-static Binding *find(Binding *list, const char *name) {
+static uint32_t full_name_hash(const char *value) {
+  uint32_t hash = 0;
+  while (*value)
+    hash = v2_check_name_hash_step(hash, (uint8_t)*value++);
+  return hash;
+}
+/* hashはnameのfull_name_hash。リストの先頭に近い束縛を優先する。 */
+static Binding *find_hashed(Binding *list, const char *name, uint32_t hash) {
   for (; list; list = list->next)
-    if (eq(list->name, name))
+    if (v2_check_name_hash_may_match(list->name_hash, hash) && eq(list->name, name))
       return list;
   return NULL;
 }
+static Binding *find(Binding *list, const char *name) {
+  return list ? find_hashed(list, name, full_name_hash(name)) : NULL;
+}
 static void push(Checker *c, Binding **list, const char *name, TypeId type, bool writable) {
   Binding *b = NEW(c->graph.arena, Binding);
-  *b = (Binding){name, type, writable, *list, false};
+  *b = (Binding){.name = name, .type = type, .name_hash = name ? full_name_hash(name) : 0, .next = *list, .writable = writable};
   *list = b;
 }
 static void track(Checker *c, Binding *binding, uint32_t id, uint8_t kind) {
@@ -705,14 +758,51 @@ static TypeId widen(Checker *c, TypeId t) {
   return v2_check_widen_type(t, type.kind, type.base);
 }
 static unsigned name_hash(const char *value);
-static Property *member(V2Type type, const char *name) {
-  if (!type.properties)
+static Property *property_named(Property *list, const char *name) {
+  if (!list)
     return NULL;
   unsigned hash = name ? name_hash(name) : 0;
-  for (Property *p = type.properties; p; p = p->next)
+  for (Property *p = list; p; p = p->next)
     if (v2_check_name_hash_may_match(p->name_hash, hash) && eq(p->name, name))
       return p;
   return NULL;
+}
+static Property *member(V2Type type, const char *name) { return property_named(type.properties, name); }
+
+/* プロパティの連結リストの索引。リストが先頭に伸びたら、次に引くときに増えた分だけを取り込む。
+   取り込み済みの名前を、後から先頭に足すリストには使えない。 */
+typedef struct {
+  Property **slots, *head;
+  uint32_t count, capacity;
+} PropertyIndex;
+
+/* 名前がnameの位置か、なければ入れるべき空きの位置。 */
+static Property **property_slot(const PropertyIndex *index, const char *name) {
+  uint32_t slot = v2_check_index_start(full_name_hash(name), index->capacity);
+  while (index->slots[slot] && !eq(index->slots[slot]->name, name))
+    slot = v2_check_index_next(slot, index->capacity);
+  return &index->slots[slot];
+}
+
+/* property_named(list, name)と同じ結果を返す。短いリストは索引を作らずにたどる。 */
+static Property *indexed_property(Arena *arena, PropertyIndex *index, Property *list, const char *name) {
+  if (index->head != list) {
+    Property *known = index->head;
+    for (Property *p = list; p && p != known; p = p->next)
+      index->count++;
+    index->head = list;
+    if (!index->slots || v2_check_index_overfull(index->count, index->capacity)) {
+      index->capacity = v2_check_index_capacity(index->count);
+      index->slots = index->capacity ? alloc_zero(arena, index->capacity * sizeof *index->slots) : NULL;
+      known = NULL;
+    }
+    for (Property *p = index->slots ? list : NULL; p && p != known; p = p->next) {
+      Property **slot = property_slot(index, p->name);
+      if (!*slot)
+        *slot = p;
+    }
+  }
+  return index->slots ? *property_slot(index, name) : property_named(list, name);
 }
 
 static const char *display_at(Checker *c, TypeId id, unsigned depth) {
@@ -988,12 +1078,7 @@ typedef struct NameEntry {
 
 
 
-static unsigned name_hash(const char *value) {
-  uint32_t hash = 0;
-  while (*value)
-    hash = v2_check_name_hash_step(hash, (uint8_t)*value++);
-  return v2_check_name_bucket(hash);
-}
+static unsigned name_hash(const char *value) { return v2_check_name_bucket(full_name_hash(value)); }
 
 static struct NameIndex *type_index(TypeGraph *graph) {
   if (graph->names && graph->names->indexed > graph->count)
@@ -1239,6 +1324,8 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
   bool readonly_index = false;
   typedef struct { Property field; TypeId parent; } Inherited;
   Property *props = NULL, *inherited = NULL;
+  /* propsの名前は重複しない。重複を見つけたら、その場で辞退する。 */
+  PropertyIndex own_fields = {0};
   TypeId index = 0, number_index = 0, construct = 0;
   bool array_interface = false;
   Signature *callable = NULL;
@@ -1473,8 +1560,9 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
         /* Each base has already been checked for duplicate declarations.
            Compare against earlier bases only, never the growing copy. */
         Property *previous = inherited;
+        PropertyIndex earlier = {0};
         for (Property *field = base.properties; field; field = field->next) {
-          Property *other = member((V2Type){.properties = previous}, field->name);
+          Property *other = indexed_property(c->graph.arena, &earlier, previous, field->name);
           if (other) {
             /* Keep both obligations when a derived property explicitly
                refines the two bases. The merge below checks each one. */
@@ -1546,7 +1634,7 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
         c->graph.types[c->self].properties = saved;
       if (type == TYPE_POISON)
         return decline(c, p, "invalid method signature"), TYPE_POISON;
-      Property *previous = member((V2Type){.properties = props}, method);
+      Property *previous = indexed_property(c->graph.arena, &own_fields, props, method);
       Signature *signature = c->graph.types[type].signature;
       signature->ambient = true;
       signature->returns_this = node(c, child(c, p, n.child_count - 1)).kind == KThisType;
@@ -1607,9 +1695,8 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
         return TYPE_POISON;
     } else if (node(c, key).kind != KIdentifier)
       return TYPE_POISON;
-    for (Property *q = props; q; q = q->next)
-      if (eq(q->name, name))
-        return TYPE_POISON;
+    if (indexed_property(c->graph.arena, &own_fields, props, name))
+      return TYPE_POISON;
     uint32_t field_type = child(c, p, n.child_count - 1);
     TypeId type = annotation(c, field_type);
     TypeId exact_type = type;
@@ -1638,7 +1725,7 @@ static TypeId record(Checker *c, uint32_t i, uint32_t first) {
   Property *declared = props;
   for (Property *p = inherited, *next; p; p = next) {
     next = p->next;
-    Property *own = member((V2Type){.properties = declared}, p->name);
+    Property *own = indexed_property(c->graph.arena, &own_fields, declared, p->name);
     if (own) {
       V2Type application = c->graph.types[own->type];
       if (!own->optional && application.signature && c->self &&
@@ -52260,6 +52347,39 @@ static TypeId ambient_constructor(Checker *c, uint32_t i) {
 
 /* Resolve the base before copying inherited members, including when the
    owner is an ambient module in the same import component. */
+struct InterfaceIndex {
+  uint32_t root, capacity;
+  /* root直下の文の番号に1を足した値。0は終端で、同じ区画の文はソースの順に並ぶ。 */
+  uint32_t *heads, *next;
+  struct InterfaceIndex *other;
+};
+
+/* root直下のinterface宣言を名前で引く索引。名前空間の検査はrootだけを差し替えるので、rootごとに一度だけ作る。 */
+static struct InterfaceIndex *interface_index(Checker *c) {
+  uint32_t root = c->ast->root, count = node(c, root).child_count;
+  for (struct InterfaceIndex *known = c->interfaces; known; known = known->other)
+    if (known->root == root)
+      return known;
+  struct InterfaceIndex *index = NEW(c->graph.arena, struct InterfaceIndex);
+  index->root = root;
+  index->other = c->interfaces;
+  index->capacity = count + 1;
+  index->heads = alloc_zero(c->graph.arena, index->capacity * sizeof *index->heads);
+  index->next = alloc_zero(c->graph.arena, index->capacity * sizeof *index->next);
+  for (uint32_t h = count; h-- > 0;) {
+    uint32_t decl = child(c, root, h);
+    if (node(c, decl).kind != KInterfaceDeclaration || !node(c, decl).child_count)
+      continue;
+    uint32_t offset = node(c, child(c, decl, 0)).kind == KExportKeyword;
+    if (offset >= node(c, decl).child_count)
+      continue;
+    uint32_t slot = v2_check_index_start(full_name_hash(text(c, child(c, decl, offset))), index->capacity);
+    index->next[h] = index->heads[slot];
+    index->heads[slot] = h + 1;
+  }
+  return c->interfaces = index;
+}
+
 static bool declare_interface(Checker *c, uint32_t i, unsigned depth) {
   if (!c->heritage)
     c->heritage = alloc_zero(c->graph.arena, c->ast->nodes_len);
@@ -52296,11 +52416,13 @@ static bool declare_interface(Checker *c, uint32_t i, unsigned depth) {
         continue;
       Checker *owner = c;
       if (import && !import->declaration && (import == &qualified || c->graph.types[import->type].incomplete) && c->graph.types[import->type].literal) {
+        const char *literal = c->graph.types[import->type].literal;
+        uint32_t literal_hash = full_name_hash(literal);
         for (size_t h = 0; h < c->project->count; h++) {
           Checker *source = c->modules[h].checker;
           if (!source)
             continue;
-          Binding *b = find(source->types, c->graph.types[import->type].literal);
+          Binding *b = find_hashed(source->types, literal, literal_hash);
           if (b && b->type == import->type && b->declaration) {
             owner = source;
             name = b->name;
@@ -52310,13 +52432,11 @@ static bool declare_interface(Checker *c, uint32_t i, unsigned depth) {
       }
       owner->graph = c->graph;
       uint32_t root = owner->ast->root;
-      for (uint32_t h = 0; h < node(owner, root).child_count; h++) {
-        uint32_t base = child(owner, root, h);
-        if (node(owner, base).kind != KInterfaceDeclaration || !node(owner, base).child_count)
-          continue;
+      struct InterfaceIndex *index = interface_index(owner);
+      for (uint32_t h = index->heads[v2_check_index_start(full_name_hash(name), index->capacity)]; h; h = index->next[h - 1]) {
+        uint32_t base = child(owner, root, h - 1);
         uint32_t offset = node(owner, child(owner, base, 0)).kind == KExportKeyword;
-        if (offset < node(owner, base).child_count && eq(text(owner, child(owner, base, offset)), name) &&
-            !declare_interface(owner, base, depth + 1))
+        if (eq(text(owner, child(owner, base, offset)), name) && !declare_interface(owner, base, depth + 1))
           return false;
       }
       c->graph = owner->graph;
@@ -56994,7 +57114,7 @@ static bool module_admissible(const Project *p, const V2Snapshot *lib, const Mod
 }
 
 /* モジュール全体を検査しなくても、lintの結果が変わらないか。importされないモジュールだけに使う。 */
-bool v2_lint_module_skippable(Project *p, Module *m, const V2Ast *ast, const V2Snapshot *lib, Arena *arena) {
+bool v2_lint_module_skippable(Project *p, Module *m, V2Exports *module, const V2Ast *ast, const V2Snapshot *lib, Arena *arena) {
   Checker c = {.project = p, .module = m, .ast = ast, .lib = lib, .source = m->source};
   if (!p->lint || !module_admissible(p, lib, m))
     return false;
@@ -57003,7 +57123,7 @@ bool v2_lint_module_skippable(Project *p, Module *m, const V2Ast *ast, const V2S
   if (m->tsx && !jsx_factory(arena, c.source, p->jsx_factory, p->jsx_import_source))
     return false;
   return global(&c, "Array", SYM_TYPE) && global(&c, "String", SYM_TYPE) && global(&c, "Object", SYM_TYPE) &&
-         v2_lint_can_skip_body(&c, ast->root);
+         v2_lint_prepare_sites(&c, module, arena) && !v2_lint_subtree_has_site(&c, ast->root);
 }
 
 bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *graph,
@@ -57080,6 +57200,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
       c.lint_declared = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_declared);
     c.lint_undo_head = NEW(graph->arena, V2LintUndo *);
   }
+  v2_lint_prepare_sites(&c, &modules[index], graph->arena);
   c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);
   c.modules = modules;
   c.index = index;

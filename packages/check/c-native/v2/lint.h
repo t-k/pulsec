@@ -80,18 +80,39 @@ static bool v2_lint_rules_body_skippable(bool lint, bool misused, bool switches,
   return lint && !misused && !switches && !conditions;
 }
 
-/* 節の種類だけで、ルールが報告し得る場所を分ける。
-   戻り値: 0 = 対象外、1 = 対象、2 = 式文（中の式を見て決める）。 */
-static uint8_t v2_lint_site_kind(uint16_t kind, bool debugger, bool floating, bool await_thenable)
-  _ensures(return <= 2u)
-  _ensures((return == 1u) == ((debugger && kind == KDebuggerStatement) || (await_thenable && kind == KAwaitExpression)))
-  _ensures((return == 2u) == (floating && kind == KExpressionStatement))
+/* ルールが報告し得る場所の種類。ルールの有効・無効によらず、構文だけで決まる。 */
+enum { LINT_SITE_DEBUGGER = 1, LINT_SITE_FLOATING = 2, LINT_SITE_AWAIT = 4 };
+
+/* その節だけの種類。settledは、式文の値がPromiseにならないと構文だけで分かること。式文以外では読まない。 */
+static uint8_t v2_lint_site_bits(uint16_t kind, bool settled)
+  _ensures((return == 1u) == (kind == KDebuggerStatement))
+  _ensures((return == 2u) == (kind == KExpressionStatement && !settled))
+  _ensures((return == 4u) == (kind == KAwaitExpression))
+  _ensures(return == 0u || return == 1u || return == 2u || return == 4u)
 {
-  if ((debugger && kind == KDebuggerStatement) || (await_thenable && kind == KAwaitExpression))
-    return 1u;
-  if (floating && kind == KExpressionStatement)
-    return 2u;
+  if (kind == KDebuggerStatement)
+    return LINT_SITE_DEBUGGER;
+  if (kind == KExpressionStatement && !settled)
+    return LINT_SITE_FLOATING;
+  if (kind == KAwaitExpression)
+    return LINT_SITE_AWAIT;
   return 0u;
+}
+
+/* 部分木に、式の型を見ないと判定できない場所があるか。no-debuggerは構文だけで報告できるので含めない。 */
+static bool v2_lint_sites_need_types(uint8_t mask, bool floating, bool await_thenable)
+  _ensures(return == ((floating && (mask / 2u) % 2u == 1u) || (await_thenable && (mask / 4u) % 2u == 1u)))
+{
+  return (floating && (mask / 2u) % 2u == 1u) || (await_thenable && (mask / 4u) % 2u == 1u);
+}
+
+/* 部分木に、有効なルールが報告し得る場所があるか。 */
+static bool v2_lint_sites_reportable(uint8_t mask, bool debugger, bool floating, bool await_thenable)
+  _ensures(return == ((debugger && mask % 2u == 1u) || (floating && (mask / 2u) % 2u == 1u) ||
+                      (await_thenable && (mask / 4u) % 2u == 1u)))
+{
+  return (debugger && mask % 2u == 1u) || (floating && (mask / 2u) % 2u == 1u) ||
+         (await_thenable && (mask / 4u) % 2u == 1u);
 }
 
 /* 値がPromiseにならないことが、オペランドの型によらず構文だけで決まる式。
@@ -413,26 +434,38 @@ static bool v2_lint_is_settled_expr(Checker *c, uint32_t expr) {
   return v2_lint_is_settled_expr_kind(n.kind, op, callee);
 }
 
-/* rootの部分木に、有効なルールが報告し得る場所があるか。
-   構文木は後順なので部分木は[low, root]に連続して並び、入れ子の関数やクラスも漏れなく含む。 */
-static bool v2_lint_subtree_has_site(Checker *c, uint32_t root) {
+/* 本体を省けるルールの組み合わせなら、節ごとに部分木の場所の種類を集計する。
+   構文木は後順で子が必ず親より前に並ぶので、親へ渡していく1回の走査で、入れ子の関数やクラスも漏れなく含む。 */
+static bool v2_lint_prepare_sites(Checker *c, V2Exports *module, Arena *arena) {
   const Project *p = c->project;
-  uint32_t low = root;
-  while (node(c, low).child_count)
-    low = child(c, low, 0);
-  for (uint32_t i = low; i <= root; i++) {
-    uint8_t site = v2_lint_site_kind(c->ast->nodes[i].kind, p->debugger, p->floating, p->await_thenable);
-    if (site == 1u || (site == 2u && (node(c, i).child_count != 1 || !v2_lint_is_settled_expr(c, child(c, i, 0)))))
-      return true;
+  if (!v2_lint_rules_body_skippable(p->lint, p->misused_promises, p->switch_exhaustiveness, p->unnecessary_condition))
+    return false;
+  if (!module->lint_site_mask) {
+    const V2AstNode *nodes = c->ast->nodes;
+    uint8_t *mask = alloc_zero(arena, c->ast->nodes_len * sizeof *mask);
+    for (uint32_t i = 0; i < c->ast->nodes_len; i++) {
+      bool settled = nodes[i].kind == KExpressionStatement && nodes[i].child_count == 1 &&
+          v2_lint_is_settled_expr(c, child(c, i, 0));
+      mask[i] |= v2_lint_site_bits(nodes[i].kind, settled);
+      if (nodes[i].parent != V2_NONE)
+        mask[nodes[i].parent] |= mask[i];
+    }
+    module->lint_site_mask = mask;
   }
-  return false;
+  c->lint_site_mask = module->lint_site_mask;
+  return true;
 }
 
-/* 型が確定した宣言の本体を検査しなくても、lintの結果が変わらないか。 */
-static bool v2_lint_can_skip_body(Checker *c, uint32_t i) {
+/* rootの部分木に、有効なルールが報告し得る場所があるか。集計していなければ、あるとみなす。 */
+static bool v2_lint_subtree_has_site(Checker *c, uint32_t root) {
   const Project *p = c->project;
-  return v2_lint_rules_body_skippable(p->lint, p->misused_promises, p->switch_exhaustiveness, p->unnecessary_condition) &&
-         !v2_lint_subtree_has_site(c, i);
+  return !c->lint_site_mask || v2_lint_sites_reportable(c->lint_site_mask[root], p->debugger, p->floating, p->await_thenable);
+}
+
+/* 型が確定した宣言の本体を検査しなくても、lintの結果が変わらないか。
+   debugger文だけの本体は、型を付けなくてもv2_lint_walkが報告する。 */
+static bool v2_lint_can_skip_body(Checker *c, uint32_t i) {
+  return c->lint_site_mask && !v2_lint_sites_need_types(c->lint_site_mask[i], c->project->floating, c->project->await_thenable);
 }
 
 static TypeId v2_lint_type_of(Checker *c, uint32_t i) {
