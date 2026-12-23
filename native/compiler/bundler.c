@@ -8058,21 +8058,21 @@ static uint32_t bnd_word_start(_array const uint8_t *js, uint32_t p)
   return cur;
 }
 
-/* End of the code before `p`, without the spaces and tabs between, and with `lines` without line breaks too. */
+/* End of the code before `p`, without the ASCII blanks between, and with `lines` without line breaks too. */
 static uint32_t bnd_trim_blank_before(_array const uint8_t *js, uint32_t p, bool lines)
   _requires(p <= js._length)
   _ensures(return <= p)
   _ensures(_forall(uint32_t i, (return <= i && i < p) ==>
-           (js[i] == 32 || js[i] == 9 || (lines && (js[i] == 10 || js[i] == 13)))))
-  _ensures(return > 0U ==> !(js[return - 1U] == 32 || js[return - 1U] == 9 ||
+           (js[i] == 32 || js[i] == 9 || js[i] == 11 || js[i] == 12 || (lines && (js[i] == 10 || js[i] == 13)))))
+  _ensures(return > 0U ==> !(js[return - 1U] == 32 || js[return - 1U] == 9 || js[return - 1U] == 11 || js[return - 1U] == 12 ||
                              (lines && (js[return - 1U] == 10 || js[return - 1U] == 13))))
 {
   uint32_t cur = p;
-  while (cur > 0U && (js[cur - 1U] == ' ' || js[cur - 1U] == '\t' ||
+  while (cur > 0U && (js[cur - 1U] == ' ' || js[cur - 1U] == '\t' || js[cur - 1U] == '\v' || js[cur - 1U] == '\f' ||
                       (lines && (js[cur - 1U] == '\n' || js[cur - 1U] == '\r'))))
     _invariant(_live(cur) && cur <= p && p <= js._length)
     _invariant(_forall(uint32_t i, (cur <= i && i < p) ==>
-               (js[i] == 32 || js[i] == 9 || (lines && (js[i] == 10 || js[i] == 13)))))
+               (js[i] == 32 || js[i] == 9 || js[i] == 11 || js[i] == 12 || (lines && (js[i] == 10 || js[i] == 13)))))
     _decreases(cur)
   {
     cur--;
@@ -8165,7 +8165,7 @@ static bool bnd_bracket_is_member(_array const uint8_t *js, uint32_t lb)
   _requires(lb <= js._length)
   _ensures(lb == 0U ==> !return)
   _ensures((lb > 0U && js[lb - 1U] == 93) ==> return)
-  _ensures((lb > 0U && !(js[lb - 1U] == 93 || js[lb - 1U] == 41 || js[lb - 1U] == 32 || js[lb - 1U] == 9 ||
+  _ensures((lb > 0U && !(js[lb - 1U] == 93 || js[lb - 1U] == 41 || js[lb - 1U] == 32 || js[lb - 1U] == 9 || js[lb - 1U] == 11 || js[lb - 1U] == 12 ||
                          (js[lb - 1U] >= 97 && js[lb - 1U] <= 122) || (js[lb - 1U] >= 65 && js[lb - 1U] <= 90) ||
                          (js[lb - 1U] >= 48 && js[lb - 1U] <= 57) || js[lb - 1U] == 95 || js[lb - 1U] == 36)) ==>
            !return)

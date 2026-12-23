@@ -142,3 +142,55 @@ test('nested and repeated constant conditions take linear time', () => {
     assert.ok(performance.now() - started < 2000, name);
   }
 });
+
+test('a conditional ends where its last operand ends the statement', () => {
+  const programs = [
+    // A postfix update cannot be called, indexed or used as a tag.
+    'let n = 0;\nconst r = PROD ? 1 : n++\n(log.push(42));\nlog.push(r, n);',
+    'let n = 0;\nconst r = DEBUG ? 1 : n++\n(log.push(42));\nlog.push(r, n);',
+    'let n = 0;\nconst r = PROD ? 1 : n--\n[log.push(42)].length;\nlog.push(r, n);',
+    'let n = 0;\nconst r = DEBUG ? 1 : n--\n[log.push(42)].length;\nlog.push(r, n);',
+    'let n = 0;\nconst r = PROD ? 1 : n++\n`${log.push(42)}`;\nlog.push(r, n);',
+    'let n = 0;\nconst r = DEBUG ? 1 : n++\n`${log.push(42)}`;\nlog.push(r, n);',
+    'let n = 0, m = 5;\nconst r = PROD ? m++ : n++\n(log.push(42));\nlog.push(r, n, m);',
+    'let n = 0;\nn = PROD ? 1 : n++\n++n\nlog.push(n);',
+    'let n = 0;\nconst r = `${PROD ? 1 : n++\n}`, s = [PROD ? 1 : n++\n, 2];\nlog.push(r, s, n);',
+    // The block body of an arrow function ends its expression as well.
+    'let r;\nr = PROD ? 1 : () => { log.push(1) }\n(log.push(42));\nlog.push(typeof r);',
+    'let r;\nr = PROD ? 1 : () => { log.push(1) }\n[log.push(42)].length;\nlog.push(typeof r);',
+    'let r;\nr = PROD ? 1 : () => { log.push(1) }\n+log.push(42);\nlog.push(typeof r);',
+    'let r;\nr = PROD ? 1 : () => { log.push(1) }\n/v/.test(log.push(42));\nlog.push(typeof r);',
+    'let r;\nr = DEBUG ? 1 : () => { log.push(1) }\n(log.push(42));\nlog.push(typeof r);',
+    'let r = [PROD ? 1 : () => { }\n, 2], s = (PROD ? 3 : () => { }\n);\nlog.push(r, s);',
+    // An operand that can be called goes on behind the line break.
+    'const r = PROD ? 1 : g\n(log.push(42));\nlog.push(r);',
+    'let n = 0;\nconst r = PROD ? 1 : (n++)\n(log.push(42));\nlog.push(r, n);',
+  ];
+  for (const source of programs) {
+    const expected = run(source);
+    assert.match(expected, /"done"\]$/, source);
+    for (const [name, write] of Object.entries(settings)) assert.equal(run(write(source)), expected, `${name}\n${source}\n--- output\n${write(source)}`);
+  }
+  // The two that are no hazard still fold.
+  assert.doesNotMatch(bundled('x = PROD ? 1 : g\n(f());'), /\?/);
+  assert.doesNotMatch(bundled('x = PROD ? 1 : n++\nf();'), /\?/);
+});
+
+test('a property that is spelled like a keyword is no keyword', () => {
+  for (const source of [
+    'const p = { else: 7, do: 8 };\nconst r = p.else\nif (DEBUG) { log.push(1) }\nlog.push(r);',
+    'const p = { else: 7, do: 8 };\nconst r = p?.else\nif (DEBUG) { log.push(1) }\nlog.push(r);',
+    'const p = { else: 7, do: 8 };\nconst r = p.do\nif (DEBUG) { log.push(1) }\nlog.push(r);',
+    'const p = { else: 7, do: 8 };\nconst r = p.else;\nif (DEBUG) { log.push(1) }\nlog.push(r);',
+    'const p = { else: 7 };\nconst r = p.else\nif (DEBUG) { log.push(1) } else { log.push(2) }\nlog.push(r);',
+    'const p = { else: 7 };\nlet r = p.else\nlet s = p.else\nvar q = p.else\nvar w = p.else;\nlog.push(r, s, q, w);',
+    'class C { #else = 7; m() { const r = this.#else\nif (DEBUG) { log.push(1) }\nreturn r } }\nlog.push(new C().m());',
+    'class C { static else\nstatic if(DEBUG) { return DEBUG } }\nlog.push("else" in C, C.if(3));',
+    'const o2 = { if(DEBUG) { return DEBUG } };\nlog.push(o2.if(3));',
+    'if (v === "x") { log.push(1) } else if (DEBUG) { log.push(2) }\nlog.push(3);',
+  ]) {
+    const expected = run(source);
+    assert.match(expected, /"done"\]$/, source);
+    for (const [name, write] of Object.entries(settings)) assert.equal(run(write(source)), expected, `${name}\n${source}\n--- output\n${write(source)}`);
+  }
+});

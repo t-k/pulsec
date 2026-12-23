@@ -77,3 +77,19 @@ test('ordinary syntax errors are reported as they are', t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /failed to compile|SyntaxError/);
 });
+
+test('an at sign in a comment or a literal is no decorator', t => {
+  const body = pick + 'export const v = await Promise.resolve(typeof g(true));\nconsole.log(v);\n';
+  for (const extra of ['/** @param x a value */\n', '// @ts-check\n', 'const mail = "a@b.com";\n', 'const at = /@/g;\n', 'const text = `@${1}@`;\n']) {
+    const run = workspace(t, { 'package.json': '{"type":"module"}', 'a.ts': extra + body });
+    const result = run('a.ts');
+    assert.equal(result.status, 0, extra + result.stderr);
+    assert.equal(result.stdout, 'function\n');
+  }
+  for (const code of ['@d export class A { m() { void g } }\n', 'export class A { @d m() { void g } }\n', 'export const A = @d class {};\n']) {
+    const source = '/** @x */\nfunction d(...a: any[]) {}\n' + body + code;
+    const result = workspace(t, { 'package.json': '{"type":"module"}', 'a.ts': source })('a.ts');
+    assert.notEqual(result.status, 0, code);
+    assert.match(result.stderr, /TYPESCRIPT_UNSUPPORTED_VERSION/, code);
+  }
+});

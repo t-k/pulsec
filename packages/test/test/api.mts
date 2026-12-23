@@ -49,6 +49,19 @@ it.each([{ a: 1, b: 'x' }])('$a', { timeout: 10 }, async ({ a, b }) => {
 describe.each(['a', 'b'])('%s', name => { const s: string = name; void s; });
 cjs.test.each`a | b
   ${1} | ${2}`('$a', ({ a, b }) => { void a; void b; });
+test.each(new Set([1, 2]))('%i', n => { const x: number = n; void x; });
+test.each(new Map([['a', 1]]))('%s %i', (key, n) => { const s: string = key; const x: number = n; void s; void x; });
+test.skip.each([[1, 'a']])('%i %s', (n, s) => { const x: number = n; const y: string = s; void x; void y; });
+it.only.each([{ a: 1 }])('$a', ({ a }) => { const x: number = a; void x; });
+describe.skip.each(['a'])('%s', name => { const s: string = name; void s; });
+cjs.describe.only.each`a
+  ${1}`('$a', ({ a }) => { void a; });
+// @ts-expect-error A string is refused at run time, too.
+test.each('ab')('%s', () => {});
+// @ts-expect-error
+it.skip.each('ab')('%s', () => {});
+// @ts-expect-error A number is no list of cases.
+test.each(1)('%s', () => {});
 test.skip('still there', t => { t.diagnostic('x'); });
 function reach(x: 'a'): string {
   if (x === 'a') return x;

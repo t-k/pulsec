@@ -25,11 +25,12 @@ function lookup(root: unknown, path: string): { found: boolean; value?: unknown 
 
 /**
  * 1行分のテスト名。`%s`などは引数を先頭から順に使い、`%#`は0から、`%$`は1から数える行番号、`$a.b`は
- * オブジェクトの行のプロパティになる。引数やプロパティがなければ、書かれたとおりに残す。
+ * オブジェクトの行のプロパティになる。引数やプロパティがなければ、書かれたとおりに残す。`%c`も、`format`に渡すと
+ * CSSの指定として引数ごと消えるので、そのまま残す。
  */
 export function formatTitle(title: string, args: readonly unknown[], index: number): string {
   let next = 0;
-  return title.replace(/%([%#$sdifjoOc])|\$([\w$]+(?:\.[\w$]+)*)/g, (text, directive?: string, path?: string) => {
+  return title.replace(/%([%#$sdifjoO])|\$([\w$]+(?:\.[\w$]+)*)/g, (text, directive?: string, path?: string) => {
     if (path !== undefined) {
       const { found, value } = isRecord(args[0]) ? lookup(args[0], path) : { found: false };
       return found ? show(value) : text;
@@ -73,17 +74,25 @@ function each(register: Register) {
 }
 
 /**
- * `node:test`の関数に`each`を足す。元の関数は書き換えない。Proxyは呼び出しに自分のフレームを挟まないので、
+ * `node:test`の関数に`each`などを足す。元の関数は書き換えない。Proxyは呼び出しに自分のフレームを挟まないので、
  * テストの位置は利用者のファイルを指したままになる。
  */
-function withEach<T extends Function>(target: T) {
-  const added = each(target as unknown as Register);
+function extend<T extends Function, A extends object>(target: T, added: A) {
   return new Proxy(target, {
-    get: (fn, key, receiver) => key === 'each' ? added : Reflect.get(fn, key, receiver),
-    has: (fn, key) => key === 'each' || Reflect.has(fn, key),
-  }) as T & { each: typeof added };
+    get: (fn, key, receiver) => Reflect.get(Object.hasOwn(added, key) ? added : fn, key, receiver),
+    has: (fn, key) => Object.hasOwn(added, key) || Reflect.has(fn, key),
+  }) as T & A;
 }
 
-export const test = withEach(nodeTest);
-export const it = withEach(nodeIt);
-export const describe = withEach(nodeDescribe);
+function withEach<T extends Function>(target: T) {
+  return extend(target, { each: each(target as unknown as Register) });
+}
+
+/** `test`、`it`、`describe`と、その`skip`と`only`に`each`を足す。 */
+function withVariants<T extends Function & { skip: Function; only: Function }>(target: T) {
+  return extend(withEach(target), { skip: withEach(target.skip), only: withEach(target.only) });
+}
+
+export const test = withVariants(nodeTest);
+export const it = withVariants(nodeIt);
+export const describe = withVariants(nodeDescribe);

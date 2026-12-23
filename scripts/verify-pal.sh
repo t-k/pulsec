@@ -277,7 +277,7 @@ register_kernel minifier-2 "minifier.c#6" "native/compiler/minifier.c" range_has
 register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
 register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
 register_kernel minifier-2 "minifier.c#9" "native/compiler/minifier.c" min_is_plain_string min_boolean_text min_same_bytes min_fold_equality min_equality_op
-register_kernel minifier-2 "minifier.c#10" "native/compiler/minifier.c" min_live_next min_live_prev min_opens_conditional min_is_logical_op min_ends_operand
+register_kernel minifier-2 "minifier.c#10" "native/compiler/minifier.c" min_live_next min_live_prev min_opens_conditional min_is_logical_op min_ends_operand min_joins_previous
 
 register_kernel analyzer-lowering "wasm_libc.c" "packages/wasm/native/wasm_libc.c" next_block
 if [ "$target_shard" = wasm ]; then

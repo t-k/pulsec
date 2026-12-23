@@ -547,7 +547,7 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
   char *emitted = NULL;
   if (!is_classic_jsx && !is_solid_jsx) {
     emitted = is_tsx
-      ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
+      ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, is_typed_tsx, out_buf, &out_len, &edited, &lower_buf)
       : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
   }
 

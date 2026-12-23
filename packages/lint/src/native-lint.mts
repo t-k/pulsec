@@ -338,7 +338,8 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       if (word === 'debugger' && !prevWasDot) {
         const nextPos = peekNextNonTrivia(i)
         const nextCh = nextPos >= 0 ? text[nextPos] : ''
-        if (nextCh !== ':' && nextCh !== '(') {
+        // 後ろに`:`、`(`、`=`、`?`、`,`が続くのは、プロパティやクラスのメンバーの名前だけで、文ではない。
+        if (nextCh === '' || !':(=?,'.includes(nextCh)) {
           const end = nextCh === ';' ? nextPos + 1 : i
           diagnostics.push({
             fileName,

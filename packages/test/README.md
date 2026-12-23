@@ -27,7 +27,7 @@ Run `npx pulsec-test [patterns...] [options]`. Pass files, directories or quoted
 
 Use `test`, `it`, `describe`, `beforeAll`, `afterAll`, `beforeEach` and `afterEach` with Node test semantics. Chain `.not` or await promise assertions such as `await expect(result).resolves.toBe(42)` and `await expect(result).rejects.toThrow(/invalid/)`.
 
-`test.each`, `it.each` and `describe.each` run once per case. Array rows are spread into arguments, and any other row is passed as it is. Titles accept `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%#` (index) and `%%`, and `$prop` or `$a.b` for object rows. A tagged template table works too.
+`test.each`, `it.each` and `describe.each` run once per case, and so do their `skip` and `only` forms, such as `test.only.each`. Array rows are spread into arguments, and any other row is passed as it is. Titles accept `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%#` (index) and `%%`, and `$prop` or `$a.b` for object rows. A tagged template table works too. A string is not a list of cases, neither for the types nor at run time.
 
 ```ts
 test.each([[1, 2, 3], [2, 3, 5]])('%d + %d = %d', (a, b, sum) => expect(a + b).toBe(sum));

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { CompileDiagnostic } from './bundler.cjs';
 
-type Located = Pick<CompileDiagnostic, 'file' | 'start' | 'code' | 'message'>;
+type Located = Pick<CompileDiagnostic, 'file' | 'start' | 'code' | 'message'> & Partial<Pick<CompileDiagnostic, 'end'>>;
 
 /** UTF-16単位の位置を、1から数える行と列にする。改行の種類とBOMの扱いはTypeScriptに合わせる。 */
 export function lineAndColumn(text: string, offset: number): { line: number; column: number } {
@@ -25,11 +25,11 @@ export function lineAndColumn(text: string, offset: number): { line: number; col
 
 /**
  * 診断を`file:line:col (CODE) message`の形にする。baseを渡すと、その中にあるファイルを相対パスで書く。
- * 読めないファイルには行と列を付けない。
+ * 読めないファイルと、位置の分からない診断(startもendも0)には行と列を付けない。
  */
 export function createDiagnosticFormatter(base?: string): (diagnostic: Located) => string {
   const sources = new Map<string, string | null>();
-  return ({ file, start, code, message }) => {
+  return ({ file, start, end, code, message }) => {
     let text = sources.get(file);
     if (text === undefined) {
       try {
@@ -41,7 +41,7 @@ export function createDiagnosticFormatter(base?: string): (diagnostic: Located) 
     }
     const local = base === undefined ? file : path.relative(base, file);
     const shown = local && local !== '..' && !local.startsWith('..' + path.sep) && !path.isAbsolute(local) ? local : file;
-    if (text === null) return `${shown} (${code}) ${message}`;
+    if (text === null || (start === 0 && end === 0)) return `${shown} (${code}) ${message}`;
     const { line, column } = lineAndColumn(text, start);
     return `${shown}:${line}:${column} (${code}) ${message}`;
   };

@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   bool edited = false;
   fs_lower_buf_t lower = { .record_runs = tsx && strcmp(argv[1], "tsx-map") == 0 };
   char *result = tsx
-    ? tmt_fast_strip_tsx(source, (uint32_t)size, 0, output, &length, &edited, &lower)
+    ? tmt_fast_strip_tsx(source, (uint32_t)size, 0, true, output, &length, &edited, &lower)
     : tmt_fast_strip_module(source, (uint32_t)size, 0, true, output, &length, &edited);
   if (result) {
     for (size_t i = 0; i < length; i++) printf("%02x", (unsigned)(uint8_t)result[i]);

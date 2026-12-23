@@ -7,11 +7,11 @@ import { bundle } from '../dist/index.mjs';
 // whether `k` is assigned; an assignment must keep its write trap, whatever stands around it.
 
 const befores = [
-  '', 'y\n', 'let z\n', 'let z // o\n', 'let z /* o\n */ ', '{ } ', '{ }\n', 'if (y) ', 'if\n(y) ', 'if // o\n(y) ', 'if /* o */ (y) ',
+  '', 'y\n', 'let z\n', 'let z // o\n', 'let z /* o\n */ ', '{ } ', '{ }\n', 'if (y) ', 'if\n(y) ', 'if // o\n(y) ', 'if /* o */ (y) ', 'if\f(y) ', 'if (y)\v',
   'if (f(0)) ', 'if (y) ; else ', 'while (y) ', 'for (;y;) ', 'for (const v of o) ', 'do ; while (y) ', 'l: ', 'y = ', 'y = "[" + ', 'y ? 0 : ',
 ];
 const objects = [
-  '', 'o', 'o ', 'o\n', 'o /* c */ ', 'o // c\n', '(o)', '\n(o)', 'f(0)', 'f("(")', 'f(f(o))', 'f(o)[0]', 'o.if', 'o.if(0)', 'this', 'o.p[0]', '"s"', '/x/g', '`t`', 'new f',
+  '', 'o', 'o ', 'o\f', 'o\n', 'o /* c */ ', 'o // c\n', '(o)', '\n(o)', 'f(0)', 'f("(")', 'f(f(o))', 'f(o)[0]', 'o.if', 'o.if(0)', 'this', 'o.p[0]', '"s"', '/x/g', '`t`', 'new f',
 ];
 const keys = ['k', '(k)', '0, k', '"a" + k', "'[' + k", '"it\'s [" + k', '[k]', 'y[k]', '{ k }', '`${k}`', '...[k]', '{ a: k }'];
 const arounds: Array<(target: string) => string> = [

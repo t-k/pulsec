@@ -28,7 +28,7 @@ char *wasm_strip(const uint8_t *s, size_t n, uint32_t flags) {
     return OOM;
   bool edited = false;
   fs_lower_buf_t buf = {0};
-  char *result = flags & 1 ? tmt_fast_strip_tsx(s, n, 0, out, &length, &edited, &buf)
+  char *result = flags & 1 ? tmt_fast_strip_tsx(s, n, 0, true, out, &length, &edited, &buf)
                    : tmt_fast_strip_module_ex(s, n, 0, true, out, &length,
                                               &edited, &buf);
   return RESULT(result);

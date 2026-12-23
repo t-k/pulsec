@@ -125,11 +125,15 @@ function describe(error: unknown): string {
     : message
 }
 
-/** pulsec-check-cの診断には修正が付かないので、no-debuggerは構文だけの走査で置き換える。 */
+/**
+ * pulsec-check-cの診断には修正が付かないので、no-debuggerの修正は構文だけの走査から借りる。走査は`debugger`という
+ * フィールドを文と取り違えることがあるので、診断と同じ位置から始まる修正だけを使う。
+ */
 function withDebuggerFixes(file: string, text: string, results: readonly LintDiagnostic[]): LintDiagnostic[] {
   const own = results.filter((d) => d.fileName === file)
   if (!own.some((d) => d.ruleId === 'no-debugger' && !d.fix)) return own
-  return [...own.filter((d) => d.ruleId !== 'no-debugger'), ...scanDebuggerStatements(file, text)]
+  const fixes = new Map(scanDebuggerStatements(file, text).map((d) => [d.start, d.fix]))
+  return own.map((d) => (d.ruleId === 'no-debugger' && !d.fix && fixes.has(d.start) ? { ...d, fix: fixes.get(d.start) } : d))
 }
 
 function list(path: string): string[] {

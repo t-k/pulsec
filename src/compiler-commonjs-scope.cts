@@ -29,6 +29,9 @@ type PatternResult = {
   hasWatchedExpr: boolean;
 };
 
+// Every line terminator of ECMAScript. A CR or U+2028 ends a `//` comment as well as an LF does.
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
 function tokenizeJs(text: string): JsToken[] | null {
   const tokens: JsToken[] = [];
   const braces: string[] = [];
@@ -59,10 +62,10 @@ function tokenizeJs(text: string): JsToken[] | null {
 
   while (at < text.length) {
     const c = text[at];
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\v' || c === '\f') { at++; continue; }
+    if (c === ' ' || c === '\t' || c === '\v' || c === '\f' || LINE_BREAK.test(c)) { at++; continue; }
     if (c === '/' && text[at + 1] === '/') {
-      const end = text.indexOf('\n', at + 2);
-      at = end < 0 ? text.length : end + 1;
+      at += 2;
+      while (at < text.length && !LINE_BREAK.test(text[at])) at++;
       continue;
     }
     if (c === '/' && text[at + 1] === '*') {
@@ -75,7 +78,7 @@ function tokenizeJs(text: string): JsToken[] | null {
       const start = at++;
       while (at < text.length && text[at] !== c) {
         if (text[at] === '\\') at += 2;
-        else if (text[at] === '\n') return null;
+        else if (text[at] === '\n' || text[at] === '\r') return null;
         else at++;
       }
       if (at >= text.length) return null;
@@ -133,7 +136,7 @@ function tokenizeJs(text: string): JsToken[] | null {
         while (at < text.length) {
           const rc = text[at];
           if (rc === '\\') { at += 2; continue; }
-          if (rc === '\n') return null;
+          if (LINE_BREAK.test(rc)) return null;
           if (inClass) { if (rc === ']') inClass = false; }
           else if (rc === '[') inClass = true;
           else if (rc === '/') { at++; break; }
@@ -381,7 +384,7 @@ function findArrowExprEnd(
       continue;
     }
     // Decline conservatively when an unbracketed arrow body crosses a line break (avoids ASI / multiline operator ambiguity).
-    if (i > startIdx && text.slice(tokens[i - 1].end, t.start).includes('\n')) {
+    if (i > startIdx && LINE_BREAK.test(text.slice(tokens[i - 1].end, t.start))) {
       return -1;
     }
     if (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '${') {
@@ -435,6 +438,28 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
       if (toks[k].value === '@') return true;
       if (toks[k].type === 'id' || toks[k].value === '.') { k--; continue; }
       break;
+    }
+    return false;
+  };
+
+  // Whether the `(` at `idx` belongs to the superclass of `class X extends Mixin(A) {`. The `{` behind it then opens
+  // the class body, and the parentheses hold arguments, no parameters.
+  const isHeritageParen = (idx: number): boolean => {
+    let k = idx - 1;
+    while (k >= 0) {
+      const { type, value, afterDot, templateClose } = tokens[k];
+      if (type === 'id' && !afterDot) {
+        if (value === 'extends') {
+          const isClass = (at: number): boolean => at >= 0 && tokens[at].type === 'id' && !tokens[at].afterDot && tokens[at].value === 'class';
+          return isClass(k - 1) || (tokens[k - 1]?.type === 'id' && isClass(k - 2));
+        }
+        if (value === 'class' || value === 'function') return false;
+      }
+      if (value === ')' || value === ']' || templateClose) {
+        k = matchOpen[k] - 1;
+      } else if (type === 'id' || type === 'tpl' || type === 'str' || value === '.' || value === '?.') {
+        k--;
+      } else return false;
     }
     return false;
   };
@@ -505,7 +530,7 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
         (i >= 2 && tokens[i - 1].value === '*' && tokens[i - 2].type === 'id' && !tokens[i - 2].afterDot && tokens[i - 2].value === 'function') ||
         (i >= 2 && tokens[i - 1].type === 'id' && tokens[i - 2].type === 'id' && !tokens[i - 2].afterDot && tokens[i - 2].value === 'function') ||
         (i >= 3 && tokens[i - 1].type === 'id' && tokens[i - 2].value === '*' && tokens[i - 3].type === 'id' && !tokens[i - 3].afterDot && tokens[i - 3].value === 'function');
-      const isSameLineMethod = after.value === '{' && !isCatch && !text.slice(tokens[close].end, after.start).includes('\n');
+      const isSameLineMethod = after.value === '{' && !isCatch && !LINE_BREAK.test(text.slice(tokens[close].end, after.start)) && !isHeritageParen(i);
       const isBlockFn = after.value === '{' && !isCatch && (isFnKeywordHead || isSameLineMethod);
       if (!isArrow && !isCatch && !isBlockFn) continue;
 
@@ -646,7 +671,7 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
               continue;
             }
             if (v === ',' || v === ';') break;
-            if (p > exprStart && text.slice(tokens[p - 1].end, tokens[p].start).includes('\n')) {
+            if (p > exprStart && LINE_BREAK.test(text.slice(tokens[p - 1].end, tokens[p].start))) {
               const prevV = tokens[p - 1].value;
               const curV = v;
               const prevEnds = tokens[p - 1].type === 'id' || tokens[p - 1].type === 'num' || tokens[p - 1].type === 'str' ||
