@@ -12,7 +12,7 @@ import {
   type LintDiagnostic,
   type ProjectOptions,
 } from './engine.mjs'
-import { tryNativeLintC, isTsUnavailableError, withNativeLintHint } from './native-lint.mjs'
+import { isTsUnavailableError, nativeLintOrThrow } from './native-lint.mjs'
 
 const digest = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex')
 const builtins = new Set([noDebugger, noFloatingPromises])
@@ -92,18 +92,7 @@ export function createProject(options: ProjectOptions = {}): LintProject {
           cacheable,
         )
       } catch (error: unknown) {
-        if (isTsUnavailableError(error)) {
-          const names = builtinRuleNames(rules)
-          if (names && options.tsconfig && !options.fix) {
-            const native = tryNativeLintC(files, {
-              ...options,
-              builtinRuleNames: names,
-              ts7FallbackOnly: true,
-            })
-            if (native !== null) return native
-          }
-          throw withNativeLintHint(error)
-        }
+        if (isTsUnavailableError(error)) return nativeLintOrThrow(error, files, builtinRuleNames(rules), options)
         throw error
       }
     }

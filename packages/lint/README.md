@@ -9,12 +9,17 @@ npm install --save-dev @pulsec/lint typescript
 ```
 
 ```sh
-npx pulsec-lint --tsconfig tsconfig.json src
+npx pulsec-lint src
+npx pulsec-lint --tsconfig tsconfig.build.json src
 npx pulsec-lint --syntax --fix src
 npx pulsec-lint --watch --cache-dir .lint-cache src
 npx pulsec-lint --preset strict --tsconfig tsconfig.json src
 npx pulsec-lint --rule await-thenable,no-misused-promises --rule no-debugger src
 ```
+
+Type-aware rules use `tsconfig.json` in the working directory unless `--tsconfig` or a config file names another one. Parent directories are not searched. `--no-tsconfig` turns this off and selects the default options listed under [Running and testing rules](#running-and-testing-rules). Files the project does not cover, such as JavaScript without `allowJs`, get a warning on stderr and only the syntax rules. If the discovered `tsconfig.json` covers none of the files, for example because it only lists project references, the CLI exits with status 2 and asks for `--tsconfig`.
+
+On TypeScript 7, or without TypeScript, the type-aware rules run only through the native `pulsec-check-c`, which needs a tsconfig. When it cannot run them, the CLI exits with status 2 and prints the reason, such as `unsupported compilerOptions.allowJs=true`. It never drops requested or default rules to report success. Pass `--syntax` if `no-debugger` alone is enough.
 
 Without `--config`, the CLI loads the first of `pulsec-lint.config.mjs`, `.js`, `.cjs`, `.mts` and `.ts` in the working directory. Parent directories are not searched. The config is an executable module, so pass `--no-config` when linting a directory you do not trust.
 

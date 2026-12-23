@@ -138,10 +138,11 @@ test('TS 7.x project: syntax-only mode and --fix work without TS 6 or pulsec-che
   assert.equal(diags[0].line, 2)
   assert.equal(diags[0].column, 1)
 
-  // No --tsconfig, no --syntax: falls back cleanly to syntax-only on TS 7
+  // --syntaxがなければ、型を使う既定のルールを黙って外さずに失敗する
   const noTsconfig = spawnSync(process.execPath, [cli, '--json', 'src'], { cwd, env, encoding: 'utf8' })
-  assert.equal(noTsconfig.status, 1, noTsconfig.stderr)
-  assert.equal(JSON.parse(noTsconfig.stdout)[0].ruleId, 'no-debugger')
+  assert.equal(noTsconfig.status, 2, noTsconfig.stderr)
+  assert.equal(noTsconfig.stdout, '')
+  assert.match(noTsconfig.stderr, /--syntax/)
 
   // --syntax --fix edits file in place without TS 6
   const fixed = spawnSync(process.execPath, [cli, '--syntax', '--fix', 'src'], { cwd, env, encoding: 'utf8' })

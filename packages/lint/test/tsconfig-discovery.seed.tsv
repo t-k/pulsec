@@ -1,0 +1,10 @@
+Discovered	Flag	Rules	Compiler	Native
+project	none	default	ts7	yes
+project	none	default	ts7	off
+project	none	default	ts7	declines
+absent	none	default	ts7	off
+absent	none	default	ts7	yes
+project	none	default	ts6	yes
+solution	none	default	ts6	yes
+project	syntax	default	ts7	off
+project	no-tsconfig	default	ts7	yes

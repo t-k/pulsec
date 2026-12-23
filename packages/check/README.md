@@ -108,6 +108,8 @@ A separate literal-data grammar accepts comments, omitted final semicolons, nest
 
 `pulsec-check-c check` requires `"strict": true` in `tsconfig.json` (projects without `strict: true` or using unsupported compiler options decline safely with exit code 2; use the JavaScript `pulsec-check` CLI for non-strict projects, while `pulsec-check-c lint` runs on its own lint path).
 
+Options that only repeat a value already in effect are accepted: `true` for the members of `strict`, `false` for `noStrictGenericChecks` and `noPropertyAccessFromIndexSignature`, and `allowSyntheticDefaultImports: true` with `esModuleInterop`, `moduleResolution: "bundler"` or an `ESNext`, `Preserve`, `Node16` or `NodeNext` module. Turning off a member of `strict` declines, except for `strictPropertyInitialization` and `useUnknownInCatchVariables`, which are supported. A package without its own type declarations is resolved through `node_modules/@types`, and its JavaScript is never read for types.
+
 Across 19 pinned real-world TypeScript projects, pure C11 Check v2 achieves `Unsupported: 0` with 100% diagnostic parity and beats `tsc 6.0.3` on all 19 projects (fresh process, warm FS, no result cache, 5-round median on GitHub Actions `ubuntu-24.04` x64):
 
 | Project | Pure C11 Check v2 (ms) | `tsc 6.0.3` (ms) | Speedup |

@@ -449,168 +449,298 @@ typedef struct {
   bool declaration, composite, declaration_map, declaration_only, inline_sources, source_map, inline_map;
   Json *preserve_const_enums;
   bool source_root, map_root, declaration_disabled;
+  /* strictが既に有効にする指定のうち、trueと明示された最後の名前。 */
+  const char *strict_member;
+  bool synthetic_default, es_interop;
 } Config;
-static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
-  bool relative = spec[0] == '.' || spec[0] == '/';
-  for (;;) {
-    char *base = relative ? join(a, dir, spec) : join(a, join(a, dir, "node_modules"), spec);
-    if (config) {
-      if (regular(base))
-        return base;
-      char *path = format(a, "%s.json", base);
+/* kは_forallの束縛変数になる。括弧で囲むとPALがキャストと読むので、囲まない。 */
+#define ENTRY_PARENT_AT(s, n, k) \
+  (k + 1u < n && s[k] == 46u && s[k + 1u] == 46u && (k == 0u || s[k - 1u] == 47u) && (k + 2u == n || s[k + 2u] == 47u))
+#define ENTRY_BYTE_OK(s, n, k) (s[k] >= 32u && s[k] != 127u && s[k] != 92u && !ENTRY_PARENT_AT(s, n, k))
+
+/* package.jsonが指すパスを、パッケージの中の相対パスとして扱ってよいか。 */
+static bool is_package_entry(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return ==> (n > 0u && s[0] != 47u && _forall(size_t j, j < n ==> ENTRY_BYTE_OK(s, n, j))))
+  _ensures((n > 0u && s[0] != 47u && _forall(size_t j, j < n ==> ENTRY_BYTE_OK(s, n, j))) ==> return)
+{
+  if (n == 0u || s[0] == 47u)
+    return false;
+  size_t i = 0;
+  while (i < n)
+    _invariant(_live(i))
+    _invariant(i <= n && s._length == n && n > 0u && s[0] != 47u)
+    _invariant(_forall(size_t j, j < i ==> ENTRY_BYTE_OK(s, n, j)))
+    _decreases(n - i)
+  {
+    if (s[i] < 32u || s[i] == 127u || s[i] == 92u)
+      return false;
+    if (i + 1u < n && s[i] == 46u && s[i + 1u] == 46u && (i == 0u || s[i - 1u] == 47u) &&
+        (i + 2u == n || s[i + 2u] == 47u))
+      return false;
+    i++;
+  }
+  return true;
+}
+
+/* 末尾のJavaScriptの拡張子の長さ。.jsは3、.jsx・.mjs・.cjsは4、それ以外は0。 */
+static size_t js_extension_len(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures((n >= 3u && s[n - 3u] == 46u && s[n - 2u] == 106u && s[n - 1u] == 115u) ==> return == 3u)
+  _ensures((n >= 4u && s[n - 4u] == 46u && ((s[n - 3u] == 106u && s[n - 2u] == 115u && s[n - 1u] == 120u) ||
+      ((s[n - 3u] == 109u || s[n - 3u] == 99u) && s[n - 2u] == 106u && s[n - 1u] == 115u))) ==> return == 4u)
+  _ensures(return == 0u || return == 3u || return == 4u)
+  _ensures(return == 3u ==> (n >= 3u && s[n - 3u] == 46u && s[n - 2u] == 106u && s[n - 1u] == 115u))
+  _ensures(return == 4u ==> (n >= 4u && s[n - 4u] == 46u && ((s[n - 3u] == 106u && s[n - 2u] == 115u && s[n - 1u] == 120u) ||
+      ((s[n - 3u] == 109u || s[n - 3u] == 99u) && s[n - 2u] == 106u && s[n - 1u] == 115u))))
+{
+  if (n >= 3u && s[n - 3u] == 46u && s[n - 2u] == 106u && s[n - 1u] == 115u)
+    return 3u;
+  if (n < 4u || s[n - 4u] != 46u)
+    return 0u;
+  if (s[n - 3u] == 106u && s[n - 2u] == 115u && s[n - 1u] == 120u)
+    return 4u;
+  if ((s[n - 3u] == 109u || s[n - 3u] == 99u) && s[n - 2u] == 106u && s[n - 1u] == 115u)
+    return 4u;
+  return 0u;
+}
+
+/* typesVersionsの範囲のうち、対応する最古のTypeScript 5.9に当たらないと言い切れる形。
+   `<M.m`と`<=M.m`(一桁ずつで5.8以下)だけを認める。 */
+#define OLD_TYPES_VERSION(s, k) \
+  (s[k] >= 48u && s[k + 1u] == 46u && s[k + 2u] >= 48u && s[k + 2u] <= 57u && \
+   (s[k] < 53u || (s[k] == 53u && s[k + 2u] <= 56u)))
+static bool is_old_types_version(_array const uint8_t *s, size_t n)
+  _requires(s._length == n)
+  _ensures(return == ((n == 4u && s[0] == 60u && OLD_TYPES_VERSION(s, 1u)) ||
+                      (n == 5u && s[0] == 60u && s[1] == 61u && OLD_TYPES_VERSION(s, 2u))))
+{
+  if (n == 4u)
+    return s[0] == 60u && OLD_TYPES_VERSION(s, 1u);
+  if (n == 5u)
+    return s[0] == 60u && s[1] == 61u && OLD_TYPES_VERSION(s, 2u);
+  return false;
+}
+
+/* rootの中にある通常ファイルなら、その実体のパス。 */
+static const char *contained_file(Arena *a, const char *root, const char *path) {
+  char real_root[PATH_MAX], real_path[PATH_MAX];
+  if (!path || !realpath(root, real_root) || !realpath(path, real_path) || !regular(real_path))
+    return NULL;
+  size_t n = strlen(real_root);
+  bool inside = !strncmp(real_path, real_root, n) && (real_path[n] == '/' || (n == 1 && real_root[0] == '/'));
+  return inside ? format(a, "%s", real_path) : NULL;
+}
+
+/* TypeScriptが型を読むファイル。JavaScriptを指すパスは、隣の型宣言へ読み替える。JavaScript自体は返さない。 */
+static const char *typed_file(Arena *a, const char *path, bool implicit_extension) {
+  if (ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts"))
+    return regular(path) ? path : NULL;
+  size_t n = strlen(path), cut = js_extension_len((const uint8_t *)path, n);
+  if (!cut && !implicit_extension)
+    return NULL;
+  static const char *const plain[] = {".ts", ".tsx", ".d.ts", NULL}, *const jsx[] = {".tsx", ".ts", ".d.ts", NULL},
+                    *const esm[] = {".mts", ".d.mts", NULL}, *const cjs[] = {".cts", ".d.cts", NULL};
+  const char *const *extensions = ends(path, ".mjs") ? esm : ends(path, ".cjs") ? cjs : ends(path, ".jsx") ? jsx : plain;
+  for (; *extensions; extensions++) {
+    char *candidate = format(a, "%.*s%s", (int)(n - cut), path, *extensions);
+    if (regular(candidate))
+      return candidate;
+  }
+  return NULL;
+}
+
+/* DefinitelyTypedでの名前。`p/sub`は`@types/p/sub`、`@s/p/sub`は`@types/s__p/sub`になる。 */
+static const char *definitely_typed_spec(Arena *a, const char *spec) {
+  if (!strncmp(spec, "@types/", 7))
+    return NULL;
+  if (*spec != '@')
+    return format(a, "@types/%s", spec);
+  const char *slash = strchr(spec, '/');
+  return slash ? format(a, "@types/%.*s__%s", (int)(slash - (spec + 1)), spec + 1, slash + 1) : NULL;
+}
+
+/* 1つのディレクトリ(パッケージ名ならその下のnode_modules)だけを調べる。
+   stopは、見つからなかったものの、TypeScriptが別の答えを出し得るので探索を打ち切るべきことを示す。 */
+static const char *locate_level(Arena *a, const char *dir, const char *spec, bool config, bool definitely_typed,
+                                bool *stop) {
+  bool relative = spec[0] == '.' || spec[0] == '/', untyped_export = false;
+  char *base = relative ? join(a, dir, spec) : join(a, join(a, dir, "node_modules"), spec);
+  Json *manifest = NULL;
+  const char *found = NULL;
+  if (config) {
+    if (regular(base))
+      return base;
+    char *path = format(a, "%s.json", base);
+    if (regular(path))
+      return path;
+  } else {
+    if (!relative) {
+      const char *slash = strchr(spec, '/');
+      if (slash && spec[0] == '@')
+        slash = strchr(slash + 1, '/');
+      char *nm_dir = join(a, dir, "node_modules");
+      char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : base;
+      if (directory(pkg_root)) {
+        manifest = read_json(a, join(a, pkg_root, "package.json"));
+        Json *versions = get(manifest, "typesVersions");
+        for (Json *k = definitely_typed && versions ? versions->child : NULL; k; k = k->next)
+          if (!k->key || !is_old_types_version((const uint8_t *)k->key, strlen(k->key))) {
+            *stop = true;
+            return NULL;
+          }
+        Json *exports = get(manifest, "exports");
+        if (exports) {
+          const char *sub_key = slash ? format(a, ".%s", slash) : ".";
+          Json *target = NULL;
+          if (exports->kind == '"') {
+            if (!slash)
+              target = exports;
+          } else if (exports->kind == '{') {
+            target = get(exports, sub_key);
+            if (!target && !slash) {
+              bool has_subpath_keys = false;
+              for (Json *k = exports->child; k; k = k->next) {
+                if (k->key && k->key[0] == '.') {
+                  has_subpath_keys = true;
+                  break;
+                }
+              }
+              if (!has_subpath_keys)
+                target = exports;
+            }
+          }
+          if (!target && definitely_typed) {
+            *stop = true;
+            return NULL;
+          }
+          const char *entry = NULL;
+          if (target && target->kind == '"') {
+            entry = target->value;
+          } else if (target && target->kind == '{') {
+            entry = value(target, "types");
+            const char *fallback = NULL;
+            for (Json *k = target->child; k && !entry; k = k->next) {
+              if (!k->key)
+                continue;
+              if (!strncmp(k->key, "types@", 6) &&
+                  !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6))) {
+                *stop = true;
+                return NULL;
+              }
+              if (!eq(k->key, "import") && !eq(k->key, "require") && !eq(k->key, "default") && !eq(k->key, "node"))
+                continue;
+              if (k->kind == '{') {
+                entry = value(k, "types");
+                if (!entry && !fallback)
+                  fallback = value(k, "default");
+              } else if (k->kind == '"' && !fallback) {
+                fallback = k->value;
+              }
+            }
+            /* typesの値が条件オブジェクトなら、JavaScriptを指す条件より先に選ばれる。下の探索に任せる。 */
+            if (!entry && !get(target, "types"))
+              entry = fallback;
+          }
+          if (entry && is_package_entry((const uint8_t *)entry, strlen(entry))) {
+            found = contained_file(a, pkg_root, typed_file(a, join(a, pkg_root, entry), false));
+            if (found)
+              return found;
+            untyped_export = true;
+          }
+        }
+      }
+    }
+    if (ends(base, ".js") || ends(base, ".mjs") || ends(base, ".cjs"))
+      *strrchr(base, '.') = 0;
+    if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
+      found = base;
+    const char *extensions[] = {".ts", ".tsx", ".d.ts", ".mts", ".cts"};
+    for (size_t i = 0; !found && i < 5; i++) {
+      char *path = format(a, "%s%s", base, extensions[i]);
+      if (regular(path)) {
+        if (!relative) {
+          const char *slash = strchr(spec, '/');
+          if (slash && spec[0] == '@')
+            slash = strchr(slash + 1, '/');
+          char *nm_dir = join(a, dir, "node_modules");
+          char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : nm_dir;
+          if (!contained_file(a, directory(pkg_root) ? pkg_root : nm_dir, path))
+            continue;
+        }
+        found = path;
+      }
+    }
+  }
+  if (!found && directory(base)) {
+    Json *pkg = read_json(a, join(a, base, "package.json"));
+    const char *entry = value(pkg, config ? "tsconfig" : "types");
+    if (!entry && !config)
+      entry = value(pkg, "typings");
+    if (entry && entry[0]) {
+      if (!is_package_entry((const uint8_t *)entry, strlen(entry))) {
+        *stop = true;
+        return NULL;
+      }
+      char *joined = join(a, base, entry);
+      found = contained_file(a, base, joined);
+      if (!found && regular(joined)) {
+        *stop = true;
+        return NULL;
+      }
+    } else if (!config && value(pkg, "main")) {
+      /* TypeScriptは、mainが指すJavaScriptの隣にある型宣言をindex.d.tsより先に読む。 */
+      const char *main = value(pkg, "main");
+      if (is_package_entry((const uint8_t *)main, strlen(main))) {
+        char *joined = join(a, base, main);
+        const char *typed = typed_file(a, joined, true);
+        if (!typed && directory(joined))
+          typed = typed_file(a, join(a, joined, "index"), true);
+        found = contained_file(a, base, typed);
+        if (typed && !found)
+          *stop = true;
+      } else if (main[0])
+        *stop = true;
+      if (*stop)
+        return NULL;
+    }
+    if (!found && config) {
+      char *path = join(a, base, "tsconfig.json");
       if (regular(path))
         return path;
-    } else {
-      if (!relative) {
-        const char *slash = strchr(spec, '/');
-        if (slash && spec[0] == '@')
-          slash = strchr(slash + 1, '/');
-        char *nm_dir = join(a, dir, "node_modules");
-        char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : base;
-        if (directory(pkg_root)) {
-          Json *pkg = read_json(a, join(a, pkg_root, "package.json"));
-          Json *exports = get(pkg, "exports");
-          if (exports) {
-            const char *sub_key = slash ? format(a, ".%s", slash) : ".";
-            Json *target = NULL;
-            if (exports->kind == '"') {
-              if (!slash)
-                target = exports;
-            } else if (exports->kind == '{') {
-              target = get(exports, sub_key);
-              if (!target && !slash) {
-                bool has_subpath_keys = false;
-                for (Json *k = exports->child; k; k = k->next) {
-                  if (k->key && k->key[0] == '.') {
-                    has_subpath_keys = true;
-                    break;
-                  }
-                }
-                if (!has_subpath_keys)
-                  target = exports;
-              }
-            }
-            const char *entry = NULL;
-            if (target && target->kind == '"') {
-              entry = target->value;
-            } else if (target && target->kind == '{') {
-              entry = value(target, "types");
-              const char *fallback = NULL;
-              for (Json *k = target->child; k && !entry; k = k->next) {
-                if (!k->key)
-                  continue;
-                if (!eq(k->key, "import") && !eq(k->key, "require") && !eq(k->key, "default") && !eq(k->key, "node"))
-                  continue;
-                if (k->kind == '{') {
-                  entry = value(k, "types");
-                  if (!entry && !fallback)
-                    fallback = value(k, "default");
-                } else if (k->kind == '"' && !fallback) {
-                  fallback = k->value;
-                }
-              }
-              if (!entry)
-                entry = fallback;
-            }
-            if (entry && entry[0]) {
-              bool invalid_entry = entry[0] == '/' || strchr(entry, '\\') != NULL || eq(entry, "..") ||
-                                   !strncmp(entry, "../", 3) || strstr(entry, "/../") != NULL || ends(entry, "/..");
-              for (const unsigned char *s = (const unsigned char *)entry; !invalid_entry && *s; s++)
-                invalid_entry = is_control_byte(*s);
-              if (!invalid_entry) {
-                char *joined = join(a, pkg_root, entry);
-                char real_base[PATH_MAX], real_entry[PATH_MAX];
-                if (realpath(pkg_root, real_base) && realpath(joined, real_entry)) {
-                  size_t base_len = strlen(real_base);
-                  bool inside = !strncmp(real_entry, real_base, base_len) &&
-                                (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
-                  if (inside && regular(real_entry))
-                    return format(a, "%s", real_entry);
-                }
-              }
-            }
-          }
-        }
-      }
-      if (ends(base, ".js") || ends(base, ".mjs") || ends(base, ".cjs"))
-        *strrchr(base, '.') = 0;
-      if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
-        return base;
-      const char *extensions[] = {".ts", ".tsx", ".d.ts", ".mts", ".cts"};
-      for (size_t i = 0; i < 5; i++) {
-        char *path = format(a, "%s%s", base, extensions[i]);
-        if (regular(path)) {
-          if (!relative) {
-            char real_base[PATH_MAX], real_entry[PATH_MAX];
-            const char *slash = strchr(spec, '/');
-            if (slash && spec[0] == '@')
-              slash = strchr(slash + 1, '/');
-            char *nm_dir = join(a, dir, "node_modules");
-            char *pkg_root = slash ? join(a, nm_dir, format(a, "%.*s", (int)(slash - spec), spec)) : nm_dir;
-            if (!realpath(pkg_root, real_base) && !realpath(nm_dir, real_base))
-              continue;
-            if (!realpath(path, real_entry))
-              continue;
-            size_t base_len = strlen(real_base);
-            bool inside = !strncmp(real_entry, real_base, base_len) &&
-                          (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
-            if (!inside)
-              continue;
-          }
-          return path;
-        }
-      }
-    }
-    if (directory(base)) {
-      Json *pkg = read_json(a, join(a, base, "package.json"));
-      const char *entry = value(pkg, config ? "tsconfig" : "types");
-      if (!entry && !config)
-        entry = value(pkg, "typings");
-      if (entry && entry[0]) {
-        bool invalid_entry = entry[0] == '/' || strchr(entry, '\\') != NULL || eq(entry, "..") ||
-                             !strncmp(entry, "../", 3) || strstr(entry, "/../") != NULL || ends(entry, "/..");
-        for (const unsigned char *s = (const unsigned char *)entry; !invalid_entry && *s; s++)
-          invalid_entry = is_control_byte(*s);
-        if (invalid_entry)
+    } else if (!found) {
+      const char *index[] = {"index.ts", "index.tsx", "index.d.ts"};
+      for (int i = 0; !found && i < 3; i++) {
+        char *path = join(a, base, index[i]);
+        if (!regular(path))
+          continue;
+        if (!relative && !contained_file(a, base, path)) {
+          *stop = true;
           return NULL;
-        char *joined = join(a, base, entry);
-        char real_base[PATH_MAX], real_entry[PATH_MAX];
-        if (realpath(base, real_base) && realpath(joined, real_entry)) {
-          size_t base_len = strlen(real_base);
-          bool inside = !strncmp(real_entry, real_base, base_len) &&
-                        (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
-          if (!inside)
-            return NULL;
-          if (regular(real_entry))
-            return format(a, "%s", real_entry);
         }
-      }
-      if (config) {
-        char *path = join(a, base, "tsconfig.json");
-        if (regular(path))
-          return path;
-      } else {
-        const char *index[] = {"index.ts", "index.tsx", "index.d.ts"};
-        for (int i = 0; i < 3; i++) {
-          char *path = join(a, base, index[i]);
-          if (regular(path)) {
-            if (!relative) {
-              char real_base[PATH_MAX], real_entry[PATH_MAX];
-              if (!realpath(base, real_base) || !realpath(path, real_entry))
-                return NULL;
-              size_t base_len = strlen(real_base);
-              bool inside = !strncmp(real_entry, real_base, base_len) &&
-                            (real_entry[base_len] == '/' || (base_len == 1 && real_base[0] == '/'));
-              if (!inside)
-                return NULL;
-            }
-            return path;
-          }
-        }
+        found = path;
       }
     }
-    if (relative || eq(dir, "/"))
-      return NULL;
+  }
+  /* exportsを読む設定では型なし、読まない設定では型ありになる。どちらかを決めずに辞退する。
+     typesVersionsだけが型の場所を示すパッケージも、@typesで代用しない。 */
+  if ((found && untyped_export) || (!found && get(manifest, "typesVersions"))) {
+    *stop = true;
+    return NULL;
+  }
+  return found;
+}
+
+static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
+  bool relative = spec[0] == '.' || spec[0] == '/', stop = false;
+  const char *typed_spec = relative || config ? NULL : definitely_typed_spec(a, spec);
+  for (;;) {
+    const char *path = locate_level(a, dir, spec, config, false, &stop);
+    /* 型を持たないパッケージの宣言は@typesにある。TypeScriptと同じく、祖先へ進む前に同じ階層で探す。 */
+    if (!path && !stop && typed_spec)
+      path = locate_level(a, dir, typed_spec, false, true, &stop);
+    if (path || stop || relative || eq(dir, "/"))
+      return path;
     dir = parent(a, dir);
   }
 }
@@ -663,6 +793,15 @@ static bool is_valid_jsx_factory_bytes(_array const uint8_t *s, size_t n)
   }
   return true;
 }
+/* strictが有効にする指定のうち、個別の値を保持しないもの。 */
+static bool strict_member(const char *key) {
+  const char *names[] = {"noImplicitAny", "strictNullChecks", "strictFunctionTypes", "strictBindCallApply",
+                         "strictBuiltinIteratorReturn", "noImplicitThis", "alwaysStrict", NULL};
+  for (int i = 0; names[i]; i++)
+    if (eq(key, names[i]))
+      return true;
+  return false;
+}
 static bool supported_option(Json *j) {
   const char *targets[] = {"es2015", "es6",    "es2016", "es2017", "es2018", "es2019", "es2020",
                            "es2021", "es2022", "es2023", "es2024", "es2025", "esnext", NULL};
@@ -708,6 +847,13 @@ static bool supported_option(Json *j) {
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
+  /* trueは、strictやmoduleが既に有効にしている値の書き直しかを、継承を解決した後で確かめる。
+     falseは検査を弱めるので受け付けない。 */
+  if (strict_member(j->key) || eq(j->key, "allowSyntheticDefaultImports"))
+    return j->kind == 't';
+  /* 既定値と同じfalseだけを受け付ける。 */
+  if (eq(j->key, "noStrictGenericChecks") || eq(j->key, "noPropertyAccessFromIndexSignature"))
+    return j->kind == 'f';
   return false;
 }
 static bool segmenter_lib(const char *name) {
@@ -931,7 +1077,13 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     c->paths = get(opts, "paths");
     c->base = dir;
   }
+  if (get(opts, "allowSyntheticDefaultImports"))
+    c->synthetic_default = get(opts, "allowSyntheticDefaultImports")->kind == 't';
+  if (get(opts, "esModuleInterop"))
+    c->es_interop = get(opts, "esModuleInterop")->kind == 't';
   for (Json *j = opts ? opts->child : NULL; j; j = j->next) {
+    if (strict_member(j->key) && j->kind == 't')
+      c->strict_member = j->key;
     bool bad_opt = (!p->lint && (!supported_option(j) || (eq(j->key, "strict") && j->kind != 't'))) ||
                    (eq(j->key, "allowJs") && j->kind == 't');
     if (bad_opt) {
@@ -1617,6 +1769,20 @@ bool load_project(Project *p, const char *path) {
       ((c.inline_sources || c.source_root) && !c.source_map && !c.inline_map) || (c.source_map && c.inline_map) ||
       ((p->isolated || p->verbatim) && c.preserve_const_enums && c.preserve_const_enums->kind == 'f'))
     p->unsupported_config = true;
+  const char *widened = NULL;
+  if (!p->lint && c.strict_member && !p->strict)
+    widened = c.strict_member;
+  /* この条件の下では、allowSyntheticDefaultImportsは明示しなくても有効になる。 */
+  else if (!p->lint && c.synthetic_default && !c.es_interop && !(c.resolution && !strcasecmp(c.resolution, "bundler")) &&
+           !(c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16") ||
+                          !strcasecmp(c.module, "esnext") || !strcasecmp(c.module, "preserve"))))
+    widened = "allowSyntheticDefaultImports";
+  if (widened) {
+    p->unsupported_config = true;
+    const char *entry = format(a, "%s=true", widened);
+    c.unsupported_opts = c.unsupported_opts ? format(a, "%s, %s", c.unsupported_opts, entry) : entry;
+    c.unsupported_opt_count++;
+  }
   if (c.unsupported_opt_count == 1)
     p->unsupported_reason = format(a, "unsupported compilerOptions.%s", c.unsupported_opts);
   else if (c.unsupported_opt_count > 1)
@@ -1651,13 +1817,8 @@ bool load_project(Project *p, const char *path) {
             bad_reason = "unsupported compilerOptions.types entry 'node'";
         } else {
 #ifndef PULSEC_LINT_ONLY
-          const char *dt_name = name;
-          if (name[0] == '@') {
-            const char *slash = strchr(name + 1, '/');
-            if (slash)
-              dt_name = format(a, "%.*s__%s", (int)(slash - (name + 1)), name + 1, slash + 1);
-          }
-          const char *entry = p->check_v2 ? locate(a, cfg_dir, format(a, "@types/%s", dt_name), false) : NULL;
+          const char *typed_name = definitely_typed_spec(a, name);
+          const char *entry = p->check_v2 && typed_name ? locate(a, cfg_dir, typed_name, false) : NULL;
           if (!entry && p->check_v2)
             entry = locate(a, cfg_dir, name, false);
           if (!entry) {

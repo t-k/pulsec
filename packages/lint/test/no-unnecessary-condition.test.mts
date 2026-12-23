@@ -195,3 +195,31 @@ test('no-unnecessary-condition messages and RuleTester', () => {
     invalid: [{ code: 'export function g(x: { a: number }) { if (x) {} }', errors: 1 }],
   })
 })
+
+// exactOptionalPropertyTypesでは、省略可能プロパティの型の表示からundefinedが落ちる。値は読み出すとundefinedになり得る。
+test('no-unnecessary-condition keeps optional chains on optional properties under exactOptionalPropertyTypes', (t) => {
+  for (const options of [{ exactOptionalPropertyTypes: true }, {}]) {
+    const necessary = [
+      'declare const p: { v?: { b?: string } } | undefined; export const a = p?.v?.b;',
+      'declare const p: { v?: { b: string } }; export const a = p.v?.b;',
+      'declare const p: { v?: { w?: { b: string } } } | undefined; export const a = p?.v?.w?.b;',
+      'declare const p: { m?(): string } | undefined; export const a = p?.m?.();',
+      'declare const p: { m(): { v?: { b: string } } } | undefined; export const a = p?.m().v?.b;',
+      'declare const p: { v?: { b: string }[] } | undefined; export const a = p?.v?.[0];',
+      'declare const p: { v?: { b: string } } | { v: { b: string } } | undefined; export const a = p?.v?.b;',
+      'interface O { v?: { b: string } } declare const p: Partial<Readonly<O>> | null; export const a = p?.v?.b;',
+      'declare const p: { v: { b: string } | undefined } | undefined; export const a = p?.v?.b;',
+      'declare const p: { v: [x?: { b: string }] } | undefined; export const a = p?.v[0]?.b;',
+      'export function g<T extends { v?: { b: string } }>(p: T | undefined) { return p?.v?.b; }',
+    ]
+    for (const source of necessary) compare(t, source, 0, false, options)
+    const unnecessary = [
+      'declare const p: { v: { b?: string } } | undefined; export const a = p?.v?.b;',
+      'declare const p: { v?: { w: { b?: string } } } | undefined; export const a = p?.v?.w?.b;',
+      'declare const p: { v: { b?: string } }; export const a = p.v?.b;',
+      'declare const p: { m(): string } | undefined; export const a = p?.m?.();',
+      'declare const p: Required<{ v?: { b: string } }> | undefined; export const a = p?.v?.b;',
+    ]
+    for (const source of unnecessary) compare(t, source, 1, false, options)
+  }
+})

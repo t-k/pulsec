@@ -24,6 +24,8 @@ export interface NativeLintOptions {
   builtinRuleNames?: readonly string[]
   ts7FallbackOnly?: boolean
   onOutsideProgram?: (file: string) => void
+  /** pulsec-check-cを使えなかった理由を受け取る。「pulsec-check-cは」に続く英語の節で渡す。 */
+  onDecline?: (reason: string) => void
   readFile?: (file: string) => string
 }
 
@@ -430,11 +432,13 @@ export function isTsUnavailableError(error: unknown): error is TsErrorLike {
   return code === 'TYPESCRIPT_UNSUPPORTED_VERSION' || code === 'TYPESCRIPT_REQUIRED'
 }
 
-export function withNativeLintHint(error: unknown): unknown {
+/** TypeScriptのJavaScript APIがないときのエラーに、pulsec-check-cも使えなかった理由を足す。 */
+export function withNativeLintHint(error: unknown, reason?: string): unknown {
   if (!isTsUnavailableError(error)) return error
   if (typeof error.message === 'string' && error.message.includes('pulsec-check-c')) return error
-  const hint =
-    ' For built-in rules with --tsconfig on TypeScript 7, build pulsec-check-c (or unset PULSEC_LINT_NO_NATIVE).'
+  const hint = reason
+    ? ` pulsec-check-c can run the built-in rules without it, but ${reason}.`
+    : ' pulsec-check-c can run the built-in rules without it on files of a project with a tsconfig.'
   const next = new Error(error.message + hint) as TsErrorLike
   next.code = error.code
   if (error.foundVersion) next.foundVersion = error.foundVersion
@@ -656,19 +660,60 @@ interface RawNativeDiagnostic {
   end?: unknown
 }
 
+/** pulsec-check-cの標準エラーから、最初の原因を1行で取り出す。 */
+function declineReason(stderr: string): string {
+  const lines = stderr
+    .split(/[\r\n]+/)
+    .map((line) => line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim())
+    .filter(Boolean)
+  if (!lines.length) return 'it declined this project without giving a reason'
+  // 依存先が辞退しただけのファイルより、原因になったファイルを優先する。
+  const cause = lines.find((line) => !line.includes('dependency declined')) ?? lines[0]
+  const text = cause.length > 400 ? cause.slice(0, 400) + '...' : cause
+  return `it declined this project: ${text}${lines.length > 1 ? ` (and ${lines.length - 1} more)` : ''}`
+}
+
+/** TypeScriptのJavaScript APIが使えないときの代替。pulsec-check-cでも動かせなければ、理由を付けて投げ直す。 */
+export function nativeLintOrThrow(
+  error: unknown,
+  files: readonly string[],
+  ruleNames: readonly string[] | null,
+  options: NativeLintOptions,
+): LintDiagnostic[] {
+  let reason: string | undefined
+  if (ruleNames) {
+    const results = tryNativeLintC(files, {
+      ...options,
+      builtinRuleNames: ruleNames,
+      ts7FallbackOnly: true,
+      onDecline: (value) => {
+        reason = value
+      },
+    })
+    if (results !== null) return results
+  } else reason = 'it only runs the built-in rules'
+  throw withNativeLintHint(error, reason)
+}
+
 export function tryNativeLintC(
   files: readonly string[],
   options: NativeLintOptions = {},
   cwd = process.cwd(),
 ): LintDiagnostic[] | null {
-  if (process.env.PULSEC_LINT_NO_NATIVE === '1' || process.env.PULSEC_TS_PATH) return null
-  if (!options.tsconfig || options.program || options.fix) return null
+  function decline(reason: string): null {
+    options.onDecline?.(reason)
+    return null
+  }
+  if (process.env.PULSEC_LINT_NO_NATIVE === '1') return decline('PULSEC_LINT_NO_NATIVE=1 disables it')
+  if (process.env.PULSEC_TS_PATH) return decline('PULSEC_TS_PATH disables it')
+  if (options.program || options.fix) return decline('it cannot lint a given Program or apply fixes')
+  if (!options.tsconfig) return decline('it needs a tsconfig and none was given or found')
 
   const binPath = resolveNativeCheckCBin(cwd)
-  if (!binPath) return null
+  if (!binPath) return decline('its binary was not found for this platform')
 
   const ruleNames = options.builtinRuleNames
-  if (!Array.isArray(ruleNames)) return null
+  if (!Array.isArray(ruleNames)) return decline('it only runs the built-in rules')
   if (ruleNames.length === 0) return []
 
   const hasNoDebugger = ruleNames.includes('no-debugger')
@@ -680,7 +725,7 @@ export function tryNativeLintC(
     'switch-exhaustiveness-check',
     'no-unnecessary-condition',
   ]
-  if (ruleNames.some((name) => !supported.includes(name))) return null
+  if (ruleNames.some((name) => !supported.includes(name))) return decline('it only runs the built-in rules')
   const typed = ruleNames.some((name) => name !== 'no-debugger')
 
   const resolvedFiles = Array.isArray(files) ? [...new Set(files.map((f) => resolve(cwd, f)))] : []
@@ -699,7 +744,7 @@ export function tryNativeLintC(
         typed &&
         outsideFiles.some((f) => TS_EXT_RE.test(f))
       ) {
-        return null
+        return decline('some files are outside the tsconfig')
       }
     }
   }
@@ -719,22 +764,24 @@ export function tryNativeLintC(
       cwd,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      // 統計を有効にすると、辞退理由が標準エラーに文章で出なくなる。
+      env: { ...process.env, PULSEC_NATIVE_STATS: '' },
     })
-    if (res.error || res.signal) return null
-    if (res.status === 2) return null
-    if (res.status !== 0 && res.status !== 1) return null
+    if (res.error || res.signal) return decline(`it failed to run (${res.error?.message ?? res.signal})`)
+    if (res.status === 2) return decline(declineReason(res.stderr || ''))
+    if (res.status !== 0 && res.status !== 1) return decline(`it exited with status ${res.status}`)
 
     const trimmed = (res.stdout || '').trim()
     if (!trimmed) {
-      if (res.status !== 0) return null
+      if (res.status !== 0) return decline('it reported diagnostics without output')
       nativeDiags = []
     } else {
       try {
         const parsed: unknown = JSON.parse(trimmed)
-        if (!Array.isArray(parsed)) return null
+        if (!Array.isArray(parsed)) return decline('it printed malformed output')
         nativeDiags = parsed
       } catch {
-        return null
+        return decline('it printed malformed output')
       }
     }
   }
