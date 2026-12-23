@@ -410,22 +410,50 @@ static bool v2_lint_is_plain_result(TypeId id)
          id == TYPE_NUMBER || id == TYPE_STRING || id == TYPE_SYMBOL || id == TYPE_BIGINT;
 }
 
-/* シグネチャの1つだけを見て、式文の呼び出しの引数を検査せずに「放置されたPromiseではない」と言えるか。
-   plainは結果の型がv2_lint_is_plain_result、provisionalは結果がまだ仮の型であること、
-   assertsは後の文の型を変えるasserts述語、siteは引数の中に報告し得る場所が残っていること。 */
-static bool v2_lint_call_sig_is_safe_skip(bool plain, bool provisional, bool asserts, bool site)
-  _ensures(return == (plain && !provisional && !asserts && !site))
+/* 呼び出しが必ず戻ると分かる結果の型の種類か。neverと、中身がneverになり得る型（型引数、未展開の型など）は含めない。 */
+static bool v2_lint_is_returning_kind(uint32_t kind)
+  _ensures(return == ((kind >= TYPE_UNKNOWN && kind <= TYPE_BIGINT && kind != TYPE_EXCEPTION && kind != TYPE_CONSTRUCTOR) ||
+                      kind == TYPE_LITERAL || kind == TYPE_UNION || kind == TYPE_FUNCTION || kind == TYPE_RECORD ||
+                      kind == TYPE_ARRAY || kind == TYPE_PROMISE || kind == TYPE_CLASS || kind == TYPE_TUPLE ||
+                      kind == TYPE_LIB || kind == TYPE_COLLECTION))
 {
-  return plain && !provisional && !asserts && !site;
+  return (kind >= TYPE_UNKNOWN && kind <= TYPE_BIGINT && kind != TYPE_EXCEPTION && kind != TYPE_CONSTRUCTOR) ||
+         kind == TYPE_LITERAL || kind == TYPE_UNION || kind == TYPE_FUNCTION || kind == TYPE_RECORD ||
+         kind == TYPE_ARRAY || kind == TYPE_PROMISE || kind == TYPE_CLASS || kind == TYPE_TUPLE ||
+         kind == TYPE_LIB || kind == TYPE_COLLECTION;
+}
+
+/* シグネチャの1つだけを見て、式文の呼び出しの引数を検査せずに済ませてよいか。settledは結果の型だけで判定が決まること、
+   provisionalは結果がまだ仮の型であること、assertsは後の文の型を変えるasserts述語。
+   引数の中の報告し得る場所は、計画の時点で調べる（v2_lint_plan_expression_statement）。 */
+static bool v2_lint_call_sig_is_safe_skip(bool settled, bool provisional, bool asserts)
+  _ensures(return == (settled && !provisional && !asserts))
+{
+  return settled && !provisional && !asserts;
 }
 
 /* 文の依存を調べた本体の中で、`asserts x is T`の呼び出しを無視してよいか。この述語が変えるのは引数xの型だけなので、
    引数の名前が、残りの検査で引くどの名前とも重ならなければ、後の文の型は変わらない。
    typed_argumentは、引数を対象にして型も書いた述語。`asserts x`は後の文を到達不能にし得るので、`asserts this`は対象が引数に現れないので含めない。 */
-static bool v2_lint_can_ignore_assertion(bool sliced, bool typed_argument, bool live)
-  _ensures(return == (sliced && typed_argument && !live))
+static bool v2_lint_can_ignore_assertion(bool typed_argument, bool live)
+  _ensures(return == (typed_argument && !live))
 {
-  return sliced && typed_argument && !live;
+  return typed_argument && !live;
+}
+
+/* クロージャの本体を、書かれた位置ですぐに検査すると、後ろの宣言を見落とすか。statementは宣言の文、closureはクロージャ、
+   scope_firstとscopeは宣言の見える範囲の、最初と最後の節の番号（後順）。 */
+static bool v2_lint_is_forward_declaration(uint32_t statement, uint32_t closure, uint32_t scope_first, uint32_t scope)
+  _ensures(return == (statement > closure && scope_first <= closure && closure < scope))
+{
+  return statement > closure && scope_first <= closure && closure < scope;
+}
+
+/* 構文木をたどる再帰を続けてよい深さか。 */
+static bool v2_lint_walk_depth_ok(unsigned depth)
+  _ensures(return == (depth <= 256u))
+{
+  return depth <= 256u;
 }
 
 /* 文を丸ごと省けるか。省いても後の文の型と報告が変わらないのは、報告し得る場所がなく、生きている名前を作らず、変えもしないとき。 */
@@ -2193,6 +2221,7 @@ enum {
   LINT_PLAN_WHOLE = 64,     /* 呼び出し先だけでは決まらなかった。計画し直しても消さない */
   LINT_PLAN_GIVE_UP = 128,  /* この本体は省かない。計画し直しても消さない */
   LINT_PLAN_READY = 256,    /* 文に出る名前がすべて生きている。名前に効く文を省いていないので、このまま検査できる */
+  LINT_PLAN_EFFECT = 512,   /* 式文は報告しない。戻らない呼び出しとasserts述語だけを調べる */
   LINT_PLAN_KEPT = LINT_PLAN_WHOLE | LINT_PLAN_GIVE_UP
 };
 
@@ -2211,10 +2240,20 @@ typedef struct {
   /* live: 報告の判定に要る名前。derived: liveから作った値の名前。条件に出ると、liveの型を絞り込むことがある。
      armed: 初期化子を分岐ごとに調べる変数と、その途中で型を引く名前。条件に出たら、その調べ方をやめる。 */
   V2LintNames live, derived, armed;
-  uint32_t root, skipped, candidates;
+  /* 本体の外で宣言した名前のうち、条件に出るとほかの変数の型を絞り込むもの（`const ok = typeof x === "string"`など）。 */
+  V2LintNames aliases;
+  uint32_t root, skipped;
+  /* 今いる場所から見える宣言だけを、内側のものほど後ろに置く。ブロックを出たら取り除く。 */
+  uint32_t candidates;
   struct { uint32_t name, declaration; } candidate[16];
-  /* mutates: 検査が外側の束縛の型を書き換えることがある文を含む。 */
-  bool changed, no_arms, mutates;
+  /* 本体のブロックで宣言した名前。文の順に並ぶ。最初に使うときに作る。 */
+  struct { uint32_t name, statement, scope; } *declared;
+  uint32_t declared_count;
+  V2LintArm *outer_arms;
+  /* 計画をたどる再帰の深さ。検査は計画と同じ道をたどるので、これより深くならない。 */
+  unsigned depth;
+  /* narrowed: 本体の外に、型を絞り込んだ変数がある。 */
+  bool changed, no_arms, collected, narrowed;
   /* 名前の集合を広げる繰り返しの1回目か。 */
   bool first;
 } V2LintSlice;
@@ -2307,7 +2346,17 @@ static bool v2_lint_is_arm_store(V2LintSlice *s, uint32_t store) {
   return true;
 }
 
-/* 部分木のどこかで、生きている名前を根とする場所に書き込むか。 */
+/* targetが、本体の外で型を絞り込んだ変数か。代入はその絞り込みを変え、本体の後の文にも残るので、本体が名前を使わなくても省けない。 */
+static bool v2_lint_is_narrowed_outside(V2LintSlice *s, uint32_t target) {
+  Checker *c = s->c;
+  const Binding *b = s->narrowed ? c->values : NULL;
+  const char *name = b ? text(c, target) : NULL;
+  while (b && !(b->assignment_type && eq(b->name, name)))
+    b = b->next;
+  return b != NULL;
+}
+
+/* 部分木のどこかで、生きている名前を根とする場所か、外で絞り込んだ変数に書き込むか。 */
 static bool v2_lint_writes_live(V2LintSlice *s, uint32_t i) {
   Checker *c = s->c;
   for (uint32_t u = v2_lint_first_node(c, i); u <= i; u++) {
@@ -2325,6 +2374,8 @@ static bool v2_lint_writes_live(V2LintSlice *s, uint32_t i) {
       continue;
     /* `a.b = v`が変えるのは、a.bから始まる参照の型だけ。生きている式にプロパティ名bが出てこなければ関係しない。 */
     target = v2_lint_unwrap(c, target);
+    if (v2_lint_is_narrowed_outside(s, target))
+      return true;
     if (node(c, target).kind == KPropertyAccessExpression && node(c, target).child_count == 2 && !v2_lint_mentions(s, &s->armed, target) &&
         !v2_lint_names_has(&s->live, c->lint_names[child(c, target, 1)]))
       continue;
@@ -2378,14 +2429,98 @@ static void v2_lint_plan(V2LintSlice *s, uint32_t i, uint16_t plan) {
 }
 
 static void v2_lint_plan_statement(V2LintSlice *, uint32_t);
-static bool v2_lint_callee_is_safe(Checker *, TypeId, bool, unsigned);
+static bool v2_lint_callee_is_safe(Checker *, TypeId, uint16_t, unsigned);
 
-/* 型を使う場所がすべて、引数の型に頼らないアロー関数の本体にあるなら、その本体だけを計画して真を返す。 */
-static bool v2_lint_plan_closures(V2LintSlice *s, uint32_t i) {
+/* 宣言の文iが、囲むスコープに作る名前を並びに足す。varは関数の本体全体で見える。 */
+static uint32_t v2_lint_declared_names(V2LintSlice *s, uint32_t i, uint32_t at) {
   Checker *c = s->c;
   V2AstNode n = node(c, i);
-  if (!v2_lint_needs_types(c, i))
+  uint32_t scope = n.parent, list = child(c, i, n.child_count - 1);
+  bool variables = n.kind == KVariableStatement;
+  if (variables && !(node(c, list).flags & 7))
+    while (scope != s->root && !v2_lint_is_scope_kind(node(c, scope).kind, false))
+      scope = node(c, scope).parent;
+  for (uint32_t k = 0; k < (variables ? node(c, list).child_count : n.child_count); k++) {
+    uint32_t name = child(c, variables ? list : i, k);
+    if (variables)
+      name = child(c, name, 0);
+    else if (node(c, name).kind != KIdentifier)
+      continue;
+    for (uint32_t u = v2_lint_first_node(c, name); u <= name; u++)
+      if (c->lint_names[u] % 2u) {
+        if (s->declared) {
+          s->declared[at].name = c->lint_names[u];
+          s->declared[at].statement = i;
+          s->declared[at].scope = scope;
+        }
+        at++;
+      }
+    if (!variables)
+      break;
+  }
+  return at;
+}
+
+/* 本体の中のブロックが宣言する名前を、文の順に集める。 */
+static void v2_lint_collect_declared(V2LintSlice *s) {
+  Checker *c = s->c;
+  s->collected = true;
+  for (unsigned pass = 0; pass < 2; pass++) {
+    uint32_t count = 0;
+    for (uint32_t u = v2_lint_first_node(c, s->root); u < s->root; u++) {
+      uint16_t kind = node(c, u).kind;
+      if ((kind == KVariableStatement || kind == KFunctionDeclaration || kind == KClassDeclaration || kind == KEnumDeclaration) &&
+          node(c, u).child_count)
+        count = v2_lint_declared_names(s, u, count);
+    }
+    if (!pass)
+      s->declared = count ? alloc_zero(c->graph.arena, count * sizeof *s->declared) : NULL;
+    s->declared_count = count;
+    if (!count)
+      return;
+  }
+}
+
+/* アロー関数iの中の名前が、iより後ろで（またはiを含む文で）宣言する変数を指すか。その束縛はまだないので、すぐに検査すると
+   外側の同じ名前の変数を引いてしまう。 */
+static bool v2_lint_reads_forward(V2LintSlice *s, uint32_t i) {
+  Checker *c = s->c;
+  if (!s->collected)
+    v2_lint_collect_declared(s);
+  uint32_t first = v2_lint_first_node(c, i), later = s->declared_count;
+  while (later && s->declared[later - 1].statement > i)
+    later--;
+  for (uint32_t u = first; later < s->declared_count && u < i; u++)
+    for (uint32_t k = later; c->lint_names[u] % 2u && k < s->declared_count; k++) {
+      uint32_t scope = s->declared[k].scope;
+      if (s->declared[k].name != c->lint_names[u] ||
+          !v2_lint_is_forward_declaration(s->declared[k].statement, i, v2_lint_first_node(c, scope), scope))
+        continue;
+      /* クロージャの中の、この場所より前にある宣言を指すなら関係しない。ハッシュ値が同じだけの名前は、多めに検査する。 */
+      uint32_t found = node(c, u).kind == KIdentifier ? v2_lint_find_declaration(c, u, text(c, u)) : V2_NONE;
+      if (found == V2_NONE || found < first || found > u)
+        return true;
+    }
+  return false;
+}
+
+static bool v2_lint_plan_closure_parts(V2LintSlice *, uint32_t);
+/* 型を使う場所がすべて、引数の型に頼らないアロー関数の本体にあるなら、その本体だけを計画して真を返す。
+   プロパティ参照の連鎖は構文解析の深さの制限を受けないので、ここで深さを制限する。 */
+static bool v2_lint_plan_closures(V2LintSlice *s, uint32_t i) {
+  if (!v2_lint_needs_types(s->c, i))
     return true;
+  if (!v2_lint_walk_depth_ok(++s->depth)) {
+    s->depth--;
+    return false;
+  }
+  bool planned = v2_lint_plan_closure_parts(s, i);
+  s->depth--;
+  return planned;
+}
+static bool v2_lint_plan_closure_parts(V2LintSlice *s, uint32_t i) {
+  Checker *c = s->c;
+  V2AstNode n = node(c, i);
   if (v2_lint_is_opaque_closure(n.kind) || (n.kind == KAwaitExpression && c->project->await_thenable))
     return false;
   if (n.kind != KArrowFunction) {
@@ -2394,7 +2529,7 @@ static bool v2_lint_plan_closures(V2LintSlice *s, uint32_t i) {
         return false;
     return true;
   }
-  if (v2_lint_is_called_in_place(c, i))
+  if (v2_lint_is_called_in_place(c, i) || v2_lint_reads_forward(s, i))
     return false;
   for (uint32_t k = 0; k + 1 < n.child_count; k++) {
     uint32_t part = child(c, i, k);
@@ -2490,6 +2625,34 @@ static uint32_t v2_lint_callee_path(Checker *c, uint32_t callee, uint32_t path[L
   return node(c, callee).kind == KIdentifier ? count : 0;
 }
 
+/* 宣言の初期化子で型を引く名前が、場所siteでも同じ変数を指し、本体の中で代入されないか。 */
+static bool v2_lint_arm_names_hold(V2LintSlice *s, uint32_t init, uint32_t site) {
+  Checker *c = s->c;
+  for (uint32_t u = v2_lint_first_node(c, init); u <= init; u++) {
+    uint16_t use = u == init ? KUnknown : node(c, node(c, u).parent).kind;
+    /* 型を引くのは、添字で参照する表と、呼び出す関数だけ。キーやプロパティの名前は結果に効かない。 */
+    if (node(c, u).kind != KIdentifier || (use != KElementAccessExpression && use != KCallExpression) || child(c, node(c, u).parent, 0) != u)
+      continue;
+    uint32_t own = v2_lint_find_declaration(c, u, text(c, u));
+    if (own == c->ast->root || v2_lint_find_declaration(c, site, text(c, u)) != own)
+      return false;
+    for (uint32_t w = v2_lint_first_node(c, s->root); w <= s->root; w++) {
+      if (c->lint_names[w] != c->lint_names[u])
+        continue;
+      uint32_t up = node(c, w).parent;
+      while (up != V2_NONE && node(c, up).kind == KParenthesizedExpression)
+        up = node(c, up).parent;
+      uint16_t kind = up == V2_NONE ? KUnknown : node(c, up).kind;
+      if (kind == KPostfixUnaryExpression || kind == KArrayLiteralExpression || kind == KShorthandPropertyAssignment ||
+          v2_lint_is_prefix_step(c, up) ||
+          ((kind == KForInStatement || kind == KForOfStatement) && v2_lint_unwrap(c, child(c, up, 0)) == w) ||
+          (kind == KBinaryExpression && v2_lint_unwrap(c, child(c, up, 0)) == w && v2_lint_is_assignment_op(node(c, child(c, up, 1)).kind)))
+        return false;
+    }
+  }
+  return true;
+}
+
 /* レシーバの変数の初期化子を省いたまま、分岐ごとに判定できる形か。 */
 static bool v2_lint_plan_arm(V2LintSlice *s, uint32_t site, uint32_t callee) {
   Checker *c = s->c;
@@ -2500,7 +2663,8 @@ static bool v2_lint_plan_arm(V2LintSlice *s, uint32_t site, uint32_t callee) {
   for (uint32_t k = 0; k < s->candidates; k++)
     if (s->candidate[k].name == c->lint_names[root])
       declaration = s->candidate[k].declaration;
-  if (declaration == V2_NONE)
+  /* ハッシュ値は別の名前とも一致する。レシーバが本当にこの宣言を指すことを、字句のスコープで確かめる。 */
+  if (declaration == V2_NONE || v2_lint_find_declaration(c, root, text(c, root)) != declaration)
     return false;
   /* 同じ名前の宣言がほかにもあれば、どちらを指すかを調べずにあきらめる。 */
   for (uint32_t u = v2_lint_first_node(c, s->root); u <= s->root; u++)
@@ -2510,7 +2674,7 @@ static bool v2_lint_plan_arm(V2LintSlice *s, uint32_t site, uint32_t callee) {
         return false;
     }
   uint32_t init = child(c, declaration, 1);
-  if (!v2_lint_arm_is_safe(c, s, init, path, count, 0))
+  if (!v2_lint_arm_names_hold(s, init, site) || !v2_lint_arm_is_safe(c, s, init, path, count, 0))
     return false;
   v2_lint_names_add(s, &s->armed, c->lint_names[root]);
   V2LintArm *arm = NEW(c->graph.arena, V2LintArm);
@@ -2521,19 +2685,30 @@ static bool v2_lint_plan_arm(V2LintSlice *s, uint32_t site, uint32_t callee) {
 
 /* `Object.assign(...)`のように、標準の名前から呼び出すと分かっていて、呼び出し先だけでは決まらない場所か。
    計画の時点で分かれば、省いた検査を途中まで進めてからやり直さずに済む。結果は計画の良し悪しにだけ効く。 */
-static bool v2_lint_is_unsettled_global(Checker *c, uint32_t callee) {
+static bool v2_lint_is_unsettled_global(Checker *c, uint32_t callee, uint16_t plan) {
   uint32_t path[LINT_PATH_MAX], root, count = v2_lint_callee_path(c, callee, path, &root);
   if (!count || find(c->values, text(c, root)) || find(c->functions, text(c, root)) || !global(c, text(c, root), SYM_VALUE))
     return false;
   const char *declined = c->modules[c->index].decline;
-  bool safe = v2_lint_callee_is_safe(c, synth_expr(c, callee), true, 0);
+  bool safe = v2_lint_callee_is_safe(c, synth_expr(c, callee), plan, 0);
   c->modules[c->index].decline = declined;
   return !safe;
 }
 
+/* 式文iの呼び出しが、後の文の型か到達可能性を変え得るか。TypeScriptは、式文の直下かカンマの両辺の呼び出しに限って、
+   asserts述語とneverを後の文に効かせる。 */
+static bool v2_lint_may_alter_flow(Checker *c, uint32_t i) {
+  uint32_t e = v2_lint_unwrap(c, child(c, i, 0));
+  V2AstNode n = node(c, e);
+  if (n.kind == KCallExpression)
+    return node(c, child(c, e, 0)).kind != KSuperKeyword;
+  return n.kind == KBinaryExpression && n.child_count == 3 && node(c, child(c, e, 1)).kind == KCommaToken &&
+      v2_lint_contains(c, e, KCallExpression);
+}
+
 static void v2_lint_plan_expression_statement(V2LintSlice *s, uint32_t i) {
   Checker *c = s->c;
-  if (!v2_lint_needs_types(c, i)) {
+  if (!v2_lint_needs_types(c, i) && !v2_lint_may_alter_flow(c, i)) {
     if (v2_lint_can_skip_stmt(false, false, v2_lint_writes_live(s, i)))
       v2_lint_plan(s, i, LINT_PLAN_SKIP);
     else
@@ -2542,11 +2717,12 @@ static void v2_lint_plan_expression_statement(V2LintSlice *s, uint32_t i) {
   }
   uint32_t call = v2_lint_unwrap(c, child(c, i, 0));
   V2AstNode n = node(c, call);
-  if (s->first && n.kind == KCallExpression && v2_lint_is_unsettled_global(c, child(c, call, 0)))
+  uint16_t effect = c->project->floating ? 0 : LINT_PLAN_EFFECT;
+  if (s->first && n.kind == KCallExpression && v2_lint_is_unsettled_global(c, child(c, call, 0), effect))
     c->lint_plan[i] |= LINT_PLAN_WHOLE;
   bool narrow = n.kind == KCallExpression && !(c->lint_plan[i] & LINT_PLAN_WHOLE) && !v2_lint_needs_types(c, child(c, call, 0)) &&
       !v2_lint_writes_live(s, i) && !v2_lint_contains(c, call, KYieldExpression);
-  uint16_t plan = LINT_PLAN_SITE;
+  uint16_t plan = LINT_PLAN_SITE | effect;
   for (uint32_t k = 1; narrow && k < n.child_count; k++) {
     uint32_t arg = child(c, call, k);
     if (v2_lint_needs_types(c, arg)) {
@@ -2561,7 +2737,7 @@ static void v2_lint_plan_expression_statement(V2LintSlice *s, uint32_t i) {
     v2_lint_plan_whole(s, i);
     return;
   }
-  if (v2_lint_plan_arm(s, i, child(c, call, 0)))
+  if (!effect && v2_lint_plan_arm(s, i, child(c, call, 0)))
     plan |= LINT_PLAN_ARM;
   else
     v2_lint_names_add_all(s, &s->live, child(c, call, 0));
@@ -2595,7 +2771,8 @@ static void v2_lint_plan_variables(V2LintSlice *s, uint32_t i) {
   }
   for (uint32_t k = 0; k < count; k++) {
     uint32_t d = child(c, list, k);
-    if (v2_lint_mentions(s, &s->live, d) || v2_lint_mentions(s, &s->derived, d) || v2_lint_mentions(s, &s->armed, d))
+    if (v2_lint_mentions(s, &s->live, d) || v2_lint_mentions(s, &s->derived, d) || v2_lint_mentions(s, &s->armed, d) ||
+        v2_lint_mentions(s, &s->aliases, d))
       v2_lint_names_add_all(s, &s->derived, child(c, d, 0));
   }
   v2_lint_plan(s, i, LINT_PLAN_SKIP | (direct ? LINT_PLAN_CLOSURES : 0));
@@ -2603,9 +2780,10 @@ static void v2_lint_plan_variables(V2LintSlice *s, uint32_t i) {
 
 /* 条件や反復の対象iが、生きている名前の型を絞り込み得るか。 */
 static bool v2_lint_narrows_live(V2LintSlice *s, uint32_t i) {
-  if (!s->no_arms && v2_lint_mentions(s, &s->armed, i))
+  bool alias = v2_lint_mentions(s, &s->aliases, i);
+  if (!s->no_arms && ((alias && s->armed.count) || v2_lint_mentions(s, &s->armed, i)))
     s->no_arms = s->changed = true;
-  return v2_lint_mentions(s, &s->live, i) || v2_lint_mentions(s, &s->derived, i);
+  return alias || v2_lint_mentions(s, &s->live, i) || v2_lint_mentions(s, &s->derived, i);
 }
 
 static void v2_lint_plan_head(V2LintSlice *s, uint32_t i) {
@@ -2618,7 +2796,6 @@ static void v2_lint_plan_head(V2LintSlice *s, uint32_t i) {
   if (n.kind == KForStatement) {
     uint32_t cond = V2_NONE;
     endless = !v2_lint_for_cond_node(c, i, &cond) || cond == V2_NONE;
-    s->mutates = true;
   } else if (!each)
     endless = node(c, v2_lint_unwrap(c, child(c, i, n.kind == KDoStatement))).kind == KTrueKeyword;
   for (uint32_t k = 0; k < n.child_count; k++) {
@@ -2647,10 +2824,13 @@ static void v2_lint_plan_statement(V2LintSlice *s, uint32_t i) {
   Checker *c = s->c;
   V2AstNode n = node(c, i);
   switch (n.kind) {
-  case KBlock:
+  case KBlock: {
+    uint32_t visible = s->candidates;
     for (uint32_t k = 0; k < n.child_count; k++)
       v2_lint_plan_statement(s, child(c, i, k));
+    s->candidates = visible;
     return;
+  }
   case KEmptyStatement: case KDebuggerStatement: case KBreakStatement: case KContinueStatement: return;
   case KExpressionStatement: v2_lint_plan_expression_statement(s, i); return;
   case KVariableStatement: v2_lint_plan_variables(s, i); return;
@@ -2659,7 +2839,6 @@ static void v2_lint_plan_statement(V2LintSlice *s, uint32_t i) {
     return;
   case KLabeledStatement: v2_lint_plan_statement(s, child(c, i, 1)); return;
   case KTryStatement:
-    s->mutates = true;
     for (uint32_t k = 0; k < n.child_count; k++) {
       uint32_t part = child(c, i, k);
       v2_lint_plan_statement(s, node(c, part).kind == KCatchClause ? child(c, part, node(c, part).child_count - 1) : part);
@@ -2689,8 +2868,8 @@ static void v2_lint_plan_statement(V2LintSlice *s, uint32_t i) {
 
 /* ----- 計画どおりの検査 ----- */
 
-/* unread_argsは、依存を調べた本体の中にあり、引数の名前を残りの検査で引かないこと。 */
-static bool v2_lint_sig_is_safe(Checker *c, const Signature *sig, bool unread_args) {
+/* planのうち、LIVE_ARGSがなければ引数の名前を残りの検査で引かない。EFFECTなら、Promiseを返しても報告しない。 */
+static bool v2_lint_sig_is_safe(Checker *c, const Signature *sig, uint16_t plan) {
   for (; sig; sig = sig->overload) {
     TypeId result = v2_lint_resolve_alias(c, sig->result);
     V2Type type = c->graph.types[result];
@@ -2700,16 +2879,17 @@ static bool v2_lint_sig_is_safe(Checker *c, const Signature *sig, bool unread_ar
       plain = (k == 0 || plain) &&
           v2_lint_is_plain_result(arm.kind == TYPE_LITERAL ? arm.base : v2_lint_resolve_alias(c, type.members[k]));
     }
+    plain |= (plan & LINT_PLAN_EFFECT) && !type.intersection && v2_lint_is_returning_kind(type.kind);
     bool provisional = sig->speculative_result || sig->recursive_boolean || sig->async || sig->generator || type.incomplete;
-    bool asserts = sig->asserts && !v2_lint_can_ignore_assertion(unread_args, sig->asserts_argument, !unread_args);
-    if (!v2_lint_call_sig_is_safe_skip(plain, provisional, asserts, false))
+    bool asserts = sig->asserts && !v2_lint_can_ignore_assertion(sig->asserts_argument, (plan & LINT_PLAN_LIVE_ARGS) != 0);
+    if (!v2_lint_call_sig_is_safe_skip(plain, provisional, asserts))
       return false;
   }
   return true;
 }
 
 /* 呼び出し先の型のどの部分も、安全な呼び出しになるか。?.が足すundefinedは呼び出されない。 */
-static bool v2_lint_callee_is_safe(Checker *c, TypeId id, bool unread_args, unsigned depth) {
+static bool v2_lint_callee_is_safe(Checker *c, TypeId id, uint16_t plan, unsigned depth) {
   id = v2_lint_resolve_alias(c, id);
   V2Type type = c->graph.types[id];
   if (type.kind == TYPE_UNION && !type.intersection && type.count && depth < 8) {
@@ -2718,14 +2898,14 @@ static bool v2_lint_callee_is_safe(Checker *c, TypeId id, bool unread_args, unsi
       TypeId arm = v2_lint_resolve_alias(c, type.members[k]);
       if (arm == TYPE_UNDEFINED || arm == TYPE_NULL)
         continue;
-      if (!v2_lint_callee_is_safe(c, arm, unread_args, depth + 1))
+      if (!v2_lint_callee_is_safe(c, arm, plan, depth + 1))
         return false;
       callable = true;
     }
     return callable;
   }
   return (type.kind == TYPE_FUNCTION || type.kind == TYPE_RECORD) && !type.incomplete && !type.intersection && type.signature &&
-      v2_lint_sig_is_safe(c, type.signature, unread_args);
+      v2_lint_sig_is_safe(c, type.signature, plan);
 }
 
 /* 標準ライブラリのインターフェースownerのメソッドnameが、どの宣言でもプリミティブかvoidを返すか。 */
@@ -2754,7 +2934,15 @@ static bool v2_lint_lib_method_is_safe(Checker *c, const char *owner, const char
   return found;
 }
 
-/* 標準ライブラリの配列・コレクション・クラスのメソッドnameが、安全な呼び出しになるか。宣言を拡張するモジュールでは調べない。 */
+/* プロジェクトのいずれかのファイルが、標準ライブラリのインターフェースnameに宣言を足しているか。オーバーロードが増えていることがある。 */
+static bool v2_lint_is_extended_lib(Checker *c, const char *name) {
+  const V2ExtendedLib *e = c->modules[c->index].extended_lib;
+  while (e && !eq(e->name, name))
+    e = e->next;
+  return e != NULL;
+}
+
+/* 標準ライブラリの配列・コレクション・クラスのメソッドnameが、安全な呼び出しになるか。宣言を足したインターフェースは調べない。 */
 static bool v2_lint_builtin_method_is_safe(Checker *c, TypeId owner, const char *name, unsigned depth) {
   owner = v2_lint_resolve_alias(c, owner);
   V2Type type = c->graph.types[owner];
@@ -2772,7 +2960,7 @@ static bool v2_lint_builtin_method_is_safe(Checker *c, TypeId owner, const char 
   }
   const char *interface = type.kind == TYPE_ARRAY ? (type.readonly ? "ReadonlyArray" : "Array") :
       type.kind == TYPE_COLLECTION || type.kind == TYPE_LIB ? type.literal : NULL;
-  return interface && !type.incomplete && !find(c->types, "global") && v2_lint_lib_method_is_safe(c, interface, name);
+  return interface && !type.incomplete && !v2_lint_is_extended_lib(c, interface) && v2_lint_lib_method_is_safe(c, interface, name);
 }
 
 /* 型idから、プロパティ名path[0..count)をたどった先が安全な呼び出しになるか。 */
@@ -2794,7 +2982,7 @@ static bool v2_lint_path_is_safe(Checker *c, TypeId id, const uint32_t *path, ui
   Property *p = member(type, text(c, path[0]));
   if (!p || p->owner || p->type <= TYPE_POISON)
     return false;
-  return count == 1 ? v2_lint_callee_is_safe(c, p->type, false, 0) : v2_lint_path_is_safe(c, p->type, path + 1, count - 1, depth + 1);
+  return count == 1 ? v2_lint_callee_is_safe(c, p->type, LINT_PLAN_LIVE_ARGS, 0) : v2_lint_path_is_safe(c, p->type, path + 1, count - 1, depth + 1);
 }
 
 /* 引数を検査せずに、式文の呼び出しが放置されたPromiseではないと決める。決まれば、呼び出しの型をvoidとして記録する。 */
@@ -2817,7 +3005,7 @@ static bool v2_lint_settle_call(Checker *c, uint32_t i, uint32_t call, uint16_t 
     V2AstNode access = node(c, callee);
     safe = access.kind == KPropertyAccessExpression && node(c, child(c, callee, access.child_count - 1)).kind == KIdentifier &&
         v2_lint_builtin_method_is_safe(c, synth_expr(c, child(c, callee, 0)), text(c, child(c, callee, access.child_count - 1)), 0);
-    safe = safe || v2_lint_callee_is_safe(c, synth_expr(c, callee), !(plan & LINT_PLAN_LIVE_ARGS), 0);
+    safe = safe || v2_lint_callee_is_safe(c, synth_expr(c, callee), plan, 0);
   }
   c->modules[c->index].decline = declined;
   if (!safe)
@@ -2882,13 +3070,15 @@ static void v2_lint_trap_names(Checker *c, uint32_t i) {
 }
 
 /* v2_lint_plan_closuresが計画したアロー関数の本体を、引数に型を付けずに検査する。 */
-static bool v2_lint_run_closures(Checker *c, uint32_t i) {
+static bool v2_lint_run_closures(Checker *c, uint32_t i, unsigned depth) {
   V2AstNode n = node(c, i);
   if (!v2_lint_needs_types(c, i))
     return true;
+  if (!v2_lint_walk_depth_ok(depth))
+    return false;
   if (n.kind != KArrowFunction) {
     for (uint32_t k = 0; k < n.child_count; k++)
-      if (!v2_lint_run_closures(c, child(c, i, k)))
+      if (!v2_lint_run_closures(c, child(c, i, k), depth + 1))
         return false;
     return true;
   }
@@ -2906,7 +3096,7 @@ static bool v2_lint_run_closures(Checker *c, uint32_t i) {
     if (node(c, child(c, i, k)).kind == KParameter)
       v2_lint_trap_names(&local, child(c, i, k));
   uint32_t body = child(c, i, n.child_count - 1);
-  bool ok = node(c, body).kind == KBlock ? statement(&local, body) : v2_lint_run_closures(&local, body);
+  bool ok = node(c, body).kind == KBlock ? statement(&local, body) : v2_lint_run_closures(&local, body, depth + 1);
   c->graph = local.graph;
   c->tail = local.tail;
   return ok;
@@ -2960,8 +3150,10 @@ static bool v2_lint_sliced_statement(Checker *c, uint32_t i, bool *ok) {
     *ok = v2_lint_run_head(c, i);
     return true;
   }
-  if ((plan & LINT_PLAN_CLOSURES) && !v2_lint_run_closures(c, i))
+  if ((plan & LINT_PLAN_CLOSURES) && !v2_lint_run_closures(c, i, 0)) {
+    *ok = false;
     return true;
+  }
   if (plan & LINT_PLAN_SITE) {
     *ok = v2_lint_settle_call(c, i, v2_lint_unwrap(c, child(c, i, 0)), plan);
     if (*ok)
@@ -3013,6 +3205,7 @@ static bool v2_lint_plan_body(V2LintSlice *s) {
   do {
     s->changed = false;
     s->skipped = s->candidates = 0;
+    s->c->lint_arms = s->outer_arms;
     v2_lint_clear_plan(s->c, s->root);
     if (node(s->c, s->root).kind == KBlock)
       v2_lint_plan_statement(s, s->root);
@@ -3021,6 +3214,18 @@ static bool v2_lint_plan_body(V2LintSlice *s) {
     s->first = false;
   } while (s->changed && planned);
   return planned && (s->skipped >= 2 || node(s->c, s->root).kind != KBlock);
+}
+
+/* 本体の外で宣言した名前のうち、条件の別名になり得るものを集め、見えている束縛の数を返す。
+   外側で初期化子を省いた変数は、別名かどうか分からないので含める。罠にかからないよう、findは使わない。 */
+static uint32_t v2_lint_collect_aliases(V2LintSlice *s) {
+  uint32_t count = 0;
+  for (const Binding *b = s->c->values; b; b = b->next, count++) {
+    s->narrowed |= b->assignment_type != 0;
+    if (b->name && (b->condition || b->discriminated || b->pending_value || b->lint_trap))
+      v2_lint_names_add(s, &s->aliases, v2_lint_name_key(b->name_hash ? b->name_hash : full_name_hash(b->name), false));
+  }
+  return count;
 }
 
 /* rootは、公開する型に影響しない関数の本体か、注釈のあるconstの初期化子。報告し得る場所の判定に要る文だけを検査し、
@@ -3032,8 +3237,10 @@ static bool v2_lint_slice(Checker *c, uint32_t root) {
   bool *diagnosed = &c->modules[c->index].diagnosed, before = *diagnosed;
   const char *declined = c->modules[c->index].decline;
   uint32_t first = v2_lint_first_node(c, root), len = root - first + 1;
+  V2LintArm *outer_arms = c->lint_arms;
   for (unsigned attempt = 0; attempt < 3 && !(c->lint_plan[root] & LINT_PLAN_GIVE_UP); attempt++) {
-    V2LintSlice s = {.c = c, .root = root};
+    V2LintSlice s = {.c = c, .root = root, .outer_arms = outer_arms};
+    uint32_t bindings = v2_lint_collect_aliases(&s);
     if (!v2_lint_plan_body(&s))
       break;
     Checker saved = *c;
@@ -3052,16 +3259,14 @@ static bool v2_lint_slice(Checker *c, uint32_t root) {
       memcpy(checked, c->checked + first, len * sizeof *checked);
       memcpy(signatures, c->signatures + first, len * sizeof *signatures);
     }
-    uint32_t bindings = 0;
-    for (Binding *b = s.mutates ? c->values : NULL; b; b = b->next)
-      bindings++;
+    /* 代入、分岐、反復、分割代入、usingは、外側の束縛をその場で書き換える。リストの先頭を戻すだけでは戻らない。 */
     Binding *copies = bindings ? alloc_zero(arena, bindings * sizeof *copies) : NULL;
     for (Binding *b = c->values, *to = copies; to && b; b = b->next)
       *to++ = *b;
     c->lint_trap = NEW(arena, bool);
     *diagnosed = false;
     c->terminated = false;
-    bool ok = node(c, root).kind == KBlock ? statement(c, root) : v2_lint_run_closures(c, root);
+    bool ok = node(c, root).kind == KBlock ? statement(c, root) : v2_lint_run_closures(c, root, 0);
     ok = v2_lint_accepts_slice(ok, *c->lint_trap, *diagnosed);
     *diagnosed |= before;
     v2_lint_clear_plan(c, root);
@@ -3069,6 +3274,7 @@ static bool v2_lint_slice(Checker *c, uint32_t root) {
       c->terminated = saved.terminated;
       c->inferred = saved.inferred;
       c->lint_trap = saved.lint_trap;
+      c->lint_arms = outer_arms;
       return true;
     }
     TypeGraph graph = c->graph;
@@ -3092,12 +3298,13 @@ static bool v2_lint_slice(Checker *c, uint32_t root) {
       *b = *from++;
   }
   v2_lint_clear_plan(c, root);
+  c->lint_arms = outer_arms;
   c->lint_plan[root] |= LINT_PLAN_GIVE_UP;
   return false;
 }
 
 static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) {
-  if (depth > 256)
+  if (!v2_lint_walk_depth_ok(depth))
     return decline(c, i, "lint AST depth limit exceeded");
   V2AstNode n = node(c, i);
   const Project *p = c->project;
