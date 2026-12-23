@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-23
+
+### Performance
+
+- **Resolved-Signature Fast Path, Intra-Block Demand-Driven Lint & Indexing (`@pulsec/check@0.8.2`, `@pulsec/lint@0.7.2`)**:
+  - Added single-pass post-order `lint_site_mask` pre-aggregation, `Binding.name_hash` fast rejection, per-root interface declaration/property hash indices, shared module constraint memoization, indexed `export * as ns` resolution, lazy `@ts-ignore` scanning in lint mode, and pre-sized type arrays for large projects.
+  - Added a conservative resolved-signature fast path (`v2_lint_call_sig_is_safe_skip`, PAL-proved) that skips full generic instantiation/argument checking on expression-statement calls when every overload returns a strictly safe primitive/void type (never `any`, `unknown`, `object`, `never`, arrays of Promises, type parameters, or `asserts` signatures) and no argument subtree contains nested lint sites.
+  - Added intra-block demand-driven lint slicing with full lexical-scope verification, unconditional outer `Binding` save/restore on rollback/replan, bounded closure recursion (depth 256), and global declaration-merging guards, cutting `zod` lint time by **1.52–1.57x** (`77.4 → 49.3ms` local idle) and `kysely` lint time by **2.05–2.31x** (`64.6 → 31.5ms` local idle) with 100% identical diagnostics across all 38 real-world corpus projects.
+
+### Verification & Benchmarks
+
+- **Fair Lint Benchmark Harness (`packages/check/bench/bench-ci.mts`)**:
+  - Stages an isolated normalized `tsconfig.json` and identical file set for every linter (`pulsec`, `Biome`, `oxlint --type-aware`, `ESLint`), sets `OXLINT_TSGOLINT_PATH`, enforces strict per-round JSON/file-set/exit-code/diagnostic-count validation, runs positive control checks, rotates tool order, and removes the obsolete `kysely` 11-file exclusion.
+- **Expanded Formal Verification**:
+  - Expanded C-with-PAL proof coverage to **727 PAL-proved handwritten C functions (26.7%)** and **1,368 / 3,364 total proved C functions (40.7%)** with `0` legacy functions.
+  - Added `verification/tla/V2LintFastPath.tla` plus **7 negative fault-injection configs** (`Nested`, `Array`, `Generic`, `Never`, `Assert`, `Replan`, `Restore`), bringing CI TLA+ coverage to **47 verified specs**.
+- **Synchronized Workspace Package Bumps**: Updated `@pulsec/analyzer@0.4.19`, `@pulsec/bundler@0.6.2`, `@pulsec/check@0.8.2`, `@pulsec/css@0.1.5`, `@pulsec/dts@0.2.23`, `@pulsec/lint@0.7.2`, `@pulsec/lsp@0.2.2`, `@pulsec/minifier@0.2.19`, `@pulsec/node@0.1.26`, `@pulsec/test@0.1.5`, `@pulsec/vite@0.3.23`, and `@pulsec/vitest@0.3.23`.
+
 ## [0.13.1] - 2026-12-23
 
 ### Performance

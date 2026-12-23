@@ -35,7 +35,7 @@ export interface AddonOpener {
 
 // The release these files belong to. A platform package keeps its binaries under this name, so one
 // of another release, which a package manager can leave beside this package, holds no candidate.
-const version = '0.13.1';
+const version = '0.13.2';
 
 // The addons that call V8 directly are tied to one Node.js ABI. The Node-API ones are not.
 function addonFile(name: string, modules: string): string {
