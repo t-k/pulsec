@@ -4,6 +4,8 @@
 void v2_run_project(Project *p);
 int v2_dump_ast(Project *p);
 int v2_dump_symbols(Project *p);
+/* pathから上のどこかに@types/nodeがあるか。lintの判定に影響するので、キャッシュの鍵にも含める。 */
+bool has_node_declarations(Arena *, const char *path);
 
 /* PALはproject.cの定義と前方宣言を別々に出力する。 */
 #ifndef C2PULSE

@@ -520,6 +520,8 @@ static bool v2_check_is_return_annotation(uint16_t kind)
 
 /* メンバーがない、または値がunknownだと診断した識別子の印。TypeScriptはこの式全体をエラー型（any）として扱う。 */
 enum { V2_LINT_ERROR_TYPE = 16 };
+/* 戻り値を推論する前に、仮のvoidで型を付けた呼び出しの印。 */
+enum { V2_LINT_PROVISIONAL = 2 };
 typedef struct Binding Binding;
 struct Binding {
   const char *name;
@@ -612,7 +614,7 @@ typedef struct Checker {
   bool *checked, *used;
   /* lint_declared holds the type a writable binding had before narrowing. */
   TypeId *lint_types, *lint_expected, *lint_declared;
-  /* Bit 1: writable binding. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module.
+  /* Bit 1: writable binding. Bit 2: V2_LINT_PROVISIONAL set by synth_call_global. Bits 4 and 8: V2_LINT_STALE_* set by v2_lint_module.
      Bit 16: V2_LINT_ERROR_TYPE set by diagnostic. */
   uint8_t *lint_flags;
   V2LintUndo **lint_undo_head;
@@ -649,6 +651,8 @@ typedef struct Checker {
 
 static void v2_lint_save_slot(Checker *, uint32_t);
 static bool v2_lint_can_skip_body(Checker *, uint32_t);
+static bool v2_lint_is_bound_within(Checker *, uint32_t, uint32_t);
+static bool v2_lint_is_opaque_object(Checker *, TypeId);
 
 static V2AstNode node(Checker *c, uint32_t i) { return c->ast->nodes[i]; }
 static uint32_t child(Checker *c, uint32_t i, uint32_t j) {
@@ -27653,6 +27657,10 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     discarded = *sig;
     discarded.result = TYPE_VOID;
     sig = &discarded;
+    if (c->lint_flags && !c->inferring) {
+      v2_lint_save_slot(c, i);
+      c->lint_flags[i] |= V2_LINT_PROVISIONAL;
+    }
   }
   if (callee == TYPE_NEVER && suppressed_line(c, i)) {
     for (uint32_t j = 1; j <= argc; j++)
@@ -35385,7 +35393,7 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
       Signature *forward = NEW(c->graph.arena, Signature);
       *forward = *sig;
       if (!forward->result && !returns_value(c, child(c, i, n - 1)))
-        forward->result = TYPE_VOID;
+        forward->result = async ? promise(&local, TYPE_VOID) : TYPE_VOID;
       if (!forward->result && arrow && sig->count) {
         uint32_t block = child(c, i, n - 1);
         if (node(c, block).child_count == 2) {
@@ -39569,7 +39577,14 @@ static TypeId synth_await_expr(Checker *c, uint32_t i) {
       c->expected = saved;
       return res;
     }
-    return c->async && n.child_count == 1 ? awaited(c, synth_expr(c, child(c, i, 0))) : TYPE_POISON;
+    if (!c->async || n.child_count != 1)
+      return TYPE_POISON;
+    TypeId operand = synth_expr(c, child(c, i, 0)), result = awaited(c, operand);
+    /* 捨てられる値なら、lintには配列でないことが分かれば足りる。thenableでない型をawaitしても型は変わらない。 */
+    if (result == TYPE_POISON && operand != TYPE_POISON && c->project->lint && n.parent != V2_NONE &&
+        node(c, n.parent).kind == KExpressionStatement && v2_lint_is_opaque_object(c, operand))
+      return operand;
+    return result;
 }
 
 /* 配列リテラル。空なら使われる場所で要素型を決め、そうでなければ要素の合併を取る。 */
@@ -50243,8 +50258,8 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
   if (!sig)
     return false;
   /* 戻り値の型が決まっていれば、本体の検査は呼び出し側から見える型を変えない。 */
-  if (sig->implementation && sig->result > TYPE_POISON && !c->graph.types[sig->result].incomplete &&
-      v2_lint_can_skip_body(c, i)) {
+  if (sig->implementation && sig->result > TYPE_POISON && !sig->speculative_result &&
+      !c->graph.types[sig->result].incomplete && v2_lint_can_skip_body(c, i)) {
     if (!c->in_function) {
       c->async = c->terminated = false;
       c->yielded = 0;
@@ -55021,9 +55036,9 @@ static bool check_statement(Checker *c, uint32_t i) {
           if (node(c, last).kind == KReturnStatement && node(c, last).child_count == 1) {
             uint32_t expr = child(c, last, 0);
             if (count == 1 && node(c, expr).kind == KNewExpression && node(c, child(c, expr, 0)).kind == KIdentifier &&
-                cls.literal && eq(text(c, child(c, expr, 0)), cls.literal))
+                cls.literal && eq(text(c, child(c, expr, 0)), cls.literal) && !v2_lint_is_bound_within(c, child(c, expr, 0), m))
               method->result = c->self;
-            if (node(c, expr).kind == KIdentifier) {
+            if (node(c, expr).kind == KIdentifier && !v2_lint_is_bound_within(c, expr, m)) {
               Binding *value = find(c->values, text(c, expr));
               bool single = value && !value->writable && c->graph.types[value->type].kind == TYPE_RECORD;
               for (uint32_t h = 0; single && h + 1 < count; h++)
@@ -55031,6 +55046,8 @@ static bool check_statement(Checker *c, uint32_t i) {
               if (single)
                 method->result = value->type;
             }
+            /* 本体を確かめる前の仮の結果なので、本体の検査は省けない。 */
+            method->speculative_result = method->result != 0;
           }
         }
       }

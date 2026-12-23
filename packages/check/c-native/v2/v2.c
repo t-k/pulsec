@@ -456,8 +456,7 @@ typedef struct {
   size_t *queue, queued, batches;
 } Traversal;
 
-/* pathから上のどこかに@types/nodeがあるか。 */
-static bool has_node_declarations(Arena *arena, const char *path) {
+bool has_node_declarations(Arena *arena, const char *path) {
   for (size_t n = strlen(path); n; n--)
     if (path[n - 1] == '/' && !access(format(arena, "%.*snode_modules/@types/node/package.json", (int)n, path), R_OK))
       return true;

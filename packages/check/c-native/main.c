@@ -145,7 +145,7 @@ static uint64_t pack_module_cache_flags(bool root, bool tsx, bool declaration, b
          (unsupported ? 8ULL : 0ULL) + (unresolved ? 16ULL : 0ULL);
 }
 
-static void compute_cache_key(const Project *p, bool explicit_v2, uint8_t key[32]) {
+static void compute_cache_key(Project *p, bool explicit_v2, uint8_t key[32]) {
   PulsecSha256 ctx;
   pulsec_sha256_init(&ctx);
   pulsec_sha256_str(&ctx, PULSEC_CACHE_VERSION);
@@ -204,7 +204,13 @@ static void compute_cache_key(const Project *p, bool explicit_v2, uint8_t key[32
       pulsec_sha256_update(&ctx, m->source, m->size);
     for (const Edge *e = m->edges; e; e = e->next) {
       pulsec_sha256_str(&ctx, e->spec);
-      pulsec_sha256_u64(&ctx, (uint64_t)e->reexport);
+      uint64_t edge = (uint64_t)e->reexport;
+#ifndef PULSEC_LINT_ONLY
+      /* v2のlintは、@types/nodeがあるときだけnode:async_hooksのimportを受け付ける。ファイルの中身では区別できない。 */
+      if (p->lint && eq(e->spec, "node:async_hooks") && has_node_declarations(&p->arena, m->path))
+        edge |= 2u;
+#endif
+      pulsec_sha256_u64(&ctx, edge);
       pulsec_sha256_str(&ctx, e->target ? e->target->path : NULL);
       pulsec_sha256_str(&ctx, e->case_path);
     }

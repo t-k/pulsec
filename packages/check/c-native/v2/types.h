@@ -20,6 +20,8 @@ struct Signature {
   struct V2Diag *parameters_at;
   const char *first_name;
   bool implementation, ambient, abstract, protected_constructor, returns_this, wraps_this, generic, rest, async, generator, recursive_boolean, method;
+  /* resultは本体を調べる前に置いた仮の型。本体の検査は省けない。 */
+  bool speculative_result;
   TypeId *type_params;
   uint32_t type_count;
   TypeId receiver;
