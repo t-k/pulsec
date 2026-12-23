@@ -3442,14 +3442,14 @@ static inline bool bnd_is_call_ref(_array const uint8_t *js, uint32_t js_len, ui
 }
 
 static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags);
-static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t q, uint32_t ref_flags);
+static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t q,
+                                             uint32_t ref_flags);
 static uint32_t bnd_skip_balanced(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch);
 
 /* Check if a namespace reference at `[ref_start, ref_end)` is a direct, non-mutating `ns.prop` access. */
 static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t ref_end,
                                      uint32_t ref_flags,
                                      uint32_t *out_prop_start, uint32_t *out_prop_end, bool *out_is_call) {
-  (void)ref_start;
   if (!js || ref_end >= js_len) return false;
   /* Disallow `delete ns.prop`, `delete ( // c\n ns.prop)`, prefix `++`/`--` (computed O(1) from token stream!). */
   if (ref_flags & (BND_REF_PREV_UPDATE | BND_REF_PREV_DELETE)) return false;
@@ -3491,7 +3491,7 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
     if (op + 3U < js_len && js[op] == '>' && js[op + 1U] == '>' && js[op + 2U] == '>' && js[op + 3U] == '=') return false;
     /* Inside `[ns.x, other] = ...` or `{ a: ns.x } = ...` destructuring target (lexically aware: a string, template
      * or regular expression beside it must not end the scan early) */
-    if ((js[op] == ']' || js[op] == '}' || js[op] == ',') && bnd_is_destructuring_target_from(js, js_len, op, ref_flags)) return false;
+    if ((js[op] == ']' || js[op] == '}' || js[op] == ',') && bnd_is_destructuring_target_from(js, js_len, ref_start, op, ref_flags)) return false;
     if (op + 2U <= js_len && (memcmp(js + op, "of", 2U) == 0 || memcmp(js + op, "in", 2U) == 0) &&
         (op + 2U == js_len || !((js[op + 2U] >= 'a' && js[op + 2U] <= 'z') || (js[op + 2U] >= 'A' && js[op + 2U] <= 'Z') ||
                                 (js[op + 2U] >= '0' && js[op + 2U] <= '9') || js[op + 2U] == '_' || js[op + 2U] == '$'))) {
@@ -7992,12 +7992,242 @@ static uint32_t bnd_uni_ws_len_at(_array const uint8_t *s, uint32_t len, uint32_
   return 0U;
 }
 
+/* Bytes at which a backward scan of code stops: brackets, and every byte that may end a comment, a template, a
+ * regular expression, an escape or a line (0xE2 leads U+2028 and U+2029). */
+static inline bool bnd_is_scan_stop(uint8_t c)
+  _ensures(return == (c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 96 || c == 47 ||
+                      c == 92 || c == 10 || c == 13 || c == 0xE2U))
+{
+  return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '`' || c == '/' ||
+         c == '\\' || c == '\n' || c == '\r' || c == 0xE2U;
+}
+
+/* 1 + the position of the last stop byte before `p`, which must be a position in code. 0 when there is none, or when
+ * it may lie inside a string: a string is stepped over only if it holds no stop byte itself. */
+static uint32_t bnd_code_stop_before(_array const uint8_t *js, uint32_t p)
+  _requires(p <= js._length)
+  _ensures(return <= p)
+  _ensures(return > 0U ==>
+           (js[return - 1U] == 40 || js[return - 1U] == 41 || js[return - 1U] == 91 || js[return - 1U] == 93 ||
+            js[return - 1U] == 123 || js[return - 1U] == 125 || js[return - 1U] == 96 || js[return - 1U] == 47 ||
+            js[return - 1U] == 92 || js[return - 1U] == 10 || js[return - 1U] == 13 || js[return - 1U] == 0xE2U))
+  _ensures(return > 0U ==> _forall(uint32_t i, (return <= i && i < p) ==>
+           !(js[i] == 40 || js[i] == 41 || js[i] == 91 || js[i] == 93 || js[i] == 123 || js[i] == 125 ||
+             js[i] == 96 || js[i] == 47 || js[i] == 92 || js[i] == 10 || js[i] == 13 || js[i] == 0xE2U)))
+{
+  uint32_t cur = p;
+  uint8_t quote = 0U; /* the quote of the string the scan is in, or 0 */
+  while (cur > 0U)
+    _invariant(_live(cur) && _live(quote) && cur <= p && p <= js._length)
+    _invariant(_forall(uint32_t i, (cur <= i && i < p) ==>
+               !(js[i] == 40 || js[i] == 41 || js[i] == 91 || js[i] == 93 || js[i] == 123 || js[i] == 125 ||
+                 js[i] == 96 || js[i] == 47 || js[i] == 92 || js[i] == 10 || js[i] == 13 || js[i] == 0xE2U)))
+    _decreases(cur)
+  {
+    const uint8_t c = js[cur - 1U];
+    if (bnd_is_scan_stop(c)) return quote == 0U ? cur : 0U;
+    if (quote != 0U) quote = c == quote ? 0U : quote;
+    else quote = (c == '"' || c == '\'') ? c : 0U;
+    cur--;
+  }
+  return 0U;
+}
+
+/* Start of the run of ASCII identifier bytes that ends before `p`. */
+static uint32_t bnd_word_start(_array const uint8_t *js, uint32_t p)
+  _requires(p <= js._length)
+  _ensures(return <= p)
+  _ensures(_forall(uint32_t i, (return <= i && i < p) ==>
+           ((js[i] >= 97 && js[i] <= 122) || (js[i] >= 65 && js[i] <= 90) || (js[i] >= 48 && js[i] <= 57) ||
+            js[i] == 95 || js[i] == 36)))
+  _ensures(return > 0U ==>
+           !((js[return - 1U] >= 97 && js[return - 1U] <= 122) || (js[return - 1U] >= 65 && js[return - 1U] <= 90) ||
+             (js[return - 1U] >= 48 && js[return - 1U] <= 57) || js[return - 1U] == 95 || js[return - 1U] == 36))
+{
+  uint32_t cur = p;
+  while (cur > 0U && ((js[cur - 1U] >= 'a' && js[cur - 1U] <= 'z') || (js[cur - 1U] >= 'A' && js[cur - 1U] <= 'Z') ||
+                      (js[cur - 1U] >= '0' && js[cur - 1U] <= '9') || js[cur - 1U] == '_' || js[cur - 1U] == '$'))
+    _invariant(_live(cur) && cur <= p && p <= js._length)
+    _invariant(_forall(uint32_t i, (cur <= i && i < p) ==>
+               ((js[i] >= 97 && js[i] <= 122) || (js[i] >= 65 && js[i] <= 90) || (js[i] >= 48 && js[i] <= 57) ||
+                js[i] == 95 || js[i] == 36)))
+    _decreases(cur)
+  {
+    cur--;
+  }
+  return cur;
+}
+
+/* End of the code before `p`, without the spaces and tabs between, and with `lines` without line breaks too. */
+static uint32_t bnd_trim_blank_before(_array const uint8_t *js, uint32_t p, bool lines)
+  _requires(p <= js._length)
+  _ensures(return <= p)
+  _ensures(_forall(uint32_t i, (return <= i && i < p) ==>
+           (js[i] == 32 || js[i] == 9 || (lines && (js[i] == 10 || js[i] == 13)))))
+  _ensures(return > 0U ==> !(js[return - 1U] == 32 || js[return - 1U] == 9 ||
+                             (lines && (js[return - 1U] == 10 || js[return - 1U] == 13))))
+{
+  uint32_t cur = p;
+  while (cur > 0U && (js[cur - 1U] == ' ' || js[cur - 1U] == '\t' ||
+                      (lines && (js[cur - 1U] == '\n' || js[cur - 1U] == '\r'))))
+    _invariant(_live(cur) && cur <= p && p <= js._length)
+    _invariant(_forall(uint32_t i, (cur <= i && i < p) ==>
+               (js[i] == 32 || js[i] == 9 || (lines && (js[i] == 10 || js[i] == 13)))))
+    _decreases(cur)
+  {
+    cur--;
+  }
+  return cur;
+}
+
+/* 1 + the position of the last `/` or line break before `p`, or 0. */
+static uint32_t bnd_slash_or_break_before(_array const uint8_t *js, uint32_t p)
+  _requires(p <= js._length)
+  _ensures(return <= p)
+  _ensures(_forall(uint32_t i, (return <= i && i < p) ==> !(js[i] == 47 || js[i] == 10 || js[i] == 13)))
+  _ensures(return > 0U ==> (js[return - 1U] == 47 || js[return - 1U] == 10 || js[return - 1U] == 13))
+{
+  uint32_t cur = p;
+  while (cur > 0U && !(js[cur - 1U] == '/' || js[cur - 1U] == '\n' || js[cur - 1U] == '\r'))
+    _invariant(_live(cur) && cur <= p && p <= js._length)
+    _invariant(_forall(uint32_t i, (cur <= i && i < p) ==> !(js[i] == 47 || js[i] == 10 || js[i] == 13)))
+    _decreases(cur)
+  {
+    cur--;
+  }
+  return cur;
+}
+
+/* Whether a `)` whose `(` follows the word `js[s, s + l)` ends the header of a statement (`await` is that of
+ * `for await (`). */
+static bool bnd_is_header_kw(_array const uint8_t *js, uint32_t s, uint32_t l)
+  _requires(s <= js._length && l <= js._length - s)
+  _ensures((l < 2U || l > 5U) ==> !return)
+{
+  switch (l) {
+    case 2U:
+      if (memcmp(js + s, "if", 2U) == 0) return true;
+      return false;
+    case 3U:
+      if (memcmp(js + s, "for", 3U) == 0) return true;
+      return false;
+    case 4U:
+      if (memcmp(js + s, "with", 4U) == 0) return true;
+      return false;
+    case 5U:
+      if (memcmp(js + s, "while", 5U) == 0) return true;
+      if (memcmp(js + s, "await", 5U) == 0) return true;
+      return false;
+    default:
+      return false;
+  }
+}
+
+/* Whether the word that starts at `s` is a property name (`o.if`, `#if`), so never a keyword. `...of` is not. */
+static bool bnd_is_prop_word(_array const uint8_t *js, uint32_t s)
+  _requires(s <= js._length)
+  _ensures(return == (s > 0U && (js[s - 1U] == 35 || (js[s - 1U] == 46 && !(s > 1U && js[s - 2U] == 46)))))
+{
+  if (s == 0U) return false;
+  if (js[s - 1U] == '#') return true;
+  if (js[s - 1U] != '.') return false;
+  if (s > 1U && js[s - 2U] == '.') return false;
+  return true;
+}
+
+/* Whether the parentheses that open at `lp` hold arguments or an expression, not the header of a statement. False
+ * when a comment or a byte outside ASCII before them leaves that open. */
+static bool bnd_paren_is_operand(_array const uint8_t *js, uint32_t lp)
+  _requires(lp <= js._length)
+  _ensures(lp == 0U ==> return)
+  _ensures((lp > 0U && (js[lp - 1U] == 47 || js[lp - 1U] >= 0x80U)) ==> !return)
+{
+  if (lp == 0U) return true;
+  if (js[lp - 1U] == '/' || js[lp - 1U] >= 0x80U) return false;
+  const uint32_t same = bnd_trim_blank_before(js, lp, false);
+  const uint32_t e = bnd_trim_blank_before(js, lp, true);
+  if (e == 0U) return true;
+  if (js[e - 1U] == '/' || js[e - 1U] >= 0x80U) return false;
+  /* Across a line break, a `/` on the line of `e` may start a comment that holds what is read there */
+  const uint32_t mark = bnd_slash_or_break_before(js, e);
+  if (e != same && mark > 0U) {
+    if (js[mark - 1U] == '/') return false;
+  }
+  const uint32_t w = bnd_word_start(js, e);
+  if (w > 0U && js[w - 1U] >= 0x80U) return false;
+  if (bnd_is_prop_word(js, w)) return true;
+  return !bnd_is_header_kw(js, w, e - w);
+}
+
+/* Whether the `[` at `lb` reads or writes a member (`o[k]`, `f()[k]`, `o.p[k]`) and starts no array or pattern. It
+ * says so only for an operand on the same line, because after a line break `let x` or `import "m"` may end there. */
+static bool bnd_bracket_is_member(_array const uint8_t *js, uint32_t lb)
+  _requires(lb <= js._length)
+  _ensures(lb == 0U ==> !return)
+  _ensures((lb > 0U && js[lb - 1U] == 93) ==> return)
+  _ensures((lb > 0U && !(js[lb - 1U] == 93 || js[lb - 1U] == 41 || js[lb - 1U] == 32 || js[lb - 1U] == 9 ||
+                         (js[lb - 1U] >= 97 && js[lb - 1U] <= 122) || (js[lb - 1U] >= 65 && js[lb - 1U] <= 90) ||
+                         (js[lb - 1U] >= 48 && js[lb - 1U] <= 57) || js[lb - 1U] == 95 || js[lb - 1U] == 36)) ==>
+           !return)
+{
+  if (lb == 0U) return false;
+  if (js[lb - 1U] == ']') return true;
+  const uint32_t e = bnd_trim_blank_before(js, lb, false);
+  if (e == 0U) return false;
+  if (js[e - 1U] == ']') return true;
+  if (js[e - 1U] == ')') {
+    const uint32_t open = bnd_code_stop_before(js, e - 1U);
+    if (open == 0U) return false;
+    if (js[open - 1U] != '(') return false;
+    return bnd_paren_is_operand(js, open - 1U);
+  }
+  const uint32_t w = bnd_word_start(js, e);
+  if (w == e) return false;
+  if (w > 0U && js[w - 1U] >= 0x80U) return false;
+  if (bnd_is_prop_word(js, w)) return true;
+  /* `export default [k] = v`. After `let`, `const` or `extends` nothing in the brackets is assigned either way. */
+  if (e - w == 7U) {
+    if (memcmp(js + w, "default", 7U) == 0) return false;
+  }
+  return !bnd_is_regex_prefix_kw(js, w, e - w);
+}
+
+/* 1 + the position of a `[` of a member access (`o[k]`) that encloses `start`, looking at the `levels + 1` innermost
+ * enclosing brackets, or 0. What such a `[` encloses is a key, so no pattern outside it can assign to a reference
+ * there. 0 also stands for not known: the caller then keeps its safe path. */
+static uint32_t bnd_member_bracket_around(_array const uint8_t *js, uint32_t start, uint32_t levels)
+  _requires(start <= js._length)
+  _ensures(return <= start)
+  _ensures(return > 0U ==> js[return - 1U] == 91)
+{
+  uint32_t cur = start;
+  uint32_t left = levels;
+  while (cur > 0U)
+    _invariant(_live(cur) && _live(left) && cur <= start && start <= js._length)
+    _decreases(cur)
+  {
+    const uint32_t open = bnd_code_stop_before(js, cur);
+    if (open == 0U) return 0U;
+    const uint8_t c = js[open - 1U];
+    if (c != '[' && c != '(') return 0U;
+    if (c == '[') {
+      if (bnd_bracket_is_member(js, open - 1U)) return open;
+      if (left == 0U) return 0U;
+      left--;
+    }
+    cur = open - 1U;
+  }
+  return 0U;
+}
+
 /* Whether the reference whose next significant byte is `js[q]` (`]`, `}` or `,`) is an element of a destructuring
  * assignment target: `[x] = ...`, `[a, x] = ...`, `({ x } = ...)`, `({ a: x } = ...)`, `for ([x] of ...)`. Strings,
  * templates (nested substitutions included), comments and regular expressions after the reference are skipped.
  * `ref_flags` carries where the reference sits inside a template substitution (`BND_REF_TMPL_REL_*`). Too deep a
- * nesting of templates answers true, which keeps the caller on its safe path. */
-static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t q, uint32_t ref_flags) {
+ * nesting of templates answers true, which keeps the caller on its safe path. The reference starts at `ref_start`: as
+ * (part of) the key of a member access (`o[x] = ...`, `[o[x]] = ...`) it is read, not assigned. */
+static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t q,
+                                             uint32_t ref_flags) {
   uint32_t s = q;
   uint32_t dep = 0U;
   /* For a reference inside a template substitution: the brackets left to close before the `}` that ends
@@ -8249,12 +8479,12 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
         closed_outward++;
         uint32_t after = bnd_skip_ws_and_comments(js, js_len, s + 1U);
         if (after < js_len && js[after] == '=' && !(after + 1U < js_len && (js[after + 1U] == '=' || js[after + 1U] == '>'))) {
-          return true;
+          return bnd_member_bracket_around(js, ref_start, closed_outward - 1U) == 0U;
         }
         if (after + 2U <= js_len && (memcmp(js + after, "of", 2U) == 0 || memcmp(js + after, "in", 2U) == 0) &&
             (after + 2U == js_len || !((js[after + 2U] >= 'a' && js[after + 2U] <= 'z') || (js[after + 2U] >= 'A' && js[after + 2U] <= 'Z') ||
                                        (js[after + 2U] >= '0' && js[after + 2U] <= '9') || js[after + 2U] == '_' || js[after + 2U] == '$'))) {
-          return true;
+          return bnd_member_bracket_around(js, ref_start, closed_outward - 1U) == 0U;
         }
         /* In a pattern, an element is followed by `,`, its default `=` (handled above) or the end of the
          * enclosing pattern. Anything else (`{ x }.x`, `[x][0]`, `[x]: v`) makes it an expression. */
@@ -8323,7 +8553,7 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
     if (ref_flags & BND_REF_PREV_LPAREN) return true;
   }
   /* Destructuring assignment target `[x] = ...` / `[a, x] = ...` / `({ x } = ...)` / `({ a: x } = ...)` */
-  if (js[q] == ']' || js[q] == '}' || js[q] == ',') return bnd_is_destructuring_target_from(js, js_len, q, ref_flags);
+  if (js[q] == ']' || js[q] == '}' || js[q] == ',') return bnd_is_destructuring_target_from(js, js_len, start, q, ref_flags);
   return false;
 }
 

@@ -383,6 +383,43 @@ function renameChunk(chunk: BundlerTypes.BundleChunk, fileName: string): Bundler
   return renamed;
 }
 
+// The native bundler names the sources of a map by the path it read them from. On disk that is an absolute path, which
+// a map must not carry to another machine: it is written relative to the directory of the map. Both sides are taken
+// through symbolic links, because `..` leaves the real directory. A virtual file keeps the name it was given.
+function relativeMapSources(chunks: BundlerTypes.BundleChunk[], outDir: string): void {
+  const realDirs = new Map<string, string>();
+  const realDir = (dir: string): string => {
+    let real = realDirs.get(dir);
+    if (real === undefined) {
+      try {
+        real = fs.realpathSync(dir);
+      } catch {
+        // The output directory may not exist yet.
+        const parent = path.dirname(dir);
+        real = parent === dir ? dir : path.join(realDir(parent), path.basename(dir));
+      }
+      realDirs.set(dir, real);
+    }
+    return real;
+  };
+  const open = '"sources":[';
+  const close = '],"sourcesContent":[';
+  for (const chunk of chunks) {
+    if (typeof chunk.map !== 'string') continue;
+    // Only the list of sources is parsed: a quote inside a JSON string is escaped, so neither marker occurs in one.
+    const from = chunk.map.indexOf(open) + open.length;
+    const to = chunk.map.indexOf(close, from);
+    if (from < open.length || to < 0) continue;
+    const mapDir = realDir(path.dirname(path.join(outDir, chunk.fileName)));
+    const sources = (JSON.parse(`[${chunk.map.slice(from, to)}]`) as string[]).map((source) => {
+      if (!path.isAbsolute(source)) return source;
+      const file = path.join(realDir(path.dirname(source)), path.basename(source));
+      return path.relative(mapDir, file).replaceAll(path.sep, '/');
+    });
+    chunk.map = chunk.map.slice(0, from) + JSON.stringify(sources).slice(1, -1) + chunk.map.slice(to);
+  }
+}
+
 // Without splitting no chunk can import another, so each entry gets a bundle of its own that holds every module it
 // reaches. A module that two entries share is in both, and runs once in each.
 function bundleEachEntry(cfg: NativeBundleConfig): NativeBundleResult {
@@ -543,6 +580,10 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
       cssAssets.push({ fileName, code, entryPoint: entry.entryPoint, isEntry: false, isDynamicEntry: false, map: null });
     }
     res.chunks.push(...cssAssets);
+  }
+
+  if (cfg.flags & FLAG.SOURCEMAP && !options.files) {
+    relativeMapSources(res.chunks, options.outDir ? path.resolve(options.outDir) : cfg.cwd);
   }
 
   if (options.write === true && options.outDir) {
