@@ -5,7 +5,10 @@
      narrow  if (型が違う) return; の形で変数を絞り込む
      call    式文の呼び出し。報告し得る場所はここだけ。retは戻り値の種類、nestedは引数の中に放置されたPromiseがあること
    省く側は、名前だけから計画を立て、呼び出し先のシグネチャで決まらない文があれば、引数の名前も生かして計画し直す。
-   繰り返し、クロージャ、罠（省いた宣言の名前を引いたら全体を捨てる二重の守り）はモデルに入れていない。 *)
+   計画し直すときは、前の回で書き換えた変数の型を元に戻してから始める。
+   繰り返し、クロージャ、名前の遮蔽とハッシュの衝突、await、罠（省いた宣言の名前を引いたら全体を捨てる二重の守り）は
+   モデルに入れていない。どれもpackages/lint/test/v2-lint.test.mtsで確かめる。
+   Guard*を1つだけ外した設定（V2LintFastPathUnsafe*.cfg）では、必ずSoundが破れる。 *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
@@ -15,7 +18,8 @@ CONSTANTS
   GuardGeneric,  \* 型引数の戻り値を安全とみなさない
   GuardNever,    \* neverを返す呼び出しを安全とみなさない
   GuardAssert,   \* assertsの引数が後で引かれるなら省かない
-  GuardReplan    \* 引数の名前に効く文を省いたかもしれなければ、その場で引数を検査せずに計画し直す
+  GuardReplan,   \* 引数の名前に効く文を省いたかもしれなければ、その場で引数を検査せずに計画し直す
+  GuardRestore   \* 計画し直す前に、変数の型を本体に入る前の値へ戻す
 
 Vars == {"x", "y"}
 Types == {"value", "promise", "either"}
@@ -90,7 +94,7 @@ Step ==
 Finish ==
   /\ ~done /\ pc > N
   /\ IF retry
-     THEN pc' = 1 /\ env' = Start /\ reports' = {} /\ retry' = FALSE /\ UNCHANGED <<body, whole, done>>
+     THEN pc' = 1 /\ env' = (IF GuardRestore THEN Start ELSE env) /\ reports' = {} /\ retry' = FALSE /\ UNCHANGED <<body, whole, done>>
      ELSE done' = TRUE /\ UNCHANGED <<body, whole, pc, env, reports, retry>>
 
 Next == Step \/ Finish \/ (done /\ UNCHANGED vars)

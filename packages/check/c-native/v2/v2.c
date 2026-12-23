@@ -241,6 +241,8 @@ typedef struct {
   Property *symbol_members;
   Local *all;
   size_t count;
+  /* いずれかのファイルが宣言を足した、標準ライブラリのインターフェース。 */
+  V2ExtendedLib *extended_lib;
 } Program;
 typedef struct {
   Program *program;
@@ -326,6 +328,11 @@ static bool add_binding(void *data, V2Binding binding) {
   bool extension = scope == &program->global && u->ast.nodes[binding.node].kind == KInterfaceDeclaration &&
       ((u->module->is_module && eq(name, "SymbolConstructor")) ||
        (u->module->declaration && !u->module->is_module && (meta || eq(name, "JSON"))));
+  if (scope == &program->global && sym->frozen && u->ast.nodes[binding.node].kind == KInterfaceDeclaration) {
+    V2ExtendedLib *extended = NEW(arena, V2ExtendedLib);
+    *extended = (V2ExtendedLib){name, program->extended_lib};
+    program->extended_lib = extended;
+  }
   /* A global augmentation may be declared in a later component. Collect
      plain symbols during binding and validate the full declaration in reserve_namespace. */
   if (extension && eq(name, "SymbolConstructor")) {
@@ -936,8 +943,10 @@ void v2_run_project(Project *p) {
     prop->type = v2_type(&graph, (V2Type){.kind = TYPE_UNIQUE,
         .literal = format(&p->arena, "typeof Symbol.%s", prop->name)});
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
-  for (size_t i = 0; i < p->count; i++)
+  for (size_t i = 0; i < p->count; i++) {
     modules[i].decline = "";
+    modules[i].extended_lib = program.extended_lib;
+  }
   Traversal traversal = {.program = &program, .units = units, .modules = modules, .graph = &graph,
                          .stack = alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t)),
                          .deferred = alloc_zero(&p->arena, (p->count + 1) * sizeof(bool)),

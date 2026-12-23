@@ -204,6 +204,12 @@ schedule_tlc_negative "V2ParallelCheckNegativeDep" "V2ParallelCheck_negative_dep
 schedule_tlc_negative "V2ParallelCheckNegativeOrder" "V2ParallelCheck_negative_order.cfg" "V2ParallelCheck.tla" "DeterministicOutput"
 schedule_tlc "V2LintFastPath" "V2LintFastPath.cfg" "V2LintFastPath.tla" 1
 schedule_tlc_negative "V2LintFastPathUnsafe" "V2LintFastPathUnsafe.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeArray" "V2LintFastPathUnsafeArray.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeGeneric" "V2LintFastPathUnsafeGeneric.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeNever" "V2LintFastPathUnsafeNever.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeAssert" "V2LintFastPathUnsafeAssert.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeReplan" "V2LintFastPathUnsafeReplan.cfg" "V2LintFastPath.tla" "Sound"
+schedule_tlc_negative "V2LintFastPathUnsafeRestore" "V2LintFastPathUnsafeRestore.cfg" "V2LintFastPath.tla" "Sound"
 schedule_tlc "CNativeAstRollback" "packages/check/c-native/test/AstRollback.cfg" "packages/check/c-native/test/AstRollback.tla" 0
 schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/CoinductiveCache.cfg" "packages/check/c-native/test/CoinductiveCache.tla" 0
 schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0

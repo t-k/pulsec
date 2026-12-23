@@ -489,8 +489,28 @@ const LINT_RULES = {
   eslint: { 'no-debugger': 'no-debugger', '@typescript-eslint/no-floating-promises': 'no-floating-promises' },
 };
 
+/** Warnings outside the comparison that a tool may print about the fixture's own suppression comments. Anything else fails the run. */
+const ALLOWED_WARNINGS = {
+  biome: ({ rule }) => rule === 'suppressions/unused',
+  eslint: ({ rule, text }) => rule === null && /^Unused eslint-(?:disable|enable) directive\b/.test(text),
+};
+
+const posix = (file) => file.split(path.sep).join('/');
+
+/** Fail unless `actual` names every expected file exactly once. A matching count alone would accept a duplicate that hides a missing file. */
+function assertSameFiles(actual, expected) {
+  const seen = new Set();
+  const duplicate = actual.find((file) => seen.size === seen.add(file).size);
+  if (duplicate !== undefined) throw new Error(`${duplicate} reported twice`);
+  const missing = expected.filter((file) => !seen.delete(file));
+  if (missing.length || seen.size) {
+    const names = (list) => list.slice(0, 5).join(', ') || 'none';
+    throw new Error(`linted another file set (missing: ${names(missing)}; unexpected: ${names([...seen])})`);
+  }
+}
+
 /** Normalize one tool's JSON output to its linted file count and diagnostics, throwing on incomplete runs. */
-function readLintOutput(tool, run, declarations) {
+function readLintOutput(tool, run, { files, dir, declarations }) {
   const output = JSON.parse(run.stdout);
   const list = (value) => {
     if (!Array.isArray(value)) throw new Error('unexpected JSON shape');
@@ -501,10 +521,13 @@ function readLintOutput(tool, run, declarations) {
     if (!line.startsWith('{')) throw new Error('missing PULSEC_NATIVE_STATS statistics');
     const stats = JSON.parse(line);
     if (stats.Unsupported !== 0) throw new Error(`${stats.Unsupported} unsupported files: ${stats.DeclineReasons}`);
+    if (stats.Diagnostics !== list(output).length) {
+      throw new Error(`printed ${output.length} of ${stats.Diagnostics} diagnostics`);
+    }
     return {
       // Declaration roots supply ambient types. pulsec counts them, the other tools never receive them.
       files: stats.TypedLint - declarations,
-      diagnostics: list(output).map((d) => ({ rule: d.ruleId ?? `TS${d.code}`, message: d.message, error: true })),
+      diagnostics: output.map((d) => ({ rule: d.ruleId ?? `TS${d.code}`, message: d.message, error: true })),
     };
   }
   if (tool === 'biome') {
@@ -528,10 +551,13 @@ function readLintOutput(tool, run, declarations) {
     if (output.number_of_rules !== 2) throw new Error(`ran ${output.number_of_rules} rules instead of 2`);
     return { files: output.number_of_files, diagnostics };
   }
+  if (list(output).length === files.length) {
+    assertSameFiles(output.map((file) => posix(path.relative(dir, path.resolve(dir, file.filePath)))), files.map(posix));
+  }
   return {
-    files: list(output).length,
+    files: output.length,
     diagnostics: output.flatMap((file) => file.messages.map((m) => ({
-      rule: m.ruleId, message: `${file.filePath}: ${m.message}`,
+      rule: m.ruleId, text: m.message, message: `${file.filePath}: ${m.message}`,
       error: m.severity === 2 || m.fatal === true || /^File ignored/.test(m.message),
     }))),
   };
@@ -539,6 +565,7 @@ function readLintOutput(tool, run, declarations) {
 
 /**
  * Prove that a lint run linted every expected file and reported nothing but the two compared rules.
+ * `expected.files` lists the paths relative to `expected.dir`. Only ESLint names clean files, so the other tools are held to the count.
  * Exit code 1 alone means "findings" as well as "gave up on the tsconfig", so it is never sufficient.
  */
 export function validateLintRun(tool, run, expected) {
@@ -548,18 +575,19 @@ export function validateLintRun(tool, run, expected) {
   if (run.status !== 0 && run.status !== 1) fail(`failed with rc=${run.status}`);
   let result;
   try {
-    result = readLintOutput(tool, run, expected.declarations);
+    result = readLintOutput(tool, run, expected);
   } catch (cause) {
     fail(`incomplete or unparsable output (${cause.message})`);
   }
   const rules = { 'no-debugger': 0, 'no-floating-promises': 0 };
-  for (const { rule, message, error } of result.diagnostics) {
+  for (const diagnostic of result.diagnostics) {
+    const { rule, message, error } = diagnostic;
     const known = Object.hasOwn(LINT_RULES[tool], rule ?? '') ? LINT_RULES[tool][rule] : null;
     if (known) rules[known]++;
-    else if (error) fail(`unexpected diagnostic ${rule ?? '(no rule)'}: ${message}`);
+    else if (error || !ALLOWED_WARNINGS[tool]?.(diagnostic)) fail(`unexpected diagnostic ${rule ?? '(no rule)'}: ${message}`);
   }
-  if (!(result.files > 0) || result.files !== expected.files) {
-    fail(`linted ${result.files} files, expected ${expected.files}`);
+  if (!(result.files > 0) || result.files !== expected.files.length) {
+    fail(`linted ${result.files} files, expected ${expected.files.length}`);
   }
   const findings = rules['no-debugger'] + rules['no-floating-promises'];
   if ((run.status === 1) !== findings > 0) fail(`rc=${run.status} contradicts ${findings} findings`);
@@ -831,13 +859,22 @@ export default [
   return { cfgDir, oxlintCfg, eslintCfg };
 }
 
+/**
+ * The environment of every spawned tool. An inherited PULSEC_C_V2 would pick the pulsec engine behind the benchmark's back:
+ * `pulsecV2Only` compares an explicit --v2 run with the timed one, so the timed one has to use the default engine.
+ */
+export function benchEnv(env = process.env) {
+  // Windows treats variable names without regard to case.
+  return Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== 'PULSEC_C_V2'));
+}
+
 /** Build the runners for one staged project. Each call runs the tool once, validates its output and returns timing. */
 function lintRunners(stageDir, stage, configs) {
   // Run the npm launchers of every competitor, including the tsgolint one, on the current Node executable.
-  const env = { ...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` };
+  const env = { ...benchEnv(), PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` };
   const runner = (tool, cmd, args, extraEnv = {}) => () => {
     const run = runTimed(cmd, args, { cwd: stageDir, env: { ...env, ...extraEnv } });
-    return { ms: run.ms, ...validateLintRun(tool, run, { files: stage.files.length, declarations: stage.declarations }) };
+    return { ms: run.ms, ...validateLintRun(tool, run, { files: stage.files, dir: stageDir, declarations: stage.declarations }) };
   };
   const runners = {};
   const pulsec = (...flags) => runner('pulsec', lintBinary, ['lint', ...flags, '-p', stage.tsconfig, '--json'], { PULSEC_NATIVE_STATS: '1' });
@@ -933,7 +970,7 @@ function main() {
       const tsconfigPath = path.join(dir, spec.tsconfig);
 
       function measure(cmd, args) {
-        const run = runTimed(cmd, args);
+        const run = runTimed(cmd, args, { env: benchEnv() });
         if (run.status !== 0) {
           throw new Error(`${cmd} failed on ${spec.name} (rc=${run.status}): ${run.stderr || run.stdout}`);
         }

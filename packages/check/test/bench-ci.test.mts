@@ -4,10 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import ts from 'typescript'
-import { FIXTURES, prepareLintStage, rotated, validateLintRun } from '../bench/bench-ci.mts'
+import { FIXTURES, benchEnv, prepareLintStage, rotated, validateLintRun } from '../bench/bench-ci.mts'
 
 type Tool = 'pulsec' | 'biome' | 'oxlint' | 'eslint'
-const expected = { files: 2, declarations: 0 }
+const expected = { files: ['0.ts', '1.ts'], dir: '/stage', declarations: 0 }
 const out = (status: number, stdout: unknown, stderr: unknown = '') => ({
   status,
   stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout),
@@ -22,7 +22,7 @@ const biome = (status: number, diagnostics: object[], summary: object = {}) =>
 const oxlint = (status: number, diagnostics: object[], files = 2, rules = 2) =>
   out(status, { diagnostics, number_of_files: files, number_of_rules: rules })
 const eslint = (status: number, messages: object[], files = 2) =>
-  out(status, Array.from({ length: files }, (_, i) => ({ filePath: `${i}.ts`, messages: i ? [] : messages })))
+  out(status, Array.from({ length: files }, (_, i) => ({ filePath: `/stage/${i}.ts`, messages: i ? [] : messages })))
 const error = (key: string, value: string) => ({ severity: 'error', message: 'm', [key]: value })
 
 const clean: Record<Tool, ReturnType<typeof out>> = {
@@ -70,10 +70,10 @@ test('rejects zero and mismatched file counts', () => {
   ]
   for (const [tool, run] of runs) assert.throws(() => validateLintRun(tool, run, expected), /linted \d files, expected 2/, tool)
   // An empty expectation must never turn an empty run into a success.
-  assert.throws(() => validateLintRun('oxlint', oxlint(0, [], 0), { files: 0, declarations: 0 }), /linted 0 files/)
+  assert.throws(() => validateLintRun('oxlint', oxlint(0, [], 0), { ...expected, files: [] }), /linted 0 files/)
   // pulsec also counts declaration roots, the other tools never receive them.
-  assert.equal(validateLintRun('pulsec', pulsec(0, [], { TypedLint: 3 }), { files: 2, declarations: 1 }).files, 2)
-  assert.throws(() => validateLintRun('pulsec', pulsec(0, []), { files: 2, declarations: 1 }), /linted 1 files, expected 2/)
+  assert.equal(validateLintRun('pulsec', pulsec(0, [], { TypedLint: 3 }), { ...expected, declarations: 1 }).files, 2)
+  assert.throws(() => validateLintRun('pulsec', pulsec(0, []), { ...expected, declarations: 1 }), /linted 1 files, expected 2/)
 })
 
 test('rejects tsconfig errors, parser errors and rules outside the comparison', () => {
@@ -91,16 +91,51 @@ test('rejects tsconfig errors, parser errors and rules outside the comparison', 
     ['biome', biome(0, [], { skipped: 1 }), /skipped/],
     ['biome', biome(0, [], { diagnosticsNotPrinted: 1 }), /not printed/],
     ['pulsec', pulsec(1, ['await-thenable']), /unexpected diagnostic await-thenable/],
-    ['pulsec', out(1, [{ code: 5083, message: 'Cannot read file' }], { TypedLint: 2, Unsupported: 0 }), /unexpected diagnostic TS5083/],
+    ['pulsec', out(1, [{ code: 5083, message: 'Cannot read file' }], { TypedLint: 2, Unsupported: 0, Diagnostics: 1 }), /unexpected diagnostic TS5083/],
     ['pulsec', pulsec(0, [], { Unsupported: 1 }), /unsupported/],
     ['pulsec', out(0, []), /statistics/],
-    ['eslint', eslint(1, [{ ruleId: null, fatal: true, severity: 2, message: 'Parsing error' }]), /unexpected diagnostic \(no rule\): 0\.ts: Parsing error/],
+    ['eslint', eslint(1, [{ ruleId: null, fatal: true, severity: 2, message: 'Parsing error' }]), /unexpected diagnostic \(no rule\): \/stage\/0\.ts: Parsing error/],
     ['eslint', eslint(1, [{ ruleId: 'no-undef', severity: 2, message: 'm' }]), /unexpected diagnostic no-undef/],
-    ['eslint', eslint(0, [{ ruleId: null, severity: 1, message: 'File ignored because of a matching ignore pattern.' }]), /unexpected diagnostic \(no rule\): 0\.ts: File ignored/],
+    ['eslint', eslint(0, [{ ruleId: null, severity: 1, message: 'File ignored because of a matching ignore pattern.' }]), /unexpected diagnostic \(no rule\): \/stage\/0\.ts: File ignored/],
   ]
   for (const [tool, run, message] of runs) assert.throws(() => validateLintRun(tool, run, expected), message, `${tool} ${message}`)
-  // Warnings outside the comparison do not count as findings.
-  assert.equal(validateLintRun('biome', biome(0, [{ ...error('category', 'suppressions/unused'), severity: 'warning' }]), expected).findings, 0)
+  // The only warnings that pass are about suppression comments, and they do not count as findings.
+  const warning = (key: string, value: string) => ({ ...error(key, value), severity: 'warning' })
+  const unused = { ruleId: null, severity: 1, message: "Unused eslint-disable directive (no problems were reported from 'no-undef')." }
+  assert.equal(validateLintRun('biome', biome(0, [warning('category', 'suppressions/unused')]), expected).findings, 0)
+  for (const message of [unused.message, 'Unused eslint-enable directive (no matching eslint-disable directives were found).']) {
+    assert.equal(validateLintRun('eslint', eslint(0, [{ ...unused, message }]), expected).findings, 0)
+  }
+  const warnings: [Tool, ReturnType<typeof out>, RegExp][] = [
+    ['biome', biome(0, [warning('category', 'lint/suspicious/noExplicitAny')]), /unexpected diagnostic lint.suspicious.noExplicitAny/],
+    ['oxlint', oxlint(0, [warning('code', 'eslint(no-unused-vars)')]), /unexpected diagnostic eslint\(no-unused-vars\)/],
+    ['eslint', eslint(0, [{ ruleId: 'no-undef', severity: 1, message: 'm' }]), /unexpected diagnostic no-undef/],
+    ['eslint', eslint(0, [{ ...unused, message: 'Something else' }]), /unexpected diagnostic \(no rule\)/],
+    ['eslint', eslint(0, [{ ...unused, ruleId: 'no-undef' }]), /unexpected diagnostic no-undef/],
+  ]
+  for (const [tool, run, message] of warnings) assert.throws(() => validateLintRun(tool, run, expected), message, `${tool} ${message}`)
+})
+
+test('holds ESLint to the exact file set, not to its size', () => {
+  const run = (...files: string[]) => out(0, files.map((filePath) => ({ filePath, messages: [] })))
+  const check = (files: string[], ...reported: string[]) => validateLintRun('eslint', run(...reported), { ...expected, files }).files
+  const sep = process.platform === 'win32' ? '\\' : '/'
+  assert.equal(check(['src/a.ts', `src${sep}b.ts`], '/stage/src/b.ts', '/stage/src/a.ts'), 2)
+  assert.throws(() => check(['a.ts', 'b.ts'], '/stage/a.ts', '/stage/a.ts'), /a\.ts reported twice/)
+  assert.throws(() => check(['a.ts', 'b.ts'], '/stage/a.ts', '/stage/c.ts'), /missing: b\.ts; unexpected: c\.ts/)
+  assert.throws(() => check(['a.ts', 'b.ts'], '/stage/a.ts', '/other/b.ts'), /missing: b\.ts; unexpected: \.\.\/other\/b\.ts/)
+  assert.throws(() => check(['a.ts', 'b.ts'], '/stage/a.ts'), /linted 1 files, expected 2/)
+})
+
+test('rejects a pulsec run that printed fewer diagnostics than it counted', () => {
+  assert.throws(() => validateLintRun('pulsec', pulsec(0, [], { Diagnostics: 1 }), expected), /printed 0 of 1 diagnostics/)
+  assert.throws(() => validateLintRun('pulsec', pulsec(1, ['no-debugger'], { Diagnostics: 0 }), expected), /printed 1 of 0 diagnostics/)
+  assert.throws(() => validateLintRun('pulsec', pulsec(0, [], { Diagnostics: undefined }), expected), /printed 0 of undefined/)
+})
+
+test('does not pass an inherited engine choice on to the measured tools', () => {
+  assert.deepEqual(benchEnv({ PULSEC_C_V2: '0', Pulsec_C_V2: '1', PULSEC_C_V2_TRACE_DECLINE: '1', HOME: '/h' }), { PULSEC_C_V2_TRACE_DECLINE: '1', HOME: '/h' })
+  assert.equal('PULSEC_C_V2' in benchEnv(), false)
 })
 
 test('rotates the tool order so that every tool takes every position', () => {

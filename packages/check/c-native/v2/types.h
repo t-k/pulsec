@@ -125,6 +125,10 @@ bool v2_direct_base(TypeGraph *, TypeId, TypeId, TypeId);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
 bool v2_same_application(TypeGraph *, TypeId, TypeId, unsigned);
 Relation v2_relate(TypeGraph *, TypeId, TypeId);
+typedef struct V2ExtendedLib {
+  const char *name;
+  const struct V2ExtendedLib *next;
+} V2ExtendedLib;
 typedef struct V2Entry V2Entry;
 struct V2Entry {
   const char *name;
@@ -151,6 +155,8 @@ typedef struct {
   struct ConstraintMemo *constraint_memo, *argument_memo;
   /* @ts-ignoreなどの指示があり、まだ読み取っていない。 */
   bool directives_pending;
+  /* プロジェクトのどこかが宣言を足した、標準ライブラリのインターフェースの名前。全モジュールで同じ一覧を指す。 */
+  const struct V2ExtendedLib *extended_lib;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);

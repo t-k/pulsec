@@ -990,3 +990,134 @@ test('@ts-ignore is read on demand and still covers only its own line', { skip }
   neverClean(t, variance('  // @ts-ignore\n  /* a block comment ends the directive */'))
   agrees(t, 'export function f(d: { value: unknown }): void {\n  const s = "// @ts-ignore";\n\n  // @ts-ignore\n\n  // note\n  d.value.push(s);\n}', [])
 })
+
+/** The rules under which skipping can go wrong in different ways: each alone, and both. */
+const siteRules = ['no-floating-promises', 'await-thenable', 'no-floating-promises,await-thenable']
+
+test('a table entry read behind || stands in only for its own binding', { skip }, (t) => {
+  const plain = '{ [k: string]: { a: { go(): void } } }', floating = '{ a: { go(): Promise<void> } }'
+  // The names in each pair share a hash key. Only the text tells them apart.
+  for (const [local, param] of [['b', 'c'], ['Aa', 'BB']]) {
+    agrees(t, `export function f(${param}: ${floating}, t: ${plain}): void {\n  const ${local} = t["x"] || t["y"];\n  ${param}.a.go();\n}`, floats(3))
+  }
+  const outer = 'declare const x: { items: { push(v: number): Promise<void> } };\ndeclare function run(cb: () => void): void;'
+  const table = 'table: Record<string, { items: number[] }>'
+  const inner = 'const x = table["a"] || (table["a"] = { items: [] });'
+  for (const scope of [`if (cond) { ${inner} }`, `{ ${inner} }`, `run(() => { ${inner} });`, `while (cond) { ${inner} }`, `try { ${inner} } catch { cond; }`]) {
+    agrees(t, `${outer}\nexport function f(cond: boolean, ${table}): void {\n  ${scope}\n  x.items.push(1);\n}`, floats(5))
+  }
+  // The binding is still in scope, but the site has a closer one, or the table means something else there.
+  const tables = `t: { [k: string]: ${floating} }, u: ${plain}`
+  agrees(t, `declare function run(cb: (b: ${floating}) => void): void;\nexport function f(t: ${plain}): void {\n  const b = t["x"] || t["y"];\n  run((b) => { b.a.go(); });\n}`, floats(4))
+  agrees(t, `export function f(${tables}): void {\n  const b = t["x"] || t["y"];\n  { const t = u; b.a.go(); }\n}`, floats(3))
+  agrees(t, `export function f(${tables}): void {\n  const b = u["x"] || u["y"];\n  { const u = t; b.a.go(); u["x"]!.a.go(); }\n}`, floats(3))
+})
+
+test('with await-thenable, a skipped call may still narrow or end the flow', { skip }, (t) => {
+  const asserts = 'declare function assertNumber(x: unknown): asserts x is number;'
+  for (const rules of siteRules) {
+    const only = (lines: string[]) => lines.filter((l) => rules.split(',').includes(l.split(':')[0]!))
+    agrees(t, `${asserts}\nexport async function f(x: unknown): Promise<void> {\n  assertNumber(x);\n  await x;\n}`, only(awaits(4)), { rules })
+    agrees(t, `${asserts}\nexport async function f(x: unknown, y: unknown): Promise<void> {\n  assertNumber(y);\n  await x;\n  await y;\n}`, only(awaits(5)), { rules })
+    const never = 'declare function fail(m: string): never;'
+    agrees(t, `${never}\nexport async function f(x: number | Promise<void>): Promise<void> {\n  if (typeof x !== "number") { fail("no"); }\n  await x;\n}`, only(awaits(4)), { rules })
+    agrees(t, `${never}\nexport async function f(x: number | Promise<void>): Promise<void> {\n  if (typeof x === "number") fail("no");\n  await x;\n}`, [], { rules })
+  }
+})
+
+test('a closure that reads a later declaration of its block does not see the outer one', { skip }, (t) => {
+  const forward = (params: string, body: string[], result = '() => void') => `export function f(${params}): ${result} {\n{\n${body.join('\n')}\nreturn later;\n}\n}`
+  agrees(t, forward('x: number, p: Promise<void>', ['const later = () => { x; };', 'const x = p;']), floats(3))
+  agrees(t, forward('x: Promise<void>, p: number', ['const later = () => { x; };', 'const x = p;']), [])
+  agrees(t, forward('go: () => void, p: () => Promise<void>', ['const later = () => { go(); };', 'const go = p;']), floats(3))
+  agrees(t, forward('x: number, p: { x: Promise<void> }', ['const later = () => { x; };', 'const { x } = p;']), floats(3))
+  const later = forward('x: Promise<void>, p: number', ['const later = async () => { await x; };', 'const x = p;'], '() => Promise<void>')
+  for (const rules of ['await-thenable', awaitRules]) agrees(t, later, awaits(3), { rules })
+})
+
+test('a long property chain neither crashes nor hides a report', { skip }, (t) => {
+  // The TypeScript engine recurses too, so the longest chain is only checked natively.
+  for (const length of [2000, 100_000]) {
+    const chain = '.a'.repeat(length)
+    const sources = [
+      `${job}\nexport async function f(x: any): Promise<void> {\n  const v = (await x)${chain};\n  v;\n  job();\n}`,
+      `${job}\ndeclare function g(cb: () => void): any;\nexport function f(): void {\n  const v = g(() => { job(); })${chain};\n  void v;\n}`,
+    ]
+    for (const source of sources) for (const rules of siteRules) {
+      const { tsconfig } = makeProject(t, { 'src/main.ts': source })
+      const res = runV2(tsconfig, rules)
+      assert.ok(res.status !== null, `${length}: crashed`)
+      if (rules.includes('no-floating-promises')) assert.notEqual(res.status, 0, `${length}: missed`)
+    }
+  }
+})
+
+test('planning a body again starts from the outer bindings it had', { skip }, (t) => {
+  // Reading identity(q) needs q, which was skipped, so the body is planned again after x = b was applied.
+  const types = 'type A = { k: "a"; go(): Promise<void> };\ntype B = { k: "b"; go(): void };\ndeclare function run(cb: () => void): void;\ndeclare function identity<T>(v: T): T;'
+  const inner = ['const p1 = 1 + 2;', 'const p2 = [p1].length;', 'x.go();', 'x = b;', 'const q = 5;', 'identity(q);'].join('\n')
+  const early = 'if (x.k === "b") return;'
+  for (const [open, close] of [['run(() => {', '});'], ['const h = (): void => {', '}; h();']]) {
+    agrees(t, `${types}\nexport function f(x: A | B, b: B): void {\n${early}\n${open}\n${inner}\n${close}\n}`, floats(10))
+  }
+  agrees(t, `${types}\ndeclare const b: B;\nlet x: A | B = b;\nexport function f(): void {\n${inner}\n}\nx = b;`, floats(10))
+  agrees(t, `${types}\nexport function f(a: A, b: B): void {\nlet x: A | B = a;\nrun(() => {\n${inner}\n});\nx.go();\n}`, floats(10, 15))
+})
+
+test('an assignment in one closure undoes the narrowing that the next one sees', { skip }, (t) => {
+  // The first closure does not read what it assigns, but the next one does.
+  const types = `${job}\ntype A = { k: "a"; go(): Promise<void> };\ntype B = { k: "b"; go(): void };\ndeclare function run(cb: () => void): void;`
+  const early = 'if (x.k === "a") return;'
+  const next = 'run(() => { x.go(); });'
+  for (const params of ['x: A | B, v: A | B', 'x: A | B, v: A']) {
+    agrees(t, `${types}\nexport function f(${params}): void {\n${early}\nrun(() => { job(); x = v; });\n${next}\n}`, floats(7, 8))
+    agrees(t, `${types}\nexport function f(${params}): void {\n${early}\nrun(() => { job(); if (v.k) { x = v; } });\n${next}\n}`, floats(7, 8))
+  }
+  agrees(t, `${types}\nexport function f(x: A | B): void {\n${early}\nrun(() => { job(); });\n${next}\n}`, floats(7))
+})
+
+test('a condition kept in a const outside the body still narrows inside it', { skip }, (t) => {
+  const outer = 'declare function get(): string | Promise<void>;\ndeclare function identity<T>(v: T): T;\nconst x = get();\nconst isText = typeof x === "string";'
+  const f = (line: string) => `${outer}\nexport async function f(n: number): Promise<void> {\nconst pad = n + 1;\n${line}\n}`
+  agrees(t, f('if (isText) { identity(x); }'), [])
+  agrees(t, f('if (isText) { identity(x); } else { identity(x); }'), floats(7))
+  agrees(t, f('if (isText && n > 1) { identity(x); }'), [])
+  for (const rules of ['await-thenable', awaitRules]) {
+    agrees(t, f('if (isText) { await x; }'), awaits(7), { rules })
+    agrees(t, f('if (isText) { await x; } else { await x; }'), awaits(7), { rules })
+  }
+  const enclosing = 'declare function get(): string | Promise<void>;\ndeclare function identity<T>(v: T): T;\ndeclare function run(cb: () => void): void;\nexport function g(): void {\nconst x = get();\nconst isText = typeof x === "string";\nrun(() => {\nconst pad = 1 + 2;\nif (isText) { identity(x); }\nif (!isText) { identity(x); }\n});\n}'
+  agrees(t, enclosing, floats(10))
+  // A const of the body that repeats the alias narrows too, so its declaration has to run.
+  agrees(t, f('const same = isText && n > 1;\nif (same) { identity(x); }'), [])
+  neverClean(t, 'type R = { ok: true; v: string } | { ok: false; v: Promise<void> };\ndeclare function get(): R;\ndeclare function identity<T>(v: T): T;\nconst { ok, v } = get();\nexport function f(n: number): void {\nconst pad = n + 1;\nif (!ok) { identity(v); }\n}')
+})
+
+test('a block comment between @ts-ignore and a line is read the way TypeScript reads it', { skip }, (t) => {
+  // TypeScript looks at the last line of a comment only, and stops at a block comment. So none of these hides the error on push.
+  const f = (comment: string) => `${job}\nexport function f(d: { value: unknown }): void {\n${comment}\nd.value.push(1);\n}\nexport function g(): void { job(); }`
+  for (const comment of ['/* @ts-ignore\n * reason\n */', '// @ts-ignore\n/* note */', '// @ts-expect-error\n/* note\n more */', '/* plain */', '/**\n * plain\n */', '// @ts-ignore\n/* one */ /* two */']) {
+    neverClean(t, f(comment).replace('job(); }', '}'))
+  }
+  // And these do.
+  for (const comment of ['/*\n * reason\n * @ts-ignore */', '/* note */\n// @ts-ignore', '/* note\n more */\n/* @ts-ignore */', '/** @ts-ignore why */\n\n// note', '/* a */ /* @ts-ignore */', '/* a */ // @ts-ignore']) {
+    const source = f(comment)
+    agrees(t, source, floats(source.split('\n').length))
+  }
+})
+
+test('an interface merged into the standard library elsewhere is never called safe', { skip }, (t) => {
+  const main = (type: string, call: string) => `export function f(v: ${type}): void {\n  const pad = 1 + 2;\n  v.${call};\n}`
+  const cases = [
+    ['number[]', 'push(1)', 'export {};\ndeclare global { interface Array<T> { push(x: 1): Promise<void> } }'],
+    ['Set<number>', 'clear()', 'interface Set<T> { clear(): Promise<void> }'],
+    ['Map<string, number>', 'clear()', 'export {};\ndeclare global { interface Map<K, V> { clear(): Promise<void> } }'],
+  ]
+  for (const [type, call, extra] of cases) {
+    const { tsconfig } = makeProject(t, { 'src/main.ts': main(type!, call!), 'src/zz.ts': extra! })
+    const res = runV2(tsconfig, demandRules)
+    assert.notEqual(res.status, 0, extra)
+  }
+  // Another name leaves the fast path alone.
+  agrees(t, main('number[]', 'push(1)'), [], { files: { 'src/zz.ts': 'export {};\ndeclare global { interface Unrelated { go(): Promise<void> } }' } })
+})

@@ -2754,7 +2754,8 @@ static bool read_directives(Module *m, Arena *arena) {
   return valid;
 }
 
-/* 指示の対象かもしれない行の、1つ上の行をどう読むか。markedは指示か、行の区切り方を決めきれない文字を含むこと。 */
+/* 指示の対象かもしれない行の、1つ上の行をどう読むか。markedは指示、ブロックコメントの区切り、行の区切り方を決めきれない文字の
+   どれかを含むこと。 */
 enum { DIRECTIVE_NONE, DIRECTIVE_MAYBE, DIRECTIVE_ABOVE };
 static uint8_t v2_check_directive_step(bool marked, bool blank, bool line_comment)
   _ensures(marked ==> return == DIRECTIVE_MAYBE)
@@ -2778,7 +2779,8 @@ static bool may_follow_directive(const char *s, uint32_t start) {
       first++;
     bool marked = first < end && ((uint8_t)s[first] >= 128 || (uint8_t)s[first] < ' ');
     for (uint32_t k = start; k < end && !marked; k++)
-      marked = (s[k] == '@' && !strncmp(s + k, "@ts-", 4)) || (s[k] == '\r' && s[k + 1] != '\n') || (uint8_t)s[k] == 0xe2;
+      marked = (s[k] == '@' && !strncmp(s + k, "@ts-", 4)) || (s[k] == '/' && s[k + 1] == '*') || (s[k] == '*' && s[k + 1] == '/') ||
+          (s[k] == '\r' && s[k + 1] != '\n') || (uint8_t)s[k] == 0xe2;
     uint8_t step = v2_check_directive_step(marked, first >= end, first < end && !strncmp(s + first, "//", 2));
     if (step != DIRECTIVE_ABOVE)
       return step == DIRECTIVE_MAYBE;
@@ -2786,18 +2788,20 @@ static bool may_follow_directive(const char *s, uint32_t start) {
   return false;
 }
 
-/* 行頭の節iの直前の空白とコメントだけを読んで、指示の対象だと決められるか。偽なら、全文を読むまで分からない。 */
-static bool follows_directive(Checker *c, uint32_t i, uint32_t start, bool ignore_only) {
+/* 行頭の節iの直前の空白とコメントだけを読んで、指示の対象かを答える。この行を対象にする指示はその中にしかないので、読めれば真偽とも
+   確定し、knownを立てる。立たなければ、全文を読むまで分からない。 */
+static bool follows_directive(Checker *c, uint32_t i, uint32_t start, bool ignore_only, bool *known) {
+  *known = false;
   uint32_t pos = node(c, i).pos, at = c->ast->atoms[i].start;
   if (pos >= start || at < start || strspn(c->source + start, " \t") < at - start || c->module->size > 1048576)
     return false;
   char *source = format(c->graph.arena, "%.*sx", (int)(at - pos), c->source + pos);
   Module trivia = {.tsx = c->module->tsx, .source = source, .size = at - pos + 1, .path = c->module->path, .declaration = c->module->declaration};
-  bool found = read_directives(&trivia, c->graph.arena);
+  *known = read_directives(&trivia, c->graph.arena);
   Directive *last = trivia.directives;
   while (last && last->next)
     last = last->next;
-  return found && last && last->target && !(ignore_only && last->expect);
+  return last && last->target && !(ignore_only && last->expect);
 }
 
 /* 節iの行の型エラーを、@ts-ignoreか@ts-expect-errorが抑止するか。lintは、行の前後だけで決まらないときに限って全文を読む。
@@ -2813,8 +2817,9 @@ static bool directive_covers(Checker *c, uint32_t i, bool ignore_only) {
     if (c->source == own || c->source == own + 3) {
       if (!may_follow_directive(c->source, start))
         return false;
-      if (follows_directive(c, i, start, ignore_only))
-        return true;
+      bool known = false, covered = follows_directive(c, i, start, ignore_only, &known);
+      if (known)
+        return covered;
     }
     module->directives_pending = false;
     read_directives(c->module, c->graph.arena);
@@ -50980,14 +50985,14 @@ static bool link_module(Checker *c, uint32_t i) {
     /* Barrels can be revisited as a cycle acquires new value exports. */
     V2Type *ns = &c->graph.types[binding->type];
     ns->namespace_entries = entries;
-    /* プロパティは値のあるentryから1つずつ作るので、数が同じなら増えたものはない。 */
-    size_t missing = 0;
+    /* プロパティは値のあるentryから1つずつ作るので、数が足りていれば増えたものはない。 */
+    size_t value_count = 0, prop_count = 0;
     for (V2Entry *e = types ? NULL : entries; e; e = e->next)
-      missing += e->value != 0;
-    for (Property *p = missing ? ns->properties : NULL; p; p = p->next)
-      missing--;
+      value_count += e->value != 0;
+    for (Property *p = value_count ? ns->properties : NULL; p; p = p->next)
+      prop_count++;
     PropertyIndex known = {0};
-    for (V2Entry *e = missing ? entries : NULL; e; e = e->next) {
+    for (V2Entry *e = prop_count < value_count ? entries : NULL; e; e = e->next) {
       if (!e->value || indexed_property(c->graph.arena, &known, ns->properties, e->name))
         continue;
       Property *p = NEW(c->graph.arena, Property);
