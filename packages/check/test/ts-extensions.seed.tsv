@@ -1,0 +1,12 @@
+Ext	Option	Emit	Form	Jsx	Module	Body
+ts	on	noEmit	value	off	nodenext	clean
+ts	on	noEmit	value	off	nodenext	bad
+mts	on	noEmit	value	off	nodenext	bad
+tsx	on	noEmit	value	on	nodenext	bad
+tsx	on	noEmit	value	off	nodenext	clean
+ts	on	declarationOnly	value	off	nodenext	clean
+ts	on	neither	value	off	nodenext	clean
+ts	off	noEmit	value	off	nodenext	clean
+js	on	noEmit	value	off	nodenext	bad
+folder	on	noEmit	value	off	nodenext	clean
+missing	on	noEmit	value	off	nodenext	clean

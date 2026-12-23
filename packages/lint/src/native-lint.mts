@@ -25,7 +25,9 @@ export interface NativeLintOptions {
   ts7FallbackOnly?: boolean
   onOutsideProgram?: (file: string) => void
   /** pulsec-check-cを使えなかった理由を受け取る。「pulsec-check-cは」に続く英語の節で渡す。 */
-  onDecline?: (reason: string) => void
+  onDecline?: (reason: string, details?: readonly string[]) => void
+  /** pulsec-check-cが実際に走って結果を返したときに、そのパスを受け取る。 */
+  onNativeRun?: (binPath: string) => void
   readFile?: (file: string) => string
 }
 
@@ -660,12 +662,32 @@ interface RawNativeDiagnostic {
   end?: unknown
 }
 
-/** pulsec-check-cの標準エラーから、最初の原因を1行で取り出す。 */
-function declineReason(stderr: string): string {
-  const lines = stderr
+/** 型を使うルールから外れたファイルの知らせ。1件ならそのファイル名を、複数なら件数だけを1行で書く。 */
+export function describeOutsideFiles(files: readonly string[]): string {
+  if (files.length === 1)
+    return `pulsec-lint: ${files[0]} is outside tsconfig include; linting with syntax-only rules.`
+  const hint = files.some((file) => JS_EXT_RE.test(file))
+    ? 'enable allowJs if targeting .js files'
+    : 'add them to include or files'
+  return `pulsec-lint: skipped ${files.length} file(s) outside tsconfig program (${hint}); only syntax-only rules ran on them.`
+}
+
+/** 呼び出し側が受け取り口を渡していればファイルごとに渡し、なければ標準エラーに1行でまとめる。 */
+export function reportOutsideFiles(files: readonly string[], onOutsideProgram?: (file: string) => void): void {
+  if (onOutsideProgram) for (const file of files) onOutsideProgram(file)
+  else if (files.length) console.error(describeOutsideFiles(files))
+}
+
+/** pulsec-check-cの標準エラーを、制御文字を除いた行に分ける。 */
+function declineLines(stderr: string): string[] {
+  return stderr
     .split(/[\r\n]+/)
     .map((line) => line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim())
     .filter(Boolean)
+}
+
+/** pulsec-check-cが書いた行から、最初の原因を1行で取り出す。 */
+function declineReason(lines: readonly string[]): string {
   if (!lines.length) return 'it declined this project without giving a reason'
   // 依存先が辞退しただけのファイルより、原因になったファイルを優先する。
   const cause = lines.find((line) => !line.includes('dependency declined')) ?? lines[0]
@@ -686,8 +708,9 @@ export function nativeLintOrThrow(
       ...options,
       builtinRuleNames: ruleNames,
       ts7FallbackOnly: true,
-      onDecline: (value) => {
+      onDecline: (value, details) => {
         reason = value
+        options.onDecline?.(value, details)
       },
     })
     if (results !== null) return results
@@ -700,8 +723,8 @@ export function tryNativeLintC(
   options: NativeLintOptions = {},
   cwd = process.cwd(),
 ): LintDiagnostic[] | null {
-  function decline(reason: string): null {
-    options.onDecline?.(reason)
+  function decline(reason: string, details?: readonly string[]): null {
+    options.onDecline?.(reason, details)
     return null
   }
   if (process.env.PULSEC_LINT_NO_NATIVE === '1') return decline('PULSEC_LINT_NO_NATIVE=1 disables it')
@@ -768,7 +791,10 @@ export function tryNativeLintC(
       env: { ...process.env, PULSEC_NATIVE_STATS: '' },
     })
     if (res.error || res.signal) return decline(`it failed to run (${res.error?.message ?? res.signal})`)
-    if (res.status === 2) return decline(declineReason(res.stderr || ''))
+    if (res.status === 2) {
+      const lines = declineLines(res.stderr || '')
+      return decline(declineReason(lines), lines)
+    }
     if (res.status !== 0 && res.status !== 1) return decline(`it exited with status ${res.status}`)
 
     const trimmed = (res.stdout || '').trim()
@@ -784,6 +810,7 @@ export function tryNativeLintC(
         return decline('it printed malformed output')
       }
     }
+    options.onNativeRun?.(binPath)
   }
 
   const realToResolved = new Map<string, string>()
@@ -828,18 +855,10 @@ export function tryNativeLintC(
   }
 
   if (outsideFiles.length > 0) {
-    const onOutsideProgram =
-      options.onOutsideProgram ??
-      ((file: string) => {
-        console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
-      })
+    reportOutsideFiles(outsideFiles, options.onOutsideProgram)
     const readFile = options.readFile ?? ((file: string) => readFileSync(file, 'utf8'))
-    for (const file of outsideFiles) {
-      onOutsideProgram(file)
-      if (hasNoDebugger) {
-        results.push(...scanDebuggerStatements(file, readFile(file)))
-      }
-    }
+    if (hasNoDebugger)
+      for (const file of outsideFiles) results.push(...scanDebuggerStatements(file, readFile(file)))
   }
 
   return results

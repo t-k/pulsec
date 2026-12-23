@@ -501,6 +501,58 @@ function cloneResult(res: TransformFileResult): TransformFileResult {
   };
 }
 
+/** 対応するTypeScriptのAPIがないことだけを理由に、コンパイルできなかったか。 */
+function lacksTypeScript(result: CompileResult): boolean {
+  return result.code === null && (result.diagnostics ?? []).some(
+    d => d.code === 'TYPESCRIPT_UNSUPPORTED_VERSION' || d.code === 'TYPESCRIPT_REQUIRED',
+  );
+}
+
+/**
+ * V8が読めるモジュールか。型の消去はデコレーターやaccessorをそのまま残すので、読み込みで壊れる前にここで弾く。
+ */
+function runsAsModule(code: string): boolean {
+  if (compile(code, { file: 'module.mjs', mode: 'transform', target: 'esnext', module: 'preserve' }).code === null) return false;
+  if (!code.includes('@')) return true;
+  // コンパイラは、V8がまだ読めないクラスのデコレーターを通す。CommonJSにすればV8自身に構文を確かめさせられる。
+  const script = compile(code, { file: 'module.mjs', mode: 'transform', target: 'esnext', module: 'cjs' }).code;
+  if (script === null) return false;
+  try {
+    new vm.Script(`(async function(exports, require, module) {\n${script.replace(/\bimport\s*\.\s*meta\b/g, '({})')}\n})`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * TypeScript 5.9〜6.xがない環境で、TypeScriptに頼る経路の代わりを探す。`pulsec`のCLIと同じく、モジュールの形を
+ * 変えない変換と、位置を変えない型の消去(node-strip)を順に試す。どれも使えなければ元の失敗を返す。
+ */
+function compileWithoutTypeScript(
+  raw: Buffer,
+  failed: CompileResult,
+  format: 'module' | 'commonjs' | null,
+  options: CompileOptions,
+): CompileResult {
+  if (options.mode === 'strip' || !lacksTypeScript(failed)) return failed;
+  const attempts: CompileOptions[] = [];
+  // `import x = require()`と`export =`は、形を変えない変換ではCommonJSの書き方になり、モジュールの中では動かない。
+  const interop = /\b(?:import\s+(?:type\s+)?[^\s'"{}*=;]+|export)\s*=(?!=)/.test(raw.toString('utf8'));
+  if (options.module !== 'preserve' && !interop) attempts.push({ ...options, module: 'preserve' });
+  // 型の消去は新しい構文を残すので、古いtargetの代わりにはならない。
+  if (options.target === 'esnext') attempts.push({ file: options.file, mode: 'strip', target: 'esnext', module: 'preserve' });
+  for (const attempt of attempts) {
+    const result = compile(raw, attempt);
+    if (result.code === null) continue;
+    // 型の消去は行と列を変えないのでソースマップが要らない。変換の結果には要る。
+    if (options.sourceMap && attempt.mode !== 'strip' && !result.sourceMap) continue;
+    const commonjs = !detectEsmSyntaxInJs(result.code);
+    if (commonjs ? format !== 'module' || runsAsModule(result.code) : format !== 'commonjs' && runsAsModule(result.code)) return result;
+  }
+  return failed;
+}
+
 /**
  * Synchronously compiles a file on disk using pulsec's native V8 addon.
  */
@@ -566,7 +618,7 @@ function transformFile(
   if (!format) {
     // Package boundary has no explicit "type": compile once with module:'preserve' and
     // inspect the emitted JS with scope-aware ESM syntax detection.
-    const preserved = compile(raw, buildOpts('preserve'));
+    const preserved = compileWithoutTypeScript(raw, compile(raw, buildOpts('preserve')), null, buildOpts('preserve'));
     if (preserved.code === null) {
       throw formatDiagnosticsError(absPath, preserved.diagnostics || []);
     }
@@ -576,9 +628,12 @@ function transformFile(
     } else {
       format = 'commonjs';
       compileResult = mode === 'strip' ? preserved : compile(raw, buildOpts('cjs'));
+      // ここでのpreservedはESMの構文を含まず、そのままCommonJSとして動く。
+      if (lacksTypeScript(compileResult)) compileResult = preserved;
     }
   } else {
-    compileResult = compile(raw, buildOpts(format === 'commonjs' ? 'cjs' : 'esm'));
+    const buildOptions = buildOpts(format === 'commonjs' ? 'cjs' : 'esm');
+    compileResult = compileWithoutTypeScript(raw, compile(raw, buildOptions), format, buildOptions);
   }
 
   if (compileResult.code === null) {

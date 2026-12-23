@@ -7895,7 +7895,7 @@ static void nested_call(Context *c, Token *t, Token *end, Type initial, bool exe
                 if (uverdict == SITE_DECLINE)
                   known = false;
                 else if (uverdict == SITE_REPORT)
-                  diagnostic(&local, x, 0, "no-unnecessary-condition",
+                  diagnostic(&local, is(t, "?.") ? t : x, 0, "no-unnecessary-condition",
                              is(t, "?.") ? "Unnecessary optional chain on a non-nullish value."
                                          : "Unnecessary conditional.");
               }

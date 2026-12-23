@@ -110,6 +110,8 @@ A separate literal-data grammar accepts comments, omitted final semicolons, nest
 
 Options that only repeat a value already in effect are accepted: `true` for the members of `strict`, `false` for `noStrictGenericChecks` and `noPropertyAccessFromIndexSignature`, and `allowSyntheticDefaultImports: true` with `esModuleInterop`, `moduleResolution: "bundler"` or an `ESNext`, `Preserve`, `Node16` or `NodeNext` module. Turning off a member of `strict` declines, except for `strictPropertyInitialization` and `useUnknownInCatchVariables`, which are supported. A package without its own type declarations is resolved through `node_modules/@types`, and its JavaScript is never read for types.
 
+`moduleDetection: "force"` is supported and makes every file except declaration files a module. With `allowImportingTsExtensions: true` together with `noEmit` or `emitDeclarationOnly`, relative `NodeNext` imports may end in `.ts`, `.mts` or `.cts`, and in `.tsx` when `jsx` is set. An unsupported option declines the project before any source file is read.
+
 Across 19 pinned real-world TypeScript projects, pure C11 Check v2 achieves `Unsupported: 0` with 100% diagnostic parity and beats `tsc 6.0.3` on all 19 projects (fresh process, warm FS, no result cache, 5-round median on GitHub Actions `ubuntu-24.04` x64):
 
 | Project | Pure C11 Check v2 (ms) | `tsc 6.0.3` (ms) | Speedup |
@@ -162,7 +164,7 @@ pulsec-check: backend: tsc 6.0.3 (JavaScript API), elapsed: 412.7 ms
 pulsec-check: native declined: /app/src/view.tsx:1:21 unsupported jsx
 ```
 
-`--verbose` adds the path of the binary or compiler, every reported decline reason and the native counters. With `--watch`, the lines appear whenever the diagnostics change.
+`--verbose` adds the path of the binary or compiler, every reported decline reason and the native counters. With `--watch`, the lines appear whenever the diagnostics change. `-V` or `--version` prints the package name and version.
 
 ## API
 

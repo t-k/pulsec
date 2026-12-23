@@ -19,6 +19,10 @@ npx pulsec-node src/app.ts
 npx pulsec-node --strip --sourcemap src/app.ts
 ```
 
+### Without TypeScript 5.9–6.x
+
+Some files need the JavaScript API of TypeScript 5.9–6.x to compile. When it is missing, for example because only TypeScript 7 is installed, the loader first tries a transform that keeps the module syntax, and then Node.js's own type stripping. The result is used only if Node.js can run it in the module format of the file. Otherwise loading fails with the original error, as it does for `import x = require()` in an ES module. Install `typescript@6` for such files.
+
 ### Programmatic API
 
 ```js

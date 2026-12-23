@@ -40,6 +40,8 @@ function throws(value: unknown, expected?: unknown, rejected = false): boolean {
   return value instanceof expected;
 }
 
+const typeNames = ['bigint', 'boolean', 'function', 'number', 'object', 'string', 'symbol', 'undefined'];
+
 const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBe: Object.is,
   toEqual: (x, expected) => equals(x, expected, 'equal'),
@@ -69,6 +71,11 @@ const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBeLessThan: (x, n) => x < n,
   toBeLessThanOrEqual: (x, n) => x <= n,
   toBeInstanceOf: (x, ctor) => x instanceof ctor,
+  toBeTypeOf: (x, type) => {
+    // 綴りの誤りは、notを付けると常に通ってしまう。
+    if (!typeNames.includes(type)) throw new TypeError(`toBeTypeOf expects one of: ${typeNames.join(', ')}`);
+    return typeof x === type;
+  },
   toHaveBeenCalled: x => calls(x).length > 0,
   toHaveBeenCalledTimes: (x, n) => calls(x).length === n,
   toHaveBeenCalledWith: (x, ...args) => calls(x).some(call => equals(call, args, 'equal')),
@@ -104,4 +111,8 @@ function matchers(actual: unknown, negate = false, mode: '' | 'resolves' | 'reje
   return result as unknown as Expectation;
 }
 
-export const expect = Object.assign((actual: unknown): Expectation => matchers(actual), asymmetric);
+function unreachable(message?: string): never {
+  assert.fail(`expected${message ? ` "${message}"` : ''} not to be reached`);
+}
+
+export const expect = Object.assign((actual: unknown): Expectation => matchers(actual), asymmetric, { unreachable });

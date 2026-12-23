@@ -6,6 +6,7 @@ import type {
   DtsCacheInternal,
   EmitProjectResult,
 } from './bundler.cjs';
+import { createDiagnosticFormatter } from './diagnostics.mjs';
 
 interface DtsIndexLike {
   buildDeclarations(options: BuildDeclarationsOptions): Promise<(BundleEntriesResult & { written: string[] }) | EmitProjectResult>;
@@ -109,7 +110,7 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
 
       if (result.diagnostics && result.diagnostics.length > 0) {
         const msg = result.diagnostics
-          .map(d => `${d.file} [${d.start}..${d.end}] (${d.code}) ${d.message}`)
+          .map(createDiagnosticFormatter())
           .join('\n');
         if (options.strict === false) {
           if (this && typeof this.warn === 'function') {

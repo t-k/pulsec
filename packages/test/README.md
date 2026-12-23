@@ -23,8 +23,22 @@ Run `npx pulsec-test [patterns...] [options]`. Pass files, directories or quoted
 - `--strip` only strips types. Default transform mode supports enums, parameter properties and JSX. Supply the JSX runtime in your project.
 - `-w, --watch` reruns discovered files using Node watch mode.
 - `-h, --help` prints usage.
+- `-V, --version` prints the package name and version.
 
 Use `test`, `it`, `describe`, `beforeAll`, `afterAll`, `beforeEach` and `afterEach` with Node test semantics. Chain `.not` or await promise assertions such as `await expect(result).resolves.toBe(42)` and `await expect(result).rejects.toThrow(/invalid/)`.
+
+`test.each`, `it.each` and `describe.each` run once per case. Array rows are spread into arguments, and any other row is passed as it is. Titles accept `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%#` (index) and `%%`, and `$prop` or `$a.b` for object rows. A tagged template table works too.
+
+```ts
+test.each([[1, 2, 3], [2, 3, 5]])('%d + %d = %d', (a, b, sum) => expect(a + b).toBe(sum));
+test.each([{ name: 'a', size: 1 }])('$name has size $size', ({ size }) => expect(size).toBe(1));
+test.each`
+  input | output
+  ${2}  | ${4}
+`('doubles $input', ({ input, output }) => expect(input * 2).toBe(output));
+```
+
+`toBeTypeOf(type)` compares `typeof value`, and an unknown type name is an error. `expect.unreachable(message?)` always throws an assertion error.
 
 `toBe` uses `Object.is`. `toEqual` compares deeply and treats a property holding `undefined`, or an array hole, the same as a missing one, so `{ a: 1, b: undefined }` equals `{ a: 1 }`. `toStrictEqual` tells them apart. Both also require matching prototypes, so unlike Vitest, `toEqual` does not equate a class instance with a plain object. `toMatchObject(subset)` checks only the properties named by the subset, while arrays must have the same length. `toBeCloseTo(value, numDigits = 2)` passes when the difference is below `10 ** -numDigits / 2`.
 

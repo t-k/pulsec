@@ -223,3 +223,26 @@ test('no-unnecessary-condition keeps optional chains on optional properties unde
     for (const source of unnecessary) compare(t, source, 1, false, options)
   }
 })
+
+test('no-unnecessary-condition points at each ?. token without duplicates', (t) => {
+  const cases: [string, string[]][] = [
+    // 連鎖しても、`?.`ごとに別の位置を1回ずつ指摘する。
+    ['export const f = (x: { a: { b: { c: number } } }) => x?.a?.b?.c', ['1:55', '1:58', '1:61']],
+    ['export const f = (x: { a: { b: number } }) =>\n  x\n    ?.a\n    ?.b', ['3:5', '4:5']],
+    ['export const f = (x: { a(): number[] }) => x?.a?.()?.[0]', ['1:45', '1:48', '1:52']],
+    // 前後に空白やコメントがあっても、`?.`そのものを指す。
+    ['export const f = (x: { a: number }) => x /* ?. */ ?. a', ['1:51']],
+    ['export const f = (x: { a: number }) => (x)?.a', ['1:43']],
+    // nullishになり得る側の`?.`は指摘しない。
+    ['export const f = (x?: { a: { b: number } }) => x?.a?.b', ['1:52']],
+  ]
+  for (const [source, positions] of cases) {
+    const { tsconfig, file } = project(t, source)
+    const found = lintFiles([file], { rules, tsconfig })
+    assert.deepEqual(found.map((d) => `${d.line}:${d.column}`), positions, source)
+    for (const d of found) assert.equal(source.slice(d.start, d.end), '?.', source)
+    if (skip) continue
+    const actual = native(tsconfig)
+    if (actual !== null) assert.deepEqual(actual, found.map(key).sort(), source)
+  }
+})

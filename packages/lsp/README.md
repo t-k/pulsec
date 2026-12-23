@@ -34,7 +34,7 @@ pulsec-language-server [options]
   --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
   -h, --help         Show this help
-  -v, --version      Show the version
+  -v, -V, --version  Show the version
 ```
 
 Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Without `--config`, the `recommended` lint rules are used. A configuration module is never discovered automatically, and it cannot be set through editor settings, because loading it executes code. The `check`, `lint`, `analyzer`, `native` and `debounceMs` settings can be changed with `workspace/didChangeConfiguration` under the `pulsec` key.

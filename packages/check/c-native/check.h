@@ -135,6 +135,11 @@ typedef struct {
   size_t lib_count;
   uint64_t active_libs[2];
   bool check_v2, explicit_types, node_types;
+  /* moduleDetection: "force"。宣言ファイル以外は、importやexportがなくてもモジュールになる。 */
+  bool force_modules;
+  /* declined: compilerOptionsだけで辞退が決まり、ソースを読んでいない。
+     keep_sources: 構文木の出力用。辞退する設定でもソースを読む。 */
+  bool declined, keep_sources;
   const char *node_index_path, *node_index_source;
   size_t node_index_size;
   const char *node_async_path, *node_async_source;

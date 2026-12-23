@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import type {
   BuildDeclarationsOptions,
@@ -15,11 +16,11 @@ interface DtsCliModule {
 }
 
 const { buildDeclarations, emitProject } = (await import(new URL('../index.mjs', import.meta.url).href)) as DtsCliModule;
+const { createDiagnosticFormatter } = (await import(new URL('../diagnostics.mjs', import.meta.url).href)) as typeof import('../src/diagnostics.mjs');
 
 function printDiagnostics(diagnostics: CompileDiagnostic[]): void {
-  for (const d of diagnostics) {
-    console.error(`${d.file} [${d.start}..${d.end}] (${d.code}) ${d.message}`);
-  }
+  const format = createDiagnosticFormatter(process.cwd());
+  for (const d of diagnostics) console.error(format(d));
 }
 
 try {
@@ -36,6 +37,7 @@ try {
       banner: { type: 'string' },
       footer: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'V' },
     },
   });
 
@@ -43,8 +45,14 @@ try {
     console.log(
       'Usage:\n' +
       '  pulsec-dts --bundle [--out FILE | --out-dir DIR] [--tsconfig FILE] [--external PKG]... [--concurrency N] <entries...>\n' +
-      '  pulsec-dts --out-dir DIR [--root-dir DIR] [--tsconfig FILE] [--concurrency N] <files-or-dirs...>',
+      '  pulsec-dts --out-dir DIR [--root-dir DIR] [--tsconfig FILE] [--concurrency N] <files-or-dirs...>\n' +
+      '  pulsec-dts --version',
     );
+    process.exit(0);
+  }
+  if (values.version) {
+    const { name, version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { name: string; version: string };
+    console.log(`${name} ${version}`);
     process.exit(0);
   }
 

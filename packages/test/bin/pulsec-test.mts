@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
 try {
@@ -12,6 +13,7 @@ try {
       strip: { type: 'boolean' },
       watch: { type: 'boolean', short: 'w' },
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'V' },
     },
   });
   if (values.help) {
@@ -22,7 +24,11 @@ try {
       --bail                           Exit on first reported failure
       --strip                          Strip types only
   -w, --watch                          Rerun on changes
-  -h, --help                           Show help`);
+  -h, --help                           Show help
+  -V, --version                        Show version`);
+  } else if (values.version) {
+    const { name, version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { name: string; version: string };
+    console.log(`${name} ${version}`);
   } else {
     const { reporter } = values;
     if (reporter !== undefined && reporter !== 'spec' && reporter !== 'tap' && reporter !== 'dot' && reporter !== 'junit') throw Error('Invalid --reporter');

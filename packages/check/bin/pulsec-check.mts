@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { relative } from 'node:path'
 import type { Diagnostic, Project, ProjectOptions } from '../src/index.mjs'
@@ -22,7 +23,17 @@ const HELP = `pulsec-check [files] [-p tsconfig.json] [--cache-dir path] [--json
   --watch               poll for changes and print changed diagnostics
   --stats               print the backend, elapsed time and decline reason on stderr
   --verbose             --stats plus the binary or compiler path, every decline reason and native counters
-  --help                show this help`
+  --help                show this help
+  -V, --version         show the version`
+
+/** このCLIが属するパッケージの名前と版。 */
+function versionLine(): string {
+  const { name, version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    name: string
+    version: string
+  }
+  return `${name} ${version}`
+}
 
 /** フォールバック先の名前と場所。選び方は`checkOnce`とセッションの条件に合わせる。 */
 function fallbackBackend(files: readonly string[], options: ProjectOptions): { name: string; path?: string } {
@@ -70,9 +81,11 @@ try {
       watch: { type: 'boolean' },
       stats: { type: 'boolean' },
       verbose: { type: 'boolean' },
+      version: { type: 'boolean', short: 'V' },
     },
   })
   if (values.help) console.log(HELP)
+  else if (values.version) console.log(versionLine())
   else {
     const options: ProjectOptions = {
       tsconfig: values.project ?? (positionals.length ? undefined : 'tsconfig.json'),
