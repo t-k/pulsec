@@ -646,16 +646,20 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
           if (target && target->kind == '"') {
             entry = target->value;
           } else if (target && target->kind == '{') {
+            /* 版の条件が付いたtypesは、plainなtypesより先に選ばれ得る。古い版だけのものと分からなければ、
+               入れ子の条件も含めて、どれが選ばれるかを決めずに止める。 */
+            for (Json *k = target->child; k; k = k->next)
+              for (Json *v = k; v; v = v == k ? (k->kind == '{' ? k->child : NULL) : v->next)
+                if (v->key && !strncmp(v->key, "types@", 6) &&
+                    !is_old_types_version((const uint8_t *)v->key + 6, strlen(v->key + 6))) {
+                  *stop = true;
+                  return NULL;
+                }
             entry = value(target, "types");
             const char *fallback = NULL;
             for (Json *k = target->child; k && !entry; k = k->next) {
               if (!k->key)
                 continue;
-              if (!strncmp(k->key, "types@", 6) &&
-                  !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6))) {
-                *stop = true;
-                return NULL;
-              }
               if (!eq(k->key, "import") && !eq(k->key, "require") && !eq(k->key, "default") && !eq(k->key, "node"))
                 continue;
               if (k->kind == '{') {
@@ -1810,7 +1814,7 @@ bool load_project(Project *p, const char *path) {
   /* この条件の下では、allowSyntheticDefaultImportsは明示しなくても有効になる。 */
   else if (!p->lint && c.synthetic_default && !c.es_interop && !(c.resolution && !strcasecmp(c.resolution, "bundler")) &&
            !(c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16") ||
-                          !strcasecmp(c.module, "esnext") || !strcasecmp(c.module, "preserve"))))
+                          !strcasecmp(c.module, "preserve"))))
     widened = "allowSyntheticDefaultImports";
   if (widened) {
     p->unsupported_config = true;
@@ -1919,6 +1923,12 @@ bool load_project(Project *p, const char *path) {
     if (!p->unsupported_reason)
       p->unsupported_reason = "unsupported jsxFactory/jsxFragmentFactory combination";
   }
+  /* noEmitもemitDeclarationOnlyもないallowImportingTsExtensionsは、TypeScriptが設定のエラー(TS5096)にする。 */
+  if (!p->lint && c.ts_extensions && !c.no_emit && !c.declaration_only) {
+    p->unsupported_config = true;
+    if (!p->unsupported_reason)
+      p->unsupported_reason = "allowImportingTsExtensions without noEmit or emitDeclarationOnly";
+  }
   if (p->jsx_preserve && p->jsx_import_source)
     c.jsx_runtime = "jsx-runtime";
   if (c.jsx_runtime && !p->jsx_import_source)
@@ -1950,7 +1960,6 @@ bool load_project(Project *p, const char *path) {
     p->declined = true;
     return true;
   }
-  /* noEmitもemitDeclarationOnlyもないallowImportingTsExtensionsは、TypeScriptが設定のエラーにする。 */
   bool ts_specs = c.ts_extensions && (c.no_emit || c.declaration_only);
   qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
   run_phase(p, DISCOVER);

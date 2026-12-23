@@ -129,6 +129,10 @@ test('allowSyntheticDefaultImports is accepted where it is already effective', {
   for (const options of effective)
     assert.equal(native(project(clean, { allowSyntheticDefaultImports: true, ...options })).status, 0, json(options))
   const widening = { module: 'ES2020', moduleResolution: 'node10', allowSyntheticDefaultImports: true }
+  // moduleだけでは有効にならない。resolutionがbundlerか、esModuleInteropがあれば有効になる。
+  assert.equal(native(project(clean, { ...widening, module: 'ESNext' })).status, 2)
+  assert.equal(native(project(clean, { ...widening, module: 'ESNext', moduleResolution: undefined })).status, 2)
+  assert.equal(native(project(clean, { ...widening, module: 'ESNext', esModuleInterop: true })).status, 0)
   assert.equal(native(project(clean, widening)).status, 2)
   assert.equal(native(project(clean, { ...widening, esModuleInterop: false })).status, 2)
   assert.equal(native(project(clean, { allowSyntheticDefaultImports: false })).status, 2)
@@ -178,6 +182,19 @@ const definitelyTyped: Record<string, (dir: string, file: string, sub: string) =
     [`${dir}/package.json`]: json({ types: `${file}.d.ts`, exports: { [sub]: { 'types@<=5.0': { default: `./old/${file}.d.ts` }, types: { default: `./${file}.d.ts` } } } }),
     [`${dir}/${file}.d.ts`]: 'export type N = number\n', [`${dir}/old/${file}.d.ts`]: 'export type N = boolean\n',
   }),
+  // 新しい版向けの条件は、plainなtypesより先に選ばれる。どちらの並びでも、入れ子でも、版を解釈しない限り答えない。
+  'new conditions': (dir, file, sub) => ({
+    [`${dir}/package.json`]: json({ exports: { [sub]: { 'types@>=5.0': `./new/${file}.d.ts`, types: `./${file}.d.ts` } } }),
+    [`${dir}/${file}.d.ts`]: 'export type N = number\n', [`${dir}/new/${file}.d.ts`]: 'export type N = string\n',
+  }),
+  'new conditions behind types': (dir, file, sub) => ({
+    [`${dir}/package.json`]: json({ exports: { [sub]: { types: `./${file}.d.ts`, 'types@>=5.0': `./new/${file}.d.ts` } } }),
+    [`${dir}/${file}.d.ts`]: 'export type N = number\n', [`${dir}/new/${file}.d.ts`]: 'export type N = string\n',
+  }),
+  'nested new conditions': (dir, file, sub) => ({
+    [`${dir}/package.json`]: json({ exports: { [sub]: { import: { 'types@>=5.0': `./new/${file}.d.ts`, types: `./${file}.d.ts` } } } }),
+    [`${dir}/${file}.d.ts`]: 'export type N = number\n', [`${dir}/new/${file}.d.ts`]: 'export type N = string\n',
+  }),
   'old typesVersions': (dir, file) => ({
     [`${dir}/package.json`]: json({ types: `${file}.d.ts`, typesVersions: { '<=5.0': { '*': ['old/*'] }, '<5.8': { '*': ['old/*'] } } }),
     [`${dir}/${file}.d.ts`]: 'export type N = number\n', [`${dir}/old/${file}.d.ts`]: 'export type N = boolean\n',
@@ -212,6 +229,38 @@ for (const [ownName, ownFiles] of Object.entries(own))
           }
         }
   })
+
+test('a versioned types condition is never passed over', { skip }, () => {
+  const use = (value: string) => `import type { N } from 'p'\nexport const n: N = ${value}\n`
+  const typings = { 'index.d.ts': 'export type N = number\n', 'new.d.ts': 'export type N = string\n' }
+  for (const dir of ['node_modules/p', 'node_modules/@types/p'])
+    for (const [target, status] of [
+      [{ 'types@>=5.0': './new.d.ts', types: './index.d.ts' }, 2],
+      [{ types: './index.d.ts', 'types@>=5.0': './new.d.ts' }, 2],
+      [{ 'types@*': './new.d.ts', types: './index.d.ts' }, 2],
+      [{ import: { 'types@>=5.0': './new.d.ts', types: './index.d.ts' } }, 2],
+      [{ 'types@<=5.0': './new.d.ts', types: './index.d.ts' }, 0],
+      [{ import: { 'types@<5.1': './new.d.ts', types: './index.d.ts' } }, 0],
+    ] as const) {
+      const files: Files = { 'src/a.ts': use('1'), [`${dir}/package.json`]: json({ exports: { '.': target } }) }
+      for (const [name, text] of Object.entries(typings)) files[`${dir}/${name}`] = text
+      assert.equal(agree(files, {}, dir + json(target)), status, dir + json(target))
+    }
+})
+
+test('allowImportingTsExtensions needs noEmit or emitDeclarationOnly', { skip }, () => {
+  const on = { allowImportingTsExtensions: true }
+  for (const module of [{}, { module: 'Preserve' }, { module: 'NodeNext', moduleResolution: 'NodeNext' }, { module: 'CommonJS', moduleResolution: 'bundler' }]) {
+    const dir = project(clean, { ...module, ...on, noEmit: false })
+    assert.ok(oracle(dir).includes(5096), json(module))
+    const { status, stderr } = native(dir)
+    assert.equal(status, 2, json(module))
+    assert.match(stderr, /allowImportingTsExtensions/)
+  }
+  assert.equal(agree(clean, { ...on, noEmit: true }), 0)
+  assert.equal(agree(clean, { ...on, noEmit: false, declaration: true, emitDeclarationOnly: true }), 0)
+  assert.equal(agree(clean, { allowImportingTsExtensions: false, noEmit: false }), 0)
+})
 
 test('@types is found in an ancestor and never replaces a package that has its own types', { skip }, () => {
   const use = (value: string) => `import type { N } from 'p'\nexport const n: N = ${value}\n`
@@ -286,10 +335,10 @@ test('import specifiers with TypeScript extensions agree with tsc', { skip }, ()
       ...(emit === 'declarationOnly' ? { declaration: true, emitDeclarationOnly: true } : {}),
       ...(jsx === 'on' ? { jsx: 'preserve' } : {}),
     }
-    // bundlerでの5096と5097、.d.tsの2846は、この変更の前から報告していない。
+    // bundlerでの5097、.d.tsの2846は、この変更の前から報告していない。
     const dir = project(files, options)
     const expected = oracle(dir)
-    const known = expected.some((code) => code === 2846 || (module === 'bundler' && [5096, 5097, 6142].includes(code)))
+    const known = expected.some((code) => code === 2846 || (module === 'bundler' && [5097, 6142].includes(code)))
     const { status, codes, stderr } = native(dir)
     if (status !== 2 && !known) assert.deepEqual(codes, expected, row)
     const allowed = module === 'nodenext' && option === 'on' && emit !== 'neither'

@@ -128,7 +128,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     free(lb.runs);
 
     fs_lower_buf_t lb_tsx = { .record_runs = (flags & 4) != 0 };
-    fs_out = tmt_fast_strip_tsx(source, width, 0, fs_buf, &fs_len, &fs_edited, &lb_tsx);
+    fs_out = tmt_fast_strip_tsx(source, width, 0, (flags & 8) == 0, fs_buf, &fs_len, &fs_edited, &lb_tsx);
     if (fs_out && fs_len > 0) {
       /* Touch first and last byte so ASan catches out-of-bounds length. */
       volatile char touch = fs_out[0] ^ fs_out[fs_len - 1];

@@ -52,6 +52,9 @@ test('titles', () => {
     ['100%% %s', ['a'], '100% a'],
     ['row %# / %$', ['a'], 'row 4 / 5'],
     ['%s and %s', ['a'], 'a and %s'],
+    // CSSの指定は、引数を使わずに残す。
+    ['%c %s', ['a'], '%c a'],
+    ['%s %c %s', ['a', 'b'], 'a %c b'],
     ['%s', [], '%s'],
     ['50% of %s', ['a'], '50% of a'],
     ['$a $b.c $b.d.0 $missing', [{ a: 'x', b: { c: 1, d: [true] } }], 'x 1 true $missing'],
@@ -79,8 +82,11 @@ test('each keeps the rest of node:test and leaves it untouched', () => {
   assert.equal('each' in test, true);
   assert.equal('skip' in test, true);
   assert.equal('missing' in test, false);
-  assert.equal(test.skip, node.test.skip);
-  assert.equal(describe.only, node.describe.only);
+  assert.equal('each' in node.test.skip, false);
+  assert.equal('each' in node.describe.only, false);
+  assert.equal(test.skip, test.skip);
+  assert.equal(test.skip.name, node.test.skip.name);
+  assert.equal(test.todo, node.test.todo);
   assert.equal(it.name, node.it.name);
 });
 
@@ -131,6 +137,33 @@ test.each\`n
   assert.match(result.stdout, /^not ok \d+ - options timeout 1$/m);
   assert.equal(result.stdout.match(/test timed out after 30ms/g)?.length, 2);
   assert.match(result.stdout, /^# pass 5$/m);
+});
+
+test('skip and only take each as well', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pulsec-each-variants-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+  const run = (body: string, ...flags: string[]) => {
+    const file = join(cwd, 'a.test.mjs');
+    writeFileSync(file, `import { test, it, describe } from ${JSON.stringify(import.meta.resolve('@pulsec/test'))};\n${body}`);
+    return spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...flags, file], { encoding: 'utf8', env });
+  };
+  const skipped = run(`const fail = () => { throw new Error('ran'); };
+test.skip.each([1, 2])('test %i', fail);
+it.skip.each([[1, 2]])('it %i %i', fail);
+describe.skip.each([{ n: 1 }])('suite $n', fail);
+test('runs', () => {});
+`);
+  assert.equal(skipped.status, 0, skipped.stdout);
+  for (const name of ['test 1', 'test 2', 'it 1 2', 'suite 1']) assert.match(skipped.stdout, new RegExp(`^ok \\d+ - ${name} # SKIP`, 'm'));
+  const only = run(`const fail = () => { throw new Error('ran'); };
+test.only.each([1, 2])('test %i', n => { console.log('ran test ' + n); });
+it.only.each([3])('it %i', n => { console.log('ran it ' + n); });
+describe.only.each([4])('suite %i', n => { it('inner', () => { console.log('ran suite ' + n); }); });
+test('left out', fail);
+`, '--test-only');
+  assert.equal(only.status, 0, only.stdout);
+  for (const name of ['test 1', 'test 2', 'it 3', 'suite 4']) assert.match(only.stdout, new RegExp(`ran ${name}`));
 });
 
 test('toBeTypeOf', () => {

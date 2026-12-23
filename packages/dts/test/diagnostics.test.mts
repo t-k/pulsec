@@ -65,6 +65,19 @@ test('a file that cannot be read has no position', t => {
   assert.equal(createDiagnosticFormatter()({ file: path.join(cwd, 'a.ts'), start: 0, code: 'E', message: 'm' }), path.join(cwd, 'a.ts') + ':1:1 (E) m');
 });
 
+test('a diagnostic without a known position has no line and column', t => {
+  const cwd = workspace(t, { 'a.ts': 'export const x = 1;\nexport { y } from "./missing";\n' });
+  const format = createDiagnosticFormatter(cwd);
+  const at = (start: number, end?: number) => format({ file: path.join(cwd, 'a.ts'), start, end, code: 'E', message: 'm' });
+  assert.equal(at(0, 0), 'a.ts (E) m');
+  assert.equal(at(0, 1), 'a.ts:1:1 (E) m');
+  assert.equal(at(3, 3), 'a.ts:1:4 (E) m');
+  const result = spawnSync(process.execPath, [cli, '--bundle', 'a.ts'], { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^a\.ts \(UNRESOLVED_MODULE\) .*missing/m);
+  assert.doesNotMatch(result.stderr, /:1:1/);
+});
+
 test('only files inside the base get a relative path', t => {
   const cwd = workspace(t, { 'base/..a/b.ts': 'x', 'base/c/../d.ts': 'x', 'other/e.ts': 'x' });
   const base = path.join(cwd, 'base');

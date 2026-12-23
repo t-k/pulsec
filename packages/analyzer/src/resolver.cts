@@ -644,7 +644,7 @@ class FastModuleResolver {
     return null;
   }
 
-  resolveTsconfigSpec(spec: string): string | null {
+  resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap): string | null {
     for (let i = 0; i < this.compiledPaths.length; i++) {
       const entry = this.compiledPaths[i];
       let starMatch: string;
@@ -662,7 +662,7 @@ class FastModuleResolver {
         const cand = this.fileMap
           ? normalizeVirtualPath(path.posix.join(target.baseDir || '.', rel))
           : path.resolve(target.baseDir, rel);
-        const found = this.probePath(cand);
+        const found = this.probePath(cand, extRemap);
         if (found) return found;
       }
       /* TypeScript spec: once the most specific pattern matches, do not fall through to shorter patterns. */
@@ -672,7 +672,7 @@ class FastModuleResolver {
       const cand = this.fileMap
         ? normalizeVirtualPath(path.posix.join(this.tsconfig.baseUrl, spec))
         : path.resolve(this.tsconfig.baseUrl, spec);
-      const found = this.probePath(cand);
+      const found = this.probePath(cand, extRemap);
       if (found) return found;
     }
     return null;
@@ -763,6 +763,8 @@ class FastModuleResolver {
     // Strip query/hash fragments (Vite/Webpack style `./foo.ts?raw`), preserving leading `#` for package #imports
     const cleanSpec = spec.startsWith('#') ? spec.replace(/\?.*$/, '') : spec.replace(/[?#].*$/, '');
     let result: AnalyzerTypes.ResolveResult;
+    // A declaration file reads the declaration beside a JavaScript file, through a relative path and an alias alike.
+    const extRemap = !this.runtimeOnly && isDeclarationFile(fromFile) ? DECLARATION_TS_EXT_REMAP : this.tsExtRemap;
 
     if (!cleanSpec) {
       result = { path: null, external: false, builtin: false };
@@ -775,15 +777,14 @@ class FastModuleResolver {
       const base = this.fileMap
         ? normalizeVirtualPath(path.posix.join(fromDir, cleanSpec))
         : path.resolve(fromDir, cleanSpec);
-      const fromDeclaration = !this.runtimeOnly && isDeclarationFile(fromFile);
-      const found = this.probePath(base, fromDeclaration ? DECLARATION_TS_EXT_REMAP : this.tsExtRemap);
+      const found = this.probePath(base, extRemap);
       result = { path: found, external: false, builtin: false };
     } else if (cleanSpec.startsWith('#')) {
       const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
       const found = this.resolvePackageImports(fromDir, cleanSpec, conditionSet);
       result = { path: found, external: false, builtin: false };
     } else {
-      const fromTsconfig = this.resolveTsconfigSpec(cleanSpec);
+      const fromTsconfig = this.resolveTsconfigSpec(cleanSpec, extRemap);
       if (fromTsconfig) {
         result = { path: fromTsconfig, external: false, builtin: false };
       } else if (this.resolveNodeModules) {

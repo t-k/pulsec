@@ -222,3 +222,29 @@ test('TS 7.x project: programmatic lintText, lintFiles, and createProject work w
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout.trim(), 'OK')
 })
+
+test('TS 7.x project: --fix rewrites the reported debugger statements and nothing else', { skip: !hasNativeBin ? 'pulsec-check-c binary not built' : false }, (t) => {
+  const members = [
+    'export class C { debugger = 1; }',
+    'export class D { static debugger = 1; "😀" = 2 }',
+    'export class E { debugger: number = 1; debugger2 = 3 }',
+    'export class F { debugger?: number; }',
+    'export class G { debugger; }',
+    'export const o = { debugger: 1 };',
+  ]
+  const statements = '/* 😀 */ debugger; if (o) { debugger }\n'
+  const cwd = makeFakeTs7Project(t, {
+    'src/a.ts': '\ufeff' + members.join('\n') + '\n' + statements,
+    'src/clean.ts': 'export class C { debugger = 1; }\n',
+  })
+  const result = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', '--rule', 'no-debugger,no-floating-promises', '--fix', 'src'], { cwd, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.equal(readFileSync(join(cwd, 'src/a.ts'), 'utf8'), '\ufeff' + members.join('\n') + '\n/* 😀 */ ; if (o) { ; }\n')
+  assert.equal(readFileSync(join(cwd, 'src/clean.ts'), 'utf8'), 'export class C { debugger = 1; }\n')
+})
+
+test('scanDebuggerStatements leaves members named debugger alone', () => {
+  for (const text of ['class C { debugger = 1; }', 'class C { static debugger = 1 }', 'class C { debugger?: number }', 'class C { debugger: number }', 'class C { debugger() {} }'])
+    assert.deepEqual(scanDebuggerStatements('a.ts', text), [], text)
+  for (const text of ['debugger', 'debugger;', 'debugger\n!x', 'if (x) debugger\nelse y()']) assert.equal(scanDebuggerStatements('a.ts', text).length, 1, text)
+})

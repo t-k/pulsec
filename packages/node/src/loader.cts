@@ -512,8 +512,12 @@ function lacksTypeScript(result: CompileResult): boolean {
  * V8が読めるモジュールか。型の消去はデコレーターやaccessorをそのまま残すので、読み込みで壊れる前にここで弾く。
  */
 function runsAsModule(code: string): boolean {
-  if (compile(code, { file: 'module.mjs', mode: 'transform', target: 'esnext', module: 'preserve' }).code === null) return false;
+  const accepts = (text: string) =>
+    compile(text, { file: 'module.mjs', mode: 'transform', target: 'esnext', module: 'preserve' }).code !== null;
+  if (!accepts(code)) return false;
   if (!code.includes('@')) return true;
+  // `§`はコメント、文字列、正規表現の中にしか書けない。`@`を置き換えても通るなら、`@`はデコレーターではない。
+  if (accepts(code.replaceAll('@', '\u00a7'))) return true;
   // コンパイラは、V8がまだ読めないクラスのデコレーターを通す。CommonJSにすればV8自身に構文を確かめさせられる。
   const script = compile(code, { file: 'module.mjs', mode: 'transform', target: 'esnext', module: 'cjs' }).code;
   if (script === null) return false;

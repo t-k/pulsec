@@ -288,3 +288,88 @@ test('a batch and a project take the option', async () => {
     await project.dispose();
   }
 });
+
+// Whether an import survives, against TypeScript: where a name may be used, times the form of the use. Keeping too much
+// is allowed; an import that TypeScript keeps must never be dropped.
+test('no surrounding of a use hides it', () => {
+  const heritage = ['(A)', 'M(A)', 'n.M(A)', 'M(q, A)', 'M(M)(A)', 'M(N(A))', 'n[0](A)', 'n?.M(A)', 'M`x`(A)', 'M`${q}`(A)', '(0, M)(A)', 'new M(A)', 'A', 'A(q)', 'M({ A })', 'M([A])', 'class extends A {}'];
+  const heads = ['class X extends H {}', 'export class X extends H { m(q) { return q } }', 'export default class extends H {}', 'const X = class extends H {};', 'const X = class Y extends H {};', '{ class X extends H {} }', 'class O { static x = class extends H {} }', 'f(class extends H {});'];
+  const words = ['class', 'if', 'function', 'import', 'extends', 'return', 'new', 'catch', 'for', 'while', 'with', 'switch', 'typeof', 'case', 'm'];
+  const bodies = words.flatMap(word => ['', 'get ', 'async ', '*', 'async *'].flatMap(prefix => [
+    `f({ ${prefix}${word}() { return A } });`, `f({ q, ${prefix}${word}() { return M(A) } });`, `class X { ${prefix}${word}() { return A } }`, `class X { static ${prefix}${word}() { return A } }`,
+  ]));
+  const sources = [...heads.flatMap(head => heritage.map(use => head.replace('H', use))), ...bodies];
+  const globals = 'declare const M: any, N: any, n: any, q: any, f: any;';
+  let kept = 0;
+  for (const body of sources) {
+    const source = `import { A } from "./t.js";\n${globals}\n${body}\n`;
+    const expected = /["']\.\/t\.js["']/.test(reference(source, 'input.ts', { module: 'esm' }));
+    if (!expected) continue;
+    kept++;
+    const { code, diagnostics } = elided(source, { module: 'esm' });
+    assert.deepEqual(diagnostics, [], source);
+    assert.match(code!, /import \{ A \} from "\.\/t\.js"/, `${source}\n--- output\n${code}`);
+  }
+  assert.ok(kept > 350, String(kept));
+  // A parameter of a method still hides the import.
+  for (const body of ['class X extends M(q) { m(A: any) { return A } }', 'f({ m(A: any) { return A } });', 'f({ extends(A: any) { return A } });']) {
+    assert.doesNotMatch(elided(`import { A } from "./t.js";\n${globals}\n${body}\n`, { module: 'esm' }).code!, /t\.js/, body);
+  }
+});
+
+test('mixins and a method named `class` run in both module formats', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'mixin-'));
+  const source = `import { EventEmitter } from "node:events";
+import { join } from "node:path";
+const Mixin = <T extends new (...a: any[]) => object>(B: T) => class extends B {};
+class X extends Mixin(EventEmitter) {}
+const h = { class(v: string): string { return join("a", v); } };
+console.log(typeof (new X() as any).on, h.class("b").length);
+`;
+  for (const [module, file] of [['esm', 'm.mjs'], ['cjs', 'm.cjs']] as const) {
+    fs.writeFileSync(path.join(dir, file), elided(source, { module }).code!);
+    const { stdout, stderr } = spawnSync(process.execPath, [path.join(dir, file)], { encoding: 'utf8' });
+    assert.equal(stdout, 'function 3\n', module + stderr);
+  }
+});
+
+test('the statements around a dropped import stay apart', () => {
+  const load = (code: string) => Function('log', 'f', 'g', code.replace(/export \{\};?/g, ''));
+  const run = (code: string) => {
+    const log: string[] = [];
+    const f = (...values: unknown[]) => { log.push(`f${values.length}`); return f; };
+    const g = () => { log.push('g'); return 1; };
+    load(code)(log, f, g);
+    return log.join();
+  };
+  const globals = 'declare const log: any, f: any, g: any;\n';
+  const imports = ['import { T } from "./t.js";', 'import { T } from "./t.js"', 'import T from "./t.js"\nimport { U } from "./u.js"', 'import type { U } from "./u.js";\nimport * as T from "./t.js"', 'export {} from "./t.js"'];
+  const nexts = ['(g)()', '[g()].length', '`${g()}`', '+g()', '-g()', '/g/.test(g())', 'g()', '++log.n', '{ g() }'];
+  for (const before of ['f()', 'f();', 'let x = f', 'if (f) { f() }', 'const o = { f }', '']) {
+    for (const lines of imports) {
+      for (const next of nexts) {
+        const source = `${globals}${before}\n${lines}\n${next}\n`;
+        const expected = run(`${before};\n${next}\n`);
+        const { code, diagnostics } = elided(source, { module: 'esm' });
+        assert.deepEqual(diagnostics, [], source);
+        assert.doesNotMatch(code!, /[tu]\.js/, source);
+        assert.equal(run(code!), expected, `${source}\n--- output\n${code}`);
+        assert.equal(code!.split('\n').findIndex(line => line.includes(next)), source.split('\n').indexOf(next), source);
+      }
+    }
+  }
+  assert.doesNotMatch(elision.elideUnusedImports('f();\nimport { T } from "./t.js";\n(g)()\n'), /;\s*;/);
+});
+
+test('every line terminator ends a comment', () => {
+  for (const end of ['\n', '\r', '\r\n', '\u2028', '\u2029']) {
+    const used = `import { x } from "./dep.js"; // comment${end}export const result = x;${end}`;
+    assert.equal(elision.elideUnusedImports(used), used, JSON.stringify(end));
+    assert.match(elided(used.replace('const result', 'const result: any'), { module: 'esm' }).code!, /import \{ x \}/, JSON.stringify(end));
+    const unused = `import { x } from "./dep.js"; // x${end}export const result = 1; // x${end}`;
+    assert.doesNotMatch(elision.elideUnusedImports(unused), /import/, JSON.stringify(end));
+    // The parameters of a method are read across the same line breaks.
+    const shadowed = `import { x } from "./dep.js"; // x${end}export const o = { m(x) { return x } };${end}`;
+    assert.doesNotMatch(elision.elideUnusedImports(shadowed), /import/, JSON.stringify(end));
+  }
+});

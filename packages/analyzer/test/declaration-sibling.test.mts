@@ -68,6 +68,24 @@ for (const [implementation, declaration] of extensions) {
   });
 }
 
+test('an alias of tsconfig answers a declaration file as a relative path does', () => {
+  for (const [implementation, declaration] of extensions) {
+    const files = {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['./lib/*'], exact: [`./lib/b${implementation}`] } } }),
+      [`lib/b${implementation}`]: 'export const b = 1;\n', [`lib/b${declaration}`]: 'export declare const b: number;\n',
+    };
+    const dir = project(files);
+    for (const specifier of [`@/b${implementation}`, 'exact', `lib/b${implementation}`]) {
+      const resolver = createResolver({ tsconfig: path.join(dir, 'tsconfig.json') });
+      const from = (name: string, options = resolver) => short(dir, options.resolve(path.join(dir, name), specifier).path!);
+      assert.equal(from(`a${declaration}`), `lib/b${declaration}`, specifier);
+      assert.equal(from('a.js'), `lib/b${implementation}`, specifier);
+      assert.equal(from('a.ts'), `lib/b${implementation}`, specifier);
+      assert.equal(from(`a${declaration}`, createResolver({ tsconfig: path.join(dir, 'tsconfig.json'), runtimeOnly: true })), `lib/b${implementation}`, specifier);
+    }
+  }
+});
+
 const chain = {
   'index.js': "export { a } from './a.js';\n",
   'index.d.ts': "export { a } from './a.js';\n",

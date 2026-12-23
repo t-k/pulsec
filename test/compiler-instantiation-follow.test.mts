@@ -109,3 +109,52 @@ test('a line break behind the type arguments ends the statement where TypeScript
     }
   }
 });
+
+test('JavaScript with JSX has no type arguments, so `<` and `>` stay comparisons', async () => {
+  const head = 'let a = 3, b = 2, c = 1, n = 0; const f = (...values) => values.length;\n';
+  for (const expression of [
+    'a < b >\n[0]', 'a < b >\n++n', 'a < b >\n--n', 'a < b >\n0', 'a < b >\n"text"', 'a < b >\n!c', 'a < b >\nc', 'a < b >\n(c)', 'a < b > (c)',
+    'f(a < b, c > (a))', 'f(a < b, c >\n[0])', 'a < b >\n{}', 'a < b >\n`1`', 'f(a) < b >\n[0]', '[a][0] < b > (c)', 'a < b == c', 'a < b ? c : n',
+  ]) {
+    const body = `${head}export const r = ${expression};\nexport { n };\n`;
+    const expected = await load(body);
+    for (const extra of ['', 'export const view = () => <i/>;\n']) {
+      for (const code of [bundle(body + extra, 'input.jsx'), compile(body + extra, { file: 'input.jsx', jsx: 'classic' }).code!]) {
+        const actual = await load(code.replace(/^import .* from "react\/jsx-runtime";$/m, 'const _jsx = 0;'));
+        assert.deepEqual([actual.r, actual.n], [expected.r, expected.n], `${expression}\n${code}`);
+      }
+    }
+  }
+});
+
+test('a line break ends no statement inside of an expression', async () => {
+  // TypeScript refuses these, and the bundler does no type check. It must not turn them into broken JavaScript.
+  for (const expression of [
+    '(a < b >\n0)', 'f(a < b, c >\n0)', '(a < b >\n!c)', 'c ? a < b >\n0 : 2', '[a < b >\n0]', '`${a < b >\n0}`', '(a < b >\nc)', '[a < b >\n"text"]',
+    '(a < b >\n++n)', 'f(a < b >\n~c, a < b >\n{})',
+  ]) {
+    const body = `= 3, b = 2, c = 1, n = 0;\nconst f = (...values) => values.length;\nlet m = 0;\nif (a < b >\n0) { m = 1 }\nwhile (a < b >\nc) { m = 2; break }\nexport const r = ${expression};\nexport { m, n };\n`;
+    const expected = await load(`let a ${body}`);
+    for (const file of ['input.ts', 'input.tsx']) {
+      const code = bundle(`let a: any ${body}`, file);
+      const actual = await load(code);
+      assert.deepEqual([actual.r, actual.m, actual.n], [expected.r, expected.m, expected.n], `${file} ${expression}\n${code}`);
+    }
+  }
+  // The body of a function starts anew, so a line break ends a statement there, whatever is around the function.
+  const nested = 'const log: any[] = []; const a: any = 1;\nlog.push([() => {\n  const x = a<string>\n  log.push(2)\n  return x\n}].map(f => f()), `${(() => { const x = a<string>\n log.push(3)\n return x })()}`);\nexport { log };\n';
+  const expected = await load(reference(nested, 'input.ts'));
+  for (const file of ['input.ts', 'input.tsx']) assert.deepEqual((await load(bundle(nested, file))).log, expected.log, file);
+});
+
+test('`==` and `===` right behind the type arguments are no part of `>=`', async () => {
+  for (const [expression, plain] of [
+    ['a<string>===a', 'a === a'], ['a<string>==b', 'a == b'], ['a<string>===b', 'a === b'], ['a<Box<string>>===a', 'a === a'], ['[a<string>===a, a<number>==b]', '[a === a, a == b]'],
+  ]) {
+    const expected = (await load(reference(`${head}export const r = ${plain};\n`, 'input.ts'))).r;
+    for (const file of ['input.ts', 'input.tsx']) {
+      const code = bundle(`${head}export const r = ${expression};\n`, file);
+      assert.deepEqual((await load(code)).r, expected, `${file} ${expression}\n${code}`);
+    }
+  }
+});

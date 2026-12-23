@@ -693,7 +693,7 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
   lower_guard.lb.record_runs = mapped;
   char *out = nullptr;
   if (jsx) {
-    out = tmt_fast_strip_tsx(text, static_cast<uint32_t>(size), static_cast<uint32_t>(first_at),
+    out = tmt_fast_strip_tsx(text, static_cast<uint32_t>(size), static_cast<uint32_t>(first_at), true,
                              out_buf.data(), &out_len, &edited, &lower_guard.lb);
   } else {
     out = tmt_fast_strip_module_ex(text, static_cast<uint32_t>(size),

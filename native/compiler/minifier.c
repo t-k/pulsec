@@ -3080,6 +3080,14 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
   }
 
   const min_tok_t *ct = &toks[k];
+  /* `n++\n(f)()`: a postfix update cannot be called, indexed or used as a tag, so the line break ends it. */
+  if (is_postfix_update(pt) && (is_punct_ch(src, ct, '(') || is_punct_ch(src, ct, '[') ||
+                                (ct->kind == MT_TEMPLATE && !tmpl_closes_subst(src, ct)))) return true;
+  /* `() => {}\n(f)()`: the block body of an arrow function ends its expression. Only what closes or separates an
+   * expression goes on behind it. */
+  if (is_punct_ch(src, pt, '}') && (pt->flags & MTF_ARROW_BODY_END) != 0U) {
+    return !tmpl_closes_subst(src, ct) && !(ct->kind == MT_PUNCT && ct->len == 1U && strchr(",;:)]}", ct->first_ch) != NULL);
+  }
   if ((is_punct_ch(src, ct, '{') || is_heritage_extends(src, toks, k)) && header_awaits_body(src, toks, k, body)) {
     return false;
   }
@@ -4902,11 +4910,12 @@ static bool prev_requires_statement(_array const uint8_t *src, _array const min_
   _requires(pi == UINT32_MAX || (pi < toks._length && toks[pi].start <= src._length && toks[pi].len <= src._length - toks[pi].start))
   _ensures(pi == UINT32_MAX ==> !return)
   _ensures((pi != UINT32_MAX && toks[pi].kind != MT_PUNCT && toks[pi].kind != MT_IDENT) ==> !return)
+  _ensures((pi != UINT32_MAX && toks[pi].kind == MT_IDENT && (toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) ==> !return)
 {
   if (pi == UINT32_MAX) return false;
   if (toks[pi].kind == MT_PUNCT && toks[pi].len == 1U && toks[pi].first_ch == ')') return (toks[pi].flags & MTF_EXPR_VALUE) == 0U;
   if (toks[pi].kind == MT_PUNCT && toks[pi].len == 1U && toks[pi].first_ch == ':') return (toks[pi].flags & MTF_NO_STMT_START) == 0U;
-  if (toks[pi].kind == MT_IDENT &&
+  if (toks[pi].kind == MT_IDENT && (toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) == 0U &&
       (tok_eq(src, &toks[pi], "else", 4U) || tok_eq(src, &toks[pi], "do", 2U))) {
     return true;
   }
@@ -5442,6 +5451,24 @@ static uint32_t min_else_end(min_fold_t *f, uint32_t at) {
   return UINT32_MAX;
 }
 
+/* Whether a token that starts a statement on a new line would continue an expression in front of it, as the `(` of
+ * `x = f\n(g)()` does. What was between the two then has to stay. */
+static bool min_joins_previous(_array const uint8_t *src, const min_tok_t *t)
+  _requires(t->start <= src._length && t->len <= src._length - t->start)
+  _ensures(t->kind == MT_REGEX ==> return)
+  _ensures(t->kind == MT_TEMPLATE ==> return == !(t->len > 0U && src[t->start] == 125))
+  _ensures((t->kind == MT_PUNCT && t->len == 1U) ==>
+           return == (t->first_ch == 40 || t->first_ch == 91 || t->first_ch == 43 || t->first_ch == 45 ||
+                      t->first_ch == 47 || t->first_ch == 42))
+  _ensures((t->kind != MT_REGEX && t->kind != MT_TEMPLATE && !(t->kind == MT_PUNCT && t->len == 1U)) ==> !return)
+{
+  if (t->kind == MT_REGEX) return true;
+  if (t->kind == MT_TEMPLATE) return !tmpl_closes_subst(src, t);
+  if (t->kind != MT_PUNCT || t->len != 1U) return false;
+  const uint8_t c = t->first_ch;
+  return c == '(' || c == '[' || c == '+' || c == '-' || c == '/' || c == '*';
+}
+
 /* `if (<constant>) { ... } [else ...]` keeps the branch that runs. A dropped branch with a `var` or a function
  * stays, because its names are visible outside of it. */
 static bool min_fold_if_at(min_fold_t *f, uint32_t i) {
@@ -5485,7 +5512,9 @@ static bool min_fold_if_at(min_fold_t *f, uint32_t i) {
     return true;
   }
   const uint32_t before = f->before;
-  const bool is_else_if = before != UINT32_MAX && toks[before].kind == MT_IDENT && tok_eq(src, &toks[before], "else", 4U);
+  /* `obj.else\nif (false) {}`: a property name is no keyword. */
+  const bool is_else_if = before != UINT32_MAX && toks[before].kind == MT_IDENT &&
+                          !(toks[before].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) && tok_eq(src, &toks[before], "else", 4U);
   if (!is_else_if && prev_requires_statement(src, toks, before)) return false;
   if (after < n) {
     const min_tok_t *a = &toks[after];
@@ -5517,6 +5546,10 @@ static bool min_conditional_spans(min_fold_t *f, uint32_t q, uint32_t *colon, ui
     if (f->budget == 0U) return false;
     f->budget--;
     const min_tok_t *t = &toks[k];
+    if (depth == 0U && *colon != 0U && is_concise_arrow_asi_end(src, toks, k, *colon + 1U, true, is_mod)) {
+      *end = k;
+      return true;
+    }
     if (t->kind == MT_TEMPLATE) {
       if (tmpl_closes_subst(src, t)) {
         if (depth == 0U) { *end = k; return *colon != 0U; }
@@ -5524,10 +5557,6 @@ static bool min_conditional_spans(min_fold_t *f, uint32_t q, uint32_t *colon, ui
       }
       if (tmpl_opens_subst(src, t)) depth++;
       continue;
-    }
-    if (depth == 0U && *colon != 0U && is_concise_arrow_asi_end(src, toks, k, *colon + 1U, true, is_mod)) {
-      *end = k;
-      return true;
     }
     if (t->kind == MT_IDENT) {
       /* `in` is an operator everywhere but in the head of a `for`, where the first operand could hold it. */
@@ -5576,6 +5605,7 @@ static bool min_fold_conditional_at(min_fold_t *f, uint32_t i) {
   const uint32_t keep = min_live_next(toks, n, c.kind == MIN_CONST_TRUE ? q : colon);
   const uint32_t keep_end = c.kind == MIN_CONST_TRUE ? colon : end;
   if (keep >= keep_end || toks[keep].kind == MT_LEGAL_COMMENT) return false;
+  if (c.kind == MIN_CONST_TRUE && end < n && min_joins_previous(src, &toks[end])) return false;
   const min_tok_t *k = &toks[keep];
   const uint32_t second = min_live_next(toks, n, keep);
 

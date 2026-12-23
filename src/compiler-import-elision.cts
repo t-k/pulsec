@@ -129,7 +129,7 @@ function memberNames(tokens: Token[]): Set<number> {
     if (type === 'id') {
       if (inner?.body && !inner.value) {
         if (!isPunc(tokens[i - 1], '@')) names.add(i);
-      } else if (value === 'class' && !afterDot && !isPunc(tokens[i + 1], ':')) heads.push(open.length);
+      } else if (value === 'class' && !afterDot && !isPunc(tokens[i + 1], ':') && !isPunc(tokens[i + 1], '(')) heads.push(open.length); // not `{ class() {} }`
     } else if (type !== 'punc') continue;
     else if (value === '{' || value === '(' || value === '[' || value === '${') {
       const body = value === '{' && heads.at(-1) === open.length;
@@ -144,6 +144,12 @@ function memberNames(tokens: Token[]): Set<number> {
     }
   }
   return names;
+}
+
+// Whether a statement that starts with this token would continue an expression in front of it without a semicolon.
+function joinsPrevious(token: Token | undefined): boolean {
+  return token?.type === 'tpl' || token?.type === 'regex' ||
+    (token?.type === 'punc' && ['(', '[', '${', '+', '-', '/', '/=', '*'].includes(token.value));
 }
 
 function blank(code: string, start: number, end: number): string {
@@ -231,16 +237,21 @@ function elideUnusedImports(code: string, marked = true): string | null {
 
   let out = '';
   let at = 0;
-  const drop = (start: number, end: number): void => {
-    out += code.slice(at, start) + blank(code, start, end);
+  const drop = (start: number, end: number, separate = false): void => {
+    out += code.slice(at, start) + (separate ? blank(code, start, end - 1) + ';' : blank(code, start, end));
     at = end;
   };
+  let before = -1; // index of the last token that stays in front of the declaration
+  let next = 0;
   for (const { first, last, bindings, second } of declarations) {
+    while (next < outside.length && outside[next] < first) before = outside[next++];
     const unused = bindings.filter(binding => !read.has(binding.local));
     if (unused.length === bindings.length) {
-      drop(tokens[first].start, tokens[last].end);
+      // `f()`, an import and `(g)()` are three statements, and the first and the last must not become one call.
+      drop(tokens[first].start, tokens[last].end, before >= 0 && !isPunc(tokens[before], ';') && joinsPrevious(tokens[last + 1]));
       continue;
     }
+    before = last;
     kept = true;
     if (second !== null && read.has(bindings[0].local) && unused.length === bindings.length - 1) {
       drop(second.start, second.end);

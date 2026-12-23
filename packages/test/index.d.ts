@@ -11,19 +11,25 @@ export interface EachRegister<Args extends readonly any[]> {
 /**
  * Titles accept `%s`, `%d`, `%i`, `%f`, `%j`, `%o` and `%O` for the arguments in order, `%#` and `%$` for the
  * row number from 0 and from 1, `%%` for a percent sign, and `$prop` or `$prop.nested` for object rows.
+ * The cases are an array or another iterable object. A string is refused, although it is iterable.
  */
 export interface Each {
   /** Array rows are spread over the arguments. */
-  <const T extends readonly [any, ...any[]]>(cases: Iterable<T>): EachRegister<{ -readonly [K in keyof T]: T[K] }>;
-  <T extends readonly any[]>(cases: Iterable<T>): EachRegister<T>;
+  <const T extends readonly [any, ...any[]]>(cases: Iterable<T> & object): EachRegister<{ -readonly [K in keyof T]: T[K] }>;
+  <T extends readonly any[]>(cases: Iterable<T> & object): EachRegister<T>;
   /** Other rows are passed as the only argument. */
-  <T>(cases: Iterable<T>): EachRegister<[T]>;
+  <T>(cases: Iterable<T> & object): EachRegister<[T]>;
   /** A table whose first line names the columns: a | b | expected */
   (header: TemplateStringsArray, ...values: any[]): EachRegister<[Record<string, any>]>;
 }
-export const describe: typeof nodeDescribe & { readonly each: Each };
-export const it: typeof nodeIt & { readonly each: Each };
-export const test: typeof nodeTest & { readonly each: Each };
+type WithEach<F extends { skip: unknown; only: unknown }> = F & {
+  readonly each: Each;
+  readonly skip: F['skip'] & { readonly each: Each };
+  readonly only: F['only'] & { readonly each: Each };
+};
+export const describe: WithEach<typeof nodeDescribe>;
+export const it: WithEach<typeof nodeIt>;
+export const test: WithEach<typeof nodeTest>;
 
 export interface Matchers<R = void> {
   readonly not: Matchers<R>;

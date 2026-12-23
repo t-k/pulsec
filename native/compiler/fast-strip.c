@@ -371,6 +371,7 @@ typedef struct {
   fs_scopes_t *sc;
   uint32_t flushed;
   bool lowering;
+  bool ts; /* the source is TypeScript, not JavaScript with JSX */
   bool jsx;
   bool has_jsx_tag;
   unsigned jsx_helpers;
@@ -1171,44 +1172,49 @@ enum {
 #define FS_INST_LINE_PUNC(c) ((c) == 123 || (c) == 33 || (c) == 126 || (c) == 64 || (c) == 35)
 
 /* TypeScript's canFollowTypeArgumentsInExpression over fast-strip tokens. `adjacent` is set when the token
- * touches the closing `>`: `>=`, `>>` and their longer forms are then one operator, not a closer. A line break
- * before `(` or a template is decided by the caller, and `<`, `>`, `+`, `-`, `/` keep the comparison reading. */
-static inline uint8_t fs_inst_follow(uint8_t kind, uint8_t ch, uint8_t kw, bool had_nl, bool adjacent)
+ * touches the closing `>`: `>=`, `>>` and their longer forms are then one operator, not a closer. No operator
+ * starts with `>==`, so `==` and `===` never join it. `nl_ends` is set when a line break stands before the token
+ * where it can end a statement, which it cannot inside `()`, `[]`, `${}` or the middle of a conditional. A line
+ * break before `(` or a template is decided by the caller, and `<`, `>`, `+`, `-`, `/` keep the comparison reading. */
+static inline uint8_t fs_inst_follow(uint8_t kind, uint8_t ch, uint8_t kw, bool had_nl, bool nl_ends, bool adjacent)
   _ensures(return <= 2U)
   _ensures((kind == TOK_EOF || kind == TOK_QDOT) ==> return == 1U)
-  _ensures((kind == TOK_NUM || kind == TOK_STR) ==> return == (had_nl ? 2U : 0U))
+  _ensures(!nl_ends ==> return != 2U)
+  _ensures((kind == TOK_NUM || kind == TOK_STR) ==> return == (nl_ends ? 2U : 0U))
   _ensures((kind == TOK_ID && (kw == KW_IN || kw == KW_INSTANCEOF)) ==> return == 1U)
-  _ensures((kind == TOK_ID && (kw == KW_AS || kw == KW_SATISFIES)) ==> return == (had_nl ? 2U : 1U))
+  _ensures((kind == TOK_ID && (kw == KW_AS || kw == KW_SATISFIES)) ==>
+           return == (nl_ends ? 2U : had_nl ? 0U : 1U))
   _ensures((kind == TOK_ID && kw != KW_IN && kw != KW_INSTANCEOF && kw != KW_AS && kw != KW_SATISFIES) ==>
-           return == (had_nl ? 2U : 0U))
+           return == (nl_ends ? 2U : 0U))
   _ensures((kind == TOK_PUNC && FS_INST_END_PUNC(ch)) ==> return == 1U)
   _ensures((kind == TOK_PUNC && ch == 61) ==> return == (adjacent ? 0U : 1U))
-  _ensures((kind == TOK_PUNC && FS_INST_LINE_PUNC(ch)) ==> return == (had_nl ? 2U : 0U))
+  _ensures((kind == TOK_PUNC && FS_INST_LINE_PUNC(ch)) ==> return == (nl_ends ? 2U : 0U))
   _ensures((kind == TOK_PUNC && ch == 91) ==> return == (had_nl ? 1U : 0U))
   _ensures((kind == TOK_PUNC && !FS_INST_END_PUNC(ch) && !FS_INST_LINE_PUNC(ch) && ch != 61 && ch != 91) ==> return == 0U)
-  _ensures((kind == TOK_OP2 && (ch == 80 || ch == 77)) ==> return == (had_nl ? 2U : 0U))
-  _ensures((kind == TOK_OP2 && (ch == 61 || ch == 62)) ==> return == (adjacent ? 0U : 1U))
+  _ensures((kind == TOK_OP2 && (ch == 80 || ch == 77)) ==> return == (nl_ends ? 2U : 0U))
+  _ensures((kind == TOK_OP2 && ch == 61) ==> return == 1U)
+  _ensures((kind == TOK_OP2 && ch == 62) ==> return == (adjacent ? 0U : 1U))
   _ensures((kind == TOK_OP2 && ch == 47) ==> return == 0U)
   _ensures((kind == TOK_OP2 && ch != 80 && ch != 77 && ch != 61 && ch != 62 && ch != 47) ==> return == 1U)
   _ensures((kind != TOK_EOF && kind != TOK_QDOT && kind != TOK_NUM && kind != TOK_STR && kind != TOK_ID &&
             kind != TOK_PUNC && kind != TOK_OP2) ==> return == 0U)
 {
   if (kind == TOK_EOF || kind == TOK_QDOT) return FS_INST_ERASE;
-  if (kind == TOK_NUM || kind == TOK_STR) return had_nl ? FS_INST_ASI : FS_INST_COMPARE;
+  if (kind == TOK_NUM || kind == TOK_STR) return nl_ends ? FS_INST_ASI : FS_INST_COMPARE;
   if (kind == TOK_ID) {
     if (kw == KW_IN || kw == KW_INSTANCEOF) return FS_INST_ERASE;
-    if (had_nl) return FS_INST_ASI;
-    return (kw == KW_AS || kw == KW_SATISFIES) ? FS_INST_ERASE : FS_INST_COMPARE;
+    if (nl_ends) return FS_INST_ASI;
+    return (!had_nl && (kw == KW_AS || kw == KW_SATISFIES)) ? FS_INST_ERASE : FS_INST_COMPARE;
   }
   if (kind == TOK_PUNC) {
     if (FS_INST_END_PUNC(ch)) return FS_INST_ERASE;
     if (ch == '=') return adjacent ? FS_INST_COMPARE : FS_INST_ERASE;
     if (ch == '[') return had_nl ? FS_INST_ERASE : FS_INST_COMPARE; /* an index on the next line: `a<T>\n[1]` */
-    return (had_nl && FS_INST_LINE_PUNC(ch)) ? FS_INST_ASI : FS_INST_COMPARE;
+    return (nl_ends && FS_INST_LINE_PUNC(ch)) ? FS_INST_ASI : FS_INST_COMPARE;
   }
   if (kind == TOK_OP2) {
-    if (ch == 'P' || ch == 'M') return had_nl ? FS_INST_ASI : FS_INST_COMPARE;
-    if (ch == '=' || ch == '>') return adjacent ? FS_INST_COMPARE : FS_INST_ERASE;
+    if (ch == 'P' || ch == 'M') return nl_ends ? FS_INST_ASI : FS_INST_COMPARE;
+    if (ch == '>') return adjacent ? FS_INST_COMPARE : FS_INST_ERASE;
     return ch == '/' ? FS_INST_COMPARE : FS_INST_ERASE;
   }
   return FS_INST_COMPARE;
@@ -4748,7 +4754,8 @@ normal_tok:
         }
         return false;
       }
-      if (prev_kind == TOK_ID || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']'))) {
+      /* In JavaScript `a < b > (c)` and `a < b >\n[0]` are comparisons whatever follows. */
+      if (p->ts && (prev_kind == TOK_ID || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']')))) {
         fs_mark_t m = save_mark(p);
         if (parse_type_args(p, 0)) {
           if (tok_is_punc(p, '(') || p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD) {
@@ -4780,7 +4787,11 @@ normal_tok:
             return false;
           }
           /* TS 4.7+ instantiation expression `expr<T>`: the next token tells it from the comparison `a < b > c` */
-          const uint8_t follow = fs_inst_follow(p->tok.kind, p->tok.ch, p->tok.kw, p->tok.had_nl,
+          const bool in_subst = p->tpl_depth > 0 && p->depth == p->tpl_brace_depth[p->tpl_depth - 1];
+          const bool in_jsx_expr = stop_on_close_brace && p->depth == entry_depth;
+          const bool nl_ends = p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+                               !in_subst && !in_jsx_expr;
+          const uint8_t follow = fs_inst_follow(p->tok.kind, p->tok.ch, p->tok.kw, p->tok.had_nl, nl_ends,
                                                 p->tok.start == p->prev_end);
           if (follow != FS_INST_COMPARE) {
             blank_span(p, m.tok.start, p->prev_end, false);
@@ -5063,7 +5074,7 @@ static bool fs_valid_utf8(_array const uint8_t *src, uint32_t size)
   return true;
 }
 
-static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t first_at, bool esm, bool jsx,
+static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t first_at, bool esm, bool ts, bool jsx,
   char *out_buf, size_t *out_len, bool *edited, fs_lower_buf_t *lower_buf)
 {
   *edited = false;
@@ -5132,6 +5143,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
     .sc = &scopes,
     .flushed = 0,
     .lowering = false,
+    .ts = ts,
     .jsx = jsx,
     .has_jsx_tag = has_jsx_tag,
     .jsx_helpers = 0,
@@ -5239,17 +5251,17 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
 char *tmt_fast_strip_module_ex(const uint8_t *source, uint32_t size, uint32_t first_at, bool esm,
   char *out_buf, size_t *out_len, bool *edited, fs_lower_buf_t *lower_buf)
 {
-  return fast_strip_entry(source, size, first_at, esm, false, out_buf, out_len, edited, lower_buf);
+  return fast_strip_entry(source, size, first_at, esm, true, false, out_buf, out_len, edited, lower_buf);
 }
 
-char *tmt_fast_strip_tsx(const uint8_t *source, uint32_t size, uint32_t first_at,
+char *tmt_fast_strip_tsx(const uint8_t *source, uint32_t size, uint32_t first_at, bool ts,
   char *out_buf, size_t *out_len, bool *edited, fs_lower_buf_t *lower_buf)
 {
-  return fast_strip_entry(source, size, first_at, false, true, out_buf, out_len, edited, lower_buf);
+  return fast_strip_entry(source, size, first_at, false, ts, true, out_buf, out_len, edited, lower_buf);
 }
 
 char *tmt_fast_strip_module(const uint8_t *source, uint32_t size, uint32_t first_at, bool esm,
   char *out_buf, size_t *out_len, bool *edited)
 {
-  return fast_strip_entry(source, size, first_at, esm, false, out_buf, out_len, edited, NULL);
+  return fast_strip_entry(source, size, first_at, esm, true, false, out_buf, out_len, edited, NULL);
 }

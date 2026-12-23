@@ -49,7 +49,7 @@ npx pulsec-dts --bundle --tsconfig tsconfig.json --out dist/index.d.ts src/index
 npx pulsec-dts --out-dir dist/types --tsconfig tsconfig.json src
 ```
 
-Errors are printed as `file:line:column (CODE) message`, for example `src/foo.ts:12:5 (...)`. Lines and columns are one-based, and columns count UTF-16 units as editors do. The Vite plugin uses the same format. `-V` or `--version` prints the package name and version.
+Errors are printed as `file:line:column (CODE) message`, for example `src/foo.ts:12:5 (...)`. Lines and columns are one-based, and columns count UTF-16 units as editors do. An error without a known position, such as an unresolved module, is printed as `file (CODE) message`. The Vite plugin uses the same format. `-V` or `--version` prints the package name and version.
 
 ## Notes on Single-File `.d.ts` Bundling
 
