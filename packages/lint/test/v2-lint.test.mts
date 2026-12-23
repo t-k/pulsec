@@ -832,3 +832,161 @@ test('interface lookups keep declaration order across namespaces and large membe
     assert.notEqual(check(source('; m0: number', 'own: 1')).status, 0, `duplicate member ${size}`)
   }
 })
+
+// ---- Statement-level demand-driven typing and the resolved-signature fast path ----
+
+const helpers = [
+  job,
+  'declare function log(...xs: unknown[]): void;',
+  'declare function identity<T>(x: T): T;',
+  'declare function flag(n: number): boolean;',
+].join('\n')
+/** Unrelated statements, so that the surrounding body is worth slicing. */
+const padding = 'const pad = [1, 2, 3].map((v) => v * 2); log(pad);'
+const from = helpers.split('\n').length
+/** Wraps `lines` in a function. The first line of `lines` is line 1 of `expected`. */
+const inBody = (params: string, lines: string[]) => `${helpers}\nexport async function f(${params}): Promise<void> { ${padding}\n${lines.join('\n')}\n}`
+function body(t: test.TestContext, params: string, lines: string[], floating: number[], debuggers: number[] = [], more: { rules?: string } = {}) {
+  const at = (rule: string, list: number[]) => list.map((l) => ({ line: l + from + 1, key: `${rule}:${l + from + 1}` }))
+  const expected = [...at('no-floating-promises', floating), ...at('no-debugger', debuggers)].sort((a, b) => a.line - b.line)
+  agrees(
+    t,
+    inBody(params, lines),
+    expected.map((e) => e.key),
+    more,
+  )
+}
+
+test('calls with only primitive results are decided from their signatures', { skip }, (t) => {
+  for (const type of ['void', 'undefined', 'null', 'boolean', 'number', 'string', 'symbol', 'bigint', '"a" | 1', 'void | undefined']) {
+    body(t, `g: (n: number) => ${type}`, ['g(pad.length);', 'job();'], [2])
+  }
+  // Every overload counts, not only the one that is picked.
+  body(t, 'g: { (n: number): void; (s: string): number }', ['g(1);', 'g("a");'], [])
+  body(t, 'g: { (n: number): void; (s: string): Promise<void> }', ['g(1);', 'g("a");'], [2])
+  body(t, 'xs: number[]', ['xs.push(1, 2);', 'xs.forEach((x) => { log(x); });'], [])
+})
+
+test('results that can hold a promise are never taken for a primitive', { skip }, (t) => {
+  body(t, 'g: (n: number) => Promise<void>[]', ['g(1);'], [1])
+  body(t, 'g: (n: number) => Promise<void> | undefined', ['g(1);'], [1])
+  body(t, 'g: (n: number) => void | Promise<void>', ['g(1);'], [1])
+  body(t, 'g: (n: number) => PromiseLike<void>', ['g(1);'], [1])
+  body(t, 'g: ((n: number) => void) | ((n: number) => Promise<void>)', ['g(1);'], [1])
+  body(t, 'g: (n: number) => any, h: (n: number) => unknown, k: (n: number) => object', ['g(1);', 'h(1);', 'k(1);'], [])
+  body(t, 'p: Promise<void>', ['identity<Promise<void>>(p);', 'identity(p);', 'identity(1);', 'identity([p]);'], [1, 2, 4])
+  body(t, 'xs: number[]', ['xs.map(async (x) => { log(x); });'], [1])
+})
+
+test('nested sites in the arguments of a void call are still reported', { skip }, (t) => {
+  body(t, 'g: (cb: () => void) => void', ['g(() => { Promise.resolve(1); });'], [1])
+  body(t, 'g: (cb: () => void) => void', ['g(() => { debugger; });'], [], [1])
+  body(t, 'g: (cb: () => void) => void', ['g(() => { job(); debugger; });'], [1], [1])
+  body(t, 'g: (cb: (p: Promise<void>) => void) => void', ['g((p) => { p; });'], [1])
+  body(t, 'g: (cb: (h: () => Promise<void>) => void) => void', ['g((h) => { h(); });', 'g((h) => { log(h); });'], [1])
+  body(t, 'g: (cb: () => void) => void', ['g(function () { job(); });'], [1])
+  body(t, 'g: (o: object) => void', ['g({ m() { job(); }, get x() { job(); return 1; } });'], [1, 1])
+  body(t, 'g: (n: unknown) => void', ['g((() => { job(); })());'], [1])
+})
+
+test('assertion signatures keep their effect on later statements', { skip }, (t) => {
+  const asserts = (more: string) => `${job}\ndeclare function log(...xs: unknown[]): void;\ndeclare function isString(x: unknown): asserts x is string;\ndeclare function ok(x: unknown): asserts x;\ndeclare function identity<T>(x: T): T;\n${more}`
+  const run = (params: string, lines: string[], floating: number[]) =>
+    agrees(t, asserts(`export function f(${params}): void { ${padding}\n${lines.join('\n')}\n}`), floating.map((l) => `no-floating-promises:${l + 6}`))
+  run('x: string | Promise<void>', ['isString(x);', 'identity(x);'], [])
+  run('x: string | Promise<void>', ['identity(x);', 'isString(x);'], [1])
+  run('x: string | Promise<void>, n: number', ['if (n > 1) { isString(x); }', 'else { return; }', 'identity(x);'], [])
+  run('x: Promise<void> | string', ['log(x);', 'x;'], [2])
+  // The asserted name is not read again, so only the last statement matters.
+  run('x: string | Promise<void>, y: Promise<void>', ['isString(x);', 'y;'], [2])
+  run('x: { a: string | Promise<void> }', ['const y = x.a;', 'isString(y);', 'identity(y);', 'identity(x.a);'], [4])
+  // In a method whose assertion is about `this`.
+  agrees(
+    t,
+    `${job}\nexport class C {\n  v: string | Promise<void> = "";\n  check(n: number): asserts this is { v: string } { if (n) throw n; }\n  run(): void { ${padding.replace('log(pad);', '')}\n    this.check(1);\n    job();\n  }\n}`,
+    ['no-floating-promises:7'],
+  )
+})
+
+test('calls that never return end the statement list', { skip }, (t) => {
+  body(t, 'fail: () => never, n: number', ['if (n > 1) { fail(); }', 'job();'], [2])
+  body(t, 'x: string | Promise<void>, fail: (m: string) => never', ['if (typeof x !== "string") { fail("no"); }', 'job();'], [2])
+  agrees(
+    t,
+    `${helpers}\ndeclare function fail(m: string): never;\nexport function f(x: string | Promise<void>): void { ${padding}\nif (typeof x !== "string") fail("no");\nidentity(x);\n}`,
+    [],
+  )
+})
+
+test('an argument is typed with the narrowing that surrounds it', { skip }, (t) => {
+  // The first plan skips the check of `x`. The generic call then needs its type, so the plan has to be made again.
+  body(t, 'x: string | Promise<void>', ['if (typeof x !== "string") return;', 'log(pad);', 'identity(x);'], [])
+  body(t, 'x: string | Promise<void>', ['if (typeof x === "string") return;', 'log(pad);', 'identity(x);'], [3])
+  body(t, 'x: string | Promise<void>, n: number', ['while (n > 0) { if (typeof x !== "string") return; identity(x); n--; }', 'identity(x);'], [2])
+  body(t, 'x: { k: "a"; v: string } | { k: "b"; v: Promise<void> }', ['if (x.k === "b") return;', 'log(pad);', 'identity(x.v);'], [])
+  body(t, 'x: { k: "a"; v: string } | { k: "b"; v: Promise<void> }', ['if (x.k === "a") return;', 'log(pad);', 'identity(x.v);'], [3])
+  body(t, 'x: string | Promise<void>, n: number', ['switch (typeof x) { case "string": return; }', 'identity(x);'], [2])
+})
+
+test('a skipped initializer is typed again when a later site needs it', { skip }, (t) => {
+  body(t, 'q: { run(): Promise<number[]> }', ['const rows = await q.run();', 'log(rows);', 'const done = rows.map((r) => r + 1);', 'log(done);'], [])
+  body(t, 'q: { run(): Promise<{ go(): Promise<void> }[]> }', ['const rows = await q.run();', 'const first = rows[0]!;', 'first.go();'], [3])
+  body(t, 'q: { run(): Promise<{ go(): Promise<void> }[]> }', ['const [first] = await q.run();', 'first!.go();'], [2])
+  body(t, 'q: { run(): Promise<{ go(): Promise<void> }[]> }', ['for (const row of await q.run()) { row.go(); }'], [1])
+  body(t, 'q: { run(): Promise<{ go(): Promise<void> }[]> }', ['const rows = await q.run();', 'rows.forEach((r) => { r.go(); });'], [2])
+  body(t, 'p: Promise<void>', ['const { a } = { a: p };', 'const b = a;', 'log(b);', 'b;'], [4])
+  body(t, 'p: Promise<void>', ['const a = { p };', '{ const a = 1; log(a); }', 'a.p;'], [3])
+  body(t, 'p: Promise<void>', ['const later = () => { q(); };', 'const q = () => p;', 'later();'], [1])
+  body(t, 'p: Promise<void>', ['const a = [p];', 'type T = typeof a;', 'const b = a as T;', 'b;'], [4])
+})
+
+test('reassignment is followed across await, loops and branches', { skip }, (t) => {
+  body(t, 'p: Promise<void>, n: number', ['let x: number | Promise<void> = 1;', 'await job();', 'x = p;', 'x;'], [4])
+  body(t, 'p: Promise<void>, n: number', ['let x: number | Promise<void> = 1;', 'for (let i = 0; i < n; i++) {', 'x;', 'x = p;', '}'], [3])
+  body(t, 'p: Promise<void>, n: number', ['let x: number | Promise<void> = 1;', 'if (n > 1) { x = p; }', 'x;'], [3])
+  body(t, 'p: Promise<void>, n: number', ['let x: number | Promise<void> = 1;', 'try { x = p; log(n); } catch { log(n); }', 'x;'], [3])
+  body(t, 'p: Promise<void>, o: { v: number | Promise<void> }', ['o.v = p;', 'log(pad);', 'o.v;'], [3])
+  body(t, 'p: Promise<void>, o: { v: number | Promise<void>; w: number }', ['o.v = 1;', 'o = { v: p, w: 1 };', 'o.w = 2;', 'o.v;'], [4])
+  body(t, 'p: Promise<void>, n: number', ['let x: number | Promise<void> = p;', 'log(() => { x = n; });', 'x;'], [3])
+  // Statements after a closure do not narrow what the closure reads.
+  body(t, 'x: string | Promise<void>, n: number', ['const later = () => { const k = n; log(k); x; };', 'log(later);', 'if (typeof x !== "string") { return; }'], [1])
+})
+
+test('a call that needed its arguments keeps the result it would have had', { skip }, (t) => {
+  // The callee was typed once on its own. Nothing recorded then may survive into the real check of the call.
+  for (const pad of ['', 'const pad = [1, 2].map((v) => v * 2); console.log(pad);']) {
+    agrees(t, `export class A {\n  go(o?: A): void { ${pad}\n    o?.w({ a: "" });\n    o?.y();\n  }\n  async w(m: { a: string }) { console.log(m); }\n  y() { return 1; }\n}`, ['no-floating-promises:3'], { options: { lib: ['ES2022', 'DOM'] } })
+  }
+})
+
+test('a table entry keeps the narrowing of its assignment', { skip }, (t) => {
+  const table = 'interface R { items: string[]; go(): void }\ninterface Q { items: string[]; go(): Promise<void> }'
+  for (const [use, floats] of [['t.items.push(k);', false], ['t.items.push(k); tbl[k]!.go();', true]] as const) {
+    const { tsconfig } = makeProject(t, {
+      'src/main.ts': `${table}\ndeclare function log(x: unknown): void;\nexport function f(tbl: Record<string, R | Q>, ks: string[], r: Q): void { ${padding}\nfor (const k of ks) { const t = (tbl[k] = tbl[k] || r); ${use} }\nlog(Object.values(tbl));\n}`,
+    })
+    const res = runV2(tsconfig, demandRules)
+    assert.equal(res.stats.Unsupported, 0)
+    assert.equal(res.reports.length, floats ? 1 : 0, use)
+  }
+})
+
+test('await is a site of its own only when await-thenable is on', { skip }, (t) => {
+  const rules = 'no-debugger,no-floating-promises,await-thenable'
+  const source = inBody('n: number', ['const x = await n;', 'log(x);', 'job();'])
+  agrees(t, source, [`no-floating-promises:${from + 4}`])
+  agrees(t, source, [`await-thenable:${from + 2}`, `no-floating-promises:${from + 4}`], { rules })
+  agrees(t, inBody('', ['log(() => { void 0; });', 'log(await job());', 'job();']), [`no-floating-promises:${from + 4}`], { rules })
+})
+
+test('@ts-ignore is read on demand and still covers only its own line', { skip }, (t) => {
+  // A wrong variance annotation is an error that the comment hides. Without it the interface does not check.
+  const variance = (comment: string) => `${job}\nexport interface Box<\n${comment}\nout T,\n> { set: (v: T) => void }\ndeclare const box: Box<string>;\nbox.set("a");\njob();`
+  for (const comment of ['  // @ts-ignore', '  /** @ts-ignore Cast variance */', '  // @ts-ignore\n  // more\n', '  /*\n   * @ts-ignore */']) {
+    const at = variance(comment).split('\n').lastIndexOf('job();') + 1
+    agrees(t, variance(comment), [`no-floating-promises:${at}`])
+  }
+  neverClean(t, variance('  // nothing to see here'))
+  neverClean(t, variance('  // @ts-ignore\n  /* a block comment ends the directive */'))
+  agrees(t, 'export function f(d: { value: unknown }): void {\n  const s = "// @ts-ignore";\n\n  // @ts-ignore\n\n  // note\n  d.value.push(s);\n}', [])
+})

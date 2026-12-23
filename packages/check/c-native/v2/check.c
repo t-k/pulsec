@@ -577,6 +577,8 @@ struct Binding {
   struct IndexedWrite *writes;
   Binding *pending_value, *merged, *discriminated;
   bool non_nullish, pending_when_true;
+  /* lintが初期化子の検査を省いた束縛の罠。名前を引かれたら真にして、省いた本体をはじめから検査し直す。 */
+  bool *lint_trap;
 };
 typedef struct PendingConstraint {
   TypeId argument, constraint;
@@ -657,6 +659,11 @@ typedef struct Checker {
   uint8_t *lint_flags;
   /* 節ごとに、部分木にあるLINT_SITE_*の和。本体を省けないルールが有効ならNULL。 */
   uint8_t *lint_site_mask;
+  /* 文ごとに検査を省く方法（LINT_PLAN_*）と、識別子の名前のハッシュ値。最初に使うときに作る。 */
+  uint16_t *lint_plan;
+  uint32_t *lint_names;
+  bool *lint_trap;
+  struct V2LintArm *lint_arms;
   V2LintUndo **lint_undo_head;
   unsigned lint_undo_depth;
   uint8_t *heritage;
@@ -696,6 +703,17 @@ static bool v2_lint_subtree_has_site(Checker *, uint32_t);
 static bool v2_lint_prepare_sites(Checker *, V2Exports *, Arena *);
 static bool v2_lint_is_bound_within(Checker *, uint32_t, uint32_t);
 static bool v2_lint_is_opaque_object(Checker *, TypeId);
+static bool v2_lint_slice(Checker *, uint32_t);
+static bool v2_lint_sliced_statement(Checker *, uint32_t, bool *);
+static bool v2_lint_settle_statement(Checker *, uint32_t);
+static bool v2_lint_trusts_annotation(Checker *, uint32_t);
+
+/* 宣言した型の変数に代入すると、値の型で絞り込まれるか。和集合型だけが絞り込まれる。別名と未展開の型は、和集合型になり得る。 */
+static bool v2_lint_reduces_on_assignment(uint32_t kind)
+  _ensures(return == (kind == TYPE_UNION || kind == TYPE_ALIAS || kind == TYPE_DEFERRED || kind == TYPE_INDEXED || kind == TYPE_ENUM))
+{
+  return kind == TYPE_UNION || kind == TYPE_ALIAS || kind == TYPE_DEFERRED || kind == TYPE_INDEXED || kind == TYPE_ENUM;
+}
 
 static V2AstNode node(Checker *c, uint32_t i) { return c->ast->nodes[i]; }
 static uint32_t child(Checker *c, uint32_t i, uint32_t j) {
@@ -720,8 +738,11 @@ static uint32_t full_name_hash(const char *value) {
 /* hashはnameのfull_name_hash。リストの先頭に近い束縛を優先する。 */
 static Binding *find_hashed(Binding *list, const char *name, uint32_t hash) {
   for (; list; list = list->next)
-    if (v2_check_name_hash_may_match(list->name_hash, hash) && eq(list->name, name))
+    if (v2_check_name_hash_may_match(list->name_hash, hash) && eq(list->name, name)) {
+      if (list->lint_trap)
+        *list->lint_trap = true;
       return list;
+    }
   return NULL;
 }
 static Binding *find(Binding *list, const char *name) {
@@ -2717,6 +2738,93 @@ static bool empty_dictionary_default(V2Type value, V2Type domain) {
                                    domain.kind, domain.base, dom_has_members);
 }
 
+/* @ts-ignoreと@ts-expect-errorを読み取る。字句解析に失敗したら、何も残さずに偽を返す。 */
+static bool read_directives(Module *m, Arena *arena) {
+  /* Reuse the trivia scanner without adding legacy exports to the v2 module. */
+  Module trivia = {.tsx = m->tsx, .source = m->source, .size = m->size, .path = m->path, .declaration = m->declaration};
+  scan_directives(&trivia);
+  bool valid = !trivia.syntax_error && !trivia.unsupported;
+  Directive **tail = &m->directives;
+  for (Directive *d = valid ? trivia.directives : NULL; d; d = d->next) {
+    *tail = NEW(arena, Directive);
+    **tail = *d;
+    tail = &(*tail)->next;
+  }
+  release(&trivia.arena);
+  return valid;
+}
+
+/* 指示の対象かもしれない行の、1つ上の行をどう読むか。markedは指示か、行の区切り方を決めきれない文字を含むこと。 */
+enum { DIRECTIVE_NONE, DIRECTIVE_MAYBE, DIRECTIVE_ABOVE };
+static uint8_t v2_check_directive_step(bool marked, bool blank, bool line_comment)
+  _ensures(marked ==> return == DIRECTIVE_MAYBE)
+  _ensures((!marked && (blank || line_comment)) ==> return == DIRECTIVE_ABOVE)
+  _ensures((!marked && !blank && !line_comment) ==> return == DIRECTIVE_NONE)
+{
+  if (marked)
+    return DIRECTIVE_MAYBE;
+  return blank || line_comment ? DIRECTIVE_ABOVE : DIRECTIVE_NONE;
+}
+
+/* 指示の対象になり得る行か。指示と対象の行の間には空行と行コメントしか入らないので、直前から上へたどって調べる。
+   startはその行の先頭。偽なら、必ず対象ではない。 */
+static bool may_follow_directive(const char *s, uint32_t start) {
+  while (start) {
+    uint32_t end = start--;
+    while (start && s[start - 1] != '\n')
+      start--;
+    uint32_t first = start;
+    while (first < end && strchr(" \t\r\n", s[first]))
+      first++;
+    bool marked = first < end && ((uint8_t)s[first] >= 128 || (uint8_t)s[first] < ' ');
+    for (uint32_t k = start; k < end && !marked; k++)
+      marked = (s[k] == '@' && !strncmp(s + k, "@ts-", 4)) || (s[k] == '\r' && s[k + 1] != '\n') || (uint8_t)s[k] == 0xe2;
+    uint8_t step = v2_check_directive_step(marked, first >= end, first < end && !strncmp(s + first, "//", 2));
+    if (step != DIRECTIVE_ABOVE)
+      return step == DIRECTIVE_MAYBE;
+  }
+  return false;
+}
+
+/* 行頭の節iの直前の空白とコメントだけを読んで、指示の対象だと決められるか。偽なら、全文を読むまで分からない。 */
+static bool follows_directive(Checker *c, uint32_t i, uint32_t start, bool ignore_only) {
+  uint32_t pos = node(c, i).pos, at = c->ast->atoms[i].start;
+  if (pos >= start || at < start || strspn(c->source + start, " \t") < at - start || c->module->size > 1048576)
+    return false;
+  char *source = format(c->graph.arena, "%.*sx", (int)(at - pos), c->source + pos);
+  Module trivia = {.tsx = c->module->tsx, .source = source, .size = at - pos + 1, .path = c->module->path, .declaration = c->module->declaration};
+  bool found = read_directives(&trivia, c->graph.arena);
+  Directive *last = trivia.directives;
+  while (last && last->next)
+    last = last->next;
+  return found && last && last->target && !(ignore_only && last->expect);
+}
+
+/* 節iの行の型エラーを、@ts-ignoreか@ts-expect-errorが抑止するか。lintは、行の前後だけで決まらないときに限って全文を読む。
+   読み取れなければ、指示がないものとして続ける。 */
+static bool directive_covers(Checker *c, uint32_t i, bool ignore_only) {
+  V2Exports *module = &c->modules[c->index];
+  if (!module->directives_pending && !c->module->directives)
+    return false;
+  /* 行番号は全directiveで共通なので一度だけ求める。locationは呼ぶたびに診断を確保し、桁も数える。 */
+  uint32_t start = 0, line = library_line(c, c->ast->atoms[i].start, &start);
+  if (module->directives_pending) {
+    const char *own = c->module->source;
+    if (c->source == own || c->source == own + 3) {
+      if (!may_follow_directive(c->source, start))
+        return false;
+      if (follows_directive(c, i, start, ignore_only))
+        return true;
+    }
+    module->directives_pending = false;
+    read_directives(c->module, c->graph.arena);
+  }
+  for (Directive *d = c->module->directives; d; d = d->next)
+    if (d->target == line && !(ignore_only && d->expect))
+      return true;
+  return false;
+}
+
 static TypeId type_parameter(Checker *c, uint32_t i) {
   V2AstNode n = node(c, i);
   uint32_t first = n.child_count && node(c, child(c, i, 0)).kind == KConstKeyword;
@@ -2734,11 +2842,7 @@ static TypeId type_parameter(Checker *c, uint32_t i) {
     variance = v2_check_combine_variance(has_in, has_out);
     if (variance == VAR_OUT && first < n.child_count &&
         !output_positions(c, n.parent, text(c, child(c, i, first)), false, 0, &variance)) {
-      bool ignored = false;
-      for (Directive *d = c->module->directives; d; d = d->next)
-        if (!d->expect && d->target == location(c, i)->line)
-          ignored = true;
-      if (!ignored)
+      if (!directive_covers(c, i, true))
         return TYPE_POISON;
     }
   }
@@ -3053,6 +3157,7 @@ static TypeId function_type(Checker *c, uint32_t i) {
     sig->predicate = annotation(c, child(c, result, 2));
     if (sig->predicate == TYPE_POISON || v2_relate(&c->graph, sig->predicate, sig->parameters[0]) != REL_TRUE)
       return TYPE_POISON;
+    sig->asserts = sig->asserts_argument = true;
     sig->result = TYPE_VOID;
   } else if (node(c, i).kind == KMethodSignature && node(c, result).kind == KTypePredicate) {
     if (node(c, result).child_count != 2)
@@ -4370,8 +4475,12 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   if (!c->active_records && !c->active_methods) {
     /* Every checker zeroes its own memo, so the slot count trades that cost
        against recomputation. Lookups compare the whole key. */
-    if (!c->constraint_memo)
-      c->constraint_memo = alloc_zero(c->graph.arena, 2048 * sizeof(ConstraintMemo));
+    if (!c->constraint_memo) {
+      ConstraintMemo **shared = &c->modules[c->index].constraint_memo;
+      if (!*shared)
+        *shared = alloc_zero(c->graph.arena, 2048 * sizeof(ConstraintMemo));
+      c->constraint_memo = *shared;
+    }
     unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
     entry = &c->constraint_memo[key % 2048];
     /* 祖先と部分木が交わる可能性があれば再検査する。 */
@@ -17776,7 +17885,7 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
      どんな値も受け取るコールバックに限って省く。 */
   bool settled = context->result == TYPE_VOID || context->result == TYPE_ANY || context->result == TYPE_UNKNOWN ||
       (node(c, i).parent != V2_NONE && context->result > TYPE_POISON && node(c, node(c, i).parent).kind == KBinaryExpression);
-  if (settled && v2_lint_can_skip_body(c, body))
+  if (settled && (v2_lint_can_skip_body(c, body) || v2_lint_slice(c, body)))
     ok = true;
   else if (node(c, body).kind == KBlock)
     ok = statement(c, body) && (c->terminated || (async && (c->expected == TYPE_VOID || v2_relate(&c->graph, TYPE_VOID, expand_alias(c, c->expected)) == REL_TRUE)) || sig->result == TYPE_ANY || sig->result == TYPE_VOID || sig->result == TYPE_UNDEFINED ||
@@ -21378,8 +21487,12 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   uint64_t aa_epoch = (*c->graph.relations_epoch);
   if (!c->active_constraints && !c->active_methods) {
-    if (!c->argument_memo)
-      c->argument_memo = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
+    if (!c->argument_memo) {
+      ConstraintMemo **shared = &c->modules[c->index].argument_memo;
+      if (!*shared)
+        *shared = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
+      c->argument_memo = *shared;
+    }
     memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 1024];
     if (memo->epoch && memo->epoch == aa_epoch && memo->self == c->self &&
         memo->arg_uid == aa_x_uid && memo->constraint_uid == aa_y_uid &&
@@ -29141,16 +29254,7 @@ static TypeId callback_result(Checker *c, uint32_t i, TypeId input) {
 static TypeId project_property(Checker *, TypeId, const char *, unsigned);
 static TypeId access(Checker *, uint32_t);
 
-static bool suppressed_line(Checker *c, uint32_t i) {
-  if (!c->module->directives)
-    return false;
-  /* 行番号は全directiveで共通なので一度だけ求める。locationは呼ぶたびに診断を確保し、桁も数える。 */
-  uint32_t start = 0, line = library_line(c, c->ast->atoms[i].start, &start);
-  for (Directive *d = c->module->directives; d; d = d->next)
-    if (d->target == line)
-      return true;
-  return false;
-}
+static bool suppressed_line(Checker *c, uint32_t i) { return directive_covers(c, i, false); }
 
 static bool typed_array_member(Checker *c, TypeId base, const char *name) {
   V2Type seq = c->graph.types[base];
@@ -35459,8 +35563,9 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
     }
   }
   /* 注釈した戻り値の型は本体で変わらない。generatorの印は本体の検査で付くので省かない。 */
-  if (!header && sig->result > TYPE_POISON && !local.graph.types[sig->result].incomplete &&
-      (arrow || node(c, child(c, i, async)).kind != KAsteriskToken) && v2_lint_can_skip_body(c, child(c, i, n - 1))) {
+  bool settled = !header && sig->result > TYPE_POISON && !local.graph.types[sig->result].incomplete &&
+      (arrow || node(c, child(c, i, async)).kind != KAsteriskToken);
+  if (settled && v2_lint_can_skip_body(c, child(c, i, n - 1))) {
     c->graph = local.graph;
     c->tail = local.tail;
     return v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = sig, .fresh = !arrow});
@@ -35531,7 +35636,9 @@ static TypeId typed_arrow(Checker *c, uint32_t i, bool header) {
     local.terminated = false;
     local.async = async;
     uint32_t body = child(c, i, n - 1);
-    if (node(c, body).kind == KBlock) {
+    if (settled && v2_lint_slice(&local, body))
+      ;
+    else if (node(c, body).kind == KBlock) {
       if (!statement(&local, body) || (!local.terminated && sig->result && local.expected != TYPE_VOID && local.expected != TYPE_ANY &&
           (c->project->implicit_returns || local.inferred == TYPE_NEVER ||
            v2_relate(&local.graph, TYPE_UNDEFINED, sig->result) != REL_TRUE)))
@@ -42232,6 +42339,13 @@ static TypeId synth_assertion(Checker *c, uint32_t i) {
     if (n.child_count != 2)
       return TYPE_POISON;
     uint32_t operand = child(c, i, 0);
+    /* 断言の結果は、元の型によらず書かれた型になる。元の式との互換性は診断にしか使わない。 */
+    if (n.kind == KAsExpression && v2_lint_trusts_annotation(c, operand) &&
+        !(node(c, child(c, i, 1)).kind == KTypeReference && eq(text(c, child(c, child(c, i, 1), 0)), "const"))) {
+      TypeId asserted = annotation(c, child(c, i, 1));
+      if (asserted > TYPE_POISON)
+        return asserted;
+    }
     if (n.kind == KSatisfiesExpression && node(c, operand).kind == KObjectLiteralExpression) {
       TypeId target = annotation(c, child(c, i, 1));
       if (target == TYPE_POISON)
@@ -49998,6 +50112,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         sig->first_name = text(c, subject);
     } else if (!c->self || node(c, subject).kind != KThisType)
       return false;
+    sig->asserts = asserts;
+    sig->asserts_argument = asserts && !truth && node(c, subject).kind == KIdentifier;
     c->open += !!sig->type_count;
     sig->predicate = truth ? 0 : annotation(c, child(c, predicate, 1 + asserts));
     c->open -= !!sig->type_count;
@@ -50517,7 +50633,11 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
   Checker *saved_owner = c->inference_owner;
   c->inferring_signature = explicit_type ? NULL : sig;
   c->inference_owner = c;
-  bool checked = statement(c, child(c, i, count - 1));
+  /* 省けた本体では、末尾に抜ける経路の診断も要らない。 */
+  bool sliced = sig->implementation && sig->result > TYPE_POISON && !sig->speculative_result &&
+      !c->graph.types[sig->result].incomplete && v2_lint_slice(c, child(c, i, count - 1));
+  bool checked = sliced || statement(c, child(c, i, count - 1));
+  c->terminated |= sliced;
   c->inferring_signature = saved_signature;
   c->inference_owner = saved_owner;
   if (!checked)
@@ -50609,8 +50729,9 @@ static bool publish(Checker *c, const char *name, TypeId value, TypeId type) {
   if ((!type && !value) || value == TYPE_POISON || type == TYPE_POISON)
     return false;
   V2Exports *out = c->modules + c->index;
+  uint32_t hash = full_name_hash(name);
   for (V2Entry *entry = out->entries; entry; entry = entry->next)
-    if (eq(entry->name, name)) {
+    if (v2_check_name_hash_may_match(entry->name_hash, hash) && eq(entry->name, name)) {
       if (!entry->value && entry->type == type && (value == type || c->graph.types[value].kind == TYPE_DEFERRED ||
           c->graph.types[value].kind == TYPE_FUNCTION || (c->graph.types[value].kind == TYPE_RECORD && c->graph.types[value].construct) || c->graph.types[type].namespace_entries ||
           (c->graph.types[value].kind == TYPE_UNIQUE && c->graph.types[type].kind == TYPE_ALIAS) ||
@@ -50654,7 +50775,7 @@ static bool publish(Checker *c, const char *name, TypeId value, TypeId type) {
       return entry->type == type && entry->value == value;
     }
   V2Entry *e = NEW(c->graph.arena, V2Entry);
-  *e = (V2Entry){name, value, type, out->entries};
+  *e = (V2Entry){name, value, type, out->entries, hash};
   out->entries = e;
   return true;
 }
@@ -50859,8 +50980,15 @@ static bool link_module(Checker *c, uint32_t i) {
     /* Barrels can be revisited as a cycle acquires new value exports. */
     V2Type *ns = &c->graph.types[binding->type];
     ns->namespace_entries = entries;
-    for (V2Entry *e = entries; e && !types; e = e->next) {
-      if (!e->value || member(*ns, e->name))
+    /* プロパティは値のあるentryから1つずつ作るので、数が同じなら増えたものはない。 */
+    size_t missing = 0;
+    for (V2Entry *e = types ? NULL : entries; e; e = e->next)
+      missing += e->value != 0;
+    for (Property *p = missing ? ns->properties : NULL; p; p = p->next)
+      missing--;
+    PropertyIndex known = {0};
+    for (V2Entry *e = missing ? entries : NULL; e; e = e->next) {
+      if (!e->value || indexed_property(c->graph.arena, &known, ns->properties, e->name))
         continue;
       Property *p = NEW(c->graph.arena, Property);
       *p = (Property){.name = e->name, .type = e->value, .next = ns->properties, .readonly = true};
@@ -54396,8 +54524,16 @@ static bool suspend_statement(Checker *c, uint32_t i) {
     return false;
   /* 報告し得る場所がない文は、後で再開する必要もない。 */
   bool skip = v2_lint_can_skip_body(c, i);
-  if (!skip && !c->modules[c->index].suspend)
-    return false;
+  if (!skip && !c->modules[c->index].suspend) {
+    /* 型を注釈したconstの初期化子なら、コールバックの本体だけを検査して済むことがある。 */
+    uint32_t list = child(c, i, node(c, i).child_count - 1), d = V2_NONE;
+    if (node(c, i).kind == KVariableStatement && node(c, list).kind == KVariableDeclarationList && node(c, list).child_count == 1)
+      d = child(c, list, 0);
+    if (d == V2_NONE || node(c, d).child_count != 3 || node(c, child(c, d, 2)).kind != KCallExpression ||
+        !v2_lint_slice(c, child(c, d, 2)))
+      return false;
+    skip = true;
+  }
   Binding *saved_values = c->values;
   uint32_t var_init = 0, var_id = 0;
   TypeId var_type = 0;
@@ -54452,6 +54588,9 @@ static bool check_statement(Checker *c, uint32_t i) {
     c->terminated = true;
     return ok;
   }
+  bool skipped = false;
+  if (v2_lint_sliced_statement(c, i, &skipped))
+    return skipped;
   switch (n.kind) {
   case KEndOfFile: case KEmptyStatement: return true;
   case KDebuggerStatement: return c->project->lint;
@@ -54693,7 +54832,8 @@ static bool check_statement(Checker *c, uint32_t i) {
     for (Binding *b = c->values; b && b != c->scope; b = b->next)
       if (eq(b->name, name)) {
         if (b->declaration == id + 1)
-          return check_expr(c, init, b->type, id) != TYPE_POISON;
+          return (n.child_count == 3 && !c->in_function && !b->writable && node(c, init).kind == KCallExpression &&
+                  v2_lint_slice(c, init)) || check_expr(c, init, b->type, id) != TYPE_POISON;
         if (!b->declaration || (n.child_count == 3 && annotation(c, child(c, i, 1)) == TYPE_POISON) ||
             synth_expr(c, init) == TYPE_POISON)
           return false;
@@ -54782,7 +54922,9 @@ static bool check_statement(Checker *c, uint32_t i) {
         return node(c, fn).kind == KArrowFunction &&
             check_expr(c, fn, library_function(c, type, 0, NULL), fn) != TYPE_POISON;
       }
-      if (c->in_function && !writable && declared.kind == TYPE_RECORD && declared.signature &&
+      if (type > TYPE_POISON && !v2_lint_reduces_on_assignment(declared.kind) && v2_lint_trusts_annotation(c, init))
+        initial = type;
+      else if (c->in_function && !writable && declared.kind == TYPE_RECORD && declared.signature &&
           !declared.signature->overload && declared.properties && node(c, init).kind == KArrowFunction &&
           node(c, n.parent).parent != V2_NONE &&
           assigned_properties(c, node(c, node(c, n.parent).parent).parent, id, declared.properties)) {
@@ -54836,7 +54978,11 @@ static bool check_statement(Checker *c, uint32_t i) {
         c->values = saved;
         if (result == TYPE_POISON)
           return false;
-      } else if (type == TYPE_POISON || (initial = check_expr(c, init, type, id)) == TYPE_POISON)
+      } else if (!c->in_function && !writable && type > TYPE_POISON && declared.kind != TYPE_UNION &&
+                 node(c, init).kind == KCallExpression && v2_lint_slice(c, init))
+        /* 束縛の型は注釈だけで決まる。初期化子は、報告し得る場所のあるコールバックの本体だけを検査した。 */
+        initial = type;
+      else if (type == TYPE_POISON || (initial = check_expr(c, init, type, id)) == TYPE_POISON)
         return false;
       else if (!writable && declared.kind == TYPE_UNION && node(c, init).kind == KBinaryExpression &&
                node(c, init).child_count == 3 && node(c, child(c, init, 1)).kind == KQuestionQuestionToken &&
@@ -55087,6 +55233,8 @@ static bool check_statement(Checker *c, uint32_t i) {
     return true;
   }
   case KExpressionStatement: {
+    if (v2_lint_settle_statement(c, i))
+      return true;
     TypeId type = synth_expr(c, child(c, i, 0));
     uint32_t call = child(c, i, 0);
     if (type == TYPE_VOID && node(c, call).kind == KCallExpression && node(c, call).child_count >= 2 &&
@@ -55310,7 +55458,8 @@ static bool check_statement(Checker *c, uint32_t i) {
             c->super_ctor = inst_super;
           }
         }
-        if (!statement(c, child(c, m, node(c, m).child_count - 1))) {
+        uint32_t body = child(c, m, node(c, m).child_count - 1);
+        if (!v2_lint_slice(c, body) && !statement(c, body)) {
           c->expected = saved_expected;
           return false;
         }
@@ -57173,19 +57322,9 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     c.used = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.used);
   }
   if (pragma && (strstr(pragma, "@ts-ignore") || strstr(pragma, "@ts-expect-error"))) {
-    /* Reuse the trivia scanner without adding legacy exports to the v2 module. */
-    Module trivia = {.tsx = m->tsx, .source = m->source, .size = m->size, .path = m->path, .declaration = m->declaration};
-    scan_directives(&trivia);
-    bool valid = !trivia.syntax_error && !trivia.unsupported;
-    Directive **tail = &m->directives;
-    /* lintは指示を、型エラーを許す行の目印としてだけ使う。読み取れなければ、目印なしで続ける。 */
-    for (Directive *d = valid || !p->lint ? trivia.directives : NULL; d; d = d->next) {
-      *tail = NEW(graph->arena, Directive);
-      **tail = *d;
-      tail = &(*tail)->next;
-    }
-    release(&trivia.arena);
-    if (!valid && !p->lint)
+    /* lintは指示を、型エラーを許す行の目印としてだけ使う。全文の字句解析をやり直すので、行を調べるときまで読まない。 */
+    modules[index].directives_pending = p->lint;
+    if (!p->lint && !read_directives(m, graph->arena))
       return false;
   }
   c.graph = *graph;
@@ -57200,7 +57339,10 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
       c.lint_declared = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_declared);
     c.lint_undo_head = NEW(graph->arena, V2LintUndo *);
   }
-  v2_lint_prepare_sites(&c, &modules[index], graph->arena);
+  if (v2_lint_prepare_sites(&c, &modules[index], graph->arena) && c.lint_types && !v2_lint_can_skip_body(&c, ast->root)) {
+    c.lint_plan = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_plan);
+    c.lint_names = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.lint_names);
+  }
   c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);
   c.modules = modules;
   c.index = index;
@@ -58379,7 +58521,8 @@ bool v2_finish_module(V2Exports *module, TypeGraph *graph) {
   for (Suspended *item = list; ok && item; item = item->next) {
     c->values = item->values;
     if (item->var_type) {
-      ok = check_expr(c, item->var_init, item->var_type, item->var_id) != TYPE_POISON;
+      ok = v2_lint_slice(c, item->var_init) ||
+          check_expr(c, item->var_init, item->var_type, item->var_id) != TYPE_POISON;
       if (!ok)
         decline(c, item->syntax, "unsupported statement");
     } else {

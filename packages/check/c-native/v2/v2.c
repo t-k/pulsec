@@ -108,6 +108,13 @@ static bool v2_can_defer(bool is_module, bool declaration, bool unsupported, boo
   return is_module && !declaration && !unsupported && !imported && !extends_scope;
 }
 
+/* 先に確保する型の数。0なら、足りなくなるたびに広げる。大きなプロジェクトで、途中の複製をなくす。 */
+static uint32_t v2_reserved_type_capacity(size_t weight)
+  _ensures((weight >= 100000u ==> return == 524288u) && (weight < 100000u ==> return == 0u))
+{
+  return weight >= 100000u ? 524288u : 0u;
+}
+
 /* 隔離の要否は入力だけで決め、CPU数や環境変数には依存させない。小さなプロジェクトではforkの費用が勝る。 */
 static bool v2_should_isolate(size_t modules, size_t weight)
   _ensures(return == (modules >= 4u && weight >= 120000u))
@@ -971,6 +978,13 @@ void v2_run_project(Project *p) {
     modules[i].suspend = !p->files[i]->declaration && !p->files[i]->unsupported;
     bodies += modules[i].suspend;
     weight += modules[i].suspend ? units[i].ast.nodes_len : 0;
+  }
+  uint32_t reserved = v2_reserved_type_capacity(weight);
+  if (reserved > graph.capacity) {
+    V2Type *types = alloc_zero(&p->arena, reserved * sizeof *types);
+    memcpy(types, graph.types, graph.count * sizeof *types);
+    graph.types = types;
+    graph.capacity = reserved;
   }
   if (getenv("PULSEC_V2_NO_ISOLATE") || !v2_should_isolate(bodies, weight))
     for (size_t i = 0; i < p->count; i++)
