@@ -74,15 +74,28 @@ if (process.argv[2] === 'dts') {
         dts: { type: 'boolean' },
         'experimental-decorators': { type: 'boolean' },
         'emit-decorator-metadata': { type: 'boolean' },
+        'verbatim-module-syntax': { type: 'boolean' },
+        'no-verbatim-module-syntax': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'V' },
       },
     });
-    if (values.help) {
+    const verbatim = values['verbatim-module-syntax'];
+    const elide = values['no-verbatim-module-syntax'];
+    if (values.version) {
+      const { name, version } = require('../../package.json') as { name: string; version: string };
+      console.log(`${name} ${version}`);
+    } else if (values.help) {
       console.log(
         'Usage:\n' +
-        '  pulsec doctor [--json] [--tsconfig FILE] [files...]\n  pulsec [--dts] [--explain] [--validation strict] [--cache-dir DIR] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve|solid] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
+        '  pulsec doctor [--json] [--tsconfig FILE] [files...]\n  pulsec [--dts] [--explain] [--validation strict] [--cache-dir DIR] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve|solid] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--verbatim-module-syntax|--no-verbatim-module-syntax] [--file NAME] <file|->\n' +
         '  pulsec dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
-        '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
+        '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>\n\n' +
+        'Options:\n' +
+        '  --verbatim-module-syntax     Keep every import that is not marked `type` (default)\n' +
+        '  --no-verbatim-module-syntax  Drop the imported names that only types read\n' +
+        '  -V, --version                Show the version\n' +
+        '  -h, --help                   Show this help',
       );
     } else {
       if (positionals.length !== 1) throw new Error('Expected one source filename or - for stdin');
@@ -93,6 +106,10 @@ if (process.argv[2] === 'dts') {
       const rawBytes = readFileSync(input === '-' ? 0 : input);
       if (values.dts && (values.explain || values.validation !== undefined || values['cache-dir'] !== undefined)) {
         throw new Error('--explain, --validation and --cache-dir require JavaScript emission');
+      }
+      if (verbatim && elide) throw new Error('--verbatim-module-syntax and --no-verbatim-module-syntax exclude each other');
+      if (values.dts && (verbatim || elide)) {
+        throw new Error('--verbatim-module-syntax and --no-verbatim-module-syntax require JavaScript emission');
       }
       const start = values.explain ? performance.now() : 0;
       const result = values.dts
@@ -109,6 +126,7 @@ if (process.argv[2] === 'dts') {
             sourceMap: values['source-map'],
             experimentalDecorators: values['experimental-decorators'],
             emitDecoratorMetadata: values['emit-decorator-metadata'],
+            verbatimModuleSyntax: elide ? false : verbatim,
           });
       if (values.explain) {
         console.error(JSON.stringify({

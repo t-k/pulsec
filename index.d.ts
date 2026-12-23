@@ -80,6 +80,11 @@ export interface CompileOptions {
   emitDecoratorMetadata?: boolean;
   /** Control ECMAScript class field semantics (`[[Define]]` vs `[[Set]]`). */
   useDefineForClassFields?: boolean;
+  /**
+   * Keep every import that is not marked `type` when `true`. `false` drops the imported names that only types read, as
+   * TypeScript does with `verbatimModuleSyntax: false`, and requires the `'transform'` mode. Defaults to `true`.
+   */
+  verbatimModuleSyntax?: boolean;
   /** Run the unpatched F* / Pulse translation validator on the final emitted code when `true`. Defaults to `false`. */
   certify?: boolean;
   /** Control fallback to non-native backends (`'auto'` allows fallback, `'none'` rejects non-native fallback). Defaults to `'auto'`. */

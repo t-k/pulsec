@@ -319,6 +319,8 @@ register_kernel bundler-2 "bundler.c#8" "native/compiler/bundler.c" bnd_line_end
 register_kernel bundler-2 "bundler.c#9" "native/compiler/bundler.c" bnd_reqs_have_static bnd_sm_anchors_upto bnd_ts_runs_upto bnd_export_of_decl bnd_stmt_is_export_list bnd_refs_read_import
 register_kernel bundler-2 "bundler.c#10" "native/compiler/bundler.c" bnd_kn_word_at_n bnd_snap_pair_key bnd_patch_order bnd_bool_cache_probe
 register_kernel bundler-2 "bundler.c#11" "native/compiler/bundler.c" bnd_path_is_decl_file_n bnd_path_is_node_modules_n bnd_is_env_condition_n bnd_is_node_builtin_n
+register_kernel bundler-2 "bundler.c#12" "native/compiler/bundler.c" bnd_is_scan_stop bnd_code_stop_before bnd_word_start bnd_trim_blank_before bnd_slash_or_break_before
+register_kernel bundler-2 "bundler.c#13" "native/compiler/bundler.c" bnd_is_header_kw bnd_is_prop_word bnd_paren_is_operand bnd_bracket_is_member bnd_member_bracket_around
 
 # Shard 9: c-native
 register_kernel c-native "cache.h#1" "$scratch/c_native_cache_pal.c" pulsec_rotr32 pulsec_sha256_take pulsec_sha256_pad_zeros pulsec_sha256_compress

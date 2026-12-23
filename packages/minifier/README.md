@@ -51,7 +51,7 @@ npx pulsec-minify src/app.js --out dist/app.min.js --module
 cat src/app.js | npx pulsec-minify --define process.env.NODE_ENV='"production"'
 ```
 
-`pulsec-minify --help` lists the options. An unknown option is an error (exit status 2).
+`pulsec-minify --help` lists the options, and `pulsec-minify --version` shows the version. An unknown option is an error (exit status 2).
 
 A comparison that a `define` decides, such as `process.env.NODE_ENV === "production"`, is evaluated, and the branch of an `if` statement or a conditional expression that can never run is removed. A branch without braces, and one that declares a `var` or a function, stays.
 

@@ -41,6 +41,7 @@ Options:
   --global-name <name>   Global variable name for iife format
   --external <pkg>       Mark module as external (repeatable, or --external:<pkg>)
   --define <K=V>         Replace identifier K with expression V (repeatable, or --define:<K=V>)
+  -V, --version          Show the version
   -h, --help             Show this help
 `;
 
@@ -61,9 +62,15 @@ try {
       external: { type: 'string', multiple: true },
       define: { type: 'string', multiple: true },
       help: { type: 'boolean', short: 'h', default: false },
+      version: { type: 'boolean', short: 'V', default: false },
     },
   });
 
+  if (values.version) {
+    const { name, version } = require('../../package.json') as { name: string; version: string };
+    process.stdout.write(`${name} ${version}\n`);
+    process.exit(0);
+  }
   if (values.help) {
     process.stdout.write(HELP_TEXT);
     process.exit(0);

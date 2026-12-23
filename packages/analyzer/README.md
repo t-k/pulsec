@@ -57,13 +57,19 @@ npx pulsec-analyze src/index.ts
 npx pulsec-analyze --cycles src/index.ts
 npx pulsec-analyze --unused src/index.ts
 npx pulsec-analyze --affected src/math.ts src/index.ts
+npx pulsec-analyze --cycles --unused src
+npx pulsec-analyze --version
 ```
+
+A directory stands for the TypeScript and JavaScript files below it, without declaration files, `node_modules` and `.git`. For `--unused`, the files of a directory that no other module imports are the entries, whose exports are not reported.
+
+`--cycles`, `--unused` and `--affected` can be combined. Each prints its section, and `--json` gives one object with a key for each. A warning on stderr names an `--affected` file that is not in the module graph.
 
 ### Exit codes
 
-- `0`: Analysis succeeded. With `--cycles`, no circular dependencies were found. With `--unused`, reports unused exports (informational; always exits `0`).
+- `0`: Analysis succeeded. With `--cycles`, no circular dependencies were found. `--unused` reports unused exports without changing the exit code.
 - `1`: Circular dependencies were found with `--cycles`, or no entry arguments were provided.
-- `2`: Invalid CLI options, or an entry or `--affected` target file does not exist or cannot be read.
+- `2`: Invalid CLI options, an entry or `--affected` target file that does not exist or cannot be read, or a directory without source files.
 
 ## License
 

@@ -101,6 +101,8 @@ const { compile, emitDeclaration } = require('pulsec');
 npx pulsec src/index.ts
 npx pulsec --target es2020 --module cjs --source-map src/index.ts
 npx pulsec --dts src/index.ts
+npx pulsec --no-verbatim-module-syntax src/index.ts  # drop the imported names that only types read
+npx pulsec --version
 cat src/index.ts | npx pulsec --file src/index.ts -
 
 # Parallel batch `.d.ts` emission and single-file `.d.ts` rollup (built into `pulsec`)
@@ -180,6 +182,7 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `certification` | `'none'\| 'optional'\| 'required'` | `'none'` | Check final output against the erasure validator. The shorthand `certify: true` selects optional checks. |
 | `validation` | `'strict'` | Disabled | Equivalent to `certification: 'required'`. Returns no code if the validator cannot certify the result. |
 | `useDefineForClassFields` | `boolean` | Target-dependent | Override TypeScript class field semantics in transform mode. Class transforms that differ from native ES2022 field semantics require the optional `typescript` peer. |
+| `verbatimModuleSyntax` | `boolean` | `true` | Keep every import that is not marked `type`. `false` drops the imported names that only types read, as TypeScript does with `verbatimModuleSyntax: false`, and requires the transform mode. The CLI flags are `--verbatim-module-syntax` and `--no-verbatim-module-syntax`. |
 
 ### Solid DOM JSX
 

@@ -110,7 +110,10 @@ For an ES module entry, `globalName` receives an object whose properties are get
 ```bash
 npx pulsec-bundle src/index.ts --outdir dist --format esm --minify --sourcemap
 npx pulsec-bundle src/a.ts src/b.ts --outdir dist --splitting
+npx pulsec-bundle --version
 ```
+
+The `sources` of a source map are relative to the directory of the map (`--outdir`, or `outDir` in the API), and to the working directory when there is no output directory. Files given through `files` keep their names.
 
 ## License
 

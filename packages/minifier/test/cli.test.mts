@@ -92,3 +92,11 @@ test('--define is read in each spelling, and a decided condition leaves one bran
     assert.doesNotMatch(stdout, /dev|production/);
   }
 });
+
+test('--version and -V print the name and the version without reading an input', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const args of [['--version'], ['-V'], ['nope.js', '--version']]) {
+    assert.deepEqual(cli(args), { status: 0, stdout: `${pkg.name} ${pkg.version}\n`, stderr: '' });
+  }
+  assert.match(cli(['--help']).stdout, /-V, --version/);
+});
