@@ -101,6 +101,9 @@ test('each rejects what it cannot run', () => {
   assert.throws(() => test.each`a | | b
     ${1} | ${2} | ${3}`, /name every column/);
   test.each([])('never registered', () => assert.fail());
+});
+
+describe('each accepts a single-use iterable', () => {
   // 1度しか回せないものも、行ごとに登録する。
   const names: string[] = [];
   const generated = test.each((function* () { yield 1; yield 2; })());
@@ -117,7 +120,7 @@ test.each([[1, 1], [1, 2]])('%i is %i', (a, b) => { expect(a).toBe(b); });
 test.each([1, 2])('async %i', async n => { await null; expect(n).toBe(1); });
 describe.each([{ n: 'x' }])('suite $n', ({ n }) => { test('inner', () => expect(n).toBe('x')); });
 test('plain', () => {});
-const slow = () => new Promise(resolve => setTimeout(resolve, 20000).unref());
+const slow = () => new Promise(resolve => setTimeout(resolve, 200));
 test.each([1])('number timeout %i', slow, 30);
 test.each([1])('options timeout %i', { timeout: 30 }, slow);
 test.each\`n

@@ -53,7 +53,8 @@ test('--help names the flags', () => {
 test('the declarations accept a boolean verbatimModuleSyntax and nothing else', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   for (const [name, declaration] of [['probe.mts', './index.js'], ['probe.cts', './index.cjs']]) {
-    const file = root + name;
+    const file = (root + name).replaceAll('\\', '/');
+    const isProbe = (each: string) => each.replaceAll('\\', '/') === file;
     const text = `import type { CompileOptions } from ${JSON.stringify(declaration)};
       export const off: CompileOptions = { verbatimModuleSyntax: false };
       export const on: CompileOptions = { verbatimModuleSyntax: true };
@@ -62,9 +63,9 @@ test('the declarations accept a boolean verbatimModuleSyntax and nothing else', 
     const options: ts.CompilerOptions = { module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, strict: true, noEmit: true, skipLibCheck: true, types: [] };
     const host = ts.createCompilerHost(options);
     const { getSourceFile, fileExists, readFile } = host;
-    host.fileExists = (each) => each === file || fileExists(each);
-    host.readFile = (each) => each === file ? text : readFile(each);
-    host.getSourceFile = (each, ...rest) => each === file ? ts.createSourceFile(each, text, ts.ScriptTarget.ESNext) : getSourceFile(each, ...rest);
+    host.fileExists = (each) => isProbe(each) || fileExists(each);
+    host.readFile = (each) => isProbe(each) ? text : readFile(each);
+    host.getSourceFile = (each, ...rest) => isProbe(each) ? ts.createSourceFile(each, text, ts.ScriptTarget.ESNext) : getSourceFile(each, ...rest);
     const program = ts.createProgram([file], options, host);
     assert.deepEqual(ts.getPreEmitDiagnostics(program).map((each) => ts.flattenDiagnosticMessageText(each.messageText, '\n')), []);
   }
