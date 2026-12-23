@@ -645,11 +645,14 @@ export function prepareLintStage(ts, { name, dir, tsconfig, target, dropBiomeSup
 
   // The staged project must resolve to the same options, roots and program as the original.
   const staged = parseTsconfig(ts, stagedConfig);
-  const describe = (base, project) => JSON.parse(JSON.stringify({
-    options: { ...project.options, configFilePath: undefined },
-    roots: [...project.fileNames].sort(),
-    program: project.program.getSourceFiles().map((source) => source.fileName).sort(),
-  }).replaceAll(`${base}/`, '<root>/').replaceAll(`"${base}"`, '"<root>"'));
+  const describe = (base, project) => {
+    const basePosix = base.split(path.sep).join('/');
+    return JSON.parse(JSON.stringify({
+      options: { ...project.options, configFilePath: undefined },
+      roots: [...project.fileNames].sort(),
+      program: project.program.getSourceFiles().map((source) => source.fileName).sort(),
+    }).replaceAll(`${basePosix}/`, '<root>/').replaceAll(`"${basePosix}"`, '"<root>"'));
+  };
   if (!isDeepStrictEqual(describe(dir, { fileNames, options, program }), describe(target, staged))) {
     throw new Error(`${name}: the staged project differs from ${tsconfig}`);
   }
