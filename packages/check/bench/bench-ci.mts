@@ -685,9 +685,9 @@ export function prepareLintStage(ts, { name, dir, tsconfig, target, dropBiomeSup
     throw new Error(`${name}: the staged project differs from ${tsconfig}`);
   }
   return {
-    files: files.map(relative),
+    files: files.map((file) => relative(file).split(path.sep).join('/')),
     declarations: fileNames.length - files.length,
-    tsconfig: path.relative(target, stagedConfig),
+    tsconfig: path.relative(target, stagedConfig).split(path.sep).join('/'),
   };
 }
 
