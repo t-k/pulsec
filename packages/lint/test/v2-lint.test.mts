@@ -573,3 +573,179 @@ test('switch over typeof covers all eight type names', { skip }, (t) => {
   const { tsconfig } = makeProject(t, { 'src/main.ts': 'export function f(x: unknown): number { const k = typeof x; let n = 0; switch (k) { case "string": n = 1; } return n; }' })
   assert.notEqual(runV2(tsconfig, rules).status, 0)
 })
+
+/** v2 may decline `source`, but a verdict must match the TypeScript engine, which must report `expected`. */
+function declinesOrAgrees(t: test.TestContext, source: string, expected: string[], rules = demandRules) {
+  const { dir, tsconfig } = makeProject(t, { 'src/main.ts': source })
+  const ts = lintFiles([join(dir, 'src/main.ts')], { tsconfig, rules: strict.filter((r) => rules.split(',').includes(r.name)) })
+  assert.deepEqual(ts.map((d) => `${d.ruleId}:${d.line}`).sort(), expected, `TypeScript engine: ${source}`)
+  const res = runV2(tsconfig, rules)
+  if (res.stats.Unsupported) {
+    assert.equal(res.status, 2, source)
+    return
+  }
+  assert.deepEqual(res.reports.map((r: { ruleId: string; line: number }) => `${r.ruleId}:${r.line}`).sort(), expected, source)
+}
+
+const awaitRules = `${demandRules},await-thenable`
+const floats = (...lines: number[]) => lines.map((line) => `no-floating-promises:${line}`)
+const awaits = (...lines: number[]) => lines.map((line) => `await-thenable:${line}`)
+
+test('a result bound before the method body is checked does not hide shadowing', { skip }, (t) => {
+  const shared = 'interface R { a: number }\ndeclare const shared: R;'
+  const cases: [string, string[]][] = [
+    [`${shared}\nexport class A {\n  go(): void { this.m(); }\n  m() { const shared = Promise.resolve(1); return shared; }\n}`, floats(4)],
+    [`${shared}\nexport class A {\n  go(): void { this.m(Promise.resolve(1)); }\n  m(shared: Promise<number>) { return shared; }\n}`, floats(4)],
+    [`${shared}\nexport class A {\n  go(): void { this.m({ shared: Promise.resolve(1) }); }\n  m({ shared }: { shared: Promise<number> }) { return shared; }\n}`, floats(4)],
+    [`${shared}\nexport class A {\n  m() { const shared = Promise.resolve(1); return shared; }\n}\nnew A().m();`, floats(6)],
+    ['export class A {\n  go(): void { this.m(Promise); }\n  m(A: PromiseConstructor) { return new A<void>((r) => { r(); }); }\n}', floats(2)],
+    // Shadowing in an inner block ends before the return.
+    [`${shared}\nexport class A {\n  go(): void { this.m(); }\n  m() { { const shared = 1; void shared; } return shared; }\n}`, []],
+    [`${shared}\nexport class A {\n  go(): void { this.m(); this.n(); }\n  m() { return shared; }\n  n() { return new A(); }\n}`, []],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected)
+})
+
+test('a written void result is kept, only a provisional one is resolved again', { skip }, (t) => {
+  agrees(t, 'function id<T>(x: T): T { return x; }\ndeclare const v: Promise<void> | void;\nid<Promise<void> | void>(v);\nid(v);\nexport {};', floats(3, 4))
+  agrees(t, 'export function id<T>(x: Promise<void> | void): Promise<void> | void { return x; }\nexport function f(p: Promise<void>): void {\n  id<string>(p);\n}', floats(3))
+  agrees(t, 'function id<T>(x: T): T { return x; }\nexport function f(x: void): void {\n  id<void>(x);\n}', [])
+})
+
+test('awaiting a call checked before its result was inferred still finds an array of promises', { skip }, (t) => {
+  const jobs = 'async jobs() { return [Promise.resolve(1)]; }'
+  const cases: [string, string[]][] = [
+    [`export class A {\n  async go(): Promise<void> {\n    await this.jobs();\n  }\n  ${jobs}\n}`, floats(3)],
+    [`export class A {\n  async go(o?: A): Promise<void> {\n    await o?.jobs();\n  }\n  ${jobs}\n}`, floats(3)],
+    [`export class A {\n  ${jobs}\n  async go(): Promise<void> {\n    await this.jobs();\n  }\n}`, floats(4)],
+    [`export async function go(): Promise<void> {\n  await jobs();\n  await (jobs());\n}\nasync function jobs() { return [Promise.resolve(1)]; }`, floats(2, 3)],
+    ['export class A {\n  async go(): Promise<void> {\n    await this.jobs();\n  }\n  async jobs() { return [1]; }\n}', []],
+    ['export async function go(): Promise<void> {\n  later();\n  await later();\n  async function later() { return [Promise.resolve(1)]; }\n}', floats(2, 3)],
+    ['export async function go(): Promise<void> {\n  const rec = async (n: number) => { if (n) {\n    rec(n - 1);\n    await rec(n - 1); } };\n  await rec(1);\n}', floats(3)],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected, { rules: awaitRules })
+})
+
+test('async generators return a generator, not a promise', { skip }, (t) => {
+  const go = 'async go(o?: A): Promise<void> {\n    this.w();\n    await this.w();\n    o?.w();\n    await o?.w();\n  }'
+  const cases: [string, string[]][] = [
+    [`export class A {\n  ${go}\n  async *w() { yield 1; }\n}`, awaits(4, 6)],
+    [`export class A {\n  async *w() { yield 1; }\n  ${go}\n}`, awaits(5, 7)],
+    ['export async function go(): Promise<void> {\n  w();\n  await w();\n}\nasync function* w() { yield 1; }', awaits(3)],
+    ['async function* w() { yield 1; }\nexport async function go(): Promise<void> {\n  w();\n  await w();\n}', awaits(4)],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected, { rules: awaitRules })
+  agrees(
+    t,
+    'declare function run(cb: () => void): void;\nasync function* g() { yield 1; }\nasync function h() { return 1; }\nrun(g);\nrun(h);\nrun(async function* () { yield 1; });\nrun(async function () {});\nexport {};',
+    ['no-misused-promises:5', 'no-misused-promises:7'],
+    { rules: 'no-misused-promises' },
+  )
+})
+
+test('await-thenable leaves types it cannot see into alone', { skip }, (t) => {
+  const over = (params: string, type: string, head = '') =>
+    `${head}\nexport async function f<${params}>(v: ${type}): Promise<void> {\n  await v;\n}`
+  const cases: [string, string[]][] = [
+    ['\nexport async function f<T>(v: T, k: keyof T): Promise<void> {\n  await v[k];\n}', []],
+    ['\nexport async function f<T, K extends keyof T>(v: T, k: K): Promise<void> {\n  await v[k];\n}', []],
+    [over('T', 'T'), []],
+    [over('T, U extends T', 'U'), []],
+    [over('T', 'T | Promise<T>'), []],
+    [over('T', 'Id<T>', 'type Id<T> = T;'), []],
+    [over('T', 'V<T>', 'type V<T> = T[keyof T];'), []],
+    ['\nexport async function f<T>(p: T | number): Promise<void> { const v = p;\n  await v;\n}', []],
+    // TypeScript looks `then` up as a property of these, and finds none.
+    [over('T extends number', 'T'), awaits(3)],
+    [over('T', 'T & { a: number }'), awaits(3)],
+    [over('T', 'And<T>', 'type And<T> = T & { a: number };'), awaits(3)],
+    [over('T', 'Box<T>', 'type Box<T> = { v: T };'), awaits(3)],
+    [over('T', 'Partial<T>'), awaits(3)],
+    [over('T', 'Readonly<T>'), awaits(3)],
+    [over('T', 'Partial<T> & { a: 1 }'), awaits(3)],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected, { rules: awaitRules })
+  // The operand may be narrowed, or its constraint may bring a `then`.
+  declinesOrAgrees(t, over('T', 'T | number'), [], awaitRules)
+  declinesOrAgrees(t, over('T', 'T & { then: number }'), [], awaitRules)
+  declinesOrAgrees(t, over('T extends { then: 1 }', 'T & { a: 1 }'), [], awaitRules)
+  declinesOrAgrees(t, over('T extends { then: 1 }', 'Partial<T>'), [], awaitRules)
+  declinesOrAgrees(t, over('T extends { a: number }', 'T[keyof T]'), [], awaitRules)
+})
+
+test('yield is any only without an annotation, a delegate or explicit type arguments', { skip }, (t) => {
+  agrees(t, 'function* inner(): Generator<number, Promise<void>> { yield 1; return Promise.resolve(); }\nexport function* g() {\n  yield* inner();\n}', floats(3))
+  agrees(t, 'export function* g(a: number, { b }: { b: number }) {\n  yield a + b;\n}\nexport function* h<T>() {\n  yield 1;\n}', [])
+  agrees(t, 'function run<T>(f: T): void { void f; }\nrun(function* () {\n  yield 1;\n});\nexport {};', [])
+  const next = 'Generator<number, void, Promise<void>>'
+  declinesOrAgrees(t, 'export function* g(d: { h(): Generator<number, Promise<void>> }) {\n  yield* d.h();\n}', floats(2))
+  declinesOrAgrees(t, `type M = { g: ${next} };\nexport function* g(): M["g"] {\n  yield 1;\n}`, floats(3))
+  declinesOrAgrees(t, `declare function run<T>(f: T): void;\nrun<() => ${next}>(function* () {\n  yield 1;\n});\nexport {};`, floats(3))
+  declinesOrAgrees(t, 'declare const run: undefined | (<T>(f: T) => void);\nrun?.(function* () {\n  yield 1;\n});\nexport {};', [])
+})
+
+test('shadowing is found through nested patterns, spacing, catch clauses and imports', { skip }, (t) => {
+  const dom = { options: { lib: ['ES2022', 'DOM'] } }
+  const object = '{ setPrototypeOf(a: unknown, b: unknown): Promise<unknown> }'
+  const timer = '(n: number) => Promise<void>'
+  const cases: [string, string[]][] = [
+    [`export function f({ a: { Object } }: { a: { Object: ${object} } }): void {\n  Object.setPrototypeOf(1, 2);\n}`, floats(2)],
+    [`declare const x: { a: { Object: ${object} } };\nconst { a: { Object } } = x;\nObject.setPrototypeOf(1, 2);\nexport {};`, floats(3)],
+    [`declare const x: { a: ${timer} };\nconst { a : clearTimeout } = x;\nclearTimeout(1);\nexport {};`, floats(3)],
+    [`declare const x: { a: ${timer} };\nconst { a /* = */ : clearTimeout } = x;\nclearTimeout(1);\nexport {};`, floats(3)],
+    ['export function f(): void {\n  try { f(); } catch (clearTimeout: any) {\n    clearTimeout(1);\n  }\n}', []],
+    ['export const f = function clearTimeout(n: number): Promise<void> {\n  if (n) clearTimeout(n - 1);\n  return Promise.resolve();\n};', floats(2)],
+    ['export function f(x: any): void {\n  const { a : cb } = x;\n  cb();\n}', []],
+    ['export function f(x: any): void {\n  const { a: { cb } } = x;\n  cb();\n}', []],
+  ]
+  for (const [source, expected] of cases) agrees(t, source, expected, dom)
+  agrees(t, 'import { stop as clearTimeout } from "./dep";\nclearTimeout(1);', floats(2), {
+    ...dom,
+    files: { 'src/dep.ts': 'export function stop(n: number): Promise<number> { return Promise.resolve(n); }' },
+  })
+  // A default value widens the binding, so the annotation of the source no longer decides its type.
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': 'declare const x: any; declare const fallback: () => Promise<void>;\nexport function f(): void {\n  const { cb = fallback } = x;\n  cb();\n}',
+  })
+  assert.equal(runV2(tsconfig, demandRules).stats.Unsupported, 1)
+})
+
+test('only a leading `this` parameter annotates `this`', { skip }, (t) => {
+  agrees(t, 'export function f(this: any): void {\n  const cb = this.x;\n  cb();\n}', [])
+  declinesOrAgrees(t, 'export function f(thisArg: number): void {\n  // @ts-ignore\n  this.go();\n  void thisArg;\n}', [])
+  const { tsconfig } = makeProject(t, {
+    'src/main.ts': 'export class A {\n  x: any;\n  m(thisArg: any): void { const cb = this.x;\n    cb(); void thisArg; }\n}',
+  })
+  assert.equal(runV2(tsconfig, demandRules).stats.Unsupported, 1)
+})
+
+test('switch over an alias of typeof is not taken for a plain string', { skip }, (t) => {
+  const rules = 'switch-exhaustiveness-check'
+  const over = (params: string, setup: string, name: string) =>
+    `export function f(${params}): number {\n  let n = 0; ${setup}\n  switch (${name}) { case "string": n = 1; }\n  return n;\n}`
+  const missing = [`${rules}:3`]
+  declinesOrAgrees(t, over('x: unknown', 'const kind = typeof x; const alias = kind;', 'alias'), missing, rules)
+  declinesOrAgrees(t, over('x: unknown', 'const a = typeof x; const b = (a); const c = b;', '(c)'), missing, rules)
+  declinesOrAgrees(t, over('x: unknown, k = typeof x', '', 'k'), missing, rules)
+  declinesOrAgrees(t, over('x: unknown, k = typeof x', 'const alias = k;', 'alias'), missing, rules)
+  const chain = Array.from({ length: 12 }, (_, k) => `const k${k + 1} = k${k};`).join(' ')
+  declinesOrAgrees(t, over('x: unknown', `const k0 = typeof x; ${chain}`, 'k12'), missing, rules)
+  agrees(t, over('x: string', 'const alias = x; const other = alias;', 'other'), [], { rules })
+})
+
+test('the result cache notices when @types/node goes away', { skip }, (t) => {
+  const { dir, tsconfig } = makeProject(t, {
+    'src/main.ts': 'import { AsyncLocalStorage } from "node:async_hooks";\nexport const store = AsyncLocalStorage;',
+    'node_modules/@types/node/package.json': '{ "name": "@types/node", "version": "24.0.0", "types": "index.d.ts" }',
+    'node_modules/@types/node/index.d.ts': 'declare module "node:async_hooks" { export class AsyncLocalStorage<T> { getStore(): T | undefined; } }',
+  })
+  const args = ['--cache-dir', join(dir, 'cache')]
+  const first = runV2(tsconfig, demandRules, args)
+  assert.equal(first.status, 0, JSON.stringify(first.stats))
+  assert.equal(runV2(tsconfig, demandRules, args).stats.Reused, 1)
+  rmSync(join(dir, 'node_modules'), { recursive: true })
+  const fresh = runV2(tsconfig, demandRules)
+  const cached = runV2(tsconfig, demandRules, args)
+  assert.equal(cached.stats.Reused, 0)
+  assert.equal(cached.status, fresh.status)
+})

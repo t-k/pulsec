@@ -345,6 +345,39 @@ static bool v2_lint_is_unconstrained_param(uint32_t kind, TypeId base)
   return kind == TYPE_PARAMETER && (base == 0u || base == TYPE_UNKNOWN || base == TYPE_ANY);
 }
 
+/* 呼び出しの結果がPromiseに包まれる関数か。async generatorはPromiseではなくAsyncGeneratorを返す。 */
+static bool v2_lint_wraps_in_promise(bool async, bool generator)
+  _ensures(return == (async && !generator))
+{
+  return async && !generator;
+}
+
+/* 本体の直前の子がこの種類なら、関数に戻り値の注釈はない。挙げていない種類は「注釈がある」と扱う。 */
+static bool v2_lint_is_unannotated_tail(uint16_t kind)
+  _ensures(return == (kind == KParameter || kind == KTypeParameter || kind == KIdentifier || kind == KAsteriskToken))
+{
+  return kind == KParameter || kind == KTypeParameter || kind == KIdentifier || kind == KAsteriskToken;
+}
+
+/* `then`の探し方。AWAITはawait-thenableの判定で、制約のない型引数のように中身が分からない型も
+   thenableになり得るとみなす（engine.mtsのmayBeThenable）。交差型の部分はTypeScriptがプロパティとして引くので、
+   PROPERTYに下げて調べる。CALLABLEはno-floating-promisesなど、呼び出せる`then`だけを数える判定。 */
+enum { V2_THEN_CALLABLE = 0, V2_THEN_PROPERTY = 1, V2_THEN_AWAIT = 2 };
+
+/* 中身について何も分からない型の判定。 */
+static uint8_t v2_lint_opaque_thenable(uint8_t mode)
+  _ensures(return == (mode == 2u ? 1u : 0u))
+{
+  return mode == 2u ? 1u : 0u;
+}
+
+/* 型を組み立てる部分（交差型の要素、継承元）を調べるときの探し方。 */
+static uint8_t v2_lint_part_mode(uint8_t mode)
+  _ensures(return == (mode == 2u ? 1u : mode))
+{
+  return mode == 2u ? 1u : mode;
+}
+
 /* ===== AST & TypeGraph traversal glue (calls PAL-proved verdicts above) ===== */
 
 static void v2_lint_report(Checker *c, uint32_t i, const char *rule, const char *msg) {
@@ -546,32 +579,52 @@ static bool v2_lint_then_is_never_callable(Checker *c, TypeId t, unsigned depth)
   return then_prop ? v2_lint_is_never_callable(c, then_prop->type, 0) : v2_lint_is_always_non_thenable_kind((uint32_t)vt.kind);
 }
 
+/* 制約のない型引数Tのメンバーをそのまま写す型か。`{ [K in keyof T]: ... }`と、標準のPartial・Required・Readonly。 */
+static bool v2_lint_maps_unconstrained(Checker *c, const V2Type *t) {
+  TypeId source = 0;
+  if (t->kind != TYPE_DEFERRED || t->conditional || t->intersection)
+    return false;
+  if (t->binder && t->binder->kind == KMappedType && t->aliasCount == 2) {
+    const V2Type *domain = &c->graph.types[c->graph.types[t->aliasTypeArguments[0]].base];
+    if (domain->literal && eq(domain->literal, "keyof") && domain->aliasCount == 1)
+      source = domain->aliasTypeArguments[0];
+  } else if (!t->parameter && t->aliasCount == 1 && t->literal &&
+             (eq(t->literal, "Partial") || eq(t->literal, "Required") || eq(t->literal, "Readonly")))
+    source = t->aliasTypeArguments[0];
+  const V2Type *owner = &c->graph.types[v2_lint_resolve_alias(c, source)];
+  return v2_lint_is_unconstrained_param(owner->kind, owner->base);
+}
+
 /* Returns 0 = not thenable, 1 = thenable (or union containing thenable when !all_members), 2 = ambiguous (decline).
-   When any_then_prop is true (await-thenable), any `then` property counts as may-be-thenable (matching TS engine.mts). */
-static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, bool any_then_prop, unsigned depth) {
+   Unless mode is V2_THEN_CALLABLE, any `then` property counts (matching TS engine.mts). */
+static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members, uint8_t mode, unsigned depth) {
   if (depth > 20)
     return 2u;
   t = v2_lint_resolve_alias(c, t);
   if (t == TYPE_POISON)
     return 2u;
-  if (t == TYPE_ERROR || t == TYPE_ANY || t == TYPE_UNKNOWN || t == TYPE_NEVER)
-    return 0u;
+  if (t == TYPE_ERROR)
+    return mode == V2_THEN_AWAIT ? 2u : 0u;
+  if (v2_lint_is_opaque_type(t))
+    return v2_lint_opaque_thenable(mode);
   V2Type vt = c->graph.types[t];
   if (v2_lint_is_always_non_thenable_kind((uint32_t)vt.kind))
     return 0u;
   if (vt.kind == TYPE_PROMISE)
     return 1u;
-  /* 制約のない型引数Tは、T[K]も{ [K in keyof T]: ... }も、`then`を持つと分かるメンバーがない。 */
+  /* 制約のない型引数Tは、T[K]も{ [K in keyof T]: ... }も、`then`を持つと分かるメンバーがない。
+     ただしawaitの判定では、Tと同じくT[K]も中身が分からない型として扱う。写像型はオブジェクトなので扱わない。 */
   if (vt.kind == TYPE_INDEXED) {
     const V2Type *owner = &c->graph.types[v2_lint_resolve_alias(c, vt.base)];
-    return v2_lint_is_unconstrained_param(owner->kind, owner->base) ? 0u : 2u;
+    return v2_lint_is_unconstrained_param(owner->kind, owner->base) ? v2_lint_opaque_thenable(mode) : 2u;
   }
   if (vt.kind == TYPE_DEFERRED && vt.intersection && vt.aliasCount) {
     bool has_yes = false, has_amb = false;
     for (uint32_t k = 0; k < vt.aliasCount; k++) {
       /* `then`があるのに呼び出せない部分は、ほかの部分と合わさると呼び出せる型になり得る。 */
-      uint8_t part = v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], all_members, any_then_prop, depth + 1);
-      if (part == 0u && !any_then_prop && v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], false, true, depth + 1) != 0u &&
+      uint8_t part = v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], all_members, v2_lint_part_mode(mode), depth + 1);
+      if (part == 0u && mode == V2_THEN_CALLABLE &&
+          v2_lint_classify_thenable(c, vt.aliasTypeArguments[k], false, V2_THEN_PROPERTY, depth + 1) != 0u &&
           !v2_lint_then_is_never_callable(c, vt.aliasTypeArguments[k], 0))
         part = 2u;
       has_yes |= part == 1u;
@@ -580,14 +633,8 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     return has_yes ? 1u : has_amb ? 2u : 0u;
   }
   if (vt.kind == TYPE_DEFERRED) {
-    if (vt.binder && vt.binder->kind == KMappedType && vt.aliasCount == 2 && !vt.conditional) {
-      const V2Type *domain = &c->graph.types[c->graph.types[vt.aliasTypeArguments[0]].base];
-      if (domain->literal && eq(domain->literal, "keyof") && domain->aliasCount == 1) {
-        const V2Type *owner = &c->graph.types[v2_lint_resolve_alias(c, domain->aliasTypeArguments[0])];
-        if (v2_lint_is_unconstrained_param(owner->kind, owner->base))
-          return 0u;
-      }
-    }
+    if (v2_lint_maps_unconstrained(c, &vt))
+      return 0u;
     TypeId open = expand_alias(c, t);
     /* 展開できないエイリアスも、型引数がすべて制約のない型引数なら、本体をそのまま調べた結果と変わらない。 */
     const V2Type *alias = &c->graph.types[vt.parameter];
@@ -597,21 +644,21 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
       generic = v2_lint_is_unconstrained_param(arg->kind, arg->base);
     }
     if (open == t && generic)
-      return v2_lint_classify_thenable(c, c->graph.types[vt.parameter].base, all_members, any_then_prop, depth + 1);
+      return v2_lint_classify_thenable(c, c->graph.types[vt.parameter].base, all_members, mode, depth + 1);
     return open == TYPE_POISON || open == t ? 2u :
-        v2_lint_classify_thenable(c, open, all_members, any_then_prop, depth + 1);
+        v2_lint_classify_thenable(c, open, all_members, mode, depth + 1);
   }
   if (vt.kind == TYPE_PARAMETER) {
-    if (vt.base == 0 || vt.base == TYPE_UNKNOWN || vt.base == TYPE_ANY)
-      return 0u;
-    return v2_lint_classify_thenable(c, vt.base, all_members, any_then_prop, depth + 1);
+    if (v2_lint_is_unconstrained_param((uint32_t)vt.kind, vt.base))
+      return v2_lint_opaque_thenable(mode);
+    return v2_lint_classify_thenable(c, vt.base, all_members, mode, depth + 1);
   }
   if (vt.kind == TYPE_UNION) {
     if (vt.count == 0)
       return 0u;
     bool has_yes = false, has_no = false, has_amb = false;
     for (uint32_t k = 0; k < vt.count; k++) {
-      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], all_members, any_then_prop, depth + 1);
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], all_members, vt.intersection ? v2_lint_part_mode(mode) : mode, depth + 1);
       if (s == 1u) has_yes = true;
       else if (s == 0u) has_no = true;
       else has_amb = true;
@@ -635,14 +682,14 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     if (v2_lint_is_always_non_thenable_kind((uint32_t)bt.kind))
       return 0u;
     /* 基底に`then`がなければ、型引数を当てはめても増えない。 */
-    if (bt.kind == TYPE_RECORD && v2_lint_classify_thenable(c, base, false, true, depth + 1) == 0u)
+    if (bt.kind == TYPE_RECORD && v2_lint_classify_thenable(c, base, false, V2_THEN_PROPERTY, depth + 1) == 0u)
       return 0u;
     TypeId exp = expand_alias(c, t);
     if (exp != TYPE_POISON && exp != t)
-      return v2_lint_classify_thenable(c, exp, all_members, any_then_prop, depth + 1);
+      return v2_lint_classify_thenable(c, exp, all_members, mode, depth + 1);
     TypeId conc = concrete_record(c, t, 0);
     if (conc != TYPE_POISON && conc != t)
-      return v2_lint_classify_thenable(c, conc, all_members, any_then_prop, depth + 1);
+      return v2_lint_classify_thenable(c, conc, all_members, mode, depth + 1);
     return 2u;
   }
   if (vt.kind == TYPE_COLLECTION) {
@@ -661,24 +708,24 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
     Property *then_prop = member(vt, "then");
     /* TYPE_RECORD.heritage holds `extends Promise<T>` interface inheritance; TYPE_RECORD.base holds index value type. */
     if (!then_prop && vt.heritage && vt.heritage != t) {
-      uint8_t bs = v2_lint_classify_thenable(c, vt.heritage, all_members, any_then_prop, depth + 1);
+      uint8_t bs = v2_lint_classify_thenable(c, vt.heritage, all_members, v2_lint_part_mode(mode), depth + 1);
       if (bs != 0u)
         return bs;
     }
     if (!then_prop && vt.kind == TYPE_CLASS && vt.base && vt.base != t) {
-      uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, any_then_prop, depth + 1);
+      uint8_t bs = v2_lint_classify_thenable(c, vt.base, all_members, v2_lint_part_mode(mode), depth + 1);
       if (bs != 0u)
         return bs;
     }
     for (InterfaceBase *ib = vt.other_bases; !then_prop && ib; ib = ib->next) {
       if (ib->type && ib->type != t) {
-        uint8_t bs = v2_lint_classify_thenable(c, ib->type, all_members, any_then_prop, depth + 1);
+        uint8_t bs = v2_lint_classify_thenable(c, ib->type, all_members, v2_lint_part_mode(mode), depth + 1);
         if (bs != 0u)
           return bs;
       }
     }
     if (then_prop) {
-      if (any_then_prop)
+      if (mode != V2_THEN_CALLABLE)
         return 1u;
       if (then_prop->optional && all_members)
         return 0u;
@@ -729,6 +776,16 @@ static uint8_t v2_lint_classify_thenable(Checker *c, TypeId t, bool all_members,
   return 2u;
 }
 
+/* 交差型か、制約のない型引数を写す型で、`then`を持たないと分かるか。TypeScriptはこれらを配列として扱わない。 */
+static bool v2_lint_is_opaque_object(Checker *c, TypeId t) {
+  V2Type vt = c->graph.types[v2_lint_resolve_alias(c, t)];
+  for (unsigned d = 0; d < 8 && vt.kind == TYPE_DEFERRED && !vt.intersection && vt.parameter && vt.aliasCount &&
+       c->graph.types[vt.parameter].kind == TYPE_ALIAS && c->graph.types[vt.parameter].base; d++)
+    vt = c->graph.types[v2_lint_resolve_alias(c, c->graph.types[vt.parameter].base)];
+  return ((vt.kind == TYPE_DEFERRED && vt.intersection && vt.aliasCount) || v2_lint_maps_unconstrained(c, &vt)) &&
+      v2_lint_classify_thenable(c, t, false, V2_THEN_PROPERTY, 0) == 0u;
+}
+
 static bool v2_lint_is_any_unknown_never(Checker *c, TypeId t) {
   t = v2_lint_resolve_alias(c, t);
   const V2Type *resolved = &c->graph.types[t];
@@ -752,11 +809,11 @@ static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {
     return has_amb ? 2u : 0u;
   }
   if (vt.kind == TYPE_ARRAY)
-    return v2_lint_classify_thenable(c, vt.base, false, false, 0);
+    return v2_lint_classify_thenable(c, vt.base, false, V2_THEN_CALLABLE, 0);
   if (vt.kind == TYPE_TUPLE) {
     bool has_amb = false;
     for (uint32_t k = 0; k < vt.count; k++) {
-      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], false, false, 0);
+      uint8_t s = v2_lint_classify_thenable(c, vt.members[k], false, V2_THEN_CALLABLE, 0);
       if (s == 1u) return 1u;
       if (s == 2u) has_amb = true;
     }
@@ -765,27 +822,61 @@ static uint8_t v2_lint_contains_promise(Checker *c, TypeId t, unsigned depth) {
   return 0u;
 }
 
-/* 宣言の名前（分割代入なら中の名前）がnameと同じなら、その宣言か束縛要素を返す。 */
-static uint32_t v2_lint_named_binding(Checker *c, uint32_t decl, const char *name) {
+/* 節の直後にある字句。空白とコメントを読み飛ばし、親の範囲を出たらKEndOfFile。 */
+static uint16_t v2_lint_token_after(Checker *c, uint32_t i) {
+  V2LexerState l = {.s = c->source, .size = node(c, node(c, i).parent).end, .end = node(c, i).end};
+  v2_next(&l);
+  return (uint16_t)l.kind;
+}
+
+/* 宣言の子のうち、名前か分割代入の型を持つ子の番号。`{ key: name }`のkeyは名前ではない。なければV2_NONE。 */
+static uint32_t v2_lint_binding_name(Checker *c, uint32_t decl) {
   V2AstNode n = node(c, decl);
   for (uint32_t k = 0; k < n.child_count; k++) {
     uint32_t at = child(c, decl, k);
     uint16_t kind = node(c, at).kind;
-    if (kind == KIdentifier) {
-      bool renamed = n.kind == KBindingElement && k + 1 < n.child_count && node(c, child(c, decl, k + 1)).kind == KIdentifier &&
-          c->source[node(c, at).end] == ':';
-      if (!renamed)
-        return eq(text(c, at), name) ? decl : V2_NONE;
-    } else if (kind == KObjectBindingPattern || kind == KArrayBindingPattern) {
-      for (uint32_t j = 0; j < node(c, at).child_count; j++) {
-        uint32_t found = v2_lint_named_binding(c, child(c, at, j), name);
-        if (found != V2_NONE)
-          return found;
-      }
-      return V2_NONE;
-    }
+    if ((kind == KIdentifier || kind == KObjectBindingPattern || kind == KArrayBindingPattern) &&
+        (n.kind != KBindingElement || v2_lint_token_after(c, at) != KColonToken))
+      return k;
   }
   return V2_NONE;
+}
+
+/* 宣言の名前（分割代入なら中の名前）がnameと同じなら、その宣言か束縛要素を返す。
+   入れ子が深すぎて調べきれなければ、種類の分からない宣言があるものとして構文木の根を返す。 */
+static uint32_t v2_lint_named_binding(Checker *c, uint32_t decl, const char *name, unsigned depth) {
+  if (depth > 16)
+    return c->ast->root;
+  uint32_t k = v2_lint_binding_name(c, decl);
+  if (k == V2_NONE)
+    return V2_NONE;
+  uint32_t at = child(c, decl, k);
+  if (node(c, at).kind == KIdentifier)
+    return eq(text(c, at), name) ? decl : V2_NONE;
+  for (uint32_t j = 0; j < node(c, at).child_count; j++) {
+    uint32_t found = v2_lint_named_binding(c, child(c, at, j), name, depth + 1);
+    if (found != V2_NONE)
+      return found;
+  }
+  return V2_NONE;
+}
+
+/* import宣言がnameという名前を導入するか。`{ a as b }`が導入するのは最後のbだけ。 */
+static bool v2_lint_import_binds(Checker *c, uint32_t decl, const char *name) {
+  uint32_t clause = node(c, decl).child_count ? child(c, decl, 0) : decl;
+  for (uint32_t k = 0; node(c, clause).kind == KImportClause && k < node(c, clause).child_count; k++) {
+    uint32_t part = child(c, clause, k);
+    if (node(c, part).kind == KIdentifier && eq(text(c, part), name))
+      return true;
+    if (node(c, part).kind == KNamespaceImport && node(c, part).child_count && eq(text(c, child(c, part, 0)), name))
+      return true;
+    for (uint32_t j = 0; node(c, part).kind == KNamedImports && j < node(c, part).child_count; j++) {
+      uint32_t item = child(c, part, j), count = node(c, item).child_count;
+      if (count && eq(text(c, child(c, item, count - 1)), name))
+        return true;
+    }
+  }
+  return false;
 }
 
 /* thisと引数の有効範囲を作る関数の節。 */
@@ -804,15 +895,18 @@ static uint32_t v2_lint_find_declaration(Checker *c, uint32_t i, const char *nam
     for (uint32_t k = 0; k < scope.child_count; k++) {
       uint32_t at = child(c, up, k), found = V2_NONE;
       V2AstNode n = node(c, at);
-      if (n.kind == KParameter && v2_lint_is_function_node(scope.kind))
-        found = v2_lint_named_binding(c, at, name);
+      if ((n.kind == KParameter && v2_lint_is_function_node(scope.kind)) ||
+          (n.kind == KVariableDeclaration && scope.kind == KCatchClause))
+        found = v2_lint_named_binding(c, at, name, 0);
+      else if (n.kind == KImportDeclaration)
+        found = v2_lint_import_binds(c, at, name) ? at : V2_NONE;
       else if (n.kind == KVariableStatement || n.kind == KVariableDeclarationList) {
         uint32_t list = at;
         for (uint32_t j = 0; n.kind == KVariableStatement && j < n.child_count; j++)
           if (node(c, child(c, at, j)).kind == KVariableDeclarationList)
             list = child(c, at, j);
         for (uint32_t j = 0; found == V2_NONE && j < node(c, list).child_count; j++)
-          found = v2_lint_named_binding(c, child(c, list, j), name);
+          found = v2_lint_named_binding(c, child(c, list, j), name, 0);
       } else if (n.kind == KFunctionDeclaration || n.kind == KClassDeclaration || n.kind == KEnumDeclaration) {
         for (uint32_t j = 0; j < n.child_count; j++)
           if (node(c, child(c, at, j)).kind == KIdentifier) {
@@ -823,8 +917,22 @@ static uint32_t v2_lint_find_declaration(Checker *c, uint32_t i, const char *nam
       if (found != V2_NONE)
         return found;
     }
+    /* 関数式の名前は本体の中だけで見え、同じ名前の引数や変数に隠される。 */
+    for (uint32_t k = 0; scope.kind == KFunctionExpression && k < scope.child_count; k++)
+      if (node(c, child(c, up, k)).kind == KIdentifier && eq(text(c, child(c, up, k)), name))
+        return up;
   }
   return V2_NONE;
+}
+
+/* 識別子iが指す宣言が、節rootの中にあるか。rootの外の同じ名前の宣言を隠している。 */
+static bool v2_lint_is_bound_within(Checker *c, uint32_t i, uint32_t root) {
+  uint32_t decl = v2_lint_find_declaration(c, i, text(c, i));
+  if (decl == c->ast->root)
+    return true;
+  while (decl != V2_NONE && decl != root)
+    decl = node(c, decl).parent;
+  return decl == root;
 }
 
 /* 宣言の型注釈として読む節の種類。挙げていない種類は「注釈がない」と扱い、辞退する側に倒す。 */
@@ -892,9 +1000,9 @@ static bool v2_lint_has_declared_origin(Checker *c, uint32_t expr, unsigned dept
         continue;
       for (uint32_t k = 0; k < node(c, up).child_count; k++) {
         uint32_t param = child(c, up, k);
-        if (node(c, param).kind == KParameter && node(c, param).child_count &&
-            !strncmp(c->source + c->ast->atoms[child(c, param, 0)].start, "this", 4))
-          return v2_lint_annotation_of(c, param) != V2_NONE;
+        if (node(c, param).kind == KParameter)
+          return node(c, param).child_count && eq(text(c, child(c, param, 0)), "this") &&
+              v2_lint_annotation_of(c, param) != V2_NONE;
       }
       return false;
     }
@@ -903,9 +1011,9 @@ static bool v2_lint_has_declared_origin(Checker *c, uint32_t expr, unsigned dept
     uint32_t decl = v2_lint_find_declaration(c, expr, text(c, expr));
     while (decl != V2_NONE && node(c, decl).kind == KBindingElement) {
       /* 既定値は型を広げるので、注釈だけからは決まらない。 */
-      for (uint32_t k = 1; k < node(c, decl).child_count; k++)
-        if (node(c, child(c, decl, k)).kind != KIdentifier)
-          return false;
+      uint32_t k = v2_lint_binding_name(c, decl);
+      if (k == V2_NONE || k + 1 < node(c, decl).child_count)
+        return false;
       decl = node(c, node(c, decl).parent).parent;
     }
     if (decl == V2_NONE)
@@ -931,18 +1039,26 @@ static bool v2_lint_has_declared_origin(Checker *c, uint32_t expr, unsigned dept
 
 /* yield式の値はnext()に渡された値で、型は囲む関数の文脈からしか決まらない。注釈も文脈もなければany。 */
 static bool v2_lint_yields_any(Checker *c, uint32_t expr) {
+  /* `yield*`の値は委譲先の戻り値で、next()に渡された値ではない。 */
+  for (uint32_t k = 0; k < node(c, expr).child_count; k++)
+    if (node(c, child(c, expr, k)).kind == KAsteriskToken)
+      return false;
   uint32_t fn = node(c, expr).parent;
   while (fn != V2_NONE && !v2_lint_is_function_node(node(c, fn).kind))
     fn = node(c, fn).parent;
   if (fn == V2_NONE)
     return false;
   V2AstNode n = node(c, fn);
-  if (n.child_count < 2 || v2_lint_is_type_node(node(c, child(c, fn, n.child_count - 2)).kind))
+  if (n.child_count < 2 || !v2_lint_is_unannotated_tail(node(c, child(c, fn, n.child_count - 2)).kind))
     return false;
   if (n.kind == KFunctionDeclaration)
     return true;
   if (n.kind != KFunctionExpression || n.parent == V2_NONE || node(c, n.parent).kind != KCallExpression)
     return false;
+  /* 明示された型引数や`?.`があると、引数の番号も引数の型も署名からは決まらない。 */
+  for (uint32_t k = 1; k < node(c, n.parent).child_count; k++)
+    if (v2_lint_is_non_value_call_child(node(c, child(c, n.parent, k)).kind))
+      return false;
   const V2Type *callee = &c->graph.types[v2_lint_resolve_alias(c, v2_lint_type_of(c, child(c, n.parent, 0)))];
   const Signature *sig = callee->signature;
   for (uint32_t k = 1; sig && !sig->overload && k <= sig->count && k < node(c, n.parent).child_count; k++)
@@ -970,17 +1086,22 @@ static bool v2_lint_is_error_call(Checker *c, uint32_t callee) {
       ((c->lint_flags[child(c, callee, 0)] | c->lint_flags[child(c, callee, n.child_count - 1)]) & V2_LINT_ERROR_TYPE);
 }
 
-/* 結果を捨てる呼び出しは、戻り値の推論より先に調べると仮のvoidで型が付き（synth_call_global）、`o?.f()`では
-   未推論の印のTYPE_ERRORを含むunionになる。
-   lintは推論がすべて済んでから走るので、呼び出し先の署名から本来の結果を読み直す。分からなければTYPE_ERRORを返す。 */
-static TypeId v2_lint_call_result(Checker *c, uint32_t expr, TypeId t) {
-  if (node(c, expr).kind != KCallExpression || !node(c, expr).child_count)
-    return t;
+/* 記録された型が、戻り値を推論する前の仮のものか。結果を捨てる呼び出しは仮のvoidで型が付いて印が残り
+   （synth_call_global）、`o?.f()`では未推論を表すTYPE_ERRORを含むunionになる。書かれたvoidには印がない。 */
+static bool v2_lint_is_provisional(Checker *c, uint32_t expr, TypeId t) {
+  if (c->lint_flags && (c->lint_flags[expr] & V2_LINT_PROVISIONAL))
+    return true;
   V2Type own = c->graph.types[t];
-  bool provisional = t == TYPE_VOID, unknown = false;
   for (uint32_t k = 0; own.kind == TYPE_UNION && !own.intersection && k < own.count; k++)
-    provisional |= own.members[k] == TYPE_VOID || own.members[k] == TYPE_ERROR, unknown |= own.members[k] == TYPE_ERROR;
-  if (!provisional)
+    if (own.members[k] == TYPE_ERROR)
+      return true;
+  return false;
+}
+
+/* lintは推論がすべて済んでから走るので、仮の型が付いた呼び出しは、呼び出し先の署名から本来の結果を読み直す。
+   分からなければTYPE_ERRORを返す。async関数の中身が分からないときは、Promise<TYPE_ERROR>を返す。 */
+static TypeId v2_lint_call_result(Checker *c, uint32_t expr, TypeId t) {
+  if (node(c, expr).kind != KCallExpression || !node(c, expr).child_count || !v2_lint_is_provisional(c, expr, t))
     return t;
   uint32_t fn = v2_lint_unwrap(c, child(c, expr, 0));
   TypeId callee = v2_lint_type_of(c, fn);
@@ -992,14 +1113,32 @@ static TypeId v2_lint_call_result(Checker *c, uint32_t expr, TypeId t) {
     if (method)
       callee = method->type;
   }
-  if (callee == TYPE_ERROR)
-    return unknown ? TYPE_ERROR : t;
-  Signature *sig = c->graph.types[v2_lint_resolve_alias(c, callee)].signature;
+  Signature *sig = callee == TYPE_ERROR ? NULL : c->graph.types[v2_lint_resolve_alias(c, callee)].signature;
   if (!sig || !sig->implementation || sig->overload || sig->generic)
-    return unknown ? TYPE_ERROR : t;
-  if (sig->async && (!sig->result || c->graph.types[sig->result].kind != TYPE_PROMISE))
-    return promise(c, TYPE_VOID);
+    return TYPE_ERROR;
+  if (v2_lint_wraps_in_promise(sig->async, sig->generator) &&
+      c->graph.types[v2_lint_resolve_alias(c, sig->result)].kind != TYPE_PROMISE)
+    return promise(c, TYPE_ERROR);
   return sig->result;
+}
+
+/* tをawaitした値が、Promiseを要素に持つ配列かタプルになり得るか。0 = ならない、1 = なる、2 = 不明。 */
+static uint8_t v2_lint_awaited_contains_promise(Checker *c, TypeId t, unsigned depth) {
+  t = v2_lint_resolve_alias(c, t);
+  if (depth > 16 || t == TYPE_ERROR || t == TYPE_POISON)
+    return 2u;
+  V2Type vt = c->graph.types[t];
+  if (vt.kind == TYPE_PROMISE)
+    return v2_lint_awaited_contains_promise(c, vt.base, depth + 1);
+  if (vt.kind == TYPE_UNION && !vt.intersection) {
+    uint8_t all = 0u;
+    for (uint32_t k = 0; k < vt.count && all != 1u; k++) {
+      uint8_t part = v2_lint_awaited_contains_promise(c, vt.members[k], depth + 1);
+      all = part ? part : all;
+    }
+    return all;
+  }
+  return v2_lint_classify_thenable(c, t, false, V2_THEN_PROPERTY, 0) == 0u ? v2_lint_contains_promise(c, t, 0) : 2u;
 }
 
 static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
@@ -1009,6 +1148,11 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
   V2AstNode n = node(c, expr);
   if (n.kind == KAwaitExpression) {
     TypeId at = v2_lint_type_of(c, expr);
+    uint32_t operand = v2_lint_unwrap(c, child(c, expr, 0));
+    TypeId ot = v2_lint_type_of(c, operand);
+    /* 仮の型が付いた呼び出しをawaitした式は、記録された型も仮のvoidから作られている。 */
+    if (v2_lint_is_provisional(c, operand, ot))
+      return v2_lint_awaited_contains_promise(c, v2_lint_call_result(c, operand, ot), 0);
     if (at == TYPE_ERROR)
       return 2u;
     return v2_lint_contains_promise(c, at, 0);
@@ -1066,14 +1210,14 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
       if (ct == TYPE_ERROR || ct == TYPE_ANY)
         return 2u;
       Signature *cs = c->graph.types[v2_lint_resolve_alias(c, ct)].signature;
-      if (cs && cs->async)
+      if (cs && v2_lint_wraps_in_promise(cs->async, cs->generator))
         return 1u;
     }
   }
   uint8_t cp = v2_lint_contains_promise(c, t, 0);
   if (cp != 0u)
     return cp;
-  uint8_t state = v2_lint_classify_thenable(c, t, false, false, 0);
+  uint8_t state = v2_lint_classify_thenable(c, t, false, V2_THEN_CALLABLE, 0);
   if (state != 1u)
     return state;
   if (n.kind == KCallExpression && n.child_count >= 1) {
@@ -1082,7 +1226,7 @@ static uint8_t v2_lint_is_floating_expr(Checker *c, uint32_t expr) {
     if (cn.kind == KPropertyAccessExpression && cn.child_count >= 2) {
       uint32_t recv = child(c, callee, 0);
       TypeId rt = v2_lint_type_of(c, recv);
-      if (rt != TYPE_ERROR && v2_lint_classify_thenable(c, rt, false, false, 0) == 1u) {
+      if (rt != TYPE_ERROR && v2_lint_classify_thenable(c, rt, false, V2_THEN_CALLABLE, 0) == 1u) {
         uint32_t prop = child(c, callee, cn.child_count - 1);
         if (node(c, prop).kind == KIdentifier) {
           const char *name = text(c, prop);
@@ -1138,7 +1282,7 @@ static bool v2_lint_check_misused_cond(Checker *c, uint8_t *seen, uint32_t expr,
   TypeId t = v2_lint_type_of(c, expr);
   if (t == TYPE_ERROR)
     return decline(c, expr, "missing condition type for no-misused-promises");
-  uint8_t state = v2_lint_classify_thenable(c, t, true, false, 0);
+  uint8_t state = v2_lint_classify_thenable(c, t, true, V2_THEN_CALLABLE, 0);
   uint8_t verdict = v2_lint_misused_verdict(state);
   if (verdict == 2u)
     return decline(c, expr, "ambiguous condition type for no-misused-promises");
@@ -1218,19 +1362,21 @@ static uint8_t v2_lint_fn_returns_thenable(Checker *c, TypeId actual, unsigned d
     return 0u;
   if (sig->overload)
     return 2u;
-  if (sig->async)
+  if (v2_lint_wraps_in_promise(sig->async, sig->generator))
     return 1u;
-  return v2_lint_classify_thenable(c, sig->result, false, false, 0);
+  return v2_lint_classify_thenable(c, sig->result, false, V2_THEN_CALLABLE, 0);
 }
 
 static bool v2_lint_has_async_keyword(Checker *c, uint32_t expr) {
   V2AstNode n = node(c, expr);
   if (n.kind != KArrowFunction && n.kind != KFunctionExpression)
     return false;
-  for (uint32_t k = 0; k < n.child_count; k++)
-    if (node(c, child(c, expr, k)).kind == KAsyncKeyword)
-      return true;
-  return false;
+  bool async = false, generator = false;
+  for (uint32_t k = 0; k < n.child_count; k++) {
+    async |= node(c, child(c, expr, k)).kind == KAsyncKeyword;
+    generator |= node(c, child(c, expr, k)).kind == KAsteriskToken;
+  }
+  return v2_lint_wraps_in_promise(async, generator);
 }
 
 static bool v2_lint_check_void_return_node(Checker *c, uint32_t expr, TypeId expected, const char *place, bool unwrap_async) {
@@ -1704,6 +1850,24 @@ static bool v2_lint_collect_switch_members(Checker *c, TypeId t, const char **na
   return true;
 }
 
+/* 式の値が`typeof x`か、それを初期値に持つ変数・引数・束縛要素か。別名をたどりきれなければ真にして辞退させる。 */
+static bool v2_lint_is_typeof_value(Checker *c, uint32_t expr, unsigned depth) {
+  if (depth > 8)
+    return true;
+  expr = v2_lint_unwrap(c, expr);
+  if (node(c, expr).kind != KIdentifier)
+    return node(c, expr).kind == KTypeOfExpression;
+  uint32_t decl = v2_lint_find_declaration(c, expr, text(c, expr));
+  if (decl == V2_NONE || decl == c->ast->root)
+    return decl != V2_NONE;
+  uint16_t kind = node(c, decl).kind;
+  if (kind != KVariableDeclaration && kind != KParameter && kind != KBindingElement)
+    return false;
+  /* 名前の次が最後の子なら初期値か型注釈。型注釈はtypeof式にも識別子にもならない。 */
+  uint32_t name = v2_lint_binding_name(c, decl), count = node(c, decl).child_count;
+  return name != V2_NONE && name + 2 == count && v2_lint_is_typeof_value(c, child(c, decl, count - 1), depth + 1);
+}
+
 static bool v2_lint_check_switch(Checker *c, uint32_t sw) {
   V2AstNode n = node(c, sw);
   if (n.child_count < 2)
@@ -1725,12 +1889,8 @@ static bool v2_lint_check_switch(Checker *c, uint32_t sw) {
        変数を経由したときは途中で絞り込まれている可能性があるので辞退する。 */
     uint32_t source = v2_lint_unwrap(c, disc);
     type_name = node(c, source).kind == KTypeOfExpression;
-    if (node(c, source).kind == KIdentifier) {
-      uint32_t decl = v2_lint_find_declaration(c, source, text(c, source));
-      if (decl != V2_NONE && node(c, decl).kind == KVariableDeclaration && node(c, decl).child_count == 2 &&
-          node(c, v2_lint_unwrap(c, child(c, decl, 1))).kind == KTypeOfExpression)
-        return decline(c, sw, "typeof variable discriminant in switch");
-    }
+    if (!type_name && v2_lint_is_typeof_value(c, source, 0))
+      return decline(c, sw, "typeof variable discriminant in switch");
   }
   bool is_candidate = type_name || (dt == TYPE_BOOLEAN) || (dvt.kind == TYPE_UNION && !dvt.intersection) ||
                       (dvt.kind == TYPE_ENUM) || (dvt.kind == TYPE_PARAMETER && dvt.base && dvt.base != TYPE_UNKNOWN);
@@ -1873,11 +2033,11 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
       if (!skip && c->lint_flags && (c->lint_flags[op] & 1u)) {
         TypeId rt = v2_lint_resolve_alias(c, t);
         if (c->graph.types[rt].kind == TYPE_UNION && !c->graph.types[rt].intersection &&
-            v2_lint_classify_thenable(c, rt, false, true, 0) == 1u &&
-            v2_lint_classify_thenable(c, rt, true, true, 0) == 0u)
+            v2_lint_classify_thenable(c, rt, false, V2_THEN_AWAIT, 0) == 1u &&
+            v2_lint_classify_thenable(c, rt, true, V2_THEN_AWAIT, 0) == 0u)
           return decline(c, i, "mutable union variable in await-thenable");
       }
-      uint8_t state = skip ? 0u : v2_lint_classify_thenable(c, t, false, true, 0);
+      uint8_t state = skip ? 0u : v2_lint_classify_thenable(c, t, false, V2_THEN_AWAIT, 0);
       uint8_t verdict = v2_lint_await_verdict(skip, state);
       if (verdict == 2u)
         return decline(c, i, "ambiguous thenable type in await-thenable");
@@ -2142,7 +2302,7 @@ static bool v2_lint_walk(Checker *c, uint8_t *seen, uint32_t i, unsigned depth) 
       TypeId t = v2_lint_type_of(c, op);
       if (t == TYPE_ERROR)
         return decline(c, i, "missing spread operand type for no-misused-promises");
-      uint8_t state = v2_lint_classify_thenable(c, t, true, false, 0);
+      uint8_t state = v2_lint_classify_thenable(c, t, true, V2_THEN_CALLABLE, 0);
       uint8_t verdict = v2_lint_misused_verdict(state);
       if (verdict == 2u)
         return decline(c, i, "ambiguous spread operand type for no-misused-promises");
