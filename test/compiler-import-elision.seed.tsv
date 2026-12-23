@@ -1,0 +1,8 @@
+Form	Use	File	Module	Map	Target
+two	type	ts	preserve	false	esnext
+alias	type	ts	preserve	false	esnext
+named	type	ts	esm	true	esnext
+two	type	ts	cjs	false	esnext
+default	jsx	tsx	esm	false	esnext
+sideEffect	never	ts	preserve	false	esnext
+defaultAndNamespace	type	ts	preserve	false	esnext

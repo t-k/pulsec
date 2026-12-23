@@ -189,7 +189,7 @@ function compile(input: string | Uint8Array, options?: CompileOptions & Record<s
       options.certification === undefined &&
       options.certify === undefined &&
       options.details === undefined) {
-    return compileCore(input, options, null);
+    return compileModule(input, options, null);
   }
   let fallbackMode = 'auto';
   let certMode = 'none';
@@ -249,7 +249,7 @@ function compile(input: string | Uint8Array, options?: CompileOptions & Record<s
     ? (require('./strip-ts-types.cjs') as { getStripTypeScriptTypesCount: () => number }).getStripTypeScriptTypesCount
     : null;
   const stripBefore = stripCounter ? stripCounter() : 0;
-  const result = compileCore(sourceInput, options, meta);
+  const result = compileModule(sourceInput, options, meta);
   const file = hasOpts && typeof options.file === 'string' ? options.file : 'input.ts';
   const usedFallback = result.backend !== 'pulse' && result.backend !== 'javascript' && result.backend !== 'input';
 
@@ -287,7 +287,8 @@ function compile(input: string | Uint8Array, options?: CompileOptions & Record<s
       (options!.module !== undefined && options!.module !== 'preserve' && options!.module !== 'esm') ||
       (options!.target !== undefined && options!.target !== 'esnext') ||
       options!.experimentalDecorators === true ||
-      options!.useDefineForClassFields !== undefined
+      options!.useDefineForClassFields !== undefined ||
+      options!.verbatimModuleSyntax === false
     ) {
       result.certification = 'unsupported';
     } else {
@@ -321,6 +322,20 @@ function compile(input: string | Uint8Array, options?: CompileOptions & Record<s
   }
 
   return result;
+}
+
+// `verbatimModuleSyntax: false` is rare, and its handling lives in a file that no other compile loads.
+function compileModule(
+  input: string | Uint8Array,
+  options: (CompileOptions & Record<string, unknown>) | undefined,
+  meta: CompilerMeta | null,
+): CompilerResultExt {
+  if (options === undefined || options === null || options.verbatimModuleSyntax === undefined || options.verbatimModuleSyntax === true) {
+    return compileCore(input, options, meta);
+  }
+  return (require('./compiler-import-elision.cjs') as {
+    compileWithoutUnusedImports: (src: string | Uint8Array, opts: unknown, fn: typeof compileCore, meta: CompilerMeta | null) => CompilerResultExt;
+  }).compileWithoutUnusedImports(input, options, compileCore, meta);
 }
 
 function compileCore(

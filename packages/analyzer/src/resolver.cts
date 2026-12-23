@@ -9,7 +9,17 @@ const BUILTIN_SET = new Set<string>(builtinModules);
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.d.ts', '.d.mts', '.d.cts', '.json'];
 const RUNTIME_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
 
+// `./b.js` names the TypeScript source or the JavaScript that runs. A handwritten `.d.ts` beside that file does
+// not replace it, so a declaration is the answer only when there is no implementation.
 const TS_EXT_REMAP = new Map<string, string[]>([
+  ['.js', ['.ts', '.tsx', '.js', '.d.ts']],
+  ['.jsx', ['.tsx', '.ts', '.jsx', '.js', '.d.ts']],
+  ['.mjs', ['.mts', '.mjs', '.d.mts']],
+  ['.cjs', ['.cts', '.cjs', '.d.cts']],
+]);
+
+// A declaration file imports types only, so the declaration beside an implementation comes first there.
+const DECLARATION_TS_EXT_REMAP = new Map<string, string[]>([
   ['.js', ['.ts', '.tsx', '.d.ts', '.js']],
   ['.jsx', ['.tsx', '.ts', '.d.ts', '.jsx', '.js']],
   ['.mjs', ['.mts', '.d.mts', '.mjs']],
@@ -594,16 +604,16 @@ class FastModuleResolver {
     return data;
   }
 
-  probePath(basePath: string): string | null {
+  probePath(basePath: string, extRemap: Map<string, string[]> = this.tsExtRemap): string | null {
     const accept = (cand: string): string | null => {
       if (this.runtimeOnly && isDeclarationFile(cand)) return null;
       if (!this.fileExists(cand)) return null;
       return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
     };
 
-    // 1. Exact file or TS ESM extension remap (.js -> .ts/.tsx/.d.ts)
+    // 1. Exact file or TS ESM extension remap (.js -> .ts/.tsx/.js/.d.ts)
     const ext = path.extname(basePath).toLowerCase();
-    const remaps = this.tsExtRemap.get(ext);
+    const remaps = extRemap.get(ext);
     if (remaps) {
       const stem = basePath.slice(0, -ext.length);
       for (let i = 0; i < remaps.length; i++) {
@@ -765,7 +775,8 @@ class FastModuleResolver {
       const base = this.fileMap
         ? normalizeVirtualPath(path.posix.join(fromDir, cleanSpec))
         : path.resolve(fromDir, cleanSpec);
-      const found = this.probePath(base);
+      const fromDeclaration = !this.runtimeOnly && isDeclarationFile(fromFile);
+      const found = this.probePath(base, fromDeclaration ? DECLARATION_TS_EXT_REMAP : this.tsExtRemap);
       result = { path: found, external: false, builtin: false };
     } else if (cleanSpec.startsWith('#')) {
       const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);

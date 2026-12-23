@@ -178,9 +178,11 @@ function compileExplicit(
     // Every option has its default value, or names the module format that an .mjs name already implies,
     // so the default call gives the same result. Preserve fallback policy for the router.
     const fallback = options.fallback;
+    const verbatimModuleSyntax = options.verbatimModuleSyntax;
     return compile(
       input,
-      name === undefined && jsx === undefined && fallback === undefined ? undefined : { file, jsx, fallback },
+      name === undefined && jsx === undefined && fallback === undefined && verbatimModuleSyntax === undefined ? undefined :
+        { file, jsx, fallback, verbatimModuleSyntax },
       meta,
     );
   }

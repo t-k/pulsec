@@ -1,0 +1,11 @@
+Form: named, alias, stringName, default, namespace, defaultAndNamed, defaultAndNamespace, two, typeSpecifier, empty, sideEffect, attribute
+Use: never, type, typeQuery, value, both, shadowed, partlyShadowed, exported, typeExported, shorthand, key, template, jsx
+File: ts, mts, cts, tsx
+Module: preserve, esm, cjs
+Map: false, true
+Target: esnext, es2018
+
+IF [Use] = "jsx" THEN [File] = "tsx";
+IF [File] = "cts" THEN [Module] <> "esm";
+IF [Module] = "cjs" THEN [Form] <> "attribute";
+IF [File] = "cts" THEN [Form] <> "attribute";

@@ -1,0 +1,9 @@
+Follower	Arguments	Break	Callee	File
+colon	two	none	name	ts
+nullish	one	none	name	ts
+or	one	none	name	ts
+and	one	none	name	ts
+strictEqual	one	none	name	ts
+as	one	none	name	ts
+satisfies	nested	none	member	tsx
+conditional	nested	before	name	ts

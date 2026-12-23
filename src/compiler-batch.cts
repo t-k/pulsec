@@ -80,7 +80,7 @@ function estimateFromHistory(
     const o = item.options ? { ...shared, ...item.options } : shared ?? {};
     const key = JSON.stringify([item.file, item.byteLen, item.isStr,
       o.mode, o.target, o.module, o.jsx, o.sourceMap, o.experimentalDecorators,
-      o.emitDecoratorMetadata, o.useDefineForClassFields, o.certification, o.certify, o.fallback]);
+      o.emitDecoratorMetadata, o.useDefineForClassFields, o.verbatimModuleSyntax, o.certification, o.certify, o.fallback]);
     if (key.length > 4096) continue;
     item.historyKey = key;
     item.cost = previous.get(key);

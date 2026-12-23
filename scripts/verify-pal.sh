@@ -248,10 +248,11 @@ register_kernel runtime-compiler-1 "bundler-internal.h" "$scratch/bundler_pal.c"
 register_kernel runtime-compiler-1 "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator tmt_map_word tmt_map_blank tmt_map_build_ascii_lines tmt_map_seek_ascii tmt_map_next_capacity tmt_map_vlq_zigzag tmt_map_vlq_encode_digits tmt_map_mark_next_cap tmt_map_mark_slot tmt_map_select_mark_slot
 register_kernel runtime-compiler-1 "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws dv_init dv_save dv_restore dv_is_id_start dv_is_id_cont dv_classify_kw dv_is_punc dv_is_kw dv_is_binding_id dv_starts_gt dv_is_binary_op dv_scan_template_tail_range dv_is_eval_or_arguments
 
-# Shard 4: fast-strip (fast-strip #1-#3)
+# Shard 4: fast-strip (fast-strip #1-#4)
 register_kernel fast-strip "fast-strip.c#1" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range is_hex classify_kw is_id_start is_id_cont fs_valid_utf8
 register_kernel fast-strip "fast-strip.c#2" "native/compiler/fast-strip.c" tok_is_kw tok_is_punc save_mark restore_mark is_ts_reserved_type_name tok_starts_gt
 register_kernel fast-strip "fast-strip.c#3" "native/compiler/fast-strip.c" fs_radix_step parse_int_literal enum_outer_namespace
+register_kernel fast-strip "fast-strip.c#4" "native/compiler/fast-strip.c" fs_inst_follow
 
 # Shard 5: dts-1 (dts #1-#2)
 register_kernel dts-1 "dts.c#1" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 fnv1a dts_prescan_scalar dts_is_plain_int_semi is_ws skip_ws is_triple_slash_directive skip_string skip_regex_literal skip_simple_template trim_span
@@ -270,11 +271,13 @@ register_kernel minifier-1 "minifier.c#2" "native/compiler/minifier.c" tmpl_clos
 register_kernel minifier-1 "minifier.c#3" "native/compiler/minifier.c" is_ascii_ident_start is_ascii_ident_cont is_ident_cont_byte is_digit is_ws_non_nl tok_eq is_regex_preceding_keyword is_restricted_keyword is_js_never_binding is_js_reserved is_control_header_kw
 register_kernel minifier-1 "minifier.c#4" "native/compiler/minifier.c" scan_regex_end scan_punct_len tok_is_plain_word is_operator_await_yield encode_mangled_name find_matching_delim is_header_keyword find_open_delimiter_back is_async_kw needs_space_between
 
-# Shard 7: minifier-2 (minifier #5-#8)
+# Shard 7: minifier-2 (minifier #5-#10)
 register_kernel minifier-2 "minifier.c#5" "native/compiler/minifier.c" min_uni_ws_len is_ident_start_at min_scan_ascii_ident_end min_scan_ident_escape_end scan_ident_end is_legal_comment min_scan_digits_end scan_number_end min_u64_set_probe_has min_span_has_nl had_nl_between
 register_kernel minifier-2 "minifier.c#6" "native/compiler/minifier.c" range_has_hoisted_decl is_heritage_extends concise_arrow_is_async define_value_needs_parens is_keep_names_fn_init min_pairs_next_cap prev_requires_statement min_is_unbraceable_blocked_kw is_single_stmt_unbraceable min_is_lf_at min_advance_utf16_pos
 register_kernel minifier-2 "minifier.c#7" "native/compiler/minifier.c" is_always_reserved_word tok_at_is_plain_word function_keyword_head_kind_arr method_head_kind_arr
 register_kernel minifier-2 "minifier.c#8" "native/compiler/minifier.c" count_open_heads header_awaits_body find_class_body_brace
+register_kernel minifier-2 "minifier.c#9" "native/compiler/minifier.c" min_is_plain_string min_boolean_text min_same_bytes min_fold_equality min_equality_op
+register_kernel minifier-2 "minifier.c#10" "native/compiler/minifier.c" min_live_next min_live_prev min_opens_conditional min_is_logical_op min_ends_operand
 
 register_kernel analyzer-lowering "wasm_libc.c" "packages/wasm/native/wasm_libc.c" next_block
 if [ "$target_shard" = wasm ]; then

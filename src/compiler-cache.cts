@@ -41,7 +41,7 @@ exports.cachedCompile = function (
   // Read public compile settings in a fixed order, including class accessors.
   const opts: CacheOptions = {};
   for (const key of ['file', 'mode', 'target', 'module', 'jsx', 'sourceMap', 'experimentalDecorators',
-    'emitDecoratorMetadata', 'useDefineForClassFields', 'certify', 'certification', 'fallback', 'details']) {
+    'emitDecoratorMetadata', 'useDefineForClassFields', 'verbatimModuleSyntax', 'certify', 'certification', 'fallback', 'details']) {
     const value = options[key];
     if (value !== undefined) opts[key] = value;
   }

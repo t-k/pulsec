@@ -11006,13 +11006,13 @@ static int32_t bnd_find_reexport_stmt(_array const bnd_stmt_t *stmts, uint32_t s
   return -1;
 }
 
-/* `tmt_minify_opts_t.flags` of an output chunk. Without `minify` only whitespace goes (a build with defines), and the
- * two `keep` options do not matter. The numbers are the TMT_MIN_* flags, checked below. */
+/* `tmt_minify_opts_t.flags` of an output chunk. Without `minify` only whitespace and the branches that a `define` made
+ * dead go, and the two `keep` options do not matter. The numbers are the TMT_MIN_* flags, checked below. */
 static uint32_t bnd_chunk_minify_flags(bool minify, bool keep_names, bool keep_legal, bool is_module)
-  _ensures(return == (minify ? 7U : 1U) + ((minify && keep_names) ? 32U : 0U) +
+  _ensures(return == (minify ? 7U : 65U) + ((minify && keep_names) ? 32U : 0U) +
                      ((minify && keep_legal) ? 8U : 0U) + (is_module ? 16U : 0U))
 {
-  const uint32_t base = minify ? 7U : 1U;
+  const uint32_t base = minify ? 7U : 65U;
   const uint32_t names = (minify && keep_names) ? 32U : 0U;
   const uint32_t legal = (minify && keep_legal) ? 8U : 0U;
   const uint32_t esm = is_module ? 16U : 0U;
@@ -11021,7 +11021,8 @@ static uint32_t bnd_chunk_minify_flags(bool minify, bool keep_names, bool keep_l
 
 #ifndef C2PULSE
 _Static_assert(TMT_MIN_WHITESPACE == 1 && (TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS) == 7 &&
-               TMT_MIN_KEEP_LEGAL == 8 && TMT_MIN_MODULE == 16 && TMT_MIN_KEEP_NAMES == 32,
+               TMT_MIN_KEEP_LEGAL == 8 && TMT_MIN_MODULE == 16 && TMT_MIN_KEEP_NAMES == 32 &&
+               TMT_MIN_DEFINE_FOLD == 64,
                "bnd_chunk_minify_flags spells out the TMT_MIN_* flags");
 #endif
 
@@ -16286,7 +16287,8 @@ static bool tmt_chunk_finish(TmtBundleCtx *c, TmtChunkCtx *cc) {
     bool did_minify = false;
     char *min_err = NULL; /* why minifying failed */
     if ((opts->flags & TMT_BND_OPT_MINIFY) || opts->define_count > 0) {
-      /* Without `minify`, only the defines are replaced: names and syntax stay as written. */
+      /* Without `minify`, only the defines are replaced and the conditions they decide folded: names and other
+       * syntax stay as written. */
       uint32_t mflags = bnd_chunk_minify_flags((opts->flags & TMT_BND_OPT_MINIFY) != 0, (opts->flags & TMT_BND_OPT_KEEP_NAMES) != 0,
                                                (opts->flags & TMT_BND_OPT_KEEP_LEGAL) != 0, opts->format == TMT_BND_FMT_ESM);
       tmt_minify_opts_t mopts = { mflags, opts->defines, opts->define_count };
