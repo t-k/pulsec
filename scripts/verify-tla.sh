@@ -202,6 +202,8 @@ schedule_tlc "V2ParallelCheck" "V2ParallelCheck.cfg" "V2ParallelCheck.tla" 1
 schedule_tlc_negative "V2ParallelCheckNegativeRace" "V2ParallelCheck_negative_race.cfg" "V2ParallelCheck.tla" "NoSharedDataRace"
 schedule_tlc_negative "V2ParallelCheckNegativeDep" "V2ParallelCheck_negative_dep.cfg" "V2ParallelCheck.tla" "DependencySoundness"
 schedule_tlc_negative "V2ParallelCheckNegativeOrder" "V2ParallelCheck_negative_order.cfg" "V2ParallelCheck.tla" "DeterministicOutput"
+schedule_tlc "V2LintFastPath" "V2LintFastPath.cfg" "V2LintFastPath.tla" 1
+schedule_tlc_negative "V2LintFastPathUnsafe" "V2LintFastPathUnsafe.cfg" "V2LintFastPath.tla" "Sound"
 schedule_tlc "CNativeAstRollback" "packages/check/c-native/test/AstRollback.cfg" "packages/check/c-native/test/AstRollback.tla" 0
 schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/CoinductiveCache.cfg" "packages/check/c-native/test/CoinductiveCache.tla" 0
 schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0
