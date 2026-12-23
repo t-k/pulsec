@@ -1,0 +1,8 @@
+# tsconfig.jsonの自動検出と、型を使うルールが動かせないときの終了コード
+Discovered: project, absent, solution
+Flag: none, tsconfig, no-tsconfig, syntax, config
+Rules: default, untyped, strict
+Compiler: ts6, ts7
+Native: yes, off, declines
+
+IF [Flag] = "syntax" THEN [Rules] = "default";

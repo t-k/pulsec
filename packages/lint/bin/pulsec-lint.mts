@@ -11,7 +11,7 @@ const { createProject, applyFixes, loadConfig, noDebugger, recommended, strict }
 const { builtinRuleNames } = (await import(
   new URL('../engine.mjs', import.meta.url).href
 )) as typeof import('../src/engine.mjs')
-const { tryNativeLintC, isTsUnavailableError } = (await import(
+const { tryNativeLintC, isTsUnavailableError, scanDebuggerStatements } = (await import(
   new URL('../native-lint.mjs', import.meta.url).href
 )) as typeof import('../src/native-lint.mjs')
 
@@ -28,7 +28,8 @@ const HELP = `pulsec-lint [files or directories] [options]
   --no-config           do not look for pulsec-lint.config.{mjs,js,cjs,mts,ts} in the working directory
   --preset <name>       use a built-in rule set: ${[...PRESETS.keys()].join(', ')}
   --rule <name[,name]>  use built-in rules, repeatable: ${[...RULES.keys()].join(', ')}
-  --tsconfig <path>     use this TypeScript project
+  --tsconfig <path>     use this TypeScript project (default: tsconfig.json in the working directory)
+  --no-tsconfig         do not look for tsconfig.json in the working directory
   --syntax              run no-debugger only, without type information
   --assume-valid        with --syntax, skip files without the keyword
   --fix                 apply fixes once and lint the result
@@ -62,6 +63,25 @@ function selectRules(preset: string | undefined, names: readonly string[]): Rule
   return [...selected]
 }
 
+/** 型を使うルールを動かすのに、作業ディレクトリのtsconfig.jsonを使えるか。 */
+function findTsconfig(): string | undefined {
+  return statSync('tsconfig.json', { throwIfNoEntry: false })?.isFile() ? 'tsconfig.json' : undefined
+}
+
+function describe(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return isTsUnavailableError(error)
+    ? message + ' To run no-debugger only, without type information, pass --syntax.'
+    : message
+}
+
+/** pulsec-check-cの診断には修正が付かないので、no-debuggerは構文だけの走査で置き換える。 */
+function withDebuggerFixes(file: string, text: string, results: readonly LintDiagnostic[]): LintDiagnostic[] {
+  const own = results.filter((d) => d.fileName === file)
+  if (!own.some((d) => d.ruleId === 'no-debugger' && !d.fix)) return own
+  return [...own.filter((d) => d.ruleId !== 'no-debugger'), ...scanDebuggerStatements(file, text)]
+}
+
 function list(path: string): string[] {
   if (!statSync(path).isDirectory()) return [resolve(path)]
   return readdirSync(path, { withFileTypes: true }).flatMap((entry) => {
@@ -81,6 +101,7 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       tsconfig: { type: 'string' },
+      'no-tsconfig': { type: 'boolean' },
       config: { type: 'string' },
       'no-config': { type: 'boolean' },
       preset: { type: 'string' },
@@ -102,6 +123,7 @@ async function main(): Promise<void> {
   }
   if (v.watch && v.fix) throw new Error('Use --fix separately from --watch')
   if (v.config !== undefined && v['no-config']) throw new Error('Use --config separately from --no-config')
+  if (v.tsconfig !== undefined && v['no-tsconfig']) throw new Error('Use --tsconfig separately from --no-tsconfig')
   const rules = selectRules(v.preset, v.rule ?? [])
   if (rules && v.syntax) throw new Error('Use --syntax separately from --preset and --rule')
   const config = v.config ?? (v['no-config'] ? undefined : findConfig())
@@ -111,6 +133,27 @@ async function main(): Promise<void> {
   if (rules) options.rules = rules
   if (v.syntax) options.rules = [noDebugger]
   if (v['cache-dir']) options.cacheDir = v['cache-dir']
+  // 対象のファイル数と、そのうちtsconfigに含まれなかった数。
+  let selected = 0
+  let uncovered = 0
+  const typed = (options.rules ?? recommended).some((rule) => rule.typed !== false)
+  if (typed && !options.tsconfig && !options.program && !v['no-tsconfig'] && findTsconfig()) {
+    options.tsconfig = findTsconfig()
+    const notify =
+      options.onOutsideProgram ??
+      ((file: string) => {
+        console.error(`pulsec-lint: ${file} is outside tsconfig include; linting with syntax-only rules.`)
+      })
+    // 自動で選んだtsconfigがどのファイルも含まない(参照だけの構成など)なら、型を使うルールを外さずに失敗させる。
+    options.onOutsideProgram = (file) => {
+      if (++uncovered >= selected)
+        throw new Error(
+          'tsconfig.json includes none of the files to lint, so type-aware rules cannot run.' +
+            ' Pass --tsconfig <path> for the project that includes them, --no-tsconfig for the default compiler options, or --syntax.',
+        )
+      notify(file)
+    }
+  }
   const project = createProject(options)
   function targets(): string[] {
     let files = [...new Set((positionals.length ? positionals : ['.']).flatMap(list))]
@@ -139,11 +182,13 @@ async function main(): Promise<void> {
       // Any project file may affect typing through global declarations or module resolution.
       if (!v.affected || v.syntax || changes.size === 0) files = files.filter((f) => changes.has(f))
     }
+    selected = files.length
+    uncovered = 0
     return files
   }
   function print(results: LintDiagnostic[] | undefined, error?: unknown): void {
     if (error) {
-      console.error(error instanceof Error ? error.message : String(error))
+      console.error(describe(error))
       process.exitCode = 2
       return
     }
@@ -169,6 +214,11 @@ async function main(): Promise<void> {
     return
   }
   const files = targets()
+  // 対象が空のとき、pulsec-check-cはプロジェクト全体を対象にしてしまう。
+  if (!files.length) {
+    print([])
+    return
+  }
   if (!v.fix && options.tsconfig) {
     const names = builtinRuleNames(options.rules ?? recommended)
     if (names) {
@@ -179,21 +229,15 @@ async function main(): Promise<void> {
       }
     }
   }
-  function runWithFallback(activeProject: typeof project): LintDiagnostic[] {
-    try {
-      return activeProject.lint(files)
-    } catch (error: unknown) {
-      if (!v.tsconfig && !config && !rules && !v.syntax && isTsUnavailableError(error)) {
-        return createProject({ ...options, rules: [noDebugger] }).lint(files)
-      }
-      throw error
-    }
+  function lint(): LintDiagnostic[] {
+    uncovered = 0
+    return project.lint(files)
   }
   if (v.fix) {
     const originals = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]))
-    const results = runWithFallback(project)
+    const results = lint()
     const edits = Map.groupBy(
-      results.filter((d) => d.fix),
+      files.flatMap((file) => withDebuggerFixes(file, originals.get(file)!, results)).filter((d) => d.fix),
       (d) => d.fileName,
     )
     const outputs = Array.from(edits, ([file, ds]) => [file, applyFixes(originals.get(file)!, ds)] as const)
@@ -203,10 +247,10 @@ async function main(): Promise<void> {
       writeFileSync(file, text)
     }
   }
-  print(runWithFallback(project))
+  print(lint())
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error))
+  console.error(describe(error))
   process.exitCode = 2
 })

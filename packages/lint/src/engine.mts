@@ -10,8 +10,8 @@ import { typeQueries, isFloatingPromise, type TypeInfo, type TypeQueryFn } from 
 import { compileMatcher } from './native.mjs'
 import {
   scanDebuggerStatements,
-  tryNativeLintC,
   isTsUnavailableError,
+  nativeLintOrThrow,
   withNativeLintHint,
   type LintDiagnostic,
 } from './native-lint.mjs'
@@ -1194,6 +1194,9 @@ function nonShortCircuitedType(checker: TsTypes.TypeChecker, expr: TsTypes.Expre
     if (ts.isPropertyAccessExpression(expr)) {
       const base = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
       const sym = checker.getPropertyOfType(base, expr.name.text)
+      // exactOptionalPropertyTypesでは、getTypeOfSymbolAtLocationが省略可能プロパティのundefinedを落とす。
+      // 読み出しではundefinedになり得るので、落とさない側の型を使う。
+      if (sym && (sym.flags & ts.SymbolFlags.Optional) !== 0) return checker.getTypeOfSymbol(sym)
       if (sym) return checker.getTypeOfSymbolAtLocation(sym, expr)
     } else if (ts.isCallExpression(expr)) {
       const calleeType = checker.getNonNullableType(nonShortCircuitedType(checker, expr.expression))
@@ -1640,16 +1643,7 @@ export function lintFiles(files: readonly string[], options: LintOptions = {}): 
         const readFile = options.readFile ?? ((file: string) => readFileSync(file, 'utf8'))
         return paths.flatMap((path) => scanDebuggerStatements(path, readFile(path)))
       }
-      const names = builtinRuleNames(rules)
-      if (names && options.tsconfig && !options.program) {
-        const native = tryNativeLintC(paths, {
-          ...options,
-          builtinRuleNames: names,
-          ts7FallbackOnly: true,
-        })
-        if (native !== null) return native
-      }
-      throw withNativeLintHint(error)
+      return nativeLintOrThrow(error, paths, builtinRuleNames(rules), options)
     }
     throw error
   }
