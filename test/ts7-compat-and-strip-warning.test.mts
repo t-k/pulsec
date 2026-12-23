@@ -114,12 +114,13 @@ test('TS 7.x installed: native compile works, fallback/doctor/check/lint give st
     });
     assert.equal(lintSyntaxOk.status, 0, lintSyntaxOk.stderr);
 
-    const lintNoTsconfigOk = spawnSync(process.execPath, [lintBin, 'src'], {
+    const lintNoTsconfigFail = spawnSync(process.execPath, [lintBin, 'src'], {
       cwd: tmp,
       env: { ...process.env, PULSEC_LINT_NO_NATIVE: '1' },
       encoding: 'utf8',
     });
-    assert.equal(lintNoTsconfigOk.status, 0, lintNoTsconfigOk.stderr);
+    assert.equal(lintNoTsconfigFail.status, 2, lintNoTsconfigFail.stderr);
+    assert.match(lintNoTsconfigFail.stderr, /--syntax/);
 
     const lintFail = spawnSync(process.execPath, [lintBin, '--tsconfig', 'tsconfig.json', 'src'], {
       cwd: tmp,
