@@ -55,7 +55,8 @@ function declining(cwd: string, message = reason): Record<string, string> {
 // PICTで作った組み合わせ(tsconfig-discovery.pict、必須の組み合わせはtsconfig-discovery.seed.tsv)
 for (const row of readFileSync(join(import.meta.dirname, 'tsconfig-discovery.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
   const [discovered, flag, rules, compiler, native] = row.split('\t')
-  const skip = native === 'yes' && compiler === 'ts7' && !hasNative ? 'pulsec-check-c binary not built' : false
+  const skip = (native === 'yes' && compiler === 'ts7' && !hasNative) ? 'pulsec-check-c binary not built'
+    : (native === 'declines' && process.platform === 'win32') ? 'shell shim not executable on Windows' : false
   test('tsconfig discovery: ' + row.replaceAll('\t', ' '), { skip }, (t) => {
     const project = JSON.stringify({ compilerOptions: strictOptions, include: ['src'] })
     const files: Record<string, string> = { ...sources, 'other.json': project }
@@ -115,7 +116,7 @@ test('the real decline reason of pulsec-check-c reaches the TypeScript 7 error',
   }
 })
 
-test('the decline reason names a root cause, stays on one line and is bounded', (t) => {
+test('the decline reason names a root cause, stays on one line and is bounded', { skip: process.platform === 'win32' && 'shell shim not executable on Windows' }, (t) => {
   const tsconfig = JSON.stringify({ compilerOptions: strictOptions, include: ['src'] })
   const { cwd, run } = workspace(t, { ...sources, 'tsconfig.json': tsconfig }, true)
   const chained = run(['src'], declining(cwd, 'a.ts: unsupported lint (dependency declined: ./b)\nb.ts: unsupported lint (root cause)'))

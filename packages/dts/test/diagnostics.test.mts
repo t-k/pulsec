@@ -44,16 +44,16 @@ test('the CLI prints file:line:col relative to the working directory', t => {
   for (const args of [['--out-dir', 'out', 'src/foo.ts'], ['--bundle', 'src/foo.ts']]) {
     const result = run(...args);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /^src\/foo\.ts:2:14 \(TS9010\) /m);
-    assert.match(result.stderr, /^src\/foo\.ts:3:24 \(TS9010\) /m);
+    assert.match(result.stderr, /^src[\\/]foo\.ts:2:14 \(TS9010\) /m);
+    assert.match(result.stderr, /^src[\\/]foo\.ts:3:24 \(TS9010\) /m);
     assert.doesNotMatch(result.stderr, /\[\d+\.\.\d+\]/);
   }
-  assert.match(run('--out-dir', 'out', 'src/bom.ts').stderr, /^src\/bom\.ts:1:14 /);
+  assert.match(run('--out-dir', 'out', 'src/bom.ts').stderr, /^src[\\/]bom\.ts:1:14 /);
   // 作業ディレクトリの外は、たどりにくい相対パスにしない。
   const outside = spawnSync(process.execPath, [cli, '--out-dir', path.join(cwd, 'out'), path.join(cwd, 'src/foo.ts')], {
     cwd: path.join(cwd, 'src/..', '..'), encoding: 'utf8',
   });
-  assert.ok(outside.stderr.includes('src/foo.ts:2:14 '), outside.stderr);
+  assert.match(outside.stderr, /src[\\/]foo\.ts:2:14 /);
 });
 
 test('a file that cannot be read has no position', t => {

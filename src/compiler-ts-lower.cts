@@ -1187,8 +1187,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       stripTypeScriptTypes(valSrc, { mode: 'transform' });
     } catch (err) {
       const em = String((err as ErrWithMessage)?.message || '');
-      const relaxable = (err as { code?: string })?.code === 'ERR_INVALID_ARG_VALUE' ||
-        em.includes('The left-hand side of an assignment expression') ||
+      const relaxable = em.includes('The left-hand side of an assignment expression') ||
         em.includes('Invalid assignment target') ||
         em.includes('Trailing comma is not allowed') ||
         em.includes('Variable declaration list cannot be empty') ||

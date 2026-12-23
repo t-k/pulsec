@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +9,8 @@ import test from 'node:test';
 const cli = path.resolve(import.meta.dirname, '../dist/bin/pulsec-node.mjs');
 // 三項演算子の中の型引数付きの式は、ネイティブの変換が受け付けずTypeScriptに頼る。
 const pick = 'function f<T>(x?: T) { return x }\nconst g = (b: boolean) => b ? f<string> : f<number>;\n';
+let supportsNodeTransform = true;
+try { stripTypeScriptTypes('enum E { A = 1 }', { mode: 'transform' }); } catch { supportsNodeTransform = false; }
 
 /** TypeScript 7だけが見つかる環境。7は変換用のJavaScript APIを持たない。 */
 function workspace(t: test.TestContext, files: Record<string, string>) {
@@ -40,7 +43,7 @@ test('modules run without TypeScript 5.9-6.x in every package type', t => {
   ]) {
     const run = workspace(t, { 'package.json': manifest, [name]: text });
     for (const flags of [[], ['--strip']]) {
-      if (flags.length && text.includes('enum')) continue;
+      if ((flags.length || !supportsNodeTransform) && text.includes('enum')) continue;
       const result = run(name, ...flags);
       assert.equal(result.status, 0, name + manifest + result.stderr);
       assert.equal(result.stdout, text.includes('typeof module') ? 'function object\n' : 'function\n');

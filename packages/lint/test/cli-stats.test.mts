@@ -116,7 +116,7 @@ test('cached runs repeat the outside-file notice and notice edits to those files
   const notice = /^pulsec-lint: skipped 2 file\(s\) outside tsconfig program \(enable allowJs if targeting \.js files\)/m
   const first = lint()
   assert.match(first.stderr, notice)
-  assert.equal(first.stdout, 'src/b.js:1:1 no-debugger ' + first.stdout.split('no-debugger ')[1])
+  assert.equal(first.stdout.replaceAll('\\', '/'), 'src/b.js:1:1 no-debugger ' + first.stdout.split('no-debugger ')[1])
   const second = lint()
   assert.match(second.stderr, /cache: [1-9]\d* hit/)
   assert.match(second.stderr, notice)
