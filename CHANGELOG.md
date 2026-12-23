@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-23
+
+### Fixed
+
+- **Compiler, Bundler & Minifier Real-World OSS Dogfooding Fixes (`pulsec@0.13.4`, `@pulsec/bundler@0.6.3`, `@pulsec/minifier@0.2.20`)**:
+  - Fixed `fast-strip.c` (`fs_inst_follow`, PAL-proved) to strip TypeScript 4.7+ instantiation expressions (`expr<T, U>`) before `:`, `??`, `||`, `&&`, `===`, `!==`, `==`, `!=`, `as`, `satisfies`, `?`, `?.` (fixing `markedjs/marked` bundling), while preserving valid JavaScript comparisons inside expressions and in plain `.jsx` files.
+  - Added opt-in unused type-only import elision via `compile(code, { verbatimModuleSyntax: false })` and `pulsec --no-verbatim-module-syntax` (preserving `extends Mixin(A)`, `{ class() {} }` methods, ASI boundaries, and CR/U+2028/U+2029 line terminators).
+  - Added `--define` constant-condition folding and dead-branch elimination for `if` and ternary expressions in `minifier.c` / `bundler.c`, fixed `o[k] = 1` computed member keys so they no longer emit unnecessary `__esmW` wrappers, emitted relative `sources` in `--sourcemap`, and fixed `pulsec-minify --help` / unknown option handling.
+- **Type-Aware Lint & Type Checker Fixes (`@pulsec/lint@0.7.3`, `@pulsec/check@0.8.3`)**:
+  - `pulsec-lint` now auto-detects `./tsconfig.json` (with `--no-tsconfig` opt-out), fails closed with exit code 2 and actionable native decline reasons on TypeScript 7 instead of silently degrading to `no-debugger`, supports `--stats` / `--verbose`, caches all 6 built-in rules under `--preset strict --cache-dir`, summarizes skipped outside-tsconfig files to one line, reports chained `?.` at each `QuestionDotToken` without duplicates, and fixes `no-unnecessary-condition` false positives under `exactOptionalPropertyTypes: true` as well as `--fix` position matching on `no-debugger`.
+  - `pulsec-check-c` now accepts redundant explicit `strict` flags, default-value `noStrictGenericChecks: false` / `noPropertyAccessFromIndexSignature: false`, `allowSyntheticDefaultImports: true` (when implied), `allowImportingTsExtensions: true` with `NodeNext`, and `moduleDetection: "force"`, resolves `@types/<pkg>` for typeless JS packages, and exits early before parsing source files when `compilerOptions` declines (cutting 400-file decline time from ~104ms to 5.0ms).
+- **Analyzer, DTS, Node Loader & Test Runner Improvements (`@pulsec/analyzer@0.4.20`, `@pulsec/dts@0.2.24`, `@pulsec/node@0.1.27`, `@pulsec/test@0.1.6`)**:
+  - `@pulsec/analyzer` prioritizes sibling `.js`/`.jsx`/`.mjs`/`.cjs` over `.d.ts` (except when imported from `.d.ts`, including `paths` aliases), supports combining `--unused`, `--cycles`, and `--affected`, accepts directory inputs, and warns when an `--affected` target is outside the graph.
+  - `@pulsec/dts` formats diagnostic spans as `file:line:col` (omitting coordinates when unknown); `@pulsec/node` supports TypeScript 7 environments via `node-strip` fallback; `@pulsec/test` adds `test.each` / `it.each` / `describe.each` (including `.skip.each` / `.only.each`), `expect().toBeTypeOf()`, and `expect.unreachable()`.
+  - Added `--version` / `-V` across all `pulsec` family CLIs.
+- **Formal Verification**: Expanded C-with-PAL proof coverage to **753 PAL-proved handwritten C functions (27.2%)** and **1,394 / 3,405 total proved C functions (40.9%)** with `0` legacy functions.
+- **Synchronized Workspace Package Bumps**: Updated `@pulsec/analyzer@0.4.20`, `@pulsec/bundler@0.6.3`, `@pulsec/check@0.8.3`, `@pulsec/css@0.1.6`, `@pulsec/dts@0.2.24`, `@pulsec/lint@0.7.3`, `@pulsec/lsp@0.2.3`, `@pulsec/minifier@0.2.20`, `@pulsec/node@0.1.27`, `@pulsec/test@0.1.6`, `@pulsec/vite@0.3.24`, and `@pulsec/vitest@0.3.24`.
+
 ## [0.13.3] - 2026-12-23
 
 ### Performance

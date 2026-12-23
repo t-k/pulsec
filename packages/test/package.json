@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/test",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "homepage": "https://github.com/t-k/pulsec#readme",
   "repository": {
@@ -22,7 +22,7 @@
     "pulsec-test": "dist/bin/pulsec-test.mjs"
   },
   "dependencies": {
-    "@pulsec/node": "^0.1.26"
+    "@pulsec/node": "^0.1.27"
   },
   "exports": {
     ".": {
