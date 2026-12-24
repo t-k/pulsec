@@ -19,6 +19,15 @@ npx pulsec-node src/app.ts
 npx pulsec-node --strip --sourcemap src/app.ts
 ```
 
+### Behavior
+
+- **Resolution**: In a TypeScript file, `./b.js` means `b.ts` when both exist. The entry and imports from JavaScript files use the JavaScript file that exists, and fall back to TypeScript. `require()` follows the same rules.
+- **`import()` in CommonJS**: It stays `import()`, so `.cts` files can load ESM-only packages and modules with top-level `await`.
+- **New syntax**: Files that use decorators, `accessor` or `using` are lowered when the running Node.js cannot parse that syntax. This needs TypeScript 5.9–6.x. The strip mode reports an error instead.
+- **Source maps**: `--sourcemap` and `register({ sourceMap: true })` make stack traces show the original line and column. `node --enable-source-maps` works too.
+- **CLI process**: On POSIX systems `pulsec-node` replaces itself with the target, so signals reach the target directly. On Windows, and when started with an IPC channel, it runs the target as a child and relays signals, messages and the exit status.
+- **Node.js 22**: `require()` of an ES module from a transformed CommonJS file fails inside Node.js 22 itself (seen with 22.22.1). Use `import()` there.
+
 ### Without TypeScript 5.9–6.x
 
 Some files need the JavaScript API of TypeScript 5.9–6.x to compile. When it is missing, for example because only TypeScript 7 is installed, the loader first tries a transform that keeps the module syntax, and then Node.js's own type stripping. The result is used only if Node.js can run it in the module format of the file. Otherwise loading fails with the original error, as it does for `import x = require()` in an ES module. Install `typescript@6` for such files.

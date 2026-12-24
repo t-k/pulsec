@@ -3,11 +3,14 @@ import type { CompileDiagnostic, CompileOptions, SourceMapV3 } from 'pulsec';
 export interface NodeLoaderOptions {
   /** Compilation mode (`'transform'` lowers JSX/enum/namespace/decorators; `'strip'` erases types in place). */
   mode?: CompileOptions['mode'];
-  /** ECMAScript target (default: `'esnext'`). */
+  /** ECMAScript target (default: `'esnext'`, which still lowers syntax that the running Node.js cannot parse). */
   target?: CompileOptions['target'];
   /** JSX emit mode (default: `'automatic'`). */
   jsx?: CompileOptions['jsx'];
-  /** Append inline source maps for stack traces (default: `false`). */
+  /**
+   * Append inline source maps. `register()` also turns on Node.js source map support while it is registered.
+   * By default the module hooks follow `process.sourceMapsEnabled` (`--enable-source-maps`), and `transformFile()` appends none.
+   */
   sourceMap?: boolean;
   /** Enable legacy TypeScript experimental decorators. */
   experimentalDecorators?: boolean;

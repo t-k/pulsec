@@ -1,31 +1,34 @@
 'use strict';
 
+import type { SourceMapLike } from './source-map.cjs';
+
 const fs = require('node:fs') as typeof import('node:fs');
 const moduleApi = require('node:module') as typeof import('node:module') & {
   registerHooks?: (hooks: {
     resolve: ResolveHookSync;
     load: LoadHookSync;
   }) => { deregister?: () => void };
+  _resolveFilename: ResolveFilename;
 };
 const path = require('node:path') as typeof import('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url') as typeof import('node:url');
 const vm = require('node:vm') as typeof import('node:vm');
+const { composeSourceMaps } = require('./source-map.cjs') as {
+  composeSourceMaps(outer: SourceMapLike, inner: SourceMapLike): SourceMapLike;
+};
+
+type ResolveFilename = (
+  request: string,
+  parent?: { filename?: string | null } | null,
+  isMain?: boolean,
+  options?: { paths?: string[] },
+) => string;
 
 type CompileDiagnostic = {
   code?: string;
   message: string;
   start?: number;
   end?: number;
-};
-
-type SourceMapLike = {
-  version?: number;
-  file?: string;
-  sourceRoot?: string;
-  sources?: string[];
-  sourcesContent?: Array<string | null>;
-  names?: string[];
-  mappings: string;
 };
 
 type CompileOptions = {
@@ -183,6 +186,17 @@ function splitUrlSuffix(spec: string): { base: string; suffix: string } {
   else if (hIdx >= 0) cut = hIdx;
   if (cut < 0) return { base: spec, suffix: '' };
   return { base: spec.slice(0, cut), suffix: spec.slice(cut) };
+}
+
+/** TypeScriptのファイルか。ここからの`./b.js`は、TypeScriptの慣習どおり`b.ts`を先に探す。 */
+function isTypeScriptPath(filePath: string): boolean {
+  return /\.(?:tsx?|[mc]ts)$/i.test(filePath);
+}
+
+/** Node.js自身がTypeScriptに頼らずに見つけるファイルがあるか。拡張子とindexを補うのは`require()`と入口だけ。 */
+function hasNativeTarget(basePath: string, completes: boolean): boolean {
+  if (hasFileDirect(basePath)) return true;
+  return completes && ['.js', '.json', '.node', `${path.sep}index.js`].some(end => hasFileDirect(basePath + end));
 }
 
 function isInNodeModules(filePath: string): boolean {
@@ -508,6 +522,121 @@ function lacksTypeScript(result: CompileResult): boolean {
   );
 }
 
+/** 値としての`import()`の候補。文字列やコメントの中も拾うが、置き換えて必ず元に戻すので害はない。 */
+const DYNAMIC_IMPORT = /(?<![\w$.#])import(?=\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)\s*)*\()/g;
+
+/** 型の問い合わせ`typeof import("x")`を除いた候補。型だけのファイルで余分にコンパイルしないために使う。 */
+const LIKELY_DYNAMIC_IMPORT = new RegExp(`(?<!\\btypeof\\s+)${DYNAMIC_IMPORT.source}`);
+
+/** モジュールの構文を持つ行。型と一緒に消えても、CommonJSの出力には`__esModule`の印が要る。 */
+const MODULE_STATEMENT = /^[ \t]*(?:import\s+[\w${*"']|export\s+(?!=))/m;
+
+function hasDynamicImport(code: string): boolean {
+  return code.search(DYNAMIC_IMPORT) >= 0;
+}
+
+/** `.cts`と`.cjs`の名前では、コンパイラがモジュールの構文を必ずCommonJSに変える。それを避けるための名前。 */
+function neutralFileName(file: string): string {
+  return file.replace(/\.c(ts|js)$/i, '.$1');
+}
+
+/**
+ * CommonJSに変換する。コンパイラは`import()`も`require()`に変えるが、それではESMだけのパッケージやトップレベル`await`を
+ * 持つモジュールを読めない。そこで型を消したコードの`import`を同じ長さの識別子に置き換えて変換し、最後に戻す。
+ * 型を先に消すのは、`typeof import("x")`のような型の位置と区別するため。
+ */
+function compileCommonJs(raw: Buffer, options: CompileOptions, preserved?: CompileResult): CompileResult {
+  if (!raw.includes('import')) return compile(raw, options);
+  const source = raw.toString('utf8');
+  if (!LIKELY_DYNAMIC_IMPORT.test(source)) return compile(raw, options);
+  const erased = preserved ?? compile(raw, { ...options, file: neutralFileName(options.file), module: 'preserve' });
+  if (erased.code === null) return lacksTypeScript(erased) ? erased : compile(raw, options);
+  const erasedCode = erased.code;
+  if (!hasDynamicImport(erasedCode)) return compile(raw, options);
+  const placeholder = [...'0123456789abcdefghijklmnopqrstuvwxyz'].map(char => `$imp${char}$`).find(name => !erasedCode.includes(name));
+  if (placeholder === undefined) return compile(raw, options);
+  const masked = erasedCode.replace(DYNAMIC_IMPORT, () => placeholder);
+  const lostModuleSyntax = MODULE_STATEMENT.test(source) && !/^[ \t]*export\s*=/m.test(source) && !detectEsmSyntaxInJs(erasedCode);
+  const result = compile(lostModuleSyntax ? `${masked}\nexport {};\n` : masked, {
+    file: options.file.replace(/\.[^.\\/]+$/, '.js'),
+    mode: 'transform',
+    target: 'esnext',
+    module: 'cjs',
+    ...(options.sourceMap ? { sourceMap: true } : null),
+  });
+  if (result.code === null) {
+    // ESMの構文がなければ、型を消しただけのコードがそのままCommonJSとして動く。
+    return lacksTypeScript(result) && !detectEsmSyntaxInJs(erasedCode) ? erased : result;
+  }
+  return {
+    ...result,
+    backend: erased.backend,
+    code: result.code.replaceAll(placeholder, 'import'),
+    sourceMap: result.sourceMap && erased.sourceMap ? composeSourceMaps(result.sourceMap, erased.sourceMap) : null,
+  };
+}
+
+/** V8の版によって読めない構文。`mark`は、その構文なら必ず壊れ、文字列やコメントなら壊れない置き換えをする。 */
+const NEW_SYNTAX = [
+  {
+    name: 'decorators',
+    probe: '(class { @d m() {} })',
+    hint: /@(?=[\w$([\\]|[^\0-\x7f])/,
+    mark: (code: string) => code.replaceAll('@', '\u00a7'),
+  },
+  {
+    name: '`accessor` fields',
+    probe: '(class { accessor x })',
+    hint: /\baccessor[ \t]+(?!(?:in|instanceof|of|as|is|satisfies)\b)(?=[\w$#"'[\\]|[^\0-\x7f])/,
+    mark: (code: string) => code.replace(/\baccessor(?=[ \t])/g, 'accessor\u00a7'),
+  },
+  {
+    name: '`using` declarations',
+    probe: '{ using x = null }',
+    hint: /\busing[ \t]+(?!(?:in|instanceof|of|as|satisfies)\b)(?=[\w$\\]|[^\0-\x7f])/,
+    mark: (code: string) => code.replace(/\busing(?=[ \t])/g, 'using\u00a7'),
+  },
+];
+
+let unreadableSyntax: typeof NEW_SYNTAX | undefined;
+
+/** 実行中のV8が読めない構文のうち、ファイルが実際に使っているものの名前。 */
+function findUnreadableSyntax(raw: Buffer, options: CompileOptions): string[] {
+  unreadableSyntax ??= NEW_SYNTAX.filter(({ probe }) => {
+    try {
+      new vm.Script(probe);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  if (!raw.includes('@') && !raw.includes('accessor') && !raw.includes('using')) return [];
+  const source = raw.toString('utf8');
+  // 行頭からのコメントは先に除き、JSDocだけのファイルで余分にコンパイルしない。`*/`を含む行は残す。
+  const lines = source.split(/[\r\n]+/).filter(line => !/^\s*(?:\*|\/\/|\/\*)/.test(line) || line.includes('*/')).join('\n');
+  return unreadableSyntax.filter(({ name, hint, mark }) => {
+    if (name === 'decorators' && options.experimentalDecorators) return false;
+    if (!hint.test(lines)) return false;
+    const marked = mark(source);
+    const result = compile(marked, options);
+    if (result.code !== null) return false;
+    if (!lacksTypeScript(result)) return true;
+    // TypeScriptがないと、構文に関係なく失敗し得る。型の消去で確かめ、それでも決まらなければ後の経路に任せる。
+    const strip = { file: options.file, mode: 'strip', target: 'esnext', module: 'preserve' };
+    return compile(source, strip).code !== null && compile(marked, strip).code === null;
+  }).map(({ name }) => name);
+}
+
+/** V8が読めない構文を変換できないとき、構文の名前と対処を伝える診断。 */
+function unreadableSyntaxDiagnostic(names: string[], mode: string): CompileDiagnostic {
+  return {
+    code: 'UNSUPPORTED_SYNTAX',
+    message: `Node.js ${process.versions.node} cannot parse ${names.join(' and ')}. ${mode === 'strip'
+      ? 'The strip mode keeps this syntax; use the transform mode, which lowers it.'
+      : 'Lowering this syntax requires TypeScript 5.9.3-6.x; install typescript@6.'}`,
+  };
+}
+
 /**
  * V8が読めるモジュールか。型の消去はデコレーターやaccessorをそのまま残すので、読み込みで壊れる前にここで弾く。
  */
@@ -543,7 +672,7 @@ function compileWithoutTypeScript(
   const attempts: CompileOptions[] = [];
   // `import x = require()`と`export =`は、形を変えない変換ではCommonJSの書き方になり、モジュールの中では動かない。
   const interop = /\b(?:import\s+(?:type\s+)?[^\s'"{}*=;]+|export)\s*=(?!=)/.test(raw.toString('utf8'));
-  if (options.module !== 'preserve' && !interop) attempts.push({ ...options, module: 'preserve' });
+  if (options.module !== 'preserve' && !interop) attempts.push({ ...options, file: neutralFileName(options.file), module: 'preserve' });
   // 型の消去は新しい構文を残すので、古いtargetの代わりにはならない。
   if (options.target === 'esnext') attempts.push({ file: options.file, mode: 'strip', target: 'esnext', module: 'preserve' });
   for (const attempt of attempts) {
@@ -572,7 +701,7 @@ function transformFile(
   const st = fs.statSync(absPath);
   const mode = options.mode || 'transform';
   const jsx = options.jsx;
-  const target = options.target || 'esnext';
+  let target = options.target || 'esnext';
   const emitMap = Boolean(options.sourceMap);
   const experimentalDecorators = options.experimentalDecorators;
   const emitDecoratorMetadata = options.emitDecoratorMetadata;
@@ -618,31 +747,48 @@ function transformFile(
         ...(emitDecoratorMetadata ? { emitDecoratorMetadata: true } : null),
       });
 
+  const unreadable = target === 'esnext' ? findUnreadableSyntax(raw, { ...buildOpts('preserve'), sourceMap: false }) : [];
+  if (unreadable.length > 0) {
+    if (mode === 'strip') throw formatDiagnosticsError(absPath, [unreadableSyntaxDiagnostic(unreadable, mode)]);
+    // これらの構文を変換する最も新しいtarget。
+    target = 'es2024';
+  }
+  const fail = (failed: CompileResult): never => {
+    const diagnostics = failed.diagnostics || [];
+    throw formatDiagnosticsError(absPath, unreadable.length > 0 && lacksTypeScript(failed)
+      ? [...diagnostics, unreadableSyntaxDiagnostic(unreadable, mode)]
+      : diagnostics);
+  };
+
   let compileResult: CompileResult;
   if (!format) {
     // Package boundary has no explicit "type": compile once with module:'preserve' and
     // inspect the emitted JS with scope-aware ESM syntax detection.
     const preserved = compileWithoutTypeScript(raw, compile(raw, buildOpts('preserve')), null, buildOpts('preserve'));
-    if (preserved.code === null) {
-      throw formatDiagnosticsError(absPath, preserved.diagnostics || []);
+    if (preserved.code === null) return fail(preserved);
+    let esm = detectEsmSyntaxInJs(preserved.code);
+    const runnable = !esm;
+    if (esm && jsx !== 'classic' && (ext === '.jsx' || ext === '.tsx')) {
+      // JSXの自動ランタイムは`import`文を足す。書かれたコード自体の形式は、`import`を足さない出力で判定する。
+      const classic = compile(raw, { ...buildOpts('preserve'), jsx: 'classic', sourceMap: false });
+      if (classic.code !== null) esm = detectEsmSyntaxInJs(classic.code);
     }
-    if (detectEsmSyntaxInJs(preserved.code)) {
+    if (esm) {
       format = 'module';
       compileResult = preserved;
     } else {
       format = 'commonjs';
-      compileResult = mode === 'strip' ? preserved : compile(raw, buildOpts('cjs'));
-      // ここでのpreservedはESMの構文を含まず、そのままCommonJSとして動く。
-      if (lacksTypeScript(compileResult)) compileResult = preserved;
+      compileResult = mode === 'strip' ? preserved : compileCommonJs(raw, buildOpts('cjs'), preserved);
+      // ESMの構文を含まないpreservedは、そのままCommonJSとして動く。
+      if (runnable && lacksTypeScript(compileResult)) compileResult = preserved;
     }
   } else {
     const buildOptions = buildOpts(format === 'commonjs' ? 'cjs' : 'esm');
-    compileResult = compileWithoutTypeScript(raw, compile(raw, buildOptions), format, buildOptions);
+    const compiled = format === 'commonjs' && mode !== 'strip' ? compileCommonJs(raw, buildOptions) : compile(raw, buildOptions);
+    compileResult = compileWithoutTypeScript(raw, compiled, format, buildOptions);
   }
 
-  if (compileResult.code === null) {
-    throw formatDiagnosticsError(absPath, compileResult.diagnostics || []);
-  }
+  if (compileResult.code === null) return fail(compileResult);
 
   const finalCode = emitMap
     ? appendInlineSourceMap(compileResult.code, compileResult.sourceMap)
@@ -713,14 +859,69 @@ function createHooks(options: NodeLoaderOptions = {}): {
   load: LoadHookSync;
   cache: LoaderFsCache | null;
 } {
+  const { resolve, load, cache } = createLoader(options);
+  return { resolve, load, cache };
+}
+
+function createLoader(options: NodeLoaderOptions): {
+  resolve: ResolveHookSync;
+  load: LoadHookSync;
+  resolveRequire: RequireResolver;
+  cache: LoaderFsCache | null;
+} {
   const cache = options.cache === false ? null : (options.cache || new LoaderFsCache(options));
   const includeNodeModules = Boolean(options.includeNodeModules);
   const includeJs = Boolean(options.includeJs);
+
+  /**
+   * パスが指す、ローダーが変換するファイル。Node.js自身に任せるならnull。入口とJavaScriptの親は、実在するファイルを
+   * そのまま使う。TypeScriptの親は`./b.js`から`b.ts`を先に探すが、それが親自身なら実在するJavaScriptを使う。
+   */
+  const resolveFile = (basePath: string, parentPath: string | null, viaRequire: boolean): string | null => {
+    const handles = (filePath: string) =>
+      !isInternalLoaderOrCompilerPath(filePath) && (includeNodeModules || !isInNodeModules(filePath));
+    if (!handles(basePath)) return null;
+    let resolved: string | null;
+    if ((parentPath === null || !isTypeScriptPath(parentPath)) && hasNativeTarget(basePath, viaRequire)) {
+      resolved = hasFileDirect(basePath) ? basePath : null;
+    } else {
+      resolved = cache ? cache.resolveCandidate(basePath) : resolveCandidateUncached(basePath);
+      if (resolved !== null && resolved === parentPath && hasFileDirect(basePath)) resolved = basePath;
+    }
+    if (!resolved || isInternalLoaderOrCompilerPath(resolved) || !getTransformableExt(resolved, includeJs)) return null;
+    if (hasPreserveSymlinksFlag()) return resolved;
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+
+  const resolveRequire: RequireResolver = (request, parentPath, paths) => {
+    let directories: string[];
+    if (path.isAbsolute(request)) directories = [''];
+    else if (!/^\.\.?(?:\/|$)/.test(request) && !(path.sep === '\\' && /^\.\.?\\/.test(request))) return null;
+    else if (Array.isArray(paths)) directories = paths;
+    else directories = parentPath === null ? [] : [path.dirname(parentPath)];
+    if (parentPath !== null && !includeNodeModules && isInNodeModules(parentPath)) return null;
+    for (const directory of directories) {
+      const basePath = path.resolve(directory, request);
+      const found = resolveFile(basePath, parentPath, true);
+      if (found) return found;
+      // Node.jsが前のフォルダーで見つけるものを、後のフォルダーのTypeScriptで追い越さない。
+      if (hasNativeTarget(basePath, true)) return null;
+    }
+    return null;
+  };
 
   const resolve: ResolveHookSync = (specifier, context, nextResolve) => {
     if (isRelativeOrAbsPath(specifier)) {
       const { base: cleanSpec, suffix } = splitUrlSuffix(specifier);
       let candidateBase: string | null = null;
+      let parentPath: string | null = null;
+      if (context?.parentURL?.startsWith('file:')) {
+        parentPath = fileURLToPath(splitUrlSuffix(context.parentURL).base);
+      }
       if (cleanSpec.startsWith('file:')) {
         try {
           candidateBase = fileURLToPath(cleanSpec);
@@ -729,39 +930,21 @@ function createHooks(options: NodeLoaderOptions = {}): {
         }
       } else if (path.isAbsolute(cleanSpec)) {
         candidateBase = cleanSpec;
-      } else if (context && context.parentURL && context.parentURL.startsWith('file:')) {
-        const { base: cleanParent } = splitUrlSuffix(context.parentURL);
-        const parentPath = fileURLToPath(cleanParent);
+      } else if (parentPath !== null) {
         if (!includeNodeModules && isInNodeModules(parentPath)) {
           return nextResolve(specifier, context);
         }
         candidateBase = path.resolve(path.dirname(parentPath), cleanSpec);
       }
 
-      if (
-        candidateBase
-        && !isInternalLoaderOrCompilerPath(candidateBase)
-        && (includeNodeModules || !isInNodeModules(candidateBase))
-      ) {
-        const resolved = cache
-          ? cache.resolveCandidate(candidateBase)
-          : resolveCandidateUncached(candidateBase);
-        if (resolved && !isInternalLoaderOrCompilerPath(resolved)) {
-          const ext = getTransformableExt(resolved, includeJs);
-          if (ext) {
-            let finalPath = resolved;
-            if (!hasPreserveSymlinksFlag()) {
-              try {
-                finalPath = fs.realpathSync(resolved);
-              } catch {
-                // fall back to resolved path
-              }
-            }
-            return {
-              url: `${pathToFileURL(finalPath).href}${suffix}`,
-              shortCircuit: true,
-            };
-          }
+      if (candidateBase) {
+        const viaRequire = parentPath === null || Boolean(context?.conditions?.includes('require'));
+        const found = resolveFile(candidateBase, parentPath, viaRequire);
+        if (found) {
+          return {
+            url: `${pathToFileURL(found).href}${suffix}`,
+            shortCircuit: true,
+          };
         }
       }
     }
@@ -788,7 +971,7 @@ function createHooks(options: NodeLoaderOptions = {}): {
       return nextLoad(url, context);
     }
 
-    const transformed = transformFile(filePath, options, cache);
+    const transformed = transformForNode(filePath, options, cache);
     if (!transformed) {
       return nextLoad(url, context);
     }
@@ -799,7 +982,75 @@ function createHooks(options: NodeLoaderOptions = {}): {
     };
   };
 
-  return { resolve, load, cache };
+  return { resolve, load, resolveRequire, cache };
+}
+
+/** Node.jsのソースマップ機能が有効なら、`sourceMap`の指定がなくてもマップを付ける。 */
+function transformForNode(
+  filePath: string,
+  options: NodeLoaderOptions,
+  cache: LoaderFsCache | null,
+): TransformFileResult | null {
+  if (options.sourceMap !== undefined || !process.sourceMapsEnabled) return transformFile(filePath, options, cache);
+  try {
+    return transformFile(filePath, { ...options, sourceMap: true }, cache);
+  } catch (err) {
+    // マップを作るためだけにTypeScriptが要るファイルを、頼まれていないマップのために失敗させない。
+    if (!lacksTypeScript({ code: null, backend: '', sourceMap: null, diagnostics: (err as NodeError).diagnostics })) throw err;
+    return transformFile(filePath, options, cache);
+  }
+}
+
+type RequireResolver = (request: string, parentPath: string | null, paths?: string[]) => string | null;
+
+const requireResolvers: RequireResolver[] = [];
+let originalResolveFilename: ResolveFilename | null = null;
+
+/**
+ * 古い版のNode.jsは、フックがソースを返したCommonJSの`require()`をフックに通さず、`Module._resolveFilename`だけを呼ぶ。
+ * そこでも同じ解決をする。後から登録したものを先に使う。
+ */
+const resolveFilename: ResolveFilename = function (this: unknown, request, parent, isMain, options) {
+  if (typeof request === 'string') {
+    for (let i = requireResolvers.length - 1; i >= 0; i--) {
+      const found = requireResolvers[i](request, parent?.filename ?? null, options?.paths);
+      if (found) return found;
+    }
+  }
+  return (originalResolveFilename as ResolveFilename).call(this, request, parent, isMain, options);
+};
+
+function addRequireResolver(resolver: RequireResolver): () => void {
+  requireResolvers.push(resolver);
+  // ほかのツールが上から包んだままなら、その中でこの関数はまだ呼ばれるので、二重には包まない。
+  if (originalResolveFilename === null) {
+    originalResolveFilename = moduleApi._resolveFilename;
+    moduleApi._resolveFilename = resolveFilename;
+  }
+  return () => {
+    requireResolvers.splice(requireResolvers.lastIndexOf(resolver), 1);
+    if (requireResolvers.length === 0 && moduleApi._resolveFilename === resolveFilename) {
+      moduleApi._resolveFilename = originalResolveFilename as ResolveFilename;
+      originalResolveFilename = null;
+    }
+  };
+}
+
+let sourceMapUsers = 0;
+let enabledSourceMaps = false;
+
+/** Node.jsのソースマップ機能を有効にする。元から有効だったときは、戻すときにも触らない。 */
+function useSourceMaps(): () => void {
+  if (sourceMapUsers++ === 0 && !process.sourceMapsEnabled) {
+    process.setSourceMapsEnabled(true);
+    enabledSourceMaps = true;
+  }
+  return () => {
+    if (--sourceMapUsers === 0 && enabledSourceMaps) {
+      process.setSourceMapsEnabled(false);
+      enabledSourceMaps = false;
+    }
+  };
 }
 
 const activeRegistrations: LoaderRegistration[] = [];
@@ -811,8 +1062,10 @@ function register(options: NodeLoaderOptions = {}): LoaderRegistration {
   if (typeof moduleApi.registerHooks !== 'function') {
     throw new Error('@pulsec/node requires Node.js with module.registerHooks support (^22.18.0 || >=24.11.0)');
   }
-  const { resolve, load, cache } = createHooks(options);
+  const { resolve, load, resolveRequire, cache } = createLoader(options);
   const handle = moduleApi.registerHooks({ resolve, load });
+  const removeRequireResolver = addRequireResolver(resolveRequire);
+  const releaseSourceMaps = options.sourceMap ? useSourceMaps() : null;
   let deregistered = false;
   const registration: LoaderRegistration = {
     unregister() {
@@ -821,6 +1074,8 @@ function register(options: NodeLoaderOptions = {}): LoaderRegistration {
       if (handle && typeof handle.deregister === 'function') {
         handle.deregister();
       }
+      removeRequireResolver();
+      releaseSourceMaps?.();
       const idx = activeRegistrations.lastIndexOf(registration);
       if (idx >= 0) activeRegistrations.splice(idx, 1);
     },
