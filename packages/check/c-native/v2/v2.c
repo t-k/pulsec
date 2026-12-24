@@ -943,9 +943,11 @@ void v2_run_project(Project *p) {
     prop->type = v2_type(&graph, (V2Type){.kind = TYPE_UNIQUE,
         .literal = format(&p->arena, "typeof Symbol.%s", prop->name)});
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
+  uint32_t *pending_augmentations = NEW(&p->arena, uint32_t);
   for (size_t i = 0; i < p->count; i++) {
     modules[i].decline = "";
     modules[i].extended_lib = program.extended_lib;
+    modules[i].pending_augmentations = pending_augmentations;
   }
   Traversal traversal = {.program = &program, .units = units, .modules = modules, .graph = &graph,
                          .stack = alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t)),
@@ -953,6 +955,8 @@ void v2_run_project(Project *p) {
                          .queue = alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
   bool *imported = alloc_zero(&p->arena, (p->count + 1) * sizeof *imported);
   bool *extends_scope = alloc_zero(&p->arena, (p->count + 1) * sizeof *extends_scope);
+  bool *augments = alloc_zero(&p->arena, (p->count + 1) * sizeof *augments);
+  bool *augmented = alloc_zero(&p->arena, (p->count + 1) * sizeof *augmented);
   for (size_t i = 0; i < p->count; i++) {
     Module *m = p->files[i];
     for (Edge *e = m->edges; e; e = e->next)
@@ -974,8 +978,12 @@ void v2_run_project(Project *p) {
       /* declare moduleの拡張先は、拡張する側より先に検査を終えていなければならない。 */
       Module *target = augmentation_target(p, &p->arena, m,
           format(&p->arena, "%.*s", (int)a->atoms[name].length, src + a->atoms[name].start));
-      if (target && target->v2_index < p->count && units[target->v2_index].module == target)
+      if (target && target->v2_index < p->count && units[target->v2_index].module == target) {
         imported[target->v2_index] = true;
+        augmented[target->v2_index] = true;
+        augments[i] = true;
+        ++*pending_augmentations;
+      }
     }
   }
   for (size_t i = 0; i < p->count; i++)
@@ -1001,6 +1009,34 @@ void v2_run_project(Project *p) {
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
       check_unit(&traversal, i, 0);
+  /* 足したメンバーを使うモジュールは、拡張する側をimportしているとは限らない。拡張先、拡張する側の順に済ませる。
+     拡張する側も、拡張先をimportしているとは限らない。 */
+  for (size_t i = 0; i < p->count; i++)
+    if (augmented[i])
+      check_unit(&traversal, i, 0);
+  for (size_t i = 0; i < p->count; i++)
+    if (augments[i]) {
+      /* 別の拡張が足したメンバー（.name）を使う拡張は、その拡張の後に調べる。 */
+      for (size_t j = 0; j < p->count; j++) {
+        if (j == i || !augments[j])
+          continue;
+        const V2Ast *a = &units[j].ast;
+        const char *src = p->files[j]->source + (!strncmp(p->files[j]->source, "\xef\xbb\xbf", 3) ? 3 : 0);
+        bool used = false;
+        for (uint32_t k = 0; !used && k < a->nodes_len; k++) {
+          V2AstNode n = a->nodes[k];
+          if ((n.kind != KMethodSignature && n.kind != KPropertySignature) || !n.child_count || n.parent == V2_NONE)
+            continue;
+          uint32_t block = a->nodes[n.parent].parent, name = a->children[n.first_child];
+          if (block == V2_NONE || a->nodes[block].kind != KModuleBlock || a->nodes[name].kind != KIdentifier)
+            continue;
+          used = strstr(p->files[i]->source, format(&p->arena, ".%.*s", (int)a->atoms[name].length, src + a->atoms[name].start));
+        }
+        if (used)
+          check_unit(&traversal, j, 0);
+      }
+      check_unit(&traversal, i, 0);
+    }
   for (size_t i = 0; i < p->count; i++)
     check_unit(&traversal, i, 0);
   check_deferred(&traversal);

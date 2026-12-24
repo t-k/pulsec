@@ -1630,6 +1630,10 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     return relate(g, a->heritage, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_ARRAY && b->kind == TYPE_COLLECTION && eq(b->literal, "Iterable") && b->count >= 1)
     return relate(g, a->base, b->members[0], &current, depth + 1, unknown);
+  /* 上書きしたメンバーは未検査なので、継承元で代入できるときだけ確定する。 */
+  if (a->kind == TYPE_RECORD && b->kind == TYPE_COLLECTION && g->types[a->heritage].kind == TYPE_COLLECTION &&
+      (eq(g->types[a->heritage].literal, "Map") || eq(g->types[a->heritage].literal, "Set")))
+    return relate(g, a->heritage, to, &current, depth + 1, unknown) == REL_TRUE ? REL_TRUE : incomplete(unknown);
   if (a->kind == TYPE_COLLECTION && b->kind == TYPE_COLLECTION) {
     if (eq(a->literal, "Map") && a->count == 2 && eq(b->literal, "Iterable") && b->count >= 1) {
       V2Type elem = g->types[b->members[0]];

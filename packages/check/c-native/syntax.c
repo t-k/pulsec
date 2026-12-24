@@ -112,10 +112,27 @@ static size_t scan_unicode_prop_end(_array const uint8_t *s, size_t len, size_t 
 /* A property escape is a single regex atom. Validate the property name
    before retrying the compiler recognizer on a same-length literal view. */
 static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
+  /* General_Categoryの値（短い名前と長い名前）。ここまではgc=の右辺にも書ける。 */
   static const char *const properties[] = {
-    "L", "Lu", "Ll", "Emoji", "Emoji_Presentation", "Emoji_Modifier", "Emoji_Modifier_Base",
-    "Extended_Pictographic", NULL
+    "L", "LC", "Lu", "Ll", "Lt", "Lm", "Lo", "M", "Mn", "Mc", "Me", "N", "Nd", "Nl", "No",
+    "P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "S", "Sm", "Sc", "Sk", "So", "Z", "Zs", "Zl", "Zp",
+    "C", "Cc", "Cf", "Cs", "Co", "Cn",
+    "Letter", "Cased_Letter", "Uppercase_Letter", "Lowercase_Letter", "Titlecase_Letter", "Modifier_Letter", "Other_Letter",
+    "Mark", "Combining_Mark", "Nonspacing_Mark", "Spacing_Mark", "Enclosing_Mark",
+    "Number", "Decimal_Number", "digit", "Letter_Number", "Other_Number",
+    "Punctuation", "punct", "Connector_Punctuation", "Dash_Punctuation", "Open_Punctuation", "Close_Punctuation",
+    "Initial_Punctuation", "Final_Punctuation", "Other_Punctuation",
+    "Symbol", "Math_Symbol", "Currency_Symbol", "Modifier_Symbol", "Other_Symbol",
+    "Separator", "Space_Separator", "Line_Separator", "Paragraph_Separator",
+    "Other", "Control", "cntrl", "Format", "Surrogate", "Private_Use", "Unassigned",
+    /* 真偽値のプロパティ。 */
+    "ASCII", "ASCII_Hex_Digit", "AHex", "Alphabetic", "Alpha", "Any", "Assigned", "Lowercase", "Lower", "Uppercase", "Upper",
+    "White_Space", "space", "ID_Start", "IDS", "ID_Continue", "IDC", "XID_Start", "XIDS", "XID_Continue", "XIDC", "Math", "Dash",
+    "Hex_Digit", "Hex", "Ideographic", "Ideo",
+    "Emoji", "EPres", "Emoji_Presentation", "EMod", "Emoji_Modifier", "EBase", "Emoji_Modifier_Base", "EComp", "Emoji_Component",
+    "Extended_Pictographic", "ExtPict", NULL
   };
+  enum { CATEGORIES = 80 };
   const char *s = l->m->source;
   TmtPulseParser_cursor failed = {0};
   bool changed = false, in_class = false;
@@ -138,12 +155,19 @@ static TmtPulseParser_cursor unicode_regex(Lexer *l, unsigned at) {
       continue;
     unsigned name = i + 2;
     i = (unsigned)scan_unicode_prop_end((const uint8_t *)s, l->m->size, name);
+    bool category = s[i] == '=';
+    if (category) {
+      if (strncmp(s + name, "gc=", 3) && strncmp(s + name, "General_Category=", 17))
+        return failed;
+      name = i + 1;
+      i = (unsigned)scan_unicode_prop_end((const uint8_t *)s, l->m->size, name);
+    }
     if (s[i] != '}' || (in_class && (s[start - 1] == '-' || s[i + 1] == '-')))
       return failed;
     unsigned p = 0;
     while (properties[p] && (strlen(properties[p]) != i - name || strncmp(properties[p], s + name, i - name)))
       p++;
-    if (!properties[p])
+    if (!properties[p] || (category && p >= CATEGORIES))
       return failed;
     memset(l->view + start, 'x', i - start + 1);
     changed = true;
