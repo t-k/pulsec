@@ -13,6 +13,8 @@ typedef struct {
   bool ok;      /* true on native success, false when caller should fall back to TypeScript. */
   bool ascii;   /* true when input (and output) is pure ASCII (enables fast latin1 string creation). */
   bool verified;/* true when every skipped initializer/body passed strict C11 grammar validation (no V8 check needed). */
+  char *js;     /* An unverified `.tsx` file only: the JavaScript to check with V8, or NULL. Caller frees with free(). */
+  size_t js_len;
 } tmt_dts_result_t;
 
 /*

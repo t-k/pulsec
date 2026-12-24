@@ -40,6 +40,7 @@ enum {
   DV_TOK_OP,         /* multi-char operator */
   DV_TOK_ASSIGN,     /* =, +=, -=, *=, /=, %=, **=, <<=, >>=, >>>=, &=, |=, ^=, &&=, ||=, ??= */
   DV_TOK_INCDEC,     /* ++, -- */
+  DV_TOK_PRIVATE,    /* #name, accepted only after `.`; the emitter checks that a class declares it */
 };
 
 enum {
@@ -95,6 +96,11 @@ typedef struct {
   bool in_loop;
   bool in_switch;
   bool in_fn;
+  /* Names of the enclosing labelled statements; those of this function start at `label_base`. */
+  uint32_t label_base;
+  uint32_t label_count;
+  uint32_t label_start[4];
+  uint32_t label_end[4];
   uint32_t steps;
   uint32_t max_steps;
   dv_tok_t tok;
@@ -138,7 +144,7 @@ static inline dv_t dv_init(_array const uint8_t *src, uint32_t start, uint32_t e
   _ensures(return.end == end && return.pos == start && return.steps == 0U && return.max_steps >= 256U)
 {
   const uint32_t budget = dv_step_budget(start, end);
-  return (dv_t){ src, end, start, true, in_async, in_gen, false, false, in_fn, 0U, budget, { 0 } };
+  return (dv_t){ src, end, start, true, in_async, in_gen, false, false, in_fn, 0U, 0U, { 0 }, { 0 }, 0U, budget, { 0 } };
 }
 
 typedef struct {
@@ -415,7 +421,31 @@ static inline bool dv_scan_template_tail_range(
 static bool dv_scan_template_tail(dv_t *p, uint32_t start) {
   uint32_t next_pos = 0U;
   uint8_t kind = DV_TOK_EOF;
-  if (!dv_scan_template_tail_range(p->src, p->end, p->pos, &next_pos, &kind)) return false;
+  if (!dv_scan_template_tail_range(p->src, p->end, p->pos, &next_pos, &kind)) {
+    /* The scan stops at `\xHH`, `\uHHHH` and `\0`: step over them here. */
+    uint32_t i = p->pos;
+    for (;; i++) {
+      if (i >= p->end) return false;
+      const uint8_t c = p->src[i];
+      if (c == '`') { kind = DV_TOK_TPL_FULL; next_pos = i + 1U; break; }
+      if (c == '$' && i + 1U < p->end && p->src[i + 1U] == '{') { kind = DV_TOK_TPL_HEAD; next_pos = i + 2U; break; }
+      if (c != '\\') continue;
+      if (++i >= p->end) return false;
+      const uint8_t esc = p->src[i];
+      if (esc == '0') {
+        if (i + 1U < p->end && p->src[i + 1U] >= '0' && p->src[i + 1U] <= '9') return false;
+      } else if (esc >= '1' && esc <= '9') {
+        return false;
+      } else if (esc == 'x' || esc == 'u') {
+        const uint32_t digits = esc == 'x' ? 2U : 4U;
+        if (digits >= p->end - i) return false;
+        for (uint32_t k = 0; k < digits; k++) {
+          const uint8_t h = p->src[++i];
+          if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return false;
+        }
+      }
+    }
+  }
   p->pos = next_pos;
   p->tok = (dv_tok_t){ kind, '`', DV_KW_NONE, false, start, p->pos };
   p->allow_regex = (kind == DV_TOK_TPL_HEAD);
@@ -562,8 +592,20 @@ static bool dv_next_slow(dv_t *p, uint32_t i, bool nl) {
         if (src[i] == '\\') {
           if (i + 1U >= end) return false;
           const uint8_t esc = src[i + 1U];
-          if (esc == 'x' || esc == 'u' || (esc >= '0' && esc <= '9')) return false;
           i += 2U;
+          if (esc == '0') {
+            if (i < end && src[i] >= '0' && src[i] <= '9') return false; /* legacy octal */
+          } else if (esc >= '1' && esc <= '9') {
+            return false;
+          } else if (esc == 'x' || esc == 'u') {
+            /* `\xHH`, `\uHHHH`; `\u{...}` is left to the full check */
+            const uint32_t stop = i + (esc == 'x' ? 2U : 4U);
+            if (stop > end) return false;
+            for (; i < stop; i++) {
+              const uint8_t h = src[i];
+              if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return false;
+            }
+          }
         } else {
           i++;
         }
@@ -777,6 +819,16 @@ static bool dv_next_slow(dv_t *p, uint32_t i, bool nl) {
       }
       p->allow_regex = true;
       return true;
+    case '#': {
+      uint32_t e = i + 1U;
+      if (e >= end || !dv_is_id_start(src[e])) return false;
+      while (e < end && dv_is_id_cont(src[e])) e++;
+      if (e < end && (src[e] == '\\' || src[e] >= 0x80U)) return false;
+      p->pos = e;
+      p->tok = (dv_tok_t){ DV_TOK_PRIVATE, '#', DV_KW_NONE, nl, start, e };
+      p->allow_regex = false;
+      return true;
+    }
     case '/':
       if (p->allow_regex) {
         i++;
@@ -882,6 +934,7 @@ static bool dv_parse_stmt(dv_t *p, uint32_t depth);
 static bool dv_parse_block(dv_t *p, uint32_t depth);
 static bool dv_parse_type(dv_t *p, uint32_t depth);
 static bool dv_parse_binding_pattern(dv_t *p, uint32_t depth);
+static inline bool dv_is_word(const dv_t *p, const char *w, uint32_t len);
 
 static inline bool dv_is_binding_id(const dv_t *p)
   _requires(p->tok.kw < DV_KW_COUNT)
@@ -1189,6 +1242,8 @@ static bool dv_parse_type_primary(dv_t *p, uint32_t depth) {
     goto postfix;
   }
   if (p->tok.kind == DV_TOK_ID) {
+    if (dv_kw_reserved[p->tok.kw] && !dv_is_kw(p, DV_KW_NULL) && !dv_is_kw(p, DV_KW_THIS) && !dv_is_kw(p, DV_KW_TRUE) &&
+        !dv_is_kw(p, DV_KW_FALSE) && !dv_is_kw(p, DV_KW_VOID)) return false;
     if (!dv_next(p)) return false;
     while (dv_is_punc(p, '.')) {
       if (!dv_next(p) || p->tok.kind != DV_TOK_ID || !dv_next(p)) return false;
@@ -1348,10 +1403,11 @@ static bool dv_parse_fn_params(dv_t *p, uint32_t depth) {
 static bool dv_parse_fn_tail(dv_t *p, uint32_t depth, bool is_async, bool is_gen) {
   if (dv_is_punc(p, '<') && !dv_parse_type_params(p, depth + 1U)) return false;
   const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch, prev_fn = p->in_fn;
+  const uint32_t prev_label = p->label_base;
   p->in_async = is_async;
   p->in_gen = is_gen;
   p->in_loop = false;
-  p->in_switch = false;
+  p->in_switch = false; p->label_base = p->label_count;
   p->in_fn = true;
   bool ok = dv_parse_fn_params(p, depth + 1U);
   if (ok && dv_is_punc(p, ':')) {
@@ -1361,7 +1417,7 @@ static bool dv_parse_fn_tail(dv_t *p, uint32_t depth, bool is_async, bool is_gen
   p->in_async = prev_async;
   p->in_gen = prev_gen;
   p->in_loop = prev_loop;
-  p->in_switch = prev_sw;
+  p->in_switch = prev_sw; p->label_base = prev_label;
   p->in_fn = prev_fn;
   return ok;
 }
@@ -1393,12 +1449,13 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
     dv_mark_t m = dv_save(p);
     if (dv_parse_type_params(p, depth + 1U)) {
       const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch, prev_fn = p->in_fn;
-      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->in_fn = true;
+      const uint32_t prev_label = p->label_base;
+      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->label_base = p->label_count; p->in_fn = true;
       bool ok = dv_parse_fn_params(p, depth + 1U);
       if (ok && dv_is_punc(p, ':')) ok = dv_next(p) && dv_parse_type(p, depth + 1U);
       if (ok) ok = (p->tok.kind == DV_TOK_ARROW) && !p->tok.had_nl && dv_next(p);
       if (ok) ok = dv_is_punc(p, '{') ? dv_parse_block(p, depth + 1U) : dv_parse_expr(p, depth + 1U, false, true);
-      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->in_fn = prev_fn;
+      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
       if (ok) return true;
     }
     dv_restore(p, m);
@@ -1419,8 +1476,9 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
         return dv_parse_fn_tail(p, depth + 1U, true, is_gen);
       }
       if (dv_is_punc(p, '(') || dv_is_punc(p, '<') || dv_is_binding_id(p)) {
-        const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch;
-        p->in_async = true; p->in_gen = false; p->in_loop = false; p->in_switch = false;
+        const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch, prev_fn = p->in_fn;
+        const uint32_t prev_label = p->label_base;
+        p->in_async = true; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->label_base = p->label_count; p->in_fn = true;
         bool ok = true;
         if (dv_is_binding_id(p)) {
           ok = dv_next(p);
@@ -1431,10 +1489,10 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
         }
         if (ok && p->tok.kind == DV_TOK_ARROW && !p->tok.had_nl) {
           ok = dv_next(p) && (dv_is_punc(p, '{') ? dv_parse_block(p, depth + 1U) : dv_parse_expr(p, depth + 1U, false, true));
-          p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw;
+          p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
           return ok;
         }
-        p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw;
+        p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
       }
     }
     dv_restore(p, m);
@@ -1461,6 +1519,21 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
     return true;
   }
 
+  /* `import(specifier[, options])` or `import.meta` */
+  if (dv_is_kw(p, DV_KW_IMPORT)) {
+    if (!dv_next(p)) return false;
+    if (dv_is_punc(p, '.')) {
+      return dv_next(p) && dv_is_word(p, "meta", 4) && dv_next(p);
+    }
+    if (!dv_is_punc(p, '(') || !dv_next(p) || !dv_parse_expr(p, depth + 1U, false, true)) return false;
+    if (dv_is_punc(p, ',')) {
+      if (!dv_next(p)) return false;
+      if (!dv_is_punc(p, ')') && !dv_parse_expr(p, depth + 1U, false, true)) return false;
+      if (dv_is_punc(p, ',') && !dv_next(p)) return false;
+    }
+    return dv_is_punc(p, ')') && dv_next(p);
+  }
+
   /* Literals, `this`, `super`, identifiers, or single-param arrow `x => ...` */
   if (p->tok.kind == DV_TOK_NUM || p->tok.kind == DV_TOK_STR || p->tok.kind == DV_TOK_REGEX ||
       p->tok.kind == DV_TOK_TPL_FULL || dv_is_kw(p, DV_KW_TRUE) || dv_is_kw(p, DV_KW_FALSE) ||
@@ -1480,9 +1553,10 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
     if (!dv_next(p)) return false;
     if (p->tok.kind == DV_TOK_ARROW && !p->tok.had_nl) {
       const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch, prev_fn = p->in_fn;
-      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->in_fn = true;
+      const uint32_t prev_label = p->label_base;
+      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->label_base = p->label_count; p->in_fn = true;
       bool ok = dv_next(p) && (dv_is_punc(p, '{') ? dv_parse_block(p, depth + 1U) : dv_parse_expr(p, depth + 1U, false, true));
-      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->in_fn = prev_fn;
+      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
       return ok;
     }
     if (lval_out) *lval_out = true;
@@ -1514,15 +1588,16 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
     if (maybe_arrow) {
       dv_mark_t m = dv_save(p);
       const bool prev_async = p->in_async, prev_gen = p->in_gen, prev_loop = p->in_loop, prev_sw = p->in_switch, prev_fn = p->in_fn;
-      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->in_fn = true;
+      const uint32_t prev_label = p->label_base;
+      p->in_async = false; p->in_gen = false; p->in_loop = false; p->in_switch = false; p->label_base = p->label_count; p->in_fn = true;
       bool ok = dv_parse_fn_params(p, depth + 1U);
       if (ok && dv_is_punc(p, ':')) ok = dv_next(p) && dv_parse_type(p, depth + 1U);
       if (ok && p->tok.kind == DV_TOK_ARROW && !p->tok.had_nl) {
         ok = dv_next(p) && (dv_is_punc(p, '{') ? dv_parse_block(p, depth + 1U) : dv_parse_expr(p, depth + 1U, false, true));
-        p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->in_fn = prev_fn;
+        p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
         return ok;
       }
-      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->in_fn = prev_fn;
+      p->in_async = prev_async; p->in_gen = prev_gen; p->in_loop = prev_loop; p->in_switch = prev_sw; p->label_base = prev_label; p->in_fn = prev_fn;
       dv_restore(p, m);
     }
     if (!dv_next(p) || !dv_parse_expr(p, depth + 1U, true, true)) return false;
@@ -1559,9 +1634,12 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
   /* Object literal */
   if (dv_is_punc(p, '{')) {
     if (!dv_next(p)) return false;
+    /* Also a destructuring target `{ a, b: c.d } = ...` when every value is assignable. */
+    bool all_lval = true;
     while (!dv_is_punc(p, '}')) {
       if (p->tok.kind == DV_TOK_EOF) return false;
       if (p->tok.kind == DV_TOK_DOTDOTDOT) {
+        all_lval = false;
         if (!dv_next(p) || !dv_parse_expr(p, depth + 1U, false, true)) return false;
       } else {
         bool is_async = false, is_gen = false;
@@ -1589,15 +1667,20 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
           if (!dv_next(p)) return false;
         } else if (p->tok.kind == DV_TOK_ID) {
           shorthand_ok = dv_is_binding_id(p);
+          const bool strict_id = dv_is_strict_binding_id(p);
           if (!dv_next(p)) return false;
+          if (!strict_id && !dv_is_punc(p, ':')) all_lval = false;
         } else {
           return false;
         }
         if (dv_is_punc(p, '(') || dv_is_punc(p, '<')) {
+          all_lval = false;
           if (!dv_parse_fn_tail(p, depth + 1U, is_async, is_gen)) return false;
         } else if (dv_is_punc(p, ':')) {
           if (is_async || is_gen) return false;
-          if (!dv_next(p) || !dv_parse_expr(p, depth + 1U, false, true)) return false;
+          uint8_t value_lval = 0;
+          if (!dv_next(p) || !dv_parse_expr_ex(p, depth + 1U, false, true, &value_lval)) return false;
+          if (value_lval == 0) all_lval = false;
         } else if (shorthand_ok && !is_async && !is_gen) {
           /* Shorthand property `{ x }` */
         } else {
@@ -1611,6 +1694,7 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
         return false;
       }
     }
+    if (lval_out && all_lval) *lval_out = true;
     return dv_next(p);
   }
 
@@ -1620,7 +1704,12 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
 static bool dv_parse_postfix(dv_t *p, uint32_t depth, bool *lval_out) {
   bool lval = false;
   bool has_opt = false;
+  const bool is_super = dv_is_kw(p, DV_KW_SUPER);
+  const bool is_pattern = dv_is_punc(p, '[') || dv_is_punc(p, '{');
   if (!dv_parse_primary(p, depth + 1U, &lval)) return false;
+  /* `[a]` and `{ a }` are targets of `=` only: not of `++`, `+=` or `!`. */
+  if (is_pattern && lval && !(p->tok.kind == DV_TOK_ASSIGN && p->tok.end - p->tok.start == 1U) &&
+      !dv_is_punc(p, ',') && !dv_is_punc(p, ']') && !dv_is_punc(p, '}') && !dv_is_kw(p, DV_KW_OF) && !dv_is_kw(p, DV_KW_IN)) lval = false;
   for (;;) {
     if (dv_is_punc(p, '.') || p->tok.kind == DV_TOK_QDOT) {
       const bool qdot = (p->tok.kind == DV_TOK_QDOT);
@@ -1632,7 +1721,7 @@ static bool dv_parse_postfix(dv_t *p, uint32_t depth, bool *lval_out) {
       } else if (qdot && dv_is_punc(p, '(')) {
         if (!dv_parse_args(p, depth + 1U)) return false;
         lval = false;
-      } else if (p->tok.kind == DV_TOK_ID) {
+      } else if (p->tok.kind == DV_TOK_ID || (p->tok.kind == DV_TOK_PRIVATE && !is_super && !has_opt)) {
         if (!dv_next(p)) return false;
         lval = !has_opt;
       } else {
@@ -1645,11 +1734,13 @@ static bool dv_parse_postfix(dv_t *p, uint32_t depth, bool *lval_out) {
       if (!dv_parse_args(p, depth + 1U)) return false;
       lval = false;
     } else if (dv_is_punc(p, '!') && !p->tok.had_nl) {
+      p->allow_regex = false; /* a `/` after a non-null assertion divides (`x! / y`) */
       if (!dv_next(p)) return false;
       /* TS non-null assertion preserves assignability of its operand (`obj.prop! |= flag`). */
     } else if (p->tok.kind == DV_TOK_INCDEC && !p->tok.had_nl) {
       if (!lval || !dv_next(p)) return false;
       lval = false;
+      break; /* nothing can follow `x++` but a binary operator */
     } else if (p->tok.kind == DV_TOK_TPL_FULL && !p->tok.had_nl) {
       if (!dv_next(p)) return false;
       lval = false;
@@ -1688,7 +1779,11 @@ static bool dv_parse_unary(dv_t *p, uint32_t depth, bool *lval_out) {
   }
   if (dv_is_punc(p, '!') || dv_is_punc(p, '~') || dv_is_punc(p, '+') || dv_is_punc(p, '-') ||
       dv_is_kw(p, DV_KW_TYPEOF) || dv_is_kw(p, DV_KW_VOID) || dv_is_kw(p, DV_KW_DELETE)) {
-    return dv_next(p) && dv_parse_unary(p, depth + 1U, NULL);
+    const bool is_delete = dv_is_kw(p, DV_KW_DELETE);
+    const uint32_t from = p->tok.start;
+    if (!dv_next(p) || !dv_parse_unary(p, depth + 1U, NULL)) return false;
+    /* `delete this.#x` is an error. */
+    return !is_delete || !memchr(p->src + from, '#', p->tok.start - from);
   }
   if (dv_is_kw(p, DV_KW_AWAIT)) {
     if (!p->in_async) return false;
@@ -1810,8 +1905,10 @@ static bool dv_parse_var_decl(dv_t *p, uint32_t depth, bool allow_in, bool *miss
          * or track simple `{ a, b }`? Declining only if another binding exists would miss `{ a, a }`; scan destructured ids! */
       }
     }
+    const bool named = dv_is_binding_id(p);
     if (!dv_parse_binding_pattern(p, depth + 1U)) return false;
-    if (dv_is_punc(p, '!') && !dv_next(p)) return false;
+    /* `let x!: T` names one variable of a statement: no pattern and no loop head takes the mark. */
+    if (named && allow_in && !p->tok.had_nl && dv_is_punc(p, '!') && !dv_next(p)) return false;
     if (dv_is_punc(p, ':')) {
       if (!dv_next(p) || !dv_parse_type(p, depth + 1U)) return false;
     }
@@ -1920,13 +2017,16 @@ static bool dv_parse_stmt_scoped(dv_t *p, uint32_t depth, dv_scope_t *lex_scope)
     if (!dv_parse_expr(p, depth + 1U, true, true) || !dv_is_punc(p, ')') || !dv_next(p)) return false;
     if (!dv_is_punc(p, '{') || !dv_next(p)) return false;
     const bool prev = p->in_switch; p->in_switch = true;
+    bool in_clause = false;
     while (!dv_is_punc(p, '}')) {
       if (dv_is_kw(p, DV_KW_CASE)) {
         if (!dv_next(p) || !dv_parse_expr(p, depth + 1U, true, true) || !dv_is_punc(p, ':') || !dv_next(p)) { p->in_switch = prev; return false; }
+        in_clause = true;
       } else if (dv_is_kw(p, DV_KW_DEFAULT)) {
         if (!dv_next(p) || !dv_is_punc(p, ':') || !dv_next(p)) { p->in_switch = prev; return false; }
+        in_clause = true;
       } else {
-        if (!dv_parse_stmt(p, depth + 1U)) { p->in_switch = prev; return false; }
+        if (!in_clause || !dv_parse_stmt(p, depth + 1U)) { p->in_switch = prev; return false; }
       }
     }
     p->in_switch = prev;
@@ -1964,9 +2064,19 @@ static bool dv_parse_stmt_scoped(dv_t *p, uint32_t depth, dv_scope_t *lex_scope)
   }
   if (dv_is_kw(p, DV_KW_BREAK) || dv_is_kw(p, DV_KW_CONTINUE)) {
     const bool is_break = dv_is_kw(p, DV_KW_BREAK);
-    if (!p->in_loop && !(is_break && p->in_switch)) return false;
+    const bool in_target = p->in_loop || (is_break && p->in_switch);
+    if (!in_target && !is_break) return false;
     if (!dv_next(p)) return false;
-    if (!p->tok.had_nl && dv_is_binding_id(p) && !dv_next(p)) return false;
+    if (!p->tok.had_nl && dv_is_binding_id(p)) {
+      bool found = false;
+      for (uint32_t k = p->label_base; k < p->label_count && !found; k++) {
+        found = p->label_end[k] - p->label_start[k] == p->tok.end - p->tok.start &&
+          memcmp(p->src + p->label_start[k], p->src + p->tok.start, p->tok.end - p->tok.start) == 0;
+      }
+      if (!found || !dv_next(p)) return false;
+    } else if (!in_target) {
+      return false;
+    }
     return dv_stmt_end(p);
   }
   if (dv_is_kw(p, DV_KW_DEBUGGER)) {
@@ -2012,7 +2122,12 @@ static bool dv_parse_stmt_scoped(dv_t *p, uint32_t depth, dv_scope_t *lex_scope)
       dv_mark_t m = dv_save(p);
       if (!dv_next(p)) return false;
       if (dv_is_punc(p, ':')) {
-        return dv_next(p) && dv_parse_stmt(p, depth + 1U);
+        if (p->label_count == 4U) return false;
+        p->label_start[p->label_count] = m.tok.start;
+        p->label_end[p->label_count++] = m.tok.end;
+        const bool ok = dv_next(p) && dv_parse_stmt(p, depth + 1U);
+        p->label_count--;
+        return ok;
       }
       dv_restore(p, m);
     }
@@ -2060,6 +2175,12 @@ static bool dv_verify_type(const uint8_t *src, uint32_t start, uint32_t end) {
   if (start >= end) return false;
   dv_t p = dv_init(src, start, end, false, false, false);
   if (!dv_next(&p)) return false;
+  /* `asserts value [is T]` */
+  if (dv_is_word(&p, "asserts", 7)) {
+    const dv_mark_t m = dv_save(&p);
+    if (!dv_next(&p)) return false;
+    if (p.tok.kind != DV_TOK_ID || dv_is_kw(&p, DV_KW_IS) || p.tok.had_nl) dv_restore(&p, m);
+  }
   if (!dv_parse_type(&p, 0)) return false;
   return p.tok.kind == DV_TOK_EOF;
 }

@@ -341,12 +341,15 @@ function regroupingAssertion(source: string, code: string): boolean {
     const unit = code.charCodeAt(next.at);
     const following = code.charCodeAt(next.at + 1);
     if (unit === 42 || unit === 37 || unit === 47) return true;
-    // A sum binds tighter than a shift only: `a << b as T + c` regroups, `a * b as T + c` and `x as T - y` do not.
+    // A sum binds tighter than a shift or a comparison: `a << b as T + c` and `a < b as T + c` regroup, `a * b as T + c`
+    // and `x as T - y` do not. Type arguments look like a comparison here, which refuses more than it must.
     // A doubled sign after a line break starts the next statement.
     if ((unit === 43 || unit === 45) && !(following === unit && next.newline)) {
       const start = Math.max(...[';', '=', '(', ',', '{'].map(mark => source.lastIndexOf(mark, match.index))) + 1;
       const operand = source.slice(start, match.index);
       if (operand.includes('<<') || operand.includes('>>')) return true;
+      const from = Math.max(...[';', '(', ',', '{'].map(mark => source.lastIndexOf(mark, match.index))) + 1;
+      if (/[<>]|\b(?:in|instanceof)\b/.test(source.slice(from, match.index).replaceAll('=>', ''))) return true;
     }
     if ((unit === 60 || unit === 62) && following === unit) return true;
     // An assertion without parentheses is no assignment target: TypeScript ends the statement in front of the

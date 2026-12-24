@@ -1532,7 +1532,10 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   /* Verify full TypeScript syntax soundness before returning a verified result. */
   bool verified = dts.verified;
 #ifdef TMT_V8_VALIDATOR
-  if (!verified && input_ascii && state && state->workspace) {
+  if (!verified && dts.js) {
+    verified = input_ascii ? tmt_valid_module_source_latin1(dts.js, dts.js_len) : tmt_valid_module_source(dts.js, dts.js_len);
+  }
+  if (!verified && !is_tsx && state && state->workspace) {
     char *fs_buf = tmt_workspace_out_buf(state->workspace, (size_t)width + 64U);
     if (fs_buf) {
       fs_lower_buf_t lb;
@@ -1540,7 +1543,7 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
       bool fs_edited = false;
       size_t fs_len = 0;
       char *fs_out = tmt_fast_strip_module_ex(source, width, 0, false, fs_buf, &fs_len, &fs_edited, &lb);
-      if (fs_out && tmt_valid_module_source_latin1(fs_out, fs_len)) {
+      if (fs_out && (input_ascii ? tmt_valid_module_source_latin1(fs_out, fs_len) : tmt_valid_module_source(fs_out, fs_len))) {
         verified = true;
       }
       free(lb.data);
@@ -1548,7 +1551,7 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
     }
   }
 #endif
-  if (!verified && state && state->workspace) {
+  if (!verified && !is_tsx && state && state->workspace) {
     bool checked = false, complete = false, script = false, owned = false;
     tmt_parameter_route prop = TMT_PARAMETER_NONE;
     size_t out_len = 0;
@@ -1575,6 +1578,7 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
     ? napi_create_string_latin1(env, dts.data, dts.len, &str_val)
     : napi_create_string_utf8(env, dts.data, dts.len, &str_val);
   if (dts.data != stack_dts) free(dts.data);
+  free(dts.js);
   NAPI(created);
 
   if (verified) return str_val;
@@ -3231,6 +3235,8 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   char *owned_jsx_src = NULL;
   char *owned_jsx_err = NULL;
   char **owned_exts = NULL;
+  char **owned_pairs = NULL;
+  uint32_t owned_pair_count = 0;
   tmt_bnd_vfile_t *vfiles = NULL;
   char **owned_vpaths = NULL;
   uint8_t **owned_vdata = NULL;
@@ -3369,6 +3375,30 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
     }
   }
 
+  /* pathPairs: string[] (pattern, target, pattern, target, ...) */
+  if (napi_has_named_property(env, cfg, "pathPairs", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "pathPairs", &v) == napi_ok) {
+    bool is_arr = false;
+    uint32_t n = 0;
+    if (napi_is_array(env, v, &is_arr) == napi_ok && is_arr && napi_get_array_length(env, v, &n) == napi_ok && n >= 2U) {
+      n &= ~1U;
+      owned_pairs = (char **)calloc(n, sizeof(char *));
+      if (!owned_pairs) goto oom;
+      for (uint32_t i = 0; i < n; i++) {
+        napi_value item;
+        size_t sl = 0;
+        const bool is_str = napi_get_element(env, v, i, &item) == napi_ok &&
+          napi_get_value_string_utf8(env, item, NULL, 0, &sl) == napi_ok;
+        owned_pairs[i] = (char *)calloc(is_str ? sl + 1U : 1U, 1U);
+        if (!owned_pairs[i]) goto oom;
+        owned_pair_count = i + 1U;
+        if (is_str) napi_get_value_string_utf8(env, item, owned_pairs[i], sl + 1U, &sl);
+      }
+      opts.path_pairs = (const char *const *)owned_pairs;
+      opts.path_pair_count = n / 2U;
+    }
+  }
+
   /* defineKeys / defineVals */
   napi_value dk_val, dv_val;
   bool has_dk = false, has_dv = false;
@@ -3482,6 +3512,8 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   free(owned_jsx_err);
   for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]);
   free(owned_exts);
+  for (uint32_t i = 0; i < owned_pair_count; i++) free(owned_pairs[i]);
+  free(owned_pairs);
   for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]);
   free(owned_def_strs);
   free(defs);
@@ -3563,6 +3595,8 @@ oom:
   free(owned_jsx_src);
   free(owned_jsx_err);
   if (owned_exts) { for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]); free(owned_exts); }
+  for (uint32_t i = 0; i < owned_pair_count; i++) free(owned_pairs[i]);
+  free(owned_pairs);
   if (owned_def_strs) { for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]); free(owned_def_strs); }
   free(defs);
   if (owned_vpaths) { for (uint32_t i = 0; i < opts.vfile_count; i++) free(owned_vpaths[i]); free(owned_vpaths); }

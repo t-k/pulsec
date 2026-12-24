@@ -199,7 +199,7 @@ function emitDeclaration(input: string | Uint8Array, options?: EmitDeclarationOp
       return { backend: 'native', code: raw, diagnostics: [] };
     }
     if (Array.isArray(raw) && typeof raw[0] === 'string') {
-      // Native emitter succeeded but syntax verification was deferred (e.g. parameter properties or non-ASCII).
+      // Native emitter succeeded but syntax verification was deferred (e.g. parameter properties).
       const check = (require('./compiler.cjs') as {
         compile: (src: string | Uint8Array, opts: { file: string }) => { backend?: string; code: string | null; diagnostics: unknown[] };
       }).compile(stableInput, { file });

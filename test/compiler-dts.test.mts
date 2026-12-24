@@ -102,8 +102,8 @@ test('emitDeclaration falls back to TypeScript when inference, classes, or unsup
     ['export enum Flag { A, B }\n', 'a.ts', false, 'native'],
     ['export const a: any = f(")"), b: any = g("(");\n'],
     ['const Foo: number = 1;\nexport type Foo = string;\nexport const x: typeof Foo = 2;\n', 'a.ts', false, 'native'],
-    ['export function C(): any { return <div>don\'t</div>; } export function D(): number { // \'\nreturn 1; }\n', 'a.tsx'],
-    ['export function f(a: number): number // note\n{ return 1; }\n'],
+    ['export function C(): any { return <div>don\'t</div>; } export function D(): number { // \'\nreturn 1; }\n', 'a.tsx', false, 'native'],
+    ['export function f(a: number): number // note\n{ return 1; }\n', 'a.ts', false, 'native'],
     ['export enum Zero { A = -0 }\n'],
     ['import type { X } from "./x";\nexport const fn: (X: number) => void = () => {};\n', 'a.ts', false, 'native'],
   ]) {
@@ -605,13 +605,17 @@ test('emitDeclaration skips regex literals in parameter defaults natively', () =
     'export function f(a: RegExp = /\\)\\//g): void {}\n',
     'export class A { f(re: RegExp = /[({]/): void {} }\n',
     'export function f(a: number = 4 / 2): void {}\n',
-  ]) assertNativeMatchesTsc(source);
-
-  // Ambiguous `!` before `/` (postfix non-null assertion `4! / 2` vs prefix `!/x/`) must fall back safely,
-  // including when comments, form-feed, or vertical-tab separate `!` from `/`.
-  for (const source of [
+    // A `!` right after an operand is a non-null assertion, so the `/` divides; elsewhere it negates a regex.
     'export function f(a: number = 4! / 2, b: number = 6 / 3): void {}\n',
     'export class A { f(a: number = 4! / 2, b: number = 6 / 3): void {} }\n',
+    'export function f(a: number = x[0]! / 2, b: number = 6 / 3): void {}\n',
+    'export function g(a: boolean = !/x/.test("x")): void {}\n',
+    'export function g(a: boolean = !/[,)]/.test("x"), b: number = 6 / 3): void {}\n',
+  ]) assertNativeMatchesTsc(source);
+
+  // `!` separated from `/` by a comment, form-feed, or vertical-tab, or following `)`, must fall back safely.
+  for (const source of [
+    'export function f(a: number = (4)! / 2, b: number = 6 / 3): void {}\n',
     'export function f(a: number = 4! /* comment */ / 2, b: number = 6 / 3): void {}\n',
     'export class A { f(a: number = 4! /* comment */ / 2, b: number = 6 / 3): void {} }\n',
     'export function f(a: number = 4!\f/ 2, b: number = 6 / 3): void {}\n',
@@ -623,7 +627,6 @@ test('emitDeclaration skips regex literals in parameter defaults natively', () =
     'export class A { f(a: number = ({return: 4}). /* comment */ return / 2, b: number = 6 / 3): void {} }\n',
     'export function f(a: number = 4 /* = /* */ / 2, b: number = 6 / 3): void {}\n',
     'export class A { f(a: number = 4 /* = /* */ / 2, b: number = 6 / 3): void {} }\n',
-    'export function g(a: boolean = !/x/.test("x")): void {}\n',
   ]) {
     assertNotNative(source);
     const out = emitDeclaration(source, { filename: 'test.ts', isolatedDeclarations: true });

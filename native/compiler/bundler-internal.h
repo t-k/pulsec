@@ -446,6 +446,21 @@ typedef struct {
   uint8_t is_patch;      /* 1 = start of patched span (pin to orig_col), 0 = 1:1 span */
 } bnd_sm_anchor_t;
 
+/* What the scans for destructuring targets found out about the brackets of one module, so that a module that reads an
+ * import thousands of times in one literal is scanned once, not once per read. Owned by the thread that works on the
+ * module. */
+typedef struct {
+  uint8_t *outcome; /* per byte of `js`, for a `,`, `]` or `}`: BND_DESTR_*, or 0 for not known */
+  uint32_t *path;   /* pairs of the running scan: a position it passed at its own depth, brackets closed before it */
+  uint32_t path_cap;
+} bnd_destr_memo_t;
+
+enum {
+  BND_DESTR_NO     = 1U, /* no assignment target holds an element that is followed by this byte */
+  BND_DESTR_DEEP   = 2U, /* nested too deep to tell */
+  BND_DESTR_TARGET = 3U, /* `BND_DESTR_TARGET + n`: a pattern that is assigned ends at the (n + 1)th bracket closed from here */
+};
+
 typedef struct {
   uint32_t id;             /* deterministic module index */
   char *path;              /* normalized canonical path */
@@ -538,6 +553,7 @@ typedef struct {
   bool uses_ext_snap;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
   const bnd_helper_names_t *hn; /* the bundle's helper names (NULL: the fixed names) */
+  bnd_destr_memo_t destr_memo;
 } bnd_mod_t;
 
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */

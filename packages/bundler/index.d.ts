@@ -25,6 +25,11 @@ export interface BundleOptions {
   outDir?: string;
   jsx?: 'automatic' | 'classic' | 'solid' | 'preserve' | 'react-jsx' | 'react' | 'react-jsxdev' | 'react-native';
   jsxImportSource?: string;
+  /**
+   * The tsconfig.json that supplies `jsx`, `jsxImportSource`, `baseUrl` and `paths`, `extends` included: the one nearest
+   * to the first entry by default, another one by path, none with `false`. `external` goes before `paths`, and an alias
+   * whose files do not exist fails the build.
+   */
   tsconfig?: boolean | string;
 }
 

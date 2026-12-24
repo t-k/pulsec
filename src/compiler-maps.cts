@@ -14,7 +14,7 @@ interface CompilerMeta {
   engine: string | null;
 }
 
-type MappedFn = (input: string | Buffer) => [string, string] | undefined;
+type MappedFn = (input: string | Buffer, retry?: boolean) => [string, string] | undefined;
 
 interface JsAddon {
   emitFastModuleMapped?: MappedFn;
@@ -59,6 +59,18 @@ function mappedTypeScript(
   const text = typeof input === 'string' ? input : Buffer.isBuffer(input) ? undefined : null;
   if (text === null) return undefined;
   const isFastKind = flags === esm || flags === 0 || flags === 1;
+  let fastFn: MappedFn | undefined;
+  const fastResult = (retry: boolean): MappedCompileResult | undefined => {
+    const fast = retry ? fastFn?.(text ?? (input as Buffer), true) : fastFn?.(text ?? (input as Buffer));
+    if (fast === undefined) return undefined;
+    if (meta != null) meta.engine = 'native-fast-strip';
+    return {
+      backend: 'pulse',
+      code: fast[0],
+      sourceMap: sourceMapObjectBase(name, fast[1], text ?? (input as Buffer).toString()),
+      diagnostics: [],
+    };
+  };
   if (isFastKind) {
     if (!fastMappedLoaded) {
       try {
@@ -76,27 +88,17 @@ function mappedTypeScript(
       }
       fastMappedLoaded = true;
     }
-    const fastFn = flags === esm ? fastMapped : flags === 0 ? fastTsMapped : fastTsxMapped;
-    if (fastFn !== undefined) {
-      const fastRes = fastFn(text ?? (input as Buffer));
-      if (fastRes !== undefined) {
-        if (meta != null) meta.engine = 'native-fast-strip';
-        return {
-          backend: 'pulse',
-          code: fastRes[0],
-          sourceMap: sourceMapObjectBase(name, fastRes[1], text ?? (input as Buffer).toString()),
-          diagnostics: [],
-        };
-      }
-    }
+    fastFn = flags === esm ? fastMapped : flags === 0 ? fastTsMapped : fastTsxMapped;
+    const first = fastResult(false);
+    if (first !== undefined) return first;
   }
   if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
   if (text !== undefined && (!text.isWellFormed() || text.charCodeAt(0) === 0xFEFF)) return undefined;
   if (text === undefined && input[0] === 0xEF) return undefined;
   const emit = addon.emitTypeScript;
   const result = emit === undefined ? undefined : emit(text ?? (input as Buffer), flags | 16);
-  if (result === null) return null;
-  if (result === undefined) return undefined;
+  // The first fast call leaves small sources to the certified parser. What that declines is tried here.
+  if (result == null) return (isFastKind && flags !== esm ? fastResult(true) : undefined) ?? result;
   const pair = result as [string, string];
   return {
     backend: 'pulse',
