@@ -1,14 +1,14 @@
 // One diagnostic list from the type checker, the linter, and the module graph.
-import { readFileSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type TsTypes from 'typescript'
 import { compiler } from '@pulsec/check/runtime'
 import { lintText, recommended, type ProjectOptions as LintProjectOptions, type Rule } from '@pulsec/lint'
-import { TextDocument, type Range } from './document.mjs'
+import { rangeInBuffer, TextDocument, type Range } from './document.mjs'
 import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
 import { NativeChecker, type NativeFindings, type NativeLintDiagnostic } from './native.mjs'
 import { ProgramCache, programDiagnostics } from './program.mjs'
+import { findUp, ProjectLocator } from './project.mjs'
 
 export interface LspDiagnostic {
   range: Range
@@ -64,16 +64,6 @@ export function uriToPath(uri: string): string | undefined {
 const contains = (root: string, file: string): boolean => {
   const path = relative(root, file)
   return path !== '..' && !path.startsWith('..' + sep) && resolve(root, path) === file
-}
-
-const isFile = (path: string): boolean => !!statSync(path, { throwIfNoEntry: false })?.isFile()
-
-function findUp(from: string, name: string, stopAt: string | undefined): string | undefined {
-  for (let dir = from; ; dir = dirname(dir)) {
-    const candidate = join(dir, name)
-    if (isFile(candidate)) return candidate
-    if (dir === stopAt || dir === dirname(dir)) return undefined
-  }
 }
 
 /** By `ts.DiagnosticCategory`: warning, error, suggestion, message. */
@@ -144,7 +134,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     const key = root ?? ''
     let graph = graphs.get(key)
     if (!graph) {
-      graph = new ProjectGraph(root, options.tsconfig)
+      graph = new ProjectGraph(root, createProjectLookup)
       graphs.set(key, graph)
       for (const [path, text] of overlays) graph.setOverlay(path, text)
     }
@@ -161,9 +151,13 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     }
   }
 
-  function tsconfigFor(file: string): string | undefined {
-    return options.tsconfig ?? findUp(dirname(file), 'tsconfig.json', rootOf(file))
+  /** The project of each file, for as long as no configuration changes. */
+  function createProjectLookup(): (file: string) => string | undefined {
+    const locator = new ProjectLocator()
+    return (file) => options.tsconfig ?? locator.tsconfigFor(file, rootOf(file))
   }
+
+  const tsconfigFor = (file: string): string | undefined => createProjectLookup()(file)
 
   function relatedInformation(
     items: readonly TsTypes.DiagnosticRelatedInformation[] | undefined,
@@ -174,17 +168,16 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     for (const item of items ?? []) {
       if (!item.file) continue
       const path = resolve(item.file.fileName)
-      let target = path === file ? document : undefined
-      if (!target) {
-        const text = overlays.get(path) ?? (isFile(path) ? readFileSync(path, 'utf8') : undefined)
-        if (text === undefined) continue
-        target = new TextDocument('', 0, text)
-      }
+      // The offsets count in the text that was checked, and the editor shows the location in its buffer.
+      const { text } = item.file
+      const buffer = path === file ? document.text : (overlays.get(path) ?? text)
       const start = item.start ?? 0
+      const range = rangeInBuffer(text, buffer, start, start + (item.length ?? 0))
+      if (!range) continue
       result.push({
         location: {
           uri: path === file ? document.uri : pathToFileURL(path).href,
-          range: target.rangeAt(start, start + (item.length ?? 0)),
+          range,
         },
         message: messageOf(item),
       })
@@ -283,6 +276,8 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       if (options.native === false || !file || config?.program) return undefined
       const check = options.check !== false
       const rules = options.lint === false ? [] : (config?.rules ?? recommended)
+      // `source` logs what is wrong with the rules.
+      if (!Array.isArray(rules) || !rules.every((rule) => typeof rule === 'object' && rule !== null)) return undefined
       // Without types, `source` only parses the document.
       if (!check && !rules.some(needsTypes)) return undefined
       let tsconfig: string | undefined
@@ -298,6 +293,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
             file,
             ...(check ? { check: tsconfig } : {}),
             ...(rules.length ? { lint: { tsconfig: lintProject!, rules } } : {}),
+            bufferOf: (path) => overlays.get(path),
           },
           signal,
         )

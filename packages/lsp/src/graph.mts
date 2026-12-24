@@ -79,6 +79,12 @@ export interface UnusedName extends Span {
   name: string
 }
 
+/** What a resolver knows about its tsconfig. */
+interface Aliases {
+  tsconfig: unknown
+  compiledPaths: unknown
+}
+
 /** Location of `local` inside an import statement, or the whole statement. */
 function bindingSpan(text: string, start: number, end: number, local: string): Span {
   const statement = text.slice(start, end)
@@ -91,7 +97,7 @@ function bindingSpan(text: string, start: number, end: number, local: string): S
 
 export class ProjectGraph {
   private readonly root: string | undefined
-  private readonly tsconfig: string | undefined
+  private readonly createProjectLookup: () => (file: string) => string | undefined
   private readonly overlays = new Map<string, string>()
   private readonly sources = new Map<string, string>()
   private graph: DependencyGraph | undefined
@@ -99,10 +105,13 @@ export class ProjectGraph {
   private truncated = false
   private components: Map<string, Set<string>> | undefined
 
-  /** Without `root`, only the open documents and what they import are part of the graph. */
-  constructor(root: string | undefined, tsconfig: string | undefined) {
+  /**
+   * Without `root`, only the open documents and what they import are part of the graph. The lookup
+   * returns the tsconfig of a file, and a new one is created whenever the graph is built.
+   */
+  constructor(root: string | undefined, createProjectLookup: () => (file: string) => string | undefined) {
     this.root = root
-    this.tsconfig = tsconfig
+    this.createProjectLookup = createProjectLookup
   }
 
   setOverlay(file: string, text: string): void {
@@ -150,17 +159,8 @@ export class ProjectGraph {
       if (text !== undefined) this.sources.set(file, text)
     }
     for (const [file, text] of this.overlays) this.sources.set(file, text)
-    let tsconfig = this.tsconfig
-    if (!tsconfig && this.root) {
-      const candidate = join(this.root, 'tsconfig.json')
-      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) tsconfig = candidate
-    }
-    let resolver
-    try {
-      resolver = createResolver({ tsconfig })
-    } catch {
-      resolver = createResolver()
-    }
+    const resolver = createResolver()
+    this.resolveAliases(resolver)
     this.resolveOverlays(resolver)
     this.resolver = resolver
     this.graph = buildDependencyGraph({
@@ -170,6 +170,45 @@ export class ProjectGraph {
     })
     this.loadImported()
     return this.graph
+  }
+
+  /**
+   * `paths` and `baseUrl` come from the project of the importing file. The resolver knows one project
+   * at a time, so it is given the right one before each resolution. Its cache is per importing file.
+   */
+  private resolveAliases(resolver: ReturnType<typeof createResolver>): void {
+    const target = resolver as unknown as Aliases & Pick<typeof resolver, 'resolve'>
+    const { tsconfig, compiledPaths } = target
+    const none: Aliases = { tsconfig, compiledPaths }
+    const projects = new Map<string, Aliases>()
+    const aliasesOf = (project: string): Aliases => {
+      let aliases = projects.get(project)
+      if (!aliases) {
+        try {
+          aliases = createResolver({ tsconfig: project }) as unknown as Aliases
+        } catch {
+          aliases = none
+        }
+        projects.set(project, aliases)
+      }
+      return aliases
+    }
+    const files = new Map<string, Aliases>()
+    const lookup = this.createProjectLookup()
+    const resolveModule = target.resolve.bind(resolver)
+    target.resolve = (from, specifier, mode) => {
+      // Relative imports, the most frequent ones, do not depend on the project.
+      if (!/^\.\.?(\/|$)/.test(specifier)) {
+        let aliases = files.get(from)
+        if (!aliases) {
+          const project = lookup(resolve(from))
+          files.set(from, (aliases = project === undefined ? none : aliasesOf(project)))
+        }
+        target.tsconfig = aliases.tsconfig
+        target.compiledPaths = aliases.compiledPaths
+      }
+      return resolveModule(from, specifier, mode)
+    }
   }
 
   /**

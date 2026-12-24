@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import type TsTypes from 'typescript'
 import { compiler, parseProject, resolveNativeCheckCBin } from '@pulsec/check/runtime'
 import { strict, type Rule } from '@pulsec/lint'
-import { TextDocument, type Range } from './document.mjs'
+import { rangeInBuffer, TextDocument, type Range } from './document.mjs'
 import { pathKey } from './program.mjs'
 
 const TYPESCRIPT_FILE = /\.[cm]?tsx?$/i
@@ -63,6 +63,8 @@ export interface NativeRequest {
   /** The project to type check, if any. */
   check?: string
   lint?: { tsconfig: string; rules: readonly Rule[] }
+  /** The editor buffer of another file, if it is open. */
+  bufferOf?: (path: string) => string | undefined
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
@@ -304,7 +306,11 @@ function tokenEnd(text: string, start: number): number {
 
 const SEVERITY: Record<string, 1 | 2 | 3 | 4> = { error: 1, warning: 2, message: 3, suggestion: 4 }
 
-function relatedLocations(entry: RawDiagnostic, document: TextDocument, isDocument: (path: string) => boolean) {
+function relatedLocations(
+  entry: RawDiagnostic,
+  { document, bufferOf }: NativeRequest,
+  isDocument: (path: string) => boolean,
+) {
   const related: NativeTypeDiagnostic['related'] = []
   for (const item of Array.isArray(entry.related) ? entry.related : []) {
     if (!isLocated(item)) continue
@@ -320,7 +326,10 @@ function relatedLocations(entry: RawDiagnostic, document: TextDocument, isDocume
     }
     const start = offsetOf(target, item)
     if (start === undefined) continue
-    const range = target.rangeAt(start, tokenEnd(target.text, start))
+    // The checker read the file from disk, and the editor shows the location in its buffer.
+    const buffer = target === document ? target.text : (bufferOf?.(path) ?? target.text)
+    const range = rangeInBuffer(target.text, buffer, start, tokenEnd(target.text, start))
+    if (!range) continue
     related.push({ location: { uri: target.uri, range }, message: item.message })
   }
   return related
@@ -431,10 +440,11 @@ export class NativeChecker {
   }
 
   private findings(
-    { document, file, lint }: NativeRequest,
+    request: NativeRequest,
     types: readonly RawDiagnostic[],
     reports: readonly RawDiagnostic[],
   ): NativeFindings | undefined {
+    const { document, file, lint } = request
     // Otherwise the processes may have seen another text.
     if (!isSaved(file, document.text)) return undefined
     const isDocument = fileMatcher(file)
@@ -449,7 +459,7 @@ export class NativeChecker {
         code: entry.code!,
         severity: SEVERITY[entry.category ?? 'error'] ?? 1,
         message: entry.message,
-        related: relatedLocations(entry, document, isDocument),
+        related: relatedLocations(entry, request, isDocument),
       })
     }
     let locate: ReturnType<typeof lintLocator> | undefined

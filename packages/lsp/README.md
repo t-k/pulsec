@@ -33,16 +33,20 @@ pulsec-language-server [options]
   --no-analyzer      Disable module graph diagnostics
   --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
+  --clientProcessId <pid>
+                     Stop when this process ends
   -h, --help         Show this help
   -v, -V, --version  Show the version
 ```
 
-Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. Without `--config`, the `recommended` lint rules are used. A configuration module is never discovered automatically, and it cannot be set through editor settings, because loading it executes code. The `check`, `lint`, `analyzer`, `native` and `debounceMs` settings can be changed with `workspace/didChangeConfiguration` under the `pulsec` key.
+Without `--tsconfig`, the nearest `tsconfig.json` above each file is used. When it does not include the file and has `references`, as in the templates of Vite, the first referenced project that includes the file is used instead. This also decides which `paths` apply to the imports of a file. Without `--config`, the `recommended` lint rules are used. A configuration module is never discovered automatically, and it cannot be set through editor settings, because loading it executes code. The server does not start when the module has no default export or its `rules` are not an array of rule objects. The `check`, `lint`, `analyzer`, `native` and `debounceMs` settings can be changed with `workspace/didChangeConfiguration` under the `pulsec` key.
 
 ## Behavior
 
-- Clients that advertise pull diagnostics (`textDocument/diagnostic`) are not sent `textDocument/publishDiagnostics` for open documents, so nothing is shown twice.
-- Pulling clients that support `workspace/diagnostic/refresh` are asked to pull again after a document is changed, saved or closed, and after watched files or the configuration change.
+- Diagnostics are pushed with `textDocument/publishDiagnostics`, unless the client advertises both pull diagnostics (`textDocument.diagnostic`) and `workspace.diagnostics.refreshSupport`. Without the latter, as in Neovim 0.11, a pulling client would not learn that saving or editing another file changed its diagnostics, so the server does not offer pull diagnostics to it.
+- Pulling clients are asked to pull again after a document is changed, saved or closed, and after watched files or the configuration change.
+- When a change of a document is malformed or its version does not increase, the server no longer knows the text of the editor. It logs this once and reports no diagnostics and no fixes for the document until the client sends its whole text or opens it again.
+- The server stops when the process given by `--clientProcessId` or the `processId` of `initialize` ends.
 - When several URIs name one file, the one opened or changed last provides the buffer of the module graph.
 - Module graph diagnostics follow unsaved changes in every open document. Type and lint diagnostics of a document use its unsaved text and the saved content of other files.
 - A file that no module imports is treated as an entry point, and its exports are not reported. Unused exports are also not reported without a project directory, or when the project has more than 5000 source files. Exports used only outside the workspace are reported as unused.

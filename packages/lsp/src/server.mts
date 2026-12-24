@@ -12,6 +12,7 @@ import {
 } from './diagnostics.mjs'
 import { TextDocument, type ContentChange, type Range, type Position } from './document.mjs'
 import { isExcludedPath } from './graph.mjs'
+import { isAlive, isProcessId, watchProcess } from './parent.mjs'
 import { createMessageReader, encodeMessage, ErrorCodes } from './protocol.mjs'
 
 export interface ServerOptions {
@@ -25,6 +26,8 @@ export interface ServerOptions {
   /** Ask `pulsec-check-c` about documents without unsaved changes. Defaults to true. */
   native?: boolean
   debounceMs?: number
+  /** The server stops when this process ends, as it does for the `processId` of `initialize`. */
+  clientProcessId?: number
   /** Called whenever the type and lint diagnostics of a document have been computed. */
   onSource?: (event: SourceEvent) => void
   /** Called once, after `exit` or when the input ends. */
@@ -57,6 +60,11 @@ interface State {
   published: string | undefined
   /** When the client last opened or changed it. The latest URI of a path is its active buffer. */
   touched: number
+  /**
+   * A change was lost, so `document` is not the text the client has. Until the client sends the whole
+   * text, nothing is reported: positions would be wrong, and applying a fix would damage the source.
+   */
+  outOfSync: boolean
 }
 
 interface NativeRun {
@@ -66,6 +74,7 @@ interface NativeRun {
 }
 
 interface Params {
+  processId?: number | null
   rootUri?: string | null
   rootPath?: string | null
   workspaceFolders?: { uri: string }[] | null
@@ -205,12 +214,17 @@ export function startServer(options: ServerOptions): LanguageServer {
    * `source` is current, or only a TypeScript program can make it so.
    */
   function nativeRun(state: State): Promise<void> | undefined {
-    if (state.dirty !== 'all' || !engine) return undefined
+    if (state.dirty !== 'all' || state.outOfSync || !engine) return undefined
     if (state.run) return state.run.over
     if (state.asked) return undefined
     state.asked = true
     const controller = new AbortController()
-    const result = engine.nativeSource(state.document, controller.signal)
+    let result: ReturnType<DiagnosticsEngine['nativeSource']>
+    try {
+      result = engine.nativeSource(state.document, controller.signal)
+    } catch (error) {
+      log(failure('native checker', error))
+    }
     if (!result) return undefined
     const settle = (source?: SourceResult): void => {
       // An outdated run may neither store its answer nor end the run that replaced it.
@@ -229,6 +243,10 @@ export function startServer(options: ServerOptions): LanguageServer {
 
   function compute(state: State): void {
     if (!state.dirty || !engine) return
+    if (state.outOfSync) {
+      state.dirty = undefined
+      return
+    }
     if (state.dirty === 'all') setSource(state, engine.source(state.document))
     state.diagnostics = [...state.source.diagnostics, ...engine.modules(state.document)]
     state.dirty = undefined
@@ -273,7 +291,8 @@ export function startServer(options: ServerOptions): LanguageServer {
       // `flushAgain` publishes it.
       if (!state.path || state.run) continue
       compute(state)
-      const { version } = state.document
+      // The version of a document that is out of sync is not the one the client has.
+      const version = state.outOfSync ? undefined : state.document.version
       const key = JSON.stringify([version, state.diagnostics])
       if (key === state.published) continue
       state.published = key
@@ -281,8 +300,11 @@ export function startServer(options: ServerOptions): LanguageServer {
     }
   }
 
-  // Clients that pull would show pushed diagnostics a second time.
-  const pulls = (): boolean => !!client.textDocument?.diagnostic
+  /**
+   * Whether the client pulls, in which case pushed diagnostics would be shown a second time. Without
+   * refresh support it would not learn that another document or a save changed its diagnostics.
+   */
+  const pulls = (): boolean => !!client.textDocument?.diagnostic && !!client.workspace?.diagnostics?.refreshSupport
 
   /** After a native run. A pending timer or a drained output flushes anyway. */
   function flushAgain(): void {
@@ -309,13 +331,14 @@ export function startServer(options: ServerOptions): LanguageServer {
 
   // Pulling clients learn only this way that documents they did not touch have changed.
   function refresh(): void {
-    if (pulls() && client.workspace?.diagnostics?.refreshSupport) request('workspace/diagnostic/refresh')
+    if (pulls()) request('workspace/diagnostic/refresh')
   }
 
   function finish(code: number): void {
     if (done) return
     done = true
     clearTimeout(timer)
+    for (const stop of watches) stop()
     for (const state of documents.values()) stopRun(state)
     waiting.clear()
     inbox.length = 0
@@ -328,8 +351,15 @@ export function startServer(options: ServerOptions): LanguageServer {
     options.onExit?.(code)
   }
 
+  const watches: (() => void)[] = []
+  const stopWith = (pid: number): void => {
+    watches.push(watchProcess(pid, () => finish(shuttingDown ? 0 : 1)))
+  }
+
   function initialize(params: Params): object {
     client = params.capabilities ?? {}
+    // An editor outside the container of the server sends an id that means nothing here.
+    if (isProcessId(params.processId) && isAlive(params.processId)) stopWith(params.processId)
     const uris = params.workspaceFolders?.map((folder) => folder.uri) ?? (params.rootUri ? [params.rootUri] : [])
     roots = uris.map(uriToPath).filter((path): path is string => !!path)
     if (!roots.length && !uris.length && params.rootPath) roots = [params.rootPath]
@@ -339,7 +369,7 @@ export function startServer(options: ServerOptions): LanguageServer {
         positionEncoding: 'utf-16',
         textDocumentSync: { openClose: true, change: 2, save: { includeText: true } },
         codeActionProvider: { codeActionKinds: ['quickfix', 'source.fixAll', FIX_ALL] },
-        diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false },
+        ...(pulls() ? { diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false } } : {}),
       },
       serverInfo: { name: 'pulsec-lsp', version: version() },
     }
@@ -361,6 +391,7 @@ export function startServer(options: ServerOptions): LanguageServer {
       diagnostics: [],
       published: undefined,
       touched: ++touches,
+      outOfSync: false,
     }
     const replaced = documents.get(uri)
     if (replaced) stopRun(replaced)
@@ -370,11 +401,35 @@ export function startServer(options: ServerOptions): LanguageServer {
     invalidate(state)
   }
 
+  function loseSync(state: State, reason: string): void {
+    if (state.outOfSync) return
+    state.outOfSync = true
+    stopRun(state)
+    state.source = { diagnostics: [], fixes: [] }
+    state.diagnostics = []
+    log(`${state.document.uri} is out of sync until its whole text is sent or it is opened again: ${reason}`)
+    schedule()
+    refresh()
+  }
+
   function didChange({ textDocument, contentChanges }: Params): void {
     const state = documents.get(textDocument?.uri ?? '')
+    if (!state) return
     const next = textDocument?.version
-    if (!state || typeof next !== 'number' || next <= state.document.version || !Array.isArray(contentChanges)) return
-    state.document.update(contentChanges, next)
+    if (!Array.isArray(contentChanges)) return loseSync(state, 'Malformed content changes')
+    if (typeof next !== 'number' || next <= state.document.version) {
+      // Without a change, nothing is lost.
+      if (contentChanges.length) loseSync(state, `Version ${next} does not follow ${state.document.version}`)
+      return
+    }
+    // Ranges only make sense in a text that both sides have.
+    if (state.outOfSync && !contentChanges.some((change) => change && change.range === undefined)) return
+    try {
+      state.document.update(contentChanges, next)
+    } catch (error) {
+      return loseSync(state, (error as Error).message)
+    }
+    state.outOfSync = false
     // Only the version moved: publish it, there is nothing to compute.
     if (!contentChanges.length) return schedule()
     state.touched = ++touches
@@ -386,7 +441,7 @@ export function startServer(options: ServerOptions): LanguageServer {
   function didSave({ textDocument, text }: Params): void {
     const state = documents.get(textDocument?.uri ?? '')
     if (!state) return
-    if (typeof text === 'string' && text !== state.document.text) {
+    if (typeof text === 'string' && text !== state.document.text && !state.outOfSync) {
       state.document.update([{ text }], state.document.version)
       // Saving does not change which URI of the file is active.
       if (state.path && activeState(state.path) === state) engine!.setOverlay(state.path, text)
@@ -461,7 +516,7 @@ export function startServer(options: ServerOptions): LanguageServer {
   }
 
   function actionsFor(state: State, { range, context }: Params): object[] {
-    if (!range) return []
+    if (!range || state.outOfSync) return []
     const { uri } = state.document
     // Fix offsets are only valid for the text they were computed from.
     if (state.dirty === 'all') {
@@ -631,6 +686,7 @@ export function startServer(options: ServerOptions): LanguageServer {
   // The client may go away while a response is being written.
   output.on('error', () => finish(1))
   output.on('close', () => finish(shuttingDown ? 0 : 1))
+  if (options.clientProcessId !== undefined) stopWith(options.clientProcessId)
 
   return { dispose: () => finish(shuttingDown ? 0 : 1), closed }
 }
