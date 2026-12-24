@@ -5066,25 +5066,31 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
       /* Object literal key `{ key: val }` vs shorthand `{ key }`, plus contextual method modifiers
        * (`get`/`set`/`async`/`static` before ident/string/number/`[`/`*` in object or class bodies) */
       bool is_shorthand = false;
-      bool at_member_start = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',') ||
-                                         b_is_p(src, &toks[k - 1U], ';') || b_is_p(src, &toks[k - 1U], '}') ||
-                                         b_is_p(src, &toks[k - 1U], '*') ||
-                                         (toks[k - 1U].kind == BT_IDENT &&
-                                          (b_tok_eq(src, &toks[k - 1U], "get", 3U) ||
-                                           b_tok_eq(src, &toks[k - 1U], "set", 3U) ||
-                                           b_tok_eq(src, &toks[k - 1U], "async", 5U) ||
-                                           b_tok_eq(src, &toks[k - 1U], "static", 6U)))));
-      bool prev_continues_expr = (k > ts &&
-        (b_is_p(src, &toks[k - 1U], '=') || b_is_p(src, &toks[k - 1U], '+') || b_is_p(src, &toks[k - 1U], '-') ||
-         b_is_p(src, &toks[k - 1U], '*') || b_is_p(src, &toks[k - 1U], '/') || b_is_p(src, &toks[k - 1U], '%') ||
-         b_is_p(src, &toks[k - 1U], '?') || b_is_p(src, &toks[k - 1U], ':') || b_is_p(src, &toks[k - 1U], '(') ||
-         b_is_p(src, &toks[k - 1U], '[') || b_is_p(src, &toks[k - 1U], ',') || b_is_p(src, &toks[k - 1U], '&') ||
-         b_is_p(src, &toks[k - 1U], '|') || b_is_p(src, &toks[k - 1U], '^') || b_is_p(src, &toks[k - 1U], '<') ||
-         b_is_p(src, &toks[k - 1U], '>') || b_is_p(src, &toks[k - 1U], '!') || b_is_p(src, &toks[k - 1U], '~') ||
-         b_tok_eq(src, &toks[k - 1U], "&&", 2U) || b_tok_eq(src, &toks[k - 1U], "||", 2U) ||
-         b_tok_eq(src, &toks[k - 1U], "??", 2U) || b_tok_eq(src, &toks[k - 1U], "=>", 2U) ||
-         b_tok_eq(src, &toks[k - 1U], "new", 3U) || b_tok_eq(src, &toks[k - 1U], "typeof", 6U) ||
-         b_tok_eq(src, &toks[k - 1U], "void", 4U) || b_tok_eq(src, &toks[k - 1U], "await", 5U)));
+      const bnd_tok_t *mprev = k > ts ? &toks[k - 1U] : NULL;
+      /* `*` stands before a member name only in a generator method, `*name(...) {`. Elsewhere in an object or class
+       * body it multiplies (`area = W * H`), and the name behind it is a reference. */
+      const bool after_gen_star = mprev && b_is_p(src, mprev, '*') && obj_sp > 0 && obj_sp <= nest_cap &&
+        (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) && k + 1U <= te && b_is_p(src, &toks[k + 1U], '(');
+      bool is_gen_name = false;
+      if (after_gen_star) {
+        const uint32_t gcp = find_close(src, toks, te + 1U, k + 1U, '(', ')');
+        is_gen_name = gcp + 1U <= te && b_is_p(src, &toks[gcp + 1U], '{');
+      }
+      bool at_member_start = is_gen_name ||
+        (mprev && (b_is_p(src, mprev, '{') || b_is_p(src, mprev, ',') ||
+                   b_is_p(src, mprev, ';') || b_is_p(src, mprev, '}') ||
+                   (mprev->kind == BT_IDENT &&
+                    (b_tok_eq(src, mprev, "get", 3U) || b_tok_eq(src, mprev, "set", 3U) ||
+                     b_tok_eq(src, mprev, "async", 5U) || b_tok_eq(src, mprev, "static", 6U)))));
+      /* The token before still waits for an operand: every operator, an opening bracket, and `${`. */
+      bool prev_continues_expr = mprev &&
+        ((mprev->kind == BT_PUNCT && !b_is_p(src, mprev, ';') && !b_is_p(src, mprev, '{') && !b_is_p(src, mprev, '}') &&
+          !b_is_p(src, mprev, ')') && !b_is_p(src, mprev, ']') &&
+          !b_tok_eq(src, mprev, "++", 2U) && !b_tok_eq(src, mprev, "--", 2U)) ||
+         (mprev->kind == BT_TEMPLATE && mprev->len >= 2U && src[mprev->start + mprev->len - 1U] == '{') ||
+         (mprev->kind == BT_IDENT && !(mprev->flags & BTF_PROP_ACCESS) &&
+          (b_tok_eq(src, mprev, "new", 3U) || b_tok_eq(src, mprev, "typeof", 6U) || b_tok_eq(src, mprev, "void", 4U) ||
+           b_tok_eq(src, mprev, "await", 5U) || b_tok_eq(src, mprev, "in", 2U) || b_tok_eq(src, mprev, "instanceof", 10U))));
       bool in_cls_nl = (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 2U &&
                         (toks[k].flags & BTF_HAD_NL) && !prev_continues_expr);
       if ((at_member_start || in_cls_nl) && k + 1U <= te) {

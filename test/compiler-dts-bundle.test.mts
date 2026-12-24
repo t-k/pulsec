@@ -521,7 +521,7 @@ test('escaped declaration names take part in collision checks', () => {
   for (const [api, bundle] of dtsBundlers) {
     const result = bundle({ entry: '/v/index.ts', files: { '/v/index.ts': 'export interface D\\u0061te { tag: string }' } });
     assert.deepEqual(result.diagnostics, [], api);
-    assert.equal(result.code, 'export interface D\\u0061te { tag: string }\n', api);
+    assert.equal(result.code, 'export interface D\\u0061te { tag: string }\nexport {};\n', api);
   }
 });
 

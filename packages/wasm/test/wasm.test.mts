@@ -109,7 +109,8 @@ if (!existsSync(file) && (!hasLinker || spawnSync(clang, ['--version']).status !
     const api = await init(module)
     const nested = 'export interface X {' + 'a:{'.repeat(12000) + 'a:number' + '}'.repeat(12001)
     for (let i = 0; i < 60; i++)
-      assert.throws(() => api.dts(nested), error => error instanceof RangeError || error instanceof WebAssembly.RuntimeError)
+      // The nesting limit of the emitter answers before the stack runs out.
+      assert.throws(() => api.dts(nested), { name: 'SyntaxError', message: 'dts: invalid or unsupported input' })
     assert.match(api.strip(source).code, /const x/)
     assert.equal(api.dts(source).code.trim(), 'export declare const x: string;')
     assert.deepEqual(api.analyze(source).exports, ['x'])

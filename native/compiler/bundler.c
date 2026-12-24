@@ -408,6 +408,8 @@ typedef struct {
   bnd_bool_cache_t se_cache;   /* directory path -> sideEffects (eliminates repeated package.json scans!) */
   bnd_bool_cache_t type_mod_cache; /* directory path -> package.json "type":"module" */
   const tmt_bnd_options_t *opts;
+  /* The last resolution ended at a package whose `exports` or `imports` does not offer the path (main thread only) */
+  bool not_exported;
   /* An allocation failed while resolving (main thread only): a NULL result then means out of memory, not "not found" */
   bool oom;
 } bnd_resolver_t;
@@ -538,6 +540,8 @@ static uint8_t *resolver_read_file_m(bnd_resolver_t *r, const char *p, uint32_t 
   return d;
 }
 
+static char *json_read_string(const char *s, size_t len, size_t *pos);
+
 static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path) {
   char *dir = path_dirname(mod_path);
   if (!dir) return true;
@@ -570,11 +574,24 @@ static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path)
       uint8_t *pdata = resolver_read_file(r, pkg, &plen);
       free(pkg);
       if (pdata) {
-        const char *hit = strstr((const char *)pdata, "\"sideEffects\"");
-        if (hit) {
-          hit += 13;
-          while (*hit == ' ' || *hit == '\t' || *hit == ':' || *hit == '\n' || *hit == '\r') hit++;
-          if (strncmp(hit, "false", 5U) == 0) has_se = false;
+        /* Only the key of the package itself counts, not one of a nested object (`"nx": { "sideEffects": false }`). */
+        const char *js = (const char *)pdata;
+        size_t jp = 0;
+        if (json_skip_ws(js, plen, &jp) && js[jp] == '{') {
+          jp++;
+          while (json_skip_ws(js, plen, &jp) && js[jp] == '"') {
+            char *key = json_read_string(js, plen, &jp);
+            if (!key) break;
+            const bool is_se = strcmp(key, "sideEffects") == 0;
+            free(key);
+            if (!json_skip_ws(js, plen, &jp) || js[jp] != ':') break;
+            jp++;
+            if (!json_skip_ws(js, plen, &jp)) break;
+            if (is_se) has_se = !(plen - jp >= 5U && memcmp(js + jp, "false", 5U) == 0);
+            json_skip_value(js, plen, &jp);
+            if (!json_skip_ws(js, plen, &jp) || js[jp] != ',') break;
+            jp++;
+          }
         }
         free(pdata);
         break;
@@ -808,9 +825,12 @@ static bool is_env_condition_key(const char *key) {
 }
 
 /* Extract first matching target path string from an exports value (string or conditional object).
- * Honors Node.js key-order precedence and separates `import` vs `require` conditions. */
-static char *json_extract_export_target(const char *s, size_t len, size_t *pos, int depth, bool is_require,
-                                        bool *out_env_cond, bool *out_oom) {
+ * Honors Node.js key-order precedence and separates `import` vs `require` conditions.
+ * `*out_blocked` is set when the value is decided but gives no target: `null`, or a path that leaves the package. The
+ * conditions after it are then not tried, as in Node.js. `is_imports` allows the bare specifiers of an `imports` field. */
+static char *json_extract_export_target(const char *s, size_t len, size_t *pos, int depth, bool is_require, bool is_imports,
+                                        bool *out_blocked, bool *out_env_cond, bool *out_oom) {
+  *out_blocked = false;
   if (!json_skip_ws(s, len, pos)) return NULL;
   if (depth > 8) {
     json_skip_value(s, len, pos);
@@ -823,16 +843,28 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
       if (out_oom) *out_oom = true;
       return NULL;
     }
-    if (strstr(t, "\xC0\x80") != NULL) { free(t); return NULL; }
+    /* A target names a file of the package (`./...`) or, in `imports`, another package. It never leaves the package:
+     * a file outside it would end up in the bundle. */
+    bool valid = strstr(t, "\xC0\x80") == NULL &&
+      ((t[0] == '.' && t[1] == '/') || (is_imports && t[0] != '\0' && t[0] != '.' && t[0] != '/' && t[0] != '\\'));
+    for (const char *seg = t; valid && seg;) {
+      if (seg[0] == '.' && seg[1] == '.' && (seg[2] == '\0' || seg[2] == '/' || seg[2] == '\\')) valid = false;
+      seg = strpbrk(seg, "/\\");
+      if (seg) seg++;
+    }
+    if (!valid) { free(t); *out_blocked = true; return NULL; }
     return t;
   }
   if (s[*pos] == '[') {
     (*pos)++;
     char *best = NULL;
+    bool any_blocked = false;
     while (json_skip_ws(s, len, pos) && s[*pos] != ']') {
       size_t before = *pos;
-      if (!best && !(out_oom && *out_oom)) best = json_extract_export_target(s, len, pos, depth + 1, is_require, out_env_cond, out_oom);
+      bool el_blocked = false;
+      if (!best && !(out_oom && *out_oom)) best = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &el_blocked, out_env_cond, out_oom);
       else json_skip_value(s, len, pos);
+      if (el_blocked) any_blocked = true;
       if (*pos == before) json_skip_value(s, len, pos);
       if (*pos == before) break;
       json_skip_ws(s, len, pos);
@@ -840,14 +872,17 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     }
     if (*pos < len && s[*pos] == ']') (*pos)++;
     if (out_oom && *out_oom) { free(best); return NULL; }
+    if (!best && any_blocked) *out_blocked = true;
     return best;
   }
   if (s[*pos] != '{') {
+    *out_blocked = true; /* `null` (or no target at all, which Node.js rejects) */
     json_skip_value(s, len, pos);
     return NULL;
   }
   (*pos)++;
   char *res = NULL;
+  bool blocked = false;
   bool saw_env = false;
   bool all_same = true;
   bool hit_default = false;
@@ -881,7 +916,8 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     bool def_is_str = (is_def && json_skip_ws(s, len, pos) && s[*pos] == '"');
     if (out_env_cond && !ignored_branch) {
       bool branch_env = false;
-      char *br = json_extract_export_target(s, len, pos, depth + 1, is_require, &branch_env, out_oom);
+      bool br_blocked = false;
+      char *br = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &br_blocked, &branch_env, out_oom);
       if (branch_env) { saw_env = true; all_same = false; }
       if (!br) {
         if (is_env || is_def) all_same = false;
@@ -891,10 +927,11 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
           if (!ref_target) { saw_env = true; all_same = false; if (out_oom) *out_oom = true; }
         } else if (strcmp(ref_target, br) != 0) all_same = false;
       }
-      if (!res && match && br && !(out_oom && *out_oom)) res = br;
+      if (!res && !blocked && match && br_blocked) blocked = true;
+      if (!res && !blocked && match && br && !(out_oom && *out_oom)) res = br;
       else free(br);
-    } else if (!res && match && !(out_oom && *out_oom)) {
-      res = json_extract_export_target(s, len, pos, depth + 1, is_require, out_env_cond, out_oom);
+    } else if (!res && !blocked && match && !(out_oom && *out_oom)) {
+      res = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &blocked, out_env_cond, out_oom);
     } else {
       json_skip_value(s, len, pos);
     }
@@ -914,6 +951,7 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     *out_env_cond = true;
   }
   if (*pos < len && s[*pos] == '}') (*pos)++;
+  if (!res && blocked) *out_blocked = true;
   return res;
 }
 
@@ -1118,14 +1156,15 @@ static uint32_t pkg_json_collect_export_targets(const char *s, size_t len, const
 }
 
 /* Match Node.js subpath pattern (`prefix*suffix`) against `subpath`.
- * Returns `strlen(prefix)` on match (setting `*out_cap` / `*out_cap_len`), or -1 on mismatch. */
+ * Returns `strlen(prefix)` on match (setting `*out_cap` / `*out_cap_len`), or -1 on mismatch.
+ * Of several patterns that match, the one with the longest prefix, then the longest key, decides. */
 static int match_subpath_pattern(const char *pat, const char *subpath, const char **out_cap, size_t *out_cap_len) {
   const char *star = strchr(pat, '*');
   if (!star || strchr(star + 1, '*') != NULL) return -1;
   size_t plen = (size_t)(star - pat);
   size_t slen = strlen(star + 1);
   size_t len = strlen(subpath);
-  if (len < plen + slen) return -1;
+  if (len <= plen + slen) return -1; /* `*` stands for at least one character */
   if (memcmp(subpath, pat, plen) != 0) return -1;
   if (slen > 0 && memcmp(subpath + len - slen, star + 1, slen) != 0) return -1;
   if (out_cap) *out_cap = subpath + plen;
@@ -1133,10 +1172,18 @@ static int match_subpath_pattern(const char *pat, const char *subpath, const cha
   return (int)plen;
 }
 
-static char *subst_pattern_target(const char *target, const char *cap, size_t cap_len) {
+static char *subst_pattern_target(const char *target, const char *cap, size_t cap_len, bool *out_blocked) {
   if (!target) return NULL;
   const char *star = strchr(target, '*');
   if (!star) return bnd_strdup(target);
+  /* The captured part must not climb out of the directory of the target: `pkg/a/../../x`. */
+  for (size_t i = 0; i + 1U < cap_len; i++) {
+    if (cap[i] == '.' && cap[i + 1U] == '.' && (i == 0 || cap[i - 1U] == '/' || cap[i - 1U] == '\\') &&
+        (i + 2U == cap_len || cap[i + 2U] == '/' || cap[i + 2U] == '\\')) {
+      *out_blocked = true;
+      return NULL;
+    }
+  }
   size_t tlen = strlen(target);
   size_t cnt = 0;
   for (const char *p = target; *p; p++) if (*p == '*') cnt++;
@@ -1165,7 +1212,9 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
   char *pat_match = NULL;
   bool exact_env = false;
   bool pat_env = false;
+  bool exact_seen = false; /* the exact key decides, also when it gives no target */
   int best_plen = -1;
+  size_t best_klen = 0;
   bool oom = false;
   while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
     if (s[pos] != '"') break;
@@ -1184,19 +1233,25 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
         if (strcmp(ik, spec) == 0) {
           free(exact_match);
           exact_env = false;
-          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, &exact_env, &oom);
+          exact_seen = true;
+          bool blocked = false;
+          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, true, &blocked, &exact_env, &oom);
         } else {
           const char *cap = NULL;
           size_t cap_len = 0;
           int plen = match_subpath_pattern(ik, spec, &cap, &cap_len);
-          if (plen > best_plen) {
-            bool cur_env = false;
-            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, &cur_env, &oom);
+          if (plen > best_plen || (plen >= 0 && plen == best_plen && strlen(ik) > best_klen)) {
+            bool cur_env = false, blocked = false;
+            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, true, &blocked, &cur_env, &oom);
+            free(pat_match);
+            pat_match = NULL;
+            best_plen = plen;
+            best_klen = strlen(ik);
+            pat_env = cur_env;
             if (raw) {
-              char *sub = subst_pattern_target(raw, cap, cap_len);
+              pat_match = subst_pattern_target(raw, cap, cap_len, &blocked);
               free(raw);
-              if (!sub) { oom = true; }
-              else { free(pat_match); pat_match = sub; best_plen = plen; pat_env = cur_env; }
+              if (!pat_match && !blocked) oom = true;
             }
           } else {
             json_skip_value(s, len, &pos);
@@ -1218,8 +1273,8 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
     if (pos < len && s[pos] == ',') pos++;
   }
   if (oom) { free(exact_match); free(pat_match); if (out_oom) *out_oom = true; return NULL; }
-  if (exact_match) { free(pat_match); if (out_env_cond && exact_env) *out_env_cond = true; return exact_match; }
-  if (pat_match && out_env_cond && (pat_env || exact_env)) *out_env_cond = true;
+  if (exact_seen) { free(pat_match); if (out_env_cond && exact_env) *out_env_cond = true; return exact_match; }
+  if (pat_match && out_env_cond && pat_env) *out_env_cond = true;
   return pat_match;
 }
 
@@ -1236,6 +1291,9 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
   bool oom = false;
   char *exp_match = NULL, *pat_match = NULL, *f_module = NULL, *f_browser = NULL, *f_main = NULL;
   int best_plen = -1;
+  size_t best_klen = 0;
+  bool exact_seen = false; /* the exact key decides, also when it gives no target */
+  bool target_blocked = false;
   bool is_root = (strcmp(subpath, ".") == 0);
   while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
     if (s[pos] != '"') break;
@@ -1247,7 +1305,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
       has_exports = true;
       if (json_skip_ws(s, len, &pos)) {
         if (s[pos] == '"' && is_root) {
-          free(exp_match); exp_match = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+          free(exp_match); exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
         } else if (s[pos] == '{') {
           size_t saved = pos;
           pos++;
@@ -1261,18 +1319,23 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
             if (pos < len && s[pos] == ':') pos++;
             if (strcmp(ek, subpath) == 0) {
               free(exp_match);
-              exp_match = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+              exact_seen = true;
+              exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
             } else if (ek[0] == '.' && strchr(ek, '*') != NULL) {
               const char *cap = NULL;
               size_t cap_len = 0;
               int plen = match_subpath_pattern(ek, subpath, &cap, &cap_len);
-              if (plen > best_plen) {
-                char *raw = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+              if (plen > best_plen || (plen >= 0 && plen == best_plen && strlen(ek) > best_klen)) {
+                bool pat_blocked = false;
+                char *raw = json_extract_export_target(s, len, &pos, 0, is_require, false, &pat_blocked, out_env_cond, &oom);
+                free(pat_match);
+                pat_match = NULL;
+                best_plen = plen;
+                best_klen = strlen(ek);
                 if (raw) {
-                  char *sub = subst_pattern_target(raw, cap, cap_len);
+                  pat_match = subst_pattern_target(raw, cap, cap_len, &pat_blocked);
                   free(raw);
-                  if (!sub) { oom = true; }
-                  else { free(pat_match); pat_match = sub; best_plen = plen; }
+                  if (!pat_match && !pat_blocked) oom = true;
                 }
               } else {
                 json_skip_value(s, len, &pos);
@@ -1288,7 +1351,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
           if (pos < len && s[pos] == '}') pos++;
           if (!oom && !saw_subpath_keys && !exp_match && !pat_match && is_root && !(out_env_cond && *out_env_cond)) {
             pos = saved;
-            exp_match = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+            exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
           }
         } else {
           json_skip_value(s, len, &pos);
@@ -1320,8 +1383,8 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
   }
   if (has_exports) {
     free(f_module); free(f_browser); free(f_main);
-    char *chosen = exp_match ? exp_match : pat_match;
-    if (exp_match) free(pat_match);
+    char *chosen = exp_match || exact_seen ? exp_match : pat_match;
+    if (chosen != pat_match) free(pat_match);
     if (!chosen) *exports_blocked = true;
     return chosen;
   }
@@ -1674,6 +1737,7 @@ static uint32_t resolver_collect_export_paths(bnd_resolver_t *r, const char *fro
 
 static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require, bool *is_external) {
   *is_external = false;
+  r->not_exported = false;
   if (!spec || !spec[0]) return NULL;
   /* tsconfig `paths` and `baseUrl` belong to the project, not to the packages it installed */
   const bool mapped = r->opts->path_pair_count > 0 && !is_relative_spec(spec) &&
@@ -1734,6 +1798,7 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
   }
   bool blocked = false;
   char *found = resolver_resolve_path(r, from_file, spec, is_require, &blocked, NULL);
+  r->not_exported = !found && blocked;
   /* An alias that names no file is a mistake in the project: left external it would fail only when the bundle runs */
   if (!found && matched && strcmp(matched, "*") != 0 && !has_declaration) return NULL;
   /* (Out of memory is no reason to keep a bare specifier external: the caller reports it.) */
@@ -2918,7 +2983,10 @@ static export_target_t resolve_export_rec_ex(const bnd_graph_t *g, uint32_t mod_
             const bnd_req_t *rq = &m->reqs[m->imports[ii].req_idx];
             if (rq->target_mod >= 0) {
               if (m->imports[ii].is_namespace) {
-                export_target_t cand = { rq->target_mod, -1, true, false, true, false };
+                /* A named import that was linked to a namespace export (`export * as p from`) holds the
+                 * namespace of that module, not of the one the import names. */
+                export_target_t cand = { m->imports[ii].origin_mod >= 0 ? m->imports[ii].origin_mod : rq->target_mod,
+                                         -1, true, false, true, false };
                 if (!found.found) found = cand;
                 else if (found.mod_id != cand.mod_id || found.decl_idx != cand.decl_idx) ambiguous = true;
                 break;
@@ -11612,8 +11680,8 @@ static bool tmt_bundle_load_graph(TmtBundleCtx *c) {
         } else {
           /* Unresolved non-external internal dependency -> link error (Astra P1) */
           char err[512];
-          snprintf(err, sizeof(err), "%s '%s' from '%s'", g->resolver.oom ? "Out of memory resolving" : "Could not resolve",
-                   spec, from_path);
+          snprintf(err, sizeof(err), "%s '%s' from '%s'%s", g->resolver.oom ? "Out of memory resolving" : "Could not resolve",
+                   spec, from_path, g->resolver.not_exported ? ": the package.json does not make this path available" : "");
           out->error_message = bnd_strdup(err);
           return false;
         }
@@ -12328,6 +12396,29 @@ static bool tmt_bundle_link_and_order(TmtBundleCtx *c) {
   if (!run_tree_shaking(g, entry_mods, opts->entry_count, (opts->flags & TMT_BND_OPT_TREESHAKE) != 0)) {
     out->error_message = bnd_strdup("Out of memory during tree shaking");
     return false;
+  }
+  /* An iife has no way to import: a static import of an external module that reaches the output fails the build. */
+  for (uint32_t mid = 0; opts->format == TMT_BND_FMT_IIFE && mid < g->mod_count; mid++) {
+    const bnd_mod_t *xm = &g->mods[mid];
+    for (uint32_t r = 0; r < xm->req_count; r++) {
+      const bnd_req_t *rq = &xm->reqs[r];
+      if (!rq->is_external || (rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT)) continue;
+      const bnd_stmt_t *xs = NULL;
+      for (uint32_t s = 0; s < xm->stmt_count && !xs; s++) {
+        if (xm->stmts[s].is_external_import && xm->stmts[s].start == rq->start) xs = &xm->stmts[s];
+      }
+      if (!xs || !xs->is_live) continue;
+      uint32_t at = 0, line = 0, col = 0;
+      mod_js_off_to_orig_lc(xm, rq->start, &at, &line, &col);
+      const size_t need = strlen(xm->path) + strlen(rq->specifier) + 160U;
+      char *msg = (char *)malloc(need);
+      if (msg) {
+        snprintf(msg, need, "%s:%u:%u: Import of external module '%s' is not supported with output format 'iife'; bundle it or use format 'esm' or 'cjs'",
+                 xm->path, line + 1U, col + 1U, rq->specifier);
+      }
+      out->error_message = msg ? msg : bnd_strdup("Imports of external modules are not supported with output format 'iife'");
+      return false;
+    }
   }
   if (opts->format != TMT_BND_FMT_ESM && !bnd_collect_format_suspects(g, opts, entry_mods, out)) {
     out->error_message = bnd_strdup("Out of memory checking output format support");
