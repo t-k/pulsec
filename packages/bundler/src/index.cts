@@ -154,8 +154,11 @@ function existsVirtualOrDisk(filePath: string, vfiles: Record<string, string | U
 
 const CONFIG_DIR = '${configDir}';
 
-// A virtual project may name its files relative to nothing (`src/main.ts`): its paths stay as they are.
-function joinConfigDir(dir: string, value: string): string {
+// A virtual project may name its files relative to nothing (`src/main.ts`) or POSIX root (`/app/src/main.ts`).
+function joinConfigDir(dir: string, value: string, virtual = false): string {
+  if (virtual) {
+    return dir.startsWith('/') || value.startsWith('/') ? path.posix.resolve(dir, value) : path.posix.join(dir, value);
+  }
   return path.isAbsolute(dir) || path.isAbsolute(value) ? path.resolve(dir, value) : path.posix.join(dir, value);
 }
 
@@ -165,9 +168,12 @@ function resolveTsconfigExtends(
   vfiles: Record<string, string | Uint8Array> | null
 ): string | null {
   if (typeof spec !== 'string' || !spec) return null;
-  if (spec.startsWith('.') || path.isAbsolute(spec)) {
-    const base = path.isAbsolute(spec) ? spec : path.resolve(fromDir, spec);
-    const candidates = base.endsWith('.json') ? [base] : [base, `${base}.json`, path.join(base, 'tsconfig.json')];
+  if (spec.startsWith('.') || spec.startsWith('/') || path.isAbsolute(spec)) {
+    const base = vfiles
+      ? (spec.startsWith('/') ? spec : joinConfigDir(fromDir, spec, true))
+      : (path.isAbsolute(spec) ? spec : path.resolve(fromDir, spec));
+    const joinFn = vfiles ? path.posix.join : path.join;
+    const candidates = base.endsWith('.json') ? [base] : [base, `${base}.json`, joinFn(base, 'tsconfig.json')];
     for (const c of candidates) {
       if (existsVirtualOrDisk(c, vfiles)) return c;
     }
@@ -205,20 +211,21 @@ function readTsconfigCompilerOptions(
     if (!parsed || typeof parsed !== 'object') return {};
     const rec = parsed as { extends?: unknown; compilerOptions?: unknown };
     const merged: Record<string, unknown> = {};
+    const dirOf = vfiles ? path.posix.dirname : path.dirname;
     if (rec.extends) {
       const specs = Array.isArray(rec.extends) ? rec.extends : [rec.extends];
       for (const s of specs) {
         // The directory as given comes first, so that a file has one name whether an alias or a relative import finds it.
-        const nextPath = resolveTsconfigExtends(path.dirname(configPath), s, vfiles) ??
-          resolveTsconfigExtends(path.dirname(key), s, vfiles);
+        const nextPath = resolveTsconfigExtends(dirOf(configPath), s, vfiles) ??
+          resolveTsconfigExtends(dirOf(key), s, vfiles);
         if (nextPath) Object.assign(merged, readTsconfigCompilerOptions(nextPath, ancestors, vfiles));
       }
     }
     if (rec.compilerOptions && typeof rec.compilerOptions === 'object') {
       Object.assign(merged, rec.compilerOptions);
       const own = rec.compilerOptions as { baseUrl?: unknown; paths?: unknown };
-      const dir = path.dirname(configPath);
-      if (typeof own.baseUrl === 'string' && !own.baseUrl.startsWith(CONFIG_DIR)) merged.baseUrl = joinConfigDir(dir, own.baseUrl);
+      const dir = dirOf(configPath);
+      if (typeof own.baseUrl === 'string' && !own.baseUrl.startsWith(CONFIG_DIR)) merged.baseUrl = joinConfigDir(dir, own.baseUrl, Boolean(vfiles));
       if (own.paths) merged.pathsDir = dir;
     }
     return merged;
@@ -230,11 +237,13 @@ function readTsconfigCompilerOptions(
 }
 
 function findNearestTsconfig(startDir: string, vfiles: Record<string, string | Uint8Array> | null): string | null {
+  const joinFn = vfiles ? path.posix.join : path.join;
+  const dirFn = vfiles ? path.posix.dirname : path.dirname;
   let cur = startDir;
   for (;;) {
-    const cand = path.join(cur, 'tsconfig.json');
+    const cand = joinFn(cur, 'tsconfig.json');
     if (existsVirtualOrDisk(cand, vfiles)) return cand;
-    const parent = path.dirname(cur);
+    const parent = dirFn(cur);
     if (parent === cur) return null;
     cur = parent;
   }
@@ -242,12 +251,12 @@ function findNearestTsconfig(startDir: string, vfiles: Record<string, string | U
 
 // The path mapping of the project, as pattern and absolute target in the order TypeScript tries them: an exact name, then
 // the pattern with the longest text before its `*`, then `baseUrl`, which maps every name.
-function tsconfigPathPairs(tsconfigPath: string | null, tc: Record<string, unknown>): string[] | undefined {
+function tsconfigPathPairs(tsconfigPath: string | null, tc: Record<string, unknown>, virtual = false): string[] | undefined {
   if (!tsconfigPath) return undefined;
-  const configDir = path.dirname(tsconfigPath);
+  const configDir = virtual ? path.posix.dirname(tsconfigPath) : path.dirname(tsconfigPath);
   const absolute = (dir: string, value: string) => (value.startsWith(CONFIG_DIR)
-    ? path.join(configDir, value.slice(CONFIG_DIR.length))
-    : joinConfigDir(dir, value)).split(path.sep).join('/');
+    ? (virtual ? path.posix.join(configDir, value.slice(CONFIG_DIR.length)) : path.join(configDir, value.slice(CONFIG_DIR.length)))
+    : joinConfigDir(dir, value, virtual)).split(path.sep).join('/');
   const baseUrl = typeof tc.baseUrl === 'string' ? absolute(configDir, tc.baseUrl) : undefined;
   const patterns: Array<{ key: string; rank: number; targets: string[] }> = [];
   if (tc.paths && typeof tc.paths === 'object') {
@@ -296,9 +305,14 @@ function analyzerTsconfig(pairs: string[] | undefined): import('../../analyzer/i
 function locateTsconfig(options: BundlerTypes.BundleOptions, cwd: string, firstEntry: string): string | null {
   const vfiles = options.files && typeof options.files === 'object' ? options.files : null;
   if (typeof options.tsconfig === 'string') {
+    if (vfiles && existsVirtualOrDisk(options.tsconfig, vfiles)) return options.tsconfig;
     return path.isAbsolute(options.tsconfig) ? options.tsconfig : path.resolve(cwd, options.tsconfig);
   }
   if (options.tsconfig === false) return null;
+  if (vfiles) {
+    const virtualFound = findNearestTsconfig(path.posix.dirname(firstEntry.split(path.sep).join('/')), vfiles);
+    if (virtualFound) return virtualFound;
+  }
   const resolvedEntry = path.isAbsolute(firstEntry) ? firstEntry : path.resolve(cwd, firstEntry);
   return findNearestTsconfig(path.dirname(resolvedEntry), vfiles);
 }
@@ -317,10 +331,10 @@ function resolveTsconfig(
   const tsconfigPath = locateTsconfig(options, cwd, entries[0]);
   const tc = tsconfigPath ? readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles) : {};
 
-  let pathPairs = tsconfigPathPairs(tsconfigPath, tc);
+  let pathPairs = tsconfigPathPairs(tsconfigPath, tc, Boolean(vfiles));
   if (vfiles && !tsconfigPath && options.tsconfig !== false && !path.isAbsolute(entries[0])) {
     const virtualPath = findNearestTsconfig(path.posix.dirname(entries[0]), vfiles);
-    if (virtualPath) pathPairs = tsconfigPathPairs(virtualPath, readTsconfigCompilerOptions(virtualPath, new Set(), vfiles));
+    if (virtualPath) pathPairs = tsconfigPathPairs(virtualPath, readTsconfigCompilerOptions(virtualPath, new Set(), vfiles), true);
   }
 
   const explicitJsx = options.jsx !== undefined;

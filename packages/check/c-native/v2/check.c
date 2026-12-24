@@ -45870,7 +45870,8 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
                         outer == KNonNullExpression) && child(c, up, 0) == i;
   ChainMemo *chain = c->chain;
   for (ChainMemo *m = inner ? chain : NULL; m; m = m->next)
-    if (m->syntax == i && m->values == c->values && m->self == c->self && m->expected == c->expected && m->inferring == c->inferring)
+    if (m->syntax == i && m->values == c->values && m->self == c->self && m->expected == c->expected && m->inferring == c->inferring &&
+        !(c->lint_types && !c->inferring && c->lint_types[i] == TYPE_ERROR))
       return m->type;
   FlowNode *flow_before = c->flow;
   c->depth++;
@@ -49674,7 +49675,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
         /* typeofの値が決まらない腕があると、絞り込めないまま誤った診断を出すので辞退する。 */
         if (!((arm.kind >= TYPE_UNDEFINED && arm.kind <= TYPE_STRING) || arm.kind == TYPE_SYMBOL || arm.kind == TYPE_BIGINT ||
               arm.kind == TYPE_DATE || arm.kind == TYPE_REGEXP || arm.kind == TYPE_ARRAY || arm.kind == TYPE_TUPLE ||
-              arm.kind == TYPE_FUNCTION || arm.kind == TYPE_TEMPLATE ||
+              arm.kind == TYPE_FUNCTION || arm.kind == TYPE_TEMPLATE || arm.kind == TYPE_PROMISE ||
               (arm.kind == TYPE_LITERAL && ((arm.base >= TYPE_BOOLEAN && arm.base <= TYPE_STRING) || arm.base == TYPE_BIGINT)) ||
               (arm.kind == TYPE_RECORD && !arm.base && !arm.signature && !arm.construct)))
           return false;

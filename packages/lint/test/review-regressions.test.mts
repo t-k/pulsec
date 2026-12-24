@@ -16,7 +16,7 @@ const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
 const strictOptions = { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', noEmit: true, types: [] }
 
 function workspace(t: TestContext, files: Record<string, string>): string {
-  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-lint-review-')))
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'pulsec-lint-review-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(dirname(join(cwd, name)), { recursive: true })

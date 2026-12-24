@@ -938,7 +938,13 @@ function createLoader(options: NodeLoaderOptions): {
       }
 
       if (candidateBase) {
-        const viaRequire = parentPath === null || Boolean(context?.conditions?.includes('require'));
+        const conds = context?.conditions as unknown;
+        const hasRequire = Array.isArray(conds)
+          ? conds.includes('require')
+          : conds instanceof Set
+            ? conds.has('require')
+            : false;
+        const viaRequire = parentPath === null || hasRequire;
         const found = resolveFile(candidateBase, parentPath, viaRequire);
         if (found) {
           return {

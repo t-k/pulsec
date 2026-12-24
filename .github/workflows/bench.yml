@@ -170,7 +170,11 @@ jobs:
         with:
           path: ~/.cache/pulsec-bench-realworld
           key: bench-realworld-v1-${{ hashFiles('verification/benchmarks/realworld.json', 'scripts/fetch-realworld-benchmarks.mts') }}
+          restore-keys: |
+            bench-realworld-v1-
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           node scripts/bench-realworld.mts \

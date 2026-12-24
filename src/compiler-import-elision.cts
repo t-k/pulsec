@@ -159,6 +159,7 @@ function blank(code: string, start: number, end: number): string {
 // Returns the code without the imports that nothing reads, or null when it cannot be read with certainty.
 // With `marked`, a file that loses its last import and export keeps `export {}` and so stays a module.
 function elideUnusedImports(code: string, marked = true): string | null {
+  if (!code.includes('import') && !code.includes('from')) return code;
   if (!/\b(?:import|from)\b/.test(code)) return code;
   const all = tokenizeJs(code);
   // A backslash outside of a literal spells an identifier with an escape, which may name an import. The tokenizer
@@ -273,8 +274,14 @@ function withoutUnusedImports(result: CompileResult, input: string | Uint8Array,
   if (result.code === null || result.backend === 'typescript') return result;
   // JSX text in the output is no JavaScript to read.
   if (jsx === 'preserve') return null;
-  const source = typeof input === 'string' ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString();
-  if (importAssignment.test(source)) return null;
+  if (typeof input === 'string') {
+    if (!input.includes('import') && !result.code.includes('from')) return result;
+    if (input.includes('import') && importAssignment.test(input)) return null;
+  } else {
+    const source = Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString();
+    if (!source.includes('import') && !result.code.includes('from')) return result;
+    if (source.includes('import') && importAssignment.test(source)) return null;
+  }
   const code = elideUnusedImports(result.code, marked);
   if (code === null) return null;
   return code === result.code ? result : { ...result, code };

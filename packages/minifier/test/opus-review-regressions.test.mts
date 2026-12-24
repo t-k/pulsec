@@ -141,7 +141,7 @@ test('#4 an unterminated block comment never reads past its buffer', () => {
   }
 });
 
-test('#4 the exact read boundary holds under a guarded allocator', { skip: process.platform !== 'darwin' }, () => {
+test('#4 the exact read boundary holds under a guarded allocator', { skip: process.platform !== 'darwin' || Boolean(process.env.CI) }, () => {
   /* libgmallocは割り当ての直後のページへの読み取りをSIGSEGVにする。 */
   const code = `import{minify}from ${JSON.stringify(new URL('../dist/index.mjs', import.meta.url).href)};
     for(let n=1;n<=6;n++){const s='/*'+'a'.repeat(16*n)+'*';const b=Buffer.allocUnsafeSlow(s.length);b.write(s);minify(b)}

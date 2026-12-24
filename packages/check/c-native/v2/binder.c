@@ -193,7 +193,18 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     uint32_t target = 0;
     if (n.kind == KBindingElement && n.child_count > 1) {
       const char *at = b->source + a->nodes[kids[0]].end;
-      at += strspn(at, " \t\r\n");
+      for (;;) {
+        at += strspn(at, " \t\r\n");
+        if (at[0] == '/' && at[1] == '*') {
+          const char *end = strstr(at + 2, "*/");
+          if (!end)
+            return false;
+          at = end + 2;
+        } else if (at[0] == '/' && at[1] == '/') {
+          at += strcspn(at + 2, "\r\n") + 2;
+        } else
+          break;
+      }
       if (a->nodes[kids[0]].kind == KDotDotDotToken || *at == ':')
         target = 1;
       else if (*at != '=')
