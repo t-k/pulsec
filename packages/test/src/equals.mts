@@ -1,4 +1,4 @@
-import { inspect, isDeepStrictEqual } from 'node:util';
+import { inspect, isDeepStrictEqual, types } from 'node:util';
 
 /** 'equal' ignores undefined properties, 'strict' does not, 'subset' only requires what the expected value names. */
 export type Mode = 'equal' | 'strict' | 'subset';
@@ -7,7 +7,61 @@ type Seen = [object, object][];
 const KEYED = new Set(['[object Object]', '[object Array]', '[object Arguments]']);
 const tag = (value: unknown): string => Object.prototype.toString.call(value);
 const enumerable = (value: object, key: PropertyKey): boolean => Object.prototype.propertyIsEnumerable.call(value, key);
+/** Not enumerable, but compared by isDeepStrictEqual. */
+const errorKeys = ['cause', 'errors'];
 const keys = (value: object): PropertyKey[] => Reflect.ownKeys(value).filter(key => enumerable(value, key));
+
+/** Iterable objects may keep their items in private state, which isDeepStrictEqual does not see. */
+const opaque = (value: object): value is Iterable<unknown> =>
+  typeof (value as Partial<Iterable<unknown>>)[Symbol.iterator] === 'function' && !Array.isArray(value) &&
+  !types.isSet(value) && !types.isMap(value) && !ArrayBuffer.isView(value) && !types.isArgumentsObject(value);
+const isIndex = (key: string): boolean => String(Number(key) >>> 0) === key;
+
+/** Whether isDeepStrictEqual may have overlooked a difference somewhere inside the value. */
+function hidesItems(root: object): boolean {
+  const visited = new Set<object>([root]);
+  const visit = (value: unknown): void => {
+    if (typeof value === 'object' && value) visited.add(value);
+  };
+  // A set also iterates over what is added on the way.
+  for (const value of visited) {
+    if (opaque(value)) return true;
+    if (ArrayBuffer.isView(value)) continue;
+    if (types.isMap(value)) {
+      for (const [key, item] of value) {
+        visit(key);
+        visit(item);
+      }
+    } else if (types.isSet(value)) {
+      for (const item of value) visit(item);
+    } else if (types.isNativeError(value)) {
+      for (const key of errorKeys) visit(Reflect.get(value, key));
+    }
+    const names = Object.keys(value);
+    // Other names of an array follow its indices, whose items are much faster to read by number.
+    const dense = Array.isArray(value) && names.length >= value.length;
+    if (dense) for (let i = 0; i < value.length; i++) visit(value[i]);
+    for (let i = names.length - 1; i >= 0 && !(dense && isIndex(names[i])); i--) visit(Reflect.get(value, names[i]));
+    for (const key of Object.getOwnPropertySymbols(value)) if (enumerable(value, key)) visit(Reflect.get(value, key));
+  }
+  return false;
+}
+
+/** Stops at the first difference, so that only equal iterables have to be finite. */
+function sameItems(actual: Iterable<unknown>, expected: Iterable<unknown>, same: (actual: unknown, expected: unknown) => boolean): boolean {
+  const items = actual[Symbol.iterator]();
+  for (const item of expected) {
+    const next = items.next();
+    if (next.done) return false;
+    if (!same(next.value, item)) {
+      items.return?.();
+      return false;
+    }
+  }
+  if (items.next().done) return true;
+  items.return?.();
+  return false;
+}
 
 class Asymmetric {
   readonly name: string;
@@ -31,7 +85,7 @@ export function equals(actual: unknown, expected: unknown, mode: Mode, seen: See
   if (Object.is(actual, expected)) return true;
   if (typeof actual !== 'object' || typeof expected !== 'object' || !actual || !expected) return false;
   // Values without matchers or ignorable properties need no traversal of our own.
-  if (mode !== 'subset' && !seen.length && isDeepStrictEqual(actual, expected)) return true;
+  if (mode !== 'subset' && !seen.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual)) return true;
   // A pair already under comparison is a cycle: it holds unless something else differs.
   if (seen.some(([a, e]) => a === actual && e === expected)) return true;
   seen.push([actual, expected]);
@@ -58,7 +112,9 @@ function paired<T>(actual: T[], expected: T[], same: (actual: T, expected: T) =>
 function compare(actual: object, expected: object, mode: Mode, seen: Seen): boolean {
   const same = (a: unknown, e: unknown): boolean => equals(a, e, mode, seen);
   const kind = tag(expected);
+  const itemsDiffer = (): boolean => opaque(expected) && !(opaque(actual) && sameItems(actual, expected, same));
   if (mode === 'subset' && !Array.isArray(expected) && KEYED.has(kind)) {
+    if (itemsDiffer()) return false;
     return keys(expected).every(key => key in actual && same(Reflect.get(actual, key), Reflect.get(expected, key)));
   }
   if (tag(actual) !== kind) return false;
@@ -79,8 +135,11 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
     if (!paired(extra, missing, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev))) return false;
   } else if (!KEYED.has(kind)) {
     // Dates, errors, typed arrays and other built-ins keep Node's comparison.
-    return isDeepStrictEqual(actual, expected);
+    if (!isDeepStrictEqual(actual, expected)) return false;
+    if (ArrayBuffer.isView(expected)) return true;
+    if (types.isNativeError(expected) && !errorKeys.every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;
   }
+  if (itemsDiffer()) return false;
   if (mode === 'strict') {
     const own = keys(actual);
     return own.length === keys(expected).length &&

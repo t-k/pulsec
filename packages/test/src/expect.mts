@@ -3,6 +3,7 @@ import { inspect } from 'node:util';
 
 import type { Expectation } from '../index.js';
 import { asymmetric, equals } from './equals.mjs';
+import { callSite, describeCalls, difference, fail } from './failure.mjs';
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as { then?: unknown } | null)?.then === 'function';
@@ -16,21 +17,23 @@ function calls(value: unknown): unknown[][] {
   return mock.calls;
 }
 
-function throws(value: unknown, expected?: unknown, rejected = false): boolean {
-  if (!rejected) {
-    if (typeof value !== 'function') throw new TypeError('toThrow requires a function');
-    let result: unknown;
-    try {
-      result = value();
-    } catch (error) {
-      return throws(error, expected, true);
-    }
-    if (isThenable(result)) {
-      void Promise.resolve(result).catch(() => {});
-      throw new TypeError('Use await expect(fn()).rejects.toThrow() for async functions');
-    }
-    return false;
+/** What the function throws, wrapped because any value can be thrown. */
+function thrownBy(value: unknown): { error: unknown } | undefined {
+  if (typeof value !== 'function') throw new TypeError('toThrow requires a function');
+  let result: unknown;
+  try {
+    result = value();
+  } catch (error) {
+    return { error };
   }
+  if (isThenable(result)) {
+    void Promise.resolve(result).catch(() => {});
+    throw new TypeError('Use await expect(fn()).rejects.toThrow() for async functions');
+  }
+  return undefined;
+}
+
+function isExpectedError(value: unknown, expected?: unknown): boolean {
   const message = value instanceof Error ? value.message : String(value);
   if (expected === undefined) return true;
   if (typeof expected === 'string') return message.includes(expected);
@@ -41,6 +44,16 @@ function throws(value: unknown, expected?: unknown, rejected = false): boolean {
 }
 
 const typeNames = ['bigint', 'boolean', 'function', 'number', 'object', 'string', 'symbol', 'undefined'];
+
+/** Without this, a comparison with undefined is always false and passes when negated. */
+function numeric(name: string, compare: (x: number | bigint, n: number | bigint) => boolean) {
+  return (x: unknown, n: unknown): boolean => {
+    if ((typeof x !== 'number' && typeof x !== 'bigint') || (typeof n !== 'number' && typeof n !== 'bigint')) {
+      throw new TypeError(`${name} requires numbers or bigints`);
+    }
+    return compare(x, n);
+  };
+}
 
 const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBe: Object.is,
@@ -61,15 +74,19 @@ const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   toBeUndefined: x => x === undefined,
   toBeDefined: x => x !== undefined,
   toContain: (x, item) => typeof x === 'string' ? x.includes(item) : [...x].includes(item),
-  toHaveLength: (x, n) => x.length === n,
+  toHaveLength: (x, n) => {
+    if (typeof x?.length !== 'number') throw new TypeError('toHaveLength requires a value with a numeric length');
+    if (typeof n !== 'number') throw new TypeError('toHaveLength requires a number');
+    return x.length === n;
+  },
   toMatch: (x: unknown, pattern: string | RegExp): boolean => {
     if (typeof x !== 'string') throw new TypeError('toMatch requires a string');
     return typeof pattern === 'string' ? x.includes(pattern) : new RegExp(pattern).test(x);
   },
-  toBeGreaterThan: (x, n) => x > n,
-  toBeGreaterThanOrEqual: (x, n) => x >= n,
-  toBeLessThan: (x, n) => x < n,
-  toBeLessThanOrEqual: (x, n) => x <= n,
+  toBeGreaterThan: numeric('toBeGreaterThan', (x, n) => x > n),
+  toBeGreaterThanOrEqual: numeric('toBeGreaterThanOrEqual', (x, n) => x >= n),
+  toBeLessThan: numeric('toBeLessThan', (x, n) => x < n),
+  toBeLessThanOrEqual: numeric('toBeLessThanOrEqual', (x, n) => x <= n),
   toBeInstanceOf: (x, ctor) => x instanceof ctor,
   toBeTypeOf: (x, type) => {
     // 綴りの誤りは、notを付けると常に通ってしまう。
@@ -83,8 +100,18 @@ const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
     const last = calls(x).at(-1);
     return last !== undefined && equals(last, args, 'equal');
   },
-  toThrow: throws,
+  toThrow: isExpectedError,
 };
+
+const diffed = new Set(['toBe', 'toEqual', 'toStrictEqual', 'toMatchObject']);
+
+/** What the one-line message cannot show. */
+function details(name: string, value: unknown, args: unknown[], negate: boolean): string | undefined {
+  if (!name.startsWith('toHaveBeen')) return !negate && diffed.has(name) ? difference(value, args[0]) : undefined;
+  const list = calls(value);
+  const compared = name === 'toHaveBeenLastCalledWith' || (name === 'toHaveBeenCalledWith' && list.length === 1) ? list.at(-1) : undefined;
+  return [describeCalls(list), !negate && compared && difference(compared, args)].filter(Boolean).join('\n\n');
+}
 
 function matchers(actual: unknown, negate = false, mode: '' | 'resolves' | 'rejects' = ''): Expectation {
   const result: Record<string, unknown> = {
@@ -93,20 +120,36 @@ function matchers(actual: unknown, negate = false, mode: '' | 'resolves' | 'reje
     get rejects() { return matchers(actual, negate, 'rejects'); },
   };
   for (const [name, check] of Object.entries(checks)) {
-    result[name] = (...args: unknown[]): void | Promise<void> => {
+    const matcher = (...args: unknown[]): void | Promise<void> => {
+      const site = mode ? callSite(matcher) : undefined;
+      const operator = `${negate ? 'not.' : ''}${name}`;
+      const call = (): string => `${negate ? 'not ' : ''}${name}(${args.map(arg => inspect(arg)).join(', ')})`;
+      // Matchers with several arguments compare them all, and the others have one at most.
+      const expected = name.endsWith('CalledWith') ? args : args[0];
       function verify(value: unknown): void {
-        const matched = name === 'toThrow' ? throws(value, args[0], mode === 'rejects') : check(value, ...args);
-        if (matched === negate) {
-          assert.fail(`Expected ${inspect(value)} ${negate ? 'not ' : ''}${name}(${args.map(arg => inspect(arg)).join(', ')})`);
+        if (name === 'toThrow') {
+          const thrown = mode === 'rejects' ? { error: value } : thrownBy(value);
+          if ((thrown !== undefined && isExpectedError(thrown.error, expected)) !== negate) return;
+          const outcome = thrown ? `Thrown: ${inspect(thrown.error)}` : 'Nothing was thrown.';
+          fail({ message: `Expected ${mode === 'rejects' ? 'rejection' : inspect(value)} ${call()}\n\n${outcome}`, actual: thrown?.error, expected, operator }, matcher, site);
         }
+        if (check(value, ...args) !== negate) return;
+        const recorded = name.startsWith('toHaveBeen');
+        const extra = details(name, value, args, negate);
+        fail({
+          message: `Expected ${recorded ? 'mock function' : inspect(value)} ${call()}${extra ? `\n\n${extra}` : ''}`,
+          actual: recorded ? calls(value) : value, expected, operator,
+        }, matcher, site);
       }
       if (!mode) return verify(actual);
       if (!isThenable(actual)) throw new TypeError(`${mode} requires a promise`);
+      const misdirected = (message: string, value: unknown): never => fail({ message, actual: value, expected, operator: mode }, matcher, site);
       return Promise.resolve(actual).then(
-        value => mode === 'resolves' ? verify(value) : assert.fail(`Expected rejection, resolved with ${inspect(value)}`),
-        reason => mode === 'rejects' ? verify(reason) : assert.fail(`Expected promise to resolve, rejected with ${inspect(reason)}`),
+        value => mode === 'resolves' ? verify(value) : misdirected(`Expected rejection, resolved with ${inspect(value)}`, value),
+        reason => mode === 'rejects' ? verify(reason) : misdirected(`Expected promise to resolve, rejected with ${inspect(reason)}`, reason),
       );
     };
+    result[name] = matcher;
   }
   return result as unknown as Expectation;
 }

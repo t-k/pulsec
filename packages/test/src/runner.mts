@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { existsSync, globSync, statSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import type { RunOptions } from '../index.js';
+import { createStopper, graceMs, onTermination } from './stop.mjs';
 
 const excluded = new Set(['node_modules', 'dist', '.git', '.worktree']);
 const defaultGlob = '**/*.{test,spec}.{ts,tsx,mts,cts,js,mjs,cjs}';
@@ -64,10 +65,13 @@ function createPlan(options: RunOptions): Plan {
   };
 }
 
+const testOptions = /--(experimental-)?test/;
+
 async function runInChild({ cwd, files, filter, reporter, concurrency, watch, bail, execArgv, env }: Plan): Promise<number> {
   const args = [...execArgv];
-  if (files.some(file => /[\[\]*?(){}]/.test(file))) {
-    // The CLI expands glob patterns even after discovery.
+  // The CLI expands glob patterns even after discovery, and it cannot be aborted at the first failure.
+  // It alone honors options such as --test-shard and --test-only from the environment, though.
+  if (files.some(file => /[\[\]*?(){}]/.test(file)) || (bail && !testOptions.test(process.env.NODE_OPTIONS ?? ''))) {
     args.push(fileURLToPath(new URL('./run-files.mjs', import.meta.url)), JSON.stringify({ filter, watch, concurrency: concurrency ?? (bail ? 1 : undefined), bail, reporter }));
   } else {
     args.push('--test');
@@ -78,10 +82,19 @@ async function runInChild({ cwd, files, filter, reporter, concurrency, watch, ba
   }
   const { spawn } = await import('node:child_process');
   const child = spawn(process.execPath, [...args, ...files], { cwd, stdio: 'inherit', env: { ...process.env, ...env } });
-  return new Promise<number>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', code => resolve(code ?? 1));
+  const release = onTermination(signal => {
+    child.kill(signal);
+    // The child gives its test files the same grace first.
+    setTimeout(() => child.kill('SIGKILL'), 2 * graceMs).unref();
   });
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => resolve(code ?? 1));
+    });
+  } finally {
+    release();
+  }
 }
 
 export async function runTests(options: RunOptions = {}): Promise<number> {
@@ -90,7 +103,7 @@ export async function runTests(options: RunOptions = {}): Promise<number> {
 
 /** Node options of this process that `node --test` would interpret, or that must not reach the test files. */
 const hasRunnerOptions = (): boolean =>
-  process.execArgv.length > 0 || /--(experimental-)?test|--inspect/.test(process.env.NODE_OPTIONS ?? '');
+  process.execArgv.length > 0 || testOptions.test(process.env.NODE_OPTIONS ?? '') || /--inspect/.test(process.env.NODE_OPTIONS ?? '');
 
 /**
  * `runTests` for a process that does nothing else: it changes the environment and sets the exit code.
@@ -109,8 +122,9 @@ export async function runCli(options: RunOptions): Promise<void> {
   const { run } = await import('node:test');
   const reporters = await import('node:test/reporters');
   const { files, execArgv, filter, reporter } = plan;
+  const { signal } = createStopper();
   // Like `node --test`, run as many files at once as there are processors.
-  const stream = run({ files, execArgv, testNamePatterns: filter, concurrency: plan.concurrency ?? true });
+  const stream = run({ files, execArgv, testNamePatterns: filter, concurrency: plan.concurrency ?? true, signal });
   stream.on('test:summary', ({ success }) => {
     if (!success) process.exitCode = 1;
   });
