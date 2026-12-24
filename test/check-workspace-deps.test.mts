@@ -87,4 +87,9 @@ test('repository workspace dependencies are currently synced', () => {
   const result = checkWorkspaceDeps(rootDir);
   assert.equal(result.ok, true, result.errors.join('\n'));
   assert.ok(result.checked > 0);
+  const pkgVersion = (JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as { version: string }).version;
+  for (const rel of ['src/compiler.cts', 'src/compiler-addon.cts', 'packages/check/src/ts7-native.mts']) {
+    const text = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    assert.ok(text.includes(`'${pkgVersion}'`), `${rel} release version must match package.json (${pkgVersion})`);
+  }
 });

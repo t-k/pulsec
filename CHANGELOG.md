@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.5] - 2026-12-24
+
+### Added
+
+- **Expanded Real-World OSS Benchmark Suite (39 Pinned Projects, 100% Native `pulse`)**:
+  - Added 20 real-world TypeScript/TSX suites (Wave 2 & Wave 3: `marked`, `tinybench`, `wouter`, `superstruct`, `minisearch`, `smol-toml`, `tailwind-merge`, `floating-ui`, `croner`, `colord`, `pathe`, `ohash`, `rou3`, `ofetch`, `consola`, `citty`, `tempo`, `embla-carousel`, `jotai`, `uuid`) to `verification/benchmarks/realworld.json` (SHA-256 pinned, 100% native `backend === 'pulse'`) and 10 new real-world bundle targets to `scripts/bench-realworld.mts`.
+  - Added `colord` (48 files, 100% native `Unsupported: 0`) to `packages/check/bench/wave1.mts` (now 39 `corpus-smoke` projects and 29 `check-lint` CI benchmark projects).
+
+### Fixed
+
+- **Compiler, Bundler & DTS Hardening (`pulsec@0.13.5`, `@pulsec/bundler@0.6.4`, `@pulsec/dts@0.2.25`)**:
+  - Fixed `sideEffects: false` tree-shaking, eliminated $O(N^2)$ destructuring scans (`bnd_is_destructuring_target_from`, boosting `tailwind-merge` bundle performance), added `tsconfig` `paths`/`baseUrl`/`extends` resolution (including POSIX virtual files on Windows), fixed `x as T < 6` / `- 1` assertion follow-sets and `@jsxImportSource` pragma handling, and reduced `dts.c` fallbacks from 118 to 3.
+  - Fixed `fast-strip.c` class field `;` and newline type arguments; hardened `dts.c` (`export {};`, 128 recursion depth cap, 8MB worker stack, enum precedence, `f.a = 1`, synced `src/dts-assemble.cts`); hardened `bundler` (`exports` `null` & `..` traversal rejection, top-level `sideEffects`, overwrite guard, IIFE external error).
+  - Added fast-path `indexOf` guard in `src/compiler-import-elision.cts` for `verbatimModuleSyntax: false` so `@pulsec/vite` & `@pulsec/vitest` beat all competitors on both Ubuntu and macOS.
+- **Type Checker & Type-Aware Lint (`@pulsec/check@0.8.4`, `@pulsec/lint@0.7.4`)**:
+  - Resolved Wave 2 P0 false positives, M1 glob `match()`, M2 narrowing invalidation (277 `tsc` combinations), M6 $O(2^N)$ method-chaining memoization (with `ChainMemo` rollback guard for lint mode), comment trivia in destructuring bindings (`binder.c`), `TYPE_PROMISE` in `switch (typeof x)`, and optional-chain call narrowing in lint mode (`kysely` `Unsupported: 0`).
+  - Hardened `@pulsec/lint` for TS 7 fail-closed outside-tsconfig handling, `!m[k]`/`||`/`??` unchecked index checks, `--syntax --fix` boundaries, and `Promise.prototype.finally`.
+- **Comprehensive 13-Package Hardening**:
+  - **`@pulsec/minifier@0.2.21`**: Fixed 1-byte OOB block comment read (SIGSEGV), `{import: name}`, `for-try/catch` scope, ASI, `define`, object literals, `using`, and destructuring defaults.
+  - **`@pulsec/css@0.1.7`**: Fixed file boundary closing, invalid `@import`, `@charset`/`@layer` ordering, duplicate `@import` DoS cache/dedup/limits, comment merging, and stray `;`/`}` (9/9 PAL-proved, 420k ASan/UBSan fuzz runs).
+  - **`@pulsec/analyzer@0.4.21`**: Fixed TSX symbols, `an_ast_skip_balanced` depth limit + 8MB worker stack, deleted-file `affected`, tsconfig errors, `import().Foo`, `require()` args, built-in priority, and directory resolution.
+  - **`@pulsec/node@0.1.28`**: Fixed CJS `Module._resolveFilename`, `setSourceMapsEnabled`, `execve`/signal relay, CJS `import()`, decorators/`accessor`, CJS JSX detection, JS priority, and Node 22 `Set` conditions compatibility.
+  - **`@pulsec/vite@0.3.25` & `@pulsec/vitest@0.3.25`**: Hardened `verbatimModuleSyntax`, `references` tsconfig, builtin delegation, Solid Fast Refresh, `target`/classFields, and CJS helper module exports.
+  - **`@pulsec/lsp@0.2.4`**: Fixed Vite `references` tsconfig, `paths` unused-export, Neovim 0.11 push fallback, desync `fixAll` guard, `relatedInformation` position, `--clientProcessId`, and lint config validation.
+  - **`@pulsec/test@0.1.7`**: Fixed `Headers`/`URLSearchParams` `toEqual`, `spyOn` reassignment, type checks, child process cleanup, and `AssertionError` details.
+  - **`@pulsec/wasm@0.1.2`**: Synchronized version bump with updated native compiler sources.
+- **Formal Verification**: Verified **753 PAL-proved handwritten C functions (27.2%)** and **1,394 / 3,405 total proved C functions (40.9%)** with `0` legacy functions; all 13 PAL shards, F*/Pulse/KaRaMeL extraction, CBMC, Z3 SMT, and TLA+ specs pass on CI.
+- **Synchronized Workspace Package Bumps**: Updated `@pulsec/analyzer@0.4.21`, `@pulsec/bundler@0.6.4`, `@pulsec/check@0.8.4`, `@pulsec/css@0.1.7`, `@pulsec/dts@0.2.25`, `@pulsec/lint@0.7.4`, `@pulsec/lsp@0.2.4`, `@pulsec/minifier@0.2.21`, `@pulsec/node@0.1.28`, `@pulsec/test@0.1.7`, `@pulsec/vite@0.3.25`, `@pulsec/vitest@0.3.25`, and `@pulsec/wasm@0.1.2`.
+
 ## [0.13.4] - 2026-12-23
 
 ### Fixed
