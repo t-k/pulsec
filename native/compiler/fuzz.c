@@ -146,6 +146,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       if (dts.data[dts.len] != '\0') __builtin_trap();
     }
     free(dts.data);
+    free(dts.js);
   }
 
   free(source);

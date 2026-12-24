@@ -150,6 +150,7 @@ typedef struct {
   ts_export_t *exports;
   bnd_ref_t *refs;
   const uint8_t *js;
+  bnd_destr_memo_t destr_memo;
 } ts_mod_t;
 typedef struct { ts_mod_t *mods; uint32_t mod_count; const tmt_bnd_options_t *opts; } ts_graph_t;
 typedef struct { uint32_t mod_id, stmt_idx; } work_item_t;
@@ -163,14 +164,15 @@ static bool ensure_resolved_exports(ts_graph_t *g, uint32_t mid, uint8_t *star_v
   if (!ok) failed = true;
   return ok;
 }
-static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t len, uint32_t s, uint32_t e, uint32_t flags) {
-  (void)js; (void)len; (void)s; (void)e; (void)flags;
+static bool bnd_is_write_or_update_ref(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t len, uint32_t s, uint32_t e,
+                                       uint32_t flags) {
+  (void)memo; (void)js; (void)len; (void)s; (void)e; (void)flags;
   assert(0);
   return false;
 }
-static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t len, uint32_t s, uint32_t e, uint32_t flags,
-                                     uint32_t *ps, uint32_t *pe, bool *is_call) {
-  (void)js; (void)len; (void)s; (void)e; (void)flags; (void)ps; (void)pe; (void)is_call;
+static bool bnd_parse_ns_prop_access(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t len, uint32_t s, uint32_t e,
+                                     uint32_t flags, uint32_t *ps, uint32_t *pe, bool *is_call) {
+  (void)memo; (void)js; (void)len; (void)s; (void)e; (void)flags; (void)ps; (void)pe; (void)is_call;
   assert(0);
   return false;
 }
@@ -249,6 +251,7 @@ void proof_bnd_tree_shaking(void) {
   ts_req_t reqs[2] = { 0 };
   ts_ns_export_t exports[2] = { 0 };
   uint32_t edges[TS_NODES] = { 0U };
+  uint32_t effects[TS_MODS] = { 0U };
   uint32_t roots = 0U, before = 0U;
 
   for (uint32_t m = 0; m < TS_MODS; m++) {
@@ -287,6 +290,7 @@ void proof_bnd_tree_shaking(void) {
       /* The pass does not queue a statement that is live beforehand, so such a one must have no edges. */
       __CPROVER_assume(!live || edges[node] == 0U);
       if (live) before |= 1U << node;
+      if (effect) effects[m] |= 1U << node;
       if (effect && (m == 0U || side_effects)) roots |= 1U << node;
     }
   }
@@ -326,12 +330,14 @@ void proof_bnd_tree_shaking(void) {
     }
   }
 
-  /* Nothing else is marked, also on failure. */
+  /* Nothing else is marked, also on failure. The first statement used of a module brings in every side effect of the
+   * module: `sideEffects: false` lets go of an unused module only. */
   uint32_t reach = roots;
   for (uint32_t step = 1; step < TS_NODES; step++) {
     uint32_t next = reach;
     for (uint32_t n = 0; n < TS_NODES; n++) {
       if (reach & (1U << n)) next |= edges[n];
+      if (reach & ~before & (1U << n)) next |= effects[n / TS_STMTS];
     }
     reach = next;
   }
@@ -340,9 +346,9 @@ void proof_bnd_tree_shaking(void) {
     assert(after == (reach | before));
     for (uint32_t m = 0; m < TS_MODS; m++) {
       uint32_t mask = ((1U << TS_STMTS) - 1U) << (m * TS_STMTS);
-      bool evaluated = m == 0U || mods[m].side_effects;
+      bool evaluated = m == 0U || mods[m].side_effects || (reach & ~before & mask) != 0U;
       assert(mods[m].eval_live == evaluated);
-      assert(mods[m].any_live == (evaluated || (reach & ~before & mask) != 0U));
+      assert(mods[m].any_live == evaluated);
     }
   }
 }

@@ -3349,7 +3349,6 @@ tmt_jsx_pragma_kind tmt_jsx_pragma(const uint8_t *source, uint32_t size, uint32_
     at = offset + 1 < size ? memchr(at + 1, '@', size - offset - 1) : NULL;
   }
   if (!count) return factories ? TMT_JSX_PRAGMA_FACTORY : TMT_JSX_PRAGMA_ABSENT;
-  if (factories) return TMT_JSX_PRAGMA_OTHER;
   /* A line or paragraph separator ends a line comment too; the walk below does not follow them. */
   for (uint32_t index = 0; index + 2 < size; index++) {
     if (source[index] == 0xE2 && source[index + 1] == 0x80 && (source[index + 2] == 0xA8 || source[index + 2] == 0xA9)) return TMT_JSX_PRAGMA_OTHER;

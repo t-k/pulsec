@@ -243,7 +243,6 @@ static void emit_javascript(const v8::FunctionCallbackInfo<v8::Value>& args)
   if (valid_script(isolate, code)) args.GetReturnValue().Set(code);
 }
 
-#ifndef TMT_AUDIT_V8
 /* Fast ASCII VLQ encoder for 1:1 byte-preserving projections (matches source-map.h). */
 static inline char *fast_vlq(char *p, int64_t value)
 {
@@ -582,8 +581,12 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
 {
   if (args.Length() < 1 || args.Length() > 2) return;
   const bool retry_small = args.Length() == 2 && args[1]->IsTrue();
+#ifdef TMT_AUDIT_V8
+  /* The first attempt would hide the audited routes. The retry is a route of its own, and its verdict is reported. */
+  if (!retry_small) return;
+#endif
   const size_t initial_min = min_size;
-  if (retry_small) min_size = 1024;
+  if (retry_small) min_size = 1;
   v8::Isolate *isolate = args.GetIsolate();
   static thread_local std::vector<uint8_t> in_buf;
   static thread_local std::vector<char> out_buf;
@@ -702,6 +705,8 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
                                    &lower_guard.lb);
   }
   if (!out) return;
+  /* Below this size the slower routes, which check more, decide everything but the operators only this eraser takes. */
+  if (retry_small && size < 1024 && !lower_guard.lb.assertion_operator) return;
 
   v8::Local<v8::String> result;
   if (!edited && from_str && out_len == size) {
@@ -712,7 +717,7 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
       !v8::String::NewFromUtf8(isolate, out, v8::NewStringType::kNormal, static_cast<int>(out_len)).ToLocal(&result)) {
     return;
   }
-  if (!valid_module(isolate, result, "ts")) return;
+  if (!valid_module(isolate, result, jsx ? "tsx" : "ts")) return;
 
   if (!mapped) {
     args.GetReturnValue().Set(result);
@@ -767,7 +772,6 @@ static void emit_fast_tsx_mapped(const v8::FunctionCallbackInfo<v8::Value>& args
 {
   emit_fast_module_impl(args, true, false, true, 2048, 1048576);
 }
-#endif
 
 NODE_MODULE_INIT()
 {
@@ -785,7 +789,6 @@ NODE_MODULE_INIT()
   if (!v8::Function::New(context, emit_javascript).ToLocal(&emit)) return;
   exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitJavaScript"), emit)
     .FromMaybe(false);
-#ifndef TMT_AUDIT_V8
   v8::Local<v8::Function> fast_mod;
   if (!v8::Function::New(context, emit_fast_module).ToLocal(&fast_mod)) return;
   exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastModule"), fast_mod)
@@ -810,7 +813,6 @@ NODE_MODULE_INIT()
   if (!v8::Function::New(context, emit_fast_tsx_mapped).ToLocal(&fast_tsx_mapped)) return;
   exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastTsxMapped"), fast_tsx_mapped)
     .FromMaybe(false);
-#endif
 }
 #else
 #ifdef TMT_AUDIT_V8

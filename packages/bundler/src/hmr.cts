@@ -38,6 +38,7 @@ const analyzer = loadAnalyzer();
 const pulsec = loadPulsec();
 
 type BundleFn = (options: Partial<BundlerTypes.BundleOptions>) => BundlerTypes.BundleResult;
+type GraphTsconfig = (options: BundlerTypes.BundleOptions) => string | import('../../analyzer/index.js').TsconfigInfo | undefined;
 type HmrFactory = (
   exports: Record<string, unknown>,
   require: (id: string) => unknown,
@@ -820,7 +821,7 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
 /**
  * Create a persistent incremental bundler context with HMR patch generation.
  */
-function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: BundleFn): BundlerTypes.BundlerContext {
+function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: BundleFn, graphTsconfig?: GraphTsconfig): BundlerTypes.BundlerContext {
   const isVirtual = Boolean(options.files && typeof options.files === 'object');
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const fileMap: Record<string, string | Uint8Array> | null = isVirtual ? { ...options.files } : null;
@@ -837,7 +838,7 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const graph = analyzer.buildDependencyGraph({
     entries,
     files: fileMap || undefined,
-    tsconfig: typeof options.tsconfig === 'string' ? options.tsconfig : undefined,
+    tsconfig: graphTsconfig?.(options),
     external: options.external,
     resolveNodeModules: options.resolveNodeModules !== false,
     runtimeOnly: true,
@@ -1051,8 +1052,8 @@ function isAllowedLocalOrigin(origin: string | undefined): boolean {
 /**
  * Create a lightweight zero-dependency HTTP + WebSocket HMR dev server.
  */
-function createDevServer(options: DevServerOptionsExt = {}, bundleFn: BundleFn): BundlerTypes.DevServer {
-  const bundler = createBundler(options, bundleFn);
+function createDevServer(options: DevServerOptionsExt = {}, bundleFn: BundleFn, graphTsconfig?: GraphTsconfig): BundlerTypes.DevServer {
+  const bundler = createBundler(options, bundleFn, graphTsconfig);
   const initial = bundler.build();
   const sockets = new Set<import('node:stream').Duplex>();
   const host = options.host || '127.0.0.1';

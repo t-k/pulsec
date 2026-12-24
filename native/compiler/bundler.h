@@ -54,6 +54,10 @@ typedef struct {
   uint32_t vfile_count;
   const char *const *externals;
   uint32_t external_count;
+  /* tsconfig `paths` and `baseUrl`: `path_pair_count` pairs of a pattern and an absolute target, each with at most one
+   * `*`. Patterns come in the order they are tried, the targets of one pattern side by side, `baseUrl` last as `*`. */
+  const char *const *path_pairs;
+  uint32_t path_pair_count;
   const tmt_min_define_t *defines;
   uint32_t define_count;
   const char *global_name;

@@ -16,6 +16,8 @@ interface NativeBundleConfig {
   jsxError?: string;
   globalName?: string;
   external?: string[];
+  /** tsconfig `paths` and `baseUrl` as pattern, absolute target, pattern, ... in the order they are tried. */
+  pathPairs?: string[];
   defineKeys?: string[];
   defineVals?: string[];
   vfilePaths?: string[];
@@ -150,6 +152,13 @@ function existsVirtualOrDisk(filePath: string, vfiles: Record<string, string | U
   }
 }
 
+const CONFIG_DIR = '${configDir}';
+
+// A virtual project may name its files relative to nothing (`src/main.ts`): its paths stay as they are.
+function joinConfigDir(dir: string, value: string): string {
+  return path.isAbsolute(dir) || path.isAbsolute(value) ? path.resolve(dir, value) : path.posix.join(dir, value);
+}
+
 function resolveTsconfigExtends(
   fromDir: string,
   spec: unknown,
@@ -179,6 +188,8 @@ function resolveTsconfigExtends(
   return null;
 }
 
+// `baseUrl` and `paths` are relative to the config that declares them: `baseUrl` is returned joined with that directory,
+// and `pathsDir` names it for `paths`. `${configDir}` stands for the directory of the config the build started from.
 function readTsconfigCompilerOptions(
   configPath: string,
   ancestors: Set<string>,
@@ -197,12 +208,18 @@ function readTsconfigCompilerOptions(
     if (rec.extends) {
       const specs = Array.isArray(rec.extends) ? rec.extends : [rec.extends];
       for (const s of specs) {
-        const nextPath = resolveTsconfigExtends(path.dirname(key), s, vfiles);
+        // The directory as given comes first, so that a file has one name whether an alias or a relative import finds it.
+        const nextPath = resolveTsconfigExtends(path.dirname(configPath), s, vfiles) ??
+          resolveTsconfigExtends(path.dirname(key), s, vfiles);
         if (nextPath) Object.assign(merged, readTsconfigCompilerOptions(nextPath, ancestors, vfiles));
       }
     }
     if (rec.compilerOptions && typeof rec.compilerOptions === 'object') {
       Object.assign(merged, rec.compilerOptions);
+      const own = rec.compilerOptions as { baseUrl?: unknown; paths?: unknown };
+      const dir = path.dirname(configPath);
+      if (typeof own.baseUrl === 'string' && !own.baseUrl.startsWith(CONFIG_DIR)) merged.baseUrl = joinConfigDir(dir, own.baseUrl);
+      if (own.paths) merged.pathsDir = dir;
     }
     return merged;
   } catch {
@@ -223,29 +240,87 @@ function findNearestTsconfig(startDir: string, vfiles: Record<string, string | U
   }
 }
 
+// The path mapping of the project, as pattern and absolute target in the order TypeScript tries them: an exact name, then
+// the pattern with the longest text before its `*`, then `baseUrl`, which maps every name.
+function tsconfigPathPairs(tsconfigPath: string | null, tc: Record<string, unknown>): string[] | undefined {
+  if (!tsconfigPath) return undefined;
+  const configDir = path.dirname(tsconfigPath);
+  const absolute = (dir: string, value: string) => (value.startsWith(CONFIG_DIR)
+    ? path.join(configDir, value.slice(CONFIG_DIR.length))
+    : joinConfigDir(dir, value)).split(path.sep).join('/');
+  const baseUrl = typeof tc.baseUrl === 'string' ? absolute(configDir, tc.baseUrl) : undefined;
+  const patterns: Array<{ key: string; rank: number; targets: string[] }> = [];
+  if (tc.paths && typeof tc.paths === 'object') {
+    const dir = baseUrl ?? (tc.pathsDir as string);
+    for (const [key, targets] of Object.entries(tc.paths)) {
+      const star = key.indexOf('*');
+      if (!Array.isArray(targets) || (star >= 0 && key.includes('*', star + 1))) continue;
+      patterns.push({
+        key,
+        rank: star < 0 ? Infinity : star,
+        targets: targets.filter((t): t is string => typeof t === 'string' && t !== '').map((t) => absolute(dir, t)),
+      });
+    }
+  }
+  patterns.sort((a, b) => (a.rank === b.rank ? 0 : b.rank - a.rank));
+  const pairs = patterns.flatMap(({ key, targets }) => targets.flatMap((target) => [key, target]));
+  if (baseUrl !== undefined) pairs.push('*', path.posix.join(baseUrl, '*'));
+  return pairs.length > 0 ? pairs : undefined;
+}
+
+// The files that the path mapping offers for a specifier, in order.
+function mappedPaths(pairs: string[] | undefined, spec: string): string[] {
+  const found: string[] = [];
+  let matched: string | undefined;
+  for (let i = 0; pairs && i < pairs.length; i += 2) {
+    const [key, target] = [pairs[i], pairs[i + 1]];
+    if (matched !== undefined && matched !== key) break;
+    const star = key.indexOf('*');
+    const [head, tail] = star < 0 ? [key, ''] : [key.slice(0, star), key.slice(star + 1)];
+    if (star < 0 ? spec !== key : spec.length < head.length + tail.length || !spec.startsWith(head) || !spec.endsWith(tail)) continue;
+    matched = key;
+    found.push(path.posix.normalize(target.replace('*', () => (star < 0 ? '' : spec.slice(head.length, spec.length - tail.length)))));
+  }
+  return found;
+}
+
+// The path mapping in the form that the resolver of the analyzer reads.
+function analyzerTsconfig(pairs: string[] | undefined): import('../../analyzer/index.js').TsconfigInfo | undefined {
+  if (!pairs) return undefined;
+  const paths: Record<string, Array<{ pattern: string; baseDir: string }>> = {};
+  for (let i = 0; i < pairs.length; i += 2) (paths[pairs[i]] ??= []).push({ pattern: pairs[i + 1], baseDir: path.isAbsolute(pairs[i + 1]) ? '/' : '' });
+  return { baseUrl: null, paths };
+}
+
+// The config that applies to a build, which is the one nearest to its first entry unless `tsconfig` names one.
+function locateTsconfig(options: BundlerTypes.BundleOptions, cwd: string, firstEntry: string): string | null {
+  const vfiles = options.files && typeof options.files === 'object' ? options.files : null;
+  if (typeof options.tsconfig === 'string') {
+    return path.isAbsolute(options.tsconfig) ? options.tsconfig : path.resolve(cwd, options.tsconfig);
+  }
+  if (options.tsconfig === false) return null;
+  const resolvedEntry = path.isAbsolute(firstEntry) ? firstEntry : path.resolve(cwd, firstEntry);
+  return findNearestTsconfig(path.dirname(resolvedEntry), vfiles);
+}
+
 function isUnsupportedJsxImportSource(src: string): boolean {
   const norm = src.trim().toLowerCase();
   return norm === 'solid-js' || norm.startsWith('solid-js/') || norm === 'vue' || norm.startsWith('@vue/');
 }
 
-function resolveJsxConfig(
+function resolveTsconfig(
   options: BundlerTypes.BundleOptions,
   cwd: string,
   entries: string[]
-): { jsxMode: number; jsxImportSource: string | undefined; jsxError: string | null } {
+): { jsxMode: number; jsxImportSource: string | undefined; jsxError: string | null; pathPairs: string[] | undefined } {
   const vfiles = options.files && typeof options.files === 'object' ? options.files : null;
-  let tsconfigPath: string | null = null;
-  let tc: Record<string, unknown> = {};
-  if (typeof options.tsconfig === 'string') {
-    tsconfigPath = path.isAbsolute(options.tsconfig) ? options.tsconfig : path.resolve(cwd, options.tsconfig);
-    tc = readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles);
-  } else if (options.tsconfig !== false) {
-    const firstEntry = entries[0];
-    const resolvedEntry = path.isAbsolute(firstEntry) ? firstEntry : path.resolve(cwd, firstEntry);
-    tsconfigPath = findNearestTsconfig(path.dirname(resolvedEntry), vfiles);
-    if (tsconfigPath) {
-      tc = readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles);
-    }
+  const tsconfigPath = locateTsconfig(options, cwd, entries[0]);
+  const tc = tsconfigPath ? readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles) : {};
+
+  let pathPairs = tsconfigPathPairs(tsconfigPath, tc);
+  if (vfiles && !tsconfigPath && options.tsconfig !== false && !path.isAbsolute(entries[0])) {
+    const virtualPath = findNearestTsconfig(path.posix.dirname(entries[0]), vfiles);
+    if (virtualPath) pathPairs = tsconfigPathPairs(virtualPath, readTsconfigCompilerOptions(virtualPath, new Set(), vfiles));
   }
 
   const explicitJsx = options.jsx !== undefined;
@@ -292,7 +367,7 @@ function resolveJsxConfig(
     throw new Error(jsxError);
   }
 
-  return { jsxMode, jsxImportSource, jsxError };
+  return { jsxMode, jsxImportSource, jsxError, pathPairs };
 }
 
 function defaultConcurrency(override?: number): number {
@@ -334,10 +409,11 @@ function buildNativeConfig(options: Partial<BundlerTypes.BundleOptions> = {}): N
     concurrency: defaultConcurrency(options.concurrency),
   };
 
-  const jsxCfg = resolveJsxConfig(options, cfg.cwd, cfg.entries);
+  const jsxCfg = resolveTsconfig(options, cfg.cwd, cfg.entries);
   if (jsxCfg.jsxMode !== JSX_MODE.AUTOMATIC) cfg.jsxMode = jsxCfg.jsxMode;
   if (jsxCfg.jsxImportSource) cfg.jsxImportSource = jsxCfg.jsxImportSource;
   if (jsxCfg.jsxError) cfg.jsxError = jsxCfg.jsxError;
+  if (jsxCfg.pathPairs) cfg.pathPairs = jsxCfg.pathPairs;
 
   if (typeof options.globalName === 'string' && options.globalName.length > 0) {
     cfg.globalName = options.globalName;
@@ -461,7 +537,10 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
   if (virtual && !cfg.vfilePaths!.some(file => file.endsWith('.css'))) return new Map();
   const local = !__dirname.includes(`${path.sep}node_modules${path.sep}`);
   const analyzer = (local ? require('../../analyzer/dist/index.cjs') : require('@pulsec/analyzer')) as typeof import('../../analyzer/index.js');
-  const isStyle = (spec: string) => spec.endsWith('.css') && (spec.startsWith('.') || path.isAbsolute(spec));
+  const mappedStyle = (spec: string) => mappedPaths(cfg.pathPairs, spec)
+    .find((file) => existsVirtualOrDisk(file, virtual ? options.files! : null));
+  const isStyle = (spec: string) => spec.endsWith('.css') &&
+    (spec.startsWith('.') || path.isAbsolute(spec) || mappedStyle(spec) !== undefined);
   const external = (spec: string) => cfg.external?.some(prefix => spec === prefix || spec.startsWith(prefix + '/')) ?? false;
   const files = virtual ? options.files : undefined;
   const resolver = new analyzer.FastModuleResolver({
@@ -469,6 +548,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     external: spec => isStyle(spec) || external(spec),
     resolveNodeModules: options.resolveNodeModules !== false,
     runtimeOnly: true,
+    tsconfig: analyzerTsconfig(cfg.pathPairs),
   });
   const entries = cfg.entries.map(entry => {
     const file = virtual ? entry : path.resolve(cfg.cwd, entry);
@@ -485,7 +565,9 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
       if (edge.isTypeOnly || edge.isResolve) continue;
       if (edge.kind === 'import' && isStyle(edge.specifier) && !external(edge.specifier)) {
         if (edge.bindings?.length) throw new Error('CSS imports must be side-effect only: ' + edge.specifier);
-        const stylePath = virtual
+        const stylePath = !edge.specifier.startsWith('.') && !path.isAbsolute(edge.specifier)
+          ? mappedStyle(edge.specifier)!
+          : virtual
           ? (path.posix.isAbsolute(edge.specifier) ? path.posix.normalize(edge.specifier) : path.posix.join(path.posix.dirname(file), edge.specifier))
           : (path.isAbsolute(edge.specifier) ? edge.specifier : path.join(path.dirname(file), edge.specifier));
         styles.add(stylePath);
@@ -617,17 +699,26 @@ const {
   createHmrRuntime,
   createDevServer: _createDevServer,
 } = require('./hmr.cjs') as {
-  createBundler: (options: BundlerTypes.BundleOptions, bundleFn: typeof bundle) => BundlerTypes.BundlerContext;
+  createBundler: (options: BundlerTypes.BundleOptions, bundleFn: typeof bundle, graphTsconfig: typeof hmrTsconfig) => BundlerTypes.BundlerContext;
   createHmrRuntime: typeof BundlerTypes.createHmrRuntime;
-  createDevServer: (options: BundlerTypes.DevServerOptions, bundleFn: typeof bundle) => BundlerTypes.DevServer;
+  createDevServer: (options: BundlerTypes.DevServerOptions, bundleFn: typeof bundle, graphTsconfig: typeof hmrTsconfig) => BundlerTypes.DevServer;
 };
 
+// The tsconfig whose path mapping the module graph of a dev build follows. On disk it is a path, because the graph reads
+// the file again when it changes.
+function hmrTsconfig(options: BundlerTypes.BundleOptions): string | import('../../analyzer/index.js').TsconfigInfo | undefined {
+  const entries = Array.isArray(options.entries) ? options.entries : (options.entry ? [options.entry] : []);
+  const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
+  if (options.files) return analyzerTsconfig(resolveTsconfig(options, cwd, entries).pathPairs);
+  return locateTsconfig(options, cwd, entries[0]) ?? undefined;
+}
+
 function createBundler(options: BundlerTypes.BundleOptions = {}): BundlerTypes.BundlerContext {
-  return _createBundler(options, bundle);
+  return _createBundler(options, bundle, hmrTsconfig);
 }
 
 function createDevServer(options: BundlerTypes.DevServerOptions = {}): BundlerTypes.DevServer {
-  return _createDevServer(options, bundle);
+  return _createDevServer(options, bundle, hmrTsconfig);
 }
 
 module.exports = {

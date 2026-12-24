@@ -1675,12 +1675,67 @@ static uint32_t resolver_collect_export_paths(bnd_resolver_t *r, const char *fro
 static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require, bool *is_external) {
   *is_external = false;
   if (!spec || !spec[0]) return NULL;
-  if (resolver_is_external(r, spec)) {
+  /* tsconfig `paths` and `baseUrl` belong to the project, not to the packages it installed */
+  const bool mapped = r->opts->path_pair_count > 0 && !is_relative_spec(spec) &&
+    strncmp(from_file, "node_modules/", 13) != 0 && !strstr(from_file, "/node_modules/");
+  /* A file of the project may carry the name of a Node module (`constants`, `events`) */
+  const bool builtin_name = mapped && strncmp(spec, "node:", 5) != 0 && is_node_builtin(spec);
+  if (!builtin_name && resolver_is_external(r, spec)) {
+    *is_external = true;
+    return NULL;
+  }
+  const char *matched = NULL; /* the first pattern that fits is the only one tried, as in TypeScript */
+  bool has_declaration = false;
+  const size_t spec_len = strlen(spec);
+  for (uint32_t i = 0; mapped && i < r->opts->path_pair_count; i++) {
+    const char *key = r->opts->path_pairs[2U * i], *target = r->opts->path_pairs[2U * i + 1U];
+    if (matched && strcmp(matched, key) != 0) break;
+    const char *star = strchr(key, '*');
+    const size_t before = star ? (size_t)(star - key) : strlen(key);
+    const size_t after = star ? strlen(star + 1) : 0;
+    if (star ? spec_len < before + after || memcmp(spec, key, before) != 0 || strcmp(spec + spec_len - after, star + 1) != 0
+             : strcmp(spec, key) != 0) continue;
+    matched = key;
+    const char *hole = strchr(target, '*');
+    const size_t head = hole ? (size_t)(hole - target) : strlen(target);
+    const size_t fill = hole && star ? spec_len - before - after : 0;
+    char *joined = (char *)malloc(strlen(target) + fill + 1U);
+    if (!joined) { r->oom = true; return NULL; }
+    memcpy(joined, target, head);
+    memcpy(joined + head, spec + before, fill);
+    strcpy(joined + head + fill, hole ? hole + 1 : "");
+    char *base = normalize_posix_path(joined);
+    free(joined);
+    if (!base) { r->oom = true; return NULL; }
+    char *file = resolver_probe(r, base);
+    if (!file && !r->oom) {
+      /* Declarations alone describe a module that exists elsewhere */
+      if (path_is_decl_file(base)) has_declaration = true;
+      static const char *const decls[] = { ".d.ts", "/index.d.ts" };
+      for (size_t k = 0; k < 2U && !has_declaration; k++) {
+        const size_t bl = strlen(base);
+        char *decl = (char *)malloc(bl + 12U);
+        if (!decl) { r->oom = true; break; }
+        memcpy(decl, base, bl);
+        strcpy(decl + bl, decls[k]);
+        uint32_t len = 0;
+        uint8_t *data = resolver_read_file(r, decl, &len);
+        if (data) has_declaration = true;
+        free(data);
+        free(decl);
+      }
+    }
+    free(base);
+    if (file || r->oom) return file;
+  }
+  if (builtin_name) {
     *is_external = true;
     return NULL;
   }
   bool blocked = false;
   char *found = resolver_resolve_path(r, from_file, spec, is_require, &blocked, NULL);
+  /* An alias that names no file is a mistake in the project: left external it would fail only when the bundle runs */
+  if (!found && matched && strcmp(matched, "*") != 0 && !has_declaration) return NULL;
   /* (Out of memory is no reason to keep a bare specifier external: the caller reports it.) */
   if (!found && !blocked && !r->oom && !is_relative_spec(spec)) *is_external = true;
   return found;
@@ -3441,14 +3496,15 @@ static inline bool bnd_is_call_ref(_array const uint8_t *js, uint32_t js_len, ui
   return js[op] == '(' || (js_len - op > 1U && js[op] == '?' && js[op + 1U] == '.');
 }
 
-static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags);
-static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t q,
-                                             uint32_t ref_flags);
+static bool bnd_is_write_or_update_ref(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end,
+                                       uint32_t ref_flags);
+static bool bnd_is_destructuring_target_from(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t js_len, uint32_t ref_start,
+                                             uint32_t q, uint32_t ref_flags);
 static uint32_t bnd_skip_balanced(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch);
 
 /* Check if a namespace reference at `[ref_start, ref_end)` is a direct, non-mutating `ns.prop` access. */
-static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t ref_end,
-                                     uint32_t ref_flags,
+static bool bnd_parse_ns_prop_access(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t js_len, uint32_t ref_start,
+                                     uint32_t ref_end, uint32_t ref_flags,
                                      uint32_t *out_prop_start, uint32_t *out_prop_end, bool *out_is_call) {
   if (!js || ref_end >= js_len) return false;
   /* Disallow `delete ns.prop`, `delete ( // c\n ns.prop)`, prefix `++`/`--` (computed O(1) from token stream!). */
@@ -3491,7 +3547,7 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
     if (op + 3U < js_len && js[op] == '>' && js[op + 1U] == '>' && js[op + 2U] == '>' && js[op + 3U] == '=') return false;
     /* Inside `[ns.x, other] = ...` or `{ a: ns.x } = ...` destructuring target (lexically aware: a string, template
      * or regular expression beside it must not end the scan early) */
-    if ((js[op] == ']' || js[op] == '}' || js[op] == ',') && bnd_is_destructuring_target_from(js, js_len, ref_start, op, ref_flags)) return false;
+    if ((js[op] == ']' || js[op] == '}' || js[op] == ',') && bnd_is_destructuring_target_from(memo, js, js_len, ref_start, op, ref_flags)) return false;
     if (op + 2U <= js_len && (memcmp(js + op, "of", 2U) == 0 || memcmp(js + op, "in", 2U) == 0) &&
         (op + 2U == js_len || !((js[op + 2U] >= 'a' && js[op + 2U] <= 'z') || (js[op + 2U] >= 'A' && js[op + 2U] <= 'Z') ||
                                 (js[op + 2U] >= '0' && js[op + 2U] <= '9') || js[op + 2U] == '_' || js[op + 2U] == '$'))) {
@@ -3876,6 +3932,19 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     }                                                                      \
   } while (0)
 
+  /* The first use of a module keeps what its evaluation does: `sideEffects: false` lets go of a module nothing is used
+   * from, never of a part of a module that is in the bundle. */
+  #define EVAL_MOD(mid) do {                                               \
+    bnd_mod_t *_em = &g->mods[(mid)];                                      \
+    if (!_em->eval_live) {                                                 \
+      _em->eval_live = true;                                               \
+      _em->any_live = true;                                                \
+      for (uint32_t _es = 0; _es < _em->stmt_count && !oom; _es++) {       \
+        if (_em->has_eval_or_with || _em->stmts[_es].has_side_effect || _em->stmts[_es].is_external_import) PUSH_STMT((mid), _es); \
+      }                                                                    \
+    }                                                                      \
+  } while (0)
+
   /* 1. Propagate module-level side-effect evaluation along static edges (Astra Must Fix #4).
    *    Entry modules always evaluate their side-effecting statements even if package.json has sideEffects:false. */
   uint8_t *is_entry_mod = (uint8_t *)calloc(g->mod_count ? g->mod_count : 1U, 1U);
@@ -3896,11 +3965,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     bnd_mod_t *m = &g->mods[mid];
     bool force_eval = is_entry_mod[mid] || m->side_effects || m->is_cjs;
     if (force_eval) {
-      m->eval_live = true;
-      m->any_live = true;
-      for (uint32_t s = 0; s < m->stmt_count && !oom; s++) {
-        if (m->has_eval_or_with || m->stmts[s].has_side_effect || m->stmts[s].is_external_import) PUSH_STMT(mid, s);
-      }
+      EVAL_MOD(mid);
       for (uint32_t ii = 0; ii < m->import_count && !oom; ii++) {
         const bnd_import_binding_t *ib = &m->imports[ii];
         if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {
@@ -4020,7 +4085,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     while (ns_wi < ns_wlen && !oom) { \
       uint32_t _cur_ns = ns_wq[ns_wi++]; \
       bnd_mod_t *_nsmod = &g->mods[_cur_ns]; \
-      _nsmod->any_live = true; \
+      EVAL_MOD(_cur_ns); \
       if (!ensure_resolved_exports(g, _cur_ns, star_vis, vis)) { oom = true; break; } \
       for (uint32_t _nk = 0; _nk < _nsmod->resolved_export_count && !oom; _nk++) { \
         const bnd_ns_export_t *_nre = &_nsmod->resolved_exports[_nk]; \
@@ -4037,7 +4102,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
   for (uint32_t em = 0; em < g->mod_count && !oom; em++) {
     if (!root_marked[em]) continue;
     bnd_mod_t *m = &g->mods[em];
-    m->any_live = true;
+    EVAL_MOD(em);
     if (!ensure_resolved_exports(g, em, star_vis, vis)) {
       oom = true;
     } else {
@@ -4065,7 +4130,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       const bnd_ref_t *rf = &m->refs[ri];
       if ((rf->flags & BND_REF_IS_IMPORT) || rf->target_idx >= m->decl_count) continue;
       if (m->decls[rf->target_idx].kind == BND_DECL_FUNCTION && !m->decls[rf->target_idx].has_write_ref &&
-          bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
+          bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
         m->decls[rf->target_idx].has_write_ref = true;
       }
     }
@@ -4089,7 +4154,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
         if (rf->flags & BND_REF_SHORTHAND) { ok = false; break; }
         uint32_t ps = 0, pe = 0;
         bool is_call = false;
-        if (!bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, &is_call)) {
+        if (!bnd_parse_ns_prop_access(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, &is_call)) {
           ok = false; break;
         }
         const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
@@ -4114,6 +4179,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     bnd_mod_t *m = &g->mods[mid];
     bnd_stmt_t *st = &m->stmts[sidx];
 
+    EVAL_MOD(mid);
     for (uint32_t i = 0; i < st->ref_decl_count && !oom; i++) {
       uint32_t di = st->ref_decls[i];
       if (di < m->decl_count) PUSH_STMT(mid, m->decls[di].stmt_idx);
@@ -4138,7 +4204,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
             const bnd_ref_t *rf = &m->refs[ri];
             if (!(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != ii) continue;
             uint32_t ps = 0, pe = 0;
-            if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
+            if (bnd_parse_ns_prop_access(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
               const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
               if (re && re->decl_idx >= 0 && re->mod_id >= 0) {
                 PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
@@ -4154,8 +4220,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       } else if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {
         PUSH_STMT((uint32_t)ib->origin_mod, g->mods[ib->origin_mod].decls[ib->origin_decl_sym].stmt_idx);
       } else if (ib->origin_mod >= 0 && g->mods[ib->origin_mod].is_cjs) {
-        g->mods[ib->origin_mod].any_live = true;
-        g->mods[ib->origin_mod].eval_live = true;
+        EVAL_MOD((uint32_t)ib->origin_mod);
       }
     }
   }
@@ -4165,6 +4230,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
   free(ns_visited);
   free(vis);
 
+  #undef EVAL_MOD
   #undef PUSH_STMT
   free(wq);
   return !oom;
@@ -8225,15 +8291,22 @@ static uint32_t bnd_member_bracket_around(_array const uint8_t *js, uint32_t sta
  * templates (nested substitutions included), comments and regular expressions after the reference are skipped.
  * `ref_flags` carries where the reference sits inside a template substitution (`BND_REF_TMPL_REL_*`). Too deep a
  * nesting of templates answers true, which keeps the caller on its safe path. The reference starts at `ref_start`: as
- * (part of) the key of a member access (`o[x] = ...`, `[o[x]] = ...`) it is read, not assigned. */
-static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t q,
-                                             uint32_t ref_flags) {
+ * (part of) the key of a member access (`o[x] = ...`, `[o[x]] = ...`) it is read, not assigned.
+ *
+ * At a `,`, `]` or `}` at its own depth the scan is in the state it would start in there, so its answer holds for every
+ * such byte it passed. `memo` keeps them: a later scan stops at the first one it meets, and no code is read again for
+ * every reference of a long literal. Without memory for the memo the answers stay the same, only slower. */
+static bool bnd_is_destructuring_target_from(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t js_len, uint32_t ref_start,
+                                             uint32_t q, uint32_t ref_flags) {
   uint32_t s = q;
   uint32_t dep = 0U;
   /* For a reference inside a template substitution: the brackets left to close before the `}` that ends
    * it. That `}` is followed by template text, not code, and no target can lie outside it. */
   const uint32_t tmpl_rel = (ref_flags >> BND_REF_TMPL_REL_SHIFT) & BND_REF_TMPL_REL_MASK;
   uint32_t closed_outward = 0U;
+  uint32_t found = BND_DESTR_NO;
+  uint32_t path_len = 0U;
+  if (!memo->outcome) memo->outcome = (uint8_t *)calloc((size_t)js_len + 1U, 1U);
   uint32_t tmpl_stack[64];
   uint32_t tmpl_sp = 0U;
   uint8_t brk_kind[128]; /* 0 = normal/expr, 1 = control-header paren, 2 = statement/arrow block, 3 = fn-decl param paren */
@@ -8277,7 +8350,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
         if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
         if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
           s += 2U;
-          if (tmpl_sp >= 64U || dep >= 128U) return true;
+          if (tmpl_sp >= 64U || dep >= 128U) { found = BND_DESTR_DEEP; goto decided; }
           tmpl_stack[tmpl_sp++] = dep;
           brk_kind[dep++] = 0U;
           if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
@@ -8353,7 +8426,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
         if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
         if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
           s += 2U;
-          if (tmpl_sp >= 64U || dep >= 128U) return true;
+          if (tmpl_sp >= 64U || dep >= 128U) { found = BND_DESTR_DEEP; goto decided; }
           tmpl_stack[tmpl_sp++] = dep;
           brk_kind[dep++] = 0U;
           prev_sig = '{';
@@ -8442,8 +8515,24 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
     }
     seen_nl_since_tok = false;
     stmt_start_id = false;
+    if (dep == 0U && memo->outcome && (sc == ',' ? decl_at[0] != 3U : (sc == ']' || sc == '}') && decl_at[0] == 0U)) {
+      if (memo->outcome[s] != 0U) {
+        found = memo->outcome[s];
+        if (found >= BND_DESTR_TARGET) closed_outward += found - BND_DESTR_TARGET + 1U;
+        goto decided;
+      }
+      if (path_len == memo->path_cap) {
+        const uint32_t cap = path_len < 64U ? 64U : path_len * 2U;
+        uint32_t *grown = cap <= 0x20000000U ? (uint32_t *)realloc(memo->path, (size_t)cap * sizeof(uint32_t)) : NULL;
+        if (grown) { memo->path = grown; memo->path_cap = cap; }
+      }
+      if (path_len < memo->path_cap) {
+        memo->path[path_len++] = s;
+        memo->path[path_len++] = closed_outward;
+      }
+    }
     if (sc == '(') {
-      if (dep >= 128U) return true;
+      if (dep >= 128U) { found = BND_DESTR_DEEP; goto decided; }
       uint8_t pk = 0U;
       if (prev_sig == 'C') pk = 1U;
       else if (decl_at[dep] == 2U) { pk = 3U; decl_at[dep] = 0U; }
@@ -8451,7 +8540,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       brk_kind[dep++] = pk;
       if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == '{') {
-      if (dep >= 128U) return true;
+      if (dep >= 128U) { found = BND_DESTR_DEEP; goto decided; }
       bool is_cls_decl_body = false;
       if (decl_at[dep] == 3U) {
         if (cls_hnest[dep] > 0U) {
@@ -8469,26 +8558,28 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       brk_kind[dep++] = is_stmt_blk ? 2U : 0U;
       if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == '[') {
-      if (dep >= 128U) return true;
+      if (dep >= 128U) { found = BND_DESTR_DEEP; goto decided; }
       if (decl_at[dep] == 1U) decl_at[dep] = 0U;
       brk_kind[dep++] = 0U;
       if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == ']' || sc == '}') {
       if (dep == 0U) {
-        if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) return false;
+        if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) goto decided;
         closed_outward++;
         uint32_t after = bnd_skip_ws_and_comments(js, js_len, s + 1U);
         if (after < js_len && js[after] == '=' && !(after + 1U < js_len && (js[after + 1U] == '=' || js[after + 1U] == '>'))) {
-          return bnd_member_bracket_around(js, ref_start, closed_outward - 1U) == 0U;
+          found = BND_DESTR_TARGET;
+          goto decided;
         }
         if (after + 2U <= js_len && (memcmp(js + after, "of", 2U) == 0 || memcmp(js + after, "in", 2U) == 0) &&
             (after + 2U == js_len || !((js[after + 2U] >= 'a' && js[after + 2U] <= 'z') || (js[after + 2U] >= 'A' && js[after + 2U] <= 'Z') ||
                                        (js[after + 2U] >= '0' && js[after + 2U] <= '9') || js[after + 2U] == '_' || js[after + 2U] == '$'))) {
-          return bnd_member_bracket_around(js, ref_start, closed_outward - 1U) == 0U;
+          found = BND_DESTR_TARGET;
+          goto decided;
         }
         /* In a pattern, an element is followed by `,`, its default `=` (handled above) or the end of the
          * enclosing pattern. Anything else (`{ x }.x`, `[x][0]`, `[x]: v`) makes it an expression. */
-        if (after >= js_len || !(js[after] == ',' || js[after] == ']' || js[after] == '}')) return false;
+        if (after >= js_len || !(js[after] == ',' || js[after] == ']' || js[after] == '}')) goto decided;
         prev_sig = sc;
         s++;
         continue;
@@ -8517,10 +8608,17 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
     s++;
   next_destr_char:;
   }
-  return false;
+decided:
+  for (uint32_t i = 0U; i < path_len; i += 2U) {
+    const uint32_t outward = found < BND_DESTR_TARGET ? 0U : closed_outward - memo->path[i + 1U] - 1U;
+    if (outward <= UINT8_MAX - BND_DESTR_TARGET) memo->outcome[memo->path[i]] = (uint8_t)((found < BND_DESTR_TARGET ? found : (uint32_t)BND_DESTR_TARGET) + outward);
+  }
+  if (found < BND_DESTR_TARGET) return found == BND_DESTR_DEEP;
+  return bnd_member_bracket_around(js, ref_start, closed_outward - 1U) == 0U;
 }
 
-static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags) {
+static bool bnd_is_write_or_update_ref(bnd_destr_memo_t *memo, const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end,
+                                       uint32_t ref_flags) {
   if (!js || start >= end || end > js_len) return false;
   if (ref_flags & BND_REF_PREV_UPDATE) return true;
   uint32_t q = bnd_skip_ws_and_comments(js, js_len, end);
@@ -8553,7 +8651,7 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
     if (ref_flags & BND_REF_PREV_LPAREN) return true;
   }
   /* Destructuring assignment target `[x] = ...` / `[a, x] = ...` / `({ x } = ...)` / `({ a: x } = ...)` */
-  if (js[q] == ']' || js[q] == '}' || js[q] == ',') return bnd_is_destructuring_target_from(js, js_len, start, q, ref_flags);
+  if (js[q] == ']' || js[q] == '}' || js[q] == ',') return bnd_is_destructuring_target_from(memo, js, js_len, start, q, ref_flags);
   return false;
 }
 
@@ -9588,7 +9686,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         tmt_min_buf_free(&rtmp);
       } else if (ib->is_namespace && ib->ns_direct_only && tm >= 0) {
         uint32_t ps = 0, pe = 0;
-        if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
+        if (bnd_parse_ns_prop_access(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
           const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
           if (re && re->decl_idx >= 0 && re->mod_id >= 0) {
             const bnd_mod_t *om = &g->mods[re->mod_id];
@@ -9639,7 +9737,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
             !target->has_int_cjs_star && !target->has_ext_star && !(rf->flags & (BND_REF_SHORTHAND | BND_REF_PREV_NEW))) {
           uint32_t start = 0, end = 0;
           bool is_call = false;
-          if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &start, &end, &is_call) && !is_call) {
+          if (bnd_parse_ns_prop_access(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &start, &end, &is_call) && !is_call) {
             const bnd_ns_export_t *re = bnd_find_resolved_export(target, m->js + start, end - start);
             if (re && re->decl_idx >= 0 && re->mod_id >= 0 && !ectx->lazy_mods[re->mod_id]) {
               const bnd_mod_t *origin = &g->mods[re->mod_id];
@@ -9661,7 +9759,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
                                 ectx->mod_to_chunk[ib->origin_mod] != ectx->mod_to_chunk[mid] &&
                                 ectx->cplans[ectx->mod_to_chunk[ib->origin_mod]].entry_mod == ib->origin_mod);
         if ((od->ext_multi_star || od->from_ns_prop) && od->canonical_name && !cross_entry_val) {
-          bool is_write = bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
+          bool is_write = bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
           tmt_min_buf_t rtmp;
           tmt_min_buf_init(&rtmp);
           if (is_write) {
@@ -9685,7 +9783,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           temp_strs[tcount++] = dup;
           rep = dup;
         } else if (ext_ex) {
-          bool is_write = bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
+          bool is_write = bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
           tmt_min_buf_t rtmp;
           tmt_min_buf_init(&rtmp);
           if (is_write) {
@@ -9709,7 +9807,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (!dup) { m->emit_failed = true; break; }
           temp_strs[tcount++] = dup;
           rep = dup;
-        } else if (od->canonical_name && bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
+        } else if (od->canonical_name && bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
           /* Imported bindings are always read-only in ESM (even if declared `export let` in the origin module) */
           tmt_min_buf_t rtmp;
           tmt_min_buf_init(&rtmp);
@@ -9733,7 +9831,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           snprintf(cbuf, sizeof(cbuf), "__cjs_imp_m%u_%u", mid, rf->target_idx);
           cname = cbuf;
         }
-        if (bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
+        if (bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
           tmt_min_buf_t rtmp;
           tmt_min_buf_init(&rtmp);
           buf_cstr(&rtmp, ectx->write_trap_name);
@@ -9757,7 +9855,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
       } else if (ectx->is_cjs_output && ib->req_idx < m->req_count && m->reqs[ib->req_idx].is_external && !ib->is_namespace) {
         const char *imp_prop = ib->is_default ? "default" : (ib->imported_name ? ib->imported_name : "default");
-        bool is_write = bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
+        bool is_write = bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags);
         tmt_min_buf_t rtmp;
         tmt_min_buf_init(&rtmp);
         if (is_write) {
@@ -9801,7 +9899,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
         if (is_inner_class_self) {
           /* Keep original inner class binding name untouched */
-        } else if (!bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
+        } else if (!bnd_is_write_or_update_ref(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags)) {
           /* Unified TDZ-checked read for hoisted `let` / `class` bindings */
           tmt_min_buf_t gtmp;
           tmt_min_buf_init(&gtmp);
@@ -14332,7 +14430,7 @@ static bool tmt_chunk_link_imports(TmtBundleCtx *c, TmtChunkCtx *cc) {
                   const bnd_ref_t *rf = &m->refs[ri];
                   if (!m->stmts[rf->stmt_idx].is_live || !(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != ii) continue;
                   uint32_t ps = 0, pe = 0;
-                  if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
+                  if (bnd_parse_ns_prop_access(&m->destr_memo, m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &ps, &pe, NULL)) {
                     const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
                     if (re && re->decl_idx >= 0 && re->mod_id >= 0 && mod_to_chunk[re->mod_id] == (int32_t)oci) {
                       ADD_CROSS_SPEC(re->mod_id, re->decl_idx);

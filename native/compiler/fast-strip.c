@@ -345,6 +345,7 @@ typedef struct {
   uint32_t scope_paren_hdr[64];
   uint32_t scope_ns_exp_start[64];
   uint32_t scope_ns_exp_len[64];
+  uint32_t scope_stmt_from[64]; /* per brace depth: a byte where a statement (or the first property) starts */
   fs_ns_t ns_stack[8];
   uint32_t ns_depth;
   uint32_t top_lowered_starts[64];
@@ -1446,7 +1447,9 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
       if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
     }
-    if (tok_is_punc(p, '<') && !(p->tok.had_nl && p->type_obj_depth > 0)) {
+    /* TypeScript splits `<<` behind a type name and reads type arguments */
+    if (p->tok.kind == TOK_OP2 && p->tok.ch == '<' && !p->tok.had_nl && p->src[p->tok.start + 1] == '<') return false;
+    if (tok_is_punc(p, '<') && !p->tok.had_nl) {
       if (!parse_type_args(p, depth + 1)) return false;
     }
     goto postfix;
@@ -1521,12 +1524,25 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
       goto postfix;
     }
     if (kw_bad_type_start[p->tok.kw]) return false;
+    const tok_t name = p->tok;
     if (!next_tok(p)) return false;
+    if (tok_is_punc(p, '<') || (p->tok.kind == TOK_OP2 && p->tok.ch == '<')) {
+      /* A keyword type takes no type arguments: `x as number < 6` is a comparison */
+      static const char *const keyword_types[] = {
+        "any", "bigint", "boolean", "never", "null", "number", "object", "string", "symbol", "undefined", "unknown", "void",
+      };
+      const uint32_t name_len = name.end - name.start;
+      for (uint32_t ki = 0; ki < sizeof(keyword_types) / sizeof(keyword_types[0]); ki++) {
+        if (strlen(keyword_types[ki]) == name_len && memcmp(p->src + name.start, keyword_types[ki], name_len) == 0) return true;
+      }
+    }
     while (tok_is_punc(p, '.')) {
       if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
     }
-    if (tok_is_punc(p, '<') && !(p->tok.had_nl && p->type_obj_depth > 0)) {
+    /* TypeScript splits `<<` behind a type name and reads type arguments */
+    if (p->tok.kind == TOK_OP2 && p->tok.ch == '<' && !p->tok.had_nl && p->src[p->tok.start + 1] == '<') return false;
+    if (tok_is_punc(p, '<') && !p->tok.had_nl) {
       if (!parse_type_args(p, depth + 1)) return false;
     }
     goto postfix;
@@ -3243,6 +3259,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
   uint32_t pending_export_start = 0;
   bool pending_ns_export = false;
   uint32_t pending_ns_export_start = 0;
+  uint32_t element_from = p->tok.start; /* behind the last `(`, `[` or `,` in an expression */
+  uint32_t rescanned = 0; /* bytes read again to find the operand of an `as` */
+  if (p->depth < 64) sc->scope_stmt_from[p->depth] = p->tok.start;
 
   while (p->tok.kind != TOK_EOF) {
     /* Stop at closing `}` of a JSX expression container */
@@ -3289,6 +3308,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
     /* Class body member handling */
     if (stmt_start && p->depth < 64) {
       var_decl_mask &= ~(1ULL << p->depth);
+      /* What follows the `}` of an object literal continues its expression: only a word surely starts a statement */
+      if (!(prev_kind == TOK_PUNC && prev_ch == '}') || p->tok.kind == TOK_ID) sc->scope_stmt_from[p->depth] = p->tok.start;
     }
     if (stmt_start && p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_CLASS &&
         paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0) {
@@ -4191,7 +4212,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         const uint32_t decl_s = p->tok.start;
         p->has_runtime_stmt = true;
         has_pending_export = false;
-        if (!next_tok(p)) return false;
+        if (!next_tok(p) || tok_is_punc(p, '!')) return false; /* `for (let! i` asserts nothing */
         if (is_const && tok_is_kw(p, KW_ENUM)) {
           if (!p->lb) return false;
           fs_mark_t m = save_mark(p);
@@ -4511,29 +4532,213 @@ normal_tok:
         } else if (!parse_type(p, 0)) {
           return false;
         }
-        /* Reject operators that bind tighter than `as`/`satisfies` or assign to it;
-         * allow lower-precedence `||`, `&&`, `??`, `==`, `===`, `!=`, `!==`, `<=`, `>=`. */
+        /* `E as T op y` is `(E) op y`. An operator that binds no tighter than `as` reads the same without the type.
+         * One that binds tighter (`a + b as number * 2`) needs the operand of the assertion in parentheses, unless
+         * nothing in it binds looser than the operator. */
         bool bad_follow = tok_is_punc(p, '=') ||
           tok_is_punc(p, '(') || tok_is_punc(p, '[') || tok_is_punc(p, '.') ||
-          tok_is_punc(p, '+') || tok_is_punc(p, '-') || tok_is_punc(p, '*') ||
-          tok_is_punc(p, '/') || tok_is_punc(p, '%') || tok_is_punc(p, '<') ||
-          tok_is_punc(p, '>') ||
-          p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD;
+          p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD || p->tok.kind == TOK_REGEX;
+        uint32_t op_prec = 0; /* precedence of a tighter operator: 12 shift, 13 additive, 14 multiplicative, 15 `**` */
+        if (tok_is_punc(p, '+') || tok_is_punc(p, '-')) op_prec = 13;
+        else if (tok_is_punc(p, '*') || tok_is_punc(p, '/') || tok_is_punc(p, '%')) op_prec = 14;
         if (!bad_follow && p->tok.kind == TOK_OP2) {
           const uint32_t oplen = p->tok.end - p->tok.start;
           const uint8_t c1 = source[p->tok.start], c2 = source[p->tok.start + 1];
+          const uint8_t c3 = oplen > 2 ? source[p->tok.start + 2] : 0;
           const bool safe_op2 =
             (oplen == 2 && ((c1 == '|' && c2 == '|') || (c1 == '&' && c2 == '&') ||
                             (c1 == '?' && c2 == '?') || (c1 == '=' && c2 == '=') ||
                             (c1 == '!' && c2 == '=') || (c1 == '<' && c2 == '=') ||
                             (c1 == '>' && c2 == '='))) ||
-            (oplen == 3 && ((c1 == '=' && c2 == '=' && source[p->tok.start + 2] == '=') ||
-                            (c1 == '!' && c2 == '=' && source[p->tok.start + 2] == '=')));
-          if (!safe_op2) bad_follow = true;
+            (oplen == 3 && ((c1 == '=' && c2 == '=' && c3 == '=') ||
+                            (c1 == '!' && c2 == '=' && c3 == '=')));
+          if (oplen == 2 && c1 == '*' && c2 == '*') op_prec = 15;
+          else if ((oplen == 2 && (c1 == '<' || c1 == '>') && c1 == c2) || (oplen == 3 && c1 == '>' && c2 == '>' && c3 == '>')) op_prec = 12;
+          else if (!safe_op2) bad_follow = true;
         }
         if (bad_follow) return false;
-        blank_span(p, as_start, p->prev_end, false);
-        stmt_start = (p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+        if (p->lb && (op_prec != 0 || tok_is_punc(p, '<') || tok_is_punc(p, '>') ||
+            (p->tok.kind == TOK_OP2 && (p->tok.ch == '<' || p->tok.ch == '>')))) p->lb->assertion_operator = true;
+        if (op_prec != 0) {
+          /* Read the statement again up to `as`, without its types, and keep per open bracket where the operand of an
+           * assertion there would start and which operator in it binds loosest. */
+          enum { OPERAND_HERE = 1, OPERAND_UNARY = 2, OPERAND_UNSURE = 4, OPERAND_AFTER_BREAK = 8, STATEMENT_START = 16,
+                 IN_BLOCK = 32, IN_HEADER = 64, IN_FOR = 128, IN_TEMPLATE = 256 };
+          struct { uint32_t start, prec, flags; } level[64];
+          uint32_t top = 0;
+          bool found = false;
+          for (uint32_t attempt = 0; attempt < 2 && !found; attempt++) {
+            uint32_t from = attempt == 0 ? element_from : sc->scope_stmt_from[p->depth < 64 ? p->depth : 63];
+            uint32_t state = attempt == 0 ? 0 : STATEMENT_START;
+            if (attempt == 0 && paren_depth > 0 && paren_depth <= 32 && ((paren_for_hdr_mask >> (paren_depth - 1)) & 1U)) state = IN_FOR;
+            if (from > as_start) continue;
+            if (from < p->flushed) {
+              /* What was written out already is not read again: only an operand that surely starts behind it counts */
+              from = p->flushed;
+              state = OPERAND_UNSURE;
+            }
+            if (from > as_start) return false;
+            rescanned += as_start - from;
+            if (rescanned / 8U > p->size) return false;
+            fs_t q = *p;
+            q.src = p->edited ? (const uint8_t *)p->out : source;
+            q.size = as_start;
+            q.pos = from;
+            q.lb = NULL;
+            q.tpl_depth = 0;
+            q.allow_regex = true;
+            q.tok = (tok_t){ .start = from, .end = from };
+            top = 0;
+            level[0].start = UINT32_MAX; level[0].prec = 99; level[0].flags = state;
+            uint8_t header = KW_NONE; /* `if`, `while`, `for` ... waiting for its parenthesis */
+            bool after_dot = false, after_colon = false, ok = true;
+            while (ok && next_tok(&q) && q.tok.kind != TOK_EOF) {
+              const tok_t t = q.tok;
+              uint32_t f = level[top].flags;
+              const uint8_t c1 = q.src[t.start], c2 = t.end - t.start > 1 ? q.src[t.start + 1] : 0;
+              const bool has_operand = (f & OPERAND_HERE) != 0;
+              const uint8_t was_header = header;
+              const bool was_dot = after_dot, was_colon = after_colon;
+              header = KW_NONE; after_dot = false; after_colon = false;
+              if ((f & OPERAND_UNSURE) && level[top].start == UINT32_MAX && !has_operand && c1 == '/') { ok = false; break; }
+              bool starts = false, resets = false, pushes = false;
+              uint32_t prec = 0, inner = 0;
+              if (t.kind == TOK_PUNC && (c1 == ')' || c1 == ']' || c1 == '}')) {
+                if (top == 0) { ok = false; break; }
+                if (c1 == '}' && (f & IN_TEMPLATE)) {
+                  q.tpl_depth--;
+                  if (!scan_template_from(&q, t.start, false)) { ok = false; break; }
+                  if (q.tok.kind == TOK_TPL_HEAD) { level[top].start = UINT32_MAX; level[top].prec = 99; level[top].flags = IN_TEMPLATE; }
+                  else level[--top].flags |= OPERAND_HERE;
+                  continue;
+                }
+                top--;
+                if (f & (IN_BLOCK | IN_HEADER)) {
+                  resets = true;
+                  if (f & IN_HEADER) q.allow_regex = true;
+                } else {
+                  level[top].flags |= OPERAND_HERE;
+                  continue;
+                }
+              } else if (was_dot && t.kind == TOK_ID) {
+                q.allow_regex = false;
+              } else if (t.kind == TOK_PUNC && (c1 == '(' || c1 == '[' || c1 == '{')) {
+                pushes = true;
+                starts = !has_operand;
+                if (c1 == '(' && was_header != KW_NONE) inner = IN_HEADER | (was_header == KW_FOR ? IN_FOR : 0);
+                else if (c1 == '{') {
+                  if (!has_operand && (f & STATEMENT_START)) { inner = IN_BLOCK; starts = false; }
+                  else if (has_operand || was_colon) f |= OPERAND_UNSURE; /* a body, or the block of a `case` */
+                  inner |= STATEMENT_START;
+                }
+              } else if (t.kind == TOK_TPL_HEAD) {
+                pushes = true;
+                starts = !has_operand;
+                inner = IN_TEMPLATE;
+              } else if (t.kind == TOK_ID) {
+                if (has_operand && (t.kw == KW_IN || t.kw == KW_INSTANCEOF)) {
+                  if (t.kw == KW_IN && (f & IN_FOR)) resets = true;
+                  else prec = 11;
+                } else if (has_operand && t.kw == KW_OF) {
+                  resets = true;
+                } else if (t.kw == KW_AWAIT && was_header == KW_FOR) {
+                  header = KW_FOR;
+                } else if (t.kw == KW_TYPEOF || t.kw == KW_VOID || t.kw == KW_DELETE || t.kw == KW_AWAIT || t.kw == KW_NEW) {
+                  starts = true;
+                  f = (f & ~(uint32_t)OPERAND_HERE) | OPERAND_UNARY;
+                } else if (t.kw != KW_OF && kw_allow_regex[t.kw]) {
+                  resets = true;
+                } else {
+                  starts = true;
+                  if (t.kw == KW_IF || t.kw == KW_WHILE || t.kw == KW_FOR || t.kw == KW_WITH || t.kw == KW_SWITCH || t.kw == KW_CATCH) header = t.kw;
+                }
+              } else if (t.kind == TOK_NUM || t.kind == TOK_STR || t.kind == TOK_REGEX) {
+                starts = true;
+              } else if (t.kind == TOK_TPL_FULL) {
+                starts = !has_operand;
+              } else if (t.kind == TOK_QDOT || (t.kind == TOK_PUNC && c1 == '.')) {
+                after_dot = true;
+                if (!has_operand) f |= OPERAND_UNSURE;
+              } else if (t.kind == TOK_OP2 && (t.ch == 'P' || t.ch == 'M')) {
+                if (!has_operand || t.had_nl) { starts = true; f |= OPERAND_UNARY; }
+              } else if (t.kind == TOK_PUNC && ((!has_operand && (c1 == '+' || c1 == '-')) ||
+                                                ((!has_operand || t.had_nl) && (c1 == '!' || c1 == '~')))) {
+                starts = true;
+                f |= OPERAND_UNARY;
+              } else if (t.kind == TOK_PUNC && (c1 == '+' || c1 == '-')) {
+                prec = 13;
+              } else if (t.kind == TOK_PUNC && (c1 == '*' || c1 == '/' || c1 == '%')) {
+                prec = 14;
+              } else if (t.kind == TOK_PUNC && (c1 == '<' || c1 == '>')) {
+                prec = 11;
+              } else if (t.kind == TOK_OP2 && c1 == '*' && c2 == '*' && t.end - t.start == 2) {
+                prec = 15;
+              } else if (t.kind == TOK_OP2 && (c1 == '<' || c1 == '>') && c1 == c2 && q.src[t.end - 1] != '=') {
+                prec = 12;
+              } else if (t.kind == TOK_OP2 && (c1 == '<' || c1 == '>') && c2 == '=' && t.end - t.start == 2) {
+                prec = 11;
+              } else if (t.kind == TOK_PUNC && (c1 == '#' || c1 == '!')) {
+                f |= OPERAND_UNSURE;
+              } else {
+                resets = true;
+                after_colon = t.kind == TOK_PUNC && c1 == ':';
+              }
+              if (resets) {
+                const bool statement = t.kind == TOK_ARROW || (t.kind == TOK_PUNC && (c1 == ';' || c1 == ')' || c1 == '}')) ||
+                  t.kw == KW_ELSE || t.kw == KW_DO;
+                level[top].start = UINT32_MAX;
+                level[top].prec = 99;
+                level[top].flags = (level[top].flags & (IN_BLOCK | IN_HEADER | IN_FOR | IN_TEMPLATE)) | (statement ? STATEMENT_START : 0U);
+                continue;
+              }
+              if (prec != 0) {
+                /* An operator without a left operand: not an expression this scan understands */
+                if (!has_operand) f |= OPERAND_UNSURE;
+                if (prec < level[top].prec) level[top].prec = prec;
+                level[top].flags = f & ~(uint32_t)(OPERAND_HERE | STATEMENT_START);
+                continue;
+              }
+              if (starts) {
+                if (has_operand) {
+                  /* Two operands in a row: the second one starts a statement */
+                  level[top].start = UINT32_MAX;
+                  level[top].prec = 99;
+                  f = (f & ~(uint32_t)(OPERAND_UNSURE | OPERAND_AFTER_BREAK | OPERAND_UNARY)) | (t.had_nl ? OPERAND_AFTER_BREAK : 0U);
+                  if (t.kind != TOK_NUM && t.kind != TOK_STR && t.kind != TOK_REGEX &&
+                      !(t.kind == TOK_ID && !kw_allow_regex[t.kw])) f |= OPERAND_UNARY;
+                }
+                if (level[top].start == UINT32_MAX) level[top].start = t.start;
+                f &= ~(uint32_t)STATEMENT_START;
+                if (t.kind == TOK_NUM || t.kind == TOK_STR || t.kind == TOK_REGEX || t.kind == TOK_TPL_FULL ||
+                    (t.kind == TOK_ID && !kw_allow_regex[t.kw]) || (t.kind == TOK_ID && t.kw == KW_OF)) f |= OPERAND_HERE;
+                else f &= ~(uint32_t)OPERAND_HERE;
+              }
+              level[top].flags = f;
+              if (pushes) {
+                if (top + 1U >= sizeof(level) / sizeof(level[0])) { ok = false; break; }
+                top++;
+                level[top].start = UINT32_MAX;
+                level[top].prec = 99;
+                level[top].flags = inner;
+              }
+            }
+            if (q.failed || !ok) continue;
+            if (!(level[top].flags & OPERAND_HERE) || (level[top].flags & OPERAND_UNSURE) || level[top].start == UINT32_MAX) continue;
+            found = true;
+            const uint32_t loosest = level[top].prec;
+            if (loosest < op_prec || (op_prec == 15 && (loosest == 15 || (level[top].flags & OPERAND_UNARY)))) {
+              const uint32_t type_end = p->prev_end;
+              if (!p->lb || !lb_flush_to(p, level[top].start)) return false;
+              if (!lb_puts(p, level[top].flags & OPERAND_AFTER_BREAK ? ";(" : "(")) return false;
+              if (!lb_flush_to(p, q.prev_end) || !lb_puts(p, ")")) return false;
+              p->flushed = type_end;
+            }
+          }
+          if (!found) return false;
+        }
+        if (p->flushed < p->prev_end) blank_span(p, as_start, p->prev_end, false);
+        /* An operator on the next line continues the field of a class: `p = x as T\n* f();` holds no method */
+        stmt_start = (p->tok.had_nl && op_prec == 0 && p->tok.kw != KW_IN && p->tok.kw != KW_INSTANCEOF && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
                       ((p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) ||
                        (p->tok.kind == TOK_ID && kw_asi_stmt_start[p->tok.kw])));
         continue;
@@ -4663,12 +4868,14 @@ normal_tok:
     /* Postfix non-null assertion `x!` (never after expression-prefix keywords like `return !x` or `typeof !x`!) */
     if (tok_is_punc(p, '!') && !p->tok.had_nl &&
         ((prev_kind == TOK_ID && !kw_allow_regex[prev_kw]) || prev_kind == TOK_NUM || prev_kind == TOK_STR ||
-         prev_kind == TOK_TPL_FULL || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']')))) {
+         prev_kind == TOK_TPL_FULL ||
+         /* `if (a) !b`: an expression starts behind the parenthesis of a statement header */
+         (prev_kind == TOK_PUNC && ((prev_ch == ')' && !prev_can_precede_arrow) || prev_ch == ']')))) {
       const uint32_t bang_start = p->tok.start, bang_end = p->tok.end;
       if (!next_tok(p)) return false;
       if (tok_is_punc(p, '=')) return false;
       blank_span(p, bang_start, bang_end, false);
-      stmt_start = (p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+      stmt_start = (p->tok.had_nl && !tok_is_punc(p, '*') && p->tok.kw != KW_IN && p->tok.kw != KW_INSTANCEOF && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
                     ((p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) ||
                      kw_asi_stmt_start[p->tok.kw]));
       continue;
@@ -4728,6 +4935,18 @@ normal_tok:
           const uint32_t jsx_start = p->tok.start;
           if (!lb_flush_to(p, jsx_start)) return false;
           if (!parse_and_lower_jsx(p, p->lb, jsx_depth)) return false;
+          if (p->lb->check_only && jsx_depth == 0) {
+            if (p->lb->jsx_span_count == p->lb->jsx_span_cap) {
+              const uint32_t next_cap = p->lb->jsx_span_cap ? p->lb->jsx_span_cap * 2U : 32U;
+              uint32_t *next = realloc(p->lb->jsx_spans, (size_t)next_cap * 2U * sizeof(uint32_t));
+              if (!next) return false;
+              p->lb->jsx_spans = next;
+              p->lb->jsx_span_cap = next_cap;
+            }
+            p->lb->jsx_spans[p->lb->jsx_span_count * 2U] = jsx_start;
+            p->lb->jsx_spans[p->lb->jsx_span_count * 2U + 1U] = p->pos;
+            p->lb->jsx_span_count++;
+          }
           p->flushed = p->pos;
           p->has_runtime_stmt = true;
           prev_kind = TOK_PUNC;
@@ -4981,6 +5200,7 @@ check_arrow_paren:
           }
           for_hdr_pending = false;
           paren_depth++;
+          element_from = p->tok.end;
           stmt_start = false;
           break;
         case ')':
@@ -4997,7 +5217,8 @@ check_arrow_paren:
           }
           stmt_start = false;
           break;
-        case '[': bracket_depth++; stmt_start = false; break;
+        case '[': bracket_depth++; element_from = p->tok.end; stmt_start = false; break;
+        case ',': element_from = p->tok.end; stmt_start = false; break;
         case ']': if (bracket_depth == 0) return false; bracket_depth--; stmt_start = false; break;
         case '?': ternary_depth++; stmt_start = false; break;
         case ':':
@@ -5030,7 +5251,9 @@ check_arrow_paren:
          (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']' || prev_ch == '}')) ||
          (prev_kind == TOK_OP2 && (prev_ch == 'P' || prev_ch == 'M')))) {
       if (p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) {
-        stmt_start = true;
+        /* A binary operator continues the value of a field */
+        stmt_start = (prev_kind == TOK_PUNC && prev_ch == '}') ||
+          (!tok_is_punc(p, '*') && p->tok.kw != KW_IN && p->tok.kw != KW_INSTANCEOF);
       } else if (kw_asi_stmt_start[p->tok.kw]) {
         stmt_start = true;
       }
@@ -5096,6 +5319,8 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
     lower_buf->run_count = 0;
     lower_buf->type_only = false;
     lower_buf->failed = false;
+    lower_buf->assertion_operator = false;
+    lower_buf->jsx_span_count = 0;
     if (head_pad) {
       if (!buf_reserve(lower_buf, size, head_pad)) return NULL;
       lower_buf->len = head_pad;
@@ -5161,7 +5386,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   if (!next_tok(&p)) { if (lower_buf) lower_buf->error_pos = p.pos <= size ? p.pos : size; return NULL; }
   if (p.tok.kind == TOK_EOF) return NULL;
   /* Decline leading directive prologues in JSX mode so import injection never precedes `'use client'`/`'use strict'` */
-  if (jsx && p.tok.kind == TOK_STR) return NULL;
+  if (jsx && p.tok.kind == TOK_STR && !lower_buf->check_only) return NULL;
 
   init_enum_qualifiers(&scopes.enum_qualifier_refs);
   init_enum_qualifiers(&scopes.nested_enum_bindings);
@@ -5257,7 +5482,8 @@ char *tmt_fast_strip_module_ex(const uint8_t *source, uint32_t size, uint32_t fi
 char *tmt_fast_strip_tsx(const uint8_t *source, uint32_t size, uint32_t first_at, bool ts,
   char *out_buf, size_t *out_len, bool *edited, fs_lower_buf_t *lower_buf)
 {
-  return fast_strip_entry(source, size, first_at, false, ts, true, out_buf, out_len, edited, lower_buf);
+  /* A file that is only checked may hold nothing but types, which the ES module reading accepts. */
+  return fast_strip_entry(source, size, first_at, lower_buf && lower_buf->check_only, ts, true, out_buf, out_len, edited, lower_buf);
 }
 
 char *tmt_fast_strip_module(const uint8_t *source, uint32_t size, uint32_t first_at, bool esm,

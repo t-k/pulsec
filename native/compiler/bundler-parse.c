@@ -13,6 +13,8 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->path);
   free(m->raw_src);
   free(m->js);
+  free(m->destr_memo.outcome);
+  free(m->destr_memo.path);
   free(m->esc_ident_starts);
   free(m->ts_runs);
   free(m->parse_error);

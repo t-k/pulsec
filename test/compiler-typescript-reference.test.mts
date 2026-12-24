@@ -487,7 +487,6 @@ test('conflicting local names and enum member names that need care stay off the 
 test('unusual import-source pragmas are left to TypeScript', () => {
   for (const comment of [
     '/** @jsxImportSource */', '/** @jsxImportSource\n * preact */', '/** @jsxImportSource "preact" */', '/** @jsxImportSourceX preact */',
-    '/** @jsximportsource preact */\n/** @jsxFrag F */',
     // TypeScript matches a tag with the text after it, so an earlier tag can hide the pragma.
     '/* @license MIT @jsxImportSource preact */', '/*!\n * @preserve\n * @jsxImportSource preact\n */',
   ]) {
@@ -1225,14 +1224,21 @@ test('factory pragmas mean nothing under the automatic runtime and still select 
     '/** @jsx jsx */\n/** @jsxFrag Fragment */\nexport const b = () => <><a/></>;',
     '/** @JSX h */\nexport const a = <a/>;',
     '/** @jsxfrag F */\nexport const a = <a/>;',
+    // Beside an import source they mean nothing either. Found in wouter-preact.
+    '/** @jsx h */\n/** @jsxFrag Fragment */\n/** @jsxImportSource preact */\nexport const a = () => <><a/><b key="k" {...{}}/></>;',
+    '/** @jsxImportSource preact */\n/** @jsx h */\nexport const a = <a/>;',
+    '/** @jsximportsource preact */\n/** @jsxFrag F */\nexport const a = <><a/></>;',
+    '/**\n * @jsx h\n * @jsxFrag F\n * @jsxImportSource preact\n */\nexport const a = <><a/></>;',
+    '/** @jsxImportSource preact */\nexport const a = <a/>; /** @jsx h */',
   ]) {
-    assert.equal(sameAsTypeScript(source, 'pragma.tsx').backend, 'pulse', source);
+    const automatic = sameAsTypeScript(source, 'pragma.tsx');
+    assert.equal(automatic.backend, 'pulse', source);
+    assert.match(automatic.code, /jsximportsource/i.test(source) ? /from"preact\/jsx-runtime"/ : /from"react\/jsx-runtime"/, source);
     const classic = compile(Buffer.from(source), { file: 'pragma.tsx', jsx: 'classic' });
     assert.notEqual(classic.backend, 'pulse', source);
   }
   for (const source of [
     '/** @jsxRuntime classic */\n/** @jsx h */\nexport const a = <a/>;',
-    '/** @jsxImportSource preact */\n/** @jsx h */\nexport const a = <a/>;',
     '/** @jsx h @jsxImportSource x */\nexport const a = <a/>;',
     '/** @jsxs h */\nexport const a = <a/>;',
   ]) {
@@ -1530,7 +1536,7 @@ test('erasure through Node is refused where it would regroup or leave invalid co
     'const v = a + b as\n  number * 2;',
     'const html = renderer?.html!`<p>Hello</p>`;',
   ]) {
-    assert.equal(sameAsTypeScript(source, 'group.ts').backend, 'typescript', source);
+    assert.equal(sameAsTypeScript(source, 'group.ts').backend, /^(?:im|ex)port /m.test(source) ? 'pulse' : 'typescript', source);
     const stripped = compile(source, { file: 'group.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
     assert.ok(refusal(source, stripped.diagnostics[0].code), `${source}: ${stripped.diagnostics[0].code}`);
@@ -1544,7 +1550,7 @@ test('erasure through Node is refused where it would regroup or leave invalid co
     'export const v = a << b as number + c;',
     'const t = a?.b! /*comment*/ `hi`;',
   ]) {
-    assert.equal(sameAsTypeScript(source, 'group.ts').backend, 'typescript', source);
+    assert.equal(sameAsTypeScript(source, 'group.ts').backend, /^(?:im|ex)port /m.test(source) ? 'pulse' : 'typescript', source);
     const stripped = compile(source, { file: 'group.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
     assert.ok(refusal(source, stripped.diagnostics[0]?.code), `${source}: ${stripped.diagnostics[0]?.code}`);
@@ -2740,15 +2746,76 @@ test('an operator that binds no tighter than an assertion may follow it', () => 
   }
   const values = 'const a: any = 0, b: any = 5, c: any = 7;\nexport const out = JSON.stringify([a as number || b, a as number ?? b, a as number === 0, a + b as number ? c : a, b as any ^ c, a as any && b]);';
   assert.equal(run(sameAsTypeScript(values, 'follow.ts').code), '[5,0,true,7,2,0]');
-  // An assignment is no continuation, and neither do the operators that bind tighter follow natively.
+  // An assignment is no continuation, and `<` behind a type name opens its type arguments.
   for (const expression of ['a as T ||= b', 'a as T &&= b', 'a as T ??= b', 'a as T ^= b', 'a as T = b', 'a as T < b', 'a as T ?.b', 'a as T ? ++b : c']) {
     const result = compile(Buffer.from(`x = ${expression};\nexport {};`), { file: 'follow.ts' });
     assert.notEqual(result.diagnostics.length, 0, expression);
   }
-  for (const expression of ['a as T / b', 'a as T + b', 'a as T > b', 'a as T instanceof b', 'a as T\n|| b']) {
+  for (const [expression, native] of [['a as T / b', true], ['a as T + b', true], ['a as T > b', true], ['a as T instanceof b', false], ['a as T\n|| b', false]] as const) {
     const source = `declare let a: any, b: any, x: any;\nx = ${expression};\nexport {};`;
-    assert.notEqual(sameAsTypeScript(source, 'follow.ts').backend, 'pulse', expression);
+    assert.equal(sameAsTypeScript(source, 'follow.ts').backend === 'pulse', native, expression);
   }
+});
+
+test('an operator that binds tighter than an assertion keeps the grouping of the assertion', () => {
+  const run = code => new Function(code.replace(/export const out =/, 'return'))();
+  const values = 'const a: any = 7, b: any = 3, c: any = 2;\n';
+  const operators = ['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '<', '<=', '>', '>='];
+  const lefts = ['a', 'a.valueOf()', '(a + b)', '[a, b][0]', 'a + b', 'a - b * c', 'a * b', 'a ** b', 'a << b', 'a & b', 'a < b', 'a === b', 'a && b', 'a ?? b', 'c ? a : b', 'b || a + c', '-a', 'typeof a', '+a + -b'];
+  let count = 0;
+  for (const keyword of ['as', 'satisfies']) for (const type of ['number', 'any', 'T', 'Array<number>', 'T[]']) {
+    for (const operator of operators) for (const left of lefts) {
+      // `<` behind a name opens type arguments, and a unary operand of `**` is an error.
+      if (operator === '<' && type === 'T' || operator === '<<' && type === 'T' || operator === '**' && /^[-+]|typeof|-b$/.test(left)) continue;
+      const source = `type T = any;\n${values}export const out = ${left} ${keyword} ${type} ${operator} c;`;
+      const result = sameAsTypeScript(source, 'tight.ts');
+      // A slash behind `>` is left to TypeScript.
+      assert.equal(result.backend, operator === '/' && type.endsWith('>') ? 'typescript' : 'pulse', source);
+      assert.deepEqual(run(result.code), run(reference(source, 'tight.ts')), source);
+      count++;
+    }
+  }
+  assert.ok(count > 2000, String(count));
+  // The forms croner writes.
+  for (const source of [
+    'export const ok = (nthWeekday: any) => nthWeekday as number < 6 && nthWeekday as number > 0;',
+    'export const at = (list: any[], nthWeekday: any) => list[nthWeekday as number - 1];',
+    'export function f(a: any, b: any) {\n  return a + b as number * 2\n}',
+    'export const t = (a: any, b: any) => `${a - b as number << 1}`;',
+    'let a: any, b: any;\na\na + b as number * 2;\nexport {};',
+  ]) assert.equal(sameAsTypeScript(source, 'tight.ts').backend, 'pulse', source);
+  // A type name in front of `<` still opens its type arguments, as TypeScript reads it.
+  assert.notEqual(compile(Buffer.from('let a: any, b: any;\nexport const v = a as T < b;'), { file: 'tight.ts' }).diagnostics.length, 0);
+});
+
+test('type erasure on a statement or a class member keeps the operator that begins or continues it', () => {
+  // Long enough for the native eraser, which handles large files and bundled modules.
+  const padding = 'declare const a: any, b: any, c: any, f: any;\n' + '// padding padding padding padding padding\n'.repeat(220);
+  const syntax = code => {
+    const kinds: string[] = [];
+    const visit = node => {
+      while (ts.isParenthesizedExpression(node)) node = node.expression;
+      if (ts.isEmptyStatement(node) || ts.isSemicolonClassElement(node)) return;
+      kinds.push(ts.SyntaxKind[node.kind] + (ts.isIdentifier(node) ? node.text : ''));
+      ts.forEachChild(node, visit);
+    };
+    visit(ts.createSourceFile('a.js', code, ts.ScriptTarget.ESNext));
+    return kinds.join(' ');
+  };
+  for (const body of [
+    'if (a) !b && c();', 'while (a) !b;', 'for (const k of a) !k && c();', 'const g = (z: number) => { if (a) !z && c(); };',
+    'if (a) !b!.x && c();', 'f(a)!.x; f[a]![0]!;', 'a.if(b)!.c;',
+    'class K { p = 1\n* f(); m() {} }', 'class K { p = a!\n* f(); m() {} }', 'class K { p = a as any\n* f(); m() {} }',
+    'class K { p = a as any\nin (b); m() {} }', 'class K { m() {}\n*f(): any { return 1 }\nq = {};\n*g() {} }', 'class K { p: any\n*f(): any { return 1 } }',
+    'a\n!b as any * 2;', 'a\n~b + 1 as any * 2;', 'const v = f([]) + f() as any * 2;', 'const v = b as T\n< 1;',
+  ]) {
+    const source = `${padding}type T = any;\n${body}\nexport {};`;
+    const result = compile(Buffer.from(source), { file: 'erase.ts' });
+    assert.notEqual(result.code, null, body);
+    assert.equal(syntax(result.code), syntax(reference(source, 'erase.ts')), body);
+  }
+  // TypeScript reads `<<` behind a type name as the start of type arguments.
+  assert.equal(compile(Buffer.from('let a: any, b: any;\nexport const v = a as T << b;'), { file: 'erase.ts' }).code, null);
 });
 
 test('a namespace body may read the name of the namespace, and a constructed name is a reference', () => {

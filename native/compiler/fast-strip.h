@@ -21,7 +21,14 @@ typedef struct {
   bool record_runs;
   bool type_only;
   bool failed;
+  bool assertion_operator; /* the source holds `x as T < y`, `x as T - y`: an operator the certified parser declines there */
   uint32_t error_pos;
+  /* Set by a caller that only checks the syntax of a JSX file and never runs the output. A directive prologue is then
+   * accepted, and the source range of every outermost element is recorded (free `jsx_spans` afterwards). */
+  bool check_only;
+  uint32_t *jsx_spans; /* start and end offsets, in pairs */
+  uint32_t jsx_span_count;
+  uint32_t jsx_span_cap;
 } fs_lower_buf_t;
 
 /*

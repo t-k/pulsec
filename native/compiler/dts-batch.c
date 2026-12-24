@@ -157,7 +157,7 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
 
   bool is_ascii = item->prescanned_ascii;
   if (item->prescanned_ascii) {
-    if (item->size == 0 || item->is_tsx) {
+    if (item->size == 0) {
       return;
     }
   } else if (item->check_utf8) {
@@ -166,11 +166,11 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
       item->status = TMT_DTS_BATCH_INVALID_UTF8;
       return;
     }
-    if (pre == 0 || item->size == 0 || item->is_tsx) {
+    if (pre == 0 || item->size == 0) {
       return;
     }
   } else {
-    if (item->size == 0 || item->is_tsx) {
+    if (item->size == 0) {
       return;
     }
   }
@@ -192,6 +192,18 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
   }
 
   item->status = TMT_DTS_BATCH_NATIVE_DEFER;
+
+  if (item->is_tsx) {
+    /* The routes below read plain TypeScript, so only V8 checks a `.tsx` file. */
+    if (dts.js && dts.ascii) {
+      item->stripped_js = dts.js;
+      item->stripped_len = dts.js_len;
+      item->status = TMT_DTS_BATCH_NATIVE_V8;
+    } else {
+      free(dts.js);
+    }
+    return;
+  }
 
   /* Hybrid dispatch:
    * - Small/medium files (<32KB): run verified native Pulse emitter in parallel across worker threads
