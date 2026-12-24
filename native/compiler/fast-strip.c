@@ -3340,6 +3340,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         continue;
       }
       const uint32_t member_start = p->tok.start;
+      /* The member before this one ended at a line break, not at a `;`. */
+      const bool after_open_member = p->prev_end > 0 && source[p->prev_end - 1U] != ';' && source[p->prev_end - 1U] != '{';
       bool is_declare = false, is_abstract = false, has_js_mod = false;
       uint32_t ts_mod_spans[8][2];
       unsigned ts_mod_count = 0;
@@ -3375,6 +3377,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           has_js_mod = true;
         }
       }
+      /* Without its modifiers, `public [K] = 1` or `public *g() {}` would continue the initializer above it. */
+      const bool mods_need_semi = after_open_member && ts_mod_count > 0 && !has_js_mod &&
+        (tok_is_punc(p, '[') || tok_is_punc(p, '*') || tok_is_kw(p, KW_IN) || tok_is_kw(p, KW_INSTANCEOF));
       bool is_ctor = false;
       /* Index signature `[k: K]: V;` or computed member `[expr]` */
       if (tok_is_punc(p, '[')) {
@@ -3468,7 +3473,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         }
         if (is_declare || is_abstract) return false;
         for (unsigned mi = 0; mi < ts_mod_count; mi++) {
-          blank_span(p, ts_mod_spans[mi][0], ts_mod_spans[mi][1], false);
+          blank_span(p, ts_mod_spans[mi][0], ts_mod_spans[mi][1], mi == 0 && mods_need_semi);
         }
         if (opt_start < opt_end) blank_span(p, opt_start, opt_end, false);
         if (tp_start < tp_end) blank_span(p, tp_start, tp_end, false);
@@ -3563,7 +3568,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         continue;
       }
       for (unsigned mi = 0; mi < ts_mod_count; mi++) {
-        blank_span(p, ts_mod_spans[mi][0], ts_mod_spans[mi][1], false);
+        blank_span(p, ts_mod_spans[mi][0], ts_mod_spans[mi][1], mi == 0 && mods_need_semi);
       }
       const bool field_need_semi = (!tok_is_punc(p, '=') && !tok_is_punc(p, ';'));
       if (opt_start < opt_end) {
@@ -4923,7 +4928,15 @@ normal_tok:
                 restore_mark(p, m);
                 const uint32_t tp_start = p->tok.start;
                 if (!parse_type_params(p, 0)) return false;
-                blank_span(p, tp_start, tp_end, false);
+                if (memchr(source + tp_start, '\n', tp_end - tp_start) || memchr(source + tp_start, '\r', tp_end - tp_start)) {
+                  /* `return <\n  T,\n>(x: T) => x`: a line break left before `(` would end the `return` (or `yield`),
+                   * and is an error behind `throw` and `async`. Collapse it like a multiline return type. */
+                  if (!p->lb || p->lb->record_runs) return false;
+                  if (!lb_flush_to(p, tp_start) || !lb_puts(p, " ")) return false;
+                  p->flushed = tp_end;
+                } else {
+                  blank_span(p, tp_start, tp_end, false);
+                }
                 /* Now at `(` with prev_can_precede_arrow == true -> fall through to `(` arrow handler! */
                 goto check_arrow_paren;
               }
@@ -4965,7 +4978,14 @@ normal_tok:
             const uint32_t cast_end = p->tok.end;
             if (!next_tok(p)) return false;
             if (!p->tok.had_nl) {
-              blank_span(p, cast_start, cast_end, false);
+              if (memchr(source + cast_start, '\n', cast_end - cast_start) || memchr(source + cast_start, '\r', cast_end - cast_start)) {
+                /* The same line break as in a multiline `<T>(...) =>` above. */
+                if (!p->lb || p->lb->record_runs) return false;
+                if (!lb_flush_to(p, cast_start) || !lb_puts(p, " ")) return false;
+                p->flushed = cast_end;
+              } else {
+                blank_span(p, cast_start, cast_end, false);
+              }
               continue;
             }
           }

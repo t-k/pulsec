@@ -619,6 +619,48 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
   return byEntry;
 }
 
+// The style sheets and every file that they import by a relative path.
+function styleInputs(styles: Iterable<string>): Set<string> {
+  const files = new Set(styles);
+  for (const file of files) {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const [, spec] of text.matchAll(/@import\s+(?:url\(\s*)?["']?([^"')\s;]+)/gi)) {
+      if (!/^[a-z][a-z\d+.-]*:|^\/\//i.test(spec)) files.add(path.resolve(path.dirname(file), spec));
+    }
+  }
+  return files;
+}
+
+// Refuse to write a bundle over a file that it was built from. Files are compared by identity, not by name: a symbolic
+// link, a hard link or a different letter case may lead to the same file. Only an output that exists can be an input.
+function assertInputsKept(cfg: NativeBundleConfig, outputs: string[], styles: Iterable<string>): void {
+  const identity = (file: string): string | undefined => {
+    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.dev}:${stat.ino}`;
+  };
+  const existing = new Map<string, string>();
+  for (const output of outputs) {
+    const id = identity(output);
+    if (id !== undefined) existing.set(id, output);
+  }
+  if (existing.size === 0) return;
+  // The source maps name every module of the graph, also one of which nothing is left in the output.
+  const graph = native.bundleNative({ ...cfg, format: FORMAT.ESM, flags: cfg.flags | FLAG.SOURCEMAP });
+  const modules = graph.chunks.flatMap((chunk) => typeof chunk.map === 'string' ? (JSON.parse(chunk.map) as { sources: string[] }).sources : []);
+  for (const input of [...modules, ...styleInputs(styles)]) {
+    const id = identity(path.resolve(cfg.cwd, input));
+    const output = id === undefined ? undefined : existing.get(id);
+    if (output !== undefined) {
+      throw new Error(`Refusing to overwrite input file ${input} with output ${output}; choose a different output directory`);
+    }
+  }
+}
+
 /**
  * Bundle one or more JS/TS/TSX entry points in a single native C11+SIMD pass.
  */
@@ -636,6 +678,7 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
   const run = () => cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : native.bundleNative(cfg);
   let res: NativeBundleResult;
   let cssAssets: BundlerTypes.BundleChunk[] | undefined;
+  let styleFiles: string[] = [];
   try {
     res = run();
   } catch (err) {
@@ -643,6 +686,7 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
     if (!(err instanceof Error) || !/^Unsupported asset import '.*\.css' /.test(err.message)) throw err;
     const styles = collectStyles(cfg, options);
     if (!styles.size) throw err;
+    styleFiles = [...styles.values()].flat();
     res = run();
     const css = (__dirname.includes(`${path.sep}node_modules${path.sep}`) ? require('@pulsec/css') : require('../../css/dist/index.cjs')) as typeof import('../../css/index.js');
     cssAssets = [];
@@ -670,6 +714,13 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
 
   if (options.write === true && options.outDir) {
     const outDir = path.resolve(options.outDir);
+    if (!options.files) {
+      const outputs = res.chunks.flatMap((ch) => {
+        const outPath = path.join(outDir, ch.fileName);
+        return ch.map ? [outPath, `${outPath}.map`] : [outPath];
+      });
+      assertInputsKept(cfg, outputs, styleFiles);
+    }
     fs.mkdirSync(outDir, { recursive: true });
     for (let i = 0; i < res.chunks.length; i++) {
       const ch = res.chunks[i];

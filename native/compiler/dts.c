@@ -2792,31 +2792,31 @@ static bool emit_enum_body(
       } else {
         int64_t v = 0;
         if (!parse_enum_term(src, enum_name_start, enum_name_len, vals, val_count, body_end, &pos, &v)) return false;
+        /* `<<` binds tighter than `|`: `ored` holds the finished operands of `|`, `v` the shift expression being
+         * read. Each operator converts its operands to int32 (ECMA-262 ToInt32) and yields one. */
+        bool has_ored = false;
+        uint32_t ored = 0;
         for (;;) {
           const int64_t op_p = skip_trivia(src, body_end, pos);
           if (op_p < 0) return false;
           pos = (uint32_t)op_p;
-          if (pos + 1U < body_end && src[pos] == '<' && src[pos + 1U] == '<') {
-            const int64_t rhs_p = skip_trivia(src, body_end, pos + 2U);
-            if (rhs_p < 0 || (uint32_t)rhs_p >= body_end) return false;
-            pos = (uint32_t)rhs_p;
-            int64_t shift = 0;
-            if (!parse_enum_term(src, enum_name_start, enum_name_len, vals, val_count, body_end, &pos, &shift) ||
-                shift < 0 || shift > 30 || v < 0) return false;
-            v = (int64_t)((uint32_t)v << (uint32_t)shift);
-            continue;
+          const bool is_shift = pos + 1U < body_end && src[pos] == '<' && src[pos + 1U] == '<';
+          const bool is_or = pos < body_end && src[pos] == '|' && (pos + 1U >= body_end || src[pos + 1U] != '|');
+          if (!is_shift && !is_or) break;
+          const int64_t rhs_p = skip_trivia(src, body_end, pos + (is_shift ? 2U : 1U));
+          if (rhs_p < 0 || (uint32_t)rhs_p >= body_end) return false;
+          pos = (uint32_t)rhs_p;
+          int64_t rhs = 0;
+          if (!parse_enum_term(src, enum_name_start, enum_name_len, vals, val_count, body_end, &pos, &rhs)) return false;
+          if (is_shift) {
+            v = (int32_t)((uint32_t)v << ((uint32_t)rhs & 31U));
+          } else {
+            ored |= (uint32_t)v;
+            has_ored = true;
+            v = rhs;
           }
-          if (pos < body_end && src[pos] == '|' && (pos + 1U >= body_end || src[pos + 1U] != '|')) {
-            const int64_t rhs_p = skip_trivia(src, body_end, pos + 1U);
-            if (rhs_p < 0 || (uint32_t)rhs_p >= body_end) return false;
-            pos = (uint32_t)rhs_p;
-            int64_t rhs = 0;
-            if (!parse_enum_term(src, enum_name_start, enum_name_len, vals, val_count, body_end, &pos, &rhs)) return false;
-            v = (int64_t)((uint32_t)v | (uint32_t)rhs);
-            continue;
-          }
-          break;
         }
+        if (has_ored) v = (int32_t)(ored | (uint32_t)v);
         char numbuf[32];
         int n = snprintf(numbuf, sizeof(numbuf), "%lld", (long long)v);
         if (n <= 0 || (size_t)n >= sizeof(numbuf)) return false;
@@ -2914,8 +2914,14 @@ static bool collect_type_param_names(const uint8_t *src, uint32_t open_angle, ui
  * type annotations on every member (no unannotated `x;` or `f(y);` which fail isolatedDeclarations
  * with TS9011/TS9013). Declines on nested `{ ... }` members without explicit colons or on
  * unannotated parameters inside method/call signatures.
+ *
+ * Every nested literal takes one C frame, and a worker thread may have a small stack: a body nested deeper than
+ * DTS_MAX_TYPE_BODY_DEPTH is declined, which leaves the file to TypeScript.
  */
-static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start, uint32_t body_end) {
+#define DTS_MAX_TYPE_BODY_DEPTH 128U
+
+static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start, uint32_t body_end, uint32_t depth) {
+  if (depth >= DTS_MAX_TYPE_BODY_DEPTH) return false;
   uint32_t p = body_start;
   while (p < body_end) {
     const int64_t t = skip_trivia(src, body_end, p);
@@ -3006,7 +3012,7 @@ static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start
         /* Recursively validate nested object type literals `{ ... }` when inside a type value. */
         const int64_t nb = skip_balanced(src, body_end, i, '{', '}');
         if (nb < 0) return false;
-        if (!validate_type_body_annotated(src, i + 1U, (uint32_t)nb - 1U)) return false;
+        if (!validate_type_body_annotated(src, i + 1U, (uint32_t)nb - 1U, depth + 1U)) return false;
         i = (uint32_t)nb;
         continue;
       }
@@ -3111,7 +3117,7 @@ static bool validate_type_expr_annotated(const uint8_t *src, uint32_t start, uin
     if (c == '{') {
       const int64_t nb = skip_balanced(src, end, i, '{', '}');
       if (nb < 0) return false;
-      if (!validate_type_body_annotated(src, i + 1U, (uint32_t)nb - 1U)) return false;
+      if (!validate_type_body_annotated(src, i + 1U, (uint32_t)nb - 1U, 0)) return false;
       i = (uint32_t)nb - 1U;
     }
   }
@@ -6877,7 +6883,7 @@ static tmt_dts_result_t emit_dts_impl(
         if (!dts_scan_and_validate_flat_interface_body(source, size, (uint32_t)brace_at, &flat_body_end)) {
           const int64_t body_end_i = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
           if (body_end_i < 0) { ok = false; break; }
-          if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end_i - 1U)) {
+          if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end_i - 1U, 0)) {
             ok = false; break;
           }
           flat_body_end = (uint32_t)body_end_i;
@@ -7014,7 +7020,7 @@ static tmt_dts_result_t emit_dts_impl(
             const int64_t ib = scan_type_end(source, nlim, np + 9U, '{', 0);
             if (ib < 0 || (uint32_t)ib >= nlim || source[ib] != '{') { ns_pure_types = false; break; }
             const int64_t ibe = skip_balanced(source, nlim, (uint32_t)ib, '{', '}');
-            if (ibe < 0 || !validate_type_body_annotated(source, (uint32_t)ib + 1U, (uint32_t)ibe - 1U)) {
+            if (ibe < 0 || !validate_type_body_annotated(source, (uint32_t)ib + 1U, (uint32_t)ibe - 1U, 0)) {
               ns_pure_types = false; break;
             }
             np = (uint32_t)ibe;
@@ -8058,7 +8064,7 @@ static tmt_dts_result_t emit_dts_impl(
       if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
       const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
       if (body_end < 0) { ok = false; break; }
-      if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end - 1U)) {
+      if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end - 1U, 0)) {
         ok = false; break;
       }
       if (self_verified && (!verify_heritage_header_1pass(source, nend, (uint32_t)brace_at, false) ||
@@ -8880,6 +8886,73 @@ static tmt_dts_result_t emit_dts_impl(
       BUF_APPEND_LIT(&decls, "export {};\n");
       if (decls.oom) ok = false;
     }
+  }
+
+  /* `f.a = 1` and `f["a"] = 1` add a member to a function that the declarations written above do not show
+   * (TS9023), wherever the assignment stands: functions are hoisted. Leave a file that has one for a declared
+   * function to TypeScript. The scan does not tell code from comments, which costs at most a slower route. */
+  if (ok && decls.len > 0) {
+    dts_set_t fn_names;
+    bool names_ready = false;
+    const uint8_t *eq = source;
+    while (ok && (eq = (const uint8_t *)memchr(eq, '=', (size_t)(source + size - eq))) != NULL) {
+      uint32_t at = (uint32_t)(eq - source);
+      eq++;
+      if (at + 1U < size && (source[at + 1U] == '=' || source[at + 1U] == '>')) { eq++; continue; }
+      while (at > 0 && is_ws(source[at - 1U])) at--;
+      if (at == 0) continue;
+      if (source[at - 1U] == ']') {
+        uint32_t nest = 0;
+        const uint32_t stop = at > 512U ? at - 512U : 0;
+        while (at > stop) {
+          at--;
+          if (source[at] == ']') nest++;
+          else if (source[at] == '[' && --nest == 0) break;
+        }
+        if (nest != 0) continue;
+      } else {
+        const uint32_t name_end = at;
+        while (at > 0 && is_id_part(source[at - 1U])) at--;
+        if (at == name_end) continue;
+        while (at > 0 && is_ws(source[at - 1U])) at--;
+        if (at == 0 || source[at - 1U] != '.') continue;
+        at--;
+      }
+      while (at > 0 && is_ws(source[at - 1U])) at--;
+      const uint32_t root_end = at;
+      while (at > 0 && is_id_part(source[at - 1U])) at--;
+      if (at == root_end || (at > 0 && source[at - 1U] == '.')) continue;
+      if (root_end - at == 4U && memcmp(source + at, "this", 4) == 0) continue;
+      if (!names_ready) {
+        /* The functions of the output, and its `const`s of a function type. */
+        set_init(&fn_names, (const uint8_t *)decls.data, 64U);
+        names_ready = true;
+        const uint8_t *od = (const uint8_t *)decls.data;
+        const uint32_t olen = (uint32_t)decls.len;
+        for (uint32_t ls = 0; ls < olen;) {
+          uint32_t w = ls;
+          if (match_kw(od, olen, w, "export", 6)) w = skip_ws(od, olen, w + 6U);
+          if (match_kw(od, olen, w, "default", 7)) w = skip_ws(od, olen, w + 7U);
+          if (match_kw(od, olen, w, "declare", 7)) w = skip_ws(od, olen, w + 7U);
+          const bool is_fn = match_kw(od, olen, w, "function", 8);
+          if (w > ls && (is_fn || match_kw(od, olen, w, "const", 5))) {
+            w = skip_ws(od, olen, w + (is_fn ? 8U : 5U));
+            const uint32_t ne = scan_ident_end(od, olen, w);
+            uint32_t ty = skip_ws(od, olen, ne);
+            if (!is_fn && ty < olen && od[ty] == ':') ty = skip_ws(od, olen, ty + 1U);
+            if (ne > w && ty < olen && (od[ty] == '(' || od[ty] == '<') && !set_insert(&fn_names, w, ne - w)) {
+              ok = false;
+              break;
+            }
+          }
+          const uint8_t *nl = (const uint8_t *)memchr(od + ls, '\n', olen - ls);
+          if (!nl) break;
+          ls = (uint32_t)(nl - od) + 1U;
+        }
+      }
+      if (ok && set_contains_bytes(&fn_names, source + at, root_end - at)) ok = false;
+    }
+    if (names_ready) set_free(&fn_names);
   }
 
 #undef CLEAR_PENDING_OVERLOADS

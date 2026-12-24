@@ -323,6 +323,10 @@ typedef struct {
   volatile LONG next_idx;
 } batch_ctx_t;
 
+/* The emitter recurses with the nesting of the source. The default stack of a thread is far smaller than that of
+ * the main thread on some platforms (macOS 512 KiB, musl 128 KiB), so its size is set here. */
+#define DTS_WORKER_STACK_BYTES (8U * 1024U * 1024U)
+
 static unsigned __stdcall batch_worker(void *arg) {
   batch_ctx_t *ctx = (batch_ctx_t *)arg;
   void *ws = NULL;
@@ -353,7 +357,7 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   HANDLE handles[32];
   uint32_t spawned = 0;
   for (uint32_t i = 0; i < workers; i++) {
-    uintptr_t h = _beginthreadex(NULL, 0, batch_worker, &ctx, 0, NULL);
+    uintptr_t h = _beginthreadex(NULL, DTS_WORKER_STACK_BYTES, batch_worker, &ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (h == 0) break;
     handles[spawned++] = (HANDLE)h;
   }
@@ -388,6 +392,10 @@ bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint3
  * ============================================================================ */
 
 enum { DTS_POOL_MAX_WORKERS = 16 };
+
+/* The emitter recurses with the nesting of the source. The default stack of a thread is far smaller than that of
+ * the main thread on some platforms (macOS 512 KiB, musl 128 KiB), so its size is set here. */
+#define DTS_WORKER_STACK_BYTES ((size_t)8U * 1024U * 1024U)
 
 typedef struct {
   pthread_mutex_t mu;
@@ -531,11 +539,17 @@ static void pool_ensure_workers(uint32_t want) {
     /* Register shutdown handler before spawning any persistent thread. */
     if (atexit(pool_shutdown_atexit) != 0) return;
   }
-  while (g_pool.spawned < want) {
-    const uint32_t id = g_pool.spawned;
-    if (pthread_create(&g_pool.threads[id], NULL, pool_worker_main, (void *)(uintptr_t)id) != 0) break;
-    g_pool.spawned++;
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return;
+  /* Without the larger stack no worker starts: the calling thread then does the work on its own stack. */
+  if (pthread_attr_setstacksize(&attr, DTS_WORKER_STACK_BYTES) == 0) {
+    while (g_pool.spawned < want) {
+      const uint32_t id = g_pool.spawned;
+      if (pthread_create(&g_pool.threads[id], &attr, pool_worker_main, (void *)(uintptr_t)id) != 0) break;
+      g_pool.spawned++;
+    }
   }
+  pthread_attr_destroy(&attr);
 }
 
 bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,

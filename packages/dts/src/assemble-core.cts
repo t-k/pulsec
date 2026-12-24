@@ -3790,7 +3790,7 @@ function assembleBundle(
 
   // 7b. All module declarations in dependency order.
   const emittedDirectExports = new Set<string>();
-  let hasAnyExport = false;
+  let hasExportStatement = false;
   const globalScriptChunks: string[] = [];
   const inlineExportedMerge = new Map<string, string>();
 
@@ -3826,7 +3826,6 @@ function assembleBundle(
 
       if (file === entry && d.isDefault && namesExplicitly(entryMod, 'default')) {
         chunks.push(rewritten);
-        hasAnyExport = true;
         continue;
       }
 
@@ -3851,7 +3850,6 @@ function assembleBundle(
         chunks.push(line);
         emittedDirectExports.add(gname!);
         if (mergeKey) inlineExportedMerge.set(gname!, mergeKey);
-        hasAnyExport = true;
       } else {
         chunks.push(stripExportPrefix(namedRewritten, true, hasMergedVal));
       }
@@ -4086,13 +4084,12 @@ function assembleBundle(
         const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;
         if (inlineExport) {
           chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
-          hasAnyExport = true;
         } else {
           chunks.push(`declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
           if (ns.exported) {
             const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${renderModuleName(ns.exportAlias!)}`;
             chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
-            hasAnyExport = true;
+            hasExportStatement = true;
           }
         }
         continue;
@@ -4126,12 +4123,10 @@ function assembleBundle(
       const prefix = inlineExport ? 'export declare' : 'declare';
       chunks.push(`${prefix} var ${ns.globalName}: ${typeParts.join(' & ')};`);
       chunks.push(`${prefix} namespace ${ns.globalName} {\n${typeAliasLines.join('\n')}\n}`);
-      if (inlineExport) {
-        hasAnyExport = true;
-      } else if (ns.exported) {
+      if (!inlineExport && ns.exported) {
         const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${renderModuleName(ns.exportAlias!)}`;
         chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
-        hasAnyExport = true;
+        hasExportStatement = true;
       }
       continue;
     }
@@ -4169,13 +4164,12 @@ function assembleBundle(
     const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;
     if (inlineExport) {
       chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
-      hasAnyExport = true;
     } else {
       chunks.push(`declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
       if (ns.exported) {
         const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${renderModuleName(ns.exportAlias!)}`;
         chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
-        hasAnyExport = true;
+        hasExportStatement = true;
       }
     }
   }
@@ -4192,18 +4186,18 @@ function assembleBundle(
   // 7e. Entry default export expression (`export default Foo;`).
   if (emitEntryDefaultExprTarget !== null) {
     chunks.push(`export default ${emitEntryDefaultExprTarget};`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
 
   // 7f. Entry external re-exports (`export ... from "bare"`).
   for (const rec of extStarReExports.values()) {
     chunks.push(`export ${rec.isType ? 'type ' : ''}* from ${JSON.stringify(rec.spec)}${rec.attrs || ''};`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
   for (const rec of extNsReExports.values()) {
     if (entryPublicExports.has(rec.alias)) continue;
     chunks.push(`export ${rec.isType ? 'type ' : ''}* as ${renderModuleName(rec.alias)} from ${JSON.stringify(rec.spec)}${rec.attrs || ''};`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
   const namedReBySpec = new Map<string, { spec: string; attrs: string; list: Array<{ spec: string; imported: string; exported: string; isType: boolean; attrs: string | null }> }>();
   for (const rec of extNamedReExports.values()) {
@@ -4223,7 +4217,7 @@ function assembleBundle(
       return it.imported === it.exported ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${renderModuleName(it.exported)}`;
     });
     chunks.push(`export ${allType ? 'type ' : ''}{ ${parts.join(', ')} } from ${JSON.stringify(spec)}${attrs};`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
 
   // 7g. Trailing explicit export lists (preserving value vs type-only distinction).
@@ -4237,14 +4231,16 @@ function assembleBundle(
   }
   if (trailingValues.length > 0) {
     chunks.push(`export { ${trailingValues.join(', ')} };`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
   if (trailingTypes.length > 0) {
     chunks.push(`export type { ${trailingTypes.join(', ')} };`);
-    hasAnyExport = true;
+    hasExportStatement = true;
   }
 
-  if (!hasAnyExport) {
+  // A declaration file without an `export { … }`, `export * from` or `export default x` statement exports every
+  // top-level declaration, also the ones that the bundle keeps private.
+  if (!hasExportStatement) {
     chunks.push('export {};');
   }
 
