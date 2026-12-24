@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { bundleDeclarationsSync } from '../dist/index.mjs';
@@ -38,4 +39,10 @@ test('a bundled declaration file exports only what its entry exports', () => {
     assert.deepEqual(diagnostics, []);
     assert.deepEqual(exportedNames(code!), expected, code!);
   }
+});
+
+test('src/dts-assemble.cts stays synchronized with packages/dts/src/assemble-core.cts', () => {
+  const rootCopy = readFileSync(new URL('../../../src/dts-assemble.cts', import.meta.url), 'utf8');
+  const pkgCopy = readFileSync(new URL('../src/assemble-core.cts', import.meta.url), 'utf8');
+  assert.equal(rootCopy, pkgCopy);
 });
