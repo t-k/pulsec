@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/css",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Native C11 CSS parser, minifier and @import bundler.",
   "keywords": [
     "css",
@@ -56,6 +56,6 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.13.5"
+    "pulsec": "^0.13.6"
   }
 }

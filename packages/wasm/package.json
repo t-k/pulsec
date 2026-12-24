@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/wasm",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Standalone WebAssembly TypeScript transforms and module analysis",
   "license": "Apache-2.0",
   "author": "Tatsuo Kaniwa",

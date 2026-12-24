@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.6] - 2026-12-24
+
+### Fixed
+
+- **Solid JSX SVG Namespace**: With `jsx: 'solid'`, SVG elements written outside `<svg>` (`<><circle/><path/></>`, `() => <path/>`, a branch of a condition, a component's children) were created in the HTML namespace and drew nothing. They are now recognized by name with the `SVGElements` set of `babel-preset-solid`. The namespace now follows the preset everywhere: an element written directly between the tags of a DOM element takes the namespace of its parent's content, and an element in an expression, a fragment, an attribute or a component's children is decided by its name alone.
+- **Solid JSX HTML Inside SVG**: `<svg><Portal><div/></Portal></svg>` and `<svg>{on() && <div/>}</svg>` asked for an SVG `div` and threw while rendering; the `div` is now an HTML element. The direct children of `<desc>` and `<title>` in SVG are HTML elements, as those of `<foreignObject>` are.
+
+### Changed
+
+- **Solid JSX Names Shared With HTML**: `a`, `script`, `style`, `title` and custom elements are SVG elements only when written directly in an SVG element, such as `<svg><a/></svg>` or `<g><a/></g>`. In an expression or a component's children inside `<svg>`, such as `<svg>{on() && <a/>}</svg>`, they were SVG elements and are now HTML elements, as with `babel-preset-solid`. Put the condition inside an SVG element, for example `<g>`, together with the `<a>` to keep it in SVG: `<svg>{on() && <g><a/></g>}</svg>`.
+- **Solid JSX HTML Breakout Tags Inside Standalone SVG Elements**: Because standalone SVG elements such as `<g>` and `<font>` are now created in the SVG namespace, direct HTML children that break out of SVG in an HTML parser (such as `<g><span/></g>` or `<font><b/></font>`) now throw while rendering instead of silently creating HTML elements. Wrap HTML content inside SVG in `<foreignObject>`, or replace legacy `<font>` with `<span style={...}>`.
+
 ## [0.13.5] - 2026-12-24
 
 ### Added

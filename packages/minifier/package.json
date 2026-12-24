@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/minifier",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "description": "Ultra-fast native C11+SIMD JavaScript minifier with scope-aware identifier mangling and define replacement.",
   "keywords": [
     "javascript",
@@ -58,6 +58,6 @@
     "test": "node --test test/*.test.mts"
   },
   "dependencies": {
-    "pulsec": "^0.13.5"
+    "pulsec": "^0.13.6"
   }
 }
