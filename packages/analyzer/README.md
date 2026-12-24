@@ -41,6 +41,16 @@ console.log(graph.getAffectedModules('src/math.ts'));
 
 `./file.js` resolves to `file.ts` or `file.tsx`, then to `file.js`, and to `file.d.ts` only when none of them exists (`.jsx`, `.mjs` and `.cjs` work the same way). An import inside a declaration file prefers the declaration.
 
+A bare specifier such as `events` leads to the file that `paths` or `baseUrl` gives, and to the Node.js module when there is none. `node:events` is always the Node.js module. `.`, `..` and a relative specifier that ends in `/` lead to the index file of the directory, never to a file of the same name.
+
+A module that is reached through a symlink, such as a workspace package in `node_modules`, is known by its real path. A symlink above the project stays as it is written in the entry.
+
+A `tsconfig` that cannot be read or parsed, or that extends a missing file, is an error, also in `graph.update()`, which then leaves the graph unchanged.
+
+## Deleted and renamed files
+
+`getDependents()`, `getAffectedModules()` and `computeHmrUpdate()` accept a file that no longer exists, and answer with the modules whose imports led to it. The deleted file itself is not part of the answer.
+
 ## Side-effect status and its limits
 
 `sideEffectStatus` is `pure`, `unknown` or `effectful`. Top-level declarations, classes, enums, and CommonJS export values are parsed into a bump-arena AST with TypeScript type-expression separation, canonical Unicode/string escape decoding, lexical scope tracking (including parameter, block, arrow, and hoisted `var`/`function` shadowing of CommonJS bindings), and module-level value-shape propagation:

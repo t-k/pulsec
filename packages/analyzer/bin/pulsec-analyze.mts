@@ -58,8 +58,8 @@ Options:
 Exit codes:
   0  Success (or no circular dependencies found with --cycles)
   1  Circular dependencies found with --cycles, or no entry arguments given
-  2  Invalid CLI options, an entry / --affected target that does not exist or cannot be read, or a directory without
-     source files
+  2  Invalid CLI options, an entry / --affected target / --tsconfig that does not exist or cannot be read, or a
+     directory without source files
 `);
   process.exit(values.help ? 0 : 1);
 }
@@ -151,7 +151,7 @@ if (values.unused) {
   if (foundFiles.length > 0) {
     // Every file of a directory is an entry of the graph, and the exports of an entry are never reported. Only the
     // files that nothing imports are entries of the program.
-    const named = new Set(namedFiles.map((file) => path.resolve(file).replaceAll(path.sep, '/')));
+    const named = new Set(graph.entries.slice(0, namedFiles.length));
     graph.entries = graph.entries.filter((file) => named.has(file) || graph.getDependents(file).every((from) => from === file));
   }
   const unused = graph.findUnusedExports({ includeTypeExports: includeTypeOnly });
