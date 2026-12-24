@@ -139,4 +139,27 @@ export const wave1 = [
     'packages/effect/src/cluster/internal/hash.ts',
     'packages/effect/src/http/HttpStatus.ts',
   ], { lib: ['ES2022', 'DOM', 'DOM.Iterable'] }),
+  {
+    name: 'colord',
+    repo: 'https://github.com/omgovich/colord.git',
+    sha: '77e6640c7ced97792838ca9d522cf69f4d6bfc18',
+    tsconfig: 'tsconfig.pulsec.json',
+    extraFiles: {
+      'tsconfig.pulsec.json': JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          lib: ['ES2022', 'DOM', 'DOM.Iterable'],
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+      }, null, 2),
+    },
+    lintTarget: 'src',
+    eslint: false,
+  },
 ];
