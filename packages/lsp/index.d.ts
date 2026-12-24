@@ -103,6 +103,8 @@ export interface ServerOptions {
   /** Ask `pulsec-check-c` about documents without unsaved changes. Defaults to true. */
   native?: boolean
   debounceMs?: number
+  /** The server stops when this process ends, as it does for the `processId` of `initialize`. */
+  clientProcessId?: number
   /** Called whenever the type and lint diagnostics of a document have been computed. */
   onSource?: (event: SourceEvent) => void
   onExit?: (code: number) => void

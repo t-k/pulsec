@@ -17,6 +17,8 @@ Options:
   --no-analyzer      Disable module graph diagnostics
   --no-native        Never use the native checker for saved documents
   --debounce <ms>    Delay before diagnostics after a change (default 0)
+  --clientProcessId <pid>
+                     Stop when this process ends
   -h, --help         Show this help
   -v, -V, --version  Show the version
 `
@@ -39,6 +41,7 @@ function parse() {
         'no-analyzer': { type: 'boolean' },
         'no-native': { type: 'boolean' },
         debounce: { type: 'string' },
+        clientProcessId: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
         // ほかのpulsec系CLIと同じ-Vも受け付ける。parseArgsは1つの項目に短縮形を1つしか持てない。
@@ -61,6 +64,10 @@ if (values.help) {
 } else {
   const debounce = values.debounce ?? '0'
   if (!/^\d+$/.test(debounce) || Number(debounce) > 60_000) usageError('--debounce expects 0 to 60000')
+  const { clientProcessId } = values
+  if (clientProcessId !== undefined && !(/^\d+$/.test(clientProcessId) && Number.isSafeInteger(+clientProcessId) && +clientProcessId > 0)) {
+    usageError('--clientProcessId expects a process id')
+  }
   for (const key of ['tsconfig', 'config'] as const) {
     const path = values[key]
     if (path !== undefined && (!path || !existsSync(path))) usageError(`--${key}: no such file: ${path}`)
@@ -81,8 +88,13 @@ if (values.help) {
     try {
       lintOptions = await loadConfig(values.config)
     } catch (error) {
-      usageError(`--config: ${(error as Error).message}`)
+      usageError(`--config: ${error instanceof Error ? error.message : String(error)}`)
     }
+    const { lintConfigProblem } = (await import(
+      new URL('../lint-config.mjs', import.meta.url).href
+    )) as typeof import('../src/lint-config.mjs')
+    const problem = lintConfigProblem(lintOptions)
+    if (problem) usageError(`--config: ${values.config}: ${problem}`)
   }
   startServer({
     input: process.stdin,
@@ -94,7 +106,11 @@ if (values.help) {
     tsconfig: values.tsconfig === undefined ? undefined : resolve(values.tsconfig),
     lintOptions,
     debounceMs: Number(debounce),
-    // Exit after the last response has been flushed.
-    onExit: (code) => process.stdout.write('', () => process.exit(code)),
+    clientProcessId: clientProcessId === undefined ? undefined : Number(clientProcessId),
+    // Exit after the last response has been flushed, but do not wait forever for a client that is gone.
+    onExit: (code) => {
+      setTimeout(() => process.exit(code), 5000)
+      process.stdout.write('', () => process.exit(code))
+    },
   })
 }

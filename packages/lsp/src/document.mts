@@ -41,6 +41,29 @@ function lineStarts(text: string): number[] {
   return starts
 }
 
+/**
+ * The range of `[start, end)` of `saved` in an editor buffer of the same file. Only the text before the
+ * first and after the last difference is known to correspond; undefined for anything else.
+ */
+export function rangeInBuffer(saved: string, buffer: string, start: number, end: number): Range | undefined {
+  const limit = Math.min(saved.length, buffer.length)
+  let prefix = 0
+  while (prefix < limit && saved.charCodeAt(prefix) === buffer.charCodeAt(prefix)) prefix++
+  let shift = 0
+  if (end > prefix) {
+    let suffix = 0
+    while (
+      suffix < limit - prefix &&
+      saved.charCodeAt(saved.length - 1 - suffix) === buffer.charCodeAt(buffer.length - 1 - suffix)
+    ) {
+      suffix++
+    }
+    if (start < saved.length - suffix) return undefined
+    shift = buffer.length - saved.length
+  }
+  return new TextDocument('', 0, buffer).rangeAt(start + shift, end + shift)
+}
+
 export class TextDocument {
   readonly uri: string
   version: number

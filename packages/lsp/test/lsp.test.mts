@@ -108,6 +108,9 @@ async function open(t, ws, options = {}, capabilities = {}) {
   return c
 }
 
+/** What a client has to advertise to be served by pulling. */
+const PULL = { textDocument: { diagnostic: {} }, workspace: { diagnostics: { refreshSupport: true } } }
+
 const didOpen = (c, uri, text, version = 1) =>
   c.notify('textDocument/didOpen', { textDocument: { uri, version, languageId: 'typescript', text } })
 const didChange = (c, uri, version, contentChanges) =>
@@ -277,16 +280,21 @@ test('rejected and empty change batches', async (t) => {
   didOpen(c, uri, 'debugger\n')
   await version(1)
   didChange(c, uri, 2, [{ text: '' }, { range: {}, text: 'x' }])
-  const pulled = await c.request('textDocument/diagnostic', { textDocument: { uri } })
-  assert.deepEqual(codes(pulled.result.items), ['no-debugger'])
-  assert.ok(!c.messages.some((m) => m.params?.version === 2))
+  // The text of the client is unknown now, and so is the version it belongs to.
+  assert.deepEqual(await c.published(uri), [])
+  assert.equal(c.messages.at(-1).params.version, undefined)
   didChange(c, uri, 3, [])
-  assert.deepEqual(codes((await version(3)).params.diagnostics), ['no-debugger'])
+  const pulled = await c.request('textDocument/diagnostic', { textDocument: { uri } })
+  assert.deepEqual(pulled.result.items, [])
+  didChange(c, uri, 4, [{ text: 'debugger\n\n' }])
+  assert.deepEqual(codes((await version(4)).params.diagnostics), ['no-debugger'])
+  didChange(c, uri, 5, [])
+  assert.deepEqual(codes((await version(5)).params.diagnostics), ['no-debugger'])
 })
 
 test('pulling clients get nothing pushed on close', async (t) => {
   const ws = workspace(t, { 'a.ts': '' })
-  const c = await open(t, ws, {}, { textDocument: { diagnostic: {} } })
+  const c = await open(t, ws, {}, PULL)
   didOpen(c, ws.uri('a.ts'), '')
   c.notify('textDocument/didClose', { textDocument: { uri: ws.uri('a.ts') } })
   await c.request('shutdown')
@@ -344,10 +352,7 @@ test('unsaved new files take part in the module graph', async (t) => {
 
 test('watched file events in excluded directories are ignored', async (t) => {
   const ws = workspace(t, { 'a.ts': '', 'b.ts': 'export const b = 1\n' })
-  const c = await open(t, ws, { check: false, lint: false }, {
-    textDocument: { diagnostic: {} },
-    workspace: { diagnostics: { refreshSupport: true } },
-  })
+  const c = await open(t, ws, { check: false, lint: false }, PULL)
   const changed = async (...names) => {
     c.notify('workspace/didChangeWatchedFiles', { changes: names.map((name) => ({ uri: ws.uri(name), type: 2 })) })
     await c.request('textDocument/diagnostic', { textDocument: { uri: ws.uri('a.ts') } })
@@ -364,7 +369,7 @@ test('protocol errors and lifecycle', async (t) => {
   await c.waitFor((m) => m.error?.code === -32700)
   const { result } = await c.request('initialize', { capabilities: {} })
   assert.deepEqual(result.capabilities.textDocumentSync, { openClose: true, change: 2, save: { includeText: true } })
-  assert.deepEqual(result.capabilities.diagnosticProvider, { interFileDependencies: true, workspaceDiagnostics: false })
+  assert.equal(result.capabilities.diagnosticProvider, undefined)
   assert.equal((await c.request('unknown/method', {})).error.code, -32601)
   assert.equal((await c.request('toString', {})).error.code, -32601)
   assert.equal((await c.request('initialize', {})).error.code, -32600)
@@ -488,7 +493,7 @@ test('module diagnostics follow unsaved changes across files', async (t) => {
 
 test('pulling clients get no pushed diagnostics, and watched files are read again', async (t) => {
   const ws = workspace(t, { 'a.ts': '', 'b.ts': 'export const b = 1\n' })
-  const c = await open(t, ws, { check: false, lint: false }, { textDocument: { diagnostic: {} } })
+  const c = await open(t, ws, { check: false, lint: false }, PULL)
   const uri = ws.uri('a.ts')
   didOpen(c, uri, 'import { b } from "./b"\nexport const a = b\n')
   const pull = async () => (await c.request('textDocument/diagnostic', { textDocument: { uri } })).result.items
@@ -686,7 +691,7 @@ test('reading diagnostics never changes which buffer of a file is active', async
   const ws = workspace(t, { 'a.ts': plain, 'b.ts': b })
   const [uri, alias, bUri] = [ws.uri('a.ts'), ws.uri('a.ts').replace(/a\.ts$/, '%61.ts'), ws.uri('b.ts')]
   const start = async () => {
-    const c = await open(t, ws, { check: false, lint: false }, { textDocument: { diagnostic: {} } })
+    const c = await open(t, ws, { check: false, lint: false }, PULL)
     didOpen(c, uri, plain)
     didOpen(c, alias, cyclic)
     didOpen(c, bUri, b)

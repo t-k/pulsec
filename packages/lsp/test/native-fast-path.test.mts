@@ -185,7 +185,7 @@ async function open(t, ws, options = {}, capabilities = {}) {
   return client
 }
 
-const PULL = { textDocument: { diagnostic: {} } }
+const PULL = { textDocument: { diagnostic: {} }, workspace: { diagnostics: { refreshSupport: true } } }
 
 async function until(condition) {
   const deadline = Date.now() + 30_000
