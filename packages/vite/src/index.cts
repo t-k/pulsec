@@ -10,6 +10,7 @@ const { refreshId, refreshRuntime, refreshSolid } = require('./solid-refresh.cjs
   ): { code: string; map: PulsecTransformResult['map'] | null };
 };
 const nodePath = require('node:path') as typeof import('node:path');
+import type { BuiltinDelegate, HookContext } from './delegate.cjs';
 import type {
   FilterPattern,
   PulsecTransformEngine,
@@ -20,6 +21,8 @@ import type {
 
 type TransformEngineModule = {
   createPulsecTransform(options?: PulsecTransformOptions): PulsecTransformEngine;
+  createBuiltinDelegate(options: PulsecTransformOptions, isVitest: boolean): BuiltinDelegate;
+  buildBuiltinExcludeRegex(includesJsx: boolean, includeNodeModules: boolean): RegExp;
   getTsconfigSemanticsForDir(startDir: string | null | undefined): TsconfigSemantics | null;
   getTsconfigSemanticsForPath(tcPath: string | null | undefined): TsconfigSemantics | null;
   hasIncompatibleProjectTsconfig(
@@ -34,6 +37,8 @@ type TransformEngineModule = {
 
 const {
   createPulsecTransform,
+  createBuiltinDelegate,
+  buildBuiltinExcludeRegex,
   getTsconfigSemanticsForDir,
   getTsconfigSemanticsForPath,
   hasIncompatibleProjectTsconfig,
@@ -44,7 +49,7 @@ const {
 
 type ExcludePattern = string | RegExp | Array<string | RegExp>;
 
-interface VitePluginContext {
+interface VitePluginContext extends HookContext {
   parse?(code: string): unknown;
   meta?: {
     rolldownVersion?: string;
@@ -165,7 +170,7 @@ export interface PulsecVitePlugin {
   configResolved(config: ViteUserConfig): void;
   resolveId(id: string): string | null;
   load(id: string): string | null;
-  transform(this: VitePluginContext | void, code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+  transform(this: VitePluginContext | void, code: string, id: string, options?: { ssr?: boolean }): TransformHookResult;
   generateBundle?: {
     order: 'post';
     handler(outputOptions: unknown, bundle: Record<string, OutputBundleItem>): void;
@@ -180,20 +185,12 @@ interface OutputBundleItem {
 
 type MinifyCss = (source: string, options?: { legalComments?: 'inline' }) => string;
 
+type TransformHookResult = PulsecTransformResult | null | Promise<PulsecTransformResult | null>;
+
 type TransformError = Error & {
   id?: string;
   loc?: { file: string; line: number; column: number };
 };
-
-// Only exclude non-node_modules `.ts`/`.mts`/`.cts` from Vite's built-in transpiler by default.
-// Keeping `.tsx`/`.jsx` and `node_modules` out of exclude ensures:
-// 1. `node_modules` TS files (e.g. ssr.noExternal) remain handled by Vite.
-// 2. If a later plugin or tsconfig sets a custom jsxImportSource (e.g. Preact/Solid) and pulsec
-//    delegates `.tsx`/`.jsx`, Vite's esbuild/oxc pipeline still transforms them.
-const TS_ONLY_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts)(?:\?|$)/i;
-const TS_ONLY_ALL_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
-const TS_JSX_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
-const TS_JSX_ALL_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
 
 function parseMajorVersion(ver: string | undefined): number {
   if (typeof ver !== 'string') return NaN;
@@ -493,6 +490,7 @@ function minifyCssAssets(bundle: Record<string, OutputBundleItem>): void {
  */
 function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
   const engine = createPulsecTransform(options);
+  const delegate = createBuiltinDelegate(options, false);
   const disableBuiltin = options.disableBuiltinTransform !== undefined
     ? options.disableBuiltinTransform
     : options.disableEsbuild;
@@ -502,6 +500,88 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     ? options.target
     : (options.jsx === 'solid' ? 'esnext' : undefined);
   const resolvedEnvState: ResolvedEnvState = { command: undefined, mode: undefined };
+
+  // `.tsx`/`.jsx` (unless `options.jsx` is pinned) and `node_modules` stay with the built-in transform, so that a later
+  // plugin or a tsconfig can still set a custom JSX runtime.
+  function buildConfigPatch(
+    pluginCtx: VitePluginContext | void,
+    userConfig: ViteUserConfig | undefined,
+    env: ViteConfigEnv | undefined,
+  ): ConfigPatch | undefined {
+    const hasUserFilter = Boolean(options.exclude || options.include);
+    const solidResolve = options.jsx === 'solid'
+      ? getSolidResolveConfig(userConfig, env, false)
+      : null;
+    const solidJsxPkgs = options.jsx === 'solid' && !hasUserFilter
+      ? detectSolidJsxPackages(userConfig && userConfig.root)
+      : [];
+    const solidPkgExclude = options.jsx === 'solid' && !includeNodeModules && !hasUserFilter
+      ? buildSolidJsxPackageExcludeRegex(solidJsxPkgs)
+      : null;
+    const vite8Runtime = isVite8Runtime(pluginCtx, userConfig);
+    const useOxc = isVite8OrLater(pluginCtx, userConfig);
+    const solidOptimizeDeps = options.jsx === 'solid' && disableBuiltin !== false && !hasUserFilter
+      ? computeOptimizeDepsExcludePatch(userConfig?.optimizeDeps?.exclude, solidJsxPkgs)
+      : undefined;
+    const solidNoExternal = options.jsx === 'solid' && !hasUserFilter
+      ? computeNoExternalPatch(userConfig?.ssr?.noExternal, solidJsxPkgs)
+      : undefined;
+    const includeTestInline = options.jsx === 'solid' && !hasUserFilter && (Boolean(process.env.VITEST) || env?.mode === 'test');
+    const solidTestInline = includeTestInline
+      ? computeTestInlinePatch(userConfig?.test?.server?.deps?.inline, solidJsxPkgs)
+      : undefined;
+
+    const withSolidConfig = (patch: ConfigPatch | undefined): ConfigPatch | undefined => {
+      if (!solidResolve && !solidOptimizeDeps && solidNoExternal === undefined && solidTestInline === undefined) {
+        return patch;
+      }
+      const merged: ConfigPatch = patch ? { ...patch } : {};
+      if (solidResolve) merged.resolve = solidResolve;
+      if (solidOptimizeDeps) merged.optimizeDeps = solidOptimizeDeps;
+      if (solidNoExternal !== undefined) merged.ssr = { noExternal: solidNoExternal };
+      if (solidTestInline !== undefined) merged.test = { server: { deps: { inline: solidTestInline } } };
+      return merged;
+    };
+
+    if (disableBuiltin === false) return withSolidConfig(undefined);
+    if (userConfig && (userConfig.oxc === false || userConfig.esbuild === false)) return withSolidConfig(undefined);
+
+    if (disableBuiltin === true) {
+      if (vite8Runtime) {
+        return withSolidConfig(userConfig && userConfig.esbuild !== undefined
+          ? { oxc: false, esbuild: false }
+          : { oxc: false });
+      }
+      return withSolidConfig({ esbuild: false });
+    }
+    if (options.exclude || options.include) return withSolidConfig(undefined);
+
+    // If root or nested tsconfig requires delegating classes or unsupported legacy targets,
+    // keep the built-in transpiler active so delegated `.ts` files are never left untransformed.
+    if (hasIncompatibleProjectTsconfig(userConfig && userConfig.root, tsconfigOption, effectiveTarget)) {
+      if (solidPkgExclude) {
+        if (useOxc) {
+          const existing = userConfig && userConfig.oxc && typeof userConfig.oxc === 'object' ? userConfig.oxc.exclude : undefined;
+          return withSolidConfig({ oxc: { exclude: mergeExclude(existing, solidPkgExclude) } });
+        }
+        const existing = userConfig && userConfig.esbuild && typeof userConfig.esbuild === 'object' ? userConfig.esbuild.exclude : undefined;
+        return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, solidPkgExclude) } });
+      }
+      return withSolidConfig(undefined);
+    }
+
+    // Only exclude .tsx/.jsx from built-in transpiler when user explicitly pins `options.jsx`;
+    // otherwise keep .tsx/.jsx eligible in case a later plugin configures Preact/Solid JSX.
+    const excludeJsx = options.jsx !== undefined && options.jsx !== 'preserve';
+    const basePattern = buildBuiltinExcludeRegex(excludeJsx, includeNodeModules);
+    const pattern = combineExcludeRegex(basePattern, solidPkgExclude);
+    if (useOxc) {
+      const existing = userConfig && userConfig.oxc && typeof userConfig.oxc === 'object' ? userConfig.oxc.exclude : undefined;
+      return withSolidConfig({ oxc: { exclude: mergeExclude(existing, pattern) } });
+    }
+    const existing = userConfig && userConfig.esbuild && typeof userConfig.esbuild === 'object' ? userConfig.esbuild.exclude : undefined;
+    return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, pattern) } });
+  }
 
   const plugin: PulsecVitePlugin = {
     name: 'pulsec:vite',
@@ -518,86 +598,14 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       if (delegateJsx) {
         engine.setDelegateJsx(true);
       }
-
-      const hasUserFilter = Boolean(options.exclude || options.include);
-      const solidResolve = options.jsx === 'solid'
-        ? getSolidResolveConfig(userConfig, env, false)
-        : null;
-      const solidJsxPkgs = options.jsx === 'solid' && !hasUserFilter
-        ? detectSolidJsxPackages(userConfig && userConfig.root)
-        : [];
-      const solidPkgExclude = options.jsx === 'solid' && !includeNodeModules && !hasUserFilter
-        ? buildSolidJsxPackageExcludeRegex(solidJsxPkgs)
-        : null;
-      const vite8Runtime = isVite8Runtime(this, userConfig);
-      const useOxc = isVite8OrLater(this, userConfig);
-      const solidOptimizeDeps = options.jsx === 'solid' && disableBuiltin !== false && !hasUserFilter
-        ? computeOptimizeDepsExcludePatch(userConfig?.optimizeDeps?.exclude, solidJsxPkgs)
-        : undefined;
-      const solidNoExternal = options.jsx === 'solid' && !hasUserFilter
-        ? computeNoExternalPatch(userConfig?.ssr?.noExternal, solidJsxPkgs)
-        : undefined;
-      const includeTestInline = options.jsx === 'solid' && !hasUserFilter && (Boolean(process.env.VITEST) || env?.mode === 'test');
-      const solidTestInline = includeTestInline
-        ? computeTestInlinePatch(userConfig?.test?.server?.deps?.inline, solidJsxPkgs)
-        : undefined;
-
-      const withSolidConfig = (patch: ConfigPatch | undefined): ConfigPatch | undefined => {
-        if (!solidResolve && !solidOptimizeDeps && solidNoExternal === undefined && solidTestInline === undefined) {
-          return patch;
-        }
-        const merged: ConfigPatch = patch ? { ...patch } : {};
-        if (solidResolve) merged.resolve = solidResolve;
-        if (solidOptimizeDeps) merged.optimizeDeps = solidOptimizeDeps;
-        if (solidNoExternal !== undefined) merged.ssr = { noExternal: solidNoExternal };
-        if (solidTestInline !== undefined) merged.test = { server: { deps: { inline: solidTestInline } } };
-        return merged;
-      };
-
-      if (disableBuiltin === false) return withSolidConfig(undefined);
-      if (userConfig && (userConfig.oxc === false || userConfig.esbuild === false)) return withSolidConfig(undefined);
-
-      if (disableBuiltin === true) {
-        if (vite8Runtime) {
-          return withSolidConfig(userConfig && userConfig.esbuild !== undefined
-            ? { oxc: false, esbuild: false }
-            : { oxc: false });
-        }
-        return withSolidConfig({ esbuild: false });
-      }
-      if (options.exclude || options.include) return withSolidConfig(undefined);
-
-      // If root or nested tsconfig requires delegating classes or unsupported legacy targets,
-      // keep the built-in transpiler active so delegated `.ts` files are never left untransformed.
-      if (hasIncompatibleProjectTsconfig(userConfig && userConfig.root, tsconfigOption, effectiveTarget)) {
-        if (solidPkgExclude) {
-          if (useOxc) {
-            const existing = userConfig && userConfig.oxc && typeof userConfig.oxc === 'object' ? userConfig.oxc.exclude : undefined;
-            return withSolidConfig({ oxc: { exclude: mergeExclude(existing, solidPkgExclude) } });
-          }
-          const existing = userConfig && userConfig.esbuild && typeof userConfig.esbuild === 'object' ? userConfig.esbuild.exclude : undefined;
-          return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, solidPkgExclude) } });
-        }
-        return withSolidConfig(undefined);
-      }
-
-      // Only exclude .tsx/.jsx from built-in transpiler when user explicitly pins `options.jsx`;
-      // otherwise keep .tsx/.jsx eligible in case a later plugin configures Preact/Solid JSX.
-      const excludeJsx = options.jsx !== undefined && options.jsx !== 'preserve';
-      const basePattern = excludeJsx
-        ? (includeNodeModules ? TS_JSX_ALL_EXCLUDE : TS_JSX_NON_NM_EXCLUDE)
-        : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);
-      const pattern = combineExcludeRegex(basePattern, solidPkgExclude);
-      if (useOxc) {
-        const existing = userConfig && userConfig.oxc && typeof userConfig.oxc === 'object' ? userConfig.oxc.exclude : undefined;
-        return withSolidConfig({ oxc: { exclude: mergeExclude(existing, pattern) } });
-      }
-      const existing = userConfig && userConfig.esbuild && typeof userConfig.esbuild === 'object' ? userConfig.esbuild.exclude : undefined;
-      return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, pattern) } });
+      const patch = buildConfigPatch(this, userConfig, env);
+      delegate.setConfigPatch(userConfig, patch);
+      return patch;
     },
 
     configResolved(config: ViteUserConfig): void {
       clearTsconfigCache();
+      delegate.setResolvedConfig(config ?? {});
       resolvedEnvState.command = config.command ?? resolvedEnvState.command;
       resolvedEnvState.mode = config.mode ?? resolvedEnvState.mode;
       if (config && config.root) {
@@ -622,15 +630,8 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       return id === '\0' + refreshId ? refreshRuntime : null;
     },
 
-    transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): PulsecTransformResult | null {
-      try {
-        const result = engine.transform(code, id);
-        if (!result || options.jsx !== 'solid' || options.hot === false ||
-            resolvedEnvState.command !== 'serve' || resolvedEnvState.mode === 'test' ||
-            process.env.VITEST || transformOptions?.ssr || /(?:^|[\\/])node_modules[\\/]/i.test(id)) return result;
-        const refreshed = refreshSolid(result.code, this ? this.parse?.bind(this) : undefined, result.map);
-        return { ...result, code: refreshed.code, map: refreshed.map ?? result.map };
-      } catch (err) {
+    transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): TransformHookResult {
+      const report = (err: unknown): null => {
         if (this && typeof this.error === 'function') {
           const e = err as TransformError | null | undefined;
           this.error({
@@ -641,6 +642,19 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
           return null;
         }
         throw err;
+      };
+      const refresh = (result: PulsecTransformResult | null): PulsecTransformResult | null => {
+        if (!result || options.jsx !== 'solid' || options.hot === false ||
+            resolvedEnvState.command !== 'serve' || resolvedEnvState.mode === 'test' ||
+            process.env.VITEST || transformOptions?.ssr || /(?:^|[\\/])node_modules[\\/]/i.test(id)) return result;
+        const refreshed = refreshSolid(result.code, this ? this.parse?.bind(this) : undefined, result.map);
+        return { ...result, code: refreshed.code, map: refreshed.map ?? result.map };
+      };
+      try {
+        const result = delegate.transform(engine, code, id, this, Boolean(transformOptions?.ssr));
+        return result instanceof Promise ? result.then(refresh).catch(report) : refresh(result);
+      } catch (err) {
+        return report(err);
       }
     },
   };

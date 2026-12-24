@@ -2,6 +2,7 @@
 
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
+import type { BuiltinDelegate } from './delegate.cjs';
 
 type CompileDiagnostic = {
   code: string;
@@ -10,7 +11,7 @@ type CompileDiagnostic = {
   end?: number;
 };
 
-type SourceMapLike = {
+export type SourceMapLike = {
   version?: number;
   file?: string;
   sourceRoot?: string;
@@ -30,6 +31,7 @@ type CompileOptions = {
   experimentalDecorators?: boolean;
   emitDecoratorMetadata?: boolean;
   useDefineForClassFields?: boolean;
+  verbatimModuleSyntax?: boolean;
   cacheDir?: string;
 };
 
@@ -80,12 +82,41 @@ export interface PulsecTransformStats {
   skipped: number;
 }
 
+export type DelegationReason =
+  | 'jsx'
+  | 'class-fields'
+  | 'syntax'
+  | 'unsupported-target'
+  | 'typescript'
+  | 'unhandled-id';
+
+/** A module that pulsec leaves to Vite's own transform (OXC or esbuild). */
+export interface Delegation {
+  kind: 'delegate';
+  reason: DelegationReason;
+  id: string;
+  cleanId: string;
+  /** `cleanId` with the extension that decides the dialect, such as `App.vue.ts`. */
+  virtualId: string;
+  sem: TsconfigSemantics | null;
+  /** The compile error that led here, for a caller that cannot delegate. */
+  error?: Error;
+}
+
+export type TransformOutcome =
+  | { kind: 'output'; output: PulsecTransformResult }
+  | { kind: 'skip' }
+  | Delegation;
+
 export interface PulsecTransformEngine {
   transform(code: string, id: string): PulsecTransformResult | null;
+  /** Like `transform`, but tells a skipped module from one that Vite has to transform. */
+  resolve(code: string, id: string): TransformOutcome;
   shouldTransform(id: string): string | null;
   setSourceMap(enabled: boolean): void;
   setDelegateJsx(enabled: boolean): void;
   setProjectRoot(rootDir: string): void;
+  readonly sourceMap: boolean;
   readonly stats: PulsecTransformStats;
   clearCache(): void;
 }
@@ -99,6 +130,10 @@ export interface TsconfigSemantics {
   experimentalDecorators: boolean;
   emitDecoratorMetadata: boolean;
   useDefineForClassFields: boolean | undefined;
+  /** `useDefineForClassFields`, or its default for the tsconfig `target` (as Vite decides it). */
+  definesClassFields: boolean;
+  /** The merged `compilerOptions`, for the transform that a module is delegated to. */
+  compilerOptions: Record<string, unknown>;
   verbatimModuleSyntax: boolean | undefined;
 }
 
@@ -120,7 +155,12 @@ function loadPulsec(): PulsecCompilerModule {
 
 const { compile } = loadPulsec();
 
-const SKIP_QUERIES = ['raw', 'url', 'worker', 'sharedworker', 'inline', 'init', 'wasm'];
+const { createBuiltinDelegate } = require('./delegate.cjs') as {
+  createBuiltinDelegate(options: PulsecTransformOptions, compileJsx: typeof compile, isVitest: boolean): BuiltinDelegate;
+};
+
+// `?init`, `?inline` and `?wasm` have no meaning for a TypeScript file, which then still has to be transformed.
+const SKIP_QUERIES = ['raw', 'url', 'worker', 'sharedworker'];
 
 function hasSkipQuery(query: string): boolean {
   if (!query) return false;
@@ -227,8 +267,29 @@ function skipLineComment(code: string, i: number): number {
   return i;
 }
 
+// Syntax that V8 cannot run: standard decorators, `accessor`, and `using` before Node.js 24. A false positive only
+// sends the module to Vite's own transform.
+const MODERN_SYNTAX_HINT = /@|\baccessor\b|\busing\b/;
+
+function hasModernSyntaxOutsideTrivia(code: string, decorators: boolean): boolean {
+  return MODERN_SYNTAX_HINT.test(code) && scanOutsideTrivia(code, decorators ? 'modern' : 'using');
+}
+
 function hasClassKeywordOutsideTrivia(code: string): boolean {
-  if (!code.includes('class')) return false;
+  return code.includes('class') && scanOutsideTrivia(code, 'class');
+}
+
+// Whether a word is followed on its line by a name, as in `using x` and `accessor #x`.
+function isFollowedByName(code: string, at: number): boolean {
+  let i = at;
+  while (i < code.length && isUnicodeWsCode(code.charCodeAt(i)) && !isLineTerminatorCode(code.charCodeAt(i))) i++;
+  if (i >= code.length) return false;
+  const next = code.charCodeAt(i);
+  if (isIdentCode(next, false)) return !/^(?:in|of|as|instanceof|satisfies)\b/.test(code.slice(i, i + 11));
+  return next === 35 || next === 91 || next === 34 || next === 39; // # [ " '
+}
+
+function scanOutsideTrivia(code: string, wanted: 'class' | 'modern' | 'using'): boolean {
   const n = code.length;
   let i = 0;
   let allowRegex = true;
@@ -318,7 +379,7 @@ function hasClassKeywordOutsideTrivia(code: string): boolean {
     lineBreak = false;
     if (ch === 39 || ch === 34) { // ' or "
       i++;
-      while (i < n && code.charCodeAt(i) !== ch) { if (code.charCodeAt(i) === 92 && i + 1 < n) i += 2; else i++; }
+      while (i < n && code.charCodeAt(i) !== ch && !isLineTerminatorCode(code.charCodeAt(i))) { if (code.charCodeAt(i) === 92 && i + 1 < n) i += 2; else i++; }
       if (i < n) i++;
       allowRegex = false;
       prevWasDot = false;
@@ -376,7 +437,9 @@ function hasClassKeywordOutsideTrivia(code: string): boolean {
       i++;
       while (i < n && isIdentCode(code.charCodeAt(i), true)) i++;
       const word = code.slice(start, i);
-      if (!prevWasDot && word === 'class') {
+      if (!prevWasDot && wanted !== 'class' && (word === 'using' || (word === 'accessor' && wanted === 'modern')) &&
+          isFollowedByName(code, i)) return true;
+      if (wanted === 'class' && !prevWasDot && word === 'class') {
         // Ignore object property keys `{ class: "foo" }` (`:`) and method names `{ class() {} }` (`(`)
         let look = i;
         while (look < n) {
@@ -404,6 +467,7 @@ function hasClassKeywordOutsideTrivia(code: string): boolean {
       prevWasDot = false;
       continue;
     }
+    if (ch === 64 && wanted === 'modern') return true; // '@'
     if (ch >= 48 && ch <= 57) {
       i++;
       while (i < n && /[A-Za-z0-9_$.]/.test(code[i])) i++;
@@ -460,9 +524,14 @@ function hasClassKeywordOutsideTrivia(code: string): boolean {
 
 function needsClassFieldDelegation(sem: TsconfigSemantics | null, effTarget: string): boolean {
   if (!sem) return false;
-  if (sem.useDefineForClassFields === false) return true;
-  if (sem.useDefineForClassFields === true && PRE_ES2022_TARGETS.has(effTarget)) return true;
-  return false;
+  return !sem.definesClassFields || (sem.useDefineForClassFields === true && PRE_ES2022_TARGETS.has(effTarget));
+}
+
+const VITE_DEFAULT_INCLUDE = /\.(?:m?ts|[jt]sx)$/;
+
+function isTypeScriptRequired(diagnostics: CompileDiagnostic[] | undefined): boolean {
+  const code = diagnostics?.[0]?.code;
+  return code === 'TYPESCRIPT_REQUIRED' || code === 'TYPESCRIPT_UNSUPPORTED_VERSION';
 }
 
 function extractVueScriptLangExt(cleanId: string, query: string): string | null {
@@ -549,12 +618,19 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       const resolved = path.isAbsolute(tsconfigOption)
         ? tsconfigOption
         : path.resolve(projectRoot || process.cwd(), tsconfigOption);
-      return getTsconfigSemanticsForPath(resolved);
+      return getTsconfigSemanticsForPath(selectTsconfigForFile(resolved, cleanId));
     }
     return getTsconfigSemanticsForFile(cleanId, projectRoot);
   }
 
-  function resolveTransformTarget(id: string): { virtualId: string; cleanId: string; sem: TsconfigSemantics | null } | null {
+  type ResolvedTarget = {
+    virtualId: string;
+    cleanId: string;
+    sem: TsconfigSemantics | null;
+    delegate?: DelegationReason;
+  };
+
+  function resolveTransformTarget(id: string): ResolvedTarget | null {
     if (typeof id !== 'string' || id.length === 0 || id.charCodeAt(0) === 0) {
       return null;
     }
@@ -579,24 +655,31 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     let virtualId = cleanId;
     if (!isTransformablePath(cleanId, skipPlainJs)) {
       const vueLangExt = extractVueScriptLangExt(cleanId, query);
-      if (!vueLangExt) return null;
-      virtualId = cleanId + vueLangExt;
+      if (vueLangExt) {
+        virtualId = cleanId + vueLangExt;
+      } else {
+        // A declaration file, or a block whose dialect stands at the end of the query (Astro, Vue custom blocks).
+        const lang = VITE_DEFAULT_INCLUDE.exec(cleanId) ?? VITE_DEFAULT_INCLUDE.exec(id);
+        if (!lang) return null;
+        if ((excludeFilter && excludeFilter(cleanId)) || (includeFilter && !includeFilter(cleanId))) return null;
+        const named = cleanId.endsWith(lang[0]) ? cleanId : cleanId + lang[0];
+        return { virtualId: named, cleanId, sem: resolveEffectiveTsconfig(cleanId), delegate: 'unhandled-id' };
+      }
     }
 
     const isJsxLike = (virtualId.charCodeAt(virtualId.length - 1) | 32) === 120;
-    if (isJsxLike && delegateJsx) {
-      return null;
-    }
-
     if (excludeFilter && excludeFilter(cleanId)) return null;
     if (includeFilter && !includeFilter(cleanId)) return null;
+    if (isJsxLike && delegateJsx) {
+      return { virtualId, cleanId, sem: resolveEffectiveTsconfig(cleanId), delegate: 'jsx' };
+    }
 
     let sem: TsconfigSemantics | null = null;
     if (!isSolidNmJsx && tsconfigOption !== false) {
       sem = resolveEffectiveTsconfig(cleanId);
       if (sem) {
-        if (!explicitTarget && sem.unsupportedTarget) return null;
-        if (isJsxLike && !explicitJsx && sem.delegateJsx) return null;
+        if (!explicitTarget && sem.unsupportedTarget) return { virtualId, cleanId, sem, delegate: 'unsupported-target' };
+        if (isJsxLike && !explicitJsx && sem.delegateJsx) return { virtualId, cleanId, sem, delegate: 'jsx' };
       }
     }
 
@@ -605,7 +688,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
 
   function shouldTransform(id: string): string | null {
     const target = resolveTransformTarget(id);
-    return target ? target.virtualId : null;
+    return target && !target.delegate ? target.virtualId : null;
   }
 
   function cloneOutput(out: PulsecTransformResult): PulsecTransformResult {
@@ -621,34 +704,59 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
   }
 
   function transform(code: string, id: string): PulsecTransformResult | null {
+    const outcome = resolve(code, id);
+    if (outcome.kind === 'output') return outcome.output;
+    if (outcome.kind === 'delegate' && outcome.error) throw outcome.error;
+    return null;
+  }
+
+  function resolve(code: string, id: string): TransformOutcome {
     const target = resolveTransformTarget(id);
     if (!target) {
       stats.skipped++;
-      return null;
+      return { kind: 'skip' };
     }
 
     const { virtualId, cleanId, sem } = target;
-
-    const effTarget = explicitTarget ? compileBase.target : ((sem && sem.target) || compileBase.target);
-
-    // Delegate class declarations when tsconfig class-field semantics differ from ES2022+ native fields
-    // (`useDefineForClassFields: false`, or `useDefineForClassFields: true` on pre-ES2022 targets).
-    // For `.cts` (excluded by Vite 8's default OXC filter), preserve semantics directly via pulsec's
-    // `useDefineForClassFields` option instead of silently dropping the setting.
-    const needsClassFields = needsClassFieldDelegation(sem, effTarget) && hasClassKeywordOutsideTrivia(code);
-    const isCts = cleanId.toLowerCase().endsWith('.cts');
-    if (needsClassFields && !isCts) {
+    const delegate = (reason: DelegationReason, error?: Error): Delegation => {
       stats.skipped++;
-      return null;
-    }
-    const effUseDefineForClassFields = needsClassFields && isCts && sem ? sem.useDefineForClassFields : undefined;
+      return { kind: 'delegate', reason, id, cleanId, virtualId, sem, error };
+    };
+    if (target.delegate) return delegate(target.delegate);
 
-    const effJsx = explicitJsx ? compileBase.jsx : (sem && sem.jsx !== undefined ? sem.jsx : compileBase.jsx);
+    // Vite does not lower syntax to the tsconfig `target`, so it only decides the default of the class fields.
+    const effTarget = compileBase.target;
     const effExpDec = explicitExpDec ? Boolean(compileBase.experimentalDecorators) : Boolean((sem && sem.experimentalDecorators) || compileBase.experimentalDecorators);
     const effEmitMeta = explicitEmitMeta ? Boolean(compileBase.emitDecoratorMetadata) : Boolean((sem && sem.emitDecoratorMetadata) || compileBase.emitDecoratorMetadata);
 
+    // Delegate class declarations when tsconfig class-field semantics differ from ES2022+ native fields.
+    // pulsec applies the setting itself for `.cts` (excluded by Vite's default filter) and for decorator
+    // metadata, which esbuild cannot emit.
+    const needsClassFields = needsClassFieldDelegation(sem, effTarget) && hasClassKeywordOutsideTrivia(code);
+    const isCts = cleanId.toLowerCase().endsWith('.cts');
+    const isStrip = compileBase.mode === 'strip';
+    const ownsClassFields = isCts || (effEmitMeta && !isStrip);
+    if (needsClassFields && !ownsClassFields) return delegate('class-fields');
+    if (!isCts && !effEmitMeta && hasModernSyntaxOutsideTrivia(code, !effExpDec)) return delegate('syntax');
+    // Strip mode cannot rewrite fields. It rejects an explicit setting, and keeps the fields for a default one.
+    const effUseDefineForClassFields = needsClassFields && sem && !(isStrip && sem.useDefineForClassFields === undefined)
+      ? sem.definesClassFields
+      : undefined;
+
+    const effJsx = explicitJsx ? compileBase.jsx : (sem && sem.jsx !== undefined ? sem.jsx : compileBase.jsx);
+
+    // Imports that only types read are dropped unless the tsconfig keeps them. Strip mode cannot drop them, and with
+    // preserved JSX that is left to the transform that lowers the JSX.
+    const elidesImports =
+      !isStrip &&
+      !(sem && sem.verbatimModuleSyntax === true) &&
+      /\.(?:m?ts|tsx)$/i.test(virtualId) &&
+      !(effJsx === 'preserve' && /x$/i.test(virtualId)) &&
+      /\b(?:import|from)\b/.test(code);
+
     const isFastDefault =
       isDefaultBase &&
+      !elidesImports &&
       effTarget === 'esnext' &&
       effJsx === undefined &&
       !effExpDec &&
@@ -658,7 +766,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     const useMap = Boolean(sourceMapEnabled);
     const optsSig = isFastDefault
       ? ''
-      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}\0${effUseDefineForClassFields === undefined ? '' : (effUseDefineForClassFields ? '1' : '0')}`;
+      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}\0${effUseDefineForClassFields === undefined ? '' : (effUseDefineForClassFields ? '1' : '0')}${elidesImports ? 'e' : ''}`;
     const cacheKey = cache ? `${virtualId}\0${useMap ? 1 : 0}${optsSig}` : null;
     if (cache && cacheKey) {
       const entry = cache.get(cacheKey);
@@ -667,7 +775,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
         cache.delete(cacheKey);
         cache.set(cacheKey, entry);
         stats.hits++;
-        return cloneOutput(entry.output);
+        return { kind: 'output', output: cloneOutput(entry.output) };
       }
       stats.misses++;
     }
@@ -698,6 +806,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       if (effExpDec || effEmitMeta) compileOpts.experimentalDecorators = true;
       if (effEmitMeta) compileOpts.emitDecoratorMetadata = true;
       if (effUseDefineForClassFields !== undefined) compileOpts.useDefineForClassFields = effUseDefineForClassFields;
+      if (elidesImports) compileOpts.verbatimModuleSyntax = false;
     }
     if (options.cacheDir !== undefined) compileOpts.cacheDir = options.cacheDir;
     const res = compile(code, compileOpts);
@@ -709,6 +818,7 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       err.id = cleanId;
       err.loc = { file: cleanId, line: loc.line, column: loc.column };
       err.diagnostics = res.diagnostics;
+      if (isTypeScriptRequired(res.diagnostics)) return delegate('typescript', err);
       throw err;
     }
 
@@ -725,18 +835,22 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
         if (oldestKey !== undefined) cache.delete(oldestKey);
       }
       cache.set(cacheKey, { code, output });
-      return cloneOutput(output);
+      return { kind: 'output', output: cloneOutput(output) };
     }
 
-    return output;
+    return { kind: 'output', output };
   }
 
   return {
     transform,
+    resolve,
     shouldTransform,
     setSourceMap,
     setDelegateJsx,
     setProjectRoot,
+    get sourceMap() {
+      return Boolean(sourceMapEnabled);
+    },
     stats,
     clearCache() {
       if (cache) cache.clear();
@@ -833,36 +947,127 @@ function stripJsonc(input: string): string {
   return cleaned;
 }
 
-function readTsconfigCompilerOptions(configPath: string, ancestors: Set<string>): Record<string, unknown> {
+interface TsconfigPatterns {
+  baseDir: string;
+  patterns: string[];
+}
+
+interface TsconfigProject {
+  options: Record<string, unknown>;
+  files?: TsconfigPatterns;
+  include?: TsconfigPatterns;
+  exclude?: TsconfigPatterns;
+  /** Referenced tsconfig files. They are not inherited through `extends`. */
+  references: string[];
+}
+
+function readTsconfigReferences(value: unknown, baseDir: string): string[] {
+  if (!Array.isArray(value)) return [];
+  const paths: string[] = [];
+  for (const entry of value) {
+    const spec: unknown = entry && typeof entry === 'object' ? (entry as { path?: unknown }).path : undefined;
+    if (typeof spec !== 'string' || spec.length === 0) continue;
+    const target = path.resolve(baseDir, spec);
+    paths.push(target.toLowerCase().endsWith('.json') ? target : path.join(target, 'tsconfig.json'));
+  }
+  return paths;
+}
+
+function readTsconfigProject(configPath: string, ancestors: Set<string>): TsconfigProject {
+  const project: TsconfigProject = { options: {}, references: [] };
   try {
     const real = fs.realpathSync(configPath);
-    if (ancestors.has(real)) return {};
+    if (ancestors.has(real)) return project;
     ancestors.add(real);
     try {
       const parsed: unknown = JSON.parse(stripJsonc(fs.readFileSync(real, 'utf8')));
-      if (!parsed || typeof parsed !== 'object') return {};
+      if (!parsed || typeof parsed !== 'object') return project;
       const record = parsed as Record<string, unknown>;
-      const merged: Record<string, unknown> = {};
       if (record.extends) {
         const specs = Array.isArray(record.extends) ? record.extends : [record.extends];
         for (let i = 0; i < specs.length; i++) {
           if (typeof specs[i] !== 'string') continue;
           const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i] as string);
           if (nextPath) {
-            Object.assign(merged, readTsconfigCompilerOptions(nextPath, ancestors));
+            const base = readTsconfigProject(nextPath, ancestors);
+            Object.assign(project.options, base.options);
+            for (const key of ['files', 'include', 'exclude'] as const) {
+              if (base[key]) project[key] = base[key];
+            }
           }
         }
       }
       if (record.compilerOptions && typeof record.compilerOptions === 'object') {
-        Object.assign(merged, record.compilerOptions);
+        Object.assign(project.options, record.compilerOptions);
       }
-      return merged;
+      const baseDir = path.dirname(configPath);
+      for (const key of ['files', 'include', 'exclude'] as const) {
+        const list = record[key];
+        if (Array.isArray(list)) {
+          project[key] = { baseDir, patterns: list.filter((item): item is string => typeof item === 'string') };
+        }
+      }
+      project.references = readTsconfigReferences(record.references, baseDir);
+      return project;
     } finally {
       ancestors.delete(real);
     }
   } catch {
-    return {};
+    return { options: {}, references: [] };
   }
+}
+
+const PATH_CASE_FLAG = process.platform === 'darwin' || process.platform === 'win32' ? 'i' : '';
+
+function toPosixPath(value: string): string {
+  return value.replace(/\\/g, '/');
+}
+
+// Compiles an `include` or `exclude` pattern. As in TypeScript, wildcards of `include` do not enter hidden or
+// package directories, and a pattern that names a directory covers everything below it.
+function tsconfigPatternToRegex(absolute: string, isInclude: boolean): RegExp {
+  const segments = toPosixPath(absolute).replace(/\/+$/, '').split('/');
+  let source = '^';
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    const isLast = i === segments.length - 1;
+    if (segment === '**') {
+      const skipped = isInclude ? '(?!\\.|(?:node_modules|bower_components|jspm_packages)/)' : '';
+      source += isLast ? `(?:${skipped}[^/]+/)*[^/]+` : `(?:${skipped}[^/]+/)*`;
+      continue;
+    }
+    source += segment.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+    if (!isLast) source += '/';
+  }
+  const last = segments[segments.length - 1];
+  const namesDirectory = !isInclude || (last !== '**' && !/[*?.]/.test(last));
+  return new RegExp(source + (namesDirectory ? '(?:/.*)?$' : '$'), PATH_CASE_FLAG);
+}
+
+function resolveTsconfigPattern(spec: string, baseDir: string, configDir: string): string {
+  return path.resolve(baseDir, spec.replace(/^\$\{configDir\}/i, () => configDir));
+}
+
+function createTsconfigMatcher(project: TsconfigProject, configPath: string): (filePath: string) => boolean {
+  const configDir = path.dirname(configPath);
+  const compilePatterns = (list: TsconfigPatterns, isInclude: boolean): RegExp[] =>
+    list.patterns.map(spec => tsconfigPatternToRegex(resolveTsconfigPattern(spec, list.baseDir, configDir), isInclude));
+  const { files } = project;
+  const foldCase = (value: string): string => (PATH_CASE_FLAG ? value.toLowerCase() : value);
+  const fileSet = new Set(
+    (files?.patterns ?? []).map(spec => foldCase(toPosixPath(resolveTsconfigPattern(spec, files!.baseDir, configDir)))),
+  );
+  const include = project.include ?? { baseDir: configDir, patterns: files ? [] : ['**/*'] };
+  const outputDirs = [project.options.outDir, project.options.declarationDir]
+    .filter((dir): dir is string => typeof dir === 'string' && dir.length > 0);
+  const exclude = project.exclude ??
+    { baseDir: configDir, patterns: ['node_modules', 'bower_components', 'jspm_packages', ...outputDirs] };
+  const included = compilePatterns(include, true);
+  const excluded = compilePatterns(exclude, false);
+  return filePath => {
+    const file = toPosixPath(filePath);
+    return fileSet.has(foldCase(file)) || (included.some(re => re.test(file)) && !excluded.some(re => re.test(file)));
+  };
 }
 
 function interpretTsconfigSemantics(co: Record<string, unknown> | null | undefined): TsconfigSemantics | null {
@@ -907,6 +1112,8 @@ function interpretTsconfigSemantics(co: Record<string, unknown> | null | undefin
   const verbatimModuleSyntax = typeof co.verbatimModuleSyntax === 'boolean'
     ? co.verbatimModuleSyntax
     : undefined;
+  // Without a `target`, TypeScript 5 and Vite assign the fields.
+  const definesClassFields = useDefineForClassFields ?? (target !== undefined && !PRE_ES2022_TARGETS.has(target));
 
   return {
     jsx,
@@ -917,44 +1124,93 @@ function interpretTsconfigSemantics(co: Record<string, unknown> | null | undefin
     experimentalDecorators,
     emitDecoratorMetadata,
     useDefineForClassFields,
+    definesClassFields,
+    compilerOptions: co,
     verbatimModuleSyntax,
   };
 }
 
-const tsconfigPathCache = new Map<string, TsconfigSemantics | null>();
-const dirTsconfigCache = new Map<string, TsconfigSemantics | null>();
-
-function getTsconfigSemanticsForPath(tcPath: string | null | undefined): TsconfigSemantics | null {
-  if (!tcPath) return null;
-  if (tsconfigPathCache.has(tcPath)) return tsconfigPathCache.get(tcPath) ?? null;
-  let sem: TsconfigSemantics | null = null;
-  try {
-    if (fs.existsSync(tcPath)) {
-      sem = interpretTsconfigSemantics(readTsconfigCompilerOptions(tcPath, new Set()));
-    }
-  } catch {
-    sem = null;
-  }
-  tsconfigPathCache.set(tcPath, sem);
-  return sem;
+interface LoadedTsconfig {
+  sem: TsconfigSemantics | null;
+  references: string[];
+  includes(filePath: string): boolean;
 }
 
-function getTsconfigSemanticsForDir(startDir: string | null | undefined): TsconfigSemantics | null {
-  if (!startDir || !path.isAbsolute(startDir)) return null;
-  if (dirTsconfigCache.has(startDir)) return dirTsconfigCache.get(startDir) ?? null;
+const tsconfigPathCache = new Map<string, LoadedTsconfig>();
+const dirTsconfigCache = new Map<string, string | null>();
+const fileTsconfigCache = new Map<string, string>();
 
+function loadTsconfig(tcPath: string): LoadedTsconfig {
+  const cached = tsconfigPathCache.get(tcPath);
+  if (cached) return cached;
+  let loaded: LoadedTsconfig = { sem: null, references: [], includes: () => false };
+  try {
+    if (fs.existsSync(tcPath)) {
+      const project = readTsconfigProject(tcPath, new Set());
+      let matcher: ((filePath: string) => boolean) | undefined;
+      loaded = {
+        sem: interpretTsconfigSemantics(project.options),
+        references: project.references,
+        includes: filePath => (matcher ??= createTsconfigMatcher(project, tcPath))(filePath),
+      };
+    }
+  } catch {
+    // An unreadable tsconfig counts as absent.
+  }
+  tsconfigPathCache.set(tcPath, loaded);
+  return loaded;
+}
+
+function getTsconfigSemanticsForPath(tcPath: string | null | undefined): TsconfigSemantics | null {
+  return tcPath ? loadTsconfig(tcPath).sem : null;
+}
+
+// Finds the tsconfig that includes the file, in `tcPath` itself and then in its references, each visited once.
+function findIncludingTsconfig(tcPath: string, candidates: readonly string[], visited: Set<string>): string | null {
+  if (visited.has(tcPath)) return null;
+  visited.add(tcPath);
+  const loaded = loadTsconfig(tcPath);
+  if (candidates.some(candidate => loaded.includes(candidate))) return tcPath;
+  for (const reference of loaded.references) {
+    const found = findIncludingTsconfig(reference, candidates, visited);
+    if (found) return found;
+  }
+  return null;
+}
+
+// A solution-style tsconfig (`"files": []` and `references`) leaves its files to the projects it references.
+function selectTsconfigForFile(tcPath: string, filePath: string): string {
+  if (loadTsconfig(tcPath).references.length === 0) return tcPath;
+  const key = `${tcPath}\0${filePath}`;
+  const cached = fileTsconfigCache.get(key);
+  if (cached !== undefined) return cached;
+  const candidates = [filePath];
+  try {
+    const real = fs.realpathSync(filePath);
+    if (real !== filePath) candidates.push(real);
+  } catch {
+    // A virtual module has no real path.
+  }
+  const selected = findIncludingTsconfig(tcPath, candidates, new Set()) ?? tcPath;
+  fileTsconfigCache.set(key, selected);
+  return selected;
+}
+
+function findTsconfigPathForDir(startDir: string | null | undefined): string | null {
+  if (!startDir || !path.isAbsolute(startDir)) return null;
   const visited: string[] = [];
   let cur = startDir;
-  let sem: TsconfigSemantics | null = null;
+  let found: string | null = null;
   while (true) {
-    if (dirTsconfigCache.has(cur)) {
-      sem = dirTsconfigCache.get(cur) ?? null;
+    const cached = dirTsconfigCache.get(cur);
+    if (cached !== undefined) {
+      found = cached;
       break;
     }
     visited.push(cur);
     const tcPath = path.join(cur, 'tsconfig.json');
     if (fs.existsSync(tcPath)) {
-      sem = getTsconfigSemanticsForPath(tcPath);
+      found = tcPath;
       break;
     }
     const parent = path.dirname(cur);
@@ -962,14 +1218,19 @@ function getTsconfigSemanticsForDir(startDir: string | null | undefined): Tsconf
     cur = parent;
   }
   for (let i = 0; i < visited.length; i++) {
-    dirTsconfigCache.set(visited[i], sem);
+    dirTsconfigCache.set(visited[i], found);
   }
-  return sem;
+  return found;
+}
+
+function getTsconfigSemanticsForDir(startDir: string | null | undefined): TsconfigSemantics | null {
+  return getTsconfigSemanticsForPath(findTsconfigPathForDir(startDir));
 }
 
 function getTsconfigSemanticsForFile(filePath: string, fallbackRoot: string | null): TsconfigSemantics | null {
   if (path.isAbsolute(filePath)) {
-    const sem = getTsconfigSemanticsForDir(path.dirname(filePath));
+    const tcPath = findTsconfigPathForDir(path.dirname(filePath));
+    const sem = tcPath ? getTsconfigSemanticsForPath(selectTsconfigForFile(tcPath, filePath)) : null;
     if (sem !== null) return sem;
   }
   if (fallbackRoot && path.isAbsolute(fallbackRoot)) {
@@ -991,9 +1252,9 @@ function hasCustomTsconfigJsxImportSource(rootDir?: string): boolean {
 function isSemIncompatibleForBuiltinExclude(sem: TsconfigSemantics | null, explicitTarget: string | undefined): boolean {
   if (!sem) return false;
   if (explicitTarget === undefined && sem.unsupportedTarget) return true;
-  const effTarget = explicitTarget !== undefined ? explicitTarget : (sem.target || 'esnext');
-  if (needsClassFieldDelegation(sem, effTarget)) return true;
-  return false;
+  // A default that differs from native fields is settled per file, inside the transform hook.
+  if (sem.useDefineForClassFields === undefined) return false;
+  return needsClassFieldDelegation(sem, explicitTarget ?? 'esnext');
 }
 
 const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.worktree', 'coverage', '.vite']);
@@ -1295,6 +1556,16 @@ function escapeRegExpSegment(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * The modules that pulsec takes over from the built-in transform. Only the path in front of `?` counts: the block of an
+ * Astro or Vue file ends in `lang.ts` too and stays with Vite, as do declaration files.
+ */
+function buildBuiltinExcludeRegex(includesJsx: boolean, includeNodeModules: boolean): RegExp {
+  const outsideNodeModules = includeNodeModules ? '' : '(?![^?]*[\\/\\\\]node_modules[\\/\\\\])';
+  const extensions = includesJsx ? '[cm]?ts|tsx|jsx' : '[cm]?ts';
+  return new RegExp(`^${outsideNodeModules}[^?]*(?<!\\.d)\\.(?:${extensions})(?:\\?|$)`, 'i');
+}
+
 function buildSolidJsxPackageExcludeRegex(pkgNames: readonly string[]): RegExp | null {
   if (!pkgNames || pkgNames.length === 0) return null;
   const alternatives: string[] = [];
@@ -1318,11 +1589,15 @@ function clearSolidPkgCache(): void {
 function clearTsconfigCache(): void {
   tsconfigPathCache.clear();
   dirTsconfigCache.clear();
+  fileTsconfigCache.clear();
   clearSolidPkgCache();
 }
 
 module.exports = {
   createPulsecTransform,
+  createBuiltinDelegate: (options: PulsecTransformOptions, isVitest: boolean): BuiltinDelegate =>
+    createBuiltinDelegate(options, compile, isVitest),
+  buildBuiltinExcludeRegex,
   isTransformablePath,
   hasSkipQuery,
   offsetToLineColumn,

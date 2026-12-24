@@ -350,15 +350,15 @@ test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class 
     const expOut = expPlugin.transform('export const C = () => <div/>;\n', path.join(expDir, 'C.tsx'));
     assert.ok(expOut && expOut.code.includes('react/jsx-runtime'));
 
-    // 8e. useDefineForClassFields: true on pre-ES2022 target delegates class files.
+    // 8e. The output is always ESNext, so useDefineForClassFields: true keeps native fields on a pre-ES2022 target.
     const pre22Dir = path.join(tmp, 'pre22-define');
     fs.mkdirSync(pre22Dir, { recursive: true });
     fs.writeFileSync(path.join(pre22Dir, 'tsconfig.json'), JSON.stringify({
       compilerOptions: { target: 'es2020', useDefineForClassFields: true },
     }));
     const pre22Plugin = pulsec();
-    assert.equal(pre22Plugin.config({ root: pre22Dir }), undefined);
-    assert.equal(pre22Plugin.transform('export class Base { x = 1; }\n', path.join(pre22Dir, 'base.ts')), null);
+    assert.ok(pre22Plugin.config({ root: pre22Dir }).esbuild.exclude instanceof RegExp);
+    assert.match(pre22Plugin.transform('export class Base { x = 1; }\n', path.join(pre22Dir, 'base.ts')).code, /class Base \{ x = 1; \}/);
 
     // 8f. jsx: "react-jsxdev" delegates .tsx so jsxDEV + source locations are preserved.
     const devJsxDir = path.join(tmp, 'jsxdev');
