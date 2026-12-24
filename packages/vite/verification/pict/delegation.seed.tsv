@@ -1,0 +1,12 @@
+Plugin	Shape	Target	Define	Verbatim	Builtin	Content
+vite	direct	unset	unset	unset	excluded	class_fields
+vite	references	ES2022	unset	unset	excluded	type_import
+vite	references	ES2022	false	unset	excluded	class_fields
+vite	outside_root	ESNext	false	unset	excluded	class_fields
+vite	direct	ES2020	unset	unset	excluded	class_fields
+vite	direct	ES2017	unset	unset	excluded	downlevel_syntax
+vitest	direct	unset	unset	unset	excluded	class_fields
+vitest	build_dir	ES2022	false	unset	excluded	class_fields
+vitest	references	unset	unset	unset	excluded	legacy_decorator
+vitest	direct	ES2022	unset	unset	excluded	modern_syntax
+vitest	direct	ES2022	false	unset	disabled	class_fields

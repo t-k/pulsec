@@ -5,9 +5,10 @@ Ultra-fast Vite TypeScript, TSX, and JSX transform plugin powered by [`pulsec`](
 ## Features
 
 - **`enforce: 'pre'` + Vite 5-7 `esbuild` / Vite 8+ `oxc` native integration**: Automatically targets `oxc.exclude` / `oxc: false` on Vite 8+ (Rolldown) and `esbuild.exclude` / `esbuild: false` on Vite 5–7 to avoid double transpilation.
-- **`tsconfig.json` semantic compatibility**: Automatically resolves `tsconfig.json` (including `extends` chains) for `jsx`, `jsxImportSource`, `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`, `useDefineForClassFields`, and `target`, delegating incompatible settings (such as Preact/Solid custom JSX runtimes, non-native class field semantics, or legacy ES5 targets) to Vite's built-in pipeline where supported. For `.cts` files, Pulsec applies the class field setting directly. Non-native class field transforms require `typescript`.
+- **`tsconfig.json` semantic compatibility**: Automatically resolves `tsconfig.json` (including `extends` chains and project `references`) for `jsx`, `jsxImportSource`, `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`, `useDefineForClassFields`, `verbatimModuleSyntax`, and `target`. As in Vite, the output is ESNext and `target` only decides the default of `useDefineForClassFields`; set the plugin option `target` to lower syntax.
+- **Vite's own transform where it is needed**: Modules with custom JSX runtimes (Preact, Solid), assigned class fields, standard decorators, `accessor` or `using` go to the OXC or esbuild transform of the installed Vite, so they never stay TypeScript. For `.cts` files and decorator metadata, Pulsec applies the class field setting itself, which requires `typescript`.
 - **Framework-friendly**: Supports React, SolidJS (`jsx: 'preserve'` / `solid-js` delegation), Preact, Vue SFC (`?vue&type=script&lang.ts`), Astro, and NestJS decorator metadata.
-- **Zero-regex hot-path filtering**: Instantly skips `?raw`/`?url`/`?worker`/`?inline` asset queries, `node_modules`, and plain `.js` files.
+- **Zero-regex hot-path filtering**: Instantly skips `?raw`/`?url`/`?worker` asset queries, `node_modules`, and plain `.js` files.
 - **In-memory LRU cache**: Instant cache hits on repeated HMR / multi-environment transforms.
 
 ## Usage
@@ -20,6 +21,10 @@ export default defineConfig({
   plugins: [pulsec()],
 });
 ```
+
+## Solid Fast Refresh
+
+With `jsx: 'solid'`, an edit inside a component updates it in place. An edit to other code of the module (a constant, a helper, an import) invalidates the module. A module that calls `render()` or `hydrate()` does not accept updates, so editing it reloads the page. Keep components in files of their own to preserve their state.
 
 ## CSS minification
 

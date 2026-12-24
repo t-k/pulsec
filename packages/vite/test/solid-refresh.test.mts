@@ -416,3 +416,86 @@ test('refreshSolid shifts VLQ source map generated columns across inline inserti
     );
   }
 });
+
+const VIEW = '_pSolid.template("<p></p>");';
+
+test('M4: an edit outside of the components invalidates, and a comment or a move does not', async () => {
+  const source = (label, helper = 'label') =>
+    `const LABEL = ${JSON.stringify(label)}; const read = () => LABEL + ${JSON.stringify(helper)};\n` +
+    `export function App() { ${VIEW} return read(); }`;
+  for (const [updated, invalidations] of [
+    [source('new'), 1],
+    [source('old', 'changed'), 1],
+    [`import "data:text/javascript,1";${source('old')}`, 1],
+    [`// comment\n\n${source('old')}`, 0],
+    [source('old').replace('return read()', 'return read() + "!"'), 0],
+  ]) {
+    const { hot, edit } = await session();
+    const mounted = (await edit(source('old'))).App({});
+    assert.equal(mounted(), 'oldlabel');
+    await edit(updated);
+    assert.equal(hot.invalidations, invalidations, updated);
+    if (updated.endsWith('"!"; }')) assert.equal(mounted(), 'oldlabel!');
+  }
+});
+
+test('M4: components that share a private context stay on the same module version', async () => {
+  const { hot, edit } = await session();
+  const source = suffix => [
+    'const Ctx = { value: "default" };',
+    `function Reader() { ${VIEW} return Ctx.value + ${JSON.stringify(suffix)}; }`,
+    `export function App() { ${VIEW} Ctx.value = "provided"; return _pSolid.createComponent(Reader, {}); }`,
+  ].join('\n');
+  const mounted = (await edit(source(''))).App({});
+  assert.equal(mounted()(), 'provided');
+  await edit(source('!'));
+  assert.equal(hot.invalidations, 0);
+  assert.equal(mounted()(), 'provided!');
+});
+
+test('M4: stateless module code does not re-run unchanged components', () => {
+  const shared = code => /\$\$registry\([^;]*,(true|false)\);/.exec(
+    setup().transform(`${web}${code}\nexport function App() { ${VIEW} }`, '/app/App.tsx').code)[1];
+  for (const code of ['', 'const a = 1, b = -1, c = `x`, d = () => 1;', 'function help() {}', 'export const e = "e";']) {
+    assert.equal(shared(code), 'false', code);
+  }
+  for (const code of ['const s = make();', 'let n = 0;', 'class K {}', 'export const o = {};', 'const t = `${App}`;']) {
+    assert.equal(shared(code), 'true', code);
+  }
+});
+
+test('M4: the generated runtime helpers do not count as module code', () => {
+  const real = require('../dist/transform.cjs').createPulsecTransform;
+  assert.equal(typeof real, 'function');
+  const { compile } = require('../../../dist/compiler.cjs');
+  const { refreshSolid } = require('../dist/solid-refresh.cjs');
+  const signature = source => /\$\$registry\([^,]*,"([^"]+)"/.exec(
+    refreshSolid(compile(source, { file: 'App.tsx', jsx: 'solid' }).code).code)[1];
+  const one = signature('export function App() { return <p>one</p>; }');
+  assert.equal(signature('export function App() { return <p class="x" onClick={() => 1}>{f()}<svg/></p>; }'), one);
+  assert.notEqual(signature('const f = 1; export function App() { return <p>one</p>; }'), one);
+});
+
+test('M5: a module that mounts an application does not accept itself', () => {
+  const app = `function App() { ${VIEW} }`;
+  const code = (imports, mount) => `${web}${imports}\n${app}\n${mount}`;
+  const isRefreshed = source => setup().transform(source, '/app/index.tsx').code !== source;
+  for (const [imports, mount] of [
+    ['import { render } from "solid-js/web";', 'render(() => App(), root);'],
+    ['import { hydrate } from "solid-js/web";', 'hydrate(() => App(), root);'],
+    ['import { render as mount } from "solid-js/web";', 'if (root) { const dispose = mount(() => App(), root); }'],
+    ['import * as Web from "solid-js/web";', 'Web.render(() => App(), root);'],
+    ['import * as Web from "solid-js/web";', 'Web["hydrate"](() => App(), root);'],
+    ['import { render } from "solid-js/web";', 'function start() { render(() => App(), root); } start();'],
+  ]) {
+    assert.equal(isRefreshed(code(imports, mount)), false, mount);
+  }
+  for (const [imports, mount] of [
+    ['import { Portal } from "solid-js/web";', 'export { App };'],
+    ['import { render } from "./own";', 'render(1);'],
+    ['import { render } from "solid-js/web";', 'function own(render) { render(); }'],
+    ['import * as Web from "solid-js/web";', 'other.render(1);'],
+  ]) {
+    assert.equal(isRefreshed(code(imports, mount)), true, mount);
+  }
+});

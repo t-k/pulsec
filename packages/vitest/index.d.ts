@@ -55,7 +55,7 @@ export interface PulsecVitestPlugin {
     esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
     oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
   }): void;
-  transform(code: string, id: string): { code: string; map: SourceMapV3 | { mappings: '' } } | null;
+  transform(code: string, id: string, options?: { ssr?: boolean }): { code: string; map: SourceMapV3 | { mappings: '' } } | null | Promise<{ code: string; map: SourceMapV3 | { mappings: '' } } | null>;
 }
 
 export function pulsecVitest(options?: PulsecVitestOptions): PulsecVitestPlugin;

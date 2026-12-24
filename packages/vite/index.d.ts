@@ -43,9 +43,10 @@ export interface PulsecViteOptions {
    */
   cssMinify?: boolean;
   /**
-   * Automatically read `tsconfig.json` (`extends` chain included) to align `jsx`, `jsxImportSource`,
+   * Automatically read `tsconfig.json` (`extends` chain and `references` included) to align `jsx`, `jsxImportSource`,
    * `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`,
-   * `useDefineForClassFields`, and `target` (default: `true`; pass `false` to disable or a file path).
+   * `useDefineForClassFields`, and `verbatimModuleSyntax`. Its `target` only decides the default of
+   * `useDefineForClassFields` (default: `true`; pass `false` to disable or a file path).
    */
   tsconfig?: boolean | string;
   /** Maximum number of entries in the in-memory LRU transform cache (default: `512`, `0` disables). */
@@ -85,7 +86,7 @@ export interface PulsecVitePlugin {
   }): void;
   resolveId(id: string): string | null;
   load(id: string): string | null;
-  transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+  transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null | Promise<PulsecTransformResult | null>;
   generateBundle?: {
     order: 'post';
     handler(outputOptions: unknown, bundle: Record<string, { type: 'asset' | 'chunk'; fileName: string; source?: string | Uint8Array }>): void;

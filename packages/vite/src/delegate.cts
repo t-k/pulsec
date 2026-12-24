@@ -1,0 +1,281 @@
+'use strict';
+
+import type {
+  Delegation,
+  PulsecTransformEngine,
+  PulsecTransformOptions,
+  PulsecTransformResult,
+  SourceMapLike,
+} from './transform.cjs';
+
+// Runs Vite's own transform (OXC on Vite 8+, esbuild on Vite 5-7) for the modules that pulsec leaves to it.
+// `config()` takes TypeScript away from the built-in plugin as a whole, while pulsec decides per module. A module that
+// neither of them handles would reach the browser or Node.js as TypeScript.
+
+const { composeSourceMaps } = require('./source-map.cjs') as {
+  composeSourceMaps(outer: SourceMapLike, inner: SourceMapLike): SourceMapLike;
+};
+
+const { inlineHelpers } = require('./inline-helpers.cjs') as {
+  inlineHelpers(used: Record<string, unknown> | undefined): string | null;
+};
+
+type PatternList = string | RegExp | ReadonlyArray<string | RegExp> | null | undefined;
+
+interface BuiltinOptions {
+  include?: PatternList;
+  exclude?: PatternList;
+  jsxInject?: string;
+  jsxRefreshInclude?: unknown;
+  jsxRefreshExclude?: unknown;
+  jsx?: unknown;
+  [key: string]: unknown;
+}
+
+type BuiltinSetting = BuiltinOptions | false | undefined;
+
+interface BuiltinConfig {
+  oxc?: unknown;
+  esbuild?: unknown;
+}
+
+interface BuiltinTransformResult {
+  code: string;
+  map?: SourceMapLike | string | null;
+  helpersUsed?: Record<string, unknown>;
+}
+
+type BuiltinTransform = (code: string, filename: string, options: Record<string, unknown>) => Promise<BuiltinTransformResult>;
+
+interface ViteModule {
+  transformWithOxc?: BuiltinTransform;
+  transformWithEsbuild?: BuiltinTransform;
+}
+
+export interface HookContext {
+  environment?: { config?: { consumer?: string } };
+}
+
+export interface BuiltinDelegate {
+  /** Records what `config()` returned, for hooks that run before `configResolved()`. */
+  setConfigPatch(userConfig: BuiltinConfig | undefined, patch: BuiltinConfig | undefined): void;
+  setResolvedConfig(config: BuiltinConfig): void;
+  transform(
+    engine: PulsecTransformEngine,
+    code: string,
+    id: string,
+    context: HookContext | void,
+    ssr: boolean,
+  ): PulsecTransformResult | null | Promise<PulsecTransformResult>;
+}
+
+type CompileJsx = (code: string, options: { file: string; jsx: string; sourceMap: boolean }) => {
+  code: string | null;
+  sourceMap?: SourceMapLike | null;
+  diagnostics?: Array<{ code: string; message: string }>;
+};
+
+const DEFAULT_INCLUDE = /\.(?:m?ts|[jt]sx)$/;
+const DEFAULT_EXCLUDE = /\.js$/;
+
+function cleanUrl(id: string): string {
+  return id.replace(/[?#].*$/, '');
+}
+
+function asSetting(value: unknown): BuiltinSetting {
+  if (value === false) return false;
+  return value && typeof value === 'object' ? (value as BuiltinOptions) : undefined;
+}
+
+// Tests a Vite filter list. Returns null for a glob, which only Vite itself resolves.
+function matchesPatterns(patterns: PatternList, fallback: RegExp, id: string): boolean | null {
+  const list = patterns ? (Array.isArray(patterns) ? patterns : [patterns]) as ReadonlyArray<string | RegExp> : [];
+  if (list.length === 0) return fallback.test(id);
+  let unknown = false;
+  for (const pattern of list) {
+    if (typeof pattern === 'string') {
+      unknown = true;
+      continue;
+    }
+    pattern.lastIndex = 0;
+    const matched = pattern.test(id);
+    pattern.lastIndex = 0;
+    if (matched) return true;
+  }
+  return unknown ? null : false;
+}
+
+// Whether the built-in plugin certainly transforms the module. When in doubt the answer is no: transforming the
+// JavaScript that a delegated module became once more changes nothing.
+function builtinHandles(setting: BuiltinSetting, id: string): boolean {
+  if (setting === false) return false;
+  return [id, cleanUrl(id)].some(candidate =>
+    matchesPatterns(setting?.include, DEFAULT_INCLUDE, candidate) === true &&
+    matchesPatterns(setting?.exclude, DEFAULT_EXCLUDE, candidate) === false);
+}
+
+function toLang(virtualId: string): 'ts' | 'tsx' | 'js' | 'jsx' {
+  const ext = /\.([^./\\]+)$/.exec(virtualId)?.[1].toLowerCase();
+  if (ext === 'tsx' || ext === 'jsx') return ext;
+  return ext === 'js' || ext === 'mjs' || ext === 'cjs' ? 'js' : 'ts';
+}
+
+function toSourceMap(map: BuiltinTransformResult['map']): PulsecTransformResult['map'] {
+  if (!map) return { mappings: '' };
+  return typeof map === 'string' ? (JSON.parse(map) as SourceMapLike) : map;
+}
+
+// Runs OXC without the helper imports that nothing would resolve while the built-in transform is off.
+async function transformWithInlineHelpers(
+  transform: BuiltinTransform,
+  code: string,
+  id: string,
+  options: Record<string, unknown>,
+): Promise<BuiltinTransformResult> {
+  const result = await transform(code, id, { ...options, helpers: { mode: 'External' } });
+  const helpers = inlineHelpers(result.helpersUsed);
+  if (helpers === null) return transform(code, id, options);
+  if (helpers === '') return result;
+  const map = toSourceMap(result.map);
+  return { code: helpers + result.code, map: map.mappings ? { ...map, mappings: `;${map.mappings}` } : map };
+}
+
+// The options of the user or a framework plugin, without those of the built-in plugin itself. `refresh` needs the
+// runtime that only a module of the built-in pipeline gets.
+function inheritedOptions(setting: BuiltinSetting): Record<string, unknown> {
+  if (!setting) return {};
+  const { include, exclude, jsxInject, jsxRefreshInclude, jsxRefreshExclude, ...rest } = setting;
+  if (rest.jsx && typeof rest.jsx === 'object') rest.jsx = { ...rest.jsx, refresh: false };
+  return rest;
+}
+
+const TSCONFIG_JSX: Record<string, string> = { automatic: 'react-jsx', classic: 'react', preserve: 'preserve' };
+
+export function createBuiltinDelegate(
+  options: PulsecTransformOptions,
+  compile: CompileJsx,
+  isVitest: boolean,
+): BuiltinDelegate {
+  let builtin: BuiltinSetting;
+  let viteModule: Promise<ViteModule> | undefined;
+
+  const lowersSolidJsx = (delegation: Delegation): boolean =>
+    options.jsx === 'solid' && /\.[jt]sx$/i.test(delegation.virtualId);
+
+  // The built-in plugin reads the tsconfig by itself, so it does not know what only the plugin options say.
+  function needsPluginOptions(delegation: Delegation): boolean {
+    if (delegation.reason === 'jsx') return false;
+    return lowersSolidJsx(delegation) ||
+      options.experimentalDecorators !== undefined ||
+      options.emitDecoratorMetadata !== undefined ||
+      typeof options.tsconfig === 'string';
+  }
+
+  function compilerOptionsFor(delegation: Delegation): Record<string, unknown> {
+    const { sem } = delegation;
+    const merged: Record<string, unknown> = { ...sem?.compilerOptions };
+    // The nearest tsconfig is already chosen here, and a missing one means native fields.
+    merged.useDefineForClassFields = sem ? sem.definesClassFields : true;
+    if (options.experimentalDecorators !== undefined) merged.experimentalDecorators = options.experimentalDecorators;
+    if (options.emitDecoratorMetadata !== undefined) merged.emitDecoratorMetadata = options.emitDecoratorMetadata;
+    if (options.jsx !== undefined && TSCONFIG_JSX[options.jsx]) merged.jsx = TSCONFIG_JSX[options.jsx];
+    return merged;
+  }
+
+  async function runBuiltin(
+    code: string,
+    delegation: Delegation,
+    sourceMap: boolean,
+    runsInNode: boolean,
+  ): Promise<PulsecTransformResult> {
+    const vite = await (viteModule ??= import('vite') as unknown as Promise<ViteModule>);
+    const inherited = inheritedOptions(builtin);
+    const compilerOptions = compilerOptionsFor(delegation);
+    const lang = toLang(delegation.virtualId);
+    const preservesJsx = lowersSolidJsx(delegation) || options.jsx === 'preserve';
+    // Syntax that this Node.js cannot run has to be lowered for it.
+    const fallbackTarget = delegation.reason === 'syntax' && runsInNode
+      ? `node${process.versions.node.split('.')[0]}`
+      : 'esnext';
+    const target = options.target ?? inherited.target ?? fallbackTarget;
+    const shared = { ...inherited, target, sourcemap: sourceMap, ...(preservesJsx ? { jsx: 'preserve' } : null) };
+    let result: BuiltinTransformResult;
+    if (typeof vite.transformWithOxc === 'function') {
+      const oxcOptions = { ...shared, lang, tsconfig: { compilerOptions } };
+      result = builtin === false
+        ? await transformWithInlineHelpers(vite.transformWithOxc, code, delegation.id, oxcOptions)
+        : await vite.transformWithOxc(code, delegation.id, oxcOptions);
+    } else if (typeof vite.transformWithEsbuild === 'function') {
+      // As a string, the tsconfig replaces the one that Vite would look up again.
+      result = await vite.transformWithEsbuild(code, delegation.id, {
+        charset: 'utf8',
+        ...shared,
+        loader: lang,
+        keepNames: false,
+        minify: false,
+        minifyIdentifiers: false,
+        minifySyntax: false,
+        minifyWhitespace: false,
+        treeShaking: false,
+        tsconfigRaw: JSON.stringify({ compilerOptions }),
+      });
+    } else {
+      throw new Error('[pulsec] The installed Vite has neither transformWithOxc nor transformWithEsbuild');
+    }
+    return { code: result.code, map: sourceMap ? toSourceMap(result.map) : { mappings: '' } };
+  }
+
+  // esbuild cannot emit decorator metadata, so an error is better than metadata that silently goes missing.
+  async function assertKeepsMetadata(delegation: Delegation): Promise<void> {
+    const emitsMetadata = options.emitDecoratorMetadata ?? delegation.sem?.emitDecoratorMetadata;
+    if (!delegation.error || !emitsMetadata) return;
+    const vite = await (viteModule ??= import('vite') as unknown as Promise<ViteModule>);
+    if (typeof vite.transformWithOxc !== 'function') throw delegation.error;
+  }
+
+  async function run(
+    code: string,
+    delegation: Delegation,
+    sourceMap: boolean,
+    runsInNode: boolean,
+  ): Promise<PulsecTransformResult> {
+    await assertKeepsMetadata(delegation);
+    const result = await runBuiltin(code, delegation, sourceMap, runsInNode);
+    if (!lowersSolidJsx(delegation)) {
+      const inject = builtin && builtin.jsxInject;
+      return inject && /\.[jt]sx\b/.test(delegation.id) ? { ...result, code: `${inject};${result.code}` } : result;
+    }
+    // Vite has removed the types and set the class semantics. What is left is JSX for pulsec to lower.
+    const file = delegation.virtualId.replace(/\.[jt]sx$/i, '.jsx');
+    const lowered = compile(result.code, { file, jsx: 'solid', sourceMap });
+    if (lowered.code === null) {
+      const first = lowered.diagnostics?.[0];
+      throw new Error(`[pulsec] ${first?.code ?? 'COMPILE_ERROR'}: ${first?.message ?? 'Compilation failed'} (${delegation.virtualId})`);
+    }
+    const map = sourceMap && lowered.sourceMap ? composeSourceMaps(lowered.sourceMap, result.map) : { mappings: '' as const };
+    return { code: lowered.code, map };
+  }
+
+  return {
+    setConfigPatch(userConfig, patch) {
+      const settings = [patch?.oxc, patch?.esbuild, userConfig?.oxc, userConfig?.esbuild].map(asSetting);
+      builtin = settings.includes(false) ? false : settings.find(setting => setting !== undefined);
+    },
+    setResolvedConfig(config) {
+      // Vite 8 resolves both keys and reads `oxc`.
+      if ('oxc' in config && config.oxc !== undefined) builtin = asSetting(config.oxc);
+      else if ('esbuild' in config && config.esbuild !== undefined) builtin = asSetting(config.esbuild);
+    },
+    transform(engine, code, id, context, ssr) {
+      const outcome = engine.resolve(code, id);
+      if (outcome.kind === 'output') return outcome.output;
+      if (outcome.kind === 'skip') return null;
+      if (!needsPluginOptions(outcome) && builtinHandles(builtin, id)) return null;
+      const consumer = context ? context.environment?.config?.consumer : undefined;
+      const runsInNode = consumer === undefined ? ssr || isVitest : consumer === 'server';
+      return run(code, outcome, engine.sourceMap, runsInNode);
+    },
+  };
+}
+
+module.exports = { createBuiltinDelegate };

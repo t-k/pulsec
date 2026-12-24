@@ -1,11 +1,15 @@
 import type { Program, Node } from 'estree';
 
+const { createHash } = require('node:crypto') as typeof import('node:crypto');
+
 const refreshId = 'virtual:pulsec-solid-refresh';
 const refreshRuntime = `
 import { createSignal, createMemo, untrack, getOwner, onCleanup, batch } from "solid-js";
 
-export function $$registry(previous) {
-  return { components: new Map(), previous, exports: new Map() };
+// "signature" identifies the module code outside of its components. "shared" tells that this code creates values (a
+// context, a signal, a class) that the components of one module version have to have in common.
+export function $$registry(previous, signature, shared) {
+  return { components: new Map(), previous, exports: new Map(), signature, shared };
 }
 
 export function $$component(registry, name, fn) {
@@ -38,7 +42,7 @@ export function $$accept(prev, next, mod, hot) {
   };
   try {
     if (!mod || next?.previous !== prev || !prev.exports || !next.exports ||
-        prev.components.size !== next.components.size ||
+        prev.signature !== next.signature || prev.components.size !== next.components.size ||
         Object.keys(mod).length !== prev.exports.size) return invalidate();
     for (const [name, value] of prev.exports) {
       if (!Object.hasOwn(mod, name) || !Object.is(value, mod[name])) return invalidate();
@@ -48,13 +52,11 @@ export function $$accept(prev, next, mod, hot) {
     }
     next.previous = undefined;
     if (prev) prev.previous = undefined;
+    const changed = [...next.components].filter(([name, entry]) => prev.components.get(name)?.source !== entry.source);
+    // An unchanged component still reads the shared values of the previous module version.
+    const updated = next.shared && changed.length > 0 ? [...next.components] : changed;
     batch(() => {
-      for (const [name, entry] of next.components) {
-        const prevEntry = prev.components.get(name);
-        if (!prevEntry || prevEntry.source !== entry.source) {
-          entry.sig[1](() => entry.fn);
-        }
-      }
+      for (const [, entry] of updated) entry.sig[1](() => entry.fn);
     });
   } catch {
     invalidate();
@@ -81,43 +83,10 @@ type Positioned = Node & { start: number; end: number };
 const start = (node: Node) => (node as Positioned).start;
 const end = (node: Node) => (node as Positioned).end;
 
-const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const VLQ_LOOKUP = new Int8Array(128).fill(-1);
-for (let i = 0; i < VLQ_CHARS.length; i++) VLQ_LOOKUP[VLQ_CHARS.charCodeAt(i)] = i;
-
-function decodeVlqSegment(segment: string): number[] {
-  const values: number[] = [];
-  let i = 0;
-  while (i < segment.length) {
-    let result = 0;
-    let shift = 0;
-    let continuation: boolean;
-    do {
-      const code = segment.charCodeAt(i++);
-      const digit = code < 128 ? VLQ_LOOKUP[code] : -1;
-      if (digit === -1) return values;
-      continuation = (digit & 32) !== 0;
-      result += (digit & 31) << shift;
-      shift += 5;
-    } while (continuation && i < segment.length);
-    const negative = (result & 1) === 1;
-    result >>= 1;
-    values.push(negative ? -result : result);
-  }
-  return values;
-}
-
-function encodeVlq(value: number): string {
-  let vlq = value < 0 ? ((-value) << 1) | 1 : value << 1;
-  let out = '';
-  do {
-    let digit = vlq & 31;
-    vlq >>>= 5;
-    if (vlq > 0) digit |= 32;
-    out += VLQ_CHARS[digit];
-  } while (vlq > 0);
-  return out;
-}
+const { decodeVlqSegment, encodeVlq } = require('./source-map.cjs') as {
+  decodeVlqSegment(segment: string): number[];
+  encodeVlq(value: number): string;
+};
 
 function shiftSourceMapColumns(
   map: SourceMapLike,
@@ -341,6 +310,87 @@ function isSolidComponent(fn: FunctionNode, solidBindings: ReadonlySet<string>):
   return referencesBinding(fn, solidBindings, new Set());
 }
 
+const MOUNT_FUNCTIONS = new Set(['render', 'hydrate']);
+
+// Whether the module mounts an application. Running it again would mount a second one next to the first.
+function mountsApplication(body: Program['body']): boolean {
+  const mounts = new Set<string>();
+  const namespaces = new Set<string>();
+  for (const statement of body) {
+    if (statement.type !== 'ImportDeclaration' || statement.source.value !== 'solid-js/web') continue;
+    for (const spec of statement.specifiers) {
+      if (spec.type === 'ImportNamespaceSpecifier') namespaces.add(spec.local.name);
+      else if (spec.type === 'ImportSpecifier') {
+        const imported = spec.imported.type === 'Identifier' ? spec.imported.name : spec.imported.value;
+        if (MOUNT_FUNCTIONS.has(String(imported))) mounts.add(spec.local.name);
+      }
+    }
+  }
+  const usesNamespaceMount = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(usesNamespaceMount);
+    if (!isAstNode(value)) return false;
+    if (value.type === 'MemberExpression' && isAstNode(value.object) && value.object.type === 'Identifier' &&
+        namespaces.has(String(value.object.name)) && isAstNode(value.property)) {
+      const { property } = value;
+      if (MOUNT_FUNCTIONS.has(String(property.type === 'Literal' ? property.value : property.name))) return true;
+    }
+    return Object.values(value).some(usesNamespaceMount);
+  };
+  const statements = body.filter(statement => statement.type !== 'ImportDeclaration');
+  return (mounts.size > 0 && statements.some(statement => referencesBinding(statement, mounts, new Set()))) ||
+    (namespaces.size > 0 && usesNamespaceMount(statements));
+}
+
+// Runtime imports and helpers that the compiler puts in front of the module. They follow the JSX of the components.
+function isGeneratedStatement(statement: Program['body'][number]): boolean {
+  const isGenerated = (id: unknown): boolean =>
+    isAstNode(id) && id.type === 'Identifier' && String(id.name).startsWith('_pSolid');
+  if (statement.type === 'ImportDeclaration') {
+    return statement.specifiers.length > 0 && statement.specifiers.every(spec => isGenerated(spec.local));
+  }
+  if (statement.type === 'FunctionDeclaration') return isGenerated(statement.id);
+  return statement.type === 'VariableDeclaration' && statement.declarations.every(({ id }) => isGenerated(id));
+}
+
+function isStatelessValue(node: Node | null | undefined): boolean {
+  switch (node?.type) {
+    case 'ArrowFunctionExpression':
+    case 'FunctionExpression':
+    case 'Literal':
+      return true;
+    case 'UnaryExpression':
+      return isStatelessValue(node.argument);
+    case 'TemplateLiteral':
+      return node.expressions.length === 0;
+    default:
+      return false;
+  }
+}
+
+// Whether the statement creates a value with an identity or a state of its own.
+function createsSharedValue(statement: Program['body'][number]): boolean {
+  const node = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+  if (node?.type === 'ClassDeclaration') return true;
+  return node?.type === 'VariableDeclaration' &&
+    node.declarations.some(({ init }) => node.kind !== 'const' || !isStatelessValue(init));
+}
+
+// The code that a component update does not replace, with a placeholder for each component.
+function signModuleCode(code: string, body: Program['body'], components: ReadonlyArray<readonly [Node, string]>): string {
+  const hash = createHash('sha256');
+  for (const statement of body) {
+    if (isGeneratedStatement(statement)) continue;
+    let from = start(statement);
+    for (const [node, name] of components) {
+      if (start(node) < from || end(node) > end(statement)) continue;
+      hash.update(code.slice(from, start(node))).update(`\0component ${name}\0`);
+      from = end(node);
+    }
+    hash.update(code.slice(from, end(statement))).update('\0');
+  }
+  return hash.digest('base64url').slice(0, 22);
+}
+
 // Use Vite's own lexer/parser so regexp, template interpolation and ASI follow
 // the same grammar as the module loader. Only visit direct program children.
 function refreshSolid(
@@ -365,6 +415,8 @@ function refreshSolid(
     }
   }
   if (!solidBindings.size) return { code, map: inputMap };
+  // Without a self-accepting module, Vite reloads the page, which starts from an empty root.
+  if (mountsApplication(body)) return { code, map: inputMap };
   // Native Solid JSX lowering wraps DOM creation in top-level `_pSolid*` helpers (e.g. `_pSolidDom`).
   for (const statement of body) {
     if (
@@ -383,11 +435,13 @@ function refreshSolid(
   const api = prefix + 'Refresh';
   const edits: [number, string][] = [];
   const bindings: string[] = [];
+  const components: [Node, string][] = [];
   let safe = true;
   let header = '';
   let offset = code.startsWith('#!') ? code.indexOf('\n') + 1 : 0;
   const record = (name: string, local: string) => bindings.push(`${reg}.exports.set(${JSON.stringify(name)},${local});`);
   function wrap(node: Node, name: string) {
+    components.push([node, name]);
     edits.push([start(node), `${api}.$$component(${reg},"${name}",`], [end(node), ')']);
   }
   for (const statement of body) {
@@ -412,6 +466,7 @@ function refreshSolid(
       if (named || def) record(def ? 'default' : name, name);
       if (/^[A-Z]/.test(name) && isSolidComponent(node as FunctionNode, solidBindings)) {
         // Keep function hoisting, including calls before the declaration.
+        components.push([node as Node, name]);
         header += `${name}=${api}.$$component(${reg},"${name}",${name});`;
       }
     } else if (def && (node.type === 'FunctionDeclaration' || node.type === 'ArrowFunctionExpression')) {
@@ -436,8 +491,10 @@ function refreshSolid(
     else if (named || def) safe = false;
   }
   if (!header && !edits.length) return { code, map: inputMap };
+  const signature = signModuleCode(code, body, components);
+  const shared = body.some(statement => !isGeneratedStatement(statement) && createsSharedValue(statement));
   // Insert without newlines to retain the compiler's generated line numbers.
-  edits.push([offset, `;import * as ${api} from "${refreshId}";const ${reg}=${api}.$$registry(import.meta.hot?.data.pulsecSolid);${header}`]);
+  edits.push([offset, `;import * as ${api} from "${refreshId}";const ${reg}=${api}.$$registry(import.meta.hot?.data.pulsecSolid,"${signature}",${shared});${header}`]);
   const sortedEdits = edits.sort((a, b) => a[0] - b[0]);
   let cursor = 0;
   let output = '';

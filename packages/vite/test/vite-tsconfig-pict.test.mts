@@ -51,7 +51,7 @@ function sourceAndId(dir, fileKind) {
   }
 }
 
-test(`Vite 8 / tsconfig semantic PICT matrix (${rows.length} rows)`, () => {
+test(`Vite 8 / tsconfig semantic PICT matrix (${rows.length} rows)`, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-tc-pict-'));
   try {
     for (let i = 0; i < rows.length; i++) {
@@ -85,7 +85,8 @@ test(`Vite 8 / tsconfig semantic PICT matrix (${rows.length} rows)`, () => {
       }
 
       const { id, code } = sourceAndId(dir, row.FileKind);
-      const out = plugin.transform(code, id);
+      // A class under a tsconfig without a `target` goes through Vite's own transform inside the hook.
+      const out = await plugin.transform(code, id);
 
       const delegatedByTarget = row.TsconfigMode === 'target_es5';
       const delegatedByClassFields = row.TsconfigMode === 'legacy_class_fields' && row.FileKind === 'ts_class';

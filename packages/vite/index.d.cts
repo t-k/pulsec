@@ -62,7 +62,7 @@ declare namespace pulsec {
     }): void;
     resolveId(id: string): string | null;
     load(id: string): string | null;
-    transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null;
+    transform(code: string, id: string, options?: { ssr?: boolean }): PulsecTransformResult | null | Promise<PulsecTransformResult | null>;
     generateBundle?: {
       order: 'post';
       handler(outputOptions: unknown, bundle: Record<string, { type: 'asset' | 'chunk'; fileName: string; source?: string | Uint8Array }>): void;
