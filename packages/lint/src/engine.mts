@@ -542,10 +542,24 @@ export const noMisusedPromises: Rule = defineRule({
       }
       return pType
     }
+    /** 標準の`Promise.prototype.finally`か。コールバックが返すPromiseは待たれるので、放置にならない。 */
+    function isPromiseFinally(sig: TsTypes.Signature | undefined): boolean {
+      const decl = sig?.declaration
+      return (
+        !!decl &&
+        ts.isMethodSignature(decl) &&
+        ts.isIdentifier(decl.name) &&
+        decl.name.text === 'finally' &&
+        ts.isInterfaceDeclaration(decl.parent) &&
+        decl.parent.name.text === 'Promise' &&
+        decl.getSourceFile().isDeclarationFile
+      )
+    }
     function checkCallArgs(call: TsTypes.CallExpression | TsTypes.NewExpression): void {
       const args = call.arguments
       if (!args || args.length === 0) return
       const sig = checker.getResolvedSignature(call)
+      if (isPromiseFinally(sig)) return
       const params = sig?.getParameters() ?? []
       let totalArgs: number | undefined = 0
       for (const arg of args) {
@@ -990,20 +1004,27 @@ function acceptsFalsyPrimitive(checker: TsTypes.TypeChecker, type: TsTypes.Type)
   return false
 }
 
-/** 式が未検査インデックスアクセスにより実行時undefinedになり得るか。 */
+/** 式の判定が、実行時にundefinedになり得る未検査インデックスアクセスに左右されるか。`v2/lint.h`の同名の判定に揃える。 */
 function isPossiblyUncheckedIndex(checker: TsTypes.TypeChecker, expr: TsTypes.Expression): boolean {
   let cur = expr
-  while (ts.isParenthesizedExpression(cur)) cur = cur.expression
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isNonNullExpression(cur) ||
+    (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken)
+  )
+    cur = ts.isPrefixUnaryExpression(cur) ? cur.operand : cur.expression
   if (ts.isBinaryExpression(cur)) {
     const op = cur.operatorToken.kind
-    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+    if (
+      op === ts.SyntaxKind.AmpersandAmpersandToken ||
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken
+    ) {
       return isPossiblyUncheckedIndex(checker, cur.left) || isPossiblyUncheckedIndex(checker, cur.right)
     }
     if (
-      op === ts.SyntaxKind.BarBarToken ||
-      op === ts.SyntaxKind.QuestionQuestionToken ||
-      op === ts.SyntaxKind.EqualsToken ||
-      op === ts.SyntaxKind.CommaToken
+      op === ts.SyntaxKind.CommaToken ||
+      (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
     ) {
       return isPossiblyUncheckedIndex(checker, cur.right)
     }

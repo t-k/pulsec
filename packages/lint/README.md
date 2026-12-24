@@ -20,7 +20,7 @@ npx pulsec-lint --preset strict --stats src
 
 Type-aware rules use `tsconfig.json` in the working directory unless `--tsconfig` or a config file names another one. Parent directories are not searched. `--no-tsconfig` turns this off and selects the default options listed under [Running and testing rules](#running-and-testing-rules). Files the project does not cover, such as JavaScript without `allowJs`, get only the syntax rules. One line on stderr names the file, or gives the count if there are several. If the discovered `tsconfig.json` covers none of the files, for example because it only lists project references, the CLI exits with status 2 and asks for `--tsconfig`.
 
-On TypeScript 7, or without TypeScript, the type-aware rules run only through the native `pulsec-check-c`, which needs a tsconfig. When it cannot run them, the CLI exits with status 2 and prints the reason, such as `unsupported compilerOptions.allowJs=true`. It never drops requested or default rules to report success. Pass `--syntax` if `no-debugger` alone is enough.
+On TypeScript 7, or without TypeScript, the type-aware rules run only through the native `pulsec-check-c`, which needs a tsconfig. When it cannot run them, the CLI exits with status 2 and prints the reason, such as `unsupported compilerOptions.allowJs=true` or a TypeScript file outside the tsconfig. It never drops requested or default rules to report success. Pass `--syntax` if `no-debugger` alone is enough.
 
 Without `--config`, the CLI loads the first of `pulsec-lint.config.mjs`, `.js`, `.cjs`, `.mts` and `.ts` in the working directory. Parent directories are not searched. The config is an executable module, so pass `--no-config` when linting a directory you do not trust.
 
@@ -114,7 +114,7 @@ new RuleTester().run(noDebugger, {
 ```
 
 - `--json` emits diagnostics. Exit codes are 0 for clean, 1 for diagnostics and 2 for execution errors.
-- `--syntax` selects only no-debugger. With `--assume-valid` it skips files without the keyword. Only enable this if another step already checked syntax.
+- `--syntax` selects only no-debugger. With `--assume-valid` it skips files without the keyword. Only enable this if another step already checked syntax. Without TypeScript 5.9.3 or 6.x, a lightweight scanner finds the statements. It reports without a fix where it cannot tell a statement from other text, such as a line between JSX tags or an unbalanced file.
 - `--stats` prints on stderr which backend ran, how long the run took and, when the native engine was not used, why. `--verbose` adds the path of the binary or compiler, every decline reason and the cache counters. Diagnostics on stdout and the exit code stay the same.
 - `--cache-dir PATH` reuses the results of the built-in rules across runs, whichever of them you select. Results from another version of this package are not reused.
 - `-V`, `--version` prints the package name and version.

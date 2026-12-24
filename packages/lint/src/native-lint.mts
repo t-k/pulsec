@@ -1,6 +1,7 @@
 /// <reference path="./external-deps.d.ts" />
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { resolveNativeCheckCBin } from '@pulsec/check/runtime'
 import type { Edit } from './fix.mjs'
@@ -72,29 +73,6 @@ const REGEX_PREV_KEYWORDS = new Set([
   'default',
 ])
 
-const REGEX_PREV_PUNCT = new Set([
-  '(',
-  '[',
-  '{',
-  ',',
-  ';',
-  ':',
-  '?',
-  '!',
-  '~',
-  '=',
-  '+',
-  '-',
-  '*',
-  '/',
-  '%',
-  '&',
-  '|',
-  '^',
-  '<',
-  '>',
-])
-
 function isFile(p: string): boolean {
   return !!statSync(p, { throwIfNoEntry: false })?.isFile()
 }
@@ -135,12 +113,59 @@ function isWhitespace(ch: string): boolean {
   return ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f' || ch === '\u00a0' || ch === '\ufeff'
 }
 
+/** 直前がこの記号なら、改行を挟んでも式や型の途中なので、文は始まらない。 */
+const CONTINUES_AFTER = new Set(['=', '*', '/', '%', '&', '|', '^', '~', '?', ',', '<', '+', '-', '=>', '@', '#', '.'])
+/** `class`などの宣言の本体ではなく、見出しの中の型や式の`{`になる、直前の語と記号。 */
+const HEADER_BRACE_PREV = new Set(['<', ',', '(', '[', '|', '&', '=', ':', '?', '=>', 'extends'])
+/** この直後の`{`は、文を含むブロックではない。 */
+const NON_BLOCK_BRACE_PREV = new Set([
+  ...'=(,[?|&+-!~<*/%^'.split(''),
+  ...['return', 'throw', 'case', 'in', 'of', 'instanceof', 'typeof', 'delete', 'yield', 'await', 'new'],
+  ...['default', 'extends', 'as', 'satisfies', 'is', 'keyof', 'import', 'export', 'type', 'with', '...'],
+])
+const DECLARATION_BODIES = new Set(['class', 'interface', 'enum'])
+const HEADER_PAREN_PREV = new Set(['if', 'while', 'for', 'with'])
+
+/** 開いている括弧。`{`は、文を含む`block`、`${`の`template`、それ以外の`members`に分ける。 */
+interface OpenBracket {
+  kind: 'paren' | 'header-paren' | 'bracket' | 'block' | 'members' | 'template'
+  /** この括弧の直下で、まだ本体の`{`が来ていない`class`・`interface`・`enum`があるか。 */
+  pendingBody: boolean
+  /** この括弧の直下で、`case`・`default`・ラベルの終わりまでに残る`:`の数。`case`の中の三項演算子の分を含む。 */
+  pendingColons: number
+  /** `=>`の後の`{`なら、直下で報告した診断。関数型の戻り値の型だと後で分かったら、修正を取り消す。 */
+  afterArrow?: LintDiagnostic[]
+  /** `afterArrow`の`{`の直下に、`name:`の形があったか。 */
+  labelled?: boolean
+}
+
+/**
+ * 位置がJSXのテキストに含まれ得るか。テキストは`{}<>`を含まないので、含まれるなら、前後で最も近いこの4文字は
+ * 必ず、前がタグか`{…}`の終わり、後ろがタグか`{…}`の始まりになる。文でも同じ形になることはある。
+ */
+function mayBeJsxText(text: string, start: number, end: number): boolean {
+  let p = start - 1
+  while (p >= 0 && !'{}<>'.includes(text[p])) p--
+  if (p < 0 || (text[p] !== '}' && (text[p] !== '>' || text[p - 1] === '='))) return false
+  let n = end
+  while (n < text.length && !'{}<>'.includes(text[n])) n++
+  return n < text.length && (text[n] === '<' || text[n] === '{')
+}
+
+/**
+ * TypeScriptなしで`debugger`文を探す。文の境界に続かないもの、直後が`;`・`}`・改行・終端でないもの、クラス本体や
+ * importの`{`の直下にあるものは文ではないので報告しない。文と言い切れないものは、`fix`を付けずに報告だけする。
+ */
 export function scanDebuggerStatements(fileName: string, text: string): LintDiagnostic[] {
+  if (!text.includes('debugger')) return []
   const diagnostics: LintDiagnostic[] = []
+  const mayHaveJsx = !/\.[cm]?ts$/i.test(fileName)
   const len = text.length
   let i = 0
   let line = 1
   let lineStart = 0
+  // 閉じていないテンプレートや対応しない括弧があれば、途中から読み違えているので、修正を付けない。
+  let desynced = false
 
   if (len > 0 && text.charCodeAt(0) === 0xfeff) {
     i = 1
@@ -150,10 +175,33 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
     while (i < len && !isLineTerminator(text[i])) i++
   }
 
-  let prevKind: 'start' | 'string' | 'punct-expr' | 'keyword-expr' | 'ident' | 'number' | 'close' | 'punct-other' =
-    'start'
+  /** 直前のトークン。語か記号そのもので、文字列・テンプレート・正規表現・数値は`literal`、先頭は空。 */
+  let prev = ''
+  let prevLine = 1
+  let prevIsWord = false
   let prevWasDot = false
-  const templateBraceStack: number[] = []
+  /** 直前の`:`が、`case`・`default`・ラベルの終わりか。 */
+  let statementColon = false
+  /** 直前の`)`が、`if`・`while`・`for`・`with`の条件の終わりか。 */
+  let headerClosed = false
+  let closedBlock = false
+  const root: OpenBracket = { kind: 'block', pendingBody: false, pendingColons: 0 }
+  const stack: OpenBracket[] = [root]
+  const top = (): OpenBracket => stack[stack.length - 1]
+
+  function token(value: string, isWord = false): void {
+    prev = value
+    prevLine = line
+    prevIsWord = isWord
+    prevWasDot = false
+    statementColon = false
+    headerClosed = false
+    closedBlock = false
+  }
+
+  function open(kind: OpenBracket['kind']): void {
+    stack.push({ kind, pendingBody: false, pendingColons: 0 })
+  }
 
   function advanceNewline(): void {
     if (text[i] === '\r' && i + 1 < len && text[i + 1] === '\n') {
@@ -178,15 +226,13 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       }
       if (ch === '`') {
         i++
-        prevKind = 'string'
-        prevWasDot = false
+        token('literal')
         return
       }
       if (ch === '$' && i + 1 < len && text[i + 1] === '{') {
         i += 2
-        templateBraceStack.push(0)
-        prevKind = 'punct-expr'
-        prevWasDot = false
+        token('(')
+        open('template')
         return
       }
       if (isLineTerminator(ch)) {
@@ -195,30 +241,58 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
         i++
       }
     }
+    desynced = true
   }
 
-  function peekNextNonTrivia(pos: number): number {
+  /** 次のトークンの位置(なければ`len`)と、そこまでに改行があるか。 */
+  function peekNext(pos: number): { pos: number; newline: boolean } {
     let p = pos
+    let newline = false
     while (p < len) {
       const ch = text[p]
-      if (isWhitespace(ch) || isLineTerminator(ch)) {
+      if (isLineTerminator(ch)) {
+        newline = true
         p++
-        continue
-      }
-      if (ch === '/' && p + 1 < len && text[p + 1] === '/') {
-        p += 2
+      } else if (isWhitespace(ch)) {
+        p++
+      } else if (ch === '/' && text[p + 1] === '/') {
         while (p < len && !isLineTerminator(text[p])) p++
-        continue
-      }
-      if (ch === '/' && p + 1 < len && text[p + 1] === '*') {
-        p += 2
-        while (p + 1 < len && !(text[p] === '*' && text[p + 1] === '/')) p++
-        p = p + 1 < len ? p + 2 : len
-        continue
-      }
-      return p
+      } else if (ch === '/' && text[p + 1] === '*') {
+        const close = text.indexOf('*/', p + 2)
+        const stop = close < 0 ? len : close + 2
+        for (; p < stop; p++) if (isLineTerminator(text[p])) newline = true
+      } else break
     }
-    return -1
+    return { pos: p, newline }
+  }
+
+  /** 今の位置から文が始まり得るか。 */
+  function atStatementStart(): boolean {
+    if (top().kind !== 'block' || prevWasDot) return false
+    if (prev === ':') return statementColon
+    if (prev === '' || prev === ';' || prev === '{' || prev === '}' || prev === ')') return true
+    if (prevIsWord && (prev === 'else' || prev === 'do')) return true
+    return prevLine !== line && !CONTINUES_AFTER.has(prev)
+  }
+
+  function braceKind(): OpenBracket['kind'] {
+    const parent = top()
+    if (parent.pendingBody && !HEADER_BRACE_PREV.has(prev)) {
+      parent.pendingBody = false
+      return 'members'
+    }
+    if (prev === ':') return statementColon ? 'block' : 'members'
+    if (prev === '{') return parent.kind === 'block' ? 'block' : 'members'
+    return NON_BLOCK_BRACE_PREV.has(prev) ? 'members' : 'block'
+  }
+
+  function regexAllowed(): boolean {
+    if (prevWasDot) return false
+    if (prevIsWord) return REGEX_PREV_KEYWORDS.has(prev)
+    if (prev === ')') return headerClosed
+    if (prev === '}') return closedBlock && prevLine !== line
+    // `</`は閉じタグで、`<`の後に正規表現は来ない。
+    return prev !== 'literal' && prev !== ']' && prev !== '<'
   }
 
   while (i < len) {
@@ -241,14 +315,17 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
     }
     if (ch === '/' && i + 1 < len && text[i + 1] === '*') {
       i += 2
+      let closed = false
       while (i < len) {
         if (text[i] === '*' && i + 1 < len && text[i + 1] === '/') {
           i += 2
+          closed = true
           break
         }
         if (isLineTerminator(text[i])) advanceNewline()
         else i++
       }
+      if (!closed) desynced = true
       continue
     }
 
@@ -270,14 +347,12 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
           i++
           break
         }
-        if (isLineTerminator(c)) {
-          advanceNewline()
-          break
-        }
-        i++
+        if (c === '\n' || c === '\r') break
+        // U+2028とU+2029は文字列の中に書けるが、行は数える。
+        if (isLineTerminator(c)) advanceNewline()
+        else i++
       }
-      prevKind = 'string'
-      prevWasDot = false
+      token('literal')
       continue
     }
 
@@ -290,71 +365,81 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
 
     // Regex literal vs division
     if (ch === '/') {
-      if (prevKind === 'start' || prevKind === 'punct-expr' || prevKind === 'keyword-expr') {
-        i++
-        let inClass = false
-        while (i < len) {
-          const c = text[i]
-          if (c === '\\') {
-            i += 2
-            continue
-          }
-          if (c === '[') {
-            inClass = true
-            i++
-            continue
-          }
-          if (c === ']') {
-            inClass = false
-            i++
-            continue
-          }
-          if (c === '/' && !inClass) {
-            i++
-            while (i < len && isIdentPart(text[i])) i++
-            break
-          }
-          if (isLineTerminator(c)) break
-          i++
-        }
-        prevKind = 'string'
-        prevWasDot = false
+      i++
+      if (!regexAllowed()) {
+        token('/')
         continue
       }
-      i++
-      prevKind = 'punct-expr'
-      prevWasDot = false
+      let inClass = false
+      while (i < len) {
+        const c = text[i]
+        if (isLineTerminator(c)) break
+        if (c === '\\') {
+          i++
+          if (i < len && !isLineTerminator(text[i])) i++
+          continue
+        }
+        i++
+        if (c === '[') inClass = true
+        else if (c === ']') inClass = false
+        else if (c === '/' && !inClass) {
+          while (i < len && isIdentPart(text[i])) i++
+          break
+        }
+      }
+      token('literal')
       continue
     }
 
     // Identifiers and keywords
     if (isIdentStart(ch)) {
-      const identStart = i
-      const identLine = line
-      const identLineStart = lineStart
+      const start = i
       i++
       while (i < len && isIdentPart(text[i])) i++
-      const word = text.slice(identStart, i)
-      if (word === 'debugger' && !prevWasDot) {
-        const nextPos = peekNextNonTrivia(i)
-        const nextCh = nextPos >= 0 ? text[nextPos] : ''
-        // 後ろに`:`、`(`、`=`、`?`、`,`が続くのは、プロパティやクラスのメンバーの名前だけで、文ではない。
-        if (nextCh === '' || !':(=?,'.includes(nextCh)) {
-          const end = nextCh === ';' ? nextPos + 1 : i
-          diagnostics.push({
+      const word = text.slice(start, i)
+      const starts = atStatementStart()
+      const scope = top()
+      if (word === 'debugger' && starts) {
+        const next = peekNext(i)
+        const nextCh = text[next.pos] ?? ''
+        const ended = nextCh === '' || nextCh === ';' || nextCh === '}' || next.newline
+        // `:`、`=`、`?`、`,`が続くのは、プロパティやメンバーの名前だけで、文ではない。
+        if (ended && (nextCh === '' || !':=?,'.includes(nextCh))) {
+          const end = nextCh === ';' ? next.pos + 1 : i
+          // 直後の`(`は、次の文かメソッドの引数かを区別できない。
+          const certain = !scope.labelled && nextCh !== '(' && !(mayHaveJsx && mayBeJsxText(text, start, i))
+          const diagnostic: LintDiagnostic = {
             fileName,
             ruleId: 'no-debugger',
             message: 'Unexpected debugger statement.',
-            start: identStart,
+            start,
             end,
-            line: identLine,
-            column: identStart - identLineStart + 1,
-            fix: { start: identStart, end, text: ';' },
-          })
+            line,
+            column: start - lineStart + 1,
+            ...(certain ? { fix: { start, end, text: ';' } } : {}),
+          }
+          diagnostics.push(diagnostic)
+          scope.afterArrow?.push(diagnostic)
         }
+      } else if (!prevWasDot && scope.kind === 'block') {
+        const nextCh = text[peekNext(i).pos] ?? ''
+        if (DECLARATION_BODIES.has(word)) {
+          if (nextCh === '{' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
+        } else if (word === 'case' || (word === 'default' && nextCh === ':')) scope.pendingColons = 1
+        else if (starts && (nextCh === ':' || nextCh === '?')) {
+          if (nextCh === ':') scope.pendingColons = 1
+          // `=> { name: string }`は、ラベル付きの文より、関数型の戻り値の型であることが多い。
+          if (scope.afterArrow && (nextCh === ':' || text[peekNext(i).pos + 1] === ':')) {
+            scope.labelled = true
+            for (const d of scope.afterArrow) delete d.fix
+          }
+        }
+      } else if (!prevWasDot && word === 'class') {
+        // 引数やプロパティの値になるクラス式。
+        const nextCh = text[peekNext(i).pos] ?? ''
+        if (nextCh === '{' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
       }
-      prevKind = REGEX_PREV_KEYWORDS.has(word) ? 'keyword-expr' : 'ident'
-      prevWasDot = false
+      token(word, true)
       continue
     }
 
@@ -362,70 +447,92 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
     if (ch >= '0' && ch <= '9') {
       i++
       while (i < len && (isIdentPart(text[i]) || text[i] === '.')) i++
-      prevKind = 'number'
-      prevWasDot = false
-      continue
-    }
-
-    // Template expression braces
-    if (ch === '{' && templateBraceStack.length > 0) {
-      templateBraceStack[templateBraceStack.length - 1]++
-      i++
-      prevKind = 'punct-expr'
-      prevWasDot = false
-      continue
-    }
-    if (ch === '}' && templateBraceStack.length > 0) {
-      if (templateBraceStack[templateBraceStack.length - 1] === 0) {
-        templateBraceStack.pop()
-        i++
-        scanTemplateContinuation()
-        continue
-      }
-      templateBraceStack[templateBraceStack.length - 1]--
-      i++
-      prevKind = 'close'
-      prevWasDot = false
+      token('literal')
       continue
     }
 
     // Property access dot (`.` or `?.`, not `...`)
     if (ch === '.') {
-      if (i + 2 < len && text[i + 1] === '.' && text[i + 2] === '.') {
+      if (text[i + 1] === '.' && text[i + 2] === '.') {
         i += 3
-        prevKind = 'punct-expr'
-        prevWasDot = false
+        token('...')
       } else {
         i++
-        prevKind = 'punct-other'
+        token('.')
         prevWasDot = true
       }
       continue
     }
-    if (
-      ch === '?' &&
-      i + 1 < len &&
-      text[i + 1] === '.' &&
-      !(i + 2 < len && text[i + 2] >= '0' && text[i + 2] <= '9')
-    ) {
+    if (ch === '?' && text[i + 1] === '.' && !(text[i + 2] >= '0' && text[i + 2] <= '9')) {
       i += 2
-      prevKind = 'punct-other'
+      token('.')
       prevWasDot = true
       continue
     }
 
-    if (ch === ')' || ch === ']' || ch === '}') {
-      i++
-      prevKind = 'close'
-      prevWasDot = false
-      continue
-    }
-
     i++
-    prevKind = REGEX_PREV_PUNCT.has(ch) ? 'punct-expr' : 'punct-other'
-    prevWasDot = false
+    if (ch === '(') {
+      const header = prevIsWord && !prevWasDot && HEADER_PAREN_PREV.has(prev)
+      token(ch)
+      open(header ? 'header-paren' : 'paren')
+    } else if (ch === '[') {
+      token(ch)
+      open('bracket')
+    } else if (ch === '{') {
+      const kind = braceKind()
+      const afterArrow = kind === 'block' && prev === '=>'
+      token(ch)
+      open(kind)
+      if (afterArrow) top().afterArrow = []
+    } else if (ch === ')' || ch === ']') {
+      const kind = top().kind
+      const matched = ch === ')' ? kind === 'paren' || kind === 'header-paren' : kind === 'bracket'
+      if (matched) stack.pop()
+      else desynced = true
+      token(ch)
+      headerClosed = kind === 'header-paren'
+    } else if (ch === '}') {
+      // JSXのテキストに片方だけの括弧があっても、次の`}`で元の深さに戻す。
+      while (top().kind === 'paren' || top().kind === 'header-paren' || top().kind === 'bracket') {
+        stack.pop()
+        desynced = true
+      }
+      if (stack.length === 1) {
+        desynced = true
+        token(ch)
+        continue
+      }
+      const { kind } = stack.pop()!
+      if (kind === 'template') {
+        scanTemplateContinuation()
+        continue
+      }
+      token(ch)
+      closedBlock = kind === 'block'
+    } else if (ch === ':') {
+      const scope = top()
+      const ends = scope.pendingColons === 1
+      if (scope.pendingColons) scope.pendingColons--
+      token(ch)
+      statementColon = ends
+    } else if (ch === '?') {
+      if (text[i] === '?') i++
+      else if (top().pendingColons) top().pendingColons++
+      token(ch)
+    } else if (ch === ';') {
+      top().pendingBody = false
+      token(ch)
+    } else if ((ch === '+' || ch === '-') && text[i] === ch) {
+      i++
+      // `x++`の後では文が始まり得るので、続きを求める記号と区別する。
+      token(ch + ch)
+    } else if (ch === '=' && text[i] === '>') {
+      i++
+      token('=>')
+    } else token(ch)
   }
 
+  if (desynced || stack.length !== 1) for (const d of diagnostics) delete d.fix
   return diagnostics
 }
 
@@ -488,8 +595,43 @@ function stripJsonc(text: string): string {
   return out.replace(/,\s*([}\]])/g, '$1')
 }
 
-function loadTsconfig(tsconfigPath: string, depth = 0): TsconfigJsonShape | null {
-  if (depth > 8 || !isFile(tsconfigPath)) return null
+/** `files`・`include`・`exclude`・出力先は、書かれていた設定ファイルのフォルダを基準に絶対パスへ直して持つ。 */
+interface EffectiveTsconfig {
+  files?: string[]
+  include?: string[]
+  exclude?: string[]
+  outDir?: string
+  declarationDir?: string
+  allowJs?: boolean
+  checkJs?: boolean
+}
+
+function resolveExtends(fromFile: string, spec: string): string | null {
+  if (spec.startsWith('.') || isAbsolute(spec)) {
+    const target = resolve(dirname(fromFile), spec)
+    for (const candidate of [target, target + '.json', join(target, 'tsconfig.json')])
+      if (isFile(candidate)) return candidate
+    return null
+  }
+  const require = createRequire(fromFile)
+  for (const candidate of [spec, spec + '.json', spec + '/tsconfig.json']) {
+    try {
+      const found = require.resolve(candidate)
+      if (found.endsWith('.json') && isFile(found)) return found
+    } catch {
+      // 次の候補を試す。
+    }
+  }
+  return null
+}
+
+/** `extends`をたどって有効な設定を読む。読めないファイルや循環があれば、対象を決められないのでnullを返す。 */
+function loadTsconfig(
+  tsconfigPath: string,
+  rootDir = normalizeForMatch(dirname(tsconfigPath)),
+  chain: readonly string[] = [],
+): EffectiveTsconfig | null {
+  if (chain.includes(tsconfigPath) || !isFile(tsconfigPath)) return null
   let parsed: unknown
   try {
     parsed = JSON.parse(stripJsonc(readFileSync(tsconfigPath, 'utf8').replace(/^\uFEFF/, '')))
@@ -497,57 +639,58 @@ function loadTsconfig(tsconfigPath: string, depth = 0): TsconfigJsonShape | null
     return null
   }
   if (!parsed || typeof parsed !== 'object') return null
-  const cfg = parsed as TsconfigJsonShape
-  if (typeof cfg.extends === 'string' && (cfg.extends.startsWith('.') || isAbsolute(cfg.extends))) {
-    const baseDir = dirname(tsconfigPath)
-    let extPath = resolve(baseDir, cfg.extends)
-    if (!isFile(extPath) && !extPath.endsWith('.json') && isFile(extPath + '.json')) {
-      extPath = extPath + '.json'
-    } else if (isDirectory(extPath) && isFile(join(extPath, 'tsconfig.json'))) {
-      extPath = join(extPath, 'tsconfig.json')
-    }
-    const parent = loadTsconfig(extPath, depth + 1)
-    if (parent) {
-      return {
-        ...parent,
-        ...cfg,
-        compilerOptions: { ...(parent.compilerOptions ?? {}), ...(cfg.compilerOptions ?? {}) },
-      }
-    }
+  const raw = parsed as TsconfigJsonShape
+  const merged: EffectiveTsconfig = {}
+  const parents: unknown[] = raw.extends === undefined ? [] : Array.isArray(raw.extends) ? raw.extends : [raw.extends]
+  for (const spec of parents) {
+    const target = typeof spec === 'string' ? resolveExtends(tsconfigPath, spec) : null
+    const parent = target && loadTsconfig(target, rootDir, [...chain, tsconfigPath])
+    if (!parent) return null
+    Object.assign(merged, parent)
   }
-  return cfg
+  const baseDir = normalizeForMatch(dirname(tsconfigPath))
+  // `${configDir}`は、書かれた場所ではなく、最初に指定した設定ファイルのフォルダを指す。
+  const absolute = (path: string) =>
+    (/^\$\{configDir\}/i.test(path) ? resolve(rootDir, './' + path.slice(12)) : resolve(baseDir, path)).replace(/\\/g, '/')
+  for (const key of ['files', 'include', 'exclude'] as const) {
+    const value = raw[key]
+    if (Array.isArray(value)) merged[key] = value.filter((p): p is string => typeof p === 'string').map(absolute)
+  }
+  const options = raw.compilerOptions ?? {}
+  for (const key of ['outDir', 'declarationDir'] as const) {
+    const value = options[key]
+    if (typeof value === 'string') merged[key] = absolute(value)
+  }
+  for (const key of ['allowJs', 'checkJs'] as const) {
+    const value = options[key]
+    if (typeof value === 'boolean') merged[key] = value
+  }
+  return merged
 }
 
-function globToRegExp(pattern: string): RegExp {
-  let norm = pattern.replace(/\\/g, '/').replace(/^\.\//, '')
-  if (!norm.includes('*') && !norm.includes('?') && !/\.[a-z0-9]+$/i.test(norm)) {
-    norm = norm.replace(/\/+$/, '') + '/**/*'
-  }
-  let rx = '^'
-  for (let i = 0; i < norm.length; i++) {
-    const ch = norm[i]
-    if (ch === '*') {
-      if (norm[i + 1] === '*') {
-        if (norm[i + 2] === '/') {
-          rx += '(?:.*/)?'
-          i += 2
-        } else {
-          rx += '.*'
-          i += 1
-        }
-      } else {
-        rx += '[^/]*'
-      }
-    } else if (ch === '?') {
-      rx += '[^/]'
-    } else if ('.+^${}()|[]\\'.includes(ch)) {
-      rx += '\\' + ch
-    } else {
-      rx += ch
+const PACKAGE_DIRS = '(?!(?:node_modules|bower_components|jspm_packages)(?:/|$))'
+
+/** 絶対パスに直したパターンを、TypeScriptの照合(`getSubPatternFromSpec`)と同じ意味の正規表現にする。 */
+function globToRegExp(pattern: string, usage: 'include' | 'exclude'): RegExp | null {
+  const parts = pattern.replace(/\/+$/, '').split('/')
+  const last = parts[parts.length - 1]
+  const include = usage === 'include'
+  // TypeScriptは、`**`で終わるincludeを設定の誤りとして扱う。
+  if (include && last === '**') return null
+  if (!/[.*?]/.test(last)) parts.push('**', '*')
+  let source = ''
+  parts.forEach((part, index) => {
+    if (part === '**') {
+      source += include ? `(?:/${PACKAGE_DIRS}[^/.][^/]*)*?` : '(?:/.+?)?'
+      return
     }
-  }
-  rx += '$'
-  return new RegExp(rx)
+    if (index) source += '/'
+    const body = part.replace(/[\\^$.*+?()[\]{}|]/g, (c) => (c === '*' ? '[^/]*' : c === '?' ? '[^/]' : '\\' + c))
+    // 先頭のワイルドカードは、ドットで始まる名前と依存パッケージのフォルダに一致しない。
+    if (include && /^[*?]/.test(part)) source += PACKAGE_DIRS + '(?!\\.)'
+    source += body
+  })
+  return new RegExp(`^${source}${include ? '$' : '(?:/|$)'}`)
 }
 
 function normalizeForMatch(p: string): string {
@@ -558,63 +701,35 @@ function normalizeForMatch(p: string): string {
   }
 }
 
-function partitionFilesByTsconfig(
+/** tsconfigの対象になるファイルと、ならないファイルに分ける。設定を読めなければnull。 */
+export function partitionFilesByTsconfig(
   tsconfigPath: string,
   files: readonly string[],
 ): { inside: string[]; outside: string[] } | null {
   const cfg = loadTsconfig(tsconfigPath)
   if (!cfg) return null
-  const baseDir = normalizeForMatch(dirname(tsconfigPath))
-  const allowJs = Boolean(cfg.compilerOptions?.allowJs || cfg.compilerOptions?.checkJs)
-  const explicitFiles = Array.isArray(cfg.files)
-    ? new Set(
-        cfg.files
-          .filter((f): f is string => typeof f === 'string')
-          .map((f) => normalizeForMatch(resolve(dirname(tsconfigPath), f))),
-      )
-    : null
-  const includeRegexes = Array.isArray(cfg.include)
-    ? cfg.include.filter((p): p is string => typeof p === 'string').map(globToRegExp)
-    : null
-  const excludeRegexes = Array.isArray(cfg.exclude)
-    ? cfg.exclude.filter((p): p is string => typeof p === 'string').map(globToRegExp)
-    : null
+  const allowJs = cfg.allowJs ?? cfg.checkJs ?? false
+  const compile = (patterns: readonly string[], usage: 'include' | 'exclude') =>
+    patterns.map((p) => globToRegExp(p, usage)).filter((rx) => rx !== null)
+  const explicitFiles = new Set((cfg.files ?? []).map(normalizeForMatch))
+  const rootDir = normalizeForMatch(dirname(tsconfigPath)).replace(/\\/g, '/').replace(/\/$/, '')
+  const include = compile(cfg.include ?? (cfg.files ? [] : [rootDir + '/**/*']), 'include')
+  const exclude = compile(
+    cfg.exclude ?? [cfg.outDir, cfg.declarationDir].filter((p) => p !== undefined),
+    'exclude',
+  )
 
   const inside: string[] = []
   const outside: string[] = []
-
   for (const file of files) {
-    if (JS_EXT_RE.test(file) && !allowJs) {
-      outside.push(file)
-      continue
-    }
     const real = normalizeForMatch(file)
-    if (explicitFiles && explicitFiles.has(real)) {
-      inside.push(file)
-      continue
-    }
-    const rel = relative(baseDir, real).replace(/\\/g, '/')
-    const inBase = rel !== '' && !rel.startsWith('../') && rel !== '..'
-    if (includeRegexes) {
-      const matched = inBase && includeRegexes.some((rx) => rx.test(rel))
-      const excluded = matched && excludeRegexes && excludeRegexes.some((rx) => rx.test(rel))
-      if (matched && !excluded) inside.push(file)
-      else outside.push(file)
-      continue
-    }
-    if (explicitFiles) {
-      outside.push(file)
-      continue
-    }
-    // No `files` and no `include`: default includes everything under baseDir except node_modules/exclude.
-    const excluded =
-      !inBase ||
-      rel.split('/').includes('node_modules') ||
-      (excludeRegexes && excludeRegexes.some((rx) => rx.test(rel)))
-    if (!excluded) inside.push(file)
+    const path = real.replace(/\\/g, '/')
+    const covered =
+      (allowJs || !JS_EXT_RE.test(file)) &&
+      (explicitFiles.has(real) || (include.some((rx) => rx.test(path)) && !exclude.some((rx) => rx.test(path))))
+    if (covered) inside.push(file)
     else outside.push(file)
   }
-
   return { inside, outside }
 }
 
@@ -759,16 +874,22 @@ export function tryNativeLintC(
   let outsideFiles: string[] = []
   if (resolvedFiles.length > 0 && tsconfigPath) {
     const partitioned = partitionFilesByTsconfig(tsconfigPath, resolvedFiles)
+    // tsconfig自体がないときの理由は、pulsec-check-cに任せる。
+    if (!partitioned && isFile(tsconfigPath)) return decline('the tsconfig, or one it extends, could not be read')
     if (partitioned) {
       insideFiles = partitioned.inside
       outsideFiles = partitioned.outside
-      // If an outside TS file needs type-aware checking and TS 6 might be available, let JS engine handle it.
-      if (
-        !options.ts7FallbackOnly &&
-        typed &&
-        outsideFiles.some((f) => TS_EXT_RE.test(f))
-      ) {
-        return decline('some files are outside the tsconfig')
+      // 型を使うルールをtsconfig外のTypeScriptに適用できないので、減らして成功扱いにせず辞退する。
+      const uncovered = typed ? outsideFiles.filter((f) => TS_EXT_RE.test(f)) : []
+      if (uncovered.length) {
+        // 代わりのエンジンがなく、対象が1件も含まれないなら、呼び出し側がその理由で失敗させられるように先に渡す。
+        if (options.ts7FallbackOnly && !insideFiles.length && options.onOutsideProgram)
+          for (const file of outsideFiles) options.onOutsideProgram(file)
+        const name = relative(cwd, uncovered[0]).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+        const others = uncovered.length > 1 ? ` and ${uncovered.length - 1} more file(s) are` : ' is'
+        return decline(
+          `${name}${others} outside the tsconfig, so type-aware rules cannot run there (add to include or files, or pass --tsconfig)`,
+        )
       }
     }
   }
