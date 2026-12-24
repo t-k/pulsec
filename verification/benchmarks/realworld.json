@@ -426,6 +426,457 @@
       "fileCount": 193,
       "totalBytes": 4102790,
       "corpusSha256": "393b177b12023259953834962da636c2caec06412f9f22b7f9ef001aaaaedf99"
+    },
+    {
+      "id": "marked",
+      "name": "Marked (src)",
+      "repository": "markedjs/marked",
+      "tag": "v18.4.4",
+      "revision": "43230671e889b301440615fdd6aa464ff4f91448",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 13,
+      "totalBytes": 209816,
+      "corpusSha256": "ade64578d4a2efa407c88edc4693e2a935141bfa4f8408c1a4b3114c38f0add0"
+    },
+    {
+      "id": "tinybench",
+      "name": "Tinybench (src)",
+      "repository": "tinylibs/tinybench",
+      "tag": "v6.2.6",
+      "revision": "6b79b610c31f5ffebf478681f5981974e4453a59",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 18,
+      "totalBytes": 118161,
+      "corpusSha256": "d8336a4eb98690074bcfacb73b045c063c7252ee5d1e4ba21de4f5ebce843a7a"
+    },
+    {
+      "id": "wouter",
+      "name": "Wouter magazin TSX (packages/magazin)",
+      "repository": "molefrog/wouter",
+      "tag": "51b55c0",
+      "revision": "51b55c0dc1b2a16ca07954b8728b395325598d93",
+      "kind": "tarball",
+      "include": [
+        "^packages/magazin/.*\\.tsx?$"
+      ],
+      "exclude": [
+        "\\.test\\.",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 13,
+      "totalBytes": 29110,
+      "corpusSha256": "743f067fc022947cb5763ffae1414ee97a0cc29b6fa478151c4979b14e2b5820"
+    },
+    {
+      "id": "superstruct",
+      "name": "Superstruct (src)",
+      "repository": "ianstormtaylor/superstruct",
+      "tag": "v2.0.2",
+      "revision": "e414c8afd3b69f6bc0173b8ee25f71d8e5694f01",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 8,
+      "totalBytes": 44050,
+      "corpusSha256": "b8a99995b12ad477f58d2a20963f2b3e3abad69a0c57fca4597982f817f3d179"
+    },
+    {
+      "id": "minisearch",
+      "name": "MiniSearch (src)",
+      "repository": "lucaong/minisearch",
+      "tag": "v7.3.0",
+      "revision": "a8bcf33828a1aa35de8f0334c7396a756f5737ce",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 6,
+      "totalBytes": 102506,
+      "corpusSha256": "1af02ed729028b412f5b84176e47aa1dbc4e75c6e7d6296ce7823bb76e1652a6"
+    },
+    {
+      "id": "smol-toml",
+      "name": "smol-toml (src)",
+      "repository": "squirrelchat/smol-toml",
+      "tag": "v1.9.1",
+      "revision": "74d293106d63bbeab0cf3a34b60ed82460c7a532",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 9,
+      "totalBytes": 55027,
+      "corpusSha256": "8349a4aa6494234d313d521a1752dc7454ddfe35087830c4bd5cef8f2ebb4104"
+    },
+    {
+      "id": "tailwind-merge",
+      "name": "tailwind-merge (src)",
+      "repository": "dcastil/tailwind-merge",
+      "tag": "74c854d",
+      "revision": "74c854dd4183a8a112630ad9642ca62b72d43e7f",
+      "kind": "tarball",
+      "include": [
+        "^packages/tailwind-merge/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 19,
+      "totalBytes": 162825,
+      "corpusSha256": "8cd6318c585c0153f88005fb3f5ab3f6436860f4695cc71883723e4af95538f2"
+    },
+    {
+      "id": "floating-ui-core",
+      "name": "Floating UI core (packages/core/src)",
+      "repository": "floating-ui/floating-ui",
+      "tag": "799dfa3",
+      "revision": "799dfa3c01a50f6e777ea5bf543e5d9865f4cc9c",
+      "kind": "tarball",
+      "include": [
+        "^packages/core/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 15,
+      "totalBytes": 49912,
+      "corpusSha256": "4bf85b5e84443d4e7683ed23205469e46fbcd066b7e593de1ddbbc4f7a5173fc"
+    },
+    {
+      "id": "croner",
+      "name": "Croner (src)",
+      "repository": "hexagon/croner",
+      "tag": "v11.2.0",
+      "revision": "5e19187746a03c0092f7176d0e49ac95b91dbacd",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 8,
+      "totalBytes": 158373,
+      "corpusSha256": "45a2b6407b6aae266febcdd6033878aa7e2347ca5ece80dc98e24414b476729e"
+    },
+    {
+      "id": "colord",
+      "name": "Colord (src)",
+      "repository": "omgovich/colord",
+      "tag": "v2.14.1",
+      "revision": "77e6640c7ced97792838ca9d522cf69f4d6bfc18",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 48,
+      "totalBytes": 90823,
+      "corpusSha256": "4da0b1c0f895229c98d9bcd52ce829b9631b267de8aae61c5ef29c2fa15ffcca"
+    },
+    {
+      "id": "pathe",
+      "name": "pathe (src)",
+      "repository": "unjs/pathe",
+      "tag": "v2.0.3",
+      "revision": "bc7477a01f0bd60ada017add8142c9f9d69ccdc5",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 5,
+      "totalBytes": 29837,
+      "corpusSha256": "f89a332de9f3b5f76bd04df70d80e78de0bf902f3236ca5a6d4c9918852e2bd9"
+    },
+    {
+      "id": "ohash",
+      "name": "ohash (src)",
+      "repository": "unjs/ohash",
+      "tag": "v2.0.12",
+      "revision": "764b0a3203308956ef07597612af5ad59f36c791",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 8,
+      "totalBytes": 24985,
+      "corpusSha256": "4cf79809f0c6831c462c607c65e8de48c5cf5367148532da010d49754b5b81d7"
+    },
+    {
+      "id": "rou3",
+      "name": "rou3 (src)",
+      "repository": "h3js/rou3",
+      "tag": "v1.0.0",
+      "revision": "c3bdbf5b8843905f0424395bfe444d89f8bce0b8",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 24,
+      "totalBytes": 282017,
+      "corpusSha256": "670e35ea1c9b959f467af8adda9d3f554c414503d75acedd0fb3bd89d143f1ca"
+    },
+    {
+      "id": "ofetch",
+      "name": "ofetch (src)",
+      "repository": "unjs/ofetch",
+      "tag": "v2.0.0-alpha.3",
+      "revision": "1dbc37fd1ceab832fc7c90cad81b1091c95ba563",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 7,
+      "totalBytes": 21765,
+      "corpusSha256": "5bdd93ffb27162285e4f5cb9198bba85115718469ff547a7ebdee2fa718a3e3b"
+    },
+    {
+      "id": "consola",
+      "name": "Consola (src)",
+      "repository": "unjs/consola",
+      "tag": "v3.4.2",
+      "revision": "c47faac1738b7383971c6c20b5a34ffa15e7cc3b",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 21,
+      "totalBytes": 63635,
+      "corpusSha256": "e774e8940fec42eafadd03c97231488cb384d431a88421f59342897c87245668"
+    },
+    {
+      "id": "citty",
+      "name": "Citty (src)",
+      "repository": "unjs/citty",
+      "tag": "v0.2.2",
+      "revision": "3e342fe7b3f67575faf51df8361d502be6fe32e8",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 10,
+      "totalBytes": 28670,
+      "corpusSha256": "9c8ccf88d070d8b9b9cd43c52b19311ebdb85ceba1c0e2e8a7b91e353e1a96a1"
+    },
+    {
+      "id": "tempo",
+      "name": "Tempo (src)",
+      "repository": "formkit/tempo",
+      "tag": "v1.6.0",
+      "revision": "e80e7f2d65cf429a086ee8fe9c1adb07b81c9917",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 145,
+      "totalBytes": 228902,
+      "corpusSha256": "5375f23ac63cac463ca37f159c6af3ef3a442a9890cba4f6ec4eb6a801be76db"
+    },
+    {
+      "id": "embla-carousel",
+      "name": "Embla Carousel (packages/embla-carousel/src)",
+      "repository": "davidjerleke/embla-carousel",
+      "tag": "v9.0.0-rc04",
+      "revision": "ea723bea931c8f9cf18dc7685381641bf20f929d",
+      "kind": "tarball",
+      "include": [
+        "^packages/embla-carousel/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "/__tests__/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 40,
+      "totalBytes": 85478,
+      "corpusSha256": "7dd80bfc14d46dba092f89b04424a1b8159a8bdbedf36279125d7a8baf4190f2"
+    },
+    {
+      "id": "jotai-vanilla",
+      "name": "Jotai vanilla (src/vanilla)",
+      "repository": "pmndrs/jotai",
+      "tag": "v3.1.1",
+      "revision": "f207240d87b79ff0c1b91b1286a89af0dfc4f309",
+      "kind": "tarball",
+      "include": [
+        "^src/vanilla/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 17,
+      "totalBytes": 82300,
+      "corpusSha256": "a9e378613b7912d1bfdb6f2335d86c4b81625a74f6939c7d94fa63bb50148766"
+    },
+    {
+      "id": "uuid",
+      "name": "UUID (src)",
+      "repository": "uuidjs/uuid",
+      "tag": "v14.0.3",
+      "revision": "4337511b5539394296d45d1ce3e07daa51ce968a",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 25,
+      "totalBytes": 43227,
+      "corpusSha256": "8c2bde1c0a44c4b94f39e2d9d95c9f234f87ffb17793333b3ae129a4ba4fbf67"
     }
   ]
 }

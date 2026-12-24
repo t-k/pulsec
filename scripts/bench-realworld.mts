@@ -479,6 +479,56 @@ const bundleTargets = [
     label: 'TanStack Query',
     candidates: ['packages/query-core/src/index.ts'],
   },
+  {
+    id: 'marked',
+    label: 'Marked',
+    candidates: ['src/marked.ts'],
+  },
+  {
+    id: 'tinybench',
+    label: 'Tinybench',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'superstruct',
+    label: 'Superstruct',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'minisearch',
+    label: 'MiniSearch',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'smol-toml',
+    label: 'smol-toml',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'tailwind-merge',
+    label: 'tailwind-merge',
+    candidates: ['packages/tailwind-merge/src/index.ts'],
+  },
+  {
+    id: 'croner',
+    label: 'Croner',
+    candidates: ['src/croner.ts'],
+  },
+  {
+    id: 'pathe',
+    label: 'pathe',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'rou3',
+    label: 'rou3',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'tempo',
+    label: 'Tempo',
+    candidates: ['src/index.ts'],
+  },
 ];
 
 for (const target of bundleTargets) {
