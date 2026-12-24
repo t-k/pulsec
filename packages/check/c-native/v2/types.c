@@ -1120,7 +1120,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
   }
   if (t.kind == TYPE_RECORD && (g->types[t.heritage].kind == TYPE_PROMISE ||
       g->types[t.heritage].kind == TYPE_ARRAY ||
-      (g->types[t.heritage].kind == TYPE_COLLECTION && eq(g->types[t.heritage].literal, "AsyncIterable")))) {
+      (g->types[t.heritage].kind == TYPE_COLLECTION && (eq(g->types[t.heritage].literal, "AsyncIterable") ||
+          eq(g->types[t.heritage].literal, "Map") || eq(g->types[t.heritage].literal, "Set"))))) {
     TypeId orig_h = t.heritage;
     t.heritage = substitute(g, orig_h, mapper, mapper_hash, pending, depth + 1);
     if (t.heritage == TYPE_POISON)

@@ -247,10 +247,21 @@ invalid:
 }
 
 bool v2_activate(const V2Snapshot *s, const char *name, uint64_t active[2]) {
-  if (!strcasecmp(name, "es6"))
-    name = "es2015";
-  else if (!strcasecmp(name, "esnext.asynciterable"))
-    name = "es2018.asynciterable";
+  /* 標準になった機能のlib名は、TypeScriptのlibMapが後の版のファイルへ読み替える。
+     収録したlibに読み替え先がなければ、元の名前のファイルを探す（5.9のlib.esnext.iterator.d.tsなど）。 */
+  static const char *const aliases[][2] = {
+    {"es6", "es2015"}, {"es7", "es2016"}, {"esnext.asynciterable", "es2018.asynciterable"},
+    {"esnext.symbol", "es2019.symbol"}, {"esnext.bigint", "es2020.bigint"}, {"esnext.weakref", "es2021.weakref"},
+    {"esnext.object", "es2024.object"}, {"esnext.regexp", "es2024.regexp"}, {"esnext.string", "es2024.string"},
+    {"esnext.float16", "es2025.float16"}, {"esnext.iterator", "es2025.iterator"}, {"esnext.promise", "es2025.promise"},
+  };
+  for (size_t k = 0; k < sizeof aliases / sizeof *aliases; k++)
+    if (!strcasecmp(name, aliases[k][0])) {
+      for (uint32_t i = 0; i < s->header->section[FILES].count; i++)
+        if (!strcasecmp(aliases[k][1], s->strings + s->files[i].name))
+          name = aliases[k][1];
+      break;
+    }
   for (uint32_t i = 0; i < s->header->section[FILES].count; i++) {
     const V2File *f = s->files + i;
     if (!strcasecmp(name, s->strings + f->name)) {

@@ -188,10 +188,38 @@ static bool bind_node(Binder *b, uint32_t i, bool exported, unsigned depth) {
     return b->declare(b->data, (V2Binding){"default", 7, i,
       v2_bind_export_assign_flags(n.child_count, first_kind), SYM_VALUE, true});
   }
-  case KVariableDeclaration:
-    flags = v2_bind_var_flags(a->nodes[n.parent].flags);
+  case KVariableDeclaration: case KBindingElement: {
+    /* 分割代入では、パターンの中の名前を1つずつ宣言する。初期化式の識別子は宣言ではない。 */
+    uint32_t target = 0;
+    if (n.kind == KBindingElement && n.child_count > 1) {
+      const char *at = b->source + a->nodes[kids[0]].end;
+      at += strspn(at, " \t\r\n");
+      if (a->nodes[kids[0]].kind == KDotDotDotToken || *at == ':')
+        target = 1;
+      else if (*at != '=')
+        return false;
+    }
+    uint32_t name = n.child_count ? kids[target] : UINT32_MAX;
+    if (name != UINT32_MAX && (a->nodes[name].kind == KObjectBindingPattern || a->nodes[name].kind == KArrayBindingPattern)) {
+      for (uint32_t j = 0; j < a->nodes[name].child_count; j++) {
+        uint32_t element = a->children[a->nodes[name].first_child + j];
+        if (a->nodes[element].kind == KBindingElement && a->nodes[element].child_count && !bind_node(b, element, exported, depth + 1))
+          return false;
+      }
+      return true;
+    }
+    if (name == UINT32_MAX || a->nodes[name].kind != KIdentifier)
+      return false;
+    id = name;
+    uint32_t list = n.parent;
+    while (list != UINT32_MAX && a->nodes[list].kind != KVariableDeclarationList)
+      list = a->nodes[list].parent;
+    if (list == UINT32_MAX)
+      return false;
+    flags = v2_bind_var_flags(a->nodes[list].flags);
     spaces = SYM_VALUE;
     break;
+  }
   case KFunctionDeclaration:
   case KClassDeclaration:
   case KInterfaceDeclaration:

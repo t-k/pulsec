@@ -1,0 +1,8 @@
+# 絞り込んだ参照への書き込みが、後の読み取りの絞り込みを消すかどうか。各行をTypeScriptの1ケースに展開し、tscと比べる。
+Path: dot, element, deep
+Write: none, unrelated, call, assign, root, middle, delete, array-pattern, object-pattern, for-of, logical
+Place: straight, branch, loop-after, loop-before, try, block, iife, switch
+Guard: if, early-return, and
+
+IF [Write] = "middle" THEN [Path] = "deep";
+IF [Guard] = "and" THEN [Place] = "straight";

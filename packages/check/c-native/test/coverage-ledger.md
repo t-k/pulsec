@@ -658,6 +658,37 @@ DOMの継承比較で等号を除く変異が生存したため、基底型同�
 ### 2026-12-15の検証結果
 PICTの9行で20組と必須3行を確認した。DOMの比較を対象にしたtmtcの変異検出は2/3から3/3になった。core-testは成功し、releaseとASan+UBSanで各760件が通った。15件のfixtureで両ビルドの結果が一致した。lintは1,828/0。checkは743/1,166で、変更前からes-toolkitのValueOf.tsが1件増えた。通常時とエラー注入時に終了コードまで一致したcheckは3件のまま。非公開フィールドのTS2345とTS2341は単独の例で参照実装とJSONおよび終了コードが一致した。
 
+## Wave 2 OSS誤診断と辞退の解消（2026-12-24）
+### 対象ファイル
+project.c, syntax.c, v2/{binder,check,parser,relate,snapshot,types,v2}.c, v2/types.h, test/{run.mts,wave2.cases,narrowing.pict,narrowing.seed.tsv,invalidation.pict,invalidation.seed.tsv}
+
+### 義務
+- 条件式の中の代入、`typeof setTimeout`と呼び出しの戻り値、returnの文脈型、`declare module`による拡張で、tscが受理するコードに診断を出さない。同じ形の誤りは検出する。
+- 条件を入れた`const`（`a && b`、`!a || !b`、`!!(…)`）、2引数以上の型述語、`D | null`の判別、`v?.ok`、`{ data, error }`の判別を、肯定と否定、早期return・if/else・三項のそれぞれで確かめる。
+- tsconfigの追加オプション、`.d.mts`と`.d.cts`、`ESNext.Iterator`と`ESNext.Promise`、`module`と`namespace`という名前の変数、正規表現の一般カテゴリを受理する。
+- `wave2.cases`は、tscの結果を期待値にした1ファイルのケースの表。診断のコードと位置まで比べ、辞退も失敗に数える。
+
+- 代入、`delete`、`++`、複合代入、分割代入、`for-of`の書き込み先と、その配下の絞り込みを捨てる。枝、ループの前後、try、switch、裸のブロック、その場で呼ばれる関数の中の書き込みも含む。関係のない書き込みと関数呼び出しでは、絞り込みを保つ。
+- メソッドの連鎖は受け手の型を1回だけ求める。24段が短時間で終わり、末尾の型の誤りも検出する。
+- includeとexcludeは、パスの要素ごとに照合する。`[id]`は文字どおりに扱い、`**`は要素全体のときだけ複数の要素に一致する。
+- 絞り込んだ引数を宣言どおりの関数型へ断言・代入する形、注釈のない`[Symbol.iterator]`、`keyof`の別名を制約に持つ型引数の推論、`getElementById`とCSSプロパティへの代入を受理し、型の誤りは検出するか辞退する。
+
+### PICT
+narrowing.pictは、ユニオンの形・nullの有無・判定の形・別名・否定・使い方・変数の種類の7軸。3-wayの82行で223組と必須4行を覆う。各行を最大4ケースに展開した298件をtscと比べ、判定できた分だけを`pict-narrowing`の節に入れた。
+
+必須の組み合わせ: narrowing.seed.tsv
+
+invalidation.pictは、参照の形・書き込みの種類・置き場所・絞り込み方の4軸。2-wayの92行で202組と必須5行を覆い、`pict-invalidation`の節に入れた。3-wayの277行もtscと比べ、誤った合格と誤診断は0件だった。その場で呼ばれる関数の中で変数ごと書き換える形の見逃し2件は、2-wayの表で見つけて直した。
+
+必須の組み合わせ: invalidation.seed.tsv
+
+`wave2.cases`の`?`は、tscが診断を出すケースで辞退も認める印。合格にはしない。tscが受理するのに辞退する形は表に入れていない（ループの中で再代入する変数の絞り込みと、`x["d"]`で絞り込んだ後の`x.d`の読み取りなど）。
+
+既知の差: 書き直す`let`を`const c = !!(w && …)`越しに調べると、tscのTS18047とTS18048を見逃す。ほかの不一致は辞退だけだった。
+
+### TLA+
+not_applicable: 1ファイルの構文と型を順に調べる規則の追加で、並行処理、再試行、共有状態の遷移を変えない。
+
 ## S1 AST
 ### 対象ファイル
 build.mjs, main.c, v2/{ast.h,kinds.h,unicode.h,lexer.c,parser.c,v2.c,v2.h}, test/{core.c,run.mjs,ast-oracle.mjs}

@@ -157,6 +157,8 @@ typedef struct {
   bool directives_pending;
   /* プロジェクトのどこかが宣言を足した、標準ライブラリのインターフェースの名前。全モジュールで同じ一覧を指す。 */
   const struct V2ExtendedLib *extended_lib;
+  /* まだ反映していない相対パスのdeclare moduleの数。全モジュールで同じ計数を指す。 */
+  uint32_t *pending_augmentations;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);

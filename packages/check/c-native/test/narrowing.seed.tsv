@@ -1,0 +1,5 @@
+Shape	Absent	Test	Alias	Polarity	Use	Subject
+flag	none	truthy	direct	negative	early-exit	parameter
+flag	null	chain-or	direct	positive	early-exit	parameter
+null-only	null	chain-and	const	negative	early-exit	parameter
+optional-flag	undefined	equals	direct	positive	ternary	constant

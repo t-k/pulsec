@@ -1,0 +1,6 @@
+Path	Write	Place	Guard
+dot	assign	straight	if
+dot	delete	straight	if
+deep	middle	straight	early-return
+dot	assign	loop-before	if
+dot	none	straight	if

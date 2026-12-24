@@ -1447,7 +1447,13 @@ static void stmt(Parser *p) {
     decl(p, m, KTypeAliasDeclaration);
     return;
   }
-  if (is("namespace") || is("module") || (is("global") && follows(p, "{"))) {
+  /* `module = 2`や`namespace.x`は変数の参照。宣言は、同じ行に識別子か文字列が続くときだけ始まる。 */
+  bool module = is("namespace") || is("module");
+  if (module) {
+    V2LexerState after = peek(p);
+    module = !after.newline && (after.kind == KStringLiteral || (word(after.kind) && !(after.kind >= KBreakKeyword && after.kind <= KWithKeyword)));
+  }
+  if (module || (is("global") && follows(p, "{"))) {
     if (!is("global"))
       next(p);
     module_decl(p);

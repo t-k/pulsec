@@ -1,0 +1,10 @@
+# 判別ユニオンと条件の別名の絞り込み。各行をTypeScriptの1ケースに展開し、tscと終了コード・診断を比べる。
+Shape: flag, optional-flag, kind, data-error, null-only
+Absent: none, null, undefined
+Test: truthy, equals, chain-or, chain-and
+Alias: direct, const, double-not
+Polarity: positive, negative
+Use: early-exit, if-else, ternary
+Subject: parameter, constant, reassigned
+
+IF [Shape] = "null-only" THEN [Absent] <> "none";

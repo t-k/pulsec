@@ -15,7 +15,6 @@
 #endif
 #include <ctype.h>
 #include <dirent.h>
-#include <fnmatch.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -442,6 +441,8 @@ static char *value(Json *obj, const char *key) {
 typedef struct {
   Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
+  /* baseUrlの絶対パス。pathsの基準になり、相対でない指定子をnode_modulesより先に探す。 */
+  const char *base_url;
   const char *unsupported_opts;
   size_t unsupported_opt_count;
   const char *jsx_runtime;
@@ -683,12 +684,14 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
         }
       }
     }
-    if (ends(base, ".js") || ends(base, ".mjs") || ends(base, ".cjs"))
+    /* .mjsと.cjsの型は、対応する.mts・.ctsと、その宣言ファイルだけが持つ。拡張子を省いた指定子には補わない。 */
+    bool esm = ends(base, ".mjs"), cjs = ends(base, ".cjs");
+    if (ends(base, ".js") || esm || cjs)
       *strrchr(base, '.') = 0;
     if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
       found = base;
-    const char *extensions[] = {".ts", ".tsx", ".d.ts", ".mts", ".cts"};
-    for (size_t i = 0; !found && i < 5; i++) {
+    const char *extensions[] = {esm ? ".mts" : cjs ? ".cts" : ".ts", esm ? ".d.mts" : cjs ? ".d.cts" : ".tsx", ".d.ts"};
+    for (size_t i = 0; !found && i < (esm || cjs ? 2u : 3u); i++) {
       char *path = format(a, "%s%s", base, extensions[i]);
       if (regular(path)) {
         if (!relative) {
@@ -859,6 +862,9 @@ static bool supported_option(Json *j) {
     return j->kind == '"' &&
            (!strcasecmp(j->value, "react") || !strcasecmp(j->value, "preserve") ||
             !strcasecmp(j->value, "react-jsx") || !strcasecmp(j->value, "react-jsxdev"));
+  /* 非推奨オプションの警告を止めるだけの指定。 */
+  if (eq(j->key, "ignoreDeprecations"))
+    return j->kind == '"' && (eq(j->value, "5.0") || eq(j->value, "6.0"));
   if (eq(j->key, "newLine"))
     return j->kind == '"' && (!strcasecmp(j->value, "lf") || !strcasecmp(j->value, "crlf"));
   if (eq(j->key, "sourceRoot") || eq(j->key, "mapRoot") || eq(j->key, "jsxImportSource"))
@@ -867,7 +873,7 @@ static bool supported_option(Json *j) {
     return j->kind == '"' && is_valid_jsx_factory_bytes((const uint8_t *)j->value, strlen(j->value));
   if (eq(j->key, "types") || eq(j->key, "lib"))
     return j->kind == '[';
-  if (eq(j->key, "outDir") || eq(j->key, "rootDir"))
+  if (eq(j->key, "outDir") || eq(j->key, "rootDir") || eq(j->key, "baseUrl"))
     return j->kind == '"';
   if (eq(j->key, "paths"))
     return j->kind == '{';
@@ -878,7 +884,9 @@ static bool supported_option(Json *j) {
       "strict", "strictPropertyInitialization", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "declarationMap", "inlineSources", "inlineSourceMap", "emitDeclarationOnly", "preserveConstEnums",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "composite",
-      "allowImportingTsExtensions", "resolveJsonModule", NULL};
+      "allowImportingTsExtensions", "resolveJsonModule",
+      /* 出力だけに関わり、型検査の結果を変えない。 */
+      "noEmitOnError", "stripInternal", "downlevelIteration", NULL};
   for (int i = 0; bools[i]; i++)
     if (eq(j->key, bools[i]))
       return j->kind == 't' || j->kind == 'f';
@@ -887,7 +895,7 @@ static bool supported_option(Json *j) {
   if (strict_member(j->key) || eq(j->key, "allowSyntheticDefaultImports"))
     return j->kind == 't';
   /* 既定値と同じfalseだけを受け付ける。 */
-  if (eq(j->key, "noStrictGenericChecks") || eq(j->key, "noPropertyAccessFromIndexSignature"))
+  if (eq(j->key, "noStrictGenericChecks") || eq(j->key, "noPropertyAccessFromIndexSignature") || eq(j->key, "checkJs"))
     return j->kind == 'f';
   return false;
 }
@@ -1095,7 +1103,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
         p->segmenter = true;
       if (j->kind == '"' && (async_iteration_lib(j->value) || !strcasecmp(j->value, "es2018.asynciterable")))
         p->async_iteration = true;
-      if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2025") ||
+          !strcasecmp(j->value, "es2025.iterator") || !strcasecmp(j->value, "esnext.iterator")))
         p->iterator_helpers = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.object") ||
           is_es202x_range((const uint8_t *)j->value, strlen(j->value), '2', '5')))
@@ -1116,6 +1125,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     c->paths = get(opts, "paths");
     c->base = dir;
   }
+  if (value(opts, "baseUrl"))
+    c->base_url = join(a, dir, value(opts, "baseUrl"));
   if (get(opts, "allowSyntheticDefaultImports"))
     c->synthetic_default = get(opts, "allowSyntheticDefaultImports")->kind == 't';
   if (get(opts, "esModuleInterop"))
@@ -1143,35 +1154,74 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   }
   return true;
 }
-static bool match(const char *pat, const char *path) {
-  size_t n = strlen(pat);
-  if (!strncmp(pat, path, n) && (path[n] == 0 || path[n] == '/'))
-    return true;
-  /* Match ** as zero or more whole directory components. */
-  const char *star = strstr(pat, "**/");
-  if (!star)
-    return !fnmatch(pat, path, FNM_PATHNAME);
-  if (strncmp(pat, path, star - pat))
-    return false;
-  path += star - pat;
-  /* 再帰パターンの末尾が単純な拡張子指定なら最後の要素だけを照合する。 */
-  if (star[3] == '*' && star[4] == '.' && !strpbrk(star + 4, "/*?[\\")) {
-    const char *leaf = strrchr(path, '/');
-    return ends(leaf ? leaf + 1 : path, star + 4);
-  }
-  do {
-    if (!fnmatch(star + 3, path, FNM_PATHNAME))
+/* TypeScriptのinclude・excludeと同じく、`/`で区切った要素ごとに照合する。特別な文字は`*`、`?`と、要素の全体が`**`のものだけ。
+   prefixなら、途中のディレクトリに一致したときも、その下をすべて含める。 */
+static bool match(const char *pat, const char *path, bool prefix) {
+  const char *last = strrchr(pat, '/');
+  if (last && !last[1])
+    while (last > pat && last[-1] != '/')
+      last--;
+  else
+    last = last ? last + 1 : pat;
+  /* 最後の要素に`.`も`*`も`?`もないincludeは、ディレクトリ全体を指す。`.`を含むディレクトリの名前も、そのまま受け付ける。 */
+  prefix |= !strpbrk(last, ".*?") || !strpbrk(pat, "*?");
+  const char *again = NULL, *resume = NULL;
+  for (;;) {
+    if (pat[0] == '*' && pat[1] == '*' && (!pat[2] || pat[2] == '/')) {
+      pat += pat[2] ? 3 : 2;
+      again = pat;
+      resume = path;
+      if (!*pat)
+        return true;
+      continue;
+    }
+    if (pat[0] == '.' && (!pat[1] || pat[1] == '/')) {
+      pat += pat[1] ? 2 : 1;
+      continue;
+    }
+    if (!*pat && (!*path || prefix))
       return true;
-    path = strchr(path, '/');
-    if (!path)
-      break;
-    path++;
-  } while (true);
-  return false;
+    /* 1つの要素を照合する。`*`は直前の1か所だけ戻ればよい。 */
+    const char *star = NULL, *from = NULL;
+    bool same = *pat && *path;
+    while (same && *path && *path != '/') {
+      if (*pat == '*') {
+        star = ++pat;
+        from = path;
+      } else if (*pat && *pat != '/' && (*pat == '?' || *pat == *path)) {
+        bool any = *pat++ == '?';
+        path++;
+        while (any && ((unsigned char)*path & 0xc0) == 0x80)
+          path++;
+      } else if (star) {
+        pat = star;
+        path = ++from;
+      } else
+        same = false;
+    }
+    while (same && *pat == '*')
+      pat++;
+    if (same && (!*pat || *pat == '/')) {
+      pat += *pat == '/';
+      if (*path == '/') {
+        path++;
+        if (*pat || prefix)
+          continue;
+      } else if (!*pat || (!pat[0] && prefix))
+        return true;
+      else if (pat[0] == '*' && pat[1] == '*' && !pat[2])
+        return true;
+    }
+    /* 直前の`**`に、もう1つディレクトリを含めてやり直す。 */
+    if (!again || !(resume = strchr(resume, '/')))
+      return false;
+    path = ++resume;
+    pat = again;
+  }
 }
-static bool matches(Json *list, const char *path) {
+static bool matches(Json *list, const char *path, bool prefix) {
   for (Json *j = list ? list->child : NULL; j; j = j->next)
-    if (match(j->value, path))
+    if (match(j->value, path, prefix))
       return true;
   return false;
 }
@@ -1311,7 +1361,7 @@ static bool walk(Project *p, Config *c, const char *dir, int depth, bool resolve
         eq(e->d_name, "jspm_packages"))
       continue;
     char *path = join(&p->arena, dir, e->d_name);
-    if (matches(c->exclude, path) || (c->out && eq(path, c->out)))
+    if (matches(c->exclude, path, true) || (c->out && eq(path, c->out)))
       continue;
     bool subdir = false, link = false;
 #if defined(DT_REG) && defined(DT_DIR)
@@ -1333,7 +1383,7 @@ static bool walk(Project *p, Config *c, const char *dir, int depth, bool resolve
     else if (subdir)
       ok = walk(p, c, path, depth + 1, eq(dir, canonical));
     else if ((ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts")) &&
-             (!c->include || matches(c->include, path)))
+             (!c->include || matches(c->include, path, false)))
       ok = add_canonical(p, eq(dir, canonical) ? path : join(&p->arena, canonical, e->d_name), true) != NULL;
   }
   closedir(d);
@@ -1370,10 +1420,11 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
     spec += 3;
   }
   char *path = join(a, dir, spec);
+  const char *source = ends(path, ".mjs") ? "%s.mts" : ends(path, ".cjs") ? "%s.cts" : "%s.ts";
   if (ends(path, ".js") || ends(path, ".mjs") || ends(path, ".cjs"))
     *strrchr(path, '.') = 0;
   if (!ends(path, ".ts") && !ends(path, ".tsx") && !ends(path, ".mts") && !ends(path, ".cts"))
-    path = format(a, "%s.ts", path);
+    path = format(a, source, path);
   for (Module *m = *path_slot(p, path); m; m = m->hash_next)
     if (eq(m->path, path))
       return m;
@@ -1572,10 +1623,17 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
       continue;
     const char *star = capture ? strchr(j->value, '*') : NULL;
     const char *mapped = star ? format(a, "%.*s%s%s", (int)(star - j->value), j->value, capture, star + 1) : j->value;
-    const char *spec = join(a, config->base, mapped);
-    edge->target = first_candidate(p, config->base, spec);
+    const char *paths_base = config->base_url ? config->base_url : config->base;
+    const char *spec = join(a, paths_base, mapped);
+    edge->target = first_candidate(p, paths_base, spec);
     if (!edge->target)
-      target = locate(a, config->base, spec, false);
+      target = locate(a, paths_base, spec, false);
+  }
+  if (!target && !edge->target && !edge->reference && config->base_url && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
+    const char *spec = join(a, config->base_url, edge->spec);
+    edge->target = first_candidate(p, config->base_url, spec);
+    if (!edge->target)
+      target = locate(a, config->base_url, spec, false);
   }
   if (!target && !edge->target && !edge->reference) {
     edge->target = first_candidate(p, dir, edge->spec);
@@ -1943,9 +2001,14 @@ bool load_project(Project *p, const char *path) {
     return false;
   for (Json *j = c.include ? c.include->child : NULL; j; j = j->next) {
     const char *pattern = j->value;
+    if (ends(pattern, "/."))
+      pattern = parent(a, pattern);
     const char *wild = strpbrk(pattern, "*?");
+    /* 走査は`.`で始まる名前を飛ばすので、それを明示する指定は判定しない。`**`で終わるincludeはTS5010になる。 */
+    if (wild && (strstr(wild, "/.") || ends(pattern, "/**")))
+      p->unsupported_config = true;
     if (!wild && regular(pattern)) {
-      if (!matches(c.exclude, pattern) && !add(p, pattern, true, NULL))
+      if (!matches(c.exclude, pattern, true) && !add(p, pattern, true, NULL))
         return false;
       continue;
     }

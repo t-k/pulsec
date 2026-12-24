@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 
 const bin = resolve(process.argv[2] || join(import.meta.dirname, '../../build/pulsec-check-c'))
@@ -16464,7 +16464,7 @@ test('wave2 merge: zod narrowing, spread, switch never, Pick, construct, and pip
     'export function f() { take({ a: 1, b: "ok", extra: true }); }',
   ].join('\n')
   project(t, deferredObj, {}, cfg)('check', 0, '--v2')
-  project(t, deferredObj.replace('a: 1', 'a: "bad"'), {}, cfg)('check', 2, '--v2')
+  project(t, deferredObj.replace('a: 1', 'a: "bad"'), {}, cfg)('check', 1, '--v2')
 
   // union([this, arg]) tuple-vs-array contextual check
   const unionPair = [
@@ -16691,4 +16691,102 @@ test('union members whose ids collide in the dedup filter are all kept', t => {
   const { reports, stats } = cliProject(t, source)('check', 1, '--json')
   assert.equal(stats.Unsupported, 0)
   assert.deepEqual(reports.map(r => `${r.line}:${r.code}`), [`${source.split('\n').length}:2322`])
+})
+
+/* wave2の回帰。wave2.casesの期待値はすべてtscの出力と突き合わせて作った。`//// 表/名前 ! 行:桁:コード,… {compilerOptions}`の形で、
+   `!`がなければ診断なし、`// @file`で複数ファイルに分かれる。辞退も失敗として扱う。
+   `?`はtscが診断を出すケースで、判定できずに辞退してもよいが、合格や別の診断にしてはならない。 */
+{
+  const tables = new Map()
+  for (const entry of readFileSync(join(import.meta.dirname, 'wave2.cases'), 'utf8').split(/^\/\/\/\/ /m).slice(1)) {
+    const [, name, mark, want = '', options = '{}'] = /^(\S+)(?: ([!?]) (\S+))?(?: (\{.*\}))?\r?\n/.exec(entry)
+    const files = {}
+    let current = 'src/main.ts'
+    for (const line of entry.slice(entry.indexOf('\n') + 1).split(/\r?\n/)) {
+      const file = /^\/\/ @file (\S+)/.exec(line)
+      if (file) current = file[1]
+      else files[current] = (files[current] ?? '') + line + '\n'
+    }
+    const table = name.split('/')[0]
+    if (!tables.has(table)) tables.set(table, [])
+    tables.get(table).push({ name, mayDecline: mark === '?', want: want.split(',').filter(Boolean), options: JSON.parse(options), files })
+  }
+  for (const [table, cases] of tables)
+    test(`wave2 cases agree with tsc: ${table}`, t => {
+      for (const { name, mayDecline, want, options, files } of cases) {
+        const compilerOptions = { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', types: [], noEmit: true, skipLibCheck: true, ...options }
+        const { 'src/main.ts': source = '', ...others } = files
+        const dir = projectDirectory(t, source, others, { compilerOptions, include: ['src'] })
+        const result = spawnSync(bin, ['check', '-p', dir, '--json'], { encoding: 'utf8' })
+        if (mayDecline && result.status === 2) continue
+        assert.equal(result.status, want.length ? 1 : 0, `${name}: ${result.stderr}${result.stdout}`)
+        assert.deepEqual(JSON.parse(result.stdout).map(r => `${r.line}:${r.column}:TS${r.code}`).sort(), want, name)
+      }
+    })
+}
+
+/* setTimeoutの戻り値は、型の位置（ReturnType<typeof setTimeout>）と呼び出しで同じ型になる。
+   DOMと@types/nodeの有無の組み合わせで、期待値はtscと同じ。 */
+{
+  const modules = join(import.meta.dirname, '../../../../node_modules')
+  const skip = !existsSync(join(modules, '@types/node')) && '@types/node is not installed'
+  const timers = 'let t: ReturnType<typeof setTimeout> | undefined;\nt = setTimeout(() => {}, 1);\nclearTimeout(t);\n'
+  const rows = [
+    ['node', ['ES2022'], timers + 'export const n: NodeJS.Timeout = setTimeout(() => {}, 1);', []],
+    ['node', ['ES2022', 'DOM'], timers + 'export const n: NodeJS.Timeout = setTimeout(() => {}, 1);', []],
+    ['node', ['ES2022'], timers + 'export const n: number = setTimeout(() => {}, 1);', ['4:2322']],
+    ['node', ['ES2022', 'DOM'], timers + 'export const n: number = setTimeout(() => {}, 1);', ['4:2322']],
+    ['dom', ['ES2022', 'DOM'], timers + 'export const n: number = setTimeout(() => {}, 1);', []],
+    ['dom', ['ES2022', 'DOM'], timers + 'export const n: string = setTimeout(() => {}, 1);', ['4:2322']],
+  ]
+  for (const [host, lib, source, want] of rows)
+    test(`timer handles with ${host} types and ${lib.join('+')} ${want.join() || 'clean'}`, { skip: host === 'node' && skip }, t => {
+      const compilerOptions = { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib, types: host === 'node' ? ['node'] : [], noEmit: true, skipLibCheck: true }
+      const dir = projectDirectory(t, source, {}, { compilerOptions, include: ['src'] })
+      if (host === 'node') {
+        mkdirSync(join(dir, 'node_modules/@types'), { recursive: true })
+        symlinkSync(join(modules, '@types/node'), join(dir, 'node_modules/@types/node'), 'junction')
+        if (existsSync(join(modules, 'undici-types')))
+          symlinkSync(join(modules, 'undici-types'), join(dir, 'node_modules/undici-types'), 'junction')
+      }
+      const result = spawnSync(bin, ['check', '-p', dir, '--json'], { encoding: 'utf8' })
+      assert.equal(result.status, want.length ? 1 : 0, `${result.stderr}${result.stdout}`)
+      assert.deepEqual(JSON.parse(result.stdout).map(r => `${r.line}:${r.code}`), want)
+    })
+}
+
+/* 呼び出しの連鎖は、受け手の型を1回だけ求める。段ごとに2回求めると、24段で2の24乗回になって終わらない。 */
+test('wave2 long call chains are checked in linear time', t => {
+  const chain = (links, result) => `export class B { a(): this { return this } n(): number { return 1 } }\ndeclare const b: B;\nexport const r: ${result} = b${'.a()'.repeat(links)}.n();\n`
+  for (const [links, result, want] of [[24, 'number', []], [24, 'string', ['3:2322']], [60, 'number', []]]) {
+    const dir = projectDirectory(t, chain(links, result), {}, { compilerOptions: { strict: true, target: 'ES2022', types: [], noEmit: true }, include: ['src'] })
+    const { status, signal, stdout, stderr } = spawnSync(bin, ['check', '-p', dir, '--json'], { encoding: 'utf8', timeout: 60_000 })
+    assert.equal(signal, null, `${links} links did not finish`)
+    assert.equal(status, want.length ? 1 : 0, stderr + stdout)
+    assert.deepEqual(JSON.parse(stdout).map(r => `${r.line}:${r.code}`), want)
+  }
+})
+
+/* includeとexcludeのワイルドカードは、パスの要素ごとに照合する。各行は誤りのあるファイルのうち検査されるもの。 */
+test('wave2 include and exclude patterns match whole path components', t => {
+  const paths = ['src/a.ts', 'src/x/b.ts', 'src/[id]/c.ts', 'src/i/d.ts', 'packages/p/src/e.ts', 'packages/p/src/x/f.ts', 'packages/p/q/src/g.ts', 'src/__tests__/h.ts', 'src/x/__tests__/y/i.ts', 'mysrc/j.ts']
+  const rows = [
+    [['packages/*/src/**/*.ts'], [], ['packages/p/src/e.ts', 'packages/p/src/x/f.ts']],
+    [['**/src/**/*.ts'], ['**/__tests__/**/*'], ['packages/p/q/src/g.ts', 'packages/p/src/e.ts', 'packages/p/src/x/f.ts', 'src/[id]/c.ts', 'src/a.ts', 'src/i/d.ts', 'src/x/b.ts']],
+    [['src/[id]/*.ts'], [], ['src/[id]/c.ts']],
+    [['src'], ['**/__tests__/**/*', 'src/x'], ['src/[id]/c.ts', 'src/a.ts', 'src/i/d.ts']],
+    [['src/?/*.ts'], [], ['src/i/d.ts', 'src/x/b.ts']],
+  ]
+  for (const [include, exclude, want] of rows) {
+    const dir = mkdtempSync(join(tmpdir(), 'pulsec-globs-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    for (const path of paths) {
+      mkdirSync(join(dir, path, '..'), { recursive: true })
+      writeFileSync(join(dir, path), 'export const bad: number = "x";\n')
+    }
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', types: [], noEmit: true }, include, exclude }))
+    const { stdout, stderr } = spawnSync(bin, ['check', '-p', dir, '--json'], { encoding: 'utf8' })
+    const found = JSON.parse(stdout || '[]').map(r => relative(realpathSync(dir), realpathSync(r.fileName)).replaceAll('\\', '/')).sort()
+    assert.deepEqual(found, [...want].sort(), `${include} - ${exclude}: ${stderr}`)
+  }
 })
