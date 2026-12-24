@@ -47,10 +47,12 @@ static inline size_t css_skip_ws(_array const uint8_t *buf, size_t len, size_t p
   return i;
 }
 
+/* End of the string that starts at pos: after its closing quote, at an unescaped newline (a bad string), or len. */
 static inline size_t css_scan_string(_array const uint8_t *buf, size_t len, size_t pos)
   _requires(buf._length >= len && pos <= len)
   _ensures(return >= pos && return <= len)
-  _ensures(return == len || (return > pos && buf[return - 1] == buf[pos]))
+  _ensures(pos < len ==> return > pos)
+  _ensures(return == len || buf[return - 1] == buf[pos] || buf[return] == 10 || buf[return] == 12 || buf[return] == 13)
 {
   if (pos == len) return len;
   size_t i = pos + 1;
@@ -61,6 +63,9 @@ static inline size_t css_scan_string(_array const uint8_t *buf, size_t len, size
   {
     uint8_t c = buf[i];
     if (c == buf[pos]) return i + 1;
+    if (c == 12 || c == 13) return i;
+    // An unescaped CR has stopped the scan, so an LF after a CR belongs to an escaped CRLF.
+    if (c == 10 && buf[i - 1] != 13) return i;
     if (c == 92 && len - i >= 2) {
       i += 2;
     } else {

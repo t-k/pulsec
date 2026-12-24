@@ -44,8 +44,11 @@ typedef struct {
   const char *s;
   size_t n, pos, line, col, mark;
   Buffer out, errors;
+  Buffer open; // Closing delimiters of the brackets that are open, innermost last.
   int flags;
   bool json;
+  bool bad_string; // The last string ended without its closing quote.
+  char tail[3];    // What closes the token that the end of the input cut off.
 } Sheet;
 static void location(Sheet *d, size_t pos, bool end, Buffer *b) {
   while (d->mark < pos) {
@@ -120,13 +123,17 @@ static size_t atom(Sheet *d, size_t i, bool urls) {
     return i;
   if (urls && matches(s + i, n - i, "url(") && (!i || !css_is_ident_cont(s[i - 1]))) {
     size_t j = css_skip_ws(u, n, i + 4);
+    d->tail[0] = 0;
     if (j < n && (s[j] == '"' || s[j] == '\''))
-      j = css_scan_string(u, n, j);
+      j = atom(d, j, false);
     while (j < n) {
       if (s[j] == '\\' && j + 1 < n) j += 2;
       else if (s[j++] == ')') return j;
     }
     diagnostic(d, i, "Unclosed URL");
+    size_t k = d->tail[0] != 0;
+    d->tail[k] = ')';
+    d->tail[k + 1] = 0;
     return n;
   }
   if (s[i] == '\\') {
@@ -140,15 +147,20 @@ static size_t atom(Sheet *d, size_t i, bool urls) {
   }
   if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
     size_t j = css_scan_comment(u, n, i);
-    if (j - i < 4 || s[j - 1] != '/' || s[j - 2] != '*')
+    if (j - i < 4 || s[j - 1] != '/' || s[j - 2] != '*') {
       diagnostic(d, i, "Unclosed comment");
+      memcpy(d->tail, "*/", 3);
+    }
     return j;
   }
   if (s[i] == '\'' || s[i] == '"') {
     size_t j = css_scan_string(u, n, i), k = j - 1;
     while (k > i && s[k - 1] == '\\')
       k--;
-    if (j == i + 1 || s[j - 1] != s[i] || (j - 1 - k) % 2)
+    d->bad_string = j == i + 1 || s[j - 1] != s[i] || (j - 1 - k) % 2;
+    d->tail[0] = d->bad_string && j == n ? s[i] : 0;
+    d->tail[1] = 0;
+    if (d->bad_string)
       diagnostic(d, i, "Unclosed string");
     return j;
   }
@@ -158,7 +170,7 @@ static void compact(Sheet *d, size_t a, size_t e, bool value, bool keys) {
   const char *s = d->s;
   Buffer *b = &d->out;
   size_t depth = 0;
-  bool space = false;
+  bool space = false, gap = false; // Whitespace or a comment was dropped before s[i].
   char prev = 0;
   for (size_t i = a; i < e;) {
     char c = s[i];
@@ -169,23 +181,32 @@ static void compact(Sheet *d, size_t a, size_t e, bool value, bool keys) {
     }
     size_t j = atom(d, i, true);
     if (j > i && c == '/') {
-      if ((d->flags & 1) && i + 2 < e && s[i + 2] == '!')
+      if ((d->flags & 1) && i + 2 < e && s[i + 2] == '!') {
         append(b, s + i, j - i);
-      else if (prev && j < e && css_is_ident_cont(prev) &&
-               css_is_ident_cont(s[j]))
-        put(b, "/**/");
-      else if (prev && css_is_ident_cont(prev) && j < e && s[j] == '(')
-        space = true;
+        gap = false;
+      } else
+        gap = true;
       i = j;
       continue;
     }
-    if (space && prev && !strchr("(:,", prev) && !strchr("),", c) &&
+    if (gap && c == '(' && css_is_ident_cont(prev))
+      space = true;
+    // ": :" must not become "::".
+    if (space && prev && (!strchr("(:,", prev) || (prev == ':' && c == ':')) && !strchr("),", c) &&
         (value || depth || (!strchr(">~+", prev) && !strchr(">~+", c))))
       put(b, " ");
-    space = false;
+    // Without its comment, a token may merge with the next one, unless either is known to stand alone.
+    else if (gap && !space && prev && !strchr("()[]{},:;>\"'\n", prev) && !strchr(")],:;\"'", c))
+      put(b, "/**/");
+    space = gap = false;
     if (j > i) {
       append(b, s + i, j - i);
       prev = c == '\\' ? 'x' : s[j - 1];
+      if ((c == '"' || c == '\'') && d->bad_string && j < e) {
+        // Only the newline ends a bad string.
+        put(b, "\n");
+        prev = '\n';
+      }
       i = j;
       continue;
     }
@@ -248,14 +269,11 @@ static void rules(Sheet *d, unsigned level, bool keys) {
     size_t a = d->pos = css_skip_ws((const uint8_t *)s, n, d->pos);
     if (a == n)
       break;
-    if (s[a] == '}') {
+    if (level && s[a] == '}') {
       d->pos++;
-      if (level)
-        return;
-      diagnostic(d, a, "Unexpected }");
-      continue;
+      return;
     }
-    if (s[a] == ';') {
+    if (level && s[a] == ';') {
       d->pos++;
       continue;
     }
@@ -266,8 +284,20 @@ static void rules(Sheet *d, unsigned level, bool keys) {
       continue;
     }
     bool custom = level && n - a >= 2 && s[a] == '-' && s[a + 1] == '-';
-    size_t braces = 0;
-    size_t i = a, colon = n, depth = 0;
+    bool at = s[a] == '@';
+    if (!level && (s[a] == ';' || s[a] == '}')) {
+      size_t k = a;
+      while (k < n && (css_is_space(s[k]) || s[k] == ';' || s[k] == '}' ||
+                       (s[k] == '/' && k + 1 < n && s[k + 1] == '*')))
+        k = s[k] == '/' ? css_scan_comment((const uint8_t *)s, n, k) : k + 1;
+      if (k == n) { // No rule follows that these could invalidate.
+        diagnostic(d, a, s[a] == ';' ? "Unexpected ;" : "Unexpected }");
+        d->pos = n;
+        break;
+      }
+    }
+    size_t i = a, colon = n, base = d->open.n;
+    bool stray = false;
     for (; i < n;) {
       size_t j = atom(d, i, true);
       if (j > i) {
@@ -280,28 +310,29 @@ static void rules(Sheet *d, unsigned level, bool keys) {
         i = css_scan_ident((const uint8_t *)s, n, i + 1);
         continue;
       }
-      if (c == '(' || c == '[')
-        depth++;
-      else if (c == ')' || c == ']') {
-        if (depth)
-          depth--;
-        else
-          diagnostic(d, i, "Unexpected closing delimiter");
-      } else if (custom && colon < i && c == '{')
-        braces++;
-      else if (braces && c == '}')
-        braces--;
-      else if (!depth && !braces) {
-        if (strchr("{};", c))
+      bool nested = d->open.n > base;
+      if (!nested && strchr("{};", c) && !(custom && colon < i && c == '{')) {
+        if (level || c == '{' || (at && c == ';'))
           break;
-        if (c == ':' && colon == n)
-          colon = i;
-      }
+        // At the top level these belong to the prelude, and invalidate its rule.
+        if (!stray)
+          diagnostic(d, i, c == ';' ? "Unexpected ;" : "Unexpected }");
+        stray = true;
+      } else if (c == '(' || c == '[' || c == '{')
+        put(&d->open, c == '(' ? ")" : c == '[' ? "]" : "}");
+      else if (c == ')' || c == ']' || c == '}') {
+        if (nested && d->open.p[d->open.n - 1] == c)
+          d->open.n--;
+        else if (c != '}')
+          diagnostic(d, i, "Unexpected closing delimiter");
+      } else if (!nested && c == ':' && colon == n)
+        colon = i;
       i++;
     }
-    if (depth || braces)
+    if (d->open.n > base)
       diagnostic(d, i, "Unclosed delimiter");
-    bool block = i < n && s[i] == '{', at = s[a] == '@', decl = !at && !block;
+    d->open.n = base;
+    bool block = i < n && s[i] == '{', decl = !at && !block;
     size_t name = a + at, end = name;
     if (at)
       while (end < i && css_is_ident_cont(s[end]))
@@ -331,7 +362,7 @@ static void rules(Sheet *d, unsigned level, bool keys) {
       quoted(b, s, decl && colon < i ? colon + 1 : i, i);
       put(b, ",\"selectors\":[");
       if (block && !at) {
-        size_t start = a;
+        size_t start = a, depth = 0;
         for (size_t k = a; k < i; k++) {
           if (s[k] == '\\' || s[k] == '\'' || s[k] == '"' ||
               (s[k] == '/' && k + 1 < i && s[k + 1] == '*')) {
@@ -406,8 +437,9 @@ char *tmt_css_parse(const char *s, size_t n) {
   put(&d.out, "{\"rules\":[");
   rules(&d, 0, false);
   put(&d.out, "],\"diagnostics\":[");
-  if (d.errors.failed)
+  if (d.errors.failed || d.open.failed)
     d.out.failed = true;
+  free(d.open.p);
   append(&d.out, d.errors.p, d.errors.n);
   free(d.errors.p);
   put(&d.out, "]}");
@@ -419,15 +451,44 @@ char *tmt_css_minify(const char *s, size_t n, int flags) {
   if (n < SIZE_MAX - 16 && (d.out.p = malloc(n + 16)))
     d.out.cap = n + 16;
   rules(&d, 0, false);
+  if (d.open.failed)
+    d.out.failed = true;
+  free(d.open.p);
   return finish(&d.out);
 }
 
+enum {
+  MAX_DEPTH = 128,
+  // Source bytes read again for files that are imported more than once. A graph of n files can
+  // otherwise expand to 2^n copies.
+  MAX_REPEATED = 64 << 20,
+  REPEAT_COST = 4096,
+  MAX_OUTPUT = 256 << 20,
+};
+// What a piece of output does to the position of the external imports after it.
+typedef enum { NEUTRAL, LAYERS, EXTERNAL, RULES } Kind;
+// Where @import stands: valid, valid but no longer after another @layer statement, or too late.
+typedef enum { HEAD, IMPORTS, BODY } Phase;
+typedef struct {
+  size_t at, n; // Range of Graph.text, or of the source for the condition of an import.
+  Kind kind;
+  char *path; // The local file to import here.
+} Piece;
+typedef struct {
+  char *path, *cond, *source;
+  size_t n;
+  uint64_t hash, cond_hash;
+  bool owner, done, ordered;
+} File;
 typedef struct {
   char *(*reader)(void *, const char *);
   void *ctx;
-  const char *base, *stack[128];
-  Buffer out;
-  bool conditional, prior_rule;
+  const char *base, *stack[MAX_DEPTH];
+  Buffer text;  // Output text, in the order it was produced.
+  Buffer order; // Piece[], last piece of the bundle first.
+  Buffer files; // File[], one for each file and condition.
+  Buffer cond;  // The @media wrappers around the current file.
+  size_t repeated;
 } Graph;
 
 static char *resolve_path(const char *file, const char *ref, size_t len,
@@ -476,33 +537,115 @@ static char *resolve_path(const char *file, const char *ref, size_t len,
   return finish(&rel);
 }
 
-static bool expand(Graph *g, const char *file, size_t depth) {
-  if (depth >= 128)
+/*
+ * Appends the pieces of a file to g->order, last piece first, and takes ownership of path. Files are
+ * visited from the last import to the first: of several copies under the same condition only the
+ * last one affects the cascade, so a file seen before is skipped. That does not hold for *ordered
+ * files, those with @layer or external imports, whose first copy fixes the order of the layers.
+ */
+static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
+  bool ok = depth < MAX_DEPTH;
+  for (size_t k = 0; ok && k < depth; k++)
+    ok = strcmp(g->stack[k], path) != 0;
+  if (!ok) {
+    free(path);
     return false;
-  for (size_t k = 0; k < depth; k++)
-    if (!strcmp(g->stack[k], file))
+  }
+  uint64_t hash = 14695981039346656037ULL;
+  for (const char *q = path; *q; q++)
+    hash = (hash ^ (uint8_t)*q) * 1099511628211ULL;
+  const char *cond = g->cond.n ? g->cond.p : "";
+  uint64_t cond_hash = 14695981039346656037ULL;
+  for (const char *q = cond; *q; q++)
+    cond_hash = (cond_hash ^ (uint8_t)*q) * 1099511628211ULL;
+  File *files = (File *)(void *)g->files.p;
+  size_t count = g->files.n / sizeof(File), self = count;
+  File file = {.path = path, .hash = hash, .cond_hash = cond_hash};
+  for (size_t k = 0; k < count; k++) {
+    if (files[k].hash != hash || (file.source && files[k].cond_hash != cond_hash) ||
+        strcmp(files[k].path, path))
+      continue;
+    file.source = files[k].source;
+    file.n = files[k].n;
+    if (files[k].cond_hash == cond_hash && !strcmp(files[k].cond, cond)) {
+      self = k;
+      break;
+    }
+  }
+  if (self < count) {
+    free(path);
+    path = files[self].path;
+    if (files[self].done && !files[self].ordered)
+      return true;
+  }
+  if (file.source) {
+    g->repeated += file.n + REPEAT_COST;
+    if (g->repeated > MAX_REPEATED) {
+      if (self == count)
+        free(path);
       return false;
-  g->stack[depth] = file;
-  char *s = g->reader(g->ctx, file);
-  if (!s)
-    return false;
-  size_t n = strlen(s), last = 0;
+    }
+  }
+  if (self == count) {
+    Buffer copy = {0};
+    put(&copy, cond);
+    file.cond = finish(&copy);
+    if (!file.source) {
+      file.owner = true;
+      file.source = g->reader(g->ctx, path);
+      file.n = file.source ? strlen(file.source) : 0;
+    }
+    size_t before = g->files.n;
+    append(&g->files, (const char *)&file, sizeof file);
+    if (g->files.n == before) {
+      free(path);
+      free(file.cond);
+      if (file.owner)
+        free(file.source);
+      return false;
+    }
+    if (!file.cond || !file.source)
+      return false;
+  }
+  g->stack[depth] = path;
+
+  const char *s = file.source;
+  size_t n = file.n, last = 0, from = g->text.n, stmt = 0, cut = 0;
   Sheet d = {.s = s, .n = n};
-  Buffer *b = &g->out;
+  Buffer *b = &g->text;
+  Buffer parts = {0}; // Piece[]
   const uint8_t *u = (const uint8_t *)s;
-  bool ok = true;
+  Phase phase = HEAD;
+  Kind kind = NEUTRAL;
+  char pending = 0; // The top-level statement: 'q'ualified rule, '@'-rule, @'l'ayer or @'c'harset.
   for (size_t i = 0; i < n;) {
-    size_t j = atom(&d, i, false);
-    if (j > i) {
-      if (s[i] != '/') g->prior_rule = true;
+    char c = s[i];
+    size_t j = css_is_space(c) ? i + 1 : atom(&d, i, false);
+    if (j > i && (c == '/' || css_is_space(c))) {
       i = j;
       continue;
     }
-    size_t token = i;
-    bool imp = s[i] == '@' && matches(s + i, n - i, "@import") &&
-               (i + 7 == n || !css_is_ident_cont(s[i + 7]));
-    size_t p = imp ? css_skip_ws(u, n, i + 7) : i;
-    if (!imp && !css_is_space(s[i])) g->prior_rule = true;
+    size_t name = c == '@' ? css_scan_ident(u, n, i + 1) : i;
+    bool escaped = name > i && name < n && s[name] == '\\';
+    bool layer = name - i == 6 && !escaped && matches(s + i, n - i, "@layer");
+    bool imp = name - i == 7 && !escaped && matches(s + i, n - i, "@import");
+    if (layer || escaped)
+      *ordered = true;
+    if (imp && (pending || d.open.n || phase == BODY)) { ok = false; break; }
+    if (!imp && !pending) {
+      stmt = i;
+      pending = layer ? 'l' : c != '@' ? 'q' :
+                name - i == 8 && !escaped && matches(s + i, n - i, "@charset") ? 'c' : '@';
+      if (pending == 'q' || pending == '@') {
+        phase = BODY;
+        kind = RULES;
+      }
+    }
+    if (j > i) {
+      i = j;
+      continue;
+    }
+    size_t token = i, p = imp ? css_skip_ws(u, n, name) : i;
     while (imp && n - p >= 2 && s[p] == '/' && s[p + 1] == '*')
       p = css_skip_ws(u, n, css_scan_comment(u, n, p));
     bool url = p < n && (s[p] == 'u' || s[p] == 'U') &&
@@ -510,22 +653,42 @@ static bool expand(Graph *g, const char *file, size_t depth) {
                (imp || !i || !css_is_ident_cont(s[i - 1]));
     if (url)
       p = css_skip_ws(u, n, p + 4);
-    bool quote = p < n && (s[p] == '"' || s[p] == '\'');
+    bool quote = (imp || url) && p < n && (s[p] == '"' || s[p] == '\'');
     if (imp && !url && !quote) { ok = false; break; }
     if (!url && !quote) {
+      if (c == '(' || c == '[' || c == '{') {
+        if (c == '{' && !d.open.n) {
+          phase = BODY;
+          kind = RULES;
+        }
+        put(&d.open, c == '(' ? ")" : c == '[' ? "]" : "}");
+      } else if (d.open.n) {
+        if (d.open.p[d.open.n - 1] == c && !--d.open.n && c == '}')
+          pending = 0;
+      } else if (c == ';' && pending != 'q') {
+        if (pending == 'l') {
+          if (kind < LAYERS) kind = LAYERS;
+          if (phase == IMPORTS) phase = BODY;
+        }
+        pending = 0;
+      } else if ((c == ';' || c == '}') && g->cond.n) {
+        // Invalidates the next rule at the top level, but would end a statement or the block of
+        // the @media around this file. An unmatched ")" invalidates the rule in both places.
+        if (last <= stmt) cut = b->n + (stmt - last);
+        append(b, s + last, i - last);
+        put(b, ")");
+        last = i + 1;
+      }
       // Neither url() nor @import can start inside an identifier.
-      i = css_is_ident_cont(s[i]) ? css_scan_ident(u, n, i + 1) : i + 1;
+      i = css_is_ident_cont(c) ? css_scan_ident(u, n, i + 1) : i + 1;
       continue;
     }
     size_t start = p + quote, end = start, after;
     if (quote) {
-      after = css_scan_string(u, n, p);
-      if (after <= start || s[after - 1] != s[p]) {
-        if (imp) ok = false;
-        break;
-      }
-      end = after - 1;
+      after = atom(&d, p, false);
+      end = after - !d.bad_string;
     } else {
+      d.bad_string = false;
       while (end < n && s[end] != ')' && !css_is_space(s[end])) {
         if (s[end] == '\\' && end + 1 < n)
           end++;
@@ -535,70 +698,91 @@ static bool expand(Graph *g, const char *file, size_t depth) {
     }
     if (url) {
       after = css_skip_ws(u, n, after);
-      if (after == n || s[after] != ')') {
-        if (imp) { ok = false; break; }
-        i = after;
-        continue;
-      }
-      after++;
+      if (after == n || s[after] != ')')
+        d.bad_string = true;
+      else
+        after++;
+    }
+    if (d.bad_string) {
+      if (imp) { ok = false; break; }
+      i = atom(&d, i, true);
+      continue;
     }
     if (imp && start == end) { ok = false; break; }
     i = after;
     size_t media = after;
     if (imp) {
-      while (i < n && s[i] != ';') {
+      while (i < n && ok && (s[i] != ';' || d.open.n)) {
         size_t next = atom(&d, i, true);
-        if (media == i && css_is_space(s[i])) media++;
-        else if (media == i && next > i && s[i] == '/') media = next;
-        i = next > i ? next : i + 1;
+        c = s[i];
+        if (media == i && css_is_space(c)) media++;
+        else if (media == i && next > i && c == '/') media = next;
+        if (next > i) {
+          ok = !d.bad_string;
+          i = next;
+          continue;
+        }
+        // Without its ";" the import would swallow the next rule.
+        if (c == '{' || c == '}' || c == '@') ok = false;
+        else if (c == '(' || c == '[') put(&d.open, c == '(' ? ")" : "]");
+        else if (c == ')' || c == ']') {
+          if (d.open.n && d.open.p[d.open.n - 1] == c) d.open.n--;
+          else ok = false;
+        }
+        i++;
       }
+      if (d.open.n || (media < i && i == n && (d.tail[0] || s[n - 1] == '\\'))) ok = false;
+      if (!ok) break;
     }
     size_t suffix = start;
     while (suffix < end && s[suffix] != '?' && s[suffix] != '#') suffix++;
-    if (suffix == start || s[start] == '/' || memchr(s + start, ':', suffix - start)) {
-      if (imp) {
-        if (g->conditional || g->prior_rule) { ok = false; break; }
-        append(b, s + last, i - last);
-        put(b, ";");
-        if (i < n) i++;
-        last = i;
-      }
+    bool external = suffix == start || s[start] == '/' || memchr(s + start, ':', suffix - start);
+    if (!imp && external)
       continue;
-    }
-    if (imp && ((matches(s + media, i - media, "layer") &&
+    if (imp && (external ? g->cond.n || d.tail[0] :
+                (matches(s + media, i - media, "layer") &&
                  (i - media == 5 || !css_is_ident_cont(s[media + 5]))) ||
                 matches(s + media, i - media, "supports("))) {
       ok = false;
       break;
     }
-    char *path = resolve_path(file, s + start, suffix - start, imp ? NULL : g->base);
-    if (!path) {
+    char *target = external ? NULL : resolve_path(path, s + start, suffix - start, imp ? NULL : g->base);
+    if (!external && !target) {
       ok = false;
       break;
     }
     if (imp) {
       append(b, s + last, token - last);
-      if (media < i) {
-        g->prior_rule = true;
-        put(b, "@media ");
-        append(b, s + media, i - media);
-        put(b, "{");
+      Piece text = {.at = from, .n = b->n - from, .kind = kind};
+      append(&parts, (const char *)&text, sizeof text);
+      Piece import = {.at = media, .n = i - media, .kind = EXTERNAL, .path = target};
+      if (external) {
+        *ordered = true;
+        import.at = b->n;
+        append(b, s + token, i - token);
+        put(b, ";");
+        import.n = b->n - import.at;
       }
-      bool conditional = g->conditional;
-      g->conditional |= media < i;
-      ok = expand(g, path, depth + 1);
-      g->conditional = conditional;
-      if (media < i)
-        put(b, "}");
-      if (i < n)
-        i++;
+      size_t before = parts.n;
+      append(&parts, (const char *)&import, sizeof import);
+      if (parts.n == before) {
+        free(target);
+        ok = false;
+        break;
+      }
+      phase = IMPORTS;
+      kind = NEUTRAL;
+      from = b->n;
+      d.tail[0] = 0;
+      if (i < n) i++;
       last = i;
     } else {
+      if (last <= stmt) cut = b->n + (stmt - last);
       append(b, s + last, start - last);
-      bool wrap = !quote && strpbrk(path, " \t\r\n\f()'\"");
+      bool wrap = !quote && strpbrk(target, " \t\r\n\f()'\"");
       char delimiter = quote ? s[p] : '"';
       if (wrap) put(b, "\"");
-      for (const char *q = path; *q; q++) {
+      for (const char *q = target; *q; q++) {
         if (*q == '\\' && q[1]) {
           append(b, q++, 2);
           continue;
@@ -609,35 +793,138 @@ static bool expand(Graph *g, const char *file, size_t depth) {
       append(b, s + suffix, end - suffix);
       if (wrap) put(b, "\"");
       last = end;
+      free(target);
     }
-    free(path);
-    if (!ok)
-      break;
   }
-  if (ok)
-    append(b, s + last, n - last);
-  free(s);
-  return ok && !b->failed;
+  if (ok) {
+    // Close whatever the file left open, so that it cannot reach into the next one.
+    bool rule = pending == 'q' && !(d.open.n && d.open.p[0] == '}');
+    if (rule) { // It never got its block: drop it, as browsers do.
+      if (last <= stmt)
+        append(b, s + last, stmt - last);
+      else if (!b->failed)
+        b->n = cut;
+    } else {
+      size_t end = n, slashes = 0;
+      while (slashes < n - last && s[n - 1 - slashes] == '\\') slashes++;
+      bool escape = slashes % 2 && d.tail[0] != '*';
+      bool string = d.tail[0] == '"' || d.tail[0] == '\'';
+      if (escape && string) end--;
+      append(b, s + last, end - last);
+      if (escape && !string) put(b, "\xEF\xBF\xBD");
+      put(b, d.tail);
+      bool block = d.open.n && d.open.p[0] == '}';
+      while (d.open.n) append(b, d.open.p + --d.open.n, 1);
+      if (pending && !block) put(b, ";");
+      if (pending == 'l' && kind < LAYERS) kind = LAYERS;
+    }
+    Piece text = {.at = from, .n = b->n - from, .kind = kind};
+    append(&parts, (const char *)&text, sizeof text);
+  }
+  if (b->failed || parts.failed || d.open.failed || b->n > MAX_OUTPUT)
+    ok = false;
+  free(d.open.p);
+
+  Piece *part = (Piece *)(void *)parts.p;
+  for (size_t k = parts.n / sizeof(Piece); k-- > 0;) {
+    if (!part[k].path) {
+      if (ok && part[k].n)
+        append(&g->order, (const char *)&part[k], sizeof *part);
+      continue;
+    }
+    if (!ok) {
+      free(part[k].path);
+      continue;
+    }
+    size_t outer = g->cond.n, before = g->order.n;
+    bool wrap = part[k].n != 0, inner = false;
+    if (wrap) {
+      Piece close = {.at = b->n, .n = 1, .kind = RULES};
+      put(b, "}");
+      append(&g->order, (const char *)&close, sizeof close);
+      put(&g->cond, "@media ");
+      append(&g->cond, s + part[k].at, part[k].n);
+      put(&g->cond, "{");
+    }
+    size_t empty = g->order.n;
+    if (g->cond.failed) {
+      free(part[k].path);
+      ok = false;
+      continue;
+    }
+    ok = expand(g, part[k].path, depth + 1, &inner);
+    if (inner)
+      *ordered = true;
+    if (ok && wrap && g->order.n == empty) {
+      g->order.n = before;
+    } else if (ok && wrap) {
+      Piece open = {.at = b->n, .n = g->cond.n - outer, .kind = RULES};
+      append(b, g->cond.p + outer, open.n);
+      append(&g->order, (const char *)&open, sizeof open);
+    }
+    g->cond.n = outer;
+    if (g->cond.p)
+      g->cond.p[outer] = 0;
+  }
+  free(parts.p);
+  files = (File *)(void *)g->files.p;
+  files[self].done = true;
+  files[self].ordered = *ordered;
+  return ok && !b->failed && !g->order.failed;
 }
 
 char *tmt_css_bundle(char *entry, char *(*reader)(void *, const char *),
                      void *ctx, const char *base, int flags) {
   Graph g = {.reader = reader, .ctx = ctx, .base = base};
-  for (;;) {
-    char *next = strchr(entry, '\n');
-    if (next) *next = 0;
-    if (!expand(&g, entry, 0)) {
-      free(g.out.p);
-      return NULL;
+  Buffer out = {0};
+  bool ok = true;
+  for (char *cut = entry; ok && cut;) {
+    cut = strrchr(entry, '\n');
+    Buffer path = {0};
+    put(&path, cut ? cut + 1 : entry);
+    char *name = finish(&path);
+    bool ordered = false;
+    ok = name && expand(&g, name, 0, &ordered);
+    if (ok && cut) {
+      *cut = 0;
+      if (flags < 0) {
+        Piece line = {.at = g.text.n, .n = 1};
+        put(&g.text, "\n");
+        append(&g.order, (const char *)&line, sizeof line);
+      }
     }
-    if (!next) break;
-    entry = next + 1;
-    if (flags < 0) put(&g.out, "\n");
   }
-  char *result = finish(&g.out);
+  if (g.text.failed || g.order.failed)
+    ok = false;
+  const Piece *order = (const Piece *)(const void *)g.order.p;
+  Phase phase = HEAD;
+  for (size_t k = g.order.n / sizeof(Piece); ok && k-- > 0;) {
+    if (order[k].kind == EXTERNAL) {
+      ok = phase != BODY; // Browsers ignore an @import that follows a rule.
+      phase = IMPORTS;
+    } else if (order[k].kind == RULES || (order[k].kind == LAYERS && phase == IMPORTS))
+      phase = BODY;
+    append(&out, g.text.p + order[k].at, order[k].n);
+  }
+  File *files = (File *)(void *)g.files.p;
+  for (size_t k = 0; k < g.files.n / sizeof(File); k++) {
+    free(files[k].path);
+    free(files[k].cond);
+    if (files[k].owner)
+      free(files[k].source);
+  }
+  free(g.files.p);
+  free(g.text.p);
+  free(g.order.p);
+  free(g.cond.p);
+  if (!ok) {
+    free(out.p);
+    return NULL;
+  }
+  char *result = finish(&out);
   if (!result || flags < 0)
     return result;
-  char *small = tmt_css_minify(result, g.out.n, flags);
+  char *small = tmt_css_minify(result, out.n, flags);
   free(result);
   return small;
 }
