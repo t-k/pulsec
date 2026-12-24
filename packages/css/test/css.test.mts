@@ -112,8 +112,11 @@ test('import trivia, malformed targets and order barriers', () => {
   const run = (source: string) => bundleCss({ entries: ['a.css'], vfiles: { 'a.css': source, 'b.css': 'b{x:y}' } }).code;
   for (const source of ['@import /* c */ "b.css";', '@import/**/url(b.css);'])
     assert.equal(run(source), 'b{x:y}');
-  for (const prefix of ['@layer a,b;', '@charset "UTF-8";', 'a{x:y}', '@import "b.css";'])
-    assert.throws(() => run(prefix + '@import "https://example.org/b.css" layer(b);'), /import/i);
+  const external = '@import "https://example.org/b.css" layer(b);';
+  for (const prefix of ['a{x:y}', '@import "b.css";', '@layer a{}', '@import "https://example.org/a.css";@layer a;'])
+    assert.throws(() => run(prefix + external), /external @import position/);
+  for (const prefix of ['@layer a,b;', '@charset "UTF-8";', '@charset "UTF-8";@layer a;/* c */'])
+    assert.equal(run(prefix + external + 'a{x:y}'), prefix + external + 'a{x:y}');
   for (const target of ['foo', 'url(', 'url()', '"unfinished'])
     assert.throws(() => run('@import ' + target), /import/i);
 });

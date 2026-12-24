@@ -1,0 +1,6 @@
+before	inside	target	end
+nothing	top	local	semicolon
+charset	top	external	semicolon
+rule	top	local	semicolon
+nothing	media	local	semicolon
+nothing	top	local	missing

@@ -23,7 +23,7 @@ test('a cycle is reported with its chain', () => {
 });
 
 test('a missing file is reported with its importer', () => {
-  const { message } = failure({ 'a.css': 'x{y:z}\n@import "gone.css";' });
+  const { message } = failure({ 'a.css': '/* x */\n@import "gone.css";' });
   assert.match(message, /Unresolved CSS import ".*gone\.css" imported from ".*a\.css" line 2 column 1/);
   assert.doesNotMatch(message, /cycle|condition/i);
   assert.match(failure({}).message, /Unresolved CSS entry ".*a\.css"/);

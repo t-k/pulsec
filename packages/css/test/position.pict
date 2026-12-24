@@ -1,0 +1,5 @@
+before: nothing,charset,layerStatement,layerBlock,rule,import,importLayer,strayPrelude
+inside: top,media
+target: local,external
+end: semicolon,eof,missing
+IF [end] = "eof" THEN [inside] = "top";
