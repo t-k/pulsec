@@ -1,0 +1,441 @@
+// Regressions of the eight must-fix findings (M1 to M8) of the package review of 2026-12-24.
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  analyzeModule,
+  analyzeModuleSymbolUsage,
+  buildDependencyGraph,
+  createResolver,
+  loadTsconfig,
+} from '../dist/index.mjs';
+
+const distUrl = new URL('../dist/index.mjs', import.meta.url).href;
+const cliPath = fileURLToPath(new URL('../dist/bin/pulsec-analyze.mjs', import.meta.url));
+
+function project(t: TestContext, files: Record<string, string>): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-must-fix-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [name, text] of Object.entries(files)) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+  return root;
+}
+
+const posix = (p: string): string => p.replaceAll('\\', '/');
+const relative = (root: string, files: Iterable<string>): string[] =>
+  [...files].map((file) => posix(path.relative(root, file))).sort();
+
+function unused(source: string | Uint8Array, file = 'a.tsx'): string[] {
+  return analyzeModuleSymbolUsage(file, source, analyzeModule(source, { file })).unusedImports.map((b) => b.local);
+}
+
+// --- M1 -------------------------------------------------------------------------------------------------------------
+
+const NAMES = 'import {foo,Bar,props,after,Dead} from "./m";\n';
+
+const JSX_BODIES: Record<string, string> = {
+  apostrophe: "<p>Don't {foo}<Bar {...props}/></p>",
+  'odd quotes over lines': '<p>\n  Don\'t "do\n  {foo} `it\n  <Bar {...props}/>\n</p>',
+  'closing tag before a slash': '<div><b>x</b>{foo}<Bar {...props}/></div>',
+  'container before a slash': '<div>{foo}/{props}/<Bar/></div>',
+  url: '<p>see http://x.y {foo}<Bar {...props}/></p>',
+  'comment openers in a text': '<p>a /* b {foo} // c <Bar {...props}/></p>',
+  'attribute strings': '<Bar a="it\'s // \\" b=\'"\' {...props}>{foo}</Bar>',
+  'attribute string over lines': '<Bar a="it\'s\n//" {...props}>{foo}</Bar>',
+  'element as an attribute': "<Bar a=<i>it's</i> b={props}>{foo}</Bar>",
+  fragment: "<>it's {foo}<Bar {...props}/></>",
+  'member tag': "<Bar.Item {...props}>it's {foo}</Bar.Item>",
+  'nested code': "<ul>it's {props.map((x) => { const y = `${x}'`; return <Bar key={y}>don't {foo}</Bar>; })}</ul>",
+  'arrow text': '<p>(foo) =&gt; {foo} (props) {props}<Bar/></p>',
+  conditional: "foo ? <Bar>it's</Bar> : (x: number) => props",
+  'regex and division': '<p>{/[/\']/.test(foo) ? foo / 2 / props : 1}<Bar/>\'</p>',
+  'JSX comment': "<p>{/* it's */}{foo}<Bar {...props}/></p>",
+  'type arguments': "<Bar<typeof props> a={foo}>it's</Bar>",
+};
+
+for (const [name, body] of Object.entries(JSX_BODIES)) {
+  test(`M1: JSX keeps the uses after it: ${name}`, () => {
+    const source = `${NAMES}export const v = (\n${body}\n);\nexport const w = after;\n`;
+    assert.deepEqual(unused(source), ['Dead']);
+    assert.deepEqual(unused(Buffer.from(source)), ['Dead']);
+    if (!/typeof|: number/.test(body)) assert.deepEqual(unused(source, 'a.jsx'), ['Dead']);
+    // As an argument, where the scanner looks ahead for the parameters of an arrow function.
+    assert.deepEqual(unused(`${NAMES}const g = (h: any) => h(1, ${body});\nexport const w = (q: any) => after;\n`), ['Dead']);
+  });
+}
+
+test('M1: references inside JSX have their position in the source', () => {
+  const source = "import {foo,Bar} from './m';\nexport const v = <Bar.X a='é'>don't {foo()}</Bar.X>;\n";
+  const text = Buffer.from(source);
+  const { bindings } = analyzeModuleSymbolUsage('a.tsx', text, analyzeModule(text, { file: 'a.tsx' }));
+  const found = bindings.map((b) => b.references.map((r) => [text.subarray(r.start, r.end).toString(), r.kind]));
+  assert.deepEqual(found, [[['foo', 'call']], [['Bar', 'member'], ['Bar', 'member']]]);
+});
+
+test('M1: texts, attribute names and intrinsic tags are no uses', () => {
+  const source = 'import {foo,title,div} from "./m";\nexport const v = <div title="foo">foo title</div>;\n';
+  assert.deepEqual(unused(source), ['foo', 'title', 'div']);
+});
+
+test('M1: generic functions and function types of a .tsx file open no element', () => {
+  const source = `${NAMES}
+    type F = <T>(x: T) => T;
+    interface I { <T>(x: T): T; m: <U>(x: U) => U }
+    export const a = <T,>(x: T) => foo;
+    export const b = <T extends Bar>(x: T) => props;
+    export const c = <const T,>(x: T) => <i>it's {after}</i>;
+  `;
+  assert.deepEqual(unused(source), ['Dead']);
+});
+
+test('M1: a shadowed name inside JSX is no use of the import', () => {
+  assert.deepEqual(unused('import {foo} from "./m";\nexport const v = (foo: any) => <p>it\'s {foo}</p>;\n'), ['foo']);
+});
+
+test('M1: a file whose JSX cannot be followed reports no name that occurs in it', () => {
+  assert.deepEqual(unused(`${NAMES}export const v = <p>Don't {foo}<Bar {...props}/></q>;\nafter;\n`), ['Dead']);
+  assert.deepEqual(unused('import {foo} from "./m";\nconst s = \'open\nfoo;\n', 'a.ts'), []);
+});
+
+test('M1: findUnusedImports and checkSymbolUsage agree', () => {
+  const graph = buildDependencyGraph({
+    entry: 'a.tsx',
+    files: {
+      'a.tsx': `${NAMES}export const v = <p>Don't {foo}<Bar {...props}/></p>;\nafter;\n`,
+      'm.ts': 'export const foo=1,Bar=2,props=3,after=4,Dead=5;\n',
+    },
+  });
+  assert.deepEqual(graph.findUnusedImports().map((b) => b.local), ['Dead']);
+  assert.deepEqual(graph.findUnusedExports({ checkSymbolUsage: true }).map((e) => e.name), ['Dead']);
+});
+
+// --- M2 -------------------------------------------------------------------------------------------------------------
+
+/** Runs `body` in a child process, because a stack overflow in the addon ends the process. */
+function inChild(body: string): string {
+  const script = `
+    import { analyzeModule, analyzeBatch } from ${JSON.stringify(distUrl)};
+    const wrap = (open, close, n) => 'export const f=()=>{' + open.repeat(n) + '1' + close.repeat(n) + '};export const z=1;';
+    const names = (a) => a.exports.map((e) => e.name).join();
+    ${body}`;
+  const { status, signal, stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.deepEqual({ status, signal, stderr }, { status: 0, signal: null, stderr: '' });
+  return stdout.trim();
+}
+
+test('M2: deep nesting on the main thread does not end the process', () => {
+  // `([` takes quadratic time in another part of the scanner, so only the other shapes go to 100,000 levels.
+  assert.equal(inChild(`
+    console.log([
+      names(analyzeModule(wrap('([', '])', 40000), { file: 'a.ts' })),
+      names(analyzeModule(wrap('[', ']', 100000), { file: 'a.ts' })),
+      names(analyzeModule(wrap('{', '}', 100000), { file: 'a.ts' })),
+    ].join(' '));
+    analyzeModule(wrap('\`\${', '}\`', 100000), { file: 'a.ts' });
+  `), 'f,z f,z f,z');
+});
+
+test('M2: deep nesting on the batch workers does not end the process', () => {
+  assert.equal(inChild(`
+    const sources = Array.from({ length: 32 }, (_, i) => ({ file: 'a' + i + '.ts', source: wrap('([', '])', [1000, 3000, 5000][i % 3]) }));
+    const results = analyzeBatch(sources, { concurrency: 8 });
+    console.log(results.length, [...new Set(results.map((r) => names(r)))].join(' '));
+  `), '32 f,z');
+});
+
+test('M2: nesting beyond the limit leaves the side-effect status open, and the limit is per group', () => {
+  const nested = (n: number): string => `export const f=()=>{${'(['.repeat(n)}1${'])'.repeat(n)}};export const z=1;`;
+  assert.equal(analyzeModule(nested(200), { file: 'a.ts' }).sideEffectStatus, 'pure');
+  assert.equal(analyzeModule(nested(5000), { file: 'a.ts' }).sideEffectStatus, 'unknown');
+  const wide = `export const f=()=>{${'([{}]);'.repeat(5000)}};`;
+  assert.equal(analyzeModule(wide, { file: 'a.ts' }).sideEffectStatus, 'pure');
+});
+
+// --- M3 -------------------------------------------------------------------------------------------------------------
+
+const CHAIN = { 'e.ts': 'import "./b";', 'b.ts': 'import "./c";', 'c.ts': 'export {};' };
+
+test('M3: the importers of a deleted file are affected, in memory', () => {
+  const graph = buildDependencyGraph({ entry: 'e.ts', files: { ...CHAIN } });
+  assert.deepEqual(graph.getAffectedModules('c.ts'), ['c.ts', 'b.ts', 'e.ts']);
+  graph.update('c.ts', { files: { 'c.ts': null } });
+  assert.deepEqual(graph.getDependents('c.ts'), ['b.ts']);
+  assert.deepEqual(graph.getAffectedModules('c.ts'), ['b.ts', 'e.ts']);
+  const plan = graph.computeHmrUpdate('c.ts');
+  assert.equal(plan.type, 'full-reload');
+  assert.deepEqual(plan.unacceptedPaths, [['c.ts', 'b.ts', 'e.ts']]);
+  // The importer no longer asks for the file.
+  graph.update('b.ts', { files: { 'b.ts': 'export {};' } });
+  assert.deepEqual(graph.getAffectedModules('c.ts'), []);
+  assert.equal(graph.computeHmrUpdate('c.ts').type, 'update');
+});
+
+test('M3: a self-accepting importer is the boundary of a deleted file', () => {
+  const graph = buildDependencyGraph({ entry: 'e.ts', files: { ...CHAIN, 'b.ts': 'import "./c"; import.meta.hot.accept();' } });
+  graph.update('c.ts', { files: { 'c.ts': null } });
+  const plan = graph.computeHmrUpdate('c.ts');
+  assert.equal(plan.type, 'update');
+  assert.deepEqual(plan.type === 'update' && plan.boundaries, [{ file: 'b.ts', acceptedTargets: ['b.ts'] }]);
+});
+
+test('M3: type-only importers of a deleted file follow includeTypeOnly', () => {
+  const graph = buildDependencyGraph({ entry: 'e.ts', files: { 'e.ts': 'import type { T } from "./t";', 't.ts': 'export type T = 1;' } });
+  graph.update('t.ts', { files: { 't.ts': null } });
+  assert.deepEqual(graph.getAffectedModules('t.ts'), ['e.ts']);
+  assert.deepEqual(graph.getAffectedModules('t.ts', { includeTypeOnly: false }), []);
+  assert.equal(graph.computeHmrUpdate('t.ts').type, 'update');
+});
+
+test('M3: deleted, renamed and replaced files on disk, through an alias too', (t) => {
+  const root = project(t, {
+    'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}',
+    'e.ts': 'import "./b"; import "@/x"; import "./dir";',
+    'b.ts': 'import "./c.js";',
+    'c.ts': '',
+    'lib/x.ts': '',
+    'dir/index.ts': '',
+  });
+  const at = (name: string): string => path.join(root, name);
+  const options = { entry: at('e.ts'), tsconfig: at('tsconfig.json') };
+  const graph = buildDependencyGraph(options);
+  const affected = (name: string, g = graph): string[] => relative(root, g.getAffectedModules(at(name)));
+
+  fs.renameSync(at('c.ts'), at('d.ts'));
+  graph.update([at('c.ts'), at('d.ts')]);
+  assert.deepEqual(affected('c.ts'), ['b.ts', 'e.ts']);
+  // `./c.js` now leads to another file, and the importer is still affected by the removal of the first one.
+  fs.writeFileSync(at('c.js'), '');
+  graph.update(at('c.js'));
+  assert.deepEqual(affected('c.ts'), ['b.ts', 'e.ts']);
+
+  fs.rmSync(at('lib/x.ts'));
+  fs.rmSync(at('dir'), { recursive: true });
+  graph.update([at('lib/x.ts'), at('dir/index.ts')]);
+  assert.deepEqual(affected('lib/x.ts'), ['e.ts']);
+  assert.deepEqual(affected('dir/index.ts'), ['e.ts']);
+
+  // The same answers without the history of the updates.
+  const fresh = buildDependencyGraph(options);
+  assert.deepEqual(affected('c.ts', fresh), ['b.ts', 'e.ts']);
+  assert.deepEqual(affected('lib/x.ts', fresh), ['e.ts']);
+  assert.deepEqual(affected('unrelated.ts', fresh), []);
+});
+
+test('M3: a workspace package reached through node_modules is one module', { skip: process.platform === 'win32' }, (t) => {
+  const root = project(t, {
+    'packages/lib/package.json': '{"name":"@w/lib","main":"./index.js"}',
+    'packages/lib/index.js': 'export * from "./part.js";',
+    'packages/lib/part.js': 'export const p = 1;',
+    'packages/app/main.js': 'import "@w/lib"; import "../lib/index.js";',
+  });
+  fs.mkdirSync(path.join(root, 'node_modules/@w'), { recursive: true });
+  fs.symlinkSync('../../packages/lib', path.join(root, 'node_modules/@w/lib'));
+  const all = ['packages/app/main.js', 'packages/lib/index.js', 'packages/lib/part.js'];
+  // The temporary directory itself may be reached through a symlink. Its spelling is the caller's.
+  for (const base of new Set([root, fs.realpathSync(root)])) {
+    const graph = buildDependencyGraph({ entry: path.join(base, 'packages/app/main.js'), resolveNodeModules: true });
+    assert.deepEqual(relative(base, graph.nodes.keys()), all);
+    const part = path.join(base, 'packages/lib/part.js');
+    assert.deepEqual(relative(base, graph.getAffectedModules(part)), all);
+    assert.deepEqual(relative(base, graph.getAffectedModules(path.join(base, 'node_modules/@w/lib/part.js'))), all);
+
+    // The listing that was read through the symlink does not outlive a change below the real directory.
+    fs.writeFileSync(part, 'import "@w/lib/new.js"; export const p = 1;');
+    graph.update(part);
+    fs.writeFileSync(path.join(base, 'packages/lib/new.js'), '');
+    graph.update(path.join(base, 'packages/lib/new.js'));
+    assert.ok(relative(base, graph.nodes.keys()).includes('packages/lib/new.js'));
+    fs.rmSync(path.join(base, 'packages/lib/new.js'));
+    fs.writeFileSync(part, 'export const p = 1;');
+  }
+});
+
+// --- M4 -------------------------------------------------------------------------------------------------------------
+
+test('M4: a tsconfig that cannot be read or parsed is an error, and exit code 2 of the CLI', (t) => {
+  const root = project(t, {
+    'a.ts': '',
+    'broken.json': '{"compilerOptions": {',
+    'array.json': '[]',
+    'orphan.json': '{"extends":"./gone.json"}',
+    'package.json': '{}',
+    'parent-broken.json': '{"extends":"./broken.json"}',
+  });
+  for (const name of ['none.json', 'broken.json', 'array.json', 'orphan.json', 'parent-broken.json']) {
+    const tsconfig = path.join(root, name);
+    assert.throws(() => createResolver({ tsconfig }), /tsconfig/, name);
+    assert.throws(() => buildDependencyGraph({ entry: path.join(root, 'a.ts'), tsconfig }), /tsconfig/, name);
+    const cli = spawnSync(process.execPath, [cliPath, '--tsconfig', tsconfig, '--cycles', path.join(root, 'a.ts')], { encoding: 'utf8' });
+    assert.equal(cli.status, 2, name);
+    assert.equal(cli.stdout, '', name);
+    assert.match(cli.stderr, /tsconfig/, name);
+  }
+});
+
+test('M4: an update that meets a broken tsconfig throws and leaves the graph as it was', (t) => {
+  const root = project(t, {
+    'tsconfig.json': '{"compilerOptions":{"paths":{"x":["./one.ts"]}}}',
+    'e.ts': 'import "x";',
+    'one.ts': '',
+    'two.ts': '',
+  });
+  const tsconfig = path.join(root, 'tsconfig.json');
+  const graph = buildDependencyGraph({ entry: path.join(root, 'e.ts'), tsconfig });
+  const before = relative(root, graph.nodes.keys());
+  fs.writeFileSync(tsconfig, '{');
+  assert.throws(() => graph.update(tsconfig), /Cannot read tsconfig/);
+  assert.deepEqual(relative(root, graph.nodes.keys()), before);
+  fs.writeFileSync(tsconfig, '{"compilerOptions":{"paths":{"x":["./two.ts"]}}}');
+  graph.update(tsconfig);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['e.ts', 'two.ts']);
+});
+
+test('M4: paths replaces the inherited map', (t) => {
+  const root = project(t, {
+    'base.json': '{"compilerOptions":{"paths":{"old/*":["./old/*"]}}}',
+    'child.json': '{"extends":"./base","compilerOptions":{"paths":{"new/*":["./new/*"]}}}',
+    'plain.json': '{"extends":"./base.json"}',
+  });
+  assert.deepEqual(Object.keys(loadTsconfig(path.join(root, 'child.json')).paths!), ['new/*']);
+  assert.deepEqual(Object.keys(loadTsconfig(path.join(root, 'plain.json')).paths!), ['old/*']);
+});
+
+test('M4: trailing commas are removed outside strings only', (t) => {
+  const root = project(t, {
+    'tsconfig.json': '\ufeff{"compilerOptions":{"paths":{"a,]b/*":["./x,}/*", /* , */ ], // ,\n},},}',
+  });
+  const { paths } = loadTsconfig(path.join(root, 'tsconfig.json'));
+  assert.deepEqual(paths, { 'a,]b/*': [{ pattern: './x,}/*', baseDir: root }] });
+});
+
+test('M4: extends takes a list, a package and ${configDir}', (t) => {
+  const root = project(t, {
+    'node_modules/@cfg/base/tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["${configDir}/src/*"]}}}',
+    'node_modules/@cfg/base/package.json': '{"name":"@cfg/base"}',
+    'other.json': '{"compilerOptions":{"baseUrl":"./lib"}}',
+    'tsconfig.json': '{"extends":["@cfg/base/tsconfig.json","./other.json"]}',
+    'short.json': '{"extends":"@cfg/base"}',
+    'src/a.ts': '',
+    'lib/b.ts': '',
+  });
+  const from = path.join(root, 'main.ts');
+  const resolver = createResolver({ tsconfig: path.join(root, 'tsconfig.json') });
+  assert.equal(resolver.resolve(from, '@/a').path, posix(path.join(root, 'src/a.ts')));
+  assert.equal(resolver.resolve(from, 'b').path, posix(path.join(root, 'lib/b.ts')));
+  assert.equal(createResolver({ tsconfig: path.join(root, 'short.json') }).resolve(from, '@/a').path, posix(path.join(root, 'src/a.ts')));
+});
+
+// --- M5 -------------------------------------------------------------------------------------------------------------
+
+test('M5: import types use the exports of their module', () => {
+  const graph = buildDependencyGraph({
+    entry: 'a.ts',
+    files: {
+      'a.ts': 'export type T=import("./types").Foo; export const v:import("./types").Bar=2; export type M=typeof import("./m"); import type { X } from "./named"; export type Y=X;',
+      'types.ts': 'export type Foo=1; export type Bar=2;',
+      'm.ts': 'export const m=1; export default 2;',
+      'named.ts': 'export type X=1; export type Dead=2;',
+    },
+  });
+  for (const checkSymbolUsage of [false, true]) {
+    assert.deepEqual(graph.findUnusedExports({ checkSymbolUsage }).map((e) => e.name), ['Dead']);
+  }
+});
+
+// --- M6 -------------------------------------------------------------------------------------------------------------
+
+test('M6: dependencies inside the argument of require() are recorded, as inside import()', () => {
+  const argumentsOf: Array<[string, string[]]> = [
+    ['require.resolve("./inner")', ['./inner']],
+    ['path.join(require("./dir"),"x")', ['./dir']],
+    ['f(import("./lazy"))', ['./lazy']],
+    ['"./outer", require("./second")', ['./outer', './second']],
+    ['`${b}//x`', []],
+    ['`./${require("./part")}`', ['./part']],
+    ['a ? "./b" : require(")")', [')']],
+    ['/[)"]/.test(x) && require("./re")', ['./re']],
+  ];
+  const specifiers = (source: string): string[] => {
+    const a = analyzeModule(source, { file: 'a.js' });
+    return [...a.requires, ...a.dynamicImports].map((r) => r.specifier).filter((s) => s !== null).sort();
+  };
+  for (const [argument, inner] of argumentsOf) {
+    const want = [...inner, './next'].sort();
+    assert.deepEqual(specifiers(`const a=require(${argument});\nrequire("./next");`), want, argument);
+    assert.deepEqual(specifiers(`const a=import(${argument});\nrequire("./next");`), want, argument);
+    assert.deepEqual(specifiers(`function g(){return require(${argument})}\nrequire("./next");`), want, argument);
+  }
+});
+
+test('M6: the record of a require() still spans the whole call', () => {
+  for (const call of ['require("./a")', 'require("./a", { b: (1) })', 'require(f(require("./b")))', 'require.resolve(x + ")")']) {
+    const source = `const v = ${call}; after();`;
+    const [first] = analyzeModule(source, { file: 'a.js' }).requires;
+    assert.equal(source.slice(first.start, first.end), call);
+  }
+});
+
+test('M6: a nested require() is an edge of the graph', () => {
+  const graph = buildDependencyGraph({
+    entry: 'a.js',
+    files: { 'a.js': 'require(require.resolve("./inner")); require(f(import("./lazy")));', 'inner.js': '', 'lazy.js': '' },
+  });
+  assert.deepEqual(graph.getDependencies('a.js').sort(), ['inner.js', 'lazy.js']);
+});
+
+// --- M7 -------------------------------------------------------------------------------------------------------------
+
+test('M7: paths and baseUrl come before the builtin modules of the same name', () => {
+  const fileMap = { 'src/constants.ts': '', 'src/fs/promises.ts': '', 'shim/events.ts': '', 'a.ts': '' };
+  const tsconfig = { baseUrl: 'src', paths: { events: [{ pattern: 'events.ts', baseDir: 'shim' }] } };
+  const resolver = createResolver({ fileMap, tsconfig });
+  const own = (p: string) => ({ path: p, external: false, builtin: false });
+  const builtin = { path: null, external: true, builtin: true };
+  assert.deepEqual(resolver.resolve('a.ts', 'constants'), own('src/constants.ts'));
+  assert.deepEqual(resolver.resolve('a.ts', 'fs/promises'), own('src/fs/promises.ts'));
+  assert.deepEqual(resolver.resolve('a.ts', 'events'), own('shim/events.ts'));
+  assert.deepEqual(resolver.resolve('a.ts', 'path'), builtin);
+  assert.deepEqual(resolver.resolve('a.ts', 'node:events'), builtin);
+  assert.deepEqual(createResolver({ fileMap }).resolve('a.ts', 'constants'), builtin);
+  assert.equal(createResolver({ fileMap, tsconfig, external: 'events' }).resolve('a.ts', 'events').path, null);
+});
+
+// --- M8 -------------------------------------------------------------------------------------------------------------
+
+test('M8: directory specifiers lead to the index of the directory, in memory and on disk', (t) => {
+  const files = {
+    'index.ts': '', 'q.ts': '', 'q/index.ts': '', 'q/p.ts': '', 'q/p/index.ts': '', 'q/p/x.ts': '', 'q/only.ts': '', 'top.ts': '',
+  };
+  const root = project(t, files);
+  const memory = createResolver({ fileMap: files });
+  const disk = createResolver();
+  const cases: Array<[string, string, string | null]> = [
+    ['top.ts', '.', 'index.ts'],
+    ['top.ts', './', 'index.ts'],
+    ['q/only.ts', '..', 'index.ts'],
+    ['q/only.ts', '../', 'index.ts'],
+    ['q/p/x.ts', '../..', 'index.ts'],
+    ['q/p/x.ts', '.', 'q/p/index.ts'],
+    ['q/p/x.ts', './', 'q/p/index.ts'],
+    ['q/p/x.ts', '..', 'q/index.ts'],
+    ['top.ts', './q/', 'q/index.ts'],
+    ['top.ts', './q/p/..', 'q/index.ts'],
+    ['top.ts', './q/p/.', 'q/p/index.ts'],
+    ['top.ts', './q', 'q.ts'],
+    ['top.ts', './q/p', 'q/p.ts'],
+    ['top.ts', './q/only/', null],
+  ];
+  for (const [from, spec, want] of cases) {
+    assert.equal(memory.resolve(from, spec).path, want, `memory: ${from} ${spec}`);
+    const found = disk.resolve(path.join(root, from), spec).path;
+    assert.equal(found && posix(path.relative(root, found)), want, `disk: ${from} ${spec}`);
+  }
+  assert.equal(createResolver({ fileMap: { '/index.ts': '', '/a.ts': '' } }).resolve('/a.ts', '.').path, '/index.ts');
+});

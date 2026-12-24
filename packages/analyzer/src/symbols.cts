@@ -204,6 +204,7 @@ function skipBalancedSimple(code: string, pos: number, len: number, openCc: numb
       while (i < len) {
         const c = code.charCodeAt(i);
         if (c === 92) { i += 2; continue; }
+        if (q !== 96 && (c === 10 || c === 13)) break;
         i++;
         if (c === q) break;
       }
@@ -440,6 +441,322 @@ const REGEX_KEYWORDS = new Set([
   'new', 'in', 'of', 'instanceof', 'yield', 'await', 'extends',
 ]);
 
+/** Whether the scanner can meet JSX in `file`. In the other TypeScript files `<` opens a type. */
+function mayHoldJsx(file: string, code: string): boolean {
+  return !/\.[cm]?ts$/i.test(file) && (code.includes('</') || code.includes('/>'));
+}
+
+/** An open bracket of the code, or an open JSX element. */
+interface JsxFrame {
+  /** `(`, `[`, `{` and `$` (a template substitution) hold code, and so does `x`, the braces of a JSX expression. */
+  kind: '(' | '[' | '{' | '$' | 'x' | 'element';
+  /** After the closing bracket: whether an expression starts there, so that `/` is a regex and `<` an element. */
+  exprAfter: boolean;
+  /** An element: its name, and whether the position is inside its opening tag, its children or its closing tag. */
+  name: string;
+  part: 'open' | 'children' | 'close';
+}
+
+/**
+ * Rewrites every JSX element to an array of the expressions in it, without moving anything: `<Foo a={x}>don't {y}</Foo>`
+ * becomes `[Foo,   (x)       (y)  Foo ]`. Texts, attribute names and intrinsic tags turn into spaces, so the scanner of
+ * the references needs no rules for JSX and cannot take an apostrophe, `//` or `/` in a text for JavaScript.
+ *
+ * `certain` is false when the brackets, tags or literals do not add up, which means that the code was misread.
+ */
+function maskJsx(code: string, typescript: boolean): { code: string; certain: boolean } {
+  const len = code.length;
+  const out: string[] = [];
+  let copied = 0; // `code` up to here is in `out`
+  let certain = true;
+  const put = (pos: number, text: string): void => {
+    out.push(code.slice(copied, pos), text);
+    copied = pos + text.length;
+  };
+  const blank = (from: number, to: number): void => {
+    if (to > from) put(from, code.slice(from, to).replace(/[^\r\n\u2028\u2029]/g, ' '));
+  };
+  const lastClosingTag = new Map<string, number>();
+  const isClosedLater = (name: string, pos: number): boolean => {
+    let last = lastClosingTag.get(name);
+    if (last === undefined) {
+      last = -1;
+      const tag = new RegExp(`<\\s*/\\s*${name.replace(/[$.]/g, '\\$&')}(?![\\w$.:-])`, 'g');
+      for (let m = tag.exec(code); m; m = tag.exec(code)) last = m.index;
+      lastClosingTag.set(name, last);
+    }
+    return last > pos;
+  };
+  // A tag name with its member, namespace or custom element parts, or '' for a fragment.
+  const tagNameEnd = (pos: number): number => {
+    let i = pos;
+    while (i < len && (isIdentPart(code.charCodeAt(i)) || (i > pos && (code[i] === '.' || code[i] === '-' || code[i] === ':')))) i++;
+    return i;
+  };
+  // Only a name that starts with no lower case letter, or has a member, refers to a binding.
+  const putTagName = (from: number, to: number): void => {
+    const name = code.slice(from, to);
+    if (/[-:]/.test(name) || (/^[a-z]/.test(name) && !name.includes('.'))) blank(from, to);
+  };
+
+  const stack: JsxFrame[] = [];
+  let exprStart = true;
+  let word = ''; // the keyword or name before the position, '' after anything else
+  let afterDot = false;
+
+  const isElementStart = (pos: number): boolean => {
+    const nameStart = skipTrivia(code, pos + 1, len);
+    if (code[nameStart] === '>') return isClosedLater('', pos);
+    if (nameStart >= len || !isIdentStart(code.charCodeAt(nameStart))) return false;
+    const nameEnd = tagNameEnd(nameStart);
+    const next = skipTrivia(code, nameEnd, len);
+    if (typescript) {
+      // `<T,>() => 0`, `<T extends U>() => 0` and `<const T,>() => 0` are generic functions.
+      if (code[next] === ',' || code[next] === '=') return false;
+      const nextId = isIdentStart(code.charCodeAt(next)) ? scanJsIdent(code, next, len) : null;
+      if (nextId && code.slice(nameStart, nameEnd) === 'const') return false;
+      if (nextId?.word === 'extends') {
+        const after = code[skipTrivia(code, nextId.end, len)];
+        if (after !== '=' && after !== '>' && after !== '/') return false;
+      }
+    }
+    // `<T>(x: T) => T` is a function type.
+    return code[next] !== '>' || isClosedLater(code.slice(nameStart, nameEnd), pos);
+  };
+  const open = (kind: JsxFrame['kind'], exprAfter: boolean): void => {
+    stack.push({ kind, exprAfter, name: '', part: 'open' });
+    exprStart = true;
+    word = '';
+  };
+  const openElement = (pos: number): number => {
+    put(pos, '[');
+    const nameStart = skipTrivia(code, pos + 1, len);
+    blank(pos + 1, nameStart);
+    const nameEnd = tagNameEnd(nameStart);
+    putTagName(nameStart, nameEnd);
+    stack.push({ kind: 'element', exprAfter: false, name: code.slice(nameStart, nameEnd), part: 'open' });
+    return nameEnd;
+  };
+  const closeElement = (pos: number): void => {
+    put(pos, ']');
+    stack.pop();
+    exprStart = false;
+    word = '';
+  };
+  // From a position inside a template literal to the end of the literal or into its next substitution.
+  const template = (pos: number): number => {
+    let i = pos;
+    while (i < len) {
+      if (code[i] === '\\') { i += 2; continue; }
+      if (code[i] === '`') {
+        exprStart = false;
+        word = '';
+        return i + 1;
+      }
+      if (code[i] === '$' && code[i + 1] === '{') {
+        open('$', false);
+        return i + 2;
+      }
+      i++;
+    }
+    certain = false;
+    return len;
+  };
+
+  let i = 0;
+  while (i < len) {
+    const top = stack[stack.length - 1];
+    const ch = code[i];
+
+    if (top?.kind === 'element') {
+      if (top.part === 'children') {
+        let end = i;
+        while (end < len && code[end] !== '<' && code[end] !== '{') end++;
+        blank(i, end);
+        i = end;
+        if (i >= len) break;
+        if (code[i] === '{') {
+          put(i++, '(');
+          open('x', false);
+          continue;
+        }
+        const next = skipTrivia(code, i + 1, len);
+        if (code[next] !== '/') {
+          i = openElement(i);
+          continue;
+        }
+        const nameStart = skipTrivia(code, next + 1, len);
+        const nameEnd = tagNameEnd(nameStart);
+        if (code.slice(nameStart, nameEnd) !== top.name) certain = false;
+        blank(i, nameStart);
+        putTagName(nameStart, nameEnd);
+        top.part = 'close';
+        i = nameEnd;
+        continue;
+      }
+      const next = skipTrivia(code, i, len);
+      if (next > i) {
+        // The comma ends the tag name: `Foo (x)` would be a call.
+        put(i, ',');
+        blank(i + 1, next);
+        i = next;
+        continue;
+      }
+      if (top.part === 'close') {
+        if (ch !== '>') { certain = false; blank(i, ++i); continue; }
+        closeElement(i++);
+        continue;
+      }
+      if (ch === '>') {
+        put(i++, ',');
+        top.part = 'children';
+      } else if (ch === '/') {
+        put(i, ',');
+        const end = skipTrivia(code, i + 1, len);
+        blank(i + 1, end);
+        i = end;
+        if (code[i] === '>') closeElement(i++);
+        else certain = false;
+      } else if (ch === '{') {
+        put(i++, '(');
+        open('x', false);
+      } else if (ch === '"' || ch === "'") {
+        // No escapes, and line breaks are part of the value.
+        const end = code.indexOf(ch, i + 1);
+        if (end < 0) { certain = false; blank(i, len); i = len; break; }
+        blank(i, end + 1);
+        i = end + 1;
+      } else if (ch === '<') {
+        const attribute = code[skipBackSpace(code, i)] === '=';
+        const end = attribute ? 0 : skipAngleIfBalanced(code, i, len);
+        if (attribute) {
+          i = openElement(i);
+        } else if (end > i) {
+          // The type arguments of a component stay, for their references.
+          put(i, ',');
+          put(end - 1, ' ');
+          i = end;
+        } else {
+          certain = false;
+          blank(i, ++i);
+        }
+      } else {
+        // An attribute name or `=`.
+        const end = Math.max(i + 1, tagNameEnd(i));
+        blank(i, end);
+        i = end;
+      }
+      continue;
+    }
+
+    const cc = code.charCodeAt(i);
+    const trivia = skipTrivia(code, i, len);
+    if (trivia > i) { i = trivia; continue; }
+    const dotted = afterDot;
+    afterDot = false;
+    if (isIdentStart(cc) || cc === 92) {
+      const id = scanJsIdent(code, i, len);
+      if (!id) { certain = false; i++; continue; }
+      i = id.end;
+      word = dotted || id.escaped ? '' : id.word;
+      exprStart = REGEX_KEYWORDS.has(word) || word === 'default';
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      while (i < len && (isIdentPart(code.charCodeAt(i)) || code[i] === '.')) i++;
+      exprStart = false;
+      word = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < len && code[i] !== ch) {
+        if (code[i] === '\\') i += code[i + 1] === '\r' && code[i + 2] === '\n' ? 3 : 2;
+        else if (code[i] === '\n' || code[i] === '\r') { certain = false; break; }
+        else i++;
+      }
+      i++;
+      exprStart = false;
+      word = '';
+      continue;
+    }
+    if (ch === '`') { i = template(i + 1); continue; }
+    if (ch === '/' && exprStart) {
+      let inClass = false;
+      for (i++; i < len; i++) {
+        const c = code[i];
+        if (c === '\\') { i++; continue; }
+        if (c === '\n' || c === '\r') { certain = false; break; }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) { i++; break; }
+      }
+      exprStart = false; // the flags are read as a name
+      word = '';
+      continue;
+    }
+    if (ch === '<' && exprStart && isElementStart(i)) {
+      i = openElement(i);
+      continue;
+    }
+    if (ch === '(') {
+      open('(', word === 'if' || word === 'while' || word === 'for' || word === 'with' || word === 'await');
+    } else if (ch === '[') {
+      open('[', false);
+    } else if (ch === '{') {
+      // An object literal follows an operator or an opening bracket. Any other brace holds statements.
+      const before = code[skipBackTrivia(code, i)] ?? '';
+      const arrow = before === '>' && code[skipBackTrivia(code, i) - 1] === '=';
+      open('{', !exprStart || arrow || before === '' || before === ';' || before === '{' || before === '}' || before === ')');
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      const opener = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      const matches = top && (top.kind === opener || (ch === '}' && (top.kind === '$' || top.kind === 'x')));
+      if (!matches) {
+        certain = false;
+      } else {
+        stack.pop();
+        exprStart = top.exprAfter;
+        word = '';
+        if (top.kind === 'x') put(i, ')');
+        if (top.kind === '$') { i = template(i + 1); continue; }
+      }
+    } else if ((ch === '+' || ch === '-') && code[i + 1] === ch) {
+      i += 2; // before or after its operand, what can follow stays the same
+      word = '';
+      continue;
+    } else if (ch === '!' && !exprStart && code[i + 1] !== '=') {
+      // The non-null assertion of an operand.
+    } else {
+      afterDot = ch === '.' && code[i + 1] !== '.' && code[i - 1] !== '.';
+      exprStart = ch !== '.' || !afterDot;
+      word = '';
+    }
+    i++;
+  }
+  if (stack.length > 0) certain = false;
+  if (out.length === 0) return { code, certain };
+  out.push(code.slice(copied));
+  return { code: out.join(''), certain };
+}
+
+/** The position of the last character before `pos` that is no white space, or -1. */
+function skipBackSpace(code: string, pos: number): number {
+  let i = pos - 1;
+  while (i >= 0 && isWs(code.charCodeAt(i), code[i])) i--;
+  return i;
+}
+
+/** Like `skipBackSpace`, also over block comments. */
+function skipBackTrivia(code: string, pos: number): number {
+  let i = skipBackSpace(code, pos);
+  while (i > 0 && code[i] === '/' && code[i - 1] === '*') {
+    const start = code.lastIndexOf('/*', i - 2);
+    if (start < 0) break;
+    i = skipBackSpace(code, start);
+  }
+  return i;
+}
+
 function inRanges(pos: number, ranges: TextRange[]): boolean {
   for (let i = 0; i < ranges.length; i++) {
     if (pos >= ranges[i].start && pos < ranges[i].end) return true;
@@ -491,8 +808,8 @@ function analyzeModuleSymbolUsage(
 ): AnalyzerTypes.ModuleSymbolUsage {
   const isBinary = typeof source !== 'string';
   const buf: Buffer | null = isBinary ? Buffer.from(source.buffer, source.byteOffset, source.byteLength) : null;
-  const code = isBinary ? buf!.toString('utf8') : source;
-  const utf16ToByte = (isBinary && buf!.length !== code.length) ? buildUtf16ToByteMap(code) : null;
+  const text = isBinary ? buf!.toString('utf8') : source;
+  const utf16ToByte = (isBinary && buf!.length !== text.length) ? buildUtf16ToByteMap(text) : null;
   const toOffset = utf16ToByte ? ((idx: number): number => utf16ToByte[idx]) : ((idx: number): number => idx);
 
   const importRanges: TextRange[] = [];
@@ -529,6 +846,11 @@ function analyzeModuleSymbolUsage(
   if (bindingList.length === 0) {
     return { file, bindings: [], unusedImports: [] };
   }
+
+  const masked = mayHoldJsx(file, text) ? maskJsx(text, /\.tsx$/i.test(file)) : { code: text, certain: true };
+  const code = masked.code;
+  // Set when a literal did not end where it has to: from there on the scanner may have taken code for text.
+  let uncertain = !masked.certain;
 
   if (Array.isArray(analysis.reexports)) {
     for (let i = 0; i < analysis.reexports.length; i++) {
@@ -829,7 +1151,7 @@ function analyzeModuleSymbolUsage(
             while (i < len && isIdentPart(code.charCodeAt(i))) i++;
             break;
           }
-          if (rc === 10 || rc === 13) break;
+          if (rc === 10 || rc === 13) { uncertain = true; break; }
         }
         prevNonWs = 're';
         prevWord = '';
@@ -845,7 +1167,8 @@ function analyzeModuleSymbolUsage(
       i++;
       while (i < len) {
         const c = code.charCodeAt(i);
-        if (c === 92) { i += 2; continue; }
+        if (c === 92) { i += code.charCodeAt(i + 1) === 13 && code.charCodeAt(i + 2) === 10 ? 3 : 2; continue; }
+        if (c === 10 || c === 13) { uncertain = true; break; } // no string goes on after a line break
         i++;
         if (c === quote) break;
       }
@@ -1633,6 +1956,21 @@ function analyzeModuleSymbolUsage(
     prevNonWs = ch;
     prevWord = '';
     i++;
+  }
+
+  if (uncertain) {
+    // A name that is reported as unused gets removed, so every name that occurs at all counts as used.
+    for (let p = 0; p < len;) {
+      const id = isIdentStart(text.charCodeAt(p)) ? scanJsIdent(text, p, len) : null;
+      if (!id) { p++; continue; }
+      const binding = bindingsByLocal.get(id.word);
+      const start = toOffset(p);
+      if (binding && !binding.used && !inRanges(start, importRanges)) {
+        binding.used = true;
+        binding.references.push({ start, end: toOffset(id.end), kind: binding.isType ? 'type' : 'value' });
+      }
+      p = id.end;
+    }
   }
 
   const unusedImports = bindingList.filter(b => !b.used);

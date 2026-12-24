@@ -28,6 +28,8 @@ interface InternalResolver extends AnalyzerTypes.FastModuleResolver {
   dirCache?: Map<string, { files?: Set<string>; dirs?: Set<string> } | null>;
   invalidateDirs?: (dirs: Iterable<string>) => void;
   reloadTsconfig?: () => void;
+  canonicalPath?: (file: string) => string;
+  resolvesToMissing?: (fromFile: string, spec: string, mode: 'import' | 'require', missing: string) => boolean;
 }
 
 interface InternalGraphOptions extends AnalyzerTypes.DependencyGraphOptions {
@@ -296,6 +298,12 @@ function resolveHmrAcceptInfo(
   };
 }
 
+/** An importer of a file that does not exist: whether one of its imports is no type import, or runs the file. */
+interface MissingDependent {
+  value: boolean;
+  runtime: boolean;
+}
+
 class DependencyGraph {
   entries: string[];
   nodes: Map<string, InternalModuleNode>;
@@ -304,6 +312,7 @@ class DependencyGraph {
   fileMap: Record<string, string | Uint8Array | null> | null;
   cache: AnalyzerTypes.AnalyzerCache | null;
   options: InternalGraphOptions;
+  _missingDependents: Map<string, Map<string, MissingDependent>>;
 
   constructor(options: InternalGraphOptions = {}) {
     this.entries = [];
@@ -313,6 +322,40 @@ class DependencyGraph {
     this.fileMap = options.fileMap || null;
     this.cache = options.cache || null;
     this.options = options;
+    this._missingDependents = new Map();
+  }
+
+  /** The name under which the graph knows `file`. */
+  _key(file: string): string {
+    if (this.fileMap) return normalizeVirtualPath(file);
+    const abs = toPosix(path.resolve(file));
+    if (this.nodes.has(abs)) return abs;
+    return typeof this.resolver?.canonicalPath === 'function' ? this.resolver.canonicalPath(abs) : abs;
+  }
+
+  /**
+   * The importers of a deleted or renamed file. Their edges lead nowhere now, or to another file that took its place,
+   * so they are found by what their specifiers would resolve to if the file were still there.
+   */
+  _dependentsOfMissing(key: string): Map<string, MissingDependent> {
+    const cached = this._missingDependents.get(key);
+    if (cached) return cached;
+    const found = new Map<string, MissingDependent>();
+    const resolver = this.resolver;
+    const exists = this.fileMap ? this.fileMap[key] != null : fs.existsSync(key);
+    if (!exists && typeof resolver?.resolvesToMissing === 'function') {
+      for (const [from, node] of this.nodes) {
+        for (const e of node.edges) {
+          if (!resolver.resolvesToMissing(from, e.specifier, e.kind === 'require' ? 'require' : 'import', key)) continue;
+          const seen = found.get(from) ?? { value: false, runtime: false };
+          seen.value ||= !e.isTypeOnly;
+          seen.runtime ||= !e.isTypeOnly && !e.isResolve;
+          found.set(from, seen);
+        }
+      }
+    }
+    this._missingDependents.set(key, found);
+    return found;
   }
 
   get edges(): AnalyzerTypes.DependencyEdge[] {
@@ -354,7 +397,7 @@ class DependencyGraph {
    * Direct dependencies of `file`.
    */
   getDependencies(file: string, opts: { includeTypeOnly?: boolean } = {}): string[] {
-    const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+    const key = this._key(file);
     const node = this.nodes.get(key);
     if (!node) return [];
     const includeTypeOnly = opts.includeTypeOnly !== false;
@@ -376,10 +419,14 @@ class DependencyGraph {
    * Direct dependents (importers) of `file`.
    */
   getDependents(file: string, opts: { includeTypeOnly?: boolean } = {}): string[] {
-    const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
-    const rev = this.reverseEdges.get(key);
-    if (!rev) return [];
+    const key = this._key(file);
     const includeTypeOnly = opts.includeTypeOnly !== false;
+    const rev = this.reverseEdges.get(key);
+    if (!rev) {
+      if (this.nodes.has(key)) return [];
+      const missing = this._dependentsOfMissing(key);
+      return Array.from(missing.keys()).filter((from) => includeTypeOnly || missing.get(from)!.value);
+    }
     if (includeTypeOnly) return Array.from(rev);
 
     const out: string[] = [];
@@ -525,7 +572,7 @@ class DependencyGraph {
     const visited = new Set<string>();
     const queue: Array<{ file: string; depth: number }> = [];
     for (let i = 0; i < list.length; i++) {
-      const key = this.fileMap ? normalizeVirtualPath(list[i]) : toPosix(path.resolve(list[i]));
+      const key = this._key(list[i]);
       if (!visited.has(key)) {
         visited.add(key);
         queue.push({ file: key, depth: 0 });
@@ -559,7 +606,7 @@ class DependencyGraph {
     const includeTypeOnly = opts.includeTypeOnly !== false;
     const roots = entries
       ? (Array.isArray(entries) ? entries : [entries]).map((e) =>
-          this.fileMap ? normalizeVirtualPath(e) : toPosix(path.resolve(e))
+          this._key(e)
         )
       : this.entries;
 
@@ -591,7 +638,7 @@ class DependencyGraph {
    */
   getOpaqueDynamicDependencies(file?: string): AnalyzerTypes.OpaqueDynamicDependency[] {
     if (file !== undefined) {
-      const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+      const key = this._key(file);
       const node = this.nodes.get(key);
       return node && Array.isArray(node.opaqueDynamicDependencies)
         ? node.opaqueDynamicDependencies.slice()
@@ -624,7 +671,7 @@ class DependencyGraph {
    */
   hasOpaqueDynamicDependencies(file?: string): boolean {
     if (file !== undefined) {
-      const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+      const key = this._key(file);
       const node = this.nodes.get(key);
       return Boolean(node && node.hasOpaqueDynamicDependencies);
     }
@@ -638,7 +685,7 @@ class DependencyGraph {
    * Analyze symbol-level import binding references for a single module in the graph.
    */
   getModuleSymbolUsage(file: string): AnalyzerTypes.ModuleSymbolUsage {
-    const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+    const key = this._key(file);
     const node = this.nodes.get(key);
     if (!node || !node.analysis) return { file: key, bindings: [], unusedImports: [] };
     if (node._symbolUsage) return node._symbolUsage;
@@ -942,7 +989,7 @@ class DependencyGraph {
    */
   getExportUsage(file: string, opts: { checkSymbolUsage?: boolean } = {}): Map<string, Set<string>> {
     const checkSymbolUsage = Boolean(opts.checkSymbolUsage);
-    const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+    const key = this._key(file);
     const usage = new Map<string, Set<string>>();
     const node = this.nodes.get(key);
     if (!node || !node.analysis) return usage;
@@ -977,6 +1024,11 @@ class DependencyGraph {
           for (const [expName, set] of usage.entries()) {
             if (expName !== 'default') set.add(consumer);
           }
+          continue;
+        }
+        if (e.kind === 'type-import' && !e.bindings?.length) {
+          /* `import('./x').T` and `typeof import('./x')`: the record does not say which names are read. */
+          for (const set of usage.values()) set.add(consumer);
           continue;
         }
         if (Array.isArray(e.bindings)) {
@@ -1062,9 +1114,12 @@ class DependencyGraph {
         return 'none';
       }
     };
-    const changedKeySet = new Set(
-      list.map((f) => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))))
-    );
+    this._missingDependents.clear();
+    const changedKeySet = new Set(list.map((f) => this._key(f)));
+    if (!this.fileMap) {
+      // A symlink that was created, removed or pointed elsewhere is known to the listings by its own name.
+      for (const f of list) changedKeySet.add(toPosix(path.resolve(f)));
+    }
     if (updatedFiles && this.fileMap) {
       for (const [k, v] of Object.entries(updatedFiles)) {
         const hadKey = hasOwn(this.fileMap, k);
@@ -1075,6 +1130,16 @@ class DependencyGraph {
       }
     }
     const changedKeys = Array.from(changedKeySet);
+    const isManifest = (key: string): boolean => {
+      const base = path.posix.basename(key);
+      return base === 'package.json' || /^tsconfig.*\.json$/.test(base) ||
+        Boolean(this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key);
+    };
+    const manifestChanged = changedKeys.some(isManifest);
+    // First, because it throws when the tsconfig cannot be read: the graph is still as it was then.
+    if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
+      this.resolver.reloadTsconfig();
+    }
     // Which changed entries existed (and as file vs dir) before this update: a file or directory
     // that appears, disappears, or changes kind can change how any specifier resolves (tsconfig `paths`
     // with several targets, `exports` / `imports` maps, `index.*`, a nearer `node_modules`), so it
@@ -1099,17 +1164,11 @@ class DependencyGraph {
     const touchedDirs = new Set<string>();
     const appearedOrGoneDirs = new Set<string>();
     const changedSet = new Set<string>();
-    let manifestChanged = false;
     let existenceChanged = false;
     for (let i = 0; i < changedKeys.length; i++) {
       const key = changedKeys[i];
       changedSet.add(key);
       if (this.cache) this.cache.invalidate(key);
-      const base = path.posix.basename(key);
-      if (base === 'package.json' || /^tsconfig.*\.json$/.test(base) ||
-          (this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key)) {
-        manifestChanged = true;
-      }
       const diskPath = this.fileMap ? key : path.resolve(key);
       const kindNow = this.fileMap ? (hasOwn(this.fileMap, key) ? 'file' : 'none') : kindOnDisk(diskPath);
       const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(diskPath);
@@ -1142,9 +1201,6 @@ class DependencyGraph {
       this.resolver.invalidateDirs(invalidated); // also drops the caches derived from file contents
     } else {
       for (const d of new Set([...touchedDirs, ...invalidated])) this.resolver.invalidateDir(d);
-    }
-    if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
-      this.resolver.reloadTsconfig();
     }
 
     const frontier: string[] = [];
@@ -1337,7 +1393,7 @@ class DependencyGraph {
       ? (Array.isArray(entries) ? entries : [entries])
       : this.entries;
     const normEntries = rawEntries.map((e) =>
-      this.fileMap ? normalizeVirtualPath(e) : toPosix(path.resolve(e))
+      this._key(e)
     );
 
     const roots: AnalyzerTypes.ChunkRootInfo[] = [];
@@ -1430,7 +1486,7 @@ class DependencyGraph {
   ): AnalyzerTypes.HmrUpdatePlan {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
     const normalized = list.map((f) =>
-      this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))
+      this._key(f)
     );
     const entrySet = new Set(this.entries);
     const acceptMap = opts.acceptMap || null;
@@ -1477,7 +1533,17 @@ class DependencyGraph {
     const queue: string[] = [];
     for (let i = 0; i < normalized.length; i++) {
       const f = normalized[i];
-      if (!this.nodes.has(f) || visited.has(f)) continue;
+      if (!this.nodes.has(f)) {
+        // A deleted file accepts nothing and cannot be accepted: its importers have to run again without it.
+        for (const [importer, edge] of this._dependentsOfMissing(f)) {
+          if (!edge.runtime || visited.has(importer)) continue;
+          visited.add(importer);
+          parentInWalk.set(importer, f);
+          queue.push(importer);
+        }
+        continue;
+      }
+      if (visited.has(f)) continue;
       visited.add(f);
       queue.push(f);
     }
@@ -1694,9 +1760,7 @@ function buildDependencyGraph(options: InternalGraphOptions = {}): DependencyGra
     ? options.entries
     : (options.entry ? [options.entry] : []);
 
-  const entries = rawEntries.map((e) =>
-    fileMap ? normalizeVirtualPath(e) : toPosix(path.resolve(e))
-  );
+  const entries = rawEntries.map((e) => graph._key(e));
   graph.entries = entries;
 
   if (entries.length > 0) {

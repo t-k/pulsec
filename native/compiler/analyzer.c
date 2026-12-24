@@ -528,11 +528,19 @@ enum {
 #define AN_ARENA_INLINE_BYTES 128U
 #define AN_ARENA_CHUNK_BYTES 128U
 #define AN_AST_MAX_DEPTH 16U
+#define AN_AST_MAX_SKIP_DEPTH 16U
 #else
 #define AN_ARENA_INLINE_BYTES 4096U
 #define AN_ARENA_CHUNK_BYTES 32768U
 #define AN_AST_MAX_DEPTH 256U
+/* Nested bracket groups that `an_ast_skip_balanced` follows. Deeper input ends the skip and leaves the
+ * side-effect status of the module unknown, so that the C stack stays bounded for every input. */
+#define AN_AST_MAX_SKIP_DEPTH 1024U
 #endif
+
+/* Stack of a batch worker. The platform default can be as small as 128 KiB (musl), which the recursion
+ * allowed by the two limits above does not fit in. */
+#define AN_WORKER_STACK_BYTES ((size_t)8U * 1024U * 1024U)
 
 typedef struct an_arena_chunk {
   struct an_arena_chunk *next;
@@ -837,6 +845,7 @@ typedef struct {
   uint32_t dyn_rec_stack[AN_MAX_DYN_DEPTH];
   uint32_t dyn_paren_stack[AN_MAX_DYN_DEPTH];
   uint32_t dyn_depth;
+  uint32_t ast_skip_depth; /* active calls of an_ast_skip_balanced */
   uint8_t prev_tok;
   bool has_backslash;
   bool has_u_escape;
@@ -3373,6 +3382,7 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   }
 
   c->pos++; /* consume '(' */
+  uint32_t after_lparen = c->pos;
   an_skip_ws_and_comments(c);
   uint32_t spec_s = TMT_AN_NONE, spec_e = TMT_AN_NONE;
 
@@ -3410,17 +3420,12 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
     flags |= TMT_AN_FLAG_DYNAMIC;
   }
 
-  /* Consume to matching ')' */
-  uint32_t pdepth = 1U;
-  while (c->pos < c->len && pdepth > 0) {
-    uint8_t b = c->src[c->pos];
-    if (b == '(') { pdepth++; c->pos++; }
-    else if (b == ')') { pdepth--; c->pos++; }
-    else if (b == '\'' || b == '"') { an_scan_string(c, NULL, NULL); }
-    else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') { an_skip_line_comment(c); }
-    else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') { an_skip_block_comment(c); }
-    else { if (b >= 0x80U) c->non_ascii = true; c->pos++; }
-  }
+  /* A call that is only `require('x')` ends here. For every other call the main loop scans the argument list
+   * (from its start when the specifier is an expression), so that a nested require() or import() is recorded,
+   * and the closing ')' sets the end of this record. */
+  bool closed = !(flags & TMT_AN_FLAG_DYNAMIC) && c->pos < c->len && c->src[c->pos] == ')';
+  if (closed) c->pos++;
+  else if (flags & TMT_AN_FLAG_DYNAMIC) c->pos = after_lparen;
 
   c->has_cjs = true;
   if (c->brace_depth == 0) {
@@ -3431,7 +3436,17 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   }
   uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
   an_record_cjs_cand(c, ridx, AN_SHADOW_REQUIRE);
-  c->prev_tok = PREV_EXPR_END;
+  if (closed) {
+    c->prev_tok = PREV_EXPR_END;
+    return;
+  }
+  if (ridx != TMT_AN_NONE && c->dyn_depth < AN_MAX_DYN_DEPTH) {
+    c->dyn_rec_stack[c->dyn_depth] = ridx;
+    c->dyn_paren_stack[c->dyn_depth] = c->paren_depth;
+    c->dyn_depth++;
+  }
+  c->paren_depth++;
+  c->prev_tok = PREV_OTHER;
 }
 
 /* The value assigned by a statement `module.exports = <expr>` / `exports.name = <expr>` is
@@ -4939,6 +4954,13 @@ static void an_ast_skip_regex(an_ast_p_t *P) {
 /* Goal-aware balanced skip inside `[P->pos, P->end)` that respects strings, templates, comments, and regexes! */
 static bool an_ast_skip_balanced(an_ast_p_t *P, uint8_t open_ch, uint8_t close_ch) {
   if (P->pos >= P->end || P->src[P->pos] != open_ch) return false;
+  if (P->ctx->ast_skip_depth >= AN_AST_MAX_SKIP_DEPTH) {
+    /* Too deep to follow: give up on the rest of the span, as the AST parser does at its own limit. */
+    P->ctx->has_unknown_effect = true;
+    P->pos = P->end;
+    return false;
+  }
+  P->ctx->ast_skip_depth++;
   P->pos++;
   uint32_t depth = 1U;
   bool can_regex = true;
@@ -5022,6 +5044,7 @@ static bool an_ast_skip_balanced(an_ast_p_t *P, uint8_t open_ch, uint8_t close_c
       P->pos++;
     }
   }
+  P->ctx->ast_skip_depth--;
   return depth == 0U;
 }
 
@@ -9066,10 +9089,17 @@ void tmt_analyze_batch(tmt_an_batch_item_t *items, size_t count, uint32_t concur
 
     pthread_t threads[15];
     uint32_t spawned = 0;
-    for (uint32_t i = 0; i < nthreads - 1U; i++) {
-      if (pthread_create(&threads[spawned], NULL, an_batch_worker, &work) == 0) {
-        spawned++;
+    /* Without the explicit stack size no worker starts, and this thread does all the work. */
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+      if (pthread_attr_setstacksize(&attr, AN_WORKER_STACK_BYTES) == 0) {
+        for (uint32_t i = 0; i < nthreads - 1U; i++) {
+          if (pthread_create(&threads[spawned], &attr, an_batch_worker, &work) == 0) {
+            spawned++;
+          }
+        }
       }
+      pthread_attr_destroy(&attr);
     }
     /* Main thread participates in work stealing */
     an_batch_worker(&work);

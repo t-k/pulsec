@@ -3,7 +3,7 @@
 import type * as AnalyzerTypes from '../index.js';
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
-const { builtinModules } = require('node:module') as typeof import('node:module');
+const { builtinModules, createRequire } = require('node:module') as typeof import('node:module');
 
 const BUILTIN_SET = new Set<string>(builtinModules);
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.d.ts', '.d.mts', '.d.cts', '.json'];
@@ -150,6 +150,11 @@ function isRelativeSpec(spec: string): boolean {
   return spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..';
 }
 
+/** `.`, `..`, `./`, `../lib/`, `./a/..`: the specifier names a directory, so a file of the same name is no answer. */
+function isDirectorySpec(spec: string): boolean {
+  return /(?:^|\/)\.{0,2}$/.test(spec);
+}
+
 function isBuiltinSpec(spec: string): boolean {
   if (spec.startsWith('node:')) return true;
   return BUILTIN_SET.has(spec);
@@ -160,11 +165,13 @@ function isBuiltinSpec(spec: string): boolean {
  */
 function parseJsonc(text: string): unknown {
   let out = '';
-  let i = 0;
+  let pendingComma = -1; // position in `out` of a comma that nothing but whitespace has followed so far
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   const n = text.length;
   while (i < n) {
     const ch = text[i];
     if (ch === '"') {
+      pendingComma = -1;
       out += ch;
       i++;
       while (i < n) {
@@ -191,48 +198,90 @@ function parseJsonc(text: string): unknown {
       i += 2;
       continue;
     }
+    if (ch === ',') {
+      pendingComma = out.length;
+    } else if (ch === '}' || ch === ']') {
+      if (pendingComma >= 0) out = out.slice(0, pendingComma) + out.slice(pendingComma + 1);
+      pendingComma = -1;
+    } else if (!/\s/.test(ch)) {
+      pendingComma = -1;
+    }
     out += ch;
     i++;
   }
-  // Strip trailing commas before } or ]
-  const cleaned = out.replace(/,\s*([}\]])/g, '$1');
-  return JSON.parse(cleaned);
+  return JSON.parse(out);
 }
 
-function loadTsconfig(tsconfigPath: string, visited: Set<string> = new Set()): AnalyzerTypes.TsconfigInfo {
+function isFile(p: string): boolean {
+  return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+/** The file that `extends` names: a path, or a configuration inside a package. */
+function resolveExtends(configPath: string, spec: string): string {
+  const configDir = path.dirname(configPath);
+  if (isRelativeSpec(spec) || path.isAbsolute(spec)) {
+    const base = path.resolve(configDir, spec);
+    for (const candidate of [base, `${base}.json`]) {
+      if (isFile(candidate)) return candidate;
+    }
+  } else {
+    const fromConfig = createRequire(configPath);
+    for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
+      try {
+        const found = fromConfig.resolve(candidate);
+        if (found.endsWith('.json')) return found;
+      } catch {
+        // Not this form.
+      }
+    }
+    const local = path.resolve(configDir, spec);
+    for (const candidate of [local, `${local}.json`]) {
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  throw new Error(`Cannot find the tsconfig that ${configPath} extends: ${spec}`);
+}
+
+/**
+ * Reads `baseUrl` and `paths` of a tsconfig and of the files it extends. Throws when one of them cannot be read or
+ * parsed: without its aliases the graph would silently lack edges.
+ */
+function loadTsconfig(tsconfigPath: string): AnalyzerTypes.TsconfigInfo {
   const abs = path.resolve(tsconfigPath);
-  if (visited.has(abs)) return { baseUrl: null, paths: null, configDir: path.dirname(abs) };
-  visited.add(abs);
+  return loadTsconfigChain(abs, path.dirname(abs), []);
+}
+
+function loadTsconfigChain(abs: string, rootDir: string, chain: string[]): AnalyzerTypes.TsconfigInfo {
+  const configDir = path.dirname(abs);
+  if (chain.includes(abs)) return { baseUrl: null, paths: null, configDir };
   let raw: { extends?: unknown; compilerOptions?: { baseUrl?: unknown; paths?: unknown } };
   try {
     const parsed = parseJsonc(fs.readFileSync(abs, 'utf8'));
-    raw = parsed && typeof parsed === 'object' ? (parsed as typeof raw) : {};
-  } catch {
-    return { baseUrl: null, paths: null, configDir: path.dirname(abs) };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+    raw = parsed as typeof raw;
+  } catch (err: unknown) {
+    throw new Error(`Cannot read tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
-  const configDir = path.dirname(abs);
-  let base: AnalyzerTypes.TsconfigInfo = { baseUrl: null, paths: null, configDir };
-  if (typeof raw.extends === 'string') {
-    const extList = [raw.extends];
-    for (const ext of extList) {
-      let extPath = ext.startsWith('.') ? path.resolve(configDir, ext) : ext;
-      if (!extPath.endsWith('.json') && fs.existsSync(`${extPath}.json`)) extPath = `${extPath}.json`;
-      if (fs.existsSync(extPath)) {
-        base = loadTsconfig(extPath, visited);
-      }
-    }
+  // `${configDir}` stands for the directory of the configuration that was asked for, not of the one it is written in.
+  const expand = (value: string): string => value.startsWith('${configDir}') ? rootDir + value.slice('${configDir}'.length) : value;
+  let baseUrl: string | null = null;
+  let paths: AnalyzerTypes.TsconfigInfo['paths'] = null;
+  const parents = Array.isArray(raw.extends) ? raw.extends : [raw.extends];
+  for (const parent of parents) {
+    if (typeof parent !== 'string') continue;
+    const base = loadTsconfigChain(resolveExtends(abs, parent), rootDir, [...chain, abs]);
+    baseUrl = base.baseUrl ?? baseUrl;
+    paths = base.paths ?? paths;
   }
   const co = raw.compilerOptions || {};
-  const baseUrl = typeof co.baseUrl === 'string'
-    ? path.resolve(configDir, co.baseUrl)
-    : base.baseUrl;
-  let paths: AnalyzerTypes.TsconfigInfo['paths'] = base.paths ? { ...base.paths } : null;
+  if (typeof co.baseUrl === 'string') baseUrl = path.resolve(configDir, expand(co.baseUrl));
   if (co.paths && typeof co.paths === 'object') {
-    paths = paths || {};
+    // `paths` replaces the inherited map as a whole, like every other compiler option.
+    paths = {};
     const pathsBase = baseUrl || configDir;
     for (const [pattern, targets] of Object.entries(co.paths as Record<string, unknown>)) {
       if (Array.isArray(targets)) {
-        paths[pattern] = targets.map((t) => ({ pattern: String(t), baseDir: pathsBase }));
+        paths[pattern] = targets.map((t) => ({ pattern: expand(String(t)), baseDir: pathsBase }));
       }
     }
   }
@@ -365,6 +414,12 @@ class FastModuleResolver {
   sideEffectsCache: Map<string, boolean>;
   resolveCache: Map<string, AnalyzerTypes.ResolveResult>;
   virtualDirs: Set<string> | null;
+  realDirCache: Map<string, string>;
+  /** How the caller spells the directory `real`, when a directory above the project is a symlink (macOS: `/var`). */
+  spelledRoot: { spelled: string; real: string } | null | undefined;
+  sawSymlink: boolean;
+  /** A file that the existence checks take for present: see `resolvesToMissing`. */
+  assumedFile: string | null;
   compiledPaths: CompiledPathEntry[];
 
   constructor(options: ResolverOptionsExt = {}) {
@@ -392,6 +447,10 @@ class FastModuleResolver {
     this.sideEffectsCache = new Map();
     this.resolveCache = new Map();
     this.virtualDirs = null;
+    this.realDirCache = new Map();
+    this.spelledRoot = undefined;
+    this.sawSymlink = false;
+    this.assumedFile = null;
     if (this.fileMap) this._rebuildVirtualDirs();
     this.compiledPaths = this._compileTsconfigPaths();
   }
@@ -399,11 +458,8 @@ class FastModuleResolver {
   _rebuildVirtualDirs(): void {
     const dirs = new Set<string>();
     for (const k of Object.keys(this.fileMap!)) {
-      let cur = path.posix.dirname(k);
-      while (cur && cur !== '.' && cur !== '/' && !dirs.has(cur)) {
-        dirs.add(cur);
-        cur = path.posix.dirname(cur);
-      }
+      // The root is `.` or `/`, and it is its own parent.
+      for (let cur = path.posix.dirname(k); !dirs.has(cur); cur = path.posix.dirname(cur)) dirs.add(cur);
     }
     this.virtualDirs = dirs;
   }
@@ -460,6 +516,9 @@ class FastModuleResolver {
       if (!this.fileMap) this.dirCache.delete(path.resolve(dirPath));
       any = true;
     }
+    // A directory reached through a symlink has a second listing under that name.
+    if (any && this.sawSymlink) this.dirCache.clear();
+    this.realDirCache.clear();
     this.pkgCache.clear();
     this.sideEffectsCache.clear();
     this.resolveCache.clear();
@@ -475,6 +534,7 @@ class FastModuleResolver {
   }
 
   clearCache(): void {
+    this.realDirCache.clear();
     this.dirCache.clear();
     this.pkgCache.clear();
     this.sideEffectsCache.clear();
@@ -544,6 +604,7 @@ class FastModuleResolver {
         else if (d.isSymbolicLink()) {
           files.add(d.name);
           dirs.add(d.name);
+          this.sawSymlink = true;
         }
       }
       entries = { files, dirs };
@@ -554,7 +615,60 @@ class FastModuleResolver {
     return entries;
   }
 
+  _realDir(dir: string): string {
+    const cached = this.realDirCache.get(dir);
+    if (cached !== undefined) return cached;
+    let real: string;
+    try {
+      real = fs.realpathSync(dir);
+    } catch {
+      // A directory that is gone keeps its name below the nearest one that exists.
+      const parent = path.dirname(dir);
+      real = parent === dir ? dir : path.join(this._realDir(parent), path.basename(dir));
+    }
+    this.realDirCache.set(dir, real);
+    return real;
+  }
+
+  /**
+   * The one name of a file on disk, whichever symlinks lead to it. It is the real path, except that a symlink above
+   * the project stays as the caller wrote it: the first path that is asked for fixes that spelling.
+   */
+  canonicalPath(filePath: string): string {
+    if (this.fileMap) return normalizeVirtualPath(filePath);
+    const abs = path.resolve(filePath);
+    const dir = path.dirname(abs);
+    const base = path.basename(abs);
+    if (this.spelledRoot === undefined) {
+      let spelled = dir;
+      let real = this._realDir(dir);
+      while (spelled !== real && path.basename(spelled) === path.basename(real)) {
+        const parent = path.dirname(spelled);
+        const realParent = path.dirname(real);
+        if (parent === spelled || this._realDir(parent) !== realParent || parent === realParent) break;
+        spelled = parent;
+        real = realParent;
+      }
+      this.spelledRoot = spelled === real ? null : { spelled, real };
+    }
+    let real = path.join(this._realDir(dir), base);
+    // A directory is not listed for this: `update()` tells from the listings which files are new.
+    const entries = this.dirCache.get(dir);
+    try {
+      const link = entries
+        ? entries.files.has(base) && entries.dirs.has(base)
+        : fs.lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+      if (link) real = fs.realpathSync(abs);
+    } catch {
+      // A dangling symlink is only known by its own name.
+    }
+    const root = this.spelledRoot;
+    if (root && real.startsWith(root.real + path.sep)) real = root.spelled + real.slice(root.real.length);
+    return toPosix(real);
+  }
+
   fileExists(candidate: string): boolean {
+    if (this.assumedFile !== null && this._assumedName(candidate) === this.assumedFile) return true;
     if (this.fileMap) {
       return Object.prototype.hasOwnProperty.call(this.fileMap, normalizeVirtualPath(candidate));
     }
@@ -573,11 +687,18 @@ class FastModuleResolver {
     return true;
   }
 
+  _assumedName(candidate: string): string {
+    return this.fileMap ? normalizeVirtualPath(candidate) : toPosix(candidate);
+  }
+
   dirExists(candidate: string): boolean {
+    if (this.assumedFile !== null && this.assumedFile.startsWith(`${this._assumedName(candidate)}/`)) return true;
     if (this.fileMap) {
-      return this.virtualDirs ? this.virtualDirs.has(normalizeVirtualPath(candidate)) : false;
+      const dir = path.posix.normalize(toPosix(candidate) || '.');
+      return this.virtualDirs ? this.virtualDirs.has(dir.length > 1 && dir.endsWith('/') ? dir.slice(0, -1) : dir) : false;
     }
     const dir = path.dirname(candidate);
+    if (dir === candidate) return true;
     const base = path.basename(candidate);
     const entries = this.getDirEntries(dir);
     return !!(entries && entries.dirs.has(base));
@@ -604,12 +725,16 @@ class FastModuleResolver {
     return data;
   }
 
-  probePath(basePath: string, extRemap: Map<string, string[]> = this.tsExtRemap): string | null {
+  /** With `directoryOnly`, only the index file of the directory `basePath` is an answer. */
+  probePath(basePath: string, extRemap: Map<string, string[]> = this.tsExtRemap, directoryOnly = false): string | null {
     const accept = (cand: string): string | null => {
       if (this.runtimeOnly && isDeclarationFile(cand)) return null;
       if (!this.fileExists(cand)) return null;
-      return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+      // An assumed file has the name that the caller asked about.
+      if (this.assumedFile !== null && this._assumedName(cand) === this.assumedFile) return this.assumedFile;
+      return this.fileMap ? normalizeVirtualPath(cand) : this.canonicalPath(cand);
     };
+    if (directoryOnly) return this._probeIndex(basePath, accept);
 
     // 1. Exact file or TS ESM extension remap (.js -> .ts/.tsx/.js/.d.ts)
     const ext = path.extname(basePath).toLowerCase();
@@ -632,6 +757,10 @@ class FastModuleResolver {
     }
 
     // 3. Directory index
+    return this._probeIndex(basePath, accept);
+  }
+
+  _probeIndex(basePath: string, accept: (cand: string) => string | null): string | null {
     if (this.dirExists(basePath)) {
       for (let i = 0; i < this.indexBases.length; i++) {
         const cand = this.fileMap
@@ -662,7 +791,7 @@ class FastModuleResolver {
         const cand = this.fileMap
           ? normalizeVirtualPath(path.posix.join(target.baseDir || '.', rel))
           : path.resolve(target.baseDir, rel);
-        const found = this.probePath(cand, extRemap);
+        const found = this.probePath(cand, extRemap, isDirectorySpec(rel));
         if (found) return found;
       }
       /* TypeScript spec: once the most specific pattern matches, do not fall through to shorter patterns. */
@@ -672,7 +801,7 @@ class FastModuleResolver {
       const cand = this.fileMap
         ? normalizeVirtualPath(path.posix.join(this.tsconfig.baseUrl, spec))
         : path.resolve(this.tsconfig.baseUrl, spec);
-      const found = this.probePath(cand, extRemap);
+      const found = this.probePath(cand, extRemap, isDirectorySpec(spec));
       if (found) return found;
     }
     return null;
@@ -754,11 +883,30 @@ class FastModuleResolver {
   }
 
   resolve(fromFile: string, spec: string, mode: 'import' | 'require' = 'import'): AnalyzerTypes.ResolveResult {
-    const isReq = mode === 'require';
-    const conditionSet = isReq ? this.requireConditions : this.importConditions;
-    const key = `${fromFile}\0${isReq ? 'r' : 'i'}\0${spec}`;
+    const key = `${fromFile}\0${mode === 'require' ? 'r' : 'i'}\0${spec}`;
     const cached = this.resolveCache.get(key);
     if (cached !== undefined) return cached;
+    if (!this.fileMap && this.spelledRoot === undefined) this.canonicalPath(fromFile);
+    const result = this._resolveUncached(fromFile, spec, mode);
+    this.resolveCache.set(key, result);
+    return result;
+  }
+
+  /**
+   * Whether `spec` would resolve to `missing`, a file that does not exist, if it did. This is how the importers of a
+   * deleted or renamed file are found: their edges have no target any more, or another one.
+   */
+  resolvesToMissing(fromFile: string, spec: string, mode: 'import' | 'require', missing: string): boolean {
+    this.assumedFile = missing;
+    try {
+      return this._resolveUncached(fromFile, spec, mode).path === missing;
+    } finally {
+      this.assumedFile = null;
+    }
+  }
+
+  _resolveUncached(fromFile: string, spec: string, mode: 'import' | 'require'): AnalyzerTypes.ResolveResult {
+    const conditionSet = mode === 'require' ? this.requireConditions : this.importConditions;
 
     // Strip query/hash fragments (Vite/Webpack style `./foo.ts?raw`), preserving leading `#` for package #imports
     const cleanSpec = spec.startsWith('#') ? spec.replace(/\?.*$/, '') : spec.replace(/[?#].*$/, '');
@@ -769,7 +917,10 @@ class FastModuleResolver {
     if (!cleanSpec) {
       result = { path: null, external: false, builtin: false };
     } else if (isBuiltinSpec(cleanSpec)) {
-      result = { path: null, external: true, builtin: true };
+      // Only `node:` is reserved for Node.js. A bare `events` or `constants` is the project's own file when `paths`
+      // or `baseUrl` leads to one.
+      const own = cleanSpec.startsWith('node:') || this.isExternal(cleanSpec) ? null : this.resolveTsconfigSpec(cleanSpec, extRemap);
+      result = own ? { path: own, external: false, builtin: false } : { path: null, external: true, builtin: true };
     } else if (this.isExternal(cleanSpec)) {
       result = { path: null, external: true, builtin: false };
     } else if (isRelativeSpec(cleanSpec)) {
@@ -777,7 +928,7 @@ class FastModuleResolver {
       const base = this.fileMap
         ? normalizeVirtualPath(path.posix.join(fromDir, cleanSpec))
         : path.resolve(fromDir, cleanSpec);
-      const found = this.probePath(base, extRemap);
+      const found = this.probePath(base, extRemap, isDirectorySpec(cleanSpec));
       result = { path: found, external: false, builtin: false };
     } else if (cleanSpec.startsWith('#')) {
       const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
@@ -798,7 +949,6 @@ class FastModuleResolver {
       }
     }
 
-    this.resolveCache.set(key, result);
     return result;
   }
 }
