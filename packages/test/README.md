@@ -19,11 +19,13 @@ Run `npx pulsec-test [patterns...] [options]`. Pass files, directories or quoted
 - `-t, --filter <pattern>` matches test names using a regular expression.
 - `--reporter <spec|tap|dot|junit>` selects output (default spec).
 - `--concurrency <n>` limits parallel test files.
-- `--bail` exits on the first reported failure. It defaults to one file at a time. Tests already started may still run. Cannot be combined with `--watch`.
+- `--bail` exits on the first reported failure and ends the test files that are still running. It defaults to one file at a time. Cannot be combined with `--watch`.
 - `--strip` only strips types. Default transform mode supports enums, parameter properties and JSX. Supply the JSX runtime in your project.
 - `-w, --watch` reruns discovered files using Node watch mode.
 - `-h, --help` prints usage.
 - `-V, --version` prints the package name and version.
+
+On SIGINT or SIGTERM the runner ends its test files before it exits.
 
 Use `test`, `it`, `describe`, `beforeAll`, `afterAll`, `beforeEach` and `afterEach` with Node test semantics. Chain `.not` or await promise assertions such as `await expect(result).resolves.toBe(42)` and `await expect(result).rejects.toThrow(/invalid/)`.
 
@@ -38,9 +40,11 @@ test.each`
 `('doubles $input', ({ input, output }) => expect(input * 2).toBe(output));
 ```
 
+`toBeGreaterThan`, `toBeLessThan` and their `OrEqual` forms require numbers or bigints, and `toHaveLength` requires a numeric `length`. Anything else is a `TypeError`, also after `.not`.
+
 `toBeTypeOf(type)` compares `typeof value`, and an unknown type name is an error. `expect.unreachable(message?)` always throws an assertion error.
 
-`toBe` uses `Object.is`. `toEqual` compares deeply and treats a property holding `undefined`, or an array hole, the same as a missing one, so `{ a: 1, b: undefined }` equals `{ a: 1 }`. `toStrictEqual` tells them apart. Both also require matching prototypes, so unlike Vitest, `toEqual` does not equate a class instance with a plain object. `toMatchObject(subset)` checks only the properties named by the subset, while arrays must have the same length. `toBeCloseTo(value, numDigits = 2)` passes when the difference is below `10 ** -numDigits / 2`.
+`toBe` uses `Object.is`. `toEqual` compares deeply and treats a property holding `undefined`, or an array hole, the same as a missing one, so `{ a: 1, b: undefined }` equals `{ a: 1 }`. `toStrictEqual` tells them apart. Both also require matching prototypes, so unlike Vitest, `toEqual` does not equate a class instance with a plain object. `toMatchObject(subset)` checks only the properties named by the subset, while arrays must have the same length. Other iterable objects, such as `Headers`, `URLSearchParams` and `FormData`, are also compared by their items, which consumes a generator. `toBeCloseTo(value, numDigits = 2)` passes when the difference is below `10 ** -numDigits / 2`.
 
 `toEqual`, `toStrictEqual`, `toMatchObject`, `toHaveBeenCalledWith` and `toHaveBeenLastCalledWith` accept `expect.any(Constructor)`, `expect.anything()`, `expect.objectContaining(object)`, `expect.arrayContaining(array)`, `expect.stringContaining(string)` and `expect.stringMatching(pattern)` anywhere inside the expected value.
 

@@ -51,9 +51,11 @@ export const vi = {
   spyOn(obj: Record<PropertyKey, unknown>, key: PropertyKey): Mock {
     if (typeof key === 'number') key = String(key);
     const existing = active.get(obj)?.get(key);
-    if (existing) return existing;
     const method = obj[key];
+    if (existing && method === existing) return existing;
     if (typeof method !== 'function') throw new TypeError('spyOn requires a method');
+    // The method was reassigned since: the old spy is no longer attached, so it must not restore anything.
+    if (existing) spies.delete(existing);
     return wrap(spies.get(method as Mock) ?? (method as Callable), obj, key);
   },
   restoreAllMocks(): void {
