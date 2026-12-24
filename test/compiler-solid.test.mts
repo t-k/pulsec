@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compile } from '../dist/compiler.mjs';
+import { readTable, rowSource, shapes } from '../scripts/solid-dom/namespace-cases.mts';
 
 function solid(source, file = 'view.tsx', options = {}) {
   const result = compile(source, { file, jsx: 'solid', ...options });
@@ -789,4 +791,171 @@ test('Solid single child returning undefined still passes skipChildren=true to s
   assert.equal(boolFalse.result.textContent, '');
   const nul = h2.evaluate(`export default <div>{null}</div>;`, 'null-child.tsx');
   assert.equal(nul.result.textContent, '');
+});
+
+// What babel-preset-solid creates for each source, recorded in a DOM by scripts/solid-dom/namespaces.mts.
+const recorded = JSON.parse(readFileSync(new URL('./compiler-solid-namespace.babel.json', import.meta.url), 'utf8'));
+const pictUrl = name => new URL(`../verification/pict/compiler-solid-namespace.${name}`, import.meta.url);
+
+// Start tags at which an HTML parser leaves <svg>. A template of one of them in <svg> has no element to clone.
+const breakout = new Set(('b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li '
+  + 'listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var').split(' '));
+
+// The created elements as `svg:g(html:div svg:path)`, the notation of the record. HTML names have no case.
+function namespaces(source, file = 'view.jsx') {
+  const tree = node => {
+    if (typeof node === 'function') return tree(node());
+    if (Array.isArray(node)) return node.map(tree).filter(Boolean).join(' ');
+    if (!node?.html) return '';
+    // One template holds one element, wrapped for SVG.
+    const [, wrapped, tag] = /^(<svg>)?<([^\s>]+)>/.exec(node.html.replace(/^<svg><\/svg>$/, '<svg><svg>'));
+    assert.equal(node.isSVG, Boolean(wrapped), node.html);
+    assert.ok(!wrapped || !breakout.has(tag), `${source}: ${node.html}`);
+    const children = tree(node.children);
+    return `${wrapped ? `svg:${tag}` : `html:${tag.toLowerCase()}`}${children && `(${children})`}`;
+  };
+  const { code } = solid(source, file);
+  const doc = { createComment: () => ({ nodeType: 8 }) };
+  const web = {
+    dynamicProperty(props, key) { Object.defineProperty(props, key, { get: props[key], enumerable: true }); },
+    template: html => () => ({ html, children: [], ownerDocument: doc, appendChild() {} }),
+    spread(node, props, isSVG) { node.isSVG = isSVG; },
+    insert(node, value) { node.children.push(value); },
+    createComponent: (component, props) => component(props),
+  };
+  const body = code.replace(/import\s*\*\s*as\s*(\w+)\s*from\s*["']solid-js\/web["'];/, 'const $1 = web;')
+    .replace('export default', 'return');
+  return tree(Function('web', 'on', 'Box', 'Icon', body)(web, () => true, p => p.children, p => p.art)());
+}
+
+function assertNamespaces(cases) {
+  for (const [markup, expected] of cases) {
+    assert.equal(namespaces(`export default () => ${markup};`), expected, markup);
+    assert.equal(namespaces(`const n: number = 1; export default () => ${markup};`, 'view.tsx'), expected, markup);
+  }
+}
+
+test('Solid creates SVG elements outside <svg> as babel-preset-solid does', () => {
+  assertNamespaces([
+    // Directly in a fragment, the reported shape.
+    ['<><circle cx="11" cy="11" r="6"/><path d="m20 20-4-4"/></>', 'svg:circle svg:path'],
+    // Returned alone.
+    ['<path d="M0 0"/>', 'svg:path'],
+    // Branches of a condition.
+    ['on() ? <circle r="1"/> : <div/>', 'svg:circle'],
+    ['on() ? <div/> : <circle r="1"/>', 'html:div'],
+    ['on() && <path/>', 'svg:path'],
+    // Children of a component and an attribute value are roots of their own.
+    ['<Box><path/><a/></Box>', 'svg:path html:a'],
+    ['<div><Box><path/></Box></div>', 'html:div(svg:path)'],
+    ['<Icon art={<path/>}/>', 'svg:path'],
+    // The namespace of the root reaches what is written directly in it.
+    ['<g><a><title/></a><my-shape/></g>', 'svg:g(svg:a(svg:title) svg:my-shape)'],
+    ['<linearGradient><stop/></linearGradient>', 'svg:linearGradient(svg:stop)'],
+  ]);
+});
+
+test('Solid decides an expression and a component child by name, whatever is around them', () => {
+  assertNamespaces([
+    ['<g><Box><div/></Box></g>', 'svg:g(html:div)'],
+    ['<g>{on() && <div/>}</g>', 'svg:g(html:div)'],
+    ['<text>{on() && <span/>}</text>', 'svg:text(html:span)'],
+    ['<svg><Box><div/></Box></svg>', 'svg:svg(html:div)'],
+    ['<svg>{on() && <div><path/></div>}</svg>', 'svg:svg(html:div(html:path))'],
+    ['<g>{on() && <path/>}</g>', 'svg:g(svg:path)'],
+    ['<g><Box><path/></Box></g>', 'svg:g(svg:path)'],
+    ['<svg>{<><a/><path/></>}</svg>', 'svg:svg(html:a svg:path)'],
+    // What follows such a root is still a child of the outer element.
+    ['<svg>{on() && <div/>}<a/><Box><div/></Box><title/></svg>', 'svg:svg(html:div svg:a html:div svg:title)'],
+    ['<div><Box a={<path/>}><path/></Box><path/></div>', 'html:div(svg:path html:path)'],
+    ['<div><path data-node={<path/>}/><path/>{<path/>}</div>', 'html:div(html:path html:path svg:path)'],
+  ]);
+  // The attribute values above are not in the tree: outer, first child, its attribute, second child, expression.
+  const flags = markup => [...solid(`export default () => ${markup};`, 'view.jsx').code
+    .matchAll(/_pSolidDom\("(\w+)",(true|false)/g)].map(m => `${m[1]}:${m[2]}`);
+  assert.deepEqual(flags('<div><path data-node={<path/>}/><path/>{<path/>}</div>'),
+    ['div:false', 'path:false', 'path:true', 'path:false', 'path:true']);
+  assert.deepEqual(flags('<div><Box a={<path/>}><path/></Box><path/></div>'),
+    ['div:false', 'path:true', 'path:true', 'path:false']);
+  assert.deepEqual(flags('<svg><a href={<a/>}/><a/></svg>'), ['svg:true', 'a:true', 'a:false', 'a:true']);
+});
+
+test('Solid takes the names that HTML shares as SVG only directly in SVG content', () => {
+  for (const tag of ['a', 'script', 'style', 'title']) {
+    assertNamespaces([
+      [`<${tag}/>`, `html:${tag}`],
+      [`<><${tag}/><path/></>`, `html:${tag} svg:path`],
+      [`<svg><${tag}/></svg>`, `svg:svg(svg:${tag})`],
+      [`<g><${tag}/></g>`, `svg:g(svg:${tag})`],
+      [`<svg>{on() && <${tag}/>}</svg>`, `svg:svg(html:${tag})`],
+      [`<g>{on() && <${tag}/>}</g>`, `svg:g(html:${tag})`],
+      [`<svg><Box><${tag}/></Box></svg>`, `svg:svg(html:${tag})`],
+    ]);
+  }
+});
+
+test('Solid leaves SVG in foreignObject, desc and title and enters it again', () => {
+  for (const tag of ['foreignObject', 'desc', 'title']) {
+    assertNamespaces([
+      [`<g><${tag}><span>text</span></${tag}><path/></g>`, `svg:g(svg:${tag}(html:span) svg:path)`],
+      [`<svg><${tag}><a/><div><title/></div></${tag}><a/></svg>`, `svg:svg(svg:${tag}(html:a html:div(html:title)) svg:a)`],
+      // One piece of markup: an HTML parser makes a <path> in HTML content an HTML element.
+      [`<svg><${tag}><path/></${tag}><path/></svg>`, `svg:svg(svg:${tag}(html:path) svg:path)`],
+      // An expression is a root of its own.
+      [`<svg><${tag}>{on() && <path/>}</${tag}></svg>`, `svg:svg(svg:${tag}(svg:path))`],
+      [`<svg><${tag}>{on() && <a/>}</${tag}></svg>`, `svg:svg(svg:${tag}(html:a))`],
+      [`<svg><${tag}><svg><a/></svg></${tag}></svg>`, `svg:svg(svg:${tag}(svg:svg(svg:a)))`],
+    ]);
+  }
+  assertNamespaces([
+    ['<foreignObject><div/></foreignObject>', 'svg:foreignObject(html:div)'],
+    ['<desc><span>text</span></desc>', 'svg:desc(html:span)'],
+    ['<desc><a/></desc>', 'svg:desc(html:a)'],
+    // In HTML these are HTML elements themselves.
+    ['<div><desc><a/></desc><title/></div>', 'html:div(html:desc(html:a) html:title)'],
+    ['<div><path/></div>', 'html:div(html:path)'],
+    ['<div><svg/><path/></div>', 'html:div(svg:svg html:path)'],
+    ['<div>{<path/>}</div>', 'html:div(svg:path)'],
+    // A fragment starts anew, also where Babel refuses one.
+    ['<div><><path/></></div>', 'html:div(svg:path)'],
+  ]);
+});
+
+test('Solid knows every name of the SVGElements set and no other', () => {
+  const known = new Set(recorded.svgElements);
+  assert.equal(known.size, 77);
+  const near = new Set(['div', 'span', 'button', 'p', 'b', 'i', 'main', 'my-svg', 'font-face-x', 'missing-glyphs', 'x-path',
+    'fe', 'feComponentTransferred', 'feComponentTransfe', 'ge']);
+  for (const tag of known) {
+    assert.equal(namespaces(`export default () => <${tag}/>;`), `svg:${tag}`);
+    // The record comes from jsdom, whose HTML parser does not restore the case of this one name.
+    assert.equal(recorded.cases[`export default () => <${tag}/>;`], `svg:${tag === 'feDropShadow' ? 'fedropshadow' : tag}`);
+    near.add(tag.toLowerCase()).add(`${tag}s`).add(tag.slice(0, -1)).add(`${tag}-x`);
+    // One other letter at every place.
+    for (let i = 0; i < tag.length; i++) near.add(`${tag.slice(0, i)}q${tag.slice(i + 1)}`);
+  }
+  let checked = 0;
+  for (const tag of near) {
+    if (!/^[a-z]/.test(tag) || known.has(tag) || tag.endsWith('-')) continue;
+    assert.equal(namespaces(`export default () => <${tag}/>;`), `html:${tag.toLowerCase()}`);
+    checked++;
+  }
+  assert.ok(checked > 700, String(checked));
+  for (const name of ['Path', 'G', 'svg.path', 'this.path']) {
+    const { code } = solid(`export default function f() { return <${name}/>; }`, 'view.jsx');
+    assert.match(code, new RegExp(`createComponent\\(${name.replace('.', '\\.')},`));
+    assert.doesNotMatch(code, /_pSolidDom/);
+  }
+});
+
+test('Solid namespaces match the recorded babel-preset-solid for every PICT row', () => {
+  const rows = readTable(pictUrl('tsv'));
+  const keys = new Set(rows.map(row => JSON.stringify(row)));
+  for (const row of readTable(pictUrl('seed.tsv'))) assert.ok(keys.has(JSON.stringify(row)), JSON.stringify(row));
+  assert.ok(rows.length >= 110, String(rows.length));
+  // No difference is allowed. An intended one would have to be listed here with its source and its own tree.
+  for (const source of new Set([...shapes, ...rows.map(rowSource)])) {
+    assert.ok(recorded.cases[source], `not recorded: ${source}`);
+    assert.equal(namespaces(source), recorded.cases[source], source);
+  }
 });

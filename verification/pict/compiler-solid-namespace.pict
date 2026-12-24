@@ -1,0 +1,18 @@
+# Solid JSX: which namespace an intrinsic element is created in.
+# OUTER wraps PLACE, PLACE is the immediate JSX container, FORM is how the element is written in it.
+# svg is SVG by its place in HTML, g only by its name; foreignObject, desc and title hold HTML.
+TAG: path, linearGradient, font-face, foreignObject, svg, a, title, style, script, div, my-path
+PLACE: root, fragment, div, svg, g, foreignObject, desc, title, component, attribute
+FORM: direct, logical, ternary
+OUTER: none, div, svg, g
+CHILD: none, svg_only, overlap
+
+# A bare expression has no container to wrap.
+IF [PLACE] = "root" THEN [OUTER] = "none";
+# An HTML parser leaves the SVG subtree at a <div> in the same markup, so Babel's template has no such nesting to compare.
+# An expression, a component's child and an attribute value are markup of their own, where a <div> is fine.
+IF [PLACE] = "div" THEN NOT [OUTER] IN {"svg", "g"};
+IF [PLACE] IN {"svg", "g"} AND [FORM] = "direct" THEN [TAG] <> "div";
+# These hold text only when parsed as HTML.
+IF [TAG] IN {"title", "style", "script"} THEN [CHILD] = "none";
+IF [PLACE] = "title" THEN [OUTER] IN {"svg", "g"};

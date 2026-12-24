@@ -8,6 +8,7 @@
 
 #include "Custard.h"
 #include "jsx-entities.h"
+#include "jsx-svg-tags.h"
 
 #if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__)))
 #include "tmt_simd_scan.h"
@@ -53,7 +54,9 @@ typedef struct {
   size_t jsx_count, expression_count;
 #endif
   /* JSX is kept as written: the elements are walked as for lowering, then copied from the source. */
-  bool preserve, solid, svg;
+  bool preserve, solid;
+  /* Solid: a jsx_place, where the element about to be read is written. Reading the element takes it. */
+  uint8_t place;
   /* Members beyond the capacity are not kept; a reference to one of them declines. */
   uint32_t earlier_count;
   /* The start, plus one, of the last enum name found to be declared once. */
@@ -65,6 +68,8 @@ enum { jsx_one = 1, jsx_many = 2, jsx_fragment = 4, jsx_create = 8 };
 /* How JSX is written: calls of the automatic runtime, calls of the classic factory, or the source text. */
 enum { jsx_mode_automatic = 0, jsx_mode_classic = 1, jsx_mode_preserve = 2, jsx_mode_solid = 3 };
 enum { source_none, source_runtime, source_create };
+/* As a root of its own, or directly between the tags of a DOM element, whose content is HTML or SVG. */
+enum jsx_place { place_root, place_html, place_svg };
 
 typedef struct {
   writer key;
@@ -75,6 +80,8 @@ typedef struct {
   unsigned first_before, first_attributes, first_key;
   size_t count;
   bool has_key, create, dom, spread;
+  /* Solid: the direct children of the DOM element are SVG. */
+  bool svg_content;
 } jsx_props;
 
 static void register_jsx_helper(lowering *lower, unsigned helper) {
@@ -3033,6 +3040,7 @@ static bool jsx_children(lowering *lower, TmtGrammar_span tag, uint32_t depth, c
     }
     children++;
     if (element) {
+      if (lower->solid && props->dom) lower->place = props->svg_content ? place_svg : place_html;
       if (!jsx_element(lower, depth)) return false;
     } else if (expression) {
       if (!jsx_value(lower, depth)) return false;
@@ -3099,6 +3107,8 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
   const size_t helper_offset = out->length;
   if (lower->solid) {
     jsx_props props = {0};
+    const uint8_t place = lower->place;
+    lower->place = place_root;
     if (fragment) {
       lower->at++;
       put(out, "[");
@@ -3109,7 +3119,21 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
     props.dom = !memchr(name, '.', length) && !same_bytes(lower, tag, "this") &&
         ((name[0] >= 'a' && name[0] <= 'z') || memchr(name, '-', length));
     lower->helpers |= props.dom ? jsx_one : jsx_create;
-    const bool svg = lower->svg || same_bytes(lower, tag, "svg");
+    /*
+     * The namespace is the one babel-preset-solid gives. A direct child of a DOM element stands in one piece of markup
+     * with it, so it is what the content of its parent is, and only <svg> changes that: <div><path/></div> has an HTML
+     * element. Any other element is a root, in an expression, a fragment, an attribute or a component's children, and
+     * its name alone decides, whatever is around it: <svg>{on() && <a/>}</svg> has an HTML element.
+     * The longest name in the set has 19 bytes.
+     */
+    bool svg = false;
+    if (props.dom && place != place_root) svg = place == place_svg || same_bytes(lower, tag, "svg");
+    else if (props.dom && length <= 19) {
+      const uint32_t width = (uint32_t)length;
+      svg = jsx_svg_name(width, jsx_tag_quad(name, width, 0), width > 4 ? jsx_tag_quad(name, width, 4) : 0,
+        width > 8 ? jsx_tag_quad(name, width, 8) : 0, width > 12 ? jsx_tag_quad(name, width, 12) : 0,
+        width > 16 ? jsx_tag_quad(name, width, 16) : 0);
+    }
     if (props.dom) {
       put(out, "_pSolidDom(");
       if (!quote(lower, tag, false)) return false;
@@ -3121,11 +3145,7 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
     put(out, ",");
     const size_t start = out->length;
     put(out, "_pSolidProps({__proto__:null");
-    const bool parent_svg = lower->svg;
-    lower->svg = false;
-    const bool attrs_ok = jsx_attributes(lower, depth - 1, &props);
-    lower->svg = parent_svg;
-    if (!attrs_ok) return false;
+    if (!jsx_attributes(lower, depth - 1, &props)) return false;
     if (props.spread) {
       const char prefix[] = "_pSolid.mergeProps(";
       const size_t end = out->length;
@@ -3140,10 +3160,10 @@ static bool jsx_lowered(lowering *lower, uint32_t depth) {
     if (!consume(lower, '>')) return false;
     if (props.dom || empty) put(out, props.spread ? "}))" : "})");
     if (!empty) {
-      lower->svg = svg && !same_bytes(lower, tag, "foreignObject");
-      const bool ok = jsx_children(lower, tag, depth - 1, &props, 0, false);
-      lower->svg = parent_svg;
-      return ok;
+      /* The HTML integration points of an HTML parser: these elements are SVG and hold HTML. */
+      props.svg_content = svg && !same_bytes(lower, tag, "foreignObject") && !same_bytes(lower, tag, "desc") &&
+        !same_bytes(lower, tag, "title");
+      return jsx_children(lower, tag, depth - 1, &props, 0, false);
     }
     put(out, ")");
     return !out->failed;

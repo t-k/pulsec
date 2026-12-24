@@ -190,6 +190,7 @@ printf '#include "source-map.h"\n' > "$scratch/source_map_pal.c"
 printf '#include "css.h"\n' > "$scratch/css_pal.c"
 printf '#include "dts-verify.h"\n' > "$scratch/dts_verify_pal.c"
 printf '#include "bundler-internal.h"\n' > "$scratch/bundler_pal.c"
+printf '#include "jsx-svg-tags.h"\n' > "$scratch/jsx_svg_tags_pal.c"
 printf '#include "bundler-internal.h"\ntypedef struct { bnd_mod_t *mods; uint32_t mod_count; } bnd_graph_t;\n#include "bundler-split-order.h"\n' > "$scratch/bundler_split_order_pal.c"
 printf '#include "tmt_simd_scan.h"\n' > "$scratch/tmt_simd_scan_pal.c"
 printf '#include "cache.h"\n' > "$scratch/c_native_cache_pal.c"
@@ -296,6 +297,7 @@ register_kernel analyzer-lowering "lowering.c#1" "native/compiler/lowering.c" sp
 register_kernel analyzer-lowering "lowering.c#2" "native/compiler/lowering.c" pragma_space opens_namespace namespace_record enum_record encloses name_hash legacy_record
 register_kernel analyzer-lowering "lowering.c#3" "native/compiler/lowering.c" enum_reserved enum_apply pragma_hidden dotted_property assertion_keyword_value value_keyword
 register_kernel analyzer-lowering "lowering.c#4" "native/compiler/lowering.c" blank_unicode_width blank_unicode_scalar blank_lines plain_triple_slash_line
+register_kernel analyzer-lowering "jsx-svg-tags.h" "$scratch/jsx_svg_tags_pal.c" jsx_tag_quad jsx_svg_name
 
 # Shard 7: bundler-1 (bundler-parse.c)
 register_kernel bundler-1 "bundler-parse.c#1" "native/compiler/bundler-parse.c" b_is_id_start b_is_id_cont b_is_ctrl_kw b_base36_digit bnd_hex_val

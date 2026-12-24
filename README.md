@@ -199,7 +199,7 @@ const result = compile(
 
 The CLI accepts `--jsx solid`. The Vite plugin and bundler accept the same explicit `jsx` option. A tsconfig with `jsxImportSource: "solid-js"` alone continues to delegate JSX in Vite.
 
-The transform supports HTML and nested SVG elements, fragments, components, reactive props and children, spreads, event handlers, callback and identifier refs. It caches template factories per module. It targets browser rendering only. Keep using your Solid compiler for SSR, hydration, custom directives or `class:` bindings. The compiler reports `SOLID_JSX_UNSUPPORTED` for unsupported input, including reserved `_pSolid` helper names, Unicode escape sequences and suspension tokens in JSX expressions.
+The transform supports HTML and SVG elements, fragments, components, reactive props and children, spreads, event handlers, callback and identifier refs. It caches template factories per module. An SVG element such as `<path>` keeps its namespace when it is written outside `<svg>`, in a fragment, a branch or a component's children. It targets browser rendering only. Keep using your Solid compiler for SSR, hydration, custom directives or `class:` bindings. The compiler reports `SOLID_JSX_UNSUPPORTED` for unsupported input, including reserved `_pSolid` helper names, Unicode escape sequences and suspension tokens in JSX expressions.
 
 ### `emitDeclaration(input, options?)`
 
