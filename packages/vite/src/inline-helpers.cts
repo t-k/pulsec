@@ -30,7 +30,7 @@ const HELPERS: Record<string, string> = {
 };
 
 /** Returns one line that defines the helpers, or null when one of them is not known here. */
-export function inlineHelpers(used: Record<string, unknown> | undefined): string | null {
+function inlineHelpers(used: Record<string, unknown> | undefined): string | null {
   const names = Object.keys(used ?? {});
   if (names.some(name => !Object.hasOwn(HELPERS, name))) return null;
   return names.length === 0 ? '' : `const babelHelpers={${names.map(name => HELPERS[name]).join(',')}};\n`;

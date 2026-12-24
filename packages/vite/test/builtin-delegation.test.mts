@@ -250,3 +250,9 @@ test('the inlined using helper disposes in reverse order, awaits, and chains err
   await assert.rejects(later.d(), /late/);
   assert.deepEqual(log.slice(2), ['awaited', 'last']);
 });
+
+test('built CJS helper modules load cleanly without ESM export syntax', () => {
+  assert.equal(typeof require('../dist/source-map.cjs').composeSourceMaps, 'function');
+  assert.equal(typeof require('../dist/delegate.cjs').createBuiltinDelegate, 'function');
+  assert.equal(typeof require('../dist/inline-helpers.cjs').inlineHelpers, 'function');
+});

@@ -89,7 +89,7 @@ function findSegment(segments: Segment[] | undefined, column: number): Segment |
 }
 
 /** Joins `outer` (final to intermediate) with `inner` (intermediate to original). */
-export function composeSourceMaps(outer: SourceMapLike, inner: SourceMapLike): SourceMapLike {
+function composeSourceMaps(outer: SourceMapLike, inner: SourceMapLike): SourceMapLike {
   const innerLines = decodeMappings(inner.mappings);
   let source = 0;
   let line = 0;

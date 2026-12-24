@@ -151,7 +151,7 @@ function inheritedOptions(setting: BuiltinSetting): Record<string, unknown> {
 
 const TSCONFIG_JSX: Record<string, string> = { automatic: 'react-jsx', classic: 'react', preserve: 'preserve' };
 
-export function createBuiltinDelegate(
+function createBuiltinDelegate(
   options: PulsecTransformOptions,
   compile: CompileJsx,
   isVitest: boolean,

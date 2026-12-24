@@ -45887,7 +45887,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
   TypeId result = synth(c, i);
   uint16_t shape = node(c, i).kind;
   /* `r?.a.b()`は、rがnullでもundefinedでもないとして鎖の全体を調べ、最後にundefinedを足す。 */
-  if (result == TYPE_POISON && c->tail == reported && !c->project->lint && owner != V2_NONE &&
+  if (result == TYPE_POISON && c->tail == reported && owner != V2_NONE &&
       (shape == KCallExpression || shape == KPropertyAccessExpression) &&
       !((node(c, owner).kind == KCallExpression || node(c, owner).kind == KPropertyAccessExpression ||
          node(c, owner).kind == KElementAccessExpression) && child(c, owner, 0) == i)) {
