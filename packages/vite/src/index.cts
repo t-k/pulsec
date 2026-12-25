@@ -168,8 +168,8 @@ export interface PulsecVitePlugin {
     opts?: ViteEnvironmentOpts,
   ): { resolve: { conditions: string[] } } | undefined;
   configResolved(config: ViteUserConfig): void;
-  resolveId(id: string): string | null;
-  load(id: string): string | null;
+  resolveId?(id: string): string | null;
+  load?(id: string): string | null;
   transform(this: VitePluginContext | void, code: string, id: string, options?: { ssr?: boolean }): TransformHookResult;
   generateBundle?: {
     order: 'post';

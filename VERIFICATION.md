@@ -6,11 +6,11 @@
 
 Measured across all production C/C++ sources in `native/` and `packages/` (excluding `test/`, `bench/`, `vendor/`, and verification harnesses):
 
-- **Total production C functions**: **3,407** (`2,766` handwritten C + `641` F\*/Pulse KaRaMeL-extracted)
-- **Formally proved (unbounded)**: **1,396 / 3,407 (41.0%)** — `641` F\*/Pulse KaRaMeL-extracted + `755` PAL-proved handwritten C (`27.3%` of handwritten C functions; note that PAL-proved kernels are small pure helpers, representing ~6.15% of handwritten C lines)
-- **Explicitly accounted exceptions (`verification/unproved-c.tsv`)**: **2,011** (`0` unreviewed legacy functions)
+- **Total production C functions**: **3,415** (`2,774` handwritten C + `641` F\*/Pulse KaRaMeL-extracted)
+- **Formally proved (unbounded)**: **1,396 / 3,415 (40.9%)** — `641` F\*/Pulse KaRaMeL-extracted + `755` PAL-proved handwritten C (`27.2%` of handwritten C functions; note that PAL-proved kernels are small pure helpers, representing ~6.15% of handwritten C lines)
+- **Explicitly accounted exceptions (`verification/unproved-c.tsv`)**: **2,019** (`0` unreviewed legacy functions)
   - **Permanent TCB boundaries** (`FFI`, `IO`, `STUB`, `WRAPPER`): **343** functions
-  - **Reducible verification debt** (`PTR_GRAPH`, `ALLOC`, `RECURSION`, `CSTR`, `SIMD`, etc.): **1,668** functions (`ALLOC` exceptions are mechanically required by `scripts/check-proved-c.py` to reference a CI-registered formal alternative such as a CBMC/TMC harness, TLA+ model, Z3 SMT check, or libFuzzer target; other blockers reference targeted unit/regression tests, and pure/PAL-provable functions are mechanically rejected from being excepted)
+  - **Reducible verification debt** (`PTR_GRAPH`, `ALLOC`, `RECURSION`, `CSTR`, `SIMD`, etc.): **1,676** functions (`ALLOC` exceptions are mechanically required by `scripts/check-proved-c.py` to reference a CI-registered formal alternative such as a CBMC/TMC harness, TLA+ model, Z3 SMT check, or libFuzzer target; other blockers reference targeted unit/regression tests, and pure/PAL-provable functions are mechanically rejected from being excepted)
 
 ## Verification Matrix
 
@@ -60,7 +60,7 @@ Note:
 - `TmtPulseValidator.c` (Layer 1b) is compiled **strictly unpatched** without `coldSource` or `simdSource`.
 - `compile()` reports `backend: 'pulse'` for both `fast-strip.c` and the KaRaMeL fallback parser; pass `{ details: true }` and inspect `result.details.engine` (`'native-fast-strip'` vs `'native-pulse'`) to distinguish them.
 
-### Reducible Verification Debt & Priority Roadmap (`1,668` functions)
+### Reducible Verification Debt & Priority Roadmap (`1,676` functions)
 
 The following handwritten C subsystems are **not** permanent TCB exceptions; they are tracked as reducible verification debt in `verification/unproved-c.tsv` and prioritized as follows:
 
