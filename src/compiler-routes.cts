@@ -1000,6 +1000,17 @@ function stripUncached(source: string, file: string): CompileResult {
       }]);
     }
     const code = (_stripFn ??= (require('./strip-ts-types.cjs') as StripModule).stripTypeScriptTypes)(source);
+    if (code.includes('\0')) {
+      const validators = javascriptValidators();
+      const ok = validators.validModule?.(code) || validators.validScript?.(code);
+      if (!ok) {
+        const idx = code.indexOf('\0');
+        return fail('node-strip', [{
+          file, code: 'INVALID_CHARACTER', severity: 'error',
+          message: 'Invalid NUL byte in source', start: idx, end: idx + 1,
+        }]);
+      }
+    }
     if (source.includes('`') && source.includes('!') && markedOptionalTag(source, code)) {
       return fail('node-strip', [{
         file, code: 'AMBIGUOUS_TYPE_ERASURE', severity: 'error',

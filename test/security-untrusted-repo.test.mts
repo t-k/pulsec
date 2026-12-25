@@ -86,7 +86,7 @@ test('pulsec-lint --no-config runs no code of the working directory', withRepo((
     const res = run(repo.dir, ['--import', OWN_CHECK, LINT, '--no-config', ...args], env);
     assert.equal(fs.existsSync(repo.marker), false, `${label}: ran ${fs.existsSync(repo.marker) && fs.readFileSync(repo.marker, 'utf8')}`);
     assert.equal(res.status, 1, `${label}: ${res.stdout}${res.stderr}`);
-    assert.match(res.stdout, /src\/a\.ts:1:1 no-debugger/, label);
+    assert.match(res.stdout, /src[\\/]a\.ts:1:1 no-debugger/, label);
   }
 }));
 
@@ -94,7 +94,7 @@ test('the planted code does run when the directory is trusted, so the marker can
   plantCode(repo);
   fs.rmSync(path.join(repo.dir, 'pulsec-lint.config.cjs'));
   run(repo.dir, ['--import', OWN_CHECK, LINT, 'src'], { PULSEC_LINT_NO_NATIVE: '1' });
-  assert.match(fs.readFileSync(repo.marker, 'utf8'), /node_modules\/typescript\/index\.js/);
+  assert.match(fs.readFileSync(repo.marker, 'utf8'), /node_modules[\\/]typescript[\\/]index\.js/);
 }));
 
 test('a compiler path that the user spells out is still loaded for an untrusted directory', withRepo((repo) => {
