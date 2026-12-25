@@ -1,0 +1,154 @@
+// Code without semicolons. Every program is run as it is and from its bundle, and both must log the same.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { bundle } = require('../dist/index.cjs');
+
+const CONFIGS = ['cjs', 'iife'].flatMap((format) => [false, true].flatMap((minify) => [true, false].map((treeshake) => ({ format, minify, treeshake }))));
+
+function run(code: string): string[] {
+  const out: string[] = [];
+  const log = (...args: unknown[]) => { out.push(args.map((a) => (typeof a === 'function' ? 'function' : JSON.stringify(a) ?? 'undefined')).join(' ')); return args[0]; };
+  vm.runInNewContext(code, { log, console: { log }, module: { exports: {} }, exports: {} });
+  return out;
+}
+
+function assertSame(name: string, source: string): void {
+  const expected = run(`'use strict';\n${source}`);
+  assert.notDeepEqual(expected, [], `${name}: the program must log something`);
+  for (const config of CONFIGS) {
+    // The export makes the entry an ES module, where every statement can be dropped or kept on its own.
+    const { code } = bundle({ entry: 'e.mjs', files: { 'e.mjs': `${source}\nexport {}\n` }, ...config });
+    assert.deepEqual(run(code), expected, `${name} ${JSON.stringify(config)}:\n${code}`);
+  }
+}
+
+// A declaration whose value has no effect, followed by a statement that has one. The declaration is not read.
+const VALUES: Record<string, string> = {
+  'arrow with a call': '() => log("never")',
+  'arrow with a parameter': 'x => x + 1',
+  'arrow with a block': '() => { log("never") }',
+  'async arrow': 'async () => 1',
+  'arrow returning an arrow': '() => () => 1',
+  'arrow returning an object': '() => ({ a: 1 })',
+  'function expression': 'function () { log("never") }',
+  'class expression': 'class { m() {} }',
+  'number': '1',
+  'string': '"s"',
+  'template': '`t`',
+  'regular expression': '/r/g',
+  'object': '{ a: 1 }',
+  'array': '[1, 2]',
+  'parenthesized': '(1)',
+  'this': 'this',
+  'null': 'null',
+  'conditional': 'true ? 1 : 2',
+};
+const NEXT: Record<string, string> = {
+  'a call': 'log("next")',
+  'a member call': 'console.log("next")',
+  'an assignment': 'shared = log("next")',
+  'a prefix increment': '++shared\nlog(shared)',
+  'new': 'new Tag()',
+  'await-free block': '{ log("next") }',
+  'if': 'if (true) log("next")',
+  'for': 'for (const i of [1]) log(i)',
+  'const': 'const after = log("next")',
+  'let': 'let after = log("next")',
+  'function': 'function after() { log("next") }\nafter()',
+  'class': 'class After { static x = log("next") }',
+  'try': 'try { log("next") } catch {}',
+  'throw in try': 'label: { log("next"); break label }',
+  'typeof': 'typeof log("next")',
+  'void': 'void log("next")',
+  'delete': 'delete globalThis[log("next")]',
+  'not': '!log("next")',
+  'string': '"next".at(log(0))',
+  'comment first': '/* c */ log("next")',
+  'line comment between': '// c\nlog("next")',
+};
+
+test('a statement after a declaration without a semicolon is kept', () => {
+  const prelude = 'let shared = 0;\nclass Tag { constructor() { log("tag") } }\n';
+  for (const [value, expr] of Object.entries(VALUES)) {
+    for (const [next, stmt] of Object.entries(NEXT)) {
+      for (const kind of ['const', 'let', 'var']) assertSame(`${kind} ${value}, then ${next}`, `${prelude}${kind} unused = ${expr}\n${stmt}`);
+    }
+  }
+});
+
+test('the reported program runs its entry point', () => {
+  assertSame('report', 'const main = () => console.log("hi")\nmain()');
+  assertSame('two', 'const a = () => log("a")\nconst b = () => log("b")\na()\nb()');
+  assertSame('chain', 'const a = 1\nconst b = a\nlog(b)\nlet c\nc = 2\nlog(c)\nvar d, e\nlog(d, e)');
+});
+
+test('every line break style and CRLF ends a statement', () => {
+  for (const nl of ['\n', '\r\n', '\r', '\u2028', '\u2029', '\n\n', ' /* a\n b */ ', ' // c\n']) {
+    assertSame(JSON.stringify(nl), `const unused = () => log("never")${nl}log("next")`);
+  }
+});
+
+test('an expression that goes on in the next line is not split', () => {
+  const programs: Record<string, string> = {
+    'member': 'const a = [3, 1, 2]\n  .map((x) => x + 1)\n  .sort()\nlog(a)',
+    'optional member': 'const o = { f: () => 7 }\nconst a = o\n  ?.f()\nlog(a)',
+    'call': 'const f = (x) => log(x)\nconst g = f\n("arg")\nlog(g)',
+    'index': 'const o = { k: 5 }\nconst a = o\n["k"]\nlog(a)',
+    'tagged template': 'const t = (s) => s[0]\nconst a = t\n`x`\nlog(a)',
+    'plus before': 'const a = 1\n+ 2\nlog(a)',
+    'plus after': 'const a = 1 +\n2\nlog(a)',
+    'minus': 'const a = 5\n- 2\nlog(a)',
+    'division, not a regular expression': 'const g = 2, a = 8\n/ 2 / g\nlog(a)',
+    'and, or, nullish': 'const a = 0\n|| 3\nconst b = 1\n&& 4\nconst c = null\n?? 5\nlog(a, b, c)',
+    'conditional': 'const a = true\n? 1\n: 2\nlog(a)',
+    'comma': 'let a = 1\n, b = 2\nlog(a, b)',
+    'comma after': 'let a = 1,\nb = 2\nlog(a, b)',
+    'assignment': 'let a\n= 4\nlog(a)',
+    'in and instanceof': 'const a = "k"\nin { k: 1 }\nconst b = []\ninstanceof Array\nlog(a, b)',
+    'arrow body on the next line': 'const f = () =>\nlog("body")\nf()',
+    'parenthesis after an arrow body': 'const f = () => log\nlog(typeof f)',
+    'exponent': 'const a = 2\n** 3\nlog(a)',
+    'comparison': 'const a = 2\n< 3\nconst b = 1\n=== 1\nlog(a, b)',
+    'extends': 'class A {}\nclass B\nextends A {}\nlog(new B() instanceof A)',
+    'else on its own line': 'if (false) log(1)\nelse log(2)',
+    'while of do': 'let i = 0\ndo i++\nwhile (i < 3)\nlog(i)',
+    'catch and finally': 'try { throw 1 }\ncatch (e) { log(e) }\nfinally { log("f") }',
+    'function body on the next line': 'function f()\n{ return 3 }\nlog(f())',
+  };
+  for (const [name, source] of Object.entries(programs)) assertSame(name, source);
+});
+
+test('restricted productions end at the line break', () => {
+  const programs: Record<string, string> = {
+    'return': 'let x = 1\nfunction f() { return\nx }\nlog(f())',
+    'postfix is prefix of the next line': 'let a = 1, b = 1\na\n++b\nlog(a, b)',
+    'postfix on the line': 'let a = 1\na++\nlog(a)\na--\nlog(a)',
+    'break': 'for (;;) { break\n}\nlog("out")',
+    'continue': 'let n = 0\nfor (const i of [1, 2]) { if (i === 1) continue\nn += i }\nlog(n)',
+    'let as a declaration': 'let a = 1\nlet b = 2\nlog(a + b)',
+  };
+  for (const [name, source] of Object.entries(programs)) assertSame(name, source);
+});
+
+test('module syntax without semicolons', () => {
+  const files = {
+    'e.mjs': "import { a } from './a.mjs'\nimport * as ns from './a.mjs'\nimport './effect.mjs'\nexport * from './a.mjs'\nexport { a as again } from './a.mjs'\nexport const own = () => a\nlog(a, ns.b, own())\nexport default own\nlog('after default')\n",
+    'a.mjs': "export const a = 1\nexport let b = 2\nconst unused = () => log('never')\nlog('a runs')\n",
+    'effect.mjs': "const quiet = x => x\nlog('effect')\n",
+  };
+  for (const config of CONFIGS) {
+    const { code } = bundle({ entry: 'e.mjs', files, ...config });
+    assert.deepEqual(run(code), ['"a runs"', '"effect"', '1 2 1', '"after default"'], JSON.stringify(config));
+  }
+});
+
+test('a declaration that nothing reads is still dropped', () => {
+  const source = 'const unused = () => "UNUSED_ARROW"\nconst alsoUnused = "UNUSED_VALUE"\nlog("kept")\nexport {}\n';
+  const { code } = bundle({ entry: 'e.mjs', files: { 'e.mjs': source }, format: 'esm' });
+  assert.doesNotMatch(code, /UNUSED/);
+  assert.match(code, /kept/);
+});

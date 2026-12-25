@@ -979,6 +979,10 @@ static bool js_atom(lowering *lower) {
   return true;
 }
 
+/* Elements inside elements that the native path lowers. Each level takes a few stack frames, so the depth is bounded;
+ * the callers run on threads with at least 4 MiB of stack. */
+enum { jsx_max_depth = 128 };
+
 static bool jsx_element(lowering *lower, uint32_t depth);
 
 #ifndef TMT_DIRECT
@@ -1686,6 +1690,43 @@ static bool jsx_literal_spread(lowering *lower, uint32_t depth, jsx_props *prope
   return accepted && !lower->output.failed;
 }
 
+/* Working memory of the scan that finds how the identifier of a Solid `ref={name}` is bound. */
+enum { jsx_ref_scan_depth = 256 };
+
+typedef struct {
+  uint8_t kind;
+  uint8_t binding;
+  uint8_t decl_kind;
+  uint8_t paren_binding;
+  bool is_scope;
+  bool is_fn_scope;
+  bool is_member_container;
+  bool can_method;
+  bool expect_class_body;
+  bool in_pat;
+  bool obj_after_colon;
+  bool is_fn_paren;
+  bool is_catch_paren;
+  bool is_for_paren;
+  bool is_control_paren;
+  bool is_method_paren;
+  uint32_t ternary_depth;
+  size_t target_frame;
+} jsx_ref_frame;
+
+typedef struct {
+  uint32_t expr_last;
+  uint32_t jsx_last;
+  size_t base_rsp;
+} jsx_ref_env;
+
+typedef struct {
+  jsx_ref_frame frames[jsx_ref_scan_depth];
+  uint8_t orig_bind[jsx_ref_scan_depth];
+  bool orig_is_scope[jsx_ref_scan_depth];
+  jsx_ref_env env[jsx_ref_scan_depth];
+} jsx_ref_scan;
+
 static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *properties) {
   bool spread = false;
   /* A literal with a spread among its members. TypeScript then treats a later key as it does after a spread. */
@@ -1791,34 +1832,18 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                   };
                   enum { rbind_none = 0, rbind_const = 1, rbind_mutable = 2 };
                   enum { rtok_none = 0, rtok_stmt = 1, rtok_op = 2, rtok_expr = 3, rtok_dot = 4 };
-                  struct {
-                    uint8_t kind;
-                    uint8_t binding;
-                    uint8_t decl_kind;
-                    uint8_t paren_binding;
-                    bool is_scope;
-                    bool is_fn_scope;
-                    bool is_member_container;
-                    bool can_method;
-                    bool expect_class_body;
-                    bool in_pat;
-                    bool obj_after_colon;
-                    bool is_fn_paren;
-                    bool is_catch_paren;
-                    bool is_for_paren;
-                    bool is_control_paren;
-                    bool is_method_paren;
-                    uint32_t ternary_depth;
-                    size_t target_frame;
-                  } rstack[256];
+                  /* On the heap: an element nested in an attribute recurses into this function. */
+                  jsx_ref_scan *const scan = malloc(sizeof(*scan));
+                  if (!scan) return false;
+                  jsx_ref_frame *const rstack = scan->frames;
+                  uint8_t *const r_orig_bind = scan->orig_bind;
+                  bool *const r_orig_is_scope = scan->orig_is_scope;
                   size_t rsp = 1;
                   memset(&rstack[0], 0, sizeof(rstack[0]));
                   rstack[0].kind = rframe_root;
                   rstack[0].is_scope = true;
                   rstack[0].is_fn_scope = true;
 
-                  uint8_t r_orig_bind[256];
-                  bool r_orig_is_scope[256];
                   size_t r_orig_rsp = 0;
                   size_t r_live_orig = 0;
                   uint8_t r_orig_pending_bind = rbind_none;
@@ -1837,11 +1862,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                   bool rexpect_ctrl_paren = false;
                   bool rprev_is_ident = false;
 #ifndef TMT_DIRECT
-                  struct {
-                    uint32_t expr_last;
-                    uint32_t jsx_last;
-                    size_t base_rsp;
-                  } rjsx_env[256];
+                  jsx_ref_env *const rjsx_env = scan->env;
                   size_t rjsx_env_sp = 0;
                   size_t rjsx_idx = 0;
 #endif
@@ -1892,7 +1913,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                           break;
                         } else if (tc == '$' && rpos + 1 < rlimit && rsrc[rpos + 1] == '{') {
                           rpos += 2;
-                          if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                          if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                           memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
                           rstack[rsp].kind = rframe_template;
                           rsp++;
@@ -1937,7 +1958,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                           m++;
                         }
                         if (found_expr) {
-                          if (rjsx_env_sp >= sizeof(rjsx_env) / sizeof(rjsx_env[0])) { r_overflow = true; break; }
+                          if (rjsx_env_sp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                           rjsx_env[rjsx_env_sp].expr_last = lower->expressions[m].last;
                           rjsx_env[rjsx_env_sp].jsx_last = jspan.last;
                           rjsx_env[rjsx_env_sp].base_rsp = rsp;
@@ -2047,7 +2068,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                       const TmtPulseParser_cursor tr = TmtPulseParser_trivia(lower->input, rpos);
                       const uint32_t look = (tr.ok && tr.at <= rlimit) ? tr.at : rlimit;
                       if (!(look < rlimit && rsrc[look] == '{')) {
-                        if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                        if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                         memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
                         rstack[rsp].kind = rframe_arrow;
                         rstack[rsp].is_scope = true;
@@ -2075,7 +2096,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                            (rstack[cur].kind == rframe_arr_pat && rstack[cur].in_pat) ||
                            (rstack[cur].kind == rframe_paren && rstack[cur].in_pat) ||
                            (rstack[cur].is_scope && rstack[cur].decl_kind != 0 && rstack[cur].in_pat));
-                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                       memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
                       if (pat_ctx) {
                         uint8_t dk = rstack[cur].decl_kind;
@@ -2175,7 +2196,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                           (rstack[cur].kind == rframe_arr_pat && rstack[cur].in_pat) ||
                           (rstack[cur].kind == rframe_paren && rstack[cur].in_pat) ||
                           (rstack[cur].is_scope && rstack[cur].decl_kind != 0 && rstack[cur].in_pat);
-                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                       memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
                       if (pat_ctx) {
                         uint8_t dk = rstack[cur].decl_kind;
@@ -2224,7 +2245,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
 
                     if (rch == '(') {
                       rpos++;
-                      if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                      if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                       const size_t cur = rsp - 1;
                       const bool is_method_paren =
                           rstack[cur].is_member_container && rstack[cur].can_method && rprev_is_ident;
@@ -2272,7 +2293,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                           } else {
                             rpending_bind = rbind_none;
                             if (p_bind != rbind_none) {
-                              if (rsp >= sizeof(rstack) / sizeof(rstack[0])) { r_overflow = true; break; }
+                              if (rsp >= jsx_ref_scan_depth) { r_overflow = true; break; }
                               memset(&rstack[rsp], 0, sizeof(rstack[rsp]));
                               rstack[rsp].kind = rframe_for_stmt;
                               rstack[rsp].is_scope = true;
@@ -2796,7 +2817,10 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                     rprev_is_ident = false;
                   }
 
-                  if (r_overflow) return false;
+                  if (r_overflow) {
+                    free(scan);
+                    return false;
+                  }
                   if (r_orig_pending_bind != rbind_none) {
                     is_non_reassignable = (r_orig_pending_bind == rbind_const);
                   } else {
@@ -2807,6 +2831,7 @@ static bool jsx_attributes(lowering *lower, uint32_t depth, jsx_props *propertie
                       }
                     }
                   }
+                  free(scan);
                 }
                 if (is_non_reassignable) {
                   put(&lower->output, "(typeof ");
@@ -3248,7 +3273,7 @@ static bool emit_jsx(lowering *lower, TmtPulseCompiler_runtime_head head) {
     if (++groups > 32 || !trivia(lower)) return false;
   }
   source_bytes(lower, cursor, lower->at);
-  if (!jsx_element(lower, 32)) return false;
+  if (!jsx_element(lower, jsx_max_depth)) return false;
   while (groups) {
     const uint32_t close = lower->at;
     if (!trivia(lower) || !consume(lower, ')')) return false;
@@ -6146,12 +6171,12 @@ static bool source_jsx_with_enums(lowering *lower, uint32_t first, uint32_t last
     }
     const TmtGrammar_span span = event.left;
     if (span.first >= last) break;
-    if (span.first < first || span.last > last || !source_jsx(lower, first, span.first, 32) ||
+    if (span.first < first || span.last > last || !source_jsx(lower, first, span.first, jsx_max_depth) ||
         !emit_recorded_enum(lower, span, event.original)) return false;
     first = span.last;
     (*index)++;
   }
-  return source_jsx(lower, first, last, 32);
+  return source_jsx(lower, first, last, jsx_max_depth);
 }
 
 static char *render_jsx_spans(TmtPulseMemory_tape input, const TmtGrammar_span *tags, size_t tag_count,

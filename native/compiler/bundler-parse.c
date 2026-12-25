@@ -324,17 +324,129 @@ static int bnd_ts_full_strip(bnd_mod_t *m, bool want_sm, bool accept_script, boo
   return res;
 }
 
+/* Checks that `s[from..len)` is one JSON text (RFC 8259) and appends it to `out` as the inside of a double-quoted
+ * JavaScript string, without the white space between its tokens. Returns false, with `*err` at the first byte that does
+ * not fit, when the text is anything else; the caller checks `out->oom`. Nesting is unbounded: `open` holds the brackets. */
+static bool bnd_json_to_js_string(const uint8_t *s, size_t len, size_t from, tmt_min_buf_t *out, size_t *err) {
+  enum { want_value, want_value_or_end, want_key, want_key_or_end, want_colon, want_comma_or_end, want_nothing };
+  int want = want_value;
+  tmt_min_buf_t open;
+  tmt_min_buf_init(&open);
+  size_t p = from;
+  bool ok = true;
+  while (ok && !out->oom && !open.oom) {
+    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    if (p >= len) break;
+    const uint8_t c = s[p];
+    const bool in_value = want == want_value || want == want_value_or_end;
+    if (c == '"' && (in_value || want == want_key || want == want_key_or_end)) {
+      tmt_min_buf_append(out, (const uint8_t *)"\\\"", 2U);
+      p++;
+      for (;;) {
+        size_t run = p;
+        while (run < len && s[run] >= 0x20U && s[run] != '"' && s[run] != '\\' && s[run] != 0xE2U) run++;
+        if (run > p) tmt_min_buf_append(out, s + p, run - p);
+        p = run;
+        if (p >= len || s[p] < 0x20U) { ok = false; break; }
+        if (s[p] == '"') break;
+        if (s[p] == 0xE2U) {
+          /* U+2028 and U+2029 end a line of JavaScript source in engines before ES2019. */
+          if (len - p >= 3U && s[p + 1U] == 0x80U && (s[p + 2U] == 0xA8U || s[p + 2U] == 0xA9U)) {
+            tmt_min_buf_append(out, (const uint8_t *)(s[p + 2U] == 0xA8U ? "\\u2028" : "\\u2029"), 6U);
+            p += 3U;
+          } else {
+            tmt_min_buf_push(out, s[p++]);
+          }
+          continue;
+        }
+        if (len - p < 2U) { ok = false; break; }
+        const uint8_t esc = s[p + 1U];
+        size_t width = 2U;
+        if (esc == 'u') {
+          width = 6U;
+          if (len - p < 6U) ok = false;
+          for (size_t h = 2U; ok && h < 6U; h++) ok = json_hex_val((char)s[p + h]) >= 0;
+        } else if (memchr("\"\\/bfnrt", esc, 8U) == NULL) {
+          ok = false;
+        }
+        if (!ok) break;
+        /* `\n` becomes `\\n`, and `\"` becomes `\\\"`. */
+        tmt_min_buf_append(out, (const uint8_t *)"\\\\", 2U);
+        if (esc == '"' || esc == '\\') tmt_min_buf_push(out, '\\');
+        tmt_min_buf_append(out, s + p + 1U, width - 1U);
+        p += width;
+      }
+      if (!ok) break;
+      tmt_min_buf_append(out, (const uint8_t *)"\\\"", 2U);
+      p++;
+      want = in_value ? (open.len ? want_comma_or_end : want_nothing) : want_colon;
+      continue;
+    }
+    if (in_value && (c == '{' || c == '[')) {
+      tmt_min_buf_push(&open, c);
+      want = c == '{' ? want_key_or_end : want_value_or_end;
+    } else if ((c == '}' && (want == want_key_or_end || (want == want_comma_or_end && open.data[open.len - 1U] == '{'))) ||
+               (c == ']' && (want == want_value_or_end || (want == want_comma_or_end && open.data[open.len - 1U] == '[')))) {
+      open.len--;
+      want = open.len ? want_comma_or_end : want_nothing;
+    } else if (c == ',' && want == want_comma_or_end) {
+      want = open.data[open.len - 1U] == '{' ? want_key : want_value;
+    } else if (c == ':' && want == want_colon) {
+      want = want_value;
+    } else if (in_value) {
+      /* `true`, `false`, `null` or a number: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)? */
+      size_t e = p;
+      if (len - p >= 4U && (memcmp(s + p, "true", 4U) == 0 || memcmp(s + p, "null", 4U) == 0)) {
+        e = p + 4U;
+      } else if (len - p >= 5U && memcmp(s + p, "false", 5U) == 0) {
+        e = p + 5U;
+      } else {
+        if (s[e] == '-') e++;
+        const size_t int_at = e;
+        while (e < len && s[e] >= '0' && s[e] <= '9') e++;
+        ok = e > int_at && (s[int_at] != '0' || e == int_at + 1U);
+        if (ok && e < len && s[e] == '.') {
+          const size_t frac_at = ++e;
+          while (e < len && s[e] >= '0' && s[e] <= '9') e++;
+          ok = e > frac_at;
+        }
+        if (ok && e < len && (s[e] == 'e' || s[e] == 'E')) {
+          e++;
+          if (e < len && (s[e] == '+' || s[e] == '-')) e++;
+          const size_t exp_at = e;
+          while (e < len && s[e] >= '0' && s[e] <= '9') e++;
+          ok = e > exp_at;
+        }
+        if (!ok) break;
+      }
+      tmt_min_buf_append(out, s + p, e - p);
+      p = e;
+      want = open.len ? want_comma_or_end : want_nothing;
+      continue;
+    } else {
+      ok = false;
+      break;
+    }
+    tmt_min_buf_push(out, c);
+    p++;
+  }
+  if (open.oom) out->oom = true;
+  tmt_min_buf_free(&open);
+  *err = p;
+  return ok && want == want_nothing;
+}
+
 static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_t *opts) {
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
     m->has_esm = true;
-    /* The value is the default export. When the root is an object, every top-level key that is an identifier and not a
-     * reserved word is also a named export that reads the value. Other keys, and every key of a file that is not
-     * well-formed, export nothing: the link check then reports an import of such a name. */
+    /* The value is the default export. The file is data: it is checked to be JSON and handed to `JSON.parse` as a string,
+     * so that nothing in it runs and a `__proto__` key is a property like any other. When the root is an object, every
+     * top-level key that is an identifier and not a reserved word is also a named export that reads the value. Other keys
+     * export nothing: the link check then reports an import of such a name. */
 #define BND_JSON_LIT(b, lit) tmt_min_buf_append((b), (const uint8_t *)(lit), sizeof(lit) - 1U)
     static const char def_name[] = "__pulsec_json_default";
-    /* Words that cannot name a binding in an ES module. `__proto__` is here because an object literal takes it as the
-     * prototype, not as a property. */
+    /* Words that cannot name a binding in an ES module, and `__proto__`, which never becomes a named export. */
     static const char *const unexportable[] = {
       "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
       "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
@@ -342,10 +454,10 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "__proto__"
     };
     /* Valid export names that get a local of another name: contextual keywords, names that are special in strict or
-     * CommonJS code, and globals that code reads without a declaration. */
+     * CommonJS code, and globals that code reads without a declaration (`JSON` by the first statement below). */
     static const char *const aliased[] = {
       "as", "async", "from", "get", "meta", "of", "set", "target", "arguments", "eval", "undefined", "NaN", "Infinity",
-      "exports", "module", "require"
+      "exports", "module", "require", "JSON"
     };
     const char *s = (const char *)m->raw_src;
     const size_t len = (size_t)m->raw_len;
@@ -355,28 +467,41 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
     bnd_u64_set_t seen = { NULL, 0, 0 };
     bnd_ts_run_t *runs = NULL;
     uint32_t run_count = 0U, run_cap = 0U, alias_count = 0U;
-    BND_JSON_LIT(&out, "var __pulsec_json_default = ");
+    size_t pos = (len >= 3U && m->raw_src[0] == 0xEFU && m->raw_src[1] == 0xBBU && m->raw_src[2] == 0xBFU) ? 3U : 0U;
+    BND_JSON_LIT(&out, "var __pulsec_json_default = JSON.parse(\"");
     if (want_sm) {
       runs = (bnd_ts_run_t *)malloc(16U * sizeof(bnd_ts_run_t));
       if (!runs) { tmt_min_buf_free(&out); return false; }
       run_cap = 16U;
-      runs[run_count++] = (bnd_ts_run_t){ (uint32_t)out.len, 0U, m->raw_len };
+      runs[run_count++] = (bnd_ts_run_t){ (uint32_t)out.len, (uint32_t)pos, 1U };
     }
-    tmt_min_buf_append(&out, m->raw_src, len);
-    BND_JSON_LIT(&out, ";\nexport { __pulsec_json_default as default };\n");
-    const size_t base_len = out.len;
-    const uint32_t base_runs = run_count;
+    size_t bad = 0;
+    if (!bnd_json_to_js_string(m->raw_src, len, pos, &out, &bad)) {
+      if (!out.oom) {
+        uint32_t line = 1U;
+        size_t line_at = pos;
+        for (size_t i = pos; i < bad; i++) {
+          if (s[i] == '\n') { line++; line_at = i + 1U; }
+        }
+        const size_t need = strlen(m->path) + 80U;
+        m->parse_error = (char *)malloc(need);
+        if (m->parse_error) {
+          snprintf(m->parse_error, need, "%s:%u:%zu: Invalid JSON: %s", m->path, line, bad - line_at + 1U,
+                   bad < len ? "unexpected character" : "unexpected end of file");
+        }
+        m->parse_failed = true;
+      }
+      tmt_min_buf_free(&out);
+      free(runs);
+      return false;
+    }
+    BND_JSON_LIT(&out, "\");\nexport { __pulsec_json_default as default };\n");
 
     bool ok = bnd_u64_set_add(&seen, bnd_fnv1a_cstr(def_name));
-    bool well_formed = false;
-    size_t pos = (len >= 3U && m->raw_src[0] == 0xEFU && m->raw_src[1] == 0xBBU && m->raw_src[2] == 0xBFU) ? 3U : 0U;
     bool more = json_skip_ws(s, len, &pos) && s[pos] == '{';
     if (more) {
       pos++;
-      if (json_skip_ws(s, len, &pos) && s[pos] == '}') {
-        more = false; /* `{}` */
-        well_formed = true;
-      }
+      if (json_skip_ws(s, len, &pos) && s[pos] == '}') more = false; /* `{}` */
     }
     while (more && ok && json_skip_ws(s, len, &pos) && s[pos] == '"') {
       /* `"key" : value` and then `,` or the `}` that ends the file */
@@ -391,8 +516,6 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       json_skip_value(s, len, &pos);
       if (pos == value_start || !json_skip_ws(s, len, &pos)) break;
       if (s[pos] == '}') {
-        pos++;
-        well_formed = !json_skip_ws(s, len, &pos);
         more = false;
       } else if (s[pos] == ',') {
         pos++;
@@ -484,10 +607,6 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       }
     }
 #undef BND_JSON_LIT
-    if (!well_formed && !out.oom) {
-      out.len = base_len;
-      run_count = base_runs;
-    }
     tmt_min_buf_push(&out, '\0');
     tmt_min_buf_free(&key);
     bnd_u64_set_free(&seen);
@@ -1781,6 +1900,7 @@ b_id_tail:
     } else if (plen == 2U && (c == '+' || c == '-') && n1 == c) {
       /* `++`/`--` right after an operand on the same line is postfix: a `/` after it divides (`n++ / 2`). */
       regex_allowed = regex_allowed || had_nl;
+      if (!regex_allowed) flags |= BTF_EXPR_VALUE;
     } else {
       regex_allowed = true;
     }
@@ -2009,6 +2129,71 @@ static uint32_t find_close(_array const uint8_t *src, _array const bnd_tok_t *to
   return n;
 }
 
+/* After the end of an operand (`prev`), the token `cur` on a new line can only start a statement: no expression goes
+ * on with a name, a literal, a block or a prefix operator. */
+static bool bnd_asi_after_operand(_array const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur)
+  _requires(cur->start <= src._length && cur->len <= src._length - cur->start)
+  _ensures((cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) ==> return)
+  _ensures((cur->kind != BT_IDENT && cur->kind != BT_STRING && cur->kind != BT_NUMBER &&
+            cur->kind != BT_REGEX && cur->kind != BT_PUNCT) ==> !return)
+  _ensures((cur->kind == BT_IDENT && (cur->flags & BTF_PROP_ACCESS) != 0U) ==> !return)
+{
+  (void)prev;
+  uint32_t st = cur->start;
+  uint32_t n = cur->len;
+  if (cur->kind == BT_IDENT) {
+    if ((cur->flags & BTF_PROP_ACCESS) != 0U) return false;
+    if (n == 2U) {
+      if (memcmp(src + st, "in", 2U) == 0) return false;
+    }
+    if (n == 7U) {
+      if (memcmp(src + st, "extends", 7U) == 0) return false; /* `class A <newline> extends B {}` */
+    }
+    if (n == 10U) {
+      if (memcmp(src + st, "instanceof", 10U) == 0) return false;
+    }
+    return true;
+  }
+  if (cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) return true;
+  if (cur->kind != BT_PUNCT) return false; /* a template tags the operand */
+  if (n == 1U) {
+    uint8_t c = src[st];
+    return c == '{' || c == '}' || c == ';' || c == '!' || c == '~' || c == '@' || c == '#';
+  }
+  if (n == 2U) {
+    if (memcmp(src + st, "++", 2U) == 0) return true;
+    if (memcmp(src + st, "--", 2U) == 0) return true;
+  }
+  return false;
+}
+
+/* True when the statement goes on after the token `tp` whatever the next line starts with. A statement ends after an
+ * operand (the tokenizer marks its last token, a postfix `++` included) or after `debugger`. It does not end after an
+ * operator, after the head of `if`/`for`/`while`/`with`, or after a word that a declaration goes on from. */
+static bool bnd_is_asi_prev_cont(_array const uint8_t *src, const bnd_tok_t *tp)
+  _requires(tp->start <= src._length && tp->len <= src._length - tp->start)
+  _ensures(((tp->flags & BTF_EXPR_VALUE) == 0U && tp->kind != BT_IDENT) ==> return)
+  _ensures(((tp->flags & BTF_EXPR_VALUE) == 0U && tp->len != 8U) ==> return)
+  _ensures(((tp->flags & BTF_EXPR_VALUE) != 0U && tp->kind != BT_IDENT) ==> !return)
+  _ensures(((tp->flags & BTF_EXPR_VALUE) != 0U && (tp->flags & BTF_PROP_ACCESS) != 0U) ==> !return)
+{
+  if ((tp->flags & BTF_EXPR_VALUE) == 0U) {
+    if (tp->kind != BT_IDENT) return true;
+    if (b_tok_eq(src, tp, "debugger", 8U)) return false;
+    return true;
+  }
+  if (tp->kind != BT_IDENT) return false;
+  if ((tp->flags & BTF_PROP_ACCESS) != 0U) return false;
+  if (b_tok_eq(src, tp, "var", 3U)) return true;
+  if (b_tok_eq(src, tp, "let", 3U)) return true;
+  if (b_tok_eq(src, tp, "const", 5U)) return true;
+  if (b_tok_eq(src, tp, "class", 5U)) return true;
+  if (b_tok_eq(src, tp, "async", 5U)) return true;
+  if (b_tok_eq(src, tp, "import", 6U)) return true;
+  if (b_tok_eq(src, tp, "function", 8U)) return true;
+  return false;
+}
+
 /*
  * Determine if a `const/let/var` initializer token slice `[s, e)` is provably side-effect-free.
  * Uses a strict allowlist: unknown expressions, BigInt arithmetic, `undefined` (which can be shadowed),
@@ -2093,10 +2278,18 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
     if (b_is_p(src, &toks[arrow_body], '{')) {
       return find_close(src, toks, e, arrow_body, '{', '}') == e - 1U;
     }
-    /* Concise arrow: ensure no top-level comma (comma-expr `() => 1, sideEffect()`) */
+    /* Concise arrow: the body must reach the end of the slice. Not so with a top-level comma (`() => 1, sideEffect()`),
+     * or when a line break or the block body of an inner arrow ends the expression and more tokens follow. */
     uint32_t pd = 0, bd = 0, cd = 0;
     for (uint32_t k = arrow_body; k < e; k++) {
-      if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[k], ',')) return false;
+      if (pd == 0 && bd == 0 && cd == 0) {
+        if (b_is_p(src, &toks[k], ',')) return false;
+        if (k > arrow_body) {
+          const bnd_tok_t *pv = &toks[k - 1U];
+          if (b_is_p(src, pv, '}') && !(pv->flags & BTF_EXPR_VALUE)) return false;
+          if ((toks[k].flags & BTF_HAD_NL) && bnd_asi_after_operand(src, pv, &toks[k]) && !bnd_is_asi_prev_cont(src, pv)) return false;
+        }
+      }
       if (b_is_p(src, &toks[k], '(')) pd++;
       else if (b_is_p(src, &toks[k], ')') && pd > 0) pd--;
       else if (b_is_p(src, &toks[k], '[')) bd++;
@@ -2265,41 +2458,6 @@ static inline int32_t bnd_tmpl_depth_delta(_array const uint8_t *src, const bnd_
   return open_d - close_d;
 }
 
-/* After the `}` that ends an operand (`prev`), the token `cur` on a new line can only start a statement: no
- * expression goes on with a name, a literal, a block or a prefix operator. */
-static bool bnd_asi_after_operand(_array const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur)
-  _requires(cur->start <= src._length && cur->len <= src._length - cur->start)
-  _ensures((cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) ==> return)
-  _ensures((cur->kind != BT_IDENT && cur->kind != BT_STRING && cur->kind != BT_NUMBER &&
-            cur->kind != BT_REGEX && cur->kind != BT_PUNCT) ==> !return)
-  _ensures((cur->kind == BT_IDENT && (cur->flags & BTF_PROP_ACCESS) != 0U) ==> !return)
-{
-  (void)prev;
-  uint32_t st = cur->start;
-  uint32_t n = cur->len;
-  if (cur->kind == BT_IDENT) {
-    if ((cur->flags & BTF_PROP_ACCESS) != 0U) return false;
-    if (n == 2U) {
-      if (memcmp(src + st, "in", 2U) == 0) return false;
-    }
-    if (n == 10U) {
-      if (memcmp(src + st, "instanceof", 10U) == 0) return false;
-    }
-    return true;
-  }
-  if (cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) return true;
-  if (cur->kind != BT_PUNCT) return false; /* a template tags the operand */
-  if (n == 1U) {
-    uint8_t c = src[st];
-    return c == '{' || c == '}' || c == ';' || c == '!' || c == '~' || c == '@' || c == '#';
-  }
-  if (n == 2U) {
-    if (memcmp(src + st, "++", 2U) == 0) return true;
-    if (memcmp(src + st, "--", 2U) == 0) return true;
-  }
-  return false;
-}
-
 /* True for a token that can only continue an expression and never begins a statement: the line break before it
  * ends nothing (`c ? () => { ... } <newline> : other`, `function () {} <newline> .bind(x)`). */
 static bool bnd_tok_only_continues(_array const uint8_t *src, const bnd_tok_t *t)
@@ -2407,30 +2565,6 @@ static bool bnd_is_asi_stmt_kw(_array const uint8_t *src, const bnd_tok_t *ti, c
   return false;
 }
 
-static bool bnd_is_asi_prev_cont(_array const uint8_t *src, const bnd_tok_t *tp)
-  _requires(tp->start <= src._length && tp->len <= src._length - tp->start)
-  _ensures((tp->len == 0U || tp->len > 7U) ==> !return)
-{
-  if (b_is_p(src, tp, '=')) return true;
-  if (b_is_p(src, tp, ',')) return true;
-  if (b_is_p(src, tp, ':')) return true;
-  if (b_is_p(src, tp, '+')) return true;
-  if (b_is_p(src, tp, '-')) return true;
-  if (b_is_p(src, tp, '?')) return true;
-  if (b_tok_eq(src, tp, "=>", 2U)) return true;
-  if (b_tok_eq(src, tp, "&&", 2U)) return true;
-  if (b_tok_eq(src, tp, "||", 2U)) return true;
-  if (b_tok_eq(src, tp, "??", 2U)) return true;
-  if (b_tok_eq(src, tp, "export", 6U)) return true;
-  if (b_tok_eq(src, tp, "default", 7U)) return true;
-  if (b_tok_eq(src, tp, "async", 5U)) return true;
-  if (b_tok_eq(src, tp, "return", 6U)) return true;
-  if (b_tok_eq(src, tp, "yield", 5U)) return true;
-  if (b_tok_eq(src, tp, "await", 5U)) return true;
-  if (b_tok_eq(src, tp, "throw", 5U)) return true;
-  return false;
-}
-
 /* If a static `import ... 'spec'` statement starts at `start`, return its end token index in [start, n); else `n`. */
 static uint32_t bnd_find_import_stmt_end(_array const uint8_t *src, _array const bnd_tok_t *toks, uint32_t n, uint32_t start)
   _requires(toks._length >= n && start < n && n <= 0x7ffffffeU)
@@ -2504,6 +2638,28 @@ static uint32_t find_stmt_end_flat(_array const uint8_t *src, _array const bnd_t
   if (imp_end < n) return imp_end;
   if (toks[start].kind == BT_PUNCT && toks[start].len == 1U && src[toks[start].start] == ';') return start;
 
+  bnd_tok_t tstart = toks[start];
+  /* A decorator ends at the declaration that it decorates; the lines in between belong to it. */
+  const bool decorated = b_is_p(src, &tstart, '@');
+  /* `export * as ns <newline> from "x" <newline> with {}`: the words of a re-export are no statements. */
+  bool reexport = false;
+  if (start + 1U < n) {
+    bnd_tok_t tnext = toks[start + 1U];
+    if (b_tok_eq(src, &tstart, "export", 6U)) {
+      if (b_is_p(src, &tnext, '*')) reexport = true;
+      if (b_is_p(src, &tnext, '{')) reexport = true;
+    }
+  }
+
+  /* The `var`, `let` or `const` of a variable statement; `n` in any other statement. */
+  uint32_t var_kw = n;
+  if (tstart.kind == BT_IDENT && start + 1U < n) {
+    bnd_tok_t tk = tstart;
+    uint32_t kw = start;
+    if (b_tok_eq(src, &tstart, "export", 6U)) { kw = start + 1U; tk = toks[start + 1U]; }
+    if (b_tok_eq(src, &tk, "var", 3U) || b_tok_eq(src, &tk, "let", 3U) || b_tok_eq(src, &tk, "const", 5U)) var_kw = kw;
+  }
+
   uint32_t pdep = 0U, bdep = 0U, cdep = 0U;
   /* Open template substitutions: nothing inside `${ ... }` ends the statement (`${\nfunction () {}()\n}`). */
   int32_t tdep = 0;
@@ -2515,6 +2671,16 @@ static uint32_t find_stmt_end_flat(_array const uint8_t *src, _array const bnd_t
     _decreases(n - i)
   {
     bnd_tok_t ti = toks[i];
+    if (var_kw < n && (ti.flags & BTF_HAD_NL) && pdep == 0U && bdep == 0U && cdep == 0U && tdep <= 0) {
+      if (i > start + 1U) {
+        /* A declared name without an initializer is no operand: `let x <newline> (f)()` is two statements. */
+        bnd_tok_t tname = toks[i - 1U];
+        bnd_tok_t tbefore = toks[i - 2U];
+        if (tname.kind == BT_IDENT && (i - 2U == var_kw || b_is_p(src, &tbefore, ',')) && !bnd_tok_only_continues(src, &ti)) {
+          return i - 1U;
+        }
+      }
+    }
     if (ti.kind == BT_TEMPLATE) {
       tdep += bnd_tmpl_depth_delta(src, &ti);
       continue;
@@ -2558,11 +2724,16 @@ static uint32_t find_stmt_end_flat(_array const uint8_t *src, _array const bnd_t
     }
     if (pdep == 0U && bdep == 0U && cdep == 0U && tdep <= 0) {
       if (b_is_p(src, &ti, ';')) return i;
-      /* ASI boundary at newline when next token starts a new top-level keyword */
-      if (i > start && (ti.flags & BTF_HAD_NL) && ti.kind == BT_IDENT && !(ti.flags & BTF_PROP_ACCESS)) {
+      /* A line break ends the statement (automatic semicolon insertion) when the statement can end before it and no
+       * expression goes on with the token after it. */
+      if (i > start && (ti.flags & BTF_HAD_NL)) {
         bnd_tok_t tp = toks[i - 1U];
-        if (bnd_is_asi_stmt_kw(src, &ti, &tp) && !bnd_is_asi_prev_cont(src, &tp)) {
-          return i - 1U;
+        if (!bnd_is_asi_prev_cont(src, &tp)) {
+          if (decorated) {
+            if (bnd_is_asi_stmt_kw(src, &ti, &tp)) return i - 1U;
+          } else if (!reexport || (tp.kind == BT_STRING && !b_tok_eq(src, &ti, "with", 4U))) {
+            if (bnd_asi_after_operand(src, &tp, &ti)) return i - 1U;
+          }
         }
       }
     }
@@ -2687,6 +2858,36 @@ next_decl:;
   }
   ht->slots = slots;
   ht->cap = cap;
+}
+
+static inline int32_t find_decl_by_name_h(const bnd_mod_t *m, const bnd_name_ht_t *ht,
+                                          const uint8_t *src, uint32_t start, uint32_t len, uint64_t h);
+
+/* `var x = 1; var x = 2;` declares one variable. References and exports name its first declaration, so whatever keeps
+ * the statement of one keeps that of the next. Returns false when out of memory. */
+static bool bnd_link_redeclarations(bnd_mod_t *m, const bnd_name_ht_t *ht) {
+  bool found = false;
+  for (uint32_t d = 1; d < m->decl_count; d++) {
+    bnd_decl_t *dc = &m->decls[d];
+    if (dc->name_start == UINT32_MAX) continue;
+    int32_t first = find_decl_by_name_h(m, ht, (const uint8_t *)dc->name, 0, dc->name_len, dc->name_hash);
+    if (first < 0 || (uint32_t)first >= d) continue;
+    bnd_decl_t *fd = &m->decls[first];
+    uint32_t prev = fd->redecl_last_plus1 ? fd->redecl_last_plus1 - 1U : (uint32_t)first;
+    dc->redecl_prev_plus1 = prev + 1U;
+    fd->redecl_last_plus1 = d + 1U;
+    fd->has_write_ref = true;
+    if (dc->is_exported) fd->is_exported = true;
+    if (m->decls[prev].stmt_idx != dc->stmt_idx && !stmt_add_ref_decl(&m->stmts[m->decls[prev].stmt_idx], d, NULL, 0)) return false;
+    found = true;
+  }
+  for (uint32_t e = 0; found && e < m->export_count; e++) {
+    bnd_export_t *ex = &m->exports[e];
+    while (ex->decl_idx >= 0 && m->decls[ex->decl_idx].redecl_prev_plus1 != 0U) {
+      ex->decl_idx = (int32_t)m->decls[ex->decl_idx].redecl_prev_plus1 - 1;
+    }
+  }
+  return true;
 }
 
 static void bnd_name_ht_build_imports(const bnd_mod_t *m, bnd_name_ht_t *ht) {
@@ -4476,6 +4677,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
 
   /* Build O(1) hash indices for decls/imports and generation arrays for O(1) edge deduplication! */
   bnd_name_ht_build_decls(m, &decl_ht);
+  if (!bnd_link_redeclarations(m, &decl_ht)) goto oom;
   bnd_name_ht_build_imports(m, &imp_ht);
   if (m->decl_count > 0) {
     if (m->decl_count <= 128U) { memset(decl_gen_stk, 0, (size_t)m->decl_count * sizeof(uint32_t)); decl_gen = decl_gen_stk; }
@@ -5149,11 +5351,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
         }
       }
 
-      /* CJS `module.exports` or `exports.foo` detection */
-      if (!is_explicit_esm && b_tok_eq(src, &toks[k], "module", 6U) && k + 2U <= te &&
-          b_is_p(src, &toks[k + 1U], '.') && b_tok_eq(src, &toks[k + 2U], "exports", 7U)) {
-        m->is_cjs = true;
-        continue;
+      /* CJS `module.exports`, `module["exports"]` or `exports.foo` detection */
+      if (!is_explicit_esm && b_tok_eq(src, &toks[k], "module", 6U) && k + 2U <= te) {
+        const bnd_tok_t *key = &toks[k + 2U];
+        bool dotted = b_is_p(src, &toks[k + 1U], '.') && b_tok_eq(src, key, "exports", 7U);
+        bool indexed = b_is_p(src, &toks[k + 1U], '[') && k + 3U <= te && b_is_p(src, &toks[k + 3U], ']') &&
+                       (b_tok_eq(src, key, "'exports'", 9U) || b_tok_eq(src, key, "\"exports\"", 9U)) &&
+                       find_decl_by_name_h(m, &decl_ht, src, toks[k].start, toks[k].len, ih) < 0;
+        if (dotted || indexed) {
+          m->is_cjs = true;
+          continue;
+        }
       }
       if (!is_explicit_esm && b_tok_eq(src, &toks[k], "exports", 7U) &&
           find_decl_by_name_h(m, &decl_ht, src, toks[k].start, toks[k].len, ih) < 0 &&

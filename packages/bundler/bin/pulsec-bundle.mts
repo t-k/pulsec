@@ -34,6 +34,8 @@ const HELP_TEXT = `Usage: pulsec-bundle [options] <entry...>
 Options:
   -o, --outdir <dir>     Write bundle output to <dir> (alias: --out-dir)
   -f, --format <fmt>     Output format: esm | cjs | iife
+  --platform <name>      Where the bundle runs: node (default) | browser | neutral
+  --conditions <c1,c2>   Extra package.json export conditions (repeatable)
   -m, --minify           Minify output
   --splitting            Enable code splitting
   --sourcemap            Emit source maps
@@ -54,6 +56,8 @@ try {
       outdir: { type: 'string', short: 'o' },
       'out-dir': { type: 'string' },
       format: { type: 'string', short: 'f' },
+      platform: { type: 'string' },
+      conditions: { type: 'string', multiple: true },
       minify: { type: 'boolean', short: 'm', default: false },
       splitting: { type: 'boolean', default: false },
       sourcemap: { type: 'boolean', default: false },
@@ -88,6 +92,10 @@ try {
     opts.write = true;
   }
   if (values.format !== undefined) opts.format = values.format as BundlerApi.BundleFormat;
+  if (values.platform !== undefined) opts.platform = values.platform as BundlerApi.BundlePlatform;
+  if (values.conditions) {
+    opts.conditions = values.conditions.flatMap((list) => list.split(',')).map((name) => name.trim()).filter(Boolean);
+  }
   if (values.minify) opts.minify = true;
   if (values.splitting) opts.splitting = true;
   if (values.sourcemap) opts.sourceMap = true;

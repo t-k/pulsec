@@ -27,6 +27,17 @@ typedef enum {
   TMT_BND_JSX_SOLID     = 3,
 } tmt_bnd_jsx_mode_t;
 
+/* The environment that the bundle runs in: decides the package entry that a bare specifier takes. */
+typedef enum {
+  TMT_BND_PLATFORM_NODE    = 0, /* condition `node`; main fields `module`, `main` */
+  TMT_BND_PLATFORM_BROWSER = 1, /* condition `browser`; main fields `browser`, `module`, `main` */
+  TMT_BND_PLATFORM_NEUTRAL = 2, /* only the conditions of the caller; main fields `module`, `main` */
+} tmt_bnd_platform_t;
+
+/* Marks an entry of `externals` that is an export condition (see `tmt_bundle_run`). No specifier starts with it. The
+ * escape is octal, because a hexadecimal one would take the `c` as a digit. */
+#define TMT_BND_CONDITION_PREFIX "\001condition:"
+
 enum {
   TMT_BND_OPT_TREESHAKE      = 1U << 0,
   TMT_BND_OPT_MINIFY         = 1U << 1,
@@ -37,6 +48,8 @@ enum {
   TMT_BND_OPT_RESOLVE_NM     = 1U << 6, /* resolve node_modules */
   TMT_BND_OPT_DISK_OVERLAY   = 1U << 8,
   TMT_BND_OPT_HMR_RUNTIME    = 1U << 7, /* emit HMR-capable module registry */
+  TMT_BND_OPT_PLATFORM_BROWSER = 1U << 9, /* sets `platform` */
+  TMT_BND_OPT_PLATFORM_NEUTRAL = 1U << 10,
 };
 
 typedef struct {
@@ -67,6 +80,9 @@ typedef struct {
   tmt_bnd_jsx_mode_t jsx_mode;
   const char *jsx_import_source; /* NULL => "react" */
   const char *jsx_error;         /* non-NULL => fail with this message if any .tsx/.jsx module is processed */
+  tmt_bnd_platform_t platform;
+  const char *const *conditions; /* export conditions besides those of the platform and the kind of request */
+  uint32_t condition_count;
 } tmt_bnd_options_t;
 
 typedef struct {

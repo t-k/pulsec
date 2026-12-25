@@ -355,6 +355,8 @@ typedef struct {
   uint32_t cjs_reexport_idx_plus1; /* 1-based index into `exports[]` for a named re-export from an internal CJS module, or 0 */
   uint32_t esm_ext_imp_plus1;      /* 1-based index into `imports[]` for `import ... from '<ext>'; export { ... }` in ESM */
   char *ext_reexp_val_name;   /* unique binding name for ESM entry re-export of `ext_multi_star` */
+  uint32_t redecl_prev_plus1;  /* 1-based index of the declaration of the same variable before this one, or 0 */
+  uint32_t redecl_last_plus1;  /* on the first declaration of a variable: 1-based index of its last one, or 0 */
 } bnd_decl_t;
 
 typedef struct {
