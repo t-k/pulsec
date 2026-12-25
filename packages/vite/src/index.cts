@@ -531,6 +531,8 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     if (env?.command !== 'build') return false;
     if (disableBuiltin === true) return false;
     if (options.jsx !== undefined) return false;
+    if (options.tsconfig !== undefined) return false;
+    if (includeNodeModules) return false;
     if (options.emitDecoratorMetadata) return false;
     if (options.experimentalDecorators) return false;
     if (options.mode === 'strip') return false;
@@ -547,6 +549,7 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     userConfig: ViteUserConfig | undefined,
     env: ViteConfigEnv | undefined,
   ): ConfigPatch | undefined {
+    vite8BuildPassthrough = false;
     const hasUserFilter = Boolean(options.exclude || options.include);
     const solidResolve = options.jsx === 'solid'
       ? getSolidResolveConfig(userConfig, env, false)
@@ -654,6 +657,9 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
 
     configResolved(config: ViteUserConfig): void {
       clearTsconfigCache();
+      if (config && config.oxc === false) {
+        vite8BuildPassthrough = false;
+      }
       delegate.setResolvedConfig(config ?? {});
       resolvedEnvState.command = config.command ?? resolvedEnvState.command;
       resolvedEnvState.mode = config.mode ?? resolvedEnvState.mode;

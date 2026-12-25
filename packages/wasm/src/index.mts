@@ -21,7 +21,12 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
   }
   const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source as BufferSource)
   let instance = await WebAssembly.instantiate(module)
-  const { parse } = await import('acorn')
+  let parse: typeof import('acorn').parse | undefined
+  try {
+    ({ parse } = await import('acorn'))
+  } catch {
+    // Allow dts(), analyze(), and JS-only minify() to initialize without acorn.
+  }
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
@@ -72,8 +77,22 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
   }
 
   function validated(code: string, isModule: boolean) {
+    if (!parse) throw new Error('acorn is required to validate strip() output')
     // Validate the final output without executing it or requiring unsafe-eval.
-    parse(code, { ecmaVersion: 'latest', sourceType: isModule ? 'module' : 'script' })
+    if (isModule) {
+      parse(code, { ecmaVersion: 'latest', sourceType: 'module' })
+    } else {
+      try {
+        parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true })
+      } catch (scriptErr) {
+        try {
+          // Files with top-level await or import.meta (without static import/export) are valid modules.
+          parse(code, { ecmaVersion: 'latest', sourceType: 'module' })
+        } catch {
+          throw scriptErr
+        }
+      }
+    }
     return { code }
   }
 

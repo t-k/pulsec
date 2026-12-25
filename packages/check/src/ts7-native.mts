@@ -403,44 +403,51 @@ export function detectTs7Native(
   cwd = process.cwd(),
 ): Ts7Info | null {
   const resolvedCwd = resolve(cwd)
-  const trustExternal = process.env.PULSEC_CHECK_TRUST_PROJECT_TSC === '1'
+  const untrustedCwd = process.env.PULSEC_TS_UNTRUSTED_CWD === '1'
+  const trustExternal = !untrustedCwd && process.env.PULSEC_CHECK_TRUST_PROJECT_TSC === '1'
   const envPath = process.env.PULSEC_TS_PATH || ''
   if (envPath) {
     if (CONTROL_CHAR_RE.test(envPath)) return null
     const searchRoots: string[] = []
+    if (!untrustedCwd) {
+      if (options.tsconfig) {
+        const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)!
+        const cfgDir = isDirectory(resolve(cwd, options.tsconfig))
+          ? resolve(cwd, options.tsconfig)
+          : dirname(cfgPath)
+        if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) searchRoots.push(cfgDir)
+      }
+      if (Array.isArray(files) && files.length > 0) {
+        const fileDir = dirname(resolve(cwd, files[0]))
+        if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !searchRoots.includes(fileDir)) {
+          searchRoots.push(fileDir)
+        }
+      }
+      if (!searchRoots.includes(resolvedCwd)) searchRoots.push(resolvedCwd)
+    }
+    if (!searchRoots.includes(import.meta.dirname)) searchRoots.push(import.meta.dirname)
+    return resolveExplicitTs7Path(envPath, searchRoots, untrustedCwd ? import.meta.dirname : resolvedCwd)
+  }
+
+  const roots: string[] = []
+  if (!untrustedCwd) {
     if (options.tsconfig) {
       const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)!
       const cfgDir = isDirectory(resolve(cwd, options.tsconfig))
         ? resolve(cwd, options.tsconfig)
         : dirname(cfgPath)
-      if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) searchRoots.push(cfgDir)
+      if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) roots.push(cfgDir)
     }
     if (Array.isArray(files) && files.length > 0) {
       const fileDir = dirname(resolve(cwd, files[0]))
-      if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !searchRoots.includes(fileDir)) {
-        searchRoots.push(fileDir)
+      if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !roots.includes(fileDir)) {
+        roots.push(fileDir)
       }
     }
-    if (!searchRoots.includes(resolvedCwd)) searchRoots.push(resolvedCwd)
-    if (!searchRoots.includes(import.meta.dirname)) searchRoots.push(import.meta.dirname)
-    return resolveExplicitTs7Path(envPath, searchRoots, resolvedCwd)
+    if (!roots.includes(resolvedCwd)) roots.push(resolvedCwd)
+  } else {
+    roots.push(import.meta.dirname)
   }
-
-  const roots: string[] = []
-  if (options.tsconfig) {
-    const cfgPath = resolveTsconfigPath(options.tsconfig, cwd)!
-    const cfgDir = isDirectory(resolve(cwd, options.tsconfig))
-      ? resolve(cwd, options.tsconfig)
-      : dirname(cfgPath)
-    if (trustExternal || isWithinDir(cfgDir, resolvedCwd)) roots.push(cfgDir)
-  }
-  if (Array.isArray(files) && files.length > 0) {
-    const fileDir = dirname(resolve(cwd, files[0]))
-    if ((trustExternal || isWithinDir(fileDir, resolvedCwd)) && !roots.includes(fileDir)) {
-      roots.push(fileDir)
-    }
-  }
-  if (!roots.includes(resolvedCwd)) roots.push(resolvedCwd)
 
   for (const root of roots) {
     const found = findTs7PackageInRoot(root, 'typescript')

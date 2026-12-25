@@ -1256,6 +1256,39 @@ test('@pulsec/vite omits resolveId/load hooks when jsx !== solid and delegates V
     assert.ok(serveCfg && serveCfg.oxc && serveCfg.oxc.exclude instanceof RegExp);
     const out = plugin.transform('export const x: number = 1;\n', path.join(tmp, 'src', 'index.ts'));
     assert.ok(out && /export const x\s*=\s*1;/.test(out.code));
+
+    // Re-calling config() with oxc: false resets passthrough state
+    plugin.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    plugin.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp, oxc: false },
+      { command: 'build', mode: 'production' },
+    );
+    const afterOxcFalse = plugin.transform('export const y: number = 2;\n', path.join(tmp, 'src', 'index.ts'));
+    assert.ok(afterOxcFalse && /export const y\s*=\s*2;/.test(afterOxcFalse.code));
+
+    // configResolved({ oxc: false }) also cancels passthrough
+    plugin.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    plugin.configResolved({ command: 'build', oxc: false });
+    const afterResolvedFalse = plugin.transform('export const z: number = 3;\n', path.join(tmp, 'src', 'index.ts'));
+    assert.ok(afterResolvedFalse && /export const z\s*=\s*3;/.test(afterResolvedFalse.code));
+
+    // Explicit tsconfig or includeNodeModules disables Vite 8 build passthrough
+    const withTsconfig = pulsec({ tsconfig: false });
+    const withTsconfigCfg = withTsconfig.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.ok(withTsconfigCfg && withTsconfigCfg.oxc && withTsconfigCfg.oxc.exclude instanceof RegExp);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

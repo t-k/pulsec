@@ -10171,6 +10171,13 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     mod_record_emitted_lines(m, 0, 0, 0);
     advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
   }
+  bool has_redecl = false;
+  for (uint32_t d = 0; d < m->decl_count; d++) {
+    if (m->decls[d].redecl_prev_plus1 != 0U) {
+      has_redecl = true;
+      break;
+    }
+  }
   for (uint32_t s = 0; s < m->stmt_count; s++) {
     bnd_stmt_t *st = &m->stmts[s];
     if (!st->is_live) continue;
@@ -10275,7 +10282,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           cur = min_hoist_ns;
         }
       }
-      if (st->kind != BND_STMT_EXPORT_DEFAULT) cur = bnd_redeclaration_assign_start(m, s, cur);
+      if (has_redecl && st->kind != BND_STMT_EXPORT_DEFAULT) cur = bnd_redeclaration_assign_start(m, s, cur);
     }
     if (st->kind == BND_STMT_EXPORT_DEFAULT) {
       if (st->is_default_fn_or_class) {

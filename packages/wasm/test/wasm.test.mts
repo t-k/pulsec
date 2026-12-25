@@ -130,4 +130,10 @@ if (!existsSync(file) && (!hasLinker || spawnSync(clang, ['--version']).status !
     assert.deepEqual(api.analyze(source).exports, ['x'])
     assert.equal(api.minify(source, { typescript: true }).code, 'export const x="日本🌱";')
   })
+  test('strip accepts top-level return (CJS), top-level await, and import.meta without static import/export', async () => {
+    const api = await init(module)
+    assert.match(api.strip('const x: number = 1;\nif (!x) return;\n').code, /return;/)
+    assert.match(api.strip('const x: number = await Promise.resolve(1);\n').code, /await Promise\.resolve/)
+    assert.match(api.strip('const u: string = import.meta.url;\n').code, /import\.meta\.url/)
+  })
 }

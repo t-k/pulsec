@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
-          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
+          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.FSTAR_SHA256 }}
       - name: Install pinned F* / Pulse / KaRaMeL
         if: steps.cache-fstar.outputs.cache-hit != 'true'
         run: |
@@ -76,7 +76,7 @@ jobs:
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
-          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
+          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.FSTAR_SHA256 }}
       - name: Install pinned F* / Pulse
         if: steps.cache-fstar.outputs.cache-hit != 'true'
         run: |
@@ -211,7 +211,7 @@ jobs:
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/tla-1.8.0
-          key: tla2tools-v1.8.0
+          key: tla2tools-v1.8.0-${{ env.TLA2TOOLS_SHA256 }}
       - name: Download and verify pinned TLA+ tools (v1.8.0)
         run: |
           mkdir -p "$HOME/.local/share/tla-1.8.0"

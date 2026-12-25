@@ -138,3 +138,56 @@ test('cycles through aliases in circular Vite project references', t => {
   assert.equal(res.status, 1, res.stderr + res.stdout);
   assert.equal(JSON.parse(res.stdout).cycles.length, 1);
 });
+
+test('project references keep per-project paths isolated, ignore missing refs, and memoize dense graphs', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-iso-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const write = (rel: string, data: string) => {
+    const full = path.join(cwd, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  write('tsconfig.json', JSON.stringify({
+    files: [],
+    references: [
+      { path: './packages/a' },
+      { path: './packages/b' },
+      { path: './packages/missing-ref' },
+    ],
+  }));
+  write('packages/a/tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  write('packages/b/tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  write('packages/a/src/utils.ts', 'export const fromA = 1;\n');
+  write('packages/b/src/entry.ts', 'import { fromB } from "@/utils";\nexport { fromB };\n');
+  write('packages/b/src/utils.ts', 'import { fromB } from "@/entry";\nexport const fromB = fromB;\n');
+  const res = spawnSync(process.execPath, [binPath, '--cycles', '--json', '--tsconfig', 'tsconfig.json', 'packages/b/src/entry.ts'], { cwd, encoding: 'utf8' });
+  assert.equal(res.status, 1, res.stderr + res.stdout);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.cycles.length, 1);
+  assert.ok(parsed.cycles[0].every((f: string) => f.includes('packages/b/')), JSON.stringify(parsed.cycles));
+
+  // Dense DAG of 24 references must load quickly without exponential blowup.
+  const dense = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-dense-'));
+  t.after(() => fs.rmSync(dense, { recursive: true, force: true }));
+  const writeD = (rel: string, data: string) => {
+    const full = path.join(dense, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  for (let i = 0; i < 24; i++) {
+    const refs = [];
+    for (let j = 0; j < i; j++) refs.push({ path: `../p${j}` });
+    writeD(`p${i}/tsconfig.json`, JSON.stringify({ references: refs, compilerOptions: { paths: { [`@p${i}/*`]: ['./*'] } } }));
+  }
+  writeD('tsconfig.json', JSON.stringify({ files: [], references: [{ path: './p23' }] }));
+  writeD('p23/entry.ts', 'export const ok = 1;\n');
+  const t0 = performance.now();
+  const denseRes = spawnSync(process.execPath, [binPath, '--cycles', '--tsconfig', 'tsconfig.json', 'p23/entry.ts'], { cwd: dense, encoding: 'utf8' });
+  const elapsed = performance.now() - t0;
+  assert.equal(denseRes.status, 0, denseRes.stderr + denseRes.stdout);
+  assert.ok(elapsed < 5000, `dense references took too long: ${elapsed}ms`);
+});
