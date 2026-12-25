@@ -426,7 +426,8 @@ export function detectTs7Native(
       if (!searchRoots.includes(resolvedCwd)) searchRoots.push(resolvedCwd)
     }
     if (!searchRoots.includes(import.meta.dirname)) searchRoots.push(import.meta.dirname)
-    return resolveExplicitTs7Path(envPath, searchRoots, untrustedCwd ? import.meta.dirname : resolvedCwd)
+    const explicitBase = untrustedCwd && !envPath.startsWith('.') ? import.meta.dirname : resolvedCwd
+    return resolveExplicitTs7Path(envPath, searchRoots, explicitBase)
   }
 
   const roots: string[] = []
@@ -1138,7 +1139,7 @@ export function resolveNativeCheckCBin(options: string | ResolveNativeCheckCBinO
     } catch {}
   }
 
-  if (env?.PULSEC_CHECK_TRUST_PROJECT_TSC === '1') {
+  if (env?.PULSEC_CHECK_TRUST_PROJECT_TSC === '1' && env?.PULSEC_TS_UNTRUSTED_CWD !== '1') {
     const resolvedCwd = resolve(cwd)
     try {
       addPkgJson(req.resolve(`${pkgName}/package.json`, { paths: [resolvedCwd] }))

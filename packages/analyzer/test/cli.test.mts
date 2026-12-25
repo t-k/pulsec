@@ -190,4 +190,34 @@ test('project references keep per-project paths isolated, ignore missing refs, a
   const elapsed = performance.now() - t0;
   assert.equal(denseRes.status, 0, denseRes.stderr + denseRes.stdout);
   assert.ok(elapsed < 5000, `dense references took too long: ${elapsed}ms`);
+
+  // Root baseUrl must not shadow child project's own paths, and Nuxt-style out-of-dir include still resolves.
+  const nuxt = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-nuxt-'));
+  t.after(() => fs.rmSync(nuxt, { recursive: true, force: true }));
+  const writeN = (rel: string, data: string) => {
+    const full = path.join(nuxt, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeN('tsconfig.json', JSON.stringify({
+    compilerOptions: { baseUrl: '.' },
+    references: [{ path: './.nuxt/tsconfig.app.json' }, { path: './packages/b' }],
+  }));
+  writeN('.nuxt/tsconfig.app.json', JSON.stringify({
+    compilerOptions: { paths: { '~/*': ['../app/*'] } },
+  }));
+  writeN('app/a.ts', 'import "~/b";\n');
+  writeN('app/b.ts', 'import "~/a";\n');
+  writeN('utils.ts', 'export const rootUtils = 1;\n');
+  writeN('packages/b/tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { utils: ['./src/utils.ts'] } },
+  }));
+  writeN('packages/b/src/entry.ts', 'import "utils";\n');
+  writeN('packages/b/src/utils.ts', 'import "./entry";\n');
+  const nuxtRes = spawnSync(process.execPath, [binPath, '--cycles', '--json', '--tsconfig', 'tsconfig.json', 'app/a.ts'], { cwd: nuxt, encoding: 'utf8' });
+  assert.equal(nuxtRes.status, 1, nuxtRes.stderr + nuxtRes.stdout);
+  assert.equal(JSON.parse(nuxtRes.stdout).cycles.length, 1);
+  const childRes = spawnSync(process.execPath, [binPath, '--cycles', '--json', '--tsconfig', 'tsconfig.json', 'packages/b/src/entry.ts'], { cwd: nuxt, encoding: 'utf8' });
+  assert.equal(childRes.status, 1, childRes.stderr + childRes.stdout);
+  assert.equal(JSON.parse(childRes.stdout).cycles.length, 1);
 });

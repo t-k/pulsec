@@ -326,7 +326,12 @@ function loadTsconfigChain(
     raw = parsed as typeof raw;
   } catch (err: unknown) {
     visiting.delete(abs);
-    if (!isRootOrExtends) return { baseUrl: null, paths: null, configDir };
+    if (!isRootOrExtends) {
+      if (fs.existsSync(abs)) {
+        console.warn(`[@pulsec/analyzer] Ignoring unreadable referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { baseUrl: null, paths: null, configDir };
+    }
     throw new Error(`Cannot read tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
   // `${configDir}` stands for the directory of the configuration that was asked for, not of the one it is written in.
@@ -880,22 +885,28 @@ class FastModuleResolver {
   }
 
   resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap, fromFile?: string): string | null {
-    const own = this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap);
-    if (own) return own;
-    if (this.compiledRefProjects.length > 0) {
-      if (fromFile && !this.fileMap) {
-        const absFrom = path.resolve(fromFile);
-        for (const proj of this.compiledRefProjects) {
-          if (isFileUnderDir(absFrom, proj.configDir)) {
-            const hit = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
-            if (hit) return hit;
-          }
-        }
-      } else {
-        for (const proj of this.compiledRefProjects) {
+    // 1. Prefer referenced project(s) enclosing `fromFile` (most specific directory first) so a child project's
+    //    `paths` is not shadowed by the root's `baseUrl` or `paths`.
+    if (this.compiledRefProjects.length > 0 && fromFile && !this.fileMap) {
+      const absFrom = path.resolve(fromFile);
+      for (const proj of this.compiledRefProjects) {
+        if (isFileUnderDir(absFrom, proj.configDir)) {
           const hit = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
           if (hit) return hit;
         }
+      }
+    }
+    // 2. Try root tsconfig's own `paths` / `baseUrl`.
+    const own = this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap);
+    if (own) return own;
+    // 3. Fall back to remaining referenced projects (e.g., Nuxt 4 `.nuxt/tsconfig.app.json` whose `include`
+    //    targets `../app/**/*` outside its own `configDir`).
+    if (this.compiledRefProjects.length > 0) {
+      const absFrom = fromFile && !this.fileMap ? path.resolve(fromFile) : null;
+      for (const proj of this.compiledRefProjects) {
+        if (absFrom && isFileUnderDir(absFrom, proj.configDir)) continue;
+        const hit = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
+        if (hit) return hit;
       }
     }
     return null;
