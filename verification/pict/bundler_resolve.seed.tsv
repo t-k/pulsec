@@ -1,0 +1,7 @@
+platform	format	pkg_fields	exports_cond	module_kind
+node	esm	main_and_browser	none	cjs
+node	cjs	main_and_browser	none	cjs
+browser	esm	main_and_browser	none	esm
+node	esm	exports_cond	node_browser	esm
+browser	esm	exports_cond	node_browser	esm
+node	esm	main_only	none	json

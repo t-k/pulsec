@@ -16,6 +16,8 @@ concurrency:
 
 env:
   FSTAR_VERSION: v2026.11.15
+  FSTAR_SHA256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
+  TLA2TOOLS_SHA256: 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
   PAL_COMMIT: 067e98f7e75be8b36d87c8f6da446d3264ea7ec8
 
 jobs:
@@ -37,8 +39,11 @@ jobs:
         if: steps.cache-fstar.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
-          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
+          tmp_tar=$(mktemp)
+          trap 'rm -f "$tmp_tar"' EXIT
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" -o "$tmp_tar"
+          echo "${FSTAR_SHA256}  ${tmp_tar}" | sha256sum -c -
+          tar -xzf "$tmp_tar" -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Cache F* / Pulse checked modules
         uses: actions/cache@v5.0.3
@@ -76,8 +81,11 @@ jobs:
         if: steps.cache-fstar.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
-          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
+          tmp_tar=$(mktemp)
+          trap 'rm -f "$tmp_tar"' EXIT
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" -o "$tmp_tar"
+          echo "${FSTAR_SHA256}  ${tmp_tar}" | sha256sum -c -
+          tar -xzf "$tmp_tar" -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
         id: cache-pal
@@ -204,11 +212,17 @@ jobs:
         with:
           path: ~/.local/share/tla-1.8.0
           key: tla2tools-v1.8.0
-      - name: Download pinned TLA+ tools (v1.8.0)
-        if: steps.cache-tla.outputs.cache-hit != 'true'
+      - name: Download and verify pinned TLA+ tools (v1.8.0)
         run: |
           mkdir -p "$HOME/.local/share/tla-1.8.0"
-          curl -fsSL --retry 3 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.local/share/tla-1.8.0/tla2tools.jar"
+          jar="$HOME/.local/share/tla-1.8.0/tla2tools.jar"
+          if [ ! -f "$jar" ]; then
+            curl -fsSL --retry 3 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
+          fi
+          if ! echo "${TLA2TOOLS_SHA256}  ${jar}" | sha256sum -c -; then
+            rm -f "$jar"
+            exit 1
+          fi
       - name: Run CBMC C memory and arithmetic proofs
         run: sh scripts/verify-cbmc.sh
       - name: Run Z3 SIMD equivalence proofs

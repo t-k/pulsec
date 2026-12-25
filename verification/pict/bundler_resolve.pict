@@ -1,0 +1,9 @@
+platform: node, browser, neutral
+format: esm, cjs
+pkg_fields: main_only, main_and_browser, module_and_browser, exports_cond
+exports_cond: none, node_browser, import_require
+module_kind: esm, cjs, json
+
+IF [pkg_fields] = "exports_cond" THEN [exports_cond] <> "none";
+IF [pkg_fields] <> "exports_cond" THEN [exports_cond] = "none";
+IF [module_kind] = "json" THEN [pkg_fields] = "main_only";

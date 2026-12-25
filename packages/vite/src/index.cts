@@ -500,6 +500,45 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     ? options.target
     : (options.jsx === 'solid' ? 'esnext' : undefined);
   const resolvedEnvState: ResolvedEnvState = { command: undefined, mode: undefined };
+  let vite8BuildPassthrough = false;
+  let warnedSolid2 = false;
+
+  function warnIfSolid2(rootDir: string | undefined): void {
+    if (warnedSolid2 || options.jsx !== 'solid') return;
+    const base = rootDir ? nodePath.resolve(rootDir) : process.cwd();
+    try {
+      const pkgPath = nodePath.join(base, 'node_modules', 'solid-js', 'package.json');
+      const fsMod = require('node:fs') as typeof import('node:fs');
+      if (!fsMod.existsSync(pkgPath)) return;
+      const pkg = JSON.parse(fsMod.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (typeof pkg.version === 'string' && /^2\./.test(pkg.version)) {
+        warnedSolid2 = true;
+        console.warn(
+          `[@pulsec/vite] Detected solid-js@${pkg.version}. pulsec's built-in jsx: 'solid' transform targets Solid 1.x runtime helpers (solid-js/web) and is not compatible with Solid 2.x.`,
+        );
+      }
+    } catch {
+      // ignore unreadable package.json
+    }
+  }
+
+  function shouldUseVite8BuildPassthrough(
+    pluginCtx: VitePluginContext | void,
+    userConfig: ViteUserConfig | undefined,
+    env: ViteConfigEnv | undefined,
+  ): boolean {
+    if (!isVite8Runtime(pluginCtx, userConfig)) return false;
+    if (env?.command !== 'build') return false;
+    if (disableBuiltin === true) return false;
+    if (options.jsx !== undefined) return false;
+    if (options.emitDecoratorMetadata) return false;
+    if (options.experimentalDecorators) return false;
+    if (options.mode === 'strip') return false;
+    if (options.target !== undefined) return false;
+    if (options.include || options.exclude) return false;
+    if (userConfig && userConfig.oxc === false) return false;
+    return true;
+  }
 
   // `.tsx`/`.jsx` (unless `options.jsx` is pinned) and `node_modules` stay with the built-in transform, so that a later
   // plugin or a tsconfig can still set a custom JSX runtime.
@@ -545,6 +584,15 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
 
     if (disableBuiltin === false) return withSolidConfig(undefined);
     if (userConfig && (userConfig.oxc === false || userConfig.esbuild === false)) return withSolidConfig(undefined);
+
+    // On Vite 8 (Rolldown) production builds, Rolldown's multi-threaded Rust OXC transform
+    // avoids JS hook round-trips and is significantly faster for standard TS/TSX builds.
+    // Delegate standard production builds to Rolldown OXC unless pulsec-specific features are requested.
+    if (shouldUseVite8BuildPassthrough(pluginCtx, userConfig, env)) {
+      vite8BuildPassthrough = true;
+      return withSolidConfig(undefined);
+    }
+    vite8BuildPassthrough = false;
 
     if (disableBuiltin === true) {
       if (vite8Runtime) {
@@ -594,6 +642,7 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       if (userConfig && userConfig.root) {
         engine.setProjectRoot(nodePath.resolve(userConfig.root));
       }
+      warnIfSolid2(userConfig && userConfig.root);
       const delegateJsx = options.jsx === undefined && detectCustomJsxSource(userConfig, tsconfigOption);
       if (delegateJsx) {
         engine.setDelegateJsx(true);
@@ -622,15 +671,8 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       }
     },
 
-    resolveId(id) {
-      return id === refreshId ? '\0' + refreshId : null;
-    },
-
-    load(id) {
-      return id === '\0' + refreshId ? refreshRuntime : null;
-    },
-
     transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): TransformHookResult {
+      if (vite8BuildPassthrough) return null;
       const report = (err: unknown): null => {
         if (this && typeof this.error === 'function') {
           const e = err as TransformError | null | undefined;
@@ -660,6 +702,12 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
   };
 
   if (options.jsx === 'solid') {
+    plugin.resolveId = function resolveId(id) {
+      return id === refreshId ? '\0' + refreshId : null;
+    };
+    plugin.load = function load(id) {
+      return id === '\0' + refreshId ? refreshRuntime : null;
+    };
     plugin.configEnvironment = function configEnvironment(name, config, opts) {
       return getSolidEnvironmentResolveConfig(name, config, opts, resolvedEnvState, false);
     };

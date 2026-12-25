@@ -13,17 +13,17 @@ Fast native TypeScript, TSX, JavaScript, and CSS toolchain for Node.js, browsers
 | Package | Description | Key Performance (CI) |
 | --- | --- | --- |
 | [`pulsec`](README.md) | Native C11/SIMD + F\*/Pulse TS/TSX/JS compiler, source maps, and `.d.ts` emitter (`pulsec`) | `1.91x–6.98x` vs `oxc-transform` / `@swc-next/core` |
-| [`@pulsec/check`](packages/check/README.md) | Pure C11 native TypeScript type checker (`pulsec-check`, `pulsec-check-c`) with `.tsx`/JSX, NUIA, EOPT, and 38-repo real-world corpus | `1.13x–6.06x` vs `tsc 7.1.2` (zero Go, zero Node startup) |
+| [`@pulsec/check`](packages/check/README.md) | Fast native C11 pre-check TypeScript type checker (`pulsec-check`, `pulsec-check-c`) with automatic `tsc` fallback for unsupported constructs (use alongside `tsc` for full coverage) | `1.13x–6.06x` vs `tsc 7.1.2` on supported projects (falls back to `tsc` on unsupported syntax) |
 | [`@pulsec/lint`](packages/lint/README.md) | Native C11 type-aware TypeScript linter (`recommended` + `strict` 6-rule suite, `pulsec-lint`) | `2.5x–8.8x` vs Biome, `6x–44x` vs `oxlint --type-aware`, `26x–71x` vs ESLint |
 | [`@pulsec/lsp`](packages/lsp/README.md) | Unified LSP 3.17 server (`pulsec-language-server`) combining `@pulsec/check` + `@pulsec/lint` + `@pulsec/analyzer` for VS Code, Neovim, and Zed | `4.61 ms` incremental `didChange`, `0.101 ms` `codeAction` |
-| [`@pulsec/bundler`](packages/bundler/README.md) | Native C11+SIMD JS/TS/CSS bundler (Tree Shaking, Scope Hoisting, Code Splitting, Source Maps v3, HMR, `pulsec-bundle`) | `2.99x–8.85x` vs `rolldown`, `2.41x–3.17x` vs `esbuild`, `11.6x–21.0x` vs `@rspack/core` |
+| [`@pulsec/bundler`](packages/bundler/README.md) | Native C11+SIMD JS/TS/CSS bundler (Tree Shaking, Scope Hoisting, Code Splitting, Source Maps v3, HMR, `pulsec-bundle`) | `2.99x–8.85x` vs `rolldown`, `2.41x–3.17x` vs `esbuild`, `11.6x–21.0x` vs `@rspack/core` (note: gzipped output is currently ~8% larger on average than esbuild/rolldown) |
 | [`@pulsec/css`](packages/css/README.md) | Native C11 CSS parser, minifier, and `@import` bundler (`pulsec-css`, 9 PAL-proved kernels) | `6.77x` vs `lightningcss` (`minifyCss`), `3.83x` (`bundleCss`) |
 | [`@pulsec/minifier`](packages/minifier/README.md) | Native C11+SIMD JavaScript minifier with scope-aware identifier mangling and `define` replacement | `1.16x` vs `oxc-minify`, `5.27x` vs `esbuild` |
 | [`@pulsec/analyzer`](packages/analyzer/README.md) | Native C11+SIMD import/export, symbol usage, and dependency graph analyzer | `2.0x–2.6x` vs `es-module-lexer`, `8x–31x` vs `rs-module-lexer`, `18x–33x` vs `oxc-parser` |
 | [`@pulsec/dts`](packages/dts/README.md) | Parallel `isolatedDeclarations` `.d.ts` emitter and bundler (`pulsec-dts`) | `1.25x–2.05x` vs `oxc-transform`, `4.56x` vs `ts.transpileDeclaration` |
 | [`@pulsec/wasm`](packages/wasm/README.md) | Zero-dependency freestanding `wasm32` compiler (`strip`, `dts`, `analyze`, `minify`) for browsers & Edge | **107.9 KiB brotli** (126.8 KiB gzip / 349.1 KiB raw), `14.1x` vs `esbuild` (`strip`) |
 | [`@pulsec/test`](packages/test/README.md) | Zero-config TypeScript/TSX test runner (`pulsec-test`) with `expect()` and `vi.fn`/`vi.spyOn` | `1.21x–1.30x` faster than `node --test` (cold CLI) |
-| [`@pulsec/vite`](packages/vite/README.md) | Vite 5–8 plugin (esbuild & OXC/Rolldown compatible, Solid Fast Refresh) | `1.41x` vs fastest competitor (`sourceMap: true`) |
+| [`@pulsec/vite`](packages/vite/README.md) | Vite 5–8 plugin (esbuild & OXC/Rolldown compatible; `jsx: 'solid'` targets Solid 1.x) | `1.41x` vs fastest competitor (`sourceMap: true`); delegates Vite 8 production builds to Rolldown OXC |
 | [`@pulsec/vitest`](packages/vitest/README.md) | Vitest plugin optimized for Node/SSR test runners | Drop-in native TS/TSX transform |
 | [`@pulsec/node`](packages/node/README.md) | Node.js TypeScript/TSX loader and CLI (`pulsec-node`) | `3.46x` vs `tsx` |
 
