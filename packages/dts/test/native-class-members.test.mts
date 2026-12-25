@@ -148,3 +148,16 @@ test('unsupported or invalid members still agree with tsc', () => {
     'export class C { private set x(v: number) { const = ; } }\n',
   ]) assert.notEqual(emitDeclaration(source, { file: 'mod.ts' }).backend, 'native', source);
 });
+
+test('contextual keywords start class members after ASI', () => {
+  for (const member of ['from: string', 'from = 2', 'from(): void {}', 'as(): void {}', 'as<T>(): void {}', 'as: number', 'satisfies: string']) {
+    assertNativeMatchesTsc(`export class Example { x: number = 1\n${member}\n}`);
+  }
+  assertNativeMatchesTsc('export class Example { x = 1\nas(): void {} }');
+  // Preserve the emitter's multiline continuation behavior outside a class.
+  const multiline = emitDeclaration('type Foo = number; export const x: Foo = 1\n  as Foo;', { file: 'mod.ts' });
+  assert.equal(multiline.backend, 'native');
+  assert.match(multiline.code ?? '', /export declare const x: Foo;/);
+  assertAgreesWithTsc('export class Example { x: number = 1\nfrom\n}');
+  assertAgreesWithTsc("import { a }\n  from 'mod'; export const x: typeof a = a;");
+});

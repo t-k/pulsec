@@ -280,3 +280,18 @@ test('P2#9 LoaderFsCache does not return deleted file even when directory mtime 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('register reads legacy decorator options from inherited JSONC', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-decorators-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{"extends":"./base", // inherited\n}');
+  fs.writeFileSync(path.join(dir, 'base.json'), '{"extends":"./tsconfig.json","compilerOptions":{/* legacy */"experimentalDecorators":true,"emitDecoratorMetadata":true,},}');
+  const file = path.join(dir, 'src/main.mts');
+  fs.writeFileSync(file, 'function mark(target: any, key: string) { console.log(key) } class C { @mark value: number = 1 }');
+  assert.equal(execFileSync(process.execPath, ['--import', registerUrl, file], { encoding: 'utf8' }).trim(), 'value');
+  const cache = new LoaderFsCache();
+  assert.match(transformFile(file, {}, cache)!.code, /__metadata\("design:type", Number\)/);
+  assert.doesNotMatch(transformFile(file, { emitDecoratorMetadata: false }, cache)!.code, /__metadata/);
+  assert.doesNotMatch(transformFile(file, { experimentalDecorators: false }, cache)!.code, /__decorate\(/);
+});

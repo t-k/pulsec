@@ -1,0 +1,3 @@
+Operator: ===, !==, ==, !=
+Order: left, right
+Tag: string, number, bigint, boolean, symbol, undefined, object, function, strng

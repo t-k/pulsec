@@ -1939,7 +1939,7 @@ static bool is_continuation_prev(_array const uint8_t *src, uint32_t pos_end)
   return false;
 }
 
-static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint32_t pos)
+static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint32_t pos, bool class_member)
   _requires(src._length >= size && pos <= size)
   _ensures(pos >= size ==> !return)
 {
@@ -1950,13 +1950,28 @@ static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint3
       c == ')' || c == ']') {
     return true;
   }
-  if (match_kw(src, size, pos, "extends", 7) ||
-      match_kw(src, size, pos, "as", 2) ||
-      match_kw(src, size, pos, "satisfies", 9) ||
-      match_kw(src, size, pos, "from", 4) ||
-      match_kw(src, size, pos, "in", 2) ||
-      match_kw(src, size, pos, "instanceof", 10)) {
-    return true;
+  /* A contextual keyword followed by member punctuation starts a new declaration. */
+  uint32_t width = 0;
+  if (match_kw(src, size, pos, "as", 2)) width = 2;
+  else if (match_kw(src, size, pos, "from", 4)) width = 4;
+  else if (match_kw(src, size, pos, "satisfies", 9)) width = 9;
+  else if (match_kw(src, size, pos, "extends", 7)) width = 7;
+  else if (match_kw(src, size, pos, "in", 2)) width = 2;
+  else if (match_kw(src, size, pos, "instanceof", 10)) width = 10;
+  if (width == 0) return false;
+  if (!class_member) return true;
+  if (width <= size - pos) {
+    uint32_t next = pos + width;
+    while (next < size && (src[next] == ' ' || src[next] == '\t'))
+      _invariant(next <= size)
+      _decreases(size - next)
+    {
+      next++;
+    }
+    if (next == size) return false;
+    const uint8_t token = src[next];
+    return token != ':' && token != '?' && token != '!' && token != '=' && token != '(' &&
+           token != '<' && token != ';' && token != '\n' && token != '\r' && token != '}';
   }
   return false;
 }
@@ -1968,6 +1983,7 @@ static int64_t scan_stmt_end_asi(
   const uint8_t *src,
   uint32_t size,
   uint32_t pos,
+  bool class_member,
   bool reject_comma,
   bool is_type_stmt,
   bool *has_semi_out,
@@ -2019,7 +2035,7 @@ static int64_t scan_stmt_end_asi(
           if (has_semi_out) *has_semi_out = true;
           return (int64_t)((uint32_t)next + 1U);
         }
-        if (!is_continuation_next(src, size, (uint32_t)next)) {
+        if (!is_continuation_next(src, size, (uint32_t)next, class_member)) {
           if (used_asi_out) *used_asi_out = true;
           return (int64_t)i;
         }
@@ -2038,7 +2054,7 @@ static int64_t scan_stmt_end_asi(
         if (at_top && last_sig_end > 0 && (prev_was_regex || !is_continuation_prev(src, last_sig_end))) {
           const int64_t next = skip_trivia(src, size, i);
           if (next < 0) return -1;
-          if ((uint32_t)next >= size || (!is_continuation_next(src, size, (uint32_t)next) && src[next] != ';')) {
+          if ((uint32_t)next >= size || (!is_continuation_next(src, size, (uint32_t)next, class_member) && src[next] != ';')) {
             if (used_asi_out) *used_asi_out = true;
             return (int64_t)comment_start;
           }
@@ -2059,7 +2075,7 @@ static int64_t scan_stmt_end_asi(
         if (has_nl && at_top && last_sig_end > 0 && (prev_was_regex || !is_continuation_prev(src, last_sig_end))) {
           const int64_t after = skip_trivia(src, size, next);
           if (after < 0) return -1;
-          if ((uint32_t)after >= size || (!is_continuation_next(src, size, (uint32_t)after) && src[after] != ';')) {
+          if ((uint32_t)after >= size || (!is_continuation_next(src, size, (uint32_t)after, class_member) && src[after] != ';')) {
             if (used_asi_out) *used_asi_out = true;
             return (int64_t)comment_start;
           }
@@ -3783,7 +3799,7 @@ static bool infer_single_return_type(
           if (src[nl] == '\n' || src[nl] == '\r') return false;
         }
         bool has_semi = false;
-        const int64_t se = scan_stmt_end_asi(src, lim, (uint32_t)es, false, false, &has_semi, NULL);
+        const int64_t se = scan_stmt_end_asi(src, lim, (uint32_t)es, false, false, false, &has_semi, NULL);
         if (se < 0) return false;
         const uint32_t expr_end = has_semi ? (uint32_t)se - 1U : (uint32_t)se;
         const dts_span_t esp = trim_span(src, (uint32_t)es, expr_end);
@@ -4267,7 +4283,7 @@ static bool emit_class_decl(
         }
         if (!checked) {
           *self_verified_io = false;
-          const int64_t fend = scan_stmt_end_asi(src, mlim, qp, true, false, NULL, NULL);
+          const int64_t fend = scan_stmt_end_asi(src, mlim, qp, true, true, false, NULL, NULL);
           if (fend < 0) { ok = false; break; }
           mp = (uint32_t)fend;
         }
@@ -4353,7 +4369,7 @@ static bool emit_class_decl(
           int64_t hend = memchr(src + rs, '{', hlim - (uint32_t)rs) ? find_fn_body_brace(src, hlim, (uint32_t)rs) : -1;
           if (hend < 0 || (uint32_t)hend >= hlim || src[hend] != '{') {
             bool sig_semi = false;
-            const int64_t send = scan_stmt_end_asi(src, mlim, (uint32_t)rs, true, true, &sig_semi, NULL);
+            const int64_t send = scan_stmt_end_asi(src, mlim, (uint32_t)rs, true, true, true, &sig_semi, NULL);
             hlim = send > 0 ? (uint32_t)send : mlim;
             hend = find_fn_body_brace(src, hlim, (uint32_t)rs);
             is_sig = send > 0 && (hend < 0 || (uint32_t)hend >= hlim || src[hend] != '{');
@@ -4603,7 +4619,7 @@ static bool emit_class_decl(
           }
           if (m_abstract) {
             bool abs_semi = false;
-            const int64_t abs_end = scan_stmt_end_asi(src, mlim, (uint32_t)ret_start, true, true, &abs_semi, NULL);
+            const int64_t abs_end = scan_stmt_end_asi(src, mlim, (uint32_t)ret_start, true, true, true, &abs_semi, NULL);
             if (abs_end < 0) {
               buf_free(&fparams);
               buf_free(&pprops);
@@ -4688,7 +4704,7 @@ static bool emit_class_decl(
       const int64_t type_start = skip_trivia(src, mlim, mp + 1U);
       if (type_start < 0 || (uint32_t)type_start >= mlim) { ok = false; break; }
       bool has_semi = false, field_asi = false;
-      const int64_t stmt_end = scan_stmt_end_asi(src, mlim, (uint32_t)type_start, true, false, &has_semi, &field_asi);
+      const int64_t stmt_end = scan_stmt_end_asi(src, mlim, (uint32_t)type_start, true, true, false, &has_semi, &field_asi);
       if (stmt_end < 0) { ok = false; break; }
       const uint32_t stmt_lim = has_semi ? (uint32_t)stmt_end - 1U : (uint32_t)stmt_end;
       const int64_t eq_in = scan_type_end_ex(src, stmt_lim, (uint32_t)type_start, '=', ';', false);
@@ -4733,7 +4749,7 @@ static bool emit_class_decl(
     } else if (src[mp] == '=' && !is_ctor && !m_async && !m_get && !m_set && !m_abstract && !m_declare && tparams.len == 0 && !m_opt) {
       /* Untyped field with simple primitive initializer (e.g. `readonly __v_isRef = true`). */
       bool has_semi = false, init_asi = false;
-      const int64_t fend = scan_stmt_end_asi(src, mlim, mp + 1U, true, false, &has_semi, &init_asi);
+      const int64_t fend = scan_stmt_end_asi(src, mlim, mp + 1U, true, true, false, &has_semi, &init_asi);
       if (fend < 0) { ok = false; break; }
       const uint32_t expr_end = has_semi ? (uint32_t)fend - 1U : (uint32_t)fend;
       const dts_span_t init_sp = trim_span(src, mp + 1U, expr_end);
@@ -6226,7 +6242,7 @@ static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, 
     }
     if (src[p] != ':') return false;
     bool has_semi = false, used_asi = false;
-    const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, true, true, &has_semi, &used_asi);
+    const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, false, true, true, &has_semi, &used_asi);
     if (end < 0) return false;
     const uint32_t tlim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
     const dts_span_t tsp = trim_span(src, p + 1U, tlim);
@@ -6284,7 +6300,7 @@ static bool verify_ambient_module_body(const uint8_t *src, uint32_t brace_start,
       }
       if (src[eq_pos] != '=') return false;
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(src, mlim, eq_pos + 1U, true, true, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(src, mlim, eq_pos + 1U, false, true, true, &has_semi, &used_asi);
       if (end < 0) return false;
       const uint32_t tlim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
       const dts_span_t tsp = trim_span(src, eq_pos + 1U, tlim);
@@ -6432,7 +6448,7 @@ static bool verify_local_class_body_1pass(const uint8_t *src, uint32_t brace_sta
     /* Class field: optional `: Type` and optional `= Expr` terminated by `;` or newline. */
     if (p < mlim && src[p] == ':') {
       bool has_semi = false, used_asi = false;
-      const int64_t line_end = scan_stmt_end_asi(src, mlim, p + 1U, true, false, &has_semi, &used_asi);
+      const int64_t line_end = scan_stmt_end_asi(src, mlim, p + 1U, false, true, false, &has_semi, &used_asi);
       if (line_end < 0) return false;
       const uint32_t flim = has_semi ? (uint32_t)line_end - 1U : (uint32_t)line_end;
       const int64_t eq = scan_type_end(src, flim, p + 1U, '=', 0);
@@ -6441,7 +6457,7 @@ static bool verify_local_class_body_1pass(const uint8_t *src, uint32_t brace_sta
         if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
         /* Re-scan initializer expression end from `=` in case initializer spans multiple lines. */
         bool e_semi = false, e_asi = false;
-        const int64_t end = scan_stmt_end_asi(src, mlim, (uint32_t)eq + 1U, true, false, &e_semi, &e_asi);
+        const int64_t end = scan_stmt_end_asi(src, mlim, (uint32_t)eq + 1U, false, true, false, &e_semi, &e_asi);
         if (end < 0) return false;
         const uint32_t elim = e_semi ? (uint32_t)end - 1U : (uint32_t)end;
         if (!verify_expr_1pass(src, (uint32_t)eq + 1U, elim, false)) return false;
@@ -6455,7 +6471,7 @@ static bool verify_local_class_body_1pass(const uint8_t *src, uint32_t brace_sta
     }
     if (p < mlim && src[p] == '=') {
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, true, false, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, false, true, false, &has_semi, &used_asi);
       if (end < 0) return false;
       const uint32_t elim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
       if (!verify_expr_1pass(src, p + 1U, elim, false)) return false;
@@ -6695,7 +6711,7 @@ static tmt_dts_result_t emit_dts_impl(
     if (match_kw(source, size, pos, "import", 6)) {
       CLEAR_PENDING_OVERLOADS();
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, false, &has_semi, &used_asi);
       if (end < 0) { ok = false; break; }
       if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
       if (!parse_import_stmt(source, pos, (uint32_t)end,
@@ -6736,7 +6752,7 @@ static tmt_dts_result_t emit_dts_impl(
       if (source[p] == '{' || source[p] == '*') {
         CLEAR_PENDING_OVERLOADS();
         bool has_semi = false, used_asi = false;
-        const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, &has_semi, &used_asi);
+        const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, false, &has_semi, &used_asi);
         if (end < 0) { ok = false; break; }
         /* Unbound local `export { X };` requires full binding verification via V8/Pulse;
          * re-exports (`export ... from "..."`) and bound local exports also check duplicate export names. */
@@ -6824,7 +6840,7 @@ static tmt_dts_result_t emit_dts_impl(
       if (match_kw(source, size, p, "type", 4)) {
         CLEAR_PENDING_OVERLOADS();
         bool has_semi = false, used_asi = false;
-        const int64_t end = scan_stmt_end_asi(source, size, pos, false, true, &has_semi, &used_asi);
+        const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, true, &has_semi, &used_asi);
         if (end < 0) { ok = false; break; }
         if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
         const uint32_t body_end_u = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
@@ -6914,7 +6930,7 @@ static tmt_dts_result_t emit_dts_impl(
             match_kw(source, size, dp, "var", 3) ||
             match_kw(source, size, dp, "function", 8)) {
           bool has_semi = false, used_asi = false;
-          const int64_t end = scan_stmt_end_asi(source, size, pos, true, true, &has_semi, &used_asi);
+          const int64_t end = scan_stmt_end_asi(source, size, pos, false, true, true, &has_semi, &used_asi);
           if (end < 0) { ok = false; break; }
           if (source[dp] != 'f') {
             if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
@@ -7011,7 +7027,7 @@ static tmt_dts_result_t emit_dts_impl(
           if (match_kw(source, nlim, np, "type", 4)) {
             const int64_t eq = scan_type_end(source, nlim, np + 4U, '=', 0);
             if (eq < 0 || (uint32_t)eq >= nlim || source[eq] != '=') { ns_pure_types = false; break; }
-            const int64_t te = scan_stmt_end_asi(source, nlim, (uint32_t)eq + 1U, true, true, NULL, NULL);
+            const int64_t te = scan_stmt_end_asi(source, nlim, (uint32_t)eq + 1U, false, true, true, NULL, NULL);
             if (te < 0) { ns_pure_types = false; break; }
             np = (uint32_t)te;
             continue;
@@ -7054,7 +7070,7 @@ static tmt_dts_result_t emit_dts_impl(
             if (match_kw(source, nlim, ep2, "type", 4)) {
               const int64_t eq2 = scan_type_end(source, nlim, ep2 + 4U, '=', 0);
               const int64_t te2 = (eq2 >= 0 && (uint32_t)eq2 < nlim)
-                  ? scan_stmt_end_asi(source, nlim, (uint32_t)eq2 + 1U, true, true, NULL, NULL) : -1;
+                  ? scan_stmt_end_asi(source, nlim, (uint32_t)eq2 + 1U, false, true, true, NULL, NULL) : -1;
               if (te2 < 0) { ns_emit_ok = false; break; }
               ep2 = (uint32_t)te2;
             } else if (match_kw(source, nlim, ep2, "interface", 9)) {
@@ -7185,7 +7201,7 @@ static tmt_dts_result_t emit_dts_impl(
             if (!is_const_kw) {
               /* Check if ASI ended the declaration before `=` (e.g. `export let a: T\nexport let b = 1`). */
               bool asi_semi = false, asi_used = false;
-              const int64_t asi_t = scan_stmt_end_asi(source, (uint32_t)eq_at, (uint32_t)tstart, true, true, &asi_semi, &asi_used);
+              const int64_t asi_t = scan_stmt_end_asi(source, (uint32_t)eq_at, (uint32_t)tstart, false, true, true, &asi_semi, &asi_used);
               if (asi_t > 0 && (uint32_t)asi_t < (uint32_t)eq_at) {
                 type_end_pos = asi_semi ? (uint32_t)asi_t - 1U : (uint32_t)asi_t;
                 end = asi_t;
@@ -7201,7 +7217,7 @@ static tmt_dts_result_t emit_dts_impl(
           } else if (!is_const_kw) {
             /* `export let x: Type;` or `export let x: Type\n...` without initializer */
             bool has_semi = false, used_asi = false;
-            end = scan_stmt_end_asi(source, size, (uint32_t)tstart, true, true, &has_semi, &used_asi);
+            end = scan_stmt_end_asi(source, size, (uint32_t)tstart, false, true, true, &has_semi, &used_asi);
             if (end < 0) { ok = false; break; }
             type_end_pos = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
             if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
@@ -7222,7 +7238,7 @@ static tmt_dts_result_t emit_dts_impl(
           }
           if (has_init) {
             bool has_semi = false, used_asi = false;
-            end = scan_stmt_end_asi(source, size, (uint32_t)eq_at + 1U, true, false, &has_semi, &used_asi);
+            end = scan_stmt_end_asi(source, size, (uint32_t)eq_at + 1U, false, true, false, &has_semi, &used_asi);
             if (end < 0) { ok = false; break; }
             if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
             const uint32_t expr_end = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
@@ -7251,7 +7267,7 @@ static tmt_dts_result_t emit_dts_impl(
 
         if (source[sep] == '=') {
           bool has_semi = false, used_asi = false;
-          const int64_t end = scan_stmt_end_asi(source, size, (uint32_t)sep + 1U, true, false, &has_semi, &used_asi);
+          const int64_t end = scan_stmt_end_asi(source, size, (uint32_t)sep + 1U, false, true, false, &has_semi, &used_asi);
           if (end < 0) { ok = false; break; }
           const uint32_t expr_end = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
           const int64_t es = skip_trivia(source, expr_end, (uint32_t)sep + 1U);
@@ -7642,7 +7658,7 @@ static tmt_dts_result_t emit_dts_impl(
               if (rs2 > 0 && (uint32_t)rs2 < size) {
                 /* Scan only up to the end of this statement (ASI/semicolon) before searching for `{`
                  * to avoid O(K^2) rescanning across long overload signature chains (e.g. Vue `h.ts`). */
-                const int64_t asi_end = scan_stmt_end_asi(source, size, (uint32_t)rs2, false, true, NULL, NULL);
+                const int64_t asi_end = scan_stmt_end_asi(source, size, (uint32_t)rs2, false, false, true, NULL, NULL);
                 const uint32_t lim_b = (asi_end > 0 && (uint32_t)asi_end <= size) ? (uint32_t)asi_end : size;
                 const int64_t brace_at = find_fn_body_brace(source, lim_b, (uint32_t)rs2);
                 if (brace_at > 0 && (uint32_t)brace_at < lim_b && source[brace_at] == '{') {
@@ -7729,7 +7745,7 @@ static tmt_dts_result_t emit_dts_impl(
             brace_at = find_fn_body_brace(source, line_lim, (uint32_t)ret_start);
           }
           if (brace_at < 0 || (uint32_t)brace_at >= line_lim || source[brace_at] != '{') {
-            asi_end = scan_stmt_end_asi(source, size, (uint32_t)ret_start, false, true, &has_semi, &used_asi);
+            asi_end = scan_stmt_end_asi(source, size, (uint32_t)ret_start, false, false, true, &has_semi, &used_asi);
             const uint32_t search_lim = (asi_end > 0 && (uint32_t)asi_end <= size) ? (uint32_t)asi_end : size;
             brace_at = find_fn_body_brace(source, search_lim, (uint32_t)ret_start);
           }
@@ -7914,7 +7930,7 @@ static tmt_dts_result_t emit_dts_impl(
         const uint32_t nstart = (uint32_t)ns;
         const uint32_t nend = scan_ident_end(source, size, nstart);
         bool has_semi = false;
-        const int64_t end = scan_stmt_end_asi(source, size, dp, true, true, &has_semi, NULL);
+        const int64_t end = scan_stmt_end_asi(source, size, dp, false, true, true, &has_semi, NULL);
         if (end < 0) { ok = false; break; }
         const dts_span_t stmt = trim_span(source, dp, (uint32_t)end);
         const uint32_t off = (uint32_t)local_buf.len;
@@ -7974,7 +7990,7 @@ static tmt_dts_result_t emit_dts_impl(
         const uint32_t nend = scan_ident_end(source, size, nstart);
         if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
         bool has_semi = false, used_asi = false;
-        const int64_t end = scan_stmt_end_asi(source, size, pos, true, true, &has_semi, &used_asi);
+        const int64_t end = scan_stmt_end_asi(source, size, pos, false, true, true, &has_semi, &used_asi);
         if (end < 0) { ok = false; break; }
         if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
         if (self_verified) {
@@ -8010,7 +8026,7 @@ static tmt_dts_result_t emit_dts_impl(
       /* `type` alone on its line is an expression. */
       if (!dts_is_valid_binding_ident(source, nstart, nend - nstart) || memchr(source + pos, '\n', nstart - pos)) { ok = false; break; }
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(source, size, pos, false, true, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(source, size, pos, false, false, true, &has_semi, &used_asi);
       if (end < 0) { ok = false; break; }
       const uint32_t body_end_u = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
       const int64_t after_n = skip_trivia(source, body_end_u, nend);
@@ -8274,7 +8290,7 @@ static tmt_dts_result_t emit_dts_impl(
               else break;
             }
           } else if (!match_kw(source, size, q, "do", 2)) {
-            e = source[q] == ';' ? (int64_t)q + 1 : scan_stmt_end_asi(source, size, q, false, false, NULL, NULL);
+            e = source[q] == ';' ? (int64_t)q + 1 : scan_stmt_end_asi(source, size, q, false, false, false, NULL, NULL);
           }
           if (e <= (int64_t)q) { ok = false; break; }
           /* An `else` belongs to an `if` above whose body has just ended. */
@@ -8307,7 +8323,7 @@ static tmt_dts_result_t emit_dts_impl(
         const uint8_t open_d = source[ns], close_d = (open_d == '{') ? '}' : ']';
         const int64_t pat_end = skip_balanced_code(source, size, (uint32_t)ns, open_d, close_d, 0);
         if (pat_end < 0) { ok = false; break; }
-        const int64_t dend = scan_stmt_end_asi(source, size, (uint32_t)pat_end, true, false, NULL, NULL);
+        const int64_t dend = scan_stmt_end_asi(source, size, (uint32_t)pat_end, false, true, false, NULL, NULL);
         if (dend < 0) { ok = false; break; }
         /* Without renames and defaults every identifier of the pattern is a binding, and the check is complete here. */
         const size_t pat_len = (size_t)pat_end - (size_t)ns;
@@ -8379,7 +8395,7 @@ static tmt_dts_result_t emit_dts_impl(
         }
       }
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(source, size, nend, true, false, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(source, size, nend, false, true, false, &has_semi, &used_asi);
       if (end < 0) { ok = false; break; }
       if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
       const uint32_t expr_lim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
@@ -8522,7 +8538,7 @@ static tmt_dts_result_t emit_dts_impl(
           same_line_brace_l = (!memchr(source + paren_end, '\n', rlen) && !memchr(source + paren_end, '\r', rlen));
         }
         if (!same_line_brace_l) {
-          asi_end = scan_stmt_end_asi(source, size, (uint32_t)paren_end, false, true, &local_asi_semi, &local_asi_used);
+          asi_end = scan_stmt_end_asi(source, size, (uint32_t)paren_end, false, false, true, &local_asi_semi, &local_asi_used);
         }
         uint32_t next_pos_fn = 0;
         bool has_body = false;
@@ -8633,7 +8649,7 @@ static tmt_dts_result_t emit_dts_impl(
          !match_kw(source, size, pos, "throw", 5) &&
          !match_kw(source, size, pos, "debugger", 8) &&
          !match_kw(source, size, pos, "using", 5))) {
-      const int64_t eend = scan_stmt_end_asi(source, size, pos, false, false, NULL, NULL);
+      const int64_t eend = scan_stmt_end_asi(source, size, pos, false, false, false, NULL, NULL);
       if (eend > (int64_t)pos) {
         if (!match_kw(source, size, pos, "declare", 7) && !match_kw(source, size, pos, "global", 6)) expr_stmt_count++;
         self_verified = false;

@@ -21,6 +21,7 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
   }
   const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source as BufferSource)
   let instance = await WebAssembly.instantiate(module)
+  const { parse } = await import('acorn')
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
@@ -70,26 +71,34 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
     return { code, size, moduleStart, input: memory.subarray(ptr, ptr + size), output: memory.subarray(out, out + length) }
   }
 
+  function validated(code: string, isModule: boolean) {
+    // Validate the final output without executing it or requiring unsafe-eval.
+    parse(code, { ecmaVersion: 'latest', sourceType: isModule ? 'module' : 'script' })
+    return { code }
+  }
+
   function strip(code: string, { tsx = false } = {}) {
     const marker = '\nexport {};'
     let result: string
+    let isModule: boolean
     try {
       const stripped = run('strip', code, +tsx)
       result = decoder.decode(stripped.output)
-      if (stripped.moduleStart < stripped.size) return { code: result }
+      isModule = stripped.moduleStart < stripped.size
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error
       const marked = run('strip', code + marker, +tsx)
       result = decoder.decode(marked.output)
       if (!result.endsWith(marker)) throw error
-      return { code: marked.moduleStart < marked.size - marker.length ? result : result.slice(0, -marker.length) }
+      isModule = marked.moduleStart < marked.size - marker.length
+      return validated(isModule ? result : result.slice(0, -marker.length), isModule)
     }
     // An explicit marker suppresses synthesis and preserves any original export.
-    if (result.endsWith('export {};\n')) {
+    if (!isModule && result.endsWith('export {};\n')) {
       const marked = decoder.decode(run('strip', code + marker, +tsx).output)
       if (marked.endsWith(marker)) result = marked.slice(0, -marker.length)
     }
-    return { code: result }
+    return validated(result, isModule)
   }
   return {
     strip,

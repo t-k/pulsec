@@ -243,18 +243,19 @@ function resolveExtends(configPath: string, spec: string): string {
 }
 
 /**
- * Reads `baseUrl` and `paths` of a tsconfig and of the files it extends. Throws when one of them cannot be read or
+ * Reads `baseUrl` and `paths` of a tsconfig, its parents and referenced projects. Throws when one of them cannot be read or
  * parsed: without its aliases the graph would silently lack edges.
  */
 function loadTsconfig(tsconfigPath: string): AnalyzerTypes.TsconfigInfo {
   const abs = path.resolve(tsconfigPath);
-  return loadTsconfigChain(abs, path.dirname(abs), []);
+  return loadTsconfigChain(abs, path.dirname(abs), new Set());
 }
 
-function loadTsconfigChain(abs: string, rootDir: string, chain: string[]): AnalyzerTypes.TsconfigInfo {
+function loadTsconfigChain(abs: string, rootDir: string, chain: Set<string>): AnalyzerTypes.TsconfigInfo {
   const configDir = path.dirname(abs);
-  if (chain.includes(abs)) return { baseUrl: null, paths: null, configDir };
-  let raw: { extends?: unknown; compilerOptions?: { baseUrl?: unknown; paths?: unknown } };
+  if (chain.has(abs)) return { baseUrl: null, paths: null, configDir };
+  chain.add(abs);
+  let raw: { references?: unknown; extends?: unknown; compilerOptions?: { baseUrl?: unknown; paths?: unknown } };
   try {
     const parsed = parseJsonc(fs.readFileSync(abs, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
@@ -269,7 +270,7 @@ function loadTsconfigChain(abs: string, rootDir: string, chain: string[]): Analy
   const parents = Array.isArray(raw.extends) ? raw.extends : [raw.extends];
   for (const parent of parents) {
     if (typeof parent !== 'string') continue;
-    const base = loadTsconfigChain(resolveExtends(abs, parent), rootDir, [...chain, abs]);
+    const base = loadTsconfigChain(resolveExtends(abs, parent), rootDir, chain);
     baseUrl = base.baseUrl ?? baseUrl;
     paths = base.paths ?? paths;
   }
@@ -285,6 +286,22 @@ function loadTsconfigChain(abs: string, rootDir: string, chain: string[]): Analy
       }
     }
   }
+  // Keep each project's target directories. Local aliases take precedence.
+  if (Array.isArray(raw.references)) {
+    for (const ref of raw.references) {
+      if (typeof ref?.path !== 'string') continue;
+      const target = path.resolve(configDir, ref.path);
+      const file = fs.statSync(target, { throwIfNoEntry: false })?.isDirectory()
+        ? path.join(target, 'tsconfig.json') : target;
+      const child = loadTsconfigChain(file, path.dirname(file), chain);
+      if (!child.paths) continue;
+      paths ??= {};
+      for (const [key, targets] of Object.entries(child.paths)) {
+        if (!Object.hasOwn(paths, key)) paths[key] = targets;
+      }
+    }
+  }
+  chain.delete(abs);
   return { baseUrl, paths, configDir };
 }
 

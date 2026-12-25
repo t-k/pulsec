@@ -311,10 +311,62 @@ function detectEsmSyntaxInJs(code: string): boolean {
   }
 }
 
+type DecoratorOptions = Pick<CompileOptions, 'experimentalDecorators' | 'emitDecoratorMetadata'>;
+
+function readDecoratorOptions(file: string, seen: Set<string>): DecoratorOptions {
+  if (seen.has(file)) return {};
+  seen.add(file);
+  const result: DecoratorOptions = {};
+  try {
+    // Match quoted strings first so comment markers and commas inside strings survive.
+    const quoted = /"(?:[^"\\]|\\.)*"/g;
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+      .replace(new RegExp(quoted.source + '|//[^\\r\\n]*|/\\*[\\s\\S]*?\\*/', 'g'), token => token.startsWith('"') ? token : ' ')
+      .replace(new RegExp(quoted.source + '|,(?=\\s*[}\\]])', 'g'), token => token === ',' ? '' : token);
+    const raw = JSON.parse(text);
+    for (const spec of Array.isArray(raw.extends) ? raw.extends : [raw.extends]) {
+      if (typeof spec !== 'string') continue;
+      let parent: string;
+      if (spec.startsWith('.') || path.isAbsolute(spec)) {
+        parent = path.resolve(path.dirname(file), spec);
+        if (!fs.existsSync(parent)) parent += '.json';
+      } else {
+        const resolve = moduleApi.createRequire(file).resolve;
+        try { parent = resolve(spec + '/tsconfig.json'); }
+        catch {
+          try { parent = resolve(spec); }
+          catch { continue; }
+        }
+      }
+      Object.assign(result, readDecoratorOptions(parent, seen));
+    }
+    for (const key of ['experimentalDecorators', 'emitDecoratorMetadata'] as const) {
+      const value = raw.compilerOptions?.[key];
+      if (typeof value === 'boolean') result[key] = value;
+    }
+  } catch {
+    // An unreadable config must not prevent loading an otherwise runnable file.
+  }
+  seen.delete(file);
+  return result;
+}
+
+function decoratorOptions(dir: string, cache?: Map<string, DecoratorOptions>): DecoratorOptions {
+  const hit = cache?.get(dir);
+  if (hit) return hit;
+  const file = path.join(dir, 'tsconfig.json');
+  const parent = path.dirname(dir);
+  const options = fs.existsSync(file) ? readDecoratorOptions(file, new Set())
+    : parent === dir || path.basename(dir) === 'node_modules' ? {} : decoratorOptions(parent, cache);
+  cache?.set(dir, options);
+  return options;
+}
+
 /**
  * Per-directory cached resolver + package.json `"type"` lookup with bounded LRU transform cache.
  */
 class LoaderFsCache {
+  decoratorCache = new Map<string, DecoratorOptions>();
   maxTransformEntries: number;
   dirCache: Map<string, DirCacheEntry | null>;
   pkgTypeCache: Map<string, 'module' | 'commonjs' | null>;
@@ -473,6 +525,7 @@ class LoaderFsCache {
   }
 
   clear(): void {
+    this.decoratorCache.clear();
     this.dirCache.clear();
     this.pkgTypeCache.clear();
     this.transformCache.clear();
@@ -703,8 +756,9 @@ function transformFile(
   const jsx = options.jsx;
   let target = options.target || 'esnext';
   const emitMap = Boolean(options.sourceMap);
-  const experimentalDecorators = options.experimentalDecorators;
-  const emitDecoratorMetadata = options.emitDecoratorMetadata;
+  const config = mode === 'strip' || options.experimentalDecorators === false ? {} : decoratorOptions(path.dirname(absPath), cache?.decoratorCache);
+  const experimentalDecorators = options.experimentalDecorators ?? config.experimentalDecorators;
+  const emitDecoratorMetadata = options.emitDecoratorMetadata ?? (experimentalDecorators && config.emitDecoratorMetadata);
 
   let format: 'module' | 'commonjs' | null = options.format || null;
   if (!format) {

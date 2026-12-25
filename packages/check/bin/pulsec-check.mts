@@ -15,11 +15,12 @@ const { compilerInfo } = (await import(
   new URL('../compiler.mjs', import.meta.url).href
 )) as typeof import('../src/compiler.mjs')
 
-const HELP = `pulsec-check [files] [-p tsconfig.json] [--cache-dir path] [--json] [--watch] [--stats] [--verbose]
+const HELP = `pulsec-check [files] [-p tsconfig.json] [--cache-dir path] [--json] [--quiet] [--watch] [--stats] [--verbose]
 
   -p, --project <path>  tsconfig file or its directory (default: tsconfig.json)
   --cache-dir <path>    reuse results across runs
   --json                print diagnostics as JSON on stdout
+  --quiet               suppress the default fallback notice
   --watch               poll for changes and print changed diagnostics
   --stats               print the backend, elapsed time and decline reason on stderr
   --verbose             --stats plus the binary or compiler path, every decline reason and native counters
@@ -47,6 +48,9 @@ function fallbackBackend(files: readonly string[], options: ProjectOptions): { n
   }
 }
 
+// Strip terminal control characters from source locations and decline reasons.
+const log = (line: string) => console.error('pulsec-check: ' + line.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' '))
+
 function printStats(
   native: boolean,
   elapsedMs: number,
@@ -55,8 +59,6 @@ function printStats(
   files: readonly string[],
   options: ProjectOptions,
 ): void {
-  // 理由にはソースやパス由来の文字列が入るので、制御文字を端末へ出さない。
-  const log = (line: string) => console.error('pulsec-check: ' + line.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' '))
   const backend = native ? { name: 'pulsec-check-c (native)', path: report.binPath } : fallbackBackend(files, options)
   log(`backend: ${backend.name}, elapsed: ${elapsedMs.toFixed(1)} ms`)
   const [first, ...rest] = report.declineReasons
@@ -77,6 +79,7 @@ try {
       project: { type: 'string', short: 'p' },
       'cache-dir': { type: 'string' },
       json: { type: 'boolean' },
+      quiet: { type: 'boolean' },
       help: { type: 'boolean' },
       watch: { type: 'boolean' },
       stats: { type: 'boolean' },
@@ -95,12 +98,14 @@ try {
     let last: string | undefined
     const wantsStats = values.stats || values.verbose
     function check(): void {
-      const report: NativeCheckReport | undefined = wantsStats ? { declineReasons: [] } : undefined
+      const report: NativeCheckReport | undefined = wantsStats || (!values.quiet && !values.json) ? { declineReasons: [] } : undefined
       const start = performance.now()
       let nativeResults: Diagnostic[] | null = null
       if (project) report?.declineReasons.push('--watch uses the TypeScript session')
       else if (positionals.length) report?.declineReasons.push('explicit file arguments use the TypeScript compiler')
       else nativeResults = tryNativeCheckC(options, process.cwd(), report)
+      if (!wantsStats && report?.binPath && nativeResults === null)
+        log(`native checker declined (${report.declineReasons[0] ?? 'unsupported input'}); falling back to tsc`)
       let results: Diagnostic[] | undefined
       let json: string | undefined
       try {
@@ -108,7 +113,7 @@ try {
         json = JSON.stringify(results)
       } finally {
         // フォールバックが失敗したときこそ理由が要るので、例外でも出す。watchでは結果が変わったときだけ出す。
-        if (report && (json === undefined || json !== last))
+        if (wantsStats && report && (json === undefined || json !== last))
           printStats(nativeResults !== null, performance.now() - start, report, !!values.verbose, positionals, options)
       }
       if (json === last) return
