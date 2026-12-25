@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
@@ -120,4 +120,58 @@ test('--help documents --stats and --verbose', () => {
   assert.equal(res.status, 0)
   assert.match(res.stdout, /--stats/)
   assert.match(res.stdout, /--verbose/)
+})
+
+test('fallback notice is visible by default and optional', { skip }, t => {
+  const { run } = project(t, 'export const x = 1', { noPropertyAccessFromIndexSignature: true })
+  assert.match(run([]).stderr, /^pulsec-check: .*noPropertyAccessFromIndexSignature.*falling back to tsc\n$/)
+  for (const arg of ['--quiet', '--json']) assert.equal(run([arg]).stderr, '')
+})
+
+test('single edits agree with tsc on both clean and erroneous lines', { skip }, t => {
+  const pairs = [
+    ['typeof x === "string"', 'typeof x === "strng"'],
+    ['"symbol" != typeof x', '"symbl" != typeof x'],
+    ['if (b) return 1; return 2', 'if (b) return 1;'],
+    ['switch(b){case true:return 1;default:return 2}', 'switch(b){case true:return 1;}'],
+    ['try{return 1}catch{return 2}', 'try{return 1}catch{}'],
+    ['throw new Error(r.message)', 'throw new Error(1)'],
+    ['throw new TypeError(undefined)', 'throw new TypeError(false)'],
+    ['throw new Error("x", {cause:x})', 'throw new Error(1, {cause:x})'],
+    ['throw new Error()', 'throw new Error({})'],
+  ]
+  for (const side of [0, 1]) {
+    const snippets = pairs.map((pair, i) =>
+      `export function f${i}(x: unknown, b: boolean, r: {message?: string}): ${i < 2 ? 'boolean' : 'number'} { ${i < 2 ? 'return ' : ''}${pair[side]} }`
+    )
+    const { run } = project(t, snippets.join('\n'))
+    const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
+    assert.equal(oracle.status, side, oracle.stderr)
+    const errors: { line: number }[] = JSON.parse(oracle.stdout)
+    // Isolate each edit so one fallback cannot conceal another missed error.
+    for (const [index, source] of snippets.entries()) {
+      const res = project(t, source).run(['--json'])
+      const expected = errors.filter(d => d.line === index + 1).length
+      assert.equal(expected, side, source)
+      assert.equal(res.status, side, source + res.stderr + res.stdout)
+      assert.equal(JSON.parse(res.stdout).length, expected, source)
+    }
+  }
+})
+
+test('typeof comparison matrix agrees with tsc for every operator and operand order', { skip }, t => {
+  const rows = readFileSync(new URL('./typeof.tsv', import.meta.url), 'utf8').trim().split(/\r?\n/).slice(1)
+  const source = rows.map((row, i) => {
+    const [op, order, tag] = row.split('\t')
+    const args = ['typeof x', JSON.stringify(tag)]
+    if (order === 'right') args.reverse()
+    return `export function f${i}(x: unknown) { return ${args.join(' ' + op + ' ')} }`
+  }).join('\n')
+  const { run } = project(t, source)
+  const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
+  const actual = run(['--json', '--stats'])
+  assert.match(actual.stderr, nativeLine)
+  const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
+  assert.equal(diagnostics(oracle.stdout).length, 4)
+  assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout))
 })

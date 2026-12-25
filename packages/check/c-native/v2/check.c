@@ -40412,7 +40412,7 @@ static bool retained_arm(Checker *c, TypeId id, TypeId value, unsigned depth) {
 
 /* synth()の式の種類ごとの規則。長い規則は、決まらなかったときだけ次の段を末尾で呼ぶ。
    段の間では、それまでに調べた結果を引数で渡し、同じ式を調べ直さない。 */
-static bool operands_disjoint(Checker *, uint32_t, uint32_t, TypeId *);
+static bool operands_disjoint(Checker *, uint32_t, uint32_t, uint32_t, TypeId *);
 static TypeId synth_captured_identifier(Checker *, uint32_t, const char *);
 static TypeId synth_global_identifier(Checker *, uint32_t, const char *);
 static TypeId synth_call_receiver(Checker *, uint32_t, uint32_t);
@@ -43501,7 +43501,7 @@ static TypeId synth_new_fallback(Checker *c, uint32_t i) {
         builtin(c, child(c, i, 0), "RangeError") || builtin(c, child(c, i, 0), "ReferenceError") ||
         builtin(c, child(c, i, 0), "SyntaxError") || builtin(c, child(c, i, 0), "URIError") ||
         builtin(c, child(c, i, 0), "EvalError")) &&
-        check_expr(c, child(c, i, 1), TYPE_STRING, child(c, i, 1)) != TYPE_POISON)
+        check_expr(c, child(c, i, 1), pair(c, TYPE_STRING, TYPE_UNDEFINED), child(c, i, 1)) != TYPE_POISON)
       return TYPE_EXCEPTION;
     return TYPE_POISON;
 }
@@ -45341,14 +45341,14 @@ static TypeId synth_binary_right(Checker *c, uint32_t i, uint32_t left, uint32_t
     if (b == TYPE_POISON)
       return TYPE_POISON;
     if (v2_check_needs_overlap_check(v2_check_is_equality_op(op), c->project->lint, raw[0], raw[1]) &&
-        operands_disjoint(c, left, right, raw))
+        operands_disjoint(c, i, left, right, raw))
       return decline(c, i, "comparison without overlap"), TYPE_POISON;
     return synth_binary_result(c, i, left, right, op, a, b);
 }
 
 /* TS2367: プリミティブとリテラルだけからなる型どうしで、共通する値がない比較。
    それ以外の型は重なりを言い切れないので、後段の判定に任せる。rawは作業用に書き換える。 */
-static bool operands_disjoint(Checker *c, uint32_t left, uint32_t right, TypeId *raw) {
+static bool operands_disjoint(Checker *c, uint32_t comparison, uint32_t left, uint32_t right, TypeId *raw) {
       uint32_t operands[2] = {left, right};
       TypeId left_type = raw[0], right_type = raw[1];
       const char *spelled[2] = {NULL, NULL};
@@ -45364,6 +45364,18 @@ static bool operands_disjoint(Checker *c, uint32_t left, uint32_t right, TypeId 
           disjoint &= spelled[s] != NULL;
         } else
           disjoint &= v2_check_is_comparable_operand_kind(kind);
+      }
+      for (unsigned s = 0; s < 2; s++) {
+        if (node(c, operands[s]).kind == KTypeOfExpression && node(c, operands[1 - s]).kind == KStringLiteral) {
+          const char *tag = spelled[1 - s];
+          /* Escapes need the compiler's cooked literal value. */
+          if (!tag || strchr(tag, '\\'))
+            return true;
+          if (!(eq(tag, "string") || eq(tag, "number") || eq(tag, "bigint") || eq(tag, "boolean") ||
+                eq(tag, "symbol") || eq(tag, "undefined") || eq(tag, "object") || eq(tag, "function")))
+            diagnostic(c, comparison, 2367, "This comparison appears to be unintentional because the literal is not a possible typeof result.");
+          return false;
+        }
       }
       /* 1巡目は絞り込んだ型で調べる。重ならなければ、別の場所の代入で古くなり得る絞り込みを外して調べ直す。 */
       for (unsigned round = 0; disjoint && round < 2; round++) {
@@ -52912,11 +52924,18 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
     return false;
   bool partial = !c->terminated && c->inferred != TYPE_NEVER;
   if (partial) {
-    if (explicit_type && v2_relate(&c->graph, TYPE_UNDEFINED, c->expected) == REL_FALSE)
+    Relation undef = explicit_type ? v2_relate(&c->graph, TYPE_UNDEFINED, c->expected) : REL_TRUE;
+    if (undef == REL_MAYBE)
+      return decline(c, i, "uncertain fallthrough return type");
+    if (undef == REL_FALSE)
       diagnostic(c, child(c, i, j), 2366, "Function lacks ending return statement and return type does not include 'undefined'.");
-    else if (c->project->implicit_returns && (!explicit_type ||
-             (c->expected != TYPE_ANY && v2_relate(&c->graph, TYPE_VOID, c->expected) == REL_FALSE)))
-      diagnostic(c, explicit_type ? child(c, i, j) : function_name, 7030, "Not all code paths return a value.");
+    else if (c->project->implicit_returns && (!explicit_type || c->expected != TYPE_ANY)) {
+      Relation accepts_void = explicit_type ? v2_relate(&c->graph, TYPE_VOID, c->expected) : REL_FALSE;
+      if (accepts_void == REL_MAYBE)
+        return decline(c, i, "uncertain implicit return type");
+      if (accepts_void == REL_FALSE)
+        diagnostic(c, explicit_type ? child(c, i, j) : function_name, 7030, "Not all code paths return a value.");
+    }
   }
   if (!partial && !c->terminated && explicit_type && c->expected != TYPE_VOID && c->expected != TYPE_UNDEFINED && c->expected != TYPE_ANY &&
       v2_relate(&c->graph, TYPE_VOID, c->expected) != REL_TRUE && v2_relate(&c->graph, TYPE_UNDEFINED, c->expected) != REL_TRUE)

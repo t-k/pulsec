@@ -122,3 +122,19 @@ test('CLI & buildDependencyGraph: missing entry or --affected target exits 2 and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('cycles through aliases in circular Vite project references', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cwd, 'app'));
+  const write = (name: string, data: string) => fs.writeFileSync(path.join(cwd, name), data);
+  write('tsconfig.json', '{"files":[],"references":[{"path":"./tsconfig.app.json"}]}');
+  write('tsconfig.app.json', '{"references":[{"path":"./app"}]}');
+  write('app/tsconfig.json', '{"references":[{"path":".."}],"compilerOptions":{"baseUrl":"src","paths":{"@/*":["*"]}}}');
+  fs.mkdirSync(path.join(cwd, 'app/src'));
+  write('app/src/a.ts', 'import "@/b"');
+  write('app/src/b.ts', 'import "@/a"');
+  const res = spawnSync(process.execPath, [binPath, '--cycles', '--json', '--tsconfig', 'tsconfig.json', 'app/src/a.ts'], { cwd, encoding: 'utf8' });
+  assert.equal(res.status, 1, res.stderr + res.stdout);
+  assert.equal(JSON.parse(res.stdout).cycles.length, 1);
+});

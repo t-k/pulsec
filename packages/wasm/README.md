@@ -32,7 +32,7 @@ Only file URLs load Node's filesystem module. Each initialization creates an ind
 
 ## API and limits
 
-- `strip(code, { tsx })` erases types and lowers supported TypeScript constructs. Enable `tsx` for JSX and TSX with the automatic React runtime.
+- `strip(code, { tsx })` erases types and lowers supported TypeScript constructs. The JavaScript wrapper parses the output with Acorn before returning it and throws a SyntaxError for invalid JavaScript. Enable `tsx` for JSX and TSX with the automatic React runtime.
 - `dts(code, { tsx })` emits declarations for supported module forms. Explicit annotations help avoid unsupported inference.
 - `analyze(code, { tsx, cjs })` returns arrays of module specifiers and exported names in encounter order. CommonJS detection defaults to true. Dynamic expressions and names behind wildcard exports are unresolved. Specifier text preserves source escapes.
 - `minify(code, { typescript, tsx, identifiers })` minifies JavaScript. Enable `typescript` or `tsx` to strip first. Identifier mangling is opt-in.

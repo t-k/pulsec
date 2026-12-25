@@ -36,6 +36,20 @@ if (!existsSync(file) && (!hasLinker || spawnSync(clang, ['--version']).status !
       })
     })
   }
+  test('strip rejects invalid JavaScript after erasure or lowering', async () => {
+    const api = await init(module)
+    assert.throws(() => api.strip('export const a: number = ;'), SyntaxError)
+    for (const source of [
+      'enum E { A }', 'namespace N { export const x = 1 }',
+      'class C { constructor(public x: number) {} }', '@dec class C {}',
+      'const f = <T,>(x: T): T => x as T', 'const a: number = ;',
+    ]) {
+      let code: string
+      try { code = api.strip(source).code }
+      catch (error) { assert.ok(error instanceof SyntaxError); continue }
+      new Script(code)
+    }
+  })
   test('scripts, empty input and rejected syntax', async () => {
     const api = await init(bytes)
     for (const fn of [api.strip, api.dts, api.minify]) assert.equal(fn('').code, '')
