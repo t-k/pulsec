@@ -31,6 +31,9 @@ export const FEATURE_VALUES = Object.freeze({
   topThisArgs: ['off', 'on'],
   unusedImport: ['off', 'on'],
   legacy: ['off', 'on'],
+  exportStarAs: ['off', 'on'],
+  noSemi: ['off', 'on'],
+  varRedecl: ['off', 'on'],
   cjsProxy: ['off', 'default', 'named', 'unused', 'namespace', 'namespaceUnused', 'require', 'reexport', 'bare', 'lazyNamed'],
 });
 
@@ -197,6 +200,31 @@ export function generateBundlerCase3(seed, features) {
     if (trapContract) {
       imports.push('import { pxv as pxvIn } from "./d.mjs";');
       outs.push('pxv: await pxvIn');
+    }
+    if (f.exportStarAs === 'on') {
+      files['ns_leaf.mjs'] = 'export const alpha = 10;\nexport function inc(x) { return x + 1; }\n';
+      files['ns_barrel.mjs'] = 'export * as zns from "./ns_leaf.mjs";\n';
+      imports.push('import { zns } from "./ns_barrel.mjs";');
+      outs.push('zns: [zns.alpha, zns.inc(4)]');
+    }
+    if (f.noSemi === 'on') {
+      files['nosemi.mjs'] = [
+        'let ran = 0',
+        'const bumpNoSemi = () => { ran += 3 }',
+        'bumpNoSemi()',
+        'export const noSemiVal = ran',
+      ].join('\n') + '\n';
+      imports.push('import { noSemiVal } from "./nosemi.mjs";');
+      outs.push('noSemiVal');
+    }
+    if (f.varRedecl === 'on') {
+      files['varredecl.mjs'] = [
+        'var vr = 1;',
+        'var vr = vr + 2;',
+        'export const vrOut = vr;',
+      ].join('\n') + '\n';
+      imports.push('import { vrOut } from "./varredecl.mjs";');
+      outs.push('vrOut');
     }
     if (f.evalForm !== 'none') {
       const form = EVAL_FORMS[f.evalForm];

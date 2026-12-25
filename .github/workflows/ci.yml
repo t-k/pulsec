@@ -54,17 +54,34 @@ jobs:
       - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
-      - name: Test pure C11 type-aware lint and check engine (release + ASan/UBSan)
+      - name: Run root quality and security tests
+        run: node --test test/test-quality-gates.test.mts test/nul-byte-safety.test.mts test/ts7-compat-and-strip-warning.test.mts test/security-untrusted-repo.test.mts
+      - name: Build pure C11 type-aware lint and check engine
+        if: runner.os != 'Windows'
+        working-directory: packages/check/c-native
+        run: |
+          node build.mts
+      - name: Test pure C11 type-aware lint and check engine (unit + release + ASan/UBSan)
         if: (matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15') && matrix.node == '24'
         working-directory: packages/check/c-native
         run: |
           node build.mts --unit
           ./build/core-test
-          node build.mts
           node test/run.mts ../build/pulsec-check-c
           PULSEC_C_OUT=build/check-san node build.mts --sanitize
           node test/run.mts build/check-san
           rm -rf build
+      - name: Install clang/lld and build @pulsec/wasm
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang lld
+          fi
+          node packages/wasm/native/build.mts
+      - name: Run native compiler libFuzzer smoke test (ASan/UBSan)
+        if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
+        run: node scripts/fuzz-compiler-native.mts --smoke --seconds 15
       - name: Build the optional lint matcher
         if: runner.os != 'Windows'
         run: node packages/lint/native/build.mts
@@ -142,11 +159,10 @@ jobs:
             three-way-failures
             three-way-report.json
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3
 
   test-quality-gates:
     name: Test Quality Gates
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -160,6 +176,7 @@ jobs:
       - name: Run quality gate unit tests
         run: node --test test/test-quality-gates.test.mts
       - name: Check test companion requirement
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node scripts/check-test-companion.mts --base "$BASE_SHA"

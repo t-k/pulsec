@@ -16,9 +16,9 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   seconds: { type: 'string', default: '60' }, jobs: { type: 'string', default: '1' },
   'max-bytes': { type: 'string', default: '8192' }, artifacts: { type: 'string', default: 'build/compiler-fuzz' },
-  'scalar-scans': { type: 'boolean' },
+  'scalar-scans': { type: 'boolean' }, smoke: { type: 'boolean' },
 } });
-assert.ok(positionals.length, 'Pass one or more JSON corpora');
+assert.ok(positionals.length || values.smoke, 'Pass one or more JSON corpora (or --smoke)');
 const home = process.env.HOME || '';
 const clang = [
   process.env.TMT_FUZZ_CLANG,

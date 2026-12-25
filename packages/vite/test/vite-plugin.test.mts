@@ -1227,3 +1227,58 @@ test('@pulsec/vite Solid package detection rejects unsafe multi-segment names an
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vite omits resolveId/load hooks when jsx !== solid and delegates Vite 8 production builds to Rolldown OXC', () => {
+  const plugin = pulsec();
+  assert.equal(plugin.resolveId, undefined);
+  assert.equal(plugin.load, undefined);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite8-build-'));
+  try {
+    const buildCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp },
+      { command: 'build', mode: 'production' },
+    );
+    assert.equal(buildCfg, undefined, 'Vite 8 production build must not disable Rolldown OXC');
+    assert.equal(
+      plugin.transform('export const x: number = 1;\n', path.join(tmp, 'src', 'index.ts')),
+      null,
+      'Vite 8 production build passthrough must skip JS transform hook',
+    );
+
+    // Dev serve still activates pulsec transform
+    const serveCfg = plugin.config.call(
+      { meta: { viteVersion: '8.3.5', rolldownVersion: '1.0.0' } },
+      { root: tmp },
+      { command: 'serve', mode: 'development' },
+    );
+    assert.ok(serveCfg && serveCfg.oxc && serveCfg.oxc.exclude instanceof RegExp);
+    const out = plugin.transform('export const x: number = 1;\n', path.join(tmp, 'src', 'index.ts'));
+    assert.ok(out && /export const x\s*=\s*1;/.test(out.code));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('@pulsec/vite warns when jsx: solid is used with solid-js 2.x', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-solid2-'));
+  const prevWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  try {
+    const solidDir = path.join(tmp, 'node_modules', 'solid-js');
+    fs.mkdirSync(solidDir, { recursive: true });
+    fs.writeFileSync(path.join(solidDir, 'package.json'), JSON.stringify({ name: 'solid-js', version: '2.0.0' }));
+    const plugin = pulsec({ jsx: 'solid' });
+    plugin.config({ root: tmp }, { command: 'build', mode: 'production' });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /solid-js@2\.0\.0/);
+    assert.match(warnings[0], /Solid 1\.x/);
+  } finally {
+    console.warn = prevWarn;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

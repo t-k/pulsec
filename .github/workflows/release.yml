@@ -32,21 +32,44 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '26'
           package-manager-cache: false
-      - name: Verify release tag matches package.json version
+      - name: Verify release tag format, main ancestry, and package.json version
         run: |
+          case "${GITHUB_REF_NAME}" in
+            v[0-9]*) ;;
+            *)
+              echo "Release tag (${GITHUB_REF_NAME}) must start with v<major>" >&2
+              exit 1
+              ;;
+          esac
           pkg_ver=$(node -p "require('./package.json').version")
           tag_ver="${GITHUB_REF_NAME#v}"
           if [ "$pkg_ver" != "$tag_ver" ]; then
             echo "Tag version ($tag_ver) does not match package.json version ($pkg_ver)" >&2
             exit 1
           fi
+          git fetch origin main --depth=50 >/dev/null 2>&1 || true
+          if git show-ref --verify --quiet refs/remotes/origin/main; then
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "Release commit $(git rev-parse HEAD) is not on main" >&2
+              exit 1
+            fi
+          fi
       - run: npm ci
-      - name: Build native compiler and TypeScript sources
-        run: npm run build
+      - name: Build native compiler, check engine, lint matcher, and @pulsec/wasm
+        run: |
+          npm run build
+          (cd packages/check/c-native && node build.mts)
+          node packages/lint/native/build.mts
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang lld
+          fi
+          node packages/wasm/native/build.mts
       - name: Verify registry signatures and provenance of installed dependencies
         run: |
           # npm treats semver references to the unpublished root as registry
@@ -71,6 +94,10 @@ jobs:
       - name: Verify internal workspace dependency versions
         run: npm run check:workspace-deps && node --test test/check-workspace-deps.test.mts
       - run: npm test
+      - name: Run root quality and security tests
+        run: node --test test/test-quality-gates.test.mts test/nul-byte-safety.test.mts test/ts7-compat-and-strip-warning.test.mts test/security-untrusted-repo.test.mts
+      - name: Run native compiler libFuzzer smoke test (ASan/UBSan)
+        run: node scripts/fuzz-compiler-native.mts --smoke --seconds 15
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/css, @pulsec/bundler, @pulsec/check, @pulsec/lint, @pulsec/lsp, @pulsec/test, @pulsec/wasm)
         run: |
           node --test packages/node/test/*.test.mts packages/vite/test/*.test.mts packages/vitest/test/*.test.mts packages/dts/test/*.test.mts packages/analyzer/test/*.test.mts packages/minifier/test/*.test.mts packages/css/test/*.test.mts packages/bundler/test/*.test.mts packages/check/test/*.test.mts packages/lint/test/*.test.mts packages/lsp/test/*.test.mts packages/test/test/*.test.mts packages/wasm/test/*.test.mts
