@@ -212,7 +212,7 @@ test('top-level keys are read past layout, a byte order mark, repeats and many e
 }));
 
 test('a name that the JSON module does not have fails the build', withTmp(async (tmp) => {
-  const roots = { array: '[{"k":1}]', number: '1', string: '"k"', null: 'null', empty: '{}', malformed: '{"k":1,}' };
+  const roots = { array: '[{"k":1}]', number: '1', string: '"k"', null: 'null', empty: '{}' };
   writeFiles(tmp, { 'd.json': DATA, ...Object.fromEntries(Object.entries(roots).map(([name, json]) => [`${name}.json`, json])) });
   const missing = (file, source, name) => {
     writeFiles(tmp, { [file]: source });

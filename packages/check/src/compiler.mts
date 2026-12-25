@@ -152,26 +152,39 @@ function requiredError(detail?: string): TsError {
   )
 }
 
+const UNTRUSTED_CWD_HINT =
+  'TypeScript 5.9.3-6.x is required, and the one of the working directory is not loaded because that directory is not trusted (--no-config). Install typescript@6 next to pulsec, or set PULSEC_TS_PATH to the path of a compiler you trust.'
+
 let cachedKey: string | null = null
 let cachedInfo: CompilerInfo | null = null
 export let ts: TsModule
 
+/**
+ * Loading a compiler runs its code, so a package under the working directory must not be loaded when that directory is
+ * not trusted. `PULSEC_TS_UNTRUSTED_CWD=1`, which `pulsec-lint --no-config` sets, limits the search to the installation
+ * of this package. A path in `PULSEC_TS_PATH` that is absolute or starts with `.` is the choice of the user and stays.
+ */
+function isCwdUntrusted(): boolean {
+  return process.env.PULSEC_TS_UNTRUSTED_CWD === '1'
+}
+
 export function compilerInfo(): CompilerInfo {
   const envPath = process.env.PULSEC_TS_PATH || ''
   const cwd = process.cwd()
-  const key = `${envPath}\0${cwd}`
+  const untrusted = isCwdUntrusted()
+  const key = `${envPath}\0${cwd}\0${untrusted}`
   if (cachedKey === key && cachedInfo) {
     ts = cachedInfo.ts
     return cachedInfo
   }
-  const searchPaths = [cwd, import.meta.dirname]
+  const searchPaths = untrusted ? [import.meta.dirname] : [cwd, import.meta.dirname]
   let info: CompilerInfo | null = null
 
   if (envPath) {
     let resolved: string | null = null
     let pkgOnly = false
     const absCandidate = resolve(cwd, envPath)
-    if (isAbsolute(envPath) || envPath.startsWith('.') || existsSync(absCandidate)) {
+    if (isAbsolute(envPath) || envPath.startsWith('.') || (!untrusted && existsSync(absCandidate))) {
       try {
         resolved = require.resolve(absCandidate)
       } catch (err: unknown) {
@@ -213,7 +226,7 @@ export function compilerInfo(): CompilerInfo {
     }
     if (!info) {
       if (invalidPrimary) throw unsupportedError(invalidPrimary.version, invalidPrimary.path)
-      throw requiredError()
+      throw requiredError(untrusted ? UNTRUSTED_CWD_HINT : undefined)
     }
   }
 

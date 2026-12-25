@@ -1,4 +1,5 @@
 export type BundleFormat = 'esm' | 'cjs' | 'iife';
+export type BundlePlatform = 'node' | 'browser' | 'neutral';
 
 export interface BundleOptions {
   entry?: string;
@@ -9,6 +10,15 @@ export interface BundleOptions {
   /** iife only: the variable, or a dotted property path such as `a.b.Lib`, that receives the exports. */
   globalName?: string;
   external?: string[];
+  /**
+   * Where the bundle runs, which decides the entry that a package offers. `node` (the default) reads the `node` branch of
+   * `exports`, else `module` before `main`. `browser` reads the `browser` branch, else the main fields `browser`,
+   * `module` and `main` in that order. `neutral` takes no platform branch, else `module` before `main`. A `require()`
+   * prefers `main` to `module`. `format` does not change the platform.
+   */
+  platform?: BundlePlatform;
+  /** Conditions of `exports` and `imports` to take besides `import` or `require`, `default` and those of `platform`. */
+  conditions?: string[];
   define?: Record<string, string>;
   treeshake?: boolean;
   minify?: boolean;

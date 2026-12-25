@@ -25,7 +25,8 @@ const RULES = new Map(strict.map((rule) => [rule.name, rule]))
 const HELP = `pulsec-lint [files or directories] [options]
 
   --config <path>       load rules and options from a module
-  --no-config           do not look for pulsec-lint.config.{mjs,js,cjs,mts,ts} in the working directory
+  --no-config           do not run code from the working directory: neither pulsec-lint.config.{mjs,js,cjs,mts,ts}
+                        nor its node_modules/typescript
   --preset <name>       use a built-in rule set: ${[...PRESETS.keys()].join(', ')}
   --rule <name[,name]>  use built-in rules, repeatable: ${[...RULES.keys()].join(', ')}
   --tsconfig <path>     use this TypeScript project (default: tsconfig.json in the working directory)
@@ -185,6 +186,8 @@ async function main(): Promise<void> {
   if (v.watch && v.fix) throw new Error('Use --fix separately from --watch')
   if (v.config !== undefined && v['no-config']) throw new Error('Use --config separately from --no-config')
   if (v.tsconfig !== undefined && v['no-tsconfig']) throw new Error('Use --tsconfig separately from --no-tsconfig')
+  // Loading a compiler runs it. `compilerInfo` reads this on the first use, which comes later.
+  if (v['no-config']) process.env.PULSEC_TS_UNTRUSTED_CWD = '1'
   const rules = selectRules(v.preset, v.rule ?? [])
   if (rules && v.syntax) throw new Error('Use --syntax separately from --preset and --rule')
   const config = v.config ?? (v['no-config'] ? undefined : findConfig())

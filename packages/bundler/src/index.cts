@@ -16,6 +16,8 @@ interface NativeBundleConfig {
   jsxError?: string;
   globalName?: string;
   external?: string[];
+  /** Export conditions besides those of the platform: see `callNative`. */
+  conditions?: string[];
   /** tsconfig `paths` and `baseUrl` as pattern, absolute target, pattern, ... in the order they are tried. */
   pathPairs?: string[];
   defineKeys?: string[];
@@ -49,6 +51,17 @@ function loadNativeBundler(): NativeBundler {
 }
 
 const native = loadNativeBundler();
+const { packageResolution, createPackageResolver } = require('./resolution.cjs') as {
+  packageResolution(options: Partial<BundlerTypes.BundleOptions>): { platform: BundlerTypes.BundlePlatform; conditions: string[] };
+  createPackageResolver(
+    analyzer: typeof import('../../analyzer/index.js'),
+    options: Partial<BundlerTypes.BundleOptions>,
+    resolverOptions: import('../../analyzer/index.js').ResolverOptions
+  ): import('../../analyzer/index.js').FastModuleResolver;
+};
+const { writeOutputs } = require('./output.cjs') as {
+  writeOutputs(outDir: string, bases: string[], files: Array<{ name: string; text: string }>): void;
+};
 const { FORMAT, FLAG } = native;
 
 const JSX_MODE = {
@@ -56,6 +69,19 @@ const JSX_MODE = {
   CLASSIC: 1,
   SOLID: 3,
 } as const;
+
+/** TMT_BND_OPT_PLATFORM_* of native/compiler/bundler.h. */
+const PLATFORM_FLAG: Record<BundlerTypes.BundlePlatform, number> = { node: 0, browser: 1 << 9, neutral: 1 << 10 };
+
+/** TMT_BND_CONDITION_PREFIX of native/compiler/bundler.h. */
+const CONDITION_PREFIX = '\x01condition:';
+
+// The native binding has no property for conditions. They travel in `external`, behind a prefix no specifier has.
+function callNative(cfg: NativeBundleConfig): NativeBundleResult {
+  if (!cfg.conditions?.length) return native.bundleNative(cfg);
+  const external = [...(cfg.external ?? []), ...cfg.conditions.map((name) => CONDITION_PREFIX + name)];
+  return native.bundleNative({ ...cfg, external });
+}
 
 function stripJsonc(raw: string): string {
   let out = '';
@@ -415,6 +441,9 @@ function buildNativeConfig(options: Partial<BundlerTypes.BundleOptions> = {}): N
   if (options.resolveNodeModules !== false) flags |= FLAG.RESOLVE_NM;
   if (options.hmr === true) flags |= FLAG.HMR_RUNTIME;
 
+  const { platform, conditions } = packageResolution(options);
+  flags |= PLATFORM_FLAG[platform];
+
   const cfg: NativeBundleConfig = {
     entries: entries.map(String),
     cwd: options.cwd ? path.resolve(options.cwd) : process.cwd(),
@@ -436,6 +465,8 @@ function buildNativeConfig(options: Partial<BundlerTypes.BundleOptions> = {}): N
   if (Array.isArray(options.external) && options.external.length > 0) {
     cfg.external = options.external.map(String);
   }
+
+  if (conditions.length > 0) cfg.conditions = conditions;
 
   if (options.define && typeof options.define === 'object') {
     const keys = Object.keys(options.define);
@@ -517,7 +548,7 @@ function bundleEachEntry(cfg: NativeBundleConfig): NativeBundleResult {
   const taken = new Set<string>();
   const done = new Set<string>();
   for (const entry of cfg.entries) {
-    const res = native.bundleNative({ ...cfg, entries: [entry] });
+    const res = callNative({ ...cfg, entries: [entry] });
     // The same module named twice (`e.mjs`, `./e.mjs`, `e`) is one entry. The native resolver decides what is
     // the same: it knows the extensions it completes and which virtual files are distinct.
     const resolved = res.chunks.find((chunk) => chunk.isEntry)?.entryPoint ?? undefined;
@@ -537,7 +568,7 @@ function bundleEachEntry(cfg: NativeBundleConfig): NativeBundleResult {
   }
   // Shared dependencies across distinct entries must be counted once in graph-wide module totals, matching splitting: true.
   if (done.size > 1) {
-    const whole = native.bundleNative(cfg);
+    const whole = callNative(cfg);
     merged.totalModules = whole.totalModules;
     merged.liveModules = whole.liveModules;
   }
@@ -557,7 +588,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     (spec.startsWith('.') || path.isAbsolute(spec) || mappedStyle(spec) !== undefined);
   const external = (spec: string) => cfg.external?.some(prefix => spec === prefix || spec.startsWith(prefix + '/')) ?? false;
   const files = virtual ? options.files : undefined;
-  const resolver = new analyzer.FastModuleResolver({
+  const resolver = createPackageResolver(analyzer, options, {
     fileMap: files,
     external: spec => isStyle(spec) || external(spec),
     resolveNodeModules: options.resolveNodeModules !== false,
@@ -664,7 +695,7 @@ function assertInputsKept(cfg: NativeBundleConfig, outputs: string[], styles: It
   }
   if (existing.size === 0) return;
   // The source maps name every module of the graph, also one of which nothing is left in the output.
-  const graph = native.bundleNative({ ...cfg, format: FORMAT.ESM, flags: cfg.flags | FLAG.SOURCEMAP });
+  const graph = callNative({ ...cfg, format: FORMAT.ESM, flags: cfg.flags | FLAG.SOURCEMAP });
   const modules = graph.chunks.flatMap((chunk) => typeof chunk.map === 'string' ? (JSON.parse(chunk.map) as { sources: string[] }).sources : []);
   for (const input of [...modules, ...styleInputs(styles)]) {
     const id = identity(path.resolve(cfg.cwd, input));
@@ -689,7 +720,7 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
     };
   }
   const cfg = buildNativeConfig(options);
-  const run = () => cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : native.bundleNative(cfg);
+  const run = () => cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : callNative(cfg);
   let res: NativeBundleResult;
   let cssAssets: BundlerTypes.BundleChunk[] | undefined;
   let styleFiles: string[] = [];
@@ -735,16 +766,10 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
       });
       assertInputsKept(cfg, outputs, styleFiles);
     }
-    fs.mkdirSync(outDir, { recursive: true });
-    for (let i = 0; i < res.chunks.length; i++) {
-      const ch = res.chunks[i];
-      const outPath = path.join(outDir, ch.fileName);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, ch.code, 'utf8');
-      if (ch.map) {
-        fs.writeFileSync(`${outPath}.map`, ch.map, 'utf8');
-      }
-    }
+    writeOutputs(outDir, [process.cwd(), cfg.cwd], res.chunks.flatMap((ch) => {
+      const code = { name: ch.fileName, text: ch.code };
+      return ch.map ? [code, { name: `${ch.fileName}.map`, text: ch.map }] : [code];
+    }));
   }
 
   const code = res.chunks.length > 0 ? res.chunks[0].code : '';

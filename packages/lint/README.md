@@ -22,7 +22,7 @@ Type-aware rules use `tsconfig.json` in the working directory unless `--tsconfig
 
 On TypeScript 7, or without TypeScript, the type-aware rules run only through the native `pulsec-check-c`, which needs a tsconfig. When it cannot run them, the CLI exits with status 2 and prints the reason, such as `unsupported compilerOptions.allowJs=true` or a TypeScript file outside the tsconfig. It never drops requested or default rules to report success. Pass `--syntax` if `no-debugger` alone is enough.
 
-Without `--config`, the CLI loads the first of `pulsec-lint.config.mjs`, `.js`, `.cjs`, `.mts` and `.ts` in the working directory. Parent directories are not searched. The config is an executable module, so pass `--no-config` when linting a directory you do not trust.
+Without `--config`, the CLI loads the first of `pulsec-lint.config.mjs`, `.js`, `.cjs`, `.mts` and `.ts` in the working directory. Parent directories are not searched. The config is an executable module, so pass `--no-config` when linting a directory you do not trust. That option also keeps the CLI from loading the TypeScript installed in the working directory: it uses the one installed next to pulsec, or the one that an absolute `PULSEC_TS_PATH` names. `PULSEC_TS_UNTRUSTED_CWD=1` does the same for the programmatic API.
 
 `--preset recommended` or `--preset strict` selects a built-in rule set. `--rule` selects built-in rules by name and can be repeated or comma-separated. The two add up. They replace the `rules` of a config file, whose other options still apply. Unknown names exit with status 2.
 

@@ -2928,8 +2928,11 @@ static bool fast_strip_jsx_expr(fs_t *p, fs_lower_buf_t *dst, uint32_t jsx_depth
   return buf_puts(dst, p->size, ")");
 }
 
+/* Elements inside elements that the fast path lowers; `jsx_max_depth` of lowering.c is the same bound. */
+#define FS_JSX_MAX_DEPTH 128U
+
 static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_depth) {
-  if (jsx_depth > 32 || !p->jsx_key_scratch) return false;
+  if (jsx_depth > FS_JSX_MAX_DEPTH || !p->jsx_key_scratch) return false;
   fs_lower_buf_t local_key_buf = {0};
   const bool use_local_key = (target == p->jsx_key_scratch);
   fs_lower_buf_t *key_buf = use_local_key ? &local_key_buf : p->jsx_key_scratch;

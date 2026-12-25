@@ -824,11 +824,24 @@ static bool is_env_condition_key(const char *key) {
   return bnd_is_env_condition_n((const uint8_t *)key, strlen(key));
 }
 
+/* True when the build takes the branch of an `exports` or `imports` object under the condition `key`: `default`, the
+ * kind of request, the ones of the platform and those that the caller added. */
+static bool bnd_condition_active(const tmt_bnd_options_t *opts, const char *key, bool is_require) {
+  if (strcmp(key, "default") == 0 || strcmp(key, is_require ? "require" : "import") == 0) return true;
+  if (opts->platform == TMT_BND_PLATFORM_NODE && strcmp(key, "node") == 0) return true;
+  if (opts->platform == TMT_BND_PLATFORM_BROWSER && strcmp(key, "browser") == 0) return true;
+  if (opts->platform != TMT_BND_PLATFORM_NEUTRAL && !is_require && strcmp(key, "module") == 0) return true;
+  for (uint32_t i = 0; i < opts->condition_count; i++) {
+    if (strcmp(key, opts->conditions[i]) == 0) return true;
+  }
+  return false;
+}
+
 /* Extract first matching target path string from an exports value (string or conditional object).
  * Honors Node.js key-order precedence and separates `import` vs `require` conditions.
  * `*out_blocked` is set when the value is decided but gives no target: `null`, or a path that leaves the package. The
  * conditions after it are then not tried, as in Node.js. `is_imports` allows the bare specifiers of an `imports` field. */
-static char *json_extract_export_target(const char *s, size_t len, size_t *pos, int depth, bool is_require, bool is_imports,
+static char *json_extract_export_target(const tmt_bnd_options_t *opts, const char *s, size_t len, size_t *pos, int depth, bool is_require, bool is_imports,
                                         bool *out_blocked, bool *out_env_cond, bool *out_oom) {
   *out_blocked = false;
   if (!json_skip_ws(s, len, pos)) return NULL;
@@ -862,7 +875,7 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     while (json_skip_ws(s, len, pos) && s[*pos] != ']') {
       size_t before = *pos;
       bool el_blocked = false;
-      if (!best && !(out_oom && *out_oom)) best = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &el_blocked, out_env_cond, out_oom);
+      if (!best && !(out_oom && *out_oom)) best = json_extract_export_target(opts, s, len, pos, depth + 1, is_require, is_imports, &el_blocked, out_env_cond, out_oom);
       else json_skip_value(s, len, pos);
       if (el_blocked) any_blocked = true;
       if (*pos == before) json_skip_value(s, len, pos);
@@ -906,18 +919,15 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     bool is_env = is_env_condition_key(key) || !is_known_non_env;
     bool is_def = (strcmp(key, "default") == 0);
     if (is_env) saw_env = true;
-    bool match = is_require
-      ? (strcmp(key, "require") == 0 || strcmp(key, "node") == 0 || is_def)
-      : (strcmp(key, "import") == 0 || strcmp(key, "module") == 0 ||
-         is_def || strcmp(key, "node") == 0);
-    bool ignored_branch = (strcmp(key, "types") == 0) ||
+    bool match = bnd_condition_active(opts, key, is_require);
+    bool ignored_branch = !match && ((strcmp(key, "types") == 0) ||
                           (is_require && (strcmp(key, "import") == 0 || strcmp(key, "module") == 0)) ||
-                          (!is_require && strcmp(key, "require") == 0);
+                          (!is_require && strcmp(key, "require") == 0));
     bool def_is_str = (is_def && json_skip_ws(s, len, pos) && s[*pos] == '"');
     if (out_env_cond && !ignored_branch) {
       bool branch_env = false;
       bool br_blocked = false;
-      char *br = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &br_blocked, &branch_env, out_oom);
+      char *br = json_extract_export_target(opts, s, len, pos, depth + 1, is_require, is_imports, &br_blocked, &branch_env, out_oom);
       if (branch_env) { saw_env = true; all_same = false; }
       if (!br) {
         if (is_env || is_def) all_same = false;
@@ -931,7 +941,7 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
       if (!res && !blocked && match && br && !(out_oom && *out_oom)) res = br;
       else free(br);
     } else if (!res && !blocked && match && !(out_oom && *out_oom)) {
-      res = json_extract_export_target(s, len, pos, depth + 1, is_require, is_imports, &blocked, out_env_cond, out_oom);
+      res = json_extract_export_target(opts, s, len, pos, depth + 1, is_require, is_imports, &blocked, out_env_cond, out_oom);
     } else {
       json_skip_value(s, len, pos);
     }
@@ -1203,7 +1213,7 @@ static char *subst_pattern_target(const char *target, const char *cap, size_t ca
 }
 
 /* Resolve package.json `imports` (`#...` subpath imports, supporting exact keys and `*` patterns). */
-static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spec, bool is_require, bool *out_env_cond, bool *out_oom) {
+static char *pkg_json_resolve_imports(const tmt_bnd_options_t *opts, const char *s, size_t len, const char *spec, bool is_require, bool *out_env_cond, bool *out_oom) {
   size_t pos = 0;
   if (out_env_cond) *out_env_cond = false;
   if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return NULL;
@@ -1235,14 +1245,14 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
           exact_env = false;
           exact_seen = true;
           bool blocked = false;
-          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, true, &blocked, &exact_env, &oom);
+          exact_match = json_extract_export_target(opts, s, len, &pos, 0, is_require, true, &blocked, &exact_env, &oom);
         } else {
           const char *cap = NULL;
           size_t cap_len = 0;
           int plen = match_subpath_pattern(ik, spec, &cap, &cap_len);
           if (plen > best_plen || (plen >= 0 && plen == best_plen && strlen(ik) > best_klen)) {
             bool cur_env = false, blocked = false;
-            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, true, &blocked, &cur_env, &oom);
+            char *raw = json_extract_export_target(opts, s, len, &pos, 0, is_require, true, &blocked, &cur_env, &oom);
             free(pat_match);
             pat_match = NULL;
             best_plen = plen;
@@ -1278,9 +1288,10 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
   return pat_match;
 }
 
-/* Resolve package.json `exports` / `module` / `browser` / `main` for `subpath` ("." or "./sub").
+/* Resolve package.json `exports`, else the main fields, for `subpath` ("." or "./sub"). The main fields are `module` then
+ * `main` for an import and `main` then `module` for a require, after `browser` when the platform is the browser.
  * If `exports` is present and blocks/omits `subpath` (e.g. `"./internal": null`), sets `*exports_blocked = true`. */
-static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpath, bool is_require,
+static char *pkg_json_resolve_entry(const tmt_bnd_options_t *opts, const char *s, size_t len, const char *subpath, bool is_require,
                                     bool *exports_blocked, bool *out_env_cond, bool *out_oom) {
   *exports_blocked = false;
   if (out_env_cond) *out_env_cond = false;
@@ -1305,7 +1316,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
       has_exports = true;
       if (json_skip_ws(s, len, &pos)) {
         if (s[pos] == '"' && is_root) {
-          free(exp_match); exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
+          free(exp_match); exp_match = json_extract_export_target(opts, s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
         } else if (s[pos] == '{') {
           size_t saved = pos;
           pos++;
@@ -1320,14 +1331,14 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
             if (strcmp(ek, subpath) == 0) {
               free(exp_match);
               exact_seen = true;
-              exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
+              exp_match = json_extract_export_target(opts, s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
             } else if (ek[0] == '.' && strchr(ek, '*') != NULL) {
               const char *cap = NULL;
               size_t cap_len = 0;
               int plen = match_subpath_pattern(ek, subpath, &cap, &cap_len);
               if (plen > best_plen || (plen >= 0 && plen == best_plen && strlen(ek) > best_klen)) {
                 bool pat_blocked = false;
-                char *raw = json_extract_export_target(s, len, &pos, 0, is_require, false, &pat_blocked, out_env_cond, &oom);
+                char *raw = json_extract_export_target(opts, s, len, &pos, 0, is_require, false, &pat_blocked, out_env_cond, &oom);
                 free(pat_match);
                 pat_match = NULL;
                 best_plen = plen;
@@ -1351,7 +1362,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
           if (pos < len && s[pos] == '}') pos++;
           if (!oom && !saw_subpath_keys && !exp_match && !pat_match && is_root && !(out_env_cond && *out_env_cond)) {
             pos = saved;
-            exp_match = json_extract_export_target(s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
+            exp_match = json_extract_export_target(opts, s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
           }
         } else {
           json_skip_value(s, len, &pos);
@@ -1396,9 +1407,9 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
       *out_env_cond = true;
     }
   }
-  char *res = is_require
-    ? (f_main ? f_main : f_module ? f_module : f_browser)
-    : (f_module ? f_module : f_browser ? f_browser : f_main);
+  /* `browser` names the build for browsers: first for that platform, and never read for another one. */
+  char *res = opts->platform == TMT_BND_PLATFORM_BROWSER ? f_browser : NULL;
+  if (!res) res = is_require ? (f_main ? f_main : f_module) : (f_module ? f_module : f_main);
   if (f_module && f_module != res) free(f_module);
   if (f_browser && f_browser != res) free(f_browser);
   if (f_main && f_main != res) free(f_main);
@@ -1528,7 +1539,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         if (pdata) {
           bool imp_oom = false;
           bool imp_env = false;
-          char *target = pkg_json_resolve_imports((const char *)pdata, (size_t)plen, spec, is_require, &imp_env, &imp_oom);
+          char *target = pkg_json_resolve_imports(r->opts, (const char *)pdata, (size_t)plen, spec, is_require, &imp_env, &imp_oom);
           if (out_env_cond && imp_env) *out_env_cond = true;
           free(pdata);
           if (imp_oom) r->oom = true;
@@ -1594,7 +1605,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
               free(pkg_json);
               if (pdata) {
                 bool exports_blocked = false, entry_oom = false;
-                char *target = pkg_json_resolve_entry((const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, out_env_cond,
+                char *target = pkg_json_resolve_entry(r->opts, (const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, out_env_cond,
                                                       &entry_oom);
                 if (entry_oom) r->oom = true;
                 free(pdata);
@@ -2524,6 +2535,10 @@ static void *par_worker_proc(void *arg) {
 }
 #endif
 
+/* A worker lowers and parses whole modules, which recurses on nested code. The default stack of a thread that is not
+ * the main one is 512 KiB on macOS and 1 MiB on Windows. */
+#define BND_WORKER_STACK_BYTES (8U * 1024U * 1024U)
+
 static void run_parallel_range(uint32_t start, uint32_t end, uint32_t concurrency, par_fn_t fn, void *ctx) {
   uint32_t total = (end > start) ? (end - start) : 0;
   if (total == 0) return;
@@ -2537,7 +2552,7 @@ static void run_parallel_range(uint32_t start, uint32_t end, uint32_t concurrenc
   par_job_t job = { fn, ctx, end, (LONG)start };
   HANDLE threads[16];
   for (uint32_t w = 1; w < nw; w++) {
-    threads[w] = CreateThread(NULL, 0, par_worker_proc, &job, 0, NULL);
+    threads[w] = CreateThread(NULL, BND_WORKER_STACK_BYTES, par_worker_proc, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
   }
   par_worker_proc(&job);
   for (uint32_t w = 1; w < nw; w++) {
@@ -2551,8 +2566,15 @@ static void run_parallel_range(uint32_t start, uint32_t end, uint32_t concurrenc
   atomic_init(&job.next, start);
   pthread_t threads[16];
   bool started[16] = { false };
-  for (uint32_t w = 1; w < nw; w++) {
-    if (pthread_create(&threads[w], NULL, par_worker_proc, &job) == 0) started[w] = true;
+  /* Without the explicit stack size no worker starts, and this thread does all the work. */
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) == 0) {
+    if (pthread_attr_setstacksize(&attr, BND_WORKER_STACK_BYTES) == 0) {
+      for (uint32_t w = 1; w < nw; w++) {
+        if (pthread_create(&threads[w], &attr, par_worker_proc, &job) == 0) started[w] = true;
+      }
+    }
+    pthread_attr_destroy(&attr);
   }
   par_worker_proc(&job);
   for (uint32_t w = 1; w < nw; w++) {
@@ -2715,6 +2737,57 @@ done:
   return found;
 }
 
+/* The final name of the variable that `dc` declares again, from the nearest declaration before it that has one. */
+static const char *bnd_prior_decl_name(const bnd_mod_t *m, const bnd_decl_t *dc) {
+  while (dc->redecl_prev_plus1 != 0U) {
+    dc = &m->decls[dc->redecl_prev_plus1 - 1U];
+    if (dc->canonical_name) return dc->canonical_name;
+  }
+  return NULL;
+}
+
+/* A variable that is declared at the top of the chunk must not be declared again inside its module: every statement
+ * that declares it becomes an assignment, and with it the other variables of that statement. */
+static void bnd_hoist_redeclarations(bnd_mod_t *m) {
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t d = 0; d < m->decl_count; d++) {
+      if (m->decls[d].redecl_prev_plus1 == 0U) continue;
+      const uint32_t p = m->decls[d].redecl_prev_plus1 - 1U;
+      if (m->decls[d].hoist_to_chunk_top == m->decls[p].hoist_to_chunk_top) continue;
+      const uint32_t s = m->decls[m->decls[d].hoist_to_chunk_top ? p : d].stmt_idx;
+      for (uint32_t k = 0; k < m->decl_count; k++) {
+        if (m->decls[k].stmt_idx == s) m->decls[k].hoist_to_chunk_top = true;
+      }
+      changed = true;
+    }
+  }
+}
+
+/* Where the assignment starts in `var x = <init>` when an earlier statement of the bundle already declares `x`, else
+ * `cur`. Left as `var`, the minifier would join both declarations and could then fold `x = x + 1` inside the list. */
+static uint32_t bnd_redeclaration_assign_start(const bnd_mod_t *m, uint32_t stmt, uint32_t cur) {
+  const bnd_decl_t *only = NULL;
+  for (uint32_t d = 0; d < m->decl_count; d++) {
+    if (m->decls[d].stmt_idx != stmt) continue;
+    if (only || m->decls[d].hoist_to_chunk_top) return cur;
+    only = &m->decls[d];
+  }
+  if (!only || only->kind != BND_DECL_VAR || only->name_start == UINT32_MAX || only->name_start < cur) return cur;
+  bool declared = false;
+  for (const bnd_decl_t *dc = only; !declared && dc->redecl_prev_plus1 != 0U;) {
+    dc = &m->decls[dc->redecl_prev_plus1 - 1U];
+    declared = dc->stmt_idx != stmt && m->stmts[dc->stmt_idx].is_live;
+  }
+  if (!declared) return cur;
+  uint32_t k = cur + 3U;
+  while (k < only->name_start && (m->js[k] == ' ' || m->js[k] == '\t' || m->js[k] == '\n' || m->js[k] == '\r')) k++;
+  if (k != only->name_start) return cur; /* a pattern or a comment */
+  k += only->name_len;
+  while (k < m->stmts[stmt].end && (m->js[k] == ' ' || m->js[k] == '\t' || m->js[k] == '\n' || m->js[k] == '\r')) k++;
+  return k < m->stmts[stmt].end && m->js[k] == '=' ? only->name_start : cur;
+}
+
 static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
   bnd_graph_t *g = (bnd_graph_t *)ctx;
   bnd_mod_t *m = &g->mods[idx];
@@ -2756,6 +2829,19 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
       free(dir);
     }
   }
+}
+
+/* Lowering a `.jsx` file outside the fast path has V8 check the result, which only the thread of the caller can do. What
+ * a worker had to decline is read again here. */
+static void stage1_retry_on_caller(bnd_graph_t *g, uint32_t idx) {
+  bnd_mod_t *m = &g->mods[idx];
+  if (!m->parse_failed || !m->raw_src || m->js) return;
+  free(m->raw_src);
+  m->raw_src = NULL;
+  free(m->parse_error);
+  m->parse_error = NULL;
+  m->parse_failed = false;
+  stage1_load_and_parse_worker(g, idx);
 }
 
 /* -------------------------------------------------------------------------
@@ -5134,9 +5220,9 @@ static void collect_cjs_actions_iter(const bnd_graph_t *g, uint32_t start_mid,
     dfs_fr_t *top = &stk[ssp - 1U];
     uint32_t mid = top->mid;
     const bnd_mod_t *m = &g->mods[mid];
-    if (m->is_cjs || top->r >= m->req_count) {
+    if (top->r >= m->req_count) {
       ssp--;
-      if (mod_chunk_idx[mid] >= 0) {
+      if (mod_chunk_idx[mid] >= 0 && !(lazy_mods && lazy_mods[mid])) {
         if (*cnt >= *cap) {
           uint32_t nc = *cap ? *cap * 2U : 32U;
           cjs_action_t *na = (cjs_action_t *)realloc(*acts, (size_t)nc * sizeof(cjs_action_t));
@@ -5151,32 +5237,18 @@ static void collect_cjs_actions_iter(const bnd_graph_t *g, uint32_t start_mid,
     uint32_t r = top->r++;
     const bnd_req_t *rq = &m->reqs[r];
     if (rq->kind == BND_REQ_DYNAMIC_IMPORT) continue;
+    /* The calls of a CommonJS module run inside it. What its `require` calls reach, through any number of CommonJS
+     * modules, is placed before it: an ES module or a JSON file there has to be evaluated by the time of the call. */
+    if (m->is_cjs && (rq->kind != BND_REQ_REQUIRE || rq->is_external)) continue;
     if (!rq->is_external) {
       if (rq->target_mod < 0) continue;
       uint32_t tm = (uint32_t)rq->target_mod;
+      bool descend = !vis[tm] && (g->mods[tm].is_cjs || !(lazy_mods && lazy_mods[tm]));
       if (g->mods[tm].is_cjs) {
         if (!g->mods[tm].any_live || (!m->any_live && rq->kind != BND_REQ_REEXPORT)) continue;
-        if (!vis[tm]) {
-          vis[tm] = 1U;
-          for (uint32_t cr = 0; cr < g->mods[tm].req_count && !*oom; cr++) {
-            const bnd_req_t *crq = &g->mods[tm].reqs[cr];
-            if (crq->kind == BND_REQ_REQUIRE && !crq->is_external && crq->target_mod >= 0 &&
-                !g->mods[crq->target_mod].is_cjs && !vis[crq->target_mod]) {
-              collect_cjs_actions_iter(g, (uint32_t)crq->target_mod, mod_chunk_idx, lazy_mods, emit_ext_acts, vis, acts, cnt, cap, oom);
-            }
-          }
-          if (!*oom && mod_chunk_idx[tm] >= 0 && !(lazy_mods && lazy_mods[tm])) {
-            if (*cnt >= *cap) {
-              uint32_t nc = *cap ? *cap * 2U : 32U;
-              cjs_action_t *na = (cjs_action_t *)realloc(*acts, (size_t)nc * sizeof(cjs_action_t));
-              if (!na) { *oom = true; break; }
-              *acts = na;
-              *cap = nc;
-            }
-            (*acts)[(*cnt)++] = (cjs_action_t){ 0U, tm, (uint32_t)mod_chunk_idx[tm] };
-          }
-        }
-        if (!*oom && (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT)) {
+        /* The edge is read again when `tm` is placed, to bind what the importer takes from it. */
+        if (descend) top->r--;
+        else if (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT) {
           bool already_bound = false;
           if (rq->kind == BND_REQ_IMPORT) {
             for (uint32_t pr = 0; pr < r; pr++) {
@@ -5213,7 +5285,8 @@ static void collect_cjs_actions_iter(const bnd_graph_t *g, uint32_t start_mid,
             }
           }
         }
-      } else if (!vis[tm] && !(lazy_mods && lazy_mods[tm])) {
+      }
+      if (descend) {
         if (ssp >= scap) {
           uint32_t nsc = scap * 2U;
           dfs_fr_t *ns = (dfs_fr_t *)realloc(stk, (size_t)nsc * sizeof(dfs_fr_t));
@@ -8831,7 +8904,8 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
       for (uint32_t ii = 0; ii < pm->import_count; ii++) {
         const bnd_import_binding_t *ib = &pm->imports[ii];
         if (!ib->is_namespace || !ns_live[ii] || ib->req_idx >= pm->req_count) continue;
-        if (pm->reqs[ib->req_idx].target_mod >= 0) ns_read[pm->reqs[ib->req_idx].target_mod] = 1U;
+        const int32_t nm = ib->origin_mod >= 0 ? ib->origin_mod : pm->reqs[ib->req_idx].target_mod;
+        if (nm >= 0) ns_read[nm] = 1U;
       }
       free(ns_live);
     }
@@ -8870,7 +8944,7 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
       for (uint32_t ii = 0; ii < cm->import_count; ii++) {
         const bnd_import_binding_t *ib = &cm->imports[ii];
         if (!imp_live[ii] || ib->is_default || ib->req_idx >= cm->req_count) continue;
-        int32_t tm = cm->reqs[ib->req_idx].target_mod;
+        int32_t tm = (ib->is_namespace && ib->origin_mod >= 0) ? ib->origin_mod : cm->reqs[ib->req_idx].target_mod;
         if (tm >= 0 && g->mods[tm].is_cjs) {
           uint64_t k = bnd_snap_pair_key((uint32_t)(ci + 1), (uint32_t)tm);
           if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) { free(imp_live); free(ns_read); return false; }
@@ -9730,7 +9804,9 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     if (rf->flags & BND_REF_IS_IMPORT) {
       bnd_import_binding_t *ib = &m->imports[rf->target_idx];
       const char *rep = NULL;
-      int32_t tm = m->reqs[ib->req_idx].target_mod;
+      /* A namespace is that of the module it was made from, which `import { z } from "./barrel"` with `export * as z
+       * from "./impl"` reaches through the barrel. Any other name is read from the module that the import names. */
+      int32_t tm = (ib->is_namespace && ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
       if (!ectx->splitting && ectx->lazy_mods && tm >= 0 && ectx->lazy_mods[tm]) {
         /* Target module is a lazily-evaluated/promoted module: read live binding through its shared `__lazy_ns_mK`.
          * Always wrap non-namespace bindings as `(0, __lazy_ns_mK["f"])` so EVERY call form (`f()`, `(f)()`,
@@ -10199,6 +10275,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           cur = min_hoist_ns;
         }
       }
+      if (st->kind != BND_STMT_EXPORT_DEFAULT) cur = bnd_redeclaration_assign_start(m, s, cur);
     }
     if (st->kind == BND_STMT_EXPORT_DEFAULT) {
       if (st->is_default_fn_or_class) {
@@ -11566,6 +11643,7 @@ static bool tmt_bundle_load_graph(TmtBundleCtx *c) {
       if (resolver_check_pkg_type_module(&g->resolver, g->mods[pi].path)) g->mods[pi].has_esm = true;
     }
     run_parallel_range(processed, batch_end, c->conc, stage1_load_and_parse_worker, g);
+    for (uint32_t mid = processed; mid < batch_end; mid++) stage1_retry_on_caller(g, mid);
 
     for (uint32_t mid = processed; mid < batch_end; mid++) {
       if (g->mods[mid].parse_failed) {
@@ -13250,6 +13328,12 @@ static bool tmt_bundle_assign_names(TmtBundleCtx *c) {
     for (uint32_t d = 0; d < m->decl_count && !naming_oom; d++) {
       bnd_decl_t *dc = &m->decls[d];
       if (!m->stmts[dc->stmt_idx].is_live || dc->canonical_name) continue;
+      const char *shared = bnd_prior_decl_name(m, dc);
+      if (shared) {
+        dc->canonical_name = bnd_strdup(shared);
+        if (!dc->canonical_name) naming_oom = true;
+        continue;
+      }
       if (dc->esm_ext_imp_plus1 != 0U) {
         uint32_t eii = dc->esm_ext_imp_plus1 - 1U;
         if (eii < m->import_count) {
@@ -13491,6 +13575,7 @@ static bool tmt_bundle_mark_lazy_modules(TmtBundleCtx *c) {
               if (emod->decls[di].stmt_idx == s) emod->decls[di].hoist_to_chunk_top = true;
             }
           }
+          bnd_hoist_redeclarations(emod);
         }
       }
       free(static_reach);
@@ -15033,7 +15118,7 @@ static void tmt_chunk_register_lazy(TmtBundleCtx *c, TmtChunkCtx *cc) {
           if (to_strict_fn) { TmtChunkText outer = cc->text; cc->text = cc->lazy_text; cc->lazy_text = outer; }
           if (eager_eval_mods[lm]) {
             for (uint32_t di = 0; di < m->decl_count; di++) {
-              if (m->decls[di].hoist_to_chunk_top && m->decls[di].canonical_name) {
+              if (m->decls[di].hoist_to_chunk_top && m->decls[di].canonical_name && !bnd_prior_decl_name(m, &m->decls[di])) {
                 buf_cstr(buf, "let ");
                 buf_cstr(buf, m->decls[di].canonical_name);
                 if (bnd_hoisted_kind_has_tdz((uint32_t)m->decls[di].kind)) bnd_rt(buf, &g->hn, " = __esmR.tdz");
@@ -16898,12 +16983,48 @@ static bool tmt_bundle_emit_chunk(TmtBundleCtx *c, uint32_t ci) {
 
 /* Bundles `opts->entries` into `out->chunks`. Every phase reads and extends `TmtBundleCtx`; a phase that fails sets
  * `out->error_message` and returns false. What the phases allocated is released here, on success and on failure. */
+static bool bnd_bundle_run_resolved(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out);
+
+/* A caller that has no `platform` and `conditions` fields to fill, as the Node-API layer, passes the platform as flag
+ * bits and each condition as an `externals` entry behind TMT_BND_CONDITION_PREFIX. Moves them to their fields. */
 bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   tmt_bnd_result_init(out);
   if (!opts || opts->entry_count == 0) {
     out->error_message = bnd_strdup("At least one entry point is required");
     return false;
   }
+  tmt_bnd_options_t eff = *opts;
+  if ((opts->flags & TMT_BND_OPT_PLATFORM_BROWSER) != 0) eff.platform = TMT_BND_PLATFORM_BROWSER;
+  else if ((opts->flags & TMT_BND_OPT_PLATFORM_NEUTRAL) != 0) eff.platform = TMT_BND_PLATFORM_NEUTRAL;
+  const size_t pl = sizeof(TMT_BND_CONDITION_PREFIX) - 1U;
+  uint32_t passed = 0;
+  for (uint32_t i = 0; i < opts->external_count; i++) {
+    if (strncmp(opts->externals[i], TMT_BND_CONDITION_PREFIX, pl) == 0) passed++;
+  }
+  if (passed == 0U) return bnd_bundle_run_resolved(&eff, out);
+  /* One array for both lists: the externals from its start, the conditions behind them. */
+  const char **names = (const char **)malloc(((size_t)opts->external_count + opts->condition_count) * sizeof(char *));
+  if (!names) {
+    out->error_message = bnd_strdup("Out of memory reading the bundle options");
+    return false;
+  }
+  uint32_t ext = 0, cond = opts->external_count - passed;
+  eff.externals = names;
+  eff.conditions = names + cond;
+  eff.external_count = cond;
+  eff.condition_count = passed + opts->condition_count;
+  for (uint32_t i = 0; i < opts->external_count; i++) {
+    const char *name = opts->externals[i];
+    if (strncmp(name, TMT_BND_CONDITION_PREFIX, pl) == 0) names[cond++] = name + pl;
+    else names[ext++] = name;
+  }
+  for (uint32_t i = 0; i < opts->condition_count; i++) names[cond++] = opts->conditions[i];
+  const bool ok = bnd_bundle_run_resolved(&eff, out);
+  free(names);
+  return ok;
+}
+
+static bool bnd_bundle_run_resolved(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
   if (opts->format == TMT_BND_FMT_IIFE && opts->global_name && opts->global_name[0] &&
       !bnd_global_name_is_valid(opts->global_name)) {

@@ -18,7 +18,7 @@ npm install @pulsec/bundler
 - **Scope Hoisting & ESM Semantics**: Preserves DFS post-order evaluation, live bindings, TDZ, circular dependencies, shorthand property expansion, and CJS interop (`__commonJS` / `__toESM`).
 - **Code Splitting & Standard Lazy `import()`**: Shared chunk extraction for multi-entry and dynamic imports (`splitting: true`), plus cycle-safe Promise-cached lazy evaluation and null-prototype sealed Module Namespace Objects when `splitting: false`.
 - **Composed Source Maps v3**: Composes TypeScript stripping, statement-level bundle mappings, and minifier token mappings into UTF-16 accurate VLQ `mappings` with `sourcesContent`.
-- **Native Module Resolution**: Resolves `package.json` `exports` (separating `import` vs `require` conditions, key-order precedence, and `null`-blocked subpaths), `module`, `browser`, and `main`.
+- **Native Module Resolution**: Resolves `package.json` `exports` (separating `import` vs `require` conditions, key-order precedence, and `null`-blocked subpaths) and the main fields, for the `platform` the bundle runs on.
 - **HMR & Dev Server**: Incremental module graph updates with `baseEpoch` continuity, `dispose`/`data` handoff, atomic rollback, and ESM TypeScript patch compilation.
 
 ## Programmatic API
@@ -105,11 +105,32 @@ In an ES module, a direct `eval` outside every function sees no `arguments`, and
 
 For an ES module entry, `globalName` receives an object whose properties are getters, so `Lib.count` follows a later change to an exported `let`. A copy such as `Object.assign({}, Lib)` or `const { count } = Lib` holds the value at the time of the copy. For a CommonJS entry, `globalName` receives `module.exports` itself.
 
+### The entry of a package depends on `platform`
+
+`platform` says where the bundle runs. It is `'node'` by default, whatever the `format`; pass `'browser'` for a web page, `createDevServer` included.
+
+| `platform` | Conditions of `exports` and `imports` | Main fields without `exports` |
+|---|---|---|
+| `'node'` | `node`, `module` | `module`, `main` |
+| `'browser'` | `browser`, `module` | `browser`, `module`, `main` |
+| `'neutral'` | none | `module`, `main` |
+
+`default` and `import` or `require` are always active, and `conditions: ['worker']` adds others. A `require()` does not take the `module` condition, and it prefers `main` to `module`. Only the string form of the `browser` field is read: the object form, which replaces single files of a package, is ignored.
+
+### JSON modules are data
+
+An imported `.json` file must be valid JSON (RFC 8259), or the build fails with the position of the error. The bundle passes its text to `JSON.parse`, so a file cannot contribute code, and a `"__proto__"` key is an ordinary property.
+
+### Output files never follow a symbolic link
+
+With an output directory, the build fails when a chunk, a source map or a directory between them and `outDir` is a symbolic link. `outDir` itself may be one, unless it is named inside the working directory and leads out of it.
+
 ## CLI
 
 ```bash
 npx pulsec-bundle src/index.ts --outdir dist --format esm --minify --sourcemap
 npx pulsec-bundle src/a.ts src/b.ts --outdir dist --splitting
+npx pulsec-bundle src/index.ts --outdir dist --platform browser --conditions worker,production
 npx pulsec-bundle --version
 ```
 

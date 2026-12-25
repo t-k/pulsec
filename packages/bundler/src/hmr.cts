@@ -34,6 +34,13 @@ function loadPulsec(): NativePulsecCompiler {
   return require('pulsec') as NativePulsecCompiler;
 }
 
+const { createPackageResolver } = require('./resolution.cjs') as {
+  createPackageResolver(
+    analyzer: typeof AnalyzerTypes,
+    options: Partial<BundlerTypes.BundleOptions>,
+    resolverOptions: AnalyzerTypes.ResolverOptions
+  ): AnalyzerTypes.FastModuleResolver;
+};
 const analyzer = loadAnalyzer();
 const pulsec = loadPulsec();
 
@@ -564,7 +571,16 @@ function compileModuleForHmr(
 ): { ok: boolean; code: string | null; hotParam: string; diagnostics: unknown[] } {
   const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
   if (file.endsWith('.json')) {
-    return { ok: true, code: `module.exports = ${text};`, hotParam: '__pulsec_hot__', diagnostics: [] };
+    // The file is data: only the text of a value that parsed reaches the patch, as a string.
+    const json = text.replace(/^\uFEFF/, '');
+    try {
+      JSON.parse(json);
+    } catch (err: unknown) {
+      const message = `${file}: Invalid JSON: ${err instanceof Error ? err.message : String(err)}`;
+      return { ok: false, code: null, hotParam: '__pulsec_hot__', diagnostics: [{ message }] };
+    }
+    const literal = JSON.stringify(json).replace(/[\u2028\u2029]/g, (ch) => (ch === '\u2028' ? '\\u2028' : '\\u2029'));
+    return { ok: true, code: `module.exports = JSON.parse(${literal});`, hotParam: '__pulsec_hot__', diagnostics: [] };
   }
   // Rewrite `import.meta.hot` -> collision-free helper and `import.meta.url` -> valid file:// URL.
   const { code: rewritten, hotParam } = rewriteImportMeta(text, file);
@@ -835,12 +851,17 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const entries = rawEntries.map((e) => (isVirtual ? e : path.resolve(cwd, e)));
 
   let epoch = 0;
+  const graphFiles = fileMap && Object.fromEntries(Object.entries(fileMap).map(([name, source]) => [normalizeId(name, true, cwd), source]));
   const graph = analyzer.buildDependencyGraph({
     entries,
-    files: fileMap || undefined,
-    tsconfig: graphTsconfig?.(options),
-    external: options.external,
-    resolveNodeModules: options.resolveNodeModules !== false,
+    files: graphFiles || undefined,
+    resolver: createPackageResolver(analyzer, options, {
+      fileMap: graphFiles,
+      tsconfig: graphTsconfig?.(options),
+      external: options.external,
+      resolveNodeModules: options.resolveNodeModules !== false,
+      runtimeOnly: true,
+    }),
     runtimeOnly: true,
     cache,
   });
