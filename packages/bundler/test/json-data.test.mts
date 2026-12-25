@@ -24,13 +24,25 @@ const VALID = [
   '{}', '[]', '0', '-0', '-1.5e+3', '1E400', '123456789012345678901234567890', 'true', 'false', 'null', '""', ' \t\r\n[ 1 , 2 ]\n ',
   '"\\u0000\\u001f\\b\\f\\n\\r\\t\\"\\\\\\/"', '"\\ud83d\\ude00 \\ud800"', '"\u2028\u2029"', '"</script><!--"', '"\u007f\u0080é値😀"', '"\'`${x}"',
   '{"__proto__":{"polluted":1},"a":2}', '{"constructor":1,"toString":2,"hasOwnProperty":3}', '{"a":1,"a":2}', '{"JSON":1,"exports":2,"module":3,"require":4}',
-  '{"nested":{"__proto__":null,"deep":[[[[{"x":[]}]]]]}}', `${'['.repeat(3000)}${']'.repeat(3000)}`, '{"":{"":""}}', '\uFEFF{"bom":true}',
+  '{"nested":{"__proto__":null,"deep":[[[[{"x":[]}]]]]}}', `${'['.repeat(500)}${']'.repeat(500)}`, '{"":{"":""}}', '\uFEFF{"bom":true}',
 ];
 
 test('valid files give the value of JSON.parse', () => {
   for (const json of VALID) {
     const expected = JSON.stringify(JSON.parse(json.replace(/^\uFEFF/, '')));
     for (const value of load(json)) assert.equal(JSON.stringify(value), expected, json.slice(0, 80));
+  }
+  // Deeply nested JSON (3000 levels) verified iteratively so Windows 1 MiB V8 stack does not overflow in JSON.stringify.
+  const deepJson = `${'['.repeat(3000)}${']'.repeat(3000)}`;
+  for (const value of load(deepJson)) {
+    let cur: unknown = value;
+    let depth = 0;
+    while (Array.isArray(cur)) {
+      depth++;
+      cur = cur[0];
+    }
+    assert.equal(depth, 3000);
+    assert.equal(cur, undefined);
   }
 });
 
