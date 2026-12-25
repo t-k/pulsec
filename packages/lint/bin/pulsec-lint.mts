@@ -240,7 +240,10 @@ async function main(): Promise<void> {
     let files = [...new Set((positionals.length ? positionals : ['.']).flatMap(list))]
     if (v.changed || v.affected) {
       const git = (...args: string[]) =>
-        execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+        execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
+          encoding: 'utf8',
+          maxBuffer: 64 * 1024 * 1024,
+        })
       const changes = new Set(
         [
           git(

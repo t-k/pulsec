@@ -4,7 +4,7 @@ Ultra-fast Vite TypeScript, TSX, and JSX transform plugin powered by [`pulsec`](
 
 ## Features
 
-- **`enforce: 'pre'` + Vite 5-7 `esbuild` / Vite 8+ `oxc` native integration**: Automatically targets `oxc.exclude` / `oxc: false` on Vite 8+ (Rolldown) and `esbuild.exclude` / `esbuild: false` on Vite 5–7 to avoid double transpilation.
+- **`enforce: 'pre'` + Vite 5-7 `esbuild` / Vite 8+ `oxc` native integration**: On Vite 8+ (Rolldown), production builds (`vite build`) delegate to Vite's built-in Rust OXC pipeline by default for maximum speed, while dev/serve (`vite`) uses Pulsec and targets `oxc.exclude` / `oxc: false` (and `esbuild.exclude` / `esbuild: false` on Vite 5–7) to avoid double transpilation.
 - **`tsconfig.json` semantic compatibility**: Automatically resolves `tsconfig.json` (including `extends` chains and project `references`) for `jsx`, `jsxImportSource`, `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`, `useDefineForClassFields`, `verbatimModuleSyntax`, and `target`. As in Vite, the output is ESNext and `target` only decides the default of `useDefineForClassFields`; set the plugin option `target` to lower syntax.
 - **Vite's own transform where it is needed**: Modules with custom JSX runtimes (Preact, Solid), assigned class fields, standard decorators, `accessor` or `using` go to the OXC or esbuild transform of the installed Vite, so they never stay TypeScript. For `.cts` files and decorator metadata, Pulsec applies the class field setting itself, which requires `typescript`.
 - **Framework-friendly**: Supports React, SolidJS (`jsx: 'preserve'` / `solid-js` delegation), Preact, Vue SFC (`?vue&type=script&lang.ts`), Astro, and NestJS decorator metadata.

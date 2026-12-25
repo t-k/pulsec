@@ -204,6 +204,7 @@ test('project references keep per-project paths isolated, ignore missing refs, a
     references: [{ path: './.nuxt/tsconfig.app.json' }, { path: './packages/b' }],
   }));
   writeN('.nuxt/tsconfig.app.json', JSON.stringify({
+    include: ['../app/**/*'],
     compilerOptions: { paths: { '~/*': ['../app/*'] } },
   }));
   writeN('app/a.ts', 'import "~/b";\n');
@@ -220,4 +221,116 @@ test('project references keep per-project paths isolated, ignore missing refs, a
   const childRes = spawnSync(process.execPath, [binPath, '--cycles', '--json', '--tsconfig', 'tsconfig.json', 'packages/b/src/entry.ts'], { cwd: nuxt, encoding: 'utf8' });
   assert.equal(childRes.status, 1, childRes.stderr + childRes.stdout);
   assert.equal(JSON.parse(childRes.stdout).cycles.length, 1);
+});
+
+test('project references scope isolation, missing ref extends tolerance, and extends/include edge cases', async t => {
+  const { createResolver, buildDependencyGraph } = await import('../dist/index.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const write = (rel: string, data: string) => {
+    const full = path.join(root, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+
+  // 1) Sibling project baseUrl/paths must not leak into unrelated projects, node_modules, or builtins.
+  write('tsconfig.json', JSON.stringify({
+    files: [],
+    references: [
+      { path: './packages/core' },
+      { path: './packages/web' },
+      { path: './packages/a' },
+      { path: './packages/b' },
+      { path: './tsconfig.node.json' },
+    ],
+  }));
+  write('packages/core/tsconfig.json', JSON.stringify({ include: ['src/**/*'] }));
+  write('packages/core/src/bus.ts', 'import "events";\nimport "config";\nexport const bus = 1;\n');
+  write('packages/web/tsconfig.json', JSON.stringify({
+    include: ['src/**/*'],
+    compilerOptions: { baseUrl: './src' },
+  }));
+  write('packages/web/src/events.ts', 'import { bus } from "../../core/src/bus";\nexport const ev = bus;\n');
+  write('packages/web/src/config.ts', 'export const cfg = 1;\n');
+  write('node_modules/dep/index.js', 'import "events";\n');
+  write('packages/a/tsconfig.json', JSON.stringify({
+    include: ['src/**/*'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  write('packages/a/src/only-a.ts', 'export const a = 1;\n');
+  write('packages/b/tsconfig.json', JSON.stringify({
+    include: ['src/**/*'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  write('packages/b/src/entry.ts', 'import "@/only-a";\n');
+  // 2) Missing `extends` in a referenced tsconfig must warn and continue instead of throwing.
+  write('tsconfig.node.json', JSON.stringify({
+    extends: '@tsconfig/nonexistent-node22/tsconfig.json',
+    include: ['scripts/**/*'],
+  }));
+
+  const resolver = createResolver({ tsconfig: path.join(root, 'tsconfig.json') });
+  const coreBus = path.join(root, 'packages/core/src/bus.ts');
+  assert.deepEqual(resolver.resolve(coreBus, 'events'), { path: null, external: true, builtin: true });
+  assert.equal(resolver.resolve(coreBus, 'config').path, null);
+  assert.deepEqual(resolver.resolve(path.join(root, 'node_modules/dep/index.js'), 'events'), { path: null, external: true, builtin: true });
+  assert.equal(resolver.resolve(path.join(root, 'packages/b/src/entry.ts'), '@/only-a').path, null);
+  // No false cycle between core/src/bus.ts and web/src/events.ts via bare "events".
+  const graph = buildDependencyGraph({ entry: path.join(root, 'packages/web/src/events.ts'), tsconfig: path.join(root, 'tsconfig.json') });
+  assert.deepEqual(graph.findCycles(), []);
+
+  // 3) Same-directory multiple tsconfigs distinguish by `include`, child extending root preserves `${configDir}`,
+  //    and `extends` does not inherit `references`.
+  const multi = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-multi-'));
+  t.after(() => fs.rmSync(multi, { recursive: true, force: true }));
+  const writeM = (rel: string, data: string) => {
+    const full = path.join(multi, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeM('base-with-ref.json', JSON.stringify({
+    references: [{ path: './should-not-inherit' }],
+    compilerOptions: { paths: { '@shared/*': ['${configDir}/shared/*'] } },
+  }));
+  writeM('should-not-inherit/tsconfig.json', JSON.stringify({
+    include: ['../src/**/*'],
+    compilerOptions: { paths: { '@leaked/*': ['./src/*'] } },
+  }));
+  writeM('should-not-inherit/src/x.ts', 'export const x = 1;\n');
+  writeM('tsconfig.json', JSON.stringify({
+    extends: './base-with-ref.json',
+    files: [],
+    references: [
+      { path: './tsconfig.app.json' },
+      { path: './tsconfig.test.json' },
+      { path: './packages/child' },
+    ],
+  }));
+  writeM('tsconfig.app.json', JSON.stringify({
+    include: ['src/**/*'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeM('tsconfig.test.json', JSON.stringify({
+    include: ['test/**/*'],
+    compilerOptions: { paths: { '@/*': ['./test-helpers/*'] } },
+  }));
+  writeM('src/main.ts', 'export const m = 1;\n');
+  writeM('src/util.ts', 'export const u = 1;\n');
+  writeM('test/spec.ts', 'export const s = 1;\n');
+  writeM('test-helpers/util.ts', 'export const tu = 1;\n');
+  writeM('packages/child/tsconfig.json', JSON.stringify({
+    extends: '../../tsconfig.json',
+    include: ['src/**/*'],
+  }));
+  writeM('packages/child/src/index.ts', 'export const c = 1;\n');
+  writeM('packages/child/shared/helper.ts', 'export const h = 1;\n');
+
+  const multiResolver = createResolver({ tsconfig: path.join(multi, 'tsconfig.json') });
+  const norm = (p: string | null) => p?.replaceAll('\\', '/') ?? null;
+  assert.equal(norm(multiResolver.resolve(path.join(multi, 'src/main.ts'), '@/util').path), norm(path.join(multi, 'src/util.ts')));
+  assert.equal(norm(multiResolver.resolve(path.join(multi, 'test/spec.ts'), '@/util').path), norm(path.join(multi, 'test-helpers/util.ts')));
+  // Child extending root expands `${configDir}` to child's directory.
+  assert.equal(norm(multiResolver.resolve(path.join(multi, 'packages/child/src/index.ts'), '@shared/helper').path), norm(path.join(multi, 'packages/child/shared/helper.ts')));
+  // Parent's `references` are not inherited through `extends`.
+  assert.equal(multiResolver.resolve(path.join(multi, 'src/main.ts'), '@leaked/x').path, null);
 });

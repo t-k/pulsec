@@ -4635,6 +4635,122 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
     int32_t st_idx = mod_add_stmt(m, BND_STMT_OTHER, byte_s, byte_e, true);
     if (st_idx < 0) goto oom;
     spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+    /* Collect function-scoped `var` declarations inside top-level blocks (`{ var x = 1; }`,
+     * `if/for/try/switch/while/with`), skipping function, arrow, class, and object method bodies. */
+    {
+      uint32_t ctrl_paren_depth = 0;
+      bool ctrl_paren_stack[64];
+      uint32_t ctrl_sp = 0;
+      for (uint32_t vk = i; vk <= se; vk++) {
+        if (toks[vk].kind == BT_IDENT && !(toks[vk].flags & BTF_PROP_ACCESS)) {
+          if (b_tok_eq(src, &toks[vk], "function", 8U) &&
+              !(vk + 1U <= se && b_is_p(src, &toks[vk + 1U], ':'))) {
+            uint32_t lp = vk + 1U;
+            while (lp <= se && !b_is_p(src, &toks[lp], '(')) lp++;
+            if (lp <= se) {
+              uint32_t rp = find_close(src, toks, se + 1U, lp, '(', ')');
+              if (rp + 1U <= se && b_is_p(src, &toks[rp + 1U], '{')) {
+                vk = find_close(src, toks, se + 1U, rp + 1U, '{', '}');
+                continue;
+              }
+            }
+          } else if (b_tok_eq(src, &toks[vk], "class", 5U) &&
+                     !(vk + 1U <= se && b_is_p(src, &toks[vk + 1U], ':'))) {
+            uint32_t lb = vk + 1U;
+            uint32_t pd = 0, bd = 0;
+            while (lb <= se) {
+              if (b_is_p(src, &toks[lb], '(')) pd++;
+              else if (b_is_p(src, &toks[lb], ')')) { if (pd > 0) pd--; }
+              else if (b_is_p(src, &toks[lb], '[')) bd++;
+              else if (b_is_p(src, &toks[lb], ']')) { if (bd > 0) bd--; }
+              else if (pd == 0 && bd == 0 && b_is_p(src, &toks[lb], '{')) break;
+              lb++;
+            }
+            if (lb <= se && b_is_p(src, &toks[lb], '{')) {
+              vk = find_close(src, toks, se + 1U, lb, '{', '}');
+              continue;
+            }
+          } else if (b_tok_eq(src, &toks[vk], "var", 3U) &&
+                     vk + 1U <= se && !b_is_p(src, &toks[vk + 1U], ':')) {
+            uint32_t pd = 0, bd = 0, cd = 0;
+            int32_t td = 0;
+            bool expect_name = true;
+            uint32_t dt = vk + 1U;
+            for (; dt <= se; dt++) {
+              if (toks[dt].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[dt]); continue; }
+              if (pd == 0 && bd == 0 && cd == 0 && td <= 0) {
+                if (b_is_p(src, &toks[dt], ';') || b_is_p(src, &toks[dt], '}') || b_is_p(src, &toks[dt], ')')) break;
+                if (!expect_name && toks[dt].kind == BT_IDENT &&
+                    (b_tok_eq(src, &toks[dt], "in", 2U) || b_tok_eq(src, &toks[dt], "of", 2U))) break;
+                if (!expect_name && (toks[dt].flags & BTF_HAD_NL) && dt > vk + 1U &&
+                    !b_is_p(src, &toks[dt], ',') && !b_is_p(src, &toks[dt], '=') &&
+                    !b_is_p(src, &toks[dt - 1U], ',') && !b_is_p(src, &toks[dt - 1U], '=')) {
+                  break;
+                }
+                if (expect_name && (b_is_p(src, &toks[dt], '{') || b_is_p(src, &toks[dt], '['))) {
+                  dt = collect_destr_bindings(m, src, toks, dt, se, BND_DECL_VAR, (uint32_t)st_idx, false);
+                  expect_name = false;
+                  continue;
+                }
+                if (expect_name && toks[dt].kind == BT_IDENT) {
+                  toks[dt].flags |= BTF_DECL_NAME;
+                  char *dname = bnd_strndup((const char *)(src + toks[dt].start), toks[dt].len);
+                  if (dname) {
+                    bnd_note_anon_init(m, mod_add_decl(m, dname, BND_DECL_VAR, (uint32_t)st_idx,
+                                                       toks[dt].start, toks[dt].len, false),
+                                       src, toks, dt, se);
+                    free(dname);
+                  } else {
+                    m->parse_failed = true;
+                  }
+                  expect_name = false;
+                  continue;
+                }
+                if (b_is_p(src, &toks[dt], ',')) { expect_name = true; continue; }
+              }
+              if (b_is_p(src, &toks[dt], '(')) { pd++; expect_name = false; }
+              else if (b_is_p(src, &toks[dt], ')')) { if (pd > 0) pd--; }
+              else if (b_is_p(src, &toks[dt], '[')) { bd++; expect_name = false; }
+              else if (b_is_p(src, &toks[dt], ']')) { if (bd > 0) bd--; }
+              else if (b_is_p(src, &toks[dt], '{')) { cd++; expect_name = false; }
+              else if (b_is_p(src, &toks[dt], '}')) { if (cd > 0) cd--; }
+            }
+            if (dt > vk) vk = dt - 1U;
+            continue;
+          }
+        } else if (toks[vk].kind == BT_PUNCT && toks[vk].len == 2U &&
+                   src[toks[vk].start] == '=' && src[toks[vk].start + 1U] == '>' &&
+                   vk + 1U <= se && b_is_p(src, &toks[vk + 1U], '{')) {
+          vk = find_close(src, toks, se + 1U, vk + 1U, '{', '}');
+          continue;
+        } else if (b_is_p(src, &toks[vk], '(')) {
+          bool is_ctrl = false;
+          if (vk > i && toks[vk - 1U].kind == BT_IDENT && !(toks[vk - 1U].flags & BTF_PROP_ACCESS)) {
+            const bnd_tok_t *pk = &toks[vk - 1U];
+            is_ctrl = b_tok_eq(src, pk, "if", 2U) || b_tok_eq(src, pk, "for", 3U) ||
+                      b_tok_eq(src, pk, "while", 5U) || b_tok_eq(src, pk, "with", 4U) ||
+                      b_tok_eq(src, pk, "switch", 6U) || b_tok_eq(src, pk, "catch", 5U) ||
+                      (b_tok_eq(src, pk, "await", 5U) && vk >= i + 2U && b_tok_eq(src, &toks[vk - 2U], "for", 3U));
+          }
+          if (ctrl_sp < 64U) ctrl_paren_stack[ctrl_sp++] = is_ctrl;
+          ctrl_paren_depth++;
+        } else if (b_is_p(src, &toks[vk], ')')) {
+          bool was_ctrl = false;
+          if (ctrl_paren_depth > 0) {
+            ctrl_paren_depth--;
+            if (ctrl_paren_depth < 64U && ctrl_sp > ctrl_paren_depth) {
+              was_ctrl = ctrl_paren_stack[--ctrl_sp];
+            }
+          }
+          if (!was_ctrl && vk + 1U <= se && b_is_p(src, &toks[vk + 1U], '{')) {
+            /* Object method / getter / setter body `m(...) { ... }`: skip its body. */
+            vk = find_close(src, toks, se + 1U, vk + 1U, '{', '}');
+            continue;
+          }
+        }
+      }
+    }
     i = se + 1U;
   }
 
@@ -5010,7 +5126,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
           if (fdepth > 0 && !is_cls) {
             uint32_t blk_end = find_close(src, toks, te + 1U, k, '{', '}');
             if (blk_end <= te) {
-              bnd_local_frame_t *enclosing_fn = &frames[fdepth];
+              bnd_local_frame_t *enclosing_fn = NULL;
               for (uint32_t fi = fdepth; fi > 0; fi--) {
                 if (frames[fi].is_fn_frame) { enclosing_fn = &frames[fi]; break; }
               }
@@ -5239,11 +5355,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
         if (k + 1U <= te) {
           bnd_local_frame_t *tf = &frames[fdepth];
           if (b_tok_eq(src, &toks[k], "var", 3U)) {
+            tf = NULL;
             for (uint32_t fi = fdepth; fi > 0; fi--) {
               if (frames[fi].is_fn_frame) { tf = &frames[fi]; break; }
             }
           }
-          bnd_collect_decl_list_to_frame(m, src, toks, k + 1U, te, tf);
+          if (tf) bnd_collect_decl_list_to_frame(m, src, toks, k + 1U, te, tf);
         }
         continue;
       }

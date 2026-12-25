@@ -136,4 +136,21 @@ if (!existsSync(file) && (!hasLinker || spawnSync(clang, ['--version']).status !
     assert.match(api.strip('const x: number = await Promise.resolve(1);\n').code, /await Promise\.resolve/)
     assert.match(api.strip('const u: string = import.meta.url;\n').code, /import\.meta\.url/)
   })
+  test('standalone dist works without node_modules/acorn (browser/import-map-free)', async () => {
+    const { copyFileSync, mkdtempSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { pathToFileURL } = await import('node:url')
+    const isolated = mkdtempSync(join(tmpdir(), 'pulsec-wasm-isolated-'))
+    try {
+      for (const name of ['index.mjs', 'acorn.mjs', 'pulsec.wasm']) {
+        copyFileSync(new URL(`../dist/${name}`, import.meta.url), join(isolated, name))
+      }
+      const mod = await import(pathToFileURL(join(isolated, 'index.mjs')).href)
+      const api = await mod.init()
+      assert.match(api.strip('export const n: number = 42;\n').code, /const n\s*=\s*42/)
+    } finally {
+      rmSync(isolated, { recursive: true, force: true })
+    }
+  })
 }

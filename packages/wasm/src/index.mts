@@ -22,10 +22,17 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
   const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source as BufferSource)
   let instance = await WebAssembly.instantiate(module)
   let parse: typeof import('acorn').parse | undefined
+  let acornError: unknown
   try {
-    ({ parse } = await import('acorn'))
-  } catch {
-    // Allow dts(), analyze(), and JS-only minify() to initialize without acorn.
+    const bundledAcorn = './acorn.mjs'
+    ;({ parse } = await import(bundledAcorn) as typeof import('acorn'))
+  } catch (bundledErr) {
+    try {
+      ({ parse } = await import('acorn'))
+    } catch (pkgErr) {
+      // Allow dts(), analyze(), and JS-only minify() to initialize without acorn.
+      acornError = pkgErr ?? bundledErr
+    }
   }
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -77,7 +84,7 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
   }
 
   function validated(code: string, isModule: boolean) {
-    if (!parse) throw new Error('acorn is required to validate strip() output')
+    if (!parse) throw new Error('acorn is required to validate strip() output', acornError ? { cause: acornError } : undefined)
     // Validate the final output without executing it or requiring unsafe-eval.
     if (isModule) {
       parse(code, { ecmaVersion: 'latest', sourceType: 'module' })

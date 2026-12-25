@@ -118,6 +118,14 @@ test('private methods may return object type literals', () => {
   assertAgreesWithTsc('export class C { private m(): { a: number }\n  g(): void {} }\n');
 });
 
+test('contextual keyword class members followed by comments before punctuation are preserved', () => {
+  for (const source of [
+    'export class A {\n  private a = 1\n  from /* c */ : number = 2;\n}\n',
+    'export class B {\n  a: string = "";\n  from/* c */(): void { console.log(1); }\n}\n',
+    'export class C {\n  a = 1\n  as /* c */ ? : string;\n  satisfies // comment\n  : boolean = true;\n}\n',
+  ]) assertNativeMatchesTsc(source);
+});
+
 test('static initialization blocks are dropped', () => {
   for (const source of [
     'export class C { static x: number = 1; static { C.x = 2; } y: string = ""; }\n',

@@ -175,3 +175,19 @@ test('typeof comparison matrix agrees with tsc for every operator and operand or
   assert.equal(diagnostics(oracle.stdout).length, 4)
   assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout))
 })
+
+test('typeof variable, switch, and no-substitution template literal comparisons agree with tsc', { skip }, t => {
+  const source = [
+    'export function viaVar(x: unknown) { const t = typeof x; return t === "strng"; }',
+    'export function viaSwitch(x: unknown) { const t = typeof x; switch (t) { case "strng": return 1; default: return 0; } }',
+    'export function viaTemplate(x: unknown) { return typeof x === `strng`; }',
+    'export function validTemplate(x: unknown) { return typeof x === `string`; }',
+    'export function validSwitch(x: unknown) { const t = typeof x; switch (t) { case "string": return 1; default: return 0; } }',
+  ].join('\n')
+  const { run } = project(t, source)
+  const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
+  const actual = run(['--json', '--stats'])
+  const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
+  assert.equal(diagnostics(oracle.stdout).length, 3)
+  assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout))
+})

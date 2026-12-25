@@ -152,3 +152,31 @@ test('a declaration that nothing reads is still dropped', () => {
   assert.doesNotMatch(code, /UNUSED/);
   assert.match(code, /kept/);
 });
+
+test('var redeclarations inside top-level blocks stay bound to the module variable and isolated across modules', () => {
+  assertSame('block var redecl', 'var i = 7; { var i = 8; } log(i);');
+  assertSame('if var redecl', 'var a = 1; if (true) { var a = 2; } log(a);');
+  assertSame('try/for/switch var redecl', 'var x = 0; try { var x = 1; } catch {} for (var y = 0; y < 2; y++) { var x = x + 1; } switch (1) { case 1: var x = x + 10; } log(x, y);');
+  assertSame('function/arrow/method var stays isolated', 'var f = 1; if (true) { (function() { var f = 99; })(); (() => { var f = 88; })(); ({ m() { var f = 77; } }).m(); } log(f);');
+  for (const config of CONFIGS) {
+    const exp = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import { v } from "./b.mjs"; log(v);',
+        'b.mjs': 'export var v = 1; if (true) { var v = 2; }',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(exp.code), ['2'], `export var in block: ${JSON.stringify(config)}`);
+
+    const two = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import "./b.mjs"; if (true) { var cfg = 1; } log(cfg);',
+        'b.mjs': 'if (true) { var cfg = 2; } log(cfg);',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(two.code), ['2', '1'], `two modules block var: ${JSON.stringify(config)}`);
+  }
+});

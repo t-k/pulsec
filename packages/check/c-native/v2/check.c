@@ -43558,6 +43558,17 @@ static TypeId synth_delete_expr(Checker *c, uint32_t i) {
 }
 
 static TypeId synth_typeof_expr(Checker *c, uint32_t i) {
+    TypeId tags[8] = {
+      string_type(c, TYPE_LITERAL, "string"),
+      string_type(c, TYPE_LITERAL, "number"),
+      string_type(c, TYPE_LITERAL, "bigint"),
+      string_type(c, TYPE_LITERAL, "boolean"),
+      string_type(c, TYPE_LITERAL, "symbol"),
+      string_type(c, TYPE_LITERAL, "undefined"),
+      string_type(c, TYPE_LITERAL, "object"),
+      string_type(c, TYPE_LITERAL, "function"),
+    };
+    TypeId typeof_type = v2_union(&c->graph, tags, 8);
     uint32_t operand = child(c, i, 0);
     if (node(c, operand).kind == KElementAccessExpression && node(c, operand).child_count == 3 &&
         node(c, child(c, operand, 1)).kind == KQuestionDotToken && node(c, child(c, operand, 2)).kind == KStringLiteral) {
@@ -43571,13 +43582,13 @@ static TypeId synth_typeof_expr(Checker *c, uint32_t i) {
         indexed = arm.kind == TYPE_RECORD && !arm.incomplete && arm.base == TYPE_UNKNOWN;
       }
       if (indexed)
-        return TYPE_STRING;
+        return typeof_type;
       TypeId key = synth_expr(c, child(c, operand, 2));
       if (object != TYPE_POISON && key != TYPE_POISON && projection_domain(c, object, key, 0) != TYPE_POISON)
-        return TYPE_STRING;
+        return typeof_type;
     }
     if (node(c, operand).kind == KIdentifier && builtin(c, operand, text(c, operand)))
-      return TYPE_STRING;
+      return typeof_type;
     if (node(c, operand).kind == KElementAccessExpression && node(c, operand).child_count == 2 &&
         eq(text(c, child(c, operand, 0)), "globalThis") && !find(c->values, "globalThis")) {
       TypeId key = synth_expr(c, child(c, operand, 1));
@@ -43587,9 +43598,9 @@ static TypeId synth_typeof_expr(Checker *c, uint32_t i) {
         if (!name || !global(c, name, SYM_VALUE))
           return TYPE_POISON;
       }
-      return TYPE_STRING;
+      return typeof_type;
     }
-    return synth_expr(c, child(c, i, 0)) == TYPE_POISON ? TYPE_POISON : TYPE_STRING;
+    return synth_expr(c, child(c, i, 0)) == TYPE_POISON ? TYPE_POISON : typeof_type;
 }
 
 /* 増減、符号、ビット反転、否定。 */
@@ -45358,15 +45369,17 @@ static bool operands_disjoint(Checker *c, uint32_t comparison, uint32_t left, ui
                node(c, operands[s]).child_count == 1)
           operands[s] = child(c, operands[s], 0);
         uint16_t kind = node(c, operands[s]).kind;
-        if (kind == KStringLiteral || kind == KNumericLiteral) {
-          spelled[s] = kind == KStringLiteral ? slice(c, operands[s], 1, 1) : text(c, operands[s]);
-          raw[s] = kind == KStringLiteral ? TYPE_STRING : TYPE_NUMBER;
+        if (kind == KStringLiteral || kind == KNoSubstitutionTemplateLiteral || kind == KNumericLiteral) {
+          spelled[s] = kind == KNumericLiteral ? text(c, operands[s]) : slice(c, operands[s], 1, 1);
+          raw[s] = kind == KNumericLiteral ? TYPE_NUMBER : TYPE_STRING;
           disjoint &= spelled[s] != NULL;
         } else
           disjoint &= v2_check_is_comparable_operand_kind(kind);
       }
       for (unsigned s = 0; s < 2; s++) {
-        if (node(c, operands[s]).kind == KTypeOfExpression && node(c, operands[1 - s]).kind == KStringLiteral) {
+        uint16_t other_kind = node(c, operands[1 - s]).kind;
+        if (node(c, operands[s]).kind == KTypeOfExpression &&
+            (other_kind == KStringLiteral || other_kind == KNoSubstitutionTemplateLiteral)) {
           const char *tag = spelled[1 - s];
           /* Escapes need the compiler's cooked literal value. */
           if (!tag || strchr(tag, '\\'))
@@ -49935,7 +49948,8 @@ static bool switch_statement(Checker *c, uint32_t i) {
       return broad_switch(c, block, domain);
   }
   if (remaining == TYPE_NUMBER || remaining == TYPE_BOOLEAN || c->graph.types[remaining].kind == TYPE_ENUM ||
-      v2_relate(&c->graph, TYPE_STRING, remaining) == REL_TRUE)
+      v2_relate(&c->graph, TYPE_STRING, remaining) == REL_TRUE ||
+      (node(c, id).kind == KTypeOfExpression && subject.kind == TYPE_UNION))
     return broad_switch(c, block, remaining);
   if (subject.kind == TYPE_UNION && node(c, id).kind == KPropertyAccessExpression &&
       v2_relate(&c->graph, remaining, TYPE_STRING) == REL_TRUE) {

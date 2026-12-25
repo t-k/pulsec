@@ -242,19 +242,85 @@ function resolveExtends(configPath: string, spec: string): string {
   throw new Error(`Cannot find the tsconfig that ${configPath} extends: ${spec}`);
 }
 
-interface TsconfigWithRefs extends AnalyzerTypes.TsconfigInfo {
-  references?: AnalyzerTypes.TsconfigInfo[];
+interface TsconfigRefInfo extends AnalyzerTypes.TsconfigInfo {
+  files?: string[] | null;
+  include?: string[] | null;
+  exclude?: string[] | null;
+}
+
+interface TsconfigWithRefs extends TsconfigRefInfo {
+  references?: TsconfigRefInfo[];
 }
 
 interface CompiledRefProject {
   configDir: string;
   baseUrl: string | null;
   compiledPaths: CompiledPathEntry[];
+  files: Set<string> | null;
+  include: RegExp[] | null;
+  exclude: RegExp[] | null;
+  explicitScope: boolean;
 }
 
 function isFileUnderDir(filePath: string, dirPath: string): boolean {
   const rel = path.relative(dirPath, filePath);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function toPosixPath(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function isNodeModulesFile(filePath: string): boolean {
+  const norm = toPosixPath(filePath);
+  return norm.includes('/node_modules/') || norm.endsWith('/node_modules');
+}
+
+function compileTsconfigGlob(rawResolvedPattern: string): RegExp {
+  let pat = toPosixPath(rawResolvedPattern).replace(/\/+$/, '');
+  const lastSeg = pat.slice(pat.lastIndexOf('/') + 1);
+  // TypeScript treats a directory-like include/exclude entry without wildcards or a file extension as matching everything under it.
+  if (lastSeg && !lastSeg.includes('*') && !lastSeg.includes('?') && !lastSeg.includes('.')) {
+    pat = `${pat}/**`;
+  }
+  let re = '^';
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === '*' && pat[i + 1] === '*') {
+      if (pat[i + 2] === '/') {
+        re += '(?:.+/)?';
+        i += 2;
+      } else {
+        re += '.*';
+        i += 1;
+      }
+    } else if (ch === '*') {
+      re += '[^/]*';
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  re += '$';
+  return new RegExp(re);
+}
+
+function matchesRefProject(absFile: string, proj: CompiledRefProject): boolean {
+  if (isNodeModulesFile(absFile)) return false;
+  const norm = toPosixPath(absFile);
+  if (proj.files && proj.files.has(norm)) return true;
+  if (proj.include) {
+    if (!proj.include.some((re) => re.test(norm))) return false;
+    if (proj.exclude && proj.exclude.some((re) => re.test(norm))) return false;
+    return true;
+  }
+  if (proj.files) return false;
+  if (!isFileUnderDir(absFile, proj.configDir)) return false;
+  if (proj.exclude && proj.exclude.some((re) => re.test(norm))) return false;
+  return true;
 }
 
 function compilePathsForTsconfig(tsconfig: AnalyzerTypes.TsconfigInfo | null): CompiledPathEntry[] {
@@ -299,8 +365,9 @@ function compilePathsForTsconfig(tsconfig: AnalyzerTypes.TsconfigInfo | null): C
 function loadTsconfig(tsconfigPath: string): TsconfigWithRefs {
   const abs = path.resolve(tsconfigPath);
   const memo = new Map<string, TsconfigWithRefs>();
-  const collectedRefs = new Map<string, AnalyzerTypes.TsconfigInfo>();
-  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), memo, collectedRefs, true);
+  const collectedRefs = new Map<string, TsconfigRefInfo>();
+  const visitingRefs = new Set<string>([abs]);
+  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), visitingRefs, memo, collectedRefs, true, true);
   const references = [...collectedRefs.values()];
   return references.length > 0 ? { ...root, references } : root;
 }
@@ -308,25 +375,34 @@ function loadTsconfig(tsconfigPath: string): TsconfigWithRefs {
 function loadTsconfigChain(
   abs: string,
   rootDir: string,
-  visiting: Set<string>,
+  extendsVisiting: Set<string>,
+  visitingRefs: Set<string>,
   memo: Map<string, TsconfigWithRefs>,
-  collectedRefs: Map<string, AnalyzerTypes.TsconfigInfo>,
-  isRootOrExtends: boolean,
+  collectedRefs: Map<string, TsconfigRefInfo>,
+  strict: boolean,
+  collectReferences: boolean,
 ): TsconfigWithRefs {
   const configDir = path.dirname(abs);
-  const memoKey = `${abs}\0${rootDir}`;
+  const memoKey = `${abs}\0${rootDir}\0${strict ? '1' : '0'}`;
   const cached = memo.get(memoKey);
   if (cached) return cached;
-  if (visiting.has(abs)) return { baseUrl: null, paths: null, configDir };
-  visiting.add(abs);
-  let raw: { references?: unknown; extends?: unknown; compilerOptions?: { baseUrl?: unknown; paths?: unknown } };
+  if (extendsVisiting.has(abs)) return { baseUrl: null, paths: null, configDir };
+  extendsVisiting.add(abs);
+  let raw: {
+    references?: unknown;
+    extends?: unknown;
+    files?: unknown;
+    include?: unknown;
+    exclude?: unknown;
+    compilerOptions?: { baseUrl?: unknown; paths?: unknown };
+  };
   try {
     const parsed = parseJsonc(fs.readFileSync(abs, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
     raw = parsed as typeof raw;
   } catch (err: unknown) {
-    visiting.delete(abs);
-    if (!isRootOrExtends) {
+    extendsVisiting.delete(abs);
+    if (!strict) {
       if (fs.existsSync(abs)) {
         console.warn(`[@pulsec/analyzer] Ignoring unreadable referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -338,12 +414,29 @@ function loadTsconfigChain(
   const expand = (value: string): string => value.startsWith('${configDir}') ? rootDir + value.slice('${configDir}'.length) : value;
   let baseUrl: string | null = null;
   let paths: AnalyzerTypes.TsconfigInfo['paths'] = null;
+  let files: string[] | null | undefined = undefined;
+  let include: string[] | null | undefined = undefined;
+  let exclude: string[] | null | undefined = undefined;
   const parents = Array.isArray(raw.extends) ? raw.extends : [raw.extends];
   for (const parent of parents) {
     if (typeof parent !== 'string') continue;
-    const base = loadTsconfigChain(resolveExtends(abs, parent), rootDir, visiting, memo, collectedRefs, true);
+    let parentPath: string;
+    try {
+      parentPath = resolveExtends(abs, parent);
+    } catch (err: unknown) {
+      if (!strict) {
+        console.warn(`[@pulsec/analyzer] Ignoring unresolved extends "${parent}" in referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      throw err;
+    }
+    // TypeScript does not inherit `references` through `extends`.
+    const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, strict, false);
     baseUrl = base.baseUrl ?? baseUrl;
     paths = base.paths ?? paths;
+    if (base.files !== undefined) files = base.files;
+    if (base.include !== undefined) include = base.include;
+    if (base.exclude !== undefined) exclude = base.exclude;
   }
   const co = raw.compilerOptions || {};
   if (typeof co.baseUrl === 'string') baseUrl = path.resolve(configDir, expand(co.baseUrl));
@@ -357,23 +450,48 @@ function loadTsconfigChain(
       }
     }
   }
-  const ownInfo: TsconfigWithRefs = { baseUrl, paths, configDir };
+  if (Array.isArray(raw.files)) {
+    files = raw.files
+      .filter((f): f is string => typeof f === 'string')
+      .map((f) => path.resolve(configDir, expand(f)));
+  }
+  if (Array.isArray(raw.include)) {
+    include = raw.include
+      .filter((p): p is string => typeof p === 'string')
+      .map((p) => path.resolve(configDir, expand(p)));
+  }
+  if (Array.isArray(raw.exclude)) {
+    exclude = raw.exclude
+      .filter((p): p is string => typeof p === 'string')
+      .map((p) => path.resolve(configDir, expand(p)));
+  }
+  const ownInfo: TsconfigWithRefs = { baseUrl, paths, configDir, files, include, exclude };
   memo.set(memoKey, ownInfo);
-  if (Array.isArray(raw.references)) {
+  extendsVisiting.delete(abs);
+  if (collectReferences && Array.isArray(raw.references)) {
     for (const ref of raw.references) {
       if (typeof ref?.path !== 'string') continue;
       const target = path.resolve(configDir, ref.path);
       const stat = fs.statSync(target, { throwIfNoEntry: false });
       const file = stat?.isDirectory() ? path.join(target, 'tsconfig.json') : target;
       if (!fs.existsSync(file)) continue;
-      if (collectedRefs.has(file)) continue;
-      const child = loadTsconfigChain(file, path.dirname(file), visiting, memo, collectedRefs, false);
+      if (collectedRefs.has(file) || visitingRefs.has(file)) continue;
+      visitingRefs.add(file);
+      // Use a fresh `extendsVisiting` set so a referenced child extending the root tsconfig still inherits its `${configDir}` paths.
+      const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, false, true);
+      visitingRefs.delete(file);
       if (child.paths || child.baseUrl) {
-        collectedRefs.set(file, { baseUrl: child.baseUrl, paths: child.paths, configDir: child.configDir });
+        collectedRefs.set(file, {
+          baseUrl: child.baseUrl,
+          paths: child.paths,
+          configDir: child.configDir,
+          files: child.files,
+          include: child.include,
+          exclude: child.exclude,
+        });
       }
     }
   }
-  visiting.delete(abs);
   return ownInfo;
 }
 
@@ -566,9 +684,16 @@ class FastModuleResolver {
       configDir: ref.configDir || process.cwd(),
       baseUrl: ref.baseUrl,
       compiledPaths: compilePathsForTsconfig(ref),
+      files: ref.files ? new Set(ref.files.map((f) => toPosixPath(f))) : null,
+      include: ref.include ? ref.include.map((p) => compileTsconfigGlob(p)) : null,
+      exclude: ref.exclude ? ref.exclude.map((p) => compileTsconfigGlob(p)) : null,
+      explicitScope: Boolean(ref.files || ref.include),
     }));
-    // Most specific directory first so nested referenced projects match before their parents.
-    list.sort((a, b) => b.configDir.length - a.configDir.length);
+    // Explicit `files`/`include` projects come before implicit directory-scoped ones; within each tier, deeper `configDir` wins.
+    list.sort((a, b) => {
+      if (a.explicitScope !== b.explicitScope) return a.explicitScope ? -1 : 1;
+      return b.configDir.length - a.configDir.length;
+    });
     return list;
   }
 
@@ -850,7 +975,8 @@ class FastModuleResolver {
     baseUrl: string | null,
     spec: string,
     extRemap: Map<string, string[]>,
-  ): string | null {
+  ): { hit: string | null; matchedPattern: boolean } {
+    let matchedPattern = false;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       let starMatch: string;
@@ -862,6 +988,7 @@ class FastModuleResolver {
         if (spec.length < entry.prefix.length + entry.suffix.length) continue;
         starMatch = spec.slice(entry.prefix.length, spec.length - entry.suffix.length);
       }
+      matchedPattern = true;
       for (let t = 0; t < entry.targets.length; t++) {
         const target = entry.targets[t];
         const rel = entry.wildcard ? target.pattern.replace(/\*/g, starMatch) : target.pattern;
@@ -869,7 +996,7 @@ class FastModuleResolver {
           ? normalizeVirtualPath(path.posix.join(target.baseDir || '.', rel))
           : path.resolve(target.baseDir, rel);
         const found = this.probePath(cand, extRemap, isDirectorySpec(rel));
-        if (found) return found;
+        if (found) return { hit: found, matchedPattern: true };
       }
       /* TypeScript spec: once the most specific pattern matches, do not fall through to shorter patterns. */
       break;
@@ -879,37 +1006,31 @@ class FastModuleResolver {
         ? normalizeVirtualPath(path.posix.join(baseUrl, spec))
         : path.resolve(baseUrl, spec);
       const found = this.probePath(cand, extRemap, isDirectorySpec(spec));
-      if (found) return found;
+      if (found) return { hit: found, matchedPattern };
     }
-    return null;
+    return { hit: null, matchedPattern };
   }
 
   resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap, fromFile?: string): string | null {
-    // 1. Prefer referenced project(s) enclosing `fromFile` (most specific directory first) so a child project's
-    //    `paths` is not shadowed by the root's `baseUrl` or `paths`.
+    // 1. Resolve against referenced project(s) that actually own `fromFile` (via `files`/`include`/`exclude`,
+    //    falling back to `configDir` containment only when neither `files` nor `include` is specified).
+    //    Files under `node_modules` never belong to referenced projects, and unrelated projects are never tried.
     if (this.compiledRefProjects.length > 0 && fromFile && !this.fileMap) {
       const absFrom = path.resolve(fromFile);
-      for (const proj of this.compiledRefProjects) {
-        if (isFileUnderDir(absFrom, proj.configDir)) {
-          const hit = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
-          if (hit) return hit;
+      if (!isNodeModulesFile(absFrom)) {
+        for (const proj of this.compiledRefProjects) {
+          if (matchesRefProject(absFrom, proj)) {
+            const res = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
+            if (res.hit) return res.hit;
+            // If this project's `paths` claimed the specifier pattern (e.g., `@/*`) and no target existed,
+            // do not leak into sibling projects or the root config.
+            if (res.matchedPattern) return null;
+          }
         }
       }
     }
     // 2. Try root tsconfig's own `paths` / `baseUrl`.
-    const own = this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap);
-    if (own) return own;
-    // 3. Fall back to remaining referenced projects (e.g., Nuxt 4 `.nuxt/tsconfig.app.json` whose `include`
-    //    targets `../app/**/*` outside its own `configDir`).
-    if (this.compiledRefProjects.length > 0) {
-      const absFrom = fromFile && !this.fileMap ? path.resolve(fromFile) : null;
-      for (const proj of this.compiledRefProjects) {
-        if (absFrom && isFileUnderDir(absFrom, proj.configDir)) continue;
-        const hit = this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap);
-        if (hit) return hit;
-      }
-    }
-    return null;
+    return this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap).hit;
   }
 
   resolvePackageImports(fromDir: string, spec: string, conditionSet: Set<string>): string | null {

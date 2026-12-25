@@ -6,8 +6,8 @@ Security fixes are released on the latest minor version line of `pulsec` and the
 
 | Version | Supported |
 | ------- | --------- |
-| `0.12.x` | Yes |
-| `< 0.12.0` | No — please upgrade to the latest `0.12.x` release |
+| `0.13.x` | Yes |
+| `< 0.13.0` | No — please upgrade to the latest `0.13.x` release |
 
 ## Reporting a Vulnerability
 

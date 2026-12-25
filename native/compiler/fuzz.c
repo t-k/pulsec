@@ -14,6 +14,7 @@
 #ifndef C2PULSE
 #include "TmtPulseValidator.h"
 #endif
+#include "bundler.h"
 #include "dts.h"
 #include "fast-strip.h"
 #include "lowering.h"
@@ -147,6 +148,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     free(dts.data);
     free(dts.js);
+  }
+
+  /* Native bundler (bundler-parse.c + bundler.c + minifier.c) on an in-memory virtual file. */
+  {
+    const char *vpath = (flags & 32) ? "/entry.json" : (flags & 16) ? "/entry.tsx" : "/entry.ts";
+    const uint32_t vpath_len = (uint32_t)strlen(vpath);
+    const char *entries[1] = { vpath };
+    const tmt_bnd_vfile_t vfiles[1] = {{ .path = vpath, .path_len = vpath_len, .data = source, .data_len = width }};
+    tmt_bnd_options_t bopts = { 0 };
+    bopts.entries = entries;
+    bopts.entry_count = 1U;
+    bopts.cwd = "/";
+    bopts.vfiles = vfiles;
+    bopts.vfile_count = 1U;
+    bopts.format = (flags & 64) ? TMT_BND_FMT_CJS : TMT_BND_FMT_ESM;
+    bopts.flags = TMT_BND_OPT_TREESHAKE | ((flags & 128) ? TMT_BND_OPT_MINIFY : 0U);
+    bopts.concurrency = 1U;
+    bopts.jsx_mode = (flags & 1) ? TMT_BND_JSX_CLASSIC : TMT_BND_JSX_AUTOMATIC;
+    tmt_bnd_result_t bres;
+    tmt_bnd_result_init(&bres);
+    (void)tmt_bundle_run(&bopts, &bres);
+    tmt_bnd_result_free(&bres);
   }
 
   free(source);

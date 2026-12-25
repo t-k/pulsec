@@ -54,13 +54,13 @@ jobs:
       - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
-      - name: Run root quality and security tests
-        run: node --test test/test-quality-gates.test.mts test/nul-byte-safety.test.mts test/ts7-compat-and-strip-warning.test.mts test/security-untrusted-repo.test.mts
       - name: Build pure C11 type-aware lint and check engine
         if: runner.os != 'Windows'
         working-directory: packages/check/c-native
         run: |
           node build.mts
+      - name: Run root quality and security tests
+        run: node --test test/test-quality-gates.test.mts test/nul-byte-safety.test.mts test/ts7-compat-and-strip-warning.test.mts test/security-untrusted-repo.test.mts
       - name: Test pure C11 type-aware lint and check engine (unit + release + ASan/UBSan)
         if: (matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15') && matrix.node == '24'
         working-directory: packages/check/c-native

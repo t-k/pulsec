@@ -39,7 +39,8 @@ try {
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-I', 'native/compiler/generated', '-I', 'native/compiler/generated/validator', '-I', 'native/compiler', '-I', 'native/runtime',
     'native/compiler/fuzz.c', 'native/compiler/lowering.c', 'native/compiler/fast-strip.c', 'native/compiler/dts.c',
-    'native/compiler/generated/validator/TmtPulseValidator.c', parser, '-o', target], { cwd: root, encoding: 'utf8' });
+    'native/compiler/bundler.c', 'native/compiler/bundler-parse.c', 'native/compiler/minifier.c', 'native/compiler/analyzer.c', 'native/compiler/css.c',
+    'native/compiler/generated/validator/TmtPulseValidator.c', parser, '-lpthread', '-o', target], { cwd: root, encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr || built.error?.message);
 
   const seeds = join(scratch, 'seeds');
@@ -47,7 +48,18 @@ try {
   const limit = Number(values['max-bytes']);
   // Regression for a truncated UTF-8 scalar followed by a newline in an erased type.
   writeFileSync(join(seeds, 'fast-strip-truncated-utf8'), Buffer.from('290a6578706f727420636f6e737420613a2f2fe30a78', 'hex'));
+  const smokeSeeds: Array<[string, number, string]> = [
+    ['bundler-asi', 0x00, 'const a = () => 1\nconst b = 2\nexport { a, b }\n'],
+    ['bundler-block-var', 0x80, 'var x = 1; if (true) { var x = 2; } { var x = 3; } export { x };\n'],
+    ['bundler-json', 0x20, '{"a":1,"b":[true,false,null,"\\u0041\\n"],"nested":{"k":42}}'],
+    ['bundler-jsx', 0x10, 'export const App = () => <div className="x"><span>{1 + 2}</span></div>;\n'],
+    ['dts-member-comment', 0x08, 'export class C { private a = 1\n from /* c */ : number = 2; from/* c */(): void {} }\n'],
+  ];
   let count = 1;
+  for (const [name, flags, body] of smokeSeeds) {
+    writeFileSync(join(seeds, name), Buffer.concat([Buffer.from([flags]), Buffer.from(body)]));
+    count++;
+  }
   for (const path of positionals) {
     const input = JSON.parse(readFileSync(path));
     for (const test of input.rows ?? input) {

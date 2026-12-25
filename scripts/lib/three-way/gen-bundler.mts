@@ -221,6 +221,8 @@ export function generateBundlerCase3(seed, features) {
       files['varredecl.mjs'] = [
         'var vr = 1;',
         'var vr = vr + 2;',
+        'if (true) { var vr = vr + 4; }',
+        '{ var vr = vr + 8; }',
         'export const vrOut = vr;',
       ].join('\n') + '\n';
       imports.push('import { vrOut } from "./varredecl.mjs";');

@@ -1,8 +1,9 @@
 import { hasLinker, linker } from './toolchain.mts'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { gzipSync } from 'node:zlib'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 
 process.chdir(import.meta.dirname)
 const llvm = '/opt/homebrew/opt/llvm@22/bin/clang'
@@ -48,3 +49,4 @@ const js = stripTypeScriptTypes(readFileSync('../src/index.mts', 'utf8'))
 writeFileSync('../dist/index.mjs', js)
 writeFileSync('../dist/index.cjs', js.replace('export async function init', 'exports.init = async function init')
   .replace('import.meta.url', "require('node:url').pathToFileURL(__filename)"))
+copyFileSync(fileURLToPath(import.meta.resolve('acorn')), '../dist/acorn.mjs')

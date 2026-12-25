@@ -1962,11 +1962,26 @@ static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint3
   if (!class_member) return true;
   if (width <= size - pos) {
     uint32_t next = pos + width;
-    while (next < size && (src[next] == ' ' || src[next] == '\t'))
-      _invariant(next <= size)
+    bool ignored_nl = false;
+    while (next < size)
+      _invariant(_live(next) && _live(ignored_nl))
+      _invariant(next <= size && src._length >= size)
       _decreases(size - next)
     {
-      next++;
+      if (src[next] == ' ' || src[next] == '\t') {
+        next++;
+        continue;
+      }
+      if (src[next] == '/' && next + 1U < size) {
+        if (src[next + 1U] == '*') {
+          if (!skip_block_comment(src, size, &next, &ignored_nl)) return false;
+          continue;
+        }
+        if (src[next + 1U] == '/') {
+          return false;
+        }
+      }
+      break;
     }
     if (next == size) return false;
     const uint8_t token = src[next];
