@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.7] - 2026-12-26
+
+### Security
+
+- **`@pulsec/bundler` Output Symlink Protection**: `pulsec-bundle -o <dir>` and `bundle()` now reject symbolic links anywhere along the output directory or target file paths and write outputs using `O_NOFOLLOW` to prevent overwriting files outside the output directory.
+- **`@pulsec/bundler` Safe JSON Bundling**: Bundled `.json` modules are now strictly validated against RFC 8259 and emitted via `JSON.parse("...")` instead of raw JavaScript expressions, preventing code execution and `__proto__` prototype pollution in both bundle and HMR outputs.
+- **`@pulsec/lint --no-config` & `@pulsec/check` Untrusted CWD Boundary**: `--no-config` now sets `PULSEC_TS_UNTRUSTED_CWD=1`, preventing `compilerInfo()`, `detectTs7Native()`, and `resolveNativeCheckCBin()` from loading or executing `node_modules/typescript` or prebuilt binaries from the untrusted target repository.
+- **CI Supply-Chain Hardening**: Pinned SHA-256 checksum verification for F\* (`v2026.11.15`) and `tla2tools.jar` (`v1.8.0`) downloads and cache keys in `formal.yml`; enforced `v*` tag format and `origin/main` ancestry in `release.yml`; restricted the GitHub `npm` environment to `v*` tags.
+
+### Fixed
+
+- **`@pulsec/bundler@0.6.6`**:
+  - Fixed `ReferenceError` on re-exported namespaces (e.g. `import { z } from "zod"` / `export * as`) by resolving `origin_mod` for namespace imports during reference patching.
+  - Fixed semicolon-less ASI statement splitting and purity analysis so statements following concise arrows (`const main = () => console.log("hi")\nmain()`) are preserved instead of dropped.
+  - Added `platform` (`'node' | 'browser' | 'neutral'`, default `'node'`) and `conditions` options to `BundleOptions` and `pulsec-bundle` CLI (`--platform`, `--conditions`), preventing unconditional `browser` field preference that broke `axios` and `pino` (`redact`).
+  - Fixed worker-thread stack overflow crashes on 8-way parallel bundles of 40-deep nested JSX by setting an 8 MiB pthread stack size in `par_for`, moving large `jsx_attributes` arrays off the C stack, and raising the safe JSX nesting limit to 128.
+  - Fixed CommonJS `require` evaluation ordering, `module["exports"]` detection, `var` redeclaration hoisting/emission (with a fast guard avoiding $O(N^2)$ scans on modules without redeclarations), and multi-file `.jsx` bundling.
+- **`@pulsec/check@0.8.6`**:
+  - Fixed missed `typeof x === "strng"` invalid-literal diagnostics (TS2367) and fail-closed `REL_MAYBE` handling on partial return paths so uncertain return checks decline to `tsc` instead of silently passing.
+  - Fixed false positive on 1-argument `new Error(r.message)` where `message` is `string | undefined`.
+  - Added default stderr notice when `pulsec-check` declines and falls back to `tsc` (suppressible via `--quiet`).
+- **`@pulsec/wasm@0.1.4`**:
+  - Validated `strip()` output with Acorn so unstripped TypeScript or invalid JavaScript is never silently returned as success, while accepting CommonJS top-level `return`, top-level `await`, and `import.meta`.
+- **`@pulsec/analyzer@0.4.23`**:
+  - Added recursive, memoized `tsconfig.json` `references` resolution (handling Vite-style references-only configs, Nuxt-style out-of-dir includes, and per-project `paths` isolation without root `baseUrl` shadowing).
+- **`@pulsec/dts@0.2.27`**:
+  - Fixed semicolon-less class member ASI so members named `from` or `as()` are preserved in emitted `.d.ts` output.
+- **`@pulsec/node@0.1.30`**:
+  - Added cached `tsconfig.json` (`extends`-aware, JSONC-tolerant) loading of `experimentalDecorators` and `emitDecoratorMetadata`.
+- **`@pulsec/vite@0.3.27`**:
+  - Eliminated Vite 8 (Rolldown) production build slowdowns by delegating standard TS/TSX production builds to Rolldown's native multi-threaded OXC transform and omitting `resolveId`/`load` hooks when `jsx !== 'solid'`.
+  - Added a runtime warning when `jsx: 'solid'` is used with `solid-js` 2.x (documenting Solid 1.x compatibility).
+- **CI & Verification Alignment**:
+  - Fixed `test/test-quality-gates.test.mts` (`39` pinned corpus projects), enabled quality-gate and security tests on `main` pushes and releases, built `pulsec-check-c` and `@pulsec/wasm` in CI and release verification, added a 15-second libFuzzer ASan/UBSan smoke test to CI and release workflows, expanded three-way bundler fuzzing with `export * as`, semicolon-less code, and `var` redeclarations, and aligned `VERIFICATION.md` and `README.md` with measured proof coverage and bundle gzip size.
+
 ## [0.13.6] - 2026-12-24
 
 ### Fixed
