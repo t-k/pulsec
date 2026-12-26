@@ -45998,18 +45998,24 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
         leaves[count++] = child(c, leaf, 0);
         leaves[count++] = child(c, leaf, 2);
       } else if (at.kind == KStringLiteral || at.kind == KNumericLiteral || at.kind == KBigIntLiteral || at.kind == KTrueKeyword ||
-                 at.kind == KFalseKeyword) {
+                 at.kind == KFalseKeyword ||
+                 (at.kind == KPrefixUnaryExpression && at.child_count == 1 &&
+                  (node(c, child(c, leaf, 0)).kind == KNumericLiteral || node(c, child(c, leaf, 0)).kind == KBigIntLiteral))) {
         literal = true;
       } else if (at.kind == KTypeOfExpression) {
-        TypeId tv = synth(c, leaf);
-        V2Type tags = c->graph.types[tv];
-        if (tags.kind == TYPE_UNION)
-          for (uint32_t k = 0; k < tags.count && !declared; k++) {
-            if (arm_count == 64)
-              declared = true;
-            else
-              arms[arm_count++] = tags.members[k];
-          }
+        // The operand was already checked under branch-specific narrowing.
+        if (arm_count + 8 > 64)
+          declared = true;
+        else {
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "string");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "number");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "bigint");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "boolean");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "symbol");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "undefined");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "object");
+          arms[arm_count++] = string_type(c, TYPE_LITERAL, "function");
+        }
       } else if (at.kind == KIdentifier) {
         Binding *b = find(c->values, text(c, leaf));
         V2Type own = c->graph.types[b ? expand_alias(c, b->type) : TYPE_ANY];

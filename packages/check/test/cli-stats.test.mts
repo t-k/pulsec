@@ -208,6 +208,12 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     ['const-default-mixed-literal', 'const D = "light"; export function f(u: "light" | "dark" | undefined, a: boolean, s: string) { let m = a ? "auto" : u ?? D; m = s; return m; }', 0],
     ['typeof-overlapping-literal-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(x: unknown) { let t = Array.isArray(x) ? "object" : typeof x; const r: K = t; return r; }', 0],
     ['typeof-overlapping-literal-err', 'export function f(x: unknown) { let t = Array.isArray(x) ? "object" : typeof x; t = "array"; return t; }', 1],
+    ['typeof-narrowed-operand-ok', 'export function f(x: { foo: string } | null) { const t = x ? typeof x.foo : "none"; return t; }', 0],
+    ['typeof-narrowed-and-ok', 'export function f(err?: { code: string | number }) { const kind = err && typeof err.code; return kind; }', 0],
+    ['typeof-instanceof-overlap-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(x: unknown) { let t = x instanceof Error ? typeof x.message : "undefined"; const r: K = t; return r; }', 0],
+    ['typeof-instanceof-mixed-err', 'export function f(x: unknown) { let t = x instanceof Error ? typeof x.message : 0; t = "array"; return t; }', 1],
+    ['typeof-operand-error-once', 'declare const b: boolean; declare const o: { a: string }; export const t = b ? "x" : typeof o.missing;', 1],
+    ['negative-literal-widening-ok', 'export function f(a: number[]) { let idx = a.length ? 0 : -1; for (let i = 0; i < a.length; i++) if (a[i]) idx = i; return idx; }', 0],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {
