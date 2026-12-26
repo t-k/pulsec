@@ -331,6 +331,7 @@ test('disjoint dependency groups with internal cycles match single-threaded outp
   for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content)
   const expected = run(dir, ['check', '--v2'], 'single')
   assert.equal(expected.status, 1, text(expected.stdout) + text(expected.stderr))
+  assert.match(text(expected.stdout), /TS2322/)
   assert.deepEqual(run(dir, ['check', '--v2'], 'no-isolate'), expected)
   for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, ['check', '--v2'], 'parallel'), expected)
 })

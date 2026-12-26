@@ -497,11 +497,19 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
       m->unsupported = true;
     return;
   }
-  /* 後回し対象のモジュールは親のSCCへ積まず、そのまま後回しキューへ送る。 */
+  /* 後回し対象のモジュールは親のSCCへ積まず、親側の依存先だけ先に訪問してから後回しキューへ送る。 */
   if (t->deferred && t->deferred[index]) {
     u->order = 1;
+    Project *p = t->program->p;
+    for (Edge *e = m->edges; e; e = e->next) {
+      if (!e->target)
+        continue;
+      size_t j = e->target->v2_index;
+      if (j < p->count && t->units[j].module == e->target && !t->deferred[j] && !t->units[j].order)
+        check_unit(t, j, depth + 1);
+    }
     if ((!t->group_of || !t->group_of[index]) &&
-        v2_lint_module_skippable(t->program->p, m, &t->modules[index], &u->ast, &t->program->lib, &t->program->p->arena))
+        v2_lint_module_skippable(p, m, &t->modules[index], &u->ast, &t->program->lib, &p->arena))
       t->modules[index].state = V2_CHECKED;
     else
       t->queue[t->queued++] = index;
