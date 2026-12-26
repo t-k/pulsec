@@ -314,6 +314,22 @@ test('v2 enforces noFallthroughCasesInSwitch (TS7029) soundly', { skip: skipIfNo
     ],
   );
 
+  const defaultFallthroughDir = makeTempProject(t, baseConfig, {
+    'fall.ts': [
+      'export function defaultFallthrough(x: number): 1 {',
+      '  switch (x) {',
+      '    default:',
+      '      x + 1;',
+      '    case 1:',
+      '      return x;',
+      '  }',
+      '}',
+    ].join('\n') + '\n',
+  });
+  const defaultFallRes = spawnSync(checkBin, ['check', '--v2', '-p', path.join(defaultFallthroughDir, 'tsconfig.json'), '--json'], { encoding: 'utf8' });
+  assert.equal(defaultFallRes.status, 1, `expected exit 1, got ${defaultFallRes.status}\nstdout: ${defaultFallRes.stdout}\nstderr: ${defaultFallRes.stderr}`);
+  assert.ok(JSON.parse(defaultFallRes.stdout).some((d: { code: number }) => d.code === 2322), `expected TS2322: ${defaultFallRes.stdout}`);
+
   const offDir = makeTempProject(t, baseConfig, {
     'off.ts': [
       'export function allowed(x: number): number {',

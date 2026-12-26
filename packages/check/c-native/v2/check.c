@@ -49827,9 +49827,11 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     } else if (n.kind != KDefaultClause)
       return false;
     else {
-      if (j + 1 != node(c, block).child_count)
+      if ((object || operand || finite) && j + 1 != node(c, block).child_count)
         return false;
       fallback = true;
+      if (!finite && (ident || prop_ref))
+        group = subject;
     }
     c->values = saved;
     c->terminated = false;
