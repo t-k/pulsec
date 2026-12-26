@@ -401,4 +401,68 @@ test('project references scope isolation, missing ref extends tolerance, and ext
   assert.equal(norm(r2Res.resolve(path.join(r2, 'src/__tests__/helpers/b.ts'), '@/u').path), norm(path.join(r2, 'test-mocks/u.ts')));
   assert.deepEqual(r2Res.resolve(path.join(r2, 'packages/plain/src/index.ts'), 'events'), { path: null, external: true, builtin: true });
   assert.equal(r2Res.resolve(path.join(r2, '.storybook/main.ts'), '@/u').path, null);
+
+  // 5) Round-3 regressions: outer explicit test include beats inner non-matching project, entry-only `include`
+  //    falls back to nearest non-excluded ancestor, ancestor beats longer non-ancestor, broken ref does not hijack,
+  //    and `exclude` matches dot-prefixed paths and directory prefixes.
+  const r3 = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-r3-'));
+  t.after(() => fs.rmSync(r3, { recursive: true, force: true }));
+  const writeR3 = (rel: string, data: string) => {
+    const full = path.join(r3, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeR3('tsconfig.json', JSON.stringify({
+    files: [],
+    references: [
+      { path: './tsconfig.broken.json' },
+      { path: './packages/a' },
+      { path: './tsconfig.test.json' },
+      { path: './packages/entry-only' },
+      { path: './apps/web-application' },
+      { path: './packages/shared' },
+      { path: './tsconfig.stories.json' },
+    ],
+  }));
+  writeR3('tsconfig.broken.json', '{ invalid json');
+  writeR3('packages/a/tsconfig.json', JSON.stringify({
+    include: ['src'],
+    compilerOptions: { paths: { '@a/*': ['./src/*'] } },
+  }));
+  writeR3('packages/a/test/x.ts', 'import "@test/h";\n');
+  writeR3('tsconfig.test.json', JSON.stringify({
+    include: ['packages/*/test/**/*'],
+    compilerOptions: { paths: { '@test/*': ['./test-utils/*'] } },
+  }));
+  writeR3('test-utils/h.ts', 'export const h = 1;\n');
+  writeR3('packages/entry-only/tsconfig.json', JSON.stringify({
+    include: ['src/index.ts'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeR3('packages/entry-only/src/x.ts', 'import "@/y";\n');
+  writeR3('packages/entry-only/src/y.ts', 'export const y = 1;\n');
+  writeR3('apps/web-application/tsconfig.json', JSON.stringify({
+    include: ['src', '../../packages/shared/src'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeR3('apps/web-application/src/u.ts', 'export const appU = 1;\n');
+  writeR3('packages/shared/tsconfig.json', JSON.stringify({
+    include: ['src'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeR3('packages/shared/src/a.ts', 'import "@/u";\n');
+  writeR3('packages/shared/src/u.ts', 'export const sharedU = 1;\n');
+  writeR3('tsconfig.stories.json', JSON.stringify({
+    include: ['.storybook/**/*'],
+    exclude: ['**/*.stories.ts', 'src/**/test-*'],
+    compilerOptions: { paths: { '@sb/*': ['./src/*'] } },
+  }));
+  writeR3('src/s.ts', 'export const s = 1;\n');
+  writeR3('.storybook/foo.stories.ts', 'import "@sb/s";\n');
+
+  const r3Res = createResolver({ tsconfig: path.join(r3, 'tsconfig.json') });
+  assert.equal(norm(r3Res.resolve(path.join(r3, 'packages/a/test/x.ts'), '@test/h').path), norm(path.join(r3, 'test-utils/h.ts')));
+  assert.equal(norm(r3Res.resolve(path.join(r3, 'packages/entry-only/src/x.ts'), '@/y').path), norm(path.join(r3, 'packages/entry-only/src/y.ts')));
+  assert.equal(norm(r3Res.resolve(path.join(r3, 'packages/shared/src/a.ts'), '@/u').path), norm(path.join(r3, 'packages/shared/src/u.ts')));
+  assert.equal(r3Res.resolve(path.join(r3, '.storybook/foo.stories.ts'), '@sb/s').path, null);
 });

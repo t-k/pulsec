@@ -4642,11 +4642,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
       uint8_t brace_is_obj[64];
       uint32_t brace_depth = 0;
       uint32_t for_hdr_close = 0;
-      uint32_t catch_blk_close = 0;
-      uint64_t catch_param_hash = 0;
+      uint32_t catch_blk_close[32];
+      uint64_t catch_param_hash[32];
+      uint32_t catch_sp = 0;
       for (uint32_t vk = i; vk <= se; vk++) {
         if (for_hdr_close && vk > for_hdr_close) for_hdr_close = 0;
-        if (catch_blk_close && vk > catch_blk_close) { catch_blk_close = 0; catch_param_hash = 0; }
+        while (catch_sp > 0 && vk > catch_blk_close[catch_sp - 1U]) catch_sp--;
         bool in_obj = (brace_depth > 0 && brace_depth <= 64U && brace_is_obj[brace_depth - 1U] != 0U);
         if (b_is_p(src, &toks[vk], '{')) {
           if (brace_depth < 64U) brace_is_obj[brace_depth] = (toks[vk].flags & BTF_OBJ_BRACE) ? 1U : 0U;
@@ -4695,9 +4696,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                      vk + 3U <= se && b_is_p(src, &toks[vk + 1U], '(') &&
                      toks[vk + 2U].kind == BT_IDENT && b_is_p(src, &toks[vk + 3U], ')') &&
                      vk + 4U <= se && b_is_p(src, &toks[vk + 4U], '{')) {
-            catch_param_hash = bnd_fnv1a(src + toks[vk + 2U].start, toks[vk + 2U].len);
-            catch_blk_close = find_close(src, toks, se + 1U, vk + 4U, '{', '}');
-          } else if (b_tok_eq(src, &toks[vk], "var", 3U) &&
+            if (catch_sp < 32U) {
+              catch_param_hash[catch_sp] = bnd_fnv1a(src + toks[vk + 2U].start, toks[vk + 2U].len);
+              catch_blk_close[catch_sp] = find_close(src, toks, se + 1U, vk + 4U, '{', '}');
+              catch_sp++;
+            }
+          } else if (!in_obj && b_tok_eq(src, &toks[vk], "var", 3U) &&
                      vk + 1U <= se && !b_is_p(src, &toks[vk + 1U], ':')) {
             const bool in_for_var = (for_hdr_close != 0U && vk < for_hdr_close);
             const uint32_t var_kw_off = toks[vk].start;
@@ -4712,8 +4716,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                 if (in_for_var && !expect_name && toks[dt].kind == BT_IDENT &&
                     (b_tok_eq(src, &toks[dt], "in", 2U) || b_tok_eq(src, &toks[dt], "of", 2U))) break;
                 if (!expect_name && (toks[dt].flags & BTF_HAD_NL) && dt > vk + 1U &&
-                    bnd_asi_after_operand(src, &toks[dt - 1U], &toks[dt]) &&
-                    !bnd_is_asi_prev_cont(src, &toks[dt - 1U])) {
+                    ((b_is_p(src, &toks[dt - 1U], '}') && !(toks[dt - 1U].flags & BTF_OBJ_BRACE) &&
+                      !bnd_tok_only_continues(src, &toks[dt])) ||
+                     (bnd_asi_after_operand(src, &toks[dt - 1U], &toks[dt]) &&
+                      !bnd_is_asi_prev_cont(src, &toks[dt - 1U])))) {
                   break;
                 }
                 if (expect_name && (b_is_p(src, &toks[dt], '{') || b_is_p(src, &toks[dt], '['))) {
@@ -4728,7 +4734,11 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                 }
                 if (expect_name && toks[dt].kind == BT_IDENT) {
                   uint64_t nh = bnd_fnv1a(src + toks[dt].start, toks[dt].len);
-                  if (!(catch_param_hash != 0U && nh == catch_param_hash)) {
+                  bool shadowed_by_catch = false;
+                  for (uint32_t ci = 0; ci < catch_sp; ci++) {
+                    if (catch_param_hash[ci] == nh) { shadowed_by_catch = true; break; }
+                  }
+                  if (!shadowed_by_catch) {
                     toks[dt].flags |= BTF_DECL_NAME;
                     char *dname = bnd_strndup((const char *)(src + toks[dt].start), toks[dt].len);
                     if (dname) {

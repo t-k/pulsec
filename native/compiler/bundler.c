@@ -9668,7 +9668,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
 
   /* Collect all byte patches for live statements */
   bool keep_names = (g->opts->flags & TMT_BND_OPT_KEEP_NAMES) != 0;
-  uint32_t pcap = m->decl_count * (keep_names ? 3U : 2U) + m->ref_count * 3U + m->req_count * 2U + 16U;
+  uint32_t pcap = m->decl_count * 3U + m->ref_count * 3U + m->req_count * 2U + 16U;
   uint32_t tcap = pcap;
   patch_t *patches = (patch_t *)malloc((size_t)pcap * sizeof(patch_t));
   char **temp_strs = (char **)calloc(tcap, sizeof(char *));
@@ -9702,6 +9702,20 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           patches[pcount++] = (patch_t){ kw_start, kw_start + 3U, "   ", false, 0 };
         }
         last_stripped_var_kw_plus1 = dc->block_var_kw_start_plus1;
+      }
+      /* If this uninitialized `var v` ends with ASI before `(`, `[`, or template literal on the next line,
+       * stripping `var` leaves `v` as an expression statement that would merge with the next line. Terminate with `;`. */
+      uint32_t after = dc->name_start + dc->name_len;
+      uint32_t st_end = m->stmts[dc->stmt_idx].end <= m->js_len ? m->stmts[dc->stmt_idx].end : m->js_len;
+      bool saw_nl = false;
+      while (after < st_end) {
+        uint8_t ch = m->js[after];
+        if (ch == ' ' || ch == '\t') { after++; continue; }
+        if (ch == '\n' || ch == '\r') { saw_nl = true; after++; continue; }
+        break;
+      }
+      if (saw_nl && after < st_end && (m->js[after] == '(' || m->js[after] == '[' || m->js[after] == '`')) {
+        patches[pcount++] = (patch_t){ dc->name_start + dc->name_len, dc->name_start + dc->name_len, ";", false, 0 };
       }
     }
     if (dc->hoist_to_chunk_top && dc->kind == BND_DECL_FUNCTION) {
@@ -13836,7 +13850,20 @@ static bool tmt_bundle_emit_modules(TmtBundleCtx *c) {
   /* Aggregate worker emit failures / OOM (Astra P1) */
   for (uint32_t mid = 0; mid < g->mod_count; mid++) {
     if (g->mods[mid].emit_failed || g->mods[mid].emitted.oom) {
-      out->error_message = bnd_strdup("Out of memory during parallel module emit");
+      const char *perr = g->mods[mid].parse_error;
+      const char *mpath = g->mods[mid].path ? g->mods[mid].path : "";
+      if (perr && mpath[0]) {
+        size_t need = strlen(mpath) + strlen(perr) + 4U;
+        char *msg = (char *)malloc(need);
+        if (msg) {
+          snprintf(msg, need, "%s: %s", mpath, perr);
+          out->error_message = msg;
+        } else {
+          out->error_message = bnd_strdup(perr);
+        }
+      } else {
+        out->error_message = bnd_strdup(perr ? perr : "Out of memory during parallel module emit");
+      }
       return false;
     }
   }

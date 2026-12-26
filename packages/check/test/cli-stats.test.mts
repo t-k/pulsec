@@ -187,6 +187,7 @@ test('typeof variable, switch, and no-substitution template literal comparisons 
     'export function widenedDefault(x: unknown, t = x === null ? "null" : typeof x) { t = "array"; return t; }',
     'export function widenedObjProp(x: unknown) { const o = { t: x === null ? "null" : typeof x }; o.t = "array"; return o.t; }',
     'export function widenedArrElem(x: unknown) { const a = [x === null ? "null" : typeof x]; a[0] = "array"; return a[0]; }',
+    'export function widenedConstRef(x: unknown) { const NULL = "null"; let t = x === null ? NULL : typeof x; t = "array"; return t; }',
     'export function invalidNumOrTypeof(x: unknown, b: boolean) { let t = b ? 1 : typeof x; t = "array"; return t; }',
   ].join('\n')
   const { run } = project(t, source)

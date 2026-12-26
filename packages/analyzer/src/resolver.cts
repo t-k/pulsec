@@ -246,6 +246,7 @@ interface TsconfigRefInfo extends AnalyzerTypes.TsconfigInfo {
   files?: string[] | null;
   include?: string[] | null;
   exclude?: string[] | null;
+  failed?: boolean;
 }
 
 interface TsconfigWithRefs extends TsconfigRefInfo {
@@ -277,6 +278,15 @@ function isNodeModulesFile(filePath: string, rootDir?: string): boolean {
   return norm === 'node_modules' || norm.startsWith('node_modules/') || norm.includes('/node_modules/') || norm.endsWith('/node_modules');
 }
 
+function hasDotSegment(relPath: string): boolean {
+  const parts = toPosixPath(relPath).split('/');
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.length > 0 && p[0] === '.' && p !== '.' && p !== '..') return true;
+  }
+  return false;
+}
+
 function compileTsconfigGlob(rawResolvedPattern: string, isExclude = false): RegExp {
   let pat = toPosixPath(rawResolvedPattern).replace(/\/+$/, '');
   const lastSeg = pat.slice(pat.lastIndexOf('/') + 1);
@@ -290,25 +300,25 @@ function compileTsconfigGlob(rawResolvedPattern: string, isExclude = false): Reg
     const atSegStart = i === 0 || pat[i - 1] === '/';
     if (ch === '*' && pat[i + 1] === '*') {
       if (pat[i + 2] === '/') {
-        // TypeScript `**/` skips dot-prefixed directories unless explicitly named in the pattern.
-        re += '(?:[^/.][^/]*/)*';
+        // In `include`, TypeScript `**/` skips dot-prefixed directories unless explicitly named; in `exclude`, it matches them too.
+        re += isExclude ? '(?:.*/)?' : '(?:[^/.][^/]*/)*';
         i += 2;
       } else {
-        re += '(?:[^/.][^/]*(?:/[^/.][^/]*)*)?';
+        re += isExclude ? '.*' : '(?:[^/.][^/]*(?:/[^/.][^/]*)*)?';
         i += 1;
       }
     } else if (ch === '*') {
-      re += atSegStart ? '(?:[^/.][^/]*)?' : '[^/]*';
+      re += !isExclude && atSegStart ? '(?:[^/.][^/]*)?' : '[^/]*';
     } else if (ch === '?') {
-      re += atSegStart ? '[^/.]' : '[^/]';
+      re += !isExclude && atSegStart ? '[^/.]' : '[^/]';
     } else if ('\\^$.|+()[]{}'.includes(ch)) {
       re += '\\' + ch;
     } else {
       re += ch;
     }
   }
-  // In tsconfig `exclude`, a trailing `/*` (e.g. `src/**/__tests__/*`) also excludes files nested beneath matched directories.
-  re += isExclude && pat.endsWith('/*') ? '(?:/.*)?$' : '$';
+  // In tsconfig `exclude`, matching a directory prefix excludes everything beneath it.
+  re += isExclude ? '(?:/.*)?$' : '$';
   return new RegExp(re);
 }
 
@@ -410,7 +420,7 @@ function loadTsconfigChain(
       if (fs.existsSync(abs)) {
         console.warn(`[@pulsec/analyzer] Ignoring unreadable referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      return { baseUrl: null, paths: null, configDir };
+      return { baseUrl: null, paths: null, configDir, failed: true };
     }
     throw new Error(`Cannot read tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
@@ -421,6 +431,7 @@ function loadTsconfigChain(
   let files: string[] | null | undefined = undefined;
   let include: string[] | null | undefined = undefined;
   let exclude: string[] | null | undefined = undefined;
+  let extendsFailed = false;
   const parents = Array.isArray(raw.extends) ? raw.extends : [raw.extends];
   for (const parent of parents) {
     if (typeof parent !== 'string') continue;
@@ -430,12 +441,14 @@ function loadTsconfigChain(
     } catch (err: unknown) {
       if (!strict) {
         console.warn(`[@pulsec/analyzer] Ignoring unresolved extends "${parent}" in referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
+        extendsFailed = true;
         continue;
       }
       throw err;
     }
     // TypeScript does not inherit `references` through `extends`.
     const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, strict, false);
+    if (base.failed) extendsFailed = true;
     baseUrl = base.baseUrl ?? baseUrl;
     paths = base.paths ?? paths;
     if (base.files !== undefined) files = base.files;
@@ -469,7 +482,8 @@ function loadTsconfigChain(
       .filter((p): p is string => typeof p === 'string')
       .map((p) => path.resolve(configDir, expand(p)));
   }
-  const ownInfo: TsconfigWithRefs = { baseUrl, paths, configDir, files, include, exclude };
+  const failed = extendsFailed && baseUrl === null && paths === null && files === undefined && include === undefined && exclude === undefined;
+  const ownInfo: TsconfigWithRefs = { baseUrl, paths, configDir, files, include, exclude, failed };
   memo.set(memoKey, ownInfo);
   extendsVisiting.delete(abs);
   if (collectReferences && Array.isArray(raw.references)) {
@@ -484,14 +498,16 @@ function loadTsconfigChain(
       // Use a fresh `extendsVisiting` set so a referenced child extending the root tsconfig still inherits its `${configDir}` paths.
       const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, false, true);
       visitingRefs.delete(file);
-      collectedRefs.set(file, {
-        baseUrl: child.baseUrl,
-        paths: child.paths,
-        configDir: child.configDir,
-        files: child.files,
-        include: child.include,
-        exclude: child.exclude,
-      });
+      if (!child.failed) {
+        collectedRefs.set(file, {
+          baseUrl: child.baseUrl,
+          paths: child.paths,
+          configDir: child.configDir,
+          files: child.files,
+          include: child.include,
+          exclude: child.exclude,
+        });
+      }
     }
   }
   return ownInfo;
@@ -631,6 +647,7 @@ class FastModuleResolver {
   assumedFile: string | null;
   compiledPaths: CompiledPathEntry[];
   compiledRefProjects: CompiledRefProject[];
+  ownerProjectCache: Map<string, CompiledRefProject | null>;
 
   constructor(options: ResolverOptionsExt = {}) {
     this.fileMap = options.fileMap || null;
@@ -664,6 +681,7 @@ class FastModuleResolver {
     if (this.fileMap) this._rebuildVirtualDirs();
     this.compiledPaths = this._compileTsconfigPaths();
     this.compiledRefProjects = this._compileRefProjects();
+    this.ownerProjectCache = new Map();
   }
 
   _rebuildVirtualDirs(): void {
@@ -726,6 +744,7 @@ class FastModuleResolver {
       this.compiledPaths = this._compileTsconfigPaths();
       this.compiledRefProjects = this._compileRefProjects();
     }
+    this.ownerProjectCache.clear();
     this.resolveCache.clear();
   }
 
@@ -734,6 +753,7 @@ class FastModuleResolver {
     this.dirCache.clear();
     this.pkgCache.clear();
     this.sideEffectsCache.clear();
+    this.ownerProjectCache.clear();
     this.resolveCache.clear();
   }
 
@@ -1010,47 +1030,67 @@ class FastModuleResolver {
     return { hit: null, matchedPattern };
   }
 
+  _findOwnerRefProject(absFrom: string, rootDir?: string): CompiledRefProject | null {
+    const cached = this.ownerProjectCache.get(absFrom);
+    if (cached !== undefined) return cached;
+    let owner: CompiledRefProject | null = null;
+    if (!isNodeModulesFile(absFrom, rootDir)) {
+      // Only a deeper project with an explicit `files` entrypoint list blocks outer ancestor `include`s.
+      let nearestFilesAncestorLen = -1;
+      for (const proj of this.compiledRefProjects) {
+        if (proj.files && proj.files.size > 0 && isFileUnderDir(absFrom, proj.configDir)) {
+          nearestFilesAncestorLen = proj.configDir.length;
+          break;
+        }
+      }
+      // 1. Prefer enclosing ancestor projects that match `fromFile` (deepest `configDir` first).
+      for (const proj of this.compiledRefProjects) {
+        if (!isFileUnderDir(absFrom, proj.configDir)) continue;
+        if (nearestFilesAncestorLen >= 0 && proj.configDir.length < nearestFilesAncestorLen) continue;
+        if (matchesRefProject(absFrom, proj, rootDir)) {
+          owner = proj;
+          break;
+        }
+      }
+      // 2. Try non-ancestor projects with out-of-dir `include` (e.g. Nuxt `.nuxt/tsconfig.app.json`).
+      if (!owner && nearestFilesAncestorLen < 0) {
+        for (const proj of this.compiledRefProjects) {
+          if (isFileUnderDir(absFrom, proj.configDir)) continue;
+          if (matchesRefProject(absFrom, proj, rootDir)) {
+            owner = proj;
+            break;
+          }
+        }
+      }
+      // 3. Fall back to the nearest non-excluded ancestor project for import-reached files
+      //    (e.g. `include: ["src/index.ts"]` or `files: ["src/main.ts"]`), skipping dot-prefixed segments.
+      if (!owner) {
+        const normFrom = toPosixPath(absFrom);
+        for (const proj of this.compiledRefProjects) {
+          if (!isFileUnderDir(absFrom, proj.configDir)) continue;
+          if (proj.exclude && proj.exclude.some((re) => re.test(normFrom))) continue;
+          if (hasDotSegment(path.relative(proj.configDir, absFrom))) continue;
+          owner = proj;
+          break;
+        }
+      }
+    }
+    this.ownerProjectCache.set(absFrom, owner);
+    return owner;
+  }
+
   resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap, fromFile?: string): string | null {
-    // 1. Resolve against the referenced project that owns `fromFile` (deepest `configDir` first).
-    //    Files under `node_modules` relative to the root config never belong to referenced projects.
     if (this.compiledRefProjects.length > 0 && fromFile) {
       const rootDir = this.tsconfig?.configDir;
       const absFrom = this.fileMap && !path.isAbsolute(fromFile) && rootDir
         ? path.resolve(rootDir, fromFile)
         : path.resolve(fromFile);
-      if (!isNodeModulesFile(absFrom, rootDir)) {
-        // Nearest enclosing project directory depth: an outer project (e.g. root `**/*.ts`) must not
-        // steal files that live inside a deeper referenced project's own directory.
-        let nearestAncestorLen = -1;
-        for (const proj of this.compiledRefProjects) {
-          if (isFileUnderDir(absFrom, proj.configDir)) {
-            nearestAncestorLen = proj.configDir.length;
-            break;
-          }
-        }
-        for (const proj of this.compiledRefProjects) {
-          if (nearestAncestorLen >= 0 && isFileUnderDir(absFrom, proj.configDir) && proj.configDir.length < nearestAncestorLen) {
-            continue;
-          }
-          if (matchesRefProject(absFrom, proj, rootDir)) {
-            return this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap).hit;
-          }
-        }
-        // 2. If no referenced project explicitly matched via `files`/`include`, fall back only to the nearest
-        //    ancestor project that uses an explicit `files` entrypoint list (e.g. Angular/Nx `files: ["src/main.ts"]`
-        //    where other files under `configDir` are reached via imports), never to siblings or excluded files.
-        if (nearestAncestorLen >= 0) {
-          const normFrom = toPosixPath(absFrom);
-          for (const proj of this.compiledRefProjects) {
-            if (proj.files && proj.files.size > 0 && isFileUnderDir(absFrom, proj.configDir) &&
-                !(proj.exclude && proj.exclude.some((re) => re.test(normFrom)))) {
-              return this._matchCompiledPaths(proj.compiledPaths, proj.baseUrl, spec, extRemap).hit;
-            }
-          }
-        }
+      const owner = this._findOwnerRefProject(absFrom, rootDir);
+      if (owner) {
+        return this._matchCompiledPaths(owner.compiledPaths, owner.baseUrl, spec, extRemap).hit;
       }
     }
-    // 3. Try root tsconfig's own `paths` / `baseUrl`.
+    // Fall back to root tsconfig's own `paths` / `baseUrl`.
     return this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap).hit;
   }
 

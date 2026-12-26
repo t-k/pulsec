@@ -200,13 +200,38 @@ test('var redeclarations inside top-level blocks stay bound to the module variab
       ...config,
     });
     assert.deepEqual(run(asiBlk.code), ['"b"', '2', '"a"', '1'], `bare block after ASI: ${JSON.stringify(config)}`);
+
+    // Round 3 Must Fix 1: block-bodied arrow followed by newline `var` in block must collect second `var`.
+    const arrowVar = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import { getB } from "./b.mjs"; if (true) { var f1 = () => { return 1 }\nvar cfg = 1 } log(cfg, getB());',
+        'b.mjs': 'if (true) { var f2 = async () => { return 1 }\nvar cfg = 2 } export const getB = () => cfg;',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(arrowVar.code), ['1 2'], `block arrow then var: ${JSON.stringify(config)}`);
   }
 
   // Must Fix 1: object methods named like control keywords (`catch`, `if`, etc.) keep their local `var` intact.
   assertSame('object method named catch/if', 'var me = 99; const D = { prototype: {} }; Object.assign(D.prototype, { catch(fn) { var me = this; return me.v; }, if() { var me = 5; return me; } }); log(D.prototype.catch.call({ v: 42 }), D.prototype.if(), me);');
 
-  // Should Fix: `catch (e) { var e = 2; }` binds to catch parameter without clobbering outer `var e`.
+  // Round 3 Should Fix 4: object method named `var` is not a var declaration.
+  assertSame('object method named var', 'const o = { var(a) { return a + 1 }, c: 1 }; var c = 3; log(o.var(2), o.c, c);');
+
+  // Should Fix: `catch (e) { var e = 2; }` and nested catch bind to catch parameter without clobbering outer `var e`.
   assertSame('catch param shadows var e', 'var e = 0; try { throw 1; } catch (e) { var e = 2; log(e); } log(e);');
+  assertSame('nested catch keeps outer catch param', 'var e = 0; try { throw 1; } catch (e) { try { throw 3; } catch (f) { log(f); } var e = 2; log(e); } log(e);');
+
+  // Round 3 Must Fix 2: hoisted TLA block destructuring `var` reports specific diagnostic + filename (not OOM).
+  assert.throws(() => bundle({
+    entry: 'e.mjs',
+    files: {
+      'e.mjs': 'export { v } from "./b.mjs";',
+      'b.mjs': 'export var v = 1; await 0; if (true) { var v = 2; var { a } = { a: 3 }; log(a); }',
+    },
+    format: 'esm',
+  }), /b\.mjs:.*Destructuring `var`/);
 
   // Must Fix 2: TLA module with `export var v = 1; await 0; if (flag) { var v = 2; }` re-exported.
   const tlaRes = bundle({
@@ -220,24 +245,27 @@ test('var redeclarations inside top-level blocks stay bound to the module variab
   assert.doesNotMatch(tlaRes.code, /if \(globalThis\.__tlaFlag\) \{\s*var\s+v/, 'hoisted block var must strip var keyword');
 });
 
-test('TLA module with export var redeclared in block preserves live re-export value', async () => {
+test('TLA module with export var redeclared in block preserves live re-export value and ASI safety', async () => {
   const res = bundle({
     entry: 'e.mjs',
     files: {
       'e.mjs': 'export { v } from "./b.mjs";',
-      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }',
+      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }\nif (true) { var v\n(globalThis.__tlaCalls ??= []).push("ok"); }',
     },
     format: 'esm',
   });
   const g = globalThis as Record<string, unknown>;
   try {
+    g.__tlaCalls = [];
     g.__tlaFlag = false;
     const m1 = await import(`data:text/javascript;base64,${Buffer.from(res.code).toString('base64')}`);
     assert.equal(m1.v, 1);
     g.__tlaFlag = true;
     const m2 = await import(`data:text/javascript;base64,${Buffer.from(`${res.code}\n//2`).toString('base64')}`);
     assert.equal(m2.v, 2);
+    assert.deepEqual(g.__tlaCalls, ['ok', 'ok']);
   } finally {
     delete g.__tlaFlag;
+    delete g.__tlaCalls;
   }
 });

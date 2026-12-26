@@ -46009,7 +46009,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
       } else if (at.kind == KIdentifier) {
         Binding *b = find(c->values, text(c, leaf));
         V2Type own = c->graph.types[b ? expand_alias(c, b->type) : TYPE_ANY];
-        if (own.kind == TYPE_UNION && own.fresh)
+        if ((own.kind == TYPE_UNION || own.kind == TYPE_LITERAL) && own.fresh)
           literal = true;
         else
           for (uint32_t k = 0; k < (own.kind == TYPE_UNION ? own.count : 1) && !declared; k++) {
