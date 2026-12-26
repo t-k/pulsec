@@ -4911,6 +4911,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
         /* Frequency-order symbols in every scope with >= 2 bindings so hottest locals get `e`, `t`, `n`, ... */
         uint32_t sc_cnt = 0;
         for (int32_t idx = sc_head[sid]; idx >= 0; idx = sym_next[idx]) sc_cnt++;
+        /* Once the root exhausts the fast table, leave its first 16 names for locals.
+         * Otherwise references to different outer bindings shift the local names in
+         * repeated function bodies and break compression matches. Keep this mask
+         * local: only actual bindings propagate to descendants. */
+        if (sid == 0U && sc_cnt >= 64U) used |= 0xffffULL;
         int32_t order_stk[64];
         int32_t *order = (sc_cnt <= 64U) ? order_stk : (int32_t *)malloc((size_t)sc_cnt * sizeof(int32_t));
         uint32_t oi = 0;

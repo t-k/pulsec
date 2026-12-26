@@ -609,3 +609,17 @@ test('Sol R2 #2: tree-shaking preserves TypeError in void (1()) and void ("x"())
     await assert.rejects(() => evalEsm(res.code), TypeError, `${expr} TypeError must not be dropped:\n${res.code}`);
   }
 });
+
+test('minification keeps local names consistent across repeated bodies with different captures', async () => {
+  const values = Array.from({ length: 80 }, (_, i) => i);
+  const source = [
+    ...values.map(i => `const value${i} = ${i};`),
+    `export const functions = [${values.map(i => `function(input){return input * 3 + value${i}}`).join(',')}];`,
+  ].join('\n');
+  const { code } = bundle({ entry: 'entry.js', files: { 'entry.js': source }, format: 'esm', minify: true });
+  const { functions } = await evalEsm(code);
+  assert.deepEqual(functions.map(fn => fn(7)), values.map(i => 21 + i));
+  const bodies = code.match(/return [\w$]+\*3\+/g) ?? [];
+  assert.equal(bodies.length, values.length);
+  assert.equal(new Set(bodies).size, 1);
+});
