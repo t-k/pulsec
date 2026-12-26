@@ -211,6 +211,17 @@ test('var redeclarations inside top-level blocks stay bound to the module variab
       ...config,
     });
     assert.deepEqual(run(arrowVar.code), ['1 2'], `block arrow then var: ${JSON.stringify(config)}`);
+
+    // Round 4 Should Fix 1: function expression followed by newline `(), cfg = n` keeps collecting `cfg`.
+    const fnExprCont = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import { getB } from "./b.mjs"; if (true) { var f1 = function () { return 1 }\n(), cfg = 1 } log(cfg, getB());',
+        'b.mjs': 'if (true) { var f2 = function () { return 2 }\n(), cfg = 2 } export const getB = () => cfg;',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(fnExprCont.code), ['1 2'], `fn expr newline call cont: ${JSON.stringify(config)}`);
   }
 
   // Must Fix 1: object methods named like control keywords (`catch`, `if`, etc.) keep their local `var` intact.
@@ -250,7 +261,7 @@ test('TLA module with export var redeclared in block preserves live re-export va
     entry: 'e.mjs',
     files: {
       'e.mjs': 'export { v } from "./b.mjs";',
-      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }\nif (true) { var v\n(globalThis.__tlaCalls ??= []).push("ok"); }',
+      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }\nif (true) { var v /* c */\n(globalThis.__tlaCalls ??= []).push("ok"); var v\u2028/a/.test("a"); }',
     },
     format: 'esm',
   });

@@ -465,4 +465,55 @@ test('project references scope isolation, missing ref extends tolerance, and ext
   assert.equal(norm(r3Res.resolve(path.join(r3, 'packages/entry-only/src/x.ts'), '@/y').path), norm(path.join(r3, 'packages/entry-only/src/y.ts')));
   assert.equal(norm(r3Res.resolve(path.join(r3, 'packages/shared/src/a.ts'), '@/u').path), norm(path.join(r3, 'packages/shared/src/u.ts')));
   assert.equal(r3Res.resolve(path.join(r3, '.storybook/foo.stories.ts'), '@sb/s').path, null);
+
+  // 6) Round-4 regressions: Vite root `paths` + `include` with `./tsconfig.node.json` reference,
+  //    Cypress out-of-dir `include` alongside ancestor `files`, and nested dot dir `src/.gen/a.ts`.
+  const viteRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-vite-'));
+  t.after(() => fs.rmSync(viteRoot, { recursive: true, force: true }));
+  const writeV = (rel: string, data: string) => {
+    const full = path.join(viteRoot, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeV('tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+    include: ['src'],
+    references: [{ path: './tsconfig.node.json' }],
+  }));
+  writeV('tsconfig.node.json', JSON.stringify({ include: ['vite.config.ts'] }));
+  writeV('src/App.tsx', 'import { x } from "@/lib/x";\nexport const App = () => x;\n');
+  writeV('src/lib/x.ts', 'export const x = 1;\n');
+  const viteGraph = buildDependencyGraph({
+    entry: path.join(viteRoot, 'src/App.tsx'),
+    tsconfig: path.join(viteRoot, 'tsconfig.json'),
+  });
+  assert.equal(viteGraph.getAffectedModules(path.join(viteRoot, 'src/lib/x.ts')).length, 2);
+
+  const cyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-cy-'));
+  t.after(() => fs.rmSync(cyRoot, { recursive: true, force: true }));
+  const writeC = (rel: string, data: string) => {
+    const full = path.join(cyRoot, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeC('tsconfig.json', JSON.stringify({
+    files: [],
+    references: [{ path: './app' }, { path: './cypress' }],
+  }));
+  writeC('app/tsconfig.json', JSON.stringify({
+    files: ['src/main.ts'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeC('app/src/main.ts', 'export const m = 1;\n');
+  writeC('app/src/a.cy.ts', 'import "@cy/h";\n');
+  writeC('app/src/.gen/a.ts', 'import "@/b";\n');
+  writeC('app/src/b.ts', 'export const b = 1;\n');
+  writeC('cypress/tsconfig.json', JSON.stringify({
+    include: ['../**/*.cy.ts'],
+    compilerOptions: { paths: { '@cy/*': ['./support/*'] } },
+  }));
+  writeC('cypress/support/h.ts', 'export const h = 1;\n');
+  const cyRes = createResolver({ tsconfig: path.join(cyRoot, 'tsconfig.json') });
+  assert.equal(norm(cyRes.resolve(path.join(cyRoot, 'app/src/a.cy.ts'), '@cy/h').path), norm(path.join(cyRoot, 'cypress/support/h.ts')));
+  assert.equal(norm(cyRes.resolve(path.join(cyRoot, 'app/src/.gen/a.ts'), '@/b').path), norm(path.join(cyRoot, 'app/src/b.ts')));
 });

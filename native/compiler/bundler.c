@@ -9703,18 +9703,46 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
         last_stripped_var_kw_plus1 = dc->block_var_kw_start_plus1;
       }
-      /* If this uninitialized `var v` ends with ASI before `(`, `[`, or template literal on the next line,
+      /* If this uninitialized `var v` ends with ASI before `(`, `[`, template, regex `/`, `+`, or `-` on the next line,
        * stripping `var` leaves `v` as an expression statement that would merge with the next line. Terminate with `;`. */
       uint32_t after = dc->name_start + dc->name_len;
       uint32_t st_end = m->stmts[dc->stmt_idx].end <= m->js_len ? m->stmts[dc->stmt_idx].end : m->js_len;
       bool saw_nl = false;
       while (after < st_end) {
         uint8_t ch = m->js[after];
-        if (ch == ' ' || ch == '\t') { after++; continue; }
+        if (ch == ' ' || ch == '\t' || ch == '\f' || ch == '\v') { after++; continue; }
         if (ch == '\n' || ch == '\r') { saw_nl = true; after++; continue; }
+        if (ch == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
+            (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) {
+          saw_nl = true;
+          after += 3U;
+          continue;
+        }
+        if (ch == '/' && after + 1U < st_end && m->js[after + 1U] == '/') {
+          after += 2U;
+          while (after < st_end && m->js[after] != '\n' && m->js[after] != '\r') {
+            if (m->js[after] == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
+                (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) break;
+            after++;
+          }
+          continue;
+        }
+        if (ch == '/' && after + 1U < st_end && m->js[after + 1U] == '*') {
+          after += 2U;
+          while (after + 1U < st_end && !(m->js[after] == '*' && m->js[after + 1U] == '/')) {
+            if (m->js[after] == '\n' || m->js[after] == '\r') saw_nl = true;
+            else if (m->js[after] == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
+                     (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) saw_nl = true;
+            after++;
+          }
+          if (after + 1U < st_end) after += 2U;
+          continue;
+        }
         break;
       }
-      if (saw_nl && after < st_end && (m->js[after] == '(' || m->js[after] == '[' || m->js[after] == '`')) {
+      if (saw_nl && after < st_end &&
+          (m->js[after] == '(' || m->js[after] == '[' || m->js[after] == '`' ||
+           m->js[after] == '/' || m->js[after] == '+' || m->js[after] == '-')) {
         patches[pcount++] = (patch_t){ dc->name_start + dc->name_len, dc->name_start + dc->name_len, ";", false, 0 };
       }
     }

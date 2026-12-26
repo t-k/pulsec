@@ -278,13 +278,11 @@ function isNodeModulesFile(filePath: string, rootDir?: string): boolean {
   return norm === 'node_modules' || norm.startsWith('node_modules/') || norm.includes('/node_modules/') || norm.endsWith('/node_modules');
 }
 
-function hasDotSegment(relPath: string): boolean {
-  const parts = toPosixPath(relPath).split('/');
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    if (p.length > 0 && p[0] === '.' && p !== '.' && p !== '..') return true;
-  }
-  return false;
+function hasLeadingDotSegment(relPath: string): boolean {
+  const norm = toPosixPath(relPath);
+  const slash = norm.indexOf('/');
+  const first = slash >= 0 ? norm.slice(0, slash) : norm;
+  return first.length > 0 && first[0] === '.' && first !== '.' && first !== '..';
 }
 
 function compileTsconfigGlob(rawResolvedPattern: string, isExclude = false): RegExp {
@@ -647,7 +645,8 @@ class FastModuleResolver {
   assumedFile: string | null;
   compiledPaths: CompiledPathEntry[];
   compiledRefProjects: CompiledRefProject[];
-  ownerProjectCache: Map<string, CompiledRefProject | null>;
+  rootProjectScope: CompiledRefProject | null;
+  ownerProjectCache: Map<string, { project: CompiledRefProject | null; isFallback: boolean }>;
 
   constructor(options: ResolverOptionsExt = {}) {
     this.fileMap = options.fileMap || null;
@@ -681,6 +680,7 @@ class FastModuleResolver {
     if (this.fileMap) this._rebuildVirtualDirs();
     this.compiledPaths = this._compileTsconfigPaths();
     this.compiledRefProjects = this._compileRefProjects();
+    this.rootProjectScope = this._compileRootProjectScope();
     this.ownerProjectCache = new Map();
   }
 
@@ -695,6 +695,24 @@ class FastModuleResolver {
 
   _compileTsconfigPaths(): CompiledPathEntry[] {
     return compilePathsForTsconfig(this.tsconfig);
+  }
+
+  _compileRootProjectScope(): CompiledRefProject | null {
+    const root = this.tsconfig;
+    if (!root || (!root.paths && !root.baseUrl)) return null;
+    const files = root.files ? new Set(root.files.map((f) => toPosixPath(f))) : null;
+    const include = root.include ? root.include.map((p) => compileTsconfigGlob(p, false)) : null;
+    // A solution-style root with `files: []` and no `include` owns no files directly.
+    if (files && files.size === 0 && !include) return null;
+    return {
+      configDir: root.configDir || process.cwd(),
+      baseUrl: root.baseUrl,
+      compiledPaths: this.compiledPaths,
+      files,
+      include,
+      exclude: root.exclude ? root.exclude.map((p) => compileTsconfigGlob(p, true)) : null,
+      explicitScope: Boolean(root.files || root.include),
+    };
   }
 
   _compileRefProjects(): CompiledRefProject[] {
@@ -743,6 +761,7 @@ class FastModuleResolver {
       this.tsconfig = loadTsconfig(this.tsconfigPath);
       this.compiledPaths = this._compileTsconfigPaths();
       this.compiledRefProjects = this._compileRefProjects();
+      this.rootProjectScope = this._compileRootProjectScope();
     }
     this.ownerProjectCache.clear();
     this.resolveCache.clear();
@@ -1030,10 +1049,11 @@ class FastModuleResolver {
     return { hit: null, matchedPattern };
   }
 
-  _findOwnerRefProject(absFrom: string, rootDir?: string): CompiledRefProject | null {
+  _findOwnerRefProject(absFrom: string, rootDir?: string): { project: CompiledRefProject | null; isFallback: boolean } {
     const cached = this.ownerProjectCache.get(absFrom);
     if (cached !== undefined) return cached;
     let owner: CompiledRefProject | null = null;
+    let isFallback = false;
     if (!isNodeModulesFile(absFrom, rootDir)) {
       // Only a deeper project with an explicit `files` entrypoint list blocks outer ancestor `include`s.
       let nearestFilesAncestorLen = -1;
@@ -1052,8 +1072,8 @@ class FastModuleResolver {
           break;
         }
       }
-      // 2. Try non-ancestor projects with out-of-dir `include` (e.g. Nuxt `.nuxt/tsconfig.app.json`).
-      if (!owner && nearestFilesAncestorLen < 0) {
+      // 2. Try non-ancestor projects with out-of-dir `include` (e.g. Nuxt `.nuxt/tsconfig.app.json`, Cypress `../**/*.cy.ts`).
+      if (!owner) {
         for (const proj of this.compiledRefProjects) {
           if (isFileUnderDir(absFrom, proj.configDir)) continue;
           if (matchesRefProject(absFrom, proj, rootDir)) {
@@ -1062,21 +1082,31 @@ class FastModuleResolver {
           }
         }
       }
-      // 3. Fall back to the nearest non-excluded ancestor project for import-reached files
-      //    (e.g. `include: ["src/index.ts"]` or `files: ["src/main.ts"]`), skipping dot-prefixed segments.
+      // 3. Before falling back to a non-matching referenced project, check whether the root tsconfig itself owns `fromFile`
+      //    (e.g. Vite root with `paths` + `include: ["src"]` referencing `./tsconfig.node.json`), unless a deeper
+      //    referenced project with explicit `files` encloses `fromFile`.
+      if (!owner && nearestFilesAncestorLen < 0 && this.rootProjectScope && matchesRefProject(absFrom, this.rootProjectScope, rootDir)) {
+        const entry = { project: null, isFallback: false };
+        this.ownerProjectCache.set(absFrom, entry);
+        return entry;
+      }
+      // 4. Fall back to the nearest non-excluded ancestor project for import-reached files
+      //    (e.g. `include: ["src/index.ts"]` or `files: ["src/main.ts"]`), skipping only top-level dot-prefixed dirs.
       if (!owner) {
         const normFrom = toPosixPath(absFrom);
         for (const proj of this.compiledRefProjects) {
           if (!isFileUnderDir(absFrom, proj.configDir)) continue;
           if (proj.exclude && proj.exclude.some((re) => re.test(normFrom))) continue;
-          if (hasDotSegment(path.relative(proj.configDir, absFrom))) continue;
+          if (hasLeadingDotSegment(path.relative(proj.configDir, absFrom))) continue;
           owner = proj;
+          isFallback = true;
           break;
         }
       }
     }
-    this.ownerProjectCache.set(absFrom, owner);
-    return owner;
+    const entry = { project: owner, isFallback };
+    this.ownerProjectCache.set(absFrom, entry);
+    return entry;
   }
 
   resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap, fromFile?: string): string | null {
@@ -1085,9 +1115,10 @@ class FastModuleResolver {
       const absFrom = this.fileMap && !path.isAbsolute(fromFile) && rootDir
         ? path.resolve(rootDir, fromFile)
         : path.resolve(fromFile);
-      const owner = this._findOwnerRefProject(absFrom, rootDir);
+      const { project: owner, isFallback } = this._findOwnerRefProject(absFrom, rootDir);
       if (owner) {
-        return this._matchCompiledPaths(owner.compiledPaths, owner.baseUrl, spec, extRemap).hit;
+        const hit = this._matchCompiledPaths(owner.compiledPaths, owner.baseUrl, spec, extRemap).hit;
+        if (hit || !isFallback) return hit;
       }
     }
     // Fall back to root tsconfig's own `paths` / `baseUrl`.

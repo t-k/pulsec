@@ -4716,7 +4716,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                 if (in_for_var && !expect_name && toks[dt].kind == BT_IDENT &&
                     (b_tok_eq(src, &toks[dt], "in", 2U) || b_tok_eq(src, &toks[dt], "of", 2U))) break;
                 if (!expect_name && (toks[dt].flags & BTF_HAD_NL) && dt > vk + 1U &&
-                    ((b_is_p(src, &toks[dt - 1U], '}') && !(toks[dt - 1U].flags & BTF_OBJ_BRACE) &&
+                    ((b_is_p(src, &toks[dt - 1U], '}') && !(toks[dt - 1U].flags & (BTF_OBJ_BRACE | BTF_EXPR_VALUE)) &&
                       !bnd_tok_only_continues(src, &toks[dt])) ||
                      (bnd_asi_after_operand(src, &toks[dt - 1U], &toks[dt]) &&
                       !bnd_is_asi_prev_cont(src, &toks[dt - 1U])))) {

@@ -197,3 +197,22 @@ test('typeof variable, switch, and no-substitution template literal comparisons 
   assert.equal(diagnostics(oracle.stdout).length, 4)
   assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout))
 })
+
+test('native checker handles typeof-mixed widening and const literal defaults without declining', { skip }, t => {
+  const cases: Array<[string, string, number]> = [
+    ['array-or-typeof', 'export function f(x: unknown) { let t = Array.isArray(x) ? "array" : typeof x; if (x === null) t = "null"; return t; }', 0],
+    ['const-null-or-typeof', 'const NULL = "null"; export function f(x: unknown) { let t = x === null ? NULL : typeof x; t = "array"; return t; }', 0],
+    ['num-or-typeof-err', 'export function f(x: unknown, b: boolean) { let t = b ? 1 : typeof x; t = "array"; return t; }', 1],
+    ['const-default-ok', 'const D = "light"; function apply(t: "light" | "dark") { return t; } export function f(u?: "light" | "dark") { let m = u ?? D; return apply(m); }', 0],
+    ['const-default-err', 'const D = "light"; export function f(u?: "light" | "dark") { let m = u ?? D; m = "blue"; return m; }', 1],
+  ]
+  const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
+  for (const [name, source, expectedCount] of cases) {
+    const { run } = project(t, source)
+    const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
+    const actual = run(['--json', '--stats'])
+    assert.match(actual.stderr, nativeLine, `${name} must stay on native backend: ${actual.stderr}`)
+    assert.equal(diagnostics(oracle.stdout).length, expectedCount, name)
+    assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout), name)
+  }
+})
