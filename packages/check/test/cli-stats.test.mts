@@ -223,6 +223,11 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     ['typeof-var-switch-post-narrow', 'export function f(data: unknown): "function" { const t = typeof data; switch (t) { case "string": case "number": case "bigint": case "boolean": case "symbol": case "undefined": case "object": return "function"; } return t; }', 0],
     ['negative-bigint-widening-ok', 'export function f(b: boolean) { let v = b ? 0n : -1n; v = 5n; return v; }', 0],
     ['negative-literal-annotated-err', 'type Sign = -1 | 0 | 1; export function sign(n: number): Sign { let r = n < 0 ? -1 : n > 0 ? 1 : 0; return r; }', 1],
+    ['return-union-not-widened-ok', 'type T = "light" | "dark"; function pick(u: T | undefined, c: boolean, d: boolean) { if (d) return c ? u : "light"; return null; } export function g(u: T | undefined) { let p = pick(u, true, false); const r: T | null | undefined = p; return r; }', 0],
+    ['return-union-not-widened-err', 'type T = "light" | "dark"; function pick(u: T | undefined, c: boolean, d: boolean) { if (d) return c ? u : "light"; return null; } export function h(u: T | undefined) { let p = pick(u, true, false); p = "blue"; return p; }', 1],
+    ['const-union-with-null-ok', 'type T = "light" | "dark"; export function f(u: T | undefined, c: boolean, d: boolean) { const m = c ? u : "light"; let w = d ? m : null; const r: T | undefined | null = w; return r; }', 0],
+    ['typeof-switch-default-fallthrough-err', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(v: unknown): Exclude<K, "object"> { const t = typeof v; switch (t) { case "string": return "string"; case "object": default: return t; } }', 1],
+    ['typeof-switch-break-post-narrow-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function k(v: unknown): Exclude<K, "function"> | null { const t = typeof v; switch (t) { case "function": return null; case "object": if (v === null) return null; break; } return t; }', 0],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {
@@ -232,5 +237,22 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     assert.match(actual.stderr, nativeLine, `${name} must stay on native backend: ${actual.stderr}`)
     assert.equal(diagnostics(oracle.stdout).length, expectedCount, name)
     assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout), name)
+  }
+})
+
+test('check agrees with tsc on short-circuit widening and typeof switch edge cases (fallback allowed)', { skip }, t => {
+  const cases: Array<[string, string, number]> = [
+    ['nullish-false-ok', 'export function a(v: string | undefined): string | false { return v ?? false; }', 0],
+    ['and-number-literal-ok', 'export function b(n: number): 0 | "some" { return n && "some"; }', 0],
+    ['typeof-switch-leading-default-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(v: unknown): Exclude<K, "string"> { const t = typeof v; switch (t) { default: return t; case "string": return "object"; } }', 0],
+    ['typeof-switch-after-break-disjoint-err', 'export function f(v: unknown) { const t = typeof v; let n = 0; switch (t) { case "string": return 1; case "number": n = 2; break; } return t === "string" ? n : 0; }', 1],
+  ]
+  for (const [name, source, expectedCount] of cases) {
+    const { run } = project(t, source)
+    const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
+    const actual = run(['--json', '--stats'])
+    const expected = JSON.parse(oracle.stdout)
+    assert.equal(expected.length, expectedCount, name)
+    assert.deepEqual(JSON.parse(actual.stdout), expected, name)
   }
 })

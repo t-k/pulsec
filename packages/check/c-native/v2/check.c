@@ -14810,6 +14810,19 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
           wanted[count++] = p->type;
       }
     }
+    if (narrow && node(c, expr).kind == KBinaryExpression && source.kind == TYPE_UNION) {
+      for (uint32_t k = 0; k < source.count; k++) {
+        TypeId m = source.members[k];
+        V2Type mt = c->graph.types[m];
+        bool falsy = m == TYPE_NULL || m == TYPE_UNDEFINED ||
+            (mt.kind == TYPE_LITERAL && mt.literal && ((mt.base == TYPE_BOOLEAN && eq(mt.literal, "false")) ||
+                (mt.base == TYPE_NUMBER && eq(mt.literal, "0")) || (mt.base == TYPE_STRING && eq(mt.literal, ""))));
+        if (falsy && v2_relate(&c->graph, m, want) != REL_TRUE) {
+          narrow = false;
+          break;
+        }
+      }
+    }
     if (narrow && !c->graph.types[got].fresh) {
       decline(c, expr, "literal expression without a contextual type");
       return TYPE_POISON;
@@ -46043,7 +46056,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     if (literal && !declared) {
       V2Type marked = c->graph.types[result];
       TypeId *widened = alloc_zero(c->graph.arena, marked.count * sizeof *widened);
-      bool any_unmatched = false;
+      bool any_widened = false;
       for (uint32_t k = 0; k < marked.count; k++) {
         TypeId m = marked.members[k];
         bool matched = false;
@@ -46053,10 +46066,10 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
             break;
           }
         widened[k] = matched ? m : widen(c, m);
-        if (!matched)
-          any_unmatched = true;
+        if (widened[k] != m)
+          any_widened = true;
       }
-      if (any_unmatched) {
+      if (any_widened) {
         marked.fresh = true;
         marked.default_type = v2_union(&c->graph, widened, marked.count);
         result = v2_type(&c->graph, marked);
@@ -49763,7 +49776,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     left = v2_union(&c->graph, c->graph.types[left].members, c->graph.types[left].count);
   bool finite = left == TYPE_BOOLEAN || c->graph.types[left].kind == TYPE_UNION || c->graph.types[left].kind == TYPE_ENUM ||
       c->graph.types[left].kind == TYPE_LITERAL;
-  bool any_non_exit_case = false, saw_break = false;
+  TypeId escaped = TYPE_NEVER;
   c->switch_break = false;
   c->switches++;
   c->break_targets_switch = true;
@@ -49810,14 +49823,12 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     } else if (n.kind != KDefaultClause)
       return false;
     else {
+      if (j + 1 != node(c, block).child_count)
+        return false;
       fallback = true;
-      if (ident || prop_ref)
-        group = TYPE_NEVER;
     }
     c->values = saved;
     c->terminated = false;
-    if (object && !k && j + 1 < node(c, block).child_count)
-      object = NULL;
     if (object && n.child_count > k) {
       TypeId selected = k ? group : pair(c, group, remaining);
       if (selected == TYPE_POISON)
@@ -49830,8 +49841,11 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
       else
         push(c, &c->values, prop_ref, group, false);
     }
-    if (ident && finite && n.kind == KDefaultClause && j + 1 == node(c, block).child_count && left != TYPE_POISON)
-      narrow_binding(c, ident->name, left);
+    if (ident && finite && n.kind == KDefaultClause && left != TYPE_POISON) {
+      TypeId selected = pair(c, group, left);
+      if (selected != TYPE_POISON)
+        narrow_binding(c, ident->name, selected);
+    }
     if (operand && n.kind == KCaseClause) {
       uint32_t label = child(c, clause, 0);
       if (node(c, label).kind != KStringLiteral)
@@ -49881,9 +49895,14 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     for (; k < n.child_count; k++)
       if (!statement(c, child(c, clause, k)))
         return false;
-    saw_break |= c->switch_break;
-    if (n.kind == KCaseClause && (n.child_count > 1 ? (!c->terminated || c->switch_break) : j + 1 == node(c, block).child_count))
-      any_non_exit_case = true;
+    if (n.kind == KCaseClause && group != TYPE_NEVER &&
+        (n.child_count > 1 ? (!c->terminated || c->switch_break) : j + 1 == node(c, block).child_count))
+      escaped = pair(c, escaped, group);
+    if (c->switch_break) {
+      exits = false;
+      group = TYPE_NEVER;
+      c->switch_break = false;
+    }
     if ((object || ident || prop_ref) && c->terminated)
       group = TYPE_NEVER;
     if (n.child_count > (uint32_t)(n.kind == KCaseClause) && !c->terminated) {
@@ -49904,8 +49923,11 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   c->switches--;
   c->break_targets_switch = outer_break_targets_switch;
   c->values = saved;
-  if (!fallback && !any_non_exit_case && !saw_break && finite && ident && left != TYPE_NEVER && left != TYPE_POISON)
-    narrow_binding(c, ident->name, left);
+  if (!fallback && finite && ident && left != TYPE_POISON && escaped != TYPE_POISON) {
+    TypeId after = pair(c, left, escaped);
+    if (after != TYPE_NEVER && after != TYPE_POISON && v2_relate(&c->graph, TYPE_BOOLEAN, after) != REL_TRUE)
+      narrow_binding(c, ident->name, after);
+  }
   c->terminated = (fallback || covered == 0xff || (operand && remaining == TYPE_NEVER) ||
       (finite && left == TYPE_NEVER)) && exits && c->terminated && !c->switch_break;
   c->switch_break = outer_break;
@@ -49992,8 +50014,16 @@ static bool switch_statement(Checker *c, uint32_t i) {
           break;
         }
     }
-    if (seen == 0xff)
-      return broad_switch(c, block, remaining);
+    if (seen == 0xff) {
+      bool has_default = false;
+      for (uint32_t j = 0; j < node(c, block).child_count; j++)
+        if (node(c, child(c, block, j)).kind == KDefaultClause) {
+          has_default = true;
+          break;
+        }
+      if (!has_default)
+        return broad_switch(c, block, remaining);
+    }
   }
   if (remaining == TYPE_NUMBER || remaining == TYPE_BOOLEAN || c->graph.types[remaining].kind == TYPE_ENUM ||
       v2_relate(&c->graph, TYPE_STRING, remaining) == REL_TRUE ||
