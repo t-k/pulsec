@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.9] - 2026-12-26
+
+### Fixed
+
+- **Release Workflow (`@pulsec/wasm@0.1.6` & Family Sync)**: Installed locked dependencies (`npm ci --ignore-scripts`) in the `publish` job of `.github/workflows/release.yml` so `@pulsec/wasm` `prepack` can resolve and bundle `acorn`, ensuring all 14 packages in the `pulsec` / `@pulsec/*` family publish cleanly in sync.
+
 ## [0.13.8] - 2026-12-26
 
 ### Security

@@ -29,7 +29,7 @@ type NativeAddon = Record<string, unknown> & {
 // complete router, which decides each case again from the start.
 const unavailable: NativeAddon = {};
 // The release of this file. A platform package keeps its binaries under this name (src/compiler-addon.cjs).
-const version = '0.13.8';
+const version = '0.13.9';
 // The prebuilt platform package beside this package. Its addons that call V8 are per Node.js ABI.
 const prebuilt = __dirname + '/../../@pulsec/' + process.platform + '-' + process.arch +
   (process.platform === 'linux' ? '-gnu/' : process.platform === 'win32' ? '-msvc/' : '/') + version + '/';
