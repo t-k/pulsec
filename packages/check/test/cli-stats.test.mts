@@ -228,6 +228,16 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     ['const-union-with-null-ok', 'type T = "light" | "dark"; export function f(u: T | undefined, c: boolean, d: boolean) { const m = c ? u : "light"; let w = d ? m : null; const r: T | undefined | null = w; return r; }', 0],
     ['typeof-switch-default-fallthrough-err', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(v: unknown): Exclude<K, "object"> { const t = typeof v; switch (t) { case "string": return "string"; case "object": default: return t; } }', 1],
     ['typeof-switch-break-post-narrow-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function k(v: unknown): Exclude<K, "function"> | null { const t = typeof v; switch (t) { case "function": return null; case "object": if (v === null) return null; break; } return t; }', 0],
+    ['switch-cond-break-fallthrough-err', 'export function f(s: string | undefined, c: boolean): number { switch (s) { case undefined: if (c) break; case "x": return s.length; } return 0; }', 1],
+    ['switch-cond-break-typeof-err', 'export function f(v: unknown): "function" | null { const t = typeof v; switch (t) { case "object": if (v === null) break; case "function": return t; } return null; }', 1],
+    ['switch-cond-break-default-err', 'enum S { A, B, C, D } export function f(s: S, c: boolean): S.B | S.C | S.D | null { switch (s) { case S.A: if (c) break; default: return s; } return null; }', 1],
+    ['switch-assign-before-break-err', 'export function f(s: string | undefined): number { switch (s) { case undefined: return 0; case "x": s = undefined; break; } return s.length; }', 1],
+    ['switch-assign-enum-before-break-err', 'enum S { A, B, C, D } export function f(s: S): S.A | S.C | S.D { switch (s) { case S.A: s = S.B; break; case S.B: return S.A; } return s; }', 1],
+    ['switch-non-exit-fallthrough-post-narrow-ok', 'export function f(s: string | undefined): number { let n = 0; switch (s) { case undefined: n = 1; case "": return n; } return s.length; }', 0],
+    ['switch-write-in-returning-case-ok', 'export function f(s: string | undefined): number { switch (s) { case undefined: s = "x"; return s.length; case "y": break; } return s.length; }', 0],
+    ['switch-last-case-fallout-err', 'enum S { A, B, C, D } export function f(s: S): S.C | S.D { let n = 0; switch (s) { case S.A: return S.C; case S.B: n = 1; } return s; }', 1],
+    ['switch-for-of-write-before-break-err', 'export function f(s: string | undefined, a: (string | undefined)[]): number { let n = 0; switch (s) { case undefined: return 0; case "x": for (s of a) n++; break; } return s.length + n; }', 1],
+    ['switch-read-not-write-ok', 'export function f(s: string | undefined): number { let u: string | undefined; switch (s) { case undefined: return 0; case "x": u = s; break; } return s.length + (u ? 1 : 0); }', 0],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {
@@ -248,12 +258,11 @@ test('check agrees with tsc on short-circuit widening and typeof switch edge cas
     ['typeof-switch-after-break-disjoint-err', 'export function f(v: unknown) { const t = typeof v; let n = 0; switch (t) { case "string": return 1; case "number": n = 2; break; } return t === "string" ? n : 0; }', 1],
     ['switch-assign-fallthrough-default-ok', 'export function f(s: string | undefined): number { switch (s) { case undefined: s = "x"; default: return s.length; } }', 0],
     ['switch-assign-fallthrough-empty-case-ok', 'enum M { Auto, Light, Dark } function apply(m: M.Light | M.Dark) { return m; } export function f(m: M) { switch (m) { case M.Auto: m = M.Light; case M.Dark: default: return apply(m); } }', 0],
-    ['switch-cond-break-fallthrough-err', 'export function f(s: string | undefined, c: boolean): number { switch (s) { case undefined: if (c) break; case "x": return s.length; } return 0; }', 1],
-    ['switch-cond-break-typeof-err', 'export function f(v: unknown): "function" | null { const t = typeof v; switch (t) { case "object": if (v === null) break; case "function": return t; } return null; }', 1],
-    ['switch-cond-break-default-err', 'enum S { A, B, C, D } export function f(s: S, c: boolean): S.B | S.C | S.D | null { switch (s) { case S.A: if (c) break; default: return s; } return null; }', 1],
-    ['switch-assign-before-break-err', 'export function f(s: string | undefined): number { switch (s) { case undefined: return 0; case "x": s = undefined; break; } return s.length; }', 1],
-    ['switch-assign-enum-before-break-err', 'enum S { A, B, C, D } export function f(s: S): S.A | S.C | S.D { switch (s) { case S.A: s = S.B; break; case S.B: return S.A; } return s; }', 1],
-    ['switch-non-exit-fallthrough-post-narrow-ok', 'export function f(s: string | undefined): number { let n = 0; switch (s) { case undefined: n = 1; case "": return n; } return s.length; }', 0],
+    ['switch-case-undefined-not-in-type-default-ok', 'enum S { A, B, C } export function f(m: Record<string, S>, k: string): S { const s = m[k]; switch (s) { case S.A: return S.B; case undefined: default: return s; } }', 0],
+    ['switch-case-undefined-not-in-type-break-ok', 'enum S { A, B, C } export function f(m: Record<string, S>, k: string): S { const s = m[k]; switch (s) { case S.A: return S.B; case undefined: break; } return s; }', 0],
+    ['switch-case-null-undefined-default-ok', 'declare function g(s: string | null): number; export function f(s: string | null): number { switch (s) { case "a": return 1; case null: case undefined: default: return g(s); } }', 0],
+    ['switch-narrowed-write-before-break-err', 'export function f(m?: string): number { if (!m) return 0; switch (m) { case "auto": m = undefined; break; case "on": m = "true"; break; } return m.length; }', 1],
+    ['switch-compound-assign-fallthrough-err', 'export function f(s: string): "x" | "y" | null { switch (s) { case "x": s += "!"; case "y": return s; } return null; }', 1],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {

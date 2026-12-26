@@ -49774,6 +49774,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   left = expand_union_members(c, expand_alias(c, left), false);
   if (c->graph.types[left].kind == TYPE_ENUM && !c->graph.types[left].parameter && c->graph.types[left].count)
     left = v2_union(&c->graph, c->graph.types[left].members, c->graph.types[left].count);
+  TypeId whole = left;
   bool finite = left == TYPE_BOOLEAN || c->graph.types[left].kind == TYPE_UNION || c->graph.types[left].kind == TYPE_ENUM ||
       c->graph.types[left].kind == TYPE_LITERAL;
   TypeId escaped = TYPE_NEVER;
@@ -49818,6 +49819,8 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
         }
       }
       if (label != TYPE_UNDEFINED && v2_relate(&c->graph, label, subject) != REL_TRUE)
+        return false;
+      if ((ident || prop_ref) && finite && v2_relate(&c->graph, label, whole) != REL_TRUE)
         return false;
       if (ident || prop_ref)
         group = pair(c, group, label);
@@ -49930,7 +49933,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
           break;
         }
       }
-      if (clause_writes)
+      if (clause_writes && (c->switch_break || !c->terminated))
         any_ident_write = true;
       if (clause_writes && !c->terminated && j + 1 < node(c, block).child_count)
         return false;
@@ -49962,6 +49965,8 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   c->switches--;
   c->break_targets_switch = outer_break_targets_switch;
   c->values = saved;
+  if (any_ident_write && ident && ident->assignment_type && ident->type != ident->assignment_type)
+    return false;
   if (!fallback && !(any_ident_write && escaped != TYPE_NEVER) && finite && ident && left != TYPE_POISON && escaped != TYPE_POISON) {
     TypeId after = pair(c, left, escaped);
     if (after != TYPE_NEVER && after != TYPE_POISON && v2_relate(&c->graph, TYPE_BOOLEAN, after) != REL_TRUE)
