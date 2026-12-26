@@ -117,9 +117,9 @@ static uint32_t v2_reserved_type_capacity(size_t weight)
 
 /* 隔離の要否は入力だけで決め、CPU数や環境変数には依存させない。小さなプロジェクトではforkの費用が勝る。 */
 static bool v2_should_isolate(size_t modules, size_t weight)
-  _ensures(return == (modules >= 4u && weight >= 120000u))
+  _ensures(return == (modules >= 4u && weight >= 80000u))
 {
-  return modules >= 4u && weight >= 120000u;
+  return modules >= 4u && weight >= 80000u;
 }
 
 #if !defined(_WIN32) || defined(C2PULSE)

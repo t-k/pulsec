@@ -1096,6 +1096,9 @@ test('v2 indexed exports, large record relation, typeof pre-scan, and parallel P
     const lines = [
       'import type { Box } from "./index";',
       `export type Local${i}<T extends number> = Box<T>;`,
+      `export function ov${i}(x: number): number;`,
+      `export function ov${i}(x: string): string;`,
+      `export function ov${i}(x: number | string): number | string { return x; }`,
     ];
     for (let j = 0; j < 60; j++) {
       lines.push(`export type Check${i}_${j} = Local${i}<${j}>;`);

@@ -107,6 +107,7 @@ typedef struct {
   struct LibraryLines *library_lines;
   struct RelationEntry *relations;
   uint64_t *relations_epoch;
+  uint64_t *maybe_epoch;
   struct UnionScratch *union_scratch;
   struct ConstraintMemo *constraint_memo;
   struct ConstraintMemo *argument_memo;

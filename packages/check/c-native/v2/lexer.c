@@ -24,52 +24,9 @@ typedef struct {
   uint8_t len;
   V2AstKind kind;
 } Spelling;
+/* Keywords sorted by first character ('a'..'z') for O(1) bucket dispatch. */
 static const Spelling keywords[] = {
-    {"break", 5, KBreakKeyword},
-    {"case", 4, KCaseKeyword},
-    {"catch", 5, KCatchKeyword},
-    {"class", 5, KClassKeyword},
-    {"const", 5, KConstKeyword},
-    {"continue", 8, KContinueKeyword},
-    {"debugger", 8, KDebuggerKeyword},
-    {"default", 7, KDefaultKeyword},
-    {"delete", 6, KDeleteKeyword},
-    {"do", 2, KDoKeyword},
-    {"else", 4, KElseKeyword},
-    {"enum", 4, KEnumKeyword},
-    {"export", 6, KExportKeyword},
-    {"extends", 7, KExtendsKeyword},
-    {"false", 5, KFalseKeyword},
-    {"finally", 7, KFinallyKeyword},
-    {"for", 3, KForKeyword},
-    {"function", 8, KFunctionKeyword},
-    {"if", 2, KIfKeyword},
-    {"import", 6, KImportKeyword},
-    {"in", 2, KInKeyword},
-    {"instanceof", 10, KInstanceOfKeyword},
-    {"new", 3, KNewKeyword},
-    {"null", 4, KNullKeyword},
-    {"return", 6, KReturnKeyword},
-    {"super", 5, KSuperKeyword},
-    {"switch", 6, KSwitchKeyword},
-    {"this", 4, KThisKeyword},
-    {"throw", 5, KThrowKeyword},
-    {"true", 4, KTrueKeyword},
-    {"try", 3, KTryKeyword},
-    {"typeof", 6, KTypeOfKeyword},
-    {"var", 3, KVarKeyword},
-    {"void", 4, KVoidKeyword},
-    {"while", 5, KWhileKeyword},
-    {"with", 4, KWithKeyword},
-    {"implements", 10, KImplementsKeyword},
-    {"interface", 9, KInterfaceKeyword},
-    {"let", 3, KLetKeyword},
-    {"package", 7, KPackageKeyword},
-    {"private", 7, KPrivateKeyword},
-    {"protected", 9, KProtectedKeyword},
-    {"public", 6, KPublicKeyword},
-    {"static", 6, KStaticKeyword},
-    {"yield", 5, KYieldKeyword},
+    /* a: 0..7 */
     {"abstract", 8, KAbstractKeyword},
     {"accessor", 8, KAccessorKeyword},
     {"as", 2, KAsKeyword},
@@ -78,38 +35,107 @@ static const Spelling keywords[] = {
     {"any", 3, KAnyKeyword},
     {"async", 5, KAsyncKeyword},
     {"await", 5, KAwaitKeyword},
+    /* b: 8..10 */
+    {"break", 5, KBreakKeyword},
     {"boolean", 7, KBooleanKeyword},
+    {"bigint", 6, KBigIntKeyword},
+    /* c: 11..16 */
+    {"case", 4, KCaseKeyword},
+    {"catch", 5, KCatchKeyword},
+    {"class", 5, KClassKeyword},
+    {"const", 5, KConstKeyword},
+    {"continue", 8, KContinueKeyword},
     {"constructor", 11, KConstructorKeyword},
+    /* d: 17..22 */
+    {"debugger", 8, KDebuggerKeyword},
+    {"default", 7, KDefaultKeyword},
+    {"delete", 6, KDeleteKeyword},
+    {"do", 2, KDoKeyword},
     {"declare", 7, KDeclareKeyword},
+    {"defer", 5, KDeferKeyword},
+    /* e: 23..26 */
+    {"else", 4, KElseKeyword},
+    {"enum", 4, KEnumKeyword},
+    {"export", 6, KExportKeyword},
+    {"extends", 7, KExtendsKeyword},
+    /* f: 27..31 */
+    {"false", 5, KFalseKeyword},
+    {"finally", 7, KFinallyKeyword},
+    {"for", 3, KForKeyword},
+    {"function", 8, KFunctionKeyword},
+    {"from", 4, KFromKeyword},
+    /* g: 32..33 */
     {"get", 3, KGetKeyword},
+    {"global", 6, KGlobalKeyword},
+    /* i: 34..43 */
+    {"if", 2, KIfKeyword},
+    {"import", 6, KImportKeyword},
+    {"in", 2, KInKeyword},
+    {"instanceof", 10, KInstanceOfKeyword},
+    {"implements", 10, KImplementsKeyword},
+    {"interface", 9, KInterfaceKeyword},
     {"immediate", 9, KImmediateKeyword},
     {"infer", 5, KInferKeyword},
     {"intrinsic", 9, KIntrinsicKeyword},
     {"is", 2, KIsKeyword},
+    /* k: 44..44 */
     {"keyof", 5, KKeyOfKeyword},
+    /* l: 45..45 */
+    {"let", 3, KLetKeyword},
+    /* m: 46..46 */
     {"module", 6, KModuleKeyword},
+    /* n: 47..51 */
+    {"new", 3, KNewKeyword},
+    {"null", 4, KNullKeyword},
     {"namespace", 9, KNamespaceKeyword},
     {"never", 5, KNeverKeyword},
+    {"number", 6, KNumberKeyword},
+    /* o: 52..55 */
     {"out", 3, KOutKeyword},
+    {"object", 6, KObjectKeyword},
+    {"override", 8, KOverrideKeyword},
+    {"of", 2, KOfKeyword},
+    /* p: 56..59 */
+    {"package", 7, KPackageKeyword},
+    {"private", 7, KPrivateKeyword},
+    {"protected", 9, KProtectedKeyword},
+    {"public", 6, KPublicKeyword},
+    /* r: 60..62 */
+    {"return", 6, KReturnKeyword},
     {"readonly", 8, KReadonlyKeyword},
     {"require", 7, KRequireKeyword},
-    {"number", 6, KNumberKeyword},
-    {"object", 6, KObjectKeyword},
+    /* s: 63..69 */
+    {"super", 5, KSuperKeyword},
+    {"switch", 6, KSwitchKeyword},
+    {"static", 6, KStaticKeyword},
     {"satisfies", 9, KSatisfiesKeyword},
     {"set", 3, KSetKeyword},
     {"string", 6, KStringKeyword},
     {"symbol", 6, KSymbolKeyword},
+    /* t: 70..75 */
+    {"this", 4, KThisKeyword},
+    {"throw", 5, KThrowKeyword},
+    {"true", 4, KTrueKeyword},
+    {"try", 3, KTryKeyword},
+    {"typeof", 6, KTypeOfKeyword},
     {"type", 4, KTypeKeyword},
+    /* u: 76..79 */
     {"undefined", 9, KUndefinedKeyword},
     {"unique", 6, KUniqueKeyword},
     {"unknown", 7, KUnknownKeyword},
     {"using", 5, KUsingKeyword},
-    {"from", 4, KFromKeyword},
-    {"global", 6, KGlobalKeyword},
-    {"bigint", 6, KBigIntKeyword},
-    {"override", 8, KOverrideKeyword},
-    {"of", 2, KOfKeyword},
-    {"defer", 5, KDeferKeyword},
+    /* v: 80..81 */
+    {"var", 3, KVarKeyword},
+    {"void", 4, KVoidKeyword},
+    /* w: 82..83 */
+    {"while", 5, KWhileKeyword},
+    {"with", 4, KWithKeyword},
+    /* y: 84..84 */
+    {"yield", 5, KYieldKeyword},
+};
+static const uint8_t kw_start[27] = {
+    0,  8, 11, 17, 23, 27, 32, 34, 34, 44, 44, 45, 46,
+    47, 52, 56, 60, 60, 63, 70, 76, 80, 82, 84, 84, 85, 85
 };
 static const Spelling punctuation[] = {
     {"<<=", 3, KLessThanLessThanEqualsToken},
@@ -692,8 +718,9 @@ void v2_next(V2LexerState *l) {
     if (c >= 'a' && c <= 'z') {
       size_t n = i - l->start;
       if (n >= 2 && n <= 11) {
-        for (size_t j = 0; j < sizeof keywords / sizeof *keywords; j++) {
-          if (keywords[j].len == n && (unsigned char)keywords[j].text[0] == c && !memcmp(keywords[j].text, l->s + l->start, n)) {
+        size_t lo = kw_start[c - 'a'], hi = kw_start[c - 'a' + 1];
+        for (size_t j = lo; j < hi; j++) {
+          if (keywords[j].len == n && !memcmp(keywords[j].text, l->s + l->start, n)) {
             l->kind = keywords[j].kind;
             break;
           }

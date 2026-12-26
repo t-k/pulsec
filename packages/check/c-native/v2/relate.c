@@ -135,6 +135,7 @@ typedef struct RelationEntry {
   Relation result;
   uint64_t epoch;
   uint32_t from_uid, to_uid;
+  uint64_t maybe_epoch;
 } RelationEntry;
 static uint32_t v2_relate_union_slot(TypeId from, TypeId to)
   _ensures(return < 512u && return == ((from * 31u + to) % 512u))
@@ -2052,6 +2053,7 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   g->comparison_overflow = false;
   bool unknown = false;
   uint64_t epoch = 1u;
+  uint64_t maybe_epoch = g->maybe_epoch ? *g->maybe_epoch : 0u;
   if (g->relations_epoch) {
     if (*g->relations_epoch == 0u) {
       if (g->relations)
@@ -2066,7 +2068,8 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     g->relations = alloc_zero(g->arena, V2_RELATION_SLOTS * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
   if (slot && slot->epoch == epoch && slot->from == from && slot->to == to &&
-      slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid)
+      slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid &&
+      (slot->result != REL_MAYBE || (maybe_epoch && slot->maybe_epoch == maybe_epoch)))
     return slot->result;
   /* relate()の先頭の判定だけで決まる組は、証明の作業領域を用意せずに答える。
      表を引いた後に置き、結果も同じように載せるので、キャッシュの中身は変わらない。 */
@@ -2077,7 +2080,7 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     if (x != TYPE_POISON && y != TYPE_POISON && (any || v2_relate_is_trivial_true(x, y))) {
       Relation direct = any ? (Relation)v2_relate_any_result(y) : REL_TRUE;
       if (slot)
-        *slot = (RelationEntry){from, to, direct, epoch, g->types[from].uid, g->types[to].uid};
+        *slot = (RelationEntry){from, to, direct, epoch, g->types[from].uid, g->types[to].uid, 0u};
       return direct;
     }
   }
@@ -2091,7 +2094,14 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     g->union_scratch = proof.scratch;
   }
   result = (Relation)v2_relate_finalize_cached(result, unknown);
-  if (slot && result != REL_MAYBE)
-    *slot = (RelationEntry){from, to, result, epoch, g->types[from].uid, g->types[to].uid};
+  if (slot) {
+    if (result != REL_MAYBE)
+      *slot = (RelationEntry){from, to, result, epoch, g->types[from].uid, g->types[to].uid, 0u};
+    else if (maybe_epoch && !g->comparison_overflow && !proof.cycles &&
+             !g->types[from].incomplete && !g->types[to].incomplete &&
+             (!g->maybe_epoch || *g->maybe_epoch == maybe_epoch) &&
+             (!g->relations_epoch || *g->relations_epoch == epoch))
+      *slot = (RelationEntry){from, to, REL_MAYBE, epoch, g->types[from].uid, g->types[to].uid, maybe_epoch};
+  }
   return result;
 }

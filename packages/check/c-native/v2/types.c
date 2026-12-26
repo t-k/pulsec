@@ -82,8 +82,10 @@ TypeId v2_type(TypeGraph *g, V2Type t) {
 }
 
 void v2_types_init(TypeGraph *g, Arena *arena) {
-  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t), .relations_epoch = NEW(arena, uint64_t)};
+  *g = (TypeGraph){.arena = arena, .next_uid = NEW(arena, uint32_t), .relations_epoch = NEW(arena, uint64_t),
+                   .maybe_epoch = NEW(arena, uint64_t)};
   *g->relations_epoch = 1;
+  *g->maybe_epoch = 1;
   for (unsigned i = 0; i < TYPE_LITERAL; i++)
     v2_type(g, (V2Type){.kind = i});
 }
