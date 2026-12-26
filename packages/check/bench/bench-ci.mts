@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * CI benchmark comparing `@pulsec/check` (`pulsec-check-c`) against:
- *   - standalone tsgo on clean check fixtures (both must exit successfully)
+ *   - standalone tsgo (`tsc 7.x`) and `tsrs` (`oxc-project/tsrs`) on clean check fixtures (must exit successfully)
  *   - `@biomejs/biome` (`suspicious/noDebugger` + `nursery/noFloatingPromises`)
- *   - `oxlint --type-aware` (`oxlint-tsgolint`, `no-debugger` + `typescript/no-floating-promises`)
+ *   - `oxlint --type-aware` with `oxlint-tsgolint` and with `tsrs-lint` (`no-debugger` + `typescript/no-floating-promises`)
  *   - `eslint` + `typescript-eslint` (`no-debugger` + `@typescript-eslint/no-floating-promises`)
  *
  * Every linter runs in a staged copy of the fixture that holds the TypeScript program files and one normalized
@@ -486,6 +486,7 @@ const LINT_RULES = {
   pulsec: { 'no-debugger': 'no-debugger', 'no-floating-promises': 'no-floating-promises' },
   biome: { 'lint/suspicious/noDebugger': 'no-debugger', 'lint/nursery/noFloatingPromises': 'no-floating-promises' },
   oxlint: { 'eslint(no-debugger)': 'no-debugger', 'typescript(no-floating-promises)': 'no-floating-promises' },
+  'oxlint-tsrs': { 'eslint(no-debugger)': 'no-debugger', 'typescript(no-floating-promises)': 'no-floating-promises' },
   eslint: { 'no-debugger': 'no-debugger', '@typescript-eslint/no-floating-promises': 'no-floating-promises' },
 };
 
@@ -541,7 +542,7 @@ function readLintOutput(tool, run, { files, dir, declarations }) {
       })),
     };
   }
-  if (tool === 'oxlint') {
+  if (tool === 'oxlint' || tool === 'oxlint-tsrs') {
     const diagnostics = list(output.diagnostics).map((d) => ({
       rule: d.code,
       message: [d.filename, d.message, d.help].filter(Boolean).join(': '),
@@ -893,6 +894,12 @@ function lintRunners(stageDir, stage, configs) {
     runners.oxlint = runner('oxlint', oxlint, ['--type-aware', '-c', configs.oxlintCfg, '--format=json', ...stage.files], {
       OXLINT_TSGOLINT_PATH: tsgolint,
     });
+    const tsrsLint = binPath('tsrs-lint');
+    if (tsrsLint) {
+      runners['oxlint-tsrs'] = runner('oxlint-tsrs', oxlint, ['--type-aware', '-c', configs.oxlintCfg, '--format=json', ...stage.files], {
+        OXLINT_TSGOLINT_PATH: tsrsLint,
+      });
+    }
   }
   const eslintBin = binPath('eslint');
   const eslint = eslintBin && runner('eslint', eslintBin, [
@@ -925,6 +932,7 @@ function verifyLintersDetectFindings(ts, cfgDir, configs) {
 function main() {
   const tsgo = resolveCompiler(argValue('--tsgo'), argValue('--ts7-dir', rootDir));
   if (!fs.existsSync(tsgo)) throw new Error(`Pass --tsgo <path> (missing ${tsgo})`);
+  const tsrs = binPath('tsrs');
   const referenceVersion = compilerVersion(tsgo);
   if (!fs.existsSync(binary)) {
     throw new Error(`pulsec-check-c binary not found at ${binary}`);
@@ -949,6 +957,7 @@ function main() {
       eslintRounds,
       versions: {
         typescript: referenceVersion,
+        tsrs: pkgVersion('tsrs'),
         biome: pkgVersion('@biomejs/biome'),
         oxlint: pkgVersion('oxlint'),
         'oxlint-tsgolint': pkgVersion('oxlint-tsgolint'),
@@ -976,22 +985,32 @@ function main() {
         }
         return run.ms;
       }
-      const check = () => measure(binary, ['check', '-p', tsconfigPath]);
-      const reference = () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]);
-      check();
-      reference();
-      // Interleaved check benchmark
-      const checkPulsec = [];
-      const checkTsgo = [];
-      for (let i = 0; i < rounds; i++) {
-        if (i % 2 === 0) {
-          checkPulsec.push(check());
-          checkTsgo.push(reference());
-        } else {
-          checkTsgo.push(reference());
-          checkPulsec.push(check());
+      const checkRunners = {
+        pulsec: () => measure(binary, ['check', '-p', tsconfigPath]),
+        tsgo: () => measure(tsgo, ['--noEmit', '-p', tsconfigPath]),
+      };
+      if (tsrs) {
+        const tsrsRun = () => measure(tsrs, ['--noEmit', '-p', tsconfigPath]);
+        try {
+          tsrsRun(); // warmup + clean-exit check
+          checkRunners.tsrs = tsrsRun;
+        } catch (error) {
+          console.warn(`[check-bench] ${spec.name}: tsrs failed check (skipping tsrs for this fixture): ${error.message.slice(0, 300)}`);
         }
       }
+      checkRunners.pulsec();
+      checkRunners.tsgo();
+      // Interleaved check benchmark
+      const checkTimes = Object.fromEntries(Object.keys(checkRunners).map((k) => [k, []]));
+      const checkTools = Object.keys(checkRunners);
+      for (let i = 0; i < rounds; i++) {
+        for (const tool of rotated(checkTools, i)) {
+          checkTimes[tool].push(checkRunners[tool]());
+        }
+      }
+      const checkPulsec = checkTimes.pulsec;
+      const checkTsgo = checkTimes.tsgo;
+      const checkTsrs = checkTimes.tsrs ?? null;
 
       const stageDir = path.join(cfgDir, 'projects', spec.name);
       const stage = prepareLintStage(ts, {
@@ -1014,10 +1033,21 @@ function main() {
         }
         return result.ms;
       };
-      const tools = Object.keys(runners);
-      for (const tool of tools) {
+      const tools = [];
+      for (const tool of Object.keys(runners)) {
+        if (tool === 'oxlint-tsrs') {
+          try {
+            runLint(tool, runners[tool]); // warmup
+            times[tool] = [];
+            tools.push(tool);
+          } catch (error) {
+            console.warn(`[check-bench] ${spec.name}: oxlint-tsrs failed lint (skipping oxlint-tsrs for this fixture): ${error.message.slice(0, 300)}`);
+          }
+          continue;
+        }
         runLint(tool, runners[tool]); // warmup
         times[tool] = [];
+        tools.push(tool);
       }
       let pulsecV2Only = true;
       try {
@@ -1042,22 +1072,26 @@ function main() {
         name: spec.name,
         checkPulsecMs: median(checkPulsec),
         checkTsgoMs: median(checkTsgo),
+        checkTsrsMs: checkTsrs ? median(checkTsrs) : null,
         lintFiles: stage.files.length,
         lintPulsecMs: lintMs('pulsec'),
         lintBiomeMs: lintMs('biome'),
         lintOxlintMs: lintMs('oxlint'),
+        lintOxlintTsrsMs: lintMs('oxlint-tsrs'),
         lintEslintMs: lintMs('eslint'),
         findings,
         pulsecV2Only,
       };
       results.projects.push(entry);
       const lintLog = (label, tool, ms) => (ms == null ? '' : ` ${label}=${ms.toFixed(1)}ms/${findings[tool]}`);
+      const tsrsCheckLog = entry.checkTsrsMs == null ? '' : ` vs tsrs=${entry.checkTsrsMs.toFixed(1)}ms (${(entry.checkTsrsMs / entry.checkPulsecMs).toFixed(2)}x)`;
       console.log(
-        `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsc ${referenceVersion}=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x) | ` +
+        `[check-bench] ${spec.name}: check=${entry.checkPulsecMs.toFixed(1)}ms vs tsc ${referenceVersion}=${entry.checkTsgoMs.toFixed(1)}ms (${(entry.checkTsgoMs / entry.checkPulsecMs).toFixed(2)}x)${tsrsCheckLog} | ` +
           `lint (${entry.lintFiles} files, ms/findings)` +
           lintLog('pulsec', 'pulsec', entry.lintPulsecMs) +
           lintLog('biome', 'biome', entry.lintBiomeMs) +
           lintLog('oxlint-TA', 'oxlint', entry.lintOxlintMs) +
+          lintLog('oxlint-tsrs', 'oxlint-tsrs', entry.lintOxlintTsrsMs) +
           lintLog('eslint', 'eslint', entry.lintEslintMs) +
           (pulsecV2Only ? '' : ' (pulsec used v1)'),
       );
@@ -1076,14 +1110,28 @@ function main() {
     }
 
     const tsLabel = v.typescript ? `tsc ${v.typescript}` : 'tsgo';
-    md.push(`### Type Check (\`pulsec-check-c check\` vs \`${tsLabel}\`, zero errors required)`);
+    const hasTsrs = results.projects.some((p) => p.checkTsrsMs != null);
+    const hasOxlintTsrs = results.projects.some((p) => p.lintOxlintTsrsMs != null);
+    md.push(`### Type Check (\`pulsec-check-c check\` vs \`${tsLabel}\`${hasTsrs ? ` / \`tsrs ${v.tsrs ?? ''}\`` : ''}, zero errors required)`);
     md.push('');
-    md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | Speedup |`);
-    md.push('| --- | ---: | ---: | ---: |');
-    for (const p of results.projects) {
-      md.push(
-        `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** |`,
-      );
+    if (hasTsrs) {
+      md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | \`tsrs\` (ms) | vs \`${tsLabel}\` | vs \`tsrs\` |`);
+      md.push('| --- | ---: | ---: | ---: | ---: | ---: |');
+      for (const p of results.projects) {
+        const tsrsCell = p.checkTsrsMs == null ? '-' : p.checkTsrsMs.toFixed(1);
+        const tsrsRatio = p.checkTsrsMs == null ? '-' : `**${(p.checkTsrsMs / p.checkPulsecMs).toFixed(2)}x**`;
+        md.push(
+          `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | ${tsrsCell} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** | ${tsrsRatio} |`,
+        );
+      }
+    } else {
+      md.push(`| Project | \`pulsec\` (ms) | \`${tsLabel}\` (ms) | Speedup |`);
+      md.push('| --- | ---: | ---: | ---: |');
+      for (const p of results.projects) {
+        md.push(
+          `| \`${p.name}\` | **${p.checkPulsecMs.toFixed(1)}** | ${p.checkTsgoMs.toFixed(1)} | **${(p.checkTsgoMs / p.checkPulsecMs).toFixed(2)}x** |`,
+        );
+      }
     }
     md.push('');
 
@@ -1091,14 +1139,26 @@ function main() {
     md.push('');
     md.push('Every tool lints the same files under the same tsconfig, and every run is checked for completeness. Each cell shows milliseconds / reported findings. `v2 only` tells whether pulsec finished without its v1 engine.');
     md.push('');
-    md.push('| Project | Files | `pulsec` | `Biome` | `oxlint-TA` | `ESLint` | vs `Biome` | vs `oxlint-TA` | vs `ESLint` | v2 only |');
-    md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
-    for (const p of results.projects) {
-      const fmt = (val, tool) => (val == null ? '-' : `${val.toFixed(1)} / ${p.findings[tool]}`);
-      const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
-      md.push(
-        `| \`${p.name}\` | ${p.lintFiles} | **${p.lintPulsecMs.toFixed(1)}** / ${p.findings.pulsec} | ${fmt(p.lintBiomeMs, 'biome')} | ${fmt(p.lintOxlintMs, 'oxlint')} | ${fmt(p.lintEslintMs, 'eslint')} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} | ${p.pulsecV2Only ? 'yes' : 'no'} |`,
-      );
+    if (hasOxlintTsrs) {
+      md.push('| Project | Files | `pulsec` | `Biome` | `oxlint-TA` | `oxlint-tsrs` | `ESLint` | vs `Biome` | vs `oxlint-TA` | vs `oxlint-tsrs` | vs `ESLint` | v2 only |');
+      md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+      for (const p of results.projects) {
+        const fmt = (val, tool) => (val == null ? '-' : `${val.toFixed(1)} / ${p.findings[tool]}`);
+        const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
+        md.push(
+          `| \`${p.name}\` | ${p.lintFiles} | **${p.lintPulsecMs.toFixed(1)}** / ${p.findings.pulsec} | ${fmt(p.lintBiomeMs, 'biome')} | ${fmt(p.lintOxlintMs, 'oxlint')} | ${fmt(p.lintOxlintTsrsMs, 'oxlint-tsrs')} | ${fmt(p.lintEslintMs, 'eslint')} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintOxlintTsrsMs)} | ${ratio(p.lintEslintMs)} | ${p.pulsecV2Only ? 'yes' : 'no'} |`,
+        );
+      }
+    } else {
+      md.push('| Project | Files | `pulsec` | `Biome` | `oxlint-TA` | `ESLint` | vs `Biome` | vs `oxlint-TA` | vs `ESLint` | v2 only |');
+      md.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+      for (const p of results.projects) {
+        const fmt = (val, tool) => (val == null ? '-' : `${val.toFixed(1)} / ${p.findings[tool]}`);
+        const ratio = (val) => (val == null ? '-' : `**${(val / p.lintPulsecMs).toFixed(2)}x**`);
+        md.push(
+          `| \`${p.name}\` | ${p.lintFiles} | **${p.lintPulsecMs.toFixed(1)}** / ${p.findings.pulsec} | ${fmt(p.lintBiomeMs, 'biome')} | ${fmt(p.lintOxlintMs, 'oxlint')} | ${fmt(p.lintEslintMs, 'eslint')} | ${ratio(p.lintBiomeMs)} | ${ratio(p.lintOxlintMs)} | ${ratio(p.lintEslintMs)} | ${p.pulsecV2Only ? 'yes' : 'no'} |`,
+        );
+      }
     }
     md.push('');
 

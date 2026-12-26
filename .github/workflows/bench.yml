@@ -233,7 +233,7 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund @biomejs/biome@2.6.12 oxlint@1.99.0 oxlint-tsgolint@7.1.2000 eslint@10.17.0 typescript-eslint@8.77.0 typescript@6.0.3 >/dev/null
+            npm install --no-audit --no-fund @biomejs/biome@2.6.12 oxlint@1.99.0 oxlint-tsgolint@7.1.2000 tsrs@7.1.0 eslint@10.17.0 typescript-eslint@8.77.0 typescript@6.0.3 >/dev/null
           )
           mkdir -p "$bench_tmp/ts7"
           (
@@ -250,7 +250,7 @@ jobs:
         with:
           path: ~/.cache/pulsec-check-bench-fixtures
           key: check-bench-fixtures-v2-${{ hashFiles('packages/check/bench/bench-ci.mts', 'packages/check/bench/wave1.mts', 'scripts/corpus-smoke.mts') }}
-      - name: Run @pulsec/check & type-aware lint benchmarks (vs tsc 7.x, Biome, oxlint --type-aware, ESLint)
+      - name: Run @pulsec/check & type-aware lint benchmarks (vs tsc 7.x, tsrs, Biome, oxlint --type-aware [tsgolint & tsrs], ESLint)
         shell: bash
         run: |
           node packages/check/bench/bench-ci.mts \
