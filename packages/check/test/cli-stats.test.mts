@@ -205,6 +205,9 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     ['num-or-typeof-err', 'export function f(x: unknown, b: boolean) { let t = b ? 1 : typeof x; t = "array"; return t; }', 1],
     ['const-default-ok', 'const D = "light"; function apply(t: "light" | "dark") { return t; } export function f(u?: "light" | "dark") { let m = u ?? D; return apply(m); }', 0],
     ['const-default-err', 'const D = "light"; export function f(u?: "light" | "dark") { let m = u ?? D; m = "blue"; return m; }', 1],
+    ['const-default-mixed-literal', 'const D = "light"; export function f(u: "light" | "dark" | undefined, a: boolean, s: string) { let m = a ? "auto" : u ?? D; m = s; return m; }', 0],
+    ['typeof-overlapping-literal-ok', 'type K = "string" | "number" | "bigint" | "boolean" | "symbol" | "undefined" | "object" | "function"; export function f(x: unknown) { let t = Array.isArray(x) ? "object" : typeof x; const r: K = t; return r; }', 0],
+    ['typeof-overlapping-literal-err', 'export function f(x: unknown) { let t = Array.isArray(x) ? "object" : typeof x; t = "array"; return t; }', 1],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {

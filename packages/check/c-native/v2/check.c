@@ -45979,11 +45979,11 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
      注釈から来た同じリテラルを含むときは、TypeScriptと同じく広げない型として扱う。 */
   if (!c->project->lint && c->graph.types[result].kind == TYPE_UNION && !c->graph.types[result].fresh &&
       (node(c, i).kind == KConditionalExpression || node(c, i).kind == KBinaryExpression)) {
-    uint32_t leaves[32], count = 0, tokens[16], token_count = 0;
-    TypeId arms[16];
+    uint32_t leaves[32], count = 0;
+    TypeId arms[64];
     uint32_t arm_count = 0;
     leaves[count++] = i;
-    bool literal = false, declared = false, has_typeof = false;
+    bool literal = false, declared = false;
     while (count && !declared) {
       uint32_t leaf = leaves[--count];
       V2AstNode at = node(c, leaf);
@@ -46000,29 +46000,27 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
       } else if (at.kind == KStringLiteral || at.kind == KNumericLiteral || at.kind == KBigIntLiteral || at.kind == KTrueKeyword ||
                  at.kind == KFalseKeyword) {
         literal = true;
-        if (token_count == 16)
-          declared = true;
-        else
-          tokens[token_count++] = leaf;
       } else if (at.kind == KTypeOfExpression) {
-        has_typeof = true;
+        TypeId tv = synth(c, leaf);
+        V2Type tags = c->graph.types[tv];
+        if (tags.kind == TYPE_UNION)
+          for (uint32_t k = 0; k < tags.count && !declared; k++) {
+            if (arm_count == 64)
+              declared = true;
+            else
+              arms[arm_count++] = tags.members[k];
+          }
       } else if (at.kind == KIdentifier) {
         Binding *b = find(c->values, text(c, leaf));
         V2Type own = c->graph.types[b ? expand_alias(c, b->type) : TYPE_ANY];
-        if (own.kind == TYPE_UNION && own.fresh)
+        if ((own.kind == TYPE_UNION || own.kind == TYPE_LITERAL) && own.fresh)
           literal = true;
-        else if (own.kind == TYPE_LITERAL && own.fresh) {
-          literal = true;
-          if (token_count == 16)
-            declared = true;
-          else
-            tokens[token_count++] = leaf;
-        } else
+        else
           for (uint32_t k = 0; k < (own.kind == TYPE_UNION ? own.count : 1) && !declared; k++) {
             TypeId arm = own.kind == TYPE_UNION ? own.members[k] : b ? b->type : TYPE_ANY;
             if (c->graph.types[arm].kind != TYPE_LITERAL || c->graph.types[arm].fresh)
               continue;
-            if (arm_count == 16)
+            if (arm_count == 64)
               declared = true;
             else
               arms[arm_count++] = arm;
@@ -46030,39 +46028,27 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
       } else if (at.kind != KNullKeyword && at.kind != KNoSubstitutionTemplateLiteral && at.kind != KTemplateExpression)
         declared = true;
     }
-    for (uint32_t k = 0; k < token_count && arm_count && !declared; k++) {
-      TypeId value = synth(c, tokens[k]);
-      for (uint32_t h = 0; h < arm_count && !declared; h++)
-        declared = v2_relate(&c->graph, value, arms[h]) == REL_TRUE;
-    }
     if (literal && !declared) {
       V2Type marked = c->graph.types[result];
-      bool widen_string_from_token = false;
-      if (has_typeof) {
-        for (uint32_t t = 0; t < token_count; t++) {
-          TypeId tv = synth(c, tokens[t]);
-          V2Type ttype = c->graph.types[tv];
-          if (ttype.kind == TYPE_LITERAL && ttype.base == TYPE_STRING) {
-            widen_string_from_token = true;
-            break;
-          }
-        }
-      }
-      TypeId *widened = alloc_zero(c->graph.arena, (marked.count + 1) * sizeof *widened);
-      uint32_t wcount = marked.count;
+      TypeId *widened = alloc_zero(c->graph.arena, marked.count * sizeof *widened);
+      bool any_widened = false;
       for (uint32_t k = 0; k < marked.count; k++) {
         TypeId m = marked.members[k];
-        V2Type mt = c->graph.types[m];
-        bool is_typeof_tag = has_typeof && mt.kind == TYPE_LITERAL && mt.base == TYPE_STRING && mt.literal &&
-            (eq(mt.literal, "string") || eq(mt.literal, "number") || eq(mt.literal, "bigint") || eq(mt.literal, "boolean") ||
-             eq(mt.literal, "symbol") || eq(mt.literal, "undefined") || eq(mt.literal, "object") || eq(mt.literal, "function"));
-        widened[k] = is_typeof_tag ? m : widen(c, m);
+        bool matched = false;
+        for (uint32_t h = 0; h < arm_count; h++)
+          if (v2_relate(&c->graph, m, arms[h]) == REL_TRUE) {
+            matched = true;
+            break;
+          }
+        widened[k] = matched ? m : widen(c, m);
+        if (widened[k] != m)
+          any_widened = true;
       }
-      if (widen_string_from_token)
-        widened[wcount++] = TYPE_STRING;
-      marked.fresh = true;
-      marked.default_type = v2_union(&c->graph, widened, wcount);
-      result = v2_type(&c->graph, marked);
+      if (any_widened) {
+        marked.fresh = true;
+        marked.default_type = v2_union(&c->graph, widened, marked.count);
+        result = v2_type(&c->graph, marked);
+      }
     }
   }
   /* 条件の位置にある式だけを調べる。void型の値はTS1345、呼ばれない関数はTS2774になる。 */

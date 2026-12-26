@@ -1083,9 +1083,10 @@ class FastModuleResolver {
         }
       }
       // 3. Before falling back to a non-matching referenced project, check whether the root tsconfig itself owns `fromFile`
-      //    (e.g. Vite root with `paths` + `include: ["src"]` referencing `./tsconfig.node.json`), unless a deeper
+      //    (e.g. Vite root with `paths` + `include: ["src"]` referencing `./tsconfig.node.json`), unless a strictly deeper
       //    referenced project with explicit `files` encloses `fromFile`.
-      if (!owner && nearestFilesAncestorLen < 0 && this.rootProjectScope && matchesRefProject(absFrom, this.rootProjectScope, rootDir)) {
+      if (!owner && this.rootProjectScope && nearestFilesAncestorLen <= this.rootProjectScope.configDir.length &&
+          matchesRefProject(absFrom, this.rootProjectScope, rootDir)) {
         const entry = { project: null, isFallback: false };
         this.ownerProjectCache.set(absFrom, entry);
         return entry;

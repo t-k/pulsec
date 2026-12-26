@@ -516,4 +516,27 @@ test('project references scope isolation, missing ref extends tolerance, and ext
   const cyRes = createResolver({ tsconfig: path.join(cyRoot, 'tsconfig.json') });
   assert.equal(norm(cyRes.resolve(path.join(cyRoot, 'app/src/a.cy.ts'), '@cy/h').path), norm(path.join(cyRoot, 'cypress/support/h.ts')));
   assert.equal(norm(cyRes.resolve(path.join(cyRoot, 'app/src/.gen/a.ts'), '@/b').path), norm(path.join(cyRoot, 'app/src/b.ts')));
+
+  // Round-5 Should Fix: same-directory referenced project with `files` must not hide root's own `baseUrl`/`include`.
+  const sameDirRef = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-samedir-'));
+  t.after(() => fs.rmSync(sameDirRef, { recursive: true, force: true }));
+  const writeS = (rel: string, data: string) => {
+    const full = path.join(sameDirRef, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeS('tsconfig.json', JSON.stringify({
+    compilerOptions: { baseUrl: './src' },
+    include: ['src'],
+    references: [{ path: './tsconfig.node.json' }],
+  }));
+  writeS('tsconfig.node.json', JSON.stringify({
+    compilerOptions: { baseUrl: '.' },
+    files: ['vite.config.ts'],
+  }));
+  writeS('src/main.ts', 'import "config/env";\n');
+  writeS('src/config/env.ts', 'export const env = "src";\n');
+  writeS('config/env.ts', 'export const env = "root";\n');
+  const sameDirRes = createResolver({ tsconfig: path.join(sameDirRef, 'tsconfig.json') });
+  assert.equal(norm(sameDirRes.resolve(path.join(sameDirRef, 'src/main.ts'), 'config/env').path), norm(path.join(sameDirRef, 'src/config/env.ts')));
 });
