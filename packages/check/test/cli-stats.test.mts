@@ -214,6 +214,15 @@ test('native checker handles typeof-mixed widening and const literal defaults wi
     ['typeof-instanceof-mixed-err', 'export function f(x: unknown) { let t = x instanceof Error ? typeof x.message : 0; t = "array"; return t; }', 1],
     ['typeof-operand-error-once', 'declare const b: boolean; declare const o: { a: string }; export const t = b ? "x" : typeof o.missing;', 1],
     ['negative-literal-widening-ok', 'export function f(a: number[]) { let idx = a.length ? 0 : -1; for (let i = 0; i < a.length; i++) if (a[i]) idx = i; return idx; }', 0],
+    ['and-negative-let-ok', 'export function f(b: boolean) { let v = b && -1; const r: number | false = v; return r; }', 0],
+    ['or-negative-let-ok', 'export function f(b: boolean) { let v = b || -1; const r: number | true = v; return r; }', 0],
+    ['and-negative-prop-ok', 'export function f(b: boolean) { const o = { tabIndex: b && -1 }; const p: { tabIndex: number | false } = o; return p; }', 0],
+    ['and-negative-string-ok', 'export function f(s: string) { let v = s && -1; const r: number | "" = v; return r; }', 0],
+    ['and-negative-assign-err', 'export function f(b: boolean) { let v = b && -1; v = true; return v; }', 1],
+    ['typeof-var-switch-no-default', 'export function f(data: unknown): string { const t = typeof data; switch (t) { case "number": { return Number.isNaN(data) ? "nan" : "number"; } case "object": { if (data === null) { return "null"; } if (Array.isArray(data)) { return "array"; } } } return t; }', 0],
+    ['typeof-var-switch-post-narrow', 'export function f(data: unknown): "function" { const t = typeof data; switch (t) { case "string": case "number": case "bigint": case "boolean": case "symbol": case "undefined": case "object": return "function"; } return t; }', 0],
+    ['negative-bigint-widening-ok', 'export function f(b: boolean) { let v = b ? 0n : -1n; v = 5n; return v; }', 0],
+    ['negative-literal-annotated-err', 'type Sign = -1 | 0 | 1; export function sign(n: number): Sign { let r = n < 0 ? -1 : n > 0 ? 1 : 0; return r; }', 1],
   ]
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
   for (const [name, source, expectedCount] of cases) {

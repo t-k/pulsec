@@ -46024,6 +46024,12 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
         else
           for (uint32_t k = 0; k < (own.kind == TYPE_UNION ? own.count : 1) && !declared; k++) {
             TypeId arm = own.kind == TYPE_UNION ? own.members[k] : b ? b->type : TYPE_ANY;
+            if (arm == TYPE_BOOLEAN && arm_count < 64)
+              arms[arm_count++] = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = "true", .base = TYPE_BOOLEAN});
+            if (arm == TYPE_BOOLEAN)
+              arm = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = "false", .base = TYPE_BOOLEAN});
+            else if (arm == TYPE_STRING)
+              arm = string_type(c, TYPE_LITERAL, "");
             if (c->graph.types[arm].kind != TYPE_LITERAL || c->graph.types[arm].fresh)
               continue;
             if (arm_count == 64)
@@ -46037,7 +46043,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     if (literal && !declared) {
       V2Type marked = c->graph.types[result];
       TypeId *widened = alloc_zero(c->graph.arena, marked.count * sizeof *widened);
-      bool any_widened = false;
+      bool any_unmatched = false;
       for (uint32_t k = 0; k < marked.count; k++) {
         TypeId m = marked.members[k];
         bool matched = false;
@@ -46047,10 +46053,10 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
             break;
           }
         widened[k] = matched ? m : widen(c, m);
-        if (widened[k] != m)
-          any_widened = true;
+        if (!matched)
+          any_unmatched = true;
       }
-      if (any_widened) {
+      if (any_unmatched) {
         marked.fresh = true;
         marked.default_type = v2_union(&c->graph, widened, marked.count);
         result = v2_type(&c->graph, marked);
@@ -49701,6 +49707,8 @@ static bool try_statement(Checker *c, uint32_t i) {
   return true;
 }
 
+static const char *const typeof_names[] = {"string", "number", "boolean", "bigint", "symbol", "undefined", "function", "object"};
+
 static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   Binding *saved = c->values;
   bool outer_break = c->switch_break, outer_break_targets_switch = c->break_targets_switch, fallback = false, exits = true;
@@ -49755,6 +49763,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     left = v2_union(&c->graph, c->graph.types[left].members, c->graph.types[left].count);
   bool finite = left == TYPE_BOOLEAN || c->graph.types[left].kind == TYPE_UNION || c->graph.types[left].kind == TYPE_ENUM ||
       c->graph.types[left].kind == TYPE_LITERAL;
+  bool any_non_exit_case = false, saw_break = false;
   c->switch_break = false;
   c->switches++;
   c->break_targets_switch = true;
@@ -49828,10 +49837,9 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
       if (node(c, label).kind != KStringLiteral)
         return false;
       const char *tag = slice(c, label, 1, 1);
-      static const char *const names[] = {"string", "number", "boolean", "bigint", "symbol", "undefined", "function", "object"};
       static const TypeId primitives[] = {TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN, TYPE_BIGINT, TYPE_SYMBOL, TYPE_UNDEFINED};
       unsigned index = 0;
-      while (index < 8 && tag && !eq(tag, names[index]))
+      while (index < 8 && tag && !eq(tag, typeof_names[index]))
         index++;
       if (!tag || index == 8)
         return false;
@@ -49873,6 +49881,9 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     for (; k < n.child_count; k++)
       if (!statement(c, child(c, clause, k)))
         return false;
+    saw_break |= c->switch_break;
+    if (n.kind == KCaseClause && (n.child_count > 1 ? (!c->terminated || c->switch_break) : j + 1 == node(c, block).child_count))
+      any_non_exit_case = true;
     if ((object || ident || prop_ref) && c->terminated)
       group = TYPE_NEVER;
     if (n.child_count > (uint32_t)(n.kind == KCaseClause) && !c->terminated) {
@@ -49893,6 +49904,8 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   c->switches--;
   c->break_targets_switch = outer_break_targets_switch;
   c->values = saved;
+  if (!fallback && !any_non_exit_case && !saw_break && finite && ident && left != TYPE_NEVER && left != TYPE_POISON)
+    narrow_binding(c, ident->name, left);
   c->terminated = (fallback || covered == 0xff || (operand && remaining == TYPE_NEVER) ||
       (finite && left == TYPE_NEVER)) && exits && c->terminated && !c->switch_break;
   c->switch_break = outer_break;
@@ -49966,6 +49979,21 @@ static bool switch_statement(Checker *c, uint32_t i) {
     if (domain > TYPE_POISON && c->graph.types[domain].kind == TYPE_UNION &&
         (v2_relate(&c->graph, domain, TYPE_STRING) == REL_TRUE || v2_relate(&c->graph, domain, TYPE_NUMBER) == REL_TRUE))
       return broad_switch(c, block, domain);
+  }
+  if (subject.kind == TYPE_UNION && subject.count == 8) {
+    unsigned seen = 0;
+    for (uint32_t k = 0; k < subject.count; k++) {
+      V2Type arm = c->graph.types[subject.members[k]];
+      if (arm.kind != TYPE_LITERAL || arm.base != TYPE_STRING || !arm.literal)
+        break;
+      for (unsigned j = 0; j < 8; j++)
+        if (eq(arm.literal, typeof_names[j])) {
+          seen |= 1u << j;
+          break;
+        }
+    }
+    if (seen == 0xff)
+      return broad_switch(c, block, remaining);
   }
   if (remaining == TYPE_NUMBER || remaining == TYPE_BOOLEAN || c->graph.types[remaining].kind == TYPE_ENUM ||
       v2_relate(&c->graph, TYPE_STRING, remaining) == REL_TRUE ||
