@@ -45983,7 +45983,7 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     TypeId arms[16];
     uint32_t arm_count = 0;
     leaves[count++] = i;
-    bool literal = false, declared = false;
+    bool literal = false, declared = false, has_typeof = false;
     while (count && !declared) {
       uint32_t leaf = leaves[--count];
       V2AstNode at = node(c, leaf);
@@ -46004,6 +46004,8 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
           declared = true;
         else
           tokens[token_count++] = leaf;
+      } else if (at.kind == KTypeOfExpression) {
+        has_typeof = true;
       } else if (at.kind == KIdentifier) {
         Binding *b = find(c->values, text(c, leaf));
         V2Type own = c->graph.types[b ? expand_alias(c, b->type) : TYPE_ANY];
@@ -46030,8 +46032,10 @@ static TypeId synth_expr(Checker *c, uint32_t i) {
     if (literal && !declared) {
       V2Type marked = c->graph.types[result];
       TypeId *widened = alloc_zero(c->graph.arena, marked.count * sizeof *widened);
-      for (uint32_t k = 0; k < marked.count; k++)
-        widened[k] = widen(c, marked.members[k]);
+      for (uint32_t k = 0; k < marked.count; k++) {
+        TypeId m = marked.members[k];
+        widened[k] = has_typeof && !c->graph.types[m].fresh ? m : widen(c, m);
+      }
       marked.fresh = true;
       marked.default_type = v2_union(&c->graph, widened, marked.count);
       result = v2_type(&c->graph, marked);

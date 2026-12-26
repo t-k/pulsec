@@ -186,6 +186,9 @@ async function main(): Promise<void> {
   if (v.watch && v.fix) throw new Error('Use --fix separately from --watch')
   if (v.config !== undefined && v['no-config']) throw new Error('Use --config separately from --no-config')
   if (v.tsconfig !== undefined && v['no-tsconfig']) throw new Error('Use --tsconfig separately from --no-tsconfig')
+  if (v['no-config'] && (v.changed || v.affected)) {
+    throw new Error('Cannot use --changed or --affected with --no-config (running git in an untrusted directory may execute repository filters/hooks)')
+  }
   // Loading a compiler runs it. `compilerInfo` reads this on the first use, which comes later.
   if (v['no-config']) process.env.PULSEC_TS_UNTRUSTED_CWD = '1'
   const rules = selectRules(v.preset, v.rule ?? [])

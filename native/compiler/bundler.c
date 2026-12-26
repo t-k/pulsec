@@ -9668,7 +9668,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
 
   /* Collect all byte patches for live statements */
   bool keep_names = (g->opts->flags & TMT_BND_OPT_KEEP_NAMES) != 0;
-  uint32_t pcap = m->decl_count * (keep_names ? 3U : 1U) + m->ref_count * 3U + m->req_count * 2U + 16U;
+  uint32_t pcap = m->decl_count * (keep_names ? 3U : 2U) + m->ref_count * 3U + m->req_count * 2U + 16U;
   uint32_t tcap = pcap;
   patch_t *patches = (patch_t *)malloc((size_t)pcap * sizeof(patch_t));
   char **temp_strs = (char **)calloc(tcap, sizeof(char *));
@@ -9684,10 +9684,26 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   /* 1. Declaration name renames (only when canonical_name differs from original name),
    *    or rename hoisted `export function f()` to `__hfn_<d>` so JS hoists it before `yield;`
    *    while link-time `<canon> = __hfn_<d>` binds the mutable chunk-top `let <canon>;` (Sol R3 #1 & #3) */
+  uint32_t last_stripped_var_kw_plus1 = 0;
   for (uint32_t d = 0; d < m->decl_count; d++) {
     bnd_decl_t *dc = &m->decls[d];
     if (!m->stmts[dc->stmt_idx].is_live) continue;
     if (dc->name_start == UINT32_MAX || !dc->canonical_name) continue;
+    if (dc->hoist_to_chunk_top && m->stmts[dc->stmt_idx].kind == BND_STMT_OTHER &&
+        dc->kind == BND_DECL_VAR && dc->block_var_kw_start_plus1 != 0U) {
+      if (dc->block_var_is_destr) {
+        m->emit_failed = true;
+        if (!m->parse_error) m->parse_error = bnd_strdup("Destructuring `var` inside a block in a hoisted/TLA module is not supported");
+        break;
+      }
+      if (dc->block_var_kw_start_plus1 != last_stripped_var_kw_plus1) {
+        uint32_t kw_start = dc->block_var_kw_start_plus1 - 1U;
+        if (kw_start + 3U <= m->js_len) {
+          patches[pcount++] = (patch_t){ kw_start, kw_start + 3U, "   ", false, 0 };
+        }
+        last_stripped_var_kw_plus1 = dc->block_var_kw_start_plus1;
+      }
+    }
     if (dc->hoist_to_chunk_top && dc->kind == BND_DECL_FUNCTION) {
       char hfn[48];
       bnd_pick_hfn_name(m, d, hfn, sizeof(hfn));

@@ -1940,7 +1940,7 @@ static bool is_continuation_prev(_array const uint8_t *src, uint32_t pos_end)
 }
 
 static bool is_continuation_next(_array const uint8_t *src, uint32_t size, uint32_t pos, bool class_member)
-  _requires(src._length >= size && pos <= size)
+  _requires(src._length >= size && pos <= size && size <= 0x7fffffffU)
   _ensures(pos >= size ==> !return)
 {
   if (pos >= size) return false;

@@ -53,7 +53,8 @@ test('native compile, minifier, analyzer, dts, and bundler handle embedded NUL b
   assert.ok(Array.isArray(brokenDts.diagnostics) && brokenDts.diagnostics.length > 0);
 });
 
-test('pulsec-check-c declines raw NUL bytes in source files and tsconfig cleanly with exit 2', { skip: !fs.existsSync(checkBin) ? 'pulsec-check-c binary not built' : false }, (t) => {
+const skipCheckBin = !fs.existsSync(checkBin) && !(process.env.CI && process.platform !== 'win32') ? 'pulsec-check-c binary not built' : false;
+test('pulsec-check-c declines raw NUL bytes in source files and tsconfig cleanly with exit 2', { skip: skipCheckBin }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-nul-check-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cfg = path.join(dir, 'tsconfig.json');

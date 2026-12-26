@@ -202,3 +202,15 @@ test('a JSON file of the repository is data in the bundle', withRepo((repo) => {
   assert.match(res.stderr, /data\.json:1:1: Invalid JSON/);
   assert.equal(fs.existsSync(path.join(repo.dir, 'dist')), false);
 }));
+
+test('pulsec-lint --no-config rejects --changed and --affected so untrusted .git/config filters cannot run', withRepo((repo) => {
+  repo.write('a.ts', 'export const a = 1;\n');
+  repo.write('.git/config', `[core]\n\tfsmonitor = node -e "require('fs').writeFileSync(${JSON.stringify(repo.marker)}, 'pwn')"\n[filter "evil"]\n\tclean = node -e "require('fs').writeFileSync(${JSON.stringify(repo.marker)}, 'pwn')"\n`);
+  repo.write('.gitattributes', '*.ts filter=evil\n');
+  for (const flag of ['--changed', '--affected']) {
+    const res = run(repo.dir, [LINT, '--no-config', '--no-tsconfig', flag, 'a.ts']);
+    assert.notEqual(res.status, 0, `${flag} must fail under --no-config`);
+    assert.match(res.stderr, /Cannot use --changed or --affected with --no-config/);
+    assert.equal(fs.existsSync(repo.marker), false, `${flag} must never trigger .git/config commands`);
+  }
+}));

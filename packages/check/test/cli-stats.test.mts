@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process'
 
 const cli = resolve(import.meta.dirname, '../dist/bin/pulsec-check.mjs')
 const bin = resolve(import.meta.dirname, '../build/pulsec-check-c')
-const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
+const skip = existsSync(bin) || (process.env.CI && process.platform !== 'win32') ? false : 'pulsec-check-c binary not built'
 
 function project(t: import('node:test').TestContext, source: string, compilerOptions: object = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'pulsec-check-stats-'))
@@ -183,11 +183,16 @@ test('typeof variable, switch, and no-substitution template literal comparisons 
     'export function viaTemplate(x: unknown) { return typeof x === `strng`; }',
     'export function validTemplate(x: unknown) { return typeof x === `string`; }',
     'export function validSwitch(x: unknown) { const t = typeof x; switch (t) { case "string": return 1; default: return 0; } }',
+    'export function widenedNullOrTypeof(x: unknown) { let t = x === null ? "null" : typeof x; if (Array.isArray(x)) t = "array"; return t; }',
+    'export function widenedDefault(x: unknown, t = x === null ? "null" : typeof x) { t = "array"; return t; }',
+    'export function widenedObjProp(x: unknown) { const o = { t: x === null ? "null" : typeof x }; o.t = "array"; return o.t; }',
+    'export function widenedArrElem(x: unknown) { const a = [x === null ? "null" : typeof x]; a[0] = "array"; return a[0]; }',
+    'export function invalidNumOrTypeof(x: unknown, b: boolean) { let t = b ? 1 : typeof x; t = "array"; return t; }',
   ].join('\n')
   const { run } = project(t, source)
   const oracle = run(['--json'], { PULSEC_CHECK_NO_NATIVE: '1' })
   const actual = run(['--json', '--stats'])
   const diagnostics = (json: string) => JSON.parse(json).map(({ line, code }: { line: number, code: number }) => [line, code])
-  assert.equal(diagnostics(oracle.stdout).length, 3)
+  assert.equal(diagnostics(oracle.stdout).length, 4)
   assert.deepEqual(diagnostics(actual.stdout), diagnostics(oracle.stdout))
 })

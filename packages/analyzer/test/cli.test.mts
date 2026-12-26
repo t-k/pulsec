@@ -333,4 +333,72 @@ test('project references scope isolation, missing ref extends tolerance, and ext
   assert.equal(norm(multiResolver.resolve(path.join(multi, 'packages/child/src/index.ts'), '@shared/helper').path), norm(path.join(multi, 'packages/child/shared/helper.ts')));
   // Parent's `references` are not inherited through `extends`.
   assert.equal(multiResolver.resolve(path.join(multi, 'src/main.ts'), '@leaked/x').path, null);
+
+  // 4) Round-2 regressions: import-reached file fallback to ancestor configDir, deeper project beats outer **/*.ts,
+  //    memoKey distinguishes collectReferences, paths-less ref blocks outer baseUrl, exclude /* & dot-dir globs.
+  const r2 = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-refs-r2-'));
+  t.after(() => fs.rmSync(r2, { recursive: true, force: true }));
+  const writeR2 = (rel: string, data: string) => {
+    const full = path.join(r2, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, data);
+  };
+  writeR2('tsconfig.json', JSON.stringify({
+    compilerOptions: { baseUrl: './src' },
+    references: [
+      { path: './tsconfig.vitest.json' },
+      { path: './tsconfig.app.json' },
+      { path: './packages/ng' },
+      { path: './packages/inner' },
+      { path: './packages/plain' },
+    ],
+  }));
+  writeR2('src/events.ts', 'export const ownEvents = 1;\n');
+  writeR2('shared/u.ts', 'export const sharedU = 1;\n');
+  // `tsconfig.vitest.json` extends `tsconfig.app.json` and appears first; `tsconfig.app.json`'s own references must still load.
+  writeR2('tsconfig.vitest.json', JSON.stringify({
+    extends: './tsconfig.app.json',
+    include: ['src/**/__tests__/**/*'],
+    exclude: [],
+    compilerOptions: { paths: { '@/*': ['./test-mocks/*'] } },
+  }));
+  writeR2('tsconfig.app.json', JSON.stringify({
+    include: ['**/*.ts'],
+    exclude: ['src/**/__tests__/*'],
+    references: [{ path: './packages/subref' }],
+    compilerOptions: { paths: { '@/*': ['./shared/*'] } },
+  }));
+  writeR2('packages/subref/tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { '@sub/*': ['./src/*'] } },
+  }));
+  writeR2('packages/subref/src/a.ts', 'export const a = 1;\n');
+  writeR2('packages/subref/src/b.ts', 'export const b = 1;\n');
+  writeR2('test-mocks/u.ts', 'export const mockU = 1;\n');
+  writeR2('src/__tests__/helpers/b.ts', 'export const helper = 1;\n');
+  writeR2('.storybook/main.ts', 'export const sb = 1;\n');
+  // Angular/Nx style: `files: ["src/main.ts"]` + `include: ["src/**/*.d.ts"]`
+  writeR2('packages/ng/tsconfig.json', JSON.stringify({
+    files: ['src/main.ts'],
+    include: ['src/**/*.d.ts'],
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeR2('packages/ng/src/x.ts', 'export const x = 1;\n');
+  writeR2('packages/ng/src/y.ts', 'export const y = 1;\n');
+  // Inner project without `include` must beat outer `tsconfig.app.json` (`include: ["**/*.ts"]`).
+  writeR2('packages/inner/tsconfig.json', JSON.stringify({
+    compilerOptions: { paths: { '@/*': ['./src/*'] } },
+  }));
+  writeR2('packages/inner/src/main.ts', 'export const m = 1;\n');
+  writeR2('packages/inner/src/u.ts', 'export const innerU = 1;\n');
+  // Referenced project without `paths`/`baseUrl` still owns its files and blocks outer `baseUrl`.
+  writeR2('packages/plain/tsconfig.json', JSON.stringify({ include: ['src/**/*'] }));
+  writeR2('packages/plain/src/index.ts', 'import "events";\n');
+
+  const r2Res = createResolver({ tsconfig: path.join(r2, 'tsconfig.json') });
+  assert.equal(norm(r2Res.resolve(path.join(r2, 'packages/ng/src/x.ts'), '@/y').path), norm(path.join(r2, 'packages/ng/src/y.ts')));
+  assert.equal(norm(r2Res.resolve(path.join(r2, 'packages/inner/src/main.ts'), '@/u').path), norm(path.join(r2, 'packages/inner/src/u.ts')));
+  assert.equal(norm(r2Res.resolve(path.join(r2, 'packages/subref/src/a.ts'), '@sub/b').path), norm(path.join(r2, 'packages/subref/src/b.ts')));
+  assert.equal(norm(r2Res.resolve(path.join(r2, 'src/__tests__/helpers/b.ts'), '@/u').path), norm(path.join(r2, 'test-mocks/u.ts')));
+  assert.deepEqual(r2Res.resolve(path.join(r2, 'packages/plain/src/index.ts'), 'events'), { path: null, external: true, builtin: true });
+  assert.equal(r2Res.resolve(path.join(r2, '.storybook/main.ts'), '@/u').path, null);
 });

@@ -357,6 +357,8 @@ typedef struct {
   char *ext_reexp_val_name;   /* unique binding name for ESM entry re-export of `ext_multi_star` */
   uint32_t redecl_prev_plus1;  /* 1-based index of the declaration of the same variable before this one, or 0 */
   uint32_t redecl_last_plus1;  /* on the first declaration of a variable: 1-based index of its last one, or 0 */
+  uint32_t block_var_kw_start_plus1; /* 1-based byte offset of `var` keyword for a block-scoped `var` decl in BND_STMT_OTHER, or 0 */
+  bool block_var_is_destr;     /* true when that block-level `var` declaration uses destructuring */
 } bnd_decl_t;
 
 typedef struct {

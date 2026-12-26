@@ -31,7 +31,7 @@ export async function init(source: BufferSource | WebAssembly.Module | Response 
       ({ parse } = await import('acorn'))
     } catch (pkgErr) {
       // Allow dts(), analyze(), and JS-only minify() to initialize without acorn.
-      acornError = pkgErr ?? bundledErr
+      acornError = new AggregateError([bundledErr, pkgErr], 'Failed to load acorn')
     }
   }
   const encoder = new TextEncoder()

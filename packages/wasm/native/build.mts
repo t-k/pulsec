@@ -1,8 +1,8 @@
 import { hasLinker, linker } from './toolchain.mts'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 
 process.chdir(import.meta.dirname)
@@ -49,4 +49,7 @@ const js = stripTypeScriptTypes(readFileSync('../src/index.mts', 'utf8'))
 writeFileSync('../dist/index.mjs', js)
 writeFileSync('../dist/index.cjs', js.replace('export async function init', 'exports.init = async function init')
   .replace('import.meta.url', "require('node:url').pathToFileURL(__filename)"))
-copyFileSync(fileURLToPath(import.meta.resolve('acorn')), '../dist/acorn.mjs')
+const acornEntry = fileURLToPath(import.meta.resolve('acorn'))
+const acornLicense = readFileSync(new URL('../LICENSE', pathToFileURL(acornEntry)), 'utf8').trim()
+const acornSrc = readFileSync(acornEntry, 'utf8')
+writeFileSync('../dist/acorn.mjs', `/*\n * Bundled from acorn (MIT License)\n *\n${acornLicense.split('\n').map(l => ' * ' + l).join('\n')}\n */\n` + acornSrc)

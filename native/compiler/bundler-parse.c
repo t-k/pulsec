@@ -4639,10 +4639,24 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
     /* Collect function-scoped `var` declarations inside top-level blocks (`{ var x = 1; }`,
      * `if/for/try/switch/while/with`), skipping function, arrow, class, and object method bodies. */
     {
-      uint32_t ctrl_paren_depth = 0;
-      bool ctrl_paren_stack[64];
-      uint32_t ctrl_sp = 0;
+      uint8_t brace_is_obj[64];
+      uint32_t brace_depth = 0;
+      uint32_t for_hdr_close = 0;
+      uint32_t catch_blk_close = 0;
+      uint64_t catch_param_hash = 0;
       for (uint32_t vk = i; vk <= se; vk++) {
+        if (for_hdr_close && vk > for_hdr_close) for_hdr_close = 0;
+        if (catch_blk_close && vk > catch_blk_close) { catch_blk_close = 0; catch_param_hash = 0; }
+        bool in_obj = (brace_depth > 0 && brace_depth <= 64U && brace_is_obj[brace_depth - 1U] != 0U);
+        if (b_is_p(src, &toks[vk], '{')) {
+          if (brace_depth < 64U) brace_is_obj[brace_depth] = (toks[vk].flags & BTF_OBJ_BRACE) ? 1U : 0U;
+          brace_depth++;
+          continue;
+        }
+        if (b_is_p(src, &toks[vk], '}')) {
+          if (brace_depth > 0) brace_depth--;
+          continue;
+        }
         if (toks[vk].kind == BT_IDENT && !(toks[vk].flags & BTF_PROP_ACCESS)) {
           if (b_tok_eq(src, &toks[vk], "function", 8U) &&
               !(vk + 1U <= se && b_is_p(src, &toks[vk + 1U], ':'))) {
@@ -4671,8 +4685,22 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
               vk = find_close(src, toks, se + 1U, lb, '{', '}');
               continue;
             }
+          } else if (!in_obj && b_tok_eq(src, &toks[vk], "for", 3U)) {
+            uint32_t fp = vk + 1U;
+            if (fp <= se && toks[fp].kind == BT_IDENT && b_tok_eq(src, &toks[fp], "await", 5U)) fp++;
+            if (fp <= se && b_is_p(src, &toks[fp], '(')) {
+              for_hdr_close = find_close(src, toks, se + 1U, fp, '(', ')');
+            }
+          } else if (!in_obj && b_tok_eq(src, &toks[vk], "catch", 5U) &&
+                     vk + 3U <= se && b_is_p(src, &toks[vk + 1U], '(') &&
+                     toks[vk + 2U].kind == BT_IDENT && b_is_p(src, &toks[vk + 3U], ')') &&
+                     vk + 4U <= se && b_is_p(src, &toks[vk + 4U], '{')) {
+            catch_param_hash = bnd_fnv1a(src + toks[vk + 2U].start, toks[vk + 2U].len);
+            catch_blk_close = find_close(src, toks, se + 1U, vk + 4U, '{', '}');
           } else if (b_tok_eq(src, &toks[vk], "var", 3U) &&
                      vk + 1U <= se && !b_is_p(src, &toks[vk + 1U], ':')) {
+            const bool in_for_var = (for_hdr_close != 0U && vk < for_hdr_close);
+            const uint32_t var_kw_off = toks[vk].start;
             uint32_t pd = 0, bd = 0, cd = 0;
             int32_t td = 0;
             bool expect_name = true;
@@ -4681,28 +4709,37 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
               if (toks[dt].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[dt]); continue; }
               if (pd == 0 && bd == 0 && cd == 0 && td <= 0) {
                 if (b_is_p(src, &toks[dt], ';') || b_is_p(src, &toks[dt], '}') || b_is_p(src, &toks[dt], ')')) break;
-                if (!expect_name && toks[dt].kind == BT_IDENT &&
+                if (in_for_var && !expect_name && toks[dt].kind == BT_IDENT &&
                     (b_tok_eq(src, &toks[dt], "in", 2U) || b_tok_eq(src, &toks[dt], "of", 2U))) break;
                 if (!expect_name && (toks[dt].flags & BTF_HAD_NL) && dt > vk + 1U &&
-                    !b_is_p(src, &toks[dt], ',') && !b_is_p(src, &toks[dt], '=') &&
-                    !b_is_p(src, &toks[dt - 1U], ',') && !b_is_p(src, &toks[dt - 1U], '=')) {
+                    bnd_asi_after_operand(src, &toks[dt - 1U], &toks[dt]) &&
+                    !bnd_is_asi_prev_cont(src, &toks[dt - 1U])) {
                   break;
                 }
                 if (expect_name && (b_is_p(src, &toks[dt], '{') || b_is_p(src, &toks[dt], '['))) {
+                  uint32_t before_dc = m->decl_count;
                   dt = collect_destr_bindings(m, src, toks, dt, se, BND_DECL_VAR, (uint32_t)st_idx, false);
+                  for (uint32_t di = before_dc; di < m->decl_count; di++) {
+                    m->decls[di].block_var_kw_start_plus1 = var_kw_off + 1U;
+                    m->decls[di].block_var_is_destr = true;
+                  }
                   expect_name = false;
                   continue;
                 }
                 if (expect_name && toks[dt].kind == BT_IDENT) {
-                  toks[dt].flags |= BTF_DECL_NAME;
-                  char *dname = bnd_strndup((const char *)(src + toks[dt].start), toks[dt].len);
-                  if (dname) {
-                    bnd_note_anon_init(m, mod_add_decl(m, dname, BND_DECL_VAR, (uint32_t)st_idx,
-                                                       toks[dt].start, toks[dt].len, false),
-                                       src, toks, dt, se);
-                    free(dname);
-                  } else {
-                    m->parse_failed = true;
+                  uint64_t nh = bnd_fnv1a(src + toks[dt].start, toks[dt].len);
+                  if (!(catch_param_hash != 0U && nh == catch_param_hash)) {
+                    toks[dt].flags |= BTF_DECL_NAME;
+                    char *dname = bnd_strndup((const char *)(src + toks[dt].start), toks[dt].len);
+                    if (dname) {
+                      int32_t di = mod_add_decl(m, dname, BND_DECL_VAR, (uint32_t)st_idx,
+                                                toks[dt].start, toks[dt].len, false);
+                      if (di >= 0) m->decls[di].block_var_kw_start_plus1 = var_kw_off + 1U;
+                      bnd_note_anon_init(m, di, src, toks, dt, se);
+                      free(dname);
+                    } else {
+                      m->parse_failed = true;
+                    }
                   }
                   expect_name = false;
                   continue;
@@ -4724,30 +4761,11 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                    vk + 1U <= se && b_is_p(src, &toks[vk + 1U], '{')) {
           vk = find_close(src, toks, se + 1U, vk + 1U, '{', '}');
           continue;
-        } else if (b_is_p(src, &toks[vk], '(')) {
-          bool is_ctrl = false;
-          if (vk > i && toks[vk - 1U].kind == BT_IDENT && !(toks[vk - 1U].flags & BTF_PROP_ACCESS)) {
-            const bnd_tok_t *pk = &toks[vk - 1U];
-            is_ctrl = b_tok_eq(src, pk, "if", 2U) || b_tok_eq(src, pk, "for", 3U) ||
-                      b_tok_eq(src, pk, "while", 5U) || b_tok_eq(src, pk, "with", 4U) ||
-                      b_tok_eq(src, pk, "switch", 6U) || b_tok_eq(src, pk, "catch", 5U) ||
-                      (b_tok_eq(src, pk, "await", 5U) && vk >= i + 2U && b_tok_eq(src, &toks[vk - 2U], "for", 3U));
-          }
-          if (ctrl_sp < 64U) ctrl_paren_stack[ctrl_sp++] = is_ctrl;
-          ctrl_paren_depth++;
-        } else if (b_is_p(src, &toks[vk], ')')) {
-          bool was_ctrl = false;
-          if (ctrl_paren_depth > 0) {
-            ctrl_paren_depth--;
-            if (ctrl_paren_depth < 64U && ctrl_sp > ctrl_paren_depth) {
-              was_ctrl = ctrl_paren_stack[--ctrl_sp];
-            }
-          }
-          if (!was_ctrl && vk + 1U <= se && b_is_p(src, &toks[vk + 1U], '{')) {
-            /* Object method / getter / setter body `m(...) { ... }`: skip its body. */
-            vk = find_close(src, toks, se + 1U, vk + 1U, '{', '}');
-            continue;
-          }
+        } else if (in_obj && b_is_p(src, &toks[vk], ')') &&
+                   vk + 1U <= se && b_is_p(src, &toks[vk + 1U], '{')) {
+          /* Object literal method / getter / setter body (even when named `catch`, `if`, etc.): skip its body. */
+          vk = find_close(src, toks, se + 1U, vk + 1U, '{', '}');
+          continue;
         }
       }
     }

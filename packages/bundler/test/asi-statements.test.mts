@@ -178,5 +178,66 @@ test('var redeclarations inside top-level blocks stay bound to the module variab
       ...config,
     });
     assert.deepEqual(run(two.code), ['2', '1'], `two modules block var: ${JSON.stringify(config)}`);
+
+    // Must Fix 3: `in` operator and multiline initializers must not truncate multi-declarator block `var` collection.
+    const multiIn = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import "./b.mjs"; if (true) { var hasA = "x" in globalThis, cfg = 1; } log(cfg);',
+        'b.mjs': 'if (true) { var hasB = "x" in globalThis\n  || false, cfg = 2; } log(cfg);',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(multiIn.code), ['2', '1'], `block var with in/newline: ${JSON.stringify(config)}`);
+
+    // Should Fix: bare block after ASI call is a block, not a method body.
+    const asiBlk = bundle({
+      entry: 'e.mjs',
+      files: {
+        'e.mjs': 'import "./b.mjs"; log("a")\n{ var q = 1; } log(q);',
+        'b.mjs': 'log("b")\n{ var q = 2; } log(q);',
+      },
+      ...config,
+    });
+    assert.deepEqual(run(asiBlk.code), ['"b"', '2', '"a"', '1'], `bare block after ASI: ${JSON.stringify(config)}`);
+  }
+
+  // Must Fix 1: object methods named like control keywords (`catch`, `if`, etc.) keep their local `var` intact.
+  assertSame('object method named catch/if', 'var me = 99; const D = { prototype: {} }; Object.assign(D.prototype, { catch(fn) { var me = this; return me.v; }, if() { var me = 5; return me; } }); log(D.prototype.catch.call({ v: 42 }), D.prototype.if(), me);');
+
+  // Should Fix: `catch (e) { var e = 2; }` binds to catch parameter without clobbering outer `var e`.
+  assertSame('catch param shadows var e', 'var e = 0; try { throw 1; } catch (e) { var e = 2; log(e); } log(e);');
+
+  // Must Fix 2: TLA module with `export var v = 1; await 0; if (flag) { var v = 2; }` re-exported.
+  const tlaRes = bundle({
+    entry: 'e.mjs',
+    files: {
+      'e.mjs': 'export { v } from "./b.mjs";',
+      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }',
+    },
+    format: 'esm',
+  });
+  assert.doesNotMatch(tlaRes.code, /if \(globalThis\.__tlaFlag\) \{\s*var\s+v/, 'hoisted block var must strip var keyword');
+});
+
+test('TLA module with export var redeclared in block preserves live re-export value', async () => {
+  const res = bundle({
+    entry: 'e.mjs',
+    files: {
+      'e.mjs': 'export { v } from "./b.mjs";',
+      'b.mjs': 'export var v = 1; await 0; if (globalThis.__tlaFlag) { var v = 2; }',
+    },
+    format: 'esm',
+  });
+  const g = globalThis as Record<string, unknown>;
+  try {
+    g.__tlaFlag = false;
+    const m1 = await import(`data:text/javascript;base64,${Buffer.from(res.code).toString('base64')}`);
+    assert.equal(m1.v, 1);
+    g.__tlaFlag = true;
+    const m2 = await import(`data:text/javascript;base64,${Buffer.from(`${res.code}\n//2`).toString('base64')}`);
+    assert.equal(m2.v, 2);
+  } finally {
+    delete g.__tlaFlag;
   }
 });
