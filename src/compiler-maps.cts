@@ -54,24 +54,15 @@ function mappedTypeScript(
   addon: ModuleAddon,
   textAddon?: () => JsAddon,
   meta?: CompilerMeta | null,
+  validatedName: boolean = false,
 ): MappedCompileResult | null | undefined {
   const name = baseName(file);
   const text = typeof input === 'string' ? input : Buffer.isBuffer(input) ? undefined : null;
   if (text === null) return undefined;
+  const inputLen = text !== undefined ? text.length : (input as Buffer).byteLength;
   const isFastKind = flags === esm || flags === 0 || flags === 1;
   let fastFn: MappedFn | undefined;
-  const fastResult = (retry: boolean): MappedCompileResult | undefined => {
-    const fast = retry ? fastFn?.(text ?? (input as Buffer), true) : fastFn?.(text ?? (input as Buffer));
-    if (fast === undefined) return undefined;
-    if (meta != null) meta.engine = 'native-fast-strip';
-    return {
-      backend: 'pulse',
-      code: fast[0],
-      sourceMap: sourceMapObjectBase(name, fast[1], text ?? (input as Buffer).toString()),
-      diagnostics: [],
-    };
-  };
-  if (isFastKind) {
+  const loadFast = (): MappedFn | undefined => {
     if (!fastMappedLoaded) {
       try {
         // The entry passes its own loader, which finds the usual locations without a second file.
@@ -88,17 +79,43 @@ function mappedTypeScript(
       }
       fastMappedLoaded = true;
     }
-    fastFn = flags === esm ? fastMapped : flags === 0 ? fastTsMapped : fastTsxMapped;
-    const first = fastResult(false);
-    if (first !== undefined) return first;
+    return flags === esm ? fastMapped : flags === 0 ? fastTsMapped : fastTsxMapped;
+  };
+  if (isFastKind && (flags === esm || inputLen >= 2048)) {
+    fastFn = loadFast();
+    const fast = fastFn?.(text ?? (input as Buffer));
+    if (fast !== undefined) {
+      if (meta != null) meta.engine = 'native-fast-strip';
+      return {
+        backend: 'pulse',
+        code: fast[0],
+        sourceMap: sourceMapObjectBase(name, fast[1], text ?? (input as Buffer).toString()),
+        diagnostics: [],
+      };
+    }
   }
-  if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
-  if (text !== undefined && (!text.isWellFormed() || text.charCodeAt(0) === 0xFEFF)) return undefined;
+  if (!validatedName && (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name))) return undefined;
+  if (text !== undefined && text.charCodeAt(0) === 0xFEFF) return undefined;
   if (text === undefined && input[0] === 0xEF) return undefined;
   const emit = addon.emitTypeScript;
   const result = emit === undefined ? undefined : emit(text ?? (input as Buffer), flags | 16);
   // The first fast call leaves small sources to the certified parser. What that declines is tried here.
-  if (result == null) return (isFastKind && flags !== esm ? fastResult(true) : undefined) ?? result;
+  if (result == null) {
+    if (isFastKind && flags !== esm) {
+      const retryFn = fastFn ?? loadFast();
+      const fast = retryFn?.(text ?? (input as Buffer), true);
+      if (fast !== undefined) {
+        if (meta != null) meta.engine = 'native-fast-strip';
+        return {
+          backend: 'pulse',
+          code: fast[0],
+          sourceMap: sourceMapObjectBase(name, fast[1], text ?? (input as Buffer).toString()),
+          diagnostics: [],
+        };
+      }
+    }
+    return result;
+  }
   const pair = result as [string, string];
   return {
     backend: 'pulse',
@@ -190,7 +207,7 @@ function compileExplicit(
   }
   if (kind < 0 || kind >= script) return undefined;
   const flags = kind | (jsx === 'classic' ? classic : 0) | (format === 'esm' ? esm : 0);
-  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon(), textAddon, meta);
+  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon(), textAddon, meta, true);
   const source = Buffer.isBuffer(input) ? input : typeof input === 'string' && input.isWellFormed() ? input : null;
   const emit = source === null ? undefined : moduleAddon().emitTypeScript;
   const code = source === null || emit === undefined ? undefined : emit(source, flags);

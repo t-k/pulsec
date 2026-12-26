@@ -401,34 +401,37 @@ function compileCore(
       }
     } else if (kind >= 0) {
       if (kind === esm || kind === 0 || (kind === tsx && flags === 0)) {
-        if (!fastEmitLoaded) {
-          const js = v8 ??= nativeAddon('compiler-js.node');
-          fastEmit = js.emitFastModule;
-          fastEmitTs = js.emitFastTs;
-          fastEmitTsx = js.emitFastTsx;
-          fastEmitLoaded = true;
-        }
-        if (kind === esm) {
-          if (fastEmit !== undefined) {
-            const code = fastEmit(input);
+        const inputLen = typeof input === 'string' || ArrayBuffer.isView(input) ? (input as { length?: number; byteLength?: number }).length ?? (input as ArrayBufferView).byteLength : 0;
+        if (kind === esm || inputLen >= 2048) {
+          if (!fastEmitLoaded) {
+            const js = v8 ??= nativeAddon('compiler-js.node');
+            fastEmit = js.emitFastModule;
+            fastEmitTs = js.emitFastTs;
+            fastEmitTsx = js.emitFastTsx;
+            fastEmitLoaded = true;
+          }
+          if (kind === esm) {
+            if (fastEmit !== undefined) {
+              const code = fastEmit(input);
+              if (code !== undefined) {
+                if (meta !== null) meta.engine = 'native-fast-strip';
+                return { backend: 'pulse', code, sourceMap: null, diagnostics: [] } as CompilerResultExt;
+              }
+            }
+          } else if (kind === tsx) {
+            if (fastEmitTsx !== undefined) {
+              const code = fastEmitTsx(input);
+              if (code !== undefined) {
+                if (meta !== null) meta.engine = 'native-fast-strip';
+                return { backend: 'pulse', code, sourceMap: null, diagnostics: [] } as CompilerResultExt;
+              }
+            }
+          } else if (fastEmitTs !== undefined) {
+            const code = fastEmitTs(input);
             if (code !== undefined) {
               if (meta !== null) meta.engine = 'native-fast-strip';
               return { backend: 'pulse', code, sourceMap: null, diagnostics: [] } as CompilerResultExt;
             }
-          }
-        } else if (kind === tsx) {
-          if (fastEmitTsx !== undefined) {
-            const code = fastEmitTsx(input);
-            if (code !== undefined) {
-              if (meta !== null) meta.engine = 'native-fast-strip';
-              return { backend: 'pulse', code, sourceMap: null, diagnostics: [] } as CompilerResultExt;
-            }
-          }
-        } else if (fastEmitTs !== undefined) {
-          const code = fastEmitTs(input);
-          if (code !== undefined) {
-            if (meta !== null) meta.engine = 'native-fast-strip';
-            return { backend: 'pulse', code, sourceMap: null, diagnostics: [] } as CompilerResultExt;
           }
         }
       }
@@ -443,6 +446,13 @@ function compileCore(
         }
         // Retry only in the smaller size range excluded by the first fast-strip call.
         if (kind === 0 || (kind === tsx && flags === 0)) {
+          if (!fastEmitLoaded) {
+            const js = v8 ??= nativeAddon('compiler-js.node');
+            fastEmit = js.emitFastModule;
+            fastEmitTs = js.emitFastTs;
+            fastEmitTsx = js.emitFastTsx;
+            fastEmitLoaded = true;
+          }
           const fallbackFn = kind === tsx ? fastEmitTsx : fastEmitTs;
           if (fallbackFn !== undefined) {
             const fastCode = fallbackFn(input, true);

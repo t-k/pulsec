@@ -710,7 +710,31 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     return null;
   }
 
-  function resolve(code: string, id: string): TransformOutcome {
+function isCtsPath(cleanId: string): boolean {
+  const len = cleanId.length;
+  return len >= 4 &&
+    cleanId.charCodeAt(len - 4) === 46 /* . */ &&
+    (cleanId.charCodeAt(len - 3) | 32) === 99 /* c */ &&
+    (cleanId.charCodeAt(len - 2) | 32) === 116 /* t */ &&
+    (cleanId.charCodeAt(len - 1) | 32) === 115 /* s */;
+}
+
+function isElidableTsPath(virtualId: string): boolean {
+  const len = virtualId.length;
+  if (len < 3) return false;
+  const c1 = virtualId.charCodeAt(len - 1) | 32;
+  const c2 = virtualId.charCodeAt(len - 2) | 32;
+  const c3 = virtualId.charCodeAt(len - 3);
+  if (c3 === 46 && c2 === 116 && c1 === 115) return true; // .ts
+  if (len >= 4 && virtualId.charCodeAt(len - 4) === 46) {
+    const c3l = c3 | 32;
+    if (c3l === 109 && c2 === 116 && c1 === 115) return true; // .mts
+    if (c3l === 116 && c2 === 115 && c1 === 120) return true; // .tsx
+  }
+  return false;
+}
+
+function resolve(code: string, id: string): TransformOutcome {
     const target = resolveTransformTarget(id);
     if (!target) {
       stats.skipped++;
@@ -718,11 +742,10 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     }
 
     const { virtualId, cleanId, sem } = target;
-    const delegate = (reason: DelegationReason, error?: Error): Delegation => {
+    if (target.delegate) {
       stats.skipped++;
-      return { kind: 'delegate', reason, id, cleanId, virtualId, sem, error };
-    };
-    if (target.delegate) return delegate(target.delegate);
+      return { kind: 'delegate', reason: target.delegate, id, cleanId, virtualId, sem };
+    }
 
     // Vite does not lower syntax to the tsconfig `target`, so it only decides the default of the class fields.
     const effTarget = compileBase.target;
@@ -733,11 +756,17 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     // pulsec applies the setting itself for `.cts` (excluded by Vite's default filter) and for decorator
     // metadata, which esbuild cannot emit.
     const needsClassFields = needsClassFieldDelegation(sem, effTarget) && hasClassKeywordOutsideTrivia(code);
-    const isCts = cleanId.toLowerCase().endsWith('.cts');
+    const isCts = isCtsPath(cleanId);
     const isStrip = compileBase.mode === 'strip';
     const ownsClassFields = isCts || (effEmitMeta && !isStrip);
-    if (needsClassFields && !ownsClassFields) return delegate('class-fields');
-    if (!isCts && !effEmitMeta && hasModernSyntaxOutsideTrivia(code, !effExpDec)) return delegate('syntax');
+    if (needsClassFields && !ownsClassFields) {
+      stats.skipped++;
+      return { kind: 'delegate', reason: 'class-fields', id, cleanId, virtualId, sem };
+    }
+    if (!isCts && !effEmitMeta && hasModernSyntaxOutsideTrivia(code, !effExpDec)) {
+      stats.skipped++;
+      return { kind: 'delegate', reason: 'syntax', id, cleanId, virtualId, sem };
+    }
     // Strip mode cannot rewrite fields. It rejects an explicit setting, and keeps the fields for a default one.
     const effUseDefineForClassFields = needsClassFields && sem && !(isStrip && sem.useDefineForClassFields === undefined)
       ? sem.definesClassFields
@@ -750,8 +779,9 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     const elidesImports =
       !isStrip &&
       !(sem && sem.verbatimModuleSyntax === true) &&
-      /\.(?:m?ts|tsx)$/i.test(virtualId) &&
-      !(effJsx === 'preserve' && /x$/i.test(virtualId)) &&
+      isElidableTsPath(virtualId) &&
+      !(effJsx === 'preserve' && (virtualId.charCodeAt(virtualId.length - 1) | 32) === 120) &&
+      (code.includes('import') || code.includes('from')) &&
       /\b(?:import|from)\b/.test(code);
 
     const isFastDefault =
@@ -764,10 +794,9 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       effUseDefineForClassFields === undefined;
 
     const useMap = Boolean(sourceMapEnabled);
-    const optsSig = isFastDefault
-      ? ''
-      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}\0${effUseDefineForClassFields === undefined ? '' : (effUseDefineForClassFields ? '1' : '0')}${elidesImports ? 'e' : ''}`;
-    const cacheKey = cache ? `${virtualId}\0${useMap ? 1 : 0}${optsSig}` : null;
+    const cacheKey = cache
+      ? `${virtualId}\0${useMap ? 1 : 0}${isFastDefault ? '' : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}\0${effUseDefineForClassFields === undefined ? '' : (effUseDefineForClassFields ? '1' : '0')}${elidesImports ? 'e' : ''}`}`
+      : null;
     if (cache && cacheKey) {
       const entry = cache.get(cacheKey);
       if (entry && entry.code === code) {
@@ -818,7 +847,10 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
       err.id = cleanId;
       err.loc = { file: cleanId, line: loc.line, column: loc.column };
       err.diagnostics = res.diagnostics;
-      if (isTypeScriptRequired(res.diagnostics)) return delegate('typescript', err);
+      if (isTypeScriptRequired(res.diagnostics)) {
+        stats.skipped++;
+        return { kind: 'delegate', reason: 'typescript', id, cleanId, virtualId, sem, error: err };
+      }
       throw err;
     }
 
@@ -1198,6 +1230,8 @@ function selectTsconfigForFile(tcPath: string, filePath: string): string {
 
 function findTsconfigPathForDir(startDir: string | null | undefined): string | null {
   if (!startDir || !path.isAbsolute(startDir)) return null;
+  const direct = dirTsconfigCache.get(startDir);
+  if (direct !== undefined) return direct;
   const visited: string[] = [];
   let cur = startDir;
   let found: string | null = null;

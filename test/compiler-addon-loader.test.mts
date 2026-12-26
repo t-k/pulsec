@@ -300,7 +300,7 @@ const loadedAddons = `
   const { realpathSync } = await import('node:fs');
   const outcomes = [
     compile('export const answer: number = 42;').backend,
-    compile(Buffer.from('export const answer = 42;'), { file: 'a.mjs' }).backend,
+    compile(Buffer.from('export const answer = 42; ' + ' '.repeat(2048)), { file: 'a.mjs' }).backend,
     compile('export enum State { Ready }', { file: 'a.ts', module: 'cjs' }).backend,
   ];
   // Windows reports its own separators.

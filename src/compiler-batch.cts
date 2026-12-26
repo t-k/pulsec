@@ -325,7 +325,11 @@ async function compileBatch(
   }
 
   // Run inline when single-threaded, single-file, or below IPC amortization threshold.
-  if (concurrency === 1 || n === 1 || totalBytes < PARALLEL_BYTE_THRESHOLD) {
+  // On low-core macOS hosts (e.g. 3-4 vCPU VMs), worker wakeup + IPC outweighs parallel speedup below 192 KiB.
+  const byteThreshold = (process.platform === 'darwin' && rawConcurrency === undefined && concurrency <= 4)
+    ? 196608
+    : PARALLEL_BYTE_THRESHOLD;
+  if (concurrency === 1 || n === 1 || totalBytes < byteThreshold) {
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) {
       const p = prepared[i];

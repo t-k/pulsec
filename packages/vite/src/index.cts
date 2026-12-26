@@ -634,6 +634,34 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, pattern) } });
   }
 
+  const mayRefreshSolid = options.jsx === 'solid' && options.hot !== false;
+
+  function reportTransformError(ctx: VitePluginContext | void, id: string, err: unknown): null {
+    if (ctx && typeof ctx.error === 'function') {
+      const e = err as TransformError | null | undefined;
+      ctx.error({
+        message: err instanceof Error ? err.message : String(err),
+        id: e && e.id ? e.id : id,
+        loc: e && e.loc ? e.loc : undefined,
+      });
+      return null;
+    }
+    throw err;
+  }
+
+  function applySolidRefresh(
+    ctx: VitePluginContext | void,
+    id: string,
+    ssr: boolean,
+    result: PulsecTransformResult | null,
+  ): PulsecTransformResult | null {
+    if (!result || !mayRefreshSolid ||
+        resolvedEnvState.command !== 'serve' || resolvedEnvState.mode === 'test' ||
+        process.env.VITEST || ssr || /(?:^|[\\/])node_modules[\\/]/i.test(id)) return result;
+    const refreshed = refreshSolid(result.code, ctx ? ctx.parse?.bind(ctx) : undefined, result.map);
+    return { ...result, code: refreshed.code, map: refreshed.map ?? result.map };
+  }
+
   const plugin: PulsecVitePlugin = {
     name: 'pulsec:vite',
     enforce: 'pre',
@@ -679,30 +707,16 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
 
     transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): TransformHookResult {
       if (vite8BuildPassthrough) return null;
-      const report = (err: unknown): null => {
-        if (this && typeof this.error === 'function') {
-          const e = err as TransformError | null | undefined;
-          this.error({
-            message: err instanceof Error ? err.message : String(err),
-            id: e && e.id ? e.id : id,
-            loc: e && e.loc ? e.loc : undefined,
-          });
-          return null;
-        }
-        throw err;
-      };
-      const refresh = (result: PulsecTransformResult | null): PulsecTransformResult | null => {
-        if (!result || options.jsx !== 'solid' || options.hot === false ||
-            resolvedEnvState.command !== 'serve' || resolvedEnvState.mode === 'test' ||
-            process.env.VITEST || transformOptions?.ssr || /(?:^|[\\/])node_modules[\\/]/i.test(id)) return result;
-        const refreshed = refreshSolid(result.code, this ? this.parse?.bind(this) : undefined, result.map);
-        return { ...result, code: refreshed.code, map: refreshed.map ?? result.map };
-      };
+      const ssr = Boolean(transformOptions?.ssr);
       try {
-        const result = delegate.transform(engine, code, id, this, Boolean(transformOptions?.ssr));
-        return result instanceof Promise ? result.then(refresh).catch(report) : refresh(result);
+        const result = delegate.transform(engine, code, id, this, ssr);
+        if (result instanceof Promise) {
+          return (mayRefreshSolid ? result.then(r => applySolidRefresh(this, id, ssr, r)) : result)
+            .catch(err => reportTransformError(this, id, err));
+        }
+        return mayRefreshSolid ? applySolidRefresh(this, id, ssr, result) : result;
       } catch (err) {
-        return report(err);
+        return reportTransformError(this, id, err);
       }
     },
   };

@@ -550,6 +550,19 @@ function pulsecVitest(options: PulsecVitestOptions = {}): PulsecVitestPlugin {
     return withSolidConfig({ esbuild: { exclude: mergeExclude(existing, pattern) } });
   }
 
+  function reportTransformError(ctx: VitePluginContext | void, id: string, err: unknown): null {
+    if (ctx && typeof ctx.error === 'function') {
+      const e = err as TransformError | null | undefined;
+      ctx.error({
+        message: err instanceof Error ? err.message : String(err),
+        id: e && e.id ? e.id : id,
+        loc: e && e.loc ? e.loc : undefined,
+      });
+      return null;
+    }
+    throw err;
+  }
+
   const plugin: PulsecVitestPlugin = {
     name: 'pulsec:vitest',
     enforce: 'pre',
@@ -578,23 +591,11 @@ function pulsecVitest(options: PulsecVitestOptions = {}): PulsecVitestPlugin {
     },
 
     transform(this: VitePluginContext | void, code: string, id: string, transformOptions?: { ssr?: boolean }): TransformHookResult {
-      const report = (err: unknown): null => {
-        if (this && typeof this.error === 'function') {
-          const e = err as TransformError | null | undefined;
-          this.error({
-            message: err instanceof Error ? err.message : String(err),
-            id: e && e.id ? e.id : id,
-            loc: e && e.loc ? e.loc : undefined,
-          });
-          return null;
-        }
-        throw err;
-      };
       try {
         const result = delegate.transform(engine, code, id, this, Boolean(transformOptions?.ssr));
-        return result instanceof Promise ? result.catch(report) : result;
+        return result instanceof Promise ? result.catch(err => reportTransformError(this, id, err)) : result;
       } catch (err) {
-        return report(err);
+        return reportTransformError(this, id, err);
       }
     },
   };

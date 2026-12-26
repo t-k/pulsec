@@ -755,12 +755,12 @@ static void emit_fast_module_mapped(const v8::FunctionCallbackInfo<v8::Value>& a
 
 static void emit_fast_ts(const v8::FunctionCallbackInfo<v8::Value>& args)
 {
-  emit_fast_module_impl(args, false, false, false, 8192, 8 * 1024 * 1024);
+  emit_fast_module_impl(args, false, false, false, 2048, 8 * 1024 * 1024);
 }
 
 static void emit_fast_ts_mapped(const v8::FunctionCallbackInfo<v8::Value>& args)
 {
-  emit_fast_module_impl(args, true, false, false, 8192, 8 * 1024 * 1024);
+  emit_fast_module_impl(args, true, false, false, 2048, 8 * 1024 * 1024);
 }
 
 static void emit_fast_tsx(const v8::FunctionCallbackInfo<v8::Value>& args)

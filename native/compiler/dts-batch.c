@@ -214,7 +214,7 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
 #ifdef TMT_AUDIT_V8
   const bool prefer_fast_strip = true;
 #else
-  const bool prefer_fast_strip = (dts.ascii && item->size >= 32768U);
+  const bool prefer_fast_strip = (dts.ascii && item->size >= 16384U);
 #endif
 
 #ifndef TMT_AUDIT_V8
