@@ -49777,6 +49777,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   bool finite = left == TYPE_BOOLEAN || c->graph.types[left].kind == TYPE_UNION || c->graph.types[left].kind == TYPE_ENUM ||
       c->graph.types[left].kind == TYPE_LITERAL;
   TypeId escaped = TYPE_NEVER;
+  bool any_ident_write = false;
   c->switch_break = false;
   c->switches++;
   c->break_targets_switch = true;
@@ -49895,12 +49896,50 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
     for (; k < n.child_count; k++)
       if (!statement(c, child(c, clause, k)))
         return false;
+    if (ident) {
+      bool clause_writes = false;
+      /* Nodes are in postorder. Follow only target positions through destructuring patterns. */
+      uint32_t low = clause;
+      while (node(c, low).child_count)
+        low = child(c, low, 0);
+      for (uint32_t u = low; !clause_writes && u < clause; u++) {
+        if (node(c, u).kind != KIdentifier || !eq(text(c, u), ident->name))
+          continue;
+        for (uint32_t target = u; target != clause;) {
+          uint32_t up = node(c, target).parent;
+          if (up == V2_NONE)
+            break;
+          V2AstNode holder = node(c, up);
+          uint16_t kind = holder.kind;
+          if (kind == KParenthesizedExpression || kind == KNonNullExpression ||
+              kind == KArrayLiteralExpression || kind == KObjectLiteralExpression ||
+              kind == KSpreadElement || kind == KSpreadAssignment ||
+              (kind == KShorthandPropertyAssignment && child(c, up, 0) == target) ||
+              (kind == KPropertyAssignment && child(c, up, holder.child_count - 1) == target)) {
+            target = up;
+            continue;
+          }
+          if (kind == KBinaryExpression && holder.child_count == 3 && child(c, up, 0) == target) {
+            uint16_t op = node(c, child(c, up, 1)).kind;
+            clause_writes = op >= KEqualsToken && op <= KCaretEqualsToken;
+          } else if ((kind == KForOfStatement || kind == KForInStatement) && holder.child_count > 2)
+            clause_writes = child(c, up, node(c, child(c, up, 0)).kind == KAwaitKeyword) == target;
+          else
+            clause_writes = kind == KPostfixUnaryExpression || (kind == KPrefixUnaryExpression &&
+                (!strncmp(text(c, up), "++", 2) || !strncmp(text(c, up), "--", 2)));
+          break;
+        }
+      }
+      if (clause_writes)
+        any_ident_write = true;
+      if (clause_writes && !c->terminated && j + 1 < node(c, block).child_count)
+        return false;
+    }
     if (n.kind == KCaseClause && group != TYPE_NEVER &&
-        (n.child_count > 1 ? (!c->terminated || c->switch_break) : j + 1 == node(c, block).child_count))
+        (c->switch_break || (!c->terminated && j + 1 == node(c, block).child_count)))
       escaped = pair(c, escaped, group);
     if (c->switch_break) {
       exits = false;
-      group = TYPE_NEVER;
       c->switch_break = false;
     }
     if ((object || ident || prop_ref) && c->terminated)
@@ -49923,7 +49962,7 @@ static bool broad_switch(Checker *c, uint32_t block, TypeId subject) {
   c->switches--;
   c->break_targets_switch = outer_break_targets_switch;
   c->values = saved;
-  if (!fallback && finite && ident && left != TYPE_POISON && escaped != TYPE_POISON) {
+  if (!fallback && !(any_ident_write && escaped != TYPE_NEVER) && finite && ident && left != TYPE_POISON && escaped != TYPE_POISON) {
     TypeId after = pair(c, left, escaped);
     if (after != TYPE_NEVER && after != TYPE_POISON && v2_relate(&c->graph, TYPE_BOOLEAN, after) != REL_TRUE)
       narrow_binding(c, ident->name, after);
