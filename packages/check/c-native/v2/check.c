@@ -52695,7 +52695,8 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
       PendingOverload *po = NEW(c->graph.arena, PendingOverload);
       *po = (PendingOverload){sig, i, c->pending_overloads};
       c->pending_overloads = po;
-      if (!c->defer_overloads && !validate_pending(c, false, 3))
+      if ((!c->defer_overloads || c->self != 0 || node(c, i).kind != KFunctionDeclaration) &&
+          !validate_pending(c, false, 3))
         return false;
     }
   }

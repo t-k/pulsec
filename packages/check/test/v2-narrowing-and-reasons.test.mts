@@ -1099,6 +1099,7 @@ test('v2 indexed exports, large record relation, typeof pre-scan, and parallel P
       `export function ov${i}(x: number): number;`,
       `export function ov${i}(x: string): string;`,
       `export function ov${i}(x: number | string): number | string { return x; }`,
+      `export class Cls${i} { m(x: number): this; m(x: string): this; m(_x: number | string): this { return this; } }`,
     ];
     for (let j = 0; j < 60; j++) {
       lines.push(`export type Check${i}_${j} = Local${i}<${j}>;`);
