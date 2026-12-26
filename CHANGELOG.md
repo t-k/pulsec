@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.8] - 2026-12-26
+
+### Security
+
+- **`@pulsec/lint@0.7.7` Untrusted Repository Guard**: Rejected `--changed` and `--affected` when combined with `--no-config` so `git` is never invoked inside an untrusted directory, and passed `-c core.fsmonitor=false` to `git` invocations.
+- **CI & Fuzzing Hardening**: Moved security regression tests after the `pulsec-check-c` native build in CI so native boundary tests always run on non-Windows runners, and expanded the ASan/UBSan libFuzzer smoke target to cover `@pulsec/bundler`.
+
+### Performance
+
+- **Compiler, `@pulsec/vite`, `@pulsec/vitest` & `isolatedDeclarations` Batch Throughput (`pulsec@0.13.8`, `@pulsec/vite@0.3.28`, `@pulsec/vitest@0.3.28`, `@pulsec/dts@0.2.28`)**:
+  - Lowered the `.ts` fast-strip threshold from 8 KiB to 2 KiB and skipped wasted native fast-strip crossings on smaller files, boosting real-world compile throughput on `uuid` (2.27x–2.48x faster) and `valibot` (1.46x faster).
+  - Eliminated per-call closure, lowercased-path, regex, and cache-hit array allocations on the `@pulsec/vite` and `@pulsec/vitest` transform hot path (`TS Type-Strip 200f` 1.27x faster on Linux).
+  - Raised the `compileBatch()` parallelization byte threshold on low-core macOS hosts (`<= 4` vCPUs) to 192 KiB to avoid worker IPC overhead on 80–160 KiB suites.
+  - Lowered `dts-batch.c` `prefer_fast_strip` to 16 KiB, improving `vuejs-core` `isolatedDeclarations` batch emission (1.49x faster on Linux).
+- **`@pulsec/minifier@0.2.24` Compression**: Reserved short 1-character identifiers for locals in large root scopes to improve gzip/brotli output size.
+
+### Fixed
+
+- **`@pulsec/check@0.8.7` Soundness & Native Coverage**:
+  - Hardened `typeof` 8-tag literal union and no-substitution template literal checking, per-member const literal widening (including signed numeric/BigInt literals and short-circuit boolean/string literals), and `broad_switch` narrowing (out-of-domain case labels, subject writes, conditional break fallthrough, and non-final `default:` clauses on non-finite subjects).
+- **`@pulsec/bundler@0.6.7`**:
+  - Fixed top-level block `var` redeclaration hoisting, TLA hoisted destructuring diagnostics and ASI semicolon insertion, object methods named `catch`/`if`/`var`, nested `catch (e)` scope stacks, `in`/`of` scoping to `for (...)` headers, and comment/U+2028/regex ASI handling.
+- **`@pulsec/analyzer@0.4.24`**:
+  - Fixed 3-stage `tsconfig.json` project-reference owner lookup, `rootProjectScope` containment, out-of-dir `include` handling (Cypress/Nuxt), broken reference exclusion, `exclude` glob matching, and `extends`/cycle memoization.
+- **`@pulsec/dts@0.2.28`**:
+  - Fixed comment skipping after contextual keywords in `dts.c` and tightened PAL `_requires(size <= 0x7fffffffU)` contract verification.
+- **`@pulsec/wasm@0.1.5`**:
+  - Bundled `acorn` for standalone browser use, fixed `AggregateError` and CJS isolated execution, and added MIT license attribution.
+
 ## [0.13.7] - 2026-12-26
 
 ### Security
