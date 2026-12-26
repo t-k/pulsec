@@ -1050,7 +1050,7 @@ test('v2 checks indexed bindings and updates, exact spreads and classic JSX', { 
   ], [[8, 2375], [9, 2375], [11, 2322], [12, 2322], [13, 2322], [14, 2322], [15, 2322], [17, 2322]]);
 });
 
-test('v2 indexed exports, large record relation, typeof pre-scan, and parallel Pass-2 parity', (t) => {
+test('v2 indexed exports, large record relation, typeof pre-scan, and parallel Pass-2 parity', { skip: skipIfNoBin }, (t) => {
   // 1. Barrel with > 16 exports + large record (>= 20 fields) + typeof query.
   const exportsLines: string[] = [];
   const fieldsA: string[] = [];
