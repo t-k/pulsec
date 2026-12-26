@@ -149,7 +149,7 @@ void proof_v2_soundness_relate(void) {
     [ID_REC_B] = {.kind = TYPE_RECORD, .properties = &prop_b},
   };
 
-  RelationEntry rel_cache[4096];
+  RelationEntry rel_cache[V2_RELATION_SLOTS];
   memset(rel_cache, 0, sizeof(rel_cache));
 
   uint64_t rel_epoch = 1u;
@@ -207,7 +207,7 @@ void proof_v2_soundness_relate_struct(void) {
     [ID_REC_B] = {.kind = TYPE_RECORD, .properties = &prop_b},
   };
 
-  RelationEntry rel_cache[4096];
+  RelationEntry rel_cache[V2_RELATION_SLOTS];
   memset(rel_cache, 0, sizeof(rel_cache));
 
   uint64_t rel_epoch = 1u;
@@ -259,7 +259,7 @@ enum {
 
 #define GRAPH(types_buf) \
   Arena arena = {0}; \
-  RelationEntry rel_cache[4096]; \
+  RelationEntry rel_cache[V2_RELATION_SLOTS]; \
   memset(rel_cache, 0, sizeof(rel_cache)); \
   uint64_t rel_epoch = 1u; \
   TypeGraph g = {0}; \

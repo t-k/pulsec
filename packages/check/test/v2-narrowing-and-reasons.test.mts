@@ -1049,3 +1049,88 @@ test('v2 checks indexed bindings and updates, exact spreads and classic JSX', { 
     'const inner = <div title={s = undefined} />;',
   ], [[8, 2375], [9, 2375], [11, 2322], [12, 2322], [13, 2322], [14, 2322], [15, 2322], [17, 2322]]);
 });
+
+test('v2 indexed exports, large record relation, typeof pre-scan, and parallel Pass-2 parity', (t) => {
+  // 1. Barrel with > 16 exports + large record (>= 20 fields) + typeof query.
+  const exportsLines: string[] = [];
+  const fieldsA: string[] = [];
+  const fieldsB: string[] = [];
+  for (let i = 0; i < 24; i++) {
+    exportsLines.push(`export const v${i}: number = ${i};`);
+    fieldsA.push(`f${i}: number;`);
+    fieldsB.push(i === 23 ? `f${i}: string;` : `f${i}: number;`);
+  }
+  const files: Record<string, string> = {
+    'barrel.ts': [
+      ...exportsLines,
+      `export interface BigA { ${fieldsA.join(' ')} }`,
+      `export interface BigB { ${fieldsB.join(' ')} }`,
+      'export const cfg = { host: "localhost", port: 8080 };',
+      'export type Cfg = typeof cfg;',
+    ].join('\n'),
+    'consumer.ts': [
+      'import { v0, v15, v23, type BigA, type BigB, type Cfg } from "./barrel";',
+      'declare const a: BigA;',
+      'export const ok: BigA = a;',
+      'export const bad: BigB = a;',
+      'export const sum: number = v0 + v15 + v23;',
+      'export const c: Cfg = { host: "x", port: 1 };',
+    ].join('\n'),
+  };
+  const dir1 = makeTempProject(t, {
+    compilerOptions: { ...baseConfig.compilerOptions },
+    include: ['barrel.ts', 'consumer.ts'],
+  }, files);
+  const res1 = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dir1, 'tsconfig.json')], { encoding: 'utf8' });
+  assert.equal(res1.status, 1, res1.stdout + res1.stderr);
+  assert.match(res1.stdout + res1.stderr, /TS2322/);
+
+  // 2. Cyclic 10-file SCC with >= 512 pending constraints to exercise parallel Pass-2 vs PULSEC_SINGLE_THREAD=1.
+  const cycFiles: Record<string, string> = {};
+  const reexports: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    reexports.push(`export * from "./m${i}";`);
+    const lines = [
+      'import type { Box } from "./index";',
+      `export type Local${i}<T extends number> = Box<T>;`,
+    ];
+    for (let j = 0; j < 60; j++) {
+      lines.push(`export type Check${i}_${j} = Local${i}<${j}>;`);
+    }
+    cycFiles[`m${i}.ts`] = lines.join('\n');
+  }
+  cycFiles['index.ts'] = [
+    'export interface Box<T extends number> { value: T; }',
+    ...reexports,
+  ].join('\n');
+
+  const dirClean = makeTempProject(t, {
+    compilerOptions: { ...baseConfig.compilerOptions },
+    include: ['index.ts', 'm*.ts'],
+  }, cycFiles);
+  const cleanPar = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dirClean, 'tsconfig.json')], { encoding: 'utf8' });
+  const cleanSer = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dirClean, 'tsconfig.json')], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_SINGLE_THREAD: '1' },
+  });
+  assert.equal(cleanPar.status, 0, cleanPar.stdout + cleanPar.stderr);
+  assert.equal(cleanSer.status, 0, cleanSer.stdout + cleanSer.stderr);
+
+  // Inject a constraint violation in m9.ts and verify parallel Pass-2 catches it identically to single-threaded.
+  const badCycFiles = {
+    ...cycFiles,
+    'm9.ts': `${cycFiles['m9.ts']}\nexport type Broken = Local9<string>;\n`,
+  };
+  const dirBad = makeTempProject(t, {
+    compilerOptions: { ...baseConfig.compilerOptions },
+    include: ['index.ts', 'm*.ts'],
+  }, badCycFiles);
+  const badPar = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dirBad, 'tsconfig.json')], { encoding: 'utf8' });
+  const badSer = spawnSync(checkBin, ['check', '--v2', '-p', path.join(dirBad, 'tsconfig.json')], {
+    encoding: 'utf8',
+    env: { ...process.env, PULSEC_SINGLE_THREAD: '1' },
+  });
+  assert.equal(badPar.status, badSer.status, `par=${badPar.status} ser=${badSer.status}\n${badPar.stdout}\n${badSer.stdout}`);
+  assert.equal(badPar.stdout, badSer.stdout);
+  assert.notEqual(badPar.status, 0);
+});

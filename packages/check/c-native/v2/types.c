@@ -1389,6 +1389,37 @@ fail:
 TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
   if (mapper.argument >= g->count || mapper.argument == TYPE_POISON || mapper.parameter == TYPE_POISON)
     return TYPE_POISON;
+  /* Fast returns before hashing or copying the mapper chain onto the arena. */
+  if (source >= g->count || source <= TYPE_POISON)
+    return source == TYPE_POISON || source >= g->count ? TYPE_POISON : source;
+  if (source < TYPE_LITERAL)
+    return source;
+  if (!mapper.next) {
+    if (source == mapper.parameter)
+      return mapper.argument;
+  } else {
+    for (const TypeMapper *m = &mapper; m; m = m->next)
+      if (source == m->parameter)
+        return m->argument;
+  }
+  const V2Type *tp = &g->types[source];
+  if (tp->ground || tp->kind == TYPE_LITERAL || tp->kind == TYPE_ENUM ||
+      tp->kind == TYPE_UNIQUE || tp->kind == TYPE_LIB)
+    return source;
+  if (tp->incomplete && tp->kind == TYPE_DEFERRED && !tp->aliasCount && !tp->parameter)
+    return source;
+  if (tp->kind == TYPE_ARRAY && tp->base < TYPE_LITERAL)
+    return source;
+  if (tp->incomplete && tp->kind == TYPE_PARAMETER)
+    return source;
+  if ((tp->kind == TYPE_RECORD || tp->kind == TYPE_UNION) && tp->closed_alias == source)
+    return source;
+  if (tp->kind == TYPE_RECORD && tp->literal && !tp->projected_keys && !tp->parameter && !tp->parameter_count)
+    return source;
+  if (tp->kind == TYPE_CLASS && tp->literal)
+    return source;
+  if (tp->incomplete)
+    return TYPE_POISON;
   /* A failed substitution must not publish provisional recursive entries. */
   InstanceTx tx;
   tx.head = NULL;

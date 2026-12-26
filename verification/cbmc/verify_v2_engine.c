@@ -365,12 +365,12 @@ static inline bool v2_relate_test_eq(const char *a, const char *b) {
 #undef alloc_zero
 
 void proof_v2_relate_cache_bounds(void) {
-  /* 1. Coinductive cache slot indexing is always in [0, 4096). */
+  /* 1. Coinductive cache slot indexing is always in [0, V2_RELATION_SLOTS). */
   TypeId s_from = nondet_uint32();
   TypeId s_to = nondet_uint32();
   uint32_t slot_idx = v2_relate_slot_index(s_from, s_to);
-  assert(slot_idx < 4096u);
-  assert(slot_idx == (((s_from * 2654435761u) ^ (s_to * 40503u)) % 4096u));
+  assert(slot_idx < V2_RELATION_SLOTS);
+  assert(slot_idx == (((s_from * 2654435761u) ^ (s_to * 40503u)) % V2_RELATION_SLOTS));
 
   /* 2. Pair bounds & recursion depth guard. */
   uint32_t count = nondet_uint32();
@@ -412,7 +412,7 @@ void proof_v2_relate_cache_bounds(void) {
   TypeId b = nondet_uint32();
   uint32_t type_count = 32u;
   uint32_t idx = v2_relate_slot_index(a, b);
-  assert(idx < 4096u);
+  assert(idx < V2_RELATION_SLOTS);
   assert(v2_relate_slot_index(a, b) == idx);
 
   bool unknown = false;
@@ -484,7 +484,7 @@ void proof_v2_relate_cache_soundness(void) {
     [ID_D] = {.kind = TYPE_RECORD, .properties = &d_a},
   };
   Arena arena = {0};
-  RelationEntry rel_cache[4096];
+  RelationEntry rel_cache[V2_RELATION_SLOTS];
   memset(rel_cache, 0, sizeof(rel_cache));
   uint64_t epoch = 1u;
   TypeGraph g = {0};

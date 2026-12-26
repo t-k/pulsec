@@ -12,9 +12,9 @@ struct ApplicationIndex {
 };
 
 static uint32_t v2_relate_slot_index(TypeId from, TypeId to)
-  _ensures(return < 4096u && return == (((from * 2654435761u) ^ (to * 40503u)) % 4096u))
+  _ensures(return < V2_RELATION_SLOTS && return == (((from * 2654435761u) ^ (to * 40503u)) % V2_RELATION_SLOTS))
 {
-  return ((from * 2654435761u) ^ (to * 40503u)) % 4096u;
+  return ((from * 2654435761u) ^ (to * 40503u)) % V2_RELATION_SLOTS;
 }
 
 static bool v2_relate_app_depth_ok(unsigned depth)
@@ -1763,11 +1763,72 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return incomplete(unknown);
     bool common = false;
     Relation result = REL_TRUE;
+    /* Index source properties when both records are large to avoid O(|A|*|B|) scans. */
+    Property **ht = NULL;
+    uint32_t *hh = NULL;
+    uint32_t ht_mask = 0;
+#if !defined(__CPROVER) && !defined(VERIFY_V2_SOUNDNESS_RELATE) && !defined(VERIFY_V2_RELATE)
+    if (a->properties && b->properties) {
+      uint32_t b_cnt = 0;
+      for (Property *p = b->properties; p && b_cnt < 8; p = p->next)
+        b_cnt++;
+      if (b_cnt >= 8) {
+        uint32_t a_cnt = 0;
+        for (Property *q = a->properties; q && a_cnt < 32768u; q = q->next)
+          a_cnt++;
+        if (a_cnt >= 16 && a_cnt < 32768u) {
+          uint32_t cap = 64;
+          while (cap < a_cnt * 2u)
+            cap <<= 1;
+          ht = alloc_zero(g->arena, cap * sizeof *ht);
+          hh = alloc_zero(g->arena, cap * sizeof *hh);
+          ht_mask = cap - 1u;
+          for (Property *q = a->properties; q; q = q->next) {
+            uint32_t h = q->name_hash;
+            if (!h) {
+              for (const unsigned char *s = (const unsigned char *)q->name; *s; s++)
+                h = h * 31u + (uint32_t)*s;
+            }
+            uint32_t slot = h & ht_mask;
+            while (ht[slot]) {
+              if (ht[slot]->name == q->name || (hh[slot] == h && ht[slot]->name[0] == q->name[0] && eq(ht[slot]->name, q->name)))
+                break;
+              slot = (slot + 1u) & ht_mask;
+            }
+            if (!ht[slot]) {
+              ht[slot] = q;
+              hh[slot] = h;
+            }
+          }
+        }
+      }
+    }
+#endif
     for (Property *p = b->properties; p; p = p->next) {
-      Property *q = a->properties;
-      while (q && p->name != q->name && (!v2_relate_name_hash_may_match(p->name_hash, q->name_hash) ||
-                                           p->name[0] != q->name[0] || !eq(p->name, q->name)))
-        q = q->next;
+      Property *q = NULL;
+#if !defined(__CPROVER) && !defined(VERIFY_V2_SOUNDNESS_RELATE) && !defined(VERIFY_V2_RELATE)
+      if (ht) {
+        uint32_t h = p->name_hash;
+        if (!h) {
+          for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
+            h = h * 31u + (uint32_t)*s;
+        }
+        uint32_t slot = h & ht_mask;
+        while (ht[slot]) {
+          if (ht[slot]->name == p->name || (hh[slot] == h && ht[slot]->name[0] == p->name[0] && eq(ht[slot]->name, p->name))) {
+            q = ht[slot];
+            break;
+          }
+          slot = (slot + 1u) & ht_mask;
+        }
+      } else
+#endif
+      {
+        q = a->properties;
+        while (q && p->name != q->name && (!v2_relate_name_hash_may_match(p->name_hash, q->name_hash) ||
+                                             p->name[0] != q->name[0] || !eq(p->name, q->name)))
+          q = q->next;
+      }
       if (!q && p->optional) {
         if (source_indexed) {
           Relation r = relate(g, a->base, p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown);
@@ -1990,7 +2051,7 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   if (g->relations_epoch) {
     if (*g->relations_epoch == 0u) {
       if (g->relations)
-        memset(g->relations, 0, 4096 * sizeof *g->relations);
+        memset(g->relations, 0, V2_RELATION_SLOTS * sizeof *g->relations);
       g->union_scratch = NULL;
       *g->relations_epoch = 1u;
     }
@@ -1998,7 +2059,7 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
   }
   bool cacheable = v2_relate_is_cacheable(from, to, g->count);
   if (cacheable && !g->relations)
-    g->relations = alloc_zero(g->arena, 4096 * sizeof *g->relations);
+    g->relations = alloc_zero(g->arena, V2_RELATION_SLOTS * sizeof *g->relations);
   RelationEntry *slot = cacheable ? &g->relations[v2_relate_slot_index(from, to)] : NULL;
   if (slot && slot->epoch == epoch && slot->from == from && slot->to == to &&
       slot->from_uid == g->types[from].uid && slot->to_uid == g->types[to].uid)

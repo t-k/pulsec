@@ -4,6 +4,17 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if !defined(_WIN32) && !defined(C2PULSE)
+#include <errno.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <signal.h>
+#include <sys/prctl.h>
+#endif
+#define access pulsec_posix_access
+#include <unistd.h>
+#undef access
+#endif
 
 enum { LOCAL_VALUE = 1, LOCAL_TYPE, PARAMETER };
 
@@ -4573,16 +4584,19 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   uint64_t entry_epoch = (*c->graph.relations_epoch);
   ConstraintMemo *entry = NULL;
   if (!c->active_records && !c->active_methods) {
-    /* Every checker zeroes its own memo, so the slot count trades that cost
-       against recomputation. Lookups compare the whole key. */
-    if (!c->constraint_memo) {
-      ConstraintMemo **shared = &c->modules[c->index].constraint_memo;
-      if (!*shared)
-        *shared = alloc_zero(c->graph.arena, 2048 * sizeof(ConstraintMemo));
-      c->constraint_memo = *shared;
+    /* Share the memo across the TypeGraph when module-specific JSX/annotation
+       context is absent; otherwise isolate to the current module's memo. */
+    if (!c->jsx_factory && c->annotation_depth == 0) {
+      if (!c->graph.constraint_memo)
+        c->graph.constraint_memo = alloc_zero(c->graph.arena, 16384 * sizeof(ConstraintMemo));
+      c->constraint_memo = c->graph.constraint_memo;
+    } else {
+      if (!c->modules[c->index].constraint_memo)
+        c->modules[c->index].constraint_memo = alloc_zero(c->graph.arena, 16384 * sizeof(ConstraintMemo));
+      c->constraint_memo = c->modules[c->index].constraint_memo;
     }
     unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
-    entry = &c->constraint_memo[key % 2048];
+    entry = &c->constraint_memo[key % 16384];
     /* 祖先と部分木が交わる可能性があれば再検査する。 */
     if (entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
         entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
@@ -22207,13 +22221,16 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   uint64_t aa_epoch = (*c->graph.relations_epoch);
   if (!c->active_constraints && !c->active_methods) {
-    if (!c->argument_memo) {
-      ConstraintMemo **shared = &c->modules[c->index].argument_memo;
-      if (!*shared)
-        *shared = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
-      c->argument_memo = *shared;
+    if (!c->jsx_factory && c->annotation_depth == 0) {
+      if (!c->graph.argument_memo)
+        c->graph.argument_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
+      c->argument_memo = c->graph.argument_memo;
+    } else {
+      if (!c->modules[c->index].argument_memo)
+        c->modules[c->index].argument_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
+      c->argument_memo = c->modules[c->index].argument_memo;
     }
-    memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 1024];
+    memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 8192];
     if (memo->epoch && memo->epoch == aa_epoch && memo->self == c->self &&
         memo->arg_uid == aa_x_uid && memo->constraint_uid == aa_y_uid &&
         memo->arg == source && memo->constraint == target &&
@@ -53161,8 +53178,17 @@ static bool publish(Checker *c, const char *name, TypeId value, TypeId type) {
     return false;
   V2Exports *out = c->modules + c->index;
   uint32_t hash = full_name_hash(name);
-  for (V2Entry *entry = out->entries; entry; entry = entry->next)
-    if (v2_check_name_hash_may_match(entry->name_hash, hash) && eq(entry->name, name)) {
+  V2Entry *entry = NULL;
+  if (out->entry_buckets) {
+    for (entry = out->entry_buckets[hash & (out->entry_cap - 1)]; entry; entry = entry->hash_next)
+      if (v2_check_name_hash_may_match(entry->name_hash, hash) && eq(entry->name, name))
+        break;
+  } else {
+    for (entry = out->entries; entry; entry = entry->next)
+      if (v2_check_name_hash_may_match(entry->name_hash, hash) && eq(entry->name, name))
+        break;
+  }
+  if (entry) {
       if (!entry->value && entry->type == type && (value == type || c->graph.types[value].kind == TYPE_DEFERRED ||
           c->graph.types[value].kind == TYPE_FUNCTION || (c->graph.types[value].kind == TYPE_RECORD && c->graph.types[value].construct) || c->graph.types[type].namespace_entries ||
           (c->graph.types[value].kind == TYPE_UNIQUE && c->graph.types[type].kind == TYPE_ALIAS) ||
@@ -53204,10 +53230,29 @@ static bool publish(Checker *c, const char *name, TypeId value, TypeId type) {
         }
       }
       return entry->type == type && entry->value == value;
-    }
+  }
   V2Entry *e = NEW(c->graph.arena, V2Entry);
-  *e = (V2Entry){name, value, type, out->entries, hash};
+  *e = (V2Entry){.name = name, .value = value, .type = type, .next = out->entries, .name_hash = hash};
   out->entries = e;
+  out->entry_count++;
+  if ((!out->entry_buckets && out->entry_count >= 16) ||
+      (out->entry_buckets && out->entry_count * 2 >= out->entry_cap)) {
+    size_t new_cap = out->entry_cap ? out->entry_cap * 2 : 64;
+    V2Entry **buckets = alloc_zero(c->graph.arena, new_cap * sizeof *buckets);
+    for (V2Entry *it = out->entries; it; it = it->next) {
+      if (!it->name_hash)
+        it->name_hash = full_name_hash(it->name);
+      size_t slot = it->name_hash & (new_cap - 1);
+      it->hash_next = buckets[slot];
+      buckets[slot] = it;
+    }
+    out->entry_buckets = buckets;
+    out->entry_cap = new_cap;
+  } else if (out->entry_buckets) {
+    size_t slot = hash & (out->entry_cap - 1);
+    e->hash_next = out->entry_buckets[slot];
+    out->entry_buckets[slot] = e;
+  }
   return true;
 }
 
@@ -53477,9 +53522,17 @@ static bool link_module(Checker *c, uint32_t i) {
       return false;
     const char *name = def ? "default" : text(c, child(c, item, 0));
     const char *alias = text(c, def ? list : child(c, item, count - 1));
-    V2Entry *e = entries;
-    while (e && !eq(e->name, name))
-      e = e->next;
+    V2Entry *e = NULL;
+    if (!pattern && c->modules[k].entry_buckets) {
+      uint32_t nh = full_name_hash(name);
+      for (e = c->modules[k].entry_buckets[nh & (c->modules[k].entry_cap - 1)]; e; e = e->hash_next)
+        if (v2_check_name_hash_may_match(e->name_hash, nh) && eq(e->name, name))
+          break;
+    } else {
+      for (e = entries; e; e = e->next)
+        if (eq(e->name, name))
+          break;
+    }
     if (c->trace)
       fprintf(stderr, "Resolving %s as %s: %u/%u\n", name, alias, e ? e->value : 0, e ? e->type : 0);
     if (!e && early && pending)
@@ -55515,6 +55568,24 @@ static bool scoped_namespace(Checker *c, uint32_t i) {
 static bool declarations(Checker *c, bool forward) {
   uint32_t root = c->ast->root;
   c->signatures = alloc_zero(c->graph.arena, c->ast->nodes_len * sizeof *c->signatures);
+  /* Pre-collect 1-child KTypeQuery targets once per module so variable declarations
+     do not rescan the entire AST for every object/Readonly binding. */
+  uint32_t tq_count = 0;
+  for (uint32_t k = 0; k < c->ast->nodes_len; k++)
+    if (node(c, k).kind == KTypeQuery && node(c, k).child_count == 1)
+      tq_count++;
+  const char **tq_names = tq_count ? alloc_zero(c->graph.arena, tq_count * sizeof *tq_names) : NULL;
+  uint32_t *tq_hashes = tq_count ? alloc_zero(c->graph.arena, tq_count * sizeof *tq_hashes) : NULL;
+  if (tq_count) {
+    uint32_t idx = 0;
+    for (uint32_t k = 0; k < c->ast->nodes_len; k++)
+      if (node(c, k).kind == KTypeQuery && node(c, k).child_count == 1) {
+        const char *qn = text(c, child(c, k, 0));
+        tq_names[idx] = qn;
+        tq_hashes[idx] = full_name_hash(qn);
+        idx++;
+      }
+  }
   for (uint32_t k = 0; k < node(c, root).child_count; k++) {
     uint32_t i = child(c, root, k);
     uint16_t kind = node(c, i).kind;
@@ -55846,16 +55917,18 @@ static bool declarations(Checker *c, bool forward) {
               (node(c, init).kind == KCallExpression && eq(text(c, child(c, child(c, d, 1), 0)), "Readonly"))) {
             /* Publish only the declared type. Eager reads must still respect declaration order. */
             const char *name = text(c, child(c, d, 0));
-            for (uint32_t k = 0; k < c->ast->nodes_len; k++)
-              if (node(c, k).kind == KTypeQuery && node(c, k).child_count == 1 &&
-                  eq(text(c, child(c, k, 0)), name)) {
-                TypeId type = annotation(c, child(c, d, 1));
-                if (type == TYPE_POISON)
-                  return false;
-                push(c, &c->object_queries, name, type, false);
-                c->object_queries->declaration = child(c, d, 0) + 1;
-                break;
-              }
+            if (tq_count) {
+              uint32_t nh = full_name_hash(name);
+              for (uint32_t k = 0; k < tq_count; k++)
+                if (tq_hashes[k] == nh && eq(tq_names[k], name)) {
+                  TypeId type = annotation(c, child(c, d, 1));
+                  if (type == TYPE_POISON)
+                    return false;
+                  push(c, &c->object_queries, name, type, false);
+                  c->object_queries->declaration = child(c, d, 0) + 1;
+                  break;
+                }
+            }
             Binding *fq = find(c->function_queries, name);
             if (fq && c->graph.types[fq->type].incomplete) {
               TypeId type = annotation(c, child(c, d, 1));
@@ -55867,16 +55940,18 @@ static bool declarations(Checker *c, bool forward) {
         }
         if (node(c, d).child_count == 2 && node(c, child(c, d, 0)).kind == KIdentifier &&
             node(c, child(c, d, 1)).kind == KObjectLiteralExpression && !find(c->object_queries, text(c, child(c, d, 0)))) {
-          const char *name = text(c, child(c, d, 0));
-          for (uint32_t k = 0; k < c->ast->nodes_len; k++)
-            if (node(c, k).kind == KTypeQuery && node(c, k).child_count == 1 &&
-                eq(text(c, child(c, k, 0)), name)) {
-              TypeId type = synth_expr(c, child(c, d, 1));
-              if (type == TYPE_POISON)
-                return false;
-              push(c, &c->object_queries, name, type, false);
-              break;
-            }
+          if (tq_count) {
+            const char *name = text(c, child(c, d, 0));
+            uint32_t nh = full_name_hash(name);
+            for (uint32_t k = 0; k < tq_count; k++)
+              if (tq_hashes[k] == nh && eq(tq_names[k], name)) {
+                TypeId type = synth_expr(c, child(c, d, 1));
+                if (type == TYPE_POISON)
+                  return false;
+                push(c, &c->object_queries, name, type, false);
+                break;
+              }
+          }
         }
         if (node(c, d).child_count == 3 && node(c, child(c, d, 0)).kind == KIdentifier &&
             ((node(c, child(c, d, 1)).kind == KTypeLiteral && node(c, child(c, d, 2)).kind == KCallExpression) ||
@@ -59540,7 +59615,11 @@ static bool ambient_constants(Checker *c) {
       push(c, &c->wildcards, pat, 0, false);
       V2Exports *out = c->modules + c->index;
       V2Entry *globals = out->entries;
+      V2Entry **global_buckets = out->entry_buckets;
+      size_t global_count = out->entry_count, global_cap = out->entry_cap;
       out->entries = NULL;
+      out->entry_buckets = NULL;
+      out->entry_count = out->entry_cap = 0;
       for (uint32_t h = 0; h < node(c, block).child_count; h++) {
         uint32_t d = child(c, block, h);
         V2AstNode n = node(c, d);
@@ -59574,6 +59653,9 @@ static bool ambient_constants(Checker *c) {
       }
       c->wildcards->namespace_entries = out->entries;
       out->entries = globals;
+      out->entry_buckets = global_buckets;
+      out->entry_count = global_count;
+      out->entry_cap = global_cap;
       c->checked[stmt] = true;
       continue;
     }
@@ -59990,7 +60072,11 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
   Signature **signatures = c->signatures;
   V2Exports *module = &c->modules[c->index];
   V2Entry *entries = module->entries;
+  V2Entry **saved_buckets = module->entry_buckets;
+  size_t saved_count = module->entry_count, saved_cap = module->entry_cap;
   module->entries = owner->namespace_entries;
+  module->entry_buckets = NULL;
+  module->entry_count = module->entry_cap = 0;
   c->ast = &ast;
   c->function_queries = scope->queries;
   bool ok = true;
@@ -60050,6 +60136,9 @@ static bool source_namespace(Checker *c, uint32_t i, bool complete) {
   }
   owner->namespace_entries = c->graph.types[owner->type].namespace_entries = module->entries;
   module->entries = entries;
+  module->entry_buckets = saved_buckets;
+  module->entry_count = saved_count;
+  module->entry_cap = saved_cap;
   c->ast = outer_ast;
   c->signatures = signatures;
   c->types = types;
@@ -61070,8 +61159,9 @@ static void finish_diagnostics(Checker *c, bool complete) {
   }
 }
 
-static bool validate_pending(Checker *c, bool tracing) {
+static bool validate_pending(Checker *c, bool tracing, int pass) {
   bool failed = false;
+  if (pass != 2) {
   /* An infer variable can be bound by an alias declared later in the component. */
   for (PendingConstraint *use = c->inferred_bounds; use; use = use->next) {
     TypeId bound = c->graph.types[use->constraint].aliasTypeArguments[use->syntax];
@@ -61133,27 +61223,6 @@ static bool validate_pending(Checker *c, bool tracing) {
       return decline(c, p->syntax, "unresolved callable constraint");
   }
   c->return_queries = NULL;
-  /* 述語・オーバーロード・変性の宣言どうしの整合は、型エラーを見つけるためだけに調べる。
-     判定の結果は型グラフに書かず、使う側は宣言された型を読むので、lintでは省く。 */
-  if (c->project->lint)
-    c->predicate_checks = c->overload_results = c->overload_checks = c->input_checks = NULL;
-  for (PendingConstraint *p = c->predicate_checks; p; p = p->next)
-    if (v2_relate(&c->graph, p->argument, p->constraint) != REL_TRUE)
-      return decline(c, p->syntax, "invalid predicate");
-  c->predicate_checks = NULL;
-  for (PendingConstraint *p = c->overload_results; p; p = p->next)
-    if (!overload_related(c, p->argument, p->constraint, 0))
-      return decline(c, p->syntax, "incompatible overload result");
-  c->overload_results = NULL;
-  for (PendingConstraint *p = c->overload_checks; p; p = p->next)
-    if (!overload_related(c, p->argument, p->constraint, 0) &&
-        !overload_related(c, p->constraint, p->argument, 0))
-      return decline(c, p->syntax, "unsupported forward overload parameter relation");
-  c->overload_checks = NULL;
-  for (PendingConstraint *p = c->input_checks; p; p = p->next)
-    if (!input_positions(c, NULL, p->argument, p->constraint, VAR_OUT, 0))
-      return decline(c, p->syntax, "invalid input variance");
-  c->input_checks = NULL;
   for (PendingConstraint *p = c->projections; p; p = p->next) {
     TypeId domain = projection_domain(c, c->graph.types[p->argument].base, p->constraint, 0);
     if (domain == TYPE_POISON) {
@@ -61171,15 +61240,38 @@ static bool validate_pending(Checker *c, bool tracing) {
     if (p->closed_projection && (c->graph.types[domain].kind == TYPE_FUNCTION || c->graph.types[domain].kind == TYPE_RECORD)) {
       c->graph.types[p->argument] = c->graph.types[domain];
       (*c->graph.relations_epoch)++;
-    } else
+    } else {
       c->graph.types[p->argument].default_type = domain;
+      (*c->graph.relations_epoch)++;
+    }
   }
-  /* 型引数の制約違反は型エラーで、lintは報告しない。上の射影は型グラフを書き換え、
-     本体の型付けとlintの判定がその結果を読むので、lintでも省かない。 */
-  if (c->project->lint) {
-    c->projections = c->constraints = NULL;
+  c->projections = NULL;
+  if (pass == 1)
     return !failed;
   }
+  /* 述語・オーバーロード・変性の宣言どうしの整合は、型エラーを見つけるためだけに調べる。
+     判定の結果は型グラフに書かず、使う側は宣言された型を読むので、lintでは省く。 */
+  if (c->project->lint) {
+    c->predicate_checks = c->overload_results = c->overload_checks = c->input_checks = c->constraints = NULL;
+    return !failed;
+  }
+  for (PendingConstraint *p = c->predicate_checks; p; p = p->next)
+    if (v2_relate(&c->graph, p->argument, p->constraint) != REL_TRUE)
+      return decline(c, p->syntax, "invalid predicate");
+  c->predicate_checks = NULL;
+  for (PendingConstraint *p = c->overload_results; p; p = p->next)
+    if (!overload_related(c, p->argument, p->constraint, 0))
+      return decline(c, p->syntax, "incompatible overload result");
+  c->overload_results = NULL;
+  for (PendingConstraint *p = c->overload_checks; p; p = p->next)
+    if (!overload_related(c, p->argument, p->constraint, 0) &&
+        !overload_related(c, p->constraint, p->argument, 0))
+      return decline(c, p->syntax, "unsupported forward overload parameter relation");
+  c->overload_checks = NULL;
+  for (PendingConstraint *p = c->input_checks; p; p = p->next)
+    if (!input_positions(c, NULL, p->argument, p->constraint, VAR_OUT, 0))
+      return decline(c, p->syntax, "invalid input variance");
+  c->input_checks = NULL;
   for (PendingConstraint *p = c->constraints; p; p = p->next) {
     /* 解決を遅らせた`Pick<A | B, K>`。キーがすべての要素にあることを、ここで確かめる。 */
     if (p->argument == p->constraint && c->graph.types[p->argument].literal && eq(c->graph.types[p->argument].literal, "Pick") &&
@@ -61448,7 +61540,7 @@ bool v2_finish_module(V2Exports *module, TypeGraph *graph) {
     }
   }
   c->values = values;
-  ok = ok && validate_pending(c, false);
+  ok = ok && validate_pending(c, false, 0);
   if (ok && c->project->lint && c->module->root && !c->module->declaration) {
     if (!v2_lint_module(c))
       c->module->unsupported = true;
@@ -61477,7 +61569,7 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
         (n.child_count && (node(c, child(c, i, n.child_count - 1)).flags & 7) == 2));
   }
   bool ok = (c->no_check || statement(c, c->ast->root)) && v2_bind(c->ast, c->module->source, export_binding, c) &&
-            validate_pending(c, false);
+            validate_pending(c, false, 0);
   /* TypeScriptが到達不能とみなすのは、戻り値にneverを明記した関数の呼び出しだけになる。
      推論でneverになった関数を除くため、同じ名前の宣言がすべてneverを明記していることも確かめる。 */
   for (PendingConstraint *use = c->never_calls; ok && use; use = use->next) {
@@ -61899,18 +61991,142 @@ bool v2_check_component(V2Exports *modules, const size_t *indices, size_t count,
     if (open)
       return decline(modules[indices[open->constraint]].checker, open->syntax, "circular base type");
   }
-  /* Resolve inherited fields throughout the component before inferring any body. */
-  for (size_t k = 0; k < count; k++) {
-    Checker *c = modules[indices[k]].checker;
-    if (c->module->declaration && !c->module->is_module)
-      continue;
-    c->graph = *graph;
-    if (!validate_pending(c, tracing)) {
-      if (!tracing)
-        return false;
-      failed = true;
+  /* Resolve inherited fields and projections throughout the component before read-only
+     constraint/overload checks so relations_epoch stays stable across the component. */
+  if (count <= 1) {
+    for (size_t k = 0; k < count; k++) {
+      Checker *c = modules[indices[k]].checker;
+      if (c->module->declaration && !c->module->is_module)
+        continue;
+      c->graph = *graph;
+      if (!validate_pending(c, tracing, 0)) {
+        if (!tracing)
+          return false;
+        failed = true;
+      }
+      *graph = c->graph;
     }
-    *graph = c->graph;
+  } else {
+    for (size_t k = 0; k < count; k++) {
+      Checker *c = modules[indices[k]].checker;
+      if (c->module->declaration && !c->module->is_module)
+        continue;
+      c->graph = *graph;
+      if (!validate_pending(c, tracing, 1)) {
+        if (!tracing)
+          return false;
+        failed = true;
+      }
+      *graph = c->graph;
+    }
+    size_t pending_checks = 0;
+    size_t *mod_checks = alloc_zero(graph->arena, count * sizeof *mod_checks);
+    for (size_t k = 0; k < count; k++) {
+      Checker *c = modules[indices[k]].checker;
+      if ((c->module->declaration && !c->module->is_module) || c->project->lint)
+        continue;
+      size_t n = 0;
+      for (PendingConstraint *p = c->constraints; p; p = p->next) n++;
+      for (PendingConstraint *p = c->overload_results; p; p = p->next) n++;
+      for (PendingConstraint *p = c->overload_checks; p; p = p->next) n++;
+      for (PendingConstraint *p = c->predicate_checks; p; p = p->next) n++;
+      for (PendingConstraint *p = c->input_checks; p; p = p->next) n++;
+      mod_checks[k] = n;
+      pending_checks += n;
+    }
+    bool vp2_parallel_ok = false;
+#if !defined(_WIN32) && !defined(C2PULSE)
+    if (!failed && !tracing && pending_checks >= 512 && count >= 8 &&
+        !getenv("PULSEC_SINGLE_THREAD") && !getenv("PULSEC_V2_NO_ISOLATE")) {
+      long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+      size_t jobs = ncpu < 2 ? 1 : (ncpu > 8 ? 8 : (size_t)ncpu);
+      if (jobs > count) jobs = count;
+      if (jobs > 1) {
+        /* Balance pending checks across workers deterministically by module load. */
+        uint8_t *worker_of = alloc_zero(graph->arena, count * sizeof *worker_of);
+        size_t bucket_load[8] = {0};
+        size_t active_jobs = 0;
+        for (size_t k = 0; k < count; k++) {
+          if (!mod_checks[k])
+            continue;
+          size_t best = 0;
+          for (size_t b = 1; b < jobs; b++)
+            if (bucket_load[b] < bucket_load[best])
+              best = b;
+          worker_of[k] = (uint8_t)(best + 1);
+          bucket_load[best] += mod_checks[k];
+          if (best + 1 > active_jobs)
+            active_jobs = best + 1;
+        }
+        if (active_jobs > 1) {
+          pid_t parent_pid = getpid();
+          pid_t pids[8] = {0};
+          size_t spawned = 0;
+          fflush(NULL);
+          for (size_t w = 0; w < active_jobs; w++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+#ifdef __linux__
+              prctl(PR_SET_PDEATHSIG, SIGKILL);
+              if (getppid() != parent_pid)
+                _exit(1);
+#else
+              (void)parent_pid;
+#endif
+              TypeGraph local_graph = *graph;
+              for (size_t k = 0; k < count; k++) {
+                if (worker_of[k] != (uint8_t)(w + 1))
+                  continue;
+                Checker *c = modules[indices[k]].checker;
+                c->graph = local_graph;
+                Report **before_tail = c->tail;
+                if (!validate_pending(c, false, 2) || c->tail != before_tail)
+                  _exit(1);
+                local_graph = c->graph;
+              }
+              _exit(0);
+            }
+            if (pid < 0)
+              break;
+            pids[spawned++] = pid;
+          }
+          bool all_clean = (spawned == active_jobs);
+          for (size_t w = 0; w < spawned; w++) {
+            int st = 0;
+            pid_t r;
+            do {
+              r = waitpid(pids[w], &st, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r != pids[w] || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+              all_clean = false;
+          }
+          if (all_clean) {
+            /* Every worker verified its slice with zero diagnostics and zero declines;
+               clear the read-only pending lists in the parent. */
+            for (size_t k = 0; k < count; k++) {
+              Checker *c = modules[indices[k]].checker;
+              c->predicate_checks = c->overload_results = c->overload_checks = c->input_checks = c->constraints = NULL;
+            }
+            vp2_parallel_ok = true;
+          }
+        }
+      }
+    }
+#endif
+    if (!vp2_parallel_ok) {
+      for (size_t k = 0; k < count; k++) {
+        Checker *c = modules[indices[k]].checker;
+        if (c->module->declaration && !c->module->is_module)
+          continue;
+        c->graph = *graph;
+        if (!validate_pending(c, tracing, 2)) {
+          if (!tracing)
+            return false;
+          failed = true;
+        }
+        *graph = c->graph;
+      }
+    }
   }
   if (count > 1) {
     bool *done = alloc_zero(graph->arena, count * sizeof *done);

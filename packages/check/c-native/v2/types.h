@@ -83,7 +83,11 @@ typedef struct {
   uint32_t count, optional_count;
   uint32_t uid;
 } V2Type;
-enum { NAME_BUCKETS = 1024, UNION_BUCKETS = 65536 };
+#if defined(__CPROVER) || defined(VERIFY_V2_SOUNDNESS_RELATE) || defined(VERIFY_V2_RELATE)
+enum { NAME_BUCKETS = 1024, UNION_BUCKETS = 65536, V2_RELATION_SLOTS = 4096 };
+#else
+enum { NAME_BUCKETS = 1024, UNION_BUCKETS = 65536, V2_RELATION_SLOTS = 32768 };
+#endif
 struct NameIndex {
   uint32_t indexed;
   struct NameEntry *entries[NAME_BUCKETS];
@@ -104,6 +108,8 @@ typedef struct {
   struct RelationEntry *relations;
   uint64_t *relations_epoch;
   struct UnionScratch *union_scratch;
+  struct ConstraintMemo *constraint_memo;
+  struct ConstraintMemo *argument_memo;
   Property *symbol_members;
   uint32_t *next_uid;
   bool comparison_overflow;
@@ -137,10 +143,13 @@ struct V2Entry {
   /* nameのハッシュ値。0は未計算。 */
   uint32_t name_hash;
   TypeId keyof_target;
+  V2Entry *hash_next;
 };
 typedef struct {
   enum { V2_UNCHECKED, V2_CHECKING, V2_DECLARED, V2_CHECKED } state;
   V2Entry *entries;
+  V2Entry **entry_buckets;
+  size_t entry_count, entry_cap;
   struct Checker *checker;
   const char *decline, *global_name;
   /* 公開する型に影響しない本体の検査を、中断してよい。 */
