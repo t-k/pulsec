@@ -215,6 +215,8 @@ schedule_tlc "CNativeCoinductiveCache" "packages/check/c-native/test/Coinductive
 schedule_tlc "CNativeFlow" "packages/check/c-native/test/Flow.cfg" "packages/check/c-native/test/Flow.tla" 0
 schedule_tlc "CNativeForkPool" "packages/check/c-native/test/ForkPool.cfg" "packages/check/c-native/test/ForkPool.tla" 1
 schedule_tlc_negative "CNativeForkPoolUnsafe" "packages/check/c-native/test/ForkPoolUnsafe.cfg" "packages/check/c-native/test/ForkPool.tla" "Sound"
+schedule_tlc "CNativeDeferredGroups" "packages/check/c-native/test/DeferredGroups.cfg" "packages/check/c-native/test/DeferredGroups.tla" 1
+schedule_tlc_negative "CNativeDeferredGroupsBug" "packages/check/c-native/test/DeferredGroups_bug.cfg" "packages/check/c-native/test/DeferredGroups.tla" "NoCrossBatchLeak"
 schedule_tlc "CNativeFresh" "packages/check/c-native/test/Fresh.cfg" "packages/check/c-native/test/Fresh.tla" 0
 schedule_tlc "CNativeGuard" "packages/check/c-native/test/Guard.cfg" "packages/check/c-native/test/Guard.tla" 0
 schedule_tlc "CNativeHeritage" "packages/check/c-native/test/Heritage.cfg" "packages/check/c-native/test/Heritage.tla" 0

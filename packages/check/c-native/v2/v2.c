@@ -470,6 +470,8 @@ typedef struct {
   size_t *stack, top, order;
   /* 丸ごと後回しにできるモジュールの印。後回し分を検査する間はNULLにする。 */
   bool *deferred;
+  /* 依存のまとまり単位で後回しにするグループの番号(1始まり、0は単独)。 */
+  size_t *group_of, group_count;
   /* 丸ごと後回しにしたモジュールと、本体の検査を中断したモジュール。どのモジュールも高々1回だけ入る。 */
   size_t *queue, queued, batches;
 } Traversal;
@@ -493,6 +495,16 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
     u->order = 1;
     if (!v2_finish_module(&t->modules[index], t->graph))
       m->unsupported = true;
+    return;
+  }
+  /* 後回し対象のモジュールは親のSCCへ積まず、そのまま後回しキューへ送る。 */
+  if (t->deferred && t->deferred[index]) {
+    u->order = 1;
+    if ((!t->group_of || !t->group_of[index]) &&
+        v2_lint_module_skippable(t->program->p, m, &t->modules[index], &u->ast, &t->program->lib, &t->program->p->arena))
+      t->modules[index].state = V2_CHECKED;
+    else
+      t->queue[t->queued++] = index;
     return;
   }
   if (!v2_scc_depth_ok(depth)) {
@@ -522,17 +534,6 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
   }
   if (u->low != u->order)
     return;
-  /* importされないモジュールは循環に入らないので、スタックの先頭は必ず自分になる。 */
-  if (t->deferred && t->deferred[index]) {
-    t->top--;
-    u->stacked = false;
-    /* 公開する型を誰も読まず、lintの対象もないので、宣言も本体も検査しない。 */
-    if (v2_lint_module_skippable(p, m, &t->modules[index], &u->ast, &t->program->lib, &p->arena))
-      t->modules[index].state = V2_CHECKED;
-    else
-      t->queue[t->queued++] = index;
-    return;
-  }
   size_t end = t->top;
   bool ok = true;
   do {
@@ -693,9 +694,32 @@ static void check_deferred(Traversal *t) {
   bool no_isolate = getenv("PULSEC_V2_NO_ISOLATE") != NULL;
   if (!no_isolate && v2_should_isolate(t->queued, weight))
     t->batches = v2_batch_count(t->queued);
-  /* 重い階級から順に、そのとき最も軽い組へ入れる。重いモジュールが最後に残って全体を待たせるのを防ぐ。 */
-  for (uint32_t lower = t->batches ? UINT32_C(1) << 31 : 0; lower; lower >>= 1)
+  /* 重い階級から順に、そのとき最も軽い組へ入れる。同じ依存グループのモジュールは必ず同じ組へ入れる。 */
+  size_t *group_weight = t->group_count ? alloc_zero(&t->program->p->arena, (t->group_count + 1) * sizeof *group_weight) : NULL;
+  size_t *group_batch = t->group_count ? alloc_zero(&t->program->p->arena, (t->group_count + 1) * sizeof *group_batch) : NULL;
+  bool *group_assigned = t->group_count ? alloc_zero(&t->program->p->arena, (t->group_count + 1) * sizeof *group_assigned) : NULL;
+  if (t->group_count && t->group_of)
     for (size_t i = 0; i < t->queued; i++) {
+      size_t g = t->group_of[t->queue[i]];
+      if (g)
+        group_weight[g] += t->units[t->queue[i]].ast.nodes_len;
+    }
+  for (uint32_t lower = t->batches ? UINT32_C(1) << 31 : 0; lower; lower >>= 1) {
+    for (size_t g = 1; g <= t->group_count; g++) {
+      if (!group_weight[g] || group_assigned[g] || !v2_batch_in_class((uint32_t)group_weight[g], lower))
+        continue;
+      size_t best = 0;
+      for (size_t b = 1; b < t->batches; b++)
+        if (loads[b] < loads[best])
+          best = b;
+      group_batch[g] = best;
+      group_assigned[g] = true;
+      loads[best] += group_weight[g];
+    }
+    for (size_t i = 0; i < t->queued; i++) {
+      size_t g = t->group_of ? t->group_of[t->queue[i]] : 0;
+      if (g)
+        continue;
       uint32_t nodes = t->units[t->queue[i]].ast.nodes_len;
       if (!v2_batch_in_class(nodes, lower))
         continue;
@@ -703,6 +727,13 @@ static void check_deferred(Traversal *t) {
         if (loads[b] < loads[batch[i]])
           batch[i] = b;
       loads[batch[i]] += nodes;
+    }
+  }
+  if (t->batches && t->group_count && t->group_of)
+    for (size_t i = 0; i < t->queued; i++) {
+      size_t g = t->group_of[t->queue[i]];
+      if (g)
+        batch[i] = group_batch[g];
     }
   pid_t pids[V2_MAX_BATCHES] = {0};
   FILE *inputs[V2_MAX_BATCHES] = {0};
@@ -748,14 +779,24 @@ static void check_deferred(Traversal *t) {
         for (size_t k = done; k < started; k++)
           close(fileno(inputs[k]));
         close(ends[0]);
+        /* 子プロセス内部でPass 2の多重forkを起こさない。 */
+        setenv("PULSEC_V2_NO_ISOLATE", "1", 1);
         Wire out = {fdopen(ends[1], "w"), t->graph->arena, true};
         bool ok = out.file != NULL;
+        for (size_t i = 0; ok && i < t->queued; i++)
+          if (batch[i] == started)
+            t->units[t->queue[i]].order = 0;
         for (size_t i = 0; ok && i < t->queued; i++) {
           if (batch[i] != started)
             continue;
           size_t index = t->queue[i];
-          t->units[index].order = 0;
-          check_unit(t, index, 0);
+          if (!t->units[index].order)
+            check_unit(t, index, 0);
+        }
+        for (size_t i = 0; ok && i < t->queued; i++) {
+          if (batch[i] != started)
+            continue;
+          size_t index = t->queue[i];
           ok = wire_module(&out, &t->units[index], &t->modules[index]);
         }
         if (!ok || fflush(out.file))
@@ -835,11 +876,14 @@ static void check_deferred(Traversal *t) {
   }
 #endif
   /* 隔離しない場合は、このプロセスで順に検査する。 */
+  for (size_t i = 0; i < t->queued; i++)
+    if (batch[i] >= started)
+      t->units[t->queue[i]].order = 0;
   for (size_t i = 0; i < t->queued; i++) {
     if (batch[i] < started)
       continue;
-    t->units[t->queue[i]].order = 0;
-    check_unit(t, t->queue[i], 0);
+    if (!t->units[t->queue[i]].order)
+      check_unit(t, t->queue[i], 0);
   }
 }
 
@@ -1010,6 +1054,153 @@ void v2_run_project(Project *p) {
   if (getenv("PULSEC_V2_NO_ISOLATE") || !v2_should_isolate(bodies, weight))
     for (size_t i = 0; i < p->count; i++)
       modules[i].suspend = false;
+  else if (p->count >= 8) {
+    /* 互いに素な入口クラスタから到達される上方閉包サブグラフをグループ単位で後回しにする。
+       任意のグループ外モジュールからは一切importされないことが上方閉包性から保証される。 */
+    traversal.group_of = alloc_zero(&p->arena, (p->count + 1) * sizeof *traversal.group_of);
+    bool *pinned = alloc_zero(&p->arena, (p->count + 1) * sizeof *pinned);
+    size_t *stk = alloc_zero(&p->arena, (p->count + 1) * sizeof *stk);
+    size_t sp = 0;
+    for (size_t i = 0; i < p->count; i++) {
+      if (!p->files[i]->is_module || p->files[i]->declaration || p->files[i]->unsupported ||
+          extends_scope[i] || augmented[i] || augments[i]) {
+        pinned[i] = true;
+        stk[sp++] = i;
+      }
+    }
+    while (sp) {
+      size_t u = stk[--sp];
+      for (Edge *e = p->files[u]->edges; e; e = e->next) {
+        if (!e->target) continue;
+        size_t v = e->target->v2_index;
+        if (v < p->count && units[v].module == e->target && !pinned[v]) {
+          pinned[v] = true;
+          stk[sp++] = v;
+        }
+      }
+    }
+    uint32_t *in_deg = alloc_zero(&p->arena, (p->count + 1) * sizeof *in_deg);
+    size_t unpinned_weight = 0;
+    for (size_t u = 0; u < p->count; u++) {
+      if (pinned[u]) continue;
+      unpinned_weight += units[u].ast.nodes_len;
+      for (Edge *e = p->files[u]->edges; e; e = e->next) {
+        if (!e->target) continue;
+        size_t v = e->target->v2_index;
+        if (v < p->count && v != u && units[v].module == e->target && !pinned[v])
+          in_deg[v]++;
+      }
+    }
+    size_t roots[256];
+    size_t nroots = 0;
+    bool too_many_roots = false;
+    for (size_t u = 0; u < p->count; u++)
+      if (!pinned[u] && in_deg[u] == 0) {
+        if (nroots < 256)
+          roots[nroots++] = u;
+        else {
+          too_many_roots = true;
+          break;
+        }
+      }
+    if (!too_many_roots && nroots >= 2 && unpinned_weight > 0) {
+      typedef struct { uint64_t w[4]; } Mask256;
+      Mask256 *reach = alloc_zero(&p->arena, (p->count + 1) * sizeof *reach);
+      for (size_t ri = 0; ri < nroots; ri++) {
+        size_t word = ri >> 6;
+        uint64_t bit = UINT64_C(1) << (ri & 63u);
+        sp = 0;
+        reach[roots[ri]].w[word] |= bit;
+        stk[sp++] = roots[ri];
+        while (sp) {
+          size_t u = stk[--sp];
+          for (Edge *e = p->files[u]->edges; e; e = e->next) {
+            if (!e->target) continue;
+            size_t v = e->target->v2_index;
+            if (v < p->count && units[v].module == e->target && !pinned[v] && !(reach[v].w[word] & bit)) {
+              reach[v].w[word] |= bit;
+              stk[sp++] = v;
+            }
+          }
+        }
+      }
+      /* どのin_deg==0の入口からも到達しないトップレベル循環とその依存先は親に固定する。 */
+      sp = 0;
+      for (size_t u = 0; u < p->count; u++) {
+        if (!pinned[u] && !(reach[u].w[0] | reach[u].w[1] | reach[u].w[2] | reach[u].w[3])) {
+          pinned[u] = true;
+          stk[sp++] = u;
+        }
+      }
+      while (sp) {
+        size_t u = stk[--sp];
+        for (Edge *e = p->files[u]->edges; e; e = e->next) {
+          if (!e->target) continue;
+          size_t v = e->target->v2_index;
+          if (v < p->count && units[v].module == e->target && !pinned[v]) {
+            pinned[v] = true;
+            stk[sp++] = v;
+          }
+        }
+      }
+      Mask256 chosen[64];
+      size_t nchosen = 0;
+      Mask256 used_roots = {{0, 0, 0, 0}};
+      size_t max_group_w = (unpinned_weight * 45u) / 100u;
+      for (;;) {
+        Mask256 best_mask = {{0, 0, 0, 0}};
+        size_t best_w = 0;
+        unsigned best_pop = 257;
+        for (size_t u = 0; u < p->count; u++) {
+          if (pinned[u]) continue;
+          Mask256 r = reach[u];
+          if (!(r.w[0] | r.w[1] | r.w[2] | r.w[3])) continue;
+          if ((r.w[0] & used_roots.w[0]) | (r.w[1] & used_roots.w[1]) |
+              (r.w[2] & used_roots.w[2]) | (r.w[3] & used_roots.w[3]))
+            continue;
+          size_t w = 0;
+          for (size_t v = 0; v < p->count; v++) {
+            if (pinned[v]) continue;
+            Mask256 rv = reach[v];
+            if ((rv.w[0] | rv.w[1] | rv.w[2] | rv.w[3]) &&
+                ((rv.w[0] & ~r.w[0]) | (rv.w[1] & ~r.w[1]) |
+                 (rv.w[2] & ~r.w[2]) | (rv.w[3] & ~r.w[3])) == 0)
+              w += units[v].ast.nodes_len;
+          }
+          if (w == 0 || w > max_group_w) continue;
+          unsigned pop = 0;
+          for (unsigned k = 0; k < 4; k++)
+            for (uint64_t tmp = r.w[k]; tmp; tmp &= tmp - 1) pop++;
+          if (w > best_w || (w == best_w && pop < best_pop)) {
+            best_w = w;
+            best_pop = pop;
+            best_mask = r;
+          }
+        }
+        if (!(best_mask.w[0] | best_mask.w[1] | best_mask.w[2] | best_mask.w[3]) || nchosen >= 64)
+          break;
+        chosen[nchosen++] = best_mask;
+        for (unsigned k = 0; k < 4; k++)
+          used_roots.w[k] |= best_mask.w[k];
+      }
+      if (nchosen >= 2) {
+        traversal.group_count = nchosen;
+        for (size_t u = 0; u < p->count; u++) {
+          if (pinned[u]) continue;
+          Mask256 ru = reach[u];
+          if (!(ru.w[0] | ru.w[1] | ru.w[2] | ru.w[3])) continue;
+          for (size_t g = 0; g < nchosen; g++) {
+            if (((ru.w[0] & ~chosen[g].w[0]) | (ru.w[1] & ~chosen[g].w[1]) |
+                 (ru.w[2] & ~chosen[g].w[2]) | (ru.w[3] & ~chosen[g].w[3])) == 0) {
+              traversal.deferred[u] = true;
+              traversal.group_of[u] = g + 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
       check_unit(&traversal, i, 0);

@@ -297,3 +297,40 @@ test('the barrel project defers every module', { skip }, (t) => {
     batches: process.platform === 'win32' ? 0 : 8,
   })
 })
+
+test('disjoint dependency groups with internal cycles match single-threaded output', { skip }, (t) => {
+  const files: Record<string, string> = {
+    'core.ts': 'export interface Core { id: number }\nexport function makeCore(id: number): Core { return { id } }\n',
+  }
+  const makeGroup = (prefix: string, broken: boolean) => {
+    const bodyLines: string[] = []
+    for (let i = 0; i < 60; i++) {
+      bodyLines.push(`export function ${prefix}_fn${i}(c: Core): number { return c.id + ${i} }`)
+    }
+    files[`${prefix}_a.ts`] = [
+      `import { type Core, makeCore } from './core'`,
+      `import { ${prefix}_b_fn } from './${prefix}_b'`,
+      ...bodyLines,
+      `export const ${prefix}_a_val: number = makeCore(1).id + ${prefix}_b_fn()`,
+      broken ? `export const ${prefix}_err: string = ${prefix}_a_val` : '',
+    ].join('\n')
+    files[`${prefix}_b.ts`] = [
+      `import { type Core } from './core'`,
+      `import { ${prefix}_fn0 } from './${prefix}_a'`,
+      `export function ${prefix}_b_fn(): number { return ${prefix}_fn0({ id: 2 }) }`,
+    ].join('\n')
+    files[`${prefix}_index.ts`] = `export * from './${prefix}_a'\nexport * from './${prefix}_b'\n`
+  }
+  for (let g = 0; g < 6; g++) makeGroup(`g${g}`, g === 3)
+  const dir = mkdtempSync(join(tmpdir(), 'pulsec-v2-groups-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', noEmit: true, types: [] },
+    include: ['*.ts'],
+  }))
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content)
+  const expected = run(dir, ['check', '--v2'], 'single')
+  assert.equal(expected.status, 1, text(expected.stdout) + text(expected.stderr))
+  assert.deepEqual(run(dir, ['check', '--v2'], 'no-isolate'), expected)
+  for (let i = 0; i < parallelRuns; i++) assert.deepEqual(run(dir, ['check', '--v2'], 'parallel'), expected)
+})

@@ -1790,6 +1790,12 @@ static void *worker(void *data) {
       if (ast) {
         m->v2_parsed_ok = v2_parse(ast, m->source, m->size, m->tsx, m->declaration);
         m->v2_ast = ast;
+        m->v2_syntax_checked = false;
+        m->v2_syntax_declined = false;
+        if (m->v2_parsed_ok && !p->lint && !m->declaration) {
+          TypeGraph pre_graph = {.arena = &m->arena};
+          (void)v2_prepare_module(p, i, NULL, &pre_graph, ast, NULL);
+        }
       }
     }
 #endif

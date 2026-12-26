@@ -1063,6 +1063,12 @@ static V2Diag *location(Checker *c, uint32_t i) {
 }
 
 static bool decline(Checker *c, uint32_t i, const char *reason) {
+  if (!c->modules) {
+    c->module->v2_syntax_declined = true;
+    c->module->v2_syntax_decline_node = i;
+    c->module->v2_syntax_decline_reason = reason;
+    return false;
+  }
   V2Exports *module = &c->modules[c->index];
   if (module->decline && !*module->decline) {
     V2Diag *at = location(c, i);
@@ -60095,9 +60101,10 @@ bool v2_lint_module_skippable(Project *p, Module *m, V2Exports *module, const V2
 bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *graph,
                        const V2Ast *ast, const V2Snapshot *lib) {
   Module *m = p->files[index];
-  if (getenv("PULSEC_V2_TRACE"))
+  bool precheck = modules == NULL;
+  if (!precheck && getenv("PULSEC_V2_TRACE"))
     fprintf(stderr, "Checking %s (unresolved %u)\n", m->path, m->unresolved);
-  if (!module_admissible(p, lib, m))
+  if (!precheck && !module_admissible(p, lib, m))
     return false;
   Checker c = {.project = p, .module = m, .ast = ast, .lib = lib, .source = m->source, .tail = &m->reports};
   if (!strncmp(c.source, "\xef\xbb\xbf", 3))
@@ -60127,6 +60134,11 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
       } else
         break;
     }
+  }
+  if (precheck) {
+    c.graph = *graph;
+    c.spellings = alloc_zero(graph->arena, ast->nodes_len * sizeof *c.spellings);
+    goto syntax_checks;
   }
   c.jsx_factory = m->tsx ? jsx_factory(graph->arena, c.source, p->jsx_factory, p->jsx_import_source) : NULL;
   if (m->tsx && !c.jsx_factory)
@@ -60183,9 +60195,12 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     if (e->target && (e->case_path || (p->root_dir && !e->target->declaration &&
         strncmp(e->target->path, p->root_dir, strlen(p->root_dir)))))
       return decline(&c, ast->root, "import outside rootDir or with different casing");
+  if (!p->lint && !m->declaration && !c.no_check && m->v2_syntax_declined)
+    return decline(&c, m->v2_syntax_decline_node, m->v2_syntax_decline_reason);
   /* 評価順序、private名の可視範囲、継承の循環は、後段の型検査では診断しない。
      構文だけで安全と言い切れない形は、誤って受理しないようにここで辞退する。 */
-  if (!p->lint && !m->declaration && !c.no_check) {
+syntax_checks:
+  if ((precheck || !m->v2_syntax_checked) && !p->lint && !m->declaration && !c.no_check) {
     uint32_t heirs = 0, *uses = NULL;
     uint8_t *da = NULL;
     /* 値として読まれ得る識別子を、綴りのハッシュごとに新しい順でつなぐ。0は終端で、節の番号に1を足して持つ。 */
@@ -60916,6 +60931,10 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     }
     if (left)
       return decline(&c, open[0], "circular base type");
+  }
+  if (precheck) {
+    m->v2_syntax_checked = true;
+    return true;
   }
   bool ok;
   modules[index].state = V2_CHECKING;
@@ -61661,28 +61680,40 @@ static bool finish_module(V2Exports *module, TypeGraph *graph) {
 /* A chain of barrels can carry an export through at most count - 1
    other modules. Stop as soon as no new entries are published. */
 static bool forward_exports(V2Exports *modules, const size_t *indices, size_t count, TypeGraph *graph) {
+  bool *needs_pass = count > 8 ? alloc_zero(graph->arena, count * sizeof *needs_pass) : NULL;
   for (size_t pass = 0; pass < count; pass++) {
     bool changed = false;
     for (size_t k = 0; k < count; k++) {
+      if (needs_pass && pass > 0 && !needs_pass[k])
+        continue;
       V2Exports *module = &modules[indices[k]];
       Checker *c = module->checker;
       V2Entry *before = module->entries;
       c->graph = *graph;
       c->forwarding = true;
       uint32_t root = c->ast->root;
+      bool active = false;
       for (uint32_t j = 0; j < node(c, root).child_count; j++) {
         uint32_t i = child(c, root, j);
         V2AstNode n = node(c, i);
         if (n.kind == KImportDeclaration && !c->checked[i] &&
             (module->state == V2_CHECKING || (module->state == V2_DECLARED && n.child_count == 2 &&
              node(c, child(c, i, 0)).kind == KImportClause && node(c, child(c, i, 0)).child_count == 1 &&
-             node(c, child(c, child(c, i, 0), 0)).kind == KIdentifier)) && !link_module(c, i))
-          return decline(c, i, "unresolved import in component");
+             node(c, child(c, child(c, i, 0), 0)).kind == KIdentifier))) {
+          active = true;
+          if (!link_module(c, i))
+            return decline(c, i, "unresolved import in component");
+        }
         if (n.kind == KExportDeclaration && n.child_count &&
             (node(c, child(c, i, n.child_count - 1)).kind == KStringLiteral ||
-             (n.child_count == 1 && node(c, child(c, i, 0)).kind == KNamedExports)) && !link_module(c, i))
-          return decline(c, i, "unresolved forwarded export");
+             (n.child_count == 1 && node(c, child(c, i, 0)).kind == KNamedExports))) {
+          active = true;
+          if (!link_module(c, i))
+            return decline(c, i, "unresolved forwarded export");
+        }
       }
+      if (needs_pass && pass == 0)
+        needs_pass[k] = active;
       c->forwarding = false;
       *graph = c->graph;
       changed |= before != module->entries;

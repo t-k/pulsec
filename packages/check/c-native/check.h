@@ -114,6 +114,9 @@ struct Module {
 #ifndef PULSEC_LINT_ONLY
   void *v2_ast;
   bool v2_parsed_ok;
+  bool v2_syntax_checked, v2_syntax_declined;
+  uint32_t v2_syntax_decline_node;
+  const char *v2_syntax_decline_reason;
   /* v2_run_projectが毎回設定し直す。files内の位置と、このファイル自身のソースの行表。 */
   size_t v2_index;
   struct LibraryLines *lines_cache;
