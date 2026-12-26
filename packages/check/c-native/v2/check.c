@@ -4584,19 +4584,23 @@ static bool satisfies_constraint(Checker *c, TypeId arg, TypeId constraint, unsi
   uint64_t entry_epoch = (*c->graph.relations_epoch);
   ConstraintMemo *entry = NULL;
   if (!c->active_records && !c->active_methods) {
-    /* Share the memo across the TypeGraph when module-specific JSX/annotation
-       context is absent; otherwise isolate to the current module's memo. */
-    if (!c->jsx_factory && c->annotation_depth == 0) {
+    /* Share the memo across the TypeGraph when module-specific JSX context is
+       absent and annotation_depth is well below any recursion cutoff (< 32);
+       otherwise isolate to a compact per-module memo. */
+    unsigned cap = 16384;
+    if (!c->jsx_factory && c->annotation_depth < 8) {
       if (!c->graph.constraint_memo)
         c->graph.constraint_memo = alloc_zero(c->graph.arena, 16384 * sizeof(ConstraintMemo));
       c->constraint_memo = c->graph.constraint_memo;
     } else {
+      cap = 1024;
       if (!c->modules[c->index].constraint_memo)
-        c->modules[c->index].constraint_memo = alloc_zero(c->graph.arena, 16384 * sizeof(ConstraintMemo));
+        c->modules[c->index].constraint_memo = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
       c->constraint_memo = c->modules[c->index].constraint_memo;
     }
-    unsigned key = (arg * 2654435761u) ^ (constraint * 40503u);
-    entry = &c->constraint_memo[key % 16384];
+    unsigned key = (arg * 2654435761u) ^ (constraint * 2246822519u);
+    key ^= key >> 15;
+    entry = &c->constraint_memo[key & (cap - 1u)];
     /* 祖先と部分木が交わる可能性があれば再検査する。 */
     if (entry->epoch && entry->epoch == entry_epoch && entry->self == c->self &&
         entry->arg_uid == c->graph.types[arg].uid && entry->constraint_uid == c->graph.types[constraint].uid &&
@@ -5011,6 +5015,10 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
     for (uint32_t k = 0; all_ok && k < t.count; k++) {
       if (v2_relate(&c->graph, t.members[k], constraint) == REL_TRUE)
         continue;
+      if (depth < 3 && c->graph.types[t.members[k]].kind != TYPE_UNION) {
+        all_ok = satisfies_constraint(c, t.members[k], constraint, depth + 1);
+        continue;
+      }
       bool arm_ok = false;
       for (uint32_t j = 0; !arm_ok && j < bound_type.count; j++)
         arm_ok = satisfies_constraint(c, t.members[k], bound_type.members[j], depth + 1);
@@ -22221,16 +22229,20 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   }
   uint64_t aa_epoch = (*c->graph.relations_epoch);
   if (!c->active_constraints && !c->active_methods) {
-    if (!c->jsx_factory && c->annotation_depth == 0) {
+    unsigned aa_cap = 8192;
+    if (!c->jsx_factory && c->annotation_depth < 8) {
       if (!c->graph.argument_memo)
         c->graph.argument_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
       c->argument_memo = c->graph.argument_memo;
     } else {
+      aa_cap = 1024;
       if (!c->modules[c->index].argument_memo)
-        c->modules[c->index].argument_memo = alloc_zero(c->graph.arena, 8192 * sizeof(ConstraintMemo));
+        c->modules[c->index].argument_memo = alloc_zero(c->graph.arena, 1024 * sizeof(ConstraintMemo));
       c->argument_memo = c->modules[c->index].argument_memo;
     }
-    memo = &c->argument_memo[((source * 2654435761u) ^ (target * 40503u)) % 8192];
+    unsigned aa_key = (source * 2654435761u) ^ (target * 2246822519u);
+    aa_key ^= aa_key >> 15;
+    memo = &c->argument_memo[aa_key & (aa_cap - 1u)];
     if (memo->epoch && memo->epoch == aa_epoch && memo->self == c->self &&
         memo->arg_uid == aa_x_uid && memo->constraint_uid == aa_y_uid &&
         memo->arg == source && memo->constraint == target &&
@@ -60362,7 +60374,7 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
     uint8_t *da = NULL;
     /* 値として読まれ得る識別子を、綴りのハッシュごとに新しい順でつなぐ。0は終端で、節の番号に1を足して持つ。 */
     enum { READ_BUCKETS = 4096 };
-    uint32_t *latest = alloc_zero(graph->arena, READ_BUCKETS * sizeof *latest);
+    uint32_t latest[READ_BUCKETS] = {0};
     uint32_t *earlier = alloc_zero(graph->arena, ast->nodes_len * sizeof *earlier);
     for (uint32_t i = 0; i < ast->nodes_len; i++) {
       V2AstNode n = node(&c, i);

@@ -1768,6 +1768,8 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     uint32_t *hh = NULL;
     uint32_t ht_mask = 0;
 #if !defined(__CPROVER) && !defined(VERIFY_V2_SOUNDNESS_RELATE) && !defined(VERIFY_V2_RELATE)
+    Property *ht_stack[128];
+    uint32_t hh_stack[128];
     if (a->properties && b->properties) {
       uint32_t b_cnt = 0;
       for (Property *p = b->properties; p && b_cnt < 8; p = p->next)
@@ -1780,15 +1782,19 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           uint32_t cap = 64;
           while (cap < a_cnt * 2u)
             cap <<= 1;
-          ht = alloc_zero(g->arena, cap * sizeof *ht);
-          hh = alloc_zero(g->arena, cap * sizeof *hh);
+          if (cap <= 128u) {
+            memset(ht_stack, 0, cap * sizeof *ht_stack);
+            ht = ht_stack;
+            hh = hh_stack;
+          } else {
+            ht = alloc_zero(g->arena, cap * sizeof *ht);
+            hh = alloc_zero(g->arena, cap * sizeof *hh);
+          }
           ht_mask = cap - 1u;
           for (Property *q = a->properties; q; q = q->next) {
-            uint32_t h = q->name_hash;
-            if (!h) {
-              for (const unsigned char *s = (const unsigned char *)q->name; *s; s++)
-                h = h * 31u + (uint32_t)*s;
-            }
+            uint32_t h = 0;
+            for (const unsigned char *s = (const unsigned char *)q->name; *s; s++)
+              h = h * 31u + (uint32_t)*s;
             uint32_t slot = h & ht_mask;
             while (ht[slot]) {
               if (ht[slot]->name == q->name || (hh[slot] == h && ht[slot]->name[0] == q->name[0] && eq(ht[slot]->name, q->name)))
@@ -1808,11 +1814,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       Property *q = NULL;
 #if !defined(__CPROVER) && !defined(VERIFY_V2_SOUNDNESS_RELATE) && !defined(VERIFY_V2_RELATE)
       if (ht) {
-        uint32_t h = p->name_hash;
-        if (!h) {
-          for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
-            h = h * 31u + (uint32_t)*s;
-        }
+        uint32_t h = 0;
+        for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
+          h = h * 31u + (uint32_t)*s;
         uint32_t slot = h & ht_mask;
         while (ht[slot]) {
           if (ht[slot]->name == p->name || (hh[slot] == h && ht[slot]->name[0] == p->name[0] && eq(ht[slot]->name, p->name))) {

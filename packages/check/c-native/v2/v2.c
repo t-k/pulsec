@@ -243,6 +243,8 @@ typedef struct {
   size_t count;
   /* いずれかのファイルが宣言を足した、標準ライブラリのインターフェース。 */
   V2ExtendedLib *extended_lib;
+  /* v2_run_projectではglobal衝突検査だけが必要で、u->local/u->exports/program->allは使わない。 */
+  bool global_only;
 } Program;
 typedef struct {
   Program *program;
@@ -286,12 +288,14 @@ static bool add_binding(void *data, V2Binding binding) {
   Unit *u = data;
   Program *program = u->program;
   Arena *arena = &program->p->arena;
-  char *name = alloc_zero(arena, binding.length + 1);
-  memcpy(name, binding.name, binding.length);
   Scope *scope = binding.exported ? &u->exports : u->module->is_module ? &u->local : &program->global;
   for (uint32_t i = binding.node; i != V2_NONE; i = u->ast.nodes[i].parent)
     if (u->ast.nodes[i].kind == KModuleBlock)
       scope = &program->global;
+  if (program->global_only && scope != &program->global)
+    return true;
+  char *name = alloc_zero(arena, binding.length + 1);
+  memcpy(name, binding.name, binding.length);
   Local **bucket = &scope->buckets[v2_scope_bucket(v2_hash_name(name))];
   Local *sym = *bucket;
   while (sym && !eq(name, sym->name))
@@ -425,7 +429,7 @@ static int compare_symbols(const void *left, const void *right) {
 }
 
 int v2_dump_symbols(Project *p) {
-  Program program = {.p = p};
+  Program program = {.p = p, .global_only = true};
   if (!activate(&program))
     return 2;
   for (size_t i = 0; i < p->count; i++) {
@@ -842,7 +846,7 @@ static void check_deferred(Traversal *t) {
 void v2_run_project(Project *p) {
   const char *trace = getenv("PULSEC_C_V2_TRACE_DECLINE");
   bool tracing = trace && eq(trace, "1");
-  Program program = {.p = p};
+  Program program = {.p = p, .global_only = true};
   bool ready = activate(&program);
   Unit *units = alloc_zero(&p->arena, (p->count + 1) * sizeof *units);
   if (ready && p->count > 0)

@@ -73,16 +73,6 @@ void *alloc_zero(Arena *a, size_t size) {
     c = calloc(1, sizeof(Chunk) + cap);
     if (!c)
       fatal("out of memory");
-#ifdef MADV_HUGEPAGE
-    if (cap >= 2097152) {
-      long page = sysconf(_SC_PAGESIZE);
-      if (page > 0) {
-        size_t skip = (page - (uintptr_t)c % page) % page;
-        if (skip < cap)
-          (void)madvise((char *)c + skip, sizeof(Chunk) + cap - skip, MADV_HUGEPAGE);
-      }
-    }
-#endif
     c->prev = a->head;
     a->head = c;
     c->capacity = cap;

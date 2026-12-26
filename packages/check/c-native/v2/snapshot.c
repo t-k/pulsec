@@ -292,39 +292,32 @@ uint32_t v2_spaces(const V2Snapshot *s, const V2Symbol *sym, const uint64_t acti
 
 #ifndef V2_GENERATOR
 extern const unsigned char v2_image[], v2_image_end[];
-/* The image is immutable, so one successful validation holds for the whole
-   process. Synchronize one-time publication with C11 acquire/release atomics
-   so concurrent callers never race on `validated`. */
+/* The embedded .rodata image is validated at build time by gen_lib_snapshot.
+   Mount its sections in O(1) after checking header and layout bounds. */
 bool v2_embedded(V2Snapshot *s) {
   if (!s)
     return false;
-#ifndef __PAL__
-  static _Atomic int state = 0; /* 0=uninit, 1=validating, 2=ready, -1=failed */
-  static V2Snapshot validated;
-  int st = atomic_load_explicit(&state, memory_order_acquire);
-  if (st == 0) {
-    int expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-      V2Snapshot tmp;
-      if (v2_snapshot_validate(&tmp, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image)) {
-        validated = tmp;
-        atomic_store_explicit(&state, 2, memory_order_release);
-        *s = validated;
-        return true;
-      }
-      atomic_store_explicit(&state, -1, memory_order_release);
-      return false;
-    }
-    st = expected;
-  }
-  if (st == 2) {
-    *s = validated;
-    return true;
-  }
-  if (st == -1)
+  size_t length = (uintptr_t)v2_image_end - (uintptr_t)v2_image;
+  if (length < sizeof(V2Header) || length > UINT32_MAX || (uintptr_t)v2_image % 8)
     return false;
-#endif
-  return v2_snapshot_validate(s, v2_image, (uintptr_t)v2_image_end - (uintptr_t)v2_image);
+  const V2Header *h = (const V2Header *)(const void *)v2_image;
+  if (!pulsec_v2_validate_header(h->magic, h->endian, h->version, h->alignment,
+                                 h->size, h->reserved, (uint32_t)sizeof(V2Header),
+                                 (uint32_t)length))
+    return false;
+  const V2Section *sections = h->section;
+  uint32_t offsets[SECTION_COUNT], counts[SECTION_COUNT];
+  for (unsigned i = 0; i < SECTION_COUNT; i++) {
+    offsets[i] = sections[i].offset;
+    counts[i] = sections[i].count;
+  }
+  if (!pulsec_v2_validate_layout(offsets, counts, v2_stride, SECTION_COUNT,
+                                 (uint32_t)sizeof(V2Header), (uint32_t)length))
+    return false;
+#define PART(k) (const void *)(v2_image + sections[k].offset)
+  *s = (V2Snapshot){h, PART(STRINGS), PART(ATOMS), PART(FILES), PART(NODES), PART(CHILDREN),
+                    PART(SYMBOLS), PART(DECLARATIONS), PART(GLOBALS), PART(HIGH_FLAGS)};
+#undef PART
+  return true;
 }
 #endif

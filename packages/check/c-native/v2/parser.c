@@ -1615,6 +1615,33 @@ bool v2_parse(V2Ast *a, const char *s, size_t n, bool tsx, bool ambient) {
   }
   Parser parser = {
       .a = a, .tsx = tsx, .state = {.lex = {.s = s, .size = (uint32_t)n}, .context = ambient ? Ambient : 0}};
+  if (n >= 3072u) {
+    uint32_t cap = 256u;
+    uint32_t est = (uint32_t)(n / 12u);
+    while (cap < est && cap < (1u << 22))
+      cap <<= 1;
+    if (cap > 256u) {
+      V2AstNode *nodes = malloc(sizeof *a->nodes * cap);
+      uint32_t *children = malloc(sizeof *a->children * cap);
+      V2Atom *atoms = malloc(sizeof *a->atoms * cap);
+      uint16_t *high_flags = malloc(sizeof *a->high_flags * cap);
+      uint32_t *stack = malloc(sizeof *parser.stack * cap);
+      if (nodes && children && atoms && high_flags && stack) {
+        a->nodes = nodes;
+        a->children = children;
+        a->atoms = atoms;
+        a->high_flags = high_flags;
+        parser.stack = stack;
+        parser.capacity = cap;
+      } else {
+        free(nodes);
+        free(children);
+        free(atoms);
+        free(high_flags);
+        free(stack);
+      }
+    }
+  }
   bool ok = parse_file(&parser);
   free(parser.stack);
   return ok;
