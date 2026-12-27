@@ -971,10 +971,33 @@ export function collectTs7Probes(
       complete = false
     }
   }
+  const markIncomplete = () => { complete = false }
+  const manifests = new Map<string, ReturnType<typeof JSON.parse>>()
+  function readPackageManifest(root: string, listing?: DirEntries) {
+    if (manifests.has(root)) return manifests.get(root)
+    let manifest = join(root, 'package.json')
+    if (!isFile(manifest, markIncomplete)) {
+      const name = listing?.files.find(file => file.toLowerCase() === 'package.json')
+      if (!name) return undefined
+      manifest = join(root, name)
+    }
+    probeReadFile(probes, seen, manifest)
+    try {
+      const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+      if (pkg.typesVersions != null || [pkg.types, pkg.typings, pkg.main].some(entry =>
+        typeof entry === 'string' && !isWithinDir(resolve(root, entry), root))) complete = false
+      manifests.set(root, pkg)
+      return pkg
+    } catch {
+      complete = false
+      return undefined
+    }
+  }
   function trackManifests(dir: string) {
     while (!trackedDirs.has(dir)) {
       trackedDirs.add(dir)
       probeReadFile(probes, seen, join(dir, 'package.json'))
+      readPackageManifest(dir)
       dir = dirname(dir)
     }
   }
@@ -1097,7 +1120,6 @@ export function collectTs7Probes(
     }
 
     const walkRoots: string[] = []
-    const markIncomplete = () => { complete = false }
     if (effective.include) {
       for (const pat of effective.include.value) {
         if (typeof pat !== 'string') continue
@@ -1242,22 +1264,6 @@ export function collectTs7Probes(
         return ['.ts', '.tsx', '.d.ts', '.js', '.jsx'].some(ext =>
           listed.has(candidate + ext) || listed.has(join(candidate, 'index' + ext)))
       }
-      const manifests = new Map<string, ReturnType<typeof JSON.parse>>()
-      function readPackageManifest(root: string) {
-        if (manifests.has(root)) return manifests.get(root)
-        const manifest = join(root, 'package.json')
-        probeReadFile(probes, seen, manifest)
-        try {
-          const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-          if (pkg.typesVersions != null || [pkg.types, pkg.typings, pkg.main].some(entry =>
-            typeof entry === 'string' && !isWithinDir(resolve(root, entry), root))) complete = false
-          manifests.set(root, pkg)
-          return pkg
-        } catch {
-          complete = false
-          return undefined
-        }
-      }
       function listedPackageRoot(root: string): boolean {
         const manifest = join(root, 'package.json')
         probeReadFile(probes, seen, manifest)
@@ -1269,7 +1275,7 @@ export function collectTs7Probes(
           }
           return exact ? listed.has(target) : listedTarget(target)
         }
-        if (isFile(manifest, () => { complete = false })) {
+        if (isFile(manifest, markIncomplete)) {
           const pkg = readPackageManifest(root)
           if (!pkg) return false
           if (pkg.exports != null) {
@@ -1304,7 +1310,12 @@ export function collectTs7Probes(
             if (!st?.isDirectory() && !st?.isSymbolicLink()) continue
             const listing = probeEntries(probes, entries, root)
             if (listing.symlinks) complete = false
-            if (listing.files.includes('package.json')) readPackageManifest(root)
+            readPackageManifest(root, listing)
+            if (subpath !== '.') {
+              const dir = join(root, subpath)
+              probeReadFile(probes, seen, join(dir, 'package.json'))
+              readPackageManifest(dir)
+            }
             const real = realpathSync.native(root)
             if (real !== root || st.isSymbolicLink()) complete = false
             probes.push(['realpath', root, keyOf([real])])
@@ -1328,7 +1339,7 @@ export function collectTs7Probes(
           }
           const listing = probeEntries(probes, entries, dir)
           if (listing.symlinks) complete = false
-          if (listing.files.includes('package.json')) readPackageManifest(dir)
+          readPackageManifest(dir, listing)
           for (const child of listing.directories) {
             if (!complete) break
             probeSubdirectories(join(dir, child), depth + 1)
@@ -1345,8 +1356,7 @@ export function collectTs7Probes(
           if (roots.size !== 1 || !roots.has(root)) return probeSubdirectories(root, 0)
           const listing = probeEntries(probes, entries, root)
           if (listing.symlinks) complete = false
-          if (!listing.files.includes('package.json')) return
-          const pkgManifest = readPackageManifest(root)
+          const pkgManifest = readPackageManifest(root, listing)
           if (!pkgManifest) return
           try {
             const targets: unknown[] = [pkgManifest.exports, pkgManifest.types, pkgManifest.typings, pkgManifest.main]
