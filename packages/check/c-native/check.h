@@ -117,6 +117,7 @@ struct Module {
   bool v2_syntax_checked, v2_syntax_declined;
   uint32_t v2_syntax_decline_node;
   const char *v2_syntax_decline_reason;
+  void *v2_never_calls;
   /* v2_run_projectが毎回設定し直す。files内の位置と、このファイル自身のソースの行表。 */
   size_t v2_index;
   struct LibraryLines *lines_cache;

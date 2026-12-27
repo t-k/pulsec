@@ -60197,6 +60197,8 @@ bool v2_prepare_module(Project *p, size_t index, V2Exports *modules, TypeGraph *
       return decline(&c, ast->root, "import outside rootDir or with different casing");
   if (!p->lint && !m->declaration && !c.no_check && m->v2_syntax_declined)
     return decline(&c, m->v2_syntax_decline_node, m->v2_syntax_decline_reason);
+  if (!precheck && m->v2_syntax_checked)
+    c.never_calls = (PendingConstraint *)m->v2_never_calls;
   /* 評価順序、private名の可視範囲、継承の循環は、後段の型検査では診断しない。
      構文だけで安全と言い切れない形は、誤って受理しないようにここで辞退する。 */
 syntax_checks:
@@ -60933,6 +60935,7 @@ syntax_checks:
       return decline(&c, open[0], "circular base type");
   }
   if (precheck) {
+    m->v2_never_calls = c.never_calls;
     m->v2_syntax_checked = true;
     return true;
   }
