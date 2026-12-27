@@ -1,6 +1,6 @@
 ; Z3 equivalence proof for native/compiler/analyzer.c NEON nibble-table + bigram SIMD body scanner
 ; Proves that for all 8-bit byte pairs (b0, b1) in [0..255]^2:
-;   struct_neon_hit(b0) || bigram_hit(b0, b1)
+;   struct_neon_hit(b0) || neon_bigram_hit(b0, b1)
 ; is strictly equivalent to the scalar target set across all 4 modes:
 ;   1. (check_cjs=true,  is_tsx=false)
 ;   2. (check_cjs=false, is_tsx=false)
@@ -41,22 +41,29 @@
   (or (bvuge b #x80)
       (not (= (bvand lo_val (hi_bits (bvlshr b #x04))) #x00))))
 
-(define-fun bigram_esm ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
+(define-fun neon_bigram_esm ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
   (and (= b0 #x69) (= b1 #x6d)))
 
-(define-fun bigram_cjs ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
-  (or (bigram_esm b0 b1)
+(define-fun neon_bigram_cjs ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
+  (or (neon_bigram_esm b0 b1)
       (and (= b0 #x72) (= b1 #x65))
       (and (= b0 #x6d) (= b1 #x6f))
       (and (= b0 #x65) (= b1 #x78))))
+
+; Scalar stop candidates as ordered byte pairs: im, plus re/mo/ex in CJS mode.
+(define-fun scalar_bigram_esm ((a (_ BitVec 8)) (b (_ BitVec 8))) Bool
+  (= (concat a b) #x696d))
+(define-fun scalar_bigram_cjs ((a (_ BitVec 8)) (b (_ BitVec 8))) Bool
+  (let ((pair (concat a b)))
+    (or (= pair #x696d) (= pair #x7265) (= pair #x6d6f) (= pair #x6578))))
 
 ; Theorem 1: CJS + non-TSX
 (push)
 (declare-const b0 (_ BitVec 8))
 (declare-const b1 (_ BitVec 8))
 (assert (distinct
-  (or (neon_struct_hit b0 (struct_lo (bvand b0 #x0f))) (bigram_cjs b0 b1))
-  (or (scalar_struct b0) (bigram_cjs b0 b1))))
+  (or (neon_struct_hit b0 (struct_lo (bvand b0 #x0f))) (neon_bigram_cjs b0 b1))
+  (or (scalar_struct b0) (scalar_bigram_cjs b0 b1))))
 (check-sat)
 (pop)
 
@@ -65,8 +72,8 @@
 (declare-const b0 (_ BitVec 8))
 (declare-const b1 (_ BitVec 8))
 (assert (distinct
-  (or (neon_struct_hit b0 (struct_lo (bvand b0 #x0f))) (bigram_esm b0 b1))
-  (or (scalar_struct b0) (bigram_esm b0 b1))))
+  (or (neon_struct_hit b0 (struct_lo (bvand b0 #x0f))) (neon_bigram_esm b0 b1))
+  (or (scalar_struct b0) (scalar_bigram_esm b0 b1))))
 (check-sat)
 (pop)
 
@@ -75,8 +82,8 @@
 (declare-const b0 (_ BitVec 8))
 (declare-const b1 (_ BitVec 8))
 (assert (distinct
-  (or (neon_struct_hit b0 (struct_lo_tsx (bvand b0 #x0f))) (bigram_cjs b0 b1))
-  (or (scalar_struct b0) (= b0 #x3c) (bigram_cjs b0 b1))))
+  (or (neon_struct_hit b0 (struct_lo_tsx (bvand b0 #x0f))) (neon_bigram_cjs b0 b1))
+  (or (scalar_struct b0) (= b0 #x3c) (scalar_bigram_cjs b0 b1))))
 (check-sat)
 (pop)
 
@@ -85,7 +92,7 @@
 (declare-const b0 (_ BitVec 8))
 (declare-const b1 (_ BitVec 8))
 (assert (distinct
-  (or (neon_struct_hit b0 (struct_lo_tsx (bvand b0 #x0f))) (bigram_esm b0 b1))
-  (or (scalar_struct b0) (= b0 #x3c) (bigram_esm b0 b1))))
+  (or (neon_struct_hit b0 (struct_lo_tsx (bvand b0 #x0f))) (neon_bigram_esm b0 b1))
+  (or (scalar_struct b0) (= b0 #x3c) (scalar_bigram_esm b0 b1))))
 (check-sat)
 (pop)

@@ -3274,6 +3274,7 @@ static TypeId function_type(Checker *c, uint32_t i) {
         !predicate_subset(c, sig->predicate, sig->parameters[index], 0) &&
         v2_relate(&c->graph, sig->predicate, sig->parameters[index]) != REL_TRUE))
       return TYPE_POISON;
+    sig->predicate_index = index;
     /* Only predicates on the first argument participate in call narrowing. */
     if (index)
       sig->first_name = NULL;
@@ -3297,6 +3298,7 @@ static TypeId function_type(Checker *c, uint32_t i) {
     sig->predicate = annotation(c, child(c, result, 1));
     if (sig->predicate == TYPE_POISON)
       return TYPE_POISON;
+    sig->predicate_index = receiver ? UINT32_MAX : 0;
     if (!receiver && c->forward_alias && c->graph.types[sig->predicate].kind == TYPE_UNION) {
       PendingConstraint *check = NEW(c->graph.arena, PendingConstraint);
       *check = (PendingConstraint){sig->predicate, sig->parameters[0], i, c->predicate_checks};
@@ -14073,6 +14075,7 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
   }
   Signature *actual = c->graph.types[got].signature, *expected = requested.signature;
   if (actual && expected && actual != expected && actual->type_count == 1 && expected->type_count == 1 &&
+      !actual->this_type && !expected->this_type && !expected->predicate &&
       !actual->overload && !expected->overload && actual->count == expected->count &&
       actual->required <= expected->required && actual->rest == expected->rest) {
     TypeMapper map = {actual->type_params[0], expected->type_params[0]};
@@ -14718,6 +14721,12 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       got != TYPE_UNDEFINED && c->graph.types[want].kind == TYPE_UNION && c->graph.types[want].count == 2 &&
       (without(c, want, TYPE_UNDEFINED) == TYPE_STRING || without(c, want, TYPE_UNDEFINED) == TYPE_NUMBER))
     reported = without(c, want, TYPE_UNDEFINED);
+  /* Function signatures have no display_at representation. */
+  if (rel == REL_FALSE && source_type.kind == TYPE_FUNCTION && requested.kind == TYPE_FUNCTION &&
+      expected && (expected->predicate || (actual && actual->this_type && expected->this_type)))
+    return diagnostic(c, at, argument ? 2345 : 2322, expected->predicate ?
+        "Function is not assignable to the required type predicate signature." :
+        "Function is not assignable to the required signature with an explicit 'this' parameter.");
   const char *from = display(c, got), *to = display(c, reported);
   TypeId payload = argument && !to ? promise_input(c, reported) : TYPE_POISON;
   if (payload != TYPE_POISON) {
@@ -14854,7 +14863,12 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
         V2Type mt = c->graph.types[m];
         bool falsy = m == TYPE_NULL || m == TYPE_UNDEFINED ||
             (mt.kind == TYPE_LITERAL && mt.literal && ((mt.base == TYPE_BOOLEAN && eq(mt.literal, "false")) ||
-                (mt.base == TYPE_NUMBER && eq(mt.literal, "0")) || (mt.base == TYPE_STRING && eq(mt.literal, ""))));
+                (mt.base == TYPE_STRING && eq(mt.literal, ""))));
+        if (mt.kind == TYPE_LITERAL && (mt.base == TYPE_NUMBER || mt.base == TYPE_BIGINT)) {
+          TypeId zero = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .base = mt.base,
+              .literal = mt.base == TYPE_BIGINT ? "0n" : "0"});
+          falsy = v2_relate(&c->graph, m, zero) == REL_TRUE;
+        }
         if (falsy && v2_relate(&c->graph, m, want) != REL_TRUE) {
           narrow = false;
           break;
@@ -37984,14 +37998,14 @@ static TypeId element(Checker *c, uint32_t i) {
       if (pv.kind == TYPE_RECORD) {
         Property *p = member(pv, sym_key);
         if (p && !p->owner)
-          return pair(c, p->type, TYPE_UNDEFINED);
+          return present == base ? p->type : pair(c, p->type, TYPE_UNDEFINED);
       }
       if (pv.kind == TYPE_DEFERRED && pv.intersection) {
         for (uint32_t k = 0; k < pv.aliasCount; k++) {
           V2Type arm = c->graph.types[pv.aliasTypeArguments[k]];
           Property *p = arm.kind == TYPE_RECORD ? member(arm, sym_key) : NULL;
           if (p && !p->owner)
-            return pair(c, p->type, TYPE_UNDEFINED);
+            return present == base ? p->type : pair(c, p->type, TYPE_UNDEFINED);
         }
       }
     }
@@ -43742,6 +43756,8 @@ static TypeId synth_assertion(Checker *c, uint32_t i) {
       Signature *sf = c->graph.types[src].signature;
       Signature *tf = c->graph.types[exp_asserted].signature;
       if (sf && tf && (sf->generic || sf->type_count) && !sf->overload && !tf->overload && sf->count == tf->count) {
+        if (!!sf->this_type != !!tf->this_type)
+          return decline(c, i, "generic function assertion has only one explicit receiver"), TYPE_POISON;
         if (!sf->type_count || !sf->type_params)
           return decline(c, i, "generic function assertion requires type parameters"), TYPE_POISON;
         TypeMapper *map = alloc_zero(c->graph.arena, sf->type_count * sizeof *map);
@@ -45698,7 +45714,14 @@ static TypeId synth_binary_result(Checker *c, uint32_t i, uint32_t left, uint32_
           return pair(c, falsy, b);
         }
       }
-      if (non_null != a && nr.kind == TYPE_LITERAL && nr.base == TYPE_NUMBER && nr.literal && !eq(nr.literal, "0")) {
+      if (non_null != a && nr.kind == TYPE_LITERAL && (nr.base == TYPE_NUMBER || nr.base == TYPE_BIGINT)) {
+        TypeId zero = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .base = nr.base,
+            .literal = nr.base == TYPE_BIGINT ? "0n" : "0"});
+        Relation is_zero = v2_relate(&c->graph, non_null, zero);
+        if (is_zero == REL_MAYBE)
+          return TYPE_POISON;
+        if (is_zero == REL_TRUE)
+          return a;
         TypeId falsy = present != a && non_null != present ? pair(c, TYPE_UNDEFINED, TYPE_NULL) :
                        present != a ? TYPE_UNDEFINED : TYPE_NULL;
         return pair(c, falsy, b);
@@ -45769,8 +45792,11 @@ static TypeId synth_binary_comparison(Checker *c, uint32_t i, uint32_t right, ui
     }
     if (op == KBarBarToken) {
       if (b == TYPE_BOOLEAN && c->graph.types[a].kind == TYPE_UNION && c->graph.types[a].count == 2) {
-        V2Type zero = c->graph.types[without(c, a, TYPE_BOOLEAN)];
-        if (zero.kind == TYPE_LITERAL && zero.base == TYPE_NUMBER && eq(zero.literal, "0"))
+        TypeId other = without(c, a, TYPE_BOOLEAN);
+        V2Type zero = c->graph.types[other];
+        if (zero.kind == TYPE_LITERAL && (zero.base == TYPE_NUMBER || zero.base == TYPE_BIGINT) &&
+            v2_relate(&c->graph, other, v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
+                .base = zero.base, .literal = zero.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE)
           return TYPE_BOOLEAN;
       }
       if (c->graph.types[a].kind == TYPE_RECORD && c->graph.types[a].signature && !c->graph.types[a].incomplete)
@@ -45792,8 +45818,9 @@ static TypeId synth_binary_comparison(Checker *c, uint32_t i, uint32_t right, ui
         for (uint32_t j = 0; j < choices.count; j++) {
           V2Type t = c->graph.types[choices.members[j]];
           if ((t.kind == TYPE_LITERAL && t.base == TYPE_BOOLEAN && eq(t.literal, "false")) ||
-              (t.kind == TYPE_LITERAL && t.base == TYPE_NUMBER && eq(t.literal, "0")) ||
-              (t.kind == TYPE_LITERAL && t.base == TYPE_BIGINT && eq(t.literal, "0n")) ||
+              (t.kind == TYPE_LITERAL && (t.base == TYPE_NUMBER || t.base == TYPE_BIGINT) &&
+               v2_relate(&c->graph, choices.members[j], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
+                   .base = t.base, .literal = t.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
               (t.kind == TYPE_LITERAL && t.base == TYPE_STRING && t.literal &&
                (!t.literal[0] || eq(t.literal, "\"\"") || eq(t.literal, "''"))))
             present = without(c, present, choices.members[j]);
@@ -47556,8 +47583,9 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
         V2Type part = c->graph.types[variants.members[k]];
         if (part.kind == TYPE_LITERAL &&
             ((part.base == TYPE_BOOLEAN && eq(part.literal, "false")) ||
-             (part.base == TYPE_NUMBER && eq(part.literal, "0")) ||
-             (part.base == TYPE_BIGINT && eq(part.literal, "0n")) ||
+             ((part.base == TYPE_NUMBER || part.base == TYPE_BIGINT) &&
+              v2_relate(&c->graph, variants.members[k], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
+                  .base = part.base, .literal = part.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
              (part.base == TYPE_STRING && (eq(part.literal, """") || eq(part.literal, "''") || !part.literal[0]))))
           narrowed = without(c, narrowed, variants.members[k]);
       }
@@ -52586,10 +52614,13 @@ static bool declare_function(Checker *c, uint32_t i, uint32_t j) {
         k++;
       if (k == sig->count)
         return decline(c, subject, "unbound predicate subject");
+      sig->predicate_index = k;
       if (!k)
         sig->first_name = text(c, subject);
     } else if (!c->self || node(c, subject).kind != KThisType)
       return false;
+    if (node(c, subject).kind == KThisType)
+      sig->predicate_index = UINT32_MAX;
     sig->asserts = asserts;
     sig->asserts_argument = asserts && !truth && node(c, subject).kind == KIdentifier;
     c->open += !!sig->type_count;

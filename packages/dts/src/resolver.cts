@@ -4,8 +4,13 @@ const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
 import type { ResolvedTsconfig } from './tsconfig.cjs';
 
-const TS_EXTS = ['.ts', '.mts', '.cts', '.tsx', '.d.ts', '.d.mts', '.d.cts'];
-const INDEX_CANDIDATES = ['index.ts', 'index.mts', 'index.cts', 'index.tsx', 'index.d.ts', 'index.d.mts', 'index.d.cts'];
+const { readQuotedString, unescapeQuotedString } = require('./assemble-core.cjs') as {
+  readQuotedString(text: string, pos: number): { raw: string; end: number } | null;
+  unescapeQuotedString(raw: string): string;
+};
+
+const TS_EXTS = ['.ts', '.tsx', '.d.ts', '.mts', '.cts', '.d.mts', '.d.cts'];
+const INDEX_CANDIDATES = TS_EXTS.map(ext => 'index' + ext);
 const NON_TS_ASSET_RE = /\.(?:json|css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|wasm|txt|md)$/i;
 
 export type ExternalOption =
@@ -311,18 +316,7 @@ function extractModuleSpecifiers(sourceText: string): string[] {
     return pos;
   };
 
-  const readStr = (pos: number): { value: string; end: number } | null => {
-    const q = sourceText[pos];
-    if (q !== '"' && q !== "'") return null;
-    let j = pos + 1;
-    while (j < len && sourceText[j] !== q) {
-      if (sourceText[j] === '\\') j += 2;
-      else if (sourceText[j] === '\n' || sourceText[j] === '\r') return null;
-      else j++;
-    }
-    if (j >= len) return null;
-    return { value: sourceText.slice(pos + 1, j), end: j + 1 };
-  };
+  const readStr = (pos: number) => readQuotedString(sourceText, pos);
 
   let prevNonWs = '';
 
@@ -449,15 +443,16 @@ function extractModuleSpecifiers(sourceText: string): string[] {
           const argPos = skipWs(next + 1);
           const s = readStr(argPos);
           if (s) {
-            specs.push(s.value);
-            i = s.end;
-            continue;
+            const delimiter = sourceText[skipWs(s.end)];
+            if (delimiter === ')' || delimiter === ',') specs.push(unescapeQuotedString(s.raw));
           }
+          // Let the main scanner track parentheses and nested expressions.
+          continue;
         }
         if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
           const s = readStr(next);
           if (s) {
-            specs.push(s.value);
+            specs.push(unescapeQuotedString(s.raw));
             i = s.end;
             continue;
           }
@@ -523,7 +518,7 @@ function extractModuleSpecifiers(sourceText: string): string[] {
                 const afterFrom = skipWs(afterClose + 4);
                 const s = readStr(afterFrom);
                 if (s) {
-                  specs.push(s.value);
+                  specs.push(unescapeQuotedString(s.raw));
                   i = s.end;
                 }
               }
@@ -540,7 +535,7 @@ function extractModuleSpecifiers(sourceText: string): string[] {
               const afterFrom = skipWs(scan + 4);
               const s = readStr(afterFrom);
               if (s) {
-                specs.push(s.value);
+                specs.push(unescapeQuotedString(s.raw));
                 i = s.end;
               }
               break;

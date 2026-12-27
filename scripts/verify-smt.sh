@@ -53,6 +53,18 @@ run_smt_bg() {
   logf="${tmp}/${idx}_${key}.log"
   rcf="${tmp}/${idx}_${key}.rc"
 
+  # Removing only the NEON im candidate must expose a mismatch in every mode.
+  if [ "$key" = analyzer_simd ]; then
+    sed 's/(and (= b0 #x69) (= b1 #x6d))/false/' "$file" >"$tmp/no-im.smt2"
+    if ! negative=$("$z3" "$tmp/no-im.smt2" 2>&1) ||
+       [ "$(printf '%s\n' "$negative" | grep -cx sat || true)" -ne "$expected" ] ||
+       printf '%s\n' "$negative" | grep -qvx sat; then
+      printf 'Missing im must yield %s counterexamples, got %s\n' "$expected" "$negative" >"$logf"
+      echo 1 >"$rcf"
+      return 0
+    fi
+  fi
+
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
     printf '[z3 %d/4] %-56s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
     echo 0 >"$rcf"

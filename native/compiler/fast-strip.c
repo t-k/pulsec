@@ -319,6 +319,10 @@ typedef struct {
   uint32_t name_start, name_len;
   uint32_t outer_start, outer_len;
   bool is_export;
+  bool has_value;
+  bool top_export, prior_module, prior_statement, need_separator;
+  size_t output_start;
+  uint32_t run_start, export_start;
   uint32_t var_starts[64];
   uint32_t var_lens[64];
   uint32_t var_count;
@@ -2979,7 +2983,8 @@ static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_de
       tag_end = p->pos;
     }
     tag_len = tag_end - tag_start;
-    is_intrinsic = !has_dot && (has_dash || (src[tag_start] >= 'a' && src[tag_start] <= 'z'));
+    is_intrinsic = !has_dot && !(tag_len == 4 && !memcmp(src + tag_start, "this", 4)) &&
+      (has_dash || (src[tag_start] >= 'a' && src[tag_start] <= 'z'));
 
     /* Optional JSX generic type arguments `<Comp<T> ...>` */
     if (!next_tok(p)) goto fail;
@@ -3608,6 +3613,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
       const bool in_ns = (p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_NAMESPACE);
       const bool need_sep = p->has_runtime_stmt && prev_kind != TOK_EOF &&
         !(prev_kind == TOK_PUNC && (prev_ch == ';' || prev_ch == '}' || prev_ch == '{'));
+      if (in_ns && kw != KW_EXPORT && kw != KW_TYPE && kw != KW_INTERFACE && kw != KW_DECLARE &&
+          !tok_is_punc(p, '}')) ns_stack[sc->ns_depth - 1].has_value = true;
       if (kw == KW_USING) return false;
       if (kw == KW_ENUM) {
         if (!p->lb) return false;
@@ -3708,6 +3715,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           stmt_start = true;
           continue;
         }
+        ns_stack[sc->ns_depth - 1].has_value = true;
         if (tok_is_kw(p, KW_ENUM)) {
           if (!parse_and_lower_enum(p, exp_start, true, source + cur_ns->name_start, cur_ns->name_len)) return false;
           stmt_start = true;
@@ -3765,6 +3773,14 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
           const uint32_t var_s = p->tok.start, var_l = p->tok.end - p->tok.start;
           fs_ns_t *mut_ns = &ns_stack[sc->ns_depth - 1];
+          /* Earlier output cannot be rebound here. Decline possible forward reads,
+             including reads in nested functions and previously lowered edits. */
+          for (uint32_t k = mut_ns->name_start + mut_ns->name_len; k < exp_start;) {
+            if (!is_id_cont(source[k])) { k++; continue; }
+            const uint32_t start = k++;
+            while (k < exp_start && is_id_cont(source[k])) k++;
+            if (k - start == var_l && !memcmp(source + start, source + var_s, var_l)) return false;
+          }
           if (is_ns_const) {
             if (mut_ns->const_count >= 64) return false;
             mut_ns->const_count++;
@@ -3915,6 +3931,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           top_lowered_starts[sc->top_lowered_count] = name_s;
           top_lowered_lens[sc->top_lowered_count++] = name_l;
           if (!lb_flush_to(p, exp_start)) return false;
+          const size_t output_start = p->lb->len;
+          const uint32_t run_start = p->lb->run_count;
+          const bool prior_module = p->has_runtime_mod, prior_statement = p->has_runtime_stmt;
           if (!merged_with_decl) {
             if (!lb_puts(p, "export var ") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ";\n")) return false;
           }
@@ -3929,7 +3948,11 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           scope_ns_exp_start[p->depth] = 0;
           scope_ns_exp_len[p->depth] = 0;
           scope_kind[p->depth++] = SCOPE_NAMESPACE;
-          ns_stack[sc->ns_depth++] = (fs_ns_t){ .name_start = name_s, .name_len = name_l, .is_export = false };
+          ns_stack[sc->ns_depth++] = (fs_ns_t){
+            .name_start = name_s, .name_len = name_l, .top_export = true,
+            .output_start = output_start, .run_start = run_start, .export_start = exp_start,
+            .prior_module = prior_module, .prior_statement = prior_statement, .need_separator = need_sep,
+          };
           if (!next_tok(p)) return false;
           stmt_start = true;
           prev_kind = TOK_PUNC;
@@ -4950,6 +4973,8 @@ normal_tok:
         if (p->jsx && p->lb) {
           const uint32_t jsx_start = p->tok.start;
           if (!lb_flush_to(p, jsx_start)) return false;
+          /* The multi-child patch consumes the padding in the helper placeholder. */
+          if (jsx_start && is_id_cont(source[jsx_start - 1]) && !lb_puts(p, " ")) return false;
           if (!parse_and_lower_jsx(p, p->lb, jsx_depth)) return false;
           if (p->lb->check_only && jsx_depth == 0) {
             if (p->lb->jsx_span_count == p->lb->jsx_span_cap) {
@@ -5187,6 +5212,19 @@ check_arrow_paren:
           if (scope_kind[p->depth] == SCOPE_NAMESPACE) {
             if (sc->ns_depth == 0) return false;
             const fs_ns_t closed = ns_stack[--sc->ns_depth];
+            /* Discard this speculative lowering, including its module markers. */
+            if (!closed.has_value) {
+              if (!closed.top_export) return false;
+              p->lb->len = closed.output_start;
+              p->lb->run_count = closed.run_start;
+              p->has_runtime_mod = closed.prior_module;
+              p->has_runtime_stmt = closed.prior_statement;
+              p->erased_any_stmt = true;
+              p->flushed = closed.export_start;
+              blank_span(p, closed.export_start, p->tok.end, closed.need_separator);
+              stmt_start = true;
+              break;
+            }
             if (!lb_flush_to(p, p->tok.start)) return false;
             if (!lb_puts(p, "\n})(")) return false;
             if (closed.is_export) {

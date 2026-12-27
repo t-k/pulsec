@@ -93,6 +93,9 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
         bundle,
         entry: resolveRel(options.entry),
         entries: resolvedEntries,
+        files: options.files && Object.fromEntries(
+          Object.entries(options.files).map(([file, source]) => [path.resolve(root, file), source]),
+        ),
         inputs: options.inputs
           ? (Array.isArray(options.inputs) ? options.inputs.map(p => path.resolve(root, p)) : path.resolve(root, options.inputs))
           : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined),

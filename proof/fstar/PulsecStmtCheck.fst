@@ -405,7 +405,20 @@ fn exec_step
   }
 }
 
+// The caller can observe the actual results through erased references.
+// Newest first, so each iteration extends the fold by one equation.
+module GR = Pulse.Lib.GhostReference
+
+let rec steps_ok (steps:list bool) : Tot bool =
+  match steps with
+  | [] -> true
+  | x::xs -> x && steps_ok xs
+
+let eval_stmts_spec (steps:list bool) (depth:U8.t) (cleanup:bool) : bool =
+  steps_ok steps && depth = 0uy && cleanup
+
 fn check_stmts
+  (#history:GR.ref (list bool)) (#finish:GR.ref (U8.t & bool))
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -435,13 +448,18 @@ fn check_stmts
                 U32.v n_vars <= Seq.length s_vf /\ U32.v n_vars <= Seq.length s_vd})
   (fuel:U32.t)
   requires
+    GR.pts_to history [] ** GR.pts_to finish (0uy, false) **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to op_kinds #p_ok s_ok ** pts_to op_a #p_oa s_oa ** pts_to op_b #p_ob s_ob ** pts_to op_c #p_oc s_oc **
     pts_to decl_types s_dt ** pts_to flow_types s_ft ** pts_to var_flags s_vf ** pts_to var_depth s_vd
   returns ok:bool
-  ensures exists* s_dt' s_ft' s_vf' s_vd'.
+  ensures exists* s_dt' s_ft' s_vf' s_vd' (steps:list bool) (depth:U8.t) (cleanup:bool).
+    GR.pts_to history steps ** GR.pts_to finish (depth, cleanup) **
+    pure (FStar.List.Tot.length steps <= U32.v n_ops /\
+          (steps_ok steps ==> FStar.List.Tot.length steps == U32.v n_ops) /\
+          ok == eval_stmts_spec steps depth cleanup) **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
@@ -478,7 +496,9 @@ fn check_stmts
   let mut valid = true;
 
   while (U32.lt !pc n_ops && !valid)
-  invariant exists* (vpc:U32.t) (vdp:U8.t) (vr vv:bool) cur_dt cur_ft cur_vf cur_vd.
+  invariant exists* (vpc:U32.t) (vdp:U8.t) (vr vv:bool) cur_dt cur_ft cur_vf cur_vd (steps:list bool).
+    GR.pts_to history steps **
+    pure (FStar.List.Tot.length steps == U32.v vpc /\ vv == steps_ok steps) **
     pts_to pc vpc ** pts_to cur_depth vdp ** pts_to reachable vr ** pts_to valid vv **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
@@ -500,6 +520,8 @@ fn check_stmts
       exec_step kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                 decl_types flow_types var_flags var_depth
                 n_types n_elems n_props n_vars op a b c cur_depth reachable fuel;
+    let prior = GR.read history;
+    GR.write history (step_ok :: prior);
     if (not step_ok) {
       valid := false;
     };
@@ -508,6 +530,7 @@ fn check_stmts
 
   if (!valid) {
     let final_ok = pop_scope var_flags var_depth n_vars 0uy;
+    GR.write finish (!cur_depth, final_ok);
     final_ok && (!cur_depth = 0uy)
   } else {
     false

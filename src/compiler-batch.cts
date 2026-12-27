@@ -2,6 +2,9 @@
 
 import type { Worker as WorkerType } from 'node:worker_threads';
 
+const { snapshotCompileOptions } = require('./compiler.cjs') as {
+  snapshotCompileOptions(options: Record<string, unknown>): Record<string, unknown>;
+};
 const os = require('node:os') as typeof import('node:os');
 const path = require('node:path') as typeof import('node:path');
 const { Worker } = require('node:worker_threads') as typeof import('node:worker_threads');
@@ -75,8 +78,6 @@ function estimateFromHistory(
   let measured = 0;
   let units = 0;
   for (const item of prepared) {
-    // Snapshot option getters once before sending the same values to workers.
-    if (item.options !== undefined) item.options = { ...item.options };
     const o = item.options ? { ...shared, ...item.options } : shared ?? {};
     const key = JSON.stringify([item.file, item.byteLen, item.isStr,
       o.mode, o.target, o.module, o.jsx, o.sourceMap, o.experimentalDecorators,
@@ -258,7 +259,7 @@ function ensurePool(size: number): WorkerSlot[] {
 function extractSharedOptions(options: unknown): Record<string, unknown> | undefined {
   if (options === undefined || options === null) return undefined;
   if (typeof options !== 'object') throw new TypeError('Expected options to be an object');
-  const { concurrency: _c, idleTimeout: _t, ...rest } = options as Record<string, unknown>;
+  const { concurrency: _c, idleTimeout: _t, ...rest } = snapshotCompileOptions(options as Record<string, unknown>);
   return rest;
 }
 
@@ -308,7 +309,9 @@ async function compileBatch(
     if (!isStr && !isBytes) {
       throw new TypeError(`Entry at index ${i} source must be a string or Uint8Array`);
     }
-    const file = entry.file ?? entry.options?.file ?? sharedOptions?.file ?? 'input.ts';
+    const rawItem = entry.options;
+    const itemOptions = rawItem == null ? undefined : snapshotCompileOptions(rawItem);
+    const file = entry.file ?? itemOptions?.file ?? sharedOptions?.file ?? 'input.ts';
     if (typeof file !== 'string') {
       throw new TypeError(`Entry at index ${i} file must be a string`);
     }
@@ -320,7 +323,7 @@ async function compileBatch(
       isStr,
       source: isBytes && utilTypes.isSharedArrayBuffer(src.buffer) ? new Uint8Array(src) : src,
       byteLen,
-      options: entry.options,
+      options: itemOptions,
     };
   }
 

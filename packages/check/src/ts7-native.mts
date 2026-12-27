@@ -641,16 +641,22 @@ function loadEffectiveTsconfig(
   probes: ProbeEntry[],
   seen: Set<string>,
 ): { effective: EffectiveTsconfig; complete: boolean } {
-  const visited = new Set<string>()
+  const visiting = new Set<string>()
+  const memo = new Map<string, EffectiveTsconfig>()
   let complete = true
 
   function visit(cfg: string): EffectiveTsconfig {
-    if (!cfg || visited.has(cfg)) return {}
-    visited.add(cfg)
+    const cached = memo.get(cfg)
+    if (cached) return cached
+    if (visiting.has(cfg)) {
+      complete = false
+      return {}
+    }
     probeReadFile(probes, seen, cfg)
     const parsed = parseJsoncFile(cfg)
     if (!parsed || typeof parsed !== 'object') return {}
 
+    visiting.add(cfg)
     const merged: EffectiveTsconfig = {}
     if (parsed.extends) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
@@ -677,6 +683,8 @@ function loadEffectiveTsconfig(
     if (typeof parsed.compilerOptions?.outDir === 'string' && parsed.compilerOptions.outDir.trim()) {
       merged.outDir = { value: parsed.compilerOptions.outDir.trim(), baseDir: cfgDir }
     }
+    visiting.delete(cfg)
+    memo.set(cfg, merged)
     return merged
   }
 
@@ -853,6 +861,7 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
+      const projectRoot = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
       const trackedDirs = new Set<string>()
       for (const f of listedFiles) {
         if (!f) continue
@@ -860,13 +869,18 @@ export function collectTs7Probes(
         probeReadFile(probes, seen, full)
         // Track package boundaries, including scoped and nested dependencies.
         const boundary = full.indexOf(sep + 'node_modules' + sep)
-        if (boundary < 0) continue
+        const inProject = isWithinDir(full, projectRoot)
+        if (boundary < 0) {
+          if (!inProject) continue
+          probeEntries(probes, entries, dirname(full))
+        }
+        const rootLength = inProject ? projectRoot.length : boundary
         for (let dir = dirname(full); ; dir = dirname(dir)) {
           const manifest = join(dir, 'package.json')
           if (trackedDirs.has(dir)) break
           trackedDirs.add(dir)
           probeReadFile(probes, seen, manifest)
-          if (dir.length <= boundary || dirname(dir) === dir) break
+          if (dir.length <= rootLength || dirname(dir) === dir) break
         }
       }
     }

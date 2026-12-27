@@ -162,8 +162,8 @@ function tokenizeJs(text: string): JsToken[] | null {
         else break;
       }
       const value = text.slice(start, at);
-      tokens.push({ type: 'id', value, start, end: at, afterDot: prev === '.' });
-      prev = prev === '.' ? 'id' : (prev === 'for' && value === 'await') ? 'await-for' : value;
+      tokens.push({ type: 'id', value, start, end: at, afterDot: prev === '.' || prev === '#' });
+      prev = prev === '.' || prev === '#' ? 'id' : (prev === 'for' && value === 'await') ? 'await-for' : value;
       continue;
     }
     if (code >= 48 && code <= 57) {

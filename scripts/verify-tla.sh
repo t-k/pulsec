@@ -155,7 +155,7 @@ wait_oldest_pid() {
   fi
 }
 
-schedule_tlc() {
+launch_tlc() {
   name=$1
   cfg=$2
   spec=$3
@@ -176,6 +176,53 @@ schedule_tlc_negative() {
   schedule_tlc "$1" "$2" "$3" 1 "$4"
 }
 
+# Collect the actual schedule before starting any JVM.
+schedule_tlc() {
+  printf '%s %s %s %s %s\n' "$1" "$2" "$3" "$4" "${5:-}" >>"$tmp/jobs"
+  for file in "$2" "$3"; do
+    case "$file" in
+      */*) echo "$file" ;;
+      *) echo "verification/tla/$file" ;;
+    esac
+  done >>"$tmp/files"
+}
+
+schedule_tlc "AsyncOverload" "AsyncOverload.cfg" "AsyncOverload.tla" 0
+schedule_tlc "BodyFlow" "BodyFlow.cfg" "BodyFlow.tla" 0
+schedule_tlc "BufferOps" "BufferOps.cfg" "BufferOps.tla" 0
+schedule_tlc "ByteFlow" "ByteFlow.cfg" "ByteFlow.tla" 0
+schedule_tlc "CallbackScope" "CallbackScope.cfg" "CallbackScope.tla" 0
+schedule_tlc "CheckerOptions" "CheckerOptions.cfg" "CheckerOptions.tla" 0
+schedule_tlc "ChunkFlow" "ChunkFlow.cfg" "ChunkFlow.tla" 0
+schedule_tlc "ClassFlow" "ClassFlow.cfg" "ClassFlow.tla" 0
+schedule_tlc "ComponentFlow" "ComponentFlow.cfg" "ComponentFlow.tla" 0
+schedule_tlc "Dictionary" "Dictionary.cfg" "Dictionary.tla" 0
+schedule_tlc "ErrorFamily" "ErrorFamily.cfg" "ErrorFamily.tla" 0
+schedule_tlc "ErrorHierarchy" "ErrorHierarchy.cfg" "ErrorHierarchy.tla" 0
+schedule_tlc "FactoryGuard" "FactoryGuard.cfg" "FactoryGuard.tla" 0
+schedule_tlc "FactoryIterable" "FactoryIterable.cfg" "FactoryIterable.tla" 0
+schedule_tlc "FactoryIteration" "FactoryIteration.cfg" "FactoryIteration.tla" 0
+schedule_tlc "FormatFlow" "FormatFlow.cfg" "FormatFlow.tla" 0
+schedule_tlc "GuardedParse" "GuardedParse.cfg" "GuardedParse.tla" 0
+schedule_tlc "LazyProbe" "LazyProbe.cfg" "LazyProbe.tla" 0
+schedule_tlc "LocalFlow" "LocalFlow.cfg" "LocalFlow.tla" 0
+schedule_tlc "LocalProbe" "LocalProbe.cfg" "LocalProbe.tla" 0
+schedule_tlc "Lookup" "Lookup.cfg" "Lookup.tla" 0
+schedule_tlc "LookupMemo" "LookupMemo.cfg" "LookupMemo.tla" 0
+schedule_tlc "MatchFlow" "MatchFlow.cfg" "MatchFlow.tla" 0
+schedule_tlc "ParseOverload" "ParseOverload.cfg" "ParseOverload.tla" 0
+schedule_tlc "PromiseRace" "PromiseRace.cfg" "PromiseRace.tla" 0
+schedule_tlc "ProviderFlow" "ProviderFlow.cfg" "ProviderFlow.tla" 0
+schedule_tlc "PublicTypes" "PublicTypes.cfg" "PublicTypes.tla" 0
+schedule_tlc "RecursiveArray" "RecursiveArray.cfg" "RecursiveArray.tla" 0
+schedule_tlc "ResponseFlow" "ResponseFlow.cfg" "ResponseFlow.tla" 0
+schedule_tlc "StorageFlow" "StorageFlow.cfg" "StorageFlow.tla" 0
+schedule_tlc "StreamFlow" "StreamFlow.cfg" "StreamFlow.tla" 0
+schedule_tlc "TaskFlow" "TaskFlow.cfg" "TaskFlow.tla" 0
+schedule_tlc "VariantClass" "VariantClass.cfg" "VariantClass.tla" 0
+schedule_tlc "ViewFlow" "ViewFlow.cfg" "ViewFlow.tla" 0
+schedule_tlc "ViewUnion" "ViewUnion.cfg" "ViewUnion.tla" 0
+schedule_tlc "WalkFlow" "WalkFlow.cfg" "WalkFlow.tla" 0
 schedule_tlc "BatchHistory" "BatchHistory.cfg" "BatchHistory.tla" 0
 schedule_tlc "BenchmarkRounds" "BenchmarkRounds.cfg" "BenchmarkRounds.tla" 0
 schedule_tlc "LintEdits" "LintEdits.cfg" "LintEdits.tla" 0
@@ -193,6 +240,7 @@ schedule_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla" 0
 schedule_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla" 0
 schedule_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla" 0
 schedule_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla" 0
+schedule_tlc_negative "BundlerHmrProtocolStale" "BundlerHmrProtocol.stale.cfg" "BundlerHmrProtocol.tla" "PatchContinuity"
 schedule_tlc "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla" 1
 schedule_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla" 0
 schedule_tlc "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla" 1
@@ -225,6 +273,17 @@ schedule_tlc "CNativeJSX" "packages/check/c-native/test/JSX.cfg" "packages/check
 schedule_tlc "CNativePool" "packages/check/c-native/test/Pool.cfg" "packages/check/c-native/test/Pool.tla" 0
 schedule_tlc "CNativeTag" "packages/check/c-native/test/Tag.cfg" "packages/check/c-native/test/Tag.tla" 0
 schedule_tlc "CNativeVariants" "packages/check/c-native/test/Variants.cfg" "packages/check/c-native/test/Variants.tla" 0
+
+find verification/tla -type f \( -name '*.tla' -o -name '*.cfg' \) -print >"$tmp/discovered"
+sort -u "$tmp/discovered" >"$tmp/expected"
+grep '^verification/tla/' "$tmp/files" | sort -u >"$tmp/registered"
+if ! diff -u "$tmp/expected" "$tmp/registered"; then
+  echo "TLA+ model/config registration mismatch" >&2
+  exit 1
+fi
+while read -r name cfg spec deadlock violation; do
+  launch_tlc "$name" "$cfg" "$spec" "$deadlock" "$violation"
+done <"$tmp/jobs"
 
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid

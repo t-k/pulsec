@@ -840,7 +840,9 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
 function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: BundleFn, graphTsconfig?: GraphTsconfig): BundlerTypes.BundlerContext {
   const isVirtual = Boolean(options.files && typeof options.files === 'object');
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
-  const fileMap: Record<string, string | Uint8Array> | null = isVirtual ? { ...options.files } : null;
+  const fileMap: Record<string, string | Uint8Array> | null = isVirtual
+    ? Object.fromEntries(Object.entries(options.files!).map(([name, source]) => [normalizeId(name, true, cwd), source]))
+    : null;
   const cache = analyzer.createAnalyzerCache();
   const rawEntries = Array.isArray(options.entries)
     ? options.entries
@@ -851,12 +853,11 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const entries = rawEntries.map((e) => (isVirtual ? e : path.resolve(cwd, e)));
 
   let epoch = 0;
-  const graphFiles = fileMap && Object.fromEntries(Object.entries(fileMap).map(([name, source]) => [normalizeId(name, true, cwd), source]));
   const graph = analyzer.buildDependencyGraph({
     entries,
-    files: graphFiles || undefined,
+    files: fileMap || undefined,
     resolver: createPackageResolver(analyzer, options, {
-      fileMap: graphFiles,
+      fileMap,
       tsconfig: graphTsconfig?.(options),
       external: options.external,
       resolveNodeModules: options.resolveNodeModules !== false,
@@ -894,7 +895,6 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
         const nk = normalizeId(k, true, cwd);
         if (v === null || v === undefined) {
           if (graph.nodes.has(nk)) deletedNodes.push(nk);
-          delete fileMap[k];
           delete fileMap[nk];
         } else {
           fileMap[nk] = v;
@@ -926,7 +926,8 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
     const plan = graph.computeHmrUpdate(normChanged);
     epoch = nextEpoch;
 
-    if (plan.type === 'full-reload') {
+    // The standalone HMR compiler cannot reproduce bundle-time define substitutions.
+    if (plan.type === 'full-reload' || (options.define && Object.keys(options.define).length > 0)) {
       return {
         type: 'full-reload',
         baseEpoch,

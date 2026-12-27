@@ -247,24 +247,25 @@ async function main(): Promise<void> {
           encoding: 'utf8',
           maxBuffer: 64 * 1024 * 1024,
         })
+      const root = git('rev-parse', '--show-toplevel').replace(/\r?\n$/, '')
       const changes = new Set(
         [
           git(
-            'diff',
+            '-C', root, 'diff',
             '--name-only',
-            '--relative',
+            '--no-relative',
             '-z',
             '--end-of-options',
             v.changed ?? 'HEAD',
             '--',
             '.',
           ),
-          git('ls-files', '--others', '--exclude-standard', '-z', '--', '.'),
+          git('-C', root, 'ls-files', '--others', '--exclude-standard', '-z', '--', '.'),
         ]
           .join('')
           .split('\0')
           .filter(Boolean)
-          .map((f) => resolve(f)),
+          .map((f) => resolve(root, f)),
       )
       // Any project file may affect typing through global declarations or module resolution.
       if (!v.affected || v.syntax || changes.size === 0) files = files.filter((f) => changes.has(f))

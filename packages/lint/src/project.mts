@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createSession, checkSession, type Diagnostic, type Stats } from '@pulsec/check/runtime'
+import { compilerInfo, createSession, checkSession, type Diagnostic, type Stats } from '@pulsec/check/runtime'
 import {
   lintFiles,
   recommended,
@@ -19,6 +19,16 @@ const builtins = new Set(strict)
 /** ルールの判定や位置は版ごとに変わるので、別の版が書いた結果は使わない。 */
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
 const schema = 'pulsec-lint-2/' + version
+
+function syntaxEngine(): string[] {
+  try {
+    const info = compilerInfo()
+    return ['typescript', info.version, info.path]
+  } catch (error) {
+    if (!isTsUnavailableError(error)) throw error
+    return ['native-lint', version, error.foundVersion ?? 'unknown']
+  }
+}
 
 /** 型検査の対象にならないJavaScriptは、セッションが変更を追わない。内容をキャッシュのキーに含める。 */
 function scriptDigests(files: readonly string[]): string[] {
@@ -123,7 +133,7 @@ export function createProject(options: ProjectOptions = {}): LintProject {
         throw error
       }
     }
-    const settings = digest(JSON.stringify([mode, process.cwd(), files]))
+    const settings = digest(JSON.stringify([mode, syntaxEngine(), process.cwd(), files]))
     const sources = new Map<string, Buffer>()
     const signature = files
       .map((file) => {

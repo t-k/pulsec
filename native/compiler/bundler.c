@@ -609,8 +609,8 @@ static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path)
   return has_se;
 }
 
-static bool resolver_is_external(const bnd_resolver_t *r, const char *spec) {
-  if (is_node_builtin(spec)) return true;
+static bool resolver_is_external(const bnd_resolver_t *r, const char *spec, bool allow_builtin_mapping) {
+  if (!allow_builtin_mapping && is_node_builtin(spec)) return true;
   for (uint32_t i = 0; i < r->opts->external_count; i++) {
     const char *ext = r->opts->externals[i];
     size_t el = strlen(ext);
@@ -654,6 +654,8 @@ static inline bool bnd_rt(tmt_min_buf_t *b, const bnd_helper_names_t *hn, const 
   return bnd_rt_n(b, hn, s, strlen(s));
 }
 
+static const char *const JSX_REMAPS[] = { ".tsx", ".ts", ".jsx", ".js" };
+
 static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   static const char *const EXTS[] = { ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" };
   size_t bl = strlen(base);
@@ -666,6 +668,15 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
       if (!cand) { r->oom = true; return NULL; }
       memcpy(cand, base, bl - 3U);
       strcpy(cand + bl - 3U, REMAPS[i]);
+      if (resolver_file_exists(r, cand)) return cand;
+      free(cand);
+    }
+  } else if (bl >= 4U && strcmp(base + bl - 4U, ".jsx") == 0) {
+    for (size_t i = 0; i < sizeof(JSX_REMAPS) / sizeof(JSX_REMAPS[0]); i++) {
+      char *cand = (char *)malloc(bl + 2U);
+      if (!cand) { r->oom = true; return NULL; }
+      memcpy(cand, base, bl - 4U);
+      strcpy(cand + bl - 4U, JSX_REMAPS[i]);
       if (resolver_file_exists(r, cand)) return cand;
       free(cand);
     }
@@ -1755,7 +1766,7 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
     strncmp(from_file, "node_modules/", 13) != 0 && !strstr(from_file, "/node_modules/");
   /* A file of the project may carry the name of a Node module (`constants`, `events`) */
   const bool builtin_name = mapped && strncmp(spec, "node:", 5) != 0 && is_node_builtin(spec);
-  if (!builtin_name && resolver_is_external(r, spec)) {
+  if (resolver_is_external(r, spec, builtin_name)) {
     *is_external = true;
     return NULL;
   }
@@ -2703,6 +2714,12 @@ static char *resolver_probe_disk_ro(const char *base) {
       strcpy(cand + bl - 3U, REMAPS[i]);
       if (disk_file_exists_ro(cand)) { found = bnd_strdup(cand); goto done; }
     }
+  } else if (bl >= 4U && strcmp(base + bl - 4U, ".jsx") == 0) {
+    memcpy(cand, base, bl - 4U);
+    for (size_t i = 0; i < sizeof(JSX_REMAPS) / sizeof(JSX_REMAPS[0]); i++) {
+      strcpy(cand + bl - 4U, JSX_REMAPS[i]);
+      if (disk_file_exists_ro(cand)) { found = bnd_strdup(cand); goto done; }
+    }
   } else if (bl >= 4U && strcmp(base + bl - 4U, ".mjs") == 0) {
     static const char *const REMAPS[] = { ".mts", ".mjs" };
     memcpy(cand, base, bl - 4U);
@@ -2809,7 +2826,7 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
     if (dir) {
       for (uint32_t r = 0; r < m->req_count; r++) {
         const char *spec = m->reqs[r].specifier;
-        if (!spec || !is_relative_spec(spec) || resolver_is_external(&g->resolver, spec)) continue;
+        if (!spec || !is_relative_spec(spec) || resolver_is_external(&g->resolver, spec, false)) continue;
         /* Deduplicate identical specifiers within the same module */
         bool dup = false;
         for (uint32_t k = 0; k < r; k++) {
@@ -3790,6 +3807,8 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   if (dc->kind == BND_DECL_FUNCTION && scan + 8U <= e && memcmp(m->js + scan, "function", 8U) == 0) {
     is_direct_fn = true;
   } else if (dc->kind == BND_DECL_CONST) {
+    /* A pattern default says nothing about the function supplied by the RHS. */
+    if (dc->block_var_is_destr) return true;
     /* Locate `=` right after this declarator's name */
     uint32_t eq = bnd_skip_ws_and_comments(m->js, e, dc->name_start + dc->name_len);
     if (eq >= e || m->js[eq] != '=' || (eq + 1U < e && m->js[eq + 1U] == '=')) return true;

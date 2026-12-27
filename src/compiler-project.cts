@@ -4,7 +4,8 @@ import type { CompileDiagnostic, CompileOptions, CompileResult } from '../index.
 
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
-const { compile } = require('./compiler.cjs') as {
+const { compile, snapshotCompileOptions } = require('./compiler.cjs') as {
+  snapshotCompileOptions(options: Record<string, unknown>): Record<string, unknown>;
   compile: (source: string | Uint8Array, options?: CompileOptions) => CompileResult & {
     details?: { engine?: string; fallback?: boolean };
     backend?: string;
@@ -129,7 +130,7 @@ function createProject({ cwd = process.cwd(), tsconfig, files, compilerOptions, 
   const root = path.resolve(cwd);
   const absolute = (file: string): string => path.resolve(root, file);
   const config = tsconfig ? readConfig(absolute(tsconfig)) : { files: [], options: {}, unsupported: [] };
-  const opts: Record<string, unknown> = { ...config.options, ...compilerOptions };
+  const opts: Record<string, unknown> = { ...config.options, ...snapshotCompileOptions(compilerOptions ?? {}) };
   if (cacheDir !== undefined) opts.cacheDir = cacheDir;
   if (opts.cacheDir !== undefined) opts.cacheDir = absolute(opts.cacheDir as string);
   const members = new Set<string>((files ?? config.files).map(absolute));

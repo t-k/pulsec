@@ -47,3 +47,51 @@ check('equivalent numeric spellings', `
   export const exponent: 1_000 = 1e3;
 `)
 check('distinct numeric values', 'export const bad: 255 = 0xfe;', 2322)
+
+check('generic assertion rejects incompatible receivers', `
+  declare const f: <T>(this: string, x: T) => number;
+  export const g = f as (this: number, x: number) => number;
+`, 2352)
+check('generic assertion preserves compatible receivers', `
+  declare const f: <T>(this: string, x: T) => number;
+  export const g = f as (this: string, x: number) => number;
+`)
+check('boolean result cannot establish a predicate', `
+  declare const test: (x: unknown) => boolean;
+  export const isNumber: (x: unknown) => x is number = test;
+`, 2322)
+check('predicate types must agree', `
+  declare const test: (x: unknown) => x is string;
+  export const isNumber: (x: unknown) => x is number = test;
+`, 2322)
+check('predicate cannot change the guarded argument', `
+  declare function test(x: unknown, y: unknown): y is number;
+  export const isFirstNumber: (x: unknown, y: unknown) => x is number = test;
+`, 2322)
+check('predicate subjects match by position', `
+  declare const test: (x: unknown) => x is number;
+  export const isNumber: (value: unknown) => value is number = test;
+`)
+for (const suffix of ['', ' | null', ' | undefined']) {
+  check(`optional unique symbol on record${suffix}`, `
+    declare const key: unique symbol;
+    export function read(obj: { [key]: number }${suffix}): number { return obj?.[key]; }
+  `, suffix ? 2322 : 0)
+}
+check('equivalent bigint spellings', `
+  export const hex: 255n = 0xffn;
+  export const binary: 10n = 0b10_10n;
+  export const octal: 10n = 0o12n;
+  export const max: 18_446_744_073_709_551_615n = 0xffff_ffff_ffff_ffffn;
+`)
+check('bigint comparison keeps all bits', 'export const bad: 9007199254740993n = 0x20000000000000n;', 2322)
+check('quotes inside a string are significant', `export const bad: "'x'" = 'x';`, 2322)
+check('matching strings with nested quotes', `export const good: "'x'" = "'x'";`)
+for (const zero of ['0', '0x0', '0.0', '0b0', '0o0', '0n', '0x0n']) {
+  check(`logical and preserves falsy ${zero}`, `
+    export function f(x: ${zero} | undefined): string | undefined { return x && "ok"; }
+  `, 2322)
+}
+check('logical and excludes nonzero literals', `
+  export function f(x: 0x1 | undefined): string | undefined { return x && "ok"; }
+`)

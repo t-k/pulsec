@@ -199,3 +199,26 @@ test('extensionless .cts acceptance follows the analyzer through patch generatio
   assert.equal(app.value, 2);
   ctx.dispose();
 });
+
+test('rebuild cannot restore a deleted virtual file via its original spelling', () => {
+  const ctx = createBundler({ entry: 'main.js', files: {
+    'main.js': 'export { n } from "./dep.js";', './dep.js': 'export const n = 42;',
+  } });
+  try {
+    assert.match(ctx.build().code, /42/);
+    ctx.update('dep.js', { files: { 'dep.js': null } });
+    assert.throws(() => ctx.rebuild(), /Could not resolve.*dep\.js/);
+  } finally { ctx.dispose(); }
+});
+
+test('define requires a full build for self-accepted updates', () => {
+  const source = 'export const n = BUILD; if (import.meta.hot) import.meta.hot.accept();';
+  const ctx = createBundler({ entry: 'app.js', files: { 'app.js': source }, define: { BUILD: '123' } });
+  try {
+    assert.match(ctx.build().code, /123/);
+    const patch = ctx.update('app.js', { files: { 'app.js': source.replace('BUILD', 'BUILD + 1') } });
+    assert.equal(patch.type, 'full-reload');
+    assert.deepEqual(patch.updates, []);
+    assert.doesNotMatch(ctx.rebuild().code, /\bBUILD\b/);
+  } finally { ctx.dispose(); }
+});

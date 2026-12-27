@@ -1376,3 +1376,60 @@ test('delegated TSX honors experimentalDecorators false over a legacy project', 
   const result = await plugin.transform('@dec export class App {}', path.join(root, 'app.tsx'));
   assert.match(result.code, /@dec\b/);
 });
+
+for (const filters of [{ include: '**/*.tsx' }, { include: /\.ts$/, jsxRefreshInclude: '**/*.tsx' }]) {
+  test('Vite injects once with ' + Object.keys(filters).join('/'), async t => {
+    const { resolveConfig } = await import('vite');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-filter-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(root, 'other.json'), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+    const plugin = pulsec({ tsconfig: 'other.json' });
+    const config = await resolveConfig({ root, configFile: false, oxc: { ...filters, jsxInject: 'setup()' } }, 'serve');
+    plugin.configResolved(config);
+    const id = path.join(root, 'app.tsx');
+    const result = await plugin.transform('export const app = <div/>', id);
+    const hook = config.plugins.find(p => p.name === 'vite:oxc').transform;
+    const output = await (typeof hook === 'function' ? hook : hook.handler).call({ environment: { config: config.environments.client }, warn() {} }, result.code, id);
+    assert.equal(output.code.match(/setup\(\)/g)?.length, 1);
+  });
+}
+
+for (const [spec, base] of [['./base', 'base.json'], ['base-config', 'node_modules/base-config/tsconfig.json']]) {
+  test('explicit config reloads newly created extends candidate ' + spec, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-base-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(root, 'other.json'), JSON.stringify({ extends: spec }));
+    const plugin = pulsec({ tsconfig: 'other.json' });
+    plugin.config({ root });
+    const transform = () => plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+    assert.doesNotMatch((await transform()).code, /preact/);
+    fs.mkdirSync(path.dirname(path.join(root, base)), { recursive: true });
+    fs.writeFileSync(path.join(root, base), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+    assert.match((await transform()).code, /preact\/jsx/);
+  });
+}
+
+test('implicit config refreshes verbatim imports for identical source', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-implicit-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const plugin = pulsec({ tsconfig: true });
+  for (const verbatimModuleSyntax of [false, true]) {
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { verbatimModuleSyntax } }));
+    if (!verbatimModuleSyntax) plugin.config({ root });
+    const result = await plugin.transform('import {A} from "./side"; export const v=1', path.join(root, 'app.ts'));
+    assert.equal(result.code.includes('./side'), verbatimModuleSyntax);
+  }
+});
+
+test('implicit config stops delegating JSX when the custom runtime is removed', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-runtime-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const plugin = pulsec();
+  const file = path.join(root, 'tsconfig.json');
+  const transform = () => plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+  fs.writeFileSync(file, '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+  plugin.configResolved({ root, oxc: {} });
+  assert.equal(await transform(), null);
+  fs.writeFileSync(file, '{"compilerOptions":{"jsx":"react-jsx"}}');
+  assert.match((await transform()).code, /react\/jsx/);
+});

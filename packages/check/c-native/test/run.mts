@@ -943,7 +943,7 @@ test('relative imports with a parent segment reuse the first resolution candidat
     'src/nested/b.ts': 'import { job } from "../lib.js"; job();'
   }
   const {stats, reports} = project(t, 'export {};', files)('lint', 1, '--json')
-  assert.equal(stats.Independent, 4)
+  assert.equal(stats.Independent, 3)
   assert.equal(reports.length, 1)
 })
 test('parallel root discovery retains ordered diagnostics and late dependencies', t => {
@@ -16876,4 +16876,63 @@ test('jsx substitution prefers tsx before ts and never probes jsx.ts first', t =
       'src/dep.tsx': 'export const x = 1;',
     }, { include, compilerOptions: { strict: true, types: [], jsx: 'preserve' } })('check', 0, '--v2')
   }
+})
+
+test('implicit Bundler honors exports, package type precedence and relative paths', t => {
+  const compilerOptions = { strict: true, target: 'ES2022', module: 'ESNext', types: [] }
+  const source = spec => 'import { x } from "' + spec + '"; export const y: number = x;'
+  const pkg = {
+    'node_modules/pkg/old.d.ts': 'export declare const x: number;',
+    'node_modules/pkg/new.d.ts': 'export declare const x: string;',
+  }
+  const run = (manifest, spec = 'pkg') => cliProject(t, source(spec), {
+    ...pkg, 'node_modules/pkg/package.json': JSON.stringify(manifest),
+  }, { compilerOptions })
+  const exports = { '.': { require: './old.d.ts', import: './new.d.ts' } }
+  for (const manifest of [{ exports }, { types: 'old.d.ts', typings: 'new.d.ts' }])
+    assert.deepEqual(run(manifest)('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  run({ exports }, 'pkg/old')('check', 2, '--v2')
+  run({ types: 'old.d.ts', typesVersions: { '*': { '*': ['new.d.ts'] } } })('check', 2, '--v2')
+  const relative = cliProject(t, source('./lib'), {
+    'src/lib.ts': 'export const x = "wrong";', 'src/shim.ts': 'export const x = 1;',
+  }, { compilerOptions: { ...compilerOptions, paths: { './lib': ['./src/shim.ts'] } } })
+  assert.deepEqual(relative('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('explicit TypeScript extensions distinguish type-only and value imports', t => {
+  for (const [module, moduleResolution, ext] of [['ESNext', 'Bundler', 'ts'], ['NodeNext', 'NodeNext', 'd.ts']]) {
+    const compilerOptions = { strict: true, target: 'ES2022', types: [], module, moduleResolution, noEmit: true }
+    const files = { 'package.json': '{"type":"module"}', ['src/lib.' + ext]: 'export type T = number; export declare const x: number;' }
+    const value = 'import { x } from "./lib.' + ext + '"; export const y = x;'
+    cliProject(t, value, files, { compilerOptions })('check', 2, '--v2')
+    cliProject(t, value, files, { compilerOptions: { ...compilerOptions, allowImportingTsExtensions: true } })('check', ext === 'ts' ? 0 : 2, '--v2')
+    cliProject(t, 'import type { T } from "./lib.' + ext + '"; export const y: T = 1;', files, { compilerOptions })('check', 0, '--v2')
+  }
+})
+
+test('implicit module detection applies to typed extensions and Node defaults', t => {
+  for (const [module, ext] of [['ESNext', 'mts'], ['ESNext', 'cts'], ['NodeNext', 'ts'], ['Node16', 'ts']]) {
+    const name = 'src/main.' + ext
+    const run = cliProject(t, '', { [name]: 'const unused = 1;' }, {
+      compilerOptions: { strict: true, target: 'ES2022', types: [], module, moduleResolution: module === 'ESNext' ? 'Bundler' : module, noUnusedLocals: true },
+      files: [name], include: [],
+    })
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [6133])
+  }
+})
+
+test('wildcard extension priority preserves explicit roots and imported siblings', t => {
+  const config = { compilerOptions: { strict: true, types: [], jsx: 'preserve' }, include: ['src/**/*'] }
+  const files = { 'src/a.tsx': 'export const bad: number = "wrong";', 'src/a.ts': 'export const good = 1;' }
+  cliProject(t, '', files, config)('check', 0, '--v2')
+  cliProject(t, '', {
+    'src/b.d.ts': 'export type Bad = Missing;', 'src/b.tsx': 'export const good = 1;',
+    'src/c.d.mts': 'export type Bad = Missing;', 'src/c.mts': 'export const good = 1;',
+    'src/d.d.cts': 'export type Bad = Missing;', 'src/d.cts': 'export const good = 1;',
+  }, config)('check', 0, '--v2')
+  for (const run of [
+    cliProject(t, '', files, { ...config, files: ['src/a.tsx'] }),
+    cliProject(t, 'import { bad } from "./a.jsx"; export const x = bad;', files, config),
+    cliProject(t, '', files, { ...config, include: ['src/**/*.tsx'] }),
+  ]) assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })

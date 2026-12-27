@@ -290,7 +290,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
     if (prevWasDot) return false
     if (prevIsWord) return REGEX_PREV_KEYWORDS.has(prev)
     if (prev === ')') return headerClosed
-    if (prev === '}') return closedBlock && prevLine !== line
+    if (prev === '}') return closedBlock
     // `</`は閉じタグで、`<`の後に正規表現は来ない。
     return prev !== 'literal' && prev !== ']' && prev !== '<'
   }
@@ -424,7 +424,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       } else if (!prevWasDot && scope.kind === 'block') {
         const nextCh = text[peekNext(i).pos] ?? ''
         if (DECLARATION_BODIES.has(word)) {
-          if (nextCh === '{' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
+          if (nextCh === '{' || (word === 'class' && nextCh === '<') || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
         } else if (word === 'case' || (word === 'default' && nextCh === ':')) scope.pendingColons = 1
         else if (starts && (nextCh === ':' || nextCh === '?')) {
           if (nextCh === ':') scope.pendingColons = 1
@@ -437,7 +437,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       } else if (!prevWasDot && word === 'class') {
         // 引数やプロパティの値になるクラス式。
         const nextCh = text[peekNext(i).pos] ?? ''
-        if (nextCh === '{' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
+        if (nextCh === '{' || nextCh === '<' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
       }
       token(word, true)
       continue

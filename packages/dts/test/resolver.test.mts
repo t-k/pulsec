@@ -90,3 +90,13 @@ test('global and sticky externals match independently across importers', () => {
     for (const from of ['a.ts', 'b.ts']) assert.equal(resolver.resolve(from, './dep').external, true);
   }
 });
+
+test('dynamic imports require a complete literal argument and decode escapes', async () => {
+  const { default: resolver } = await import('../dist/resolver.cjs');
+  assert.deepEqual(resolver.extractModuleSpecifiers(String.raw`
+    import("./views/" + name + ".js");
+    import("./a.js" /* end */);
+    import('./b.json' /* options */, { with: { type: "json" } });
+    import("a\\b");
+  `), ['./a.js', './b.json', 'a\\b']);
+});

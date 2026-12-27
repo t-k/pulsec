@@ -167,3 +167,42 @@ test('style sheets and hot updates follow an alias', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('explicit external wins over a paths mapping for a builtin', () => {
+  const files = {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { events: ['./shim.ts'] } } }),
+    'main.ts': 'import { value } from "events"; export default value;',
+    'shim.ts': 'export const value = "local-shim";',
+  };
+  assert.match(bundle({ entry: 'main.ts', files }).code, /local-shim/);
+  const { code } = bundle({ entry: 'main.ts', files, external: ['events'] });
+  assert.match(code, /from\s*["']events["']/);
+  assert.doesNotMatch(code, /local-shim/);
+});
+
+test('relative virtual baseUrl uses its declaring directory once', async () => {
+  const files = {
+    'app/tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: 'src' } }),
+    'app/main.ts': 'import value from "dep"; export default value;',
+    'app/src/dep.ts': 'export default 1;',
+    'app/app/src/dep.ts': 'export default 2;',
+  };
+  assert.equal(await load(bundle({ entry: 'app/main.ts', files }).code), 1);
+});
+
+test('.jsx substitutions follow HMR priority on disk and in memory', async () => {
+  const files: Record<string, string> = { 'main.ts': 'export { x as default } from "./dep.jsx";' };
+  const order = ['tsx', 'ts', 'jsx', 'js'];
+  for (const ext of order) files['dep.' + ext] = 'export const x = "' + ext + '";';
+  const cwd = project(files);
+  try {
+    for (const ext of order) {
+      assert.equal(await load(bundle({ entry: 'main.ts', files }).code), ext);
+      assert.equal(await load(bundle({ entry: 'main.ts', cwd }).code), ext);
+      delete files['dep.' + ext];
+      fs.unlinkSync(path.join(cwd, 'dep.' + ext));
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

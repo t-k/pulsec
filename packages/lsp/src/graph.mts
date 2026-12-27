@@ -83,6 +83,9 @@ export interface UnusedName extends Span {
 interface Aliases {
   tsconfig: unknown
   compiledPaths: unknown
+  compiledRefProjects: unknown
+  rootProjectScope: unknown
+  ownerProjectCache: unknown
 }
 
 /** Location of `local` inside an import statement, or the whole statement. */
@@ -178,8 +181,8 @@ export class ProjectGraph {
    */
   private resolveAliases(resolver: ReturnType<typeof createResolver>): void {
     const target = resolver as unknown as Aliases & Pick<typeof resolver, 'resolve'>
-    const { tsconfig, compiledPaths } = target
-    const none: Aliases = { tsconfig, compiledPaths }
+    const { tsconfig, compiledPaths, compiledRefProjects, rootProjectScope, ownerProjectCache } = target
+    const none: Aliases = { tsconfig, compiledPaths, compiledRefProjects, rootProjectScope, ownerProjectCache }
     const projects = new Map<string, Aliases>()
     const aliasesOf = (project: string): Aliases => {
       let aliases = projects.get(project)
@@ -206,6 +209,9 @@ export class ProjectGraph {
         }
         target.tsconfig = aliases.tsconfig
         target.compiledPaths = aliases.compiledPaths
+        target.compiledRefProjects = aliases.compiledRefProjects
+        target.rootProjectScope = aliases.rootProjectScope
+        target.ownerProjectCache = aliases.ownerProjectCache
       }
       return resolveModule(from, specifier, mode)
     }

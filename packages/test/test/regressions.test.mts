@@ -203,3 +203,23 @@ test('call matchers show the recorded calls', () => {
   for (let i = 0; i < 100; i++) fn(i);
   assert.match(failure(() => expect(fn).toHaveBeenCalledTimes(3)).message, /82 more calls/);
 });
+
+test('arrayContaining replays both sides of one-shot comparisons', () => {
+  class Once {
+    #it: IterableIterator<number>;
+    constructor(...items: number[]) { this.#it = items.values(); }
+    [Symbol.iterator]() { return this.#it; }
+  }
+  expect([new Once(1), new Once()]).not.toEqual(expect.arrayContaining([new Once(2)]));
+  expect([new Once(1), new Once(2, 3)]).toEqual(expect.arrayContaining([new Once(2, 3)]));
+  expect([new Once(1, 2), new Once(1)]).toEqual(expect.arrayContaining([new Once(1), new Once(1, 2)]));
+});
+
+test('Error fields support asymmetric matchers without losing intrinsic checks', () => {
+  const actual = Object.assign(new Error('x', { cause: 42 }), { code: 'E' });
+  const sample = (message: string, cause: unknown, code: unknown) => Object.assign(new Error(message, { cause }), { code });
+  expect(actual).toEqual(sample('x', expect.any(Number), expect.any(String)));
+  expect(actual).not.toEqual(sample('y', 42, expect.any(String)));
+  expect(actual).not.toEqual(sample('x', 43, expect.any(String)));
+  expect(actual).not.toEqual(sample('x', 42, expect.any(Number)));
+});

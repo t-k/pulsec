@@ -55,6 +55,16 @@ class TestAntiSlackingGates(unittest.TestCase):
                 cpc.print_stats(set(rows), set(), rows, set(), root=root)
             self.assertIn("entry refs:1, legacy file-only refs:1", output.getvalue())
 
+            self.assertIn("direct fn-in-harness:1", output.getvalue())
+            with (root / harness).open("a") as out:
+                out.write("static void an_arena_free(void *a) { (void)a; }\n")
+            with self.assertRaises(SystemExit):
+                read("#proof_arena")
+            legacy = {("native/compiler/analyzer.c", "an_arena_free"): {"check_ref": harness, "blocker": "ALLOC"}}
+            with patch.object(cpc, "scan_files", return_value=set()), redirect_stdout(io.StringIO()) as output:
+                cpc.print_stats(set(legacy), set(), legacy, set(), root=root)
+            self.assertIn("direct fn-in-harness:0", output.getvalue())
+
     def _validate(self, c_src, contracts_names, exceptions_map, path="native/compiler/sample.c"):
         fns, bodies = cpc.functions_and_bodies(c_src, path)
         all_fns = {(path, f) for f in fns}

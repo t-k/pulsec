@@ -169,6 +169,28 @@ process.stdout.write(JSON.stringify(args[0] === 'check' ? [entry] : []), () => p
   assert.deepEqual(result?.diagnostics.map((d) => d.message), [ws.at('tsconfig.app.json')])
 })
 
+test('solution aliases work without the TypeScript JS API', (t) => {
+  const source = 'import "@b"\n'
+  const ws = workspace(t, {
+    'tsconfig.json': '{ /* solution */ "files": [], "references": [{"path":"./other.json"},{"path":"./app.json"},], }',
+    'other.json': { include: ['tools'], compilerOptions: { paths: { '@b': ['./wrong.ts'] } } },
+    'app.json': { include: ['src/**/*.ts'], compilerOptions: { paths: { '@b': ['./src/b.ts'] } } },
+    'src/a.ts': source,
+    'src/b.ts': 'import "./a"\n',
+  })
+  const before = process.env.PULSEC_TS_PATH
+  process.env.PULSEC_TS_PATH = ws.at('missing.cjs')
+  t.after(() => {
+    if (before === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = before
+  })
+  assert.equal(new ProjectLocator().tsconfigFor(ws.at('src/a.ts'), ws.dir), ws.at('app.json'))
+  for (const tsconfig of [undefined, ws.at('tsconfig.json')]) {
+    const found = diagnoseDocument(ws.uri('src/a.ts'), source, { roots: [ws.dir], check: false, lint: false, tsconfig })
+    assert.ok(codes(found).includes('pulsec/no-circular-dependency'))
+  }
+})
+
 test('exports that are only imported through aliases are used', (t) => {
   const util = 'import { page } from "@/page"\nexport const a = 1\nexport const b = () => page\nexport const lonely = 2\n'
   const page = 'import { b } from "@/util"\nexport const page = () => b\n'

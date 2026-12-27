@@ -55,6 +55,24 @@ function assertOutput(run: Run, expected: string): void {
 }
 
 describe('review regressions', { concurrency: 8 }, () => {
+  test('spread preserves dynamic import in CommonJS', t => {
+    const cwd = project(t, { 'entry.cts': 'export const obj = { ...import("./dep.mjs") };' });
+    const code = transformFile(path.join(cwd, 'entry.cts'))!.code;
+    assert.match(code, /\bimport\s*\(/);
+    assert.doesNotMatch(code, /\brequire\s*\(/);
+  });
+
+  test('encoded relative imports prefer TypeScript and preserve URL suffixes', t => {
+    const cwd = project(t, { 'a b.js': '', 'a b.ts': '' });
+    const parentURL = pathToFileURL(path.join(cwd, 'entry.mts')).href;
+    for (const cache of [false, new LoaderFsCache()] as const) {
+      const { resolve } = createHooks({ cache });
+      const context = { conditions: ['import'], importAttributes: {}, parentURL };
+      const result = resolve('./a%20b.js?q=%23#part', context, () => assert.fail('fell through'));
+      assert.equal(result.url, new URL('./a%20b.ts?q=%23#part', parentURL).href);
+    }
+  });
+
   // 1. CommonJSの中の`require()`
   const nested = {
     'package.json': manifest('commonjs'),

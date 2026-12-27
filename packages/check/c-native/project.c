@@ -606,7 +606,7 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       if (directory(pkg_root)) {
         manifest = read_json(a, join(a, pkg_root, "package.json"));
         Json *versions = get(manifest, "typesVersions");
-        for (Json *k = definitely_typed && versions ? versions->child : NULL; k; k = k->next)
+        for (Json *k = (definitely_typed || mode != LOOKUP_AUX) && versions ? versions->child : NULL; k; k = k->next)
           if (!k->key || !is_old_types_version((const uint8_t *)k->key, strlen(k->key))) {
             *stop = true;
             return NULL;
@@ -731,9 +731,9 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
   }
   if (!found && directory(base)) {
     Json *pkg = read_json(a, join(a, base, "package.json"));
-    const char *entry = value(pkg, config ? "tsconfig" : "types");
+    const char *entry = value(pkg, config ? "tsconfig" : "typings");
     if (!entry && !config)
-      entry = value(pkg, "typings");
+      entry = value(pkg, "types");
     if (entry && entry[0]) {
       if (!is_package_entry((const uint8_t *)entry, strlen(entry))) {
         *stop = true;
@@ -1641,9 +1641,10 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
      module. Package lookup and tsconfig path aliases do not apply. */
   if (edge->reference)
     edge->target = add(p, join(a, dir, edge->spec), false, edge);
-  Json *mapping = edge->reference ? NULL : get(config->paths, edge->spec);
+  bool use_paths = !edge->reference && !is_relative_or_abs_spec((uint8_t)edge->spec[0]);
+  Json *mapping = use_paths ? get(config->paths, edge->spec) : NULL;
   const char *capture = NULL;
-  if (!mapping && config->paths && config->paths->kind == '{' && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
+  if (use_paths && !mapping && config->paths && config->paths->kind == '{') {
     size_t length = strlen(edge->spec), best = 0;
     for (Json *pattern = config->paths->child; pattern; pattern = pattern->next) {
       const char *star = strchr(pattern->key, '*');
@@ -1670,7 +1671,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     if (!edge->target)
       target = locate(a, paths_base, spec, false, LOOKUP_AUX);
   }
-  if (!target && !edge->target && !edge->reference && config->base_url && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
+  if (!target && !edge->target && use_paths && config->base_url) {
     const char *spec = join(a, config->base_url, edge->spec);
     edge->target = first_candidate(p, config->base_url, spec);
     if (!edge->target)
@@ -1681,7 +1682,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     if (!edge->target) {
       LookupMode mode = config->node_format ? (m->disallow_import_meta ? LOOKUP_NODE_REQUIRE : LOOKUP_NODE_IMPORT)
                         : config->bundler ? LOOKUP_BUNDLER
-                        : config->resolution ? LOOKUP_NODE10 : LOOKUP_AUX;
+                        : LOOKUP_NODE10;
       target = locate(a, dir, edge->spec, false, mode);
     }
   }
@@ -1730,6 +1731,12 @@ static bool discover_span_valid(uint32_t start, uint32_t end, size_t size)
   return start < end && (size_t)end <= size;
 }
 
+/* Keep analyzer flags until resolution without changing the shared Edge ABI. */
+typedef struct {
+  Edge edge;
+  uint32_t flags;
+} DiscoveredEdge;
+
 /* Each discovery job owns its module and arena. The caller alone resolves
    edges and extends the file list after the workers have joined. */
 static void discover(const Project *p, Module *m) {
@@ -1765,7 +1772,7 @@ static void discover(const Project *p, Module *m) {
             close += strspn(close, " \t");
             const char *path = format(a, "%.*s", (int)(stop - start), start);
             if (end - close == 2 && !strncmp(close, "/>", 2) && (ends(path, ".ts") || ends(path, ".tsx"))) {
-              Edge *edge = NEW(a, Edge);
+              Edge *edge = &NEW(a, DiscoveredEdge)->edge;
               edge->start = (unsigned)(quote - m->source);
               edge->spec = path;
               edge->reference = true;
@@ -1800,7 +1807,9 @@ static void discover(const Project *p, Module *m) {
       m->unresolved = true;
       continue;
     }
-    Edge *edge = NEW(a, Edge);
+    DiscoveredEdge *record = NEW(a, DiscoveredEdge);
+    record->flags = r[0] >> 8;
+    Edge *edge = &record->edge;
     edge->start = r[3] - 1;
     edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
     *tail = edge;
@@ -1918,11 +1927,18 @@ bool load_project(Project *p, const char *path) {
       ((c.inline_sources || c.source_root) && !c.source_map && !c.inline_map) || (c.source_map && c.inline_map) ||
       ((p->isolated || p->verbatim) && c.preserve_const_enums && c.preserve_const_enums->kind == 'f'))
     p->unsupported_config = true;
+  bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
+  c.node_format = node_format;
+  /* TypeScript 6 defaults all other supported module kinds to Bundler. */
+  if (!c.resolution)
+    c.resolution = node_format ? c.module : "bundler";
+  c.bundler = !strcasecmp(c.resolution, "bundler");
+  p->force_modules |= node_format;
   const char *widened = NULL;
   if (!p->lint && c.strict_member && !p->strict)
     widened = c.strict_member;
   /* この条件の下では、allowSyntheticDefaultImportsは明示しなくても有効になる。 */
-  else if (!p->lint && c.synthetic_default && !c.es_interop && !(c.resolution && !strcasecmp(c.resolution, "bundler")) &&
+  else if (!p->lint && c.synthetic_default && !c.es_interop && !c.bundler &&
            !(c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16") ||
                           !strcasecmp(c.module, "preserve"))))
     widened = "allowSyntheticDefaultImports";
@@ -2016,11 +2032,8 @@ bool load_project(Project *p, const char *path) {
     p->segmenter = segmenter_lib(c.target);
   }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
-  bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
-  c.node_format = node_format;
-  c.bundler = c.resolution ? !strcasecmp(c.resolution, "bundler") : c.module && !strcasecmp(c.module, "preserve");
   bool node_resolution = c.resolution && (!strcasecmp(c.resolution, "nodenext") || !strcasecmp(c.resolution, "node16"));
-  if ((node_format && c.resolution && strcasecmp(c.resolution, c.module)) || (node_resolution && !node_format)) {
+  if ((node_format && strcasecmp(c.resolution, c.module)) || (node_resolution && !node_format)) {
     p->unsupported_config = true;
     if (!p->unsupported_reason)
       p->unsupported_reason = "unsupported module/moduleResolution combination";
@@ -2081,6 +2094,35 @@ bool load_project(Project *p, const char *path) {
     return true;
   }
   bool ts_specs = c.ts_extensions && (c.no_emit || c.declaration_only);
+  /* Filter only enumerated roots. Removing a shadowed file from the index
+     lets a later explicit import load it as a dependency. */
+  size_t kept = explicit_count;
+  for (size_t j = explicit_count; j < p->count; j++) {
+    Module *file = p->files[j];
+    const char *path = file->path;
+    bool shadowed = false;
+    if (file->tsx || file->declaration) {
+      const char *ext = file->tsx ? ".tsx" : ends(path, ".d.ts") ? ".d.ts" : ends(path, ".d.mts") ? ".d.mts" : ".d.cts";
+      const char *higher[] = {eq(ext, ".d.mts") ? ".mts" : eq(ext, ".d.cts") ? ".cts" : ".ts",
+                              eq(ext, ".d.ts") ? ".tsx" : NULL, NULL};
+      for (size_t k = 0; higher[k] && !shadowed; k++) {
+        const char *candidate = format(a, "%.*s%s", (int)(strlen(path) - strlen(ext)), path, higher[k]);
+        for (Module *other = *path_slot(p, candidate); other; other = other->hash_next)
+          if (other->root && eq(other->path, candidate)) {
+            shadowed = true;
+            break;
+          }
+      }
+    }
+    if (shadowed) {
+      Module **slot = path_slot(p, path);
+      while (*slot != file)
+        slot = &(*slot)->hash_next;
+      *slot = file->hash_next;
+    } else
+      p->files[kept++] = file;
+  }
+  p->count = kept;
   qsort(p->files + explicit_count, p->count - explicit_count, sizeof(Module *), root_order);
   run_phase(p, DISCOVER);
   size_t i = 0;
@@ -2118,7 +2160,7 @@ bool load_project(Project *p, const char *path) {
         dir = parent(a, dir);
       }
     }
-    if (!m->declaration && (node_esm || (node_format && ends(m->path, ".cts"))))
+    if (!m->declaration && (node_esm || ends(m->path, ".mts") || ends(m->path, ".cts")))
       m->is_module = true;
     m->disallow_import_meta = (node_format && !node_esm) ||
                               (c.module && (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "es2015") ||
@@ -2165,14 +2207,30 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || p->check_v2 || !edge->reexport)
         resolve_edge(p, &c, m, edge);
+      uint32_t flags = ((DiscoveredEdge *)edge)->flags;
+      bool type_only = (flags & TMT_AN_FLAG_TYPE_ONLY) != 0;
       bool check_spec = node_esm && !edge->reference && (edge->spec[0] == '.' || p->verbatim);
       unsigned kind = check_spec ? nodenext_spec_kind((const uint8_t *)edge->spec, strlen(edge->spec)) : 1u;
       bool accepted = kind == 1u ||
                       (edge->target && js_extension_len((const uint8_t *)edge->spec, strlen(edge->spec)) == 4u);
-      if (ts_specs && (kind == 2u || (kind == 3u && c.has_jsx))) {
+      bool declaration_spec = ends(edge->spec, ".d.ts") || ends(edge->spec, ".d.mts") || ends(edge->spec, ".d.cts");
+      if (check_spec && ((declaration_spec && edge->spec[0] == '.') ||
+                         ((ts_specs || type_only || m->declaration) && (kind == 2u || (kind == 3u && c.has_jsx))))) {
         /* 指定子が指すファイルそのものに解決できたときだけ受け付ける。nodenextはディレクトリや別の拡張子を補わない。 */
         const char *file = strrchr(edge->spec, '/');
         accepted = file && edge->target && ends(edge->target->path, file);
+      }
+      if (!p->lint && !edge->reference && !type_only && edge->target &&
+          is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
+        const char *spec = edge->spec;
+        bool invalid = declaration_spec ? !(flags & TMT_AN_FLAG_SIDE_EFFECT)
+                                   : !ts_specs && !m->declaration &&
+                                         (ends(spec, ".ts") || ends(spec, ".tsx") || ends(spec, ".mts") || ends(spec, ".cts"));
+        if (invalid) {
+          m->unsupported = true;
+          if (!m->unsupported_reason)
+            m->unsupported_reason = declaration_spec ? "value import of declaration file" : "TypeScript import extension";
+        }
       }
       if (!accepted) {
         m->unsupported = true;

@@ -124,3 +124,32 @@ test('HMR devServer validates Host header against DNS rebinding', async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('unused patterns still evaluate keys, defaults, getters and iterators', async () => {
+  for (const treeshake of [true, false]) {
+    const run = source => evalEsm(bundle({ entry: 'main.js', files: { 'main.js': source }, treeshake }).code);
+    const mod = await run(`
+      export let n = 0;
+      const { [++n]: unused } = {};
+      const { a = ++n } = {};
+      const { b } = { get b() { ++n; } };
+      const [c] = { [Symbol.iterator]() { ++n; return [1].values(); } };
+    `);
+    assert.equal(mod.n, 4);
+    await assert.rejects(run('const {} = null;'), TypeError);
+    await assert.rejects(run('const [] = {};'), TypeError);
+  }
+});
+
+test('a destructuring default cannot prove the namespace receiver is unused', async () => {
+  for (const binding of [
+    '{ f = () => 0 } = { f: function () { return this !== undefined; } }',
+    '[f = () => 0] = [function () { return this !== undefined; }]',
+  ]) {
+    const files = {
+      'main.js': 'import * as ns from "./dep.js"; export default ns.f();',
+      'dep.js': `export const ${binding};`,
+    };
+    assert.equal((await evalEsm(bundle({ entry: 'main.js', files }).code)).default, true);
+  }
+});

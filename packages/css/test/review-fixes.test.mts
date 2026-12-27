@@ -166,3 +166,15 @@ test('strings end at an unescaped newline', () => {
     assert.match(minifyCss(`a{x:"b${newline};}c{d:e}`), /^a\{x:"b\n ?\}c\{d:e\}$/);
   }
 });
+
+test('image-set rebases string candidates and leaves type strings alone', () => {
+  const source = `a{background:image-set("img.png" 1x,url(img2.png) 2x, /*c*/ 'hi.png?v#x' type("image/png") 3x);content:"img.png"}`;
+  const { code } = bundleCss({ entries: ['src/a.css'], vfiles: { 'src/a.css': source }, outdir: 'dist' });
+  assert.equal(code, source.replace('img.png', '../src/img.png').replace('img2.png', '../src/img2.png').replace('hi.png', '../src/hi.png'));
+});
+
+test('hex shortening respects escaped hash continuations', () => {
+  const source = String.raw`a{color:#aabbcc\64 d}`;
+  assert.equal(minifyCss(source), source);
+  assert.equal(minifyCss('a{color:#aabbcc}'), 'a{color:#abc}');
+});

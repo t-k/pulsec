@@ -2,7 +2,10 @@ import { inspect, isDeepStrictEqual, types } from 'node:util';
 
 /** 'equal' ignores undefined properties, 'strict' does not, 'subset' only requires what the expected value names. */
 export type Mode = 'equal' | 'strict' | 'subset';
-type Seen = [object, object][];
+type Seen = {
+  pairs: [object, object][];
+  streams: Map<Iterable<unknown>, { iterator: Iterator<unknown>; items: unknown[]; done: boolean }>;
+};
 
 const KEYED = new Set(['[object Object]', '[object Array]', '[object Arguments]']);
 const tag = (value: unknown): string => Object.prototype.toString.call(value);
@@ -47,20 +50,34 @@ function hidesItems(root: object): boolean {
   return false;
 }
 
-/** Stops at the first difference, so that only equal iterables have to be finite. */
-function sameItems(actual: Iterable<unknown>, expected: Iterable<unknown>, same: (actual: unknown, expected: unknown) => boolean): boolean {
-  const items = actual[Symbol.iterator]();
-  for (const item of expected) {
-    const next = items.next();
-    if (next.done) return false;
-    if (!same(next.value, item)) {
-      items.return?.();
-      return false;
-    }
+// Candidate matching can revisit either iterable. Replay only the prefix already read.
+function* replay(value: Iterable<unknown>, seen: Seen): Generator<unknown> {
+  let stream = seen.streams.get(value);
+  if (!stream) {
+    stream = { iterator: value[Symbol.iterator](), items: [], done: false };
+    seen.streams.set(value, stream);
   }
-  if (items.next().done) return true;
-  items.return?.();
-  return false;
+  for (let i = 0; ; i++) {
+    if (i === stream.items.length) {
+      if (stream.done) return;
+      const next = stream.iterator.next();
+      if (next.done) {
+        stream.done = true;
+        return;
+      }
+      stream.items.push(next.value);
+    }
+    yield stream.items[i];
+  }
+}
+
+function sameItems(actual: Iterable<unknown>, expected: Iterable<unknown>, same: (actual: unknown, expected: unknown) => boolean, seen: Seen): boolean {
+  const items = replay(actual, seen);
+  for (const item of replay(expected, seen)) {
+    const next = items.next();
+    if (next.done || !same(next.value, item)) return false;
+  }
+  return !!items.next().done;
 }
 
 class Asymmetric {
@@ -79,20 +96,29 @@ class Asymmetric {
   }
 }
 
-export function equals(actual: unknown, expected: unknown, mode: Mode, seen: Seen = []): boolean {
+export function equals(actual: unknown, expected: unknown, mode: Mode): boolean {
+  const seen: Seen = { pairs: [], streams: new Map() };
+  try {
+    return match(actual, expected, mode, seen);
+  } finally {
+    for (const stream of seen.streams.values()) if (!stream.done) stream.iterator.return?.();
+  }
+}
+
+function match(actual: unknown, expected: unknown, mode: Mode, seen: Seen): boolean {
   if (expected instanceof Asymmetric) return expected.matches(actual, seen);
   if (actual instanceof Asymmetric) return actual.matches(expected, seen);
   if (Object.is(actual, expected)) return true;
   if (typeof actual !== 'object' || typeof expected !== 'object' || !actual || !expected) return false;
   // Values without matchers or ignorable properties need no traversal of our own.
-  if (mode !== 'subset' && !seen.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual)) return true;
+  if (mode !== 'subset' && !seen.pairs.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual)) return true;
   // A pair already under comparison is a cycle: it holds unless something else differs.
-  if (seen.some(([a, e]) => a === actual && e === expected)) return true;
-  seen.push([actual, expected]);
+  if (seen.pairs.some(([a, e]) => a === actual && e === expected)) return true;
+  seen.pairs.push([actual, expected]);
   try {
     return compare(actual, expected, mode, seen);
   } finally {
-    seen.pop();
+    seen.pairs.pop();
   }
 }
 
@@ -110,9 +136,9 @@ function paired<T>(actual: T[], expected: T[], same: (actual: T, expected: T) =>
 }
 
 function compare(actual: object, expected: object, mode: Mode, seen: Seen): boolean {
-  const same = (a: unknown, e: unknown): boolean => equals(a, e, mode, seen);
+  const same = (a: unknown, e: unknown): boolean => match(a, e, mode, seen);
   const kind = tag(expected);
-  const itemsDiffer = (): boolean => opaque(expected) && !(opaque(actual) && sameItems(actual, expected, same));
+  const itemsDiffer = (): boolean => opaque(expected) && !(opaque(actual) && sameItems(actual, expected, same, seen));
   if (mode === 'subset' && !Array.isArray(expected) && KEYED.has(kind)) {
     if (itemsDiffer()) return false;
     return keys(expected).every(key => key in actual && same(Reflect.get(actual, key), Reflect.get(expected, key)));
@@ -133,11 +159,13 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
     const extra = entries.filter(([key]) => !expected.has(key));
     const missing = ([...expected] as [unknown, unknown][]).filter(([key]) => !actual.has(key));
     if (!paired(extra, missing, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev))) return false;
+  } else if (types.isNativeError(expected) || types.isNativeError(actual)) {
+    if (!types.isNativeError(actual) || !types.isNativeError(expected)) return false;
+    if (!['name', 'message', ...errorKeys].every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;
   } else if (!KEYED.has(kind)) {
-    // Dates, errors, typed arrays and other built-ins keep Node's comparison.
+    // Dates, typed arrays and other built-ins keep Node's comparison.
     if (!isDeepStrictEqual(actual, expected)) return false;
     if (ArrayBuffer.isView(expected)) return true;
-    if (types.isNativeError(expected) && !errorKeys.every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;
   }
   if (itemsDiffer()) return false;
   if (mode === 'strict') {
@@ -170,12 +198,12 @@ export const asymmetric = {
     if (typeof object !== 'object' || !object) throw new TypeError('expect.objectContaining requires an object');
     return new Asymmetric('objectContaining', [object], (value, seen) =>
       (typeof value === 'object' || typeof value === 'function') && value !== null &&
-      keys(object).every(key => key in value && equals(Reflect.get(value, key), Reflect.get(object, key), 'equal', seen)));
+      keys(object).every(key => key in value && match(Reflect.get(value, key), Reflect.get(object, key), 'equal', seen)));
   },
   arrayContaining(array: readonly unknown[]): any {
     if (!Array.isArray(array)) throw new TypeError('expect.arrayContaining requires an array');
     return new Asymmetric('arrayContaining', [array], (value, seen) =>
-      Array.isArray(value) && array.every(item => value.some(other => equals(other, item, 'equal', seen))));
+      Array.isArray(value) && array.every(item => value.some(other => match(other, item, 'equal', seen))));
   },
   stringContaining(substring: string): any {
     if (typeof substring !== 'string') throw new TypeError('expect.stringContaining requires a string');

@@ -729,3 +729,56 @@ test('disk caches check contents even when size and mtime are unchanged', async 
   write('D');
   assert.match((await bundleDeclarations({ entry, cache })).code, /type D/);
 });
+
+for (const bundle of [false, true]) {
+  test(`reject hard-linked declaration outputs before writing (bundle=${bundle})`, async t => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-links-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const outDir = path.join(tmp, 'types');
+    fs.mkdirSync(outDir);
+    const entries = ['first', 'x', 'y'].map(name => {
+      const file = path.join(tmp, name + '.ts');
+      fs.writeFileSync(file, `export type T = "${name}";`);
+      return file;
+    });
+    fs.writeFileSync(path.join(outDir, 'x.d.ts'), 'original');
+    fs.linkSync(path.join(outDir, 'x.d.ts'), path.join(outDir, 'y.d.ts'));
+    await assert.rejects(bundle
+      ? buildDeclarations({ bundle, entries, outDir })
+      : emitProject({ inputs: entries, rootDir: tmp, outDir }), /Output path collision/);
+    assert.equal(fs.readFileSync(path.join(outDir, 'x.d.ts'), 'utf8'), 'original');
+    assert.equal(fs.existsSync(path.join(outDir, 'first.d.ts')), false);
+  });
+}
+
+test('extensionless re-exports prefer TSX and declarations over MTS and CTS', async () => {
+  const { default: core } = await import('../dist/assemble-core.cjs');
+  for (const base of ['dep', 'dep/index']) {
+    for (const ext of ['.ts', '.tsx', '.d.ts']) {
+      const files = {
+        'main.ts': 'export type { T } from "./dep";',
+        [base + '.mts']: 'export type T = number;',
+        [base + '.cts']: 'export type T = boolean;',
+        [base + '.d.ts']: 'export type T = never;',
+        [base + ext]: 'export type T = string;',
+      };
+      const graph = core.discoverGraph('main.ts', files);
+      assert.deepEqual(graph.diagnostics, []);
+      assert.ok(graph.sources.has(base + ext));
+      const result = bundleDeclarationsSync({ entry: 'main.ts', files });
+      assert.deepEqual(result.diagnostics, []);
+      assert.match(result.code!, /type T = string/);
+    }
+  }
+});
+
+test('escaped re-export specifiers resolve and bundle using the decoded path', () => {
+  for (const spec of [String.raw`./d\u0065p.js`, String.raw`./d\u{65}p.js`, String.raw`./d\x65p.js`]) {
+    const result = bundleDeclarationsSync({ entry: 'main.ts', files: {
+      'main.ts': `export type { T } from "${spec}";`,
+      'dep.ts': 'export type T = string;',
+    } });
+    assert.deepEqual(result.diagnostics, []);
+    assert.match(result.code!, /type T = string/);
+  }
+});

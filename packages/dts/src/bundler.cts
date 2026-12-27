@@ -696,6 +696,16 @@ function toDtsPath(filePath: string): string {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
+  const stat = fs.statSync(dest, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  const key = `${stat.dev}:${stat.ino}`;
+  if (seen.has(key)) {
+    throw new Error(`Output path collision via hard link: ${seen.get(key)} and ${dest} refer to the same file`);
+  }
+  seen.set(key, dest);
+}
+
 function resolveCanonicalDest(outDirReal: string, destPath: string): string {
   const parts: string[] = [];
   let cur = destPath;
@@ -810,6 +820,7 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
   const keyForOutput = outputPathKey(outDirReal);
   const seenDest = new Map<string, string>();
   const seenRealDest = new Map<string, string>();
+  const seenInodes = new Map<string, string>();
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     if (!isWithinDir(rootDirReal, f)) {
@@ -827,6 +838,7 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
       throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
     }
     seenDest.set(destKey, f);
+    checkOutputIdentity(seenInodes, dest);
     seenRealDest.set(canonicalDest, f);
     planned.push({ file: f, dest });
   }
@@ -960,6 +972,7 @@ async function buildDeclarations(
         const keyForOutput = outputPathKey(outDirReal);
         const seenDest = new Map<string, string>();
         const seenRealDest = new Map<string, string>();
+        const seenInodes = new Map<string, string>();
         for (let i = 0; i < entryNames.length; i++) {
           const name = entryNames[i];
           const fileName = name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')
@@ -976,6 +989,7 @@ async function buildDeclarations(
             throw new Error(`Output path collision via symlink: "${seenRealDest.get(canonicalDest)}" and "${name}" both map to ${canonicalDest}`);
           }
           seenDest.set(destKey, name);
+          checkOutputIdentity(seenInodes, dest);
           seenRealDest.set(canonicalDest, name);
           plannedWrites.push({ name, dest });
         }

@@ -26,8 +26,8 @@ interface BuiltinOptions {
   include?: PatternList;
   exclude?: PatternList;
   jsxInject?: string;
-  jsxRefreshInclude?: unknown;
-  jsxRefreshExclude?: unknown;
+  jsxRefreshInclude?: PatternList;
+  jsxRefreshExclude?: PatternList;
   jsx?: unknown;
   [key: string]: unknown;
 }
@@ -48,6 +48,7 @@ interface BuiltinTransformResult {
 type BuiltinTransform = (code: string, filename: string, options: Record<string, unknown>) => Promise<BuiltinTransformResult>;
 
 interface ViteModule {
+  createFilter(include?: PatternList, exclude?: PatternList): (id: string) => boolean;
   transformWithOxc?: BuiltinTransform;
   transformWithEsbuild?: BuiltinTransform;
 }
@@ -241,8 +242,17 @@ function createBuiltinDelegate(
     await assertKeepsMetadata(delegation);
     const result = await runBuiltin(code, delegation, sourceMap, runsInNode);
     if (!lowersSolidJsx(delegation)) {
-      const inject = builtin && builtin.jsxInject;
-      return inject && !builtinHandles(builtin, delegation.id) && /\.[jt]sx\b/.test(delegation.id) ? { ...result, code: `${inject};${result.code}` } : result;
+      const setting = builtin;
+      if (!setting || !setting.jsxInject || !/\.[jt]sx\b/.test(delegation.id)) return result;
+      // Match the downstream plugin exactly before taking over its injection.
+      const { createFilter } = await viteModule!;
+      const filter = createFilter(setting.include || DEFAULT_INCLUDE, setting.exclude || DEFAULT_EXCLUDE);
+      const refresh = setting.jsxRefreshInclude || setting.jsxRefreshExclude
+        ? createFilter(setting.jsxRefreshInclude, setting.jsxRefreshExclude)
+        : undefined;
+      const id = delegation.id;
+      if (filter(id) || filter(cleanUrl(id)) || refresh?.(id)) return result;
+      return { ...result, code: `${setting.jsxInject};${result.code}` };
     }
     // Vite has removed the types and set the class semantics. What is left is JSX for pulsec to lower.
     const file = delegation.virtualId.replace(/\.[jt]sx$/i, '.jsx');

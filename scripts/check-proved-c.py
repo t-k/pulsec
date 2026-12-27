@@ -498,10 +498,12 @@ def read_exceptions(root=ROOT):
             errors.append(f"{EXCEPTIONS}:{number}: missing check_ref for {path}:{fn_name}")
             continue
         # Keep migrated entries mandatory even in shallow checkouts without a base.
-        requires_entry = path == "native/compiler/analyzer.c" and fn_name in {
+        requires_entry = (path == "native/compiler/analyzer.c" and fn_name in {
             "an_arena_alloc", "an_arena_free", "an_convert_offsets_to_utf16",
             "an_process_batch_item", "an_root_sym_ht_grow", "an_set_group", "tmt_analyze_batch_free",
-        }
+        }) or (path == "native/compiler/bundler.c" and fn_name in {
+            "ensure_resolved_exports", "ensure_resolved_exports_dag",
+        })
         direct = False
         for ref_item in ref_items:
             ref_path = ref_item.split("#", 1)[0].strip()
@@ -523,7 +525,9 @@ def read_exceptions(root=ROOT):
                     continue
                 _, bodies = functions_and_bodies((root / ref_path).read_text(), ref_path)
                 body = bodies.get(entry, "").partition("{")[2]
-                if not re.search(rf"\b{re.escape(fn_name)}\s*\(", body):
+                if fn_name in bodies:
+                    errors.append(f"{EXCEPTIONS}:{number}: {ref_item} defines a local stub for {fn_name}")
+                elif not re.search(rf"\b{re.escape(fn_name)}\s*\(", body):
                     errors.append(f"{EXCEPTIONS}:{number}: {ref_item} must directly call {fn_name}")
                 else:
                     direct = True
@@ -811,7 +815,10 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
     # Formal alternative verification breakdown (only counting CI-registered harnesses/specs)
     cbmc_files = registered_cbmc_files(root=root)
     tla_files = registered_tla_files(root=root)
-    cbmc_texts = {f: (root / f).read_text(errors="replace") for f in cbmc_files if (root / f).is_file()}
+    cbmc_bodies = {
+        f: functions_and_bodies((root / f).read_text(errors="replace"), f)[1]
+        for f in cbmc_files if (root / f).is_file()
+    }
     entry_refs = file_refs = 0
     tmc_cnt = 0
     tmc_direct = 0
@@ -830,8 +837,12 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
         matched_cbmc = [r for r in refs if r in cbmc_files]
         if matched_cbmc:
             tmc_cnt += 1
-            fn_pat = re.compile(rf"\b{re.escape(fn_name)}\b")
-            if any(fn_pat.search(cbmc_texts.get(r, "")) for r in matched_cbmc):
+            fn_pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(")
+            if any(
+                fn_name not in cbmc_bodies.get(r, {})
+                and fn_pat.search(cbmc_bodies.get(r, {}).get(entry, "").partition("{")[2])
+                for r in matched_cbmc for entry in cbmc_files[r]
+            ):
                 tmc_direct += 1
         if "scripts/verify-smt.sh" in refs:
             smt_cnt += 1

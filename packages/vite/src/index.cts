@@ -16,15 +16,12 @@ import type {
   PulsecTransformEngine,
   PulsecTransformOptions,
   PulsecTransformResult,
-  TsconfigSemantics,
 } from './transform.cjs';
 
 type TransformEngineModule = {
   createPulsecTransform(options?: PulsecTransformOptions): PulsecTransformEngine;
   createBuiltinDelegate(options: PulsecTransformOptions, isVitest: boolean): BuiltinDelegate;
   buildBuiltinExcludeRegex(includesJsx: boolean, includeNodeModules: boolean): RegExp;
-  getTsconfigSemanticsForDir(startDir: string | null | undefined): TsconfigSemantics | null;
-  getTsconfigSemanticsForPath(tcPath: string | null | undefined): TsconfigSemantics | null;
   hasIncompatibleProjectTsconfig(
     rootDir: string | undefined,
     tsconfigOption: boolean | string,
@@ -39,8 +36,6 @@ const {
   createPulsecTransform,
   createBuiltinDelegate,
   buildBuiltinExcludeRegex,
-  getTsconfigSemanticsForDir,
-  getTsconfigSemanticsForPath,
   hasIncompatibleProjectTsconfig,
   detectSolidJsxPackages,
   buildSolidJsxPackageExcludeRegex,
@@ -282,22 +277,8 @@ function isVite8OrLater(pluginCtx: VitePluginContext | void, userConfig: ViteUse
   return isVite8Runtime(pluginCtx, userConfig);
 }
 
-function resolveProjectTsconfigSemantics(
-  config: ViteUserConfig | undefined,
-  tsconfigOption: boolean | string,
-): TsconfigSemantics | null {
-  if (tsconfigOption === false) return null;
-  const root = (config && config.root) || process.cwd();
-  if (typeof tsconfigOption === 'string') {
-    const resolved = nodePath.isAbsolute(tsconfigOption)
-      ? tsconfigOption
-      : nodePath.resolve(root, tsconfigOption);
-    return getTsconfigSemanticsForPath(resolved);
-  }
-  return getTsconfigSemanticsForDir(root);
-}
-
-function detectCustomJsxSource(config: ViteUserConfig | undefined, tsconfigOption: boolean | string): boolean {
+// The engine re-evaluates tsconfig JSX settings per file on every transform.
+function detectCustomJsxSource(config: ViteUserConfig | undefined): boolean {
   const oxcObj = config && config.oxc && typeof config.oxc === 'object' ? config.oxc : undefined;
   const esbuildObj = config && config.esbuild && typeof config.esbuild === 'object' ? config.esbuild : undefined;
   const custom = (oxcObj && oxcObj.jsx && oxcObj.jsx.importSource)
@@ -311,8 +292,6 @@ function detectCustomJsxSource(config: ViteUserConfig | undefined, tsconfigOptio
     if (oxcObj.jsx.pragma && oxcObj.jsx.pragma !== 'React.createElement') return true;
     if (oxcObj.jsx.pragmaFrag && oxcObj.jsx.pragmaFrag !== 'React.Fragment') return true;
   }
-  const sem = resolveProjectTsconfigSemantics(config, tsconfigOption);
-  if (sem && sem.delegateJsx) return true;
   return false;
 }
 
@@ -674,10 +653,7 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
         engine.setProjectRoot(nodePath.resolve(userConfig.root));
       }
       warnIfSolid2(userConfig && userConfig.root);
-      const delegateJsx = options.jsx === undefined && detectCustomJsxSource(userConfig, tsconfigOption);
-      if (delegateJsx) {
-        engine.setDelegateJsx(true);
-      }
+      engine.setDelegateJsx(detectCustomJsxSource(userConfig));
       const patch = buildConfigPatch(this, userConfig, env);
       delegate.setConfigPatch(userConfig, patch);
       return patch;
@@ -694,9 +670,7 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
       if (config && config.root) {
         engine.setProjectRoot(nodePath.resolve(config.root));
       }
-      if (options.jsx === undefined && detectCustomJsxSource(config, tsconfigOption)) {
-        engine.setDelegateJsx(true);
-      }
+      engine.setDelegateJsx(detectCustomJsxSource(config));
       if (options.sourceMap !== undefined) return;
       if (config && config.command === 'build') {
         engine.setSourceMap(Boolean(config.build && config.build.sourcemap));

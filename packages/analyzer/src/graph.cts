@@ -25,6 +25,7 @@ interface InternalModuleNode extends AnalyzerTypes.ModuleNode {
 interface InternalResolver extends AnalyzerTypes.FastModuleResolver {
   fileMap?: Record<string, string | Uint8Array> | null;
   tsconfigPath?: string | null;
+  configFiles?: ReadonlySet<string>;
   dirCache?: Map<string, { files?: Set<string>; dirs?: Set<string> } | null>;
   invalidateDirs?: (dirs: Iterable<string>) => void;
   reloadTsconfig?: () => void;
@@ -743,13 +744,18 @@ class DependencyGraph {
     interface ExportMeta { isType: boolean; origin: string | null }
     const exportNamesCache = new Map<string, Map<string, ExportMeta>>();
     const inProgress = new Set<string>();
+    let cycleCuts = 0;
 
     const collectExportNames = (targetFile: string | null): Map<string, ExportMeta> => {
       // Returns Map<name, { isType, origin: string | null }> where origin === null means ambiguous.
       if (!targetFile) return new Map();
       const cached = exportNamesCache.get(targetFile);
       if (cached) return cached;
-      if (inProgress.has(targetFile)) return new Map();
+      if (inProgress.has(targetFile)) {
+        cycleCuts++;
+        return new Map();
+      }
+      const cutsAtEntry = cycleCuts;
 
       inProgress.add(targetFile);
       const names = new Map<string, ExportMeta>();
@@ -801,7 +807,8 @@ class DependencyGraph {
         }
       }
       inProgress.delete(targetFile);
-      exportNamesCache.set(targetFile, names);
+      // A cut anywhere below this frame can hide names from its ancestors.
+      if (cutsAtEntry === cycleCuts) exportNamesCache.set(targetFile, names);
       return names;
     };
 
@@ -1133,6 +1140,7 @@ class DependencyGraph {
     const isManifest = (key: string): boolean => {
       const base = path.posix.basename(key);
       return base === 'package.json' || /^tsconfig.*\.json$/.test(base) ||
+        this.resolver.configFiles?.has(key) ||
         Boolean(this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key);
     };
     const manifestChanged = changedKeys.some(isManifest);

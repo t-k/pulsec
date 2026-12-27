@@ -1,7 +1,8 @@
 // Which tsconfig a file belongs to. The nearest `tsconfig.json` may only point to the projects that
 // include the files (`"files": []` with `references`), as in the templates of Vite.
-import { statSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { loadTsconfig } from '@pulsec/analyzer'
 import type TsTypes from 'typescript'
 import { compiler, parseProject } from '@pulsec/check/runtime'
 import { pathKey } from './program.mjs'
@@ -42,12 +43,47 @@ function entriesLeadingTo(file: string, directory: string): Listing {
   return rest.length ? { files: [], directories: [first] } : { files: [first], directories: [] }
 }
 
+interface Scope {
+  files?: string[]
+  include?: string[]
+  exclude?: string[]
+  references: string[]
+}
+
+// The analyzer expands inherited file patterns but drops the referenced config filenames.
+function readScope(config: string): Scope {
+  const text = readFileSync(config, 'utf8').replace(/^\uFEFF/, '')
+  const uncommented = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) =>
+    token.startsWith('"') ? token : ' ',
+  )
+  const raw = JSON.parse(uncommented.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (token) => token === ',' ? '' : token))
+  const references: string[] = []
+  for (const ref of Array.isArray(raw?.references) ? raw.references : []) {
+    if (typeof ref?.path !== 'string') continue
+    const target = resolve(dirname(config), ref.path)
+    references.push(isFile(target) ? target : join(target, 'tsconfig.json'))
+  }
+  return { ...loadTsconfig(config), references }
+}
+
+function owns(scope: Scope, directory: string, file: string): boolean {
+  const key = pathKey(file)
+  if (scope.files?.some((name) => pathKey(name) === key)) return true
+  const matches = (pattern: string) => {
+    const glob = pathKey(pattern)
+    return matchesGlob(key, /[.*?]/.test(glob.slice(glob.lastIndexOf('/') + 1)) ? glob : glob + '/**/*')
+  }
+  const included = scope.include ?? (scope.files ? [] : [join(directory, '**/*')])
+  return included.some(matches) && !scope.exclude?.some(matches)
+}
+
 /**
  * Finds the tsconfig of files. What it reads is kept, so use a new one after a configuration may have
  * changed. Whether a file belongs to a project follows from its path: the file need not be saved yet,
  * and no directory is listed.
  */
 export class ProjectLocator {
+  private readonly scopes = new Map<string, Scope | null>()
   private readonly texts = new Map<string, string | undefined>()
   private readonly solutions = new Map<string, boolean>()
   private readonly nearest = new Map<string, string | undefined>()
@@ -62,8 +98,28 @@ export class ProjectLocator {
     try {
       return this.hasReferences(nearest) ? (this.including(nearest, file, new Set()) ?? nearest) : nearest
     } catch {
-      // Whoever uses the project reports what is wrong with it, or that there is no compiler.
-      return nearest
+      return this.includingWithoutCompiler(nearest, file, new Set()) ?? nearest
+    }
+  }
+
+  private includingWithoutCompiler(config: string, file: string, visited: Set<string>): string | undefined {
+    const key = pathKey(config)
+    if (visited.has(key)) return undefined
+    visited.add(key)
+    let scope = this.scopes.get(key)
+    if (scope === undefined) {
+      try {
+        scope = readScope(config)
+      } catch {
+        scope = null
+      }
+      this.scopes.set(key, scope)
+    }
+    if (!scope) return undefined
+    if (owns(scope, dirname(config), file)) return config
+    for (const reference of scope.references) {
+      const found = this.includingWithoutCompiler(reference, file, visited)
+      if (found) return found
     }
   }
 

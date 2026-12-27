@@ -2994,6 +2994,8 @@ static void collect_destr_add(bnd_mod_t *m, const uint8_t *src, bnd_tok_t *tok, 
   if (!dname) m->parse_failed = true;
   if (di >= 0) {
     m->decls[di].is_shorthand = shorthand;
+    /* Share the pattern marker with block var emission, including const defaults. */
+    m->decls[di].block_var_is_destr = true;
     if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
   } else if (is_export) {
     m->exports_incomplete = true;
@@ -3006,6 +3008,8 @@ static uint32_t collect_destr_bindings(
   bnd_decl_kind_t dkind, uint32_t st_idx, bool is_export
 ) {
   if (start > se) return start;
+  /* Even an empty pattern can throw or acquire an iterator independently of RHS purity. */
+  m->stmts[st_idx].has_side_effect = true;
   /* One entry per open pattern: 1 for `{`, 0 for `[`. */
   uint8_t stack_kinds[64];
   uint8_t *kinds = stack_kinds;
@@ -4727,7 +4731,6 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
                   dt = collect_destr_bindings(m, src, toks, dt, se, BND_DECL_VAR, (uint32_t)st_idx, false);
                   for (uint32_t di = before_dc; di < m->decl_count; di++) {
                     m->decls[di].block_var_kw_start_plus1 = var_kw_off + 1U;
-                    m->decls[di].block_var_is_destr = true;
                   }
                   expect_name = false;
                   continue;

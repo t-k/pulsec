@@ -15,6 +15,7 @@ typedef struct Signature Signature;
 struct Signature {
   TypeId *parameters, result, overridden, this_type, parameter, constraint, second_constraint, key_parameter, predicate;
   uint32_t count, required;
+  uint32_t predicate_index; /* Zero-based argument, or UINT32_MAX for this. */
   Signature *overload;
   struct V2Diag *origin;
   struct V2Diag *parameters_at;

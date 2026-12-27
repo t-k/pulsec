@@ -157,7 +157,7 @@ typedef struct { uint32_t mod_id, stmt_idx; } work_item_t;
 static bool failed;
 
 /* Callees: export tables are given by the proof; the graph has no namespace import and no source reference. */
-static bool ensure_resolved_exports(ts_graph_t *g, uint32_t mid, uint8_t *star_vis, uint8_t *res_vis) {
+static bool ts_stub_resolve_exports(ts_graph_t *g, uint32_t mid, uint8_t *star_vis, uint8_t *res_vis) {
   (void)star_vis; (void)res_vis;
   assert(mid < g->mod_count);
   bool ok;
@@ -227,7 +227,9 @@ static void counted_free(void *p) {
 #define bnd_export_t ts_export_t
 #define bnd_graph_t ts_graph_t
 #define bnd_ns_export_t ts_ns_export_t
+#define ensure_resolved_exports ts_stub_resolve_exports
 #include "bundler-tree-shaking.c"
+#undef ensure_resolved_exports
 #undef malloc
 #undef calloc
 #undef realloc
@@ -355,8 +357,33 @@ void proof_bnd_tree_shaking(void) {
 #endif
 
 /* The real bundler.c, for the predicates its emitter uses. */
-#ifdef BND_VERIFY_HOIST
+#if defined(BND_VERIFY_HOIST) || defined(BND_VERIFY_EXPORTS)
 #include "bundler.c"
+#endif
+
+#ifdef BND_VERIFY_EXPORTS
+/* A single direct export exercises leaf allocation through either production entry. */
+void proof_bnd_resolved_exports(void) {
+  bnd_export_t ex = { .exported_name = "x", .decl_idx = 0, .reexport_req = -1 };
+  bnd_mod_t mod = { .exports = &ex, .export_count = 1 };
+  bnd_graph_t graph = { .mods = &mod, .mod_count = 1 };
+  uint8_t stack = 0, visited = 0;
+  bool via_wrapper;
+  int rc = via_wrapper ? ensure_resolved_exports(&graph, 0, &stack, &visited)
+                       : ensure_resolved_exports_dag(&graph, 0, &stack, &visited);
+  assert(stack == 0 && (rc == 0 || rc == 1));
+  assert(mod.resolved_exports_ready == (rc == 1));
+  assert(mod.resolved_export_count == (uint32_t)rc);
+  assert((mod.resolved_exports != NULL) == (rc == 1));
+  if (rc == 1) {
+    assert(mod.resolved_exports[0].ename == ex.exported_name);
+    assert(mod.resolved_exports[0].mod_id == 0 && mod.resolved_exports[0].decl_idx == 0);
+    free(mod.resolved_exports);
+  }
+}
+#endif
+
+#ifdef BND_VERIFY_HOIST
 
 /* The three predicates the emitter uses for hoisting, against the ECMA-262 properties of each kind. */
 void proof_bnd_hoist_rules(void) {

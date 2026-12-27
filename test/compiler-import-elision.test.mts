@@ -388,3 +388,13 @@ test('keeps imports read between a default regex and division', () => {
   const source = 'import { value } from "./dep.js";\nexport default /a+/.test(value) ? 1 / 2 : 0;';
   assert.match(elided(source).code!, /import\s*\{\s*value\s*\}/);
 });
+
+test('division after a private keyword keeps the imported divisor live', () => {
+  const source = 'import { value } from "./dep.js"; export class C { #default = 8; f() { return this.#default / value / 2; } }';
+  const esm = elided(source, { file: 'private.ts' });
+  assert.match(esm.code!, /import.*value/);
+  const cjs = elided(source, { file: 'private.ts', module: 'cjs' });
+  assert.ok(cjs.code);
+  const C = new Function('require', 'exports', cjs.code + '\nreturn exports.C;')(() => ({ value: 2 }), {});
+  assert.equal(new C().f(), 2);
+});

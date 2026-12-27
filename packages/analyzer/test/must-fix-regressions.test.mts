@@ -462,3 +462,106 @@ test('stateful external patterns match consecutive local imports without changin
     assert.equal(external.lastIndex, 0);
   }
 });
+
+// Round 3 coverage ledger. M4 covers root config edits and M7 covers builtin precedence.
+// #51–55 compare type/value, method/call, number/member and immediate/deferred reads.
+// #56–59 check alias precedence, declaration remapping, absolute targets and parent edits.
+// #60 checks both traversal orders against the same public names.
+test('#51 type-only import equals keeps its binding without a runtime edge', () => {
+  const source = 'import type T = require("./types");';
+  const a = analyzeModule(source, { file: 'a.ts' });
+  assert.equal(a.moduleFormat, 'esm');
+  assert.equal(a.requires.length, 0);
+  assert.equal(a.imports[0].kind, 'type');
+  assert.equal(a.imports[0].bindings[0].local, 'T');
+  const files = { 'a.ts': source, 'types.ts': 'export {}' };
+  for (const includeTypeOnly of [true, false]) {
+    const graph = buildDependencyGraph({ entry: 'a.ts', files, includeTypeOnly });
+    assert.equal(graph.nodes.has('types.ts'), includeTypeOnly);
+  }
+  assert.equal(analyzeModule(source.replace('type ', ''), { file: 'a.ts' }).requires.length, 1);
+});
+
+test('#52 typeof preserves the type position of an import query', () => {
+  const a = analyzeModule('let mod: typeof import("./dep");', { file: 'a.ts' });
+  assert.equal(a.imports[0].kind, 'type');
+  assert.equal(a.dynamicImports.length, 0);
+  assert.equal(a.sideEffectStatus, 'pure');
+  const graph = buildDependencyGraph({
+    entry: 'a.ts', includeTypeOnly: false,
+    files: { 'a.ts': 'let mod: typeof import("./dep");', 'dep.ts': '' },
+  });
+  assert.equal(graph.nodes.has('dep.ts'), false);
+  assert.equal(analyzeModule('const x = typeof import("./dep");', { file: 'a.ts' }).dynamicImports.length, 1);
+});
+
+test('#53 import method names do not imply a dynamic dependency', () => {
+  const a = analyzeModule('export const api = { import(x) { return x } }', { file: 'a.ts' });
+  assert.equal(a.dynamicImports.length, 0);
+  assert.equal(a.sideEffectStatus, 'pure');
+  assert.equal(analyzeModule('const api = { x: import("./dep") }', { file: 'a.ts' }).dynamicImports.length, 1);
+});
+
+test('#54 numeric literals stop before member access', () => {
+  for (const literal of ['1.', '1.5', '1e+2', '0xff', '1n']) {
+    const status = (suffix: string) => analyzeModule('export const x = ' + literal + suffix, { file: 'a.ts' }).sideEffectStatus;
+    assert.equal(status(''), 'pure', literal);
+    assert.equal(status('.missing.value'), 'effectful', literal);
+  }
+});
+
+test('#55 immediate reads before lexical initialization can throw', () => {
+  const status = (source: string) => analyzeModule(source, { file: 'a.ts' }).sideEffectStatus;
+  for (const kind of ['let', 'const']) {
+    assert.equal(status(`export const x = y; ${kind} y = 1`), 'effectful');
+    assert.equal(status(`${kind} y = 1; export const x = y`), 'pure');
+    assert.equal(status(`export const x = () => y; ${kind} y = 1`), 'pure');
+  }
+  assert.equal(status('export const x = y; var y = 1'), 'pure');
+  assert.equal(status('export const x = x'), 'effectful');
+});
+
+test('#56 paths take precedence over package imports', () => {
+  const fileMap = { 'a.ts': '', 'dep.ts': '', 'other.ts': '', 'package.json': '{"imports":{"#dep":"./other.ts"}}' };
+  const tsconfig = { baseUrl: '.', paths: { '#dep': ['./dep.ts'] } };
+  assert.equal(createResolver({ fileMap, tsconfig }).resolve('a.ts', '#dep').path, 'dep.ts');
+});
+
+test('#57 package imports use declaration extension order', () => {
+  const fileMap = { 'a.d.ts': '', 'dep.js': '', 'dep.d.ts': '', 'package.json': '{"imports":{"#dep":"./dep.js"}}' };
+  assert.equal(createResolver({ fileMap }).resolve('a.d.ts', '#dep').path, 'dep.d.ts');
+});
+
+test('#58 absolute virtual paths targets ignore baseUrl', () => {
+  const fileMap = { '/ws/a.ts': '', '/ws/lib/b.ts': '' };
+  const tsconfig = { baseUrl: '/ws', paths: { '@/*': ['/ws/lib/*'] } };
+  assert.equal(createResolver({ fileMap, tsconfig }).resolve('/ws/a.ts', '@/b').path, '/ws/lib/b.ts');
+});
+
+test('#59 inherited config updates match a fresh graph', (t) => {
+  const root = project(t, {
+    'tsconfig.json': '{"extends":"./base.json"}',
+    'base.json': '{"compilerOptions":{"paths":{"@dep":["./b.ts"]}}}',
+    'a.ts': 'import "@dep";', 'b.ts': '', 'c.ts': '',
+  });
+  const options = { entry: path.join(root, 'a.ts'), tsconfig: path.join(root, 'tsconfig.json') };
+  const graph = buildDependencyGraph(options);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['a.ts', 'b.ts']);
+  const base = path.join(root, 'base.json');
+  fs.writeFileSync(base, '{"compilerOptions":{"paths":{"@dep":["./c.ts"]}}}');
+  graph.update(base);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['a.ts', 'c.ts']);
+  assert.deepEqual(relative(root, graph.nodes.keys()), relative(root, buildDependencyGraph(options).nodes.keys()));
+});
+
+test('#60 cyclic star exports retain names for both entry points', () => {
+  for (const entry of [['u.ts', 'v.ts'], ['v.ts', 'u.ts']]) {
+    const graph = buildDependencyGraph({ entries: entry, files: {
+      'u.ts': 'export * from "./a";', 'v.ts': 'export * from "./b";',
+      'a.ts': 'export const x = 1; export * from "./b";',
+      'b.ts': 'export const y = 1; export * from "./a";',
+    } });
+    const { nodes } = graph.getSymbolGraph();
+    for (const file of entry) assert.deepEqual(nodes.filter(n => n.file === file).map(n => n.name).sort(), ['x', 'y']);
+  }
+});

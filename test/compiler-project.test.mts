@@ -201,3 +201,23 @@ test('CommonJS retry preserves inherited options', () => {
   assert.match(result.code!, /require\(["']\.\/dep["']\)/);
   assert.match(result.code!, /exports\.default/);
 });
+
+test('batch and project preserve inherited and non-enumerable strict options', async t => {
+  const options = Object.create({ module: 'cjs' });
+  Object.defineProperty(options, 'validation', { value: 'strict' });
+  const check = result => {
+    assert.equal(result.code, null);
+    assert.ok(result.diagnostics.some(d => d.code === 'CERTIFICATION_REQUIRED'));
+  };
+  check(api.compile(src, options));
+  const project = await api.createProject({ cwd: dir(t), compilerOptions: options });
+  t.after(() => project.dispose());
+  check(await project.update('input.ts', src));
+  t.after(() => api.disposeCompilePool());
+  for (const concurrency of [1, 2]) {
+    const source = src + ' '.repeat(40000);
+    const shared = Object.create(options, { concurrency: { value: concurrency } });
+    for (const result of await api.compileBatch([{ source }, { source }], shared)) check(result);
+    for (const result of await api.compileBatch([{ source, options }, { source, options }], { concurrency })) check(result);
+  }
+});

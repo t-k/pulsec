@@ -283,7 +283,7 @@ function lowerJsxToAutomatic(source: string): string | null {
       if (ch === '<' && EXPR_PREFIX.has(prev) && looksLikeJsxStart(i)) {
         const el = parseJsxElement(i);
         if (failed) return { expr: '', next: n };
-        out += el.code;
+        out += (i > 0 && isIdentPart(source[i - 1]) ? ' ' : '') + el.code;
         i = el.next;
         prev = ')';
         continue;
@@ -375,6 +375,7 @@ function lowerJsxToAutomatic(source: string): string | null {
       if (!isIdentStart(source[i] || '')) { failed = true; return { code: '', next: pos }; }
       while (i < n && (isJsxNamePart(source[i]) || source[i] === '.')) i++;
       tagName = source.slice(nameStart, i);
+      if (tagName.includes('.') && tagName.includes('-')) { failed = true; return { code: '', next: pos }; }
       const afterBase = skipWs(i);
       if (source[afterBase] === ':' && !tagName.includes('.')) {
         const nsLocalStart = skipWs(afterBase + 1);
@@ -540,7 +541,7 @@ function lowerJsxToAutomatic(source: string): string | null {
     if (isFragment) {
       usedFragment = true;
       tagExpr = fragmentName;
-    } else if (isNamespacedTag || (!tagName.includes('.') && tagName[0] >= 'a' && tagName[0] <= 'z')) {
+    } else if (isNamespacedTag || (!tagName.includes('.') && tagName !== 'this' && (tagName.includes('-') || (tagName[0] >= 'a' && tagName[0] <= 'z')))) {
       tagExpr = JSON.stringify(tagName);
     } else {
       tagExpr = tagName;
@@ -586,7 +587,7 @@ function lowerJsxToAutomatic(source: string): string | null {
       const end = source.indexOf('*/', i + 2);
       if (end < 0) return null;
       const cm = source.slice(i, end + 2);
-      inspectBlockCommentPragma(cm);
+      if (prev === '') inspectBlockCommentPragma(cm);
       if (failed) return null;
       if (cm.includes('\n')) sawNewline = true;
       out += cm;
@@ -645,7 +646,7 @@ function lowerJsxToAutomatic(source: string): string | null {
           /[\r\n]/.test(source.slice(el.next, afterEl))) {
         return null;
       }
-      out += el.code;
+      out += (i > 0 && isIdentPart(source[i - 1]) ? ' ' : '') + el.code;
       i = el.next;
       prev = ')';
       sawNewline = false;

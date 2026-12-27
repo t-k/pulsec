@@ -219,7 +219,7 @@ static void compact(Sheet *d, size_t a, size_t e, bool value, bool keys) {
       j = i + 7;
       if (e - j >= 2 && css_is_hex(s[j]) && s[j] == s[j + 1])
         j += 2;
-      if (j == e || !css_is_ident_cont(s[j])) {
+      if (j == e || (s[j] != '\\' && !css_is_ident_cont(s[j]))) {
         put(b, "#");
         for (size_t k = i + 1; k < j; k += 2)
           append(b, s + k, 1);
@@ -616,6 +616,8 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
   Buffer parts = {0}; // Piece[]
   const uint8_t *u = (const uint8_t *)s;
   Phase phase = HEAD;
+  // Mark image-set parentheses on the delimiter stack so nested commas stay local.
+  bool image_candidate = false;
   Kind kind = NEUTRAL;
   char pending = 0; // The top-level statement: 'q'ualified rule, '@'-rule, @'l'ayer or @'c'harset.
   for (size_t i = 0; i < n;) {
@@ -625,6 +627,8 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       i = j;
       continue;
     }
+    bool image_string = image_candidate && (c == '"' || c == '\'');
+    image_candidate = false;
     size_t name = c == '@' ? css_scan_ident(u, n, i + 1) : i;
     bool escaped = name > i && name < n && s[name] == '\\';
     bool layer = name - i == 6 && !escaped && matches(s + i, n - i, "@layer");
@@ -641,7 +645,7 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
         kind = RULES;
       }
     }
-    if (j > i) {
+    if (j > i && !image_string) {
       i = j;
       continue;
     }
@@ -653,9 +657,16 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
                (imp || !i || !css_is_ident_cont(s[i - 1]));
     if (url)
       p = css_skip_ws(u, n, p + 4);
-    bool quote = (imp || url) && p < n && (s[p] == '"' || s[p] == '\'');
+    bool quote = (imp || url || image_string) && p < n && (s[p] == '"' || s[p] == '\'');
     if (imp && !url && !quote) { ok = false; break; }
     if (!url && !quote) {
+      if (((c == 'i' || c == 'I') && matches(s + i, n - i, "image-set(")) ||
+          (c == '-' && matches(s + i, n - i, "-webkit-image-set("))) {
+        put(&d.open, "I");
+        image_candidate = true;
+        i += c == '-' ? sizeof("-webkit-image-set(") - 1 : sizeof("image-set(") - 1;
+        continue;
+      }
       if (c == '(' || c == '[' || c == '{') {
         if (c == '{' && !d.open.n) {
           phase = BODY;
@@ -663,7 +674,10 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
         }
         put(&d.open, c == '(' ? ")" : c == '[' ? "]" : "}");
       } else if (d.open.n) {
-        if (d.open.p[d.open.n - 1] == c && !--d.open.n && c == '}')
+        if (d.open.p[d.open.n - 1] == 'I') {
+          if (c == ',') image_candidate = true;
+          if (c == ')') d.open.n--;
+        } else if (d.open.p[d.open.n - 1] == c && !--d.open.n && c == '}')
           pending = 0;
       } else if (c == ';' && pending != 'q') {
         if (pending == 'l') {
@@ -685,7 +699,7 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
     }
     size_t start = p + quote, end = start, after;
     if (quote) {
-      after = atom(&d, p, false);
+      after = image_string ? j : atom(&d, p, false);
       end = after - !d.bad_string;
     } else {
       d.bad_string = false;
@@ -814,7 +828,10 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       if (escape && !string) put(b, "\xEF\xBF\xBD");
       put(b, d.tail);
       bool block = d.open.n && d.open.p[0] == '}';
-      while (d.open.n) append(b, d.open.p + --d.open.n, 1);
+      while (d.open.n) {
+        char close = d.open.p[--d.open.n];
+        append(b, close == 'I' ? ")" : &close, 1);
+      }
       if (pending && !block) put(b, ";");
       if (pending == 'l' && kind < LAYERS) kind = LAYERS;
     }

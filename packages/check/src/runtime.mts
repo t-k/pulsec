@@ -319,7 +319,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-2',
+        'check-ts7-3',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -350,22 +350,24 @@ export function createSession(options: ProjectOptions = {}): Session {
       }
       stats.misses++
       const pre = collectTs7Probes(files, options, ts7, [])
-      const runStartMs = Date.now()
+      const runStartMs = performance.timeOrigin + performance.now()
       const { diagnostics: results, listedFiles } = runTs7TscDetailed(files, options, ts7)
       const extraFiles = results.map((d) => d.fileName).filter((f): f is string => Boolean(f))
       const post = collectTs7Probes(files, options, ts7, extraFiles, process.cwd(), listedFiles)
       const preTargets = new Set(pre.probes.map(([k, t]) => k + '\0' + t))
-      let listedStable = true
-      for (const f of listedFiles) {
-        const resolvedFile = resolve(f)
-        if (!preTargets.has('readFile\0' + resolvedFile)) {
-          const st = statSync(resolvedFile, { throwIfNoEntry: false })
-          if (!st || Math.floor(st.mtimeMs) > runStartMs) {
-            listedStable = false
-            break
-          }
+      // A deleted manifest leaves only its parent directory as evidence of the change.
+      const listedStable = post.probes.every(([kind, target]) => {
+        if (preTargets.has(kind + '\0' + target)) return true
+        try {
+          const st = statSync(target, { throwIfNoEntry: false })
+            ?? (kind === 'readFile' && target === join(dirname(target), 'package.json')
+              ? statSync(dirname(target), { throwIfNoEntry: false })
+              : undefined)
+          return st && st.mtimeMs < runStartMs && st.ctimeMs < runStartMs
+        } catch {
+          return false
         }
-      }
+      })
       const canCache = cacheable && post.complete && listedStable && probesMatch(pre.probes, post.probes)
       if (canCache) {
         state = { base, probes: post.probes, memory: new Map([[key, structuredClone(results)]]) }

@@ -72,3 +72,19 @@ test('root pulsec-dts CLI rejects aliased output directories before writing any 
   assert.deepEqual(fs.readdirSync(path.join(out, 'a')), []);
   assert.equal(fs.existsSync(path.join(out, '0.d.ts')), false);
 });
+
+test('root CLI rejects hard-linked outputs before writing', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-cli-links-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const out = path.join(tmp, 'types');
+  fs.mkdirSync(out);
+  for (const name of ['first', 'x', 'y']) {
+    fs.writeFileSync(path.join(tmp, name + '.ts'), `export type T = "${name}";`);
+  }
+  fs.writeFileSync(path.join(out, 'x.d.ts'), 'original');
+  fs.linkSync(path.join(out, 'x.d.ts'), path.join(out, 'y.d.ts'));
+  const cli = path.resolve(__dirname, '../../../dist/bin/pulsec-dts.mjs');
+  assert.throws(() => execFileSync(process.execPath, [cli, '--out-dir', out, tmp], { stdio: 'pipe' }), /Output path collision/);
+  assert.equal(fs.readFileSync(path.join(out, 'x.d.ts'), 'utf8'), 'original');
+  assert.equal(fs.existsSync(path.join(out, 'first.d.ts')), false);
+});

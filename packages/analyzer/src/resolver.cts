@@ -375,11 +375,15 @@ function compilePathsForTsconfig(tsconfig: AnalyzerTypes.TsconfigInfo | null): C
  * `extends` target cannot be read or parsed: without its aliases the graph would silently lack edges.
  */
 function loadTsconfig(tsconfigPath: string): TsconfigWithRefs {
+  return readProjectConfig(tsconfigPath, new Set());
+}
+
+function readProjectConfig(tsconfigPath: string, configFiles: Set<string>): TsconfigWithRefs {
   const abs = path.resolve(tsconfigPath);
   const memo = new Map<string, TsconfigWithRefs>();
   const collectedRefs = new Map<string, TsconfigRefInfo>();
   const visitingRefs = new Set<string>([abs]);
-  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), visitingRefs, memo, collectedRefs, true, true);
+  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), visitingRefs, memo, collectedRefs, configFiles, true, true);
   const references = [...collectedRefs.values()];
   return references.length > 0 ? { ...root, references } : root;
 }
@@ -391,10 +395,12 @@ function loadTsconfigChain(
   visitingRefs: Set<string>,
   memo: Map<string, TsconfigWithRefs>,
   collectedRefs: Map<string, TsconfigRefInfo>,
+  configFiles: Set<string>,
   strict: boolean,
   collectReferences: boolean,
 ): TsconfigWithRefs {
   const configDir = path.dirname(abs);
+  configFiles.add(toPosix(abs));
   const memoKey = `${abs}\0${rootDir}\0${strict ? '1' : '0'}\0${collectReferences ? '1' : '0'}`;
   const cached = memo.get(memoKey);
   if (cached) return cached;
@@ -445,7 +451,7 @@ function loadTsconfigChain(
       throw err;
     }
     // TypeScript does not inherit `references` through `extends`.
-    const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, strict, false);
+    const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, configFiles, strict, false);
     if (base.failed) extendsFailed = true;
     baseUrl = base.baseUrl ?? baseUrl;
     paths = base.paths ?? paths;
@@ -500,7 +506,7 @@ function loadTsconfigChain(
       if (collectedRefs.has(file) || visitingRefs.has(file)) continue;
       visitingRefs.add(file);
       // Use a fresh `extendsVisiting` set so a referenced child extending the root tsconfig still inherits its `${configDir}` paths.
-      const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, false, true);
+      const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, configFiles, false, true);
       visitingRefs.delete(file);
       if (!child.failed) {
         collectedRefs.set(file, {
@@ -639,6 +645,7 @@ class FastModuleResolver {
   resolveNodeModules: boolean;
   isExternal: (specifier: string) => boolean;
   tsconfigPath: string | null;
+  configFiles = new Set<string>();
   tsconfig: TsconfigWithRefs | null;
   dirCache: Map<string, DirEntries | null>;
   pkgCache: Map<string, PackageJsonData | null>;
@@ -669,7 +676,7 @@ class FastModuleResolver {
     this.tsconfigPath = typeof options.tsconfig === 'string' ? options.tsconfig : null;
 
     if (this.tsconfigPath) {
-      this.tsconfig = loadTsconfig(this.tsconfigPath);
+      this.tsconfig = readProjectConfig(this.tsconfigPath, this.configFiles);
     } else if (options.tsconfig && typeof options.tsconfig === 'object') {
       this.tsconfig = options.tsconfig;
     } else {
@@ -766,7 +773,9 @@ class FastModuleResolver {
 
   reloadTsconfig(): void {
     if (this.tsconfigPath) {
-      this.tsconfig = loadTsconfig(this.tsconfigPath);
+      const configFiles = new Set<string>();
+      this.tsconfig = readProjectConfig(this.tsconfigPath, configFiles);
+      this.configFiles = configFiles;
       this.compiledPaths = this._compileTsconfigPaths();
       this.compiledRefProjects = this._compileRefProjects();
       this.rootProjectScope = this._compileRootProjectScope();
@@ -1039,7 +1048,7 @@ class FastModuleResolver {
         const target = entry.targets[t];
         const rel = entry.wildcard ? target.pattern.replace(/\*/g, starMatch) : target.pattern;
         const cand = this.fileMap
-          ? normalizeVirtualPath(path.posix.join(target.baseDir || '.', rel))
+          ? normalizeVirtualPath(path.posix.isAbsolute(rel) ? rel : path.posix.join(target.baseDir || '.', rel))
           : path.resolve(target.baseDir, rel);
         const found = this.probePath(cand, extRemap, isDirectorySpec(rel));
         if (found) return { hit: found, matchedPattern: true };
@@ -1134,7 +1143,7 @@ class FastModuleResolver {
     return this._matchCompiledPaths(this.compiledPaths, this.tsconfig?.baseUrl ?? null, spec, extRemap).hit;
   }
 
-  resolvePackageImports(fromDir: string, spec: string, conditionSet: Set<string>): string | null {
+  resolvePackageImports(fromDir: string, spec: string, conditionSet: Set<string>, extRemap = this.tsExtRemap): string | null {
     let cur = fromDir;
     for (let depth = 0; depth < 32; depth++) {
       const pkgPath = this.fileMap
@@ -1150,10 +1159,10 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(cur, matched.target))
             : path.resolve(cur, matched.target);
-          return this.probePath(cand);
+          return this.probePath(cand, extRemap);
         }
         /* Bare package target in `#imports` */
-        return this.resolveNodeModules ? this.resolveNodeModule(cur, matched.target, conditionSet) : null;
+        return this.resolveNodeModules ? this.resolveNodeModule(cur, matched.target, conditionSet, extRemap) : null;
       }
       const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
       if (parent === cur) break;
@@ -1162,7 +1171,7 @@ class FastModuleResolver {
     return null;
   }
 
-  resolveNodeModule(fromDir: string, spec: string, conditionSet: Set<string>): string | null {
+  resolveNodeModule(fromDir: string, spec: string, conditionSet: Set<string>, extRemap = this.tsExtRemap): string | null {
     const parts = spec.split('/');
     const pkgName = spec.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
     const subpath = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : '.';
@@ -1183,7 +1192,7 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, matched.target))
             : path.resolve(pkgDir, matched.target);
-          return this.probePath(cand);
+          return this.probePath(cand, extRemap);
         }
         if (subpath === '.' && pkgJson) {
           const entryField = conditionSet.has('require') && !conditionSet.has('import')
@@ -1192,13 +1201,13 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, entryField))
             : path.resolve(pkgDir, entryField);
-          const found = this.probePath(cand);
+          const found = this.probePath(cand, extRemap);
           if (found) return found;
         } else {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, subpath))
             : path.resolve(pkgDir, subpath);
-          const found = this.probePath(cand);
+          const found = this.probePath(cand, extRemap);
           if (found) return found;
         }
       }
@@ -1259,7 +1268,8 @@ class FastModuleResolver {
       result = { path: found, external: false, builtin: false };
     } else if (cleanSpec.startsWith('#')) {
       const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
-      const found = this.resolvePackageImports(fromDir, cleanSpec, conditionSet);
+      const found = this.resolveTsconfigSpec(cleanSpec, extRemap, fromFile) ??
+        this.resolvePackageImports(fromDir, cleanSpec, conditionSet, extRemap);
       result = { path: found, external: false, builtin: false };
     } else {
       const fromTsconfig = this.resolveTsconfigSpec(cleanSpec, extRemap, fromFile);

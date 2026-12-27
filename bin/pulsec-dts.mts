@@ -59,6 +59,16 @@ function toDtsPath(filePath: string): string {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
+  const stat = statSync(dest, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  const key = `${stat.dev}:${stat.ino}`;
+  if (seen.has(key)) {
+    throw new Error(`Output path collision via hard link: ${seen.get(key)} and ${dest} refer to the same file`);
+  }
+  seen.set(key, dest);
+}
+
 function resolveCanonicalDest(outDirReal: string, destPath: string): string {
   let ancestor = destPath;
   while (ancestor !== outDirReal && !existsSync(ancestor)) {
@@ -152,6 +162,7 @@ try {
     const keyForOutput = outputPathKey(outDirReal);
     const seenDest = new Map<string, string>();
     const seenRealDest = new Map<string, string>();
+    const seenInodes = new Map<string, string>();
     for (const f of files) {
       if (!isWithinDir(rootDirReal, f)) {
         throw new Error(`Input file is outside --root-dir (${rootDirReal}): ${f}`);
@@ -168,6 +179,7 @@ try {
         throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
       }
       seenDest.set(destKey, f);
+      checkOutputIdentity(seenInodes, dest);
       seenRealDest.set(canonicalDest, f);
       planned.push({ file: f, dest });
     }

@@ -4688,3 +4688,57 @@ test('Stage 3 helpers follow the directive prologue', () => {
     assert.ok(code.startsWith(prefix));
   }
 });
+
+test('namespace forward reads follow the exported binding and type-only namespaces vanish', async () => {
+  const source = 'const n = 7; export namespace N { export const f = () => n; export let n = 1; }';
+  const { lowerNamespacesAndEnums } = createRequire(import.meta.url)('../dist/compiler-ts-lower.cjs');
+  assert.match(lowerNamespacesAndEnums(source, true).code, /=> N\.n/);
+  for (const file of ['n.mts', 'n.tsx']) {
+    const result = compile(source, { file });
+    assert.ok(result.code);
+    const { N } = await import(`data:text/javascript,/*${file}*/${encodeURIComponent(result.code)}`);
+    assert.equal(N.f(), 1);
+    N.n = 3;
+    assert.equal(N.f(), 3);
+  }
+  const types = compile('export namespace Types { export type ID = number; }', { file: 'types.mts' });
+  assert.notEqual(types.code, null);
+  assert.deepEqual(Object.keys(await import('data:text/javascript,' + encodeURIComponent(types.code))), []);
+  const mixed = compile('export const a = 1; export namespace Types { export interface ID {} } export const b = 2;', { file: 'mixed.mts', sourceMap: true });
+  assert.ok(mixed.code);
+  assert.deepEqual(Object.keys(await import('data:text/javascript,' + encodeURIComponent(mixed.code))), ['a', 'b']);
+});
+
+test('block enum leaves the enclosing binding visible on both branches', async () => {
+  const source = '/** @jsxRuntime automatic */\nconst E = 7; export function f(flag: boolean) { if (flag) { enum E { A } } return E; } export const view = () => <i/>;';
+  const result = compile(source, { file: 'block.tsx' });
+  assert.ok(result.code);
+  const { f } = await import('data:text/javascript,' + encodeURIComponent(result.code.replace(/import\s*\{[^}]*\}\s*from\s*["']react\/jsx-runtime["'];?/, '')));
+  assert.equal(f(false), 7);
+  assert.equal(f(true), 7);
+});
+
+test('automatic JSX preserves keyword boundaries, tag kinds and leading pragmas', () => {
+  const { lowerJsxToAutomatic } = createRequire(import.meta.url)('../dist/compiler-jsx-lower.cjs');
+  const source = 'export function a(){return<div>a<b/></div>} export function b(){return<My-widget/>} export function c(){return<this/>}';
+  for (const code of [lowerJsxToAutomatic(source), compile(source, { file: 'tags.tsx' }).code]) {
+    assert.ok(code);
+    assert.equal(code.match(/\breturn\s+/g)?.length, 3);
+    assert.match(code, /\(\s*["']My-widget["']/);
+    assert.match(code, /\(\s*this\s*,/);
+  }
+  const pragma = '/** @jsxImportSource preact */\n';
+  const late = 'export const a = 1;\n' + pragma + 'export const view = <div/>;';
+  assert.match(lowerJsxToAutomatic(pragma + source), /preact\/jsx-runtime/);
+  assert.match(lowerJsxToAutomatic(late), /"react\/jsx-runtime"/);
+  assert.doesNotMatch(compile(late, { file: 'late.tsx' }).code, /preact\/jsx-runtime/);
+});
+
+test('Solid child insertion is independent of a local Array', () => {
+  const result = compile('const Array = null; export const view = <div>ok</div>', { file: 'view.tsx', jsx: 'solid' });
+  assert.ok(result.code);
+  const body = result.code.replace(/import\s*\*\s*as\s*_pSolid\s*from\s*["']solid-js\/web["'];?/, '').replace(/\bexport\s+const/, 'const');
+  const children = [];
+  new Function('_pSolid', body)({ template: () => () => ({}), insert: (_, child) => children.push(child), spread() {} });
+  assert.deepEqual(children, ['ok']);
+});

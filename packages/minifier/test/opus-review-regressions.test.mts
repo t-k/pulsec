@@ -220,8 +220,8 @@ test('#6 a brace after any operator opens an object literal', () => {
 
 test('#7 the braces around a using declaration stay', () => {
   const blocked = [
-    ['if(mk){using r=mk()}', /\{using r=/], ['for(;mk;){using r=mk();}', /\{using r=/], ['while(mk()){using r=mk();}', /\{using r=/],
-    ['async()=>{if(mk){await using r=mk()}}', /\{await using r=/],
+    ['if(mk){using r=mk()}', /\{using [\w$]+=/], ['for(;mk;){using r=mk();}', /\{using [\w$]+=/], ['while(mk()){using r=mk();}', /\{using [\w$]+=/],
+    ['async()=>{if(mk){await using r=mk()}}', /\{await using [\w$]+=/],
   ] as const;
   for (const [source, shape] of blocked) {
     for (const module of [false, true]) assert.match(minify(source, { module }).code, shape);
@@ -302,4 +302,50 @@ test('define scales linearly across sibling array elements', () => {
 test('define keeps __proto__ shorthand as an own property', () => {
   const { code } = minify('Object.keys({__proto__})', { define: { ['__proto__']: '7' } });
   assert.deepEqual(Array.from(runInNewContext(code)), ['__proto__'], code);
+});
+
+test('R3 #1 await continues an async arrow initializer across a newline', () => {
+  sameBody('const g=async()=>await\n1,undefined=7;return undefined');
+});
+
+test('R3 #2 an arrow parameter shadows only its conditional branch', () => {
+  for (const param of ['value', '(value)']) {
+    sameBody(`function f(flag,value){return flag?${param}=>0:value}return f(false,7)`);
+    sameBody(`function f(flag,value){return flag?${param}=>value?1:value:value}return [f(false,7),f(true)(0)]`);
+  }
+});
+
+test('R3 #3 quoted import names retain their local aliases', async () => {
+  await sameModule('import {"value" as undefined} from "data:text/javascript,export%20const%20value=7";export default undefined');
+});
+
+test('R3 #4 using and await using bind local names', async () => {
+  const syncBody = 'using undefined=null;return undefined';
+  const asyncModule = 'async function f(){await using undefined=null;return undefined}export default await f()';
+  for (const source of [`function f(){${syncBody}}`, asyncModule]) {
+    const { code } = minify(source, { module: true });
+    assert.match(code, /using ([\w$]+)=null;return \1(?=[;}])/);
+  }
+  if (Number(process.versions.node.split('.')[0]) >= 24) {
+    sameBody(syncBody);
+    await sameModule(asyncModule);
+  }
+  sameBody('let using=()=>1;using();using=2;return using');
+});
+
+test('R3 #9 a prefix update on the next line permits define substitution', () => {
+  for (const op of ['++', '--']) {
+    for (const expr of ['FLAG', '(FLAG)']) {
+      const { code } = minify(`let n=0;const v=${expr}\n${op}n;v+n`, { define: { FLAG: '7' } });
+      assert.equal(runInNewContext(code), op === '++' ? 8 : 6, code);
+    }
+    const { code } = minify(`(FLAG)${op};FLAG`, { define: { FLAG: '7' } });
+    assert.match(code, /FLAG/);
+  }
+});
+
+test('R3 #10 a named class after a unary operator keeps its name local', () => {
+  for (const op of ['void', 'typeof', 'delete', 'new']) {
+    sameBody(`const Named=7;function f(){${op}\nclass Named {};return Named}return f()`);
+  }
 });

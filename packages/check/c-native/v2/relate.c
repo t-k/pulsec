@@ -218,7 +218,7 @@ static bool same_literal_set(TypeGraph *g, TypeId left, TypeId right) {
       continue;
     V2Type a = g->types[x.display[k]], b = g->types[y.display[k]];
     if (a.kind != TYPE_LITERAL || b.kind != TYPE_LITERAL || a.base != b.base ||
-        !a.literal || !b.literal || !eq(a.literal, b.literal))
+        (a.base == TYPE_STRING && a.fresh != b.fresh) || !a.literal || !b.literal || !eq(a.literal, b.literal))
       return false;
   }
   return true;
@@ -1965,6 +1965,18 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       if (x->parameters[i] != TYPE_ANY)
         return incomplete(unknown);
     Relation result = REL_TRUE;
+    if (x->this_type && y->this_type && x->this_type != TYPE_VOID) {
+      result = relate(g, y->this_type, x->this_type, &current, depth + 1, unknown);
+      if (result == REL_FALSE)
+        return result;
+    }
+    if (y->predicate && !y->asserts) {
+      if (!x->predicate || x->asserts || x->predicate_index != y->predicate_index)
+        return REL_FALSE;
+      Relation predicate = relate(g, x->predicate, y->predicate, &current, depth + 1, unknown);
+      if (predicate != REL_TRUE)
+        return predicate;
+    }
     for (uint32_t i = 0; (variadic_source || i < x->count) && (variable || i < y->count); i++) {
       TypeId argument = variable && i >= y->count - 1 ? g->types[y->parameters[y->count - 1]].base : y->parameters[i];
       TypeId parameter = variadic_source ? g->types[x->parameters[0]].base : x->parameters[i];
@@ -2033,8 +2045,62 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL) {
     if (a->base != b->base)
       return REL_FALSE;
+    /* Fresh strings include their delimiters. Compare values before testing raw equality. */
+    if (a->base == TYPE_STRING && (a->fresh || b->fresh)) {
+      const char *value[2] = {a->literal, b->literal};
+      size_t length[2];
+      for (unsigned j = 0; j < 2; j++) {
+        const char *raw = value[j];
+        if (!raw)
+          return incomplete(unknown);
+        length[j] = strlen(raw);
+        if (j ? b->fresh : a->fresh) {
+          if (length[j] < 2 || (*raw != '\'' && *raw != '"') || raw[length[j] - 1] != *raw || strchr(raw, '\\'))
+            return incomplete(unknown);
+          value[j]++;
+          length[j] -= 2;
+        }
+      }
+      return length[0] == length[1] && !memcmp(value[0], value[1], length[0]) ? REL_TRUE : REL_FALSE;
+    }
     if (eq(a->literal, b->literal))
       return REL_TRUE;
+    if (a->base == TYPE_BIGINT) {
+      uint64_t magnitude[2] = {0};
+      bool negative[2];
+      for (unsigned j = 0; j < 2; j++) {
+        const char *p = j ? b->literal : a->literal;
+        if (!p)
+          return incomplete(unknown);
+        negative[j] = *p == '-';
+        p += negative[j];
+        unsigned radix = 10;
+        if (*p == '0') {
+          if (p[1] == 'x' || p[1] == 'X') radix = 16;
+          if (p[1] == 'o' || p[1] == 'O') radix = 8;
+          if (p[1] == 'b' || p[1] == 'B') radix = 2;
+          if (radix != 10)
+            p += 2;
+        }
+        bool digit = false;
+        for (; *p && *p != 'n'; p++) {
+          if (*p == '_' && digit) {
+            digit = false;
+            continue;
+          }
+          unsigned d = *p >= '0' && *p <= '9' ? *p - '0' :
+                       *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
+                       *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : 16;
+          if (d >= radix || magnitude[j] > (UINT64_MAX - d) / radix)
+            return incomplete(unknown);
+          magnitude[j] = magnitude[j] * radix + d;
+          digit = true;
+        }
+        if (!digit || *p != 'n' || p[1])
+          return incomplete(unknown);
+      }
+      return magnitude[0] == magnitude[1] && (!magnitude[0] || negative[0] == negative[1]) ? REL_TRUE : REL_FALSE;
+    }
     if (a->base == TYPE_NUMBER) {
       double values[2];
       for (unsigned j = 0; j < 2; j++) {
@@ -2074,16 +2140,6 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           return incomplete(unknown);
       }
       return values[0] == values[1] ? REL_TRUE : REL_FALSE;
-    }
-    if (a->base == TYPE_STRING && a->fresh != b->fresh) {
-      const char *al = a->literal, *bl = b->literal;
-      size_t an = strlen(al), bn = strlen(bl);
-      if (a->fresh && an >= 2 && (al[0] == '\'' || al[0] == '"') && al[an - 1] == al[0] &&
-          an - 2 == bn && memcmp(al + 1, bl, bn) == 0 && !memchr(al + 1, '\\', bn))
-        return REL_TRUE;
-      if (b->fresh && bn >= 2 && (bl[0] == '\'' || bl[0] == '"') && bl[bn - 1] == bl[0] &&
-          bn - 2 == an && memcmp(bl + 1, al, an) == 0 && !memchr(bl + 1, '\\', an))
-        return REL_TRUE;
     }
     return REL_FALSE;
   }

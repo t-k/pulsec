@@ -1173,3 +1173,60 @@ test('collectTs7Probes respects tsconfig include, exclude, files, outDir, extend
   assert.equal(filesProbed.has(join(dir, 'ts', 'sub', 'helper.mts')), false)
   assert.equal(filesProbed.has(join(dir, 'fixtures', 'big.ts')), false)
 })
+
+for (const [name, target, content] of [
+  ['internal package boundary', 'lib/package.json', '{"type":"module"}'],
+  ['higher priority sibling', 'lib/sub/dep.ts', 'export const x = 1'],
+  ['diamond include', 'right/new.ts', 'export const y = 2'],
+]) {
+  test('TS 7 rechecks after changing ' + name, t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      tsconfig: { extends: ['./left.json', './right.json'], files: ['src/a.ts'] },
+      files: {
+        'src/a.ts': "import '../lib/sub/dep'",
+        'lib/package.json': '{}',
+        'lib/sub/dep.d.ts': 'export declare const x: number',
+        'base.json': '{"include":["right/**/*.ts"]}',
+        'left.json': '{"extends":"./base.json","include":["left/**/*.ts"]}',
+        'right.json': '{"extends":"./base.json"}',
+        'right/existing.ts': '',
+        'left/existing.ts': '',
+      },
+    })
+    const previous = process.env.FAKE_TSC_EXTRA_FILES
+    t.after(() => {
+      if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+      else process.env.FAKE_TSC_EXTRA_FILES = previous
+    })
+    process.env.FAKE_TSC_EXTRA_FILES = 'lib/sub/dep.d.ts'
+    const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+    const project = createProject(options)
+    project.check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, target), content)
+    project.check()
+    assert.equal(getInvocations().length, 2)
+  })
+}
+
+test('TS 7 skips snapshots when a dependency manifest changes during checking', t => {
+  const { dir } = enterFakeTs7Project(t, {
+    files: { 'src/a.ts': "import 'dep'", 'node_modules/dep/package.json': '{"types":"old.d.ts"}',
+      'node_modules/dep/old.d.ts': '', 'node_modules/dep/new.d.ts': '' },
+    tscScript: `#!/usr/bin/env node
+const fs = require('node:fs')
+const manifest = 'node_modules/dep/package.json'
+const { types } = JSON.parse(fs.readFileSync(manifest))
+console.log(require('node:path').resolve('node_modules/dep', types))
+if (types === 'old.d.ts') fs.writeFileSync(manifest, '{"types":"new.d.ts"}')
+else { console.log('src/a.ts(1,1): error TS2322: changed'); process.exitCode = 1 }
+`,
+  })
+  const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+  const project = createProject(options)
+  assert.deepEqual(project.check(), [])
+  assert.deepEqual(readdirSync(options.cacheDir), [])
+  assert.equal(project.check().length, 1)
+  assert.equal(createProject(options).check().length, 1)
+})

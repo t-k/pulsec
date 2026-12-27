@@ -1244,12 +1244,15 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         }
       }
     }
-    const exportedVars: { name: string; stmtStart: number; stmtEnd: number }[] = []; // { name, stmtStart, stmtEnd } for local bare-identifier rewriting inside parentNs
+    type NamespacePart = string | { name: string; rhs: string };
+    const pendingVars: { edit: TextEdit; parts: NamespacePart[] }[] = [];
+    const blockEnums = new Map<number, Set<string>>();
+    const exportedVars = new Set<string>();
     let depth = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (t.type === 'punc' && t.text === '{') { depth++; continue; }
-      if (t.type === 'punc' && t.text === '}') { if (depth > 0) depth--; continue; }
+      if (t.type === 'punc' && t.text === '}') { if (depth > 0) blockEnums.delete(depth--); continue; }
       if (t.type !== 'id') continue;
       if (depth !== 0) {
         // Also lower `[const] enum E { ... }` inside block/if/function scopes when `!parentNs`
@@ -1259,13 +1262,17 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           const eIdx = t.text === 'const' ? i + 1 : i;
           if (toks[eIdx + 1]?.type === 'id' && toks[eIdx + 2]?.text === '{') {
             const enumName = toks[eIdx + 1].text;
+            const names = blockEnums.get(depth) ?? new Set<string>();
+            if (names.has(enumName)) return null; // Leave merged declarations to TypeScript.
+            names.add(enumName);
+            blockEnums.set(depth, names);
             const openIdx = eIdx + 2;
             const closeIdx = findMatchingBrace(toks, openIdx);
             if (closeIdx < 0) return null;
             const bodySrc = src.slice(toks[openIdx].end, toks[closeIdx].start);
             const loweredBody = lowerEnumBody(enumName, bodySrc, new Map(), allowComputedEnum, null);
             if (loweredBody === null) return null;
-            const emitted = `{ var ${enumName}; (function (${enumName}) {\n${loweredBody}${loweredBody ? '\n' : ''}})(${enumName} || (${enumName} = {})); }`;
+            const emitted = `let ${enumName}; (function (${enumName}) {\n${loweredBody}${loweredBody ? '\n' : ''}})(${enumName} || (${enumName} = {}));`;
             edits.push({ start: t.start, end: toks[closeIdx].end, text: emitted });
             i = closeIdx;
           }
@@ -1373,7 +1380,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         const constNames = new Set<string>();
         for (const cm of src.matchAll(/\bconst[ \t]+([A-Za-z_$][\w$]*)[ \t]*(?::[^=;\n]+)?=/g)) constNames.add(cm[1]);
         const isMergedEnum = (enumDeclCounts.get(enumName) ?? 0) > 1;
-        const loweredBody = lowerEnumBody(enumName, bodySrc, sharedEnv, allowComputedEnum && exportedVars.length === 0, knownDecls, constNames, isMergedEnum, enumDeclCounts);
+        const loweredBody = lowerEnumBody(enumName, bodySrc, sharedEnv, allowComputedEnum && exportedVars.size === 0, knownDecls, constNames, isMergedEnum, enumDeclCounts);
         if (loweredBody === null) return null;
         const arg = parentNs && isExport
           ? `${enumName} = ${parentNs}.${enumName} || (${parentNs}.${enumName} = {})`
@@ -1675,7 +1682,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           }
           if (declRanges.length === 0) return null;
           const rest = src.slice(0, t.start) + src.slice(toks[endIdx].end);
-          const outParts = [];
+          const outParts: NamespacePart[] = [];
           for (const [ds, de] of declRanges) {
             const nameTok = toks[ds];
             if (!nameTok) return null;
@@ -1737,35 +1744,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
                 else if (mt.text === '=' && pD === 0 && bD === 0 && brD === 0 && aD === 0) { eqIdx = m; break; }
               }
             }
-            if (eqIdx < 0) continue; // uninitialized `export var x: T;` is erased by TS
-            let rhs = src.slice(toks[eqIdx + 1].start, toks[de - 1].end).trim();
-            // Rewrite references to previously exported vars in this namespace inside `rhs`
-            if (exportedVars.length > 0) {
-              const prevNames = new Set(exportedVars.map(v => v.name));
-              const rhsToks = tokenize(rhs, isJsx);
-              if (!rhsToks) return null;
-              const rhsEdits = [];
-              let hasConflict = false;
-              for (let ri = 0; ri < rhsToks.length; ri++) {
-                const rt = rhsToks[ri];
-                if (rt.type !== 'id' || !prevNames.has(rt.text)) continue;
-                const rPrev = ri > 0 ? rhsToks[ri - 1] : null;
-                const rNext = rhsToks[ri + 1];
-                if (rPrev && rPrev.text === '.') continue;
-                if (rNext && rNext.text === ':' && rPrev && (rPrev.text === '{' || rPrev.text === ',')) continue;
-                if (/\b(?:function|class)\b/.test(rhs) || (rPrev && (rPrev.text === '{' || rPrev.text === ',') && rNext && (rNext.text === '}' || rNext.text === ','))) {
-                  hasConflict = true;
-                  break;
-                }
-                rhsEdits.push({ start: rt.start, end: rt.end, text: `${parentNs}.${rt.text}` });
-              }
-              if (hasConflict) return null;
-              if (rhsEdits.length > 0) {
-                let nr = '', rp = 0;
-                for (const e of rhsEdits) { nr += rhs.slice(rp, e.start) + e.text; rp = e.end; }
-                rhs = nr + rhs.slice(rp);
-              }
-            }
             if (declRanges.length > 1) {
               // Bail if any later declarator in this same statement references `varName`
               const tailSrc = src.slice(toks[de - 1].end, toks[endIdx].end);
@@ -1775,7 +1753,10 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
             // `varName:` property keys/class fields, `interface`/`type` names, and erased `export { ... }` lists).
             let hasBareRef = false;
             for (let ri = 0; ri < toks.length; ri++) {
-              if (ri >= i && ri <= endIdx) continue;
+              if (ri >= i && ri <= endIdx) {
+                if (ri < ds && toks[ri].type === 'id' && toks[ri].text === varName && toks[ri - 1]?.text !== '.') return null;
+                continue;
+              }
               if (toks[ri].type === 'id' && toks[ri].text === 'export' && toks[ri + 1]?.text === '{') {
                 const cb = findMatchingBrace(toks, ri + 1);
                 if (cb > ri + 1 && toks[cb + 1]?.text !== 'from') { ri = cb; continue; }
@@ -1801,14 +1782,16 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
                   new RegExp(`\\b(?:var|let|const|function|class|enum|namespace|module)\\s+${varName}\\b|\\((?:[^)=]*,)?\\s*(?:(?:public|private|protected|readonly|override)\\s+)?${varName}\\b|\\b${varName}\\s*:`).test(rest)) {
                 return null;
               }
-              exportedVars.push({ name: varName, stmtStart: t.start, stmtEnd: toks[endIdx].end });
+              exportedVars.add(varName);
             }
-            outParts.push(`${parentNs}.${varName} = ${rhs};`);
+            if (eqIdx >= 0) {
+              if (eqIdx + 1 >= de) return null;
+              outParts.push({ name: varName, rhs: src.slice(toks[eqIdx + 1].start, toks[de - 1].end).trim() });
+            }
           }
-          const replacement = outParts.length > 0
-            ? outParts.join('\n')
-            : src.slice(t.start, toks[endIdx].end).replace(/[^\r\n]/g, ' ');
-          edits.push({ start: t.start, end: toks[endIdx].end, text: replacement, isVarDecl: true });
+          const edit = { start: t.start, end: toks[endIdx].end, text: '', isVarDecl: true };
+          edits.push(edit);
+          pendingVars.push({ edit, parts: outParts });
           i = endIdx;
           continue;
         }
@@ -1847,7 +1830,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
             if (new RegExp(`\\b(?:var|let|const|function|class|enum|namespace|module)\\s+${aliasName}\\b|\\([^)]*\\b${aliasName}\\b|\\b${aliasName}\\s*:`).test(rest)) {
               return null;
             }
-            exportedVars.push({ name: aliasName, stmtStart: t.start, stmtEnd: toks[endIdx].end });
+            exportedVars.add(aliasName);
           }
           edits.push({ start: t.start, end: toks[endIdx].end, text: `${parentNs}.${aliasName} = ${rhs};`, isVarDecl: true });
           i = endIdx;
@@ -1957,12 +1940,52 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         continue;
       }
     }
-    if (exportedVars.length > 0 && parentNs) {
-      // Rewrite bare identifier references to exported namespace vars/aliases to `${parentNs}.${name}`
-      const nameSet = new Set(exportedVars.map(v => v.name));
+    if (parentNs) {
+      // Resolve initializers only after collecting the entire namespace, including later declarations.
+      for (const { edit, parts } of pendingVars) {
+        const lines: string[] = [];
+        for (const part of parts) {
+          if (typeof part === 'string') {
+            // A destructuring pattern needs separate binding and initializer scopes.
+            if (exportedVars.size) return null;
+            lines.push(part);
+            continue;
+          }
+          let { rhs } = part;
+          if (exportedVars.size) {
+            const rhsToks = tokenize(rhs, isJsx);
+            if (!rhsToks) return null;
+            const rhsEdits = [];
+            let hasConflict = false;
+            for (let ri = 0; ri < rhsToks.length; ri++) {
+              const rt = rhsToks[ri];
+              if (rt.type !== 'id' || !exportedVars.has(rt.text)) continue;
+              if (rhsToks[ri + 1]?.text === '=>') return null;
+              const rPrev = ri > 0 ? rhsToks[ri - 1] : null;
+              const rNext = rhsToks[ri + 1];
+              if (rPrev && rPrev.text === '.') continue;
+              if (rNext && rNext.text === ':' && rPrev && (rPrev.text === '{' || rPrev.text === ',')) continue;
+              if (/\b(?:function|class)\b/.test(rhs) || (rPrev && (rPrev.text === '{' || rPrev.text === ',') && rNext && (rNext.text === '}' || rNext.text === ','))) {
+                hasConflict = true;
+                break;
+              }
+              rhsEdits.push({ start: rt.start, end: rt.end, text: `${parentNs}.${rt.text}` });
+            }
+            if (hasConflict) return null;
+            if (rhsEdits.length > 0) {
+              let nr = '', rp = 0;
+              for (const e of rhsEdits) { nr += rhs.slice(rp, e.start) + e.text; rp = e.end; }
+              rhs = nr + rhs.slice(rp);
+            }
+          }
+          lines.push(`${parentNs}.${part.name} = ${rhs};`);
+        }
+        edit.text = lines.length ? lines.join('\n') : src.slice(edit.start, edit.end).replace(/[^\r\n]/g, ' ');
+      }
+      // Rewrite bare references outside the initializers.
       for (let ti = 0; ti < toks.length; ti++) {
         const tk = toks[ti];
-        if (tk.type !== 'id' || !nameSet.has(tk.text)) continue;
+        if (tk.type !== 'id' || !exportedVars.has(tk.text)) continue;
         // Skip if inside a var-decl edit (already rewritten via rhsEdits / own declaration);
         // bail if inside a non-var edit (e.g. export function/class body that was copied verbatim)
         const enclosingEdit = edits.find(e => tk.start >= e.start && tk.end <= e.end);

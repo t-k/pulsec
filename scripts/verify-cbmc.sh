@@ -286,6 +286,24 @@ schedule_proof() {
   src=$3
   cpp_flags=$4
   cbmc_args=$5
+  # Check the selected translation unit before accepting even a cached export proof.
+  if [ "$key" = bundler_exports ]; then
+    # shellcheck disable=SC2086
+    "$cc_pre" -E $cpp_flags "$src" >"$SCRATCH/exports.i"
+    awk '
+      /^# [0-9]+ "/ { production = ($3 ~ /native\/compiler\/bundler[.]c"$/) }
+      production && /^static .* ensure_resolved_exports\(.*\) *[{]/ { wrapper = 1 }
+      production && /^static .* ensure_resolved_exports_dag\(.*\) *[{]/ { dag = 1 }
+      /^void proof_bnd_resolved_exports\(/ { entry = 1 }
+      entry && /ensure_resolved_exports\(/ { calls_wrapper = 1 }
+      entry && /ensure_resolved_exports_dag\(/ { calls_dag = 1 }
+      /^}/ { entry = 0 }
+      END { exit !(wrapper && dag && calls_wrapper && calls_dag) }
+    ' "$SCRATCH/exports.i" || {
+      echo "Export proof must call both production definitions from bundler.c" >&2
+      exit 1
+    }
+  fi
   PROOF_COUNT=$((PROOF_COUNT + 1))
   while [ "$ACTIVE" -ge "$JOBS" ]; do
     wait_oldest_pid
@@ -472,6 +490,9 @@ schedule_proof "minifier_token_separation" "minifier.c (needs_space_between: no 
 
 schedule_proof "bundler_mark_live" "bundler-internal.h (bnd_ts_mark_live_bit monotone & idempotent)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_ts_mark_live_bit --unwind 5 --object-bits 12"
+
+schedule_proof "bundler_exports" "bundler.c (direct export leaf allocation, OOM and release)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_EXPORTS" "--function proof_bnd_resolved_exports --unwind 3 --object-bits 12 --memory-leak-check"
 
 schedule_proof "bundler_hoist_rules" "bundler.c (hoist predicates: ESM/lazy/CJS-star, TDZ & const rules)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_HOIST" "--function proof_bnd_hoist_rules --unwind 2 --object-bits 12"

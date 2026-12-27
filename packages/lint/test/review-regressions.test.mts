@@ -299,10 +299,55 @@ test('TypeScript 7: --syntax --fix keeps every non-statement byte for byte', (t)
     'src/b.ts': 'export const f = (x: boolean, y: string) => { if (x) /debugger/.test(y) }\n',
     'src/c.ts': 'import { debugger as d } from "./x"\nd\n',
     'src/d.ts': 'export class C { debugger; }\n',
+    'src/regexp.ts': 'if (ok) {} /;debugger;x/.test(s) && emit();\n',
+    'src/generic.ts': 'export const C = class<T> { debugger; }\n',
   }
   const cwd = workspace(t, { ...ts7, ...kept, 'src/e.ts': 'if (1) debugger;\n' })
   const result = run(cwd, ['--syntax', '--fix', 'src'], { PULSEC_LINT_NO_NATIVE: '1' })
   assert.deepEqual([result.status, result.rules], [0, []], result.stderr)
   for (const [name, text] of Object.entries(kept)) assert.equal(readFileSync(join(cwd, name), 'utf8'), text)
   assert.equal(readFileSync(join(cwd, 'src/e.ts'), 'utf8'), 'if (1) ;\n')
+})
+
+test('block-ending braces allow a same-line regexp while objects allow division', () => {
+  const source = 'if (ok) {} /;debugger;x/.test(s) && emit(); const n = {} / 2; debugger;'
+  assert.deepEqual(scanDebuggerStatements('a.ts', source).map(d => d.start), [source.lastIndexOf('debugger')])
+})
+
+test('anonymous generic class fields survive fixes in expressions and arguments', () => {
+  const source = 'export const C = class<T> { debugger; }; use(class<T extends {}> { debugger; });'
+  assert.deepEqual(scanDebuggerStatements('a.ts', source), [])
+})
+
+test('--affected includes changes above cwd but reports only selected files', (t) => {
+  const cwd = workspace(t, {
+    'pkg/main.ts': "import { f } from '../shared'; f()",
+    'shared.ts': 'export function f() {}',
+  })
+  const git = (...args: string[]) => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  git('init', '-q')
+  git('add', 'pkg/main.ts')
+  const withoutShared = git('write-tree')
+  git('add', 'shared.ts')
+  const withShared = git('write-tree')
+  writeFileSync(join(cwd, 'shared.ts'), 'export async function f() { debugger; }')
+  for (const base of [withShared, withoutShared]) {
+    if (base === withoutShared) git('update-index', '--force-remove', 'shared.ts')
+    const result = run(join(cwd, 'pkg'), ['--affected', '--changed', base, '--no-tsconfig', '.'], {
+      PULSEC_TS_PATH: createRequire(import.meta.url).resolve('typescript'),
+    })
+    assert.deepEqual(result.rules, ['no-floating-promises'], result.stderr)
+  }
+})
+
+test('syntax cache separates the fallback scanner from the TypeScript parser', (t) => {
+  const cwd = workspace(t, { ...ts7, 'bad.ts': 'const = ;' })
+  const args = ['--syntax', '--cache-dir', '.cache', 'bad.ts']
+  assert.deepEqual(run(cwd, args).rules, [])
+  const parsed = run(cwd, args, { PULSEC_TS_PATH: createRequire(import.meta.url).resolve('typescript') })
+  assert.ok(parsed.rules?.includes('parse-error'), parsed.stderr)
 })

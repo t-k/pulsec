@@ -3137,8 +3137,9 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
                         * anywhere in module code); elsewhere it is a plain identifier. `yield` never does:
                         * a line break after it ends it in a generator, and elsewhere it is a name. */
                        (tok_eq(src, pt, "await", 5U) &&
-                        (stmt ? (is_mod || (enclosing_function_kind(src, toks, body) & MIN_FN_ASYNC) != 0U)
-                              : concise_arrow_is_async(src, toks, body))) ||
+                        ((pt->flags & MTF_KEYWORD) != 0U ||
+                         (stmt ? (is_mod || (enclosing_function_kind(src, toks, body) & MIN_FN_ASYNC) != 0U)
+                               : concise_arrow_is_async(src, toks, body)))) ||
                        tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) ||
                        /* `of` is an operator only in a `for` head, which the tokenizer marks */
                        (tok_eq(src, pt, "of", 2U) && (pt->flags & MTF_KEYWORD) != 0U) ||
@@ -3229,7 +3230,7 @@ static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t
   if (t->len == 2U) {
     uint8_t c1 = src[t->start + 1U];
     if (c == '=' && c1 == '>') return true; /* arrow param `FLAG => ...` */
-    if ((c == '+' && c1 == '+') || (c == '-' && c1 == '-')) return true;
+    if ((c == '+' && c1 == '+') || (c == '-' && c1 == '-')) return (t->flags & MTF_HAD_NL) == 0U;
     if (c1 == '=' && c != '=' && c != '!' && c != '<' && c != '>') return true;
   }
   if (t->len == 3U && src[t->start + 2U] == '=' && c != '=' && c != '!') return true;
@@ -3999,7 +4000,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             fn_body_scope[body] = arrow_scope;
           } else if (body < n) {
             /* Expression-body arrow function: tag tokens until enclosing delimiter at depth 0 */
-            uint32_t pdep = 0, bdep = 0, cdep = 0;
+            uint32_t pdep = 0, bdep = 0, cdep = 0, questions = 0;
             for (uint32_t k = body; k < n; k++) {
               if (pdep == 0 && bdep == 0 && cdep == 0 &&
                   (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
@@ -4007,6 +4008,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                    is_punct_ch(src, &toks[k], ',') || tmpl_closes_subst(src, &toks[k]) ||
                    is_concise_arrow_asi_end(src, toks, k, body, false, is_mod))) {
                 break;
+              }
+              if (pdep == 0 && bdep == 0 && cdep == 0) {
+                if (is_punct_ch(src, &toks[k], '?')) questions++;
+                else if (is_punct_ch(src, &toks[k], ':')) {
+                  if (questions == 0) break; /* The enclosing conditional's alternate. */
+                  questions--;
+                }
               }
               if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
               if (is_punct_ch(src, &toks[k], '(')) pdep++;
@@ -4069,7 +4077,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                 fn_body_scope[body] = arrow_scope;
               }
             } else if (body < n) {
-              uint32_t pdep = 0, bdep = 0, cdep = 0;
+              uint32_t pdep = 0, bdep = 0, cdep = 0, questions = 0;
               for (uint32_t k = body; k < n; k++) {
                 if (pdep == 0 && bdep == 0 && cdep == 0 &&
                     (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
@@ -4077,6 +4085,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                      is_punct_ch(src, &toks[k], ',') || tmpl_closes_subst(src, &toks[k]) ||
                      is_concise_arrow_asi_end(src, toks, k, body, false, is_mod))) {
                   break;
+                }
+                if (pdep == 0 && bdep == 0 && cdep == 0) {
+                  if (is_punct_ch(src, &toks[k], '?')) questions++;
+                  else if (is_punct_ch(src, &toks[k], ':')) {
+                    if (questions == 0) break; /* The enclosing conditional's alternate. */
+                    questions--;
+                  }
                 }
                 if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
                 if (is_punct_ch(src, &toks[k], '(')) pdep++;
@@ -4140,7 +4155,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           continue;
         }
         bool in_braces = false;
-        while (j < n && toks[j].kind != MT_STRING && !is_punct_ch(src, &toks[j], ';')) {
+        while (j < n && (in_braces || toks[j].kind != MT_STRING) && !is_punct_ch(src, &toks[j], ';')) {
           tok_scope[j] = root;
           if (is_punct_ch(src, &toks[j], '{')) { in_braces = true; j++; continue; }
           if (is_punct_ch(src, &toks[j], '}')) { in_braces = false; j++; continue; }
@@ -4232,7 +4247,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                            (is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ']') ||
                             toks[pi].kind == MT_IDENT || toks[pi].kind == MT_NUMBER ||
                             toks[pi].kind == MT_STRING || toks[pi].kind == MT_TEMPLATE)));
-      if (is_stmt_pos) {
+      /* A newline after a unary operator still introduces a class expression. */
+      bool check_expr = !is_stmt_pos || (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && !is_export_decl);
+      uint32_t class_close = check_expr && class_body < n ? find_matching_delim(src, toks, n, class_body, '{', '}') : n;
+      bool is_class_expr = class_close < n && (toks[class_close].flags & MTF_EXPR_VALUE) != 0;
+      if (is_stmt_pos && !is_class_expr) {
         uint32_t j = next_code_idx(toks, n, i);
         if (j < n && toks[j].kind == MT_IDENT && !tok_eq(src, &toks[j], "extends", 7U)) {
           bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
@@ -4241,10 +4260,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
         }
       } else if (class_body < n) {
         uint32_t j = next_code_idx(toks, n, i);
-        /* The tokenizer marks the `}` that closes a class expression as the end of a value; after `case x:` or
-         * a label the class is a declaration, whose name stays a binding of the enclosing block. */
-        uint32_t class_close = find_matching_delim(src, toks, n, class_body, '{', '}');
-        bool is_class_expr = class_close < n && (toks[class_close].flags & MTF_EXPR_VALUE) != 0;
         if (is_class_expr && j < n && toks[j].kind == MT_IDENT && !tok_eq(src, &toks[j], "extends", 7U)) {
           /* The name of a class expression is bound in the class only, heritage included: it is neither an
            * outer binding nor a free name (`define` leaves it). */
@@ -4363,14 +4378,22 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       if (dend < n && is_punct_ch(src, &toks[dend], ')')) toks[dend].flags |= MTF_DO_WHILE_END;
     }
 
-    /* `const` / `let` / `var` (including multi-declarator `const a = 1, b = 2;`) */
+    /* `const` / `let` / `var` / [`await`] `using` (including multi-declarator `const a = 1, b = 2;`) */
     /* A class field spelled `var`/`let`/`const` is a key, not a declaration of the name after it. */
     bool decl_kw_ok = (toks[i].flags & MTF_OBJ_KEY) == 0U;
     bool is_var = decl_kw_ok && tok_eq(src, &toks[i], "var", 3U);
     bool is_let = decl_kw_ok && tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
     bool is_const = decl_kw_ok && tok_eq(src, &toks[i], "const", 5U);
-    if (is_let) {
-      uint32_t lpi = prev_code_idx(toks, i);
+    bool is_using = decl_kw_ok && toks[i].sym_id < 0 && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) &&
+                    tok_eq(src, &toks[i], "using", 5U);
+    uint32_t decl_start = i;
+    if (is_using) {
+      uint32_t prev = prev_code_idx(toks, i);
+      if (prev != UINT32_MAX && !(toks[i].flags & MTF_HAD_NL) && is_operator_await_yield(src, &toks[prev]) &&
+          tok_eq(src, &toks[prev], "await", 5U)) decl_start = prev;
+    }
+    if (is_let || is_using) {
+      uint32_t lpi = prev_code_idx(toks, decl_start);
       uint32_t lni = next_code_idx(toks, n, i);
       bool is_for_lparen = false;
       if (lpi != UINT32_MAX && is_punct_ch(src, &toks[lpi], '(')) {
@@ -4390,7 +4413,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                              (is_punct_ch(src, &toks[lpi], ')') && (toks[lpi].flags & MTF_DO_WHILE_END) != 0U) ||
                              (is_punct_ch(src, &toks[lpi], ':') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
                              (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
-                             (had_nl_between(src, src_len, toks, n, lpi, i) &&
+                             (had_nl_between(src, src_len, toks, n, lpi, decl_start) &&
                               (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
                                 !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
                                (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
@@ -4419,11 +4442,18 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           }
         }
       }
-      if (!at_stmt_or_for || !next_starts_binding) is_let = false;
+      if (is_using && next_starts_binding) {
+        /* Resource declarations require a same-line identifier and an initializer or for-of head. */
+        uint32_t after = next_code_idx(toks, n, lni);
+        next_starts_binding = toks[lni].kind == MT_IDENT && !(toks[lni].flags & MTF_HAD_NL) &&
+                              after < n && (is_punct_ch(src, &toks[after], '=') ||
+                                            (is_for_lparen && tok_eq(src, &toks[after], "of", 2U)));
+      }
+      if (!at_stmt_or_for || !next_starts_binding) is_let = is_using = false;
       else toks[i].flags |= MTF_KEYWORD;
     }
-    if (is_var || is_let || is_const) {
-      uint32_t pi = prev_code_idx(toks, i);
+    if (is_var || is_let || is_const || is_using) {
+      uint32_t pi = prev_code_idx(toks, decl_start);
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
       /* `for (let/const ...)` lexical loop bindings belong to a dedicated loop scope, never leaking to enclosing scope! */
       int32_t decl_scope = cur_scope;
@@ -4688,7 +4718,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
 
     /* Contextual keyword guards: never resolve `let` declaration keyword, `for (x of y)` / `for ((x) of y)`'s `of`, or method/class modifiers as variable refs */
     if ((toks[i].flags & MTF_KEYWORD) &&
-        (tok_eq(src, &toks[i], "let", 3U) || tok_eq(src, &toks[i], "of", 2U) ||
+        (tok_eq(src, &toks[i], "let", 3U) || tok_eq(src, &toks[i], "using", 5U) || tok_eq(src, &toks[i], "of", 2U) ||
          tok_eq(src, &toks[i], "await", 5U) || tok_eq(src, &toks[i], "yield", 5U))) {
       continue;
     }

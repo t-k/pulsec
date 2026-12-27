@@ -206,12 +206,12 @@ function resolveModuleSpec(fromFile: string, spec: string, fileMap: FileMap): st
   const addExtCandidates = (base: string): void => {
     candidates.push(base);
     candidates.push(
-      `${base}.ts`, `${base}.mts`, `${base}.cts`, `${base}.tsx`,
-      `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`,
+      `${base}.ts`, `${base}.tsx`, `${base}.d.ts`,
+      `${base}.mts`, `${base}.cts`, `${base}.d.mts`, `${base}.d.cts`,
     );
     candidates.push(
-      `${base}/index.ts`, `${base}/index.mts`, `${base}/index.cts`, `${base}/index.tsx`,
-      `${base}/index.d.ts`, `${base}/index.d.mts`, `${base}/index.d.cts`,
+      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`,
+      `${base}/index.mts`, `${base}/index.cts`, `${base}/index.d.mts`, `${base}/index.d.cts`,
     );
   };
 
@@ -328,7 +328,10 @@ const SIMPLE_ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '
 function unescapeQuotedString(rawToken: string): string {
   return rawToken.slice(1, -1).replace(/\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(\r\n|[\s\S]))/g,
     (_: string, braced?: string, fixed?: string, hex?: string, ch?: string) => {
-      if (ch === undefined) return String.fromCodePoint(parseInt(braced || fixed || hex || '0', 16));
+      if (ch === undefined) {
+        const point = parseInt(braced || fixed || hex || '0', 16);
+        return point <= 0x10ffff ? String.fromCodePoint(point) : _;
+      }
       if (/[\r\n\u2028\u2029]/.test(ch)) return '';
       return SIMPLE_ESCAPES[ch] ?? ch;
     });
@@ -4266,6 +4269,8 @@ function normalizeFileMap(rawFiles: FileMap | undefined): FileMap {
 }
 
 module.exports = {
+  readQuotedString,
+  unescapeQuotedString,
   symbolGraphVersion: 2,
   assembleBundle,
   discoverGraph,

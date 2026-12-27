@@ -283,7 +283,8 @@ function tsconfigPathPairs(tsconfigPath: string | null, tc: Record<string, unkno
   const absolute = (dir: string, value: string) => (value.startsWith(CONFIG_DIR)
     ? (virtual ? path.posix.join(configDir, value.slice(CONFIG_DIR.length)) : path.join(configDir, value.slice(CONFIG_DIR.length)))
     : joinConfigDir(dir, value, virtual)).split(path.sep).join('/');
-  const baseUrl = typeof tc.baseUrl === 'string' ? absolute(configDir, tc.baseUrl) : undefined;
+  // The loader already joined ordinary base URLs to the declaring config directory.
+  const baseUrl = typeof tc.baseUrl === 'string' ? absolute('.', tc.baseUrl) : undefined;
   const patterns: Array<{ key: string; rank: number; targets: string[] }> = [];
   if (tc.paths && typeof tc.paths === 'object') {
     const dir = baseUrl ?? (tc.pathsDir as string);

@@ -1,16 +1,17 @@
 ---------------------------- MODULE BundlerHmrProtocol ----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxEpoch
+CONSTANTS MaxEpoch, CheckBase
 
 VARIABLES
+  appliedFrom,    \* Previous epoch on patch success, zero on full reload
   serverEpoch,    \* Current epoch on the bundler server
   clientEpoch,    \* Current epoch on the HMR client
   inflight,       \* Set of patches [base: Nat, epoch: Nat, accepted: BOOLEAN]
   clientNeedsReload, \* TRUE when client detected mismatch / unaccepted / runtime error
   moduleGen       \* Client's installed generation (must always equal clientEpoch)
 
-vars == <<serverEpoch, clientEpoch, inflight, clientNeedsReload, moduleGen>>
+vars == <<appliedFrom, serverEpoch, clientEpoch, inflight, clientNeedsReload, moduleGen>>
 
 TypeOK ==
   /\ serverEpoch \in 1..MaxEpoch
@@ -21,6 +22,7 @@ TypeOK ==
   /\ inflight \subseteq [base: 1..MaxEpoch, epoch: 1..MaxEpoch, accepted: BOOLEAN]
 
 Init ==
+  /\ appliedFrom = 0
   /\ serverEpoch = 1
   /\ clientEpoch = 1
   /\ inflight = {}
@@ -33,13 +35,13 @@ ServerEmit(accepted) ==
   /\ LET nextE == serverEpoch + 1 IN
      /\ serverEpoch' = nextE
      /\ inflight' = inflight \cup {[base |-> serverEpoch, epoch |-> nextE, accepted |-> accepted]}
-     /\ UNCHANGED <<clientEpoch, clientNeedsReload, moduleGen>>
+     /\ UNCHANGED <<appliedFrom, clientEpoch, clientNeedsReload, moduleGen>>
 
 \* Network may drop an inflight patch
 DropPatch(p) ==
   /\ p \in inflight
   /\ inflight' = inflight \ {p}
-  /\ UNCHANGED <<serverEpoch, clientEpoch, clientNeedsReload, moduleGen>>
+  /\ UNCHANGED <<appliedFrom, serverEpoch, clientEpoch, clientNeedsReload, moduleGen>>
 
 \* Client receives a patch (possibly out-of-order after a drop)
 ClientReceive(p) ==
@@ -47,19 +49,20 @@ ClientReceive(p) ==
   /\ inflight' = inflight \ {p}
   /\ IF /\ p.accepted
         /\ ~clientNeedsReload
-        /\ p.base = clientEpoch
+        /\ (~CheckBase \/ p.base = clientEpoch)
      THEN
        \* Exact baseEpoch continuity -> apply atomically or rollback on runtime error
        \/ /\ clientEpoch' = p.epoch
           /\ moduleGen' = p.epoch
+          /\ appliedFrom' = clientEpoch
           /\ UNCHANGED <<serverEpoch, clientNeedsReload>>
        \/ \* Runtime error during apply -> atomic rollback + trigger full-reload
           /\ clientNeedsReload' = TRUE
-          /\ UNCHANGED <<serverEpoch, clientEpoch, moduleGen>>
+          /\ UNCHANGED <<appliedFrom, serverEpoch, clientEpoch, moduleGen>>
      ELSE
        \* Missing patch (base != clientEpoch) or unaccepted path -> request full-reload
        /\ clientNeedsReload' = TRUE
-       /\ UNCHANGED <<serverEpoch, clientEpoch, moduleGen>>
+       /\ UNCHANGED <<appliedFrom, serverEpoch, clientEpoch, moduleGen>>
 
 \* Full reload resynchronizes client to latest serverEpoch atomically
 ClientFullReload ==
@@ -67,6 +70,7 @@ ClientFullReload ==
   /\ clientEpoch' = serverEpoch
   /\ moduleGen' = serverEpoch
   /\ clientNeedsReload' = FALSE
+  /\ appliedFrom' = 0
   /\ UNCHANGED <<serverEpoch, inflight>>
 
 Next ==
@@ -83,7 +87,6 @@ Spec == Init /\ [][Next]_vars
 ConsistentModuleGenerations == moduleGen = clientEpoch
 \* 2. Client epoch never exceeds server epoch.
 ClientNeverAheadOfServer == clientEpoch <= serverEpoch
-\* 3. No stale/out-of-order patch ever advances clientEpoch past serverEpoch or regresses it.
-ValidEpochBounds == clientEpoch >= 1 /\ serverEpoch >= 1 /\ clientEpoch <= serverEpoch
-
+\* A successful patch must install exactly the next generation.
+PatchContinuity == appliedFrom = 0 \/ clientEpoch = appliedFrom + 1
 =============================================================================

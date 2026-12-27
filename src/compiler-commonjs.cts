@@ -111,7 +111,7 @@ function scanCodeIdentifiers(text: string, visit: ScanVisitor): boolean {
     if (ID_START[u]) {
       let end = at + 1;
       while (end < len && ID_CONT[text.charCodeAt(end)]) end++;
-      if (prev === '.') {
+      if (prev === '.' || prev === '#') {
         prev = 'id';
         asyncParenDepth = -1;
         at = end;

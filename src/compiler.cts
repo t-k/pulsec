@@ -161,6 +161,21 @@ function defaultEngineForBackend(backend: string | undefined): string | undefine
   return backend;
 }
 
+// Materialize inherited and non-enumerable options before merging or structured cloning.
+const compileOptionKeys = [
+  'cacheDir', 'validation', 'file', 'mode', 'target', 'module', 'jsx', 'sourceMap',
+  'experimentalDecorators', 'emitDecoratorMetadata', 'useDefineForClassFields',
+  'verbatimModuleSyntax', 'certify', 'fallback', 'certification', 'details',
+] satisfies (keyof CompileOptions)[];
+
+function snapshotCompileOptions(options: Record<string, unknown>): Record<string, unknown> {
+  const snapshot = { ...options };
+  for (const key of compileOptionKeys) {
+    if (!Object.prototype.hasOwnProperty.call(snapshot, key) && key in options) snapshot[key] = options[key];
+  }
+  return snapshot;
+}
+
 function compile(input: string | Uint8Array, options?: CompileOptions & Record<string, unknown>): CompilerResultExt {
   if (options === undefined) return compileCore(input, undefined, null);
   const hasOpts = options !== null && typeof options === 'object';
@@ -486,6 +501,7 @@ function disposeCompilePool(): Promise<void> {
   return batchModule ? batchModule.disposeCompilePool() : Promise.resolve();
 }
 
+exports.snapshotCompileOptions = snapshotCompileOptions;
 exports.compile = compile;
 exports.compileBatch = compileBatch;
 exports.disposeCompilePool = disposeCompilePool;

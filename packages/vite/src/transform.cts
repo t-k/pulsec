@@ -616,18 +616,22 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
 
   function resolveEffectiveTsconfig(cleanId: string): TsconfigSemantics | null {
     if (tsconfigOption === false) return null;
-    if (typeof tsconfigOption === 'string') {
-      const resolved = path.isAbsolute(tsconfigOption)
-        ? tsconfigOption
-        : path.resolve(projectRoot || process.cwd(), tsconfigOption);
-      if (configChanged(resolved, new Set())) clearTsconfigCache();
-      if (cacheGeneration !== tsconfigGeneration) {
-        cache?.clear();
-        cacheGeneration = tsconfigGeneration;
-      }
-      return getTsconfigSemanticsForPath(selectTsconfigForFile(resolved, cleanId));
+    const explicit = typeof tsconfigOption === 'string'
+      ? path.resolve(projectRoot || process.cwd(), tsconfigOption)
+      : null;
+    const resolved = explicit ?? findTsconfigPathForDir(path.dirname(cleanId));
+    const fallback = explicit ? null : findTsconfigPathForDir(projectRoot);
+    const visited = new Set<string>();
+    if ((resolved && configChanged(resolved, visited)) || (fallback && configChanged(fallback, visited))) {
+      clearTsconfigCache();
     }
-    return getTsconfigSemanticsForFile(cleanId, projectRoot);
+    if (cacheGeneration !== tsconfigGeneration) {
+      cache?.clear();
+      cacheGeneration = tsconfigGeneration;
+    }
+    return explicit
+      ? getTsconfigSemanticsForPath(selectTsconfigForFile(explicit, cleanId))
+      : getTsconfigSemanticsForFile(cleanId, projectRoot);
   }
 
   type ResolvedTarget = {
@@ -904,16 +908,17 @@ function resolve(code: string, id: string): TransformOutcome {
  * Lightweight check for non-react `jsxImportSource` across `tsconfig.json` and its
  * `extends` chain without loading the TypeScript compiler.
  */
-function resolveTsconfigExtends(fromDir: string, spec: string): string | null {
+function resolveTsconfigExtends(fromDir: string, spec: string, inputs: Map<string, string>): string | null {
   const isRelOrAbs = spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..' || path.isAbsolute(spec);
   if (isRelOrAbs) {
     const candidate = path.resolve(fromDir, spec);
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-    if (!candidate.endsWith('.json') && fs.existsSync(`${candidate}.json`) && fs.statSync(`${candidate}.json`).isFile()) {
-      return `${candidate}.json`;
+    const paths = [candidate];
+    if (!candidate.endsWith('.json')) paths.push(candidate + '.json');
+    paths.push(path.join(candidate, 'tsconfig.json'));
+    for (const file of paths) {
+      inputs.set(file, configStamp(file));
+      if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
     }
-    const dirCfg = path.join(candidate, 'tsconfig.json');
-    if (fs.existsSync(dirCfg) && fs.statSync(dirCfg).isFile()) return dirCfg;
     return null;
   }
   const pkgs = spec.endsWith('.json') ? [spec] : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
@@ -923,6 +928,14 @@ function resolveTsconfigExtends(fromDir: string, spec: string): string | null {
     } catch {
       // try next
     }
+  }
+  // A missing package can be installed at any ancestor of the extending config.
+  for (let dir = fromDir; ; dir = path.dirname(dir)) {
+    for (const name of [...pkgs, spec + '/package.json']) {
+      const file = path.join(dir, 'node_modules', name);
+      inputs.set(file, configStamp(file));
+    }
+    if (path.dirname(dir) === dir) break;
   }
   return null;
 }
@@ -1027,7 +1040,7 @@ function readTsconfigProject(configPath: string, ancestors: Set<string>, inputs:
         const specs = Array.isArray(record.extends) ? record.extends : [record.extends];
         for (let i = 0; i < specs.length; i++) {
           if (typeof specs[i] !== 'string') continue;
-          const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i] as string);
+          const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i] as string, inputs);
           if (nextPath) {
             const base = readTsconfigProject(nextPath, ancestors, inputs);
             Object.assign(project.options, base.options);

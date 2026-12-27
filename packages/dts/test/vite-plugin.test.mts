@@ -35,3 +35,16 @@ test('pulsecDts Vite/Rollup plugin generates bundled .d.ts on closeBundle', asyn
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Vite resolves virtual files relative to root and prefers them over disk', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-files-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'main.ts'), 'export type T = number;');
+  const plugin = pulsecDts({ bundle: true, entry: 'main.ts', files: {
+    'main.ts': 'export type { T } from "./dep";',
+    [path.join(root, 'dep.ts')]: 'export type T = string;',
+  } });
+  plugin.configResolved({ root });
+  await plugin.closeBundle();
+  assert.match(fs.readFileSync(path.join(root, 'dist/main.d.ts'), 'utf8'), /type T = string/);
+});
