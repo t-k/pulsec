@@ -13776,12 +13776,14 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       if (fits)
         return got;
     }
-    if (a && b && a->type_count == 1 && a->count == 1 && a->parameters[0] == a->parameter &&
+    bool plain = a && b && !a->overload && !b->overload && !a->predicate && !b->predicate &&
+        !a->asserts && !b->asserts;
+    if (plain && a->type_count == 1 && a->count == 1 && a->parameters[0] == a->parameter &&
         a->result == a->parameter && b->count == 1 && b->required && !b->rest && !b->generic &&
         accepts_argument(c, b->parameters[0], a->constraint, 0) &&
         accepts_argument(c, b->parameters[0], b->result, 0))
       return got;
-    if (a && b && !a->generic && a->count == 1 && a->parameters[0] == TYPE_ANY &&
+    if (plain && !a->generic && a->count == 1 && a->parameters[0] == TYPE_ANY &&
         a->result == TYPE_ANY && b->count == 1 && !b->rest)
       return got;
     if (a && b && a->type_count == 1 && b->type_count == 1 && a->count == 1 && b->count == 1 &&
@@ -14127,7 +14129,8 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
     }
   }
   if (actual && actual->type_count == 1 && expected && callable.kind == TYPE_RECORD) {
-    if (callable.construct || callable.base || callable.number_index)
+    if (callable.construct || callable.base || callable.number_index ||
+        (callable.properties && c->graph.types[got].properties))
       expected = NULL;
     for (Property *p = callable.properties; expected && p; p = p->next)
       if (p->owner || !CAN_OMIT_FUNCTION_PROPERTY(p))
@@ -14529,7 +14532,7 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
         return TYPE_POISON;
       Property *q = member(c->graph.types[got], p->name);
       if (!q) {
-        if (!p->optional)
+        if (!CAN_OMIT_FUNCTION_PROPERTY(p))
           return TYPE_POISON;
         continue;
       }
@@ -22902,6 +22905,13 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
   uint32_t record_count = 0;
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD && !x.incomplete && !y.incomplete &&
       !y.signature && !y.construct && !y.base && !y.number_index && y.properties) {
+    if (x.signature) {
+      Property *required = y.properties;
+      while (required && required->optional)
+        required = required->next;
+      if (!required)
+        AA_RETURN(v2_relate(&c->graph, source, target) == REL_TRUE);
+    }
     bool record_failed = !x.heritage && !x.other_bases && !x.application && !x.base;
     ConstraintFrame frame = {source, target, rec_parent, rec_bit, rec_anc | rec_bit, false};
     c->active_records = &frame;
@@ -52255,6 +52265,13 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
   }
   if (expected.kind != TYPE_RECORD || expected.signature || expected.base)
     return false;
+  if (actual.signature && expected.properties) {
+    Property *required = expected.properties;
+    while (required && required->optional)
+      required = required->next;
+    if (!required)
+      return v2_relate(&c->graph, source, target) == REL_TRUE;
+  }
   for (Property *p = expected.properties; p; p = p->next) {
     Property *q = member(actual, p->name);
     if (!q && p->optional)

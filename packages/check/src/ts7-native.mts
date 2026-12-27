@@ -834,6 +834,11 @@ export function collectTs7Probes(
     scanned.add(file)
     try {
       const source = readFileSync(file, 'utf8')
+      // JSX text can start a string or comment in the scanner and hide later imports.
+      if (/\.[jt]sx$/i.test(file) && source.includes('<')) {
+        complete = false
+        return
+      }
       for (const specifier of relativeSpecifiers(source)) {
         const candidate = resolve(dirname(file), specifier)
         probeEntries(probes, entries, dirname(candidate))

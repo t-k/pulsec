@@ -1738,6 +1738,46 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     }
   }
   /* A pure call signature is checked by the function relation below. */
+  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature && !b->signature)) &&
+      b->kind == TYPE_RECORD && b->properties &&
+      !b->base && !b->construct && !b->number_index) {
+    bool all_optional = true;
+    bool has_builtin = false;
+    for (Property *p = b->properties; p; p = p->next) {
+      if (!p->optional || p->owner)
+        all_optional = false;
+      if (eq(p->name, "length") || eq(p->name, "name") || eq(p->name, "prototype") ||
+          eq(p->name, "arguments") || eq(p->name, "caller") || eq(p->name, "apply") ||
+          eq(p->name, "bind") || eq(p->name, "call") || eq(p->name, "toString") ||
+          eq(p->name, "valueOf") || eq(p->name, "hasOwnProperty") || eq(p->name, "isPrototypeOf") ||
+          eq(p->name, "propertyIsEnumerable") || eq(p->name, "toLocaleString") ||
+          eq(p->name, "constructor") || eq(p->name, "__proto__"))
+        has_builtin = true;
+    }
+    if (has_builtin && (b->signature || all_optional))
+      return incomplete(unknown);
+    if (b->signature && !all_optional)
+      return incomplete(unknown);
+    if (!b->signature && all_optional) {
+      if (a->incomplete || b->incomplete || a->base || a->heritage || a->other_bases ||
+          b->heritage || b->other_bases)
+        return incomplete(unknown);
+      bool common = false;
+      for (Property *p = b->properties; p; p = p->next) {
+        Property *q = a->properties;
+        while (q && !eq(q->name, p->name))
+          q = q->next;
+        if (!q)
+          continue;
+        if (q->owner || (p->forbids_undefined && q->optional && !q->forbids_undefined) ||
+            relate(g, p->forbids_undefined && q->forbids_undefined ? q->exact_type : q->type,
+                   p->forbids_undefined ? p->exact_type : p->type, &current, depth + 1, unknown) != REL_TRUE)
+          return incomplete(unknown);
+        common = true;
+      }
+      return common ? REL_TRUE : REL_FALSE;
+    }
+  }
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD &&
       !(a->signature && b->signature && !b->properties && !b->base && !b->construct && !b->number_index &&
         !a->signature->this_type && !b->signature->this_type && !b->signature->predicate)) {
@@ -1871,28 +1911,6 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
           return REL_FALSE;
       }
     return result;
-  }
-  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->properties &&
-      !b->base && !b->construct && !b->number_index) {
-    bool all_optional = true;
-    bool has_builtin = false;
-    for (Property *p = b->properties; p; p = p->next) {
-      if (!p->optional || p->owner)
-        all_optional = false;
-      if (eq(p->name, "length") || eq(p->name, "name") || eq(p->name, "prototype") ||
-          eq(p->name, "arguments") || eq(p->name, "caller") || eq(p->name, "apply") ||
-          eq(p->name, "bind") || eq(p->name, "call") || eq(p->name, "toString") ||
-          eq(p->name, "valueOf") || eq(p->name, "hasOwnProperty") || eq(p->name, "isPrototypeOf") ||
-          eq(p->name, "propertyIsEnumerable") || eq(p->name, "toLocaleString") ||
-          eq(p->name, "constructor") || eq(p->name, "__proto__"))
-        has_builtin = true;
-    }
-    if (has_builtin && (b->signature || all_optional))
-      return incomplete(unknown);
-    if (b->signature && !all_optional)
-      return incomplete(unknown);
-    if (!b->signature && all_optional)
-      return REL_FALSE;
   }
   if (a->kind == TYPE_FUNCTION && a->signature && !a->signature->overload && !a->signature->generic &&
       !a->signature->rest && depth < 16) {

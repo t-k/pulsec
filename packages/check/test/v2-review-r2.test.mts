@@ -360,3 +360,54 @@ for (const signature of ['(x: number): number', '<U>(x: U): U']) {
     export const f: { ${signature}; length?: string } = source;
   `, 'unsupported')
 }
+
+for (const [overload, input] of [['(x: any): any', 'unknown'], ['<T>(x: T): T', 'any']]) {
+  check(`r15 predicate cannot be satisfied by overload ${overload}`, `
+    declare function g(x: unknown): x is number;
+    declare function g${overload};
+    export const f: (x: ${input}) => x is string = g;
+  `, 'unsupported')
+}
+
+check('r15 generic expando defers an incompatible built-in', `
+  export function example(): void {
+    function source<T>(x: T): T { return x }
+    source.tag = 1;
+    const f: { <U>(x: U): U; length?: string } = source;
+  }
+`, 'unsupported')
+
+for (const signature of ['(x: number): number', '<U>(x: U): U']) {
+  check(`r15 generic callable checks its own tag against ${signature}`, `
+    declare const source: { <T>(x: T): T; tag: number };
+    export const f: { ${signature}; tag?: string } = source;
+  `, 'unsupported')
+}
+
+for (const property of ['toString', 'other']) {
+  check(`r15 callable argument checks weak property ${property}`, `
+    declare const g: { (): number };
+    declare function use(x: { ${property}?: string }): void;
+    use(g);
+  `, 'unsupported')
+}
+
+check('r15 expando satisfies a matching weak target', `
+  export function example(): void {
+    function source(): number { return 1 }
+    source.tag = 1;
+    const f: { tag?: number } = source;
+  }
+`)
+
+check('r15 callable argument shares a compatible weak property', `
+  declare const g: { (): number; tag: number };
+  declare function use(x: { tag?: number; other?: string }): void;
+  use(g);
+`)
+
+check('r15 callable argument checks every shared weak property', `
+  declare const g: { (): number; tag: number; other: number };
+  declare function use(x: { tag?: number; other?: string }): void;
+  use(g);
+`, 'unsupported')

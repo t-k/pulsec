@@ -1627,3 +1627,52 @@ for (const [file, competitor] of [
     assert.equal(complete, !competitor && file === 'index.d.ts')
   })
 }
+
+for (const [condition, selected] of [
+  ['types@<=4294967295', 'base'],
+  ['types@>4294967295', 'preferred'],
+  ['types@5 - \u00a08', 'base'],
+  ['types@|| ||', 'preferred'],
+  ['', "const node = <>It's https://example.test</>; import {x} from \"./lib/a\"; // don't remove"],
+  ['', 'const node = <>/*</>; export {x} from "./lib/a"; /* note */'],
+]) {
+  test('TS 7 declines caching and rechecks ' + (condition || selected), t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const file = condition ? 'main.ts' : 'main.tsx'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: {
+        extends: condition ? 'cfg' : undefined, files: [file], include: [],
+        compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', types: [], jsx: 'preserve', strict: false },
+      },
+      files: condition ? {
+        [file]: 'export const v: string = null;',
+        'node_modules/cfg/package.json': JSON.stringify({ exports: { [condition]: './preferred.json', require: './base.json' } }),
+        'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/preferred.json': '{}',
+      } : { [file]: selected, 'lib/other.ts': '' },
+    })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const info = detectTs7Native(options, [], dir)
+    assert.ok(info)
+    const { complete } = collectTs7Probes([], options, info, [], dir)
+    const project = createProject(options)
+    assert.deepEqual(project.check().map(d => d.code), condition ? [] : [2307])
+    if (condition) {
+      writeFileSync(join(dir, 'node_modules/cfg/' + selected + '.json'), '{"compilerOptions":{"strictNullChecks":true}}')
+    } else {
+      writeFileSync(join(dir, 'lib/a.ts'), 'export const x = 1;')
+    }
+    const updated = project.check()
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), condition ? [2322] : [])
+    assert.deepEqual(updated, fresh)
+    assert.equal(complete, false)
+    assert.equal(project.stats.hits, 0)
+  })
+}

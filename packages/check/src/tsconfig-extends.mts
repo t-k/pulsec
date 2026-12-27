@@ -131,7 +131,9 @@ function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = f
   function matches(condition: string): boolean {
     if (conditions.has(condition)) return true
     const result = matchesTypes(condition, version)
-    if (result === undefined) onUnsupported?.()
+    // Keep candidate discovery permissive, but trust only simple bounded comparisons for caching.
+    if (result === undefined || (condition.startsWith('types@') &&
+      !/^types@(?:[<>]=?|=)?[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}$/.test(condition))) onUnsupported?.()
     return result === true
   }
   const blocked = matchExport(exportsField, key, files, matches)
