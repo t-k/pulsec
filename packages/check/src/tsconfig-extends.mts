@@ -14,10 +14,7 @@ function splitPackageSpecifier(spec: string): { name: string, subpath: string } 
   return { name: parts.slice(0, count).join('/'), subpath: parts.length === count ? '.' : './' + parts.slice(count).join('/') }
 }
 
-// Keep the compiler baseline independent of optional TypeScript installations.
-const compilerVersion = [6, 0, 3]
-
-function comparatorMatches(token: string): boolean | undefined {
+function comparatorMatches(token: string, compilerVersion: number[]): boolean | undefined {
   const match = /^(<=|>=|[<>=~^])?([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?)?)?$/i.exec(token)
   if (!match) return undefined
   const [, op, major, minor, patch] = match
@@ -47,10 +44,10 @@ function comparatorMatches(token: string): boolean | undefined {
 }
 
 // Validate every alternative, even after a match, to distinguish invalid ranges.
-function matchesTypes(key: string): boolean | undefined {
+function matchesTypes(key: string, compilerVersion?: number[]): boolean | undefined {
   if (!key.startsWith('types@')) return false
   const range = key.slice(6).trim()
-  if (!range) return undefined
+  if (!range || !compilerVersion) return undefined
   let matched = false
   for (const alternative of range.split('||')) {
     const terms = alternative.trim().split(/\s+/)
@@ -58,7 +55,7 @@ function matchesTypes(key: string): boolean | undefined {
       ? ['>=' + terms[0], '<=' + terms[2]] : terms
     let satisfied = true
     for (const token of tokens) {
-      const result = comparatorMatches(token)
+      const result = comparatorMatches(token, compilerVersion)
       if (result === undefined) return undefined
       if (!result) satisfied = false
     }
@@ -68,7 +65,7 @@ function matchesTypes(key: string): boolean | undefined {
 }
 
 // A null branch stops traversal, including fallbacks in enclosing conditions.
-function target(value: unknown, files: string[], capture?: string): boolean {
+function target(value: unknown, files: string[], conditions: Set<string>, capture?: string): boolean {
   if (value === null) return true
   if (typeof value === 'string') {
     const file = capture === undefined ? value : value.replaceAll('*', () => capture)
@@ -80,31 +77,31 @@ function target(value: unknown, files: string[], capture?: string): boolean {
   if (typeof value !== 'object') return false
   // TypeScript also enables types for config lookup. Manifest order determines priority.
   for (const [key, branch] of Object.entries(value)) {
-    if (!Array.isArray(value) && !['require', 'types', 'node', 'default'].includes(key) && !matchesTypes(key)) continue
-    if (target(branch, files, capture)) return true
+    if (!Array.isArray(value) && !conditions.has(key)) continue
+    if (target(branch, files, conditions, capture)) return true
   }
   return false
 }
 
-function matchExport(field: unknown, subpath: string, files: string[]): boolean {
+function matchExport(field: unknown, subpath: string, files: string[], conditions: Set<string>): boolean {
   if (field && typeof field === 'object' && !Array.isArray(field)) {
     const map = field as Record<string, unknown>
     const keys = Object.keys(map)
     if (keys.some(key => key.startsWith('.'))) {
-      if (Object.hasOwn(map, subpath)) return target(map[subpath], files)
+      if (Object.hasOwn(map, subpath)) return target(map[subpath], files, conditions)
       const patterns = keys.filter(key => key.startsWith('./') && key.includes('*'))
       patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
       for (const pattern of patterns) {
         const [prefix, suffix, extra] = pattern.split('*')
         if (extra !== undefined || subpath.length < pattern.length) continue
         if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
-          return target(map[pattern], files, subpath.slice(prefix.length, subpath.length - suffix.length))
+          return target(map[pattern], files, conditions, subpath.slice(prefix.length, subpath.length - suffix.length))
         }
       }
       return false
     }
   }
-  return subpath === '.' && target(field, files)
+  return subpath === '.' && target(field, files, conditions)
 }
 
 function configKey(subpath: string): string | null {
@@ -113,31 +110,38 @@ function configKey(subpath: string): string | null {
   return safePath(path) ? './' + path : null
 }
 
-function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = false): string[] {
+function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = false, compilerVersion?: string): string[] {
   const key = configKey(subpath)
   const files: string[] = []
-  if (!key) return files
-  const blocked = matchExport(exportsField, key, files)
+  const conditions = new Set(['require', 'types', 'node', 'default'])
+  const version = compilerVersion && /^\d+\.\d+\.\d+$/.test(compilerVersion) ? compilerVersion.split('.').map(Number) : undefined
+  if (!key || hasUnsupportedCondition(exportsField, conditions, version)) return files
+  const blocked = matchExport(exportsField, key, files, conditions)
   if (retryJson && !blocked && !files.length && key !== '.' && !key.endsWith('.json')) {
-    matchExport(exportsField, key + '.json', files)
+    matchExport(exportsField, key + '.json', files, conditions)
   }
   return files
 }
 
-function hasUnsupportedCondition(value: unknown): boolean {
-  return !!value && typeof value === 'object' && Object.entries(value).some(([key, branch]) =>
-    (matchesTypes(key) === undefined) || hasUnsupportedCondition(branch))
+// Validate even inactive branches before trusting the candidate list for caching.
+function hasUnsupportedCondition(value: unknown, conditions: Set<string>, version?: number[]): boolean {
+  if (!value || typeof value !== 'object') return false
+  for (const [key, branch] of Object.entries(value)) {
+    const matches = matchesTypes(key, version)
+    if (matches === undefined || hasUnsupportedCondition(branch, conditions, version)) return true
+    if (matches) conditions.add(key)
+  }
+  return false
 }
 
 type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown }
 
-function packageTsconfigCandidates(root: string, pkg: Manifest, requested: string): string[] {
+function packageTsconfigCandidates(root: string, pkg: Manifest, requested: string, compilerVersion?: string): string[] {
   const subpath = configKey(requested)
   if (!subpath || !pkg || typeof pkg !== 'object') return []
   if (pkg.exports != null) {
     // An unresolved extends makes ts7-native mark its cache probes incomplete.
-    if (hasUnsupportedCondition(pkg.exports)) return []
-    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file))
+    return resolveConfigExport(pkg.exports, subpath, true, compilerVersion).map(file => resolve(root, file))
   }
   const candidates = new Set<string>()
   function add(file: string) {

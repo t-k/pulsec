@@ -523,7 +523,7 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
   }
 }
 
-function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>): string | null {
+function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>, version?: string): string | null {
   if (typeof spec !== 'string' || !spec) return null
   const baseDir = dirname(fromFile)
   if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../') || isAbsolute(spec)) {
@@ -542,7 +542,7 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       probeReadFile(probes, seen, manifest)
       const present = isFile(manifest)
       const pkg = present ? JSON.parse(readFileSync(manifest, 'utf8')) : {}
-      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath)) {
+      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath, version)) {
         probeReadFile(probes, seen, file)
         if (isFile(file)) return file
       }
@@ -650,10 +650,63 @@ function extractIncludeRoot(pattern: unknown, baseDir: string): { kind: 'dir' | 
   return { kind: hasGlob ? 'dir' : 'path', path: target }
 }
 
+// Keep the previous significant tokens across comments and whitespace.
+function* relativeSpecifiers(source: string): Generator<string> {
+  if (!/["'`](?:\.|\\)/.test(source)) return
+  const word = /[\w$]+/y
+  let previous = ''
+  let current = ''
+  for (let i = 0; i < source.length;) {
+    const ch = source[i]
+    if (/\s/.test(ch)) {
+      i++
+      continue
+    }
+    if (source.startsWith('//', i)) {
+      while (i < source.length && !/[\r\n\u2028\u2029]/.test(source[i])) i++
+      continue
+    }
+    if (source.startsWith('/*', i)) {
+      const end = source.indexOf('*/', i + 2)
+      if (end < 0) throw new Error('Unterminated comment')
+      i = end + 2
+      continue
+    }
+    let token = ch
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const start = ++i
+      while (i < source.length && source[i] !== ch) {
+        if (ch === '`' && source.startsWith('${', i)) {
+          const end = source.indexOf('}', i + 2)
+          if (end < 0 || !/^[\w$., <>]+$/.test(source.slice(i + 2, end))) throw new Error('Complex template')
+          i = end + 1
+          continue
+        }
+        if (source[i] === '\\') i++
+        i++
+      }
+      if (i >= source.length) throw new Error('Unterminated literal')
+      const value = source.slice(start, i++)
+      if (current === 'from' || current === 'import' ||
+          (current === '(' && (previous === 'require' || previous === 'import'))) {
+        if (value.includes('\\')) throw new Error('Escaped module specifier')
+        if (/^\.{1,2}(?:\/|$)/.test(value)) yield value
+      }
+    } else {
+      word.lastIndex = i
+      token = word.exec(source)?.[0] ?? ch
+      i += token.length
+    }
+    previous = current
+    current = token
+  }
+}
+
 function loadEffectiveTsconfig(
   tsconfigPath: string,
   probes: ProbeEntry[],
   seen: Set<string>,
+  version?: string,
 ): { effective: EffectiveTsconfig; complete: boolean } {
   const visiting = new Set<string>()
   const memo = new Map<string, EffectiveTsconfig>()
@@ -678,7 +731,7 @@ function loadEffectiveTsconfig(
     if (parsed.extends !== undefined) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
       for (const ext of list) {
-        const target = resolveExtendsPath(cfg, ext, probes, seen)
+        const target = resolveExtendsPath(cfg, ext, probes, seen, version)
         if (target) {
           Object.assign(merged, visit(target))
         } else {
@@ -758,18 +811,15 @@ export function collectTs7Probes(
 
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
   const trackedDirs = new Set<string>()
-  let filesOnly = false
+  const projectDir = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
   const scanned = new Set<string>()
   function probeRelativeCandidates(file: string) {
-    if (!filesOnly || scanned.has(file) || !SOURCE_FILE_RE.test(file) || file.endsWith('.json')) return
+    if (scanned.has(file) || !SOURCE_FILE_RE.test(file) || file.endsWith('.json')) return
     scanned.add(file)
     try {
       const source = readFileSync(file, 'utf8')
-      // Include side-effect imports, re-exports, require and dynamic imports.
-      // Extra string literals only add conservative probes.
-      if (source.includes('\\') || source.includes('\0')) complete = false
-      for (const match of source.matchAll(/(["'`])(\.{1,2}(?:\/[^\r\n]*?)?)\1/g)) {
-        const candidate = resolve(dirname(file), match[2])
+      for (const specifier of relativeSpecifiers(source)) {
+        const candidate = resolve(dirname(file), specifier)
         probeEntries(probes, entries, dirname(candidate))
         if (!isDirectory(candidate)) continue
         probeEntries(probes, entries, candidate)
@@ -793,13 +843,10 @@ export function collectTs7Probes(
   // Compare shared lookup paths before and after tsc, even when missing.
   for (const dir of trackedDirs) probeEntries(probes, entries, join(dir, 'node_modules'))
   if (tsconfigPath) {
-    const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen)
+    const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen, ts7?.version)
     if (!loaded.complete) complete = false
     const effective = loaded.effective
     if (effective.rootDirs?.length) complete = false
-    filesOnly = !!effective.files && !effective.include
-
-    const projectDir = dirname(tsconfigPath)
 
     // Inherited configDir paths are relative to the final project, even in mixed arrays.
     function configPath(value: string, baseDir: string) {
@@ -918,6 +965,7 @@ export function collectTs7Probes(
         if (!entry) continue
         if (entry.kind === 'path' && isFile(entry.path)) {
           probeReadFile(probes, seen, entry.path)
+          probeRelativeCandidates(entry.path)
           probeEntries(probes, entries, dirname(entry.path))
         } else if (isDirectory(entry.path)) {
           walkRoots.push(entry.path)
@@ -982,6 +1030,7 @@ export function collectTs7Probes(
     for (const file of files) {
       const full = resolve(cwd, file)
       probeReadFile(probes, seen, full)
+      probeRelativeCandidates(full)
       probeEntries(probes, entries, dirname(full))
     }
   }
@@ -1003,13 +1052,22 @@ export function collectTs7Probes(
         trackManifests(dirname(full))
         const marker = sep + 'node_modules' + sep
         const index = full.lastIndexOf(marker)
+        let root = projectDir
         if (index >= 0) {
           const [name, child] = full.slice(index + marker.length).split(sep, 2)
           const pkg = name.startsWith('@') && child ? join(name, child) : name
           if (pkg !== name) scopes.add(name)
           const roots = packages.get(pkg) ?? new Set<string>()
-          roots.add(join(full.slice(0, index + marker.length), pkg))
+          root = join(full.slice(0, index + marker.length), pkg)
+          roots.add(root)
           packages.set(pkg, roots)
+        }
+        // Each directory index can be shadowed by a file in its parent.
+        if (isWithinDir(dirname(full), root)) {
+          for (let dir = dirname(full); ; dir = dirname(dir)) {
+            probeEntries(probes, entries, dir)
+            if (dir === root || dirname(dir) === dir) break
+          }
         }
       }
       // A previously missing lookup can shadow a hoisted dependency. Watch each

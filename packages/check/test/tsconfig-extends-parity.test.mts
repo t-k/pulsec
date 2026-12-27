@@ -54,7 +54,7 @@ for (const [name, api] of Object.entries({ check, vite, analyzer })) {
     }
   })
   for (const [label, field, subpath, expected] of exportsCases) {
-    test(name + ' exports ' + label, () => assert.deepEqual(api.resolveConfigExport(field, subpath), expected))
+    test(name + ' exports ' + label, () => assert.deepEqual(api === check ? check.resolveConfigExport(field, subpath, false, '6.0.3') : api.resolveConfigExport(field, subpath), expected))
   }
   for (const [label, manifest, subpath, expected] of candidateCases) {
     test(name + ' candidates ' + label, () => {
@@ -128,7 +128,7 @@ for (const [condition, target, candidate] of parityCases) {
     const expected = candidate ? [resolve(root, candidate), base] : [base]
     assert.equal(parsed.options.strict, expected.find(file => files.has(file)) === base)
     for (const api of [check, vite, analyzer]) {
-      assert.deepEqual(api.packageTsconfigCandidates(root, { exports: field }, '.'), expected)
+      assert.deepEqual(api === check ? check.packageTsconfigCandidates(root, { exports: field }, '.', ts.version) : api.packageTsconfigCandidates(root, { exports: field }, '.'), expected)
     }
     const { default: resolver } = await import('../../analyzer/dist/resolver.cjs')
     const fileMap = Object.fromEntries([...files, [config, '{"extends":"@scope/cfg"}']].map(([k, v]) => [k.replaceAll('\\', '/'), v]))
@@ -139,3 +139,12 @@ for (const [condition, target, candidate] of parityCases) {
     }
   })
 }
+
+test('check requires a known compiler and valid ranges even in inactive branches', () => {
+  const candidates = (condition: string, version?: string) => check.packageTsconfigCandidates(root, {
+    exports: { require: './base.json', import: { [condition]: './other.json' } },
+  }, '.', version)
+  assert.deepEqual(candidates('types@>=7.1'), [])
+  assert.deepEqual(candidates('types@>=7.1 || invalid', '7.1.2'), [])
+  assert.deepEqual(candidates('types@>=7.1', '7.1.2'), [resolve(root, 'base.json')])
+})

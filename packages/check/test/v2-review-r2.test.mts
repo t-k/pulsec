@@ -266,3 +266,30 @@ check('a later union arm can accept both parameters and result', `
     o.f = function (x: unknown) { return 1; };
   }
 `)
+
+for (const predicate of ['x is number', 'y is string']) {
+  check(`generic method cannot substitute ${predicate} for x is string`, `
+    export const a: { guard: <T>(x: unknown, y: unknown) => x is string } = {
+      guard<T>(x: unknown, y: unknown): ${predicate} { return true; }
+    };
+  `, 'unsupported')
+}
+
+for (const requirement of ['new (): object', '[key: string]: number', '[key: number]: number']) {
+  check(`function assignment cannot supply ${requirement}`, `
+    export function set(o: { f: { (x: string): number; ${requirement} } }) {
+      o.f = function (x: string) { return 1; };
+    }
+  `, 'unsupported')
+  check(`arrow cannot supply ${requirement}`, `
+    export const f: { (x: string): number; ${requirement} } = (x: string) => 1;
+  `, 'unsupported')
+}
+
+for (const requirement of ['tag: string', 'new (): object', '[key: string]: number', '[key: number]: number', 'tag?: string']) {
+  check(`async generator assignment checks ${requirement}`, `
+    export function set(o: { f: { (): AsyncIterableIterator<number>; ${requirement} } }) {
+      o.f = async function*() {};
+    }
+  `, requirement === 'tag?: string' ? 0 : 'unsupported')
+}

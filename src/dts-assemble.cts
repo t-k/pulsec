@@ -1758,7 +1758,7 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
   };
   for (const [open, close] of closes) {
     if (isIndexSignature(open)) {
-      reserve(close, scopeEnd(close + 1, open), tokens[open + 1].id!, true);
+      reserve(open, scopeEnd(close + 1, open), tokens[open + 1].id!, true);
       continue;
     }
     const generic = tokens[open].p === 60;

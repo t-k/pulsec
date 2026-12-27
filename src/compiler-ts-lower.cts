@@ -470,6 +470,12 @@ function preprocessPreserveCjs(source: string, isJsx = false): PreserveCjsResult
   return { code: out, changed: true, hasCjsModule };
 }
 
+// Keep the original width and line breaks while preventing a following expression from continuing the previous one.
+function blankNamespace(source: string, start: number, end: number, prev: Token | undefined | null, next: Token | undefined): string {
+  const boundary = prev && prev.text !== ';' && prev.text !== '{' && next && /^[([`/+-]/.test(next.text);
+  return (boundary ? ';' : ' ') + source.slice(start + 1, end).replace(/[^\r\n\u2028\u2029]/g, ' ');
+}
+
 // Validates and erases top-level `declare module ... { ... }` and `declare namespace ... { ... }` blocks.
 // Uses Node's stripTypeScriptTypes on each block to guarantee zero false positives on syntax errors.
 function eraseValidatedAmbientBlocks(source: string, isJsx = false): string | null {
@@ -557,10 +563,11 @@ function eraseValidatedAmbientBlocks(source: string, isJsx = false): string | nu
         }
       }
     }
-    const eraseStart = (i > 0 && tokens[i - 1].type === 'id' && tokens[i - 1].text === 'export' &&
+    const eraseIdx = (i > 0 && tokens[i - 1].type === 'id' && tokens[i - 1].text === 'export' &&
       tokens[i - 2]?.text !== '.' && !hasNewlineBetween(source, tokens[i - 1].end, t.start))
-      ? tokens[i - 1].start : t.start;
-    const blank = source.slice(eraseStart, tokens[closeIdx].end).replace(/[^\r\n]/g, ' ');
+      ? i - 1 : i;
+    const eraseStart = tokens[eraseIdx].start;
+    const blank = blankNamespace(source, eraseStart, tokens[closeIdx].end, tokens[eraseIdx - 1], tokens[closeIdx + 1]);
     edits.push({ start: eraseStart, end: tokens[closeIdx].end, text: blank });
     i = closeIdx;
   }
@@ -1450,7 +1457,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         if (closeIdx < 0) return null;
         const bodySrc = src.slice(toks[openIdx].end, toks[closeIdx].start);
         if ((!allowTypeOnlyBlank && bodySrc.trim() !== '') || !isTypeOnlyNamespaceBody(bodySrc)) return null;
-        const blank = isLabeled ? ';' : src.slice(t.start, toks[closeIdx].end).replace(/[^\r\n\u2028\u2029]/g, ' ');
+        const blank = isLabeled ? ';' : blankNamespace(src, t.start, toks[closeIdx].end, prev, toks[closeIdx + 1]);
         edits.push({ start: t.start, end: toks[closeIdx].end, text: blank });
         i = closeIdx;
         continue;

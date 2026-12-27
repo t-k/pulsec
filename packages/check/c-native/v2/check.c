@@ -15016,10 +15016,13 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
   uint32_t arms = is_union ? methods.count : 1;
   for (uint32_t a = 0; a < arms; a++) {
     V2Type target = is_union ? c->graph.types[methods.members[a]] : methods;
-    if (target.kind == TYPE_RECORD)
+    if (target.kind == TYPE_RECORD) {
+      if (target.construct || target.base || target.number_index)
+        return false;
       for (Property *p = target.properties; p; p = p->next)
         if (!p->optional)
           return false;
+    }
   }
   uint32_t count = node(c, i).child_count;
   if (sig && (sig->asserts || sig->predicate) &&
@@ -15215,6 +15218,9 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
     if (!actual || !actual->implementation || actual->type_count != sig->type_count ||
         actual->required > sig->required || actual->rest || !actual->result)
       return decline(c, i, "incompatible method parameters");
+    /* Comparing return types alone cannot establish a generic predicate. */
+    if (sig->predicate || sig->asserts || actual->predicate || actual->asserts)
+      return false;
     TypeMapper *map = alloc_zero(c->graph.arena, sig->type_count * sizeof *map);
     for (uint32_t k = 0; k < sig->type_count; k++) {
       if (v2_relate(&local.graph, local.graph.types[sig->type_params[k]].base,
@@ -16283,6 +16289,13 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       return b->type;
     }
   }
+  if (n.kind == KArrowFunction && target.kind == TYPE_RECORD && target.signature) {
+    if (target.construct || target.base || target.number_index)
+      return TYPE_POISON;
+    for (Property *p = target.properties; p; p = p->next)
+      if (!p->optional)
+        return TYPE_POISON;
+  }
   if (n.kind == KArrowFunction && target.kind == TYPE_RECORD && !target.properties && target.signature &&
       target.signature->overload && target.signature->generic && n.child_count == 3 &&
       node(c, child(c, i, 0)).kind == KParameter && node(c, child(c, i, 0)).child_count == 1 &&
@@ -16383,9 +16396,6 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
   if (n.kind == KArrowFunction && target.kind == TYPE_RECORD && target.signature &&
       (!target.signature->overload || (!target.signature->generic && target.signature->result == TYPE_VOID &&
        n.child_count > 3 && node(c, child(c, i, 0)).kind == KParameter && node(c, child(c, i, 0)).child_count == 2))) {
-    for (Property *p = target.properties; p; p = p->next)
-      if (!p->optional)
-        return TYPE_POISON;
     return contextual_arrow(c, i, target.signature);
   }
   if (n.kind == KArrowFunction && target.kind == TYPE_UNION &&
@@ -16402,7 +16412,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         if (rec > TYPE_POISON)
           m = c->graph.types[rec];
       }
-      if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
+      if (m.signature && (m.kind == TYPE_FUNCTION ||
+          (m.kind == TYPE_RECORD && !m.properties && !m.construct && !m.base && !m.number_index))) {
         c->modules[c->index].decline = sd;
         c->tail = st;
         *st = NULL;
@@ -17929,6 +17940,15 @@ static TypeId check_expr_impl(Checker *c, uint32_t i, TypeId want, uint32_t at) 
     if (callback && record != TYPE_POISON) {
       contextual = want = record;
       target = c->graph.types[record];
+    }
+  }
+  if (target.kind == TYPE_RECORD && target.signature && node(c, i).kind == KFunctionExpression) {
+    bool valid = !target.construct && !target.base && !target.number_index;
+    for (Property *p = target.properties; valid && p; p = p->next)
+      valid = p->optional;
+    if (!valid) {
+      c->depth--;
+      return TYPE_POISON;
     }
   }
   if (target.kind == TYPE_UNION && node(c, i).kind == KArrowFunction) {
@@ -39599,7 +39619,15 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
   if (node(c, right).kind == KFunctionExpression && node(c, right).child_count == 3 &&
       node(c, child(c, right, 0)).kind == KAsyncKeyword && node(c, child(c, right, 1)).kind == KAsteriskToken &&
       node(c, child(c, right, 2)).kind == KBlock) {
-    Signature *fn = c->graph.types[target].signature;
+    V2Type expected = c->graph.types[target];
+    if (expected.kind == TYPE_RECORD) {
+      if (expected.construct || expected.base || expected.number_index)
+        return TYPE_POISON;
+      for (Property *p = expected.properties; p; p = p->next)
+        if (!p->optional)
+          return TYPE_POISON;
+    }
+    Signature *fn = expected.signature;
     if (!fn || fn->count || fn->overload)
       return TYPE_POISON;
     V2Type iter = c->graph.types[fn->result];
@@ -40273,7 +40301,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
         if (rec > TYPE_POISON)
           m = c->graph.types[rec];
       }
-      if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
+      if (m.signature && (m.kind == TYPE_FUNCTION ||
+          (m.kind == TYPE_RECORD && !m.properties && !m.construct && !m.base && !m.number_index))) {
         c->modules[c->index].decline = sd;
         c->tail = st;
         *st = NULL;
@@ -40378,7 +40407,8 @@ static TypeId conditional(Checker *c, uint32_t i, TypeId expected) {
         if (rec > TYPE_POISON)
           m = c->graph.types[rec];
       }
-      if ((m.kind == TYPE_FUNCTION || (m.kind == TYPE_RECORD && m.signature && !m.properties)) && m.signature) {
+      if (m.signature && (m.kind == TYPE_FUNCTION ||
+          (m.kind == TYPE_RECORD && !m.properties && !m.construct && !m.base && !m.number_index))) {
         c->modules[c->index].decline = sd;
         c->tail = st;
         *st = NULL;

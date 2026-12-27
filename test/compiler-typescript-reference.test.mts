@@ -4802,6 +4802,21 @@ test('namespace recursion avoids arrow capture and mutable patterns stay live', 
   }
 });
 
+for (const file of ['boundary.ts', 'boundary.mts']) {
+  for (const prefix of ['', 'declare ']) {
+    test(`erasing a type-only ${prefix}namespace preserves the statement boundary in ${file}`, async () => {
+      const source = `function f<T>() { return 42; }
+export const x = f<string>
+${prefix}namespace Ns { type T = string; }
+(x)();`;
+      const { code } = compile(source, { file });
+      assert.ok(code != null);
+      const mod = await import('data:text/javascript,' + encodeURIComponent(code) + '#' + file);
+      assert.equal(mod.x(), 42);
+    });
+  }
+}
+
 test('nested ambient namespaces instantiate their parent only for value members', async () => {
   for (const [member, expected] of [
     ['namespace Inner { type T = number; }', false],

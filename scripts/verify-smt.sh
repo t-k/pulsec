@@ -21,12 +21,20 @@ fi
 
 sha256_stdin() {
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print $1}'
+    out=$(shasum -a 256) || return 1
+    digest=${out%% *}
   elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
+    out=$(sha256sum) || return 1
+    digest=${out%% *}
   else
-    openssl dgst -sha256 | awk '{print $NF}'
+    out=$(openssl dgst -sha256) || return 1
+    digest=${out##* }
   fi
+  [ "${#digest}" -eq 64 ] || return 1
+  case "$digest" in
+    *[!0123456789abcdef]*) return 1 ;;
+  esac
+  printf '%s\n' "$digest"
 }
 
 # Compare the production candidates before consulting any cached theorem.
@@ -175,17 +183,21 @@ run_smt_bg() {
   file=$4
   expected=$5
 
+  logf="${tmp}/${idx}_${key}.log"
+  rcf="${tmp}/${idx}_${key}.rc"
   digest=$(
     {
       printf 'z3=%s\nkey=%s\nexpected=%s\n' "$Z3_VER" "$key" "$expected"
       cat "$file"
       if [ "$key" = analyzer_simd ]; then cat native/compiler/analyzer.c; fi
     } | sha256_stdin
-  )
+  ) || {
+    printf '%s FAILED (SHA-256 cache key)\n' "$label" >"$logf"
+    echo 1 >"$rcf"
+    return 0
+  }
   short_dig=$(printf '%.12s' "$digest")
   stamp="${CACHE_DIR}/${key}_${digest}.ok"
-  logf="${tmp}/${idx}_${key}.log"
-  rcf="${tmp}/${idx}_${key}.rc"
 
   # Drop one NEON candidate at a time, preserving other bits in shared slots.
   if [ "$key" = analyzer_simd ]; then

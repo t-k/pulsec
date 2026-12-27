@@ -100,12 +100,20 @@ esac
 
 sha256_stdin() {
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print $1}'
+    out=$(shasum -a 256) || return 1
+    digest=${out%% *}
   elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
+    out=$(sha256sum) || return 1
+    digest=${out%% *}
   else
-    openssl dgst -sha256 | awk '{print $NF}'
+    out=$(openssl dgst -sha256) || return 1
+    digest=${out##* }
   fi
+  [ "${#digest}" -eq 64 ] || return 1
+  case "$digest" in
+    *[!0123456789abcdef]*) return 1 ;;
+  esac
+  printf '%s\n' "$digest"
 }
 
 if [ "$use_tmc" = "1" ]; then
@@ -158,7 +166,12 @@ run_one_proof() {
     echo "$rc" >"$rcf"
     return 0
   }
-  digest=$(sha256_stdin <"$pp")
+  digest=$(sha256_stdin <"$pp") || {
+    rm -f "$pp"
+    printf '[cbmc %02d] %-68s FAILED (SHA-256 cache key)\n' "$idx" "$label" | tee "$logf" >&2
+    echo 1 >"$rcf"
+    return 0
+  }
   rm -f "$pp"
   short_dig=$(printf '%.12s' "$digest")
   stamp="${CACHE_DIR}/${key}_${digest}.ok"

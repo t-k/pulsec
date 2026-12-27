@@ -1462,3 +1462,75 @@ test('TS 7 declines snapshots for inherited rootDirs', t => {
   })
   assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['main.ts']).complete, false)
 })
+
+for (const [name, specifier, prefix, include, unresolved] of [
+  ['versioned config', '', '', undefined, false],
+  ['deep package', 'q/dir/lib', '', undefined, false],
+  ['empty include', './lib/a', '', [], false],
+  ['literal include', './lib/a', '', ['src/a.ts'], true],
+  ['comment', './lib/a', '/* "./ */ ', undefined, true],
+  ['string', './lib/a', `const prefix = '"./'; `, undefined, true],
+] as const) {
+  test('TS 7 real cache invalidation for ' + name, t => {
+    const compiler = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = compiler
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const stem = specifier.startsWith('.') ? 'src/lib/a' : 'node_modules/q/dir/lib'
+    const config = (strictNullChecks: boolean) => JSON.stringify({ compilerOptions: { strictNullChecks } })
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: {
+        extends: specifier ? undefined : 'cfg', files: ['src/a.ts'], include,
+        compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', types: [] },
+      },
+      files: specifier ? {
+        'src/a.ts': `${prefix}import { x } from "${specifier}"; const y: string = x;`,
+        ...(unresolved ? { 'src/lib/other.ts': '' } : { [stem + '/index.d.ts']: 'export declare const x: string;' }),
+      } : {
+        'src/a.ts': 'export const v: string = null;',
+        'node_modules/cfg/package.json': JSON.stringify({ exports: { 'types@>=7.1': './preferred.json', require: './base.json' } }),
+        'node_modules/cfg/base.json': config(false),
+        'node_modules/cfg/preferred.json': config(false),
+      },
+    })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const initial = createProject(options).check()
+    assert.deepEqual(initial.map(d => d.code), unresolved ? [2307] : [])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), initial)
+    assert.equal(warm.stats.hits, 1)
+    if (specifier) writeFileSync(join(dir, stem + '.d.ts'), 'export declare const x: number;')
+    else writeFileSync(join(dir, 'node_modules/cfg/preferred.json'), config(true))
+    const updated = warm.check()
+    assert.equal(warm.stats.misses, 1)
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    assert.deepEqual(updated, fresh)
+  })
+}
+
+test('TS 7 scans relative module literals across trivia and skips unrelated literals', t => {
+  const { dir } = makeFakeTs7Project(t, {
+    tsconfig: { files: ['main.ts'], include: [] },
+    files: {
+      'main.ts': [
+        '// import "./ignored/a"',
+        'const prefix = `"./ignored/a`;',
+        'const text = "./ignored/a";',
+        'require /* comment */ ( "./required/a" );',
+        'import(\n`./dynamic/a`);',
+        'export * from /* comment */ "./exported/a";',
+        'import "./side/a";',
+      ].join('\n'),
+    },
+  })
+  const { complete, probes } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+  assert.ok(complete)
+  const entries = new Set(probes.filter(([kind]) => kind === 'entries').map(([, path]) => path))
+  for (const name of ['required', 'dynamic', 'exported', 'side']) assert.ok(entries.has(join(dir, name)), name)
+  assert.ok(!entries.has(join(dir, 'ignored')))
+})

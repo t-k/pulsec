@@ -140,6 +140,15 @@ for (const header of ['interface A', 'declare class A', 'type A =']) {
   }
 }
 
+test('index signature avoids value capture in the key type', () => {
+  const code = bundle('export interface A { [T: typeof import("./dep").T]: 1; }', {
+    'dep.d.ts': 'export declare const T: string;',
+  });
+  assert.deepEqual(typecheckSingleDts(code, {
+    'use.ts': 'declare const a: import("./bundle").A; const n: 1 = a.key;',
+  }).map(d => d.messageText), []);
+});
+
 test('index signature parameters leave sibling queries and type names free', () => {
   const code = bundle(`export interface A {
     [T: string]: import("./dep").T
