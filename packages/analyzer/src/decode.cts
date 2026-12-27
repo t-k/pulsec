@@ -168,7 +168,7 @@ function scanQuotedString(text: string, pos: number): { value: string; next: num
   const n = text.length;
   if (pos >= n) return null;
   const quote = text[pos];
-  if (quote !== '\'' && quote !== '"') return null;
+  if (quote !== '\'' && quote !== '"' && quote !== '`') return null;
   let i = pos + 1;
   while (i < n) {
     const c = text[i];
@@ -176,10 +176,11 @@ function scanQuotedString(text: string, pos: number): { value: string; next: num
       i += 2;
       continue;
     }
+    if (quote === '`' && c === '$' && text[i + 1] === '{') return null;
     if (c === quote) {
       return { value: unescapeJsString(text.slice(pos + 1, i)), next: i + 1 };
     }
-    if (c === '\n' || c === '\r') return null;
+    if (quote !== '`' && (c === '\n' || c === '\r')) return null;
     i++;
   }
   return null;
@@ -228,9 +229,9 @@ function extractHmrAcceptSpecifiers(
       info.selfAccept = true;
       continue;
     }
-    if (tail[p] === '\'' || tail[p] === '"') {
+    if (tail[p] === '\'' || tail[p] === '"' || tail[p] === '`') {
       const s = scanQuotedString(tail, p);
-      if (s) info.acceptedSpecifiers.push(s.value);
+      if (s && /[),]/.test(tail[skipWsAndComments(tail, s.next)])) info.acceptedSpecifiers.push(s.value);
       continue;
     }
     if (tail[p] === '[') {
@@ -238,8 +239,9 @@ function extractHmrAcceptSpecifiers(
       while (p < tail.length && tail[p] !== ']') {
         const s = scanQuotedString(tail, p);
         if (!s) break;
-        info.acceptedSpecifiers.push(s.value);
         p = skipWsAndComments(tail, s.next);
+        if (tail[p] !== ',' && tail[p] !== ']') break;
+        info.acceptedSpecifiers.push(s.value);
         if (tail[p] === ',') {
           p = skipWsAndComments(tail, p + 1);
         } else {
@@ -248,8 +250,8 @@ function extractHmrAcceptSpecifiers(
       }
       continue;
     }
-    // Callback or other first argument -> self-accepting: `import.meta.hot.accept((mod) => ...)`
-    info.selfAccept = true;
+    // Only a recognizable inline callback proves self-acceptance.
+    if (/^(?:async\s+)?(?:function\b|(?:[\w$]+|\([^()]*\))\s*=>)/.test(tail.slice(p))) info.selfAccept = true;
   }
   return info;
 }

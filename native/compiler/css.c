@@ -48,7 +48,7 @@ typedef struct {
   int flags;
   bool json;
   bool bad_string; // The last string ended without its closing quote.
-  char tail[3];    // What closes the token that the end of the input cut off.
+  char tail[4];    // What closes the token that the end of the input cut off.
 } Sheet;
 static void location(Sheet *d, size_t pos, bool end, Buffer *b) {
   while (d->mark < pos) {
@@ -147,14 +147,16 @@ static size_t atom(Sheet *d, size_t i, bool urls) {
     d->tail[0] = 0;
     if (j < n && (s[j] == '"' || s[j] == '\'')) {
       j = atom(d, j, false);
-      CSS_SKIP_TRIVIA(u, n, j);
+      j = css_skip_ws(u, n, j);
+      while (n - j >= 2 && s[j] == '/' && s[j + 1] == '*')
+        j = css_skip_ws(u, n, atom(d, j, false));
     }
     while (j < n) {
       if (s[j] == '\\' && j + 1 < n) j += 2;
       else if (s[j++] == ')') return j;
     }
     diagnostic(d, i, "Unclosed URL");
-    size_t k = d->tail[0] != 0;
+    size_t k = strlen(d->tail);
     d->tail[k] = ')';
     d->tail[k + 1] = 0;
     return n;
@@ -771,7 +773,7 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
     size_t suffix = start;
     // Classify decoded characters while retaining byte offsets for the original spelling.
     bool external = start == end, first = true, scheme = true;
-    bool decode = imp && memchr(s + start, '\\', end - start);
+    bool decode = memchr(s + start, '\\', end - start);
     Buffer decoded = {0};
     while (suffix < end) {
       size_t next = suffix + 1;
@@ -814,12 +816,19 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       first = false;
       suffix = next;
     }
-    if (!imp && external)
+    if (!imp && external) {
+      free(decoded.p);
       continue;
-    if (imp && (decoded.failed || first || (external ? g->cond.n || d.tail[0] :
+    }
+    if (decoded.failed || (!external && first)) {
+      free(decoded.p);
+      if (imp || decoded.failed) { ok = false; break; }
+      continue;
+    }
+    if (imp && (external ? g->cond.n || d.tail[0] :
                 (matches(s + media, i - media, "layer") &&
                  (i - media == 5 || !css_is_ident_cont(s[media + 5]))) ||
-                matches(s + media, i - media, "supports(")))) {
+                matches(s + media, i - media, "supports("))) {
       free(decoded.p);
       ok = false;
       break;
@@ -862,9 +871,14 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       bool wrap = !quote && strpbrk(target, " \t\r\n\f()'\"");
       char delimiter = quote ? s[p] : '"';
       if (wrap) put(b, "\"");
+      if (target[strcspn(target, "/:")] == ':') put(b, "./");
       for (const char *q = target; *q; q++) {
-        if (*q == '\\' && q[1]) {
-          append(b, q++, 2);
+        if (*q == '\\') {
+          put(b, "\\\\");
+          continue;
+        }
+        if (*q == '\r' || *q == '\n' || *q == '\f') {
+          put(b, *q == '\r' ? "\\d " : *q == '\n' ? "\\a " : "\\c ");
           continue;
         }
         if (*q == delimiter && (quote || wrap)) put(b, "\\");

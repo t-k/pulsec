@@ -4773,9 +4773,7 @@ test('namespace initializers capture their own export and publish only binding n
   const recursive = 'const f = (n: number) => 7; export namespace N { export const f = (n: number): number => n ? f(n - 1) : 1; }';
   assert.match(lowerNamespacesAndEnums(recursive, true).code, /N\.f\(n - 1\)/);
   const pattern = 'const k = "x", d = 2; export namespace N { export const { [k]: v, nested: [a = d + d] } = { x: 1, nested: [] }; }';
-  const lowered = lowerNamespacesAndEnums(pattern, true).code;
-  assert.match(lowered, /N\.v = v/);
-  assert.doesNotMatch(lowered, /N\.(?:k|d)\b/);
+  assert.equal(lowerNamespacesAndEnums(pattern, true), null);
   for (const source of [recursive, pattern]) {
     const { code } = compile(source, { file: 'bindings.tsx' });
     assert.ok(code);
@@ -4821,5 +4819,33 @@ test('nested ambient namespaces instantiate their parent only for value members'
     assert.ok(code != null);
     const mod = await import('data:text/javascript,' + encodeURIComponent(code));
     assert.equal('N' in mod, expected, member);
+  }
+});
+
+test('namespace defaults, hoisted declarations and closures use the public object', async () => {
+  for (const [source, result, expected] of [
+    ['const x = 7; export namespace N { export let x = 1; export function get(v = x) { return v; } }', 'N.get()', 1],
+    ['export namespace N { export function N() { return 1; } export const x = 2; }', 'N.N() + N.x', 3],
+    ['export namespace N { export const x = 1; export const read = () => x; } Object.assign(N, { x: 2 });', 'N.read()', 2],
+  ] as const) {
+    const { code } = compile(source + ' export const result = ' + result + ';', { file: 'public.mts' });
+    assert.ok(code);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code));
+    assert.equal(mod.result, expected, source);
+  }
+});
+
+test('TSX namespaces preserve intrinsic names, parameter scope and publication order', async () => {
+  const runtime = 'data:text/javascript,' + encodeURIComponent('export function jsx(tag, props) { return [tag, props.children]; }');
+  for (const [body, result, expected] of [
+    ['export let div = 1; export const view = <div>div</div>;', 'N.view', ['div', 'div']],
+    ['export const f = ({N}: any): number => N ? f({N: null}) : 1;', 'N.f({N: {f: () => 7}})', 1],
+    ['export const [a, b = N.a] = [1, undefined];', 'N.b', 1],
+  ] as const) {
+    const source = `/* _tmt */ export namespace N { ${body} } export const result = ${result}; export const icon = <i/>;`;
+    const { code } = compile(source, { file: 'public.tsx', module: 'preserve', jsx: 'automatic' });
+    assert.ok(code);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code.replace('react/jsx-runtime', runtime)));
+    assert.deepEqual(mod.result, expected, body);
   }
 });

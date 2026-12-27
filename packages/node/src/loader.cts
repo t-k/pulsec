@@ -589,8 +589,13 @@ function lacksTypeScript(result: CompileResult): boolean {
 /** 値としての`import()`の候補。文字列やコメントの中も拾うが、置き換えて必ず元に戻すので害はない。 */
 const DYNAMIC_IMPORT = /(?<![\w$#]|(?<!\.\.)\.)import(?=\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)\s*)*\()/g;
 
-/** モジュールの構文を持つ行。型と一緒に消えても、CommonJSの出力には`__esModule`の印が要る。 */
-const MODULE_STATEMENT = /^[ \t]*(?:import\s+[\w${*"']|export\s+(?!=))/m;
+// ESM emit retains an empty export for erased top-level declarations. Let
+// the compiler parse TypeScript and V8 distinguish syntax from literal text.
+function lostModuleDeclarations(source: string, erased: string, options: CompileOptions): boolean {
+  if (!/\b(?:export|import(?!\s*\())\b/.test(source) || detectEsmSyntaxInJs(erased)) return false;
+  const esm = compile(source, { ...options, file: neutralFileName(options.file), module: 'esm', sourceMap: false });
+  return esm.code !== null && detectEsmSyntaxInJs(esm.code);
+}
 
 function hasDynamicImport(code: string): boolean {
   return code.search(DYNAMIC_IMPORT) >= 0;
@@ -617,7 +622,7 @@ function compileCommonJs(raw: Buffer, options: CompileOptions, preserved?: Compi
   const placeholder = [...'0123456789abcdefghijklmnopqrstuvwxyz'].map(char => `$imp${char}$`).find(name => !erasedCode.includes(name));
   if (placeholder === undefined) return compile(raw, options);
   const masked = erasedCode.replace(DYNAMIC_IMPORT, () => placeholder);
-  const lostModuleSyntax = MODULE_STATEMENT.test(source) && !/^[ \t]*export\s*=/m.test(source) && !detectEsmSyntaxInJs(erasedCode);
+  const lostModuleSyntax = lostModuleDeclarations(source, erasedCode, options);
   const result = compile(lostModuleSyntax ? `${masked}\nexport {};\n` : masked, {
     file: options.file.replace(/\.[^.\\/]+$/, '.js'),
     mode: 'transform',

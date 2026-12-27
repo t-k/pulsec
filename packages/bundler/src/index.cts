@@ -336,7 +336,10 @@ function locateTsconfig(options: BundlerTypes.BundleOptions, cwd: string, firstE
     return path.isAbsolute(options.tsconfig) ? options.tsconfig : path.resolve(cwd, options.tsconfig);
   }
   if (options.tsconfig === false) return null;
+  firstEntry = firstEntry.replaceAll('\\', '/');
+  if (/(?:^|\/)\.{0,2}$/.test(firstEntry)) firstEntry += '/index';
   if (vfiles) {
+    firstEntry = path.posix.normalize(firstEntry);
     const virtualFound = findNearestTsconfig(path.posix.dirname(firstEntry.split(path.sep).join('/')), vfiles);
     if (virtualFound) return virtualFound;
   }
@@ -358,11 +361,7 @@ function resolveTsconfig(
   const tsconfigPath = locateTsconfig(options, cwd, entries[0]);
   const tc = tsconfigPath ? readTsconfigCompilerOptions(tsconfigPath, new Set(), vfiles) : {};
 
-  let pathPairs = tsconfigPathPairs(tsconfigPath, tc, Boolean(vfiles));
-  if (vfiles && !tsconfigPath && options.tsconfig !== false && !path.isAbsolute(entries[0])) {
-    const virtualPath = findNearestTsconfig(path.posix.dirname(entries[0]), vfiles);
-    if (virtualPath) pathPairs = tsconfigPathPairs(virtualPath, readTsconfigCompilerOptions(virtualPath, new Set(), vfiles), true);
-  }
+  const pathPairs = tsconfigPathPairs(tsconfigPath, tc, Boolean(vfiles));
 
   const explicitJsx = options.jsx !== undefined;
   const explicitImportSource = options.jsxImportSource !== undefined;
@@ -809,7 +808,7 @@ function hmrTsconfig(options: BundlerTypes.BundleOptions) {
     cfg.jsxMode === JSX_MODE.SOLID ? 'solid' : 'automatic';
   return {
     tsconfig: options.files ? analyzerTsconfig(cfg.pathPairs) : locateTsconfig(options, cwd, entries[0]) ?? undefined,
-    jsx, jsxImportSource: cfg.jsxImportSource,
+    jsx, jsxImportSource: cfg.jsxImportSource, pathPairs: cfg.pathPairs,
   };
 }
 

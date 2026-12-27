@@ -16994,3 +16994,43 @@ test('type-only declaration specifiers prefer implementations even with loaded d
     }
   }
 })
+
+test('explicit declarations win only for exports and paths targets', t => {
+  const compilerOptions = { strict: true, types: [], module: 'ESNext', moduleResolution: 'Bundler',
+    paths: { alias: ['./src/api.d.ts'] } }
+  const files = {
+    'src/api.ts': 'export type T = number;',
+    'src/api.d.ts': 'export type T = string;',
+    'node_modules/pkg/api.ts': 'export type T = number;',
+    'node_modules/pkg/api.d.ts': 'export type T = string;',
+  }
+  for (const [spec, type] of [['pkg', 'string'], ['alias', 'string'], ['./api.d.ts', 'number'], ['pkg/api.d.ts', 'number']]) {
+    cliProject(t, `import type { T } from "${spec}"; export const y: T = ${type === 'string' ? '"s"' : '1'};`, {
+      ...files, 'node_modules/pkg/package.json': spec === 'pkg' ? '{"exports":"./api.d.ts"}' : '{}',
+    }, { compilerOptions })('check', 0, '--v2')
+  }
+})
+
+test('NodeNext ESM skips implicit main extensions and directories', t => {
+  for (const suffix of ['.d.ts', '/index.d.ts']) {
+    cliProject(t, '', {
+      'src/main.mts': 'import { x } from "pkg"; export const y: number = x;',
+      'node_modules/pkg/package.json': '{"type":"module","main":"./dist/api"}',
+      ['node_modules/pkg/dist/api' + suffix]: 'export declare const x: string;',
+      'node_modules/pkg/index.d.ts': 'export declare const x: number;',
+    }, { compilerOptions: { strict: true, types: [], target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' },
+      files: ['src/main.mts'], include: [] })('check', 0, '--v2')
+  }
+})
+
+test('Bundler resolves conditional exports from the declaring package', t => {
+  for (const [type, expected] of [['commonjs', 'number'], ['module', 'string']]) {
+    cliProject(t, `import { x } from "a"; export const y: ${expected} = x;`, {
+      'node_modules/a/package.json': JSON.stringify({ type }),
+      'node_modules/a/index.d.ts': 'export { x } from "b";',
+      'node_modules/b/package.json': '{"exports":{"import":"./i.d.ts","require":"./r.d.ts"}}',
+      'node_modules/b/i.d.ts': 'export declare const x: string;',
+      'node_modules/b/r.d.ts': 'export declare const x: number;',
+    }, { compilerOptions: { strict: true, types: [], module: 'ESNext', moduleResolution: 'Bundler' } })('check', 0, '--v2')
+  }
+})

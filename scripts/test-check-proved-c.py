@@ -40,6 +40,12 @@ class TestAntiSlackingGates(unittest.TestCase):
                 )
                 return cpc.read_exceptions(root=root)
 
+            original = (root / harness).read_text()
+            for prefix in ("", '/* #include "analyzer.c" */', '#include "other.c"'):
+                (root / harness).write_text(prefix + "\n" + original)
+                with self.subTest(prefix=prefix), self.assertRaises(SystemExit):
+                    read("#proof_arena")
+            (root / harness).write_text('#include "analyzer.c"\n' + original)
             for name in ("an_arena_free", "an_set_group"):
                 rows = read("#proof_arena", name)
                 self.assertIn(("native/compiler/analyzer.c", name), rows)

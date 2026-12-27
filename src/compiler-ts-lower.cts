@@ -1244,7 +1244,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         }
       }
     }
-    type NamespacePart = string | { name: string; rhs: string };
+    type NamespacePart = { name: string; rhs: string };
     const pendingVars: { edit: TextEdit; parts: NamespacePart[] }[] = [];
     const blockEnums = new Map<number, Set<string>>();
     const exportedVars = new Set<string>();
@@ -1458,17 +1458,14 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           continue;
         }
 
-        // Lower innermost namespace body, renaming IIFE parameter to `${innerName}_1` if body shadows `innerName`.
+        // Token substitution cannot distinguish JSX names and text from value reads.
+        if (isJsx && bodySrc.includes('<')) return null;
         const innerName = names[names.length - 1];
-        let arrowShadowsSelf = false;
+        // Any occurrence could bind the generated receiver, including inside a parameter pattern.
         for (let k = openIdx + 1; k < closeIdx; k++) {
-          if (toks[k].type === 'id' && toks[k].text === innerName && toks[k + 1].text === '=>') {
-            arrowShadowsSelf = true;
-            break;
-          }
+          if (toks[k].type === 'id' && toks[k].text === innerName) return null;
         }
-        const shadowsSelf = arrowShadowsSelf || new RegExp(`(?<!\\bdeclare\\s+)\\b(?:class|function|var|let|const|enum|namespace|module)\\s+${innerName}\\b|(?:\\(|,)\\s*${innerName}\\b`).test(bodySrc) ||
-          names.slice(0, -1).includes(innerName) || parentNs === innerName;
+        const shadowsSelf = names.slice(0, -1).includes(innerName) || parentNs === innerName;
         if (shadowsSelf && bodySrc.includes(`${innerName}_1`)) return null;
         const innerParam = shadowsSelf ? `${innerName}_1` : innerName;
         const loweredInner = lowerNamespaceBody(bodySrc, innerParam);
@@ -1693,46 +1690,8 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           for (const [ds, de] of declRanges) {
             const nameTok = toks[ds];
             if (!nameTok) return null;
-            if (nameTok.type === 'punc' && (nameTok.text === '{' || nameTok.text === '[')) {
-              // A local destructuring declaration followed by a copy cannot preserve later writes.
-              if (kw.text !== 'const') return null;
-              let eqIdx = -1, pD = 0, bD = 0, brD = 0, aD = 0;
-              for (let m = ds; m < de; m++) {
-                const mt = toks[m];
-                if (mt.type === 'punc') {
-                  if (mt.text === '(') pD++;
-                  else if (mt.text === ')') pD--;
-                  else if (mt.text === '[') bD++;
-                  else if (mt.text === ']') bD--;
-                  else if (mt.text === '{') brD++;
-                  else if (mt.text === '}') brD--;
-                  else if (mt.text === '<') aD++;
-                  else if (mt.text === '>') { if (aD > 0) aD--; }
-                  else if (mt.text === '=' && pD === 0 && bD === 0 && brD === 0 && aD === 0) { eqIdx = m; break; }
-                }
-              }
-              if (eqIdx < 0) return null;
-              // Extract bound identifiers from the pattern (toks[ds..eqIdx-1])
-              let patEnd = eqIdx;
-              // Skip optional `: Type` before `=`
-              for (let m = ds, dB = 0, dBr = 0; m < eqIdx; m++) {
-                if (toks[m].text === '[') dB++;
-                else if (toks[m].text === ']') dB--;
-                else if (toks[m].text === '{') dBr++;
-                else if (toks[m].text === '}') dBr--;
-                else if (toks[m].text === ':' && dB === 0 && dBr === 0) { patEnd = m; break; }
-              }
-              const { bindingNames } = require('./compiler-commonjs-scope.cjs') as {
-                bindingNames(pattern: string): string[] | null;
-              };
-              const bound = bindingNames(src.slice(nameTok.start, toks[patEnd - 1].end));
-              if (!bound) return null;
-              const declText = src.slice(toks[ds].start, toks[de - 1].end).trim();
-              outParts.push(`${kw.text} ${declText};`);
-              for (const bn of bound) outParts.push(`${parentNs}.${bn} = ${bn};`);
-              continue;
-            }
-            if (nameTok.type !== 'id') return null;
+            // Patterns must publish each binding before evaluating the next default.
+            if (nameTok?.type !== 'id') return null;
             const varName = nameTok.text;
             let eqIdx = -1, pD = 0, bD = 0, brD = 0, aD = 0;
             for (let m = ds + 1; m < de; m++) {
@@ -1948,12 +1907,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       for (const { edit, parts } of pendingVars) {
         const lines: string[] = [];
         for (const part of parts) {
-          if (typeof part === 'string') {
-            // A destructuring pattern needs separate binding and initializer scopes.
-            if (exportedVars.size) return null;
-            lines.push(part);
-            continue;
-          }
           let { rhs } = part;
           if (exportedVars.size) {
             const rhsToks = tokenize(rhs, isJsx);

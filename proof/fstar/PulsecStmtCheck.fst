@@ -33,8 +33,24 @@ inline_for_extraction let max_scope_depth    : (v:U8.t{U8.v v == 32}) = 32uy
 module GR = Pulse.Lib.GhostReference
 
 // TypeIR exposes no pure subtype theorem. Record the actual call at this
-// boundary so the statement proof can check graph bounds, operands, fuel and answer.
-type observation = option (U32.t & U32.t & U32.t & U32.t & U32.t & U32.t & bool)
+// boundary so the statement proof can check graph contents and bounds, operands, fuel and answer.
+type graph_snapshot = {
+  kinds_seq:Seq.seq U8.t;
+  flags_seq:Seq.seq U8.t;
+  masks_seq:Seq.seq S.mask;
+  starts_seq:Seq.seq U32.t;
+  lengths_seq:Seq.seq U32.t;
+  elems_seq:Seq.seq U32.t;
+  keys_seq:Seq.seq U32.t;
+  types_seq:Seq.seq U32.t;
+  attrs_seq:Seq.seq U8.t
+}
+
+let snapshot (k f:Seq.seq U8.t) (m:Seq.seq S.mask) (a b e pk pt:Seq.seq U32.t) (pf:Seq.seq U8.t) =
+  { kinds_seq=k; flags_seq=f; masks_seq=m; starts_seq=a; lengths_seq=b;
+    elems_seq=e; keys_seq=pk; types_seq=pt; attrs_seq=pf }
+
+type observation = option (graph_snapshot & U32.t & U32.t & U32.t & U32.t & U32.t & U32.t & bool)
 
 fn query_subtype
   (#query:GR.ref observation)
@@ -65,7 +81,7 @@ fn query_subtype
     pts_to prop_types #p_pt s_pt **
     pts_to prop_flags #p_pf s_pf
   returns res:bool
-  ensures GR.pts_to query (Some (n_types, n_elems, n_props, src, dst, fuel, res)) **
+  ensures GR.pts_to query (Some (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf, n_types, n_elems, n_props, src, dst, fuel, res)) **
     pts_to kinds #p_k s_k **
     pts_to flags #p_f s_f **
     pts_to masks #p_m s_m **
@@ -78,7 +94,7 @@ fn query_subtype
 {
   let res = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                           n_types n_elems n_props src dst fuel;
-  GR.write query (Some (n_types, n_elems, n_props, src, dst, fuel, res));
+  GR.write query (Some (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf, n_types, n_elems, n_props, src, dst, fuel, res));
   res
 }
 
@@ -142,13 +158,13 @@ fn pop_scope
   !all_ok
 }
 
-let subtype_spec (ks:Seq.seq U8.t) (nt ne np a b c fuel:U32.t) (q:observation) (ok:bool) : prop =
+let subtype_spec (g:graph_snapshot) (nt ne np a b c fuel:U32.t) (q:observation) (ok:bool) : prop =
   if not (IR.valid_type_id a nt) || not (IR.valid_type_id b nt) ||
-     (c = 0ul && at_slot ks (U32.v a) 0uy = IR.tk_never)
+     (c = 0ul && at_slot g.kinds_seq (U32.v a) 0uy = IR.tk_never)
   then q == None /\ ok == false
-  else q == Some (nt, ne, np, a, b, fuel, ok)
+  else q == Some (g, nt, ne, np, a, b, fuel, ok)
 
-let decl_spec (nt ne np nv a b c fuel:U32.t) (dp:U8.t) (q:observation) (ok:bool)
+let decl_spec (g:graph_snapshot) (nt ne np nv a b c fuel:U32.t) (dp:U8.t) (q:observation) (ok:bool)
   (dt ft:Seq.seq U32.t) (vf vd:Seq.seq U8.t)
   (dt' ft':Seq.seq U32.t) (vf' vd':Seq.seq U8.t) : prop =
   let i = U32.v a in
@@ -157,29 +173,29 @@ let decl_spec (nt ne np nv a b c fuel:U32.t) (dp:U8.t) (q:observation) (ok:bool)
   (if U32.gte a nv || not (IR.valid_type_id b nt) || not (IR.valid_type_id init nt) ||
       active (at_slot vf i 0uy)
    then q == None /\ ok == false
-   else q == Some (nt, ne, np, init, b, fuel, ok)) /\
+   else q == Some (g, nt, ne, np, init, b, fuel, ok)) /\
   (if ok then
      dt' == put dt i b /\ ft' == put ft i (if U8.logand fl vf_keep_wide <> 0uy then b else init) /\
      vf' == put vf i (U8.logor fl vf_active) /\ vd' == put vd i dp
    else dt' == dt /\ ft' == ft /\ vf' == vf /\ vd' == vd)
 
-let assign_spec (nt ne np nv a b c fuel:U32.t) (q:observation) (ok:bool)
+let assign_spec (g:graph_snapshot) (nt ne np nv a b c fuel:U32.t) (q:observation) (ok:bool)
   (dt ft:Seq.seq U32.t) (vf:Seq.seq U8.t) (ft':Seq.seq U32.t) : prop =
   let i = U32.v a in
   let fl = at_slot vf i 0uy in
   (if U32.gte a nv || not (IR.valid_type_id b nt) || not (active fl) || U8.logand fl vf_mutable = 0uy
    then q == None /\ ok == false
-   else q == Some (nt, ne, np, b, at_slot dt i 0ul, fuel, ok)) /\
+   else q == Some (g, nt, ne, np, b, at_slot dt i 0ul, fuel, ok)) /\
   ft' == (if ok then put ft i (if c = 0ul then b else at_slot ft i 0ul) else ft)
 
-let var_spec (ks:Seq.seq U8.t) (nt ne np nv a b c fuel:U32.t) (q:observation) (ok:bool)
+let var_spec (g:graph_snapshot) (nt ne np nv a b c fuel:U32.t) (q:observation) (ok:bool)
   (ft:Seq.seq U32.t) (vf vf':Seq.seq U8.t) : prop =
   let i = U32.v a in
   let fl = at_slot vf i 0uy in
   if U32.gte a nv || not (IR.valid_type_id b nt) || not (active fl)
   then q == None /\ ok == false /\ vf' == vf
   else vf' == put vf i (U8.logor fl vf_used) /\
-       subtype_spec ks nt ne np (at_slot ft i 0ul) b c fuel q ok
+       subtype_spec g nt ne np (at_slot ft i 0ul) b c fuel q ok
 
 let misc_spec (nt nv:U32.t) (op:U8.t) (a b:U32.t) (ok:bool)
   (dt ft:Seq.seq U32.t) (vf:Seq.seq U8.t) (ft':Seq.seq U32.t) (vf':Seq.seq U8.t) : prop =
@@ -229,7 +245,7 @@ fn exec_decl
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types s_dt' ** pts_to flow_types s_ft' ** pts_to var_flags s_vf' ** pts_to var_depth s_vd' **
-    pure (decl_spec n_types n_elems n_props n_vars slot decl_tid packed_init fuel cur_depth q ok s_dt s_ft s_vf s_vd s_dt' s_ft' s_vf' s_vd' /\
+    pure (decl_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars slot decl_tid packed_init fuel cur_depth q ok s_dt s_ft s_vf s_vd s_dt' s_ft' s_vf' s_vd' /\
           Seq.length s_dt' == Seq.length s_dt /\ Seq.length s_ft' == Seq.length s_ft /\
           Seq.length s_vf' == Seq.length s_vf /\ Seq.length s_vd' == Seq.length s_vd)
 {
@@ -299,7 +315,7 @@ fn exec_assign
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types #p_dt s_dt ** pts_to flow_types s_ft' ** pts_to var_flags #p_vf s_vf **
-    pure (assign_spec n_types n_elems n_props n_vars slot rhs_tid is_closure fuel q ok s_dt s_ft s_vf s_ft' /\
+    pure (assign_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars slot rhs_tid is_closure fuel q ok s_dt s_ft s_vf s_ft' /\
           Seq.length s_ft' == Seq.length s_ft)
 {
   pts_to_len decl_types #p_dt #s_dt;
@@ -362,7 +378,7 @@ fn exec_check_var
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to flow_types #p_ft s_ft ** pts_to var_flags s_vf' **
-    pure (var_spec s_k n_types n_elems n_props n_vars slot expected_tid allow_never fuel q ok s_ft s_vf s_vf' /\
+    pure (var_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars slot expected_tid allow_never fuel q ok s_ft s_vf s_vf' /\
           Seq.length s_vf' == Seq.length s_vf)
 {
   pts_to_len kinds #p_k #s_k;
@@ -445,7 +461,7 @@ fn exec_flow_misc
 
 type stmt_state = Seq.seq U32.t & Seq.seq U32.t & Seq.seq U8.t & Seq.seq U8.t & U8.t & bool
 
-let step_spec (ks:Seq.seq U8.t) (nt ne np nv fuel:U32.t) (op:U8.t) (a b c:U32.t)
+let step_spec (g:graph_snapshot) (nt ne np nv fuel:U32.t) (op:U8.t) (a b c:U32.t)
   (before:stmt_state) (q:observation) (ok:bool) (after:stmt_state) : prop =
   let (dt,ft,vf,vd,dp,r) = before in
   let (dt',ft',vf',vd',dp',r') = after in
@@ -458,11 +474,11 @@ let step_spec (ks:Seq.seq U8.t) (nt ne np nv fuel:U32.t) (op:U8.t) (a b c:U32.t)
     q == None /\ (ok,vf') == pop_spec vf vd dp (U32.v nv) /\
     after == (dt,ft,vf',vd,(if U8.gt dp 0uy then U8.sub dp 1uy else dp),r)
   else dp' == dp /\ r' == r /\
-    (if op = op_decl then decl_spec nt ne np nv a b c fuel dp q ok dt ft vf vd dt' ft' vf' vd'
+    (if op = op_decl then decl_spec g nt ne np nv a b c fuel dp q ok dt ft vf vd dt' ft' vf' vd'
      else dt' == dt /\ vd' == vd /\
-       (if op = op_assign then vf' == vf /\ assign_spec nt ne np nv a b c fuel q ok dt ft vf ft'
-        else if op = op_check_subtype then after == before /\ subtype_spec ks nt ne np a b c fuel q ok
-        else if op = op_check_var then ft' == ft /\ var_spec ks nt ne np nv a b c fuel q ok ft vf vf'
+       (if op = op_assign then vf' == vf /\ assign_spec g nt ne np nv a b c fuel q ok dt ft vf ft'
+        else if op = op_check_subtype then after == before /\ subtype_spec g nt ne np a b c fuel q ok
+        else if op = op_check_var then ft' == ft /\ var_spec g nt ne np nv a b c fuel q ok ft vf vf'
         else q == None /\ misc_spec nt nv op a b ok dt ft vf ft' vf'))
 
 fn exec_step
@@ -504,7 +520,7 @@ fn exec_step
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types s_dt' ** pts_to flow_types s_ft' ** pts_to var_flags s_vf' ** pts_to var_depth s_vd' **
     pts_to cur_depth vdp' ** pts_to reachable vr' **
-    pure (step_spec s_k n_types n_elems n_props n_vars fuel op a b c (s_dt,s_ft,s_vf,s_vd,vdp,vr) q ok
+    pure (step_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars fuel op a b c (s_dt,s_ft,s_vf,s_vd,vdp,vr) q ok
                     (s_dt',s_ft',s_vf',s_vd',vdp',vr') /\
           U8.v vdp' <= U8.v max_scope_depth /\
           Seq.length s_dt' == Seq.length s_dt /\ Seq.length s_ft' == Seq.length s_ft /\
@@ -569,15 +585,15 @@ let rec steps_ok (steps:list trace_entry) : Tot bool =
   | [] -> true
   | (_,_,x)::xs -> x && steps_ok xs
 
-let rec prefix_spec (ks:Seq.seq U8.t) (nt ne np nv fuel:U32.t)
+let rec prefix_spec (g:graph_snapshot) (nt ne np nv fuel:U32.t)
   (ops:Seq.seq U8.t) (aa bb cc:Seq.seq U32.t) (initial:stmt_state)
   (steps:list trace_entry) (current:stmt_state) : Tot prop (decreases steps) =
   match steps with
   | [] -> current == initial
   | (prev,q,ok)::xs ->
     let i = FStar.List.Tot.length xs in
-    steps_ok xs /\ prefix_spec ks nt ne np nv fuel ops aa bb cc initial xs prev /\
-    step_spec ks nt ne np nv fuel (at_slot ops i 0uy) (at_slot aa i 0ul)
+    steps_ok xs /\ prefix_spec g nt ne np nv fuel ops aa bb cc initial xs prev /\
+    step_spec g nt ne np nv fuel (at_slot ops i 0uy) (at_slot aa i 0ul)
       (at_slot bb i 0ul) (at_slot cc i 0ul) prev q ok current
 
 let eval_stmts_spec (steps:list trace_entry) (depth:U8.t) (cleanup:bool) : bool =
@@ -629,7 +645,7 @@ fn check_stmts
     pure (FStar.List.Tot.length steps <= U32.v n_ops /\
           (steps_ok steps ==> FStar.List.Tot.length steps == U32.v n_ops) /\
           ok == eval_stmts_spec steps depth cleanup /\
-          prefix_spec s_k n_types n_elems n_props n_vars fuel s_ok s_oa s_ob s_oc
+          prefix_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars fuel s_ok s_oa s_ob s_oc
             (s_dt,s_ft,clear_prefix s_vf (U32.v n_vars),s_vd,0uy,true) steps (s_dt',s_ft',pre_flags,s_vd',pre_depth,pre_reach) /\
           (if steps_ok steps then depth == pre_depth /\ (cleanup,s_vf') == pop_spec pre_flags s_vd' 0uy (U32.v n_vars)
            else depth == 0uy /\ cleanup == false /\ s_vf' == pre_flags)) **
@@ -672,7 +688,7 @@ fn check_stmts
   invariant exists* (vpc:U32.t) (vdp:U8.t) (vr vv:bool) cur_dt cur_ft cur_vf cur_vd (steps:list trace_entry).
     GR.pts_to query None ** GR.pts_to history steps **
     pure (FStar.List.Tot.length steps == U32.v vpc /\ vv == steps_ok steps /\
-          prefix_spec s_k n_types n_elems n_props n_vars fuel s_ok s_oa s_ob s_oc
+          prefix_spec (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf) n_types n_elems n_props n_vars fuel s_ok s_oa s_ob s_oc
             (s_dt,s_ft,clear_prefix s_vf (U32.v n_vars),s_vd,0uy,true) steps (cur_dt,cur_ft,cur_vf,cur_vd,vdp,vr)) **
     pts_to pc vpc ** pts_to cur_depth vdp ** pts_to reachable vr ** pts_to valid vv **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **

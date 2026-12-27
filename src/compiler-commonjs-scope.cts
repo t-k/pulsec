@@ -681,12 +681,6 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
           p = exprStart;
           while (p < blockClose) {
             const v = tokens[p].value;
-            if (v === '(' || v === '[' || v === '{' || v === '${') {
-              const c = matchClose[p];
-              if (c < 0 || c >= blockClose) { p = blockClose; break; }
-              p = c + 1;
-              continue;
-            }
             if (v === ',' || v === ';') break;
             if (p > exprStart && LINE_BREAK.test(text.slice(tokens[p - 1].end, tokens[p].start))) {
               const prevV = tokens[p - 1].value;
@@ -697,8 +691,14 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
               const prevEnds = postfix || tokens[p - 1].type === 'id' || tokens[p - 1].type === 'num' || tokens[p - 1].type === 'str' ||
                 tokens[p - 1].type === 'tpl' || tokens[p - 1].type === 'regex' || prevV === ')' || prevV === ']' || prevV === '}';
               const curCont = curV === '.' || curV === '?.' || curV === '?' || curV === ':' || curV === '&&' || curV === '||' || curV === '??' ||
-                curV === '+' || curV === '-' || curV === '*' || curV === '/' || curV === '(' || curV === '[';
+                curV === '+' || curV === '-' || curV === '*' || curV === '/' || curV === '(' || curV === '[' || curV === '${';
               if (prevEnds && !curCont) break;
+            }
+            if (v === '(' || v === '[' || v === '{' || v === '${') {
+              const c = matchClose[p];
+              if (c < 0 || c >= blockClose) { p = blockClose; break; }
+              p = c + 1;
+              continue;
             }
             p++;
           }

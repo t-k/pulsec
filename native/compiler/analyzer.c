@@ -771,6 +771,10 @@ typedef struct {
   uint32_t class_decl_bracket_depth;
   uint32_t nested_class_in_extends;
   uint32_t class_body_depth;
+  struct {
+    bool in_class, is_static, in_type, in_value;
+  } field[256];
+  uint32_t instance_init_depth;
   bool pending_deferred_body;
   uint32_t pending_deferred_paren_depth;
   uint32_t deferred_body_depth;
@@ -892,7 +896,7 @@ static void an_flush_top_class(an_ctx_t *c, uint32_t class_end);
 static void an_ast_eval_enum(an_ctx_t *c, uint32_t p);
 
 static inline bool an_in_deferred_export_init(const an_ctx_t *c) {
-  return c->deferred_body_depth > 0 || c->deferred_arrow_expr ||
+  return c->instance_init_depth > 0 || c->deferred_body_depth > 0 || c->deferred_arrow_expr ||
          /* The parameter list of a function expression or method whose body is still to come. */
          (c->pending_deferred_body && c->paren_depth > c->pending_deferred_paren_depth) ||
          /* The parameter list of an arrow function: defaults and types run nothing at load. */
@@ -1569,6 +1573,17 @@ static bool an_starts_statement_only(const an_ctx_t *c, uint32_t q) {
  * Ends the initializer or type statement being scanned when automatic semicolon insertion ends it
  * there, so that the next token is judged as the start of a statement. */
 static void an_on_line_break(an_ctx_t *c) {
+  uint32_t d = c->brace_depth;
+  if (d < 256U && c->field[d].in_class && c->prev_tok == PREV_EXPR_END &&
+      c->paren_depth == c->brace_paren_depth[d] && c->bracket_depth == c->brace_bracket_depth[d]) {
+    uint32_t saved = c->pos;
+    an_skip_ws_and_comments(c);
+    if (c->pos < c->len && (an_at_id_start(c->src, c->pos, c->len) || c->src[c->pos] == '#')) {
+      c->field[d].is_static = c->field[d].in_type = c->field[d].in_value = false;
+      if (c->instance_init_depth == d) c->instance_init_depth = 0;
+    }
+    c->pos = saved;
+  }
   bool init = an_in_init(c);
   if (!init && !c->in_type_stmt) return;
   if (!an_at_statement_depth(c) || c->jsx_depth != 0) return;
@@ -2244,7 +2259,7 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_po
   c->prev_tok = PREV_OTHER;
 }
 
-static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
+static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start, bool exported) {
   /* c->pos is right after `import` */
   an_skip_ws_and_comments(c);
   if (c->pos >= c->len) return;
@@ -2380,6 +2395,10 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
           slot[5] = id_s;
           slot[6] = id_e;
           slot[7] = 0;
+          if (exported) {
+            an_push_rec(c->buf, TMT_AN_REC_EXPORT, 0, stmt_start, c->pos,
+                        id_s, id_e, id_s, id_e, TMT_AN_DECL_NONE);
+          }
           c->prev_tok = PREV_STMT_START;
           return;
         }
@@ -3165,7 +3184,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
   /* `export import x = require('...')` */
   if (an_match_kw(c, c->pos, "import", 6U)) {
     c->pos += 6U;
-    an_parse_static_import(c, stmt_start);
+    an_parse_static_import(c, stmt_start, true);
     return;
   }
 
@@ -3783,7 +3802,7 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
     /* As in the main loop: a statement starts, and a `{` there opens a block, not an object. */
     ctx->prev_tok = PREV_STMT_START;
   } else if (last == '.') {
-    ctx->prev_tok = PREV_DOT;
+    ctx->prev_tok = p >= 3U && ctx->src[p - 2U] == '.' && ctx->src[p - 3U] == '.' ? PREV_OTHER : PREV_DOT;
   } else if (last == ')' || last == ']') {
     ctx->prev_tok = PREV_EXPR_END;
   } else if ((last == '+' || last == '-') && p >= 2U && ctx->src[p - 2U] == last &&
@@ -7632,6 +7651,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.pos += n;
         if (n < 16U) break;
       }
+      /* A SIMD run can end in the middle of a spread token. */
+      if (ctx.pos < len && src[ctx.pos] == '.') {
+        while (ctx.pos > run_start && src[ctx.pos - 1U] == '.') ctx.pos--;
+      }
       if (ctx.pos > run_start) {
         /* A keyword prefix or the end of a SIMD run may fall inside a longer identifier.
          * Classify the whole word (e.g. class or somefunction) before reading the next token. */
@@ -7652,6 +7675,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     uint8_t b = src[ctx.pos];
+    uint32_t d = ctx.brace_depth;
+    bool direct_field = d < 256U && ctx.field[d].in_class &&
+                        ctx.paren_depth == ctx.brace_paren_depth[d] &&
+                        ctx.bracket_depth == ctx.brace_bracket_depth[d];
+    if (direct_field && b == ';') {
+      ctx.field[d].is_static = ctx.field[d].in_type = ctx.field[d].in_value = false;
+      if (ctx.instance_init_depth == d) ctx.instance_init_depth = 0;
+    }
     bool ast_owns_effect = ctx.eval_span_active || (ctx.top_class_start != TMT_AN_NONE);
 
     /* What converts an operand to a primitive in an evaluated initializer: an arithmetic, bitwise, relational or
@@ -7719,7 +7750,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           consumed_token = false;
           uint32_t comment_start = ctx.pos;
           an_skip_block_comment(&ctx);
-          if ((an_in_init(&ctx) || ctx.in_type_stmt) && an_at_statement_depth(&ctx) &&
+          if ((direct_field || ((an_in_init(&ctx) || ctx.in_type_stmt) && an_at_statement_depth(&ctx))) &&
               an_span_has_line_break(src, comment_start, ctx.pos)) {
             an_on_line_break(&ctx);
           }
@@ -7893,6 +7924,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         type_literal_depth = ctx.brace_depth;
       }
       if (ctx.brace_depth < 256U) {
+        memset(&ctx.field[ctx.brace_depth], 0, sizeof(ctx.field[0]));
+        ctx.field[ctx.brace_depth].in_class = is_cls_body;
         ctx.brace_paren_depth[ctx.brace_depth] = ctx.paren_depth;
         ctx.brace_bracket_depth[ctx.brace_depth] = ctx.bracket_depth;
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
@@ -7959,7 +7992,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         }
         ctx.pos = saved;
       }
+      if (ctx.instance_init_depth == ctx.brace_depth) ctx.instance_init_depth = 0;
       if (ctx.brace_depth > 0) ctx.brace_depth--;
+      if (ctx.brace_depth < 256U && !ctx.field[ctx.brace_depth].in_value &&
+          !ctx.field[ctx.brace_depth].in_type) ctx.field[ctx.brace_depth].is_static = false;
       an_scope_pop_expired(&ctx);
       if (ctx.in_class_decl && ctx.nested_class_in_extends > 0 &&
           ctx.brace_depth == ctx.class_decl_brace_depth) {
@@ -8151,11 +8187,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.init_phase = AN_INIT_TYPE;
         }
         /* Field annotations are direct class members. Nested object values are expressions. */
-        bool class_member = !ctx.plain_js && ctx.brace_depth < 256U &&
-          (ctx.class_body_depth == ctx.brace_depth ||
-           (ctx.cur_scope && ctx.cur_scope->is_class_body && ctx.cur_scope->brace_depth == ctx.brace_depth)) &&
-          ctx.paren_depth == ctx.brace_paren_depth[ctx.brace_depth] &&
-          ctx.bracket_depth == ctx.brace_bracket_depth[ctx.brace_depth];
+        bool class_member = !ctx.plain_js && direct_field && !ctx.field[d].in_value;
+        if (class_member) ctx.field[d].in_type = true;
         ctx.prev_tok = (ctx.brace_depth == 0 || class_member) ? PREV_TYPE_CTX : PREV_OTHER;
       }
       continue;
@@ -8196,6 +8229,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     if (b == '=' || b == '|' || b == '&') {
       ctx.stmt_start_ident = false;
       if (ctx.in_type_stmt) ctx.type_wait_rhs = true;
+      if (b == '=' && direct_field && !ctx.field[d].in_value && an_is_assignment_eq(src, ctx.pos, len)) {
+        ctx.field[d].in_type = false;
+        ctx.field[d].in_value = true;
+        if (!ctx.field[d].is_static && !ctx.instance_init_depth) ctx.instance_init_depth = d;
+      }
       if (b == '=' && an_in_init(&ctx) && an_is_assignment_eq(src, ctx.pos, len)) {
         if (ctx.init_phase != AN_INIT_VALUE) {
           /* The `=` after a declarator's binding or type starts its value. Deeper ones are the
@@ -8244,6 +8282,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.has_side_effect = true;
       } else if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
         ctx.has_unknown_effect = true;
+      }
+      if (ctx.pos + 2U < len && src[ctx.pos + 1U] == '.' && src[ctx.pos + 2U] == '.') {
+        ctx.pos += 3U;
+        ctx.prev_tok = PREV_OTHER;
+        continue;
       }
       ctx.pos++;
       ctx.prev_tok = PREV_DOT;
@@ -8452,7 +8495,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
                 ctx.in_type_stmt = false;
               }
             }
-            an_parse_static_import(&ctx, id_start);
+            an_parse_static_import(&ctx, id_start, false);
             ctx.type_wait_rhs = false;
           } else {
             an_skip_ws_and_comments(&ctx);
@@ -8467,7 +8510,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
                   continue;
                 }
               }
-              an_parse_dynamic_import(&ctx, id_start, ctx.in_type_stmt || ctx.prev_tok == PREV_TYPE_CTX);
+              an_parse_dynamic_import(&ctx, id_start, ctx.in_type_stmt || ctx.prev_tok == PREV_TYPE_CTX ||
+                                      (d < 256U && ctx.field[d].in_type));
             } else if (ctx.pos < len && src[ctx.pos] == '.') {
               uint32_t save = ctx.pos;
               ctx.pos++;
@@ -8516,6 +8560,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           {
             uint32_t save_p = ctx.pos;
             an_skip_ws_and_comments(&ctx);
+            if (direct_field && !ctx.field[d].in_value && ctx.pos < len &&
+                src[ctx.pos] != '=' && src[ctx.pos] != ':' && src[ctx.pos] != '(' && src[ctx.pos] != '{')
+              ctx.field[d].is_static = true;
             if (ctx.pos < len && src[ctx.pos] == '{') {
               ctx.next_fn_body_brace = ctx.pos;
               ctx.next_fn_body_is_catch = false;

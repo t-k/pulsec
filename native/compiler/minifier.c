@@ -483,6 +483,9 @@ enum {
   MTF_CASE_COLON    = 1U << 15  /* `:` after a `case` expression or `default` */
 };
 
+/* On `{` only, disjoint from the closing parenthesis of do-while. */
+#define MTF_CLASS_BODY MTF_DO_WHILE_END
+
 /* On `}` tokens only (disjoint from `(` where MTF_ARROW_PAREN lives): closes an arrow block body
  * or `export { ... }` clause where a following newline triggers ASI and must be preserved. */
 #define MTF_ARROW_BODY_END MTF_ARROW_PAREN
@@ -2046,6 +2049,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
             !u32_stack_push(&brace_open, out->count) ||
             !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         if (is_obj) flags |= MTF_OBJ_BRACE;
+        if (is_cls_expr) flags |= MTF_CLASS_BODY;
         brace_depth++;
         if (!u32_stack_push(&brace_nest, MIN_NESTING())) { ok = false; goto cleanup; }
         regex_allowed = true;
@@ -4249,27 +4253,55 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       continue;
     }
 
+    /* A class field spelled `var`/`let`/`const` is a key, not a declaration of the name after it. */
+    bool decl_kw_ok = (toks[i].flags & MTF_OBJ_KEY) == 0U;
+    bool is_var = decl_kw_ok && tok_eq(src, &toks[i], "var", 3U);
+    bool is_let = decl_kw_ok && tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
+    bool is_const = decl_kw_ok && tok_eq(src, &toks[i], "const", 5U);
+    bool is_using = decl_kw_ok && toks[i].sym_id < 0 && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) &&
+                    tok_eq(src, &toks[i], "using", 5U);
+    uint32_t decl_start = i;
+    if (is_using) {
+      uint32_t prev = prev_code_idx(toks, i);
+      if (prev != UINT32_MAX && !(toks[i].flags & MTF_HAD_NL) && is_operator_await_yield(src, &toks[prev]) &&
+          tok_eq(src, &toks[prev], "await", 5U)) decl_start = prev;
+    }
+    bool class_kw = decl_kw_ok && tok_eq(src, &toks[i], "class", 5U);
+    bool at_stmt_start = false;
+    uint32_t lpi = UINT32_MAX;
+    if (class_kw || is_let || is_using) {
+      lpi = prev_code_idx(toks, decl_start);
+      at_stmt_start = (lpi == UINT32_MAX || (toks[lpi].flags & MTF_CASE_COLON) ||
+                       (is_punct_ch(src, &toks[lpi], ';') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
+                       is_punct_ch(src, &toks[lpi], '{') || is_punct_ch(src, &toks[lpi], '}') ||
+                       (is_punct_ch(src, &toks[lpi], ')') && (toks[lpi].flags & MTF_DO_WHILE_END) != 0U) ||
+                       (is_punct_ch(src, &toks[lpi], ':') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
+                       (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
+                       (had_nl_between(src, src_len, toks, n, lpi, decl_start) &&
+                        (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
+                          !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
+                         (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
+                                                         tok_eq(src, &toks[lpi], "break", 5U) ||
+                                                         tok_eq(src, &toks[lpi], "continue", 8U) ||
+                                                         tok_eq(src, &toks[lpi], "debugger", 8U) ||
+                                                         tok_eq(src, &toks[lpi], "yield", 5U))))));
+    }
+
     /* `class [Name]` declaration / expression */
-    if (tok_eq(src, &toks[i], "class", 5U) && !(toks[i].flags & MTF_OBJ_KEY)) {
+    if (class_kw) {
       /* A class head continues with a name, `extends` or its body. Anything else (`class(){}`, `class = 1`
        * in a class body) is a member that happens to be spelled `class`. */
       uint32_t head_next = next_code_idx(toks, n, i);
       if (head_next >= n || (toks[head_next].kind != MT_IDENT && !is_punct_ch(src, &toks[head_next], '{'))) continue;
       uint32_t class_body = find_class_body_brace(src, toks, n, i);
       if (class_body < n && !u32_stack_push(&class_body_braces, class_body)) { sc->oom = true; break; }
-      uint32_t pi = prev_code_idx(toks, i);
+      uint32_t pi = lpi;
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
       if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "default", 7U)) {
         uint32_t ppi = prev_code_idx(toks, pi);
         is_export_decl = ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "export", 6U);
       }
-      bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl || (toks[pi].flags & MTF_CASE_COLON) ||
-                          is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], '{') ||
-                          is_punct_ch(src, &toks[pi], '}') ||
-                          ((toks[i].flags & MTF_HAD_NL) != 0 &&
-                           (is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ']') ||
-                            toks[pi].kind == MT_IDENT || toks[pi].kind == MT_NUMBER ||
-                            toks[pi].kind == MT_STRING || toks[pi].kind == MT_TEMPLATE)));
+      bool is_stmt_pos = at_stmt_start || is_export_decl;
       /* A newline after a unary operator still introduces a class expression. */
       bool check_expr = !is_stmt_pos || (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && !is_export_decl);
       uint32_t class_close = check_expr && class_body < n ? find_matching_delim(src, toks, n, class_body, '{', '}') : n;
@@ -4395,28 +4427,14 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       continue;
     }
 
-    /* Mark closing `)` of `do ... while (...)` as an implicit statement boundary for subsequent `let` declarations */
+    /* Mark closing `)` of `do ... while (...)` as an implicit statement boundary for subsequent declarations */
     if (tok_eq(src, &toks[i], "do", 2U) && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
       uint32_t dend = find_single_stmt_end(src, toks, n, i, 0U, is_mod);
       if (dend < n && is_punct_ch(src, &toks[dend], ')')) toks[dend].flags |= MTF_DO_WHILE_END;
     }
 
     /* `const` / `let` / `var` / [`await`] `using` (including multi-declarator `const a = 1, b = 2;`) */
-    /* A class field spelled `var`/`let`/`const` is a key, not a declaration of the name after it. */
-    bool decl_kw_ok = (toks[i].flags & MTF_OBJ_KEY) == 0U;
-    bool is_var = decl_kw_ok && tok_eq(src, &toks[i], "var", 3U);
-    bool is_let = decl_kw_ok && tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
-    bool is_const = decl_kw_ok && tok_eq(src, &toks[i], "const", 5U);
-    bool is_using = decl_kw_ok && toks[i].sym_id < 0 && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) &&
-                    tok_eq(src, &toks[i], "using", 5U);
-    uint32_t decl_start = i;
-    if (is_using) {
-      uint32_t prev = prev_code_idx(toks, i);
-      if (prev != UINT32_MAX && !(toks[i].flags & MTF_HAD_NL) && is_operator_await_yield(src, &toks[prev]) &&
-          tok_eq(src, &toks[prev], "await", 5U)) decl_start = prev;
-    }
     if (is_let || is_using) {
-      uint32_t lpi = prev_code_idx(toks, decl_start);
       uint32_t lni = next_code_idx(toks, n, i);
       bool is_for_lparen = false;
       if (lpi != UINT32_MAX && is_punct_ch(src, &toks[lpi], '(')) {
@@ -4430,20 +4448,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           }
         }
       }
-      bool at_stmt_or_for = (lpi == UINT32_MAX || is_for_lparen ||
-                             (is_punct_ch(src, &toks[lpi], ';') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
-                             is_punct_ch(src, &toks[lpi], '{') || is_punct_ch(src, &toks[lpi], '}') ||
-                             (is_punct_ch(src, &toks[lpi], ')') && (toks[lpi].flags & MTF_DO_WHILE_END) != 0U) ||
-                             (is_punct_ch(src, &toks[lpi], ':') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
-                             (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
-                             (had_nl_between(src, src_len, toks, n, lpi, decl_start) &&
-                              (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
-                                !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
-                               (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
-                                                               tok_eq(src, &toks[lpi], "break", 5U) ||
-                                                               tok_eq(src, &toks[lpi], "continue", 8U) ||
-                                                               tok_eq(src, &toks[lpi], "debugger", 8U) ||
-                                                               tok_eq(src, &toks[lpi], "yield", 5U))))));
+      bool at_stmt_or_for = at_stmt_start || is_for_lparen;
       bool next_starts_binding = false;
       if (lni < n) {
         if (is_punct_ch(src, &toks[lni], '{') || is_punct_ch(src, &toks[lni], '[')) {
@@ -5921,18 +5926,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
   if (do_syntax) {
     uint8_t cls_brace_stk[64];
     uint32_t cls_bd = 0;
-    uint32_t cls_pd = 0;
-    bool cls_pending = false;
-    uint32_t cls_pending_pd = 0;
     for (uint32_t i = 0; i + 4U < n; i++) {
       if (toks[i].flags & MTF_SKIP) continue;
       if (toks[i].kind == MT_PUNCT) {
-        if (is_punct_ch(src, &toks[i], '(')) { cls_pd++; continue; }
-        if (is_punct_ch(src, &toks[i], ')')) { if (cls_pd > 0) cls_pd--; continue; }
         if (is_punct_ch(src, &toks[i], '{')) {
-          bool is_cls_b = cls_pending && (cls_pd == cls_pending_pd);
-          if (is_cls_b) cls_pending = false;
-          if (cls_bd < 64U) cls_brace_stk[cls_bd] = is_cls_b ? 1U : 0U;
+          if (cls_bd < 64U) cls_brace_stk[cls_bd] = (toks[i].flags & MTF_CLASS_BODY) != 0U;
           cls_bd++;
           continue;
         }
@@ -5945,13 +5943,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       if (toks[i].kind != MT_IDENT || (toks[i].flags & MTF_PROP_ACCESS)) continue;
       uint32_t tlen = toks[i].len;
       uint8_t c0 = src[toks[i].start];
-      if (tlen == 5U && c0 == 'c' && memcmp(src + toks[i].start, "class", 5U) == 0) {
-        cls_pending = true;
-        cls_pending_pd = cls_pd;
-        continue;
-      }
-      bool in_cls_body = (cls_bd > 0 && cls_bd <= 64U && cls_brace_stk[cls_bd - 1U] != 0U);
-      if (in_cls_body) continue;
+      /* Beyond the stack limit, conservatively preserve possible method bodies. */
+      if (cls_bd > 64U || (cls_bd > 0 && cls_brace_stk[cls_bd - 1U] != 0U)) continue;
       if (tlen != 2U && tlen != 3U && tlen != 5U) continue;
       /* Inline single-use `const/let x = <expr>; return x` -> `return <expr>` */
       if (sc && ((tlen == 5U && c0 == 'c' && memcmp(src + toks[i].start, "const", 5U) == 0) ||

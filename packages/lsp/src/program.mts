@@ -347,7 +347,7 @@ class IncrementalProject {
   update(file: string, text: string, request: number): TsTypes.Program {
     const diskUnchanged = this.request === request || this.disk.revalidate()
     this.request = request
-    if (diskUnchanged && this.program && this.file === file && this.text === text) return this.program
+    if (diskUnchanged && this.program && pathKey(this.file) === pathKey(file) && this.text === text) return this.program
     const crowded = this.disk.size > this.initialAnswers + MAX_EXTRA_ANSWERS
     // Resolved modules may only be taken over while the same files exist.
     const previous = diskUnchanged && !crowded && this.hasSameFilesWith(file) ? this.program : undefined
@@ -377,7 +377,7 @@ class IncrementalProject {
    * an unchanged disk. A buffer always counts as an existing root file, so both have to be that anyway.
    */
   private hasSameFilesWith(file: string): boolean {
-    if (this.file === file) return true
+    if (pathKey(this.file) === pathKey(file)) return true
     if (!this.program || !this.disk.isFile(this.file) || !this.disk.isFile(file)) return false
     return samePathSet(this.parse(file).rootNames, this.config!.rootNames)
   }
@@ -392,20 +392,21 @@ class IncrementalProject {
       const format = JSON.stringify(languageVersionOrOptions)
       // The text includes a byte order mark, which `stripBom` has to see again when it changes.
       const text = this.readFile(path)
-      const cached = used.get(path) ?? before.get(path)
+      const key = pathKey(path)
+      const cached = used.get(key) ?? before.get(key)
       if (cached && !force && cached.text === text && cached.format === format) {
-        used.set(path, cached)
+        used.set(key, cached)
         return cached.source
       }
       const source = parse(path, languageVersionOrOptions, onError, force)
-      if (source) used.set(path, { source, text, format })
+      if (source) used.set(key, { source, text, format })
       return source
     }
     return host
   }
 
   private readonly readFile = (path: string): string | undefined => {
-    if (resolve(path) === this.file) return this.text
+    if (pathKey(resolve(path)) === pathKey(this.file)) return this.text
     const text = this.disk.text(path)
     // The offsets of source files count the byte order mark.
     return /\.[cm]?[jt]sx?$/i.test(path) ? text : text?.replace(/^\uFEFF/, '')
@@ -413,7 +414,7 @@ class IncrementalProject {
 
   private holdsFile(directory: string): boolean {
     for (let parent = dirname(this.file); ; parent = dirname(parent)) {
-      if (parent === directory) return true
+      if (pathKey(parent) === pathKey(directory)) return true
       if (parent === dirname(parent)) return false
     }
   }
@@ -422,7 +423,7 @@ class IncrementalProject {
     const { disk, ts } = this
     return Object.assign(host, {
       readFile: this.readFile,
-      fileExists: (path: string) => resolve(path) === this.file || disk.isFile(path),
+      fileExists: (path: string) => pathKey(resolve(path)) === pathKey(this.file) || disk.isFile(path),
       directoryExists: (path: string) => this.holdsFile(resolve(path)) || disk.isDirectory(path),
       getDirectories: (path: string) => [...disk.listing(path).directories],
       realpath: (path: string) => disk.realpath(path),
@@ -489,5 +490,5 @@ export function programDiagnostics(program: TsTypes.Program, file: string): read
         ...program.getOptionsDiagnostics(),
         ...program.getGlobalDiagnostics(),
       ])
-  return found.filter((d) => !d.file || resolve(d.file.fileName) === file)
+  return found.filter((d) => !d.file || pathKey(resolve(d.file.fileName)) === pathKey(file))
 }

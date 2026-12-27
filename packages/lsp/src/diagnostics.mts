@@ -5,7 +5,7 @@ import type TsTypes from 'typescript'
 import { compiler } from '@pulsec/check/runtime'
 import { lintText, recommended, type ProjectOptions as LintProjectOptions, type Rule } from '@pulsec/lint'
 import { rangeInBuffer, TextDocument, type Range } from './document.mjs'
-import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
+import { ProjectGraph, isSourceFile } from './graph.mjs'
 import { NativeChecker, type NativeFindings, type NativeLintDiagnostic } from './native.mjs'
 import { pathKey, ProgramCache, programDiagnostics } from './program.mjs'
 import { findUp, ProjectLocator } from './project.mjs'
@@ -44,12 +44,18 @@ export interface EngineOptions {
 export type Backend = 'native' | 'ts'
 
 export interface SourceResult {
-  /** Includes locations temporarily hidden by edits to their declarations. */
-  relatedPaths?: Set<string>
   diagnostics: LspDiagnostic[]
   fixes: LintFix[]
   /** What produced the result. */
   backend?: Backend
+}
+
+// Keep overlay dependencies alive only while the corresponding result is retained.
+const relatedPaths = new WeakMap<SourceResult, ReadonlySet<string>>()
+
+/** Includes locations temporarily hidden by edits to their declarations. */
+export function dependsOnOverlay(result: SourceResult, path: string): boolean {
+  return relatedPaths.get(result)?.has(pathKey(path)) ?? false
 }
 
 /** Returns the path of a `file:` URI. Every other scheme is left alone. */
@@ -65,7 +71,7 @@ export function uriToPath(uri: string): string | undefined {
 
 const contains = (root: string, file: string): boolean => {
   const path = relative(root, file)
-  return path !== '..' && !path.startsWith('..' + sep) && resolve(root, path) === file
+  return path !== '..' && !path.startsWith('..' + sep) && pathKey(resolve(root, path)) === pathKey(file)
 }
 
 /** By `ts.DiagnosticCategory`: warning, error, suggestion, message. */
@@ -232,16 +238,17 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     for (const item of items ?? []) {
       if (!item.file) continue
       const path = resolve(item.file.fileName)
-      if (path !== file) paths.add(path)
+      const current = pathKey(path) === pathKey(file)
+      if (!current) paths.add(pathKey(path))
       // The offsets count in the text that was checked, and the editor shows the location in its buffer.
       const { text } = item.file
-      const buffer = path === file ? document.text : (overlays.get(path) ?? text)
+      const buffer = current ? document.text : (overlays.get(pathKey(path)) ?? text)
       const start = item.start ?? 0
       const range = rangeInBuffer(text, buffer, start, start + (item.length ?? 0))
       if (!range) continue
       result.push({
         location: {
-          uri: path === file ? document.uri : pathToFileURL(path).href,
+          uri: current ? document.uri : pathToFileURL(path).href,
           range,
         },
         message: messageOf(item),
@@ -267,7 +274,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     const found = all.filter((d) => {
       // Checking a JavaScript buffer makes it a root file, which a project without `allowJs`
       // rejects with TS6504. That is an artifact of the request, not a problem of the project.
-      if (d.code === 6504 && /\.[cm]?jsx?$/i.test(file) && toPosix(messageOf(d)).includes(`'${toPosix(file)}'`)) {
+      if (d.code === 6504 && /\.[cm]?jsx?$/i.test(file) && pathKey(messageOf(d)).includes(`'${pathKey(file)}'`)) {
         covered = false
         return false
       }
@@ -307,11 +314,11 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
   return {
     /** Keep the module graph in step with an editor buffer. */
     setOverlay(file: string, text: string): void {
-      overlays.set(file, text)
+      overlays.set(pathKey(file), text)
       for (const graph of graphs.values()) isolated('analyzer', () => graph.setOverlay(file, text))
     },
     removeOverlay(file: string): void {
-      overlays.delete(file)
+      overlays.delete(pathKey(file))
       for (const graph of graphs.values()) isolated('analyzer', () => graph.removeOverlay(file))
     },
     isConfigInput,
@@ -356,13 +363,18 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
             ...(check ? { check: tsconfig } : {}),
             ...(rules.length ? { lint: { tsconfig: lintProject!, rules } } : {}),
             bufferOf: (path) => {
-              paths.add(path)
-              return overlays.get(path)
+              paths.add(pathKey(path))
+              return overlays.get(pathKey(path))
             },
           },
           signal,
         )
-        ?.then((findings) => findings && { ...nativeResult(snapshot, findings), relatedPaths: paths })
+        ?.then((findings) => {
+          if (!findings) return findings
+          const result = nativeResult(snapshot, findings)
+          if (paths.size) relatedPaths.set(result, paths)
+          return result
+        })
     },
 
     /** Type and lint diagnostics. They depend on this buffer and on the files on disk. */
@@ -378,7 +390,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
         isolated('pulsec-check', () => {
           const paths = new Set<string>()
           const { covered, diagnostics } = check(document, file, tsconfig, paths)
-          if (paths.size) result.relatedPaths = paths
+          if (paths.size) relatedPaths.set(result, paths)
           result.diagnostics.push(...diagnostics)
           checked = covered
         })
@@ -404,7 +416,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       const file = uriToPath(document.uri)
       const diagnostics: LspDiagnostic[] = []
       if (options.analyzer === false || !file || !isSourceFile(file)) return diagnostics
-      const active = overlays.get(file)
+      const active = overlays.get(pathKey(file))
       const target =
         active === undefined || active === document.text ? document : new TextDocument(document.uri, 0, active)
       const add = (code: string, start: number, end: number, severity: 2 | 4, message: string) =>

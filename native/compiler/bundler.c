@@ -553,12 +553,12 @@ static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path)
   if (!dir) return true;
   /* The innermost dependency owns its metadata, including a missing manifest. */
   size_t floor = 0;
-  for (const char *part = dir; (part = strstr(part, "node_modules/")); part += 13) {
-    if (part != dir && part[-1] != '/') continue;
+  for (const char *part = mod_path; (part = strstr(part, "node_modules/")); part += 13) {
+    if (part != mod_path && part[-1] != '/') continue;
     const char *pkg = part + 13;
     const char *end = strchr(pkg, '/');
     if (*pkg == '@' && end) end = strchr(end + 1, '/');
-    floor = end ? (size_t)(end - dir) : strlen(dir);
+    floor = end ? (size_t)(end - mod_path) : strlen(dir);
   }
   uint64_t dh = bnd_fnv1a_cstr(dir);
   int8_t cached = bool_cache_get(&r->se_cache, dh);
@@ -3401,7 +3401,12 @@ static void bnd_json_append_escaped(tmt_min_buf_t *b, const uint8_t *data, size_
   if (!chunk) tmt_min_buf_push(b, '"');
   for (size_t i = 0; i < len; i++) {
     uint8_t c = data[i];
-    if ((chunk && c == '\'') || c == '"' || c == '\\') { tmt_min_buf_push(b, '\\'); tmt_min_buf_push(b, c); }
+    if (chunk && (c == '#' || c == '?' || c == '%' || c <= 0x20U)) {
+      static const char hex[] = "0123456789ABCDEF";
+      tmt_min_buf_push(b, '%');
+      tmt_min_buf_push(b, hex[c >> 4]);
+      tmt_min_buf_push(b, hex[c & 15U]);
+    } else if ((chunk && c == '\'') || c == '"' || c == '\\') { tmt_min_buf_push(b, '\\'); tmt_min_buf_push(b, c); }
     else if (c == '\n') tmt_min_buf_append(b, (const uint8_t *)"\\n", 2U);
     else if (c == '\r') tmt_min_buf_append(b, (const uint8_t *)"\\r", 2U);
     else if (c == '\t') tmt_min_buf_append(b, (const uint8_t *)"\\t", 2U);
@@ -3914,16 +3919,6 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
     if (r + 8U <= e && memcmp(m->js + r, "function", 8U) == 0 &&
         (r + 8U == e || !((m->js[r + 8U] >= 'a' && m->js[r + 8U] <= 'z') || (m->js[r + 8U] >= 'A' && m->js[r + 8U] <= 'Z') ||
                           (m->js[r + 8U] >= '0' && m->js[r + 8U] <= '9') || m->js[r + 8U] == '_' || m->js[r + 8U] == '$'))) {
-      /* Reject IIFE / chained / operator-combined `function() { ... }()` — require `;`, `,`, or EOF right after `}` */
-      /* The body follows the parameter list, which may hold `{` in a default (`function (a = "{") {}`). */
-      uint32_t fp = r + 8U;
-      while (fp < e && m->js[fp] != '(') fp++;
-      if (fp >= e) return true;
-      fp = bnd_skip_ws_and_comments(m->js, e, bnd_skip_balanced(m->js, e, fp, '(', ')'));
-      if (fp >= e || m->js[fp] != '{') return true;
-      uint32_t rb = bnd_skip_balanced(m->js, e, fp, '{', '}');
-      uint32_t after_fn = bnd_skip_ws_and_comments(m->js, e, rb);
-      if (after_fn < e && m->js[after_fn] != ';' && m->js[after_fn] != ',') return true;
       scan = r;
       is_direct_fn = true;
     } else if (r < e && ((m->js[r] >= 'a' && m->js[r] <= 'z') || (m->js[r] >= 'A' && m->js[r] <= 'Z') ||
@@ -3952,8 +3947,21 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
    * Template substitutions are code at any nesting depth, so they go through this same loop (`tmpl_open` holds the
    * brace depth at which each open substitution began); template text and regular expressions are skipped. Where a
    * `/` cannot be told to start a regular expression or a division (after `)` or `}`), the answer is "may use `this`". */
-  while (scan < e && m->js[scan] != '(') scan++;
-  if (scan >= e) return false;
+  while (scan < e) {
+    scan = bnd_skip_ws_and_comments(m->js, e, scan);
+    if (scan == e || m->js[scan] == '(') break;
+    if (m->js[scan] == '/') return true;
+    scan++;
+  }
+  if (scan >= e) return true;
+  if (dc->kind == BND_DECL_CONST) {
+    /* Reject IIFEs and chained expressions using the same parameter start as the receiver scan. */
+    uint32_t fp = bnd_skip_ws_and_comments(m->js, e, bnd_skip_balanced(m->js, e, scan, '(', ')'));
+    if (fp >= e || m->js[fp] != '{') return true;
+    uint32_t rb = bnd_skip_balanced(m->js, e, fp, '{', '}');
+    uint32_t after_fn = bnd_skip_ws_and_comments(m->js, e, rb);
+    if (after_fn < e && m->js[after_fn] != ';' && m->js[after_fn] != ',') return true;
+  }
   uint32_t cur = scan;
   uint32_t depth = 0U;
   uint32_t paren_depth = 0U;
@@ -12057,6 +12065,28 @@ static bool tmt_bundle_bind_cjs_reexports(TmtBundleCtx *c) {
   /* Resolve each module's sideEffects from its nearest package.json, stopping at the package boundary (Sol R4 #5) */
   for (uint32_t mid = 0; mid < g->mod_count; mid++) {
     g->mods[mid].side_effects = resolver_check_side_effects(&g->resolver, g->mods[mid].path);
+    if (c->splitting) continue;
+    const bnd_mod_t *m = &g->mods[mid];
+    for (uint32_t r = 0; r < m->req_count; r++) {
+      const bnd_req_t *rq = &m->reqs[r];
+      if (rq->kind != BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
+      /* Local lazy loaders can elide empty options, but cannot honor arbitrary attributes. */
+      uint32_t pos = bnd_skip_ws_and_comments(m->js, rq->end, rq->spec_end);
+      if (pos < rq->end && m->js[pos] == ',') {
+        pos = bnd_skip_ws_and_comments(m->js, rq->end, pos + 1U);
+        if (pos < rq->end && m->js[pos] == '{') {
+          uint32_t close = bnd_skip_ws_and_comments(m->js, rq->end, pos + 1U);
+          if (close < rq->end && m->js[close] == '}') {
+            pos = bnd_skip_ws_and_comments(m->js, rq->end, close + 1U);
+            if (pos < rq->end && m->js[pos] == ',') pos = bnd_skip_ws_and_comments(m->js, rq->end, pos + 1U);
+          }
+        }
+        if (pos >= rq->end || m->js[pos] != ')') {
+          out->error_message = bnd_strdup("Dynamic import options require code splitting for bundled modules");
+          return false;
+        }
+      }
+    }
   }
   if (!bnd_precompute_internal_cjs_star(g)) {
     out->error_message = bnd_strdup("Out of memory scanning internal CJS star re-exports");

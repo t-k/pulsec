@@ -758,6 +758,14 @@ function resolve(code: string, id: string): TransformOutcome {
     const { virtualId, cleanId, sem } = target;
     if (target.delegate) {
       stats.skipped++;
+      // Leave preserved Solid TSX to the external plugin even with an explicit tsconfig path.
+      if (target.delegate === 'jsx' && !explicitJsx && sem) {
+        const { jsx, jsxImportSource } = sem.compilerOptions;
+        if (typeof jsx === 'string' && jsx.trim().toLowerCase() === 'preserve' &&
+            typeof jsxImportSource === 'string' && isCoreSolidRuntimeName(jsxImportSource.trim())) {
+          return { kind: 'skip' };
+        }
+      }
       return { kind: 'delegate', reason: target.delegate, id, cleanId, virtualId, sem };
     }
 
@@ -907,6 +915,36 @@ function resolve(code: string, id: string): TransformOutcome {
   };
 }
 
+// Config resolution uses manifest order, including TypeScript's types condition.
+const CONFIG_CONDITIONS = new Set(['types', 'import', 'require', 'node', 'default']);
+
+function configExport(value: unknown, subpath: string = '.'): string | null {
+  if (typeof value === 'string') return subpath === '.' && value.startsWith('./') ? value : null;
+  if (!value || typeof value !== 'object') return null;
+  const map = value as Record<string, unknown>;
+  const keys = Object.keys(map);
+  if (keys.some(key => key.startsWith('.'))) {
+    if (Object.hasOwn(map, subpath)) return configExport(map[subpath]);
+    // Match the most specific wildcard before evaluating its conditions.
+    const patterns = keys.filter(key => key.includes('*'));
+    patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length);
+    for (const pattern of patterns) {
+      const [prefix, suffix] = pattern.split('*');
+      if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix) || subpath.length < pattern.length) continue;
+      const match = subpath.slice(prefix.length, subpath.length - suffix.length);
+      return configExport(map[pattern])?.replaceAll('*', () => match) ?? null;
+    }
+    return null;
+  }
+  if (subpath !== '.') return null;
+  for (const [key, branch] of Object.entries(map)) {
+    if (!Array.isArray(value) && !CONFIG_CONDITIONS.has(key)) continue;
+    const target = configExport(branch);
+    if (target) return target;
+  }
+  return null;
+}
+
 /**
  * Lightweight check for non-react `jsxImportSource` across `tsconfig.json` and its
  * `extends` chain without loading the TypeScript compiler.
@@ -926,33 +964,32 @@ function resolveTsconfigExtends(fromDir: string, spec: string, inputs: Map<strin
   }
   // Node resolves JavaScript main entries before TypeScript config defaults.
   const parts = spec.split('/');
-  if (parts.length === (spec.startsWith('@') ? 2 : 1)) {
-    for (let dir = fromDir; ; dir = path.dirname(dir)) {
-      const root = path.join(dir, 'node_modules', spec);
-      const manifest = path.join(root, 'package.json');
-      inputs.set(manifest, configStamp(manifest));
-      const candidates = [path.join(root, 'tsconfig.json')];
-      if (inputs.get(manifest)) {
-        try {
-          const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-          if (pkg.exports != null) {
-            try {
-              return require.resolve(spec, { paths: [fromDir] });
-            } catch {
-              return null;
-            }
-          }
-          if (typeof pkg.tsconfig === 'string') candidates.unshift(path.resolve(root, pkg.tsconfig));
-        } catch {
-          // Fall back to the conventional config name.
+  const name = parts.slice(0, spec.startsWith('@') ? 2 : 1).join('/');
+  for (let dir = fromDir; ; dir = path.dirname(dir)) {
+    const root = path.join(dir, 'node_modules', name);
+    const manifest = path.join(root, 'package.json');
+    inputs.set(manifest, configStamp(manifest));
+    const candidates = name === spec ? [path.join(root, 'tsconfig.json')] : [];
+    if (inputs.get(manifest)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        if (pkg.exports != null) {
+          const target = configExport(pkg.exports, '.' + spec.slice(name.length));
+          if (!target || target.slice(2).split(/[\\/]/).some(part => part === '..' || part === 'node_modules')) return null;
+          const file = path.resolve(root, target);
+          inputs.set(file, configStamp(file));
+          return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : null;
         }
+        if (name === spec && typeof pkg.tsconfig === 'string') candidates.unshift(path.resolve(root, pkg.tsconfig));
+      } catch {
+        // Fall back to the conventional config name.
       }
-      for (const file of candidates) {
-        inputs.set(file, configStamp(file));
-        if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-      }
-      if (inputs.get(manifest) || path.dirname(dir) === dir) break;
     }
+    for (const file of candidates) {
+      inputs.set(file, configStamp(file));
+      if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+    }
+    if (inputs.get(manifest) || path.dirname(dir) === dir) break;
   }
   const pkgs = spec.endsWith('.json') ? [spec] : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
   for (let i = 0; i < pkgs.length; i++) {

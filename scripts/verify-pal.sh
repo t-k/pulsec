@@ -1,5 +1,14 @@
 #!/bin/sh
 set -eu
+PAL_JOBS=${PAL_JOBS-4}
+case "$PAL_JOBS" in
+  ''|*[!0-9]*) valid=0 ;;
+  *) valid=1 ;;
+esac
+if [ "$valid" = 0 ] || ! [ "$PAL_JOBS" -gt 0 ] 2>/dev/null; then
+  echo "PAL_JOBS must be a positive integer (got '$PAL_JOBS')" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 
 if [ -x /usr/bin/clang ]; then
@@ -74,7 +83,6 @@ INC="-Inative -Inative/compiler -Inative/compiler/generated -Inative/runtime -In
 FSTAR_FLAGS="--report_assumes error --z3rlimit 30 --warn_error -241-247-271-288"
 FSTAR_VER=$("$fstar" --version 2>/dev/null | head -n 1 || echo unknown)
 PAL_ID=$(sha256_file "$pal" 2>/dev/null || echo unknown)
-PAL_JOBS=${PAL_JOBS:-4}
 
 verify_kernel_bg() {
   idx=$1

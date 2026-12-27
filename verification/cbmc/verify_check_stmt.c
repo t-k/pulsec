@@ -78,4 +78,19 @@ void proof_check_stmt_exec(
     5U, n_elems, n_props, 2U, 0U, 1U
   );
   assert(accepted == (n_elems == 2U && n_props == 3U));
+
+  // Initialize with the union itself so only the assignment needs its members.
+  const uint8_t writes[2] = { PULSEC_OP_DECL, PULSEC_OP_ASSIGN };
+  const uint32_t slots[2] = { 0, 0 };
+  const uint32_t operands[2] = { 2, 1 };
+  const uint32_t init[2] = { (2U << 8) | PULSEC_VF_MUTABLE, 0 };
+  bool assigned = pulsec_check_stmts(
+    graph, 5, graph_flags, 5, graph_masks, 5, starts, 5, lengths, 5,
+    members, 2, keys, 3, types, 3, attrs, 3,
+    writes, 2, slots, 2, operands, 2, init, 2,
+    decl_types, 2, flow_types, 2, var_flags, 2, var_depth, 2,
+    5U, n_elems, n_props, 2U, 1U, 1U
+  );
+  assert(assigned == (n_elems == 2U));
+  assert(flow_types[0] == (assigned ? 1U : 2U));
 }

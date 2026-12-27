@@ -140,3 +140,111 @@ test('HMR preserves JSX file kind and effective runtime', () => {
     assert.match(patch.updates[0].code, opts.jsx ? /React\.createElement/ : /preact\/jsx-runtime/);
   }
 });
+
+// R6 coverage ledger. Extend the existing directory, namespace, split and HMR cases
+// with package floors (#11), trivia (#12), config roots (#13), changed edges (#14),
+// JSX output (#15, #29), URL bytes (#22), import syntax (#23), entries (#27),
+// disk config (#28) and dependency acceptance (#30).
+test('standalone dependencies do not inherit sideEffects from the application', () => {
+  assert.equal(evaluate('import "p"', {
+    'package.json': '{"sideEffects":false}', 'node_modules/p.mjs': 'globalThis.result=42; export {}',
+  }), 42);
+});
+
+test('namespace receiver survives comment delimiters before parameters', async () => {
+  for (const trivia of ["/* ( ' */", "// ( ' \n"]) {
+    const { code } = bundle({ entry: 'main.mjs', format: 'esm', files: {
+      'main.mjs': 'import * as ns from "./dep.mjs"; export default ns.f()',
+      'dep.mjs': 'export function f ' + trivia + ' () {return this !== undefined}',
+    } });
+    assert.equal((await import('data:text/javascript,' + encodeURIComponent(code))).default, true);
+  }
+});
+
+test('discarded virtual directories cannot supply tsconfig', () => {
+  assert.equal(evaluate('import "p"', {
+    'tmp/tsconfig.json': '{"compilerOptions":{"paths":{"p":["./wrong.ts"]}}}',
+    'tmp/wrong.ts': 'globalThis.result=0', 'node_modules/p.mjs': 'globalThis.result=1',
+  }, 'tmp/../main.ts'), 1);
+});
+
+test('changed resolution invalidates previous HMR factories', () => {
+  const ctx = createBundler({ entry: 'app.ts', files: {
+    'app.ts': 'import {x} from "./dep"; export const y=x; import.meta.hot.accept()', 'dep.js': 'export const x=1',
+  } });
+  assert.equal(ctx.update('app.ts').updates[0].dependencyIds['./dep'], 'dep.js');
+  assert.equal(ctx.update('dep.ts', { files: { 'dep.ts': 'export const x=2' } }).type, 'full-reload');
+});
+
+test('JSX text survives HMR rewriting and generated runtime imports use paths', () => {
+  const ctx = createBundler({ entry: 'app.tsx', files: {
+    'app.tsx': 'export const x=<span>import.meta.hot import.meta.url</span>; import.meta.hot.accept()',
+    'tsconfig.json': '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"ui","paths":{"ui/*":["./src/*"]}}}',
+    'src/jsx-runtime.ts': 'export const jsx=()=>null',
+  } });
+  const update = ctx.update('app.tsx').updates[0];
+  assert.match(update.code, /import\.meta\.hot import\.meta\.url/);
+  assert.ok(update.code.includes(update.hotParam + '.accept'));
+  assert.equal(update.dependencyIds['ui/jsx-runtime'], 'src/jsx-runtime.ts');
+});
+
+test('split specifiers encode URL delimiters and retain import options', () => {
+  for (const byte of ['#', '?', '%']) {
+    const name = 'part' + byte + 'one.ts';
+    const { chunks } = bundle({ entry: 'main.mjs', format: 'esm', splitting: true, files: {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { part: ['./' + name] } } }),
+      'main.mjs': 'export const load=()=>import(`part`, {with:{type:"javascript"}})',
+      [name]: 'export const x=1',
+    } });
+    const target = chunks.find(c => c.isDynamicEntry);
+    const code = chunks.find(c => c.isEntry).code;
+    assert.ok(code.includes(encodeURIComponent(target.fileName)));
+    assert.match(code, /javascript/);
+  }
+});
+
+test('static dynamic import variants load bundled code without splitting', async () => {
+  for (const arg of ['"./d.mjs", {}', '`./d.mjs`']) {
+    const { code } = bundle({ entry: 'main.mjs', format: 'esm', files: {
+      'main.mjs': 'export const load=()=>import(' + arg + ')', 'd.mjs': 'export const x=42',
+    } });
+    assert.equal((await (await import('data:text/javascript,' + encodeURIComponent(code))).load()).x, 42);
+  }
+});
+
+test('HMR resolves directory entries and treats template accepts as dependencies', () => {
+  for (const entry of ['q/', 'q/.', 'q/sub/..']) {
+    const ctx = createBundler({ entry, files: {
+      'q.ts': '', 'q/index.ts': 'import "./dep.js"; import.meta.hot.accept(`./dep.js`,()=>{})', 'q/dep.js': 'export const x=1',
+    } });
+    assert.deepEqual(ctx.graph.entries, ['q/index.ts']);
+    const rt = createHmrRuntime(0);
+    let observed;
+    rt.register('q/index.ts', (_, req, hot) => hot.accept(`./dep.js`, mod => { observed = mod.x; }));
+    rt.require('q/index.ts');
+    const patch = ctx.update('q/dep.js', { files: { 'q/dep.js': 'export const x=2' } });
+    assert.equal(patch.type, 'update');
+    assert.equal(rt.applyPatch(patch).applied, true);
+    assert.equal(observed, 2);
+    assert.equal(ctx.update('q/index.ts').type, 'full-reload');
+  }
+});
+
+test('disk JSX config changes reload and affect subsequent patches', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-r6-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const setJsx = jsx => fs.writeFileSync(path.join(cwd, 'tsconfig.json'), JSON.stringify({ compilerOptions: { jsx } }));
+  fs.writeFileSync(path.join(cwd, 'app.tsx'), 'export const x=<div/>; import.meta.hot.accept()');
+  setJsx('react');
+  const ctx = createBundler({ cwd, entry: 'app.tsx' });
+  assert.match(ctx.update('app.tsx').updates[0].code, /createElement/);
+  setJsx('react-jsx');
+  assert.equal(ctx.update('tsconfig.json').type, 'full-reload');
+  assert.match(ctx.update('app.tsx').updates[0].code, /react\/jsx-runtime/);
+});
+
+test('non-split imports diagnose options that cannot be preserved', () => {
+  assert.throws(() => bundle({ entry: 'main.mjs', format: 'esm', files: {
+    'main.mjs': 'export const load=()=>import("./d.mjs", getOptions())', 'd.mjs': 'export const x=1',
+  } }), /dynamic import options/i);
+});

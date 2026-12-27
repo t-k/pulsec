@@ -217,11 +217,12 @@ function isFile(p: string): boolean {
 }
 
 /** The file that `extends` names: a path, or a configuration inside a package. */
-function resolveExtends(configPath: string, spec: string): string {
+function resolveExtends(configPath: string, spec: string, configFiles: Set<string>): string {
   const configDir = path.dirname(configPath);
   if (isRelativeSpec(spec) || path.isAbsolute(spec)) {
     const base = path.resolve(configDir, spec);
     for (const candidate of [base, `${base}.json`]) {
+      configFiles.add(toPosix(candidate));
       if (isFile(candidate)) return candidate;
     }
   } else {
@@ -231,11 +232,14 @@ function resolveExtends(configPath: string, spec: string): string {
         const found = fromConfig.resolve(candidate);
         if (found.endsWith('.json')) return found;
       } catch {
-        // Not this form.
+        for (const dir of fromConfig.resolve.paths(candidate) ?? []) {
+          configFiles.add(toPosix(path.resolve(dir, candidate)));
+        }
       }
     }
     const local = path.resolve(configDir, spec);
     for (const candidate of [local, `${local}.json`]) {
+      configFiles.add(toPosix(candidate));
       if (isFile(candidate)) return candidate;
     }
   }
@@ -441,7 +445,7 @@ function loadTsconfigChain(
     if (typeof parent !== 'string') continue;
     let parentPath: string;
     try {
-      parentPath = resolveExtends(abs, parent);
+      parentPath = resolveExtends(abs, parent, configFiles);
     } catch (err: unknown) {
       if (!strict) {
         console.warn(`[@pulsec/analyzer] Ignoring unresolved extends "${parent}" in referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
@@ -806,6 +810,15 @@ class FastModuleResolver {
     if (cached !== undefined) return cached;
 
     let cur = this.fileMap ? path.posix.dirname(key) : path.dirname(filePath);
+    let packageRoot = '';
+    // Keep the innermost dependency root, including its scope if present.
+    const parts = key.split('/');
+    const nm = parts.lastIndexOf('node_modules');
+    if (nm >= 0) {
+      const end = nm + (parts[nm + 1]?.startsWith('@') ? 3 : 2);
+      if (end >= parts.length) return true;
+      packageRoot = parts.slice(0, end).join('/');
+    }
     let result = true;
     for (let depth = 0; depth < 32; depth++) {
       const pkgPath = this.fileMap
@@ -836,6 +849,7 @@ class FastModuleResolver {
         }
         break;
       }
+      if (packageRoot && toPosix(cur) === packageRoot) break;
       const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
       if (parent === cur) break;
       cur = parent;
@@ -995,7 +1009,7 @@ class FastModuleResolver {
     const ext = path.extname(basePath).toLowerCase();
     const remaps = extRemap.get(ext);
     if (remaps) {
-      if (exactFirst) {
+      if (exactFirst && extRemap !== DECLARATION_TS_EXT_REMAP) {
         const exact = accept(basePath);
         if (exact) return exact;
       }
@@ -1143,6 +1157,7 @@ class FastModuleResolver {
   }
 
   resolveTsconfigSpec(spec: string, extRemap: Map<string, string[]> = this.tsExtRemap, fromFile?: string): string | null {
+    if (fromFile && /(?:^|\/)node_modules\//.test(toPosix(fromFile))) return null;
     if (this.compiledRefProjects.length > 0 && fromFile) {
       const rootDir = this.tsconfig?.configDir;
       const absFrom = this.fileMap && !path.isAbsolute(fromFile) && rootDir
@@ -1174,7 +1189,7 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(cur, matched.target))
             : path.resolve(cur, matched.target);
-          return this.probePath(cand, extRemap);
+          return this.probePath(cand, extRemap, isDirectorySpec(matched.target));
         }
         /* Bare package target in `#imports` */
         return this.resolveNodeModules ? this.resolveNodeModule(cur, matched.target, conditionSet, extRemap) : null;
@@ -1207,7 +1222,7 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, matched.target))
             : path.resolve(pkgDir, matched.target);
-          return this.probePath(cand, extRemap);
+          return this.probePath(cand, extRemap, isDirectorySpec(matched.target));
         }
         if (subpath === '.' && pkgJson) {
           const entryField = conditionSet.has('require') && !conditionSet.has('import')
@@ -1216,13 +1231,13 @@ class FastModuleResolver {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, entryField))
             : path.resolve(pkgDir, entryField);
-          const found = this.probePath(cand, extRemap);
+          const found = this.probePath(cand, extRemap, isDirectorySpec(entryField));
           if (found) return found;
         } else {
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, subpath))
             : path.resolve(pkgDir, subpath);
-          const found = this.probePath(cand, extRemap);
+          const found = this.probePath(cand, extRemap, subpath !== '.' && isDirectorySpec(subpath));
           if (found) return found;
         }
       }

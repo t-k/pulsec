@@ -5298,17 +5298,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
       }
 
       /* Dynamic `import('...')` */
-      if (b_tok_eq(src, &toks[k], "import", 6U) && k + 3U <= te &&
-          b_is_p(src, &toks[k + 1U], '(') && toks[k + 2U].kind == BT_STRING &&
-          (b_is_p(src, &toks[k + 3U], ')') ||
-           (k + 4U <= te && b_is_p(src, &toks[k + 3U], ',') && b_is_p(src, &toks[k + 4U], ')')))) {
-        uint32_t close = k + (b_is_p(src, &toks[k + 3U], ',') ? 4U : 3U);
+      if (!(toks[k].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[k], "import", 6U) && k + 3U <= te &&
+          b_is_p(src, &toks[k + 1U], '(') &&
+          (toks[k + 2U].kind == BT_STRING ||
+           (toks[k + 2U].kind == BT_TEMPLATE && toks[k + 2U].len >= 2U &&
+            src[toks[k + 2U].start] == '`' && src[toks[k + 2U].start + toks[k + 2U].len - 1U] == '`')) &&
+          (b_is_p(src, &toks[k + 3U], ')') || b_is_p(src, &toks[k + 3U], ','))) {
+        uint32_t close = find_close(src, toks, te + 1U, k + 1U, '(', ')');
+        if (close > te) continue;
         char *spec = unquote_str(src, &toks[k + 2U]);
         mod_add_req(m, BND_REQ_DYNAMIC_IMPORT, spec, toks[k].start,
                     toks[close].start + toks[close].len,
                     toks[k + 2U].start, toks[k + 2U].start + toks[k + 2U].len);
         free(spec);
-        k = close;
+        /* Continue scanning options for references and nested imports. */
+        if (close == k + 3U) k = close;
         continue;
       }
 

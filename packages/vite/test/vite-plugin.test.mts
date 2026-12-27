@@ -1514,3 +1514,27 @@ test('jsxInject preserves directives and original source positions', async () =>
   assert.equal(entry.originalLine, 0);
   assert.equal(entry.originalColumn, source.indexOf('export'));
 });
+
+for (const [name, target] of [
+  ['missing target', './strict.json'],
+  ['types first', { '.': { types: './strict.json', require: './fallback.json' } }],
+  ['pattern', { './configs/*': { types: './*.json', require: './fallback.json' } }],
+  ['require first', { require: './strict.json', types: './fallback.json' }],
+] as const) {
+  test('package config exports ' + name, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-exports-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const pkg = path.join(root, 'node_modules/base');
+    fs.mkdirSync(pkg, { recursive: true });
+    const spec = name === 'pattern' ? 'base/configs/strict' : 'base';
+    fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ extends: spec }));
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ exports: target }));
+    fs.writeFileSync(path.join(pkg, 'fallback.json'), '{}');
+    const plugin = pulsec({ tsconfig: 'tsconfig.json' });
+    plugin.config({ root });
+    const render = () => plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+    if (name === 'missing target') assert.doesNotMatch((await render()).code, /preact\/jsx/);
+    fs.writeFileSync(path.join(pkg, 'strict.json'), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+    assert.match((await render()).code, /preact\/jsx/);
+  });
+}

@@ -446,3 +446,39 @@ void proof_bnd_hoist_rules(void) {
   if (list_ok && !tdz) assert(kind == BND_DECL_VAR);
 }
 #endif
+
+#ifdef BND_VERIFY_PARSE
+/* Force the empty module's one-byte owned copy to fail. */
+#define malloc(n) ((n) == 1U ? NULL : malloc(n))
+#include "bundler-parse.c"
+#undef malloc
+
+void proof_bnd_parse(void) {
+  bnd_mod_t m = { 0 };
+  m.path = "x.js";
+  assert(!bnd_parse_and_strip_module(&m, false, NULL));
+  assert(m.parse_failed && !m.js);
+  free(m.parse_error);
+
+  uint8_t js[] = "\\u0061";
+  bnd_tok_t id = { 0, 6, BT_IDENT, 0 };
+  char *text = b_ident_text(js, &id);
+  if (text) {
+    assert(text[0] == 'a' && text[1] == 0);
+    free(text);
+  }
+
+  bnd_mod_t mod = { 0 };
+  bnd_tok_t toks[] = { { 0, 1, BT_PUNCT, 0 }, { 1, 5, BT_IDENT, 0 } };
+  bool oom = false;
+  bool changed = b_normalize_escaped_idents(&mod, js, 6, toks, 2, &oom);
+  assert(changed == !oom);
+  if (oom) {
+    assert(!mod.esc_ident_starts && !mod.esc_ident_count && js[0] == '\\');
+  } else {
+    assert(mod.esc_ident_count == 1 && mod.esc_ident_starts[0] == 0);
+    assert(js[0] == 'a' && js[1] == ' ' && js[5] == ' ');
+    free(mod.esc_ident_starts);
+  }
+}
+#endif

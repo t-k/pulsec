@@ -283,6 +283,19 @@ main("./tla.mjs");
     assert.match(typed, /"__esModule"/);
     assert.doesNotMatch(script, /__esModule/);
   });
+  test('#26 only top-level declarations mark scripts with dynamic imports', t => {
+    for (const prefix of [
+      '/*\nexport const example = 0;\n*/',
+      'const text = `\nimport x from "x";\n`;',
+      'const text = "a\\\nexport const example = 0;";',
+      'declare namespace N {\nexport type T = number;\n}',
+    ]) {
+      const cwd = project(t, { 'script.cts': prefix + '\nexports.load = (s: string) => import(s);' });
+      const code = transformFile(path.join(cwd, 'script.cts'))!.code;
+      assert.match(code, /=> import\(/);
+      assert.doesNotMatch(code, /__esModule/, prefix);
+    }
+  });
   test('#4 both steps of the conversion share one exact source map', t => {
     const source = 'import fs from "node:fs";\nenum E { A = 1, B = 2 }\nclass P {\n  constructor(public a: number) {}\n}\nvoid P;\nexport const load = () => import("only");\nexport function run(): void { void fs; void E; throw new Error("boom"); }\n';
     const file = path.join(project(t, { 'a.cts': source }), 'a.cts');

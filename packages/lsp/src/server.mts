@@ -4,6 +4,7 @@ import { join, sep } from 'node:path'
 import type { ProjectOptions as LintProjectOptions } from '@pulsec/lint'
 import {
   createDiagnosticsEngine,
+  dependsOnOverlay,
   uriToPath,
   type Backend,
   type DiagnosticsEngine,
@@ -321,7 +322,7 @@ export function startServer(options: ServerOptions): LanguageServer {
   /** Recompute source diagnostics whose related ranges depend on the changed overlay. */
   function invalidate(changed?: State): void {
     for (const state of documents.values()) {
-      if (!changed || state === changed || (changed.path && state.source.relatedPaths?.has(changed.path))) {
+      if (!changed || state === changed || (changed.path && dependsOnOverlay(state.source, changed.path))) {
         stopRun(state)
         state.dirty = 'all'
       } else state.dirty ??= 'modules'

@@ -34,7 +34,7 @@ type DeclHead = {
   nameEnd: number;
 };
 type HeaderToken =
-  | { kind: 'str'; value: string; raw: string; ch?: undefined; escaped?: undefined }
+  | { kind: 'str'; value: string; raw: string; start: number; ch?: undefined; escaped?: undefined }
   | { kind: 'id'; value: string; raw: string; escaped: boolean; ch?: undefined }
   | { kind: 'p'; ch: string; value?: undefined; raw?: undefined; escaped?: undefined };
 type DeclToken =
@@ -49,6 +49,7 @@ type DeclRec = {
   raw: string;
   start: number;
   kind: string;
+  rebasedAssignment?: string;
   syntheticName?: string;
   syntheticOriginName?: string;
 };
@@ -204,31 +205,36 @@ function resolveModuleSpec(fromFile: string, spec: string, fileMap: FileMap): st
   const joined = normalizeVirtualPath(path.posix.join(fromDir, spec));
 
   const candidates: string[] = [];
-  const addExtCandidates = (base: string): void => {
-    candidates.push(base);
+  const directoryOnly = /(?:^|\/)\.{1,2}$|\/$/.test(spec);
+  if (directoryOnly) {
+    for (const ext of ['.ts', '.tsx', '.d.ts', '.mts', '.cts', '.d.mts', '.d.cts']) {
+      candidates.push(path.posix.join(joined, 'index' + ext));
+    }
+  } else {
+    // Support TS ESM extension mapping: `./foo.js` -> `./foo.ts` / `./foo.tsx` / `./foo.d.ts`, `.mjs` -> `.mts`/`.d.mts`, `.cjs` -> `.cts`/`.d.cts`.
+    if (/\.d\.[mc]?ts$/i.test(joined)) {
+      candidates.push(joined.replace(/\.d\.([mc]?ts)$/i, '.$1'));
+      if (/\.d\.ts$/i.test(joined)) candidates.push(joined.slice(0, -5) + '.tsx');
+    } else if (/\.mjs$/i.test(joined)) {
+      candidates.push(joined.replace(/\.mjs$/i, '.mts'), joined.replace(/\.mjs$/i, '.d.mts'));
+    } else if (/\.cjs$/i.test(joined)) {
+      candidates.push(joined.replace(/\.cjs$/i, '.cts'), joined.replace(/\.cjs$/i, '.d.cts'));
+    } else if (/\.jsx$/i.test(joined)) {
+      candidates.push(joined.replace(/\.jsx$/i, '.tsx'), joined.replace(/\.jsx$/i, '.ts'), joined.replace(/\.jsx$/i, '.d.ts'));
+    } else if (/\.js$/i.test(joined)) {
+      candidates.push(
+        joined.replace(/\.js$/i, '.ts'),
+        joined.replace(/\.js$/i, '.tsx'),
+        joined.replace(/\.js$/i, '.d.ts'),
+      );
+    }
     candidates.push(
-      `${base}.ts`, `${base}.tsx`, `${base}.d.ts`,
-      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`,
-      `${base}.mts`, `${base}.cts`, `${base}.d.mts`, `${base}.d.cts`,
-      `${base}/index.mts`, `${base}/index.cts`, `${base}/index.d.mts`, `${base}/index.d.cts`,
-    );
-  };
-
-  // Support TS ESM extension mapping: `./foo.js` -> `./foo.ts` / `./foo.tsx` / `./foo.d.ts`, `.mjs` -> `.mts`/`.d.mts`, `.cjs` -> `.cts`/`.d.cts`.
-  if (/\.mjs$/i.test(joined)) {
-    candidates.push(joined.replace(/\.mjs$/i, '.mts'), joined.replace(/\.mjs$/i, '.d.mts'));
-  } else if (/\.cjs$/i.test(joined)) {
-    candidates.push(joined.replace(/\.cjs$/i, '.cts'), joined.replace(/\.cjs$/i, '.d.cts'));
-  } else if (/\.jsx$/i.test(joined)) {
-    candidates.push(joined.replace(/\.jsx$/i, '.tsx'), joined.replace(/\.jsx$/i, '.ts'), joined.replace(/\.jsx$/i, '.d.ts'));
-  } else if (/\.js$/i.test(joined)) {
-    candidates.push(
-      joined.replace(/\.js$/i, '.ts'),
-      joined.replace(/\.js$/i, '.tsx'),
-      joined.replace(/\.js$/i, '.d.ts'),
+      joined, `${joined}.ts`, `${joined}.tsx`, `${joined}.d.ts`,
+      `${joined}/index.ts`, `${joined}/index.tsx`, `${joined}/index.d.ts`,
+      `${joined}.mts`, `${joined}.cts`, `${joined}.d.mts`, `${joined}.d.cts`,
+      `${joined}/index.mts`, `${joined}/index.cts`, `${joined}/index.d.mts`, `${joined}/index.d.cts`,
     );
   }
-  addExtCandidates(joined);
 
   if (fileMap) {
     for (const c of candidates) {
@@ -634,6 +640,7 @@ function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Arra
 
     const start = i;
     let brace = 0, paren = 0, bracket = 0, angle = 0;
+    const templateBraces: number[] = [];
     let sawBlock = false;
     const prefix = readDtsExportPrefix(dtsCode, start);
     const head = readDtsDeclarationHead(dtsCode, prefix?.end ?? start);
@@ -657,13 +664,22 @@ function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Arra
         i = s ? s.end : i + 1;
         continue;
       }
-      if (c === '`') {
-        i++;
-        while (i < len && dtsCode[i] !== '`') {
-          if (dtsCode[i] === '\\') i += 2;
-          else i++;
+      if (c === '`' || (c === '}' && templateBraces.at(-1) === brace)) {
+        if (c === '}') {
+          templateBraces.pop();
+          brace--;
         }
         i++;
+        while (i < len) {
+          if (dtsCode[i] === '\\') { i += 2; continue; }
+          if (dtsCode[i] === '`') { i++; break; }
+          if (dtsCode[i] === '$' && dtsCode[i + 1] === '{') {
+            templateBraces.push(++brace);
+            i += 2;
+            break;
+          }
+          i++;
+        }
         continue;
       }
       if (c === '\\') {
@@ -751,7 +767,7 @@ function lexDtsHeaderTokens(stmt: string): { tokens: HeaderToken[]; unclosedComm
         invalidToken = true;
         break;
       }
-      tokens.push({ kind: 'str', value: unescapeQuotedString(q.raw), raw: q.raw });
+      tokens.push({ kind: 'str', value: unescapeQuotedString(q.raw), raw: q.raw, start: i });
       i = q.end;
       continue;
     }
@@ -782,7 +798,7 @@ function isKwToken(tok: HeaderToken | undefined, word: string): tok is { kind: '
   return !!tok && tok.kind === 'id' && !tok.escaped && tok.raw === word;
 }
 
-function isModuleExportNameTok(tok: HeaderToken | undefined): tok is { kind: 'id'; value: string; raw: string; escaped: boolean } | { kind: 'str'; value: string; raw: string } {
+function isModuleExportNameTok(tok: HeaderToken | undefined): tok is Extract<HeaderToken, { kind: 'id' | 'str' }> {
   return !!tok && (tok.kind === 'id' || tok.kind === 'str');
 }
 
@@ -932,13 +948,24 @@ function parseDtsModule(
       const lexed = lexDtsHeaderTokens(rawStmt);
       const { tokens } = lexed;
 
+      if (isKwToken(tokens[0], 'export') && isKwToken(tokens[1], 'as') &&
+          isKwToken(tokens[2], 'namespace') && tokens[3]?.kind === 'id') {
+        decls.push({ name: null, exported: true, isDefault: false, raw: rawStmt, start, kind: 'umdNamespace' });
+        continue;
+      }
       const importAt = isKwToken(tokens[0], 'export') ? 1 : 0;
       if (isKwToken(tokens[importAt], 'import')) {
         const nameAt = importAt + (isKwToken(tokens[importAt + 1], 'type') && tokens[importAt + 2]?.kind === 'id' ? 2 : 1);
         const eq = tokens[nameAt + 1], open = tokens[nameAt + 3], spec = tokens[nameAt + 4];
         if (eq?.kind === 'p' && eq.ch === '=' && isKwToken(tokens[nameAt + 2], 'require') &&
-            open?.kind === 'p' && open.ch === '(' && spec?.kind === 'str' && isRelativeSpec(spec.value)) {
-          diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Cannot bundle relative import assignment "${spec.value}"`, start, end: start + rawStmt.length });
+            open?.kind === 'p' && open.ch === '(' && spec?.kind === 'str') {
+          if (!resolveOne(spec.value).external) {
+            diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Cannot bundle internal import assignment "${spec.value}"`, start, end: start + rawStmt.length });
+          } else {
+            const rebased = rebaseExt(spec.value);
+            decls.push({ name: null, exported: importAt === 1, isDefault: false, raw: rawStmt, start, kind: 'importAssignment',
+              rebasedAssignment: rebased === spec.value ? undefined : rebased });
+          }
           continue;
         }
       }
@@ -1560,20 +1587,66 @@ function declarationLocals(tokens: DeclToken[]): (name: string, index: number) =
   return (name: string, index: number): boolean => header.has(name) || bodies.some(([s, e, names]) => s < index && index < e && names.has(name));
 }
 
-function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>): void {
-  const tokens = tokenizeDeclaration(text);
-  if (inlineReserved && text.includes('import')) {
+type InlineNames = { types: Set<string>; values: Set<string>; tokens: DeclToken[] };
+
+// Follow aliases before global allocation. An external star has no local
+// declaration, so its synthesized import uses the original query member.
+function inlineBindingNames(modules: Map<string, ParsedModule>, file: string, member: string, names: Set<string>): void {
+  const seen = new Set<string>();
+  const visit = (target: string, name: string): void => {
+    const mod = modules.get(target);
+    const key = target + '\0' + name;
+    if (!mod || seen.has(key)) return;
+    seen.add(key);
+    const exp = mod.explicitExports.find(e => e.exported === name);
+    if (!exp) {
+      for (const star of mod.allStars) {
+        if (star.isExternal) names.add(member);
+        else visit(star.target, name);
+      }
+    } else if (exp.kind === 'intNamed') {
+      visit(exp.target, exp.imported);
+    } else if (exp.kind === 'local' || exp.kind === 'defaultIdent') {
+      for (const imp of mod.internalImports) {
+        if (imp.kind === 'named') {
+          const item = imp.items.find(it => it.local === exp.local);
+          if (item) return visit(imp.target, item.imported);
+        } else if (imp.local === exp.local && imp.kind === 'default') {
+          return visit(imp.target, 'default');
+        }
+      }
+      names.add(exp.local);
+    } else if (exp.kind === 'decl') {
+      names.add(exp.name ?? '_default');
+    } else if (exp.kind === 'intNs') {
+      names.add(namespaceLocalName(exp.alias));
+    } else {
+      names.add(member);
+    }
+  };
+  visit(file, member);
+}
+
+function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>, inline?: InlineNames): void {
+  const tokens = inline?.tokens ?? tokenizeDeclaration(text);
+  if (inlineReserved && inline) {
+    const reserve = (name: string, names: Set<string>): void => {
+      if (names.has(name) || names.has(name.replace(/\$\d+$/, ''))) inlineReserved.add(name);
+    };
     // Only declaration headers and generic signatures bind names inside <...>.
     const stack: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
+      if (t.id && (tokens[i - 1]?.id === 'infer' ||
+          (tokens[i - 1]?.p === 91 && tokens[i + 1]?.id === 'in'))) reserve(t.id, inline.types);
       if (t.p === 60 || t.p === 40 || t.p === 91 || t.p === 123) stack.push(i);
       else if (t.p === 41 || t.p === 93 || t.p === 125) stack.pop();
       else if (t.p === 62 && tokens[i - 1]?.p !== 61) {
         const open = stack.pop();
         if (open === undefined) continue;
         const kind = tokens[open - 2]?.id;
-        if (tokens[i + 1]?.p !== 40 && !(tokens[open - 1]?.id && kind && /^(type|class|function|interface)$/.test(kind))) continue;
+        if (tokens[i + 1]?.p !== 40 && !/^(class|function)$/.test(tokens[open - 1]?.id ?? '') &&
+            !(tokens[open - 1]?.id && kind && /^(type|class|function|interface)$/.test(kind))) continue;
         let depth = 0;
         for (let j = open + 1; j < i; j++) {
           const param = tokens[j];
@@ -1582,12 +1655,12 @@ function scanReferenceNames(text: string, visit: (name: string) => void, inlineR
           else if (!depth && param.id) {
             let k = j - 1;
             while (tokens[k]?.id && TYPE_PARAMETER_MODIFIERS.has(tokens[k].id!)) k--;
-            if (k === open || tokens[k]?.p === 44) inlineReserved.add(param.id);
+            if (k === open || tokens[k]?.p === 44) reserve(param.id, inline.types);
           }
         }
       } else if (t.id && tokens[stack[stack.length - 1]]?.p === 40 &&
                  tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)]?.p === 58) {
-        inlineReserved.add(t.id);
+        reserve(t.id, inline.values);
       }
     }
   }
@@ -1617,6 +1690,7 @@ function reserveGlobalReferences(
   modules: Map<string, ParsedModule>,
   usedGlobalNames: Set<string>,
   bindCache: Map<string, BoundModule | null>,
+  inlineNames: Map<DeclRec, InlineNames>,
 ): void {
   const allocatable = new Set<string>(['_default']);
   const topLevel = new Map<string, Set<string>>();
@@ -1636,6 +1710,10 @@ function reserveGlobalReferences(
     }
     topLevel.set(file, names);
   }
+  for (const inline of inlineNames.values()) {
+    for (const name of inline.types) allocatable.add(name);
+    for (const name of inline.values) allocatable.add(name);
+  }
   const isCandidate = (name: string): boolean => {
     if (allocatable.has(name)) return true;
     if (!name.includes('$')) return false;
@@ -1648,7 +1726,7 @@ function reserveGlobalReferences(
     for (const d of modules.get(file)!.decls) {
       scanReferenceNames(d.raw, name => {
         if (!own.has(name) && isCandidate(name)) (mentioned ||= new Set()).add(name);
-      }, usedGlobalNames);
+      }, usedGlobalNames, inlineNames.get(d));
     }
     if (!mentioned) continue;
     const found = globalReferences(modules.get(file)!.source, name => mentioned!.has(name), bindCache) ?? mentioned;
@@ -2471,7 +2549,33 @@ function assembleBundle(
     }
   }
   const bindCache = new Map<string, BoundModule | null>();
-  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, usedGlobalNames, bindCache);
+  // Star exports have no explicit member list. Collect internal queries before
+  // allocation, including the local spelling behind a renamed export.
+  const inlineNames = new Map<DeclRec, InlineNames>();
+  const inlineTargets: Array<[string, string]> = [];
+  for (const [file, mod] of modules) {
+    for (const d of mod.decls) {
+      if (!d.raw.includes('import')) continue;
+      let index = 0;
+      scanModuleSpecifiers(d.raw, ({ spec, member, start }) => {
+        if (!member) return;
+        const target = resolveSpec ? resolveSpec(file, spec)
+          : { external: !isRelativeSpec(spec), path: resolveModuleSpec(file, spec, fileMap) };
+        if (target.external || !target.path) return;
+        inlineTargets.push([target.path, member]);
+        let inline = inlineNames.get(d);
+        if (!inline) {
+          inline = { types: new Set(), values: new Set(), tokens: tokenizeDeclaration(d.raw) };
+          inlineNames.set(d, inline);
+        }
+        const { tokens } = inline;
+        while (index < tokens.length && tokens[index].start !== start) index++;
+        const names = tokens[index - 1]?.id === 'typeof' ? inline.values : inline.types;
+        inlineBindingNames(modules, target.path, member, names);
+      });
+    }
+  }
+  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, usedGlobalNames, bindCache, inlineNames);
 
   // 1. Allocate globally unique names for external imports across all modules.
   // Key: `${spec}\0${attrs || ''}\0${kind}\0${imported}` -> { spec, attrs, kind, imported, globalLocal, isType }
@@ -3310,17 +3414,7 @@ function assembleBundle(
   };
 
   // Discover namespaces reached only through import types before preparing their helpers.
-  for (const [file, mod] of modules) {
-    for (const d of mod.decls) {
-      if (!d.raw.includes('import')) continue;
-      scanModuleSpecifiers(d.raw, ({ spec, member }) => {
-        if (!member) return;
-        const target = resolveSpec ? resolveSpec(file, spec)
-          : { external: !isRelativeSpec(spec), path: resolveModuleSpec(file, spec, fileMap) };
-        if (!target.external && target.path) resolveSymbol(target.path, member, new Set(), true);
-      });
-    }
-  }
+  for (const [target, member] of inlineTargets) resolveSymbol(target, member, new Set(), true);
   for (let i = 0; i < internalNamespaces.length; i++) {
     const info = namespaceMembers(internalNamespaces[i].targetFile);
     internalNamespaces[i].members = info.members;
@@ -3872,7 +3966,18 @@ function assembleBundle(
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
       const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec ?? null, entry, externalQueries);
 
-      if (d.kind === 'exportAssignment') {
+      if (d.kind === 'importAssignment') {
+        // Re-lex after renaming so offsets still match the emitted statement.
+        let line = rewritten;
+        if (d.rebasedAssignment) {
+          const literal = lexDtsHeaderTokens(line).tokens.find(t => t.kind === 'str');
+          if (literal) line = line.slice(0, literal.start) + JSON.stringify(d.rebasedAssignment) + line.slice(literal.start + literal.raw.length);
+        }
+        chunks.push(file === entry ? line : stripExportPrefix(line, false));
+        if (file === entry && d.exported) hasExportStatement = true;
+        continue;
+      }
+      if (d.kind === 'exportAssignment' || d.kind === 'umdNamespace') {
         if (file === entry) {
           chunks.push(rewritten);
           hasExportStatement = true;

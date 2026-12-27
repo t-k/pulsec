@@ -106,6 +106,8 @@ export interface EmitProjectOptions {
   files?: Record<string, string | Uint8Array>;
   inputs?: string | string[];
   outDir?: string;
+  /** Host project root for file lists without an explicit or configured rootDir. */
+  fileListRoot?: string;
   rootDir?: string;
   tsconfig?: string | ResolvedTsconfig;
   concurrency?: number;
@@ -131,6 +133,8 @@ export interface BuildDeclarationsOptions {
   files?: Record<string, string | Uint8Array>;
   out?: string;
   outDir?: string;
+  /** Host project root for file lists without an explicit or configured rootDir. */
+  fileListRoot?: string;
   rootDir?: string;
   tsconfig?: string | ResolvedTsconfig;
   external?: ExternalOption;
@@ -832,7 +836,7 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     || (tsconfig && tsconfig.rootDir)
     || (inputs.length === 1 && (virtual ? !virtual.has(targets[0]) : fs.statSync(targets[0]).isDirectory())
       ? path.resolve(inputs[0])
-      : process.cwd());
+      : options.fileListRoot ?? process.cwd());
   const rootDirReal = virtual ? path.resolve(inferredRoot) : fs.realpathSync(path.resolve(inferredRoot));
   const outDirAbs = path.resolve(outDirRaw);
   fs.mkdirSync(outDirAbs, { recursive: true });

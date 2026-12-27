@@ -412,3 +412,25 @@ test('JSX closing tags leave subsequent debugger statements visible', () => {
     assert.equal(applyFixes(text, scan(text, file)), 'const view = <p>text</p>; ;')
   }
 })
+
+test('property calls and contextual of preserve regex boundaries', () => {
+  for (const expression of ['obj.if() / 2', 'obj?.while() / 2', 'of++ / 2', 'of / 2']) {
+    const text = expression + '; const re = /;debugger;x/;'
+    assert.deepEqual(scan(text), [], expression)
+  }
+  for (const loop of ['for (; of++ / 2;) {}', 'for (const x of /;debugger;x/) {}', 'for await (const x of /;debugger;x/) {}']) {
+    const text = loop + ' const re = /;debugger;x/; debugger;'
+    assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')], loop)
+  }
+})
+
+test('JSX in JavaScript preserves subsequent regexes and ambiguous comparisons', () => {
+  assert.deepEqual(scan('const view = <p>text</p>; const re = /;debugger;x/;', 'a.js'), [])
+  const text = 'const ok = a > b </x>;debugger;x/.source.length'
+  assert.equal(applyFixes(text, scan(text, 'a.js')), text)
+})
+
+test('nested heritage classes retain all fields and the outer statement boundary', () => {
+  const text = 'class C extends class extends class {} { debugger; } { debugger; } /;debugger;x/.test(s); debugger;'
+  assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')])
+})

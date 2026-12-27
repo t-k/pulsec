@@ -153,8 +153,12 @@ test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Fir
     assert.equal(new Function(qualifiedEnum.code.replace(/\bexport\s+/g, '') + '\nreturn v;')(), (1 << 8) | 2);
 
     const srcNs = pad + 'export namespace NS { export const A = 41; export function get() { return A + 1; } }\nexport const v = [NS.A, NS.get()];\n';
-    const outNs = js.emitFastTs(Buffer.from(srcNs));
-    assert.ok(typeof outNs === 'string', 'namespace export const with bare ref must hit fast-strip');
-    assert.deepEqual(new Function(outNs.replace(/\bexport\s+/g, '') + '\nreturn v;')(), [41, 42]);
+    assert.equal(js.emitFastTs(Buffer.from(srcNs)), undefined);
+    const outNs = compile(Buffer.from(srcNs), { file: 'mod.ts', sourceMap: false });
+    assert.deepEqual(outNs.diagnostics, []);
+    const { v, NS } = new Function(outNs.code.replace(/\bexport\s+/g, '') + '\nreturn { v, NS };')();
+    assert.deepEqual(v, [41, 42]);
+    NS.A = 100;
+    assert.equal(NS.get(), 101);
   }
 });

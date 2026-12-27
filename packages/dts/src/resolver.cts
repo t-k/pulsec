@@ -150,10 +150,15 @@ class FastModuleResolver {
     return true;
   }
 
-  probeCandidates(basePath: string): string | null {
+  probeCandidates(basePath: string, relativeSpec?: string): string | null {
+    const directoryOnly = relativeSpec && /(?:^|\/)\.{1,2}$|\/$/.test(relativeSpec);
+    if (directoryOnly) basePath = path.join(basePath, 'index');
     if (NON_TS_ASSET_RE.test(basePath)) return null;
     const candidates: string[] = [];
-    if (/\.mjs$/i.test(basePath)) {
+    if (relativeSpec && /\.d\.[mc]?ts$/i.test(basePath)) {
+      candidates.push(basePath.replace(/\.d\.([mc]?ts)$/i, '.$1'));
+      if (/\.d\.ts$/i.test(basePath)) candidates.push(basePath.slice(0, -5) + '.tsx');
+    } else if (/\.mjs$/i.test(basePath)) {
       candidates.push(basePath.replace(/\.mjs$/i, '.mts'), basePath.replace(/\.mjs$/i, '.d.mts'));
     } else if (/\.cjs$/i.test(basePath)) {
       candidates.push(basePath.replace(/\.cjs$/i, '.cts'), basePath.replace(/\.cjs$/i, '.d.cts'));
@@ -180,7 +185,7 @@ class FastModuleResolver {
         const candidate = basePath + ext;
         if (exists(candidate)) return resolved(candidate);
       }
-      if (hasDirectory) {
+      if (!directoryOnly && hasDirectory) {
         for (const ext of extensions) {
           const candidate = path.join(basePath, 'index' + ext);
           if (exists(candidate)) return resolved(candidate);
@@ -242,11 +247,11 @@ class FastModuleResolver {
       if (this.fileMap) {
         const fromDir = path.posix.dirname(fromFile);
         const joined = normalizeVirtualPath(path.posix.join(fromDir, spec));
-        result = { path: this.probeCandidates(joined), external: false };
+        result = { path: this.probeCandidates(joined, spec), external: false };
       } else {
         const fromDir = path.dirname(fromFile);
         const joined = path.resolve(fromDir, spec);
-        result = { path: this.probeCandidates(joined), external: false };
+        result = { path: this.probeCandidates(joined, spec), external: false };
       }
     } else {
       const viaTsconfig = this.resolveTsconfigPaths(spec);

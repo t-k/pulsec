@@ -403,3 +403,15 @@ test('R5 #14 syntax compression preserves method bodies without identifier analy
 test('R5 #15 from after a quoted namespace export is a keyword', async () => {
   await sameModule(`const from=0;export * as "ns" from "${dep}";export default from`);
 });
+
+test('R6 #10 a class after do-while binds its name without a semicolon', () => {
+  sameBody('do {} while(false) class undefined {} return typeof undefined');
+  sameBody('do {} while(false) class FLAG {} return typeof FLAG', { define: { FLAG: '0' } });
+});
+
+test('R6 #17 a class expression in extends preserves the outer method body', () => {
+  sameBody('class C extends class {} { if(v) { return v } } return new C().if(7)', {
+    identifiers: false,
+    syntax: true,
+  });
+});

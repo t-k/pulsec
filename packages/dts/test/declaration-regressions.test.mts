@@ -11,6 +11,7 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
+// Round 6 extends the same assemblers, resolver and Vite plugin with nested bindings, star imports, UMD, templates, import assignments, relative probes and disk inputs.
 // Round 5 covers src/dts-assemble.cts and packages/dts/src/{assemble-core,assemble,bundler}.cts, vite-plugin.mts, packages/dts/index.d.{ts,cts} and bin/pulsec-dts.mts.
 // Extend generic capture and ordinary imports to value bindings, globals, declarators, multiline queries, namespaces and CommonJS (#34–41).
 // Check loader compatibility, mutable inputs, config fallback, both public types and existing path conflicts (#42–46).
@@ -229,4 +230,90 @@ test('single bundle outputs preflight directory destinations in both APIs', asyn
   const result = spawnSync(process.execPath, [cli, '--bundle', '--out', root, entry], { encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Output path collision/);
+});
+
+for (const [kind, decl, use] of [
+  ['infer', 'type A<X> = X extends infer T ? import("./dep").T : never;', 'const n: import("./bundle").A<2> = 1;'],
+  ['mapped', 'type A = { [T in "x"]: import("./dep").T };', 'const n: import("./bundle").A = { x: 1 };'],
+  ['class', 'default class<T> { value: import("./dep").T }', 'import C from "./bundle"; declare const c: C<2>; const n: 1 = c.value;'],
+  ['function', 'default function<T>(): import("./dep").T;', 'import f from "./bundle"; const n: 1 = f<2>();'],
+]) test('inline import avoids ' + kind + ' capture', () => {
+  const code = bundle('export ' + decl, { 'dep.d.ts': 'export type T = 1;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': use }).map(d => d.messageText), []);
+});
+
+test('external star import preserves the global Date', () => {
+  const code = bundle('export type API = [Date, import("./relay").Date];', { 'relay.d.ts': 'export * from "lib";' });
+  assert.deepEqual(typecheckSingleDts(code, {
+    'lib-ambient.d.ts': 'declare module "lib" { export type Date = 1; }',
+    'use.ts': 'const api: import("./bundle").API = [new Date(), 1];',
+  }).map(d => d.messageText), []);
+});
+
+test('UMD exports the entry namespace', () => {
+  const code = bundle('export as namespace Foo; declare function Foo(): 1; export = Foo;', {});
+  assert.match(code, /export as namespace Foo;/);
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const n: 1 = Foo();' }).map(d => d.messageText), []);
+});
+
+test('nested template commas stay inside a declarator', () => {
+  const code = bundle('export declare const x: `a${`b,c`}`, y: 2;', {});
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'import { x, y } from "./bundle"; const pair: ["ab,c", 2] = [x,y];' }).map(d => d.messageText), []);
+});
+
+test('import assignment rejects a paths alias and accepts explicit external relatives', t => {
+  const root = temporaryRoot(t);
+  const tsconfig = path.join(root, 'tsconfig.json');
+  fs.writeFileSync(tsconfig, JSON.stringify({ compilerOptions: { paths: { '@app/*': ['./*'] } } }));
+  const entry = path.join(root, 'main.d.ts');
+  fs.writeFileSync(path.join(root, 'dep.d.ts'), 'export type T = 1;');
+  fs.writeFileSync(entry, 'import D = require("@app/dep"); export type API = D.T;');
+  assert.equal(bundleDeclarationsSync({ entry, tsconfig }).diagnostics[0]?.code, 'UNSUPPORTED_IMPORT_TYPE');
+  fs.writeFileSync(entry, 'import D = require("./dep"); export type API = D.T;');
+  const result = bundleDeclarationsSync({ entry, external: ['./dep'] });
+  assert.deepEqual(result.diagnostics, []);
+  assert.match(result.code!, /require\("\.\/dep"\)/);
+});
+
+test('unrelated value parameters need no TypeScript binder', () => {
+  const old = process.env.PULSEC_TS_PATH;
+  process.env.PULSEC_TS_PATH = path.resolve('missing-typescript-for-declaration-test');
+  try {
+    for (const member of ['U', 'T']) {
+      const code = bundle('type Local = 1; export declare function f(Local: Local, T: Local): import("./dep").' + member + ';', {
+        'dep.d.ts': 'export type ' + member + ' = 1;',
+      });
+      assert.doesNotMatch(code, /Local\$|T\$/);
+    }
+  } finally {
+    if (old === undefined) delete process.env.PULSEC_TS_PATH;
+    else process.env.PULSEC_TS_PATH = old;
+  }
+});
+
+test('standalone declaration graph chooses directory indexes and implementation siblings', async () => {
+  const { discoverGraph } = (await import('../dist/assemble-core.cjs')).default;
+  const graph = discoverGraph('main.d.ts', {
+    'main.d.ts': 'export * from "./q/."; export * from "./lib.d.ts"; export * from "./esm.d.mts"; export * from "./cjs.d.cts";',
+    'q.d.ts': '', 'q/index.d.ts': '', 'lib.tsx': '', 'lib.d.ts': '', 'esm.mts': '', 'esm.d.mts': '', 'cjs.cts': '', 'cjs.d.cts': '',
+  });
+  assert.deepEqual(graph.diagnostics, []);
+  assert.deepEqual(graph.order, ['q/index.d.ts', 'lib.tsx', 'esm.mts', 'cjs.cts', 'main.d.ts']);
+});
+
+test('relative external import assignment is based at the bundle entry', () => {
+  const result = bundleDeclarationsSync({ entry: 'main.d.ts', external: ['./external'], files: {
+    'main.d.ts': 'export type { API } from "./sub/api";',
+    'sub/api.d.ts': 'import D = require("./external"); export type API = D.T;',
+  } });
+  assert.deepEqual(result.diagnostics, []);
+  assert.match(result.code!, /require\("\.\/sub\/external"\)/);
+});
+
+test('inline import avoids capture through renamed star exports', () => {
+  const code = bundle('export type A<T> = import("./relay").Alias;', {
+    'relay.d.ts': 'export * from "./dep";',
+    'dep.d.ts': 'type T = 1; export { T as Alias };',
+  });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const n: import("./bundle").A<2> = 1;' }).map(d => d.messageText), []);
 });

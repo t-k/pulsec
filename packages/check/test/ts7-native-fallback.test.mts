@@ -1236,21 +1236,34 @@ for (const [name, target, content] of [
   ['external manifest', 'shared/package.json', '{"type":"commonjs"}'],
   ['dependency sibling', 'node_modules/pkg/dep.ts', 'export const x = 1'],
   ['nearer dependency', 'shared/node_modules/pkg/index.d.ts', 'export declare const x: number'],
+  ['nested dependency', 'node_modules/pkg/node_modules/q/index.d.ts', 'export {}'],
+  ['extensionless field', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
+  ['conditional exports', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
+  ['reference', 'lib/tsconfig.json', '{"compilerOptions":{"composite":false}}'],
+  ['nested reference base', 'sub/base.json', '{"compilerOptions":{"composite":false}}'],
   ['extends field', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
   ['extends exports', 'node_modules/cfg/package.json', '{"exports":"./other.json"}'],
 ]) {
   test('TS 7 invalidates cached checks on ' + name, t => {
     const { dir, getInvocations } = enterFakeTs7Project(t, {
       files: {
-        'app/tsconfig.json': '{"extends":"cfg","files":["../shared/src/lib/a.ts"]}',
+        'app/tsconfig.json': '{"extends":"cfg","references":[{"path":"../lib"}],"files":["../shared/src/lib/a.ts"]}',
         'shared/src/lib/a.ts': "import 'pkg'",
         'shared/package.json': '{"type":"module"}',
+        'lib/tsconfig.json': '{"references":[{"path":"../sub/custom.json"}]}',
+        'sub/custom.json': '{"extends":"./base"}',
+        'sub/base.json': '{}',
+        'node_modules/pkg/node_modules/other/index.js': '',
+        'node_modules/q/index.d.ts': 'export {}',
+        'node_modules/cfg/tsconfig.json': '{}',
         'node_modules/pkg/dep.d.ts': 'export declare const x: string',
         'node_modules/pkg/index.d.ts': 'export declare const x: string',
         'shared/node_modules/other/index.js': '',
         'node_modules/cfg/index.js': 'module.exports = {}',
         'node_modules/cfg/strict.json': '{}',
-        'node_modules/cfg/package.json': name === 'extends field' ? '{"main":"index.js","tsconfig":"./strict.json"}' : '{"exports":"./base.json"}',
+        'node_modules/cfg/package.json': name === 'conditional exports' ? '{"exports":{".":{"types":"./strict.json","require":"./base.json"}}}'
+          : name === 'extensionless field' ? '{"tsconfig":"./strict"}'
+          : name === 'extends field' ? '{"main":"index.js","tsconfig":"./strict.json"}' : '{"exports":"./base.json"}',
         'node_modules/cfg/base.json': '{}',
         'node_modules/cfg/other.json': '{"compilerOptions":{"strict":true}}',
       },
@@ -1260,12 +1273,13 @@ for (const [name, target, content] of [
       if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
       else process.env.FAKE_TSC_EXTRA_FILES = previous
     })
-    process.env.FAKE_TSC_EXTRA_FILES = 'shared/src/lib/a.ts,node_modules/pkg/index.d.ts,node_modules/pkg/dep.d.ts'
+    process.env.FAKE_TSC_EXTRA_FILES = 'shared/src/lib/a.ts,node_modules/pkg/index.d.ts,node_modules/pkg/dep.d.ts,node_modules/q/index.d.ts'
     const options = { tsconfig: join(dir, 'app/tsconfig.json'), cacheDir: join(dir, '.cache') }
     const project = createProject(options)
     project.check()
     createProject(options).check()
     assert.equal(getInvocations().length, 1)
+    if (name === 'nested dependency') mkdirSync(join(dir, 'node_modules/pkg/node_modules/q'))
     if (name === 'nearer dependency') mkdirSync(join(dir, 'shared/node_modules/pkg'))
     writeFileSync(join(dir, target), content)
     project.check()
@@ -1276,6 +1290,26 @@ for (const [name, target, content] of [
 test('TS 7 skips caching malformed inherited configs', t => {
   const { dir, getInvocations } = enterFakeTs7Project(t, {
     files: { 'src/a.ts': 'export {}', 'app/tsconfig.json': '{"extends":"./base.json"}', 'app/base.json': '{' },
+  })
+  const project = createProject({ tsconfig: join(dir, 'app/tsconfig.json') })
+  project.check()
+  project.check()
+  assert.equal(getInvocations().length, 2)
+})
+
+test('TS 7 explicit CLI files ignore the surrounding project', t => {
+  const { dir, getInvocations } = makeFakeTs7Project(t)
+  const result = spawnSync(process.execPath, [checkCli, 'src/a.ts', '--json'], { cwd: dir, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  const [args] = getInvocations()
+  assert.ok(args.includes('--ignoreConfig'))
+  assert.ok(args.includes(join(dir, 'src/a.ts')))
+  assert.ok(!args.includes('-p'))
+})
+
+test('TS 7 skips caching an unresolved project reference', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t, {
+    files: { 'src/a.ts': 'export {}', 'app/tsconfig.json': '{"references":[{"path":"../missing"}]}' },
   })
   const project = createProject({ tsconfig: join(dir, 'app/tsconfig.json') })
   project.check()

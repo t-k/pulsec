@@ -32,6 +32,10 @@ sha256_stdin() {
 # Compare the production candidates before consulting any cached theorem.
 python3 - <<'PY'
 import ast
+import ctypes
+import platform
+import subprocess
+import tempfile
 import re
 from pathlib import Path
 
@@ -56,12 +60,31 @@ second = eq % 1
 update = (r"vorrq_u8\(hits,vandq_u8\(" + eq % 0 + ",(?:" + second +
           r"|vorrq_u8\(" + second + "," + second + r"\))\)\)")
 base, extra = re.sub(r"\s+", "", neon).split("if(check_cjs){")
+# Pin the data flow around the modeled per-byte updates and first-hit reduction.
+setup = """
+  const uint8x16_t v0 = vld1q_u8(p);
+  const uint8x16_t v1 = vld1q_u8(p + 1);
+  const uint8x16_t lo_tbl = vld1q_u8(is_tsx ? an_struct_lo_tsx : an_struct_lo);
+  const uint8x16_t hi_tbl = vld1q_u8(an_hi_bits);
+  const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v0, vdupq_n_u8(0x0FU)));
+  const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4));
+  uint8x16_t hits = vorrq_u8(vtstq_u8(lo, hi), vcgeq_u8(v0, vdupq_n_u8(0x80U)));
+"""
+reduction = """
+  const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
+  return mask ? (unsigned)(__builtin_ctzll(mask) >> 2) : 16U;
+"""
+prefix = "".join(setup.split())
+check("NEON loads and table selection", base[:len(prefix)], prefix)
+base = base[len(prefix):]
+extra, tail = extra.split("}", 1)
+check("NEON lane reduction", tail, "".join(reduction.split()))
 plain, conditional = re.sub(r"\s+", "", scalar).split("if(check_cjs&&")
-for mode, vector, fallback in [("esm", base, plain), ("cjs", extra.split("}")[0], conditional)]:
+for mode, vector, fallback in [("esm", base, plain), ("cjs", extra, conditional)]:
     pairs = set()
-    for expr in re.findall(r"hits=([^;]+);", vector):
-        if expr.startswith("vorrq_u8(vtstq_u8"):
-            continue
+    expressions = re.findall(r"hits=([^;]+);", vector)
+    check("NEON updates", vector, "".join("hits=" + e + ";" for e in expressions))
+    for expr in expressions:
         match = re.fullmatch(update, expr)
         if not match:
             raise SystemExit("Unrecognized analyzer.c NEON update: " + expr)
@@ -77,7 +100,7 @@ for mode, vector, fallback in [("esm", base, plain), ("cjs", extra.split("}")[0]
 chars = re.findall(r"c==('(?:\\.|[^'])')(?!&&)", plain)
 check("scalar punctuation", {ord(ast.literal_eval(x)) for x in chars},
       {int(x, 16) for x in re.findall(r"\(= b #x(..)\)", definition("scalar_struct"))} | {0x3c})
-if "is_tsx&&c=='<'" not in plain or "c>=0x80U" not in plain or "vcgeq_u8(v0,vdupq_n_u8(0x80U))" not in base:
+if "is_tsx&&c=='<'" not in plain or "c>=0x80U" not in plain:
     raise SystemExit("analyzer.c TSX or non-ASCII stop condition changed")
 
 def table(name):
@@ -98,6 +121,26 @@ for name, default in [("hi_bits", 255), ("struct_lo", 0), ("struct_lo_tsx", 0)]:
     for index, value in re.findall(r"\(ite \(= \w+ #x(..)\) #x(..)", definition(name)):
         expected[int(index, 16)] = int(value, 16)
     check(name, table(name), expected)
+
+# Exercise all lanes of the production body on native NEON hosts.
+if platform.machine().lower() in ("arm64", "aarch64"):
+    unit = "#include <arm_neon.h>\n#include <stdbool.h>\n"
+    for name in ("hi_bits", "struct_lo", "struct_lo_tsx"):
+        unit += re.search(r"static const uint8_t an_" + name + r"\[16\] = \{[^}]+\};", source)[0] + "\n"
+    signature = re.search(r"unsigned an_simd_body_run\([^{]+", source)[0]
+    unit += signature + "{" + neon + "}"
+    with tempfile.TemporaryDirectory() as directory:
+        lib = str(Path(directory) / "scan.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-x", "c", "-", "-o", lib],
+                       input=unit, text=True, check=True)
+        scan = ctypes.CDLL(lib).an_simd_body_run
+        scan.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_bool]
+        scan.restype = ctypes.c_uint
+        for lane in range(16):
+            for token, cjs, tsx, stop in [(b"<", False, True, lane), (b"<", False, False, 16),
+                                          (b"im", False, False, lane), (b"re", True, False, lane)]:
+                data = (b"x" * lane + token).ljust(17, b"x")
+                check(f"NEON {token} lane {lane}", scan(data, cjs, tsx), stop)
 PY
 
 Z3_VER=$("$z3" --version 2>/dev/null | head -n 1 || echo unknown)

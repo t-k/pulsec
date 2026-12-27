@@ -326,7 +326,6 @@ typedef struct {
   uint32_t var_starts[64];
   uint32_t var_lens[64];
   uint32_t var_count;
-  uint32_t const_count;
 } fs_ns_t;
 
 typedef struct {
@@ -1978,6 +1977,10 @@ static bool parse_runtime_params(fs_t *p, bool is_constructor, fs_param_prop_t *
       blank_span(p, ann_start, p->prev_end, false);
     }
     if (tok_is_punc(p, '=')) {
+      /* This scanner skips nested expressions without resolving namespace reads. */
+      for (uint32_t ni = 0; ni < p->sc->ns_depth; ni++) {
+        if (p->sc->ns_stack[ni].var_count) return false;
+      }
       if (!next_tok(p)) return false;
       uint32_t d = 0;
       while (p->tok.kind != TOK_EOF) {
@@ -3809,14 +3812,10 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
             while (k < exp_start && is_id_cont(source[k])) k++;
             if (k - start == var_l && !memcmp(source + start, source + var_s, var_l)) return false;
           }
-          if (is_ns_const) {
-            if (mut_ns->const_count >= 64) return false;
-            mut_ns->const_count++;
-          } else {
-            if (mut_ns->var_count >= 64) return false;
-            mut_ns->var_starts[mut_ns->var_count] = var_s;
-            mut_ns->var_lens[mut_ns->var_count++] = var_l;
-          }
+          /* Even const reads must observe writes through the namespace object. */
+          if (mut_ns->var_count >= 64) return false;
+          mut_ns->var_starts[mut_ns->var_count] = var_s;
+          mut_ns->var_lens[mut_ns->var_count++] = var_l;
           if (!next_tok(p)) return false;
           if (tok_is_punc(p, ':')) {
             const uint32_t ann_start = p->tok.start;
@@ -5253,6 +5252,19 @@ check_arrow_paren:
               blank_span(p, closed.export_start, p->tok.end, closed.need_separator);
               stmt_start = true;
               break;
+            }
+            /* Check the whole body, including declarations consumed by subparsers.
+               A hoisted binding can replace the IIFE parameter before the first export. */
+            for (uint32_t k = closed.name_start + closed.name_len; k < p->tok.start;) {
+              if (!is_id_cont(source[k])) { k++; continue; }
+              const uint32_t start = k++;
+              while (k < p->tok.start && is_id_cont(source[k])) k++;
+              if (k - start != closed.name_len ||
+                  memcmp(source + start, source + closed.name_start, closed.name_len)) continue;
+              /* A parser-erased <Name> assertion cannot bind the IIFE parameter. */
+              if (!p->jsx && p->edited && source[start - 1] == '<' && source[k] == '>' &&
+                  p->out[start - 1] == ' ' && p->out[start] == ' ' && p->out[k] == ' ') continue;
+              return false;
             }
             if (!lb_flush_to(p, p->tok.start)) return false;
             if (!lb_puts(p, "\n})(")) return false;

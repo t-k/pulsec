@@ -39,27 +39,11 @@ extern uint8_t nondet_uint8(void);
 extern uint32_t nondet_uint32(void);
 extern size_t nondet_size_t(void);
 
-/* Bounded C model of ensure_arena_cap from native/compiler/addon.c (which is
- * guarded by #ifndef C2PULSE for N-API builds). Calls the real included
- * addon_arena_next_cap() from addon.c and parameterizes max_cap so we verify
- * both full SIZE_MAX arithmetic and bounded realloc() lifecycles without
- * 512 KiB SAT blowup. */
-static bool addon_ensure_arena_cap_impl(
-  uint8_t **arena_io,
-  size_t *cap_io,
-  size_t used,
-  size_t add,
-  size_t max_cap
-) {
-  size_t next = 0;
-  if (!addon_arena_next_cap(used, add, *cap_io, max_cap, &next)) return false;
-  if (next <= *cap_io) return true;
-  uint8_t *nb = (uint8_t *)realloc(*arena_io, next);
-  if (!nb) return false;
-  *arena_io = nb;
-  *cap_io = next;
-  return true;
-}
+/* Only these state fields are touched by the unmodified N-API-side functions. */
+#ifdef VERIFY_ADDON_ARENA
+typedef struct { uint8_t *batch_arena; size_t batch_arena_cap; } addon_state;
+#include "addon-arena.inc"
+#endif
 
 /* Bounded C model of new_binding from native/compiler/addon.c (guarded by
  * #ifndef C2PULSE). Calls the real included addon_binding_hash_slot() from
@@ -84,6 +68,7 @@ static bool addon_new_binding_impl(
   return true;
 }
 
+#ifdef VERIFY_ADDON_ARENA
 void proof_addon_arena_cap_and_realloc(void) {
   /* Part 1a: Overflow rejection & near-SIZE_MAX clamping in real addon_arena_next_cap. */
   size_t used_hi = nondet_size_t();
@@ -121,7 +106,7 @@ void proof_addon_arena_cap_and_realloc(void) {
   /* Explicit overflow rejection through ensure_arena_cap. */
   uint8_t *arena = NULL;
   size_t arena_cap = 0U;
-  bool ovf = addon_ensure_arena_cap_impl(&arena, &arena_cap, 100U, SIZE_MAX - 50U, SIZE_MAX);
+  bool ovf = ensure_arena_cap(&arena, &arena_cap, 100U, SIZE_MAX - 50U);
   assert(!ovf);
   assert(arena == NULL && arena_cap == 0U);
 
@@ -136,7 +121,7 @@ void proof_addon_arena_cap_and_realloc(void) {
     size_t small_add = nondet_size_t();
     __CPROVER_assume(small_add <= 2U);
     uint8_t *old_ptr = buf;
-    bool ok_noop = addon_ensure_arena_cap_impl(&buf, &cur_cap, 2U, small_add, 524288U);
+    bool ok_noop = ensure_arena_cap(&buf, &cur_cap, 2U, small_add);
     assert(ok_noop);
     assert(buf == old_ptr);
     assert(cur_cap == 4U);
@@ -148,7 +133,7 @@ void proof_addon_arena_cap_and_realloc(void) {
     __CPROVER_assume(grow_add >= 3U && grow_add <= 6U);
     old_ptr = buf;
     size_t old_cap = cur_cap;
-    bool ok_grow = addon_ensure_arena_cap_impl(&buf, &cur_cap, 2U, grow_add, 524288U);
+    bool ok_grow = ensure_arena_cap(&buf, &cur_cap, 2U, grow_add);
     if (ok_grow) {
       assert(buf != NULL);
       assert(cur_cap >= 2U + grow_add);
@@ -161,9 +146,20 @@ void proof_addon_arena_cap_and_realloc(void) {
       assert(buf[0] == 0x5AU && buf[1] == 0xA5U);
     }
 
-    free(buf);
+    addon_state state = { buf, cur_cap };
+    const size_t limit = 16U * 1024U * 1024U;
+    const size_t cap = limit + (nondet_uint8() & 1U);
+    /* Only ownership changes here. The buffer contents are never accessed. */
+    store_sync_arena(&state, buf, cap);
+    if (cap == limit) {
+      assert(state.batch_arena == buf && state.batch_arena_cap == cap);
+      free(state.batch_arena);
+    } else {
+      assert(state.batch_arena == NULL && state.batch_arena_cap == 0);
+    }
   }
 }
+#endif
 
 void proof_addon_binding_table(void) {
   /* Part 1: Production declaration_slots (1024) hash-slot bounds on arbitrary spans. */

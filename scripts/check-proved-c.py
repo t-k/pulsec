@@ -404,6 +404,14 @@ FORMAL_ALT_EXACT_REFS = {
 BLOCKERS_REQUIRING_FORMAL_ALT = {"ALLOC"}
 
 
+def includes_production(source, harness, path):
+    text = re.sub(COMMENTS, lambda m: " " if m[0].startswith("/") else m[0], source, flags=re.S)
+    for inc in re.findall(r'^\s*#\s*include\s*"([^"]+)"', text, re.M):
+        if any(os.path.normpath(base / inc) == path for base in (Path(harness).parent, Path("native/compiler"), Path("native/runtime"))):
+            return True
+    return False
+
+
 def registered_cbmc_files(root=ROOT):
     sh = root / "scripts/verify-cbmc.sh"
     entries = {}
@@ -503,6 +511,10 @@ def read_exceptions(root=ROOT):
             "an_process_batch_item", "an_root_sym_ht_grow", "an_set_group", "tmt_analyze_batch_free",
         }) or (path == "native/compiler/bundler.c" and fn_name in {
             "ensure_resolved_exports", "ensure_resolved_exports_dag",
+        }) or (path == "native/compiler/addon.c" and fn_name in {
+            "ensure_arena_cap", "store_sync_arena",
+        }) or (path == "native/compiler/bundler-parse.c" and fn_name in {
+            "b_ident_text", "b_normalize_escaped_idents", "bnd_parse_and_strip_module",
         })
         direct = False
         for ref_item in ref_items:
@@ -523,10 +535,13 @@ def read_exceptions(root=ROOT):
                 if entry not in cbmc_files.get(ref_path, set()):
                     errors.append(f"{EXCEPTIONS}:{number}: unregistered CBMC entry {ref_item}")
                     continue
-                _, bodies = functions_and_bodies((root / ref_path).read_text(), ref_path)
+                source = (root / ref_path).read_text()
+                _, bodies = functions_and_bodies(source, ref_path)
                 body = bodies.get(entry, "").partition("{")[2]
                 if fn_name in bodies:
                     errors.append(f"{EXCEPTIONS}:{number}: {ref_item} defines a local stub for {fn_name}")
+                elif not includes_production(source, ref_path, path):
+                    errors.append(f"{EXCEPTIONS}:{number}: {ref_item} must include {path}")
                 elif not re.search(rf"\b{re.escape(fn_name)}\s*\(", body):
                     errors.append(f"{EXCEPTIONS}:{number}: {ref_item} must directly call {fn_name}")
                 else:

@@ -592,13 +592,13 @@ function compileModuleForHmr(
     const literal = JSON.stringify(json).replace(/[\u2028\u2029]/g, (ch) => (ch === '\u2028' ? '\\u2028' : '\\u2029'));
     return { ok: true, code: `module.exports = JSON.parse(${literal});`, hotParam: '__pulsec_hot__', diagnostics: [] };
   }
-  // Rewrite `import.meta.hot` -> collision-free helper and `import.meta.url` -> valid file:// URL.
-  const { code: rewritten, hotParam } = rewriteImportMeta(text, file);
+  const isJsx = /\.[jt]sx$/i.test(file);
+  const hotParam = '__pulsec_hot__';
   // Compile both TS and ESM JS to CommonJS so `new Function('exports', 'require', hotParam, 'module', code)` executes real ESM modules.
   const compileFile = /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(file) ? file : file + '.ts';
-  let input = rewritten;
+  let input = text;
   // The standalone compiler takes the automatic runtime source via a file pragma.
-  if (config?.jsx === 'automatic' && config.jsxImportSource && /\.[jt]sx$/i.test(file)) {
+  if (isJsx && config?.jsx === 'automatic' && config.jsxImportSource) {
     const runtime = config.jsxImportSource;
     if (/\s|\*\//.test(runtime)) {
       return { ok: false, code: null, hotParam, diagnostics: [{ message: 'Invalid JSX import source' }] };
@@ -609,11 +609,20 @@ function compileModuleForHmr(
       input = input.slice(0, offset) + '/** @jsxImportSource ' + runtime + ' */\n' + input.slice(offset);
     }
   }
-  const res = pulsec.compile(input, { file: compileFile, module: 'cjs', jsx: config?.jsx });
+  // Lower JSX text to strings while import.meta is still valid in ESM.
+  if (isJsx) {
+    const esm = pulsec.compile(input, { file: compileFile, module: 'esm', jsx: config?.jsx });
+    if (typeof esm?.code !== 'string') {
+      return { ok: false, code: null, hotParam, diagnostics: esm?.diagnostics || [] };
+    }
+    input = esm.code;
+  }
+  const rewritten = rewriteImportMeta(input, file);
+  const res = pulsec.compile(rewritten.code, { file: compileFile, module: 'cjs', jsx: config?.jsx });
   if (!res || typeof res.code !== 'string') {
     return { ok: false, code: null, hotParam, diagnostics: (res && res.diagnostics) || [] };
   }
-  return { ok: true, code: res.code, hotParam, diagnostics: res.diagnostics || [] };
+  return { ok: true, code: res.code, hotParam: rewritten.hotParam, diagnostics: res.diagnostics || [] };
 }
 
 /**
@@ -655,6 +664,7 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
         if (typeof depOrCb === 'function' || depOrCb === undefined) {
           inst.acceptSelfCb = depOrCb || (() => {});
         } else if (typeof depOrCb === 'string') {
+          // Quoted and template specifiers both arrive here as evaluated strings.
           const cb = maybeCb || (() => {});
           inst.acceptDepCbs.set(depOrCb, cb);
         } else if (Array.isArray(depOrCb)) {
@@ -883,7 +893,7 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   if (rawEntries.length === 0) {
     throw new Error('createBundler() requires `entry` or non-empty `entries`');
   }
-  const entries = rawEntries.map((e) => (isVirtual ? e : path.resolve(cwd, e)));
+  const entries = rawEntries.map(e => toPosix(e));
 
   let epoch = 0;
   function createGraph(config?: ReturnType<GraphTsconfig>) {
@@ -894,8 +904,15 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       resolveNodeModules: options.resolveNodeModules !== false,
       runtimeOnly: true,
     });
+    const resolvedEntries = entries.map(entry => {
+      const file = normalizeId(entry, isVirtual, cwd);
+      if (/(?:^|\/)\.{0,2}$/.test(entry)) {
+        return resolver.resolve(path.posix.join(file, 'index'), './').path ?? file;
+      }
+      return resolver.resolve(file, './' + path.posix.basename(file)).path ?? file;
+    });
     const graph = analyzer.buildDependencyGraph({
-      entries, files: fileMap || undefined, resolver, runtimeOnly: true, cache,
+      entries: resolvedEntries, files: fileMap || undefined, resolver, runtimeOnly: true, cache,
     });
     return { graph, resolver, config };
   }
@@ -940,28 +957,44 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       }
     }
 
-    // Virtual configs (including inherited configs) are snapshots, not watched paths.
+    // Re-read inherited settings in both disk and virtual projects.
     let mappingChanged = false;
-    if (fileMap && graphTsconfig && [...normChanged, ...Object.keys(updateOpts.files || {})].some(
+    if (graphTsconfig && [...normChanged, ...Object.keys(updateOpts.files || {})].some(
       id => id.endsWith('.json') || id === options.tsconfig
     )) {
-      const nextConfig = graphTsconfig({ ...options, files: fileMap });
+      const nextConfig = graphTsconfig(fileMap ? { ...options, files: fileMap } : options);
       if (JSON.stringify(nextConfig) !== JSON.stringify(config)) {
         ({ graph, resolver, config } = createGraph(nextConfig));
         mappingChanged = true;
       }
     }
-    if (!mappingChanged) graph.update(normChanged, { files: updateOpts.files, pruneOrphans: true });
+    let resolutionChanged = false;
+    if (!mappingChanged) {
+      // An unchanged factory retains the dependency IDs from its previous patch.
+      const changed = new Set(normChanged);
+      const previous = new Map<string, AnalyzerTypes.DependencyEdge[]>();
+      for (const [id, node] of graph.nodes) {
+        if (!changed.has(id) && node.edges.length) previous.set(id, node.edges);
+      }
+      graph.update(normChanged, { files: updateOpts.files, pruneOrphans: true });
+      for (const [id, oldEdges] of previous) {
+        const edges = graph.nodes.get(id)?.edges;
+        if (edges && edges !== oldEdges && (edges.length !== oldEdges.length || edges.some((edge, i) => edge.to !== oldEdges[i].to))) {
+          resolutionChanged = true;
+          break;
+        }
+      }
+    }
 
-    if (deletedNodes.length > 0 || mappingChanged) {
+    if (deletedNodes.length > 0 || mappingChanged || resolutionChanged) {
       epoch = nextEpoch;
       return {
         type: 'full-reload',
         baseEpoch,
         epoch: nextEpoch,
-        reason: deletedNodes.length ? 'module-deleted' : 'tsconfig-changed',
+        reason: deletedNodes.length ? 'module-deleted' : mappingChanged ? 'tsconfig-changed' : 'dependency-changed',
         boundaries: [],
-        affectedModules: mappingChanged ? [...graph.nodes.keys()] : deletedNodes,
+        affectedModules: mappingChanged || resolutionChanged ? [...graph.nodes.keys()] : deletedNodes,
         unacceptedPaths: [],
         updates: [],
       };
@@ -1006,6 +1039,14 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
             break;
           }
           dependencies.set(edge.specifier, edge.to);
+        }
+        // Automatic JSX and other transforms can introduce new CommonJS dependencies.
+        if (compiled.code?.includes('require')) {
+          for (const req of analyzer.analyzeModule(compiled.code, { cjs: true }).requires) {
+            if (!req.specifier || req.isResolve || dependencies.has(req.specifier)) continue;
+            const target = resolver.resolve(id, req.specifier, 'require').path;
+            if (target) dependencies.set(req.specifier, target);
+          }
         }
         updates.push({
           id,

@@ -26,13 +26,14 @@ int main(int argc, char **argv)
    * 0: never
    * 1: number (mask 1)
    * 2: string (mask 2)
-   * 3: number | string (mask 3)
+   * 3: number | string (members at offset 0)
    */
-  const uint8_t K[4] = { PULSEC_TK_NEVER, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM };
+  const uint8_t K[4] = { PULSEC_TK_NEVER, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_UNION };
   const uint8_t F[4] = { 0, 0, 0, 0 };
-  const uint64_t M[4] = { 0, 1, 2, 3 };
+  const uint64_t M[4] = { 0, 1, 2, 0 };
   const uint32_t DA[4] = { 0, 0, 0, 0 };
-  const uint32_t DB[4] = { 0, 0, 0, 0 };
+  const uint32_t DB[4] = { 0, 0, 0, 2 };
+  const uint32_t members[2] = { 1, 2 };
 
   unsigned rows = 0;
   while (fgets(line, sizeof(line), fp)) {
@@ -80,10 +81,10 @@ int main(int argc, char **argv)
     uint8_t vfl[2] = {0}, vdp[2] = {0};
     bool ok = pulsec_check_stmts(
       K, 4, F, 4, M, 4, DA, 4, DB, 4,
-      NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+      members, 2, NULL, 0, NULL, 0, NULL, 0,
       ops, n_ops, oa, n_ops, ob, n_ops, oc, n_ops,
       dt, 2, ft, 2, vfl, 2, vdp, 2,
-      4U, 0U, 0U, n_ops, 2U, 4U
+      4U, 2U, 0U, n_ops, 2U, 4U
     );
     bool want = (!is_wrong) && is_let && is_used;
     if (ok != want) {
@@ -106,17 +107,17 @@ int main(int argc, char **argv)
   uint8_t vfl[1] = {0}, vdp[1] = {0};
   assert(!pulsec_check_stmts(
     K, 4, F, 4, M, 4, DA, 4, DB, 4,
-    NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+    members, 2, NULL, 0, NULL, 0, NULL, 0,
     s_ops, 5, s_a, 5, s_b, 5, s_c, 5,
     dt, 1, ft, 1, vfl, 1, vdp, 1,
-    4U, 0U, 0U, 5U, 1U, 4U
+    4U, 2U, 0U, 5U, 1U, 4U
   ));
   assert(pulsec_check_stmts(
     K, 4, F, 4, M, 4, DA, 4, DB, 4,
-    NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+    members, 2, NULL, 0, NULL, 0, NULL, 0,
     s_ops, 4, s_a, 4, s_b, 4, s_c, 4,
     dt, 1, ft, 1, vfl, 1, vdp, 1,
-    4U, 0U, 0U, 4U, 1U, 4U
+    4U, 2U, 0U, 4U, 1U, 4U
   ));
 
   printf("stmt_check PICT test: %u rows + scope isolation OK\n", rows);

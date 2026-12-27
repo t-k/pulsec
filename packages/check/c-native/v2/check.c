@@ -14753,8 +14753,9 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       (without(c, want, TYPE_UNDEFINED) == TYPE_STRING || without(c, want, TYPE_UNDEFINED) == TYPE_NUMBER))
     reported = without(c, want, TYPE_UNDEFINED);
   /* Function signatures have no display_at representation. */
-  if (rel == REL_FALSE && source_type.kind == TYPE_FUNCTION && requested.kind == TYPE_FUNCTION &&
-      expected && (expected->predicate || (actual && actual->this_type && expected->this_type)))
+  if (rel == REL_FALSE && requested.kind == TYPE_FUNCTION && expected &&
+      ((source_type.kind == TYPE_FUNCTION && (expected->predicate || (actual && actual->this_type && expected->this_type))) ||
+       (source_type.kind == TYPE_UNION && expected->predicate)))
     return diagnostic(c, at, argument ? 2345 : 2322, expected->predicate ?
         "Function is not assignable to the required type predicate signature." :
         "Function is not assignable to the required signature with an explicit 'this' parameter.");
@@ -18078,6 +18079,11 @@ static TypeId check_expr_impl(Checker *c, uint32_t i, TypeId want, uint32_t at) 
        (node(c, i).child_count == 2 && widen(c, synth_expr(c, child(c, i, 1))) == TYPE_STRING)) &&
       builtin(c, child(c, i, 0), "Symbol"))
     result = contextual;
+  else if (node(c, i).kind == KFunctionExpression && target.signature && target.signature->predicate &&
+           !target.signature->asserts) {
+    TypeId actual = contextual_arrow(c, i, target.signature);
+    result = check_type(c, at, actual, want, false);
+  }
   else if (node(c, i).kind == KFunctionExpression && node(c, i).child_count == 4 &&
            node(c, child(c, i, 0)).kind == KAsyncKeyword && node(c, child(c, i, 1)).kind == KIdentifier &&
            c->graph.types[expand_alias(c, contextual)].signature) {
@@ -18093,14 +18099,16 @@ static TypeId check_expr_impl(Checker *c, uint32_t i, TypeId want, uint32_t at) 
     TypeId id = synth_expr(c, i);
     V2Type u = c->graph.types[id];
     Signature *b = target.signature;
-    bool valid = b && !b->generic && !b->overload && !b->rest && !b->this_type && b->count == 1 && b->required;
+    bool predicate = b && (b->predicate || b->asserts);
+    bool valid = b && !predicate && !b->generic && !b->overload && !b->rest && !b->this_type && b->count == 1 && b->required;
     for (uint32_t k = 0; valid && k < u.count; k++) {
       TypeId arm = concrete_record(c, u.members[k], 0);
       Signature *a = c->graph.types[arm].signature;
       valid = a && !a->generic && !a->overload && !a->rest && !a->this_type && a->count == 1 &&
           accepts_argument(c, b->parameters[0], a->parameters[0], 0) && accepts_argument(c, a->result, b->result, 0);
     }
-    result = valid ? contextual : initializer(c, i, want, at, receiver);
+    result = predicate ? check_type(c, at, id, want, false) :
+             valid ? contextual : initializer(c, i, want, at, receiver);
   }
   else if ((target.kind == TYPE_FUNCTION || (target.kind == TYPE_RECORD && target.signature)) &&
       node(c, i).kind == KFunctionExpression)
@@ -18268,6 +18276,8 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
       (n < 2 || node(c, child(c, i, n - 2)).kind != KEqualsGreaterThanToken)))
     return TYPE_POISON;
   /* A nonconstant body can infer a predicate even without a return annotation. */
+  if (fn && sig->predicate && !sig->asserts && n >= 2 && node(c, child(c, i, n - 2)).kind == KParameter)
+    return TYPE_POISON;
   if (!fn && sig->predicate && !sig->asserts && n >= 3 && node(c, child(c, i, n - 3)).kind == KParameter) {
     uint16_t body_kind = node(c, child(c, i, n - 1)).kind;
     if (body_kind != KTrueKeyword && body_kind != KFalseKeyword)
@@ -45887,11 +45897,12 @@ static TypeId synth_binary_comparison(Checker *c, uint32_t i, uint32_t right, ui
       if (choices.kind == TYPE_UNION)
         for (uint32_t j = 0; j < choices.count; j++) {
           V2Type t = c->graph.types[choices.members[j]];
+          const char *key = literal_key(c, choices.members[j]);
           if ((t.kind == TYPE_LITERAL && t.base == TYPE_BOOLEAN && eq(t.literal, "false")) ||
               (t.kind == TYPE_LITERAL && (t.base == TYPE_NUMBER || t.base == TYPE_BIGINT) &&
                v2_relate(&c->graph, choices.members[j], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                    .base = t.base, .literal = t.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
-              (t.kind == TYPE_LITERAL && t.base == TYPE_STRING && t.literal && !t.literal[0]))
+              (key && !*key))
             present = without(c, present, choices.members[j]);
         }
       return v2_relate(&c->graph, b, present) == REL_TRUE ? present : pair(c, present, b);
@@ -47650,12 +47661,13 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     if (variants.kind == TYPE_UNION)
       for (uint32_t k = 0; k < variants.count; k++) {
         V2Type part = c->graph.types[variants.members[k]];
+        const char *key = literal_key(c, variants.members[k]);
         if (part.kind == TYPE_LITERAL &&
             ((part.base == TYPE_BOOLEAN && eq(part.literal, "false")) ||
              ((part.base == TYPE_NUMBER || part.base == TYPE_BIGINT) &&
               v2_relate(&c->graph, variants.members[k], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                   .base = part.base, .literal = part.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
-             (part.base == TYPE_STRING && part.literal && !part.literal[0])))
+             (key && !*key)))
           narrowed = without(c, narrowed, variants.members[k]);
       }
     variants = c->graph.types[narrowed];

@@ -100,3 +100,24 @@ test('dynamic imports require a complete literal argument and decode escapes', a
     import("a\\b");
   `), ['./a.js', './b.json', 'a\\b']);
 });
+
+test('relative directory intent and explicit declaration extensions survive normalization', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-relative-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'q'));
+  const files = Object.fromEntries(['q.d.ts', 'q/index.d.ts', 'lib.ts', 'lib.tsx', 'other.tsx', 'other.d.ts', 'lib.mts', 'lib.cts', 'lib.d.ts', 'lib.d.mts', 'lib.d.cts'].map(name => [name, '']));
+  for (const name of Object.keys(files)) fs.writeFileSync(path.join(root, name), '');
+  const disk = new FastModuleResolver();
+  const memory = new FastModuleResolver({ fileMap: files });
+  for (const [from, spec] of [['q/main.ts', '.'], ['q/sub/main.ts', '..']]) {
+    assert.equal(memory.resolve(from, spec).path, 'q/index.d.ts');
+    assert.equal(disk.resolve(path.join(root, from), spec).path, path.join(root, 'q/index.d.ts').replaceAll('\\', '/'));
+  }
+  for (const [spec, expected] of Object.entries({
+    './q/.': 'q/index.d.ts', './q/': 'q/index.d.ts', './q/sub/..': 'q/index.d.ts',
+    './lib.d.ts': 'lib.ts', './other.d.ts': 'other.tsx', './lib.d.mts': 'lib.mts', './lib.d.cts': 'lib.cts',
+  })) {
+    assert.equal(memory.resolve('main.ts', spec).path, expected);
+    assert.equal(disk.resolve(path.join(root, 'main.ts'), spec).path, path.join(root, expected).replaceAll('\\', '/'));
+  }
+});

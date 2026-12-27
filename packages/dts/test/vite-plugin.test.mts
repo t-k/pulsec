@@ -48,3 +48,14 @@ test('Vite resolves virtual files relative to root and prefers them over disk', 
   await plugin.closeBundle();
   assert.match(fs.readFileSync(path.join(root, 'dist/main.d.ts'), 'utf8'), /type T = string/);
 });
+
+test('unbundled disk file uses Vite root without a configured rootDir', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+  fs.writeFileSync(path.join(root, 'main.ts'), 'export type T = 1;');
+  const plugin = pulsecDts({ bundle: false, tsconfig: 'tsconfig.json', inputs: 'main.ts' });
+  plugin.configResolved({ root });
+  await plugin.closeBundle();
+  assert.match(fs.readFileSync(path.join(root, 'dist/main.d.ts'), 'utf8'), /type T\s*=\s*1/);
+});

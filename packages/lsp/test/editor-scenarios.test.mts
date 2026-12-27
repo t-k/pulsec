@@ -16,9 +16,11 @@ import {
   startServer,
   TextDocument,
 } from '../dist/index.mjs'
+import { dependsOnOverlay } from '../dist/diagnostics.mjs'
 import { rangeInBuffer } from '../dist/document.mjs'
 import { lintConfigProblem } from '../dist/lint-config.mjs'
 import { ProjectLocator } from '../dist/project.mjs'
+import { pathKey } from '../dist/program.mjs'
 
 const bin = fileURLToPath(new URL('../dist/bin/pulsec-lsp.mjs', import.meta.url))
 
@@ -565,4 +567,21 @@ test('cached related locations follow another buffer through edits and close', a
   assert.equal((await pull()).relatedInformation, undefined)
   c.notify('textDocument/didClose', { textDocument: { uri: target } })
   assert.equal(starts(await pull())[0].line, 1)
+})
+
+test('related paths and overlay removal use the same normalized key', (t) => {
+  const shape = 'export interface Shape { size: number }'
+  const main = 'import type { Shape } from "./Shape"; const s: Shape = {}'
+  const ws = workspace(t, { 'Shape.ts': shape, 'main.ts': main, 'tsconfig.json': { compilerOptions: { types: [] } } })
+  const engine = createDiagnosticsEngine({ roots: [ws.dir], lint: false, analyzer: false })
+  const path = ws.at('Shape.ts')
+  const alias = process.platform === 'win32' ? path.toLowerCase().replaceAll('\\', '/') : path.replaceAll('/', '\\')
+  const source = () => engine.source(new TextDocument(ws.uri('main.ts'), 0, main))
+  engine.setOverlay(alias, '// extra\n' + shape)
+  const result = source()
+  assert.equal(starts(result.diagnostics[0])[0].line, 1)
+  assert.ok(dependsOnOverlay(result, path))
+  engine.removeOverlay(path)
+  assert.equal(starts(source().diagnostics[0])[0].line, 0)
+  assert.equal(pathKey('C:\\work\\a.ts', 'win32'), pathKey('c:/work/a.ts', 'win32'))
 })

@@ -254,3 +254,21 @@ test('Map matching can reassign a shared key to a structural match', () => {
   expect(actual).toEqual(new Map([[a, 2], [{}, 1]]));
   expect(actual).not.toEqual(new Map([[a, 1], [{}, 1]]));
 });
+
+test('shared Map keys match in linear work and remain reassignable', () => {
+  let reads = 0;
+  const keys = Array.from({ length: 100 }, () => new Proxy({}, { ownKeys() { reads++; return []; } }));
+  const actual = new Map(keys.map(key => [key, 1]));
+  expect(actual).toEqual(new Map(keys.slice().reverse().map(key => [key, expect.any(Number)])));
+  assert.ok(reads <= keys.length * 4, String(reads));
+  expect(new Map([[keys[0], 1], [keys[1], 2]])).toEqual(new Map([[keys[0], expect.any(Number)], [keys[1], 1]]));
+});
+
+test('typed array properties expose private iterable contents', () => {
+  for (const key of ['bag', Symbol('bag')]) {
+    const view = (n: number) => Object.assign(new Uint8Array([1]), { [key]: new Bag(n) });
+    expect(view(1)).not.toEqual(view(2));
+    expect(view(1)).not.toStrictEqual(view(2));
+    expect(view(1)).toStrictEqual(view(1));
+  }
+});

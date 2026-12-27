@@ -20,6 +20,11 @@ const opaque = (value: object): value is Iterable<unknown> =>
   !types.isSet(value) && !types.isMap(value) && !ArrayBuffer.isView(value) && !types.isArgumentsObject(value);
 const isIndex = (key: string): boolean => String(Number(key) >>> 0) === key;
 
+function viewKeys(value: ArrayBufferView): PropertyKey[] {
+  const names = types.isDataView(value) ? Object.keys(value) : Object.keys(value).filter(key => !isIndex(key));
+  return [...names, ...Object.getOwnPropertySymbols(value).filter(key => enumerable(value, key))];
+}
+
 /** Whether isDeepStrictEqual may have overlooked a difference somewhere inside the value. */
 function hidesItems(root: object): boolean {
   const visited = new Set<object>([root]);
@@ -29,7 +34,10 @@ function hidesItems(root: object): boolean {
   // A set also iterates over what is added on the way.
   for (const value of visited) {
     if (opaque(value)) return true;
-    if (ArrayBuffer.isView(value)) continue;
+    if (ArrayBuffer.isView(value)) {
+      for (const key of viewKeys(value)) visit(Reflect.get(value, key));
+      continue;
+    }
     if (types.isMap(value)) {
       for (const [key, item] of value) {
         visit(key);
@@ -116,7 +124,7 @@ function match(actual: unknown, expected: unknown, mode: Mode, seen: Seen): bool
   if (Object.is(actual, expected)) return true;
   if (typeof actual !== 'object' || typeof expected !== 'object' || !actual || !expected) return false;
   // Values without matchers or ignorable properties need no traversal of our own.
-  if (mode !== 'subset' && !seen.pairs.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual) && !hidesItems(expected)) return true;
+  if (mode !== 'subset' && !seen.pairs.length && !types.isMap(actual) && isDeepStrictEqual(actual, expected) && !hidesItems(actual) && !hidesItems(expected)) return true;
   // A pair already under comparison is a cycle: it holds unless something else differs.
   if (seen.pairs.some(([a, e]) => a === actual && e === expected)) return true;
   seen.pairs.push([actual, expected]);
@@ -128,16 +136,45 @@ function match(actual: unknown, expected: unknown, mode: Mode, seen: Seen): bool
 }
 
 /** Pairs every actual item with a distinct expected one, reassigning earlier pairs when a matcher overlaps. */
-function paired<T>(actual: T[], expected: T[], same: (actual: T, expected: T) => boolean): boolean {
-  const owner: number[] = [];
-  const claim = (i: number, tried: Set<number>): boolean => expected.some((candidate, j) => {
-    if (tried.has(j) || !same(actual[i], candidate)) return false;
-    tried.add(j);
-    if (owner[j] !== undefined && !claim(owner[j], tried)) return false;
-    owner[j] = i;
-    return true;
+function paired<T>(actual: T[], expected: T[], same: (actual: T, expected: T) => boolean, preferred?: (item: T) => number | undefined): boolean {
+  if (actual.length !== expected.length) return false;
+  const owner = new Array<number>(expected.length).fill(-1);
+  const partner = new Array<number>(actual.length).fill(-1);
+  // Seed by identity, but leave these edges available for reassignment.
+  if (preferred) actual.forEach((item, i) => {
+    const j = preferred(item);
+    if (j !== undefined && same(item, expected[j])) {
+      owner[j] = i;
+      partner[i] = j;
+    }
   });
-  return actual.length === expected.length && actual.every((_, i) => claim(i, new Set()));
+  for (let root = 0; root < actual.length; root++) {
+    if (partner[root] !== -1) continue;
+    const queue = [root];
+    const parent = new Map<number, number>();
+    let free = -1;
+    for (let head = 0; head < queue.length && free === -1; head++) {
+      const i = queue[head];
+      for (let j = 0; j < expected.length; j++) {
+        if (parent.has(j) || !same(actual[i], expected[j])) continue;
+        parent.set(j, i);
+        if (owner[j] === -1) {
+          free = j;
+          break;
+        }
+        queue.push(owner[j]);
+      }
+    }
+    if (free === -1) return false;
+    while (free !== -1) {
+      const i = parent.get(free)!;
+      owner[free] = i;
+      const previous = partner[i];
+      partner[i] = free;
+      free = previous;
+    }
+  }
+  return true;
 }
 
 function compare(actual: object, expected: object, mode: Mode, seen: Seen): boolean {
@@ -165,14 +202,22 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
     const primitive = ([key]: [unknown, unknown]): boolean => key === null || typeof key !== 'object';
     if (entries.every(primitive) && targets.every(primitive)) {
       if (!entries.every(([key, value]) => expected.has(key) && same(value, expected.get(key)))) return false;
-    } else if (!paired(entries, targets, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev))) return false;
+    } else {
+      const indices = new Map(targets.map(([key], i) => [key, i]));
+      if (!paired(entries, targets, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev), ([key]) => indices.get(key))) return false;
+    }
   } else if (types.isNativeError(expected) || types.isNativeError(actual)) {
     if (!types.isNativeError(actual) || !types.isNativeError(expected)) return false;
     if (!['name', 'message', ...errorKeys].every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;
   } else if (!KEYED.has(kind)) {
     // Dates, typed arrays and other built-ins keep Node's comparison.
     if (!isDeepStrictEqual(actual, expected)) return false;
-    if (ArrayBuffer.isView(expected)) return true;
+    if (ArrayBuffer.isView(expected)) {
+      if (!ArrayBuffer.isView(actual)) return false;
+      const own = viewKeys(actual);
+      return own.length === viewKeys(expected).length &&
+        own.every(key => enumerable(expected, key) && same(Reflect.get(actual, key), Reflect.get(expected, key)));
+    }
   }
   if (itemsDiffer()) return false;
   if (mode === 'strict') {

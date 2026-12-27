@@ -93,6 +93,7 @@ interface PackageJsonShape {
 }
 
 interface TsconfigJsonShape {
+  references?: unknown
   extends?: unknown
   files?: unknown
   include?: unknown
@@ -515,6 +516,36 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
   }
 }
 
+// Config resolution uses manifest order, including TypeScript's types condition.
+const CONFIG_CONDITIONS = new Set(['types', 'import', 'require', 'node', 'default'])
+
+function configExport(value: unknown, subpath: string = '.'): string | null {
+  if (typeof value === 'string') return subpath === '.' && value.startsWith('./') ? value : null
+  if (!value || typeof value !== 'object') return null
+  const map = value as Record<string, unknown>
+  const keys = Object.keys(map)
+  if (keys.some(key => key.startsWith('.'))) {
+    if (Object.hasOwn(map, subpath)) return configExport(map[subpath])
+    // Match the most specific wildcard before evaluating its conditions.
+    const patterns = keys.filter(key => key.includes('*'))
+    patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
+    for (const pattern of patterns) {
+      const [prefix, suffix] = pattern.split('*')
+      if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix) || subpath.length < pattern.length) continue
+      const match = subpath.slice(prefix.length, subpath.length - suffix.length)
+      return configExport(map[pattern])?.replaceAll('*', () => match) ?? null
+    }
+    return null
+  }
+  if (subpath !== '.') return null
+  for (const [key, branch] of Object.entries(map)) {
+    if (!Array.isArray(value) && !CONFIG_CONDITIONS.has(key)) continue
+    const target = configExport(branch)
+    if (target) return target
+  }
+  return null
+}
+
 function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>): string | null {
   if (typeof spec !== 'string' || !spec) return null
   const baseDir = dirname(fromFile)
@@ -534,9 +565,19 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       probeReadFile(probes, seen, manifest)
       if (isFile(manifest)) {
         const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-        if (pkg.exports != null) return req.resolve(spec)
+        if (pkg.exports != null) {
+          const target = configExport(pkg.exports, '.' + spec.slice(name.length))
+          if (!target || target.slice(2).split(/[\\/]/).some(part => part === '..' || part === 'node_modules')) return null
+          const file = resolve(dirname(manifest), target)
+          probeReadFile(probes, seen, file)
+          return isFile(file) ? file : null
+        }
         if (name === spec) {
-          const candidates = typeof pkg.tsconfig === 'string' ? [pkg.tsconfig, 'tsconfig.json'] : ['tsconfig.json']
+          const candidates = ['tsconfig.json']
+          if (typeof pkg.tsconfig === 'string') {
+            if (!pkg.tsconfig.endsWith('.json')) candidates.unshift(pkg.tsconfig + '.json')
+            candidates.unshift(pkg.tsconfig)
+          }
           for (const candidate of candidates) {
             const file = resolve(dirname(manifest), candidate)
             probeReadFile(probes, seen, file)
@@ -693,6 +734,19 @@ function loadEffectiveTsconfig(
     }
 
     const cfgDir = dirname(cfg)
+    // References contribute dependencies, never inherited root file patterns.
+    if (Array.isArray(parsed.references)) {
+      for (const ref of parsed.references) {
+        if (typeof ref?.path !== 'string' || !ref.path) {
+          complete = false
+          continue
+        }
+        const target = resolve(cfgDir, ref.path)
+        visit(target.endsWith('.json') ? target : join(target, 'tsconfig.json'))
+      }
+    } else if (parsed.references !== undefined) {
+      complete = false
+    }
     if (Array.isArray(parsed.files)) {
       merged.files = { value: parsed.files, baseDir: cfgDir }
     }
@@ -916,7 +970,7 @@ export function collectTs7Probes(
       // project lookup directory once, including existing scoped namespaces.
       if (hasPackages) {
         for (const dir of trackedDirs) {
-          if (dir.split(sep).includes('node_modules')) continue
+          if (dir.endsWith(sep + 'node_modules')) continue
           const modules = join(dir, 'node_modules')
           const data = probeEntries(probes, entries, modules)
           for (const scope of data.directories) {
@@ -1111,6 +1165,7 @@ export function runTs7TscDetailed(
   if (tsconfigPath) {
     args.push('-p', tsconfigPath)
   } else {
+    if (files.length) args.push('--ignoreConfig')
     args.push(
       '--strict',
       '--target',

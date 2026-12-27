@@ -416,3 +416,12 @@ test('a regex initializer ends before a comma expression reading an import', () 
     assert.match(code, /import\s*\{\s*x\s*\}\s*from/);
   }
 });
+
+test('a standalone block ends the declaration before a comma expression reading an import', () => {
+  for (const init of ['/a/', 'n', '1', '"s"', '(n)', '[n]', 'n++', 'n--']) {
+    const source = `import { x } from "./dep"; export function f(n: number) { let r = ${init}\n{ n++; } n++, x; return x; }`;
+    const { code } = elided(source, { file: 'block-asi.mts' });
+    assert.ok(code);
+    assert.match(code, /import\s*\{\s*x\s*\}\s*from/, init);
+  }
+});

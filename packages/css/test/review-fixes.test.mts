@@ -187,7 +187,7 @@ test('quoted URL trivia and escaped absolute image candidates survive rebasing',
 
 test('relative colons rebase while URI schemes stay external', () => {
   const source = 'a{x:url("./a\\3a b.png");y:url("a+1.-:b")}';
-  assert.equal(run({ 'src/a.css': source }, ['src/a.css']), source.replace('./a', 'src/a'));
+  assert.equal(run({ 'src/a.css': source }, ['src/a.css']), 'a{x:url("src/a:b.png");y:url("a+1.-:b")}');
 });
 
 test('resolve CSS escapes before looking up imported styles', () => {
@@ -206,4 +206,22 @@ test('escaped URL names protect fragments and support rebasing', () => {
 test('quoted URL comments do not terminate the URL', () => {
   const source = 'a{x:url("x"/*){}*/);color:#aabbcc}';
   assert.equal(minifyCss(source), source.replace('#aabbcc', '#abc'));
+});
+
+// R6 coverage ledger. Extend URL rebasing with scheme ambiguity and escaped
+// separators (#18–19), external imports with queries (#20), and file tails (#21).
+test('rebasing preserves relative schemes and normalizes decoded separators', () => {
+  const code = run({ 'a.css': String.raw`a{x:url("./a:b.png");y:url("dir\2f file/../a.png")}` });
+  assert.ok(code.includes('"./a:b.png"'));
+  assert.ok(code.includes('"dir/a.png"'));
+});
+
+test('query-only imports are external', () => {
+  assert.match(run({ 'a.css': '@import "?theme=dark";' }), /\?theme=dark/);
+});
+
+test('close a trailing quoted URL comment before the next sheet', () => {
+  const code = run({ 'a.css': 'a{background:url("x"/*', 'b.css': NEXT }, ['a.css', 'b.css']);
+  assert.ok(code.includes('/*' + '*/)}'));
+  assert.ok(code.includes(NEXT));
 });

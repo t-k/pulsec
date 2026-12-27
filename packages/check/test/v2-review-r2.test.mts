@@ -151,3 +151,26 @@ check('logical and keeps only the empty string and null from the left', `
   const empty = "";
   export function f(x: typeof empty | "ok" | null): "" | number | null { return x && 1; }
 `)
+
+for (const annotation of ['', ': boolean', ': x is number', ': x is string']) {
+  check(`function expression predicate (${annotation || 'implicit'})`, `
+    export const guard: (x: unknown) => x is string = function (x)${annotation} { return true; };
+  `, annotation === ': x is string' ? 0 : annotation ? 2322 : 'unsupported')
+}
+check('defer inferred function expression predicates', `
+  export const guard: (x: unknown) => x is string = function (x) { return typeof x === "string"; };
+`, 'unsupported')
+for (const first of ['number', 'string']) {
+  check(`source union checks every predicate after ${first}`, `
+    declare const f: ((x: unknown) => x is ${first}) | ((x: unknown) => x is boolean);
+    export const g: (x: unknown) => x is string = f;
+  `, 2322)
+}
+for (const literal of ['""', "''", `"''"`, `'""'`]) {
+  for (const body of ['return x || 1;', 'if (x) return x; return 1;']) {
+    check(`fresh ${literal} in ${body}`, `
+      const empty = ${literal};
+      export function f(x: typeof empty | 1): number { ${body} }
+    `, literal.length === 2 ? 0 : 2322)
+  }
+}

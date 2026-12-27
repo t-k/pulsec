@@ -59,7 +59,6 @@ const REGEX_PREV_KEYWORDS = new Set([
   'throw',
   'case',
   'in',
-  'of',
   'instanceof',
   'typeof',
   'void',
@@ -130,7 +129,8 @@ const HEADER_PAREN_PREV = new Set(['if', 'while', 'for', 'with'])
 interface OpenBracket {
   kind: 'paren' | 'header-paren' | 'bracket' | 'block' | 'members' | 'template'
   /** この括弧の直下で、まだ本体の`{`が来ていない`class`・`interface`・`enum`があるか。 */
-  pendingBody: boolean | 'class-declaration'
+  pendingBodies: ('declaration' | 'expression')[]
+  forHeader?: boolean
   pendingFunctionExpression?: boolean
   closesStatement?: boolean
   /** この括弧の直下で、`case`・`default`・ラベルの終わりまでに残る`:`の数。`case`の中の三項演算子の分を含む。 */
@@ -161,8 +161,10 @@ function mayBeJsxText(text: string, start: number, end: number): boolean {
 export function scanDebuggerStatements(fileName: string, text: string): LintDiagnostic[] {
   if (!text.includes('debugger')) return []
   const diagnostics: LintDiagnostic[] = []
-  const closingTag = /\.[jt]sx$/i.test(fileName) ? /<\/\s*(?:[\p{ID_Continue}$.:-]+\s*)?>/uy : undefined
   const mayHaveJsx = !/\.[cm]?ts$/i.test(fileName)
+  const openingTag = /<([\p{ID_Continue}$.:-]*)(?=[\s>])/uy
+  const closingTag = /<\/\s*([\p{ID_Continue}$.:-]*)\s*>/uy
+  const tags: string[] = []
   const len = text.length
   let i = 0
   let line = 1
@@ -183,6 +185,8 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   let prevLine = 1
   let prevIsWord = false
   let prevIsProperty = false
+  let forAwait = false
+  let ofOperator = false
   let prevWasDot = false
   /** 直前の`:`が、`case`・`default`・ラベルの終わりか。 */
   let statementColon = false
@@ -190,11 +194,15 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   let headerClosed = false
   let closedBlock = false
   let asyncExpression = false
-  const root: OpenBracket = { kind: 'block', pendingBody: false, pendingColons: 0 }
+  const root: OpenBracket = { kind: 'block', pendingBodies: [], pendingColons: 0 }
   const stack: OpenBracket[] = [root]
   const top = (): OpenBracket => stack[stack.length - 1]
 
   function token(value: string, isWord = false): void {
+    forAwait = value === 'await' && prev === 'for' && !prevIsProperty
+    ofOperator = value === 'of' && !prevWasDot && !!top().forHeader &&
+      (prevIsWord || prev === ']' || prev === '}' || prev === ')')
+    if (ofOperator || value === ';') top().forHeader = false
     prev = value
     prevLine = line
     prevIsProperty = isWord && prevWasDot
@@ -206,7 +214,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   }
 
   function open(kind: OpenBracket['kind']): void {
-    stack.push({ kind, pendingBody: false, pendingColons: 0 })
+    stack.push({ kind, pendingBodies: [], pendingColons: 0 })
   }
 
   function advanceNewline(): void {
@@ -283,8 +291,8 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
 
   function braceKind(): OpenBracket['kind'] {
     const parent = top()
-    if (parent.pendingBody && !HEADER_BRACE_PREV.has(prev)) {
-      parent.pendingBody = false
+    if (parent.pendingBodies.length && !HEADER_BRACE_PREV.has(prev)) {
+      parent.pendingBodies.pop()
       return 'members'
     }
     if (prev === ':') return statementColon ? 'block' : 'members'
@@ -294,12 +302,17 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
 
   function regexAllowed(): boolean {
     if (prevWasDot || prevIsProperty) return false
+    if (ofOperator) return true
     if (prevIsWord) return REGEX_PREV_KEYWORDS.has(prev)
     if (prev === ')') return headerClosed
     if (prev === '}') return closedBlock
-    if (prev === '<' && closingTag) {
+    if (prev === '<' && mayHaveJsx) {
       closingTag.lastIndex = i - 2
-      if (closingTag.test(text) && mayBeJsxText(text, i - 2, i - 2)) return false
+      const close = closingTag.exec(text)
+      if (close && mayBeJsxText(text, i - 2, i - 2)) {
+        if (tags.pop() !== close[1]) desynced = true
+        return false
+      }
     }
     return prev !== 'literal' && prev !== ']'
   }
@@ -442,7 +455,9 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       } else if (!prevWasDot && scope.kind === 'block') {
         const nextCh = text[peekNext(i).pos] ?? ''
         if (DECLARATION_BODIES.has(word)) {
-          if (nextCh === '{' || (word === 'class' && nextCh === '<') || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
+          if (nextCh === '{' || (word === 'class' && nextCh === '<') || (nextCh !== '' && isIdentStart(nextCh))) {
+            scope.pendingBodies.push(word === 'class' && !expressionPosition ? 'declaration' : 'expression')
+          }
         } else if (word === 'case' || (word === 'default' && nextCh === ':')) scope.pendingColons = 1
         else if (starts && (nextCh === ':' || nextCh === '?')) {
           if (nextCh === ':') scope.pendingColons = 1
@@ -455,10 +470,8 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       } else if (!prevWasDot && word === 'class') {
         // 引数やプロパティの値になるクラス式。
         const nextCh = text[peekNext(i).pos] ?? ''
-        if (nextCh === '{' || nextCh === '<' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
+        if (nextCh === '{' || nextCh === '<' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBodies.push('expression')
       }
-      if (word === 'class' && !prevWasDot && scope.pendingBody && scope.kind === 'block' && !expressionPosition)
-        scope.pendingBody = 'class-declaration'
       token(word, true)
       continue
     }
@@ -490,17 +503,24 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       continue
     }
 
+    if (ch === '<' && mayHaveJsx) {
+      openingTag.lastIndex = i
+      const tag = openingTag.exec(text)
+      if (tag) tags.push(tag[1])
+    }
     i++
     if (ch === '(') {
-      const header = prevIsWord && !prevWasDot && HEADER_PAREN_PREV.has(prev)
+      const header = forAwait || (prevIsWord && !prevIsProperty && HEADER_PAREN_PREV.has(prev))
+      const forHeader = forAwait || (header && prev === 'for')
       token(ch)
       open(header ? 'header-paren' : 'paren')
+      if (forHeader) top().forHeader = true
     } else if (ch === '[') {
       token(ch)
       open('bracket')
     } else if (ch === '{') {
       const parent = top()
-      const classDeclaration = parent.pendingBody === 'class-declaration'
+      const classDeclaration = parent.pendingBodies.at(-1) === 'declaration' && !HEADER_BRACE_PREV.has(prev)
       const kind = braceKind()
       const functionExpression = parent.pendingFunctionExpression && kind === 'block'
       if (functionExpression) parent.pendingFunctionExpression = false
@@ -508,7 +528,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       token(ch)
       open(kind)
       if (functionExpression) top().closesStatement = false
-      if (classDeclaration && !parent.pendingBody) top().closesStatement = true
+      if (classDeclaration) top().closesStatement = true
       if (afterArrow) top().afterArrow = []
     } else if (ch === ')' || ch === ']') {
       const kind = top().kind
@@ -546,7 +566,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       else if (top().pendingColons) top().pendingColons++
       token(ch)
     } else if (ch === ';') {
-      top().pendingBody = false
+      top().pendingBodies.length = 0
       top().pendingFunctionExpression = false
       token(ch)
     } else if ((ch === '+' || ch === '-') && text[i] === ch) {

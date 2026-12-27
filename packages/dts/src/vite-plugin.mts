@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 const dts = require('./index.cjs') as DtsIndexLike;
 const { buildDeclarations, createDtsCache } = dts;
 
-export interface PulsecDtsPluginOptions extends Omit<BuildDeclarationsOptions, 'cache'> {
+export interface PulsecDtsPluginOptions extends Omit<BuildDeclarationsOptions, 'cache' | 'fileListRoot'> {
   cache?: DtsCacheInternal | false;
   strict?: boolean;
 }
@@ -96,8 +96,6 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
       const inputs = options.inputs
         ? (Array.isArray(options.inputs) ? options.inputs : [options.inputs]).map(p => path.resolve(root, p))
         : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined);
-      // Single directories infer their own root. File lists need Vite's root instead of process.cwd().
-      const virtualFileList = files && inputs && (inputs.length > 1 || Object.hasOwn(files, inputs[0]));
       const tsconfig = typeof options.tsconfig === 'string' ? dts.loadTsconfig(path.resolve(root, options.tsconfig)) : options.tsconfig;
       const result = await buildDeclarations({
         bundle,
@@ -105,7 +103,8 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
         entries: resolvedEntries,
         files,
         inputs,
-        rootDir: resolveRel(options.rootDir) ?? (virtualFileList && !tsconfig?.rootDir ? root : undefined),
+        rootDir: resolveRel(options.rootDir),
+        fileListRoot: root,
         out: resolveRel(options.out),
         outDir,
         tsconfig,

@@ -765,17 +765,38 @@ class DependencyGraph {
       const tnode = this.nodes.get(targetFile);
       if (tnode && tnode.analysis) {
         const explicit = new Set<string>();
+        const imported = new Map<string, () => ExportMeta>();
+        for (const edge of tnode.edges) {
+          if (edge.kind !== 'import' && edge.kind !== 'type-import') continue;
+          for (const binding of (edge.bindings ?? []) as AnalyzerTypes.ImportBinding[]) {
+            imported.set(binding.local, () => {
+              const name = binding.kind === 'default' ? 'default' : binding.imported;
+              const namespace = binding.kind === 'namespace';
+              const resolved = !namespace && edge.to ? collectExportNames(edge.to).get(name) : undefined;
+              return {
+                isType: Boolean(binding.isType || edge.isTypeOnly || resolved?.isType),
+                origin: resolved ? resolved.origin : namespace
+                  ? JSON.stringify(['ns', edge.to, edge.to ? null : edge.specifier])
+                  : JSON.stringify([edge.to ? 'local' : 'external', edge.to ?? edge.specifier, name]),
+              };
+            });
+          }
+        }
         for (let i = 0; i < tnode.analysis.exports.length; i++) {
           const exp = tnode.analysis.exports[i];
           explicit.add(exp.name);
-          names.set(exp.name, { isType: Boolean(exp.isType), origin: `${targetFile}#${exp.local ?? exp.name}` });
+          const source = exp.local != null ? imported.get(exp.local)?.() : undefined;
+          names.set(exp.name, {
+            isType: Boolean(exp.isType || source?.isType),
+            origin: source ? source.origin : JSON.stringify(['local', targetFile, exp.local ?? exp.name]),
+          });
         }
         for (let i = 0; i < tnode.edges.length; i++) {
           const e = tnode.edges[i];
           if (e.kind !== 'reexport' && e.kind !== 'type-reexport') continue;
           if (e.isStar && e.namespaceAlias) {
             explicit.add(e.namespaceAlias);
-            names.set(e.namespaceAlias, { isType: Boolean(e.isTypeOnly), origin: `${targetFile}#${e.namespaceAlias}` });
+            names.set(e.namespaceAlias, { isType: Boolean(e.isTypeOnly), origin: JSON.stringify(['ns', e.to, e.to ? null : e.specifier]) });
           } else if (!e.isStar && Array.isArray(e.bindings)) {
             const targetExports = e.to ? collectExportNames(e.to) : null;
             for (let b = 0; b < e.bindings.length; b++) {
@@ -785,7 +806,7 @@ class DependencyGraph {
                 const resolved = targetExports ? targetExports.get(bind.imported) : null;
                 const origin = resolved
                   ? resolved.origin
-                  : (e.to ? `${e.to}#${bind.imported}` : `external:${e.specifier}#${bind.imported}`);
+                  : JSON.stringify([e.to ? 'local' : 'external', e.to ?? e.specifier, bind.imported]);
                 names.set(bind.exported, {
                   isType: Boolean(e.isTypeOnly || bind.isType || (resolved && resolved.isType)),
                   origin,

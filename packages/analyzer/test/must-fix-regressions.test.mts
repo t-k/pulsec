@@ -672,3 +672,106 @@ test('#33 deferred calls keep their dependency records without load-time effects
     assert.equal(analyzeModule(`export const now = ${call};`, { file: 'a.js' }).sideEffectStatus, 'effectful');
   }
 });
+
+// Round 6
+test('#24 package targets retain directory intent on disk', t => {
+  for (const field of ['main', 'module', 'exports', 'imports']) {
+    for (const target of ['./lib/', './lib/.', './lib/sub/..']) {
+      const imports = field === 'imports';
+      const root = project(t, {
+        'node_modules/p/package.json': JSON.stringify({ [field]: imports ? { '#lib': target } : target }),
+        'node_modules/p/lib.ts': '', 'node_modules/p/lib/index.ts': '',
+      });
+      const from = path.join(root, imports ? 'node_modules/p/a.ts' : 'a.ts');
+      assert.equal(createResolver({ resolveNodeModules: true }).resolve(from, imports ? '#lib' : 'p').path,
+        posix(path.join(root, 'node_modules/p/lib/index.ts')));
+    }
+  }
+});
+
+test('#25 dependencies ignore project aliases', () => {
+  const resolver = createResolver({ fileMap: { 'shim.ts': '', 'node_modules/q/index.js': '' },
+    tsconfig: { baseUrl: '.', paths: { q: ['./shim.ts'] } }, resolveNodeModules: true });
+  assert.equal(resolver.resolve('a.ts', 'q').path, 'shim.ts');
+  assert.equal(resolver.resolve('node_modules/p/a.js', 'q').path, 'node_modules/q/index.js');
+});
+
+test('#30 hot accepts distinguish static templates, expressions and callbacks', () => {
+  const accept = (args: string) => analyzeModule('import.meta.hot.accept(' + args + ')', { file: 'a.js' }).importMeta.hmrAccept!;
+  for (const arg of ['`./dep.js`, cb', '[`./dep.js`], cb']) {
+    assert.deepEqual(accept(arg), { selfAccept: false, acceptedSpecifiers: ['./dep.js'] });
+  }
+  for (const arg of ['`./${name}`', 'dep', '(dep)', 'getDep()']) assert.equal(accept(arg).selfAccept, false);
+  assert.equal(accept('(mod) => use(mod)').selfAccept, true);
+  const graph = buildDependencyGraph({ entry: 'main.js', files: {
+    'main.js': 'import "./dep.js"; import.meta.hot.accept(`./dep.js`, cb);', 'dep.js': 'export const v=1;',
+  } });
+  assert.equal(graph.computeHmrUpdate('main.js').type, 'full-reload');
+  assert.equal(graph.computeHmrUpdate('dep.js').type, 'update');
+});
+
+test('#32 missing dependency manifests do not inherit parent sideEffects', () => {
+  const resolver = createResolver({ fileMap: { 'package.json': '{"sideEffects":false}',
+    'node_modules/@scope/package.json': '{"sideEffects":false}' } });
+  for (const name of ['p/lib/a.js', '@scope/p/a.js', 'a.js']) assert.equal(resolver.resolveSideEffects('node_modules/' + name), true);
+  assert.equal(resolver.resolveSideEffects('src/a.js'), false);
+});
+
+test('#33 adding an absent extends target reloads a referenced project', t => {
+  const root = project(t, {
+    'tsconfig.json': '{"files":[],"references":[{"path":"./app.json"}]}',
+    'app.json': '{"extends":"./base","files":["main.ts"]}',
+    'main.ts': 'import "@dep";', 'dep.ts': '',
+  });
+  const options = { entry: path.join(root, 'main.ts'), tsconfig: path.join(root, 'tsconfig.json') };
+  const graph = buildDependencyGraph(options);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['main.ts']);
+  const config = path.join(root, 'base.json');
+  fs.writeFileSync(config, '{"compilerOptions":{"paths":{"@dep":["./dep.ts"]}}}');
+  graph.update(config);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['dep.ts', 'main.ts']);
+  assert.deepEqual(relative(root, graph.nodes.keys()), relative(root, buildDependencyGraph(options).nodes.keys()));
+});
+
+test('#34 star diamonds distinguish namespaces and follow imported aliases', () => {
+  for (const same of [false, true]) {
+    const graph = buildDependencyGraph({ entry: 'main.js', files: {
+      'dep.js': 'export const y=1;',
+      'a.js': same ? 'import {y as x} from "./dep.js"; export {x as p}; export {y as x} from "./dep.js";'
+        : 'const x=1; export {x as p}; export * as x from "./dep.js";',
+      'b.js': 'export {p as v} from "./a.js";',
+      'c.js': 'export {x as v} from "./a.js";',
+      'main.js': 'export * from "./b.js"; export * from "./c.js";',
+    } });
+    assert.deepEqual(graph.getSymbolGraph().nodes.filter(n => n.file === 'main.js').map(n => n.name), same ? ['v'] : []);
+  }
+});
+
+test('#35 union annotation ends before the field initializer', () => {
+  const a = analyzeModule('export class A { field!: string | import("./b").T; next = import("./c"); }', { file: 'a.ts' });
+  assert.deepEqual(a.imports.map(i => [i.kind, i.specifier]), [['type', './b']]);
+  assert.deepEqual(a.dynamicImports.map(i => i.specifier), ['./c']);
+});
+
+test('#36 instance field dependencies are deferred, static fields run immediately', () => {
+  for (const modifier of ['', 'static ']) {
+    const a = analyzeModule(`export class A { ${modifier}dep = import("./lazy.js"); }`, { file: 'a.js' });
+    assert.deepEqual(a.dynamicImports.map(i => i.specifier), ['./lazy.js']);
+    assert.equal(a.sideEffectStatus, modifier ? 'effectful' : 'pure');
+  }
+});
+
+test('#37 spread starts an expression while property access does not', () => {
+  const a = analyzeModule('export const x = {...require("./dep.cjs"), ...obj.require("./other")};', { file: 'a.js' });
+  assert.deepEqual(a.requires.map(r => r.specifier), ['./dep.cjs']);
+  const nested = analyzeModule('function load() { return { ...require("./nested.cjs") }; }', { file: 'a.js' });
+  assert.deepEqual(nested.requires.map(r => r.specifier), ['./nested.cjs']);
+});
+
+test('#38 only exported import-equals exposes its binding', () => {
+  for (const prefix of ['', 'export ']) {
+    const a = analyzeModule(prefix + 'import api = require("./dep.cjs");', { file: 'a.ts' });
+    assert.deepEqual(a.requires.map(r => r.specifier), ['./dep.cjs']);
+    assert.deepEqual(a.exports.map(e => e.name), prefix ? ['api'] : []);
+  }
+});

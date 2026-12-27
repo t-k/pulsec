@@ -430,6 +430,8 @@ static char *value(Json *obj, const char *key) {
 
 typedef struct {
   bool node_format, bundler;
+  Module *bundler_importer;
+  bool bundler_require;
   Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
   /* baseUrlの絶対パス。pathsの基準になり、相対でない指定子をnode_modulesより先に探す。 */
@@ -553,13 +555,13 @@ static const char *contained_file(Arena *a, const char *root, const char *path) 
 }
 
 /* TypeScriptが型を読むファイル。JavaScriptを指すパスは、隣の型宣言へ読み替える。JavaScript自体は返さない。 */
-static const char *typed_file(Arena *a, const char *path, bool implicit_extension) {
+static const char *typed_file(Arena *a, const char *path, bool implicit_extension, bool explicit_target) {
   size_t n = strlen(path), cut = js_extension_len((const uint8_t *)path, n);
-  if (ends(path, ".d.ts"))
-    cut = 5;
-  else if (ends(path, ".d.mts") || ends(path, ".d.cts"))
-    cut = 6;
-  else if (ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts"))
+  if (ends(path, ".d.ts") || ends(path, ".d.mts") || ends(path, ".d.cts")) {
+    if (explicit_target && regular(path))
+      return path;
+    cut = ends(path, ".d.ts") ? 5 : 6;
+  } else if (ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts"))
     return regular(path) ? path : NULL;
   if (!cut && !implicit_extension)
     return NULL;
@@ -650,13 +652,16 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
                 if (!k->key)
                   break;
                 if (!strncmp(k->key, "types@", 6) &&
-                    !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6)))
-                  break;
+                    !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6))) {
+                  *stop = true;
+                  return NULL;
+                }
+                if (active)
+                  continue;
                 if (eq(k->key, "types") || eq(k->key, "default") ||
                     ((mode == LOOKUP_NODE_IMPORT || mode == LOOKUP_NODE_REQUIRE) && eq(k->key, "node")) ||
                     eq(k->key, mode == LOOKUP_NODE_REQUIRE || mode == LOOKUP_BUNDLER_REQUIRE ? "require" : "import")) {
                   active = k;
-                  break;
                 }
               }
               target = active;
@@ -665,7 +670,13 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
             if (!target || target->kind != '"' || strncmp(target->value, "./", 2) ||
                 !is_package_entry((const uint8_t *)target->value, strlen(target->value)))
               return NULL;
-            return contained_file(a, pkg_root, typed_file(a, join(a, pkg_root, target->value), false));
+            const char *path = join(a, pkg_root, target->value);
+            const char *typed = typed_file(a, path, false, true);
+            /* Only a contained JavaScript export without a sibling type can defer to @types. */
+            if (!typed && !definitely_typed && js_extension_len((const uint8_t *)path, strlen(path)) &&
+                contained_file(a, pkg_root, path))
+              *stop = false;
+            return contained_file(a, pkg_root, typed);
           }
           const char *entry = NULL;
           if (target && target->kind == '"') {
@@ -700,18 +711,20 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
               entry = fallback;
           }
           if (entry && is_package_entry((const uint8_t *)entry, strlen(entry))) {
-            found = contained_file(a, pkg_root, typed_file(a, join(a, pkg_root, entry), false));
+            found = contained_file(a, pkg_root, typed_file(a, join(a, pkg_root, entry), false, true));
             if (found)
               return found;
             untyped_export = true;
           }
         }
+        if (slash && (ends(base, ".d.ts") || ends(base, ".d.mts") || ends(base, ".d.cts")))
+          return contained_file(a, pkg_root, typed_file(a, base, false, false));
       }
     }
     /* .mjsと.cjsの型は、対応する.mts・.ctsと、その宣言ファイルだけが持つ。拡張子を省いた指定子には補わない。 */
     if (relative && (mode == LOOKUP_NODE_IMPORT || ends(base, ".jsx") ||
                      ends(base, ".d.ts") || ends(base, ".d.mts") || ends(base, ".d.cts")))
-      return typed_file(a, base, false);
+      return typed_file(a, base, false, false);
     bool esm = ends(base, ".mjs"), cjs = ends(base, ".cjs"), jsx = ends(base, ".jsx");
     if (ends(base, ".js") || esm || cjs || jsx)
       *strrchr(base, '.') = 0;
@@ -740,6 +753,8 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
     const char *entry = value(pkg, config ? "tsconfig" : "typings");
     if (!entry && !config)
       entry = value(pkg, "types");
+    const char *type = value(pkg, "type");
+    bool implicit = mode != LOOKUP_NODE_IMPORT || !type || !eq(type, "module");
     if (entry && entry[0]) {
       if (!is_package_entry((const uint8_t *)entry, strlen(entry))) {
         *stop = true;
@@ -748,11 +763,9 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       char *joined = join(a, base, entry);
       const char *candidate = joined;
       if (!config && !regular(joined)) {
-        const char *type = value(pkg, "type");
-        bool implicit = mode != LOOKUP_NODE_IMPORT || !type || !eq(type, "module");
-        candidate = typed_file(a, joined, implicit);
+        candidate = typed_file(a, joined, implicit, false);
         if (implicit && !candidate && directory(joined))
-          candidate = typed_file(a, join(a, joined, "index"), true);
+          candidate = typed_file(a, join(a, joined, "index"), true, false);
       }
       found = contained_file(a, base, candidate);
       if (!found && candidate && regular(candidate)) {
@@ -764,9 +777,9 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       const char *main = value(pkg, "main");
       if (is_package_entry((const uint8_t *)main, strlen(main))) {
         char *joined = join(a, base, main);
-        const char *typed = typed_file(a, joined, true);
-        if (!typed && directory(joined))
-          typed = typed_file(a, join(a, joined, "index"), true);
+        const char *typed = typed_file(a, joined, implicit, false);
+        if (implicit && !typed && directory(joined))
+          typed = typed_file(a, join(a, joined, "index"), true, false);
         found = contained_file(a, base, typed);
         if (typed && !found)
           *stop = true;
@@ -1684,6 +1697,10 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     const char *mapped = star ? format(a, "%.*s%s%s", (int)(star - j->value), j->value, capture, star + 1) : j->value;
     const char *paths_base = config->base_url ? config->base_url : config->base;
     const char *spec = join(a, paths_base, mapped);
+    if ((ends(spec, ".d.ts") || ends(spec, ".d.mts") || ends(spec, ".d.cts")) && regular(spec)) {
+      target = spec;
+      break;
+    }
     edge->target = first_candidate(p, paths_base, spec);
     if (!edge->target)
       target = locate(a, paths_base, spec, false, LOOKUP_AUX);
@@ -1697,9 +1714,25 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
   if (!target && !edge->target && !edge->reference) {
     edge->target = first_candidate(p, dir, edge->spec);
     if (!edge->target) {
+      /* Forwarding edges may be resolved after another importer has been processed. */
+      if (config->bundler && use_paths && config->bundler_importer != m) {
+        config->bundler_importer = m;
+        config->bundler_require = ends(m->path, ".cts");
+        if (!config->bundler_require && !ends(m->path, ".mts")) {
+          config->bundler_require = config->module && !strcasecmp(config->module, "commonjs");
+          for (const char *scope = dir; !eq(scope, "/") && !ends(scope, "/node_modules"); scope = parent(a, scope)) {
+            const char *pkg = join(a, scope, "package.json");
+            if (!regular(pkg))
+              continue;
+            const char *kind = value(read_json(a, pkg), "type");
+            if (kind && (eq(kind, "module") || eq(kind, "commonjs")))
+              config->bundler_require = eq(kind, "commonjs");
+            break;
+          }
+        }
+      }
       LookupMode mode = config->node_format ? (m->disallow_import_meta ? LOOKUP_NODE_REQUIRE : LOOKUP_NODE_IMPORT)
-                        : config->bundler && (ends(m->path, ".cts") ||
-                          (!ends(m->path, ".mts") && config->module && !strcasecmp(config->module, "commonjs"))) ? LOOKUP_BUNDLER_REQUIRE
+                        : config->bundler && use_paths && config->bundler_require ? LOOKUP_BUNDLER_REQUIRE
                         : config->bundler ? LOOKUP_BUNDLER
                         : LOOKUP_NODE10;
       target = locate(a, dir, edge->spec, false, mode);
@@ -1949,6 +1982,7 @@ bool load_project(Project *p, const char *path) {
   bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
   c.node_format = node_format;
   /* TypeScript 6 defaults all other supported module kinds to Bundler. */
+  bool explicit_bundler = c.resolution && !strcasecmp(c.resolution, "bundler");
   if (!c.resolution)
     c.resolution = node_format ? c.module : "bundler";
   c.bundler = !strcasecmp(c.resolution, "bundler");
@@ -1957,7 +1991,7 @@ bool load_project(Project *p, const char *path) {
   if (!p->lint && c.strict_member && !p->strict)
     widened = c.strict_member;
   /* この条件の下では、allowSyntheticDefaultImportsは明示しなくても有効になる。 */
-  else if (!p->lint && c.synthetic_default && !c.es_interop && !c.bundler &&
+  else if (!p->lint && c.synthetic_default && !c.es_interop && !explicit_bundler &&
            !(c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16") ||
                           !strcasecmp(c.module, "preserve"))))
     widened = "allowSyntheticDefaultImports";

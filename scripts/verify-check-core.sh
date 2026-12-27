@@ -21,7 +21,7 @@ expected=$(tr -s '[:space:]' ' ' <<'EOF'
 {
   let res = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                           n_types n_elems n_props src dst fuel;
-  GR.write query (Some (n_types, n_elems, n_props, src, dst, fuel, res));
+  GR.write query (Some (snapshot s_k s_f s_m s_a s_b s_e s_pk s_pt s_pf, n_types, n_elems, n_props, src, dst, fuel, res));
   res
 }
 EOF
@@ -35,6 +35,20 @@ for module in PulsecTypeSets PulsecTypeFlow PulsecTypeIR PulsecTypeOps PulsecStm
   "$fstar" --report_assumes error --include proof/fstar --cache_checked_modules \
     --cache_dir "$work/cache" "proof/fstar/$module.fst"
 done
+
+# The assignment proof must reject swapping union offsets and lengths.
+mutant="$work/PulsecStmtCheck.fst"
+sed '/^fn exec_assign$/,/^}$/s/query_subtype #query kinds flags masks data_a data_b/query_subtype #query kinds flags masks data_b data_a/' "$stmt" >"$mutant"
+if cmp -s "$stmt" "$mutant" || "$fstar" --report_assumes error --include proof/fstar \
+    --cache_dir "$work/cache" "$mutant" >"$work/swap.log" 2>&1; then
+  echo "Missing or verified exec_assign graph swap mutant" >&2
+  exit 1
+fi
+if ! grep -q 'assign_spec' "$work/swap.log"; then
+  cat "$work/swap.log" >&2
+  exit 1
+fi
+
 "$fstar" --report_assumes error --include proof/fstar --cache_dir "$work/cache" \
   --codegen KrmlC \
   --custard_entry PulsecTypeSets.subset \
