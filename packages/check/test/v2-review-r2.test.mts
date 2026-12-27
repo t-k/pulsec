@@ -775,3 +775,53 @@ check('r22b returned predicate must guard the same parameter', `
   interface D { tag(): (this: number, x: unknown, y: unknown) => x is string }
   class C implements D { tag(): (this: number, x: unknown, y: unknown) => y is string { return run } }
 `, 'unsupported')
+
+for (const valid of [true, false]) {
+  const expected = valid ? 0 : 'unsupported'
+  for (const key of ['string', 'number']) {
+    check(`r23b instantiated ${key} index valid=${valid}`, `
+      interface Row { ${valid ? '[k: ' + key + ']: number;' : ''} n: number }
+      interface Dict<T> { [k: ${key}]: T; n: T }
+      interface D { tag(): Dict<number> }
+      class C implements D { tag(): Row { return { n: 0 } } }
+    `, expected)
+  }
+  check(`r23b instantiated exact optional valid=${valid}`, `
+    interface Box<T> { n: T }
+    interface D { tag(): { n?: number } }
+    class C implements D { tag(): Box<${valid ? 'number' : 'undefined'}> { return { n: ${valid ? '0' : 'undefined'} } } }
+  `, expected, true)
+  check(`r23b nested predicate valid=${valid}`, `
+    interface R { guard(x: unknown, y: unknown): ${valid ? 'x' : 'y'} is string }
+    declare const r: R
+    interface D { tag(): { guard(x: unknown, y: unknown): x is string } }
+    class C implements D { tag(): R { return r } }
+  `, expected)
+  check(`r23b nested assertion valid=${valid}`, `
+    interface R { guard(x: unknown): ${valid ? 'asserts x is string' : 'x is string'} }
+    declare const r: R
+    interface D { tag(): { guard(x: unknown): asserts x is string } }
+    class C implements D { tag(): R { return r } }
+  `, expected)
+  const tuple = `(...xs: [${valid ? 'unknown' : 'string'}, ...number[]])`
+  const generic = valid ? '<T>(this: number, x: T)' : '(this: number, x: string)'
+  const receiver = `(this: ${valid ? 'number' : 'string'})`
+  for (const [name, actual, target] of [
+    ['rest tuple', tuple, '(...xs: [unknown, ...number[]])'],
+    ['generic', generic, '<T>(this: number, x: T)'],
+    ['rest receiver', receiver, '(this: number, ...args: any[])'],
+  ]) {
+    check(`r23b ${name} valid=${valid}`, `
+      declare function run${actual}: number
+      interface D { tag(): ${target} => number }
+      class C implements D { tag(): ${actual} => number { return run } }
+    `, expected)
+  }
+  for (const absent of ['null', 'undefined']) {
+    check(`r23b projected ${absent} valid=${valid}`, `
+      interface Methods { run: (() => string) | ${absent} }
+      declare const run: Methods['run']
+      const text: ${valid ? 'string | undefined' : 'string'} = run?.()
+    `, valid ? 0 : 2322)
+  }
+}

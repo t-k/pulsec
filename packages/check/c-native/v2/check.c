@@ -51522,7 +51522,30 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   }
   if (a == b)
     return true;
+  if (x.kind == TYPE_RECORD && y.kind == TYPE_APPLICATION) {
+    TypeId target = concrete_record(c, b, 0);
+    V2Type record = c->graph.types[target];
+    if (record.kind == TYPE_RECORD && (record.base || record.number_index))
+      return overload_related(c, a, target, depth + 1);
+  }
+  if (x.kind == TYPE_APPLICATION && y.kind == TYPE_RECORD && !y.signature && !y.construct) {
+    TypeId source = concrete_record(c, a, 0);
+    if (source <= TYPE_POISON || c->graph.types[source].kind != TYPE_RECORD)
+      return false;
+    return overload_related(c, source, b, depth + 1);
+  }
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD) {
+    /* Structural comparison can discard a method's assertion or subject. */
+    for (Property *p = y.properties; p; p = p->next) {
+      Signature *need = c->graph.types[p->type].signature;
+      if (!need || (!need->predicate && !need->asserts))
+        continue;
+      Property *q = member(x, p->name);
+      Signature *have = q ? c->graph.types[q->type].signature : NULL;
+      if (have && (have->asserts != need->asserts || have->predicate_index != need->predicate_index ||
+                   (need->predicate && !have->predicate)))
+        return false;
+    }
     /* Named interfaces cannot infer an index signature from their fields. */
     if (x.literal && !x.base && (y.base || (y.number_index && !x.number_index)))
       return false;
@@ -51666,7 +51689,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
         continue;
       if (xf.signature->rest && c->graph.types[xp].literal && eq(c->graph.types[xp].literal, "rest tuple") &&
           c->graph.types[yp].literal && eq(c->graph.types[yp].literal, "rest tuple") &&
-          overload_related(c, xp, yp, depth + 1))
+          (overload_related(c, yp, xp, depth + 1) ||
+           ((yf.signature->method || !c->project->strict) && overload_related(c, xp, yp, depth + 1))))
         continue;
       ok = false;
     }
@@ -51693,8 +51717,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       depth < 16) {
     bool ok = true;
     for (uint32_t j = 0; ok && j < x.aliasCount; j++)
-      ok = overload_related(c, x.aliasTypeArguments[j], y.aliasTypeArguments[j], depth + 1) ||
-           overload_related(c, y.aliasTypeArguments[j], x.aliasTypeArguments[j], depth + 1);
+      ok = overload_related(c, x.aliasTypeArguments[j], y.aliasTypeArguments[j], depth + 1);
     if (ok)
       return true;
   }
@@ -52079,20 +52102,6 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     }
     return common;
   }
-  if (x.kind == TYPE_APPLICATION && y.kind == TYPE_RECORD && !y.signature && !y.base) {
-    V2Type shape = c->graph.types[x.base];
-    if (shape.kind != TYPE_RECORD || shape.base || shape.signature)
-      return false;
-    for (Property *p = shape.properties; p; p = p->next) {
-      Property *q = member(y, p->name);
-      if (!q && p->optional)
-        continue;
-      if (!q || q->owner != p->owner ||
-          !overload_related(c, p->type, q->type, depth + 1))
-        return false;
-    }
-    return true;
-  }
   if (x.kind == TYPE_DEFERRED && x.intersection) {
     if (y.all_keys && y.base == TYPE_ANY)
       for (uint32_t k = 0; k < x.aliasCount; k++)
@@ -52166,7 +52175,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     return overload_related(c, x.aliasTypeArguments[2], b, depth + 1) &&
            overload_related(c, x.aliasTypeArguments[3], b, depth + 1);
   if (x.kind == TYPE_PARAMETER || y.kind == TYPE_PARAMETER)
-    return true;
+    return x.kind == TYPE_PARAMETER && x.base > TYPE_POISON &&
+        v2_relate(&c->graph, x.base, b) == REL_TRUE;
   if (y.kind == TYPE_APPLICATION && y.base == a && y.count == x.parameter_count)
     return !memcmp(x.parameters, y.members, y.count * sizeof(TypeId));
   if (x.kind == TYPE_UNION || y.kind == TYPE_UNION) {
@@ -52201,6 +52211,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.signature && y.signature && (x.kind == TYPE_FUNCTION || (x.kind == TYPE_RECORD && !x.properties)) &&
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && !y.properties))) {
     Signature *left = x.signature, *right = y.signature;
+    if (left->this_type && left->this_type != TYPE_VOID && right->this_type &&
+        v2_relate(&c->graph, right->this_type, left->this_type) != REL_TRUE)
+      return false;
     if (!left->overload && !right->overload && right->rest && right->count == 1 &&
         c->graph.types[right->parameters[0]].kind == TYPE_ARRAY && c->graph.types[right->parameters[0]].base == TYPE_ANY)
       return overload_related(c, left->result, right->result, depth + 1);
@@ -52217,6 +52230,10 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
           if (owner.parameters[j] == to && v2_relate(&c->graph, from, to) != REL_TRUE)
             return false;
       }
+      if (left->type_count == 1 && right->type_count == 1 && left->type_params && right->type_params &&
+          from == right->type_params[0] && to == left->type_params[0] &&
+          c->graph.types[from].base == c->graph.types[to].base)
+        continue;
       if (!overload_related(c, from, to, depth + 1))
         return false;
     }
@@ -52597,7 +52614,9 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
       for (Signature *s = have; s; s = s->overload) {
         if (s->this_type && s->this_type != TYPE_VOID && need->this_type && v2_relate(&c->graph, need->this_type, s->this_type) != REL_TRUE)
           continue;
-        if (need->predicate && (!s->predicate || !overload_related(c, s->predicate, need->predicate, 0)))
+        if ((need->predicate || need->asserts) &&
+            (s->asserts != need->asserts || s->predicate_index != need->predicate_index ||
+             (need->predicate && (!s->predicate || !overload_related(c, s->predicate, need->predicate, 0)))))
           continue;
         if (s->rest && s->count == 1 && c->graph.types[s->parameters[0]].kind == TYPE_TUPLE) {
           V2Type tuple = c->graph.types[s->parameters[0]];
@@ -53526,8 +53545,13 @@ static bool function(Checker *c, uint32_t i, uint32_t j) {
           !overload_related(c, sig->result, sres, 0) &&
           !overload_related(c, sig->result, s->result, 0) &&
           v2_relate(&c->graph, sig->result, s->result) != REL_TRUE &&
-          v2_relate(&c->graph, sig->result, sres) != REL_TRUE)
-        return decline(c, i, "unsupported overload return relation");
+          v2_relate(&c->graph, sig->result, sres) != REL_TRUE) {
+        TypeId erased = sig->result;
+        for (uint32_t j = 0; sig->type_params && j < sig->type_count; j++)
+          erased = v2_instantiate(&c->graph, erased, (TypeMapper){sig->type_params[j], TYPE_ANY});
+        if (!overload_related(c, s->result, erased, 0) && !overload_related(c, erased, s->result, 0))
+          return decline(c, i, "unsupported overload return relation");
+      }
     }
     if (sig->result == TYPE_POISON)
       return false;
@@ -59869,6 +59893,19 @@ static bool check_statement(Checker *c, uint32_t i) {
         c->graph.types[c->graph.types[result].base].conditional &&
         satisfies_constraint(c, c->graph.types[result].base, c->graph.types[expected].base, 0))
       application = true;
+    if (result != TYPE_POISON && !application && !diagnosed && expected &&
+        c->graph.types[result].kind == TYPE_FUNCTION && c->graph.types[expected].kind == TYPE_FUNCTION) {
+      Signature *have = c->graph.types[result].signature, *need = c->graph.types[expected].signature;
+      if (have && need && have->rest && need->rest && have->count == 1 && need->count == 1 &&
+          !have->generic && !need->generic && !have->overload && !need->overload &&
+          have->result == need->result && have->this_type == need->this_type &&
+          !need->predicate && !need->asserts) {
+        V2Type tuple = c->graph.types[need->parameters[0]];
+        if (tuple.literal && eq(tuple.literal, "rest tuple") &&
+            overload_related(c, need->parameters[0], have->parameters[0], 0))
+          application = true;
+      }
+    }
     if (result == TYPE_POISON || (!application && !diagnosed && expected && check_type(c, i, result, expected, false) == TYPE_POISON)) {
       return decline(c, expression, "unsupported return type relation");
     }
@@ -61733,6 +61770,16 @@ static bool validate_pending(Checker *c, bool tracing, int pass) {
           continue;
         }
       }
+      /* Erase only the binders of the overload and its implementation. */
+      TypeMapper *erase = NULL;
+      for (unsigned side = 0; side < 2; side++) {
+        Signature *fn = side ? sig : s;
+        for (uint32_t j = 0; fn->type_params && j < fn->type_count; j++) {
+          TypeMapper *next = NEW(c->graph.arena, TypeMapper);
+          *next = (TypeMapper){fn->type_params[j], TYPE_ANY, erase};
+          erase = next;
+        }
+      }
       if (sig->rest && sig->count == 1 && !s->rest && c->graph.types[sig->parameters[0]].kind == TYPE_UNION) {
         V2Type choices = c->graph.types[sig->parameters[0]];
         bool matched = false;
@@ -61742,8 +61789,14 @@ static bool validate_pending(Checker *c, bool tracing, int pass) {
               !v2_check_overload_tuple_arity_ok(s->count, s->required, tuple.count, tuple.optional_count))
             continue;
           matched = true;
-          for (uint32_t k = 0; k < s->count && matched; k++)
+          for (uint32_t k = 0; k < s->count && matched; k++) {
             matched = overload_related(c, s->parameters[k], tuple.members[k], 0);
+            if (!matched && erase) {
+              TypeId from = v2_instantiate(&c->graph, s->parameters[k], *erase);
+              TypeId to = v2_instantiate(&c->graph, tuple.members[k], *erase);
+              matched = overload_related(c, from, to, 0);
+            }
+          }
         }
         if (!matched)
           return decline(c, i, "incompatible tuple union overload");
@@ -61877,6 +61930,12 @@ static bool validate_pending(Checker *c, bool tracing, int pass) {
             !overload_related(c, sig->parameters[k], spar, 0) &&
             !overload_related(c, s->parameters[k], sig->parameters[k], 0) &&
             !overload_related(c, sig->parameters[k], s->parameters[k], 0)) {
+          if (erase) {
+            TypeId from = v2_instantiate(&c->graph, s->parameters[k], *erase);
+            TypeId to = v2_instantiate(&c->graph, sig->parameters[k], *erase);
+            if (overload_related(c, from, to, 0) || overload_related(c, to, from, 0))
+              continue;
+          }
           uint32_t param = child(c, i, 1 + sig->async + sig->generator + sig->type_count + k);
           V2Type target = c->graph.types[sig->parameters[k]];
           if (target.kind != TYPE_DEFERRED || !target.parameter ||

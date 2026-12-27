@@ -528,13 +528,18 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
   const baseDir = dirname(fromFile)
   if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../') || isAbsolute(spec)) {
     const cand = resolve(baseDir, spec)
-    if (isFile(cand)) return cand
-    if (!cand.endsWith('.json') && isFile(cand + '.json')) return cand + '.json'
-    if (isDirectory(cand) && isFile(join(cand, 'tsconfig.json'))) return join(cand, 'tsconfig.json')
+    const candidates = [cand]
+    if (!cand.endsWith('.json')) candidates.push(cand + '.json')
+    candidates.push(join(cand, 'tsconfig.json'))
+    for (const file of candidates) {
+      probeReadFile(probes, seen, file)
+      if (isFile(file)) return file
+    }
     return cand
   }
   const parsed = splitPackageSpecifier(spec)
-  if (!parsed) {
+  // Dotted package roots can resolve through extension substitution before JSON fallback.
+  if (!parsed || (parsed.subpath === '.' && parsed.name.includes('.'))) {
     onUnsupported()
     return null
   }
@@ -549,16 +554,16 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       if (ancestor === dirname(ancestor)) break
     }
     for (const dir of createRequire(fromFile).resolve.paths(spec) ?? []) {
-      if (parsed.subpath === '.') {
-        const directJson = join(dir, parsed.name + '.json')
-        probeReadFile(probes, seen, directJson)
-        if (isFile(directJson)) return directJson
-      }
       const root = join(dir, parsed.name)
       const manifest = join(root, 'package.json')
       probeReadFile(probes, seen, manifest)
       const present = isFile(manifest)
       const pkg = present ? JSON.parse(readFileSync(manifest, 'utf8')) : {}
+      if (parsed.subpath === '.' && pkg.exports == null) {
+        const directJson = join(dir, parsed.name + '.json')
+        probeReadFile(probes, seen, directJson)
+        if (isFile(directJson)) return directJson
+      }
       const candidates = packageTsconfigCandidates(root, pkg, parsed.subpath, version, onUnsupported, nested => {
         probeReadFile(probes, seen, nested)
         if (isFile(nested)) onUnsupported()
@@ -604,6 +609,14 @@ function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string
     probes.push(['readFile', filePath, digest(readFileSync(filePath))])
   } catch {
     probes.push(['readFile', filePath, keyOf([undefined])])
+    return
+  }
+  // A byte-identical symlink replacement can change relative config resolution.
+  try {
+    probes.push(['realpath', filePath, keyOf([realpathSync.native(filePath)])])
+  } catch {
+    // An unresolved path must never match a replayed realpath fingerprint.
+    probes.push(['realpath', filePath, false])
   }
 }
 

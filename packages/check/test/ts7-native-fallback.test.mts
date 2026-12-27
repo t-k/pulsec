@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1952,6 +1952,64 @@ for (const [label, spec, selected, cacheable, files] of [
     assert.deepEqual(fresh.map(d => d.code), [2322])
     const disk = createProject(options)
     for (const project of [memory, disk]) {
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, 0)
+    }
+  })
+}
+
+const looseConfig = '{"compilerOptions":{"strictNullChecks":false}}'
+const strictConfig = '{"compilerOptions":{"strictNullChecks":true}}'
+const linkedConfig = '{"extends":"../../shared.json"}'
+for (const [label, spec, files, cacheable, mutate] of [
+  ['directory replaced by symlink', 'cfg', {
+    'app/node_modules/cfg/tsconfig.json': linkedConfig,
+    'packages/cfg/tsconfig.json': linkedConfig,
+    'app/shared.json': looseConfig,
+    'shared.json': strictConfig,
+  }, true, (dir: string) => {
+    const root = join(dir, 'app/node_modules/cfg')
+    rmSync(root, { recursive: true })
+    symlinkSync(join(dir, 'packages/cfg'), root, 'dir')
+  }],
+  ...['cfg.json', 'cfg.js'].map(name => [name, name, {
+    'app/node_modules/cfg.json': looseConfig,
+    ['app/node_modules/' + name + '.json']: strictConfig,
+  }, false, (dir: string) => writeFileSync(join(dir, 'app/node_modules/cfg.json'), strictConfig)] as const),
+  ['relative exact match', './configs/base', {
+    'app/configs/base.json': looseConfig,
+  }, true, (dir: string) => writeFileSync(join(dir, 'app/configs/base'), strictConfig)],
+  ['exports added beside direct JSON', 'cfg', {
+    'app/node_modules/cfg.json': looseConfig,
+    'app/node_modules/cfg/strict.json': strictConfig,
+  }, true, (dir: string) => writeFileSync(join(dir, 'app/node_modules/cfg/package.json'), '{"exports":"./strict.json"}')],
+] as const) {
+  test('TS7 extends mutation: ' + label, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const { dir } = enterFakeTs7Project(t, {
+      files: {
+        'app/tsconfig.json': JSON.stringify({ extends: spec, files: ['main.ts'], compilerOptions: { types: [] } }),
+        'app/main.ts': 'export const v: string = null;',
+        ...files,
+      },
+    })
+    const tsconfig = join(dir, 'app/tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const memory = createProject({ tsconfig })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(createProject(options).check(), [])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), [])
+    assert.equal(warm.stats.hits, Number(cacheable))
+    mutate(dir)
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    for (const project of [memory, createProject(options)]) {
       assert.deepEqual(project.check(), fresh)
       assert.equal(project.stats.hits, 0)
     }
