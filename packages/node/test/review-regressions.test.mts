@@ -235,6 +235,15 @@ main("./tla.mjs");
       }
     });
   }
+  test('CommonJS preserves a runtime typeof import() of an ESM with top-level await', async t => {
+    const cwd = project(t, {
+      'a.cts': 'export const kind = typeof import("./dep.mjs");\nconsole.log(kind);\n',
+      'dep.mjs': 'await Promise.resolve();\nconsole.log("loaded");\n',
+    });
+    const code = transformFile(path.join(cwd, 'a.cts'))!.code;
+    assert.match(code, /typeof\s+import\(["']\.\/dep\.mjs["']\)/);
+    assertOutput(await viaRegister(cwd, 'a.cts'), 'object\nloaded');
+  });
   test('#4 import() stays in a CommonJS script without a package type', async t => {
     const cwd = project(t, { ...esmOnly, 'package.json': '{}', 'a.ts': 'const x: string = "only";\nimport(x).then((m: any) => console.log(m.v, typeof module));\n' });
     assertOutput(await viaRegister(cwd, 'a.ts'), 'only object');

@@ -164,7 +164,7 @@ function createBuiltinDelegate(
 
   // The built-in plugin reads the tsconfig by itself, so it does not know what only the plugin options say.
   function needsPluginOptions(delegation: Delegation): boolean {
-    if (delegation.reason === 'jsx') return false;
+    if (delegation.reason === 'jsx') return typeof options.tsconfig === 'string';
     return lowersSolidJsx(delegation) ||
       options.experimentalDecorators !== undefined ||
       options.emitDecoratorMetadata !== undefined ||

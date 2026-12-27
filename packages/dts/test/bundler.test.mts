@@ -674,3 +674,58 @@ test('string-literal export names survive declaration bundling', () => {
     assert.deepEqual(typecheckSingleDts(result.code, { 'use.ts': consumer }).map(d => d.code), [], result.code);
   }
 });
+
+test('project and bundle outputs respect filesystem case sensitivity before writing', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-case-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const a = path.join(tmp, 'Foo.ts');
+  const b = path.join(tmp, 'foo.tsx');
+  fs.writeFileSync(a, 'export type A = string;\n');
+  fs.writeFileSync(b, 'export type B = number;\n');
+  for (const bundle of [false, true]) {
+    const outDir = path.join(tmp, bundle ? 'bundle' : 'project');
+    const run = () => bundle
+      ? buildDeclarations({ bundle: true, entries: { Foo: a, foo: b }, outDir })
+      : emitProject({ inputs: [a, b], rootDir: tmp, outDir });
+    if (fs.existsSync(path.join(tmp, 'foo.ts'))) {
+      await assert.rejects(run, /Output path collision/);
+      assert.deepEqual(fs.readdirSync(outDir), []);
+    } else {
+      await run();
+      assert.deepEqual(fs.readdirSync(outDir).sort(), ['Foo.d.ts', 'foo.d.ts']);
+    }
+  }
+});
+
+test('JSX re-exports prefer .tsx then .ts then .d.ts', async () => {
+  const files: Record<string, string> = { 'src/index.ts': 'export * from "./dep.jsx";\n' };
+  for (const [ext, name] of [['d.ts', 'Declaration'], ['ts', 'Source'], ['tsx', 'Component']] as const) {
+    files[`src/dep.${ext}`] = `export type ${name} = string;\n`;
+    const result = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.ok(result.files.includes(`src/dep.${ext}`));
+    assert.match(result.code, new RegExp(`type ${name} = string`));
+  }
+});
+
+test('disk caches check contents even when size and mtime are unchanged', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-cache-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const entry = path.join(tmp, 'index.ts');
+  const outDir = path.join(tmp, 'types');
+  const cache = createDtsCache();
+  const project = () => emitProject({ inputs: [entry], rootDir: tmp, outDir, cache });
+  const write = (name: string) => {
+    fs.writeFileSync(entry, `export type ${name} = string;\n`);
+    fs.utimesSync(entry, 1700000000, 1700000000);
+  };
+  write('A');
+  await project();
+  assert.equal((await project()).cacheHits, 1);
+  write('B');
+  assert.equal((await project()).cacheMisses, 1);
+  assert.match(fs.readFileSync(path.join(outDir, 'index.d.ts'), 'utf8'), /type B/);
+  write('C');
+  assert.match(bundleDeclarationsSync({ entry, cache }).code, /type C/);
+  write('D');
+  assert.match((await bundleDeclarations({ entry, cache })).code, /type D/);
+});

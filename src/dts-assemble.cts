@@ -221,7 +221,7 @@ function resolveModuleSpec(fromFile: string, spec: string, fileMap: FileMap): st
   } else if (/\.cjs$/i.test(joined)) {
     candidates.push(joined.replace(/\.cjs$/i, '.cts'), joined.replace(/\.cjs$/i, '.d.cts'));
   } else if (/\.jsx$/i.test(joined)) {
-    candidates.push(joined.replace(/\.jsx$/i, '.tsx'), joined.replace(/\.jsx$/i, '.d.ts'));
+    candidates.push(joined.replace(/\.jsx$/i, '.tsx'), joined.replace(/\.jsx$/i, '.ts'), joined.replace(/\.jsx$/i, '.d.ts'));
   } else if (/\.js$/i.test(joined)) {
     candidates.push(
       joined.replace(/\.js$/i, '.ts'),

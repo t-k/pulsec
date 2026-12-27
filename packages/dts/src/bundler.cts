@@ -58,8 +58,8 @@ type PulsecDtsModule = {
 
 export interface DtsCacheInternal {
   readonly stats: { hits: number; misses: number };
-  getDisk(filePath: string, mtimeMs: number, size: number): { mtimeMs: number; size: number; result: EmitDeclarationResult } | null;
-  setDisk(filePath: string, mtimeMs: number, size: number, result: EmitDeclarationResult): void;
+  getDisk(filePath: string, mtimeMs: number, size: number, source: string | Uint8Array): { mtimeMs: number; size: number; result: EmitDeclarationResult } | null;
+  setDisk(filePath: string, mtimeMs: number, size: number, result: EmitDeclarationResult, source: string | Uint8Array): void;
   getMem(filePath: string, source: string | Uint8Array): { source: string | Uint8Array; result: EmitDeclarationResult } | null;
   setMem(filePath: string, source: string | Uint8Array, result: EmitDeclarationResult): void;
   invalidate(filePath: string): void;
@@ -179,23 +179,23 @@ function sourcesEqual(a: string | Uint8Array, b: string | Uint8Array): boolean {
  * Creates an incremental in-memory cache for `.d.ts` emission results.
  */
 function createDtsCache(): DtsCacheInternal {
-  const diskCache = new Map<string, { mtimeMs: number; size: number; result: EmitDeclarationResult }>();
+  const diskCache = new Map<string, { mtimeMs: number; size: number; source: string | Uint8Array; result: EmitDeclarationResult }>();
   const memCache = new Map<string, { source: string | Uint8Array; result: EmitDeclarationResult }>();
   const stats = { hits: 0, misses: 0 };
 
   return {
     stats,
-    getDisk(filePath: string, mtimeMs: number, size: number) {
+    getDisk(filePath: string, mtimeMs: number, size: number, source: string | Uint8Array) {
       const entry = diskCache.get(filePath);
-      if (entry && entry.mtimeMs === mtimeMs && entry.size === size) {
+      if (entry && entry.mtimeMs === mtimeMs && entry.size === size && sourcesEqual(entry.source, source)) {
         stats.hits++;
         return entry;
       }
       stats.misses++;
       return null;
     },
-    setDisk(filePath: string, mtimeMs: number, size: number, result: EmitDeclarationResult) {
-      diskCache.set(filePath, { mtimeMs, size, result });
+    setDisk(filePath: string, mtimeMs: number, size: number, result: EmitDeclarationResult, source: string | Uint8Array) {
+      diskCache.set(filePath, { mtimeMs, size, source, result });
     },
     getMem(filePath: string, source: string | Uint8Array) {
       const entry = memCache.get(filePath);
@@ -343,7 +343,7 @@ function emitMissingSync(
         cached = cache.getMem(file, source);
       } else {
         const st = sharedStats.get(file);
-        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size);
+        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size, source);
       }
       if (cached) {
         resultsByFile.set(file, cached.result);
@@ -366,7 +366,7 @@ function emitMissingSync(
           cache.setMem(file, toEmit[i].source, res);
         } else {
           const st = sharedStats.get(file);
-          if (st) cache.setDisk(file, st.mtimeMs, st.size, res);
+          if (st) cache.setDisk(file, st.mtimeMs, st.size, res, toEmit[i].source);
         }
       }
     }
@@ -404,7 +404,7 @@ async function emitMissingAsync(
         cached = cache.getMem(file, source);
       } else {
         const st = sharedStats.get(file);
-        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size);
+        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size, source);
       }
       if (cached) {
         resultsByFile.set(file, cached.result);
@@ -427,7 +427,7 @@ async function emitMissingAsync(
           cache.setMem(file, toEmit[i].source, res);
         } else {
           const st = sharedStats.get(file);
-          if (st) cache.setDisk(file, st.mtimeMs, st.size, res);
+          if (st) cache.setDisk(file, st.mtimeMs, st.size, res, toEmit[i].source);
         }
       }
     }
@@ -674,6 +674,16 @@ async function bundleEntries(options: BundleEntriesOptions): Promise<BundleEntri
   };
 }
 
+function outputPathKey(outDir: string): (dest: string) => string {
+  const probe = fs.mkdtempSync(path.join(outDir, '.pulsec-case-'));
+  try {
+    const alternate = path.join(outDir, path.basename(probe).replace('.pulsec-', '.PULSEC-'));
+    return fs.existsSync(alternate) ? dest => dest.toLowerCase() : dest => dest;
+  } finally {
+    fs.rmdirSync(probe);
+  }
+}
+
 function isWithinDir(baseReal: string, targetPath: string): boolean {
   const rel = path.relative(baseReal, targetPath);
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
@@ -797,6 +807,7 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
   const outDirReal = fs.realpathSync(outDirAbs);
 
   const planned: Array<{ file: string; dest: string }> = [];
+  const keyForOutput = outputPathKey(outDirReal);
   const seenDest = new Map<string, string>();
   const seenRealDest = new Map<string, string>();
   for (let i = 0; i < files.length; i++) {
@@ -807,14 +818,15 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     const rel = path.relative(rootDirReal, f);
     const dest = path.resolve(outDirReal, toDtsPath(rel));
     assertSafeOutputTarget(outDirReal, dest);
-    if (seenDest.has(dest)) {
-      throw new Error(`Output path collision: ${seenDest.get(dest)} and ${f} both map to ${dest}`);
+    const destKey = keyForOutput(dest);
+    if (seenDest.has(destKey)) {
+      throw new Error(`Output path collision: ${seenDest.get(destKey)} and ${f} both map to ${dest}`);
     }
-    const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+    const canonicalDest = keyForOutput(resolveCanonicalDest(outDirReal, dest));
     if (seenRealDest.has(canonicalDest)) {
       throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
     }
-    seenDest.set(dest, f);
+    seenDest.set(destKey, f);
     seenRealDest.set(canonicalDest, f);
     planned.push({ file: f, dest });
   }
@@ -828,14 +840,13 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     planned.map(async p => {
       const key = toPosix(p.file);
       if (cache) {
-        const st = await fsp.stat(p.file);
-        const hit = cache.getDisk(key, st.mtimeMs, st.size);
+        const [st, buf] = await Promise.all([fsp.stat(p.file), fsp.readFile(p.file)]);
+        const hit = cache.getDisk(key, st.mtimeMs, st.size, buf);
         if (hit) {
           cacheHits++;
           return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: null as Buffer | null, cachedResult: hit.result };
         }
         cacheMisses++;
-        const buf = await fsp.readFile(p.file);
         return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: buf, cachedResult: null as EmitDeclarationResult | null };
       }
       cacheMisses++;
@@ -863,7 +874,7 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
       const item = toEmitMeta[i];
       const res = emitted[i];
       resultsByFile.set(item.key, res);
-      if (cache) cache.setDisk(item.key, item.mtimeMs, item.size, res);
+      if (cache) cache.setDisk(item.key, item.mtimeMs, item.size, res, toEmit[i].source);
     }
   }
 
@@ -946,6 +957,7 @@ async function buildDeclarations(
         const outDirReal = fs.realpathSync(outDirAbs);
         // Pre-validate all output targets and detect string/symlink collisions before writing any file.
         const plannedWrites: Array<{ name: string; dest: string }> = [];
+        const keyForOutput = outputPathKey(outDirReal);
         const seenDest = new Map<string, string>();
         const seenRealDest = new Map<string, string>();
         for (let i = 0; i < entryNames.length; i++) {
@@ -955,14 +967,15 @@ async function buildDeclarations(
             : `${name}.d.ts`;
           const dest = path.resolve(outDirReal, fileName);
           assertSafeOutputTarget(outDirReal, dest);
-          if (seenDest.has(dest)) {
-            throw new Error(`Output path collision: "${seenDest.get(dest)}" and "${name}" both map to ${dest}`);
+          const destKey = keyForOutput(dest);
+          if (seenDest.has(destKey)) {
+            throw new Error(`Output path collision: "${seenDest.get(destKey)}" and "${name}" both map to ${dest}`);
           }
-          const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+          const canonicalDest = keyForOutput(resolveCanonicalDest(outDirReal, dest));
           if (seenRealDest.has(canonicalDest)) {
             throw new Error(`Output path collision via symlink: "${seenRealDest.get(canonicalDest)}" and "${name}" both map to ${canonicalDest}`);
           }
-          seenDest.set(dest, name);
+          seenDest.set(destKey, name);
           seenRealDest.set(canonicalDest, name);
           plannedWrites.push({ name, dest });
         }

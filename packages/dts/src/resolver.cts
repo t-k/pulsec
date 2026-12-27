@@ -60,7 +60,7 @@ function compileExternalMatcher(external: ExternalOption | undefined): (spec: st
       strings.add(item);
       prefixes.push(item.endsWith('/') ? item : `${item}/`);
     } else if (item instanceof RegExp) {
-      regexes.push(item);
+      regexes.push(item.global || item.sticky ? new RegExp(item) : item);
     }
   }
   return (spec: string): boolean => {
@@ -69,6 +69,7 @@ function compileExternalMatcher(external: ExternalOption | undefined): (spec: st
       if (spec.startsWith(prefixes[i])) return true;
     }
     for (let i = 0; i < regexes.length; i++) {
+      if (regexes[i].global || regexes[i].sticky) regexes[i].lastIndex = 0;
       if (regexes[i].test(spec)) return true;
     }
     return false;
@@ -153,7 +154,7 @@ class FastModuleResolver {
     } else if (/\.cjs$/i.test(basePath)) {
       candidates.push(basePath.replace(/\.cjs$/i, '.cts'), basePath.replace(/\.cjs$/i, '.d.cts'));
     } else if (/\.jsx$/i.test(basePath)) {
-      candidates.push(basePath.replace(/\.jsx$/i, '.tsx'), basePath.replace(/\.jsx$/i, '.d.ts'));
+      candidates.push(basePath.replace(/\.jsx$/i, '.tsx'), basePath.replace(/\.jsx$/i, '.ts'), basePath.replace(/\.jsx$/i, '.d.ts'));
     } else if (/\.js$/i.test(basePath)) {
       candidates.push(
         basePath.replace(/\.js$/i, '.ts'),

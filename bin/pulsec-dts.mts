@@ -1,13 +1,23 @@
 #!/usr/bin/env node
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import type * as DtsApi from '../dts.js';
 
 const require = createRequire(import.meta.url);
 const { bundleDeclarations, emitDeclarations } = require('../dts.cjs') as typeof DtsApi;
+
+function outputPathKey(outDir: string): (dest: string) => string {
+  const probe = mkdtempSync(join(outDir, '.pulsec-case-'));
+  try {
+    const alternate = join(outDir, basename(probe).replace('.pulsec-', '.PULSEC-'));
+    return existsSync(alternate) ? dest => dest.toLowerCase() : dest => dest;
+  } finally {
+    rmdirSync(probe);
+  }
+}
 
 function isWithinDir(baseReal: string, targetPath: string): boolean {
   const rel = relative(baseReal, targetPath);
@@ -131,6 +141,7 @@ try {
 
     // Pre-validate all input/output paths and check for collisions before writing anything.
     const planned: Array<{ file: string; dest: string }> = [];
+    const keyForOutput = outputPathKey(outDirReal);
     const seenDest = new Map<string, string>();
     for (const f of files) {
       if (!isWithinDir(rootDirReal, f)) {
@@ -139,10 +150,11 @@ try {
       const rel = relative(rootDirReal, f);
       const dest = resolve(outDirReal, toDtsPath(rel));
       assertSafeOutputTarget(outDirReal, dest);
-      if (seenDest.has(dest)) {
-        throw new Error(`Output path collision: ${seenDest.get(dest)} and ${f} both map to ${dest}`);
+      const destKey = keyForOutput(dest);
+      if (seenDest.has(destKey)) {
+        throw new Error(`Output path collision: ${seenDest.get(destKey)} and ${f} both map to ${dest}`);
       }
-      seenDest.set(dest, f);
+      seenDest.set(destKey, f);
       planned.push({ file: f, dest });
     }
 

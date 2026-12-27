@@ -10414,8 +10414,14 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         mod_push_sm_anchor(m, sm_emit_line, sm_emit_col, sm_src_line, sm_src_col, 1U);
       }
       if (patches[pi].is_shorthand) {
-        /* Expand `{ y }` -> `{ y: renamed_y }` (Astra Must Fix #3) */
-        tmt_min_buf_append(&m->emitted, m->js + patches[pi].start, patches[pi].end - patches[pi].start);
+        /* A bare __proto__: value sets the prototype instead of creating an own property. */
+        const uint8_t *key = m->js + patches[pi].start;
+        size_t key_len = patches[pi].end - patches[pi].start;
+        if (key_len == 9U && memcmp(key, "__proto__", 9U) == 0) {
+          tmt_min_buf_append(&m->emitted, (const uint8_t *)"[\"__proto__\"]", 13U);
+        } else {
+          tmt_min_buf_append(&m->emitted, key, key_len);
+        }
         tmt_min_buf_append(&m->emitted, (const uint8_t *)": ", 2U);
       }
       tmt_min_buf_append(&m->emitted, (const uint8_t *)patches[pi].replacement, strlen(patches[pi].replacement));

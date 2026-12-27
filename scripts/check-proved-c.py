@@ -17,6 +17,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -405,10 +406,34 @@ BLOCKERS_REQUIRING_FORMAL_ALT = {"ALLOC"}
 
 def registered_cbmc_files(root=ROOT):
     sh = root / "scripts/verify-cbmc.sh"
+    entries = {}
     if not sh.is_file():
-        return set()
-    active = re.sub(r"(?m)(^|[ \t])#.*$", "", sh.read_text())
-    return set(re.findall(r'"(verification/cbmc/[^"]+\.c)"', active))
+        return entries
+    for line in sh.read_text().replace("\\\n", " ").splitlines():
+        if not line.lstrip().startswith("schedule_proof "):
+            continue
+        args = shlex.split(line, comments=True)
+        if len(args) >= 6:
+            entries.setdefault(args[3], set()).update(
+                re.findall(r"(?:^|\s)--function\s+(\w+)(?=\s|$)", args[5])
+            )
+    return entries
+
+
+def legacy_cbmc_refs(root):
+    """Grandfather only existing file-only ALLOC references when history is available."""
+    commit = base_commit_ref(root)
+    if not commit:
+        return None
+    shown = subprocess.run(["git", "show", f"{commit}:{EXCEPTIONS}"], cwd=root, capture_output=True, text=True)
+    if shown.returncode:
+        return None
+    refs = set()
+    for line in shown.stdout.splitlines():
+        cols = line.split("\t")
+        if len(cols) == 5 and cols[2] == "ALLOC":
+            refs.update((cols[0], cols[1], item.strip()) for item in cols[3].split(";"))
+    return refs
 
 
 def registered_tla_files(root=ROOT):
@@ -442,6 +467,7 @@ def read_exceptions(root=ROOT):
     if not path_obj.is_file():
         return {}
     cbmc_files = registered_cbmc_files(root=root)
+    legacy_refs = legacy_cbmc_refs(root)
     tla_files = registered_tla_files(root=root)
     rows = {}
     errors = []
@@ -471,6 +497,9 @@ def read_exceptions(root=ROOT):
         if not ref_items:
             errors.append(f"{EXCEPTIONS}:{number}: missing check_ref for {path}:{fn_name}")
             continue
+        # Preserve legacy file-only references except for the migrated arena proofs.
+        arena = path == "native/compiler/analyzer.c" and fn_name in {"an_arena_alloc", "an_arena_free"}
+        direct = False
         for ref_item in ref_items:
             ref_path = ref_item.split("#", 1)[0].strip()
             if not ref_path or not (root / ref_path).is_file():
@@ -481,6 +510,22 @@ def read_exceptions(root=ROOT):
                 errors.append(
                     f"{EXCEPTIONS}:{number}: check_ref '{ref_path}' is not an approved verification harness/test target (for {path}:{fn_name})"
                 )
+            elif ref_path.startswith("verification/cbmc/") and "#" not in ref_item:
+                if blocker == "ALLOC" and legacy_refs is not None and (path, fn_name, ref_path) not in legacy_refs:
+                    errors.append(f"{EXCEPTIONS}:{number}: new CBMC reference requires {ref_path}#entry")
+            elif ref_path.startswith("verification/cbmc/"):
+                entry = ref_item.split("#", 1)[1]
+                if entry not in cbmc_files.get(ref_path, set()):
+                    errors.append(f"{EXCEPTIONS}:{number}: unregistered CBMC entry {ref_item}")
+                    continue
+                _, bodies = functions_and_bodies((root / ref_path).read_text(), ref_path)
+                body = bodies.get(entry, "").partition("{")[2]
+                if not re.search(rf"\b{re.escape(fn_name)}\s*\(", body):
+                    errors.append(f"{EXCEPTIONS}:{number}: {ref_item} must directly call {fn_name}")
+                else:
+                    direct = True
+        if arena and blocker == "ALLOC" and not direct:
+            errors.append(f"{EXCEPTIONS}:{number}: {fn_name} requires a registered CBMC harness.c#entry")
         if blocker in BLOCKERS_REQUIRING_FORMAL_ALT and not has_formal_alt_check_ref(check_ref, cbmc_files, tla_files):
             errors.append(
                 f"{EXCEPTIONS}:{number}: blocker '{blocker}' for {path}:{fn_name} requires at least one CI-registered formal-alternative check_ref "

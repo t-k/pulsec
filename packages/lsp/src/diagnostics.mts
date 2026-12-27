@@ -7,7 +7,7 @@ import { lintText, recommended, type ProjectOptions as LintProjectOptions, type 
 import { rangeInBuffer, TextDocument, type Range } from './document.mjs'
 import { ProjectGraph, isSourceFile, toPosix } from './graph.mjs'
 import { NativeChecker, type NativeFindings, type NativeLintDiagnostic } from './native.mjs'
-import { ProgramCache, programDiagnostics } from './program.mjs'
+import { pathKey, ProgramCache, programDiagnostics } from './program.mjs'
 import { findUp, ProjectLocator } from './project.mjs'
 
 export interface LspDiagnostic {
@@ -134,7 +134,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     const key = root ?? ''
     let graph = graphs.get(key)
     if (!graph) {
-      graph = new ProjectGraph(root, createProjectLookup)
+      graph = new ProjectGraph(root, createGraphLookup)
       graphs.set(key, graph)
       for (const [path, text] of overlays) graph.setOverlay(path, text)
     }
@@ -155,6 +155,58 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
   function createProjectLookup(): (file: string) => string | undefined {
     const locator = new ProjectLocator()
     return (file) => options.tsconfig ?? locator.tsconfigFor(file, rootOf(file))
+  }
+
+  const configInputs = new Set<string>()
+  const visitedProjects = new Set<string>()
+  const isConfigInput = (file: string): boolean => configInputs.has(pathKey(resolve(file)))
+
+  // Let TypeScript resolve JSONC, package-based extends and reference paths without scanning sources.
+  function trackProject(project: string): void {
+    const file = resolve(project)
+    const key = pathKey(file)
+    if (visitedProjects.has(key)) return
+    visitedProjects.add(key)
+    configInputs.add(key)
+    const ts = compiler()
+    const parsed = ts.getParsedCommandLineOfConfigFile(file, undefined, {
+      ...ts.sys,
+      readDirectory: () => [],
+      readFile(path) {
+        configInputs.add(pathKey(resolve(path)))
+        return ts.sys.readFile(path)
+      },
+      onUnRecoverableConfigFileDiagnostic() {}, // The checker reports configuration errors.
+    })
+    for (const reference of parsed?.projectReferences ?? []) trackProject(ts.resolveProjectReferencePath(reference))
+  }
+
+  function createGraphLookup(): (file: string) => string | undefined {
+    const lookup = createProjectLookup()
+    const directories = new Set<string>()
+    return (file) => {
+      const project = lookup(file)
+      const directory = dirname(file)
+      if (project && !directories.has(directory)) {
+        directories.add(directory)
+        // A sibling reference can start including this file and change the selected project.
+        const root = options.tsconfig ?? findUp(directory, 'tsconfig.json', rootOf(file))
+        if (root) isolated('tsconfig', () => trackProject(root))
+      }
+      return project
+    }
+  }
+
+  function reset(): void {
+    configInputs.clear()
+    visitedProjects.clear()
+    for (const graph of graphs.values()) graph.reset()
+    programs.clear()
+  }
+
+  function filesChanged(files: readonly string[]): void {
+    if (files.some(isConfigInput)) return reset()
+    for (const graph of graphs.values()) isolated('analyzer', () => graph.refresh(...files))
   }
 
   const tsconfigFor = (file: string): string | undefined => createProjectLookup()(file)
@@ -248,17 +300,12 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       overlays.delete(file)
       for (const graph of graphs.values()) isolated('analyzer', () => graph.removeOverlay(file))
     },
+    isConfigInput,
     fileChanged(file: string): void {
-      for (const graph of graphs.values()) isolated('analyzer', () => graph.refresh(file))
+      filesChanged([file])
     },
-    /** Like `fileChanged`, with one graph update for the whole batch. */
-    filesChanged(files: readonly string[]): void {
-      for (const graph of graphs.values()) isolated('analyzer', () => graph.refresh(...files))
-    },
-    reset(): void {
-      for (const graph of graphs.values()) graph.reset()
-      programs.clear()
-    },
+    filesChanged,
+    reset,
 
     /**
      * What `source` reports, from `pulsec-check-c` and without blocking. It reads the disk, so this

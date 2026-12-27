@@ -197,7 +197,7 @@ function loadTsconfigInternal(configPath: string, seen: Set<string>): ResolvedTs
 
   let mergedOptions: Record<string, unknown> = {};
   let baseUrlDir: string | null = null;
-  let pathsBaseDir: string | null = null;
+  let pathsOriginDir: string | null = null;
   let rootDir: string | null = null;
   let outDir: string | null = null;
   let include: string[] | null = null;
@@ -211,7 +211,7 @@ function loadTsconfigInternal(configPath: string, seen: Set<string>): ResolvedTs
       const base = loadTsconfigInternal(extPath, seen);
       mergedOptions = { ...mergedOptions, ...base.compilerOptions };
       if (base.baseUrl) baseUrlDir = base.baseUrl;
-      if (base.pathsBaseDir) pathsBaseDir = base.pathsBaseDir;
+      if (base.compilerOptions.paths) pathsOriginDir = base.pathsBaseDir;
       if (base.rootDir) rootDir = base.rootDir;
       if (base.outDir) outDir = base.outDir;
       if (base.include) include = base.include;
@@ -228,7 +228,7 @@ function loadTsconfigInternal(configPath: string, seen: Set<string>): ResolvedTs
     baseUrlDir = path.resolve(dir, co.baseUrl);
   }
   if (co.paths && typeof co.paths === 'object') {
-    pathsBaseDir = baseUrlDir || dir;
+    pathsOriginDir = dir;
   }
   if (typeof co.rootDir === 'string') {
     rootDir = path.resolve(dir, co.rootDir);
@@ -240,14 +240,15 @@ function loadTsconfigInternal(configPath: string, seen: Set<string>): ResolvedTs
   if (Array.isArray(raw.exclude)) exclude = (raw.exclude as string[]).slice();
 
   seen.delete(realPath);
+  const pathsBaseDir = baseUrlDir || pathsOriginDir || dir;
 
   return {
     configPath: absPath,
     configDir: dir,
     compilerOptions: mergedOptions,
     baseUrl: baseUrlDir,
-    pathsBaseDir: pathsBaseDir || baseUrlDir || dir,
-    pathMatchers: compilePathMatchers(mergedOptions.paths, pathsBaseDir || baseUrlDir || dir),
+    pathsBaseDir,
+    pathMatchers: compilePathMatchers(mergedOptions.paths, pathsBaseDir),
     rootDir,
     outDir,
     include,

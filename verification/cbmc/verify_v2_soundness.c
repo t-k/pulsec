@@ -8,9 +8,9 @@
  *   2. proof_v2_soundness_relate (-DVERIFY_V2_SOUNDNESS_RELATE):
  *        - Real v2_relate(): ANY pair with TYPE_POISON or OOB (even against
  *          TYPE_ANY, TYPE_UNKNOWN, TYPE_NEVER, or TYPE_POISON == TYPE_POISON)
- *          MUST return REL_MAYBE and MUST NOT pollute the coinductive cache.
+ *          MUST return REL_MAYBE with storage gated by cacheability and completeness.
  *        - Structural poison propagation: Array<POISON> vs Array<number> (both
- *          directions) MUST return REL_MAYBE and leave cache unpolluted.
+ *          directions) MUST return REL_MAYBE with a generation-scoped cache entry.
  *        - Incomplete/unsupported record types MUST NOT silently pass as REL_TRUE.
  *        - Coinductive cycle (recursive record A -> A vs B -> B) terminates cleanly
  *          and populates the cache with REL_TRUE.
@@ -118,6 +118,13 @@ static inline bool v2_soundness_eq_ptr(const char *a, const char *b) {
 #include "v2/relate.c"
 #undef alloc_zero
 
+#define ASSERT_MAYBE(x, y) do { \
+  assert(v2_relate(&g, (x), (y)) == REL_MAYBE); \
+  const RelationEntry *entry = &g.relations[v2_relate_slot_index((x), (y))]; \
+  assert(entry->from == (x) && entry->to == (y) && entry->result == REL_MAYBE); \
+  assert(entry->epoch == rel_epoch && entry->maybe_epoch == maybe_epoch); \
+} while (0)
+
 static const char K_PROP_NEXT[] = "n";
 
 void proof_v2_soundness_relate(void) {
@@ -152,30 +159,53 @@ void proof_v2_soundness_relate(void) {
   RelationEntry rel_cache[V2_RELATION_SLOTS];
   memset(rel_cache, 0, sizeof(rel_cache));
 
-  uint64_t rel_epoch = 1u;
+  uint64_t rel_epoch = 1u, maybe_epoch = 1u;
   TypeGraph g = {0};
   g.arena = &arena;
   g.types = types_buf;
   g.count = TYPE_LITERAL + 5u;
   g.capacity = NTYPES;
   g.relations = rel_cache;
+  g.maybe_epoch = &maybe_epoch;
   g.relations_epoch = &rel_epoch;
 
-  /* 1. ANY pair with TYPE_POISON or OOB MUST return REL_MAYBE and NEVER pollute cache.
-   *    Zero recursion needed (--unwind 1) because v2_relate_pair_in_bounds rejects at depth 0. */
-  TypeId r_from = nondet_uint32();
-  TypeId r_to = nondet_uint32();
-  bool from_bad = nondet_bool();
-  if (from_bad) {
-    __CPROVER_assume(r_from == TYPE_POISON || r_from >= g.count);
-    __CPROVER_assume(r_to <= g.count + 2u);
-  } else {
-    __CPROVER_assume(r_from <= g.count + 2u);
-    __CPROVER_assume(r_to == TYPE_POISON || r_to >= g.count);
+  /* Check every cache field at an arbitrary slot, independently of the OOB pair. */
+  if (nondet_bool()) {
+    TypeId from = nondet_uint32(), to = nondet_uint32();
+    __CPROVER_assume(from >= g.count || to >= g.count);
+    assert(v2_relate(&g, from, to) == REL_MAYBE);
+    uint32_t index = nondet_uint32();
+    __CPROVER_assume(index < V2_RELATION_SLOTS);
+    const RelationEntry *entry = &rel_cache[index];
+    assert(entry->from == 0u && entry->to == 0u && entry->result == 0);
+    assert(entry->epoch == 0u && entry->maybe_epoch == 0u);
+    assert(entry->from_uid == 0u && entry->to_uid == 0u);
+    return;
   }
-  assert(v2_relate(&g, r_from, r_to) == REL_MAYBE);
-  RelationEntry *slot = &g.relations[v2_relate_slot_index(r_from, r_to)];
-  assert(slot->from == 0u && slot->to == 0u && slot->result == REL_FALSE);
+
+  /* Keep both arguments constant on every path that can publish a cache entry. */
+  TypeId other = nondet_uint32();
+  __CPROVER_assume(other < g.count);
+  switch (other) {
+#define CHECK_POISON_PAIR(id) case id: \
+    if (nondet_bool()) { ASSERT_MAYBE(TYPE_POISON, id); } \
+    else { ASSERT_MAYBE(id, TYPE_POISON); } \
+    break
+    CHECK_POISON_PAIR(ID_ARR_POISON);
+    CHECK_POISON_PAIR(ID_ARR_NUMBER);
+    CHECK_POISON_PAIR(ID_REC_A);
+    CHECK_POISON_PAIR(ID_REC_B);
+#undef CHECK_POISON_PAIR
+    default:
+      assert(other < TYPE_LITERAL || other == ID_REC_INCOMPLETE);
+      if (nondet_bool()) {
+        assert(v2_relate(&g, TYPE_POISON, other) == REL_MAYBE);
+        assert(rel_cache[v2_relate_slot_index(TYPE_POISON, other)].epoch == 0u);
+      } else {
+        assert(v2_relate(&g, other, TYPE_POISON) == REL_MAYBE);
+        assert(rel_cache[v2_relate_slot_index(other, TYPE_POISON)].epoch == 0u);
+      }
+  }
 }
 
 void proof_v2_soundness_relate_struct(void) {
@@ -210,24 +240,23 @@ void proof_v2_soundness_relate_struct(void) {
   RelationEntry rel_cache[V2_RELATION_SLOTS];
   memset(rel_cache, 0, sizeof(rel_cache));
 
-  uint64_t rel_epoch = 1u;
+  uint64_t rel_epoch = 1u, maybe_epoch = 1u;
   TypeGraph g = {0};
   g.arena = &arena;
   g.types = types_buf;
   g.count = TYPE_LITERAL + 5u;
   g.capacity = NTYPES;
   g.relations = rel_cache;
+  g.maybe_epoch = &maybe_epoch;
   g.relations_epoch = &rel_epoch;
 
-  /* 2. Structural poison propagation: Array<POISON> vs Array<number> -> REL_MAYBE, uncached. */
-  assert(v2_relate(&g, ID_ARR_POISON, ID_ARR_NUMBER) == REL_MAYBE);
-  assert(v2_relate(&g, ID_ARR_NUMBER, ID_ARR_POISON) == REL_MAYBE);
-  assert(g.relations[v2_relate_slot_index(ID_ARR_POISON, ID_ARR_NUMBER)].from == 0u);
-  assert(g.relations[v2_relate_slot_index(ID_ARR_NUMBER, ID_ARR_POISON)].from == 0u);
+  ASSERT_MAYBE(ID_ARR_POISON, ID_ARR_NUMBER);
+  ASSERT_MAYBE(ID_ARR_NUMBER, ID_ARR_POISON);
 
-  /* 3. Incomplete record MUST NOT silently pass as REL_TRUE against a concrete record. */
-  assert(v2_relate(&g, ID_REC_INCOMPLETE, ID_REC_A) != REL_TRUE);
-  assert(v2_relate(&g, ID_REC_A, ID_REC_INCOMPLETE) != REL_TRUE);
+  assert(v2_relate(&g, ID_REC_INCOMPLETE, ID_REC_A) == REL_MAYBE);
+  assert(g.relations[v2_relate_slot_index(ID_REC_INCOMPLETE, ID_REC_A)].epoch == 0u);
+  assert(v2_relate(&g, ID_REC_A, ID_REC_INCOMPLETE) == REL_MAYBE);
+  assert(g.relations[v2_relate_slot_index(ID_REC_A, ID_REC_INCOMPLETE)].epoch == 0u);
 
   /* 4. Coinductive cycle (recursive A vs B) discharges cleanly to REL_TRUE and populates cache. */
   assert(v2_relate(&g, ID_REC_A, ID_REC_B) == REL_TRUE);
@@ -261,13 +290,14 @@ enum {
   Arena arena = {0}; \
   RelationEntry rel_cache[V2_RELATION_SLOTS]; \
   memset(rel_cache, 0, sizeof(rel_cache)); \
-  uint64_t rel_epoch = 1u; \
+  uint64_t rel_epoch = 1u, maybe_epoch = 1u; \
   TypeGraph g = {0}; \
   g.arena = &arena; \
   g.types = types_buf; \
   g.count = NSLOTS; \
   g.capacity = NSLOTS; \
   g.relations = rel_cache; \
+  g.maybe_epoch = &maybe_epoch; \
   g.relations_epoch = &rel_epoch
 
 static bool slot_is_empty(const TypeGraph *g, TypeId from, TypeId to) {
@@ -297,7 +327,7 @@ void proof_v2_soundness_relate_unsupported(void) {
 }
 
 /* unionの中のpoison。一致する腕が別にあるtarget unionはTRUEでよいが、
-   poisonの腕だけが頼りの判定はMAYBEで、キャッシュしない。 */
+   poisonの腕だけが頼りの判定は世代付きのMAYBE。 */
 void proof_v2_soundness_relate_union_poison(void) {
   TypeId with_poison[2] = {TYPE_NUMBER, TYPE_POISON};
   TypeId str_poison[2] = {TYPE_STRING, TYPE_POISON};
@@ -308,10 +338,8 @@ void proof_v2_soundness_relate_union_poison(void) {
     [ID_R3] = {.kind = TYPE_POISON},
   };
   GRAPH(types_buf);
-  assert(v2_relate(&g, ID_R0, TYPE_NUMBER) == REL_MAYBE);
-  assert(slot_is_empty(&g, ID_R0, TYPE_NUMBER));
-  assert(v2_relate(&g, TYPE_NUMBER, ID_R1) == REL_MAYBE);
-  assert(slot_is_empty(&g, TYPE_NUMBER, ID_R1));
+  ASSERT_MAYBE(ID_R0, TYPE_NUMBER);
+  ASSERT_MAYBE(TYPE_NUMBER, ID_R1);
   /* 契約: any/unknownの受け側は内部を調べない。 */
   assert(v2_relate(&g, ID_R0, TYPE_ANY) == REL_TRUE);
   assert(v2_relate(&g, ID_R0, TYPE_UNKNOWN) == REL_TRUE);
@@ -323,16 +351,21 @@ void proof_v2_soundness_relate_poison_slot(void) {
     [ID_R3] = {.kind = TYPE_POISON},
   };
   GRAPH(types_buf);
-  /* 前方参照スロットがTYPE_POISONへ正規化されても必ずREL_MAYBEでfail-closedかつ未キャッシュ。 */
-  assert(v2_relate(&g, ID_R2, TYPE_ANY) == REL_MAYBE);
-  assert(v2_relate(&g, ID_R2, TYPE_UNKNOWN) == REL_MAYBE);
-  assert(v2_relate(&g, ID_R2, ID_R3) == REL_MAYBE);
-  assert(v2_relate(&g, ID_R2, TYPE_NUMBER) == REL_MAYBE);
-  assert(v2_relate(&g, TYPE_NUMBER, ID_R2) == REL_MAYBE);
-  assert(slot_is_empty(&g, ID_R2, TYPE_ANY));
-  assert(slot_is_empty(&g, ID_R2, TYPE_UNKNOWN));
-  assert(slot_is_empty(&g, ID_R2, ID_R3));
-  assert(slot_is_empty(&g, ID_R2, TYPE_NUMBER));
+  ASSERT_MAYBE(ID_R2, TYPE_ANY);
+  ASSERT_MAYBE(ID_R2, TYPE_UNKNOWN);
+  ASSERT_MAYBE(ID_R2, ID_R3);
+  ASSERT_MAYBE(TYPE_NUMBER, ID_R2);
+  ASSERT_MAYBE(ID_R2, TYPE_NUMBER);
+  /* Keep UIDs fixed to distinguish a cache hit from a fresh comparison. */
+  types_buf[ID_R2].kind = TYPE_NUMBER;
+  ASSERT_MAYBE(ID_R2, TYPE_NUMBER);
+  ++maybe_epoch;
+  assert(v2_relate(&g, ID_R2, TYPE_NUMBER) == REL_TRUE);
+  types_buf[ID_R3].incomplete = true;
+  assert(v2_relate(&g, ID_R3, TYPE_NUMBER) == REL_MAYBE);
+  assert(slot_is_empty(&g, ID_R3, TYPE_NUMBER));
+  assert(v2_relate(&g, TYPE_NUMBER, ID_R3) == REL_MAYBE);
+  assert(slot_is_empty(&g, TYPE_NUMBER, ID_R3));
 }
 
 /* 相互再帰 A{b:B} B{a:A} と C{b:D} D{a:C} は停止してREL_TRUE。 */

@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent / "check-proved-c.py"
 spec = importlib.util.spec_from_file_location("check_proved_c", SCRIPT)
@@ -13,6 +14,35 @@ spec.loader.exec_module(cpc)
 
 
 class TestAntiSlackingGates(unittest.TestCase):
+    def test_arena_requires_registered_direct_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "verification/cbmc").mkdir(parents=True)
+            harness = "verification/cbmc/verify_analyzer.c"
+            (root / harness).write_text(
+                'void proof_arena(void) { an_arena_free(&a); }\n'
+                'void proof_other(void) { /* an_arena_free(&a); */ puts("an_arena_free("); }\n'
+                'void unregistered(void) { an_arena_free(&a); }\n'
+            )
+            (root / "scripts/verify-cbmc.sh").write_text(
+                f'schedule_proof "a" "a" "{harness}" "" "--function proof_arena"\n'
+                f'schedule_proof "b" "b" "{harness}" "" "--function proof_other"\n'
+                f'# schedule_proof "c" "c" "{harness}" "" "--function unregistered"\n'
+                'schedule_proof "d" "d" "verification/cbmc/other.c" "" "--function unregistered"\n'
+                f'schedule_proof "e" "e" "{harness}" "" "--function missing"\n'
+            )
+            def read(suffix):
+                (root / "verification/unproved-c.tsv").write_text(
+                    f"native/compiler/analyzer.c\tan_arena_free\tALLOC\t{harness}{suffix}\tHeap allocation and release\n"
+                )
+                return cpc.read_exceptions(root=root)
+
+            self.assertIn(("native/compiler/analyzer.c", "an_arena_free"), read("#proof_arena"))
+            for suffix in ("", "#proof_other", "#unregistered", "#missing"):
+                with self.subTest(suffix=suffix), self.assertRaises(SystemExit):
+                    read(suffix)
+
     def _validate(self, c_src, contracts_names, exceptions_map, path="native/compiler/sample.c"):
         fns, bodies = cpc.functions_and_bodies(c_src, path)
         all_fns = {(path, f) for f in fns}
@@ -207,6 +237,10 @@ class TestAntiSlackingGates(unittest.TestCase):
             )
             rows = cpc.read_exceptions(root=root)
             self.assertIn(("native/a.c", "fn1"), rows)
+
+            with patch.object(cpc, "legacy_cbmc_refs", return_value=set()):
+                with self.assertRaises(SystemExit):
+                    cpc.read_exceptions(root=root)
 
             # Valid non-ALLOC row with approved verification prefix -> accepted
             (root / "verification/unproved-c.tsv").write_text(

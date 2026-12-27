@@ -157,10 +157,10 @@ run_one_proof() {
   fi
 
   t0=$(date +%s)
-  # tmc's own engines ignore --unwindset, so per-loop bounds go straight to CBMC.
+  # Pass per-loop bounds and leak checks directly to CBMC.
   use_passthrough=0
   case "$cbmc_args" in
-    *--unwindset*) use_passthrough=1 ;;
+    *--unwindset*|*--memory-leak-check*) use_passthrough=1 ;;
   esac
   if [ "$use_tmc" = "1" ] && [ "$use_passthrough" = "1" ]; then
     # shellcheck disable=SC2086
@@ -354,7 +354,7 @@ schedule_proof "v2_soundness_relate_poison_slot" "v2/relate.c (normalized POISON
 # Full 15-way recursive relate() soundness proofs run in ~1s under TMC's LLVM+Z3 engine
 # (plain CBMC MiniSAT2 takes >15m on 15-way recursion; opt in via PULSEC_CBMC_FULL=1).
 if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
-  schedule_proof "v2_soundness_relate" "v2/relate.c (TYPE_POISON/OOB fail-closed & cache non-pollution)" \
+  schedule_proof "v2_soundness_relate" "v2/relate.c (TYPE_POISON/OOB fail-closed & cache eligibility)" \
     "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate --unwind 3 --object-bits 12"
 
   schedule_proof "v2_soundness_relate_struct" "v2/relate.c (Array<POISON>, incomplete record & coinductive cycle)" \
@@ -362,7 +362,7 @@ if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
 
   for v2_case in \
     "unsupported:unknown V2TypeKind never REL_TRUE" \
-    "union_poison:union<POISON> is MAYBE & uncached" \
+    "union_poison:union<POISON> is generation-scoped MAYBE" \
     "mutual:mutually recursive records terminate with REL_TRUE" \
     "cycle_mismatch:mismatching recursive records are REL_FALSE" \
     "cycle_poison:poisoned recursive records are REL_MAYBE"; do
@@ -402,6 +402,9 @@ schedule_proof "bundler_ts_2x1_grow" "bundler.c (run_tree_shaking: 2x1, exact li
 
 schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
   "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_verify_lexer_bounds --unwind 7 --object-bits 12"
+
+schedule_proof "analyzer_arena" "analyzer.c (arena alignment, growth, OOM and release)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_arena_lifecycle --unwind 4 --object-bits 12 --memory-leak-check"
 
 schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
   "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_buf_push --unwind 8 --object-bits 12"

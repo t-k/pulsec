@@ -1961,8 +1961,8 @@ bool load_project(Project *p, const char *path) {
     p->segmenter = segmenter_lib(c.target);
   }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
-  bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
-  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext")) {
+  bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
+  if (node_format && c.resolution && strcasecmp(c.resolution, c.module)) {
     p->unsupported_config = true;
     if (!p->unsupported_reason)
       p->unsupported_reason = "unsupported module/moduleResolution combination";
@@ -2043,27 +2043,28 @@ bool load_project(Project *p, const char *path) {
       p->unsupported_config = true;
     if (!m->root)
       discover(p, m);
-    bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
-    m->disallow_import_meta = (node_format && ends(m->path, ".cts")) ||
-                              (c.module && (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "es2015") ||
-                                            !strcasecmp(c.module, "es6")));
-    if (node_format && !ends(m->path, ".mts") && (node_esm || (m->source && strstr(m->source, "import")))) {
+    bool node_esm = node_format && ends(m->path, ".mts");
+    if (node_format && !node_esm && !ends(m->path, ".cts")) {
       const char *dir = parent(a, m->path);
       for (;;) {
         const char *pkg = join(a, dir, "package.json");
-        if (regular(pkg) || eq(dir, "/")) {
+        if (regular(pkg)) {
           const char *kind = value(read_json(a, pkg), "type");
-          if (!kind || !eq(kind, "module"))
-            m->disallow_import_meta = true;
-          if (node_esm && m->disallow_import_meta) {
-            m->unsupported = true;
-            if (!m->unsupported_reason)
-              m->unsupported_reason = "non-ESM package under nodenext";
-          }
+          node_esm = kind && eq(kind, "module");
           break;
         }
+        if (eq(dir, "/"))
+          break;
         dir = parent(a, dir);
       }
+    }
+    m->disallow_import_meta = (node_format && !node_esm) ||
+                              (c.module && (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "es2015") ||
+                                            !strcasecmp(c.module, "es6")));
+    if (node_format && !node_esm && p->verbatim) {
+      m->unsupported = true;
+      if (!m->unsupported_reason)
+        m->unsupported_reason = "non-ESM package under nodenext";
     }
     if (p->verbatim && ends(m->path, ".cts")) {
       m->unsupported = true;
@@ -2102,7 +2103,8 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || p->check_v2 || !edge->reexport)
         resolve_edge(p, &c, m, edge);
-      unsigned kind = node_esm && !edge->reference ? nodenext_spec_kind((const uint8_t *)edge->spec, strlen(edge->spec)) : 1u;
+      bool check_spec = node_esm && !edge->reference && (edge->spec[0] == '.' || p->verbatim);
+      unsigned kind = check_spec ? nodenext_spec_kind((const uint8_t *)edge->spec, strlen(edge->spec)) : 1u;
       bool accepted = kind == 1u;
       if (ts_specs && (kind == 2u || (kind == 3u && c.has_jsx))) {
         /* 指定子が指すファイルそのものに解決できたときだけ受け付ける。nodenextはディレクトリや別の拡張子を補わない。 */

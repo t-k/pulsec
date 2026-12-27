@@ -37,3 +37,20 @@ test('pulsec-dts CLI bundles with --tsconfig and --external and emits project wi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('root pulsec-dts CLI checks case collisions before emitting declarations', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-cli-case-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const outDir = path.join(tmp, 'types');
+  fs.writeFileSync(path.join(tmp, 'Foo.ts'), 'export type A = string;\n');
+  fs.writeFileSync(path.join(tmp, 'foo.tsx'), 'export type B = number;\n');
+  const cli = path.resolve(__dirname, '../../../dist/bin/pulsec-dts.mjs');
+  const run = () => execFileSync(process.execPath, [cli, '--out-dir', outDir, tmp], { stdio: 'pipe' });
+  if (fs.existsSync(path.join(tmp, 'foo.ts'))) {
+    assert.throws(run, /Output path collision/);
+    assert.deepEqual(fs.readdirSync(outDir), []);
+  } else {
+    run();
+    assert.deepEqual(fs.readdirSync(outDir).sort(), ['Foo.d.ts', 'foo.d.ts']);
+  }
+});

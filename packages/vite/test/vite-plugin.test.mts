@@ -112,6 +112,20 @@ test('Astra review regressions: exclude preserves Vite esbuild, include skips CS
   assert.equal(r2.map.sources[0], origSource);
 });
 
+test('delegated TSX uses the explicit tsconfig JSX runtime instead of the nearest one', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-runtime-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [name, jsxImportSource] of [['tsconfig.json', 'react'], ['other.json', 'preact']] as const) {
+    fs.writeFileSync(path.join(root, name), JSON.stringify({ compilerOptions: { jsx: 'react-jsx', jsxImportSource } }));
+  }
+  const plugin = pulsec({ tsconfig: 'other.json' });
+  plugin.config({ root });
+  const result = await plugin.transform('export const App = () => <div/>;', path.join(root, 'App.tsx'));
+  assert.ok(result);
+  assert.match(result.code, /['"]preact\/jsx(?:-dev)?-runtime['"]/);
+  assert.doesNotMatch(result.code, /['"]react\/jsx(?:-dev)?-runtime['"]/);
+});
+
 test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json keeps .tsx in esbuild pipeline', () => {
   const preactViaEsbuild = pulsec();
   const cfg1 = preactViaEsbuild.config({ root: emptyRoot, esbuild: { jsxImportSource: 'preact' } });

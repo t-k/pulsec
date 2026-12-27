@@ -430,27 +430,20 @@ void proof_v2_relate_cache_bounds(void) {
 
   Relation final_rel = (Relation)v2_relate_finalize_cached((uint32_t)raw_rel, unknown);
   RelationEntry *slot = &cache[idx & 15u];
-  if (final_rel != REL_MAYBE) {
-    *slot = (RelationEntry){a, b, final_rel, 1u};
-  }
-
-  /* Verify cache post-conditions:
-     - Out-of-bounds / poison pairs never finalize to TRUE/FALSE and never populate the cache.
-     - Definite results populate the indexed slot and match on repeat lookup. */
-  if (!v2_relate_pair_in_bounds(a, b, type_count, 0u)) {
+  /* Project a stable generation with complete endpoints and no cycles or overflow. */
+  if (v2_relate_is_cacheable(a, b, type_count))
+    *slot = (RelationEntry){a, b, final_rel, 1u, 0u, 0u, final_rel == REL_MAYBE ? 1u : 0u};
+  if (!v2_relate_pair_in_bounds(a, b, type_count, 0u))
     assert(final_rel == REL_MAYBE);
-    assert(slot->result == REL_FALSE && slot->from == 0u && slot->to == 0u);
-  } else if (final_rel != REL_MAYBE) {
-    assert(slot->from == a && slot->to == b && slot->result == final_rel);
-    /* Repeat lookup hits the cache with identical result, and epoch bump rejects stale entries. */
+  if (a >= type_count || b >= type_count || (a < TYPE_LITERAL && b < TYPE_LITERAL)) {
+    assert(slot->epoch == 0u);
+  } else {
     RelationEntry *hit = &cache[v2_relate_slot_index(a, b) & 15u];
     assert(hit->epoch == 1u && hit->from == a && hit->to == b && hit->result == final_rel);
-    uint64_t next_epoch = 2u;
-    assert(hit->epoch != next_epoch);
-  } else {
-    /* REL_MAYBE with unknown==true must never be published into the cache. */
-    assert(unknown);
-    assert(slot->from == 0u && slot->to == 0u);
+    if (final_rel == REL_MAYBE)
+      assert(unknown && hit->maybe_epoch == 1u);
+    else
+      assert(hit->maybe_epoch == 0u);
   }
 }
 
@@ -494,6 +487,8 @@ void proof_v2_relate_cache_soundness(void) {
   g.capacity = NSLOTS;
   g.relations = rel_cache;
   g.relations_epoch = &epoch;
+  uint64_t maybe_epoch = 1u;
+  g.maybe_epoch = &maybe_epoch;
 
   /* 1. 嘘のTRUEを仕込む。世代が非零で世代と両側のuidが一致するときだけ再生する。 */
   uint32_t slot_idx = v2_relate_slot_index(ID_NUMS, ID_STRS);
@@ -523,10 +518,16 @@ void proof_v2_relate_cache_soundness(void) {
   assert(epoch == 1u);
   assert(v2_relate(&g, ID_A, ID_C) == REL_FALSE);
 
-  /* 2. REL_MAYBEは保存も再生もされない。 */
+  /* Change the underlying type without changing the cache key or UIDs. */
+  RelationEntry *maybe = &rel_cache[v2_relate_slot_index(ID_ARR_POISON, ID_NUMS)];
   assert(v2_relate(&g, ID_ARR_POISON, ID_NUMS) == REL_MAYBE);
-  assert(rel_cache[v2_relate_slot_index(ID_ARR_POISON, ID_NUMS)].from != ID_ARR_POISON);
+  assert(maybe->from == ID_ARR_POISON && maybe->to == ID_NUMS && maybe->result == REL_MAYBE);
+  assert(maybe->epoch == epoch && maybe->maybe_epoch == maybe_epoch);
+  types_buf[ID_ARR_POISON].base = TYPE_STRING;
   assert(v2_relate(&g, ID_ARR_POISON, ID_NUMS) == REL_MAYBE);
+  ++maybe_epoch;
+  assert(v2_relate(&g, ID_ARR_POISON, ID_NUMS) == REL_FALSE);
+  assert(maybe->result == REL_FALSE && maybe->maybe_epoch == 0u);
 
   /* 3. 仮定(A,C)の下で評価した内側の組(B,D)は公開されず、後で聞いてもTRUEにならない。 */
   assert(v2_relate(&g, ID_A, ID_C) == REL_FALSE);

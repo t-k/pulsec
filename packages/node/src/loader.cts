@@ -578,9 +578,6 @@ function lacksTypeScript(result: CompileResult): boolean {
 /** 値としての`import()`の候補。文字列やコメントの中も拾うが、置き換えて必ず元に戻すので害はない。 */
 const DYNAMIC_IMPORT = /(?<![\w$.#])import(?=\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)\s*)*\()/g;
 
-/** 型の問い合わせ`typeof import("x")`を除いた候補。型だけのファイルで余分にコンパイルしないために使う。 */
-const LIKELY_DYNAMIC_IMPORT = new RegExp(`(?<!\\btypeof\\s+)${DYNAMIC_IMPORT.source}`);
-
 /** モジュールの構文を持つ行。型と一緒に消えても、CommonJSの出力には`__esModule`の印が要る。 */
 const MODULE_STATEMENT = /^[ \t]*(?:import\s+[\w${*"']|export\s+(?!=))/m;
 
@@ -601,7 +598,7 @@ function neutralFileName(file: string): string {
 function compileCommonJs(raw: Buffer, options: CompileOptions, preserved?: CompileResult): CompileResult {
   if (!raw.includes('import')) return compile(raw, options);
   const source = raw.toString('utf8');
-  if (!LIKELY_DYNAMIC_IMPORT.test(source)) return compile(raw, options);
+  if (!hasDynamicImport(source)) return compile(raw, options);
   const erased = preserved ?? compile(raw, { ...options, file: neutralFileName(options.file), module: 'preserve' });
   if (erased.code === null) return lacksTypeScript(erased) ? erased : compile(raw, options);
   const erasedCode = erased.code;

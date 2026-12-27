@@ -6931,3 +6931,20 @@ test('ESM semantics regressions (8c2d6b4 follow-up)', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('review regression: imported __proto__ shorthand creates an own data property', () => {
+  const dir = makeTmpDir('pulsec-esm-proto-');
+  try {
+    writeFiles(dir, {
+      'd.js': 'export const value = 7;',
+      'entry.js': 'import { value as __proto__ } from "./d.js"; export const out = { __proto__ };',
+    });
+    const res = bundle({ entry: 'entry.js', cwd: dir, format: 'iife', globalName: 'M' });
+    const out = vm.runInNewContext(res.chunks[0].code + '\nM.out');
+    assert.deepEqual(Object.keys(out), ['__proto__']);
+    assert.equal(Object.hasOwn(out, '__proto__'), true);
+    assert.equal(out.__proto__, 7);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

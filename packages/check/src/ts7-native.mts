@@ -561,19 +561,18 @@ function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string
   }
 }
 
-function probeEntries(probes: ProbeEntry[], seen: Set<string>, dirPath: string): DirEntries | null {
-  const key = 'entries\0' + dirPath
-  if (seen.has(key)) return null
-  seen.add(key)
+function probeEntries(probes: ProbeEntry[], entries: Map<string, DirEntries>, dirPath: string): DirEntries {
+  const cached = entries.get(dirPath)
+  if (cached) return cached
+  let data: DirEntries
   try {
-    const data = listEntries(dirPath)
-    probes.push(['entries', dirPath, keyOf([data])])
-    return data
+    data = listEntries(dirPath)
   } catch {
-    const empty: DirEntries = { files: [], directories: [] }
-    probes.push(['entries', dirPath, keyOf([empty])])
-    return empty
+    data = { files: [], directories: [] }
   }
+  entries.set(dirPath, data)
+  probes.push(['entries', dirPath, keyOf([data])])
+  return data
 }
 
 function normalizePosixRel(rel: string): string {
@@ -695,6 +694,7 @@ export function collectTs7Probes(
 ): CollectProbesResult {
   const probes: ProbeEntry[] = []
   const seen = new Set<string>()
+  const entries = new Map<string, DirEntries>()
   const excludedCacheDir = options.cacheDir ? resolve(cwd, options.cacheDir) : null
   let complete = true
 
@@ -754,7 +754,7 @@ export function collectTs7Probes(
         if (typeof f !== 'string' || !f) continue
         const full = resolve(effective.files.baseDir, f)
         probeReadFile(probes, seen, full)
-        probeEntries(probes, seen, dirname(full))
+        probeEntries(probes, entries, dirname(full))
       }
     }
 
@@ -765,7 +765,7 @@ export function collectTs7Probes(
         if (!entry) continue
         if (entry.kind === 'path' && isFile(entry.path)) {
           probeReadFile(probes, seen, entry.path)
-          probeEntries(probes, seen, dirname(entry.path))
+          probeEntries(probes, entries, dirname(entry.path))
         } else if (isDirectory(entry.path)) {
           walkRoots.push(entry.path)
         } else {
@@ -776,7 +776,7 @@ export function collectTs7Probes(
             if (parent === cur) break
             cur = parent
           }
-          if (cur && isDirectory(cur)) probeEntries(probes, seen, cur)
+          if (cur && isDirectory(cur)) probeEntries(probes, entries, cur)
         }
       }
     } else if (!effective.files) {
@@ -803,8 +803,7 @@ export function collectTs7Probes(
       }
       if (visitedDirs.has(real)) return
       visitedDirs.add(real)
-      const data = probeEntries(probes, seen, dir)
-      if (!data) return
+      const data = probeEntries(probes, entries, dir)
       for (const name of data.files) {
         if (SOURCE_FILE_RE.test(name)) {
           const full = join(dir, name)
@@ -827,7 +826,7 @@ export function collectTs7Probes(
     for (const file of files) {
       const full = resolve(cwd, file)
       probeReadFile(probes, seen, full)
-      probeEntries(probes, seen, dirname(full))
+      probeEntries(probes, entries, dirname(full))
     }
   }
 

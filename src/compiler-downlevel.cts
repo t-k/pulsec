@@ -495,8 +495,11 @@ function lowerDownlevel(code: string, year: number): string | null {
       if (!lhsOk || !rhsOk) return null;
       if (prev2 && expUnsafePrev.has(prev2.value)) return null;
       if (after && (after.value === '**' || after.value === '.' || after.value === '?.' || after.value === '(' || after.value === '[' || after.value === '++' || after.value === '--' || after.type === 'tpl' || after.type === 'tplHead')) return null;
-      const mid1 = code.slice(prev.end, t.start).trim();
-      const mid2 = code.slice(t.end, next.start).trim();
+      // Keep the original line terminator so a line comment cannot swallow the comma or exponent.
+      const leftGap = code.slice(prev.end, t.start);
+      const rightGap = code.slice(t.end, next.start);
+      const mid1 = leftGap.includes('//') ? leftGap.trimStart() : leftGap.trim();
+      const mid2 = rightGap.includes('//') ? rightGap.trimStart() : rightGap.trim();
       const lhsOut = mid1 ? `${prev.value} ${mid1}` : prev.value;
       const rhsOut = mid2 ? `${mid2} ${next.value}` : next.value;
       edits.push([prev.start, next.end, `Math.pow(${lhsOut}, ${rhsOut})`]);

@@ -480,7 +480,7 @@ export function startServer(options: ServerOptions): LanguageServer {
       const root = roots
         .filter((folder) => path.startsWith(join(folder, sep)))
         .sort((a, b) => b.length - a.length)[0]
-      if (!isExcludedPath(path, root)) paths.push(path)
+      if (!isExcludedPath(path, root) || engine!.isConfigInput(path)) paths.push(path)
     }
     if (!paths.length) return
     if (paths.some((path) => /[\\/](package|[jt]sconfig[^\\/]*)\.json$/.test(path))) engine!.reset()

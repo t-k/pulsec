@@ -4427,14 +4427,15 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
       /* `for (let/const ...)` lexical loop bindings belong to a dedicated loop scope, never leaking to enclosing scope! */
       int32_t decl_scope = cur_scope;
-      if ((is_let || is_const) && pi != UINT32_MAX && is_punct_ch(src, &toks[pi], '(')) {
+      bool is_for_hdr = false;
+      if (pi != UINT32_MAX && is_punct_ch(src, &toks[pi], '(')) {
         uint32_t ppi = prev_code_idx(toks, pi);
-        bool is_for_hdr = (ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "for", 3U));
+        is_for_hdr = (ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "for", 3U));
         if (!is_for_hdr && ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "await", 5U)) {
           uint32_t pppi = prev_code_idx(toks, ppi);
           if (pppi != UINT32_MAX && toks[pppi].kind == MT_IDENT && tok_eq(src, &toks[pppi], "for", 3U)) is_for_hdr = true;
         }
-        if (is_for_hdr) {
+        if (is_for_hdr && !is_var) {
           uint32_t close_for = find_matching_delim(src, toks, n, pi, '(', ')');
           if (close_for < n) {
             int32_t fs = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, false);
@@ -4500,6 +4501,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
         }
         /* Advance past initializer at depth 0 to check for `, nextDeclarator` */
         uint32_t k = next_code_idx(toks, n, j);
+        /* Only a separator immediately after the binding ends a loop declaration. */
+        if (is_for_hdr && k < n && (tok_eq(src, &toks[k], "in", 2U) || tok_eq(src, &toks[k], "of", 2U))) break;
         uint32_t pdep = 0, bdep = 0, cdep = 0;
         uint32_t next_decl = n;
         while (k < n) {
@@ -4509,8 +4512,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
               break;
             }
             if (is_punct_ch(src, &toks[k], ';') || is_punct_ch(src, &toks[k], '}') ||
-                is_punct_ch(src, &toks[k], ')') || tmpl_closes_subst(src, &toks[k]) ||
-                (toks[k].kind == MT_IDENT && (tok_eq(src, &toks[k], "in", 2U) || tok_eq(src, &toks[k], "of", 2U)))) {
+                is_punct_ch(src, &toks[k], ')') || tmpl_closes_subst(src, &toks[k])) {
               break;
             }
             /* `let a\n(f)(), b`: a name without an initializer ends the declaration at the line break. */
@@ -4737,31 +4739,53 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt) {
         uint32_t span = 0;
         int32_t didx = match_define_at(src, toks, n, i, opts, &span);
-        if (didx >= 0 && (toks[i].flags & MTF_SHORTHAND) != 0U) {
-          /* `{ NAME }` becomes `{ NAME: value }`, unless the braces are an assignment pattern, whose names are
-           * written to: `({ NAME } = o)`, `[{ NAME }] = o`, `for ({ NAME } of o)`. Look at what follows each
-           * enclosing literal; only `,` and the closer of another literal leave the question open. */
-          uint32_t depth = 0U;
-          for (uint32_t k = i + 1U; k < n; k++) {
-            if (is_punct_ch(src, &toks[k], '(') || is_punct_ch(src, &toks[k], '[') || is_punct_ch(src, &toks[k], '{') ||
-                (tmpl_opens_subst(src, &toks[k]) && !tmpl_closes_subst(src, &toks[k]))) {
-              depth++;
-              continue;
+        if (didx >= 0) {
+          /* Walk out through complete pattern elements. Defaults and computed keys are reads. */
+          uint32_t start = i;
+          uint32_t after = next_code_idx(toks, n, i + span - 1U);
+          while (after < n) {
+            uint32_t before = prev_code_idx(toks, start);
+            if (before != UINT32_MAX && tok_eq(src, &toks[before], "...", 3U)) before = prev_code_idx(toks, before);
+            if (tok_eq(src, &toks[after], "of", 2U) || tok_eq(src, &toks[after], "in", 2U)) {
+              if (before != UINT32_MAX && is_punct_ch(src, &toks[before], '(')) {
+                uint32_t head = prev_code_idx(toks, before);
+                if (head != UINT32_MAX && tok_eq(src, &toks[head], "await", 5U)) head = prev_code_idx(toks, head);
+                if (head != UINT32_MAX && tok_eq(src, &toks[head], "for", 3U) && !(toks[head].flags & MTF_PROP_ACCESS)) didx = -1;
+              }
+              break;
             }
-            const bool closes_literal = is_punct_ch(src, &toks[k], ']') || is_punct_ch(src, &toks[k], '}');
-            if (!closes_literal && !is_punct_ch(src, &toks[k], ')') &&
-                !(tmpl_closes_subst(src, &toks[k]) && !tmpl_opens_subst(src, &toks[k]))) continue;
-            if (depth > 0U) { depth--; continue; }
-            if (!closes_literal) break;
-            const uint32_t after = next_code_idx(toks, n, k);
-            if (after >= n) break;
-            if (is_punct_ch(src, &toks[after], '=') ||
-                (toks[after].kind == MT_IDENT && (tok_eq(src, &toks[after], "of", 2U) || tok_eq(src, &toks[after], "in", 2U)))) {
+            if (before != UINT32_MAX && !is_punct_ch(src, &toks[before], '[') && !is_punct_ch(src, &toks[before], '{') &&
+                !is_punct_ch(src, &toks[before], ',') && !is_punct_ch(src, &toks[before], ':') &&
+                !is_punct_ch(src, &toks[before], '(')) break;
+            uint32_t k = after;
+            if (is_punct_ch(src, &toks[k], ',')) {
+              /* Skip the remaining siblings, including nested initializers. */
+              uint32_t depth = 0U;
+              for (++k; k < n; k++) {
+                if (is_punct_ch(src, &toks[k], '(') || is_punct_ch(src, &toks[k], '[') || is_punct_ch(src, &toks[k], '{') ||
+                    (tmpl_opens_subst(src, &toks[k]) && !tmpl_closes_subst(src, &toks[k]))) depth++;
+                else if (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') || is_punct_ch(src, &toks[k], '}') ||
+                         (tmpl_closes_subst(src, &toks[k]) && !tmpl_opens_subst(src, &toks[k]))) {
+                  if (!depth) break;
+                  depth--;
+                } else if (!depth && is_punct_ch(src, &toks[k], ';')) break;
+              }
+              if (k == n) break;
+            }
+            if (is_punct_ch(src, &toks[k], ')') && k == after && before != UINT32_MAX && is_punct_ch(src, &toks[before], '(')) {
+              start = before;
+            } else if (is_punct_ch(src, &toks[k], ']') || is_punct_ch(src, &toks[k], '}')) {
+              const bool array = is_punct_ch(src, &toks[k], ']');
+              start = find_open_delimiter_back(src, toks, k, array ? '[' : '{', array ? ']' : '}');
+              if (start == UINT32_MAX) break;
+            } else break;
+            uint32_t base = prev_code_idx(toks, start);
+            if (base != UINT32_MAX && (toks[base].flags & MTF_EXPR_VALUE)) break;
+            after = next_code_idx(toks, n, k);
+            if (after < n && is_punct_ch(src, &toks[after], '=')) {
               didx = -1;
               break;
             }
-            if (!is_punct_ch(src, &toks[after], ',') && !is_punct_ch(src, &toks[after], ']') &&
-                !is_punct_ch(src, &toks[after], '}')) break;
           }
         }
         if (didx >= 0 && !(reserved && span < 2U)) {

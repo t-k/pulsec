@@ -3421,6 +3421,16 @@ test('downlevel review round 42 regressions match TypeScript in AST and runtime 
   assert.match(commentExp.code, /Math\.pow\(2 \/\*x\*\/, \/\*y\*\/ 3\)/);
 });
 
+test('ES2015 exponentiation keeps line comments terminated on either side of **', () => {
+  for (const end of ['\n', '\r\n']) {
+    for (const expression of [`2 // keep${end}  ** 3`, `2 ** // keep${end}  3`]) {
+      const result = compile(Buffer.from(`export const n = ${expression};`), { file: 'power.js', target: 'es2015' });
+      assert.match(result.code, /Math\.pow\(/);
+      assert.equal(new Function(result.code.replace('export ', '') + '\nreturn n;')(), 8);
+    }
+  }
+});
+
 test('Stage 3 standard ES class decorators lower natively with __esDecorate for ES2022 and ES2023', () => {
   for (const target of ['es2022', 'es2023']) {
     for (const source of [

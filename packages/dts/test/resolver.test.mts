@@ -62,3 +62,31 @@ test('FastModuleResolver resolves relative, TS ESM .js->.ts, index.ts, tsconfig 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('multiple extends preserve the paths origin unless a final baseUrl takes precedence', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-paths-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  for (const dir of ['lib', 'strict', 'app']) fs.mkdirSync(path.join(tmp, dir));
+  fs.writeFileSync(path.join(tmp, 'lib/base.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./*'] } } }));
+  fs.writeFileSync(path.join(tmp, 'strict/options.json'), '{"compilerOptions":{"strict":true}}');
+  const config = path.join(tmp, 'tsconfig.json');
+  for (const dir of ['lib', 'app']) {
+    const target = path.join(tmp, dir, 'dep.ts');
+    fs.writeFileSync(target, 'export type Dep = string;');
+    fs.writeFileSync(config, JSON.stringify({
+      extends: ['./lib/base.json', './strict/options.json'],
+      compilerOptions: dir === 'app' ? { baseUrl: './app' } : {},
+    }));
+    const tsconfig = loadTsconfig(config);
+    assert.equal(tsconfig.pathsBaseDir, path.dirname(target));
+    const resolver = new FastModuleResolver({ tsconfig });
+    assert.equal(resolver.resolve(path.join(tmp, 'index.ts'), '@/dep').path, target.replaceAll('\\', '/'));
+  }
+});
+
+test('global and sticky externals match independently across importers', () => {
+  for (const external of [/^\.\/dep$/g, /^\.\/dep$/y]) {
+    const resolver = new FastModuleResolver({ external });
+    for (const from of ['a.ts', 'b.ts']) assert.equal(resolver.resolve(from, './dep').external, true);
+  }
+});

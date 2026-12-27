@@ -105,6 +105,16 @@ test('the same imports are left as TypeScript leaves', () => {
   }
 });
 
+test('only local exports read imported bindings', () => {
+  const prefix = 'import { A } from "./types.js";\n';
+  for (const clause of ['{ A as Public }', 'type { A as Public }', '* as A']) {
+    const statement = `export ${clause} from "./impl.js";`;
+    assert.equal(elision.elideUnusedImports(prefix + statement)?.trim(), statement);
+  }
+  const local = prefix + 'export { A as Public };';
+  assert.equal(elision.elideUnusedImports(local), local);
+});
+
 test('the reported import keeps the value and drops the type, natively', () => {
   const { backend, code, diagnostics } = elided(report);
   assert.equal(backend, 'pulse');

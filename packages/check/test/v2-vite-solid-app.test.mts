@@ -205,3 +205,19 @@ for (const [label, options, file, declarations, status] of [
     assert.equal(r.status, status, r.stderr + r.stdout);
   });
 }
+
+test('import.meta cache follows module changes', { skip: skipIfNoBin }, t => {
+  const dir = makeTempProject(t, {}, {
+    'src/env.d.ts': 'interface ImportMeta { foo: string }',
+    'src/main.ts': 'const x = import.meta.foo;',
+  });
+  const args = ['check', '--v2', '-p', dir, '--json'];
+  for (const module of ['ESNext', 'ES2015', 'ESNext']) {
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ include: ['src'], compilerOptions: { strict: true, module } }));
+    const fresh = spawnSync(checkBin, args, { encoding: 'utf8' });
+    assert.equal(fresh.status, module === 'ES2015' ? 2 : 0, fresh.stderr + fresh.stdout);
+    const cached = spawnSync(checkBin, [...args, '--cache-dir', path.join(dir, '.cache')], { encoding: 'utf8' });
+    assert.equal(cached.status, fresh.status, cached.stderr + cached.stdout);
+    assert.equal(cached.stdout, fresh.stdout);
+  }
+});

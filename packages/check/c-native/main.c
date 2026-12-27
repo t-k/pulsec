@@ -135,14 +135,15 @@ static void report(FILE *out, bool json, const char *file, const Report *r) {
   }
 }
 #ifndef PULSEC_CACHE_VERSION
-#define PULSEC_CACHE_VERSION "pulsec-c-cache-2"
+#define PULSEC_CACHE_VERSION "pulsec-c-cache-3"
 #endif
-static uint64_t pack_module_cache_flags(bool root, bool tsx, bool declaration, bool unsupported, bool unresolved)
-  _ensures(return < 32ULL)
-  _ensures((!root && !tsx && !declaration && !unsupported && !unresolved) ==> return == 0ULL)
+static uint64_t pack_module_cache_flags(bool root, bool tsx, bool declaration, bool unsupported, bool unresolved,
+                                        bool disallow_import_meta)
+  _ensures(return < 64ULL)
+  _ensures((!root && !tsx && !declaration && !unsupported && !unresolved && !disallow_import_meta) ==> return == 0ULL)
 {
   return (root ? 1ULL : 0ULL) + (tsx ? 2ULL : 0ULL) + (declaration ? 4ULL : 0ULL) +
-         (unsupported ? 8ULL : 0ULL) + (unresolved ? 16ULL : 0ULL);
+         (unsupported ? 8ULL : 0ULL) + (unresolved ? 16ULL : 0ULL) + (disallow_import_meta ? 32ULL : 0ULL);
 }
 
 static void compute_cache_key(Project *p, bool explicit_v2, uint8_t key[32]) {
@@ -198,7 +199,8 @@ static void compute_cache_key(Project *p, bool explicit_v2, uint8_t key[32]) {
   for (size_t i = 0; i < p->count; i++) {
     const Module *m = p->files[i];
     pulsec_sha256_str(&ctx, m->path);
-    uint64_t mf = pack_module_cache_flags(m->root, m->tsx, m->declaration, m->unsupported, m->unresolved);
+    uint64_t mf = pack_module_cache_flags(m->root, m->tsx, m->declaration, m->unsupported, m->unresolved,
+                                         m->disallow_import_meta);
     pulsec_sha256_u64(&ctx, mf);
     pulsec_sha256_u64(&ctx, (uint64_t)m->size);
     if (m->source && m->size > 0)

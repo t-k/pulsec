@@ -215,6 +215,26 @@ test('aliases follow edits and changed configurations', async (t) => {
   assert.deepEqual(await pull(), ['pulsec/no-unused-export'])
 })
 
+for (const relation of ['extends', 'references']) {
+  test(`aliases follow watched changes to base.json via ${relation}`, async (t) => {
+    const page = 'import { b } from "@/util"\nexport const a = () => b\n'
+    const ws = workspace(t, {
+      'tsconfig.json': relation === 'extends' ? { extends: './base.json' } : { files: [], references: [{ path: './base.json' }] },
+      'base.json': APP,
+      'src/page.ts': page,
+      'src/util.ts': 'import { a } from "./page"\nexport const b = () => a\n',
+    })
+    const c = await start(t, ws, { check: false, lint: false })
+    const uri = ws.uri('src/page.ts')
+    c.open(uri, page)
+    const hasCycle = async () => codes((await c.request('textDocument/diagnostic', { textDocument: { uri } })).result.items).includes('pulsec/no-circular-dependency')
+    assert.equal(await hasCycle(), true)
+    writeFileSync(ws.at('base.json'), JSON.stringify({ ...APP, compilerOptions: { ...APP.compilerOptions, paths: {} } }))
+    c.notify('workspace/didChangeWatchedFiles', { changes: [{ uri: ws.uri('base.json'), type: 2 }] })
+    assert.equal(await hasCycle(), false)
+  })
+}
+
 test('clients that cannot be asked to pull again are pushed to', async (t) => {
   const a = 'import { b } from "./b"\nexport const a = () => b\n'
   const files = { 'a.ts': a, 'b.ts': 'export const b = 1\n' }

@@ -246,3 +246,23 @@ test('#8 a default in a declared pattern is not a compound assignment', () => {
   assert.match(sameBody('let a=1,b=2;a = a + b;return a'), /\+=/);
   assert.match(sameBody('let a=1,b=2;{a = a + b}return a'), /\+=/);
 });
+
+test('review regression: later declarators shadow undefined after in and Array.of', () => {
+  for (const init of ['"k" in {}', 'Array.of(1)']) {
+    sameBody(`const x = ${init}, undefined = 7; return undefined;`);
+  }
+});
+
+test('review regression: define preserves assignment and iteration targets', () => {
+  const define = { VERSION: '"1.0"' };
+  for (const source of ['[VERSION]=[6]', '({a:VERSION}={a:6})', 'for(VERSION of [6]);',
+    'for([VERSION] of [[6]]);', 'for(VERSION in {6:0});']) {
+    const { code } = minify(`${source};globalThis.VERSION`, { define });
+    assert.equal(runInNewContext(code), source.includes(' in ') ? '6' : 6, code);
+  }
+  for (const source of ['[VERSION][0]', '({a:VERSION}).a', 'VERSION in {"1.0":1} ? VERSION : 0',
+    'const o={};o[VERSION]=6;Object.keys(o)[0]', '[globalThis.x=VERSION]=[];x']) {
+    const { code } = minify(source, { define });
+    assert.equal(runInNewContext(code), '1.0', code);
+  }
+});

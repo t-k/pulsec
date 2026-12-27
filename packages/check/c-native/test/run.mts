@@ -2586,6 +2586,22 @@ test('generic identity overload is inferred only when the concrete signature mis
   assert.deepEqual(project(t, source + 'const a:number=pick(1); const b:string=pick(true);')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
 })
 
+test('Node ESM requires relative extensions without verbatimModuleSyntax', t => {
+  const source = 'import { n } from "./lib"; export const value = n;'
+  const files = {'package.json':'{"type":"module"}', 'src/lib.ts':'export const n = 1;'}
+  for (const module of ['NodeNext', 'Node16']) {
+    const config = waveOptions({module, moduleResolution: module})
+    cliProject(t, source, files, config)('check', 2, '--v2')
+    cliProject(t, source.replace('./lib', './lib.js'), files, config)('check', 0, '--v2')
+    const allSources = {...config, include: ['src']}
+    cliProject(t, '', {...files, 'src/main.cts': source}, allSources)('check', 0, '--v2')
+    cliProject(t, '', {...files, 'src/package.json': '{}', 'src/main.mts': source}, allSources)('check', 2, '--v2')
+    for (const pkg of ['{"type":"commonjs"}', '{}']) {
+      cliProject(t, source, {...files, 'src/package.json': pkg}, config)('check', 0, '--v2')
+    }
+  }
+})
+
 test('NodeNext verifies package format and checks type-only re-exports under a source root', t => {
   const config = waveOptions({module:'NodeNext', moduleResolution:'NodeNext', verbatimModuleSyntax:true, rootDir:'src'})
   const files = {'package.json':'{"type":"module"}','src/lib.ts':'export type X = number;'}

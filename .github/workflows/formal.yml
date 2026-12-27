@@ -29,13 +29,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Cache F* / Pulse / KaRaMeL (${{ env.FSTAR_VERSION }})
+      - &cache-fstar
+        name: Cache F* / Pulse / KaRaMeL (${{ env.FSTAR_VERSION }})
         id: cache-fstar
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
           key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.FSTAR_SHA256 }}
-      - name: Install pinned F* / Pulse / KaRaMeL
+      - &install-fstar
+        name: Install pinned F* / Pulse / KaRaMeL
         if: steps.cache-fstar.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
@@ -87,13 +89,15 @@ jobs:
           echo "${FSTAR_SHA256}  ${tmp_tar}" | sha256sum -c -
           tar -xzf "$tmp_tar" -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
-      - name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
+      - &cache-pal
+        name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
         id: cache-pal
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/pal-${{ env.PAL_COMMIT }}
           key: pal-${{ runner.os }}-${{ runner.arch }}-llvm20-${{ env.PAL_COMMIT }}
-      - name: Install Clang / LLVM 20 packages for PAL
+      - &install-clang
+        name: Install Clang / LLVM 20 packages for PAL
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           if [ "${{ steps.cache-pal.outputs.cache-hit }}" = "true" ]; then
@@ -101,7 +105,8 @@ jobs:
           else
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang-20 llvm-20-dev libclang-cpp20-dev libclang-20-dev g++
           fi
-      - name: Build pinned FStarLang/pal
+      - &build-pal
+        name: Build pinned FStarLang/pal
         if: steps.cache-pal.outputs.cache-hit != 'true'
         run: |
           pal_dir="$HOME/.local/share/pal-${PAL_COMMIT}"
@@ -183,6 +188,70 @@ jobs:
         run: |
           python3 scripts/test-check-proved-c.py
           python3 scripts/check-proved-c.py --stats
+
+  fstar-check-core:
+    name: Type checker proofs and KaRaMeL extraction
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - *cache-fstar
+      - *install-fstar
+      - *cache-pal
+      - *install-clang
+      - *build-pal
+      - name: Install CBMC
+        run: sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cbmc libclang-rt-20-dev
+      # The local pict-check helper is not distributed with PICT. Enumerate the
+      # three small models and reject any new constraint we do not understand.
+      - name: Prepare exhaustive PICT table checker
+        run: |
+          cat > "$RUNNER_TEMP/pict-check" <<'PY'
+          #!/usr/bin/env python3
+          import csv, itertools, sys
+          from pathlib import Path
+
+          model, seeds, table = map(Path, sys.argv[1:])
+          domains = {}
+          constrained = False
+          for line in model.read_text().splitlines():
+              if line.startswith("IF "):
+                  if line != 'IF [Count] = "zero" THEN ([Input] = "enough" and [Guard] = "enough" and [Output] = "enough");':
+                      sys.exit(f"Unsupported constraint in {model}: {line}")
+                  constrained = True
+              elif line.strip():
+                  name, values = line.split(":", 1)
+                  domains[name] = values.strip().split(", ")
+
+          def rows(path):
+              with path.open() as stream:
+                  data = csv.reader(stream, delimiter="\t")
+                  if next(data) != list(domains):
+                      sys.exit(f"Bad header in {path}")
+                  return set(map(tuple, data))
+
+          def pairs(data):
+              return {pair for row in data for pair in itertools.combinations(enumerate(row), 2)}
+
+          valid = set(itertools.product(*domains.values()))
+          if constrained:
+              valid = {r for r in valid if dict(zip(domains, r))["Count"] != "zero" or
+                       all(dict(zip(domains, r))[k] == "enough" for k in ("Input", "Guard", "Output"))}
+          actual = rows(table)
+          if not rows(seeds) <= actual <= valid or pairs(actual) != pairs(valid):
+              sys.exit(f"Invalid rows, missing seeds or incomplete pair coverage in {table}")
+          PY
+          chmod +x "$RUNNER_TEMP/pict-check"
+      - name: Verify type checker and compare generated C and headers
+        run: |
+          export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:/usr/lib/llvm-20/bin:$PATH"
+          export PAL_ROOT="$HOME/.local/share/pal-${PAL_COMMIT}"
+          export PAL_EXE="$PAL_ROOT/target/release/pal"
+          export PICT_CHECK_EXE="$RUNNER_TEMP/pict-check"
+          export CC=clang-20
+          sh scripts/verify-check-core.sh
 
   cbmc-z3-tla:
     name: CBMC, Z3 SMT & TLA+

@@ -384,6 +384,31 @@ test('Programmatic API (checkFiles and createProject) supports TS 7 native tsc a
   }
 })
 
+test('TS 7 cache tracks nested additions and deletions when files and include share a directory', t => {
+  const { dir, getInvocations } = makeFakeTs7Project(t, {
+    tsconfig: { files: ['src/a.ts'], include: ['src/**/*.ts'] },
+    files: { 'src/a.ts': 'export {}', 'src/sub/existing.ts': 'export {}' },
+  })
+  const previousCwd = process.cwd()
+  process.chdir(dir)
+  try {
+    const project = createProject({ tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') })
+    const added = join(dir, 'src/sub/added.ts')
+    function checkTwice(expectedCalls: number) {
+      project.check()
+      project.check()
+      assert.equal(getInvocations().length, expectedCalls)
+    }
+    checkTwice(1)
+    writeFileSync(added, 'export {}')
+    checkTwice(2)
+    rmSync(added)
+    checkTwice(3)
+  } finally {
+    process.chdir(previousCwd)
+  }
+})
+
 test('TS 7 cache invalidates on transitive dep, node_modules .d.ts, and tsc binary replacement, and skips caching without --listFiles', (t) => {
   const { dir, tscBin, getInvocations } = makeFakeTs7Project(t, {
     files: {

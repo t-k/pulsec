@@ -38,11 +38,18 @@ const isPunc = (token: Token | undefined, value: string): boolean => token?.type
 const isId = (token: Token | undefined, value?: string): boolean =>
   token?.type === 'id' && (value === undefined || token.value === value);
 
-// Reads `export {} from "x"`, which TypeScript drops together with the types it named.
-function readEmptyExport(tokens: Token[], at: number): ImportDeclaration | null {
-  if (!isPunc(tokens[at + 1], '{') || !isPunc(tokens[at + 2], '}') || !isId(tokens[at + 3], 'from')) return null;
-  const last = readSource(tokens, at + 3);
-  return last < 0 ? null : { first: at, last, bindings: [], second: null };
+// Names in a re-export refer to the source module, while a local export reads its bindings.
+function readReExport(tokens: Token[], at: number): number {
+  let i = at + 1;
+  if (isId(tokens[i], 'type')) i++;
+  if (isPunc(tokens[i], '{')) {
+    while (i < tokens.length && !isPunc(tokens[i], '}')) i++;
+    i++;
+  } else if (isPunc(tokens[i], '*')) {
+    i++;
+    if (isId(tokens[i], 'as')) i += 2;
+  } else return -1;
+  return readSource(tokens, i);
 }
 
 // Returns the index of the last token of `from "x" with { ... };` whose `from` is `tokens[at]`, or -1.
@@ -180,10 +187,16 @@ function elideUnusedImports(code: string, marked = true): string | null {
     }
     if (depth === 0 && token.type === 'id' && !token.afterDot) {
       if (token.value === 'export') {
-        const empty = readEmptyExport(tokens, i);
-        if (empty !== null) {
-          declarations.push(empty);
-          i = empty.last;
+        const last = readReExport(tokens, i);
+        if (last >= 0) {
+          // TypeScript drops an empty re-export left after erasing type specifiers.
+          if (isPunc(tokens[i + 1], '{') && isPunc(tokens[i + 2], '}')) {
+            declarations.push({ first: i, last, bindings: [], second: null });
+          } else {
+            exported = true;
+            outside.push(last); // Keep the statement boundary for semicolon insertion.
+          }
+          i = last;
           continue;
         }
         exported = true;
