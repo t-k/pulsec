@@ -1,13 +1,21 @@
 import { resolve } from 'node:path'
 
 // Keep this pure resolver in sync with check, vite and analyzer via tsconfig-extends-parity.
-function validSegments(value: string): boolean {
-  return !/[\\:\x00-\x1f\x7f]|%(?:2e|2f|5c)/i.test(value) &&
-    value.split('/').every(part => part !== '.' && part !== '..' && part.toLowerCase() !== 'node_modules')
+function validSegments(value: string, onUnsupported?: () => void): boolean {
+  if (/[\\:\x00-\x1f\x7f]|%(?:2e|2f|5c)/i.test(value)) return false
+  for (const part of value.split('/')) {
+    if (part === '.' || part === '..' || part === 'node_modules') return false
+    // TypeScript only rejects the exact lowercase spelling before substitution.
+    if (part.toLowerCase() === 'node_modules') {
+      onUnsupported?.()
+      return false
+    }
+  }
+  return true
 }
 
-function safePath(value: string): boolean {
-  return validSegments(value) && !value.split('/').includes('')
+function safePath(value: string, onUnsupported?: () => void): boolean {
+  return validSegments(value, onUnsupported) && !value.split('/').includes('')
 }
 
 // Substitution can create dot segments even though literal ones are forbidden.
@@ -27,7 +35,11 @@ function normalizeTarget(expanded: string, onUnsupported?: () => void): string |
       stack.push(part)
     }
   }
-  if (!stack.length || stack.some(part => part.toLowerCase() === 'node_modules')) return null
+  if (!stack.length) return null
+  if (stack.some(part => part.toLowerCase() === 'node_modules')) {
+    onUnsupported?.()
+    return null
+  }
   return './' + stack.join('/')
 }
 
@@ -104,10 +116,10 @@ function matchesTypes(key: string, compilerVersion?: number[]): boolean | undefi
 type AddTarget = (expanded: string) => void
 
 // A null branch stops traversal, including fallbacks in enclosing conditions.
-function target(value: unknown, add: AddTarget, matches: (key: string) => boolean, expand?: (value: string) => string): boolean {
+function target(value: unknown, add: AddTarget, matches: (key: string) => boolean, onUnsupported?: () => void, expand?: (value: string) => string): boolean {
   if (value === null) return true
   if (typeof value === 'string') {
-    if (!value.startsWith('./') || !validSegments(value.slice(2))) return false
+    if (!value.startsWith('./') || !validSegments(value.slice(2), onUnsupported)) return false
     add(expand ? expand(value) : value)
     return false
   }
@@ -115,18 +127,18 @@ function target(value: unknown, add: AddTarget, matches: (key: string) => boolea
   // TypeScript also enables types for config lookup. Manifest order determines priority.
   for (const [key, branch] of Object.entries(value)) {
     if (!Array.isArray(value) && !matches(key)) continue
-    if (target(branch, add, matches, expand)) return true
+    if (target(branch, add, matches, onUnsupported, expand)) return true
   }
   return false
 }
 
-function matchExport(field: unknown, subpath: string, add: AddTarget, matches: (key: string) => boolean): void {
+function matchExport(field: unknown, subpath: string, add: AddTarget, matches: (key: string) => boolean, onUnsupported?: () => void): void {
   if (field && typeof field === 'object' && !Array.isArray(field)) {
     const map = field as Record<string, unknown>
     const keys = Object.keys(map)
     if (keys.some(key => key.startsWith('.'))) {
       if (Object.hasOwn(map, subpath)) {
-        target(map[subpath], add, matches)
+        target(map[subpath], add, matches, onUnsupported)
         return
       }
       const patterns = keys.filter(key => key.startsWith('./') &&
@@ -137,38 +149,40 @@ function matchExport(field: unknown, subpath: string, add: AddTarget, matches: (
       for (const pattern of patterns) {
         if (!pattern.includes('*')) {
           const rest = subpath.slice(pattern.length)
-          target(map[pattern], add, matches, value => value.endsWith('/') ? value + rest : '')
+          target(map[pattern], add, matches, onUnsupported, value => value.endsWith('/') ? value + rest : '')
           return
         }
         const [prefix, suffix, extra] = pattern.split('*')
         if (extra !== undefined || subpath.length < pattern.length - 1) continue
         if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
           const capture = subpath.slice(prefix.length, subpath.length - suffix.length)
-          if (validSegments(capture)) target(map[pattern], add, matches, value => value.replaceAll('*', () => capture))
+          if (validSegments(capture, onUnsupported)) target(map[pattern], add, matches, onUnsupported, value => value.replaceAll('*', () => capture))
           return
         }
       }
       return
     }
   }
-  if (subpath === '.') target(field, add, matches)
+  if (subpath === '.') target(field, add, matches, onUnsupported)
 }
 
-function configKey(subpath: string): string | null {
+function configKey(subpath: string, onUnsupported?: () => void): string | null {
   if (subpath === '.') return '.'
   const path = subpath.replace(/^\.\//, '')
-  return safePath(path) ? './' + path : null
+  return safePath(path, onUnsupported) ? './' + path : null
 }
 
 function resolveConfigExport(exportsField: unknown, subpath = '.', compilerVersion?: string, onUnsupported?: () => void): string[] {
-  const key = configKey(subpath)
+  const key = configKey(subpath, onUnsupported)
   const files: string[] = []
   const conditions = new Set(['require', 'types', 'node', 'default'])
   const version = compilerVersion && /^\d+\.\d+\.\d+$/.test(compilerVersion) ? compilerVersion.split('.').map(Number) : undefined
   if (!key) return files
   function matches(condition: string): boolean {
     if (conditions.has(condition)) return true
-    const result = matchesTypes(condition, version)
+    // Discovery defaults to TS6. A missing version cannot validate a snapshot.
+    if (!version && condition.startsWith('types@')) onUnsupported?.()
+    const result = matchesTypes(condition, version ?? [6, 0, 3])
     // Keep candidate discovery permissive, but trust only simple bounded comparisons for caching.
     if (result === undefined || (condition.startsWith('types@') &&
       !/^types@(?:[<>]=?|=)?[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}$/.test(condition))) onUnsupported?.()
@@ -178,28 +192,34 @@ function resolveConfigExport(exportsField: unknown, subpath = '.', compilerVersi
     const file = normalizeTarget(expanded, onUnsupported)
     if (!file) return
     // Native TS 7.1.2 treats a trailing slash as a directory and tries the next condition.
-    if (version && version[0] >= 7 && expanded.endsWith('/')) return
+    if (expanded.endsWith('/')) {
+      if (!version) onUnsupported?.()
+      else if (version[0] > 7 || (version[0] === 7 && version[1] >= 1)) return
+    }
     const candidate = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
     if (candidate.endsWith('.json') && safePath(candidate.slice(2))) files.push(candidate)
-  }, matches)
+  }, matches, onUnsupported)
   return files
 }
 
-type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown }
+type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown, typesVersions?: unknown }
 
 function packageTsconfigCandidates(root: string, pkg: Manifest, requested: string, compilerVersion?: string, onUnsupported?: () => void): string[] {
-  const subpath = configKey(requested)
+  const subpath = configKey(requested, onUnsupported)
   if (!subpath || !pkg || typeof pkg !== 'object') return []
   if (pkg.exports != null) {
     return resolveConfigExport(pkg.exports, subpath, compilerVersion, onUnsupported).map(file => resolve(root, file))
   }
+  if (pkg.typesVersions && typeof pkg.typesVersions === 'object') onUnsupported?.()
   const candidates = new Set<string>()
   function add(file: string) {
+    const substituted = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
+    if (substituted !== file) candidates.add(resolve(root, substituted))
     if (!file.endsWith('.json')) candidates.add(resolve(root, file + '.json'))
     candidates.add(resolve(root, file))
   }
   if (subpath === '.') {
-    if (typeof pkg.tsconfig === 'string' && safePath(pkg.tsconfig.replace(/^\.\//, ''))) add(pkg.tsconfig)
+    if (typeof pkg.tsconfig === 'string' && safePath(pkg.tsconfig.replace(/^\.\//, ''), onUnsupported)) add(pkg.tsconfig)
     add('tsconfig.json')
     if (typeof pkg.main === 'string' && pkg.main.endsWith('.json') && safePath(pkg.main.replace(/^\.\//, ''))) add(pkg.main)
   } else {

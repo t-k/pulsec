@@ -36,7 +36,6 @@ const exportsCases: [string, unknown, string, string[]][] = [
   ['static parent', './configs/../a.json', '.', []],
   ['mapped trailing slash', './configs/base.d.ts/', '.', ['./configs/base.json']],
   ['parent capture', { './preset*json': './configs/x*/a.json' }, './preset..json', []],
-  ['dependency capture', { './preset*json': './configs/x*/a.json' }, './presetNODE_MODULESjson', []],
   ['directory prefix', { './*': './base.json', './preset/': './configs/' }, './preset/tsconfig.json', ['./configs/tsconfig.json']],
   ['conditional directory prefix', { './preset/': { types: ['./configs/', null], require: './other/' } }, './preset/sub/a.json', ['./configs/sub/a.json']],
   ['longer wildcard', { './preset/': './configs/', './preset/sub/*': './other/*' }, './preset/sub/a.json', ['./other/a.json']],
@@ -183,11 +182,14 @@ test('check follows TypeScript 7.1.2 range separators and unsigned integer bound
   }
 })
 
-for (const [label, key, target, request, candidate] of [
+for (const [label, key, target, request, candidate, unsupported = false] of [
   ['trailing slash', './preset', './configs//tsconfig.json/', 'preset', 'configs/tsconfig.json'],
   ['trailing dot', './preset*', './configs/tsconfig.json/.*', 'preset', 'configs/tsconfig.json'],
   ['generated parent', './preset*', './configs/..*/strict.json', 'preset', 'strict.json'],
-  ['package escape', './preset*', './..*/strict.json', 'preset', null],
+  ['package escape', './preset*', './..*/strict.json', 'preset', '../strict.json', true],
+  ['generated dependency', './preset*', './node_modules*/strict.json', 'preset', 'node_modules/strict.json', true],
+  ['dependency capture', './preset*json', './configs/x*/a.json', 'presetNODE_MODULESjson', 'configs/xNODE_MODULES/a.json', true],
+  ['uppercase target', './preset', './NODE_MODULES/a.json', 'preset', 'NODE_MODULES/a.json', true],
   ['dot capture', './preset*json', './configs/*/tsconfig.json', 'preset.json', null],
   ['no JSON retry', './base.json', './actual.json', 'base', null],
 ] as const) {
@@ -195,7 +197,7 @@ for (const [label, key, target, request, candidate] of [
     const { default: ts } = await import('typescript')
     const manifest = { exports: { [key]: target } }
     const files = new Map([[resolve(root, 'package.json'), JSON.stringify(manifest)]])
-    for (const file of ['configs/tsconfig.json', 'strict.json', 'actual.json']) {
+    for (const file of ['configs/tsconfig.json', 'strict.json', 'actual.json', '../strict.json', 'node_modules/strict.json', 'configs/xNODE_MODULES/a.json', 'NODE_MODULES/a.json']) {
       files.set(resolve(root, file), '{"compilerOptions":{"strictNullChecks":true}}')
     }
     const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg/' + request, files: ['main.ts'] }, {
@@ -205,7 +207,51 @@ for (const [label, key, target, request, candidate] of [
     assert.deepEqual(parsed.errors.map(error => error.code), candidate ? [] : [6053])
     assert.equal(parsed.options.strictNullChecks, candidate ? true : undefined)
     for (const api of [check, vite, analyzer]) {
-      assert.deepEqual(api.packageTsconfigCandidates(root, manifest, request), candidate ? [resolve(root, candidate)] : [])
+      let rejected = false
+      const paths = api.packageTsconfigCandidates(root, manifest, request, ts.version, () => { rejected = true })
+      assert.deepEqual(paths, candidate && !unsupported ? [resolve(root, candidate)] : [])
+      assert.equal(rejected, unsupported)
     }
   })
+}
+
+for (const [name, api] of Object.entries({ check, vite, analyzer })) {
+  test(name + ' handles trailing slash by compiler minor version', () => {
+    for (const version of ['6.0.3', '7.0.2', '7.1.2', undefined]) {
+      let rejected = false
+      const files = api.resolveConfigExport(['./base.json/', './fallback.json'], '.', version, () => { rejected = true })
+      assert.deepEqual(files, version === '7.1.2' ? ['./fallback.json'] : ['./base.json', './fallback.json'])
+      assert.equal(rejected, version === undefined)
+    }
+  })
+  test(name + ' declines untracked typesVersions', () => {
+    let rejected = false
+    api.packageTsconfigCandidates(root, { typesVersions: { '*': { base: ['versioned/base.json'] } } }, 'base', '7.1.2', () => { rejected = true })
+    assert.ok(rejected)
+  })
+}
+
+for (const ext of ['js', 'ts', 'd.ts']) {
+  for (const field of [false, true]) {
+    test('TS6 prefers JSON substitution for ' + (field ? 'field ' : 'subpath ') + ext, async () => {
+      const { default: ts } = await import('typescript')
+      const file = 'base.' + ext
+      const manifest = field ? { tsconfig: './' + file } : {}
+      const files = new Map([
+        [resolve(root, 'package.json'), JSON.stringify(manifest)],
+        [resolve(root, 'base.json'), '{"compilerOptions":{"strict":true}}'],
+        [resolve(root, file + '.json'), '{}'],
+        [resolve(root, file), '{}'],
+      ])
+      const parsed = ts.parseJsonConfigFileContent({ extends: field ? '@scope/cfg' : '@scope/cfg/' + file, files: ['main.ts'] }, {
+        useCaseSensitiveFileNames: true, readDirectory: () => [],
+        fileExists: path => files.has(resolve(path)), readFile: path => files.get(resolve(path)),
+      }, resolve('.'), {}, resolve('tsconfig.json'))
+      assert.deepEqual(parsed.errors, [])
+      assert.equal(parsed.options.strict, true)
+      for (const api of [check, vite, analyzer]) {
+        assert.equal(api.packageTsconfigCandidates(root, manifest, field ? '.' : file, ts.version)[0], resolve(root, 'base.json'))
+      }
+    })
+  }
 }

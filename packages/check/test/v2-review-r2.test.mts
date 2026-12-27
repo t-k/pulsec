@@ -629,6 +629,54 @@ for (const valid of [false, true]) {
   check(`r19b optional call receiver inference valid=${valid}`, `
     declare function run<T = string>(this: ${valid ? 'void' : 'T'}): T;
     const v = run?.();
-    const text: string | undefined = v;
+    const text: string = v;
   `, valid ? 0 : 'unsupported')
 }
+
+for (const valid of [false, true]) {
+  const receiver = valid ? 'void' : 'string'
+  check(`r20b explicit receiver valid=${valid}`, `
+    declare function run<T = string>(this: T): T;
+    run<${receiver}>();
+  `, valid ? 0 : 'unsupported')
+  check(`r20b default receiver valid=${valid}`, `
+    declare function run<T = string>(this: ${valid ? 'void' : 'T'}): T;
+    const v = run();
+    const text: string = v;
+  `, valid ? 0 : 'unsupported')
+  check(`r20b union receiver valid=${valid}`, `
+    declare const run: ((this: ${receiver}) => number) | ((this: ${receiver}) => string);
+    run();
+  `, valid ? 0 : 'unsupported')
+  check(`r20b tuple rest receiver valid=${valid}`, `
+    interface D { tag: (this: number, x: number) => number; }
+    class C implements D { tag(this: ${valid ? 'number' : 'string'}, ...xs: [number]): number { return 0 } }
+  `, valid ? 0 : 'unsupported')
+  check(`r20b weak method result valid=${valid}`, `
+    interface D { tag(): { ${valid ? 'n?: number' : 's?: string'} }; }
+    class C implements D { tag(): { [k: string]: number; n: number } { return { n: 0 }; } }
+  `, valid ? 0 : 'unsupported')
+  check(`r20b public overload constraint valid=${valid}`, `
+    function tag(this: string): number;
+    function tag(): number { return 1 }
+    type D<T extends { tag: (this: ${valid ? 'string' : 'number'}) => number }> = T;
+    type R = D<{ tag: typeof tag }>;
+  `, valid ? 0 : 'unsupported')
+  check(`r20b nullable optional call valid=${valid}`, `
+    declare const maybeRun: (<T = string>(this: void) => T) | undefined;
+    const v = maybeRun?.();
+    const text: ${valid ? 'string | undefined' : 'string'} = v;
+  `, valid ? 0 : 2322)
+}
+
+check('r20b later union arm requires a receiver', `
+  declare const run: (() => number) | ((this: string) => string);
+  run();
+`, 'unsupported')
+
+check('r20b uncertain receiver cannot be discarded in favor of another overload', `
+  declare function run(this: { [key: string]: number }): string;
+  declare function run(this: unknown): number;
+  const obj = { run };
+  obj.run();
+`, 'unsupported')

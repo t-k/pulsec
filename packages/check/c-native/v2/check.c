@@ -5062,7 +5062,10 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
       if (qt.kind == TYPE_FUNCTION && pt.kind == TYPE_FUNCTION && qt.signature && pt.signature &&
           !pt.signature->generic && !pt.signature->overload && !pt.signature->rest) {
         bool matched = false;
-        for (Signature *ov = qt.signature; !matched && ov; ov = ov->overload) {
+        Signature *first = qt.signature;
+        if (first->implementation && first->overload)
+          first = first->overload;
+        for (Signature *ov = first; !matched && ov; ov = ov->overload) {
           if (ov->generic || ov->rest || ov->count != pt.signature->count || ov->required > pt.signature->required)
             continue;
           if (ov->this_type && ov->this_type != TYPE_VOID && pt.signature->this_type &&
@@ -27508,7 +27511,8 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
   Signature *first_this = sig;
   while (first_this && !first_this->this_type)
     first_this = first_this->overload;
-  if (first_this && node(c, i).kind == KCallExpression && !c->project->lint) {
+  TypeId call_receiver = 0;
+  if ((first_this || c->graph.types[callee].kind == TYPE_UNION) && node(c, i).kind == KCallExpression && !c->project->lint) {
     uint32_t fn = child(c, i, 0);
     while ((node(c, fn).kind == KParenthesizedExpression || node(c, fn).kind == KNonNullExpression) &&
            node(c, fn).child_count == 1)
@@ -27522,12 +27526,39 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
       if (owner && c->graph.types[owner->type].kind == TYPE_RECORD && !c->graph.types[owner->type].incomplete)
         receiver = owner->type;
     }
+    call_receiver = receiver;
+  }
+  if (first_this && node(c, i).kind == KCallExpression && !c->project->lint) {
+    TypeId receiver = call_receiver;
     /* Keep only receiver-compatible candidates for every argument selection path.
        The original signatures are shared with other calls. */
     Signature *eligible = NULL, **tail = &eligible;
     for (Signature *s = sig->implementation && sig->overload ? sig->overload : sig; receiver && s; s = s->overload) {
-      if (s->this_type && v2_relate(&c->graph, receiver, receiver == TYPE_VOID ? bound(c, s->this_type) : s->this_type) != REL_TRUE)
-        continue;
+      TypeId required_this = s->this_type;
+      for (uint32_t k = 0; required_this && k < s->type_count; k++) {
+        if (independent_type(c, required_this, s->type_params[k], 0))
+          continue;
+        /* A bound cannot stand in for the inferred receiver or a default. */
+        if (sig->overload || s->type_count != 1 || s->count || node(c, i).child_count != 2)
+          return decline(c, i, "call requiring receiver inference"), TYPE_POISON;
+        V2LexerState l = {.s = c->source, .size = node(c, i).end, .end = node(c, child(c, i, 0)).end};
+        v2_next(&l);
+        if (l.kind != KLessThanToken)
+          return decline(c, i, "call requiring receiver inference"), TYPE_POISON;
+        TypeId argument = annotation(c, child(c, i, 1));
+        if (argument == TYPE_POISON)
+          return TYPE_POISON;
+        required_this = v2_instantiate(&c->graph, required_this, (TypeMapper){s->type_params[k], argument});
+        if (required_this == TYPE_POISON)
+          return decline(c, i, "unresolved receiver type"), TYPE_POISON;
+      }
+      if (required_this) {
+        Relation relation = v2_relate(&c->graph, receiver, receiver == TYPE_VOID ? bound(c, required_this) : required_this);
+        if (relation == REL_MAYBE)
+          return decline(c, i, "uncertain overload receiver"), TYPE_POISON;
+        if (relation != REL_TRUE)
+          continue;
+      }
       if (!s->overload) {
         *tail = s;
         break;
@@ -28024,6 +28055,11 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     bool has_generic = false;
     for (uint32_t k = 0; k < u.count; k++) {
       Signature *fn = c->graph.types[u.members[k]].signature;
+      if (node(c, i).kind == KCallExpression && !c->project->lint) {
+        for (Signature *s = fn; s; s = s->overload)
+          if (s->this_type && (!call_receiver || v2_relate(&c->graph, call_receiver, s->this_type) != REL_TRUE))
+            return decline(c, i, "union call with an incompatible this"), TYPE_POISON;
+      }
       if (fn && !fn->generic && (fn->parameter || fn->type_count))
         has_generic = true;
     }
@@ -41833,7 +41869,8 @@ static TypeId synth_call_optional(Checker *c, uint32_t i, uint32_t target) {
         if (sig->this_type && !independent_type(c, sig->this_type, sig->type_params[0], 0))
           return decline(c, i, "optional call with receiver inference"), TYPE_POISON;
         V2Type param = c->graph.types[sig->result];
-        return pair(c, param.default_type ? param.default_type : param.base, TYPE_UNDEFINED);
+        TypeId result = param.default_type ? param.default_type : param.base;
+        return raw_fn == fn ? result : pair(c, result, TYPE_UNDEFINED);
       }
       if (!sig || sig->generic || sig->overload || sig->rest || n.child_count - 2 < sig->required ||
           n.child_count - 2 > sig->count)
@@ -51444,9 +51481,18 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
         memo->depth == depth && memo->arg == a && memo->constraint == b)
       return memo->result;
   }
+  /* An index signature does not supply a named property of a weak target. */
+  V2Type x = c->graph.types[a], y = c->graph.types[b];
+  if (x.kind == TYPE_RECORD && x.properties && y.kind == TYPE_RECORD && y.properties &&
+      !y.base && !y.signature && !y.construct && !y.number_index && !y.incomplete) {
+    Property *p = y.properties;
+    while (p && p->optional && !member(x, p->name))
+      p = p->next;
+    if (!p)
+      return false;
+  }
   if (v2_relate(&c->graph, a, b) == REL_TRUE)
     return true;
-  V2Type x = c->graph.types[a], y = c->graph.types[b];
   if (depth < 8 && x.conditional && x.aliasCount == 4 &&
       overload_related(c, x.aliasTypeArguments[2], b, depth + 1) &&
       overload_related(c, x.aliasTypeArguments[3], b, depth + 1))
@@ -52388,6 +52434,13 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
   }
   if (expected.kind != TYPE_RECORD || expected.signature || expected.base || expected.construct || expected.number_index)
     return false;
+  if (actual.properties && expected.properties) {
+    Property *p = expected.properties;
+    while (p && p->optional && !member(actual, p->name))
+      p = p->next;
+    if (!p)
+      return false;
+  }
   if ((actual.signature || actual.construct) && expected.properties) {
     Property *required = expected.properties;
     while (required && required->optional)
@@ -52424,6 +52477,8 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
     for (; need; need = need->overload) {
       bool found = false;
       for (Signature *s = have; s; s = s->overload) {
+        if (s->this_type && s->this_type != TYPE_VOID && need->this_type && v2_relate(&c->graph, need->this_type, s->this_type) != REL_TRUE)
+          continue;
         if (s->rest && s->count == 1 && c->graph.types[s->parameters[0]].kind == TYPE_TUPLE) {
           V2Type tuple = c->graph.types[s->parameters[0]];
           bool matches = tuple.count == need->count && tuple.count - tuple.optional_count <= need->required;
@@ -52513,8 +52568,6 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
           for (uint32_t k = 0; specialized && k < need->count; k++)
             specialized = independent_type(c, need->parameters[k], need->type_params[0], 0);
         }
-        if (s->this_type && s->this_type != TYPE_VOID && need->this_type && v2_relate(&c->graph, need->this_type, s->this_type) != REL_TRUE)
-          continue;
         if ((!specialized && s->type_count != need->type_count) || s->required > need->required ||
             (s->count != need->count && (s->rest || need->rest)) ||
             (!specialized && !(self && need->result == target) && !overload_related(c, s->result, need->result, 0) &&
@@ -57302,6 +57355,20 @@ static bool implement_contracts(Checker *c, uint32_t clause, const V2Type *cls) 
           eq(step.literal, "IteratorResult") && step.members[1] == TYPE_ANY && !member(*cls, "return") && !member(*cls, "throw") &&
           (step.members[0] == want.members[0] || same_index || same_open_type(c, step.members[0], want.members[0], 0)))
         continue;
+    }
+    /* The general relation can accept indexed results without a shared key. */
+    for (Property *p = c->graph.types[target].properties; p; p = p->next) {
+      Signature *need = c->graph.types[p->type].signature;
+      if (!need || need->overload || c->graph.types[need->result].kind != TYPE_RECORD)
+        continue;
+      Property *q = member(*cls, p->name);
+      Signature *have = q ? c->graph.types[q->type].signature : NULL;
+      if (!have || have->overload)
+        continue;
+      V2Type result = c->graph.types[have->result];
+      if (result.kind == TYPE_RECORD && result.base && result.properties &&
+          !overload_related(c, have->result, need->result, 0) && !method_record_result(c, have->result, need->result))
+        return decline(c, base, "incompatible indexed method result");
     }
     if (v2_relate(&c->graph, c->self, target) != REL_TRUE && !implements_methods(c, c->self, target))
       return decline(c, base, "incompatible heritage");

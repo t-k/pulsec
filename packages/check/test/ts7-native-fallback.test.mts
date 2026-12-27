@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1596,10 +1596,14 @@ for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
   })
 }
 
-for (const [label, specifier, exports] of [
+for (const [label, specifier, exports, preferred] of [
   ['dot capture', 'cfg/preset.json', { './preset*json': './configs/*/tsconfig.json' }],
   ['no JSON retry', 'cfg/base', { './base.json': './actual.json' }],
-  ['package escape', 'cfg/preset', { './preset*': { types: './..*/strict.json', require: './base.json' } }],
+  ['package escape', 'cfg/preset', { './preset*': { types: './..*/strict.json', require: './base.json' } }, 'node_modules/strict.json'],
+  ['generated dependency', 'cfg/preset', { './preset*': { types: './node_modules*/strict.json', require: './base.json' } }, 'node_modules/cfg/node_modules/strict.json'],
+  ['uppercase target', 'cfg/preset', { './preset': { types: './NODE_MODULES/strict.json', require: './base.json' } }, 'node_modules/cfg/NODE_MODULES/strict.json'],
+  ['uppercase capture', 'cfg/presetNODE_MODULESjson', { './preset*json': { types: './x*/strict.json', require: './base.json' } }, 'node_modules/cfg/xNODE_MODULES/strict.json'],
+  ['typesVersions', 'cfg/base', undefined, 'node_modules/cfg/versioned/base.json'],
 ] as const) {
   test('TS 7 avoids caching untracked config targets for ' + label, t => {
     const previous = process.env.PULSEC_TS_PATH
@@ -1612,28 +1616,52 @@ for (const [label, specifier, exports] of [
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } },
       files: {
         'src/main.ts': 'export const v: string = null;',
-        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/package.json': JSON.stringify(exports ? { exports } : { typesVersions: { '*': { base: ['versioned/base.json'] } } }),
         'node_modules/cfg/configs/tsconfig.json': '{}',
         'node_modules/cfg/actual.json': '{}',
         'node_modules/cfg/base.json': '{}',
-        'node_modules/strict.json': '{"compilerOptions":{"strictNullChecks":false}}',
+        [preferred ?? 'node_modules/strict.json']: '{"compilerOptions":{"strictNullChecks":false}}',
       },
     })
     const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
     const initial = createProject(options).check()
-    assert.deepEqual(initial.map(d => d.code), label === 'package escape' ? [] : [6053])
+    assert.deepEqual(initial.map(d => d.code), preferred ? [] : [6053])
     const warm = createProject(options)
     assert.deepEqual(warm.check(), initial)
     assert.equal(warm.stats.hits, 0)
-    if (label === 'package escape') {
-      // The compiler may read outside the package. Never trust a snapshot of the fallback alone.
-      writeFileSync(join(dir, 'node_modules/strict.json'), '{"compilerOptions":{"strictNullChecks":true}}')
+    if (preferred) {
+      // The compiler can read an untracked preferred file. Never trust a snapshot of the fallback alone.
+      writeFileSync(join(dir, preferred), '{"compilerOptions":{"strictNullChecks":true}}')
       assert.deepEqual(createProject(options).check().map(d => d.code), [2322])
     }
   })
 }
 
-for (const [label, specifier, exports, selected = 'configs/tsconfig.json'] of [
+test('TS 7.0.2 tracks a trailing slash target before the fallback', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t, {
+    version: '7.0.2',
+    tsconfig: { extends: 'cfg', files: ['src/main.ts'], include: [] },
+    files: {
+      'src/main.ts': '',
+      'node_modules/cfg/package.json': JSON.stringify({ exports: { types: './base.json/', require: './fallback.json' } }),
+      'node_modules/cfg/base.json': '{}',
+      'node_modules/cfg/fallback.json': '{}',
+    },
+  })
+  const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+  createProject(options).check()
+  createProject(options).check()
+  assert.equal(getInvocations().length, 1)
+  writeFileSync(join(dir, 'node_modules/cfg/base.json'), '{"compilerOptions":{"strict":true}}')
+  createProject(options).check()
+  assert.equal(getInvocations().length, 2)
+})
+
+for (const [label, specifier, exports, selected = 'configs/tsconfig.json', manifest = { exports }] of [
+  ...['js', 'ts', 'd.ts'].flatMap(ext => [
+    ['subpath .' + ext, 'cfg/base.' + ext, undefined, 'base.json', {}] as const,
+    ['field .' + ext, 'cfg', undefined, 'base.json', { tsconfig: './base.' + ext }] as const,
+  ]),
   ['trailing dot', 'cfg/preset', { './preset*': { types: './configs/tsconfig.json/.*', require: './base.json' } }],
   ['generated parent', 'cfg/preset', { './preset*': { types: './configs/..*/strict.json', require: './base.json' } }, 'strict.json'],
   ['trailing slash', 'cfg/preset', { './preset': { types: './configs//tsconfig.json/', require: './base.json' } }, 'base.json'],
@@ -1652,8 +1680,11 @@ for (const [label, specifier, exports, selected = 'configs/tsconfig.json'] of [
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [] },
       files: {
         'src/main.ts': '',
-        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/package.json': JSON.stringify(manifest),
         'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/base.js.json': '{}',
+        'node_modules/cfg/base.ts.json': '{}',
+        'node_modules/cfg/base.d.ts.json': '{}',
         'node_modules/cfg/legacy/tsconfig.json': '{}',
         'node_modules/cfg/configs/tsconfig.json': '{}',
         [config]: '{}',
@@ -1680,8 +1711,11 @@ for (const [label, specifier, exports, selected = 'configs/tsconfig.json'] of [
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } },
       files: {
         'src/main.ts': 'export const v: string = null;',
-        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/package.json': JSON.stringify(manifest),
         'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/base.js.json': '{}',
+        'node_modules/cfg/base.ts.json': '{}',
+        'node_modules/cfg/base.d.ts.json': '{}',
         'node_modules/cfg/legacy/tsconfig.json': '{}',
         'node_modules/cfg/configs/tsconfig.json': '{}',
         [config]: '{"compilerOptions":{"strictNullChecks":false}}',
