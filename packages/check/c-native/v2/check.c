@@ -51537,15 +51537,12 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD) {
     /* Structural comparison can discard a method's assertion or subject. */
     for (Property *p = y.properties; p; p = p->next) {
-      if (p->owner) {
-        Property *source = member(x, p->name);
-        if (!source || source->owner != p->owner)
-          return false;
-      }
+      Property *q = member(x, p->name);
+      if ((q ? q->owner : 0) != p->owner)
+        return false;
       Signature *need = c->graph.types[p->type].signature;
       if (!need || (!need->predicate && !need->asserts))
         continue;
-      Property *q = member(x, p->name);
       Signature *have = q ? c->graph.types[q->type].signature : NULL;
       if (have && (have->asserts != need->asserts || have->predicate_index != need->predicate_index ||
                    (need->predicate && !have->predicate)))
@@ -51626,7 +51623,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       return true;
   }
   if (x.kind == TYPE_TUPLE && y.kind == TYPE_TUPLE && x.count == y.count &&
-      !x.trailing_rest && !y.trailing_rest && x.optional_count == y.optional_count && depth < 16) {
+      !x.trailing_rest && !y.trailing_rest && x.optional_count == y.optional_count && (!x.readonly || y.readonly) && depth < 16) {
     bool ok = true;
     for (uint32_t j = 0; ok && j < x.count; j++)
       ok = overload_related(c, x.members[j], y.members[j], depth + 1);
@@ -51681,6 +51678,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       !xf.signature->overload && !yf.signature->overload &&
       xf.signature->count == yf.signature->count && xf.signature->rest == yf.signature->rest &&
       depth < 16) {
+    if (yf.construct && (!xf.construct || v2_relate(&c->graph, xf.construct, yf.construct) != REL_TRUE))
+      return false;
     if (xf.signature->this_type && xf.signature->this_type != TYPE_VOID && yf.signature->this_type &&
         v2_relate(&c->graph, yf.signature->this_type, xf.signature->this_type) != REL_TRUE)
       return false;
@@ -51714,7 +51713,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED &&
       x.literal && y.literal && eq(x.literal, "rest tuple") && eq(y.literal, "rest tuple") &&
       x.aliasCount == y.aliasCount && x.all_spreads == y.all_spreads && x.trailing_rest == y.trailing_rest &&
-      depth < 16) {
+      (!x.readonly || y.readonly) && depth < 16) {
     bool ok = true;
     for (uint32_t j = 0; ok && j < x.aliasCount; j++)
       ok = overload_related(c, x.aliasTypeArguments[j], y.aliasTypeArguments[j], depth + 1);
@@ -51995,7 +51994,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
         (!alias.base && alias.aliasSymbol < c->ast->nodes_len &&
          node(c, alias.aliasSymbol).kind == KTypeAliasDeclaration && node(c, alias.aliasSymbol).child_count >= 2 &&
          node(c, child(c, alias.aliasSymbol, node(c, alias.aliasSymbol).child_count - 1)).kind == KMappedType);
-    if (alias.kind == TYPE_ALIAS && mapped_body &&
+    if (y.readonly && alias.kind == TYPE_ALIAS && mapped_body &&
         c->graph.types[bound(c, x.aliasTypeArguments[0])].kind == TYPE_ARRAY)
       return true;
   }
@@ -52198,6 +52197,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     return overload_related(c, x.members[0], y.base, depth + 1);
   if (x.signature && y.signature && (x.kind == TYPE_FUNCTION || (x.kind == TYPE_RECORD && !x.properties)) &&
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && !y.properties))) {
+    if (y.construct && (!x.construct || v2_relate(&c->graph, x.construct, y.construct) != REL_TRUE))
+      return false;
     Signature *left = x.signature, *right = y.signature;
     if (left->this_type && left->this_type != TYPE_VOID && right->this_type &&
         v2_relate(&c->graph, right->this_type, left->this_type) != REL_TRUE)
@@ -52569,7 +52570,7 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
         return false;
       continue;
     }
-    if (!q || q->owner || (q->optional && !p->optional))
+    if (!q || q->owner != p->owner || (q->optional && !p->optional))
       return false;
     TypeId src = q->type, dst = p->type;
     if (p->forbids_undefined) {

@@ -473,6 +473,7 @@ export function detectTs7Native(
 
 function stripJsonc(text: string): string {
   let out = ''
+  let comma = -1
   let inString = false
   let escaped = false
   let i = 0
@@ -492,6 +493,7 @@ function stripJsonc(text: string): string {
       continue
     }
     if (ch === '"') {
+      comma = -1
       inString = true
       out += ch
       i++
@@ -508,10 +510,14 @@ function stripJsonc(text: string): string {
       i += 2
       continue
     }
+    if (!/\s/.test(ch)) {
+      if (comma >= 0 && (ch === ']' || ch === '}')) out = out.slice(0, comma)
+      comma = ch === ',' ? out.length : -1
+    }
     out += ch
     i++
   }
-  return out.replace(/,\s*([}\]])/g, '$1')
+  return out
 }
 
 function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
@@ -881,7 +887,17 @@ export function collectTs7Probes(
   const trackedDirs = new Set<string>()
   const projectDir = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
   const scanned = new Set<string>()
-  function probeRelativeCandidates(file: string) {
+  function probeSource(file: string) {
+    try {
+      if (!probeReadFile(probes, seen, file)) {
+        complete = false
+        return
+      }
+    } catch {
+      // statSync can reject invalid paths before the compiler reports them.
+      complete = false
+      return
+    }
     if (scanned.has(file) || !SOURCE_FILE_RE.test(file) || file.endsWith('.json')) return
     scanned.add(file)
     try {
@@ -1023,8 +1039,7 @@ export function collectTs7Probes(
         if (typeof f !== 'string' || !f) continue
         const path = configPath(f, effective.files.baseDir)
         const full = resolve(path.baseDir, path.value)
-        probeReadFile(probes, seen, full)
-        probeRelativeCandidates(full)
+        probeSource(full)
         probeEntries(probes, entries, dirname(full))
       }
     }
@@ -1037,8 +1052,7 @@ export function collectTs7Probes(
         const entry = extractIncludeRoot(path.value, path.baseDir)
         if (!entry) continue
         if (entry.kind === 'path' && isFile(entry.path)) {
-          probeReadFile(probes, seen, entry.path)
-          probeRelativeCandidates(entry.path)
+          probeSource(entry.path)
           probeEntries(probes, entries, dirname(entry.path))
         } else if (isDirectory(entry.path)) {
           walkRoots.push(entry.path)
@@ -1076,6 +1090,7 @@ export function collectTs7Probes(
       try {
         real = realpathSync.native(dir)
       } catch {
+        complete = false
         return
       }
       if (visitedDirs.has(real)) return
@@ -1102,8 +1117,7 @@ export function collectTs7Probes(
   } else {
     for (const file of files) {
       const full = resolve(cwd, file)
-      probeReadFile(probes, seen, full)
-      probeRelativeCandidates(full)
+      probeSource(full)
       probeEntries(probes, entries, dirname(full))
     }
   }
@@ -1118,8 +1132,7 @@ export function collectTs7Probes(
       for (const f of listedFiles) {
         if (!f) continue
         const full = resolve(cwd, f)
-        probeReadFile(probes, seen, full)
-        probeRelativeCandidates(full)
+        probeSource(full)
         // A higher-priority sibling can appear even inside node_modules.
         probeEntries(probes, entries, dirname(full))
         // Listed sources can inherit their module format from outside the project.

@@ -857,3 +857,60 @@ for (const valid of [false, true]) {
     `, expected)
   }
 }
+
+check('r25b private source cannot satisfy a public application', `
+  class Token { private n: number = 0 }
+  interface Box<T> { n: T }
+  interface D { tag(): Box<number> }
+  class C implements D { tag(): Token { return new Token() } }
+`, 'unsupported')
+
+check('r25b inherited private owner', `
+  class Token { private n: number = 0 }
+  class Derived extends Token {}
+  interface D { tag(): Token }
+  class C implements D { tag(): Derived { return new Derived() } }
+`)
+
+check('r25b public source cannot satisfy a private target', `
+  class Token { private n: number = 0 }
+  interface Box { n: number }
+  interface D { tag(): Token }
+  class C implements D { tag(): Box { return { n: 0 } } }
+`, 'unsupported')
+
+for (const tuple of ['[number]', '[number, ...number[]]']) {
+  check(`r25b readonly ${tuple} cannot become mutable`, `
+    interface D { tag(): ${tuple} }
+    class C implements D { tag(): readonly ${tuple} { throw 0 } }
+  `, 'unsupported')
+}
+
+check('r25b mutable array can become readonly', `
+  interface D { tag(): readonly unknown[] }
+  class C implements D { tag(): unknown[] { throw 0 } }
+`)
+
+for (const factory of ['Factory<number>', 'PlainFactory']) {
+  check(`r25b function lacks constructor for ${factory}`, `
+    interface Factory<T> { (): T; new (): object }
+    interface PlainFactory { (): number; new (): object }
+    interface D { tag(): ${factory} }
+    class C implements D { tag(): () => number { throw 0 } }
+  `, 'unsupported')
+}
+
+check('r25b readonly mapped array cannot become mutable', `
+  type Frozen<T> = { readonly [K in keyof T]: T[K] }
+  interface D { tag(): unknown[] }
+  class C<T extends unknown[]> implements D { tag(): Frozen<T> { throw 0 } }
+`, 'unsupported')
+
+for (const valid of [false, true]) {
+  check(`r25b distinct constructor signatures valid=${valid}`, `
+    interface Factory<T> { (): T; new (): object }
+    interface Source { (): number; new (${valid ? '' : 'n: number'}): object }
+    interface D { tag(): Factory<number> }
+    class C implements D { tag(): Source { throw 0 } }
+  `, valid ? 0 : 'unsupported')
+}

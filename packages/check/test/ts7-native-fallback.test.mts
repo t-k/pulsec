@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1976,6 +1976,10 @@ for (const [label, spec, files, cacheable, mutate] of [
     'app/node_modules/cfg.json': looseConfig,
     ['app/node_modules/' + name + '.json']: strictConfig,
   }, false, (dir: string) => writeFileSync(join(dir, 'app/node_modules/cfg.json'), strictConfig)] as const),
+  ...[']', '}'].map(end => ['literal comma before ' + end, './configs/base,' + end + '.json', {
+    ['app/configs/base,' + end + '.json']: looseConfig,
+    ['app/configs/base' + end + '.json']: looseConfig,
+  }, true, (dir: string) => writeFileSync(join(dir, 'app/configs/base,' + end + '.json'), strictConfig)] as const),
   ['relative exact match', './configs/base', {
     'app/configs/base.json': looseConfig,
   }, true, (dir: string) => writeFileSync(join(dir, 'app/configs/base'), strictConfig)],
@@ -2080,4 +2084,53 @@ test('TS7 rejects failed realpath replay and does not cache unresolved probes', 
   project.check()
   assert.equal(getInvocations().length, 3)
   assert.equal(project.stats.hits, 1)
+})
+
+test('TS7 skips both caches when an empty directory cannot be resolved', t => {
+  const previous = process.env.PULSEC_TS_PATH
+  process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+  t.after(() => {
+    if (previous === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = previous
+  })
+  const { dir } = enterFakeTs7Project(t, { files: { 'src/main.ts': 'export {}' } })
+  const sub = join(dir, 'src/sub')
+  mkdirSync(sub)
+  const tsconfig = join(dir, 'tsconfig.json')
+  const cacheDir = join(dir, '.cache')
+  const memory = createProject({ tsconfig })
+  const native = realpathSync.native
+  const mock = t.mock.method(realpathSync, 'native', (path, ...args) => {
+    if (path === sub) throw new Error('realpath unavailable')
+    return native(path, ...args)
+  })
+  assert.deepEqual(memory.check(), [])
+  assert.deepEqual(createProject({ tsconfig, cacheDir }).check(), [])
+  assert.ok(!existsSync(cacheDir) || !readdirSync(cacheDir).some(name => name.endsWith('.snapshot')))
+  mock.mock.restore()
+  writeFileSync(join(sub, 'added.ts'), 'export const x: string = 1')
+  for (const project of [memory, createProject({ tsconfig, cacheDir })]) {
+    assert.deepEqual(project.check().map(d => d.code), [2322])
+    assert.equal(project.stats.hits, 0)
+  }
+})
+
+test('TS7 skips explicit FIFO sources without blocking', { skip: process.platform === 'win32' }, t => {
+  const { dir } = enterFakeTs7Project(t, { tsconfig: { files: ['pipe.ts'] } })
+  assert.equal(spawnSync('mkfifo', [join(dir, 'pipe.ts')]).status, 0)
+  const moduleUrl = new URL('../dist/ts7-native.mjs', import.meta.url).href
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { collectTs7Probes } from ${JSON.stringify(moduleUrl)}
+    if (collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null).complete) process.exit(1)
+  `], { cwd: dir, timeout: 3000, encoding: 'utf8' })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr)
+})
+
+test('TS7 marks explicit NUL paths incomplete and still runs tsc', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t, { tsconfig: { files: ['bad\u0000.ts'] } })
+  const options = { tsconfig: join(dir, 'tsconfig.json') }
+  assert.equal(collectTs7Probes([], options, null).complete, false)
+  createProject(options).check()
+  assert.equal(getInvocations().length, 1)
 })
