@@ -62,6 +62,7 @@ export interface Session {
 interface DirEntries {
   files: string[]
   directories: string[]
+  symlinks?: string[]
 }
 
 interface SnapshotRecord {
@@ -107,13 +108,16 @@ const keyOf = (value: unknown): string => digest(JSON.stringify(value))
 function entries(path: string): DirEntries {
   const files: string[] = []
   const directories: string[] = []
+  const symlinks: string[] = []
   for (const entry of readdirSync(path || '.', { withFileTypes: true })) {
-    const info = entry.isSymbolicLink() ? statSync(join(path, entry.name), { throwIfNoEntry: false }) : entry
+    const linked = entry.isSymbolicLink()
+    if (linked) symlinks.push(entry.name)
+    const info = linked ? statSync(join(path, entry.name), { throwIfNoEntry: false }) : entry
     // Snapshot files cannot be project roots. Counting them would invalidate the cache on every first write.
     if (info?.isFile() && !/^\.pulsec-[0-9a-f]{64}\.snapshot$/.test(entry.name)) files.push(entry.name)
     if (info?.isDirectory()) directories.push(entry.name)
   }
-  return { files: files.sort(), directories: directories.sort() }
+  return { files: files.sort(), directories: directories.sort(), symlinks: symlinks.length ? symlinks.sort() : undefined }
 }
 
 function query(kind: string, path: string): unknown {
@@ -325,7 +329,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-28',
+        'check-ts7-29',
         ts7.version,
         ts7.tscPath,
         process.platform,

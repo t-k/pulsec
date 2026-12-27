@@ -52068,12 +52068,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_DEFERRED && x.literal && eq(x.literal, "keyof") && b == keys(c))
     return true;
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.parameter && x.parameter == y.parameter && x.aliasCount == y.aliasCount) {
-    /* A conditional alias can use any argument in its test. */
-    V2Type alias = c->graph.types[x.parameter];
-    bool conditional = alias.kind == TYPE_ALIAS && alias.base && c->graph.types[alias.base].conditional;
+    /* Wrappers can hide conditional or contravariant uses of any argument. */
     for (uint32_t k = 0; k < x.aliasCount; k++)
-      if (conditional ? x.aliasTypeArguments[k] == TYPE_POISON || x.aliasTypeArguments[k] != y.aliasTypeArguments[k]
-                      : !overload_related(c, x.aliasTypeArguments[k], y.aliasTypeArguments[k], depth + 1))
+      if (x.aliasTypeArguments[k] == TYPE_POISON || x.aliasTypeArguments[k] != y.aliasTypeArguments[k])
         return false;
     return true;
   }

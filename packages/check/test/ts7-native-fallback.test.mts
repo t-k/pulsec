@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2389,5 +2389,65 @@ for (const directive of ['@ts-ignore', '@ts-expect-error']) {
       files: { 'main.ts': `// ${directive}\nconst x: string = 1` },
     })
     assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['main.ts']).complete, false)
+  })
+}
+
+test('TS7 declines an exact uppercase .WORKTREE include', t => {
+  const { dir } = makeFakeTs7Project(t, {
+    tsconfig: { include: ['src/.WORKTREE/**/*.ts'] },
+    files: { 'src/.WORKTREE/main.ts': 'export {}' },
+  })
+  assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['src/.WORKTREE/main.ts']).complete, false)
+})
+
+for (const scenario of ['external types', 'internal symlink', 'nearer @types']) {
+  test('TS7 package cache parity for ' + scenario, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const linked = scenario === 'internal symlink'
+    const source = 'import { value } from "dep"; const x: string = value'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: { files: linked ? ['a/main.ts', 'b/main.ts'] : ['src/main.ts'], compilerOptions: { types: [] } },
+      files: {
+        'shared/a.d.ts': 'export declare const value: string',
+        'shared/b.d.ts': 'export declare const value: number',
+        ...(linked ? { 'a/main.ts': source, 'b/main.ts': source } : { 'src/main.ts': source }),
+        ...(scenario === 'external types'
+          ? { 'node_modules/dep/package.json': '{"types":"../../shared/a.d.ts"}' }
+          : { 'node_modules/dep/index.d.ts': 'export declare const value: string' }),
+      },
+    })
+    const link = join(dir, 'a/node_modules/dep/index.d.ts')
+    const types = join(dir, 'src/node_modules/@types/dep')
+    if (linked) {
+      mkdirSync(join(dir, 'a/node_modules/dep'), { recursive: true })
+      symlinkSync(join(dir, 'shared/a.d.ts'), link)
+    } else if (scenario === 'nearer @types') mkdirSync(types, { recursive: true })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const cacheDir = join(dir, '.cache')
+    mkdirSync(cacheDir)
+    const memory = createProject({ tsconfig })
+    const disk = () => createProject({ tsconfig, cacheDir })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(disk().check(), [])
+    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), false)
+    if (linked) {
+      rmSync(link)
+      symlinkSync(join(dir, 'shared/b.d.ts'), link)
+    } else if (scenario === 'external types') {
+      writeFileSync(join(dir, 'node_modules/dep/package.json'), '{"types":"../../shared/b.d.ts"}')
+    } else {
+      writeFileSync(join(types, 'index.d.ts'), 'export declare const value: number')
+    }
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    for (const project of [memory, disk()]) {
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, 0)
+    }
   })
 }

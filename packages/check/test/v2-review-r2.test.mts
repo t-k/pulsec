@@ -1018,3 +1018,23 @@ check('r29b conditional tuple heads require the same checked type', `
   interface D { tag<T extends unknown[]>(): [[T, unknown] extends [T, number] ? number : string, ...T] }
   class C implements D { tag<T extends unknown[]>(): [[T, number] extends [T, number] ? number : string, ...T] { throw 0 } }
 `, { orUnsupported: 2416 })
+
+for (const same of [false, true]) {
+  check(`r30b mapped conditional tuple heads same arguments=${same}`, `
+    type Head<X, U> = X extends U ? number : string
+    type M<T, U> = { [K in keyof T]: Head<T[K], U> }
+    interface D { tag<T extends unknown[]>(): [M<T, ${same ? 'number' : 'unknown'}>, ...T] }
+    class C implements D { tag<T extends unknown[]>(): [M<T, number>, ...T] { throw 0 } }
+  `, { orUnsupported: same ? 0 : 2416 })
+}
+
+check('r30b wrapped Pick tuple head lacks a required key', `
+  type MyPick<T, K extends keyof T> = Pick<T, K>
+  interface D { tag<T extends unknown[]>(): [MyPick<T, 0 | 1>, ...T] }
+  class C implements D { tag<T extends unknown[]>(): [MyPick<T, 0>, ...T] { throw 0 } }
+`, { orUnsupported: 2416 })
+
+check('r30b Omit tuple head with a narrower excluded key set', `
+  interface D { tag<T extends unknown[]>(): [Omit<T, 0 | 1>, ...T] }
+  class C implements D { tag<T extends unknown[]>(): [Omit<T, 0>, ...T] { throw 0 } }
+`, { orUnsupported: 2416 })

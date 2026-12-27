@@ -77,6 +77,7 @@ export interface ResolveNativeCheckCBinOptions {
 interface DirEntries {
   files: string[]
   directories: string[]
+  symlinks?: string[]
 }
 
 interface ExcludeMatcher {
@@ -617,13 +618,16 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
 function listEntries(dirPath: string): DirEntries {
   const files: string[] = []
   const directories: string[] = []
+  const symlinks: string[] = []
   for (const entry of readdirSync(dirPath || '.', { withFileTypes: true })) {
     const full = join(dirPath, entry.name)
-    const info = entry.isSymbolicLink() ? statSync(full, { throwIfNoEntry: false }) : entry
+    const linked = entry.isSymbolicLink()
+    if (linked) symlinks.push(entry.name)
+    const info = linked ? statSync(full, { throwIfNoEntry: false }) : entry
     if (info?.isFile() && !SNAPSHOT_FILE_RE.test(entry.name)) files.push(entry.name)
     if (info?.isDirectory()) directories.push(entry.name)
   }
-  return { files: files.sort(), directories: directories.sort() }
+  return { files: files.sort(), directories: directories.sort(), symlinks: symlinks.length ? symlinks.sort() : undefined }
 }
 
 function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string): boolean {
@@ -946,7 +950,11 @@ export function collectTs7Probes(
           packageLookups.set(key, { specifier, pkg, subpath: parsed.subpath, roots: lookups })
           for (let dir = dirname(file); ; dir = dirname(dir)) {
             const root = join(dir, 'node_modules', pkg)
-            if (!dir.endsWith(sep + 'node_modules')) lookups.add(root)
+            if (!dir.endsWith(sep + 'node_modules')) {
+              lookups.add(root)
+              probeEntries(probes, entries, join(dir, 'node_modules', '@types'))
+              if (parsed.subpath === '.') probeReadFile(probes, seen, join(root, 'package.json'))
+            }
             if (dirname(dir) === dir) break
           }
           continue
@@ -1151,7 +1159,9 @@ export function collectTs7Probes(
         if (SOURCE_FILE_RE.test(name)) {
           const full = join(dir, name)
           if (!isExcludedFile(full)) {
-            probeReadFile(probes, seen, full)
+            // Capture missing package manifests and @types paths before tsc lists importers.
+            if (listedFiles === null) probeSource(full)
+            else probeReadFile(probes, seen, full)
           }
         }
       }
@@ -1233,6 +1243,15 @@ export function collectTs7Probes(
       }
       function listedPackageRoot(root: string): boolean {
         const manifest = join(root, 'package.json')
+        probeReadFile(probes, seen, manifest)
+        function listedEntry(entry: string, exact: boolean): boolean {
+          const target = resolve(root, entry)
+          if (!isWithinDir(target, root)) {
+            complete = false
+            return false
+          }
+          return exact ? listed.has(target) : listedTarget(target)
+        }
         if (isFile(manifest, () => { complete = false })) {
           try {
             const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
@@ -1240,10 +1259,10 @@ export function collectTs7Probes(
             if (pkg.exports != null) {
               const target = pkg.exports['.'] ?? pkg.exports
               const entry = typeof target === 'string' ? target : target?.default
-              return typeof entry === 'string' && entry.startsWith('./') && listed.has(resolve(root, entry))
+              return typeof entry === 'string' && entry.startsWith('./') && listedEntry(entry, true)
             }
             const entry = pkg.types ?? pkg.typings ?? pkg.main
-            if (entry != null) return typeof entry === 'string' && listedTarget(resolve(root, entry))
+            if (entry != null) return typeof entry === 'string' && listedEntry(entry, false)
           } catch {
             return false
           }
@@ -1259,10 +1278,18 @@ export function collectTs7Probes(
         } else if (![...roots].some(root => listedTarget(join(root, subpath)))) {
           complete = false
         }
+        const scoped = pkg.startsWith('@')
+        const typesName = scoped ? pkg.slice(1).replace(sep, '__') : pkg
         for (const root of roots) {
+          const modules = scoped ? dirname(dirname(root)) : dirname(root)
+          const typesDir = join(modules, '@types')
+          const types = probeEntries(probes, entries, typesDir)
+          if (types.directories.includes(typesName) &&
+              !packages.get(join('@types', typesName))?.has(join(typesDir, typesName))) complete = false
           try {
             const st = lstatSync(root, { throwIfNoEntry: false })
             if (!st?.isDirectory() && !st?.isSymbolicLink()) continue
+            if (probeEntries(probes, entries, root).symlinks) complete = false
             const real = realpathSync.native(root)
             if (real !== root || st.isSymbolicLink()) complete = false
             probes.push(['realpath', root, keyOf([real])])
@@ -1285,6 +1312,7 @@ export function collectTs7Probes(
             return
           }
           const listing = probeEntries(probes, entries, dir)
+          if (listing.symlinks) complete = false
           if (listing.files.includes('package.json')) probeReadFile(probes, seen, join(dir, 'package.json'))
           for (const child of listing.directories) {
             if (!complete) break
@@ -1301,6 +1329,7 @@ export function collectTs7Probes(
           const root = join(modules, pkg)
           if (roots.size !== 1 || !roots.has(root)) return probeSubdirectories(root, 0)
           const listing = probeEntries(probes, entries, root)
+          if (listing.symlinks) complete = false
           if (!listing.files.includes('package.json')) return
           const manifest = join(root, 'package.json')
           probeReadFile(probes, seen, manifest)
