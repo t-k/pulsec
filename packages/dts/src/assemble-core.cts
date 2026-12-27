@@ -702,7 +702,7 @@ function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Arra
         if (brace > 0) brace--;
         if (isBlockDecl && sawBlock && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
           i++;
-          while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t')) i++;
+          while (i < len && /[^\S\r\n\u2028\u2029]/.test(dtsCode[i])) i++;
           if (dtsCode[i] === ';') i++;
           break;
         }
@@ -1527,11 +1527,11 @@ function tokenizeDeclaration(text: string): DeclToken[] {
   };
   while (i < len) {
     const c = text.charCodeAt(i);
-    if (c === 32 || c === 9 || c === 10 || c === 13) {
+    if (/\s/.test(text[i])) {
       i++;
     } else if (c === 47 && text.charCodeAt(i + 1) === 47) {
       i += 2;
-      while (i < len && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) i++;
+      while (i < len && !/[\r\n\u2028\u2029]/.test(text[i])) i++;
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) {
       const end = text.indexOf('*/', i + 2);
       i = end < 0 ? len : end + 2;

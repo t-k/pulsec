@@ -293,3 +293,30 @@ for (const requirement of ['tag: string', 'new (): object', '[key: string]: numb
     }
   `, requirement === 'tag?: string' ? 0 : 'unsupported')
 }
+
+for (const predicateFirst of [true, false]) {
+  const predicate = 'guard<T>(x: unknown): x is string;'
+  const ordinary = 'guard(x: unknown): boolean;'
+  check(`defer overloaded guard with generic predicate ${predicateFirst ? 'first' : 'last'}`, `
+    export const a: { ${predicateFirst ? predicate + ordinary : ordinary + predicate} } = {
+      guard(x: unknown) { return true; }
+    };
+  `, 'unsupported')
+}
+
+for (const property of ['length?: string', 'name?: number', 'prototype?: string', 'arguments?: string',
+  'caller?: string', 'apply?: string', 'bind?: string', 'call?: string', 'toString?: string']) {
+  check(`async generator defers optional ${property}`, `
+    export function set(o: { f: { (): AsyncIterableIterator<number>; ${property} } }) {
+      o.f = async function*() {};
+    }
+  `, 'unsupported')
+  check(`method defers optional ${property}`, `
+    export const a: { f: { (): number; ${property} } } = { f() { return 1; } };
+  `, 'unsupported')
+  for (const expr of ['function () { return 1; }', '() => 1']) {
+    check(`${expr} defers optional ${property}`, `
+      export const f: { (): number; ${property} } = ${expr};
+    `, 'unsupported')
+  }
+}

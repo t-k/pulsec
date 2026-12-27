@@ -13,6 +13,7 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
 // Phase 2.2 checks src/dts-assemble.cts and packages/dts/src/assemble-core.cts.
+// Round 12 checks both assemblers for capture with U+3000 and U+00A0 in key and value queries, extending the ASCII cases.
 // Round 10 extends value parameter capture to index signatures across declaration forms and key types.
 // Extend the separate namespace, generic and value tests to compare captured and free sites in one declaration.
 // Check ambiguous and simple head renames with the compiler unavailable.
@@ -148,6 +149,21 @@ test('index signature avoids value capture in the key type', () => {
     'use.ts': 'declare const a: import("./bundle").A; const n: 1 = a.key;',
   }).map(d => d.messageText), []);
 });
+
+for (const [label, space] of [['U+3000', '\u3000'], ['U+00A0', '\u00a0']]) {
+  for (const position of ['key', 'value']) {
+    test(`index signature avoids capture with ${label} in the ${position} type`, () => {
+      const query = `typeof${space}import("./dep").T`;
+      const signature = position === 'key' ? `[T: ${query}]: 1` : `[T: string]: ${query}`;
+      const code = bundle(`export interface A { ${signature}; }`, {
+        'dep.d.ts': position === 'key' ? 'export declare const T: string;' : 'export declare const T: 1;',
+      });
+      assert.deepEqual(typecheckSingleDts(code, {
+        'use.ts': 'declare const a: import("./bundle").A; const n: 1 = a.key;',
+      }).map(d => d.messageText), []);
+    });
+  }
+}
 
 test('index signature parameters leave sibling queries and type names free', () => {
   const code = bundle(`export interface A {

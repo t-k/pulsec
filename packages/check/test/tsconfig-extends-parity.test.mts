@@ -148,3 +148,15 @@ test('check requires a known compiler and valid ranges even in inactive branches
   assert.deepEqual(candidates('types@>=7.1 || invalid', '7.1.2'), [])
   assert.deepEqual(candidates('types@>=7.1', '7.1.2'), [resolve(root, 'base.json')])
 })
+
+for (const [name, api] of Object.entries({ check, vite, analyzer })) {
+  test(name + ' validates types@ whitespace and integer bounds', () => {
+    const candidates = (range: string) => api.resolveConfigExport({
+      ['types@' + range]: './preferred.json', require: './base.json',
+    }, '.', false, '7.1.2')
+    for (const range of ['>=7.1\u3000<8', '>=7.1\u00a0<8', '\u00a0<8', '<4294967296', '<2147483648', '<8.2147483648', '<8.0.2147483648']) {
+      assert.deepEqual(candidates(range), [], range)
+    }
+    assert.deepEqual(candidates('>=6\t<2147483647'), ['./preferred.json', './base.json'])
+  })
+}

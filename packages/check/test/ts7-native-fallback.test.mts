@@ -1465,6 +1465,7 @@ test('TS 7 declines snapshots for inherited rootDirs', t => {
 
 for (const [name, specifier, prefix, include, unresolved] of [
   ['versioned config', '', '', undefined, false],
+  ['types package', 'q/dir/lib', '', undefined, false],
   ['deep package', 'q/dir/lib', '', undefined, false],
   ['empty include', './lib/a', '', [], false],
   ['literal include', './lib/a', '', ['src/a.ts'], true],
@@ -1488,7 +1489,11 @@ for (const [name, specifier, prefix, include, unresolved] of [
       },
       files: specifier ? {
         'src/a.ts': `${prefix}import { x } from "${specifier}"; const y: string = x;`,
-        ...(unresolved ? { 'src/lib/other.ts': '' } : { [stem + '/index.d.ts']: 'export declare const x: string;' }),
+        ...(name === 'types package' ? {
+          'node_modules/q/package.json': '{}',
+          'node_modules/q/dir/lib.js': '',
+          'node_modules/@types/q/dir/lib.d.ts': 'export declare const x: string;',
+        } : unresolved ? { 'src/lib/other.ts': '' } : { [stem + '/index.d.ts']: 'export declare const x: string;' }),
       } : {
         'src/a.ts': 'export const v: string = null;',
         'node_modules/cfg/package.json': JSON.stringify({ exports: { 'types@>=7.1': './preferred.json', require: './base.json' } }),
@@ -1534,3 +1539,39 @@ test('TS 7 scans relative module literals across trivia and skips unrelated lite
   for (const name of ['required', 'dynamic', 'exported', 'side']) assert.ok(entries.has(join(dir, name)), name)
   assert.ok(!entries.has(join(dir, 'ignored')))
 })
+
+for (const [file, source] of [
+  ['main.ts', 'const re=/[//]/; import {x} from "./lib/a";'],
+  ['main.js', '/** @type {import("./lib/a").X} */\nexport const y = "s";'],
+  ['main.ts', '/// <reference path="./lib/a.d.ts" />'],
+  ['main.ts', '/// <reference path="lib/a.d.ts" />'],
+]) {
+  test('TS 7 declines ambiguous dependencies in ' + source, t => {
+    const { dir } = makeFakeTs7Project(t, {
+      tsconfig: { files: [file], include: [], compilerOptions: { allowJs: true, checkJs: true } },
+      files: { [file]: source, 'lib/other.ts': '' },
+    })
+    assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir).complete, false)
+  })
+}
+
+for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
+  test('TS 7 watches real package directories shadowing @types/' + types, t => {
+    const declaration = 'node_modules/@types/' + types + '/dir/deep/lib.d.ts'
+    const root = 'node_modules/' + pkg
+    const { dir } = makeFakeTs7Project(t, {
+      tsconfig: { files: ['main.ts'], include: [] },
+      files: {
+        'main.ts': 'import "' + pkg + '/dir/deep/lib";',
+        [declaration]: 'export {}',
+        [root + '/package.json']: '{}',
+        [root + '/dir/deep/lib.js']: '',
+      },
+    })
+    const { complete, probes } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, [declaration])
+    assert.ok(complete)
+    for (const suffix of ['', '/dir', '/dir/deep']) {
+      assert.ok(probes.some(([kind, path]) => kind === 'entries' && path === join(dir, root + suffix)), root + suffix)
+    }
+  })
+}

@@ -186,11 +186,14 @@ run_smt_bg() {
   logf="${tmp}/${idx}_${key}.log"
   rcf="${tmp}/${idx}_${key}.rc"
   digest=$(
+    hash_input="${tmp}/${idx}_${key}.input"
+    trap 'rm -f "$hash_input"' EXIT
     {
-      printf 'z3=%s\nkey=%s\nexpected=%s\n' "$Z3_VER" "$key" "$expected"
-      cat "$file"
-      if [ "$key" = analyzer_simd ]; then cat native/compiler/analyzer.c; fi
-    } | sha256_stdin
+      printf 'z3=%s\nkey=%s\nexpected=%s\n' "$Z3_VER" "$key" "$expected" || exit 1
+      cat "$file" || exit 1
+      if [ "$key" = analyzer_simd ]; then cat native/compiler/analyzer.c || exit 1; fi
+    } >"$hash_input" || exit 1
+    sha256_stdin <"$hash_input" || exit 1
   ) || {
     printf '%s FAILED (SHA-256 cache key)\n' "$label" >"$logf"
     echo 1 >"$rcf"

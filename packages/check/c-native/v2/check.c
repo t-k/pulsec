@@ -14989,6 +14989,12 @@ static bool erased_application(Checker *c, TypeId wide, TypeId instance, unsigne
       erased_application(c, x->result, y->result, depth + 1);
 }
 
+/* A bare function can omit optional fields only when they are not Function members. */
+#define CAN_OMIT_FUNCTION_PROPERTY(p) ((p)->optional && \
+    !eq((p)->name, "length") && !eq((p)->name, "name") && !eq((p)->name, "prototype") && \
+    !eq((p)->name, "arguments") && !eq((p)->name, "caller") && !eq((p)->name, "apply") && \
+    !eq((p)->name, "bind") && !eq((p)->name, "call") && !eq((p)->name, "toString"))
+
 static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) {
   TypeId defined = without(c, want, TYPE_UNDEFINED);
   Signature *sig = c->graph.types[defined].signature;
@@ -15020,15 +15026,15 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
       if (target.construct || target.base || target.number_index)
         return false;
       for (Property *p = target.properties; p; p = p->next)
-        if (!p->optional)
+        if (!CAN_OMIT_FUNCTION_PROPERTY(p))
           return false;
     }
   }
   uint32_t count = node(c, i).child_count;
-  if (sig && (sig->asserts || sig->predicate) &&
-      (sig->asserts || node(c, i).kind != KMethodDeclaration || count < 3 ||
-       node(c, child(c, i, count - 2)).kind != KTypePredicate))
-    return false;
+  for (Signature *ov = sig; ov; ov = ov->overload)
+    if (ov->asserts || (ov->predicate && (sig->overload || node(c, i).kind != KMethodDeclaration ||
+        count < 3 || node(c, child(c, i, count - 2)).kind != KTypePredicate)))
+      return false;
   bool *excluded = is_union ? alloc_zero(c->graph.arena, arms * sizeof *excluded) : NULL;
   bool mapped = c->mapped_literal && (node(c, i).parent == c->mapped_literal - 1 ||
       (node(c, i).parent != V2_NONE && node(c, node(c, i).parent).parent == c->mapped_literal - 1));
@@ -16293,7 +16299,7 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
     if (target.construct || target.base || target.number_index)
       return TYPE_POISON;
     for (Property *p = target.properties; p; p = p->next)
-      if (!p->optional)
+      if (!CAN_OMIT_FUNCTION_PROPERTY(p))
         return TYPE_POISON;
   }
   if (n.kind == KArrowFunction && target.kind == TYPE_RECORD && !target.properties && target.signature &&
@@ -17945,7 +17951,7 @@ static TypeId check_expr_impl(Checker *c, uint32_t i, TypeId want, uint32_t at) 
   if (target.kind == TYPE_RECORD && target.signature && node(c, i).kind == KFunctionExpression) {
     bool valid = !target.construct && !target.base && !target.number_index;
     for (Property *p = target.properties; valid && p; p = p->next)
-      valid = p->optional;
+      valid = CAN_OMIT_FUNCTION_PROPERTY(p);
     if (!valid) {
       c->depth--;
       return TYPE_POISON;
@@ -39624,7 +39630,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       if (expected.construct || expected.base || expected.number_index)
         return TYPE_POISON;
       for (Property *p = expected.properties; p; p = p->next)
-        if (!p->optional)
+        if (!CAN_OMIT_FUNCTION_PROPERTY(p))
           return TYPE_POISON;
     }
     Signature *fn = expected.signature;

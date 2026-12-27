@@ -652,7 +652,14 @@ function extractIncludeRoot(pattern: unknown, baseDir: string): { kind: 'dir' | 
 
 // Keep the previous significant tokens across comments and whitespace.
 function* relativeSpecifiers(source: string): Generator<string> {
-  if (!/["'`](?:\.|\\)/.test(source)) return
+  const relativeLiteral = /["'`](?:\.|\\)/
+  const referencePath = /<reference\b[^>\r\n]*\bpath\s*=/i
+  if (!relativeLiteral.test(source) && !referencePath.test(source)) return
+  function hasCommentDependency(comment: string): boolean {
+    // Standard library comments also document the empty expression `import()`.
+    return referencePath.test(comment) ||
+      (relativeLiteral.test(comment) && /<reference\b|\bimport\s*\((?!\s*\))/i.test(comment))
+  }
   const word = /[\w$]+/y
   let previous = ''
   let current = ''
@@ -663,15 +670,21 @@ function* relativeSpecifiers(source: string): Generator<string> {
       continue
     }
     if (source.startsWith('//', i)) {
+      const start = i
       while (i < source.length && !/[\r\n\u2028\u2029]/.test(source[i])) i++
+      if (hasCommentDependency(source.slice(start, i))) throw new Error('Comment dependency')
       continue
     }
     if (source.startsWith('/*', i)) {
       const end = source.indexOf('*/', i + 2)
       if (end < 0) throw new Error('Unterminated comment')
+      if (hasCommentDependency(source.slice(i, end))) throw new Error('Comment dependency')
       i = end + 2
       continue
     }
+    // Distinguishing division from a regex requires parser context. A regex
+    // character class may otherwise turn the rest of a line into a comment.
+    if (ch === '/') throw new Error('Ambiguous slash')
     let token = ch
     if (ch === '"' || ch === "'" || ch === '`') {
       const start = ++i
@@ -1059,6 +1072,17 @@ export function collectTs7Probes(
           if (pkg !== name) scopes.add(name)
           const roots = packages.get(pkg) ?? new Set<string>()
           root = join(full.slice(0, index + marker.length), pkg)
+          if (name === '@types' && child) {
+            // A declaration in the original package takes priority over @types.
+            const modules = full.slice(0, index + marker.length)
+            const realName = child.replace(/^(.+?)__(.+)$/, '@$1/$2')
+            const realRoot = join(modules, realName)
+            const relativeDir = relative(root, dirname(full))
+            for (let dir = join(realRoot, relativeDir); isWithinDir(dir, realRoot); dir = dirname(dir)) {
+              probeEntries(probes, entries, dir)
+              if (dir === realRoot) break
+            }
+          }
           roots.add(root)
           packages.set(pkg, roots)
         }
