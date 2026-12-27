@@ -303,6 +303,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     proof->serial++;
   proof->active[depth + 1] = proof->serial;
   const V2Type *a = &g->types[from], *b = &g->types[to];
+  /* Expando properties may widen or be extended by later statements. */
+  if (a->kind == TYPE_FUNCTION && a->properties && b->kind == TYPE_RECORD)
+    return incomplete(unknown);
   if (a->kind == TYPE_DEFERRED && a->parameter && !a->aliasCount &&
       g->types[a->parameter].kind == TYPE_ALIAS && g->types[a->parameter].base)
     return relate(g, g->types[a->parameter].base, to, &current, depth + 1, unknown);

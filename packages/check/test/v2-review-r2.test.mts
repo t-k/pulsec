@@ -392,13 +392,13 @@ for (const property of ['toString', 'other']) {
   `, 'unsupported')
 }
 
-check('r15 expando satisfies a matching weak target', `
+check('r16 expando defers even a matching weak target', `
   export function example(): void {
     function source(): number { return 1 }
     source.tag = 1;
     const f: { tag?: number } = source;
   }
-`)
+`, 'unsupported')
 
 check('r15 callable argument shares a compatible weak property', `
   declare const g: { (): number; tag: number };
@@ -411,3 +411,53 @@ check('r15 callable argument checks every shared weak property', `
   declare function use(x: { tag?: number; other?: string }): void;
   use(g);
 `, 'unsupported')
+
+for (const [name, body] of [
+  ['P1-1 widened literal', 'source.tag = 1; const f: { tag?: 1 } = source;'],
+  ['P1-2 later incompatible property', 'source.tag = 1; const f: { tag?: number; other?: string } = source; source.other = 2;'],
+  ['P1-2 later first property', 'const f: { tag?: number } = source; source.tag = 1;'],
+  ['P1-3 callable record', 'source.tag = 1; const f: { (): number; tag?: string } = source;'],
+]) {
+  check(`r16 defers ${name}`, `
+    export function example(): void {
+      function source(): number { return 1 }
+      ${body}
+    }
+  `, 'unsupported')
+}
+
+for (const [name, value, target] of [
+  ['P1-3 variadic callable', '1', '(...args: any[]): any; tag?: string'],
+  ['P1-5 exact optional property', 'undefined', '<U>(x: U): U; tag?: number'],
+  ['P1-6 construct signature', '1', '<U>(x: U): U; new (): object; tag?: number'],
+]) {
+  check(`r16 defers generic expando with ${name}`, `
+    export function example(): void {
+      function source<T>(x: T): T { return x }
+      source.tag = ${value};
+      const f: { ${target} } = source;
+    }
+  `, 'unsupported', value === 'undefined')
+}
+
+for (const key of ['length', 'toString']) {
+  check(`r16 P1-4 required tag cannot hide ${key}`, `
+    declare const g: { (): number; tag: number };
+    declare function use(x: { tag: number; ${key}?: string }): void;
+    use(g);
+  `, 'unsupported')
+}
+
+for (const [signature, expected] of [['(this: string, x: any): any', 2322], ['<T>(this: string, x: T): T', 'unsupported']] as const) {
+  check(`r16 P1-7 incompatible receiver on ${signature}`, `
+    declare function g${signature};
+    export const f: (this: number, x: number) => number = g;
+  `, expected)
+}
+
+check('r16 P1-2 local function without an expando still reports TS2559', `
+  export function example(): void {
+    function source(): number { return 1 }
+    const f: { tag?: number } = source;
+  }
+`, 2559)

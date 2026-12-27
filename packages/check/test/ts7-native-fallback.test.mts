@@ -398,21 +398,23 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-test('TS 7 cache rejects a valid check-ts7-1 snapshot', t => {
-  const { dir, getInvocations } = enterFakeTs7Project(t)
-  const tsconfig = join(dir, 'tsconfig.json')
-  const cacheDir = join(dir, '.cache')
-  const info = detectTs7Native({ tsconfig }, [])
-  assert.ok(info)
-  const keyOf = (value: unknown) => hash('sha256', JSON.stringify(value), 'hex')
-  const base = keyOf(['check-ts7-1', info.version, info.tscPath, process.platform, process.cwd(), tsconfig, []])
-  const key = keyOf([base, 'check'])
-  const record = { probes: [], results: [] }
-  mkdirSync(cacheDir)
-  writeFileSync(join(cacheDir, '.pulsec-' + key + '.snapshot'), JSON.stringify({ record, checksum: keyOf([key, record]) }))
-  createProject({ tsconfig, cacheDir }).check()
-  assert.equal(getInvocations().length, 1)
-})
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14']) {
+  test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t)
+    const tsconfig = join(dir, 'tsconfig.json')
+    const cacheDir = join(dir, '.cache')
+    const info = detectTs7Native({ tsconfig }, [])
+    assert.ok(info)
+    const keyOf = (value: unknown) => hash('sha256', JSON.stringify(value), 'hex')
+    const base = keyOf([version, info.version, info.tscPath, process.platform, process.cwd(), tsconfig, []])
+    const key = keyOf([base, 'check'])
+    const record = { probes: [], results: [] }
+    mkdirSync(cacheDir)
+    writeFileSync(join(cacheDir, '.pulsec-' + key + '.snapshot'), JSON.stringify({ record, checksum: keyOf([key, record]) }))
+    createProject({ tsconfig, cacheDir }).check()
+    assert.equal(getInvocations().length, 1)
+  })
+}
 
 test('TS 7 cache invalidates when a dependency switches types without editing declarations', t => {
   const { dir, getInvocations } = enterFakeTs7Project(t, {
@@ -1628,30 +1630,32 @@ for (const [file, competitor] of [
   })
 }
 
-for (const [condition, selected] of [
+for (const [condition, selected, file = condition ? 'main.ts' : 'main.tsx'] of [
   ['types@<=4294967295', 'base'],
   ['types@>4294967295', 'preferred'],
   ['types@5 - \u00a08', 'base'],
+  ['types@>=7 <8', 'preferred'],
   ['types@|| ||', 'preferred'],
   ['', "const node = <>It's https://example.test</>; import {x} from \"./lib/a\"; // don't remove"],
-  ['', 'const node = <>/*</>; export {x} from "./lib/a"; /* note */'],
+  ...['tsx', 'js', 'mjs', 'cjs'].map(ext => ['', 'const node = <>/*</>; export {x} from "./lib/a"; /* note */', 'main.' + ext]),
 ]) {
-  test('TS 7 declines caching and rechecks ' + (condition || selected), t => {
+  test('TS 7 declines caching and rechecks ' + (condition || file + ' ' + selected), t => {
     const previous = process.env.PULSEC_TS_PATH
     process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
     t.after(() => {
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
-    const file = condition ? 'main.ts' : 'main.tsx'
+    const preset = condition === 'types@>=7 <8'
+    const branch = { [condition]: './preferred.json', require: './base.json' }
     const { dir } = enterFakeTs7Project(t, {
       tsconfig: {
-        extends: condition ? 'cfg' : undefined, files: [file], include: [],
-        compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', types: [], jsx: 'preserve', strict: false },
+        extends: preset ? 'cfg/preset' : condition ? 'cfg' : undefined, files: [file], include: [],
+        compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', types: [], jsx: 'preserve', allowJs: file.endsWith('js'), checkJs: file.endsWith('js'), strict: false },
       },
       files: condition ? {
         [file]: 'export const v: string = null;',
-        'node_modules/cfg/package.json': JSON.stringify({ exports: { [condition]: './preferred.json', require: './base.json' } }),
+        'node_modules/cfg/package.json': JSON.stringify({ exports: preset ? { './preset*': branch, './*': './base.json' } : branch }),
         'node_modules/cfg/base.json': '{}',
         'node_modules/cfg/preferred.json': '{}',
       } : { [file]: selected, 'lib/other.ts': '' },

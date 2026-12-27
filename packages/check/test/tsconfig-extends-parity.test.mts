@@ -21,6 +21,7 @@ const exportsCases: [string, unknown, string, string[]][] = [
   ['conditional block', { require: null, default: './later.json' }, '.', []],
   ['exact block', { './base': null, './*': './*.json' }, './base', []],
   ['exact match', { './*': './*.json', './base': './exact.json' }, './base', ['./exact.json']],
+  ['empty trailing capture', { './preset*': './preferred*.json', './*': './base.json' }, './preset', ['./preferred.json']],
   ['prefix wins', { './*base': './short.json', './cfg/*': { require: './*.json' } }, './cfg/base', ['./base.json']],
   ['suffix wins', { './*': './short.json', './*.json': './configs/*.json' }, './base.json', ['./configs/base.json']],
   ['unmatched', { './other': './other.json' }, './base', []],

@@ -835,7 +835,7 @@ export function collectTs7Probes(
     try {
       const source = readFileSync(file, 'utf8')
       // JSX text can start a string or comment in the scanner and hide later imports.
-      if (/\.[jt]sx$/i.test(file) && source.includes('<')) {
+      if ((JS_EXT_RE.test(file) || /\.[jt]sx$/i.test(file)) && source.includes('<')) {
         complete = false
         return
       }

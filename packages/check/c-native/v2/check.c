@@ -13777,7 +13777,7 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
         return got;
     }
     bool plain = a && b && !a->overload && !b->overload && !a->predicate && !b->predicate &&
-        !a->asserts && !b->asserts;
+        !a->asserts && !b->asserts && !a->this_type && !b->this_type;
     if (plain && a->type_count == 1 && a->count == 1 && a->parameters[0] == a->parameter &&
         a->result == a->parameter && b->count == 1 && b->required && !b->rest && !b->generic &&
         accepts_argument(c, b->parameters[0], a->constraint, 0) &&
@@ -14434,8 +14434,8 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       want = resolved;
   }
   if (rel == REL_MAYBE && c->graph.types[got].kind == TYPE_FUNCTION && c->graph.types[want].kind == TYPE_RECORD &&
-      c->graph.types[want].signature &&
-      (!c->graph.types[want].properties || c->graph.types[got].properties)) {
+      c->graph.types[want].signature && !c->graph.types[want].construct && !c->graph.types[want].base &&
+      !c->graph.types[want].number_index && !c->graph.types[want].properties && !c->graph.types[got].properties) {
     Signature *fn = c->graph.types[got].signature;
     for (Signature *s = c->graph.types[want].signature; s; s = s->overload) {
       /* Compare each overloaded call signature after substituting its local parameters. */
@@ -14526,21 +14526,6 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
             !satisfies_constraint(c, input, dest, 0) && !callback_input_fits(c, input, dest))
           return TYPE_POISON;
       }
-    }
-    for (Property *p = c->graph.types[want].properties; p; p = p->next) {
-      if (p->owner)
-        return TYPE_POISON;
-      Property *q = member(c->graph.types[got], p->name);
-      if (!q) {
-        if (!CAN_OMIT_FUNCTION_PROPERTY(p))
-          return TYPE_POISON;
-        continue;
-      }
-      if (q->owner || (q->optional && !p->optional))
-        return TYPE_POISON;
-      if (q->type != p->type && v2_relate(&c->graph, q->type, p->type) != REL_TRUE &&
-          !accepts_argument(c, q->type, p->type, 0))
-        return TYPE_POISON;
     }
     return got;
   }
@@ -14800,6 +14785,33 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       if (!p->optional || eq(p->name, "name") || eq(p->name, "length") || eq(p->name, "apply") ||
           eq(p->name, "call") || eq(p->name, "bind") || eq(p->name, "prototype") || eq(p->name, "toString"))
         weak = false;
+    /* A local function binding can acquire its first property after this use. */
+    if (weak && c->in_function && source.signature && source.signature->implementation) {
+      for (uint32_t block = node(c, at).parent; block != V2_NONE; block = node(c, block).parent) {
+        if (node(c, block).kind != KBlock)
+          continue;
+        for (uint32_t k = 0; k < node(c, block).child_count; k++) {
+          uint32_t stmt = child(c, block, k);
+          if (node(c, stmt).pos <= node(c, at).pos || node(c, stmt).kind != KExpressionStatement ||
+              node(c, stmt).child_count != 1)
+            continue;
+          uint32_t expr = child(c, stmt, 0);
+          if (node(c, expr).kind != KBinaryExpression || node(c, expr).child_count != 3 ||
+              node(c, child(c, expr, 1)).kind != KEqualsToken)
+            continue;
+          uint32_t left = child(c, expr, 0);
+          if (node(c, left).kind != KPropertyAccessExpression || node(c, left).child_count != 2 ||
+              node(c, child(c, left, 0)).kind != KIdentifier)
+            continue;
+          const char *name = text(c, child(c, left, 0));
+          Binding *fn = find(c->values, name);
+          if (!fn)
+            fn = find(c->functions, name);
+          if (fn && fn->type == got)
+            return TYPE_POISON;
+        }
+      }
+    }
     if (weak && to)
       return diagnostic(c, at, 2559, format(c->graph.arena, "Type 'Function' has no properties in common with type '%s'.", to));
   }
@@ -22924,7 +22936,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       }
       Property *q = member(x, p->name);
       if (!q)
-        all_ok = p->optional;
+        all_ok = x.signature ? CAN_OMIT_FUNCTION_PROPERTY(p) : p->optional;
       else if (q->owner || (q->optional && !p->optional))
         all_ok = false;
       else
@@ -23363,7 +23375,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     bool fits = true;
     for (Property *p = y.properties; fits && p; p = p->next) {
       Property *q = instance_member(c, source, p->name);
-      if (!q && p->optional)
+      if (!q && (x.signature ? CAN_OMIT_FUNCTION_PROPERTY(p) : p->optional))
         continue;
       fits = q && p->owner == q->owner && (!q->optional || p->optional) &&
              accepts_argument(c, q->type, p->type, depth + 1);
@@ -39357,6 +39369,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         Property *prop = NEW(c->graph.arena, Property);
         *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
         c->graph.types[base].properties = prop;
+        (*c->graph.relations_epoch)++;
         return value;
       }
     }
@@ -39396,6 +39409,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
         Property *prop = NEW(c->graph.arena, Property);
         *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
         c->graph.types[base].properties = prop;
+        (*c->graph.relations_epoch)++;
         return value;
       }
     }
@@ -39411,6 +39425,7 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
       Property *prop = NEW(c->graph.arena, Property);
       *prop = (Property){name, value, c->graph.types[base].properties, .name_hash = name ? name_hash(name) : 0};
       c->graph.types[base].properties = prop;
+      (*c->graph.relations_epoch)++;
       return value;
     }
     if (c->graph.types[base].kind == TYPE_DEFERRED && c->graph.types[base].parameter) {
@@ -52274,8 +52289,11 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
   }
   for (Property *p = expected.properties; p; p = p->next) {
     Property *q = member(actual, p->name);
-    if (!q && p->optional)
+    if (!q && p->optional) {
+      if (actual.signature && !CAN_OMIT_FUNCTION_PROPERTY(p))
+        return false;
       continue;
+    }
     if (!q || q->owner || (q->optional && !p->optional))
       return false;
     Signature *need = c->graph.types[p->optional ? without(c, p->type, TYPE_UNDEFINED) : p->type].signature;

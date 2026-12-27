@@ -105,7 +105,7 @@ function matchExport(field: unknown, subpath: string, files: string[], matches: 
       patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
       for (const pattern of patterns) {
         const [prefix, suffix, extra] = pattern.split('*')
-        if (extra !== undefined || subpath.length < pattern.length) continue
+        if (extra !== undefined || subpath.length < pattern.length - 1) continue
         if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
           return target(map[pattern], files, matches, subpath.slice(prefix.length, subpath.length - suffix.length))
         }
