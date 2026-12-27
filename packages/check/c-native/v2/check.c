@@ -52225,7 +52225,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_PROMISE && y.kind == TYPE_PROMISE)
     return overload_related(c, x.base, y.base, depth + 1);
   if (x.kind == TYPE_COLLECTION && eq(x.literal, "PromiseLike") && y.kind == TYPE_PROMISE)
-    return overload_related(c, x.members[0], y.base, depth + 1);
+    return false;
+  if (x.kind == TYPE_PROMISE && y.kind == TYPE_COLLECTION && eq(y.literal, "PromiseLike"))
+    return overload_related(c, x.base, y.members[0], depth + 1);
   if (x.signature && y.signature && (x.kind == TYPE_FUNCTION || (x.kind == TYPE_RECORD && !x.properties)) &&
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && !y.properties))) {
     if (y.kind == TYPE_RECORD && (y.base || y.number_index))

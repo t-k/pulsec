@@ -1242,6 +1242,22 @@ export function collectTs7Probes(
         return ['.ts', '.tsx', '.d.ts', '.js', '.jsx'].some(ext =>
           listed.has(candidate + ext) || listed.has(join(candidate, 'index' + ext)))
       }
+      const manifests = new Map<string, ReturnType<typeof JSON.parse>>()
+      function readPackageManifest(root: string) {
+        if (manifests.has(root)) return manifests.get(root)
+        const manifest = join(root, 'package.json')
+        probeReadFile(probes, seen, manifest)
+        try {
+          const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+          if (pkg.typesVersions != null || [pkg.types, pkg.typings, pkg.main].some(entry =>
+            typeof entry === 'string' && !isWithinDir(resolve(root, entry), root))) complete = false
+          manifests.set(root, pkg)
+          return pkg
+        } catch {
+          complete = false
+          return undefined
+        }
+      }
       function listedPackageRoot(root: string): boolean {
         const manifest = join(root, 'package.json')
         probeReadFile(probes, seen, manifest)
@@ -1254,22 +1270,15 @@ export function collectTs7Probes(
           return exact ? listed.has(target) : listedTarget(target)
         }
         if (isFile(manifest, () => { complete = false })) {
-          try {
-            const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-            if (pkg.typesVersions != null) {
-              complete = false
-              return false
-            }
-            if (pkg.exports != null) {
-              const target = pkg.exports['.'] ?? pkg.exports
-              const entry = typeof target === 'string' ? target : target?.default
-              return typeof entry === 'string' && entry.startsWith('./') && listedEntry(entry, true)
-            }
-            const entry = pkg.types ?? pkg.typings ?? pkg.main
-            if (entry != null) return typeof entry === 'string' && listedEntry(entry, false)
-          } catch {
-            return false
+          const pkg = readPackageManifest(root)
+          if (!pkg) return false
+          if (pkg.exports != null) {
+            const target = pkg.exports['.'] ?? pkg.exports
+            const entry = typeof target === 'string' ? target : target?.default
+            return typeof entry === 'string' && entry.startsWith('./') && listedEntry(entry, true)
           }
+          const entry = pkg.types ?? pkg.typings ?? pkg.main
+          if (entry != null) return typeof entry === 'string' && listedEntry(entry, false)
         }
         return listedTarget(root)
       }
@@ -1293,7 +1302,9 @@ export function collectTs7Probes(
           try {
             const st = lstatSync(root, { throwIfNoEntry: false })
             if (!st?.isDirectory() && !st?.isSymbolicLink()) continue
-            if (probeEntries(probes, entries, root).symlinks) complete = false
+            const listing = probeEntries(probes, entries, root)
+            if (listing.symlinks) complete = false
+            if (listing.files.includes('package.json')) readPackageManifest(root)
             const real = realpathSync.native(root)
             if (real !== root || st.isSymbolicLink()) complete = false
             probes.push(['realpath', root, keyOf([real])])
@@ -1317,7 +1328,7 @@ export function collectTs7Probes(
           }
           const listing = probeEntries(probes, entries, dir)
           if (listing.symlinks) complete = false
-          if (listing.files.includes('package.json')) probeReadFile(probes, seen, join(dir, 'package.json'))
+          if (listing.files.includes('package.json')) readPackageManifest(dir)
           for (const child of listing.directories) {
             if (!complete) break
             probeSubdirectories(join(dir, child), depth + 1)
@@ -1335,11 +1346,10 @@ export function collectTs7Probes(
           const listing = probeEntries(probes, entries, root)
           if (listing.symlinks) complete = false
           if (!listing.files.includes('package.json')) return
-          const manifest = join(root, 'package.json')
-          probeReadFile(probes, seen, manifest)
+          const pkgManifest = readPackageManifest(root)
+          if (!pkgManifest) return
           try {
-            const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-            const targets: unknown[] = [pkg.exports, pkg.types, pkg.typings, pkg.main, pkg.typesVersions]
+            const targets: unknown[] = [pkgManifest.exports, pkgManifest.types, pkgManifest.typings, pkgManifest.main]
             while (targets.length) {
               const target = targets.pop()
               if (target == null) continue

@@ -1040,6 +1040,10 @@ check('r30b Omit tuple head with a narrower excluded key set', `
 `, { orUnsupported: 2416 })
 
 for (const [need, have, expected] of [
+  ['Promise<number>', 'PromiseLike<number>', { orUnsupported: 2416 }],
+  ['PromiseLike<number>', 'Promise<number>', { orUnsupported: 0 }],
+  ['number[]', 'T', { orUnsupported: 2416 }],
+  ['unknown', 'T', { orUnsupported: 0 }],
   ['T', 'T | number[]', { orUnsupported: 2416 }],
   ['T', 'unknown', { orUnsupported: 2416 }],
   ['Omit<T, never>', 'Omit<T | number[], never>', { orUnsupported: 2416 }],
