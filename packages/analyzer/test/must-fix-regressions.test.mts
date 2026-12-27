@@ -439,3 +439,26 @@ test('M8: directory specifiers lead to the index of the directory, in memory and
   }
   assert.equal(createResolver({ fileMap: { '/index.ts': '', '/a.ts': '' } }).resolve('/a.ts', '.').path, '/index.ts');
 });
+
+test('inherited paths use the final baseUrl or their declaring directory', (t) => {
+  const root = project(t, {
+    'lib/base.json': '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}',
+    'child.json': '{"extends":"./lib/base.json","compilerOptions":{"baseUrl":"./app"}}',
+    'plain.json': '{"extends":"./lib/base.json"}',
+    'lib/src/a.ts': '',
+    'app/src/a.ts': '',
+  });
+  for (const [config, dir] of [['child.json', 'app'], ['plain.json', 'lib']]) {
+    const resolver = createResolver({ tsconfig: path.join(root, config) });
+    assert.equal(resolver.resolve(path.join(root, 'main.ts'), '@/a').path, posix(path.join(root, dir, 'src/a.ts')));
+  }
+});
+
+test('stateful external patterns match consecutive local imports without changing caller state', (t) => {
+  const root = project(t, { 'a.ts': '', 'b.ts': '' });
+  for (const external of [/^\.\//g, /^\.\//y]) {
+    const resolver = createResolver({ external });
+    for (const spec of ['./a', './b']) assert.equal(resolver.resolve(path.join(root, 'main.ts'), spec).external, true);
+    assert.equal(external.lastIndex, 0);
+  }
+});

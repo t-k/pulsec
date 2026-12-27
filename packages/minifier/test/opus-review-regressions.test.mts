@@ -248,7 +248,8 @@ test('#8 a default in a declared pattern is not a compound assignment', () => {
 });
 
 test('review regression: later declarators shadow undefined after in and Array.of', () => {
-  for (const init of ['"k" in {}', 'Array.of(1)']) {
+  for (const init of ['"k" in {}', 'Array.of(1)', '"k" in\n{}', 'Array\n.of(1)', '1\n+ 2',
+    '1\n!= 2', 'typeof\n0', 'null\n?? 1', 'true\n? 1 : 2', 'Array\n?.of(1)', '1 instanceof\nNumber']) {
     sameBody(`const x = ${init}, undefined = 7; return undefined;`);
   }
 });
@@ -265,4 +266,40 @@ test('review regression: define preserves assignment and iteration targets', () 
     const { code } = minify(source, { define });
     assert.equal(runInNewContext(code), '1.0', code);
   }
+});
+
+test('define preserves parenthesized writes and replaces parenthesized reads', () => {
+  const define = { VERSION: '99' };
+  for (const [source, expected] of [
+    ['(VERSION)++', 4], ['++(VERSION)', 4], ['((VERSION))--', 2], ['--((VERSION))', 2],
+    ['(VERSION) += 1', 4], ['((VERSION)) = 2', 2], ['((VERSION)) **= 2', 9],
+    ['for ((VERSION) of [8]);', 8], ['for ((VERSION) in {x:1});', 'x'],
+  ] as const) {
+    const { code } = minify(`${source};globalThis.VERSION`, { define });
+    assert.equal(runInNewContext(code, { VERSION: 3 }), expected, code);
+  }
+  assert.equal(runInNewContext(minify('((VERSION)) + 1', { define }).code), 100);
+});
+
+test('define scales linearly across sibling array elements', () => {
+  const measure = (size: number) => {
+    const source = `[${Array(size).fill('FLAG').join(',')}]`;
+    const expected = Array(size).fill(7);
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = performance.now();
+      const { code } = minify(source, { define: { FLAG: '7' } });
+      best = Math.min(best, performance.now() - start);
+      assert.deepEqual(JSON.parse(code.replace(/;$/, '')), expected);
+    }
+    return best;
+  };
+  const small = measure(2000);
+  const large = measure(16000);
+  assert.ok(large <= 24 * small + 5, `8x elements took ${small}ms -> ${large}ms`);
+});
+
+test('define keeps __proto__ shorthand as an own property', () => {
+  const { code } = minify('Object.keys({__proto__})', { define: { ['__proto__']: '7' } });
+  assert.deepEqual(Array.from(runInNewContext(code)), ['__proto__'], code);
 });

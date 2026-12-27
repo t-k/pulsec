@@ -193,3 +193,11 @@ test('cache stores only clean successful results, even if a backend emits with d
   assert.equal(cachedCompile(src, { cacheDir }, stub).calls, 1);
   assert.equal(cachedCompile(src, { cacheDir }, stub).calls, 1);
 });
+
+test('CommonJS retry preserves inherited options', () => {
+  const options = Object.create({ module: 'cjs' });
+  options.file = 'a.ts';
+  const result = api.compile('import { f } from "./dep";\nexport default f?. /* gap */ ();', options);
+  assert.match(result.code!, /require\(["']\.\/dep["']\)/);
+  assert.match(result.code!, /exports\.default/);
+});

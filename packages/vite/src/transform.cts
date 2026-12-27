@@ -612,12 +612,19 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     }
   }
 
+  let cacheGeneration = tsconfigGeneration;
+
   function resolveEffectiveTsconfig(cleanId: string): TsconfigSemantics | null {
     if (tsconfigOption === false) return null;
     if (typeof tsconfigOption === 'string') {
       const resolved = path.isAbsolute(tsconfigOption)
         ? tsconfigOption
         : path.resolve(projectRoot || process.cwd(), tsconfigOption);
+      if (configChanged(resolved, new Set())) clearTsconfigCache();
+      if (cacheGeneration !== tsconfigGeneration) {
+        cache?.clear();
+        cacheGeneration = tsconfigGeneration;
+      }
       return getTsconfigSemanticsForPath(selectTsconfigForFile(resolved, cleanId));
     }
     return getTsconfigSemanticsForFile(cleanId, projectRoot);
@@ -1005,7 +1012,8 @@ function readTsconfigReferences(value: unknown, baseDir: string): string[] {
   return paths;
 }
 
-function readTsconfigProject(configPath: string, ancestors: Set<string>): TsconfigProject {
+function readTsconfigProject(configPath: string, ancestors: Set<string>, inputs: Map<string, string>): TsconfigProject {
+  inputs.set(configPath, configStamp(configPath));
   const project: TsconfigProject = { options: {}, references: [] };
   try {
     const real = fs.realpathSync(configPath);
@@ -1021,7 +1029,7 @@ function readTsconfigProject(configPath: string, ancestors: Set<string>): Tsconf
           if (typeof specs[i] !== 'string') continue;
           const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i] as string);
           if (nextPath) {
-            const base = readTsconfigProject(nextPath, ancestors);
+            const base = readTsconfigProject(nextPath, ancestors, inputs);
             Object.assign(project.options, base.options);
             for (const key of ['files', 'include', 'exclude'] as const) {
               if (base[key]) project[key] = base[key];
@@ -1162,7 +1170,30 @@ function interpretTsconfigSemantics(co: Record<string, unknown> | null | undefin
   };
 }
 
+let tsconfigGeneration = 0;
+
+function configStamp(file: string): string {
+  try {
+    const stat = fs.statSync(file);
+    return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}`;
+  } catch {
+    return '';
+  }
+}
+
+// Check previously visited references before reusing a cached project selection.
+function configChanged(file: string, visited: Set<string>): boolean {
+  const loaded = tsconfigPathCache.get(file);
+  if (!loaded || visited.has(file)) return false;
+  visited.add(file);
+  for (const [input, stamp] of loaded.inputs) {
+    if (configStamp(input) !== stamp) return true;
+  }
+  return loaded.references.some(reference => configChanged(reference, visited));
+}
+
 interface LoadedTsconfig {
+  inputs: Map<string, string>;
   sem: TsconfigSemantics | null;
   references: string[];
   includes(filePath: string): boolean;
@@ -1175,12 +1206,14 @@ const fileTsconfigCache = new Map<string, string>();
 function loadTsconfig(tcPath: string): LoadedTsconfig {
   const cached = tsconfigPathCache.get(tcPath);
   if (cached) return cached;
-  let loaded: LoadedTsconfig = { sem: null, references: [], includes: () => false };
+  const inputs = new Map<string, string>();
+  let loaded: LoadedTsconfig = { inputs, sem: null, references: [], includes: () => false };
   try {
     if (fs.existsSync(tcPath)) {
-      const project = readTsconfigProject(tcPath, new Set());
+      const project = readTsconfigProject(tcPath, new Set(), inputs);
       let matcher: ((filePath: string) => boolean) | undefined;
       loaded = {
+        inputs,
         sem: interpretTsconfigSemantics(project.options),
         references: project.references,
         includes: filePath => (matcher ??= createTsconfigMatcher(project, tcPath))(filePath),
@@ -1189,6 +1222,7 @@ function loadTsconfig(tcPath: string): LoadedTsconfig {
   } catch {
     // An unreadable tsconfig counts as absent.
   }
+  if (!inputs.has(tcPath)) inputs.set(tcPath, '');
   tsconfigPathCache.set(tcPath, loaded);
   return loaded;
 }
@@ -1621,6 +1655,7 @@ function clearSolidPkgCache(): void {
 }
 
 function clearTsconfigCache(): void {
+  tsconfigGeneration++;
   tsconfigPathCache.clear();
   dirTsconfigCache.clear();
   fileTsconfigCache.clear();

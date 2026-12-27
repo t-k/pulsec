@@ -458,12 +458,18 @@ function loadTsconfigChain(
   if (co.paths && typeof co.paths === 'object') {
     // `paths` replaces the inherited map as a whole, like every other compiler option.
     paths = {};
-    const pathsBase = baseUrl || configDir;
     for (const [pattern, targets] of Object.entries(co.paths as Record<string, unknown>)) {
       if (Array.isArray(targets)) {
-        paths[pattern] = targets.map((t) => ({ pattern: expand(String(t)), baseDir: pathsBase }));
+        paths[pattern] = targets.map((t) => ({ pattern: expand(String(t)), baseDir: configDir }));
       }
     }
+  }
+  // Only roots and referenced projects have a final baseUrl. Keep memoized parents unchanged.
+  if (collectReferences && paths && baseUrl !== null) {
+    const baseDir = baseUrl;
+    paths = Object.fromEntries(Object.entries(paths).map(([key, targets]) => [
+      key, targets.map(target => ({ pattern: typeof target === 'string' ? target : target.pattern, baseDir })),
+    ]));
   }
   if (Array.isArray(raw.files)) {
     files = raw.files
@@ -524,7 +530,7 @@ function compileExternalMatcher(external?: AnalyzerTypes.ExternalMatcher): (spec
       exact.add(item);
       prefixes.push(item.endsWith('/') ? item : `${item}/`);
     } else if (item instanceof RegExp) {
-      regexes.push(item);
+      regexes.push(item.global || item.sticky ? new RegExp(item.source, item.flags) : item);
     }
   }
   return (spec: string): boolean => {
@@ -533,7 +539,9 @@ function compileExternalMatcher(external?: AnalyzerTypes.ExternalMatcher): (spec
       if (spec.startsWith(prefixes[i])) return true;
     }
     for (let i = 0; i < regexes.length; i++) {
-      if (regexes[i].test(spec)) return true;
+      const regex = regexes[i];
+      if (regex.global || regex.sticky) regex.lastIndex = 0;
+      if (regex.test(spec)) return true;
     }
     return false;
   };

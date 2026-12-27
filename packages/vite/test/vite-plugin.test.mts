@@ -1329,3 +1329,50 @@ test('@pulsec/vite warns when jsx: solid is used with solid-js 2.x', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('explicit TSX delegates jsxInject only when the builtin handles the id', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-inject-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'other.json'), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+  for (const excluded of [false, true]) {
+    const plugin = pulsec({ tsconfig: 'other.json' });
+    plugin.configResolved({ root, oxc: { jsxInject: 'setup()', exclude: excluded ? /\.tsx$/ : /\.ts$/ } });
+    const result = await plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+    assert.equal(result.code.match(/setup\(\)/g)?.length ?? 0, excluded ? 1 : 0);
+  }
+});
+
+for (const relation of ['direct', 'extends', 'references']) {
+  test(`explicit TSX reloads the runtime after editing ${relation}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-edit-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const config = relation === 'direct' ? 'other.json' : 'base.json';
+    if (relation !== 'direct') fs.writeFileSync(path.join(root, 'other.json'), JSON.stringify(
+      relation === 'extends' ? { extends: './base' } : { files: [], references: [{ path: './base.json' }] }));
+    const plugin = pulsec({ tsconfig: 'other.json' });
+    for (const jsxImportSource of ['react', 'preact']) {
+      fs.writeFileSync(path.join(root, config), JSON.stringify({ compilerOptions: { jsx: 'react-jsx', jsxImportSource } }));
+      if (jsxImportSource === 'react') plugin.config({ root });
+      const result = await plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+      assert.ok(result.code.includes(jsxImportSource + '/jsx'));
+    }
+  });
+}
+
+test('explicit false decorator options keep delegated JSX under plugin control in Vite 8 builds', async () => {
+  for (const options of [{ experimentalDecorators: false }, { emitDecoratorMetadata: false }]) {
+    const plugin = pulsec(options);
+    plugin.config.call({ meta: { viteVersion: '8.0.0' } }, { root: emptyRoot, oxc: { jsx: { importSource: 'preact' } } }, { command: 'build' });
+    assert.ok(await plugin.transform('export const app = <div/>', path.join(emptyRoot, 'app.tsx')));
+  }
+});
+
+test('delegated TSX honors experimentalDecorators false over a legacy project', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-decorators-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"compilerOptions":{"experimentalDecorators":true,"jsxImportSource":"preact","jsx":"react-jsx"}}');
+  const plugin = pulsec({ experimentalDecorators: false });
+  plugin.config({ root });
+  const result = await plugin.transform('@dec export class App {}', path.join(root, 'app.tsx'));
+  assert.match(result.code, /@dec\b/);
+});

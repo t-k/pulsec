@@ -159,7 +159,9 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
 
   const configInputs = new Set<string>()
   const visitedProjects = new Set<string>()
-  const isConfigInput = (file: string): boolean => configInputs.has(pathKey(resolve(file)))
+  let incompleteTracking = false
+  const isConfigInput = (file: string): boolean =>
+    (incompleteTracking && /\.json$/i.test(file)) || configInputs.has(pathKey(resolve(file)))
 
   // Let TypeScript resolve JSONC, package-based extends and reference paths without scanning sources.
   function trackProject(project: string): void {
@@ -172,12 +174,18 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     const parsed = ts.getParsedCommandLineOfConfigFile(file, undefined, {
       ...ts.sys,
       readDirectory: () => [],
+      fileExists(path) {
+        configInputs.add(pathKey(resolve(path)))
+        return ts.sys.fileExists(path)
+      },
       readFile(path) {
         configInputs.add(pathKey(resolve(path)))
         return ts.sys.readFile(path)
       },
       onUnRecoverableConfigFileDiagnostic() {}, // The checker reports configuration errors.
     })
+    // An empty source search produces TS18003 even for valid projects.
+    if (!parsed || parsed.errors.some((error) => error.code !== 18003)) incompleteTracking = true
     for (const reference of parsed?.projectReferences ?? []) trackProject(ts.resolveProjectReferencePath(reference))
   }
 
@@ -191,13 +199,14 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
         directories.add(directory)
         // A sibling reference can start including this file and change the selected project.
         const root = options.tsconfig ?? findUp(directory, 'tsconfig.json', rootOf(file))
-        if (root) isolated('tsconfig', () => trackProject(root))
+        if (root && !isolated('tsconfig', () => trackProject(root))) incompleteTracking = true
       }
       return project
     }
   }
 
   function reset(): void {
+    incompleteTracking = false
     configInputs.clear()
     visitedProjects.clear()
     for (const graph of graphs.values()) graph.reset()

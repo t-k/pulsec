@@ -8,6 +8,7 @@
 
 #define TMT_SCALAR_SCANS 1
 #define TMT_AN_STACK_RECS 2U
+#define TMT_AN_UTF16_STACK_REFS 6U
 #include "analyzer.c"
 
 #include <assert.h>
@@ -57,6 +58,87 @@ void proof_an_arena_lifecycle(void) {
   an_arena_free(&a);
   assert(!a.head && !a.cur && !a.inline_used);
   an_arena_free(&a);
+}
+
+void proof_an_utf16_alloc(void) {
+  /* One record fills the six-reference stack buffer. Two require the heap.
+     Keep only one live offset so this exercises allocation without qsort. */
+  const uint8_t src[] = {0xc3, 0xa9};
+  uint32_t words[2 * TMT_AN_RECORD_WORDS];
+  memset(words, 0xff, sizeof(words));
+  tmt_an_buf_t buf = {.data = words, .cap = 2, .count = 1};
+  words[0] = TMT_AN_REC_IMPORT;
+  words[1] = sizeof(src);
+  bool ok = an_convert_offsets_to_utf16(src, sizeof(src), &buf);
+  assert(ok && words[1] == 1);
+  words[1] = TMT_AN_NONE;
+  uint32_t *last = words + TMT_AN_RECORD_WORDS;
+  last[0] = TMT_AN_REC_IMPORT;
+  last[1] = sizeof(src);
+  buf.count++;
+  ok = an_convert_offsets_to_utf16(src, sizeof(src), &buf);
+  assert(last[1] == (ok ? 1U : sizeof(src)));
+}
+
+void proof_an_ht_alloc(void) {
+  tmt_an_buf_t buf = {0};
+  an_sym_t first = {.hash = 127};
+  an_sym_t second = {.hash = 127, .next = &first};
+  an_scope_t scope = {.syms = &second};
+  an_ctx_t c = {.buf = &buf, .root_scope = &scope};
+  if (!an_root_sym_ht_grow(&c)) {
+    assert(buf.oom && !c.root_sym_ht && !c.root_sym_cap);
+    return;
+  }
+  assert(!buf.oom && c.root_sym_cap == 64 && c.root_sym_ht[63] == &second && c.root_sym_ht[0] == &first);
+  an_sym_t **old = c.root_sym_ht;
+  if (an_root_sym_ht_grow(&c)) {
+    assert(!buf.oom && c.root_sym_cap == 128 && c.root_sym_ht[127] == &second);
+  } else {
+    assert(buf.oom && c.root_sym_ht == old && c.root_sym_cap == 64 && old[63] == &second);
+  }
+  assert(c.root_sym_ht[0] == &first);
+  free(c.root_sym_ht);
+}
+
+void proof_an_group_alloc(void) {
+  tmt_an_buf_t buf = {0};
+  an_ctx_t c = {.buf = &buf};
+  an_groups_t groups = {0};
+  an_set_group(&c, &groups, 31, AN_BLOCK);
+  an_set_group(&c, &groups, 32, AN_GROUP);
+  assert(!groups.extra && !buf.oom && groups.local[31] == AN_BLOCK);
+  an_set_group(&c, &groups, 32, AN_OBJECT);
+  if (buf.oom) {
+    assert(!groups.extra && !groups.capacity);
+    return;
+  }
+  assert(groups.capacity == 2 && groups.extra[0] == AN_OBJECT && groups.extra[1] == AN_GROUP);
+  an_set_group(&c, &groups, 34, AN_BLOCK);
+  assert(groups.extra[0] == AN_OBJECT);
+  if (buf.oom) {
+    assert(groups.capacity == 2);
+  } else {
+    assert(groups.capacity == 6 && groups.extra[2] == AN_BLOCK && groups.extra[5] == AN_GROUP);
+  }
+  free(groups.extra);
+}
+
+void proof_an_batch_alloc(void) {
+  const uint8_t empty[] = {0};
+  tmt_an_batch_item_t item = {.source = empty};
+  an_process_batch_item(&item);
+  if (item.error_code) {
+    assert(item.error_code == ENOMEM && !item.words && !item.word_count);
+  } else {
+    assert(item.words && item.word_count == TMT_AN_HEADER_WORDS && item.words[1] == 0);
+  }
+  item.loaded_source = malloc(1);
+  item.loaded_size = item.loaded_source ? 1 : 0;
+  tmt_analyze_batch_free(&item, 1);
+  assert(!item.words && !item.word_count && !item.loaded_source && !item.loaded_size);
+  tmt_analyze_batch_free(&item, 1);
+  tmt_analyze_batch_free(NULL, 1);
 }
 
 void proof_an_buf_push(void) {

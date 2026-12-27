@@ -4521,18 +4521,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                 !is_punct_ch(src, &toks[k], '=')) {
               break;
             }
-            if ((toks[k].flags & MTF_HAD_NL) != 0 && k > j + 1U) {
-              uint32_t pk = prev_code_idx(toks, k);
-              if (pk != UINT32_MAX && !is_punct_ch(src, &toks[pk], '=') && !is_punct_ch(src, &toks[pk], ',') &&
-                  !is_punct_ch(src, &toks[pk], '(') && !is_punct_ch(src, &toks[pk], '[') &&
-                  !is_punct_ch(src, &toks[pk], '?') && !is_punct_ch(src, &toks[pk], ':') &&
-                  !(toks[pk].kind == MT_PUNCT && toks[pk].len >= 1U &&
-                    (src[toks[pk].start] == '+' || src[toks[pk].start] == '-' || src[toks[pk].start] == '*' ||
-                     src[toks[pk].start] == '/' || src[toks[pk].start] == '&' || src[toks[pk].start] == '|' ||
-                     src[toks[pk].start] == '<' || src[toks[pk].start] == '>' || src[toks[pk].start] == '!'))) {
-                break;
-              }
-            }
+            /* Use the same two-sided ASI rules as statement scanning. */
+            if (toks[k].kind != MT_LEGAL_COMMENT && is_concise_arrow_asi_end(src, toks, k, j, true, is_mod)) break;
           }
           if (is_punct_ch(src, &toks[k], '(')) pdep++;
           else if (is_punct_ch(src, &toks[k], ')') && pdep > 0) pdep--;
@@ -4546,11 +4536,16 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           }
           k++;
         }
+        if (pdep || bdep || cdep || (k < n && is_punct_ch(src, &toks[k], ',') && next_decl == n)) {
+          sc->scopes[decl_scope].deopt = true;
+          break;
+        }
         if (next_decl < n && (toks[next_decl].kind == MT_IDENT ||
                               is_punct_ch(src, &toks[next_decl], '{') ||
                               is_punct_ch(src, &toks[next_decl], '['))) {
           j = next_decl;
         } else {
+          if (next_decl < n) sc->scopes[decl_scope].deopt = true;
           break;
         }
       }
@@ -4623,10 +4618,28 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
   }
   free(blkfn);
 
+  /* Reuse the finished body-scope table. Commas and closers point to their opener.
+   * Each opener holds its stack predecessor until popped, then its closer. */
+  int32_t *delim = fn_body_scope;
   if (opts->define_count > 0 && n > 0) {
     sc->define_hits = (min_define_hit_t *)malloc((size_t)n * sizeof(min_define_hit_t));
     if (!sc->define_hits) { sc->oom = true; free(tok_scope); return; }
+    int32_t top = -1;
     for (uint32_t i = 0; i < n; i++) {
+      delim[i] = top;
+      if (is_punct_ch(src, &toks[i], ')') || is_punct_ch(src, &toks[i], ']') ||
+          is_punct_ch(src, &toks[i], '}') || tmpl_closes_subst(src, &toks[i])) {
+        if (top >= 0) {
+          int32_t parent = delim[top];
+          delim[top] = (int32_t)i;
+          top = parent;
+        }
+      }
+      if (is_punct_ch(src, &toks[i], '(') || is_punct_ch(src, &toks[i], '[') ||
+          is_punct_ch(src, &toks[i], '{') || tmpl_opens_subst(src, &toks[i])) {
+        delim[i] = top;
+        top = (int32_t)i;
+      }
       sc->define_hits[i].define_idx = -1;
       sc->define_hits[i].define_span_toks = 0;
     }
@@ -4757,32 +4770,23 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
             if (before != UINT32_MAX && !is_punct_ch(src, &toks[before], '[') && !is_punct_ch(src, &toks[before], '{') &&
                 !is_punct_ch(src, &toks[before], ',') && !is_punct_ch(src, &toks[before], ':') &&
                 !is_punct_ch(src, &toks[before], '(')) break;
-            uint32_t k = after;
-            if (is_punct_ch(src, &toks[k], ',')) {
-              /* Skip the remaining siblings, including nested initializers. */
-              uint32_t depth = 0U;
-              for (++k; k < n; k++) {
-                if (is_punct_ch(src, &toks[k], '(') || is_punct_ch(src, &toks[k], '[') || is_punct_ch(src, &toks[k], '{') ||
-                    (tmpl_opens_subst(src, &toks[k]) && !tmpl_closes_subst(src, &toks[k]))) depth++;
-                else if (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') || is_punct_ch(src, &toks[k], '}') ||
-                         (tmpl_closes_subst(src, &toks[k]) && !tmpl_opens_subst(src, &toks[k]))) {
-                  if (!depth) break;
-                  depth--;
-                } else if (!depth && is_punct_ch(src, &toks[k], ';')) break;
-              }
-              if (k == n) break;
-            }
-            if (is_punct_ch(src, &toks[k], ')') && k == after && before != UINT32_MAX && is_punct_ch(src, &toks[before], '(')) {
-              start = before;
-            } else if (is_punct_ch(src, &toks[k], ']') || is_punct_ch(src, &toks[k], '}')) {
-              const bool array = is_punct_ch(src, &toks[k], ']');
-              start = find_open_delimiter_back(src, toks, k, array ? '[' : '{', array ? ']' : '}');
-              if (start == UINT32_MAX) break;
-            } else break;
+            if (delim[after] < 0) break;
+            uint32_t open = (uint32_t)delim[after];
+            if (open >= start || delim[open] < (int32_t)after) break;
+            uint32_t k = (uint32_t)delim[open];
+            if (k != after && !is_punct_ch(src, &toks[after], ',')) break;
+            bool grouped = is_punct_ch(src, &toks[open], '(');
+            if (grouped) {
+              if (before != open || k != after || !is_punct_ch(src, &toks[k], ')')) break;
+            } else if (!(is_punct_ch(src, &toks[open], '[') && is_punct_ch(src, &toks[k], ']')) &&
+                       !(is_punct_ch(src, &toks[open], '{') && is_punct_ch(src, &toks[k], '}'))) break;
+            start = open;
             uint32_t base = prev_code_idx(toks, start);
             if (base != UINT32_MAX && (toks[base].flags & MTF_EXPR_VALUE)) break;
             after = next_code_idx(toks, n, k);
-            if (after < n && is_punct_ch(src, &toks[after], '=')) {
+            if ((grouped && base != UINT32_MAX &&
+                 (tok_eq(src, &toks[base], "++", 2U) || tok_eq(src, &toks[base], "--", 2U))) ||
+                (after < n && is_assign_or_update_punct(src, &toks[after]))) {
               didx = -1;
               break;
             }
@@ -6209,7 +6213,10 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       cur_num_has_dot = false;
       if ((toks[i].flags & MTF_SHORTHAND) != 0U) {
         /* `{ NAME }` -> `{NAME:value}`; the `{` or `,` in front of the key needs no space. */
-        if (!min_buf_append_fast(out, src + toks[i].start, toks[i].len) || !min_buf_push_fast(out, ':')) return false;
+        if (tok_eq(src, &toks[i], "__proto__", 9U)) {
+          /* A literal __proto__: value would set the prototype instead. */
+          if (!min_buf_append_fast(out, (const uint8_t *)"[\"__proto__\"]:", 14U)) return false;
+        } else if (!min_buf_append_fast(out, src + toks[i].start, toks[i].len) || !min_buf_push_fast(out, ':')) return false;
         prev_last_ch = ':';
         prev_kind = MT_PUNCT;
       }

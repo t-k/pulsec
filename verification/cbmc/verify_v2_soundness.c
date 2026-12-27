@@ -329,13 +329,17 @@ void proof_v2_soundness_relate_unsupported(void) {
 /* unionの中のpoison。一致する腕が別にあるtarget unionはTRUEでよいが、
    poisonの腕だけが頼りの判定は世代付きのMAYBE。 */
 void proof_v2_soundness_relate_union_poison(void) {
+  Property source = {.name = K_BAD, .type = TYPE_NUMBER};
+  Property target = {.name = K_BAD, .type = TYPE_NUMBER};
+  TypeId pending[2] = {TYPE_NUMBER, ID_R3};
   TypeId with_poison[2] = {TYPE_NUMBER, TYPE_POISON};
   TypeId str_poison[2] = {TYPE_STRING, TYPE_POISON};
-  V2Type types_buf[NSLOTS] = {BASE_TYPES,
+  V2Type types_buf[NSLOTS + 1] = {BASE_TYPES,
     [ID_R0] = {.kind = TYPE_UNION, .members = with_poison, .count = 2u},
     [ID_R1] = {.kind = TYPE_UNION, .members = str_poison, .count = 2u},
-    [ID_R2] = {.kind = TYPE_POISON},
-    [ID_R3] = {.kind = TYPE_POISON},
+    [NSLOTS] = {.kind = TYPE_UNION, .members = pending, .count = 2u},
+    [ID_R2] = {.kind = TYPE_RECORD, .properties = &source},
+    [ID_R3] = {.kind = TYPE_RECORD, .incomplete = true},
   };
   GRAPH(types_buf);
   ASSERT_MAYBE(ID_R0, TYPE_NUMBER);
@@ -343,6 +347,18 @@ void proof_v2_soundness_relate_union_poison(void) {
   /* 契約: any/unknownの受け側は内部を調べない。 */
   assert(v2_relate(&g, ID_R0, TYPE_ANY) == REL_TRUE);
   assert(v2_relate(&g, ID_R0, TYPE_UNKNOWN) == REL_TRUE);
+
+  /* Use a fresh comparison pair and preserve both UIDs and the relation epoch. */
+  g.count = g.capacity = NSLOTS + 1;
+  ASSERT_MAYBE(ID_R2, NSLOTS);
+  assert(g.union_scratch != NULL);
+  const UnionEntry *cached = &g.union_scratch->slots[v2_relate_union_slot(ID_R2, NSLOTS)];
+  assert(cached->from == ID_R2 && cached->to == NSLOTS && cached->result == REL_MAYBE);
+  assert(cached->epoch == rel_epoch && cached->maybe_epoch == maybe_epoch);
+  types_buf[ID_R3].properties = &target;
+  types_buf[ID_R3].incomplete = false;
+  ++maybe_epoch;
+  assert(v2_relate(&g, ID_R2, NSLOTS) == REL_TRUE);
 }
 
 void proof_v2_soundness_relate_poison_slot(void) {

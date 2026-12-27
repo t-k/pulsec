@@ -2667,8 +2667,16 @@ function mappedJavaScript(source: string, file: string, format: string): Compile
     sourceMap: (require('./compiler-maps.cjs') as MapsModule).sourceMapObject(file, ';'.repeat(head.split('\n').length - 1) + mappings, source) };
 }
 
+// Recursive routes spread this snapshot, including inherited and non-enumerable options.
+function routeOptions(options: CompileOptions = {}): CompileOptions {
+  const { file, mode, target, module, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata,
+    useDefineForClassFields, verbatimModuleSyntax, fallback } = options;
+  return { file, mode, target, module, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata,
+    useDefineForClassFields, verbatimModuleSyntax, fallback };
+}
+
 // Strip mode keeps every position of its input, the carriage return included.
-exports.compile = (input: string | Buffer | ArrayBufferView, options?: CompileOptions, declinedNative = false, meta: CompileMeta | null = null): CompileResult => {
+function runCompile(input: string | Buffer | ArrayBufferView, options: CompileOptions, declinedNative = false, meta: CompileMeta | null = null): CompileResult {
   const prevDisallow = disallowFallback;
   const prevElide = elideImports;
   const prevMeta = activeMeta;
@@ -2683,8 +2691,10 @@ exports.compile = (input: string | Buffer | ArrayBufferView, options?: CompileOp
     elideImports = prevElide;
     activeMeta = prevMeta;
   }
-};
+}
+exports.compile = (input: string | Buffer | ArrayBufferView, options?: CompileOptions, declinedNative = false, meta: CompileMeta | null = null): CompileResult =>
+  runCompile(input, routeOptions(options), declinedNative, meta);
 // TypeScript's own output, for what cannot be decided on the native output.
 exports.compileCompatibility = (input: string | Buffer | ArrayBufferView, options: CompileOptions): CompileResult =>
-  exports.compile(input, { ...options, [typeScriptOnly]: true });
+  runCompile(input, { ...routeOptions(options), [typeScriptOnly]: true });
 exports.unixHashbang = unixHashbang;

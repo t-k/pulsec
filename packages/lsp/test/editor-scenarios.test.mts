@@ -215,12 +215,12 @@ test('aliases follow edits and changed configurations', async (t) => {
   assert.deepEqual(await pull(), ['pulsec/no-unused-export'])
 })
 
-for (const relation of ['extends', 'references']) {
+for (const relation of ['extends', 'references', 'missing extends']) {
   test(`aliases follow watched changes to base.json via ${relation}`, async (t) => {
     const page = 'import { b } from "@/util"\nexport const a = () => b\n'
     const ws = workspace(t, {
-      'tsconfig.json': relation === 'extends' ? { extends: './base.json' } : { files: [], references: [{ path: './base.json' }] },
-      'base.json': APP,
+      'tsconfig.json': relation === 'missing extends' ? { extends: './base' } : relation === 'extends' ? { extends: './base.json' } : { files: [], references: [{ path: './base.json' }] },
+      ...(relation === 'missing extends' ? {} : { 'base.json': APP }),
       'src/page.ts': page,
       'src/util.ts': 'import { a } from "./page"\nexport const b = () => a\n',
     })
@@ -228,6 +228,11 @@ for (const relation of ['extends', 'references']) {
     const uri = ws.uri('src/page.ts')
     c.open(uri, page)
     const hasCycle = async () => codes((await c.request('textDocument/diagnostic', { textDocument: { uri } })).result.items).includes('pulsec/no-circular-dependency')
+    if (relation === 'missing extends') {
+      assert.equal(await hasCycle(), false)
+      writeFileSync(ws.at('base.json'), JSON.stringify(APP))
+      c.notify('workspace/didChangeWatchedFiles', { changes: [{ uri: ws.uri('base.json'), type: 1 }] })
+    }
     assert.equal(await hasCycle(), true)
     writeFileSync(ws.at('base.json'), JSON.stringify({ ...APP, compilerOptions: { ...APP.compilerOptions, paths: {} } }))
     c.notify('workspace/didChangeWatchedFiles', { changes: [{ uri: ws.uri('base.json'), type: 2 }] })

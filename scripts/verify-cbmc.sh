@@ -9,11 +9,19 @@ if [ -x /usr/bin/clang ]; then
 fi
 
 no_cache=${PULSEC_VERIFY_NOCACHE:-0}
-for arg in "$@"; do
+only_v2=0
+while [ "$#" -gt 0 ]; do
+  arg=$1
+  shift
   case "$arg" in
     --no-cache|--force) no_cache=1 ;;
+    --only)
+      [ "${1:-}" = v2-soundness ] || { echo "Expected --only v2-soundness" >&2; exit 1; }
+      only_v2=1
+      shift
+      ;;
     *)
-      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      echo "Unknown option: $arg (supported: --no-cache, --only v2-soundness)" >&2
       exit 1
       ;;
   esac
@@ -296,6 +304,7 @@ INC_V2_SNAPSHOT="$INC_V2 -Inative/check -Inative/check/generated -Inative/compil
 # v2_snapshot_validate()のループ番号は`cbmc --show-loops`の順。番号がずれるとunwinding assertionで落ちる。
 SNAP_LOOPS="strlen.0:10,v2_snapshot_validate.0:10,v2_snapshot_validate.1:129,v2_snapshot_validate.2:3,v2_snapshot_validate.3:4,v2_snapshot_validate.4:3,v2_snapshot_validate.5:3,v2_snapshot_validate.6:3,v2_snapshot_validate.7:3,pulsec_v2_validate_layout.0:10,v2_checksum_update_bytes.0:24,v2_checksum_update_bytes.1:8"
 
+if [ "$only_v2" = 0 ]; then
 # Refresh dual Custard.c / Custard.simd.c slice for patch-equivalence proofs.
 node scripts/slice-custard-patches.mts . build/cbmc-gen
 
@@ -351,9 +360,11 @@ schedule_proof "v2_soundness_types" "v2/types.c (TYPE_POISON/OOB non-absorption 
 schedule_proof "v2_soundness_relate_poison_slot" "v2/relate.c (normalized POISON slots)" \
   "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate_poison_slot --unwind 3 --object-bits 12"
 
+fi
+
 # Full 15-way recursive relate() soundness proofs run in ~1s under TMC's LLVM+Z3 engine
 # (plain CBMC MiniSAT2 takes >15m on 15-way recursion; opt in via PULSEC_CBMC_FULL=1).
-if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
+if [ "$only_v2" = 1 ] || [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
   schedule_proof "v2_soundness_relate" "v2/relate.c (TYPE_POISON/OOB fail-closed & cache eligibility)" \
     "verification/cbmc/verify_v2_soundness.c" "$INC_V2 -DVERIFY_V2_SOUNDNESS_RELATE" "--function proof_v2_soundness_relate --unwind 3 --object-bits 12"
 
@@ -374,6 +385,8 @@ if [ "$use_tmc" = "1" ] || [ "${PULSEC_CBMC_FULL:-0}" = "1" ]; then
   schedule_proof "v2_relate_cache_soundness" "v2/relate.c (stale epoch/uid, MAYBE & assumption-dependent cache)" \
     "verification/cbmc/verify_v2_engine.c" "$INC_V2 -DVERIFY_V2_RELATE" "--function proof_v2_relate_cache_soundness --unwind 10 --object-bits 12"
 fi
+
+if [ "$only_v2" = 0 ]; then
 schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
 
@@ -405,6 +418,18 @@ schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotoni
 
 schedule_proof "analyzer_arena" "analyzer.c (arena alignment, growth, OOM and release)" \
   "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_arena_lifecycle --unwind 4 --object-bits 12 --memory-leak-check"
+
+schedule_proof "analyzer_utf16" "analyzer.c (UTF-16 stack/heap boundary, OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_utf16_alloc --unwind 8 --object-bits 12 --memory-leak-check"
+
+schedule_proof "analyzer_ht" "analyzer.c (symbol rehash and collision, OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_ht_alloc --unwind 4 --object-bits 12 --memory-leak-check"
+
+schedule_proof "analyzer_group" "analyzer.c (group spill and realloc, OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_group_alloc --unwind 8 --object-bits 12 --memory-leak-check"
+
+schedule_proof "analyzer_batch" "analyzer.c (batch output and release, OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_batch_alloc --unwind 4 --object-bits 12 --memory-leak-check"
 
 schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
   "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_buf_push --unwind 8 --object-bits 12"
@@ -500,15 +525,22 @@ schedule_proof "v2_snapshot_corrupt_refs" "v2/snapshot.c (v2_snapshot_validate o
 schedule_proof "dts_batch_free" "dts-batch.c (tmt_dts_batch_free_items ownership, NULL & double-free)" \
   "verification/cbmc/verify_dts_batch_free.c" "$INC_STD" "--function proof_dts_batch_free_items --unwind 5 --object-bits 12"
 
+fi
+
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid
 done
+
+if [ "$only_v2" = 1 ] && [ "$PROOF_COUNT" -ne 8 ]; then
+  echo "Expected eight v2 soundness proofs" >&2
+  exit 1
+fi
 
 failed=0
 i=1
 while [ "$i" -le "$PROOF_COUNT" ]; do
   for rf in "${SCRATCH}/${i}_"*.rc; do
-    if [ "$(cat "$rf")" != "0" ]; then
+    if [ ! -f "$rf" ] || [ "$(cat "$rf")" != "0" ]; then
       failed=1
     fi
   done

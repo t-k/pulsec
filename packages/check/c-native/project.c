@@ -429,6 +429,7 @@ static char *value(Json *obj, const char *key) {
 }
 
 typedef struct {
+  bool node_format, bundler;
   Json *files, *include, *exclude, *paths, *types;
   const char *base, *out, *module, *target, *resolution;
   /* baseUrlの絶対パス。pathsの基準になり、相対でない指定子をnode_modulesより先に探す。 */
@@ -579,10 +580,12 @@ static const char *definitely_typed_spec(Arena *a, const char *spec) {
   return slash ? format(a, "@types/%.*s__%s", (int)(slash - (spec + 1)), spec + 1, slash + 1) : NULL;
 }
 
+typedef enum { LOOKUP_AUX, LOOKUP_NODE_IMPORT, LOOKUP_NODE_REQUIRE, LOOKUP_BUNDLER, LOOKUP_NODE10 } LookupMode;
+
 /* 1つのディレクトリ(パッケージ名ならその下のnode_modules)だけを調べる。
    stopは、見つからなかったものの、TypeScriptが別の答えを出し得るので探索を打ち切るべきことを示す。 */
 static const char *locate_level(Arena *a, const char *dir, const char *spec, bool config, bool definitely_typed,
-                                bool *stop) {
+                                LookupMode mode, bool *stop) {
   bool relative = spec[0] == '.' || spec[0] == '/', untyped_export = false;
   char *base = relative ? join(a, dir, spec) : join(a, join(a, dir, "node_modules"), spec);
   Json *manifest = NULL;
@@ -609,7 +612,7 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
             return NULL;
           }
         Json *exports = get(manifest, "exports");
-        if (exports) {
+        if (exports && mode != LOOKUP_NODE10) {
           const char *sub_key = slash ? format(a, ".%s", slash) : ".";
           Json *target = NULL;
           if (exports->kind == '"') {
@@ -629,9 +632,35 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
                 target = exports;
             }
           }
-          if (!target && definitely_typed) {
+          if (!target && (definitely_typed || mode != LOOKUP_AUX)) {
             *stop = true;
             return NULL;
+          }
+          /* Follow active conditions in manifest order. Auxiliary type directives
+             have no importing source file and retain their own lookup policy. */
+          if (mode != LOOKUP_AUX) {
+            while (target && target->kind == '{') {
+              Json *active = NULL;
+              for (Json *k = target->child; k; k = k->next) {
+                if (!k->key)
+                  break;
+                if (!strncmp(k->key, "types@", 6) &&
+                    !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6)))
+                  break;
+                if (eq(k->key, "types") || eq(k->key, "default") ||
+                    (mode != LOOKUP_BUNDLER && eq(k->key, "node")) ||
+                    eq(k->key, mode == LOOKUP_NODE_REQUIRE ? "require" : "import")) {
+                  active = k;
+                  break;
+                }
+              }
+              target = active;
+            }
+            *stop = true;
+            if (!target || target->kind != '"' || strncmp(target->value, "./", 2) ||
+                !is_package_entry((const uint8_t *)target->value, strlen(target->value)))
+              return NULL;
+            return contained_file(a, pkg_root, typed_file(a, join(a, pkg_root, target->value), false));
           }
           const char *entry = NULL;
           if (target && target->kind == '"') {
@@ -675,12 +704,15 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       }
     }
     /* .mjsと.cjsの型は、対応する.mts・.ctsと、その宣言ファイルだけが持つ。拡張子を省いた指定子には補わない。 */
-    bool esm = ends(base, ".mjs"), cjs = ends(base, ".cjs");
-    if (ends(base, ".js") || esm || cjs)
+    if (relative && (mode == LOOKUP_NODE_IMPORT || ends(base, ".jsx")))
+      return typed_file(a, base, false);
+    bool esm = ends(base, ".mjs"), cjs = ends(base, ".cjs"), jsx = ends(base, ".jsx");
+    if (ends(base, ".js") || esm || cjs || jsx)
       *strrchr(base, '.') = 0;
     if ((ends(base, ".ts") || ends(base, ".tsx") || ends(base, ".mts") || ends(base, ".cts")) && regular(base))
       found = base;
-    const char *extensions[] = {esm ? ".mts" : cjs ? ".cts" : ".ts", esm ? ".d.mts" : cjs ? ".d.cts" : ".tsx", ".d.ts"};
+    const char *extensions[] = {esm ? ".mts" : cjs ? ".cts" : jsx ? ".tsx" : ".ts",
+                                esm ? ".d.mts" : cjs ? ".d.cts" : jsx ? ".ts" : ".tsx", ".d.ts"};
     for (size_t i = 0; !found && i < (esm || cjs ? 2u : 3u); i++) {
       char *path = format(a, "%s%s", base, extensions[i]);
       if (regular(path)) {
@@ -756,14 +788,14 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
   return found;
 }
 
-static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
+static const char *locate(Arena *a, const char *dir, const char *spec, bool config, LookupMode mode) {
   bool relative = spec[0] == '.' || spec[0] == '/', stop = false;
   const char *typed_spec = relative || config ? NULL : definitely_typed_spec(a, spec);
   for (;;) {
-    const char *path = locate_level(a, dir, spec, config, false, &stop);
+    const char *path = locate_level(a, dir, spec, config, false, mode, &stop);
     /* 型を持たないパッケージの宣言は@typesにある。TypeScriptと同じく、祖先へ進む前に同じ階層で探す。 */
     if (!path && !stop && typed_spec)
-      path = locate_level(a, dir, typed_spec, false, true, &stop);
+      path = locate_level(a, dir, typed_spec, false, true, mode, &stop);
     if (path || stop || relative || eq(dir, "/"))
       return path;
     dir = parent(a, dir);
@@ -942,7 +974,7 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *extends = get(obj, "extends");
   for (Json *j = extends && extends->kind == '[' ? extends->child : extends; j;
        j = extends->kind == '[' ? j->next : NULL) {
-    const char *base = j->kind == '"' ? locate(a, dir, j->value, true) : NULL;
+    const char *base = j->kind == '"' ? locate(a, dir, j->value, true, LOOKUP_AUX) : NULL;
     if (!base || !config(p, c, base, depth + 1))
       return false;
   }
@@ -958,6 +990,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     for (Json *j = list->child; j; j = j->next) {
       if (j->kind != '"')
         return false;
+      if (strstr(j->value, "${configDir}"))
+        p->unsupported_config = true;
       const char *base = dir;
       size_t ups = count_dotdot_prefix((const uint8_t *)j->value, strlen(j->value));
       for (size_t u = 0; u < ups; u++) {
@@ -972,6 +1006,19 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *opts = get(obj, "compilerOptions");
   if (opts && opts->kind != '{')
     return false;
+  /* Inherited templates need the final config directory, not the declaring directory. */
+  for (Json *opt = opts ? opts->child : NULL; opt; opt = opt->next) {
+    if (opt->kind == '"' && strstr(opt->value, "${configDir}"))
+      p->unsupported_config = true;
+    if (eq(opt->key, "paths"))
+      for (Json *map = opt->child; map; map = map->next) {
+        if (map->key && strstr(map->key, "${configDir}"))
+          p->unsupported_config = true;
+        for (Json *item = map->child; item; item = item->next)
+          if (item->kind == '"' && strstr(item->value, "${configDir}"))
+            p->unsupported_config = true;
+      }
+  }
   Json *skip = get(opts, "skipLibCheck");
   if (skip)
     p->skip_lib_check = skip->kind == 't';
@@ -1109,8 +1156,11 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
         p->disposable = true;
     }
   }
-  if (value(opts, "outDir"))
-    c->out = join(a, dir, value(opts, "outDir"));
+  if (value(opts, "outDir")) {
+    char *out = join(a, dir, value(opts, "outDir"));
+    out[trim_trailing_slashes((const uint8_t *)out, strlen(out))] = 0;
+    c->out = out;
+  }
   if (get(opts, "paths")) {
     c->paths = get(opts, "paths");
     c->base = dir;
@@ -1259,7 +1309,7 @@ Module *augmentation_target(const Project *p, Arena *scratch, const Module *from
   if (!is_augmentation_quoted_relative((const uint8_t *)quoted, n))
     return NULL;
   const char *spec = format(scratch, "%.*s", (int)n - 2, quoted + 1);
-  const char *path = locate(scratch, parent(scratch, from->path), spec, false);
+  const char *path = locate(scratch, parent(scratch, from->path), spec, false, LOOKUP_AUX);
   char canonical[PATH_MAX];
   if (path && realpath(path, canonical))
     for (size_t i = 0; i < p->count; i++)
@@ -1351,7 +1401,7 @@ static bool walk(Project *p, Config *c, const char *dir, int depth, bool resolve
         eq(e->d_name, "jspm_packages"))
       continue;
     char *path = join(&p->arena, dir, e->d_name);
-    if (matches(c->exclude, path, true) || (c->out && eq(path, c->out)))
+    if (matches(c->exclude, path, true) || (!c->exclude && c->out && eq(path, c->out)))
       continue;
     bool subdir = false, link = false;
 #if defined(DT_REG) && defined(DT_DIR)
@@ -1410,11 +1460,12 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
     spec += 3;
   }
   char *path = join(a, dir, spec);
-  const char *source = ends(path, ".mjs") ? "%s.mts" : ends(path, ".cjs") ? "%s.cts" : "%s.ts";
-  if (ends(path, ".js") || ends(path, ".mjs") || ends(path, ".cjs"))
-    *strrchr(path, '.') = 0;
-  if (!ends(path, ".ts") && !ends(path, ".tsx") && !ends(path, ".mts") && !ends(path, ".cts"))
-    path = format(a, source, path);
+  size_t n = strlen(path), cut = js_extension_len((const uint8_t *)path, n);
+  if (cut) {
+    const char *ext = ends(path, ".mjs") ? ".mts" : ends(path, ".cjs") ? ".cts" : ends(path, ".jsx") ? ".tsx" : ".ts";
+    path = format(a, "%.*s%s", (int)(n - cut), path, ext);
+  } else if (!ends(path, ".ts") && !ends(path, ".tsx") && !ends(path, ".mts") && !ends(path, ".cts"))
+    path = format(a, "%s.ts", path);
   for (Module *m = *path_slot(p, path); m; m = m->hash_next)
     if (eq(m->path, path))
       return m;
@@ -1478,7 +1529,7 @@ static bool async_storage_declaration(const char *src, const V2Ast *ast) {
 
 static bool node_declarations(Project *p, const char *dir) {
   Arena *a = &p->arena;
-  const char *entry = locate(a, dir, "@types/node", false);
+  const char *entry = locate(a, dir, "@types/node", false, LOOKUP_AUX);
   size_t index_size = 0;
   char *index = entry ? read_all(a, entry, &index_size) : NULL;
   if (!index || !strstr(index, "/// <reference path=\"async_hooks.d.ts\""))
@@ -1491,7 +1542,7 @@ static bool node_declarations(Project *p, const char *dir) {
   char *undici_src = NULL;
   size_t undici_size = 0;
   if (strstr(index, "/// <reference path=\"web-globals/fetch.d.ts\"")) {
-    undici = locate(a, dir, "undici-types", false);
+    undici = locate(a, dir, "undici-types", false, LOOKUP_AUX);
     if (!undici)
       return false;
     undici_src = read_all(a, undici, &undici_size);
@@ -1617,18 +1668,22 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     const char *spec = join(a, paths_base, mapped);
     edge->target = first_candidate(p, paths_base, spec);
     if (!edge->target)
-      target = locate(a, paths_base, spec, false);
+      target = locate(a, paths_base, spec, false, LOOKUP_AUX);
   }
   if (!target && !edge->target && !edge->reference && config->base_url && !is_relative_or_abs_spec((uint8_t)edge->spec[0])) {
     const char *spec = join(a, config->base_url, edge->spec);
     edge->target = first_candidate(p, config->base_url, spec);
     if (!edge->target)
-      target = locate(a, config->base_url, spec, false);
+      target = locate(a, config->base_url, spec, false, LOOKUP_AUX);
   }
   if (!target && !edge->target && !edge->reference) {
     edge->target = first_candidate(p, dir, edge->spec);
-    if (!edge->target)
-      target = locate(a, dir, edge->spec, false);
+    if (!edge->target) {
+      LookupMode mode = config->node_format ? (m->disallow_import_meta ? LOOKUP_NODE_REQUIRE : LOOKUP_NODE_IMPORT)
+                        : config->bundler ? LOOKUP_BUNDLER
+                        : config->resolution ? LOOKUP_NODE10 : LOOKUP_AUX;
+      target = locate(a, dir, edge->spec, false, mode);
+    }
   }
   if (target)
     edge->target = add(p, target, false, edge);
@@ -1916,9 +1971,9 @@ bool load_project(Project *p, const char *path) {
         } else {
 #ifndef PULSEC_LINT_ONLY
           const char *typed_name = definitely_typed_spec(a, name);
-          const char *entry = p->check_v2 && typed_name ? locate(a, cfg_dir, typed_name, false) : NULL;
+          const char *entry = p->check_v2 && typed_name ? locate(a, cfg_dir, typed_name, false, LOOKUP_AUX) : NULL;
           if (!entry && p->check_v2)
-            entry = locate(a, cfg_dir, name, false);
+            entry = locate(a, cfg_dir, name, false, LOOKUP_AUX);
           if (!entry) {
             bad_reason = format(a, "unresolved compilerOptions.types entry '%s'", name);
           } else if (!ends(entry, ".d.ts") && !ends(entry, ".d.mts") && !ends(entry, ".d.cts")) {
@@ -1962,7 +2017,10 @@ bool load_project(Project *p, const char *path) {
   }
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_format = c.module && (!strcasecmp(c.module, "nodenext") || !strcasecmp(c.module, "node16"));
-  if (node_format && c.resolution && strcasecmp(c.resolution, c.module)) {
+  c.node_format = node_format;
+  c.bundler = c.resolution ? !strcasecmp(c.resolution, "bundler") : c.module && !strcasecmp(c.module, "preserve");
+  bool node_resolution = c.resolution && (!strcasecmp(c.resolution, "nodenext") || !strcasecmp(c.resolution, "node16"));
+  if ((node_format && c.resolution && strcasecmp(c.resolution, c.module)) || (node_resolution && !node_format)) {
     p->unsupported_config = true;
     if (!p->unsupported_reason)
       p->unsupported_reason = "unsupported module/moduleResolution combination";
@@ -2004,6 +2062,8 @@ bool load_project(Project *p, const char *path) {
     /* 走査は`.`で始まる名前を飛ばすので、それを明示する指定は判定しない。`**`で終わるincludeはTS5010になる。 */
     if (wild && (strstr(wild, "/.") || ends(pattern, "/**")))
       p->unsupported_config = true;
+    if (!c.exclude && c.out && match(c.out, pattern, true))
+      continue;
     if (!wild && regular(pattern)) {
       if (!matches(c.exclude, pattern, true) && !add(p, pattern, true, NULL))
         return false;
@@ -2058,6 +2118,8 @@ bool load_project(Project *p, const char *path) {
         dir = parent(a, dir);
       }
     }
+    if (!m->declaration && (node_esm || (node_format && ends(m->path, ".cts"))))
+      m->is_module = true;
     m->disallow_import_meta = (node_format && !node_esm) ||
                               (c.module && (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "es2015") ||
                                             !strcasecmp(c.module, "es6")));
@@ -2105,7 +2167,8 @@ bool load_project(Project *p, const char *path) {
         resolve_edge(p, &c, m, edge);
       bool check_spec = node_esm && !edge->reference && (edge->spec[0] == '.' || p->verbatim);
       unsigned kind = check_spec ? nodenext_spec_kind((const uint8_t *)edge->spec, strlen(edge->spec)) : 1u;
-      bool accepted = kind == 1u;
+      bool accepted = kind == 1u ||
+                      (edge->target && js_extension_len((const uint8_t *)edge->spec, strlen(edge->spec)) == 4u);
       if (ts_specs && (kind == 2u || (kind == 3u && c.has_jsx))) {
         /* 指定子が指すファイルそのものに解決できたときだけ受け付ける。nodenextはディレクトリや別の拡張子を補わない。 */
         const char *file = strrchr(edge->spec, '/');

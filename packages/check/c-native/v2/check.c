@@ -37995,11 +37995,12 @@ static TypeId element(Checker *c, uint32_t i) {
         }
       }
     }
-    V2Type record = c->graph.types[without(c, base, TYPE_UNDEFINED)];
+    TypeId present = without(c, without(c, base, TYPE_UNDEFINED), TYPE_NULL);
+    V2Type record = c->graph.types[present];
     if (record.kind == TYPE_RECORD && !record.incomplete && record.properties) {
-      V2Type keys = c->graph.types[synth_expr(c, index)];
+      V2Type keys = c->graph.types[kt];
       if (keys.kind == TYPE_UNION) {
-        TypeId result = TYPE_UNDEFINED;
+        TypeId result = present == base ? TYPE_NEVER : TYPE_UNDEFINED;
         for (uint32_t k = 0; k < keys.count; k++) {
           const char *name = literal_key(c, keys.members[k]);
           Property *p = name ? member(record, name) : NULL;
@@ -43740,8 +43741,30 @@ static TypeId synth_assertion(Checker *c, uint32_t i) {
       TypeId exp_asserted = expand_alias(c, asserted);
       Signature *sf = c->graph.types[src].signature;
       Signature *tf = c->graph.types[exp_asserted].signature;
-      if (sf && tf && (sf->generic || sf->type_count) && !sf->overload && !tf->overload && sf->count == tf->count)
+      if (sf && tf && (sf->generic || sf->type_count) && !sf->overload && !tf->overload && sf->count == tf->count) {
+        if (!sf->type_count || !sf->type_params)
+          return decline(c, i, "generic function assertion requires type parameters"), TYPE_POISON;
+        TypeMapper *map = alloc_zero(c->graph.arena, sf->type_count * sizeof *map);
+        for (uint32_t k = 0; k < sf->type_count; k++)
+          map[k] = (TypeMapper){sf->type_params[k], TYPE_ANY, k ? map + k - 1 : NULL};
+        TypeId instance = v2_instantiate(&c->graph, src, map[sf->type_count - 1]);
+        if (instance == TYPE_POISON || !c->graph.types[instance].signature)
+          return decline(c, i, "cannot erase generic function assertion"), TYPE_POISON;
+        /* Instantiation may share a signature with the original declaration. */
+        Signature *sig = NEW(c->graph.arena, Signature);
+        *sig = *c->graph.types[instance].signature;
+        sig->generic = false;
+        sig->type_count = sig->parameter = sig->constraint = 0;
+        sig->type_params = NULL;
+        TypeId erased = v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = sig});
+        Relation forward = v2_relate(&c->graph, erased, exp_asserted);
+        Relation reverse = v2_relate(&c->graph, exp_asserted, erased);
+        if (forward == REL_MAYBE || reverse == REL_MAYBE)
+          return decline(c, i, "uncertain generic function assertion"), TYPE_POISON;
+        if (forward == REL_FALSE && reverse == REL_FALSE)
+          diagnostic(c, i, 2352, "Conversion of type may be a mistake because neither type sufficiently overlaps with the other.");
         return asserted;
+      }
       /* 型述語で関数に絞り込んだ値は、宣言のユニオンにある関数の腕（との交差型）なので、その腕への断言は必ず重なる。 */
       Binding *input = find(c->values, text(c, operand));
       V2Type declared = c->graph.types[input && input->assignment_type ? input->assignment_type : TYPE_POISON];

@@ -2530,7 +2530,7 @@ static void an_set_group(an_ctx_t *c, an_groups_t *g, uint32_t depth, uint32_t k
     if (cap > SIZE_MAX / sizeof(*g->extra)) { c->buf->oom = true; return; }
     uint32_t *extra = (uint32_t *)realloc(g->extra, cap * sizeof(*extra));
     if (!extra) { c->buf->oom = true; return; }
-    memset(extra + g->capacity, 0, (cap - g->capacity) * sizeof(*extra));
+    for (size_t j = g->capacity; j < cap; j++) extra[j] = AN_GROUP;
     g->extra = extra;
     g->capacity = cap;
   }
@@ -3668,10 +3668,13 @@ static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an
   size_t count_sz = (size_t)buf->count;
   if (count_sz > SIZE_MAX / ref_stride) return false;
   size_t max_refs = count_sz * 6U;
-  an_off_ref_t stack_refs[256];
+#ifndef TMT_AN_UTF16_STACK_REFS
+#define TMT_AN_UTF16_STACK_REFS 256U
+#endif
+  an_off_ref_t stack_refs[TMT_AN_UTF16_STACK_REFS];
   an_off_ref_t *refs = stack_refs;
   bool heap_refs = false;
-  if (max_refs > 256U) {
+  if (max_refs > TMT_AN_UTF16_STACK_REFS) {
     refs = (an_off_ref_t *)malloc(max_refs * sizeof(an_off_ref_t));
     if (!refs) return false;
     heap_refs = true;

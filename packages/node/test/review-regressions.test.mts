@@ -375,3 +375,17 @@ console.log(new A().x);
     }
   });
 });
+
+for (const [name, files] of Object.entries<Record<string, string>>({
+  main: { 'lib/package.json': '{"main":"dist/index.js"}', 'lib/dist/index.js': 'module.exports = "main";' },
+  json: { 'lib/index.json': '"json"' },
+})) {
+  test(`#30 CommonJS prefers the native ${name} entry over index.ts`, async t => {
+    const cwd = project(t, {
+      ...files,
+      'main.cjs': 'console.log(require("./lib"));',
+      'lib/index.ts': 'module.exports = "ts" as string;',
+    });
+    assertOutput(await viaRegister(cwd, 'main.cjs'), name);
+  });
+}

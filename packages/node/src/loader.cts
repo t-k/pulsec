@@ -195,8 +195,15 @@ function isTypeScriptPath(filePath: string): boolean {
 
 /** Node.js自身がTypeScriptに頼らずに見つけるファイルがあるか。拡張子とindexを補うのは`require()`と入口だけ。 */
 function hasNativeTarget(basePath: string, completes: boolean): boolean {
-  if (hasFileDirect(basePath)) return true;
-  return completes && ['.js', '.json', '.node', `${path.sep}index.js`].some(end => hasFileDirect(basePath + end));
+  if (!completes) return hasFileDirect(basePath);
+  // Let Node handle package main and all native index extensions without re-entering our resolver.
+  try {
+    (originalResolveFilename ?? moduleApi._resolveFilename).call(moduleApi, basePath, null);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
+    return false;
+  }
 }
 
 function isInNodeModules(filePath: string): boolean {

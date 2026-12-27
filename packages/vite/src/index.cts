@@ -533,8 +533,8 @@ function pulsec(options: PulsecViteOptions = {}): PulsecVitePlugin {
     if (options.jsx !== undefined) return false;
     if (options.tsconfig !== undefined) return false;
     if (includeNodeModules) return false;
-    if (options.emitDecoratorMetadata) return false;
-    if (options.experimentalDecorators) return false;
+    if (options.emitDecoratorMetadata !== undefined) return false;
+    if (options.experimentalDecorators !== undefined) return false;
     if (options.mode === 'strip') return false;
     if (options.target !== undefined) return false;
     if (options.include || options.exclude) return false;

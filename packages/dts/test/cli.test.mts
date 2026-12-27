@@ -54,3 +54,21 @@ test('root pulsec-dts CLI checks case collisions before emitting declarations', 
     assert.deepEqual(fs.readdirSync(outDir).sort(), ['Foo.d.ts', 'foo.d.ts']);
   }
 });
+
+test('root pulsec-dts CLI rejects aliased output directories before writing any declarations', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-cli-alias-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const src = path.join(tmp, 'src');
+  const out = path.join(tmp, 'types');
+  for (const dir of ['a', 'b']) {
+    fs.mkdirSync(path.join(src, dir), { recursive: true });
+    fs.writeFileSync(path.join(src, dir, 'model.ts'), `export type Model = "${dir}";`);
+  }
+  fs.writeFileSync(path.join(src, '0.ts'), 'export type First = number;');
+  fs.mkdirSync(path.join(out, 'a'), { recursive: true });
+  fs.symlinkSync(path.join(out, 'a'), path.join(out, 'b'), 'junction');
+  const cli = path.resolve(__dirname, '../../../dist/bin/pulsec-dts.mjs');
+  assert.throws(() => execFileSync(process.execPath, [cli, '--out-dir', out, src], { stdio: 'pipe' }), /Output path collision/);
+  assert.deepEqual(fs.readdirSync(path.join(out, 'a')), []);
+  assert.equal(fs.existsSync(path.join(out, '0.d.ts')), false);
+});

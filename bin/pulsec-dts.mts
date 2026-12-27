@@ -59,6 +59,14 @@ function toDtsPath(filePath: string): string {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function resolveCanonicalDest(outDirReal: string, destPath: string): string {
+  let ancestor = destPath;
+  while (ancestor !== outDirReal && !existsSync(ancestor)) {
+    ancestor = dirname(ancestor);
+  }
+  return join(realpathSync(ancestor), relative(ancestor, destPath));
+}
+
 function assertSafeOutputTarget(outDirReal: string, destPath: string): void {
   if (!isWithinDir(outDirReal, destPath)) {
     throw new Error(`Refusing to write outside --out-dir: ${destPath}`);
@@ -143,6 +151,7 @@ try {
     const planned: Array<{ file: string; dest: string }> = [];
     const keyForOutput = outputPathKey(outDirReal);
     const seenDest = new Map<string, string>();
+    const seenRealDest = new Map<string, string>();
     for (const f of files) {
       if (!isWithinDir(rootDirReal, f)) {
         throw new Error(`Input file is outside --root-dir (${rootDirReal}): ${f}`);
@@ -154,7 +163,12 @@ try {
       if (seenDest.has(destKey)) {
         throw new Error(`Output path collision: ${seenDest.get(destKey)} and ${f} both map to ${dest}`);
       }
+      const canonicalDest = keyForOutput(resolveCanonicalDest(outDirReal, dest));
+      if (seenRealDest.has(canonicalDest)) {
+        throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
+      }
       seenDest.set(destKey, f);
+      seenRealDest.set(canonicalDest, f);
       planned.push({ file: f, dest });
     }
 

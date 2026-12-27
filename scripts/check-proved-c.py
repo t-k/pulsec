@@ -497,8 +497,11 @@ def read_exceptions(root=ROOT):
         if not ref_items:
             errors.append(f"{EXCEPTIONS}:{number}: missing check_ref for {path}:{fn_name}")
             continue
-        # Preserve legacy file-only references except for the migrated arena proofs.
-        arena = path == "native/compiler/analyzer.c" and fn_name in {"an_arena_alloc", "an_arena_free"}
+        # Keep migrated entries mandatory even in shallow checkouts without a base.
+        requires_entry = path == "native/compiler/analyzer.c" and fn_name in {
+            "an_arena_alloc", "an_arena_free", "an_convert_offsets_to_utf16",
+            "an_process_batch_item", "an_root_sym_ht_grow", "an_set_group", "tmt_analyze_batch_free",
+        }
         direct = False
         for ref_item in ref_items:
             ref_path = ref_item.split("#", 1)[0].strip()
@@ -511,7 +514,7 @@ def read_exceptions(root=ROOT):
                     f"{EXCEPTIONS}:{number}: check_ref '{ref_path}' is not an approved verification harness/test target (for {path}:{fn_name})"
                 )
             elif ref_path.startswith("verification/cbmc/") and "#" not in ref_item:
-                if blocker == "ALLOC" and legacy_refs is not None and (path, fn_name, ref_path) not in legacy_refs:
+                if requires_entry or (blocker == "ALLOC" and legacy_refs is not None and (path, fn_name, ref_path) not in legacy_refs):
                     errors.append(f"{EXCEPTIONS}:{number}: new CBMC reference requires {ref_path}#entry")
             elif ref_path.startswith("verification/cbmc/"):
                 entry = ref_item.split("#", 1)[1]
@@ -524,7 +527,7 @@ def read_exceptions(root=ROOT):
                     errors.append(f"{EXCEPTIONS}:{number}: {ref_item} must directly call {fn_name}")
                 else:
                     direct = True
-        if arena and blocker == "ALLOC" and not direct:
+        if requires_entry and not direct:
             errors.append(f"{EXCEPTIONS}:{number}: {fn_name} requires a registered CBMC harness.c#entry")
         if blocker in BLOCKERS_REQUIRING_FORMAL_ALT and not has_formal_alt_check_ref(check_ref, cbmc_files, tla_files):
             errors.append(
@@ -809,13 +812,21 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
     cbmc_files = registered_cbmc_files(root=root)
     tla_files = registered_tla_files(root=root)
     cbmc_texts = {f: (root / f).read_text(errors="replace") for f in cbmc_files if (root / f).is_file()}
+    entry_refs = file_refs = 0
     tmc_cnt = 0
     tmc_direct = 0
     smt_cnt = 0
     tla_cnt = 0
     fuzz_cnt = 0
     for (_, fn_name), m in exceptions.items():
-        refs = [r.strip().split("#", 1)[0].strip() for r in m["check_ref"].split(";") if r.strip()]
+        items = [r.strip() for r in m["check_ref"].split(";") if r.strip()]
+        refs = [r.partition("#")[0].strip() for r in items]
+        for item, path in zip(items, refs):
+            if path.startswith("verification/cbmc/"):
+                if "#" in item:
+                    entry_refs += 1
+                else:
+                    file_refs += 1
         matched_cbmc = [r for r in refs if r in cbmc_files]
         if matched_cbmc:
             tmc_cnt += 1
@@ -830,7 +841,7 @@ def print_stats(all_functions, contracts, exceptions, legacy, root=ROOT):
             fuzz_cnt += 1
     print(
         f"(registered formal-alt refs on excepted: TMC/CBMC:{tmc_cnt} (direct fn-in-harness:{tmc_direct}), "
-        f"Z3-SMT:{smt_cnt}, TLA+:{tla_cnt}, Fuzz:{fuzz_cnt})"
+        f"entry refs:{entry_refs}, legacy file-only refs:{file_refs}, Z3-SMT:{smt_cnt}, TLA+:{tla_cnt}, Fuzz:{fuzz_cnt})"
     )
 
 

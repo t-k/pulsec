@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -382,6 +383,101 @@ test('Programmatic API (checkFiles and createProject) supports TS 7 native tsc a
     if (prevMode === undefined) delete process.env.FAKE_TSC_MODE
     else process.env.FAKE_TSC_MODE = prevMode
   }
+})
+
+function enterFakeTs7Project(t, options = {}) {
+  const fixture = makeFakeTs7Project(t, options)
+  const previous = process.cwd()
+  process.chdir(fixture.dir)
+  t.after(() => process.chdir(previous))
+  return fixture
+}
+
+test('TS 7 cache rejects a valid check-ts7-1 snapshot', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t)
+  const tsconfig = join(dir, 'tsconfig.json')
+  const cacheDir = join(dir, '.cache')
+  const info = detectTs7Native({ tsconfig }, [])
+  assert.ok(info)
+  const keyOf = (value: unknown) => hash('sha256', JSON.stringify(value), 'hex')
+  const base = keyOf(['check-ts7-1', info.version, info.tscPath, process.platform, process.cwd(), tsconfig, []])
+  const key = keyOf([base, 'check'])
+  const record = { probes: [], results: [] }
+  mkdirSync(cacheDir)
+  writeFileSync(join(cacheDir, '.pulsec-' + key + '.snapshot'), JSON.stringify({ record, checksum: keyOf([key, record]) }))
+  createProject({ tsconfig, cacheDir }).check()
+  assert.equal(getInvocations().length, 1)
+})
+
+test('TS 7 cache invalidates when a dependency switches types without editing declarations', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t, {
+    files: {
+      'src/a.ts': "import 'dep'",
+      'node_modules/dep/package.json': JSON.stringify({ types: 'number.d.ts' }),
+      'node_modules/dep/number.d.ts': 'export declare const x: number',
+      'node_modules/dep/string.d.ts': 'export declare const x: string',
+    },
+  })
+  const previous = process.env.FAKE_TSC_EXTRA_FILES
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+    else process.env.FAKE_TSC_EXTRA_FILES = previous
+  })
+  process.env.FAKE_TSC_EXTRA_FILES = 'node_modules/dep/number.d.ts'
+  const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+  const project = createProject(options)
+  project.check()
+  createProject(options).check()
+  assert.equal(getInvocations().length, 1)
+  writeFileSync(join(dir, 'node_modules/dep/package.json'), JSON.stringify({ types: 'string.d.ts' }))
+  process.env.FAKE_TSC_EXTRA_FILES = 'node_modules/dep/string.d.ts'
+  project.check()
+  assert.equal(getInvocations().length, 2)
+})
+
+test('TS 7 probes scoped package manifests above listed declaration directories', t => {
+  const { dir } = makeFakeTs7Project(t)
+  const listed = ['node_modules/@scope/pkg/types/index.d.ts']
+  const { probes } = collectTs7Probes([], {}, null, [], dir, listed)
+  const manifests = probes.filter(([kind]) => kind === 'readFile').map(([, path]) => path)
+  assert.ok(manifests.includes(join(dir, 'node_modules/@scope/pkg/package.json')))
+  assert.ok(manifests.includes(join(dir, 'package.json')))
+})
+
+for (const [name, base] of [
+  ['configDir', { include: ['${configDir}/src/**/*.ts'] }],
+  ['explicit empty exclude', { exclude: [] }],
+] as const) {
+  test(`TS 7 cache tracks additions with inherited ${name}`, t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      tsconfig: {
+        extends: './configs/base.json',
+        ...(name === 'configDir' ? {} : { include: ['src/**/*.ts'], compilerOptions: { outDir: 'src/generated' } }),
+      },
+      files: {
+        'configs/base.json': JSON.stringify(base),
+        'src/a.ts': 'export {}',
+        'src/generated/existing.ts': 'export {}',
+      },
+    })
+    const project = createProject({ tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') })
+    project.check()
+    project.check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, 'src/generated/added.ts'), 'export {}')
+    project.check()
+    assert.equal(getInvocations().length, 2)
+  })
+}
+
+test('TS 7 cache accepts depth 32 and declines depth 33', t => {
+  const { dir } = makeFakeTs7Project(t)
+  const deep = join(dir, 'src', 'd/'.repeat(32))
+  mkdirSync(deep, { recursive: true })
+  const collect = () => collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+  assert.equal(collect().complete, true)
+  mkdirSync(join(deep, 'child'))
+  assert.equal(collect().complete, false)
 })
 
 test('TS 7 cache tracks nested additions and deletions when files and include share a directory', t => {

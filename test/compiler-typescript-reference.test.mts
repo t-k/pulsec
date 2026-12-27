@@ -4655,3 +4655,36 @@ test('R70 fast-strip ambient block soundness, JSX template/call exprs, destructu
   assert.equal(rMapped.code, rUnmapped.code);
   assert.equal(rMapped.sourceMap.mappings, '');
 });
+
+test('nullish RHS ends at the next template span', async () => {
+  const source = 'export const f = (ok, x, y) => `${ok ? 0 : x ?? 1} ${y}`;';
+  const { code } = compile(source, { file: 'f.js', target: 'es2019' });
+  const { f } = await import('data:text/javascript,' + encodeURIComponent(code));
+  assert.equal(f(false, null, 2), '1 2');
+  assert.equal(f(false, 0, 3), '0 3');
+  assert.equal(f(true, null, 4), '0 4');
+
+  const nested = 'export const g = (x, y) => `${x ?? `${y}:${y}`} ${y}`;';
+  const result = compile(nested, { file: 'g.js', target: 'es2019' });
+  const { g } = await import('data:text/javascript,' + encodeURIComponent(result.code));
+  assert.equal(g(null, 2), '2:2 2');
+  assert.equal(g(0, 2), '0 2');
+});
+
+test('Stage 3 decorators retain the imported receiver', async () => {
+  const dep = 'export const ns = { dec(cls) { cls.bound = this === ns; } };';
+  const url = 'data:text/javascript,' + encodeURIComponent(dep);
+  const source = `import { ns } from "${url}";\n@ns.dec\nexport class C {}`;
+  for (const target of ['es2022', 'es2023']) {
+    const { code } = compile(source, { file: 'c.ts', target });
+    const { C } = await import('data:text/javascript,' + encodeURIComponent(code) + '#' + target);
+    assert.equal(C.bound, true);
+  }
+});
+
+test('Stage 3 helpers follow the directive prologue', () => {
+  for (const prefix of ['"use client";\n', '#!/usr/bin/env node\n"use client";\n"use strict";\n']) {
+    const { code } = compile(prefix + '@dec\nexport class C {}', { file: 'c.ts', target: 'es2022' });
+    assert.ok(code.startsWith(prefix));
+  }
+});

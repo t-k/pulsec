@@ -121,32 +121,20 @@ function skipBalanced(code: string, pos: number, open: string, close: string): n
   return -1;
 }
 
-// Parses a decorator expression starting after `@`: `ident(.ident)* (args)?` or `(expr)`.
+// Only simple names and direct factory calls can be stored without a receiver.
 function parseDecoratorExpr(code: string, at: number): { expr: string; end: number } | null {
   let pos = skipTrivia(code, at);
   if (pos < 0 || pos >= code.length) return null;
   const start = pos;
-  if (code[pos] === '(') {
-    pos = skipBalanced(code, pos, '(', ')');
+  // A member reference (even parenthesized) needs its receiver when invoked.
+  const m = /^[A-Za-z_$][\w$]*/.exec(code.slice(pos));
+  if (!m) return null;
+  pos += m[0].length;
+  const afterId = skipTrivia(code, pos);
+  if (afterId < 0 || code[afterId] === '.' || code[afterId] === '[') return null;
+  if (code[afterId] === '(') {
+    pos = skipBalanced(code, afterId, '(', ')');
     if (pos < 0) return null;
-  } else {
-    const m = /^[A-Za-z_$][\w$]*/.exec(code.slice(pos));
-    if (!m) return null;
-    pos += m[0].length;
-    while (pos < code.length) {
-      const next = skipTrivia(code, pos);
-      if (next < 0) return null;
-      if (code[next] === '.') {
-        const m2 = /^[A-Za-z_$][\w$]*/.exec(code.slice(skipTrivia(code, next + 1)));
-        if (!m2) return null;
-        pos = skipTrivia(code, next + 1) + m2[0].length;
-      } else break;
-    }
-    const afterId = skipTrivia(code, pos);
-    if (afterId >= 0 && code[afterId] === '(') {
-      pos = skipBalanced(code, afterId, '(', ')');
-      if (pos < 0) return null;
-    }
   }
   return { expr: code.slice(start, pos), end: pos };
 }
@@ -292,14 +280,11 @@ function lowerStage3Decorators(addon: Stage3Addon, code: string): string | null 
   // Scripts without imports/exports get `"use strict";\n` from TypeScript when lowering decorators; decline scripts for now.
   if (!isModule) return null;
 
-  let shebang = '';
-  let last = 0;
-  if (code.startsWith('#!')) {
-    const nl = code.indexOf('\n');
-    last = nl < 0 ? code.length : nl + 1;
-    shebang = code.slice(0, last);
-  }
-  let out = shebang + esDecorateHelper + runInitializersHelper;
+  // Statement boundaries include any leading directives, with or without semicolons.
+  const firstStatement = starts.find(at => code[at] !== '"' && code[at] !== "'" && !code.startsWith('#!', at));
+  if (firstStatement === undefined) return null;
+  let last = firstStatement;
+  let out = code.slice(0, last) + esDecorateHelper + runInitializersHelper;
   for (const [start, end, rep] of edits) {
     out += code.slice(last, start) + rep;
     last = end;

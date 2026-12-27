@@ -227,7 +227,10 @@ function scanExprEnd(
       return -1;
     }
     if (t.value === '(' || t.value === '[' || t.value === '{' || t.type === 'tplHead') { depth++; continue; }
-    if (t.type === 'tplMid') continue;
+    if (t.type === 'tplMid') {
+      if (depth === 0) return i;
+      continue;
+    }
     if (t.value === ')' || t.value === ']' || t.value === '}' || t.type === 'tplTail') {
       if (depth === 0) return i;
       depth--;

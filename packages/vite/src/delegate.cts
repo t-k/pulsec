@@ -164,7 +164,6 @@ function createBuiltinDelegate(
 
   // The built-in plugin reads the tsconfig by itself, so it does not know what only the plugin options say.
   function needsPluginOptions(delegation: Delegation): boolean {
-    if (delegation.reason === 'jsx') return typeof options.tsconfig === 'string';
     return lowersSolidJsx(delegation) ||
       options.experimentalDecorators !== undefined ||
       options.emitDecoratorMetadata !== undefined ||
@@ -243,7 +242,7 @@ function createBuiltinDelegate(
     const result = await runBuiltin(code, delegation, sourceMap, runsInNode);
     if (!lowersSolidJsx(delegation)) {
       const inject = builtin && builtin.jsxInject;
-      return inject && /\.[jt]sx\b/.test(delegation.id) ? { ...result, code: `${inject};${result.code}` } : result;
+      return inject && !builtinHandles(builtin, delegation.id) && /\.[jt]sx\b/.test(delegation.id) ? { ...result, code: `${inject};${result.code}` } : result;
     }
     // Vite has removed the types and set the class semantics. What is left is JSX for pulsec to lower.
     const file = delegation.virtualId.replace(/\.[jt]sx$/i, '.jsx');

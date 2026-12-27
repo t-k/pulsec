@@ -718,15 +718,28 @@ export function collectTs7Probes(
     const projectDir = dirname(tsconfigPath)
     probeReadFile(probes, seen, join(projectDir, 'package.json'))
 
+    // Inherited configDir paths are relative to the final project, even in mixed arrays.
+    function configPath(value: string, baseDir: string) {
+      if (/^\$\{configDir\}(?:[\\/]|$)/i.test(value)) {
+        value = value.replace(/^\$\{configDir\}[\\/]*/i, '') || '.'
+        baseDir = projectDir
+      }
+      if (value.includes('${')) complete = false
+      return { value, baseDir }
+    }
+
     const excludeMatchers: ExcludeMatcher[] = []
     if (effective.exclude) {
       for (const pat of effective.exclude.value) {
-        const compiled = compileExcludePattern(pat, effective.exclude.baseDir)
+        if (typeof pat !== 'string') continue
+        const path = configPath(pat, effective.exclude.baseDir)
+        const compiled = compileExcludePattern(path.value, path.baseDir)
         if (compiled) excludeMatchers.push(compiled)
       }
     }
-    if (effective.outDir) {
-      const outAbs = resolve(effective.outDir.baseDir, effective.outDir.value)
+    if (effective.exclude === undefined && effective.outDir) {
+      const path = configPath(effective.outDir.value, effective.outDir.baseDir)
+      const outAbs = resolve(path.baseDir, path.value)
       excludeMatchers.push({
         matchDir: (absPath) => isWithinDir(absPath, outAbs),
         matchFile: (absPath) => isWithinDir(absPath, outAbs),
@@ -752,7 +765,8 @@ export function collectTs7Probes(
     if (effective.files) {
       for (const f of effective.files.value) {
         if (typeof f !== 'string' || !f) continue
-        const full = resolve(effective.files.baseDir, f)
+        const path = configPath(f, effective.files.baseDir)
+        const full = resolve(path.baseDir, path.value)
         probeReadFile(probes, seen, full)
         probeEntries(probes, entries, dirname(full))
       }
@@ -761,7 +775,9 @@ export function collectTs7Probes(
     const walkRoots: string[] = []
     if (effective.include) {
       for (const pat of effective.include.value) {
-        const entry = extractIncludeRoot(pat, effective.include.baseDir)
+        if (typeof pat !== 'string') continue
+        const path = configPath(pat, effective.include.baseDir)
+        const entry = extractIncludeRoot(path.value, path.baseDir)
         if (!entry) continue
         if (entry.kind === 'path' && isFile(entry.path)) {
           probeReadFile(probes, seen, entry.path)
@@ -793,7 +809,10 @@ export function collectTs7Probes(
 
     const visitedDirs = new Set<string>()
     function walk(dir: string, depth: number): void {
-      if (depth > 32) return
+      if (depth > 32) {
+        complete = false
+        return
+      }
       if (isExcludedDir(dir)) return
       let real = dir
       try {
@@ -834,8 +853,21 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
+      const trackedDirs = new Set<string>()
       for (const f of listedFiles) {
-        if (f) probeReadFile(probes, seen, resolve(cwd, f))
+        if (!f) continue
+        const full = resolve(cwd, f)
+        probeReadFile(probes, seen, full)
+        // Track package boundaries, including scoped and nested dependencies.
+        const boundary = full.indexOf(sep + 'node_modules' + sep)
+        if (boundary < 0) continue
+        for (let dir = dirname(full); ; dir = dirname(dir)) {
+          const manifest = join(dir, 'package.json')
+          if (trackedDirs.has(dir)) break
+          trackedDirs.add(dir)
+          probeReadFile(probes, seen, manifest)
+          if (dir.length <= boundary || dirname(dir) === dir) break
+        }
       }
     }
   }

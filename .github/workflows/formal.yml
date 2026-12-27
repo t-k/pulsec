@@ -253,6 +253,32 @@ jobs:
           export CC=clang-20
           sh scripts/verify-check-core.sh
 
+  cbmc-v2-soundness:
+    name: CBMC v2 relation soundness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CBMC and CaDiCaL
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc cadical
+      - name: Cache v2 relation proofs
+        uses: actions/cache@v5.0.3
+        with:
+          path: build/cbmc-cache
+          key: cbmc-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/cbmc/verify_v2_*.c', 'scripts/verify-cbmc.sh', 'packages/check/c-native/**', 'native/compiler/**') }}
+          restore-keys: |
+            cbmc-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check all eight v2 relation proofs
+        env:
+          PULSEC_USE_CBMC: '1'
+          PULSEC_CBMC_SOLVER: cadical
+          PULSEC_VERIFY_JOBS: '2'
+        run: sh scripts/verify-cbmc.sh --only v2-soundness
+
   cbmc-z3-tla:
     name: CBMC, Z3 SMT & TLA+
     runs-on: ubuntu-24.04

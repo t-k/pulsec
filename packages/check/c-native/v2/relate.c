@@ -1,5 +1,7 @@
 #include "types.h"
 #include "pal.h"
+#include <errno.h>
+#include <stdlib.h>
 
 enum { REL_APP_BUCKETS = 16384 };
 typedef struct ApplicationEntry {
@@ -172,6 +174,7 @@ typedef struct {
   unsigned depth;
   uint64_t epoch;
   uint32_t from_uid, to_uid;
+  uint64_t maybe_epoch;
 } UnionEntry;
 typedef struct UnionScratch {
   UnionEntry slots[512];
@@ -1039,7 +1042,9 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
        the visited set only forces recomputation. */
     /* 祖先に依存しない結果だけを同じ型グラフの世代内で共有する。 */
     bool local = (proof->used[index / 64] & bit) != 0;
+    uint64_t maybe_epoch = g->maybe_epoch ? *g->maybe_epoch : 0;
     bool replay = (local || (entry->epoch && entry->epoch == *g->relations_epoch && !entry->anchor)) &&
+        (entry->result != REL_MAYBE || (maybe_epoch && entry->maybe_epoch == maybe_epoch)) &&
         (entry->depth == depth || (entry->depth + entry->height < 16 && depth + entry->height < 16) ||
          (entry->depth >= 16 && depth >= 16)) && entry->from == from && entry->to == to &&
         entry->from_uid == g->types[from].uid && entry->to_uid == g->types[to].uid &&
@@ -1097,7 +1102,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       *entry = (UnionEntry){from, to, {proof->assumptions[0], proof->assumptions[1]}, {0},
                             proof->active[anchor], (unsigned char)anchor, (unsigned char)(proof->peak - depth), unresolved, result, depth,
                             cycles == proof->cycles && cycles != UINT32_MAX ? *g->relations_epoch : 0,
-                            g->types[from].uid, g->types[to].uid};
+                            g->types[from].uid, g->types[to].uid, maybe_epoch};
       memcpy(entry->visited, proof->visited, sizeof entry->visited);
       proof->used[index / 64] |= bit;
     }
@@ -2030,6 +2035,46 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       return REL_FALSE;
     if (eq(a->literal, b->literal))
       return REL_TRUE;
+    if (a->base == TYPE_NUMBER) {
+      double values[2];
+      for (unsigned j = 0; j < 2; j++) {
+        const char *raw = j ? b->literal : a->literal;
+        if (!raw)
+          return incomplete(unknown);
+        char digits[256];
+        size_t n = 0;
+        for (; *raw; raw++) {
+          if (*raw == '_')
+            continue;
+          if (n == sizeof digits - 1)
+            return incomplete(unknown);
+          digits[n++] = *raw;
+        }
+        digits[n] = 0;
+        char *start = digits + (digits[0] == '-'), *end;
+        int radix = 0;
+        if (start[0] == '0') {
+          if (start[1] == 'b' || start[1] == 'B')
+            radix = 2;
+          else if (start[1] == 'o' || start[1] == 'O')
+            radix = 8;
+        }
+        if (radix) {
+          start += 2;
+          errno = 0;
+          unsigned long long value = strtoull(start, &end, radix);
+          if (errno == ERANGE)
+            return incomplete(unknown);
+          values[j] = digits[0] == '-' ? -(double)value : (double)value;
+        } else {
+          start = digits;
+          values[j] = strtod(start, &end);
+        }
+        if (end == start || *end)
+          return incomplete(unknown);
+      }
+      return values[0] == values[1] ? REL_TRUE : REL_FALSE;
+    }
     if (a->base == TYPE_STRING && a->fresh != b->fresh) {
       const char *al = a->literal, *bl = b->literal;
       size_t an = strlen(al), bn = strlen(bl);

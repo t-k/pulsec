@@ -16806,3 +16806,74 @@ test('wave2 include and exclude patterns match whole path components', t => {
     assert.deepEqual(found, [...want].sort(), `${include} - ${exclude}: ${stderr}`)
   }
 })
+
+test('configDir paths cannot silently narrow a project with explicit files', t => {
+  // A literal directory must not turn the template into a successful lookup.
+  const files = { 'extra/bad.ts': 'const bad: number = "x";', '${configDir}/src/main.ts': 'export {};' }
+  for (const override of [
+    { include: ['${configDir}/extra/**/*.ts'] },
+    { exclude: ['${configDir}/generated'] },
+    { files: ['${configDir}/src/main.ts'] },
+    { compilerOptions: { paths: { lib: ['${configDir}/lib'] } } },
+    ...['baseUrl', 'outDir', 'rootDir'].map(key => ({ compilerOptions: { [key]: '${configDir}/src' } })),
+  ]) cliProject(t, '', files, { files: ['src/main.ts'], ...override })('check', 2, '--v2')
+})
+
+test('explicit empty exclude overrides the default outDir exclusion', t => {
+  const files = { 'src/out/bad.ts': 'const bad: number = "x";' }
+  const compilerOptions = { strict: true, types: [], outDir: 'src/out' }
+  cliProject(t, '', files, { compilerOptions })('check', 0, '--v2')
+  const run = cliProject(t, '', files, { compilerOptions, exclude: [] })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('Node resolution requires a matching module format in both directions', t => {
+  for (const mode of ['Node16', 'NodeNext']) {
+    for (const [module, moduleResolution] of [[mode, 'Bundler'], ['ESNext', mode]])
+      cliProject(t, 'export {};', {}, { compilerOptions: { module, moduleResolution, types: [] } })('check', 2, '--v2')
+  }
+})
+
+test('NodeNext resolves explicit file extensions and respects package boundaries', t => {
+  const compilerOptions = { strict: true, target: 'ES2022', types: [], module: 'NodeNext', moduleResolution: 'NodeNext' }
+  const config = { compilerOptions }
+  const esm = { 'package.json': '{"type":"module"}' }
+  const source = spec => 'import { x } from "' + spec + '"; export const y: number = x;'
+  const good = 'export const x = 1;'
+  cliProject(t, source('./lib.js'), { ...esm, 'src/lib/index.ts': good }, config)('check', 2, '--v2')
+  for (const [js, ts] of [['mjs', 'mts'], ['cjs', 'cts']])
+    cliProject(t, source('./lib.' + js), { ...esm, ['src/lib.' + ts]: good }, config)('check', 0, '--v2')
+
+  const pkg = {
+    'node_modules/pkg/package.json': JSON.stringify({ exports: {
+      '.': { require: { types: './cjs.d.ts' }, import: { types: './esm.d.ts' } },
+    } }),
+    'node_modules/pkg/cjs.d.ts': 'export declare const x: string;',
+    'node_modules/pkg/esm.d.ts': 'export declare const x: number;',
+    'node_modules/pkg/private.d.ts': 'export declare const x: number;',
+  }
+  cliProject(t, source('pkg'), { ...esm, ...pkg }, config)('check', 0, '--v2')
+  const cjs = cliProject(t, source('pkg'), { ...pkg, 'package.json': '{"type":"commonjs"}' }, config)
+  assert.deepEqual(cjs('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  const bundler = { compilerOptions: { ...compilerOptions, module: 'ESNext', moduleResolution: 'Bundler' } }
+  cliProject(t, source('pkg'), pkg, bundler)('check', 0, '--v2')
+  for (const options of [config, bundler])
+    cliProject(t, source('pkg/private'), { ...esm, ...pkg }, options)('check', 2, '--v2')
+
+  for (const name of ['src/main.ts', 'src/main.mts', 'src/main.cts']) {
+    const run = cliProject(t, '', { ...esm, [name]: 'const unused = 1;' }, {
+      compilerOptions: { ...compilerOptions, noUnusedLocals: true }, files: [name], include: [],
+    })
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [6133])
+  }
+})
+
+test('jsx substitution prefers tsx before ts and never probes jsx.ts first', t => {
+  for (const include of [['src/**/*'], ['src/main.ts']]) {
+    cliProject(t, 'import { x } from "./dep.jsx"; export const y: number = x;', {
+      'src/dep.jsx.ts': 'export const x = "wrong";',
+      'src/dep.ts': 'export const x = "wrong";',
+      'src/dep.tsx': 'export const x = 1;',
+    }, { include, compilerOptions: { strict: true, types: [], jsx: 'preserve' } })('check', 0, '--v2')
+  }
+})

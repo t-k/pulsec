@@ -9,7 +9,7 @@
 const REGEX_AFTER = new Set([
   '', '(', '[', '{', '${', ',', ';', ':', '?', '=', '==', '!=', '...', '!', '&', '|', '^', '~',
   '<', '>', '+', '-', '*', '%', '/', '=>', ')ctrl',
-  'return', 'throw', 'case', 'yield', 'await', 'typeof', 'void', 'delete',
+  'return', 'throw', 'case', 'default', 'yield', 'await', 'typeof', 'void', 'delete',
   'in', 'instanceof', 'new', 'else', 'do',
 ]);
 

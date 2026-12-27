@@ -383,3 +383,8 @@ test('every line terminator ends a comment', () => {
     assert.doesNotMatch(elision.elideUnusedImports(shadowed), /import/, JSON.stringify(end));
   }
 });
+
+test('keeps imports read between a default regex and division', () => {
+  const source = 'import { value } from "./dep.js";\nexport default /a+/.test(value) ? 1 / 2 : 0;';
+  assert.match(elided(source).code!, /import\s*\{\s*value\s*\}/);
+});
