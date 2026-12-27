@@ -995,3 +995,26 @@ check('r28b generic rest cannot supply a missing required head', `
   interface D { tag<T extends unknown[]>(): [unknown, ...T] }
   class C implements D { tag<T extends unknown[]>(): [number?, ...T] { throw 0 } }
 `, { orUnsupported: 2416 })
+
+for (const same of [false, true]) {
+  check(`r29b conditional alias tuple heads same test=${same}`, `
+    type Head<T, U> = T extends U ? number : string
+    interface D { tag<T extends unknown[]>(): [Head<T, [unknown]>, ...T] }
+    class C implements D { tag<T extends unknown[]>(): [Head<T, [${same ? 'unknown' : 'number'}]>, ...T] { throw 0 } }
+  `, { orUnsupported: same ? 0 : 2416 })
+
+  check(`r29b Pick tuple heads same keys=${same}`, `
+    interface D { tag<T extends unknown[]>(): [Pick<T, 0 | 1>, ...T] }
+    class C implements D { tag<T extends unknown[]>(): [Pick<T, ${same ? '0 | 1' : '0'}>, ...T] { throw 0 } }
+  `, { orUnsupported: same ? 0 : 2416 })
+
+  check(`r29b Omit tuple heads same keys=${same}`, `
+    interface D { tag<T extends unknown[]>(): [Omit<T, 'length'>, ...T] }
+    class C implements D { tag<T extends unknown[]>(): [Omit<T, ${same ? "'length'" : "'length' | 'push'"}>, ...T] { throw 0 } }
+  `, { orUnsupported: same ? 0 : 2416 })
+}
+
+check('r29b conditional tuple heads require the same checked type', `
+  interface D { tag<T extends unknown[]>(): [[T, unknown] extends [T, number] ? number : string, ...T] }
+  class C implements D { tag<T extends unknown[]>(): [[T, number] extends [T, number] ? number : string, ...T] { throw 0 } }
+`, { orUnsupported: 2416 })

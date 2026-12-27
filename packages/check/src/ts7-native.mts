@@ -14,9 +14,9 @@ const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?|json)$/i
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.hg', '.svn', '.worktree', '.claude'])
 function matchesIgnoredDir(part: string): boolean {
   if (part === '**' || part === '*') return false
-  if (!/[*?]/.test(part)) return IGNORED_DIRS.has(part)
+  if (!/[*?]/.test(part)) return IGNORED_DIRS.has(part.toLowerCase())
   const pattern = part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.')
-  const re = new RegExp('^' + pattern + '$')
+  const re = new RegExp('^' + pattern + '$', 'i')
   return [...IGNORED_DIRS].some(name => (!name.startsWith('.') || part.startsWith('.')) && re.test(name))
 }
 
@@ -113,6 +113,7 @@ interface TsconfigJsonShape {
   exclude?: unknown
   compilerOptions?: {
     rootDirs?: unknown
+    moduleSuffixes?: unknown
     paths?: unknown
     baseUrl?: unknown
     outDir?: unknown
@@ -728,10 +729,14 @@ function* moduleSpecifiers(source: string): Generator<string> {
   const relativeLiteral = /["'`](?:\.|\\)/
   const referencePath = /<reference\b[^>\r\n]*\bpath\s*=/i
   const moduleStart = /\b(?:import|from|require)\b\s*(?:\(|["'`]|\/[/*])/
-  if (!relativeLiteral.test(source) && !referencePath.test(source) && !moduleStart.test(source)) return
+  const commentDirective = /@(?:ts-expect-error|ts-ignore|import\b)/
+  if (!commentDirective.test(source) && !relativeLiteral.test(source) && !referencePath.test(source) && !moduleStart.test(source)) return
   function hasCommentDependency(comment: string): boolean {
     // A closing Markdown backtick followed by punctuation (e.g. `import.meta`.) is not a path.
     const commentLiteral = /["'](?:\.|\\)|`(?:\\|\.{1,2}[\/`\\])/
+    // lib.dom.d.ts also mentions the CSS @import rule in prose.
+    if (/@ts-(?:expect-error|ignore)/.test(comment)) return true
+    if (/@import\b/.test(comment) && (/\bfrom\b/.test(comment) || /(^|\n|\/)\s*\**\s*@import\b/.test(comment))) return true
     return referencePath.test(comment) || /\bimport[\s*]*\([\s*]*["'`]/.test(comment) ||
       (commentLiteral.test(comment) && (/\bimport\b/.test(comment) || /<reference\b/i.test(comment)))
   }
@@ -850,6 +855,7 @@ function loadEffectiveTsconfig(
     } else if (parsed.references !== undefined) {
       complete = false
     }
+    if (parsed.compilerOptions?.moduleSuffixes !== undefined) complete = false
     if (Array.isArray(parsed.compilerOptions?.rootDirs)) merged.rootDirs = parsed.compilerOptions.rootDirs
     else if (parsed.compilerOptions?.rootDirs !== undefined) complete = false
     if (parsed.compilerOptions?.paths !== undefined) {
@@ -908,7 +914,7 @@ export function collectTs7Probes(
   const projectDir = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
   const scanned = new Set<string>()
   const pathAliases = new Map<string, string[]>()
-  const packageLookups = new Map<string, { pkg: string, subpath: string, roots: Set<string> }>()
+  const packageLookups = new Map<string, { specifier: string, pkg: string, subpath: string, roots: Set<string> }>()
   function probeSource(file: string) {
     try {
       if (!probeReadFile(probes, seen, file)) {
@@ -934,11 +940,12 @@ export function collectTs7Probes(
           const parsed = splitPackageSpecifier(specifier)
           if (!parsed) continue
           const pkg = join(...parsed.name.split('/'))
-          const lookups = packageLookups.get(specifier)?.roots ?? new Set<string>()
-          packageLookups.set(specifier, { pkg, subpath: parsed.subpath, roots: lookups })
+          const key = dirname(file) + '\0' + specifier
+          if (packageLookups.has(key)) continue
+          const lookups = new Set<string>()
+          packageLookups.set(key, { specifier, pkg, subpath: parsed.subpath, roots: lookups })
           for (let dir = dirname(file); ; dir = dirname(dir)) {
             const root = join(dir, 'node_modules', pkg)
-            if (lookups.has(root)) break
             if (!dir.endsWith(sep + 'node_modules')) lookups.add(root)
             if (dirname(dir) === dir) break
           }
@@ -1224,12 +1231,31 @@ export function collectTs7Probes(
         return ['.ts', '.tsx', '.d.ts', '.js', '.jsx'].some(ext =>
           listed.has(candidate + ext) || listed.has(join(candidate, 'index' + ext)))
       }
-      for (const [specifier, { pkg, subpath, roots }] of packageLookups) {
+      function listedPackageRoot(root: string): boolean {
+        const manifest = join(root, 'package.json')
+        if (isFile(manifest, () => { complete = false })) {
+          try {
+            const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+            if (pkg.typesVersions != null) return false
+            if (pkg.exports != null) {
+              const target = pkg.exports['.'] ?? pkg.exports
+              const entry = typeof target === 'string' ? target : target?.default
+              return typeof entry === 'string' && entry.startsWith('./') && listed.has(resolve(root, entry))
+            }
+            const entry = pkg.types ?? pkg.typings ?? pkg.main
+            if (entry != null) return typeof entry === 'string' && listedTarget(resolve(root, entry))
+          } catch {
+            return false
+          }
+        }
+        return listedTarget(root)
+      }
+      for (const { specifier, pkg, subpath, roots } of packageLookups.values()) {
         const aliases = pathAliases.get(specifier)
         if (aliases) {
           if (!aliases.some(listedTarget)) complete = false
         } else if (subpath === '.') {
-          if (!packages.has(pkg)) complete = false
+          if (![...roots].some(listedPackageRoot)) complete = false
         } else if (![...roots].some(root => listedTarget(join(root, subpath)))) {
           complete = false
         }

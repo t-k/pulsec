@@ -51872,10 +51872,12 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     }
     return true;
   }
-  if (((x.intersection && y.intersection) ||
-       (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.literal && y.literal &&
-        (eq(x.literal, "Omit") || eq(x.literal, "Pick")) && eq(x.literal, y.literal))) &&
-      x.aliasCount && x.aliasCount == y.aliasCount) {
+  if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.literal && y.literal &&
+      (eq(x.literal, "Omit") || eq(x.literal, "Pick")) && eq(x.literal, y.literal))
+    return x.aliasCount == 2 && y.aliasCount == 2 && x.aliasTypeArguments[1] != TYPE_POISON &&
+           x.aliasTypeArguments[1] == y.aliasTypeArguments[1] &&
+           overload_related(c, x.aliasTypeArguments[0], y.aliasTypeArguments[0], depth + 1);
+  if (x.intersection && y.intersection && x.aliasCount && x.aliasCount == y.aliasCount) {
     for (uint32_t j = 0; j < x.aliasCount; j++)
       if (!overload_related(c, x.aliasTypeArguments[j], y.aliasTypeArguments[j], depth + 1))
         return false;
@@ -52066,8 +52068,12 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_DEFERRED && x.literal && eq(x.literal, "keyof") && b == keys(c))
     return true;
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.parameter && x.parameter == y.parameter && x.aliasCount == y.aliasCount) {
+    /* A conditional alias can use any argument in its test. */
+    V2Type alias = c->graph.types[x.parameter];
+    bool conditional = alias.kind == TYPE_ALIAS && alias.base && c->graph.types[alias.base].conditional;
     for (uint32_t k = 0; k < x.aliasCount; k++)
-      if (!overload_related(c, x.aliasTypeArguments[k], y.aliasTypeArguments[k], depth + 1))
+      if (conditional ? x.aliasTypeArguments[k] == TYPE_POISON || x.aliasTypeArguments[k] != y.aliasTypeArguments[k]
+                      : !overload_related(c, x.aliasTypeArguments[k], y.aliasTypeArguments[k], depth + 1))
         return false;
     return true;
   }
