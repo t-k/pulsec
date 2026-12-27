@@ -5,9 +5,34 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { compile } = require('../dist/compiler.cjs');
 const js = require('../build/compiler-js.node');
+const { lowerNamespacesAndEnums } = require('../dist/compiler-ts-lower.cjs');
+
+const pad = '// ' + 'x'.repeat(8200) + '\n';
+
+test('both fast paths decline instantiated namespaces and erase type-only bodies', () => {
+  for (const source of [
+    'export namespace N { export const x = 1; }',
+    'module M { export function f() {} }',
+    'namespace N { namespace Inner { export enum E { A } } }',
+    'export namespace N { export declare const x: number; }',
+    'namespace N { interface T {}; }',
+  ]) {
+    assert.equal(js.emitFastTs(Buffer.from(pad + source + '\nexport const value = 1;')), undefined, source);
+    assert.equal(lowerNamespacesAndEnums(source), null, source);
+  }
+  for (const source of ['namespace N { export type T = number; }', 'export module M { namespace Inner { interface T {} } }']) {
+    assert.equal(lowerNamespacesAndEnums(source)?.code.trim(), '', source);
+  }
+  for (const declaration of ['declare namespace N { const x: number; }', 'export namespace N { export namespace Inner { export type T = number; } }', 'module N { interface I {} }']) {
+    const input = pad + declaration + '\nexport const value = 1;';
+    const out = js.emitFastTs(Buffer.from(input));
+    assert.equal(typeof out, 'string', declaration);
+    assert.doesNotMatch(out, /namespace|module|function/);
+    assert.equal(compile(Buffer.from(input), { file: 'types.ts' }).backend, 'pulse');
+  }
+});
 
 test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Firebase, VS Code, Monaco', () => {
-  const pad = '// ' + 'x'.repeat(8200) + '\n';
   const cases = [
     // date-fns: unary `!` after `return` must NOT be stripped as postfix `!`
     {
@@ -63,18 +88,11 @@ test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Fir
       src: 'class Base { constructor(x: number) {} }\nexport class Sub extends Base { constructor(protected x: number) { super(x); } }\n',
       expectContains: 'this.x = x;',
     },
-    // VS Code & Monaco: angle-bracket assertion `<T>expr`, default param `as Type`, class+namespace merge, namespace class param props
+    // VS Code & Monaco
     {
-      name: 'angle-bracket cast, default param as, class+namespace merge, namespace class param props',
-      src: [
-        'export class Color { constructor(public v: number = 0 as number) {} }',
-        'export namespace Color {',
-        '  export const zero = <Color>{ v: 0 };',
-        '  class Helper { constructor(readonly x: number) {} }',
-        '  export function make(n: number) { return new Helper(n); }',
-        '}',
-      ].join('\n') + '\n',
-      expectContains: '(function (Color)',
+      name: 'angle-bracket cast, default param as, class param props',
+      src: 'export class Color { constructor(public v: number = 0 as number) {} }\nexport const zero = <Color>{ v: 0 };\n',
+      expectContains: 'this.v = v;',
     },
   ];
 
@@ -88,6 +106,22 @@ test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Fir
     assert.equal(res.backend, 'pulse', `${tc.name}: expected pulse backend`);
     assert.equal(res.diagnostics.length, 0, `${tc.name}: unexpected diagnostics`);
   }
+
+  const merged = pad + [
+    'export class Color { constructor(public v: number = 0 as number) {} }',
+    'export namespace Color {',
+    '  export const zero = <Color>{ v: 0 };',
+    '  class Helper { constructor(readonly x: number) {} }',
+    '  export function make(n: number) { return new Helper(n); }',
+    '}',
+  ].join('\n');
+  assert.equal(js.emitFastTs(Buffer.from(merged)), undefined);
+  const result = compile(Buffer.from(merged), { file: 'color.ts' });
+  assert.deepEqual(result.diagnostics, []);
+  const Color = new Function(result.code.replace(/\bexport\s+/g, '') + '\nreturn Color;')();
+  assert.equal(new Color().v, 0);
+  assert.deepEqual(Color.zero, { v: 0 });
+  assert.equal(Color.make(42).x, 42);
 
   // Sol R3 #5: `super()\n+ "x"` in derived class with parameter properties must NOT be misparsed by fast-strip
   // as an ASI-terminated `super()` statement, while normal ASI `super()\nthis.y = 2` still hits fast-strip.

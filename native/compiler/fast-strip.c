@@ -1714,23 +1714,46 @@ static bool parse_interface_decl(fs_t *p, uint32_t erase_start, bool sep) {
 
 static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep);
 
-/* Strict ambient block `{ ... }` for `declare global { ... }` and `declare module "x" { ... }`. */
-static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_t depth) {
+/* In a non-ambient namespace even a declared value instantiates the enclosing object. */
+static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_t depth, bool types_only) {
   if (depth > 4 || p->has_jsx_tag || !tok_is_punc(p, '{')) return false;
   if (!next_tok(p)) return false;
   while (!tok_is_punc(p, '}')) {
-    if (tok_is_punc(p, ';')) { if (!next_tok(p)) return false; continue; }
-    if (tok_is_kw(p, KW_EXPORT)) {
+    if (tok_is_punc(p, ';')) {
+      if (types_only || !next_tok(p)) return false;
+      continue;
+    }
+    if (tok_is_kw(p, KW_EXPORT) && !next_tok(p)) return false;
+    if (types_only) {
+      if (tok_is_kw(p, KW_DECLARE) && (!next_tok(p) || p->tok.had_nl)) return false;
+      if (!tok_is_kw(p, KW_INTERFACE) && !tok_is_kw(p, KW_TYPE) &&
+          !tok_is_kw(p, KW_NAMESPACE) && !tok_is_kw(p, KW_MODULE)) return false;
+    }
+    /* Ambient enums introduce no runtime binding. Leave complex initializers to the validated pre-pass. */
+    if (!types_only && tok_is_kw(p, KW_CONST)) {
+      fs_mark_t mark = save_mark(p);
       if (!next_tok(p)) return false;
-      if (tok_is_punc(p, '{')) return false;
+      if (!tok_is_kw(p, KW_ENUM)) restore_mark(p, mark);
     }
-    /* Recursive blocks share the enclosing runtime namespace. Only value leaves instantiate it. */
-    if (p->sc->ns_depth && (tok_is_kw(p, KW_CONST) || tok_is_kw(p, KW_LET) ||
-                            tok_is_kw(p, KW_VAR) || tok_is_kw(p, KW_FUNCTION))) {
-      p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
-    }
-    if (tok_is_kw(p, KW_INTERFACE)) {
+    if (!types_only && tok_is_kw(p, KW_ENUM)) {
+      if (!next_tok(p) || is_ts_reserved_type_name(p) || !next_tok(p) || !tok_is_punc(p, '{') || !next_tok(p)) return false;
+      while (!tok_is_punc(p, '}')) {
+        if ((p->tok.kind != TOK_ID && p->tok.kind != TOK_STR) || !next_tok(p)) return false;
+        if (tok_is_punc(p, '=')) {
+          if (!next_tok(p)) return false;
+          if (tok_is_punc(p, '-') || tok_is_punc(p, '+')) {
+            if (!next_tok(p) || p->tok.kind != TOK_NUM) return false;
+          } else if (p->tok.kind != TOK_NUM && p->tok.kind != TOK_STR) return false;
+          if (!next_tok(p)) return false;
+        }
+        if (tok_is_punc(p, '}')) break;
+        if (!tok_is_punc(p, ',') || !next_tok(p)) return false;
+      }
+      if (!next_tok(p)) return false;
+    } else if (tok_is_kw(p, KW_INTERFACE)) {
       if (!parse_interface_decl(p, p->tok.start, false)) return false;
+      /* A trailing semicolon after an interface is a separate empty statement. */
+      if (types_only && p->prev_end && p->src[p->prev_end - 1] == ';') return false;
     } else if (tok_is_kw(p, KW_TYPE)) {
       if (!parse_type_alias(p, p->tok.start, false)) return false;
     } else if (tok_is_kw(p, KW_CONST) || tok_is_kw(p, KW_LET) || tok_is_kw(p, KW_VAR)) {
@@ -1756,14 +1779,14 @@ static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_
       }
       if (tok_is_punc(p, ';')) { if (!next_tok(p)) return false; }
       else if (p->tok.kind != TOK_EOF && !p->tok.had_nl && !tok_is_punc(p, '}')) return false;
-    } else if (tok_is_kw(p, KW_NAMESPACE)) {
-      if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
+    } else if (tok_is_kw(p, KW_NAMESPACE) || (types_only && tok_is_kw(p, KW_MODULE))) {
+      if (!next_tok(p) || (types_only && p->tok.had_nl) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
       while (tok_is_punc(p, '.')) {
         if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
         if (!next_tok(p)) return false;
       }
-      if (!parse_ambient_block(p, p->tok.start, false, depth + 1)) return false;
+      if (!parse_ambient_block(p, p->tok.start, false, depth + 1, types_only)) return false;
     } else {
       return false;
     }
@@ -1790,12 +1813,12 @@ static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
       if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
     }
-    return parse_ambient_block(p, erase_start, sep, 0);
+    return parse_ambient_block(p, erase_start, sep, 0, false);
   }
   if (tok_is_kw(p, KW_MODULE)) {
     if (!next_tok(p) || p->tok.kind != TOK_STR) return false;
     if (!next_tok(p)) return false;
-    if (tok_is_punc(p, '{')) return parse_ambient_block(p, erase_start, sep, 0);
+    if (tok_is_punc(p, '{')) return parse_ambient_block(p, erase_start, sep, 0, false);
     if (p->sc->ns_depth) p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
     uint32_t erase_end = p->prev_end;
     if (tok_is_punc(p, ';')) {
@@ -1811,7 +1834,7 @@ static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
   if (p->tok.kind == TOK_ID && (p->tok.end - p->tok.start) == 6 &&
       memcmp(p->src + p->tok.start, "global", 6) == 0) {
     if (!next_tok(p)) return false;
-    return parse_ambient_block(p, erase_start, sep, 0);
+    return parse_ambient_block(p, erase_start, sep, 0, false);
   }
   if (tok_is_kw(p, KW_TYPE)) return parse_type_alias(p, erase_start, sep);
   if (tok_is_kw(p, KW_INTERFACE)) return parse_interface_decl(p, erase_start, sep);
@@ -3679,62 +3702,25 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         prev_ch = ';';
         continue;
       }
-      if (kw == KW_NAMESPACE) {
+      if (kw == KW_NAMESPACE || kw == KW_MODULE) {
         fs_mark_t m = save_mark(p);
-        const uint32_t decl_s = p->tok.start;
         if (!next_tok(p)) return false;
-        if (p->tok.had_nl || is_ts_reserved_type_name(p)) {
-          /* Contextual identifier named `namespace` (e.g. `namespace = 'svg'`) */
+        if (p->tok.had_nl || p->tok.kind != TOK_ID) {
+          if (!p->tok.had_nl && p->tok.kind == TOK_STR) return false;
           restore_mark(p, m);
           goto normal_tok;
         }
-        const uint32_t name_s = p->tok.start, name_l = p->tok.end - p->tok.start;
-        if (!next_tok(p)) return false;
-        if (!tok_is_punc(p, '{')) {
-          restore_mark(p, m);
-          return false; /* Dotted `namespace A.B` -> fallback */
+        if (p->depth != 0 || is_ts_reserved_type_name(p) || !next_tok(p)) return false;
+        while (tok_is_punc(p, '.')) {
+          if (!next_tok(p) || p->tok.kind != TOK_ID || !next_tok(p)) return false;
         }
-        if (!p->lb || (!in_ns && p->depth != 0) || sc->ns_depth >= 8 || p->depth >= 64) return false;
-        bool merged_with_decl = false;
-        if (p->depth == 0) {
-          for (uint32_t ti = 0; ti < sc->top_lowered_count; ti++) {
-            if (top_lowered_lens[ti] == name_l && memcmp(source + top_lowered_starts[ti], source + name_s, name_l) == 0) return false;
-          }
-          for (uint32_t ti = 0; ti < sc->top_mergeable_count; ti++) {
-            if (sc->top_mergeable_lens[ti] == name_l && memcmp(source + sc->top_mergeable_starts[ti], source + name_s, name_l) == 0) {
-              if (sc->top_mergeable_exported[ti] != 0) return false;
-              merged_with_decl = true;
-              break;
-            }
-          }
-          if (sc->top_lowered_count >= 64) return false;
-          top_lowered_starts[sc->top_lowered_count] = name_s;
-          top_lowered_lens[sc->top_lowered_count++] = name_l;
-        } else if (!record_nested_enum_binding(sc, name_s, name_l)) {
-          return false;
-        }
-        if (!lb_flush_to(p, decl_s)) return false;
-        if (!merged_with_decl) {
-          if (!lb_puts(p, "var ") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ";\n")) return false;
-        }
-        if (!lb_puts(p, "(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
-          return false;
-        }
-        p->flushed = p->tok.end;
-        p->has_runtime_stmt = true;
-        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
-        paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
-        scope_ns_exp_start[p->depth] = 0;
-        scope_ns_exp_len[p->depth] = 0;
-        scope_kind[p->depth++] = SCOPE_NAMESPACE;
-        ns_stack[sc->ns_depth++] = (fs_ns_t){ .name_start = name_s, .name_len = name_l, .is_export = false };
-        if (!next_tok(p)) return false;
+        if (!parse_ambient_block(p, m.tok.start, need_sep, 0, true)) return false;
+        has_pending_export = false;
         stmt_start = true;
         prev_kind = TOK_PUNC;
-        prev_ch = '{';
+        prev_ch = ';';
         continue;
       }
-      /* `export ...` directly inside a lowered namespace */
       if (in_ns && kw == KW_EXPORT) {
         const uint32_t exp_start = p->tok.start;
         const fs_ns_t *cur_ns = &ns_stack[sc->ns_depth - 1];
@@ -3773,34 +3759,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
             continue;
           }
           restore_mark(p, m);
-        }
-        if (tok_is_kw(p, KW_NAMESPACE)) {
-          if (sc->ns_depth >= 8 || p->depth >= 64) return false;
-          if (!next_tok(p) || p->tok.had_nl || is_ts_reserved_type_name(p)) return false;
-          const uint32_t name_s = p->tok.start, name_l = p->tok.end - p->tok.start;
-          if (!next_tok(p) || !tok_is_punc(p, '{')) return false;
-          if (!record_nested_enum_binding(sc, name_s, name_l)) return false;
-          if (!lb_flush_to(p, exp_start)) return false;
-          if (!lb_puts(p, "var ") || !lb_append(p, source + name_s, name_l) ||
-              !lb_puts(p, ";\n(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
-            return false;
-          }
-          p->flushed = p->tok.end;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
-          scope_ns_exp_start[p->depth] = 0;
-          scope_ns_exp_len[p->depth] = 0;
-          scope_kind[p->depth++] = SCOPE_NAMESPACE;
-          ns_stack[sc->ns_depth++] = (fs_ns_t){
-            .name_start = name_s, .name_len = name_l,
-            .outer_start = cur_ns->name_start, .outer_len = cur_ns->name_len,
-            .is_export = true,
-          };
-          if (!next_tok(p)) return false;
-          stmt_start = true;
-          prev_kind = TOK_PUNC;
-          prev_ch = '{';
-          continue;
         }
         if (tok_is_kw(p, KW_FUNCTION) || tok_is_kw(p, KW_ASYNC) || tok_is_kw(p, KW_CLASS)) {
           pending_ns_export = true;
@@ -3847,12 +3805,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           continue;
         }
         return false;
-      }
-      if (kw == KW_MODULE) {
-        fs_mark_t m = save_mark(p);
-        if (!next_tok(p)) return false;
-        if (!p->tok.had_nl && (p->tok.kind == TOK_ID || p->tok.kind == TOK_STR)) return false;
-        restore_mark(p, m);
       }
       if (kw == KW_TYPE) {
         fs_mark_t m = save_mark(p);
@@ -3947,52 +3899,14 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           }
           restore_mark(p, m);
         }
-        if (tok_is_kw(p, KW_NAMESPACE)) {
-          if (!p->lb || sc->ns_depth >= 8 || p->depth >= 64) return false;
-          if (!next_tok(p) || p->tok.had_nl || is_ts_reserved_type_name(p)) return false;
-          const uint32_t name_s = p->tok.start, name_l = p->tok.end - p->tok.start;
-          if (!next_tok(p) || !tok_is_punc(p, '{')) return false;
-          bool merged_with_decl = false;
-          for (uint32_t ti = 0; ti < sc->top_lowered_count; ti++) {
-            if (top_lowered_lens[ti] == name_l && memcmp(source + top_lowered_starts[ti], source + name_s, name_l) == 0) return false;
+        if (tok_is_kw(p, KW_NAMESPACE) || tok_is_kw(p, KW_MODULE)) {
+          if (!next_tok(p) || p->tok.had_nl || is_ts_reserved_type_name(p) || !next_tok(p)) return false;
+          while (tok_is_punc(p, '.')) {
+            if (!next_tok(p) || p->tok.kind != TOK_ID || !next_tok(p)) return false;
           }
-          for (uint32_t ti = 0; ti < sc->top_mergeable_count; ti++) {
-            if (sc->top_mergeable_lens[ti] == name_l && memcmp(source + sc->top_mergeable_starts[ti], source + name_s, name_l) == 0) {
-              if (sc->top_mergeable_exported[ti] != 1) return false;
-              merged_with_decl = true;
-              break;
-            }
-          }
-          if (sc->top_lowered_count >= 64) return false;
-          top_lowered_starts[sc->top_lowered_count] = name_s;
-          top_lowered_lens[sc->top_lowered_count++] = name_l;
-          if (!lb_flush_to(p, exp_start)) return false;
-          const size_t output_start = p->lb->len;
-          const uint32_t run_start = p->lb->run_count;
-          const bool prior_module = p->has_runtime_mod, prior_statement = p->has_runtime_stmt;
-          if (!merged_with_decl) {
-            if (!lb_puts(p, "export var ") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ";\n")) return false;
-          }
-          if (!lb_puts(p, "(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
-            return false;
-          }
-          p->flushed = p->tok.end;
-          p->has_runtime_mod = true;
-          p->has_runtime_stmt = true;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
-          scope_ns_exp_start[p->depth] = 0;
-          scope_ns_exp_len[p->depth] = 0;
-          scope_kind[p->depth++] = SCOPE_NAMESPACE;
-          ns_stack[sc->ns_depth++] = (fs_ns_t){
-            .name_start = name_s, .name_len = name_l, .top_export = true,
-            .output_start = output_start, .run_start = run_start, .export_start = exp_start,
-            .prior_module = prior_module, .prior_statement = prior_statement, .need_separator = need_sep,
-          };
-          if (!next_tok(p)) return false;
+          if (!parse_ambient_block(p, exp_start, need_sep, 0, true)) return false;
+          has_pending_export = false;
           stmt_start = true;
-          prev_kind = TOK_PUNC;
-          prev_ch = '{';
           continue;
         }
         if (tok_is_kw(p, KW_ABSTRACT)) {

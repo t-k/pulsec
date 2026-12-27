@@ -15,7 +15,6 @@ type TextEdit = {
   start: number;
   end: number;
   text: string;
-  isVarDecl?: boolean;
 };
 type EnumEnvValue =
   | { kind: 'str'; value?: string; raw?: string }
@@ -855,6 +854,14 @@ function evalEnumExpr(
       return { kind: 'num', value: Number.isNaN(val) ? 'NaN' : (val > 0 ? 'Infinity' : '-Infinity'), raw: s, nonFinite: true };
     }
   }
+  // A property read followed by subtraction needs a numeric reverse mapping even in modules.
+  // Only the root can refer to an enum binding or an unqualified member.
+  if (!allowComputed && !isMergedEnum && enumDeclCounts && toks[0].type === 'id' &&
+      !enumDeclCounts.has(toks[0].text) && !allMemberNames?.has(toks[0].text) &&
+      !ENUM_RESERVED_WORDS.has(toks[0].text) &&
+      /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+\s*-\s*\d+$/.test(s)) {
+    return { kind: 'computed', raw: s };
+  }
   if (allowComputed && !s.includes('**')) {
     // Only allow strings/templates in computed enum expressions when they are clearly numeric/member-access
     // (e.g. `.length`, `E["k"]`, unary `+`/`-`, or binary `-`/`*`/`/`/`%`), never raw string-returning expressions.
@@ -1062,54 +1069,60 @@ function lowerEnumBody(
 }
 
 // Checks if a namespace body contains ONLY ambient/type declarations (so TS erases the entire namespace).
-function isTypeOnlyNamespaceBody(bodySource: string): boolean {
-  // Check top-level statements inside bodySource for non-ambient value declarations or direct `declare` value bindings
+function isTypeOnlyNamespaceBody(bodySource: string, nesting = 0): boolean {
+  if (nesting > 32) return false;
   const toks = tokenize(bodySource);
   if (!toks) return false;
-  let depth = 0;
+  let depth = 0, start = 0, remaining = '';
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
-    if (t.type === 'punc' && t.text === '{') { depth++; continue; }
-    if (t.type === 'punc' && t.text === '}') { if (depth > 0) depth--; continue; }
+    if (t.text === '{') { depth++; continue; }
+    if (t.text === '}') { depth--; continue; }
     if (depth !== 0 || t.type !== 'id') continue;
     let k = i;
     if (toks[k].text === 'export') k++;
-    if (toks[k]?.text === 'declare') {
-      const next = toks[k + 1]?.text;
-      if (next === 'var' || next === 'let' || next === 'const' || next === 'function' || next === 'class' || next === 'enum') {
-        return false;
-      }
-      if (next === 'module' || next === 'namespace') {
-        let j = k + 2;
-        while (j < toks.length && toks[j].text !== '{' && toks[j].text !== ';') j++;
-        if (toks[j]?.text === '{') { const c = findMatchingBrace(toks, j); if (c >= 0) i = c; }
-      }
-      continue;
-    }
-    if (toks[k]?.text === 'async' || toks[k]?.text === 'abstract') k++;
+    if (toks[k]?.text === 'declare') k++;
     const kw = toks[k]?.text;
-    if (kw === 'function' || kw === 'class' || kw === 'var' || kw === 'let' || kw === 'const' || kw === 'enum') {
-      return false;
-    }
+    // Even a declared value or an overload can instantiate its enclosing namespace.
+    if (kw === 'function' || kw === 'class' || kw === 'var' || kw === 'let' || kw === 'const' || kw === 'enum') return false;
+    if ((kw === 'namespace' || kw === 'module') && toks[k + 1]?.type === 'id') {
+      let j = k + 2;
+      while (toks[j]?.text === '.' && toks[j + 1]?.type === 'id') j += 2;
+      if (toks[j]?.text !== '{') return false;
+      const close = findMatchingBrace(toks, j);
+      if (close < 0 || !isTypeOnlyNamespaceBody(bodySource.slice(toks[j].end, toks[close].start), nesting + 1)) return false;
+      i = close;
+    } else if (kw === 'import' && k === i && toks[k + 1]?.type === 'id' && toks[k + 2]?.text === '=' && toks[k + 3]?.type === 'id') {
+      // A local entity alias alone does not instantiate a namespace.
+      i = k + 3;
+      while (toks[i + 1]?.text === '.' && toks[i + 2]?.type === 'id') i += 2;
+      if (toks[i + 1]?.text === ';') i++;
+      else if (toks[i + 1] && !hasNewlineBetween(bodySource, toks[i].end, toks[i + 1].start)) return false;
+    } else continue;
+    remaining += bodySource.slice(start, t.start) + ' ';
+    start = toks[i].end;
   }
   try {
-    const stripped = stripTypeScriptTypes(bodySource);
-    return stripped.replace(/\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|\s+|;/g, '').length === 0;
+    const stripped = stripTypeScriptTypes(remaining + bodySource.slice(start));
+    return stripped.replace(/\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/|\s+/g, '').length === 0;
   } catch {
     return false;
   }
 }
 
-// Lowers top-level (and dotted/nested) `[export] (namespace|module) A[.B] { ... }` and `[export] [const] enum E { ... }`
-// into 100% TypeScript-6.0.3-exact IIFE JavaScript.
+// Erase type-only namespaces and lower enums. TypeScript handles instantiated namespaces.
 // Returns `{ code, changed }` or `null` if any construct is too complex or invalid.
 function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | null {
-  if (!/\b(?:module|enum)\b/.test(source) && !/\bnamespace[ \t]+[A-Za-z_$]/.test(source) &&
+  if (!/\b(?:module|namespace|enum)\b/.test(source) &&
       !/\bimport[ \t]+[A-Za-z_$][\w$]*[ \t]*=/.test(source)) {
     return { code: source, changed: false };
   }
+  // Direct callers may not have run the ambient pre-pass.
+  const stripped = eraseValidatedAmbientBlocks(source, isJsx);
+  if (stripped === null) return null;
+  const erasedAmbient = stripped !== source;
+  source = stripped;
   const isTopMod = hasTopLevelModuleSyntax(source);
-  const allowNs = isJsx || /\bmodule[ \t]+[A-Za-z_$]/.test(source) || source.includes('// @') || source.includes('//@') || !isTopMod;
   const allowComputedEnum = !isJsx && !isTopMod;
   const tokens = tokenize(source, isJsx);
   if (!tokens) return null;
@@ -1125,7 +1138,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         !hasNewlineBetween(source, tk.end, tokens[ti + 1].start)) {
       let k = ti + 2;
       while (tokens[k]?.text === '.' && tokens[k + 1]?.type === 'id') k += 2;
-      if (tokens[k]?.text === '{' && (tk.text === 'module' || allowNs || tokens[k + 1]?.text === '}')) { hasTargetConstruct = true; break; }
+      if (tokens[k]?.text === '{') { hasTargetConstruct = true; break; }
     } else if (tk.text === 'enum' && tokens[ti + 1].type === 'id' && tokens[ti + 2]?.text === '{') {
       hasTargetConstruct = true; break;
     } else if (tk.text === 'import' && tokens[ti + 1].type === 'id' && tokens[ti + 2]?.text === '=' &&
@@ -1133,7 +1146,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       hasTargetConstruct = true; break;
     }
   }
-  if (!hasTargetConstruct) return { code: source, changed: false };
+  if (!hasTargetConstruct) return { code: source, changed: erasedAmbient };
 
   // Quick syntax validation for non-JSX files: rewrite `module Ident {` -> `namespace Ident {` and
   // `import a = X.Y` -> `var a = X.Y` and validate with Node SWC transform ONLY to reject syntax errors
@@ -1223,14 +1236,13 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
     }
   }
 
-  function lowerBlock(src: string, parentNs: string | null): LowerResult | null {
+  function lowerBlock(src: string): LowerResult | null {
     const toks = tokenize(src, isJsx);
     if (!toks) return null;
     const edits: TextEdit[] = [];
     const declaredVars = new Set<string>();
     const enumEnvs = new Map<string, EnumEnv>();
     const enumDeclCounts = new Map<string, number>();
-    const namespaceNames = new Set<string>();
     {
       let ed = 0;
       for (let ei = 0; ei < toks.length - 2; ei++) {
@@ -1245,10 +1257,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         }
       }
     }
-    type NamespacePart = { name: string; rhs: string };
-    const pendingVars: { edit: TextEdit; parts: NamespacePart[] }[] = [];
     const blockEnums = new Map<number, Set<string>>();
-    const exportedVars = new Set<string>();
     let depth = 0;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
@@ -1256,8 +1265,8 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       if (t.type === 'punc' && t.text === '}') { if (depth > 0) blockEnums.delete(depth--); continue; }
       if (t.type !== 'id') continue;
       if (depth !== 0) {
-        // Also lower `[const] enum E { ... }` inside block/if/function scopes when `!parentNs`
-        if (!parentNs && (t.text === 'enum' || (t.text === 'const' && toks[i + 1]?.text === 'enum' && !hasNewlineBetween(src, t.end, toks[i + 1].start)))) {
+        // Also lower `[const] enum E { ... }` inside block/if/function scopes
+        if ((t.text === 'enum' || (t.text === 'const' && toks[i + 1]?.text === 'enum' && !hasNewlineBetween(src, t.end, toks[i + 1].start)))) {
           const prev = i > 0 ? toks[i - 1] : null;
           if (prev && (prev.text === '.' || prev.text === 'declare' || prev.text === ':')) continue;
           const eIdx = t.text === 'const' ? i + 1 : i;
@@ -1282,7 +1291,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       }
 
       const prev = i > 0 ? toks[i - 1] : null;
-      const isLabeled = !parentNs && prev && prev.text === ':' && i >= 2 && toks[i - 2].type === 'id';
+      const isLabeled = prev && prev.text === ':' && i >= 2 && toks[i - 2].type === 'id';
       if (prev && !(prev.type === 'punc' && (prev.text === ';' || prev.text === '}')) && !isLabeled &&
           !hasNewlineBetween(src, prev.end, t.start)) {
         continue;
@@ -1316,10 +1325,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       }
       if (idx >= toks.length) break;
       if (toks[idx].type === 'id' && toks[idx].text === 'declare') {
-        if (parentNs && isExport) {
-          // `export declare ...` inside a namespace: strip `export ` so stripTypeScriptTypes erases `declare ...`
-          edits.push({ start: t.start, end: toks[idx].start, text: '' });
-        }
         let j = idx + 1;
         while (j < toks.length && !(toks[j].type === 'punc' && (toks[j].text === '{' || toks[j].text === ';'))) j++;
         if (j < toks.length && toks[j].text === '{') {
@@ -1329,15 +1334,14 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         continue;
       }
 
-      // Record already-declared value bindings (`function Foo`, `class Foo`, `import { Foo }`)
-      // so merged `namespace Foo {}` does not emit a duplicate `var Foo;` / `let Foo;`.
+      // Record existing bindings for enum lowering.
       {
         let k = idx;
         if (toks[k]?.text === 'default') k++;
         if (toks[k]?.text === 'async' || toks[k]?.text === 'abstract') k++;
         if ((toks[k]?.text === 'function' || toks[k]?.text === 'class') && toks[k + 1]?.type === 'id') {
           declaredVars.add(toks[k + 1].text);
-        } else if (!parentNs && toks[k]?.text === 'import') {
+        } else if (toks[k]?.text === 'import') {
           if (toks[k + 1]?.type === 'id' && toks[k + 1].text !== 'type') declaredVars.add(toks[k + 1].text);
           if (toks[k + 1]?.text === '{') {
             const close = findMatchingBrace(toks, k + 1);
@@ -1381,16 +1385,13 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         const constNames = new Set<string>();
         for (const cm of src.matchAll(/\bconst[ \t]+([A-Za-z_$][\w$]*)[ \t]*(?::[^=;\n]+)?=/g)) constNames.add(cm[1]);
         const isMergedEnum = (enumDeclCounts.get(enumName) ?? 0) > 1;
-        const loweredBody = lowerEnumBody(enumName, bodySrc, sharedEnv, allowComputedEnum && exportedVars.size === 0, knownDecls, constNames, isMergedEnum, enumDeclCounts);
+        const loweredBody = lowerEnumBody(enumName, bodySrc, sharedEnv, allowComputedEnum, knownDecls, constNames, isMergedEnum, enumDeclCounts);
         if (loweredBody === null) return null;
-        const arg = parentNs && isExport
-          ? `${enumName} = ${parentNs}.${enumName} || (${parentNs}.${enumName} = {})`
-          : `${enumName} || (${enumName} = {})`;
-        const varKw = parentNs ? 'let' : 'var';
-        const varDecl = declaredVars.has(enumName) ? '' : (isExport && !parentNs ? `export var ${enumName};\n` : `${varKw} ${enumName};\n`);
+        const arg = `${enumName} || (${enumName} = {})`;
+        const varDecl = declaredVars.has(enumName) ? '' : `${isExport ? 'export ' : ''}var ${enumName};\n`;
         declaredVars.add(enumName);
         const bodyEmitted = `${varDecl}(function (${enumName}) {\n${loweredBody}${loweredBody ? '\n' : ''}})(${arg});`;
-        const needsBlockWrap = !parentNs && prev && (prev.text === ')' || prev.text === 'else' || prev.text === 'do' || isLabeled);
+        const needsBlockWrap = prev && (prev.text === ')' || prev.text === 'else' || prev.text === 'do' || isLabeled);
         const emitted = needsBlockWrap ? `{ ${bodyEmitted} }` : bodyEmitted;
         edits.push({ start: t.start, end: toks[closeIdx].end, text: emitted });
         i = closeIdx;
@@ -1436,7 +1437,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
       // Case 2: `[export] (namespace|module) A[.B.C] { ... }`
       if (toks[idx].type === 'id' && (toks[idx].text === 'module' || toks[idx].text === 'namespace') &&
           toks[idx + 1]?.type === 'id' && !hasNewlineBetween(src, toks[idx].end, toks[idx + 1].start)) {
-        const isNsKw = toks[idx].text === 'namespace';
         const names = [toks[idx + 1].text];
         let j = idx + 2;
         while (toks[j]?.type === 'punc' && toks[j].text === '.' && toks[j + 1]?.type === 'id') {
@@ -1444,369 +1444,20 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           j += 2;
         }
         if (toks[j]?.type !== 'punc' || toks[j].text !== '{') continue;
-        // Separate namespace bodies cannot resolve each other's exported variables.
-        if (namespaceNames.has(names[0])) return null;
-        namespaceNames.add(names[0]);
         if (names.some(nm => RESERVED_NS.has(nm) || nm.includes('\\u'))) return null;
         const openIdx = j;
         const closeIdx = findMatchingBrace(toks, openIdx);
         if (closeIdx < 0) return null;
         const bodySrc = src.slice(toks[openIdx].end, toks[closeIdx].start);
-        if (isNsKw && !allowNs && bodySrc.trim() !== '') continue;
-
-        if (isTypeOnlyNamespaceBody(bodySrc)) {
-          if (!allowTypeOnlyBlank && bodySrc.trim() !== '') return null;
-          const blank = isLabeled ? ';' : src.slice(t.start, toks[closeIdx].end).replace(/[^\r\n]/g, ' ');
-          edits.push({ start: t.start, end: toks[closeIdx].end, text: blank });
-          i = closeIdx;
-          continue;
-        }
-
-        // Token substitution cannot distinguish JSX names and text from value reads.
-        if (isJsx && bodySrc.includes('<')) return null;
-        const innerName = names[names.length - 1];
-        // Any occurrence could bind the generated receiver, including inside a parameter pattern.
-        for (let k = openIdx + 1; k < closeIdx; k++) {
-          if (toks[k].type === 'id' && (toks[k].text === innerName || toks[k].text.includes('\\u'))) return null;
-        }
-        const shadowsSelf = names.slice(0, -1).includes(innerName) || parentNs === innerName;
-        if (shadowsSelf && bodySrc.includes(`${innerName}_1`)) return null;
-        const innerParam = shadowsSelf ? `${innerName}_1` : innerName;
-        const loweredInner = lowerNamespaceBody(bodySrc, innerParam);
-        if (loweredInner === null) return null;
-        if (loweredInner !== bodySrc && isTypeOnlyNamespaceBody(loweredInner)) {
-          // Only erase as uninstantiated if the original body did NOT contain an instantiating
-          // non-empty `export { x }` or `export import x = require(...)` statement.
-          const origToks = tokenize(bodySrc, isJsx);
-          let origInstantiates = false;
-          if (origToks) {
-            let d = 0;
-            for (let oi = 0; oi < origToks.length; oi++) {
-              if (origToks[oi].text === '{') { d++; continue; }
-              if (origToks[oi].text === '}') { if (d > 0) d--; continue; }
-              if (d !== 0) continue;
-              if (origToks[oi].type === 'id' && origToks[oi].text === 'export') {
-                const n1 = origToks[oi + 1];
-                if (n1?.text === 'import' || n1?.text === '*') { origInstantiates = true; break; }
-                if (n1?.text === '{' && origToks[oi + 2]?.text !== '}') { origInstantiates = true; break; }
-              }
-            }
-          }
-          if (!origInstantiates) {
-            const blank = isLabeled ? ';' : src.slice(t.start, toks[closeIdx].end).replace(/[^\r\n]/g, ' ');
-            edits.push({ start: t.start, end: toks[closeIdx].end, text: blank });
-            i = closeIdx;
-            continue;
-          }
-        }
-
-        // Wrap from innermost to outermost
-        let innerCode = loweredInner;
-        for (let k = names.length - 1; k >= 0; k--) {
-          const nm = names[k];
-          const outerNames = names.slice(0, k);
-          const needsRename = k < names.length - 1 && (outerNames.includes(nm) || parentNs === nm);
-          const param = k === names.length - 1 ? innerParam : (needsRename ? `${nm}_1` : nm);
-          const outer = k > 0 ? names[k - 1] : parentNs;
-          const exported = k > 0 ? true : isExport;
-          const arg = outer && exported
-            ? `${nm} = ${outer}.${nm} || (${outer}.${nm} = {})`
-            : `${nm} || (${nm} = {})`;
-          const varKw = (k === 0 && parentNs && isExport) ? 'let' : 'var';
-          const varDecl = (k === 0 && declaredVars.has(nm)) ? '' :
-            (exported && !outer ? `export var ${nm};\n` : `${varKw} ${nm};\n`);
-          if (k === 0) declaredVars.add(nm);
-          innerCode = `${varDecl}(function (${param}) {\n${innerCode}\n})(${arg});`;
-        }
-        const needsBlockWrap = !parentNs && prev && (prev.text === ')' || prev.text === 'else' || prev.text === 'do' || isLabeled);
-        const emitted = needsBlockWrap ? `{ ${innerCode} }` : innerCode;
-        edits.push({ start: t.start, end: toks[closeIdx].end, text: emitted });
+        if ((!allowTypeOnlyBlank && bodySrc.trim() !== '') || !isTypeOnlyNamespaceBody(bodySrc)) return null;
+        const blank = isLabeled ? ';' : src.slice(t.start, toks[closeIdx].end).replace(/[^\r\n\u2028\u2029]/g, ' ');
+        edits.push({ start: t.start, end: toks[closeIdx].end, text: blank });
         i = closeIdx;
         continue;
       }
 
-      // Case 3: Inside a namespace body, handle `export function/class/var/let/const`
-      if (parentNs && isExport) {
-        const kw = toks[idx];
-        // `export { ... };` inside a namespace (not followed by `from`) is erased by TypeScript
-        if (kw && kw.text === '{') {
-          const cb = findMatchingBrace(toks, idx);
-          if (cb > idx && toks[cb + 1]?.text !== 'from') {
-            let endIdx = cb;
-            const hasSemi = toks[endIdx + 1]?.text === ';';
-            if (hasSemi) endIdx++;
-            else if (toks[endIdx + 1] && toks[endIdx + 1].text !== '}' && !hasNewlineBetween(src, toks[endIdx].end, toks[endIdx + 1].start)) {
-              return null;
-            }
-            const stmt = src.slice(t.start, toks[endIdx].end);
-            try { stripTypeScriptTypes(stmt); } catch { return null; }
-            edits.push({ start: t.start, end: toks[endIdx].end, text: stmt.replace(/[^\r\n]/g, ' '), isVarDecl: true });
-            i = endIdx;
-            continue;
-          }
-        }
-        // `export * from Ident;` / `export * from "str";` inside a namespace is erased by TypeScript
-        if (kw && kw.text === '*' && toks[idx + 1]?.type === 'id' && toks[idx + 1].text === 'from' &&
-            toks[idx + 2] && (toks[idx + 2].type === 'id' || toks[idx + 2].type === 'str')) {
-          if (toks[idx + 2].type === 'id') {
-            if (toks[idx + 2].text === 'await') return null;
-            try { stripTypeScriptTypes(`export default ${toks[idx + 2].text};`); } catch { return null; }
-          } else {
-            try { stripTypeScriptTypes(`export * from ${toks[idx + 2].text};`); } catch { return null; }
-          }
-          let endIdx = idx + 2;
-          if (toks[endIdx + 1]?.text === ';') endIdx++;
-          else if (toks[endIdx + 1] && toks[endIdx + 1].text !== '}') return null;
-          edits.push({ start: t.start, end: toks[endIdx].end, text: src.slice(t.start, toks[endIdx].end).replace(/[^\r\n]/g, ' '), isVarDecl: true });
-          i = endIdx;
-          continue;
-        }
-        if (!kw || kw.type !== 'id') return null;
-        // Type-only exports inside namespace: strip `export ` so stripTypeScriptTypes erases them inside the IIFE.
-        if (kw.text === 'interface' || kw.text === 'type' || kw.text === 'declare') {
-          edits.push({ start: t.start, end: kw.start, text: '' });
-          continue;
-        }
-        // `export default ...` inside a namespace: strip `export default ` (invalid in TS namespace);
-        // wrap anonymous `[abstract] class {}` / `[async] function () {}` in parens so it stays a valid statement.
-        if (kw.text === 'default') {
-          let declIdx = idx + 1;
-          let isAbstract = false;
-          if (toks[declIdx]?.text === 'abstract') { isAbstract = true; declIdx++; }
-          else if (toks[declIdx]?.text === 'async' && toks[declIdx + 1]?.text === 'function') declIdx++;
-          const afterDef = toks[declIdx];
-          if (afterDef && (afterDef.text === 'class' || afterDef.text === 'function') &&
-              (toks[declIdx + 1]?.text === '{' || toks[declIdx + 1]?.text === '(' || toks[declIdx + 1]?.text === 'extends' || toks[declIdx + 1]?.text === '*')) {
-            let k = declIdx + 1;
-            while (k < toks.length && toks[k].text !== '{') k++;
-            const close = k < toks.length ? findMatchingBrace(toks, k) : -1;
-            if (close > k && !src.includes('default_1')) {
-              const kwPrefix = (!isAbstract && declIdx > idx + 1) ? `${toks[idx + 1].text} ` : '';
-              const afterKw = src.slice(afterDef.end, toks[close].end);
-              const emitted = `${kwPrefix}${afterDef.text} default_1${afterKw}\n${parentNs}.default_1 = default_1;`;
-              edits.push({ start: t.start, end: toks[close].end, text: emitted });
-              i = close;
-              continue;
-            }
-          }
-          edits.push({ start: t.start, end: kw.end, text: '' });
-          continue;
-        }
-        // `export async function f(...) { ... }` or `export function f(...) { ... }`
-        let fnIdx = idx;
-        if (kw.text === 'async' && toks[idx + 1]?.text === 'function') fnIdx = idx + 1;
-        if (toks[fnIdx]?.text === 'function') {
-          let nameIdx = fnIdx + 1;
-          if (toks[nameIdx]?.text === '*') nameIdx++;
-          if (toks[nameIdx]?.type !== 'id') return null;
-          const fnName = toks[nameIdx].text;
-          let k = nameIdx + 1;
-          let seenParams = false;
-          while (k < toks.length) {
-            const tk = toks[k];
-            if (tk.type === 'punc' && tk.text === '(') {
-              const cp = findMatchingParen(toks, k);
-              if (cp < 0) return null;
-              if (!seenParams) seenParams = true;
-              k = cp + 1;
-              continue;
-            }
-            if (tk.type === 'punc' && tk.text === ';') break;
-            if (tk.type === 'punc' && tk.text === '{') {
-              // Skip object-type literal inside return type annotation (e.g. `: number | { new <T>(data: T): T; } { ... }`)
-              const prevK = toks[k - 1]?.text;
-              if (seenParams && (prevK === ':' || prevK === '|' || prevK === '&' || prevK === '=>' || prevK === '<' || prevK === '[' || prevK === ',')) {
-                const cb = findMatchingBrace(toks, k);
-                if (cb < 0) return null;
-                k = cb + 1;
-                continue;
-              }
-              break;
-            }
-            k++;
-          }
-          if (k >= toks.length) return null;
-          if (toks[k].text === ';') {
-            // Overload signature: strip `export ` so stripTypeScriptTypes erases the overload
-            edits.push({ start: t.start, end: kw.start, text: '' });
-            i = k;
-            continue;
-          }
-          const close = findMatchingBrace(toks, k);
-          if (close < 0) return null;
-          const fnSrc = src.slice(kw.start, toks[close].end);
-          edits.push({ start: t.start, end: toks[close].end, text: `${fnSrc}\n${parentNs}.${fnName} = ${fnName};` });
-          i = close;
-          continue;
-        }
-        // `export [abstract] class C ... { ... }`
-        let clsIdx = idx;
-        if (kw.text === 'abstract' && toks[idx + 1]?.text === 'class') clsIdx = idx + 1;
-        if (toks[clsIdx]?.text === 'class' && toks[clsIdx + 1]?.type === 'id') {
-          const clsName = toks[clsIdx + 1].text;
-          let k = clsIdx + 2;
-          while (k < toks.length && !(toks[k].type === 'punc' && toks[k].text === '{')) k++;
-          if (k >= toks.length) return null;
-          const close = findMatchingBrace(toks, k);
-          if (close < 0) return null;
-          const clsSrc = src.slice(kw.start, toks[close].end);
-          edits.push({ start: t.start, end: toks[close].end, text: `${clsSrc}\n${parentNs}.${clsName} = ${clsName};` });
-          i = close;
-          continue;
-        }
-        // `export var/let/const x[: T] = expr[, y[: U] = expr2];` (single or multi-declarator without destructuring)
-        if (kw.text === 'var' || kw.text === 'let' || kw.text === 'const') {
-          let k = idx + 1, dP = 0, dB = 0, dBr = 0, dA = 0, endIdx = -1;
-          const declRanges = [];
-          let declStart = idx + 1;
-          while (k < toks.length) {
-            const tk = toks[k];
-            if (tk.type === 'punc') {
-              if (tk.text === '(') dP++;
-              else if (tk.text === ')') dP--;
-              else if (tk.text === '[') dB++;
-              else if (tk.text === ']') dB--;
-              else if (tk.text === '{') dBr++;
-              else if (tk.text === '}') { if (dBr === 0) break; dBr--; }
-              else if (tk.text === '<') dA++;
-              else if (tk.text === '>') { if (dA > 0) dA--; }
-              else if (dP === 0 && dB === 0 && dBr === 0 && dA === 0) {
-                if (tk.text === ',') { declRanges.push([declStart, k]); declStart = k + 1; }
-                else if (tk.text === ';') { declRanges.push([declStart, k]); endIdx = k; break; }
-              }
-            }
-            if (dP === 0 && dB === 0 && dBr === 0 && dA === 0 && k > declStart &&
-                hasNewlineBetween(src, toks[k - 1].end, tk.start) &&
-                (tk.type === 'id' && ['export', 'var', 'let', 'const', 'function', 'class', 'namespace', 'module', 'enum', 'interface', 'type', 'declare', 'return', 'if', 'for', 'while'].includes(tk.text))) {
-              declRanges.push([declStart, k]);
-              endIdx = k - 1;
-              break;
-            }
-            k++;
-          }
-          if (endIdx < 0) {
-            endIdx = Math.min(k, toks.length) - 1;
-            if (declStart <= endIdx) declRanges.push([declStart, endIdx + 1]);
-          }
-          if (declRanges.length === 0) return null;
-          const rest = src.slice(0, t.start) + src.slice(toks[endIdx].end);
-          const outParts: NamespacePart[] = [];
-          for (const [ds, de] of declRanges) {
-            const nameTok = toks[ds];
-            if (!nameTok) return null;
-            // Patterns must publish each binding before evaluating the next default.
-            if (nameTok?.type !== 'id') return null;
-            const varName = nameTok.text;
-            let eqIdx = -1, pD = 0, bD = 0, brD = 0, aD = 0;
-            for (let m = ds + 1; m < de; m++) {
-              const mt = toks[m];
-              if (mt.type === 'punc') {
-                if (mt.text === '(') pD++;
-                else if (mt.text === ')') pD--;
-                else if (mt.text === '[') bD++;
-                else if (mt.text === ']') bD--;
-                else if (mt.text === '{') brD++;
-                else if (mt.text === '}') brD--;
-                else if (mt.text === '<') aD++;
-                else if (mt.text === '>') { if (aD > 0) aD--; }
-                else if (mt.text === '=' && pD === 0 && bD === 0 && brD === 0 && aD === 0) { eqIdx = m; break; }
-              }
-            }
-            if (declRanges.length > 1) {
-              // Bail if any later declarator in this same statement references `varName`
-              const tailSrc = src.slice(toks[de - 1].end, toks[endIdx].end);
-              if (new RegExp(`(?<![\\w$.])${varName}(?![\\w$])`).test(tailSrc)) return null;
-            }
-            // Check if `varName` is referenced as a bare identifier including its own initializer (ignoring `.varName`,
-            // `varName:` property keys/class fields, `interface`/`type` names, and erased `export { ... }` lists).
-            let hasBareRef = false;
-            for (let ri = 0; ri < toks.length; ri++) {
-              if (ri === ds) continue;
-              if (ri >= i && ri < ds && toks[ri].type === 'id' && toks[ri].text === varName && toks[ri - 1]?.text !== '.') return null;
-              if (toks[ri].type === 'id' && toks[ri].text === 'export' && toks[ri + 1]?.text === '{') {
-                const cb = findMatchingBrace(toks, ri + 1);
-                if (cb > ri + 1 && toks[cb + 1]?.text !== 'from') { ri = cb; continue; }
-              }
-              const rt = toks[ri];
-              if (rt.type !== 'id' || rt.text !== varName) continue;
-              const rPrev = ri > 0 ? toks[ri - 1] : null;
-              const rNext = toks[ri + 1];
-              if (rPrev && (rPrev.text === '.' || rPrev.text === 'interface' || rPrev.text === 'type')) continue;
-              // Property key / class field / parameter property (`foo: ...`) is not a variable reference
-              if (rNext && rNext.text === ':' && rPrev &&
-                  (rPrev.text === '{' || rPrev.text === ',' || rPrev.text === ';' || rPrev.text === '(' || rPrev.text === '}' ||
-                   (rPrev.type === 'id' && /^(?:public|private|protected|readonly|override|static|abstract|declare|accessor)$/.test(rPrev.text)))) continue;
-              // Duplicate `export var x = ...` in the same namespace is not a bare variable reference
-              if (rPrev && (rPrev.text === 'var' || rPrev.text === 'let' || rPrev.text === 'const') && toks[ri - 2]?.text === 'export') continue;
-              // Sibling `export class Foo` / `class Foo` declared BEFORE `export var Foo = 1` does not need rewriting
-              if (rPrev && rPrev.text === 'class' && ri < i) continue;
-              hasBareRef = true;
-              break;
-            }
-            if (hasBareRef) {
-              if (/\bimport\s+[A-Za-z_$][\w$]*\s*=/.test(rest) ||
-                  new RegExp(`\\b(?:var|let|const|function|class|enum|namespace|module)\\s+${varName}\\b|\\((?:[^)=]*,)?\\s*(?:(?:public|private|protected|readonly|override)\\s+)?${varName}\\b|\\b${varName}\\s*:`).test(rest)) {
-                return null;
-              }
-              exportedVars.add(varName);
-            }
-            if (eqIdx >= 0) {
-              if (eqIdx + 1 >= de) return null;
-              outParts.push({ name: varName, rhs: src.slice(toks[eqIdx + 1].start, toks[de - 1].end).trim() });
-            }
-          }
-          const edit = { start: t.start, end: toks[endIdx].end, text: '', isVarDecl: true };
-          edits.push(edit);
-          pendingVars.push({ edit, parts: outParts });
-          i = endIdx;
-          continue;
-        }
-        // `export import x = require("...");` inside an internal namespace/module is erased by TypeScript
-        // (bail if `x` is referenced anywhere else in the namespace so TS rewrites it to `${parentNs}.x`)
-        if (kw.text === 'import' && toks[idx + 1]?.type === 'id' &&
-            toks[idx + 2]?.text === '=' && toks[idx + 3]?.text === 'require' && toks[idx + 4]?.text === '(' &&
-            toks[idx + 5]?.type === 'str' && toks[idx + 6]?.text === ')') {
-          const aliasName = toks[idx + 1].text;
-          if (aliasName.includes('\\u')) return null;
-          let endIdx = idx + 6;
-          if (toks[endIdx + 1]?.text === ';') endIdx++;
-          for (let ri = 0; ri < toks.length; ri++) {
-            if (ri >= i && ri <= endIdx) continue;
-            const rt = toks[ri];
-            if (rt.type !== 'id') continue;
-            if (rt.text.includes('\\u') || (rt.text === aliasName && toks[ri - 1]?.text !== '.')) return null;
-          }
-          edits.push({ start: t.start, end: toks[endIdx].end, text: src.slice(t.start, toks[endIdx].end).replace(/[^\r\n]/g, ' '), isVarDecl: true });
-          i = endIdx;
-          continue;
-        }
-        // `export import a = X.Y;` inside a namespace -> `${parentNs}.a = X.Y;`
-        if (kw.text === 'import' && toks[idx + 1]?.type === 'id' &&
-            toks[idx + 2]?.type === 'punc' && toks[idx + 2].text === '=' &&
-            toks[idx + 3]?.type === 'id' && toks[idx + 3].text !== 'require' && toks[idx + 3].text !== 'module') {
-          const aliasName = toks[idx + 1].text;
-          let k = idx + 3;
-          while (toks[k + 1]?.type === 'punc' && toks[k + 1].text === '.' && toks[k + 2]?.type === 'id') k += 2;
-          if (toks[k + 1]?.text === '(') return null;
-          let endIdx = k;
-          if (toks[endIdx + 1]?.type === 'punc' && toks[endIdx + 1].text === ';') endIdx++;
-          const rhs = src.slice(toks[idx + 3].start, toks[k].end);
-          const rest = src.slice(0, t.start) + src.slice(toks[endIdx].end);
-          if (new RegExp(`(?<![\\w$.])${aliasName}(?![\\w$])`).test(rest)) {
-            if (new RegExp(`\\b(?:var|let|const|function|class|enum|namespace|module)\\s+${aliasName}\\b|\\([^)]*\\b${aliasName}\\b|\\b${aliasName}\\s*:`).test(rest)) {
-              return null;
-            }
-            exportedVars.add(aliasName);
-          }
-          edits.push({ start: t.start, end: toks[endIdx].end, text: `${parentNs}.${aliasName} = ${rhs};`, isVarDecl: true });
-          i = endIdx;
-          continue;
-        }
-        // Any other `export ...` inside a namespace: bail safely
-        return null;
-      }
       // Top-level `export [public|private|protected] import a = X.Y;` -> `export var a = X.Y;`
-      if (!parentNs && isExport) {
+      if (isExport) {
         let impIdx = idx;
         while (toks[impIdx]?.type === 'id' && /^(?:public|private|protected)$/.test(toks[impIdx].text)) impIdx++;
         if (toks[impIdx]?.text === 'import' && toks[impIdx + 1]?.type === 'id' &&
@@ -1829,63 +1480,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           continue;
         }
       }
-      // Inside an internal namespace/module, `import x = require("...");` and static `import ... from "...";` / `import "...";` are erased by TypeScript
-      if (parentNs && !isExport && toks[idx].text === 'import') {
-        const afterImp = toks[idx + 1];
-        if (!afterImp || afterImp.text === '(' || afterImp.text === '.') continue;
-        if (afterImp.type === 'id' &&
-            toks[idx + 2]?.text === '=' && toks[idx + 3]?.text === 'require' && toks[idx + 4]?.text === '(' &&
-            toks[idx + 5]?.type === 'str' && toks[idx + 6]?.text === ')') {
-          let endIdx = idx + 6;
-          if (toks[endIdx + 1]?.text === ';') endIdx++;
-          edits.push({ start: t.start, end: toks[endIdx].end, text: src.slice(t.start, toks[endIdx].end).replace(/[^\r\n]/g, ' '), isVarDecl: true });
-          i = endIdx;
-          continue;
-        }
-        // `import a = X.Y;` is handled right below
-        if (afterImp.type === 'id' && toks[idx + 2]?.text === '=') {
-          // fall through to import-equals lowering below
-        } else if (afterImp.type === 'str') {
-          // Side-effect `import "a";` inside a namespace
-          let endIdx = idx + 1;
-          if (toks[endIdx + 1]?.text === ';') endIdx++;
-          else if (toks[endIdx + 1] && toks[endIdx + 1].text !== '}' && !hasNewlineBetween(src, toks[endIdx].end, toks[endIdx + 1].start)) {
-            return null;
-          }
-          const stmt = src.slice(t.start, toks[endIdx].end);
-          try { stripTypeScriptTypes(stmt); } catch { return null; }
-          edits.push({ start: t.start, end: toks[endIdx].end, text: stmt.replace(/[^\r\n]/g, ' '), isVarDecl: true });
-          i = endIdx;
-          continue;
-        } else if (afterImp.text === '*' || afterImp.text === '{' || afterImp.type === 'id') {
-          // Static `import * as X from "...";` / `import X from "...";` / `import { ... } from "...";` (start at idx+2 so `import from from "a"` works)
-          let k = idx + 2, dBr = afterImp.text === '{' ? 1 : 0;
-          while (k < toks.length) {
-            const tk = toks[k];
-            if (tk.text === '{') { dBr++; k++; continue; }
-            if (tk.text === '}') { if (dBr === 0) break; dBr--; k++; continue; }
-            if (dBr === 0 && (tk.text === ';' || tk.text === '=')) break;
-            if (dBr === 0 && tk.type === 'id' && tk.text === 'from' && toks[k - 1]?.text !== '.') break;
-            k++;
-          }
-          if (toks[k]?.text === 'from' && toks[k - 1]?.text !== '.' && toks[k + 1]?.type === 'str') {
-            let endIdx = k + 1;
-            if (toks[endIdx + 1]?.text === ';') endIdx++;
-            else if (toks[endIdx + 1] && toks[endIdx + 1].text !== '}' && !hasNewlineBetween(src, toks[endIdx].end, toks[endIdx + 1].start)) {
-              return null;
-            }
-            const stmt = src.slice(t.start, toks[endIdx].end);
-            try { stripTypeScriptTypes(stmt); } catch { return null; }
-            edits.push({ start: t.start, end: toks[endIdx].end, text: stmt.replace(/[^\r\n]/g, ' '), isVarDecl: true });
-            i = endIdx;
-            continue;
-          }
-          return null;
-        } else {
-          return null;
-        }
-      }
-      // Non-exported `import a = X.Y;` (top-level or inside a namespace) -> `var a = X.Y;`
+      // Non-exported `import a = X.Y;` -> `var a = X.Y;`
       if (!isExport && toks[idx].text === 'import' && toks[idx + 1]?.type === 'id' &&
           toks[idx + 2]?.type === 'punc' && toks[idx + 2].text === '=' &&
           toks[idx + 3]?.type === 'id' && toks[idx + 3].text !== 'require' && toks[idx + 3].text !== 'module') {
@@ -1906,68 +1501,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         continue;
       }
     }
-    if (parentNs) {
-      // Resolve initializers only after collecting the entire namespace, including later declarations.
-      for (const { edit, parts } of pendingVars) {
-        const lines: string[] = [];
-        for (const part of parts) {
-          let { rhs } = part;
-          if (exportedVars.size) {
-            const rhsToks = tokenize(rhs, isJsx);
-            if (!rhsToks) return null;
-            const rhsEdits = [];
-            let hasConflict = false;
-            for (let ri = 0; ri < rhsToks.length; ri++) {
-              const rt = rhsToks[ri];
-              if (rt.type !== 'id' || !exportedVars.has(rt.text)) continue;
-              if (rhsToks[ri + 1]?.text === '=>') return null;
-              // A same-named arrow parameter shadows the export inside its body.
-              if (rhs.includes('=>') && (rhsToks[ri - 1]?.text === '(' || rhsToks[ri - 1]?.text === ',') &&
-                  [')', ':', '=', ','].includes(rhsToks[ri + 1]?.text)) return null;
-              const rPrev = ri > 0 ? rhsToks[ri - 1] : null;
-              const rNext = rhsToks[ri + 1];
-              if (rPrev && rPrev.text === '.') continue;
-              if (rNext && rNext.text === ':' && rPrev && (rPrev.text === '{' || rPrev.text === ',')) continue;
-              if (/\b(?:function|class)\b/.test(rhs) || (rPrev && (rPrev.text === '{' || rPrev.text === ',') && rNext && (rNext.text === '}' || rNext.text === ','))) {
-                hasConflict = true;
-                break;
-              }
-              rhsEdits.push({ start: rt.start, end: rt.end, text: `${parentNs}.${rt.text}` });
-            }
-            if (hasConflict) return null;
-            if (rhsEdits.length > 0) {
-              let nr = '', rp = 0;
-              for (const e of rhsEdits) { nr += rhs.slice(rp, e.start) + e.text; rp = e.end; }
-              rhs = nr + rhs.slice(rp);
-            }
-          }
-          lines.push(`${parentNs}.${part.name} = ${rhs};`);
-        }
-        edit.text = lines.length ? lines.join('\n') : src.slice(edit.start, edit.end).replace(/[^\r\n]/g, ' ');
-      }
-      // Rewrite bare references outside the initializers.
-      for (let ti = 0; ti < toks.length; ti++) {
-        const tk = toks[ti];
-        if (tk.type !== 'id' || !exportedVars.has(tk.text)) continue;
-        // Skip if inside a var-decl edit (already rewritten via rhsEdits / own declaration);
-        // bail if inside a non-var edit (e.g. export function/class body that was copied verbatim)
-        const enclosingEdit = edits.find(e => tk.start >= e.start && tk.end <= e.end);
-        if (enclosingEdit) {
-          if (enclosingEdit.isVarDecl) continue;
-          const prev0 = ti > 0 ? toks[ti - 1] : null;
-          if (prev0 && (prev0.text === '.' || prev0.text === 'interface' || prev0.text === 'type')) continue;
-          return null;
-        }
-        const prev = ti > 0 ? toks[ti - 1] : null;
-        const next = toks[ti + 1];
-        if (prev && prev.type === 'punc' && prev.text === '.') continue;
-        if (prev && prev.type === 'id' && (prev.text === 'interface' || prev.text === 'type')) continue;
-        // Bail on shorthand object property `{ a }` or binding default `{ a = 1 }` (needs `a: N.a`, not `N.a`)
-        if (prev && (prev.text === '{' || prev.text === ',') && next && (next.text === '}' || next.text === ',' || next.text === '=')) return null;
-        edits.push({ start: tk.start, end: tk.end, text: `${parentNs}.${tk.text}` });
-      }
-      edits.sort((a, b) => a.start - b.start);
-    }
     if (edits.length === 0) return { code: src, changed: false };
     let out = '', pos = 0;
     for (const e of edits) {
@@ -1978,12 +1511,9 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
     return { code: out, changed: true };
   }
 
-  function lowerNamespaceBody(bodySrc: string, nsName: string): string | null {
-    const res = lowerBlock(bodySrc, nsName);
-    return res ? res.code : null;
-  }
-
-  return lowerBlock(source, null);
+  const result = lowerBlock(source);
+  if (result && erasedAmbient) result.changed = true;
+  return result;
 }
 
 // Lowers simple class constructor parameter properties (`constructor(public x: T = 1) { ... }`)

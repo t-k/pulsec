@@ -194,7 +194,7 @@ test('no-misused-promises accepts an async callback of Promise.prototype.finally
   assert.deepEqual(found.map((d) => d.line), rejected.map((_, i) => accepted.length + i + 3))
 })
 
-// 2-4: TypeScriptなしの走査が、文ではない`debugger`を書き換えない。
+// Only debugger statements can be edited.
 
 const scan = (text: string, fileName = 'a.ts') => scanDebuggerStatements(fileName, text)
 
@@ -226,7 +226,6 @@ test('the scanner leaves debugger alone where it is not a statement', () => {
     ['type T = { debugger; }'],
     ['let x: { debugger; }'],
     ['function f(a: { debugger; }): { debugger; } { return a }'],
-    ['x = a +\ndebugger'],
   ] as [string, string?][])
     assert.deepEqual(scan(text, fileName), [], text)
 })
@@ -235,6 +234,11 @@ test('the scanner still finds and fixes debugger statements next to the forms it
   for (const [text, output, fileName] of [
     ['if (x) debugger', 'if (x) ;'],
     ['if (x) debugger; else debugger', 'if (x) ; else ;'],
+    ['while (x) debugger;', 'while (x) ;'],
+    ['for (;;) debugger;', 'for (;;) ;'],
+    ['for (x in o) debugger;', 'for (x in o) ;'],
+    ['for (x of o) debugger;', 'for (x of o) ;'],
+    ['with (o) debugger;', 'with (o) ;'],
     ['do debugger; while (x)', 'do ; while (x)'],
     ['foo()\ndebugger\nbar()', 'foo()\n;\nbar()'],
     ['i++\ndebugger', 'i++\n;'],
@@ -258,19 +262,19 @@ test('the scanner still finds and fixes debugger statements next to the forms it
     assert.equal(applyFixes(text, scan(text, fileName)), output, text)
 })
 
-test('the scanner reports an ambiguous debugger without offering a fix', () => {
+test('JSX text and type members are not statements, and parse errors disable fixes', () => {
   for (const [text, fileName] of [
     ['const a = <p>\n  Use the\n  debugger\n</p>', 'a.tsx'],
     ['const a = <pre>\n  a();\n  debugger;\n</pre>', 'a.tsx'],
     ['const a = <pre>\n  {b}\n  debugger;\n  {c}\n</pre>', 'a.jsx'],
     ['type F = () => {\n  a: string\n  debugger\n}'],
     ['type F = () => {\n  debugger\n  a?: string\n}'],
-    ['class C {\n  a = {\n    b\n  }\n}\ndebugger\n(x)'],
-    // 閉じていないテンプレートや余分な括弧があれば、位置を読み違えている。
-    ['debugger; const a = `x'],
-    ['debugger; }'],
-  ] as [string, string?][]) {
-    const found = scan(text, fileName)
+  ] as [string, string?][]) assert.deepEqual(scan(text, fileName), [], text)
+
+  const asi = 'class C {\n  a = {\n    b\n  }\n}\ndebugger\n(x)'
+  assert.equal(applyFixes(asi, scan(asi)), asi.replace('debugger', ';'))
+  for (const text of ['debugger; const a = `x', 'debugger; }', 'x = a +\ndebugger']) {
+    const found = scan(text)
     assert.equal(found.length, 1, text)
     assert.equal(applyFixes(text, found), text)
   }
@@ -293,7 +297,7 @@ test('inserting a debugger line anywhere in real sources never yields a report o
   assert.ok(statements > 200, String(statements))
 })
 
-test('TypeScript 7: --syntax --fix keeps every non-statement byte for byte', (t) => {
+test('TypeScript 7: --syntax --fix keeps every non-statement byte for byte', { skip }, (t) => {
   const kept = {
     'src/a.tsx': 'export const a = <p>Use the debugger</p>\n',
     'src/b.ts': 'export const f = (x: boolean, y: string) => { if (x) /debugger/.test(y) }\n',
@@ -352,7 +356,7 @@ test('syntax cache separates the fallback scanner from the TypeScript parser', (
   assert.ok(parsed.rules?.includes('parse-error'), parsed.stderr)
 })
 
-test('syntax fixes preserve regex literals after function and class expression division', (t) => {
+test('syntax fixes preserve regex literals after function and class expression division', { skip }, (t) => {
   const source = ['function() {}', 'class {}', 'async function named() {}', 'function* g() {}']
     .map((expr, i) => `const n${i} = ${expr} / 2; const ok${i} = /;debugger;x/.test(s);`)
     .join('\n')

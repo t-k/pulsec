@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, rmSync, chmodSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { scanDebuggerStatements } from '../dist/native-lint.mjs'
+import { resolveNativeCheckCBin } from '@pulsec/check/runtime'
 import { applyFixes } from '../dist/fix.mjs'
 
 const cli = resolve(import.meta.dirname, '../dist/bin/pulsec-lint.mjs')
@@ -13,6 +14,7 @@ const enginePath = resolve(import.meta.dirname, '../dist/engine.mjs')
 const projectPath = resolve(import.meta.dirname, '../dist/project.mjs')
 const nativeCheckBin = resolve(import.meta.dirname, '../../check/build/pulsec-check-c')
 const hasNativeBin = existsSync(nativeCheckBin)
+const hasBundledParser = !!resolveNativeCheckCBin({ env: {} })
 
 function makeFakeTs7Project(t, files = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'pulsec-lint-ts7-'))
@@ -124,7 +126,7 @@ test('TS 7.x project: pulsec-lint uses pulsec-check-c for built-in rules with --
   assert.deepEqual(JSON.parse(clean.stdout), [])
 })
 
-test('TS 7.x project: syntax-only mode and --fix work without TS 6 or pulsec-check-c', (t) => {
+test('TS 7.x project: syntax-only mode and --fix work with the standalone parser', { skip: !hasNativeBin }, (t) => {
   const cwd = makeFakeTs7Project(t, {
     'src/a.ts': '\ufeffconst x = 1;\ndebugger;\n',
   })
@@ -168,7 +170,7 @@ test('TS 7.x project: declined (exit 2) or absent PULSEC_CHECK_C_BIN falls throu
   assert.match(declinedTyped.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/)
   assert.match(declinedTyped.stderr, /pulsec-check-c/)
 
-  // Exit 2 on --syntax --tsconfig falls through to JS syntax-only scanner and succeeds
+  // Syntax-only lint can still use the bundled parser after exit 2.
   const declinedSyntax = spawnSync(
     process.execPath,
     [cli, '--tsconfig', 'tsconfig.json', '--syntax', '--json', 'src'],
@@ -178,8 +180,8 @@ test('TS 7.x project: declined (exit 2) or absent PULSEC_CHECK_C_BIN falls throu
       encoding: 'utf8',
     },
   )
-  assert.equal(declinedSyntax.status, 1, declinedSyntax.stderr)
-  assert.equal(JSON.parse(declinedSyntax.stdout)[0].ruleId, 'no-debugger')
+  assert.equal(declinedSyntax.status, hasBundledParser ? 1 : 0, declinedSyntax.stderr)
+  assert.deepEqual(JSON.parse(declinedSyntax.stdout).map(d => d.ruleId), hasBundledParser ? ['no-debugger'] : [])
 
   // Absent binary falls through identically
   const missingBin = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', 'src'], {
@@ -191,7 +193,7 @@ test('TS 7.x project: declined (exit 2) or absent PULSEC_CHECK_C_BIN falls throu
   assert.match(missingBin.stderr, /TypeScript 5\.9\.3-6\.x is required; found 7\.0\.2/)
 })
 
-test('TS 7.x project: programmatic lintText, lintFiles, and createProject work without TS 6', (t) => {
+test('TS 7.x project: programmatic lintText, lintFiles, and createProject work without TS 6', { skip: !hasNativeBin }, (t) => {
   const cwd = makeFakeTs7Project(t, {
     'src/a.ts': 'debugger;\nPromise.resolve(1);\n',
   })
@@ -247,4 +249,34 @@ test('scanDebuggerStatements leaves members named debugger alone', () => {
   for (const text of ['class C { debugger = 1; }', 'class C { static debugger = 1 }', 'class C { debugger?: number }', 'class C { debugger: number }', 'class C { debugger() {} }'])
     assert.deepEqual(scanDebuggerStatements('a.ts', text), [], text)
   for (const text of ['debugger', 'debugger;', 'debugger\n!x', 'if (x) debugger\nelse y()']) assert.equal(scanDebuggerStatements('a.ts', text).length, 1, text)
+})
+
+test('an invalid compiler override requires a working standalone parser', (t) => {
+  const cwd = makeFakeTs7Project(t)
+  const previous = { ...process.env }
+  t.after(() => {
+    for (const key of ['PULSEC_TS_PATH', 'PULSEC_CHECK_C_BIN', 'TMPDIR']) {
+      if (previous[key] === undefined) delete process.env[key]
+      else process.env[key] = previous[key]
+    }
+  })
+  process.env.TMPDIR = cwd
+  process.env.PULSEC_TS_PATH = join(cwd, 'missing-ts')
+  process.env.PULSEC_CHECK_C_BIN = join(cwd, 'missing-bin')
+  assert.deepEqual(scanDebuggerStatements('a.ts', 'debugger;'), [])
+  const decline = join(cwd, 'decline')
+  writeFileSync(decline, '#!/bin/sh\nexit 2\n', { mode: 0o755 })
+  process.env.PULSEC_CHECK_C_BIN = decline
+  assert.deepEqual(scanDebuggerStatements('a.ts', 'debugger;').map(d => d.fix), hasBundledParser ? [{ start: 0, end: 9, text: ';' }] : [])
+  assert.deepEqual(readdirSync(cwd).filter(name => name.startsWith('pulsec-debugger-')), [])
+  if (!hasNativeBin) return
+  process.env.PULSEC_CHECK_C_BIN = nativeCheckBin
+  const text = '\ufeff"😀";debugger /* comment */;\r\nif (ok) debugger; else debugger;'
+  const found = scanDebuggerStatements('a.ts', text)
+  assert.deepEqual(found.map(d => [d.line, d.column, d.start]), [[1, 7, 6], [2, 9, text.indexOf('debugger;', 7)], [2, 24, text.lastIndexOf('debugger')]])
+  assert.equal(applyFixes(text, found), '\ufeff"😀";;\r\nif (ok) ; else ;')
+  const script = '\ufeff#!/usr/bin/env node\ndebugger;'
+  assert.equal(scanDebuggerStatements('a.mjs', script)[0].start, script.indexOf('debugger'))
+  assert.deepEqual(scanDebuggerStatements('a.ts', 'const x = ; debugger;'), [])
+  assert.deepEqual(readdirSync(cwd).filter(name => name.startsWith('pulsec-debugger-')), [])
 })
