@@ -52018,6 +52018,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     return true;
   if (x.kind == TYPE_TUPLE && y.kind == TYPE_DEFERRED && y.literal && eq(y.literal, "rest tuple") &&
       y.trailing_rest && y.aliasCount == 2 && x.count > x.optional_count && (!x.readonly || y.readonly)) {
+    if (c->graph.types[y.aliasTypeArguments[1]].kind == TYPE_PARAMETER)
+      return false;
     V2Type tail = c->graph.types[bound(c, y.aliasTypeArguments[1])];
     if (tail.kind != TYPE_ARRAY || !overload_related(c, x.members[0], y.aliasTypeArguments[0], depth + 1))
       return false;
@@ -52281,6 +52283,14 @@ static bool generic_method_match(Checker *c, Signature *s, Signature *need) {
         !(need->method && v2_relate(&c->graph, sp, np) == REL_TRUE))
       return false;
   }
+  /* The same method parameter preserves the entire tail, including its length. */
+  V2Type x = c->graph.types[s->result], y = c->graph.types[need->result];
+  if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.literal && y.literal &&
+      eq(x.literal, "rest tuple") && eq(y.literal, "rest tuple") && x.trailing_rest && y.trailing_rest &&
+      !x.all_spreads && !y.all_spreads && x.aliasCount == 2 && y.aliasCount == 2 &&
+      x.aliasTypeArguments[1] == rename.parameter && y.aliasTypeArguments[1] == rename.argument &&
+      (!x.readonly || y.readonly))
+    return overload_related(c, v2_instantiate(&c->graph, x.aliasTypeArguments[0], rename), y.aliasTypeArguments[0], 0);
   TypeId sr = v2_instantiate(&c->graph, s->result, rename);
   return sr > TYPE_POISON && v2_relate(&c->graph, sr, need->result) == REL_TRUE;
 }
@@ -52613,6 +52623,17 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
       continue;
     }
     V2Type from = c->graph.types[src], to = c->graph.types[dst];
+    for (Property *required = to.properties; required; required = required->next) {
+      Property *provided = member(from, required->name);
+      if (!provided && CAN_OMIT_FUNCTION_PROPERTY(required))
+        continue;
+      if (!provided || provided->owner != required->owner || (provided->optional && !required->optional))
+        return false;
+      TypeId value = required->forbids_undefined && provided->forbids_undefined ? provided->exact_type : provided->type;
+      TypeId contract = required->forbids_undefined ? required->exact_type : required->type;
+      if (v2_relate(&c->graph, value, contract) != REL_TRUE)
+        return false;
+    }
     if ((to.construct && (!from.construct || v2_relate(&c->graph, from.construct, to.construct) != REL_TRUE)) ||
         (to.kind == TYPE_RECORD && to.base && (!from.base || v2_relate(&c->graph, from.base, to.base) != REL_TRUE)) ||
         (to.number_index && (!from.number_index || v2_relate(&c->graph, from.number_index, to.number_index) != REL_TRUE)))
@@ -52629,7 +52650,7 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
             (s->asserts != need->asserts || s->predicate_index != need->predicate_index ||
              (need->predicate && (!s->predicate || !overload_related(c, s->predicate, need->predicate, 0)))))
           continue;
-        if (s->rest && s->count == 1 && c->graph.types[s->parameters[0]].kind == TYPE_TUPLE) {
+        if (!need->rest && s->rest && s->count == 1 && c->graph.types[s->parameters[0]].kind == TYPE_TUPLE) {
           V2Type tuple = c->graph.types[s->parameters[0]];
           bool matches = tuple.count == need->count && tuple.count - tuple.optional_count <= need->required;
           for (uint32_t k = 0; matches && k < tuple.count; k++)

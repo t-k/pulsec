@@ -325,7 +325,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-25',
+        'check-ts7-26',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -357,7 +357,7 @@ export function createSession(options: ProjectOptions = {}): Session {
       stats.misses++
       const pre = collectTs7Probes(files, options, ts7, [])
       const runStartMs = performance.timeOrigin + performance.now()
-      const { diagnostics: results, listedFiles } = runTs7TscDetailed(files, options, ts7)
+      const { diagnostics: results, listedFiles, listFailed } = runTs7TscDetailed(files, options, ts7)
       const extraFiles = results.map((d) => d.fileName).filter((f): f is string => Boolean(f))
       const post = collectTs7Probes(files, options, ts7, extraFiles, process.cwd(), listedFiles)
       const preTargets = new Set(pre.probes.map(([k, t]) => k + '\0' + t))
@@ -376,7 +376,7 @@ export function createSession(options: ProjectOptions = {}): Session {
         }
       })
       // Unresolved modules and missing project-reference outputs are absent from --listFiles.
-      const canCache = cacheable && !results.some(d => [2307, 2792, 2834, 2835, 5097, 6305, 7016, 2688].includes(d.code)) && post.complete && listedStable && probesMatch(pre.probes, post.probes)
+      const canCache = cacheable && !listFailed && !results.some(d => [2307, 2792, 2834, 2835, 2882, 5097, 6305, 7016, 2688].includes(d.code)) && post.complete && listedStable && probesMatch(pre.probes, post.probes)
       if (canCache) {
         state = { base, probes: post.probes, memory: new Map([[key, structuredClone(results)]]) }
         if (path) save(path, key, { probes: post.probes, results })

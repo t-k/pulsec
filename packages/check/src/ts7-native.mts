@@ -1,7 +1,7 @@
 import { packageTsconfigCandidates, splitPackageSpecifier } from './tsconfig-extends.mjs'
 import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
-import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -53,6 +53,7 @@ export interface CollectProbesResult {
 export interface RunTs7Result {
   diagnostics: Diagnostic[]
   listedFiles: string[]
+  listFailed: boolean
 }
 
 export interface ResolveNativeCheckCBinOptions {
@@ -715,10 +716,11 @@ function extractIncludeRoot(pattern: unknown, baseDir: string): { kind: 'dir' | 
 }
 
 // Keep the previous significant tokens across comments and whitespace.
-function* relativeSpecifiers(source: string): Generator<string> {
+function* moduleSpecifiers(source: string): Generator<string> {
   const relativeLiteral = /["'`](?:\.|\\)/
   const referencePath = /<reference\b[^>\r\n]*\bpath\s*=/i
-  if (!relativeLiteral.test(source) && !referencePath.test(source)) return
+  const moduleStart = /\b(?:import|from|require)\b\s*(?:\(|["'`]|\/[/*])/
+  if (!relativeLiteral.test(source) && !referencePath.test(source) && !moduleStart.test(source)) return
   function hasCommentDependency(comment: string): boolean {
     // A closing Markdown backtick followed by punctuation (e.g. `import.meta`.) is not a path.
     const commentLiteral = /["'](?:\.|\\)|`(?:\\|\.{1,2}[\/`\\])/
@@ -770,7 +772,7 @@ function* relativeSpecifiers(source: string): Generator<string> {
       if (current === 'from' || current === 'import' ||
           (current === '(' && (previous === 'require' || previous === 'import'))) {
         if (value.includes('\\')) throw new Error('Escaped module specifier')
-        if (/^\.{1,2}(?:\/|$)/.test(value)) yield value
+        yield value
       }
     } else {
       word.lastIndex = i
@@ -897,6 +899,9 @@ export function collectTs7Probes(
   const trackedDirs = new Set<string>()
   const projectDir = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
   const scanned = new Set<string>()
+  const pathAliases = new Set<string>()
+  const unmappedPackages = new Set<string>()
+  const packageLookups = new Map<string, Set<string>>()
   function probeSource(file: string) {
     try {
       if (!probeReadFile(probes, seen, file)) {
@@ -917,7 +922,22 @@ export function collectTs7Probes(
         complete = false
         return
       }
-      for (const specifier of relativeSpecifiers(source)) {
+      for (const specifier of moduleSpecifiers(source)) {
+        if (!/^\.{1,2}(?:\/|$)/.test(specifier)) {
+          const parsed = splitPackageSpecifier(specifier)
+          if (!parsed) continue
+          const pkg = join(...parsed.name.split('/'))
+          if (!pathAliases.has(specifier)) unmappedPackages.add(pkg)
+          const lookups = packageLookups.get(pkg) ?? new Set<string>()
+          packageLookups.set(pkg, lookups)
+          for (let dir = dirname(file); ; dir = dirname(dir)) {
+            const root = join(dir, 'node_modules', pkg)
+            if (lookups.has(root)) break
+            if (!dir.endsWith(sep + 'node_modules')) lookups.add(root)
+            if (dirname(dir) === dir) break
+          }
+          continue
+        }
         const candidate = resolve(dirname(file), specifier)
         probeEntries(probes, entries, dirname(candidate))
         if (!isDirectory(candidate)) continue
@@ -967,7 +987,8 @@ export function collectTs7Probes(
         base = resolve(url.baseDir, url.value)
       }
       if (!paths || typeof paths !== 'object' || Array.isArray(paths)) complete = false
-      else for (const targets of Object.values(paths)) {
+      else for (const [alias, targets] of Object.entries(paths)) {
+        pathAliases.add(alias)
         if (!Array.isArray(targets)) {
           complete = false
           continue
@@ -1062,6 +1083,7 @@ export function collectTs7Probes(
           continue
         }
         const path = configPath(pat, effective.include.baseDir)
+        if (path.value.split(/[\\/]/).some(part => IGNORED_DIRS.has(part))) complete = false
         const entry = extractIncludeRoot(path.value, path.baseDir)
         if (!entry) continue
         if (entry.kind === 'path' && isFile(entry.path, markIncomplete)) {
@@ -1187,9 +1209,28 @@ export function collectTs7Probes(
           }
         }
       }
+      // tsc may list only the physical target, or suppress a missing-module diagnostic.
+      for (const [pkg, lookups] of packageLookups) {
+        let needsResolution = unmappedPackages.has(pkg)
+        let resolved = packages.has(pkg)
+        for (const root of lookups) {
+          try {
+            const st = lstatSync(root, { throwIfNoEntry: false })
+            if (!st?.isDirectory() && !st?.isSymbolicLink()) continue
+            needsResolution = true
+            const real = realpathSync.native(root)
+            probes.push(['realpath', root, keyOf([real])])
+            if (!resolved && listedFiles.some(file => isWithinDir(resolve(cwd, file), real))) resolved = true
+          } catch {
+            complete = false
+          }
+        }
+        if (needsResolution && !resolved) complete = false
+        if (pkg.startsWith('@')) scopes.add(pkg.split(sep)[0])
+      }
       // A previously missing lookup can shadow a hoisted dependency. Watch each
       // project lookup directory once, including existing scoped namespaces.
-      if (packages.size) {
+      if (packages.size || packageLookups.size) {
         // Exports can hide the original import subpath from --listFiles. Watch
         // existing directories in competing packages, bounding symlink cycles.
         let remaining = 1024
@@ -1414,7 +1455,8 @@ function spawnTsc(tscPath: string, args: string[], cwd: string) {
   })
 }
 
-function extractListedFiles(output: string, cwd = process.cwd()): string[] {
+function extractListedFiles(output: string, cwd = process.cwd()) {
+  let listFailed = false
   const listed: string[] = []
   const lines = String(output || '').split(/\r?\n/)
   let inDiag = false
@@ -1431,9 +1473,9 @@ function extractListedFiles(output: string, cwd = process.cwd()): string[] {
     inDiag = false
     const trimmed = line.trim()
     const candidate = isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed)
-    if (isFile(candidate)) listed.push(candidate)
+    if (isFile(candidate, () => { listFailed = true })) listed.push(candidate)
   }
-  return listed
+  return { listedFiles: listed, listFailed }
 }
 
 export function runTs7TscDetailed(
@@ -1481,8 +1523,7 @@ export function runTs7TscDetailed(
     throw new Error(`TypeScript ${ts7.version} tsc failed: ${detail}`)
   }
 
-  const listedFiles = extractListedFiles(res.stdout, cwd)
-  return { diagnostics, listedFiles }
+  return { diagnostics, ...extractListedFiles(res.stdout, cwd) }
 }
 
 export function runTs7Tsc(

@@ -951,3 +951,30 @@ for (const valid of [false, true]) {
     class C<T extends unknown[]> implements D { tag(): M<T> { throw 0 } }
   `, valid ? 0 : 'unsupported')
 }
+
+for (const marker of ['missing', 'number', 'string']) {
+  check(`r27b callable property marker=${marker}`, `
+    interface Factory { (): number; marker: string }
+    ${marker === 'missing' ? '' : `interface Source { (): number; marker: ${marker} }`}
+    interface D { tag: Factory }
+    class C implements D { ${marker === 'missing' ? 'tag(): number { return 0 }' : 'tag!: Source'} }
+  `, marker === 'string' ? 0 : 'unsupported')
+}
+
+check('r27b array rest cannot accept an optional array as its first element', `
+  interface D { tag(...xs: number[]): number }
+  class C implements D { tag(...xs: [number[]?]): number { return 0 } }
+`, 'unsupported')
+
+for (const valid of [false, true]) {
+  check(`r27b variadic result preserves the generic tail valid=${valid}`, `
+    interface D { tag<T extends number[]>(): [unknown, ...T] }
+    class C implements D { tag<T extends number[]>(): [number${valid ? ', ...T' : ''}] { throw 0 } }
+  `, valid ? 0 : 'unsupported')
+}
+
+check('r27b remapped array keys decline array compatibility', `
+  type M<T> = { [K in keyof T as "fixed"]: boolean }
+  interface D { tag(): readonly unknown[] }
+  class C<T extends unknown[]> implements D { tag(): M<T> { throw 0 } }
+`, 'unsupported')

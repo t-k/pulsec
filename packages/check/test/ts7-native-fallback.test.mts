@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2159,11 +2159,17 @@ for (const scenario of ['directory alias', 'included cacheDir', 'readdir EIO', '
       mkdirSync(join(dir, 'src/a'))
       symlinkSync(join(dir, 'src/a'), sub, 'dir')
     } else mkdirSync(sub)
+    mkdirSync(cacheDir, { recursive: true })
     const memory = createProject({ tsconfig })
     const initial = memory.check()
     assert.deepEqual(initial.map(d => d.code), missing ? [2307] : [])
     assert.deepEqual(createProject({ tsconfig, cacheDir }).check(), initial)
     assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), !missing)
+    for (const project of [memory, createProject({ tsconfig, cacheDir })]) {
+      assert.deepEqual(project.check(), initial)
+      assert.equal(project.stats.hits, Number(!missing))
+    }
+    const priorHits = memory.stats.hits
     if (missing) writeFileSync(join(dir, 'node_modules/dep/index.d.ts'), 'export declare const value: number')
     else {
       if (scenario === 'directory alias') {
@@ -2190,7 +2196,7 @@ for (const scenario of ['directory alias', 'included cacheDir', 'readdir EIO', '
         syncBuiltinESMExports()
       })
       assert.deepEqual(memory.check(), fresh)
-      assert.equal(memory.stats.hits, 0)
+      assert.equal(memory.stats.hits, priorHits)
       fail = true
       const disk = createProject({ tsconfig, cacheDir })
       assert.deepEqual(disk.check(), fresh)
@@ -2203,7 +2209,7 @@ for (const scenario of ['directory alias', 'included cacheDir', 'readdir EIO', '
     }
     for (const project of [memory, createProject({ tsconfig, cacheDir })]) {
       assert.deepEqual(project.check(), fresh)
-      assert.equal(project.stats.hits, 0)
+      assert.equal(project.stats.hits, project === memory ? priorHits : 0)
     }
   })
 }
@@ -2215,5 +2221,89 @@ for (const pattern of ['bad\u0000.ts', 'bad\u0000/**/*.ts']) {
     assert.equal(collectTs7Probes([], options, null).complete, false)
     createProject(options).check()
     assert.equal(getInvocations().length, 1)
+  })
+}
+
+for (const [scenario, source, before, after] of [
+  ['suppressed import', '// @ts-expect-error\nexport { value } from "dep"', [], [2578]],
+  ['absent package', '// @ts-expect-error\nimport { value } from "dep"; export { value }', [], [2578]],
+  ['side effect', 'import "dep"', [2882], []],
+  ['listed stat EIO', 'export { value } from "../outside/value"', [], [2305]],
+  ['ignored include', 'export {}', [], [2322]],
+  ['package symlink', 'import { value } from "dep"; const x: string = value', [], [2322]],
+] as const) {
+  test('TS7 cache parity for ' + scenario, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const linked = scenario === 'package symlink'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: {
+        include: scenario === 'ignored include' ? ['src/*.ts', 'src/.worktree/**/*.ts'] : ['src'],
+        compilerOptions: { types: [], noUncheckedSideEffectImports: true },
+      },
+      files: {
+        'src/main.ts': source,
+        'outside/value.ts': 'export const value = 1',
+        'packages/a/index.d.ts': 'export declare const value: string',
+        'packages/b/index.d.ts': 'export declare const value: number',
+      },
+    })
+    const dep = join(dir, 'node_modules/dep')
+    if (linked) symlinkSync('../packages/a', dep, 'dir')
+    else if (scenario !== 'absent package') mkdirSync(dep)
+    mkdirSync(join(dir, 'src/.worktree'))
+    const tsconfig = join(dir, 'tsconfig.json')
+    const cacheDir = join(dir, '.cache')
+    mkdirSync(cacheDir)
+    const outside = join(dir, 'outside/value.ts')
+    let failures = 0
+    if (scenario === 'listed stat EIO') {
+      const original = fs.statSync
+      const mock = t.mock.method(fs, 'statSync', (path, ...args) => {
+        if (path === outside) {
+          failures++
+          throw Object.assign(new Error('stat failed'), { code: 'EIO' })
+        }
+        return original(path, ...args)
+      })
+      syncBuiltinESMExports()
+      t.after(() => {
+        mock.mock.restore()
+        syncBuiltinESMExports()
+      })
+    }
+    const memory = createProject({ tsconfig })
+    const disk = () => createProject({ tsconfig, cacheDir })
+    const initial = memory.check()
+    assert.deepEqual(initial.map(d => d.code), before)
+    assert.deepEqual(disk().check(), initial)
+    if (scenario === 'listed stat EIO') assert.ok(failures >= 2)
+    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), linked)
+    for (const project of [memory, disk()]) {
+      assert.deepEqual(project.check(), initial)
+      assert.equal(project.stats.hits, Number(linked))
+    }
+    if (linked) {
+      rmSync(dep)
+      symlinkSync('../packages/b', dep, 'dir')
+    } else if (scenario === 'ignored include') {
+      writeFileSync(join(dir, 'src/.worktree/error.ts'), 'const x: string = 1')
+    } else if (scenario === 'listed stat EIO') {
+      writeFileSync(outside, 'export {}')
+    } else {
+      if (scenario === 'absent package') mkdirSync(dep)
+      writeFileSync(join(dep, 'index.d.ts'), 'export declare const value: number')
+    }
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), after)
+    for (const project of [memory, disk()]) {
+      const hits = project.stats.hits
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, hits)
+    }
   })
 }
