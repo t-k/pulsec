@@ -533,3 +533,73 @@ for (const receiver of ['number', 'string']) {
     `, receiver === 'string' ? 0 : 'unsupported')
   }
 }
+
+// Round 18b pairs each fallback with a compatible control.
+for (const call of ['(obj).run()', 'obj.run?.()']) {
+  check(`r18 receiver mismatch ${call}`, `
+    declare function run(this: { fn: { other?: string }; run: unknown }): void;
+    ${localSource(`source.tag = 1; const obj = { fn: source, run: run }; ${call};`)}
+  `, 'unsupported')
+  check(`r18 compatible receiver ${call}`, `
+    declare function run(this: { fn: number; run: unknown }): void;
+    const obj = { fn: 1, run: run }; ${call};
+  `)
+}
+for (const write of ['', 'source.tag = 1;']) {
+  check(`r18 union later write ${write}`, localSource(`
+    const f: { (): number; tag?: string } | null = source;
+    ${write}
+  `), write ? 'unsupported' : 0)
+}
+for (const decl of ['function source(): number { return 1 }', 'const source = () => 1;']) {
+  for (const [value, type, code] of [['flag ? 1 : 2', '1 | 2', 2322], ['x', '1', 2322], ['1 as const', '1', 0], ['flag ? 1 : 2', 'number', 0]] as const) {
+    check(`r18 expando ${decl} ${value} to ${type}`, `
+      export function example(flag: boolean): void {
+        const x = 1;
+        ${decl}
+        source.tag = ${value};
+        const f: ${type} = source.tag;
+      }
+    `, code)
+  }
+}
+for (const key of ['s?: string', 'n?: number']) {
+  check(`r18 nested weak ${key}`, `
+    declare const g: { new (): object; tag: { n: number } };
+    declare function use(x: { tag: { ${key} } }): void;
+    use(g);
+  `, key.startsWith('s') ? 'unsupported' : 0)
+}
+for (const exact of [false, true]) {
+  check(`r18 shared signature exact=${exact}`, `
+    interface Base { <T>(x: T): T }
+    interface S extends Base { tag: undefined }
+    interface D extends Base { tag?: number }
+    declare const g: S;
+    export const f: D = g;
+  `, exact ? 'unsupported' : 0, exact)
+}
+for (const requirement of ['new (): object;', '[k: number]: string;', '']) {
+  check(`r18 named callable ${requirement || 'tag only'}`, `
+    interface G { <T>(x: T): T; tag: number; }
+    declare const g: G;
+    declare function use(x: { ${requirement} tag: number }): void;
+    use(g);
+  `, requirement ? 'unsupported' : 0)
+}
+for (const receiver of ['number', 'string']) {
+  check(`r18 different arity ${receiver}`, `
+    declare function g(this: string, x: unknown): number;
+    export const f: <U>(this: ${receiver}, x: U) => number = g;
+  `, receiver === 'string' ? 0 : 'unsupported')
+  check(`r18 no parameters ${receiver}`, `
+    declare function g<T, V>(this: string): number;
+    export const f: <U, W>(this: ${receiver}) => number = g;
+  `, receiver === 'string' ? 0 : 'unsupported')
+}
+for (const target of ['<U>(this: U, x: U) => U', '{ <U>(this: U, x: U): U }']) {
+  check(`r18 renamed receiver ${target}`, `
+    declare function g<T>(this: T, x: T): T;
+    export const f: ${target} = g;
+  `)
+}

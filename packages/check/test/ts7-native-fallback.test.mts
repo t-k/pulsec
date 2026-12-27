@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1596,11 +1596,17 @@ for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
   })
 }
 
-for (const [specifier, exports] of [
-  ['cfg/preset', { './preset*': { types: './configs/*/tsconfig.json', require: './base.json' }, './*': './configs/tsconfig.json' }],
-  ['cfg/preset/tsconfig.json', { './preset/': './configs/', './*': './base.json' }],
+for (const [label, specifier, exports] of [
+  ['directory first', 'cfg/preset/tsconfig.json', { './preset/': './legacy/', './preset*': './configs*' }],
+  ['wildcard first', 'cfg/preset/tsconfig.json', { './preset*': './configs*', './preset/': './legacy/' }],
+  ['suffix', 'cfg/preset/tsconfig.json', { './preset/': './legacy/', './preset*.json': './configs*.json' }],
+  ['directory slash', 'cfg/preset/tsconfig.json', { './preset/': { types: './configs//', require: './legacy/' } }],
+  ['exact slash', 'cfg/preset', { './preset': { types: './configs//tsconfig.json', require: './base.json' } }],
+  ['generated dot', 'cfg/preset', { './preset*': { types: './configs/.*/tsconfig.json', require: './base.json' } }],
+  ['empty capture', 'cfg/preset', { './preset*': { types: './configs/*/tsconfig.json', require: './base.json' }, './*': './configs/tsconfig.json' }],
+  ['directory', 'cfg/preset/tsconfig.json', { './preset/': './configs/', './*': './base.json' }],
 ] as const) {
-  test('TS 7 persistent cache tracks the selected config for ' + specifier, t => {
+  test('TS 7 persistent cache tracks the selected config for ' + label, t => {
     const config = 'node_modules/cfg/configs/tsconfig.json'
     const { dir, getInvocations } = enterFakeTs7Project(t, {
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [] },
@@ -1608,6 +1614,7 @@ for (const [specifier, exports] of [
         'src/main.ts': '',
         'node_modules/cfg/package.json': JSON.stringify({ exports }),
         'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/legacy/tsconfig.json': '{}',
         [config]: '{}',
       },
     })
@@ -1618,6 +1625,36 @@ for (const [specifier, exports] of [
     writeFileSync(join(dir, config), '{"compilerOptions":{"strict":true}}')
     createProject(options).check()
     assert.equal(getInvocations().length, 2)
+  })
+
+  test('TS 7 diagnostics follow the selected config for ' + label, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const config = 'node_modules/cfg/configs/tsconfig.json'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: { extends: specifier, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } },
+      files: {
+        'src/main.ts': 'export const v: string = null;',
+        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/legacy/tsconfig.json': '{}',
+        [config]: '{"compilerOptions":{"strictNullChecks":false}}',
+      },
+    })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const project = createProject({ tsconfig })
+    assert.deepEqual(project.check(), [])
+    assert.deepEqual(createProject(options).check(), [])
+    writeFileSync(join(dir, config), '{"compilerOptions":{"strictNullChecks":true}}')
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    assert.deepEqual(project.check(), fresh)
+    assert.deepEqual(createProject(options).check(), fresh)
   })
 }
 
