@@ -51525,7 +51525,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_RECORD && y.kind == TYPE_APPLICATION) {
     TypeId target = concrete_record(c, b, 0);
     V2Type record = c->graph.types[target];
-    if (record.kind == TYPE_RECORD && (record.base || record.number_index))
+    if (record.kind == TYPE_RECORD)
       return overload_related(c, a, target, depth + 1);
   }
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_RECORD && !y.signature && !y.construct) {
@@ -51537,6 +51537,11 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD) {
     /* Structural comparison can discard a method's assertion or subject. */
     for (Property *p = y.properties; p; p = p->next) {
+      if (p->owner) {
+        Property *source = member(x, p->name);
+        if (!source || source->owner != p->owner)
+          return false;
+      }
       Signature *need = c->graph.types[p->type].signature;
       if (!need || (!need->predicate && !need->asserts))
         continue;
@@ -51641,13 +51646,10 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       return true;
   }
   if (x.kind == TYPE_RECORD && !x.incomplete && !x.signature && !x.construct &&
-      (y.kind == TYPE_RECORD || y.kind == TYPE_APPLICATION) && !y.signature && !y.construct && depth < 16) {
-    TypeId yr = y.kind == TYPE_APPLICATION ? concrete_record(c, b, 0) : b;
-    V2Type yt = yr > TYPE_POISON ? c->graph.types[yr] : (V2Type){0};
-    if (yt.kind == TYPE_RECORD && !yt.incomplete && yt.properties) {
+      y.kind == TYPE_RECORD && !y.signature && !y.construct && depth < 16) {
+    if (!y.incomplete && y.properties) {
       bool ok = true;
-      for (Property *yp = yt.properties; ok && yp; yp = yp->next) {
-        if (yp->owner) continue;
+      for (Property *yp = y.properties; ok && yp; yp = yp->next) {
         Property *xp = member(x, yp->name);
         if (!xp) {
           if (!yp->optional)
@@ -51670,8 +51672,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
         return true;
     }
   }
-  V2Type xf = x.kind == TYPE_APPLICATION ? c->graph.types[concrete_record(c, a, 0)] : x;
-  V2Type yf = y.kind == TYPE_APPLICATION ? c->graph.types[concrete_record(c, b, 0)] : y;
+  TypeId source_record = x.kind == TYPE_APPLICATION ? concrete_record(c, a, 0) : a;
+  TypeId target_record = y.kind == TYPE_APPLICATION ? concrete_record(c, b, 0) : b;
+  V2Type xf = c->graph.types[source_record], yf = c->graph.types[target_record];
   if ((xf.kind == TYPE_FUNCTION || (xf.kind == TYPE_RECORD && xf.signature && !xf.properties)) &&
       (yf.kind == TYPE_FUNCTION || (yf.kind == TYPE_RECORD && yf.signature && !yf.properties)) &&
       xf.signature && yf.signature &&
@@ -51703,9 +51706,6 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       if (!res_ok && c->graph.types[xf.signature->result].kind == TYPE_PARAMETER) {
         TypeId xb = bound(c, xf.signature->result);
         res_ok = overload_related(c, xb, yf.signature->result, depth + 1);
-        V2Type xbu = c->graph.types[xb];
-        for (uint32_t m = 0; !res_ok && xbu.kind == TYPE_UNION && m < xbu.count; m++)
-          res_ok = overload_related(c, xbu.members[m], yf.signature->result, depth + 1);
       }
       if (res_ok)
         return true;
@@ -51759,16 +51759,15 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   }
   V2Type ym = y.kind == TYPE_RECORD && y.application ? c->graph.types[y.application] : y;
   V2Type xm = x.kind == TYPE_RECORD && x.application ? c->graph.types[x.application] : x;
-  if (xm.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && xm.base == ym.base && xm.count == ym.count && depth < 16) {
-    bool all_ok = true;
-    for (uint32_t j = 0; all_ok && j < xm.count; j++) {
-      if (ym.members[j] == TYPE_UNKNOWN || ym.members[j] == TYPE_ANY ||
-          overload_related(c, xm.members[j], ym.members[j], depth + 1))
-        continue;
-      all_ok = false;
+  if (xm.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && xm.base == ym.base && xm.count == ym.count) {
+    V2Type owner = c->graph.types[xm.base];
+    for (uint32_t j = 0; j < xm.count && j < owner.parameter_count; j++) {
+      V2Type formal = c->graph.types[owner.parameters[j]];
+      /* Input use alone cannot distinguish contravariance from invariance. */
+      if (formal.input_use && xm.members[j] != ym.members[j] && c->project->strict)
+        return xf.kind == TYPE_RECORD && yf.kind == TYPE_RECORD &&
+            v2_relate(&c->graph, source_record, target_record) == REL_TRUE;
     }
-    if (all_ok)
-      return true;
   }
   if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base != ym.base &&
       c->graph.types[ym.base].kind == TYPE_RECORD && c->graph.types[ym.base].heritage &&
@@ -51802,17 +51801,6 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       if (inst_sup > TYPE_POISON && inst_sup != a && overload_related(c, inst_sup, b, depth + 1))
         return true;
     }
-  }
-  if (x.kind == TYPE_APPLICATION && ym.kind == TYPE_APPLICATION && x.base == ym.base && x.count == ym.count) {
-    bool all_ok = true;
-    for (uint32_t j = 0; all_ok && j < x.count; j++) {
-      if (ym.members[j] == TYPE_UNKNOWN || ym.members[j] == TYPE_ANY ||
-          overload_related(c, x.members[j], ym.members[j], depth + 1))
-        continue;
-      all_ok = false;
-    }
-    if (all_ok)
-      return true;
   }
   if (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.parameter && y.parameter && x.parameter != y.parameter) {
     V2Type alias = c->graph.types[y.parameter], body = c->graph.types[alias.base];
@@ -52000,7 +51988,7 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_PROMISE && y.kind == TYPE_PROMISE)
     return overload_related(c, x.base, y.base, depth + 1);
   if (x.kind == TYPE_ARRAY && y.kind == TYPE_ARRAY && y.base == TYPE_UNKNOWN)
-    return true;
+    return !x.readonly || y.readonly;
   if (x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount == 1 && y.kind == TYPE_ARRAY && y.base == TYPE_UNKNOWN) {
     V2Type alias = c->graph.types[x.parameter], body = c->graph.types[alias.base];
     bool mapped_body = body.kind == TYPE_DEFERRED || body.kind == TYPE_RECORD ||

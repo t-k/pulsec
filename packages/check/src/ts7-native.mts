@@ -532,8 +532,7 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
     if (!cand.endsWith('.json')) candidates.push(cand + '.json')
     candidates.push(join(cand, 'tsconfig.json'))
     for (const file of candidates) {
-      probeReadFile(probes, seen, file)
-      if (isFile(file)) return file
+      if (probeReadFile(probes, seen, file)) return file
     }
     return cand
   }
@@ -601,15 +600,17 @@ function listEntries(dirPath: string): DirEntries {
   return { files: files.sort(), directories: directories.sort() }
 }
 
-function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string): void {
+function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string): boolean {
   const key = 'readFile\0' + filePath
-  if (seen.has(key)) return
+  const present = isFile(filePath)
+  if (seen.has(key)) return present
   seen.add(key)
+  probes.push(['fileExists', filePath, present])
+  if (!present) return false
   try {
     probes.push(['readFile', filePath, digest(readFileSync(filePath))])
   } catch {
-    probes.push(['readFile', filePath, keyOf([undefined])])
-    return
+    probes.push(['readFile', filePath, false])
   }
   // A byte-identical symlink replacement can change relative config resolution.
   try {
@@ -618,6 +619,7 @@ function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string
     // An unresolved path must never match a replayed realpath fingerprint.
     probes.push(['realpath', filePath, false])
   }
+  return true
 }
 
 function probeEntries(probes: ProbeEntry[], entries: Map<string, DirEntries>, dirPath: string): DirEntries {
@@ -780,8 +782,7 @@ function loadEffectiveTsconfig(
       complete = false
       return {}
     }
-    probeReadFile(probes, seen, cfg)
-    const parsed = parseJsoncFile(cfg)
+    const parsed = probeReadFile(probes, seen, cfg) ? parseJsoncFile(cfg) : null
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       complete = false
       return {}
@@ -1247,6 +1248,7 @@ export function collectTs7Probes(
 export function probesMatch(beforeProbes: readonly ProbeEntry[], afterProbes: readonly ProbeEntry[]): boolean {
   const afterMap = new Map<string, string | boolean>()
   for (const [kind, target, value] of afterProbes) {
+    if (kind === 'realpath' && value === false) return false
     afterMap.set(kind + '\0' + target, value)
   }
   for (const [kind, target, value] of beforeProbes) {

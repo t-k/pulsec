@@ -1,7 +1,7 @@
 import { hash } from 'node:crypto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -446,7 +446,7 @@ test('TS 7 probes scoped package manifests above listed declaration directories'
   const { dir } = makeFakeTs7Project(t)
   const listed = ['node_modules/@scope/pkg/types/index.d.ts']
   const { probes } = collectTs7Probes([], {}, null, [], dir, listed)
-  const manifests = probes.filter(([kind]) => kind === 'readFile').map(([, path]) => path)
+  const manifests = probes.filter(([kind]) => kind === 'fileExists').map(([, path]) => path)
   assert.ok(manifests.includes(join(dir, 'node_modules/@scope/pkg/package.json')))
   assert.ok(manifests.includes(join(dir, 'package.json')))
 })
@@ -2015,3 +2015,69 @@ for (const [label, spec, files, cacheable, mutate] of [
     }
   })
 }
+
+for (const unreadable of [false, true]) {
+  test('TS7 relative extends candidate appears: ' + (unreadable ? 'unreadable' : '[null]'), t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const { dir } = enterFakeTs7Project(t, {
+      files: {
+        'app/tsconfig.json': JSON.stringify({ extends: './configs/base', files: ['main.ts'], compilerOptions: { types: [] } }),
+        'app/main.ts': 'export const v: string = null;',
+        'app/configs/base.json': looseConfig,
+      },
+    })
+    const tsconfig = join(dir, 'app/tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const memory = createProject({ tsconfig })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(createProject(options).check(), [])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), [])
+    assert.equal(warm.stats.hits, 1)
+    const candidate = join(dir, 'app/configs/base')
+    writeFileSync(candidate, unreadable ? strictConfig : '[null]')
+    const mode = statSync(candidate).mode & 0o777
+    try {
+      if (unreadable) {
+        chmodSync(candidate, 0)
+        try {
+          readFileSync(candidate)
+          return t.skip('This user can read mode 000 files')
+        } catch (error) {
+          assert.equal((error as NodeJS.ErrnoException).code, 'EACCES')
+        }
+      }
+      const fresh = createProject({ tsconfig }).check()
+      for (const project of [memory, createProject(options)]) {
+        const updated = project.check()
+        assert.equal(project.stats.hits, 0)
+        assert.deepEqual(updated, fresh)
+      }
+    } finally {
+      if (unreadable) chmodSync(candidate, mode)
+    }
+  })
+}
+
+test('TS7 rejects failed realpath replay and does not cache unresolved probes', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t)
+  const tsconfig = join(dir, 'tsconfig.json')
+  const project = createProject({ tsconfig })
+  project.check()
+  project.check()
+  assert.equal(project.stats.hits, 1)
+  const native = realpathSync.native
+  t.mock.method(realpathSync, 'native', (path, ...args) => {
+    if (path === tsconfig) throw new Error('realpath unavailable')
+    return native(path, ...args)
+  })
+  project.check()
+  project.check()
+  assert.equal(getInvocations().length, 3)
+  assert.equal(project.stats.hits, 1)
+})

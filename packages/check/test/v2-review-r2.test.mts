@@ -825,3 +825,35 @@ for (const valid of [true, false]) {
     `, valid ? 0 : 2322)
   }
 }
+
+for (const valid of [false, true]) {
+  const expected = valid ? 0 : 'unsupported'
+  check(`r24b instantiated weak target valid=${valid}`, `
+    interface Row { s: string${valid ? '; n: number' : ''} }
+    interface Options<T> { n?: T }
+    interface D { tag(): Options<number> }
+    class C implements D { tag(): Row { return { s: ""${valid ? ', n: 0' : ''} } } }
+  `, expected)
+  check(`r24b private owner valid=${valid}`, `
+    class Token { private n: number = 0 }
+    interface Box<T> { n: T }
+    interface D { tag(): Token }
+    declare const box: Box<number>
+    class C implements D { tag(): ${valid ? 'Token' : 'Box<number>'} { return ${valid ? 'new Token()' : 'box'} } }
+  `, expected)
+  check(`r24b callback result constraint valid=${valid}`, `
+    interface D { tag(): () => string }
+    class C<T extends ${valid ? 'string' : 'string | number'}> implements D { tag(): () => T { throw 0 } }
+  `, expected)
+  for (const [name, actual, target] of [
+    ['readonly', valid ? 'readonly unknown[]' : 'unknown[]', 'readonly unknown[]'],
+    ['sink', valid ? 'Sink<string>' : 'Sink<unknown>', valid ? 'Sink<unknown>' : 'Sink<string>'],
+    ['parameter', valid ? 'unknown' : 'string', valid ? 'string' : 'unknown'],
+  ]) {
+    check(`r24b rest tuple ${name} valid=${valid}`, `
+      interface Sink<T> { put: (v: T) => void }
+      declare function run(...xs: [${actual}, ...number[]]): number
+      function wrap(): (...xs: [${target}, ...number[]]) => number { return run }
+    `, expected)
+  }
+}

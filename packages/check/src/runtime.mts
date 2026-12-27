@@ -120,7 +120,7 @@ function query(kind: string, path: string): unknown {
   try {
     switch (kind) {
       case 'readFile':
-        return readFileSync(path)
+        return statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path) : undefined
       case 'directoryExists':
         return !!statSync(path, { throwIfNoEntry: false })?.isDirectory()
       case 'fileExists':
@@ -137,7 +137,6 @@ function query(kind: string, path: string): unknown {
         throw new Error('Unknown probe')
     }
   } catch {
-    if (kind === 'realpath') return path
     if (kind === 'entries') return { files: [], directories: [] }
     if (kind === 'getDirectories') return []
     if (kind === 'directoryExists' || kind === 'fileExists') return false
@@ -146,13 +145,18 @@ function query(kind: string, path: string): unknown {
 }
 
 function fingerprint(value: unknown): string | boolean {
+  if (value === undefined) return false
   if (Buffer.isBuffer(value)) return digest(value)
   if (typeof value === 'boolean') return value
   return keyOf([value])
 }
 
 function valid(probes: readonly ProbeEntry[]): boolean {
-  return probes.every(([kind, path, expected]) => fingerprint(query(kind, path)) === expected)
+  return probes.every(([kind, path, expected]) => {
+    const value = query(kind, path)
+    if (kind === 'realpath' && value === undefined) return false
+    return fingerprint(value) === expected
+  })
 }
 
 function decode(bytes: Buffer | undefined): string | undefined {
@@ -184,7 +188,7 @@ function observe(overlay?: Map<string, string>) {
     if (!memo.has(key)) {
       const value = query(kind, path)
       probes.push([kind, path, fingerprint(value)])
-      memo.set(key, value)
+      memo.set(key, kind === 'realpath' && value === undefined ? path : value)
     }
     return memo.get(key)
   }
@@ -319,7 +323,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-22',
+        'check-ts7-23',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -360,7 +364,7 @@ export function createSession(options: ProjectOptions = {}): Session {
         if (preTargets.has(kind + '\0' + target)) return true
         try {
           const st = statSync(target, { throwIfNoEntry: false })
-            ?? ((kind === 'readFile' && target === join(dirname(target), 'package.json')) ||
+            ?? ((kind === 'fileExists' && target === join(dirname(target), 'package.json')) ||
                 (kind === 'entries' && target === join(dirname(target), 'node_modules'))
               ? statSync(dirname(target), { throwIfNoEntry: false })
               : undefined)
