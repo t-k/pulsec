@@ -115,16 +115,10 @@ function configKey(subpath: string): string | null {
   return safePath(path) ? './' + path : null
 }
 
-function hasUnsupportedCondition(value: unknown): boolean {
-  if (!value || typeof value !== 'object') return false
-  return Object.entries(value).some(([key, branch]) =>
-    matchesTypes(key) === undefined || hasUnsupportedCondition(branch))
-}
-
 function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = false): string[] {
   const key = configKey(subpath)
   const files: string[] = []
-  if (!key || hasUnsupportedCondition(exportsField)) return files
+  if (!key) return files
   const blocked = matchExport(exportsField, key, files)
   if (retryJson && !blocked && !files.length && key !== '.' && !key.endsWith('.json')) {
     matchExport(exportsField, key + '.json', files)

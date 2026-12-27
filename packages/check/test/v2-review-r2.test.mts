@@ -305,7 +305,13 @@ for (const predicateFirst of [true, false]) {
 }
 
 for (const property of ['length?: string', 'name?: number', 'prototype?: string', 'arguments?: string',
-  'caller?: string', 'apply?: string', 'bind?: string', 'call?: string', 'toString?: string']) {
+  'caller?: string', 'apply?: string', 'bind?: string', 'call?: string', 'toString?: string',
+  'valueOf?: string', 'hasOwnProperty?: string', 'isPrototypeOf?: string', 'propertyIsEnumerable?: string',
+  'toLocaleString?: string', 'constructor?: string', '__proto__?: string']) {
+  check(`function variable defers optional ${property}`, `
+    declare const source: () => number;
+    export const f: { (): number; ${property} } = source;
+  `, 'unsupported')
   check(`async generator defers optional ${property}`, `
     export function set(o: { f: { (): AsyncIterableIterator<number>; ${property} } }) {
       o.f = async function*() {};
@@ -320,3 +326,18 @@ for (const property of ['length?: string', 'name?: number', 'prototype?: string'
     `, 'unsupported')
   }
 }
+
+for (const [source, target] of [['y is string', 'x is string'], ['x is string', 'asserts x is string'], ['void', 'asserts x']]) {
+  check(`overloaded guard defers ${source} assigned to ${target}`, `
+    declare const g: <T>(x: unknown, y: unknown) => ${source};
+    export const a: {
+      guard<T>(x: unknown, y: number): ${target};
+      guard<T>(x: unknown, y: string): ${target};
+    } = { guard: g };
+  `, 'unsupported')
+}
+
+check('function variable can omit a custom optional property', `
+  declare const source: () => number;
+  export const f: { (): number; tag?: string } = source;
+`)

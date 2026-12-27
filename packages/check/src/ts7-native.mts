@@ -523,7 +523,7 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
   }
 }
 
-function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>, version?: string): string | null {
+function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>, version: string | undefined, onUnsupported: () => void): string | null {
   if (typeof spec !== 'string' || !spec) return null
   const baseDir = dirname(fromFile)
   if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../') || isAbsolute(spec)) {
@@ -542,7 +542,7 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       probeReadFile(probes, seen, manifest)
       const present = isFile(manifest)
       const pkg = present ? JSON.parse(readFileSync(manifest, 'utf8')) : {}
-      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath, version)) {
+      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath, version, onUnsupported)) {
         probeReadFile(probes, seen, file)
         if (isFile(file)) return file
       }
@@ -658,14 +658,14 @@ function* relativeSpecifiers(source: string): Generator<string> {
   function hasCommentDependency(comment: string): boolean {
     // Standard library comments also document the empty expression `import()`.
     return referencePath.test(comment) ||
-      (relativeLiteral.test(comment) && /<reference\b|\bimport\s*\((?!\s*\))/i.test(comment))
+      (relativeLiteral.test(comment) && /<reference\b|@import\b|\bimport[\s\u0085\u200b]*\((?![\s\u0085\u200b]*\))/i.test(comment))
   }
   const word = /[\w$]+/y
   let previous = ''
   let current = ''
   for (let i = 0; i < source.length;) {
     const ch = source[i]
-    if (/\s/.test(ch)) {
+    if (/[\s\u0085\u200b]/.test(ch)) {
       i++
       continue
     }
@@ -744,7 +744,7 @@ function loadEffectiveTsconfig(
     if (parsed.extends !== undefined) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
       for (const ext of list) {
-        const target = resolveExtendsPath(cfg, ext, probes, seen, version)
+        const target = resolveExtendsPath(cfg, ext, probes, seen, version, () => { complete = false })
         if (target) {
           Object.assign(merged, visit(target))
         } else {
@@ -1054,6 +1054,7 @@ export function collectTs7Probes(
     } else {
       const packages = new Map<string, Set<string>>()
       const scopes = new Set<string>()
+      const typesFallbacks = new Set<string>()
       for (const f of listedFiles) {
         if (!f) continue
         const full = resolve(cwd, f)
@@ -1075,9 +1076,14 @@ export function collectTs7Probes(
           if (name === '@types' && child) {
             // A declaration in the original package takes priority over @types.
             const modules = full.slice(0, index + marker.length)
-            const realName = child.replace(/^(.+?)__(.+)$/, '@$1/$2')
+            const realName = child.replace(/^(.+?)__(.+)$/, '@$1' + sep + '$2')
+            if (realName.startsWith('@')) scopes.add(realName.split(sep)[0])
+            typesFallbacks.add(realName)
+            if (!packages.has(realName)) packages.set(realName, new Set())
             const realRoot = join(modules, realName)
             const relativeDir = relative(root, dirname(full))
+            // --listFiles does not identify the original deep import or its lookup order.
+            if (relativeDir) complete = false
             for (let dir = join(realRoot, relativeDir); isWithinDir(dir, realRoot); dir = dirname(dir)) {
               probeEntries(probes, entries, dir)
               if (dir === realRoot) break
@@ -1116,6 +1122,10 @@ export function collectTs7Probes(
         function probePackage(modules: string, pkg: string) {
           const roots = packages.get(pkg)
           if (!roots) return
+          if (typesFallbacks.has(pkg)) {
+            complete = false
+            return
+          }
           const root = join(modules, pkg)
           if (roots.size !== 1 || !roots.has(root)) return probeSubdirectories(root, 0)
           const listing = probeEntries(probes, entries, root)

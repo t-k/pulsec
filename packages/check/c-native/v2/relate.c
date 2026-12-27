@@ -1906,7 +1906,13 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
       !b->base && !b->construct && !b->number_index) {
     for (Property *p = b->properties; p; p = p->next)
-      if (!p->optional || p->owner)
+      if (!p->optional || p->owner ||
+          eq(p->name, "length") || eq(p->name, "name") || eq(p->name, "prototype") ||
+          eq(p->name, "arguments") || eq(p->name, "caller") || eq(p->name, "apply") ||
+          eq(p->name, "bind") || eq(p->name, "call") || eq(p->name, "toString") ||
+          eq(p->name, "valueOf") || eq(p->name, "hasOwnProperty") || eq(p->name, "isPrototypeOf") ||
+          eq(p->name, "propertyIsEnumerable") || eq(p->name, "toLocaleString") ||
+          eq(p->name, "constructor") || eq(p->name, "__proto__"))
         return incomplete(unknown);
   }
   if (a->kind == TYPE_FUNCTION && a->signature && !a->signature->overload && !a->signature->generic &&

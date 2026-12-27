@@ -14989,11 +14989,14 @@ static bool erased_application(Checker *c, TypeId wide, TypeId instance, unsigne
       erased_application(c, x->result, y->result, depth + 1);
 }
 
-/* A bare function can omit optional fields only when they are not Function members. */
+/* A bare function can omit optional fields only when they are not Function or Object members. */
 #define CAN_OMIT_FUNCTION_PROPERTY(p) ((p)->optional && \
     !eq((p)->name, "length") && !eq((p)->name, "name") && !eq((p)->name, "prototype") && \
     !eq((p)->name, "arguments") && !eq((p)->name, "caller") && !eq((p)->name, "apply") && \
-    !eq((p)->name, "bind") && !eq((p)->name, "call") && !eq((p)->name, "toString"))
+    !eq((p)->name, "bind") && !eq((p)->name, "call") && !eq((p)->name, "toString") && \
+    !eq((p)->name, "valueOf") && !eq((p)->name, "hasOwnProperty") && !eq((p)->name, "isPrototypeOf") && \
+    !eq((p)->name, "propertyIsEnumerable") && !eq((p)->name, "toLocaleString") && \
+    !eq((p)->name, "constructor") && !eq((p)->name, "__proto__"))
 
 static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) {
   TypeId defined = without(c, want, TYPE_UNDEFINED);
@@ -22780,8 +22783,9 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
       } else if (all_ok && xs->this_type && !ys->this_type) {
         all_ok = false;
       }
-      if (all_ok && (xs->predicate || ys->predicate))
-        all_ok = xs->predicate && ys->predicate &&
+      if (all_ok && (xs->predicate || ys->predicate || xs->asserts || ys->asserts))
+        all_ok = xs->predicate_index == ys->predicate_index && xs->asserts == ys->asserts &&
+            !!xs->predicate == !!ys->predicate &&
             (xs->predicate == ys->predicate ||
              v2_relate(&c->graph, xs->predicate, ys->predicate) == REL_TRUE);
       for (uint32_t k = 0; all_ok && k < ys->count; k++) {

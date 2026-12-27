@@ -290,11 +290,15 @@ function isIdPartChar(c: number): boolean {
   return NON_ASCII_ID_PART.test(String.fromCharCode(c));
 }
 
+function isDtsWhitespace(c: string): boolean {
+  return /[\s\u0085\u200b]/.test(c);
+}
+
 function skipWsAndComments(text: string, pos: number): number {
   const len = text.length;
   while (pos < len) {
     const c = text[pos];
-    if (/\s/.test(c)) { pos++; continue; }
+    if (isDtsWhitespace(c)) { pos++; continue; }
     if (c === '/' && text[pos + 1] === '/') {
       pos += 2;
       while (pos < len && text[pos] !== '\n' && text[pos] !== '\r' && text[pos] !== '\u2028' && text[pos] !== '\u2029') pos++;
@@ -1527,7 +1531,7 @@ function tokenizeDeclaration(text: string): DeclToken[] {
   };
   while (i < len) {
     const c = text.charCodeAt(i);
-    if (/\s/.test(text[i])) {
+    if (isDtsWhitespace(text[i])) {
       i++;
     } else if (c === 47 && text.charCodeAt(i + 1) === 47) {
       i += 2;

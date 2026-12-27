@@ -1466,6 +1466,9 @@ test('TS 7 declines snapshots for inherited rootDirs', t => {
 for (const [name, specifier, prefix, include, unresolved] of [
   ['versioned config', '', '', undefined, false],
   ['types package', 'q/dir/lib', '', undefined, false],
+  ['types package index', 'q/dir/lib', '', undefined, false],
+  ['types package exports', 'q/dir/lib', '', undefined, false],
+  ['types package nearer', 'q/dir/lib', '', undefined, false],
   ['deep package', 'q/dir/lib', '', undefined, false],
   ['empty include', './lib/a', '', [], false],
   ['literal include', './lib/a', '', ['src/a.ts'], true],
@@ -1480,6 +1483,7 @@ for (const [name, specifier, prefix, include, unresolved] of [
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
+    const typesFallback = name.startsWith('types package')
     const stem = specifier.startsWith('.') ? 'src/lib/a' : 'node_modules/q/dir/lib'
     const config = (strictNullChecks: boolean) => JSON.stringify({ compilerOptions: { strictNullChecks } })
     const { dir } = enterFakeTs7Project(t, {
@@ -1489,9 +1493,10 @@ for (const [name, specifier, prefix, include, unresolved] of [
       },
       files: specifier ? {
         'src/a.ts': `${prefix}import { x } from "${specifier}"; const y: string = x;`,
-        ...(name === 'types package' ? {
+        ...(typesFallback ? {
           'node_modules/q/package.json': '{}',
           'node_modules/q/dir/lib.js': '',
+          'node_modules/q/types.d.ts': 'export declare const x: number;',
           'node_modules/@types/q/dir/lib.d.ts': 'export declare const x: string;',
         } : unresolved ? { 'src/lib/other.ts': '' } : { [stem + '/index.d.ts']: 'export declare const x: string;' }),
       } : {
@@ -1507,11 +1512,17 @@ for (const [name, specifier, prefix, include, unresolved] of [
     assert.deepEqual(initial.map(d => d.code), unresolved ? [2307] : [])
     const warm = createProject(options)
     assert.deepEqual(warm.check(), initial)
-    assert.equal(warm.stats.hits, 1)
-    if (specifier) writeFileSync(join(dir, stem + '.d.ts'), 'export declare const x: number;')
-    else writeFileSync(join(dir, 'node_modules/cfg/preferred.json'), config(true))
+    assert.equal(warm.stats.hits, typesFallback ? 0 : 1)
+    if (name === 'types package exports') {
+      writeFileSync(join(dir, 'node_modules/q/package.json'), JSON.stringify({ exports: { './dir/lib': './types.d.ts' } }))
+    } else if (specifier) {
+      const target = name === 'types package index' ? stem + '/index'
+        : name === 'types package nearer' ? 'src/' + stem : stem
+      mkdirSync(join(dir, target, '..'), { recursive: true })
+      writeFileSync(join(dir, target + '.d.ts'), 'export declare const x: number;')
+    } else writeFileSync(join(dir, 'node_modules/cfg/preferred.json'), config(true))
     const updated = warm.check()
-    assert.equal(warm.stats.misses, 1)
+    assert.equal(warm.stats.misses, typesFallback ? 2 : 1)
     const fresh = createProject({ tsconfig }).check()
     assert.deepEqual(fresh.map(d => d.code), [2322])
     assert.deepEqual(updated, fresh)
@@ -1530,18 +1541,21 @@ test('TS 7 scans relative module literals across trivia and skips unrelated lite
         'import(\n`./dynamic/a`);',
         'export * from /* comment */ "./exported/a";',
         'import "./side/a";',
+        'import {x} from\u0085"./nel/a";',
+        'import {y} from\u200b"./zwsp/a";',
       ].join('\n'),
     },
   })
   const { complete, probes } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
   assert.ok(complete)
   const entries = new Set(probes.filter(([kind]) => kind === 'entries').map(([, path]) => path))
-  for (const name of ['required', 'dynamic', 'exported', 'side']) assert.ok(entries.has(join(dir, name)), name)
+  for (const name of ['required', 'dynamic', 'exported', 'side', 'nel', 'zwsp']) assert.ok(entries.has(join(dir, name)), name)
   assert.ok(!entries.has(join(dir, 'ignored')))
 })
 
 for (const [file, source] of [
   ['main.ts', 'const re=/[//]/; import {x} from "./lib/a";'],
+  ['main.js', '/** @import {X} from "./lib/a" */'],
   ['main.js', '/** @type {import("./lib/a").X} */\nexport const y = "s";'],
   ['main.ts', '/// <reference path="./lib/a.d.ts" />'],
   ['main.ts', '/// <reference path="lib/a.d.ts" />'],
@@ -1569,9 +1583,43 @@ for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
       },
     })
     const { complete, probes } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, [declaration])
-    assert.ok(complete)
+    assert.equal(complete, false)
     for (const suffix of ['', '/dir', '/dir/deep']) {
       assert.ok(probes.some(([kind, path]) => kind === 'entries' && path === join(dir, root + suffix)), root + suffix)
     }
+  })
+}
+
+for (const selected of [false, true]) {
+  test('TS 7 declines unsupported config conditions only when visited, selected=' + selected, t => {
+    const branch = { 'types@>=7.1\u3000<8': './preferred.json', require: './base.json' }
+    const { dir } = makeFakeTs7Project(t, {
+      tsconfig: { extends: 'cfg', files: ['main.ts'], include: [] },
+      files: {
+        'main.ts': '',
+        'node_modules/cfg/package.json': JSON.stringify({ exports: { '.': selected ? branch : './base.json', './other': branch } }),
+        'node_modules/cfg/base.json': '{}',
+      },
+    })
+    const { complete, probes } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+    assert.equal(complete, !selected)
+    assert.ok(probes.some(([kind, path]) => kind === 'readFile' && path === join(dir, 'node_modules/cfg/base.json')))
+  })
+}
+
+for (const [file, competitor] of [
+  ['index.d.ts', ''], ['dir/lib.d.ts', ''], ['index.d.ts', 'node_modules'], ['index.d.ts', 'src/node_modules'],
+]) {
+  test('TS 7 checks @types scope fallback ' + file + ' against ' + competitor, t => {
+    const declaration = 'node_modules/@types/scope__q/' + file
+    const { dir } = makeFakeTs7Project(t, {
+      tsconfig: { files: ['src/main.ts'], include: [] },
+      files: {
+        'src/main.ts': '', [declaration]: '',
+        ...(competitor ? { [competitor + '/@scope/q/package.json']: '{}' } : {}),
+      },
+    })
+    const { complete } = collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['src/main.ts', declaration])
+    assert.equal(complete, !competitor && file === 'index.d.ts')
   })
 }

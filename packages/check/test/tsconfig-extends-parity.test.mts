@@ -7,6 +7,8 @@ import analyzer from '../../analyzer/dist/tsconfig-extends.cjs'
 
 const root = resolve('node_modules/@scope/cfg')
 const exportsCases: [string, unknown, string, string[]][] = [
+  ['unselected range', { '.': './base.json', './other': { 'types@>=7.1\n<8': './alt.json' } }, '.', ['./base.json']],
+  ['unsupported fallback', { 'types@>=7.1\u3000<8': './preferred.json', require: './base.json' }, '.', ['./base.json']],
   ['require over import', { import: './esm.json', require: './cjs.json' }, '.', ['./cjs.json']],
   ['import only', { import: './esm.json' }, '.', []],
   ['declaration substitution', { types: './index.d.ts', require: './base.json' }, '.', ['./index.json', './base.json']],
@@ -82,10 +84,10 @@ test('analyzer reloads a virtual package config when a higher-priority candidate
   assert.equal(instance.tsconfig.baseUrl, resolve(pkg, 'new'))
 })
 
-test('unsupported version ranges leave native cache probes incomplete even with a fallback', () => {
+test('unsupported version ranges retain fallback candidates', () => {
   for (const range of ['>=oops', '>=5 || invalid', '>=5 invalid', '06.0']) {
     const field = { '.': { ['types@' + range]: './new.json', require: './base.json' } }
-    assert.deepEqual(check.packageTsconfigCandidates(root, { exports: field }, '.'), [], range)
+    assert.deepEqual(check.packageTsconfigCandidates(root, { exports: field }, '.'), [resolve(root, 'base.json')], range)
   }
 })
 
@@ -140,12 +142,12 @@ for (const [condition, target, candidate] of parityCases) {
   })
 }
 
-test('check requires a known compiler and valid ranges even in inactive branches', () => {
+test('check skips inactive branches', () => {
   const candidates = (condition: string, version?: string) => check.packageTsconfigCandidates(root, {
     exports: { require: './base.json', import: { [condition]: './other.json' } },
   }, '.', version)
-  assert.deepEqual(candidates('types@>=7.1'), [])
-  assert.deepEqual(candidates('types@>=7.1 || invalid', '7.1.2'), [])
+  assert.deepEqual(candidates('types@>=7.1'), [resolve(root, 'base.json')])
+  assert.deepEqual(candidates('types@>=7.1 || invalid', '7.1.2'), [resolve(root, 'base.json')])
   assert.deepEqual(candidates('types@>=7.1', '7.1.2'), [resolve(root, 'base.json')])
 })
 
@@ -155,7 +157,7 @@ for (const [name, api] of Object.entries({ check, vite, analyzer })) {
       ['types@' + range]: './preferred.json', require: './base.json',
     }, '.', false, '7.1.2')
     for (const range of ['>=7.1\u3000<8', '>=7.1\u00a0<8', '\u00a0<8', '<4294967296', '<2147483648', '<8.2147483648', '<8.0.2147483648']) {
-      assert.deepEqual(candidates(range), [], range)
+      assert.deepEqual(candidates(range), ['./base.json'], range)
     }
     assert.deepEqual(candidates('>=6\t<2147483647'), ['./preferred.json', './base.json'])
   })
