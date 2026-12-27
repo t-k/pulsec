@@ -461,3 +461,75 @@ check('r16 P1-2 local function without an expando still reports TS2559', `
     const f: { tag?: number } = source;
   }
 `, 2559)
+
+const localSource = (body: string) => `
+  export function example(): void {
+    function source(): number { return 1 }
+    ${body}
+  }
+`
+
+check('r17 P1-1 uncertain receiver', `
+  declare function run(this: { fn: { other?: string }; run: unknown }): void;
+  ${localSource('source.tag = 1; const obj = { fn: source, run: run }; obj.run();')}
+`, 'unsupported')
+check('r17 P1-1 compatible receiver', `
+  declare function run(this: { fn: number; run: unknown }): void;
+  const obj = { fn: 1, run: run }; obj.run();
+`)
+
+check('r17 P1-2 later callable property', localSource('const f: { (): number; tag?: string } = source; source.tag = 1;'), 'unsupported')
+check('r17 P1-2 callable without later writes', localSource('const f: { (): number; tag?: string } = source;'))
+for (const signature of ['', '(): number;']) {
+  check(`r17 P1-2 later top-level symbol ${signature}`, `
+    declare const key: unique symbol;
+    function source(): number { return 1 }
+    const f: { ${signature} tag?: string } = source;
+    source.tag = key;
+  `, 'unsupported')
+}
+check('r17 P1-2 top-level symbol read after write', `
+  declare const key: unique symbol;
+  function source(): number { return 1 }
+  source.tag = key;
+  const f: typeof key = source.tag;
+`)
+check('r17 P1-3 mutable property widens', localSource('source.tag = 1; const f: 1 = source.tag;'), 2322)
+check('r17 P1-3 const assertion preserves literal', localSource('source.tag = 1 as const; const f: 1 = source.tag;'))
+
+for (const key of ['length', 'toString', 'extra']) {
+  check(`r17 P1-4 constructor with optional ${key}`, `
+    declare const g: { new (): object; tag: number };
+    declare function use(x: { tag: number; ${key}?: string }): void;
+    use(g);
+  `, key === 'extra' ? 0 : 'unsupported')
+}
+
+for (const exact of [false, true]) {
+  check(`r17 P1-5 callable assignment exact=${exact}`, `
+    declare const g: { <T>(x: T): T; tag: undefined };
+    export const f: { <U>(x: U): U; tag?: number } = g;
+  `, exact ? 'unsupported' : 0, exact)
+  check(`r17 P1-5 record argument exact=${exact}`, `
+    declare const g: { (): number; tag: number; other: undefined };
+    declare function use(x: { tag: number; other?: string }): void;
+    use(g);
+  `, exact ? 'unsupported' : 0, exact)
+}
+
+for (const requirement of ['new (): object;', '[k: number]: string;', '']) {
+  check(`r17 P1-6 generic callable requires ${requirement || 'tag only'}`, `
+    declare const g: { <T>(x: T): T; tag: number };
+    declare function use(x: { ${requirement} tag: number }): void;
+    use(g);
+  `, requirement ? 'unsupported' : 0)
+}
+
+for (const receiver of ['number', 'string']) {
+  for (const target of [`<U>(this: ${receiver}, x: U) => U`, `{ <U>(this: ${receiver}, x: U): U }`]) {
+    check(`r17 P1-7 generic receiver ${target}`, `
+      declare function g<T>(this: string, x: T): T;
+      export const f: ${target} = g;
+    `, receiver === 'string' ? 0 : 'unsupported')
+  }
+}

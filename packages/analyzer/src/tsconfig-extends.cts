@@ -67,10 +67,10 @@ function matchesTypes(key: string): boolean | undefined {
 }
 
 // A null branch stops traversal, including fallbacks in enclosing conditions.
-function target(value: unknown, files: string[], capture?: string): boolean {
+function target(value: unknown, files: string[], expand?: (value: string) => string): boolean {
   if (value === null) return true
   if (typeof value === 'string') {
-    const file = capture === undefined ? value : value.replaceAll('*', () => capture)
+    const file = expand ? expand(value) : value
     // TS loadModuleFromFileNoImplicitExtensions only probes JSON for these suffixes.
     const candidate = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
     if (file.startsWith('./') && candidate.endsWith('.json') && safePath(candidate.slice(2))) files.push(candidate)
@@ -80,7 +80,7 @@ function target(value: unknown, files: string[], capture?: string): boolean {
   // TypeScript also enables types for config lookup. Manifest order determines priority.
   for (const [key, branch] of Object.entries(value)) {
     if (!Array.isArray(value) && !['require', 'types', 'node', 'default'].includes(key) && !matchesTypes(key)) continue
-    if (target(branch, files, capture)) return true
+    if (target(branch, files, expand)) return true
   }
   return false
 }
@@ -91,13 +91,21 @@ function matchExport(field: unknown, subpath: string, files: string[]): boolean 
     const keys = Object.keys(map)
     if (keys.some(key => key.startsWith('.'))) {
       if (Object.hasOwn(map, subpath)) return target(map[subpath], files)
-      const patterns = keys.filter(key => key.startsWith('./') && key.includes('*'))
-      patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
+      const patterns = keys.filter(key => key.startsWith('./') &&
+        (key.includes('*') || (key.endsWith('/') && subpath.startsWith(key))))
+      const specificity = (key: string) => key.indexOf('*') + 1 || key.length
+      patterns.sort((a, b) => specificity(b) - specificity(a) ||
+        Number(a.includes('*')) - Number(b.includes('*')) || b.length - a.length)
       for (const pattern of patterns) {
+        if (!pattern.includes('*')) {
+          const rest = subpath.slice(pattern.length)
+          return target(map[pattern], files, value => value.endsWith('/') ? value + rest : '')
+        }
         const [prefix, suffix, extra] = pattern.split('*')
         if (extra !== undefined || subpath.length < pattern.length - 1) continue
         if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
-          return target(map[pattern], files, subpath.slice(prefix.length, subpath.length - suffix.length))
+          const capture = subpath.slice(prefix.length, subpath.length - suffix.length)
+          return target(map[pattern], files, value => value.replaceAll('*', () => capture).replace(/\/+/g, '/'))
         }
       }
       return false

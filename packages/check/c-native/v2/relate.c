@@ -1740,8 +1740,12 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       b = &projection;
     }
   }
+  /* Class instances also carry a back-reference to their constructor. */
+  if (a->kind == TYPE_RECORD && a->construct && a->construct >= g->count)
+    return incomplete(unknown);
+  bool construct_signature = a->kind == TYPE_RECORD && a->construct && g->types[a->construct].kind != TYPE_CLASS;
   /* A pure call signature is checked by the function relation below. */
-  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && a->signature && !b->signature)) &&
+  if ((a->kind == TYPE_FUNCTION || (a->kind == TYPE_RECORD && (a->signature || construct_signature) && !b->signature)) &&
       b->kind == TYPE_RECORD && b->properties &&
       !b->base && !b->construct && !b->number_index) {
     bool all_optional = true;
@@ -1808,7 +1812,7 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
     indexed |= !a->base && a->fresh && !a->incomplete && b->base == TYPE_UNKNOWN && !b->incomplete;
     bool source_indexed = a->base && a->base != TYPE_UNKNOWN && !b->base && a->properties && b->properties && !a->incomplete && !b->incomplete;
     indexed |= source_indexed;
-    if (a->incomplete || b->incomplete || (!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || b->signature)
+    if (a->incomplete || b->incomplete || (!indexed && ((a->base && g->types[a->base].kind != TYPE_COLLECTION) || b->base)) || a->signature || construct_signature || b->signature)
       return incomplete(unknown);
     bool common = false;
     Relation result = REL_TRUE;

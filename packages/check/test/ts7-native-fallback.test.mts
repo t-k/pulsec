@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1593,6 +1593,31 @@ for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
     for (const suffix of ['', '/dir', '/dir/deep']) {
       assert.ok(probes.some(([kind, path]) => kind === 'entries' && path === join(dir, root + suffix)), root + suffix)
     }
+  })
+}
+
+for (const [specifier, exports] of [
+  ['cfg/preset', { './preset*': { types: './configs/*/tsconfig.json', require: './base.json' }, './*': './configs/tsconfig.json' }],
+  ['cfg/preset/tsconfig.json', { './preset/': './configs/', './*': './base.json' }],
+] as const) {
+  test('TS 7 persistent cache tracks the selected config for ' + specifier, t => {
+    const config = 'node_modules/cfg/configs/tsconfig.json'
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      tsconfig: { extends: specifier, files: ['src/main.ts'], include: [] },
+      files: {
+        'src/main.ts': '',
+        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/base.json': '{}',
+        [config]: '{}',
+      },
+    })
+    const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+    createProject(options).check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, config), '{"compilerOptions":{"strict":true}}')
+    createProject(options).check()
+    assert.equal(getInvocations().length, 2)
   })
 }
 
