@@ -380,3 +380,26 @@ test('R4 #13 a postfix update ends before a define on the next line', () => {
     assert.match(prefix.code, /FLAG/);
   }
 });
+
+test('R5 #5 a class immediately after a switch label binds its name', () => {
+  for (const label of ['case 0', 'default']) {
+    sameBody(`switch(0){${label}:class undefined{} return typeof undefined}`);
+    sameBody(`switch(0){${label}:class FLAG{} return typeof FLAG}`, { define: { FLAG: '0' } });
+  }
+});
+
+test('R5 #13 a closure can read a binding introduced by a later direct eval', () => {
+  const source = '(function(){const read=()=>FLAG;eval("var FLAG=7");return read()})()';
+  const { code } = minify(source, { module: false, define: { FLAG: '0' } });
+  assert.equal(runInNewContext(code), 7, code);
+});
+
+test('R5 #14 syntax compression preserves method bodies without identifier analysis', () => {
+  for (const expr of ['null||', 'true&&', 'null??']) {
+    sameBody(`const o=${expr}{if(v){return v}};return o.if(7)`, { identifiers: false, syntax: true });
+  }
+});
+
+test('R5 #15 from after a quoted namespace export is a keyword', async () => {
+  await sameModule(`const from=0;export * as "ns" from "${dep}";export default from`);
+});

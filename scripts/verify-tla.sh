@@ -2,6 +2,20 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# Validate before starting tools or entering the worker throttle.
+JOBS=${PULSEC_VERIFY_JOBS-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+case "$JOBS" in
+  ''|*[!0-9]*) valid=0 ;;
+  *) valid=1 ;;
+esac
+if [ "$valid" = 0 ] || ! [ "$JOBS" -gt 0 ] 2>/dev/null; then
+  echo "PULSEC_VERIFY_JOBS must be a positive integer (got '$JOBS')" >&2
+  exit 2
+fi
+if [ -z "${PULSEC_VERIFY_JOBS+x}" ] && [ "$JOBS" -gt 4 ]; then
+  JOBS=4
+fi
+
 no_cache=${PULSEC_VERIFY_NOCACHE:-0}
 for arg in "$@"; do
   case "$arg" in
@@ -31,21 +45,6 @@ sha256_stdin() {
   fi
 }
 
-detect_jobs() {
-  if [ -n "${PULSEC_VERIFY_JOBS:-}" ]; then
-    echo "$PULSEC_VERIFY_JOBS"
-    return
-  fi
-  n=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
-  if [ "$n" -gt 4 ] 2>/dev/null; then
-    n=4
-  elif [ "$n" -lt 1 ] 2>/dev/null; then
-    n=1
-  fi
-  echo "$n"
-}
-
-JOBS=$(detect_jobs)
 CACHE_DIR="build/tla-cache"
 mkdir -p "$CACHE_DIR"
 tmp=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")

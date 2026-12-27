@@ -36,7 +36,8 @@ export interface SharedAssembleModule {
 function loadSharedAssemble(loadPulsecDts?: () => { __internal?: Partial<SharedAssembleModule> }): SharedAssembleModule {
   if (!loadPulsecDts && !__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
-      return require('../../../dist/dts-assemble.cjs') as SharedAssembleModule;
+      const local = require('../../../dist/dts-assemble.cjs') as SharedAssembleModule;
+      if ((local.symbolGraphVersion ?? 0) >= 3) return local;
     } catch (err) {
       if (!err || (err as NodeError).code !== 'MODULE_NOT_FOUND') throw err;
     }
@@ -46,7 +47,7 @@ function loadSharedAssemble(loadPulsecDts?: () => { __internal?: Partial<SharedA
       ? loadPulsecDts()
       : (require('pulsec/dts') as { __internal?: Partial<SharedAssembleModule> });
     const internal = pulsecDts && pulsecDts.__internal;
-    if (internal && internal.symbolGraphVersion === 2 && typeof internal.assembleBundle === 'function') {
+    if (internal && (internal.symbolGraphVersion ?? 0) >= 3 && typeof internal.assembleBundle === 'function') {
       return internal as SharedAssembleModule;
     }
   } catch (err) {

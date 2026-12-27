@@ -554,14 +554,19 @@ static const char *contained_file(Arena *a, const char *root, const char *path) 
 
 /* TypeScriptが型を読むファイル。JavaScriptを指すパスは、隣の型宣言へ読み替える。JavaScript自体は返さない。 */
 static const char *typed_file(Arena *a, const char *path, bool implicit_extension) {
-  if (ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts"))
-    return regular(path) ? path : NULL;
   size_t n = strlen(path), cut = js_extension_len((const uint8_t *)path, n);
+  if (ends(path, ".d.ts"))
+    cut = 5;
+  else if (ends(path, ".d.mts") || ends(path, ".d.cts"))
+    cut = 6;
+  else if (ends(path, ".ts") || ends(path, ".tsx") || ends(path, ".mts") || ends(path, ".cts"))
+    return regular(path) ? path : NULL;
   if (!cut && !implicit_extension)
     return NULL;
   static const char *const plain[] = {".ts", ".tsx", ".d.ts", NULL}, *const jsx[] = {".tsx", ".ts", ".d.ts", NULL},
                     *const esm[] = {".mts", ".d.mts", NULL}, *const cjs[] = {".cts", ".d.cts", NULL};
-  const char *const *extensions = ends(path, ".mjs") ? esm : ends(path, ".cjs") ? cjs : ends(path, ".jsx") ? jsx : plain;
+  const char *const *extensions = ends(path, ".mjs") || ends(path, ".d.mts") ? esm :
+                                   ends(path, ".cjs") || ends(path, ".d.cts") ? cjs : ends(path, ".jsx") ? jsx : plain;
   for (; *extensions; extensions++) {
     char *candidate = format(a, "%.*s%s", (int)(n - cut), path, *extensions);
     if (regular(candidate))
@@ -704,7 +709,8 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       }
     }
     /* .mjsと.cjsの型は、対応する.mts・.ctsと、その宣言ファイルだけが持つ。拡張子を省いた指定子には補わない。 */
-    if (relative && (mode == LOOKUP_NODE_IMPORT || ends(base, ".jsx")))
+    if (relative && (mode == LOOKUP_NODE_IMPORT || ends(base, ".jsx") ||
+                     ends(base, ".d.ts") || ends(base, ".d.mts") || ends(base, ".d.cts")))
       return typed_file(a, base, false);
     bool esm = ends(base, ".mjs"), cjs = ends(base, ".cjs"), jsx = ends(base, ".jsx");
     if (ends(base, ".js") || esm || cjs || jsx)
@@ -742,8 +748,10 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       char *joined = join(a, base, entry);
       const char *candidate = joined;
       if (!config && !regular(joined)) {
-        candidate = typed_file(a, joined, true);
-        if (!candidate && directory(joined))
+        const char *type = value(pkg, "type");
+        bool implicit = mode != LOOKUP_NODE_IMPORT || !type || !eq(type, "module");
+        candidate = typed_file(a, joined, implicit);
+        if (implicit && !candidate && directory(joined))
           candidate = typed_file(a, join(a, joined, "index"), true);
       }
       found = contained_file(a, base, candidate);
@@ -1467,7 +1475,10 @@ static Module *first_candidate(Project *p, const char *dir, const char *spec) {
   }
   char *path = join(a, dir, spec);
   size_t n = strlen(path), cut = js_extension_len((const uint8_t *)path, n);
-  if (cut) {
+  if (ends(path, ".d.ts") || ends(path, ".d.mts") || ends(path, ".d.cts")) {
+    const char *ext = strrchr(path, '.');
+    path = format(a, "%.*s%s", (int)(ext - path - 2), path, ext);
+  } else if (cut) {
     const char *ext = ends(path, ".mjs") ? ".mts" : ends(path, ".cjs") ? ".cts" : ends(path, ".jsx") ? ".tsx" : ".ts";
     path = format(a, "%.*s%s", (int)(n - cut), path, ext);
   } else if (!ends(path, ".ts") && !ends(path, ".tsx") && !ends(path, ".mts") && !ends(path, ".cts"))
@@ -1687,7 +1698,8 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     edge->target = first_candidate(p, dir, edge->spec);
     if (!edge->target) {
       LookupMode mode = config->node_format ? (m->disallow_import_meta ? LOOKUP_NODE_REQUIRE : LOOKUP_NODE_IMPORT)
-                        : config->bundler && config->module && !strcasecmp(config->module, "commonjs") ? LOOKUP_BUNDLER_REQUIRE
+                        : config->bundler && (ends(m->path, ".cts") ||
+                          (!ends(m->path, ".mts") && config->module && !strcasecmp(config->module, "commonjs"))) ? LOOKUP_BUNDLER_REQUIRE
                         : config->bundler ? LOOKUP_BUNDLER
                         : LOOKUP_NODE10;
       target = locate(a, dir, edge->spec, false, mode);
@@ -2223,9 +2235,14 @@ bool load_project(Project *p, const char *path) {
       bool declaration_spec = ends(edge->spec, ".d.ts") || ends(edge->spec, ".d.mts") || ends(edge->spec, ".d.cts");
       if (check_spec && ((declaration_spec && edge->spec[0] == '.') ||
                          ((ts_specs || type_only || m->declaration) && (kind == 2u || (kind == 3u && c.has_jsx))))) {
-        /* 指定子が指すファイルそのものに解決できたときだけ受け付ける。nodenextはディレクトリや別の拡張子を補わない。 */
+        /* Explicit declaration imports also permit the corresponding source extension. */
         const char *file = strrchr(edge->spec, '/');
         accepted = file && edge->target && ends(edge->target->path, file);
+        if (!accepted && file && edge->target && declaration_spec && type_only) {
+          const char *ext = strrchr(file, '.');
+          const char *source = ends(file, ".d.ts") && edge->target->tsx ? ".tsx" : ext;
+          accepted = ends(edge->target->path, format(a, "%.*s%s", (int)(ext - file - 2), file, source));
+        }
       }
       if (!p->lint && !edge->reference && !type_only && edge->target &&
           is_relative_or_abs_spec((uint8_t)edge->spec[0])) {

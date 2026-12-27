@@ -935,6 +935,13 @@ function resolveTsconfigExtends(fromDir: string, spec: string, inputs: Map<strin
       if (inputs.get(manifest)) {
         try {
           const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+          if (pkg.exports != null) {
+            try {
+              return require.resolve(spec, { paths: [fromDir] });
+            } catch {
+              return null;
+            }
+          }
           if (typeof pkg.tsconfig === 'string') candidates.unshift(path.resolve(root, pkg.tsconfig));
         } catch {
           // Fall back to the conventional config name.

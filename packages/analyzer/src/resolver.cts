@@ -502,6 +502,8 @@ function loadTsconfigChain(
       const target = path.resolve(configDir, ref.path);
       const stat = fs.statSync(target, { throwIfNoEntry: false });
       const file = stat?.isDirectory() ? path.join(target, 'tsconfig.json') : target;
+      // A missing reference may have an arbitrary name outside the tsconfig*.json pattern.
+      configFiles.add(toPosix(file));
       if (!fs.existsSync(file)) continue;
       if (collectedRefs.has(file) || visitingRefs.has(file)) continue;
       visitingRefs.add(file);
@@ -979,7 +981,7 @@ class FastModuleResolver {
   }
 
   /** With `directoryOnly`, only the index file of the directory `basePath` is an answer. */
-  probePath(basePath: string, extRemap: Map<string, string[]> = this.tsExtRemap, directoryOnly = false): string | null {
+  probePath(basePath: string, extRemap: Map<string, string[]> = this.tsExtRemap, directoryOnly = false, exactFirst = false): string | null {
     const accept = (cand: string): string | null => {
       if (this.runtimeOnly && isDeclarationFile(cand)) return null;
       if (!this.fileExists(cand)) return null;
@@ -993,6 +995,10 @@ class FastModuleResolver {
     const ext = path.extname(basePath).toLowerCase();
     const remaps = extRemap.get(ext);
     if (remaps) {
+      if (exactFirst) {
+        const exact = accept(basePath);
+        if (exact) return exact;
+      }
       const stem = basePath.slice(0, -ext.length);
       for (let i = 0; i < remaps.length; i++) {
         const hit = accept(stem + remaps[i]);
@@ -1051,7 +1057,9 @@ class FastModuleResolver {
         const cand = this.fileMap
           ? normalizeVirtualPath(path.posix.isAbsolute(rel) ? rel : path.posix.join(target.baseDir || '.', rel))
           : path.resolve(target.baseDir, rel);
-        const found = this.probePath(cand, extRemap, isDirectorySpec(rel));
+        // Only an extension written in the mapping overrides normal TS substitution.
+        const exactFirst = !entry.wildcard || target.pattern.lastIndexOf('.') > target.pattern.lastIndexOf('*');
+        const found = this.probePath(cand, extRemap, isDirectorySpec(rel), exactFirst);
         if (found) return { hit: found, matchedPattern: true };
       }
       /* TypeScript spec: once the most specific pattern matches, do not fall through to shorter patterns. */

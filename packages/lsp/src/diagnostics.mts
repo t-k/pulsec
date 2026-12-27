@@ -44,6 +44,8 @@ export interface EngineOptions {
 export type Backend = 'native' | 'ts'
 
 export interface SourceResult {
+  /** Includes locations temporarily hidden by edits to their declarations. */
+  relatedPaths?: Set<string>
   diagnostics: LspDiagnostic[]
   fixes: LintFix[]
   /** What produced the result. */
@@ -224,11 +226,13 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     items: readonly TsTypes.DiagnosticRelatedInformation[] | undefined,
     document: TextDocument,
     file: string,
+    paths: Set<string>,
   ): LspDiagnostic['relatedInformation'] {
     const result: NonNullable<LspDiagnostic['relatedInformation']> = []
     for (const item of items ?? []) {
       if (!item.file) continue
       const path = resolve(item.file.fileName)
+      if (path !== file) paths.add(path)
       // The offsets count in the text that was checked, and the editor shows the location in its buffer.
       const { text } = item.file
       const buffer = path === file ? document.text : (overlays.get(path) ?? text)
@@ -251,6 +255,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     document: TextDocument,
     file: string,
     tsconfig: string | undefined,
+    paths: Set<string>,
   ): { covered: boolean; diagnostics: LspDiagnostic[] } {
     let covered = true
     let all: readonly TsTypes.Diagnostic[]
@@ -270,7 +275,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
     })
     const diagnostics = found.map((d): LspDiagnostic => {
       const start = d.start ?? 0
-      const related = relatedInformation(d.relatedInformation, document, file)
+      const related = relatedInformation(d.relatedInformation, document, file, paths)
       return {
         range: document.rangeAt(start, start + (d.length ?? 0)),
         severity: SEVERITY[d.category],
@@ -342,6 +347,7 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       if ((check && !tsconfig) || (rules.length && !lintProject)) return undefined
       // The caller may update its document in the meantime.
       const snapshot = new TextDocument(document.uri, document.version, document.text)
+      const paths = new Set<string>()
       return native
         .inspect(
           {
@@ -349,11 +355,14 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
             file,
             ...(check ? { check: tsconfig } : {}),
             ...(rules.length ? { lint: { tsconfig: lintProject!, rules } } : {}),
-            bufferOf: (path) => overlays.get(path),
+            bufferOf: (path) => {
+              paths.add(path)
+              return overlays.get(path)
+            },
           },
           signal,
         )
-        ?.then((findings) => findings && nativeResult(snapshot, findings))
+        ?.then((findings) => findings && { ...nativeResult(snapshot, findings), relatedPaths: paths })
     },
 
     /** Type and lint diagnostics. They depend on this buffer and on the files on disk. */
@@ -367,7 +376,9 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
       let checked = false
       if (options.check !== false) {
         isolated('pulsec-check', () => {
-          const { covered, diagnostics } = check(document, file, tsconfig)
+          const paths = new Set<string>()
+          const { covered, diagnostics } = check(document, file, tsconfig, paths)
+          if (paths.size) result.relatedPaths = paths
           result.diagnostics.push(...diagnostics)
           checked = covered
         })

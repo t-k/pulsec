@@ -16954,3 +16954,43 @@ test('wildcard extension priority preserves explicit roots and imported siblings
     cliProject(t, '', files, { ...config, include: ['src/**/*.tsx'] }),
   ]) assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('CommonJS with default resolution respects the importing extension', t => {
+  for (const ext of ['mts', 'cts', 'ts']) {
+    const main = 'src/main.' + ext
+    const run = cliProject(t, '', {
+      [main]: 'import { x } from "pkg"; export const y: number = x;',
+      'node_modules/pkg/package.json': '{"exports":{".":{"require":"./c.d.ts","import":"./e.d.ts"}}}',
+      'node_modules/pkg/c.d.ts': 'export declare const x: number;',
+      'node_modules/pkg/e.d.ts': 'export declare const x: string;',
+    }, { compilerOptions: { strict: true, types: [], target: 'ES2022', module: 'CommonJS' }, files: [main], include: [] })
+    const esm = ext === 'mts'
+    assert.deepEqual(run('check', esm ? 1 : 0, '--v2', '--json').reports.map(r => r.code), esm ? [2322] : [])
+  }
+})
+
+test('Node ESM skips implicit types extensions before root index lookup', t => {
+  for (const module of ['NodeNext', 'Node16']) {
+    const run = cliProject(t, '', {
+      'src/main.mts': 'import { x } from "pkg"; export const y: number = x;',
+      'node_modules/pkg/package.json': '{"type":"module","types":"./dist/api"}',
+      'node_modules/pkg/dist/api.d.ts': 'export declare const x: number;',
+      'node_modules/pkg/index.d.ts': 'export declare const x: string;',
+    }, { compilerOptions: { strict: true, types: [], target: 'ES2022', module, moduleResolution: module }, files: ['src/main.mts'], include: [] })
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  }
+})
+
+test('type-only declaration specifiers prefer implementations even with loaded declarations', t => {
+  for (const ext of ['ts', 'tsx', 'mts', 'cts']) {
+    const decl = 'lib.d.' + (ext === 'tsx' ? 'ts' : ext)
+    for (const [module, files] of [['ESNext', ['src/main.ts']], ['NodeNext', ['src/' + decl, 'src/main.ts']]]) {
+      const run = cliProject(t, `import type { T } from "./${decl}"; export const y: T = 1;`, {
+        'package.json': '{"type":"module"}',
+        ['src/' + decl]: 'export type T = number;',
+        ['src/lib.' + ext]: 'export type T = string;',
+      }, { compilerOptions: { strict: true, types: [], module, target: 'ES2022', jsx: 'preserve', noEmit: true }, files, include: [] })
+      assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+    }
+  }
+})

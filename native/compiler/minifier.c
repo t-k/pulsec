@@ -480,7 +480,7 @@ enum {
   MTF_EXPORT_SHORTHAND = 1U << 12, /* `export { local }` shorthand that expands to `mangled as local` */
   MTF_NO_STMT_START = 1U << 13, /* ternary/object `:` or `for (...;...;...)` `;` (never precedes a `let` declaration) */
   MTF_DO_WHILE_END  = 1U << 14, /* closing `)` of a `do ... while (...)` statement (implicit statement boundary) */
-  MTF_CASE_COLON    = 1U << 15  /* `:` that ends the expression of a `case` clause */
+  MTF_CASE_COLON    = 1U << 15  /* `:` after a `case` expression or `default` */
 };
 
 /* On `}` tokens only (disjoint from `(` where MTF_ARROW_PAREN lives): closes an arrow block body
@@ -2125,6 +2125,9 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
             /* The first `:` outside a conditional after `case` at the same bracket level ends the clause. */
             tern_stk.data[tern_stk.len - 1U] &= MIN_TERN_COUNT_MASK;
             flags |= MTF_CASE_COLON;
+          } else if (MIN_DIRECTLY_IN_BRACE() && brace_is_obj.data[brace_is_obj.len - 1U] == MIN_BRACE_BLOCK) {
+            uint32_t pi = last_code_tok(out);
+            if (pi != UINT32_MAX && tok_is_plain_word(src, &out->items[pi], "default", 7U)) flags |= MTF_CASE_COLON;
           }
           if (brace_is_obj.len > 0U && brace_is_obj.data[brace_is_obj.len - 1U] == 1U) {
             flags |= MTF_NO_STMT_START;
@@ -4230,6 +4233,12 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
         }
       } else if (j < n && is_punct_ch(src, &toks[j], '*')) {
         uint32_t k = next_code_idx(toks, n, j);
+        /* A quoted name after `as` precedes the actual module specifier. */
+        if (k < n && tok_is_plain_word(src, &toks[k], "as", 2U)) {
+          toks[k].flags |= MTF_OBJ_KEY;
+          k = next_code_idx(toks, n, k);
+          if (k < n && toks[k].kind == MT_STRING) k = next_code_idx(toks, n, k);
+        }
         while (k < n && toks[k].kind != MT_STRING && !is_punct_ch(src, &toks[k], ';')) {
           if (toks[k].kind == MT_IDENT) toks[k].flags |= MTF_OBJ_KEY;
           k++;
@@ -4254,7 +4263,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
         uint32_t ppi = prev_code_idx(toks, pi);
         is_export_decl = ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "export", 6U);
       }
-      bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl ||
+      bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl || (toks[pi].flags & MTF_CASE_COLON) ||
                           is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], '{') ||
                           is_punct_ch(src, &toks[pi], '}') ||
                           ((toks[i].flags & MTF_HAD_NL) != 0 &&
@@ -4795,7 +4804,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           (sc->scopes[tok_scope[i]].deopt || scope_chain_tainted(sc, tok_scope[i]))) {
         toks[i].sym_id = MIN_SYM_KEEP_FREE;
       }
-      if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt) {
+      if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt && !scope_chain_tainted(sc, tok_scope[i])) {
         uint32_t span = 0;
         int32_t didx = match_define_at(src, toks, n, i, opts, &span);
         if (didx >= 0) {
@@ -6020,15 +6029,15 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                       tok_eq(src, &toks[pi], "async", 5U) || tok_eq(src, &toks[pi], "static", 6U))) {
             in_obj_or_class_method = true;
           } else if (is_punct_ch(src, &toks[pi], '{')) {
-            /* Object literal `{ if() { ... } }` has an expression-introducing token before `{` */
+            /* The lexer marks object literals even when identifier analysis is disabled. */
             uint32_t ppi = prev_code_idx(toks, pi);
-            if (ppi != UINT32_MAX &&
+            if ((toks[pi].flags & MTF_OBJ_BRACE) || (ppi != UINT32_MAX &&
                 (is_punct_ch(src, &toks[ppi], '(') || is_punct_ch(src, &toks[ppi], '=') ||
                  is_punct_ch(src, &toks[ppi], ':') || is_punct_ch(src, &toks[ppi], ',') ||
                  is_punct_ch(src, &toks[ppi], '[') || is_punct_ch(src, &toks[ppi], '?') ||
                  (toks[ppi].kind == MT_IDENT && (tok_eq(src, &toks[ppi], "return", 6U) ||
                                                  tok_eq(src, &toks[ppi], "export", 6U) ||
-                                                 tok_eq(src, &toks[ppi], "default", 7U))))) {
+                                                 tok_eq(src, &toks[ppi], "default", 7U)))))) {
               in_obj_or_class_method = true;
             }
           }

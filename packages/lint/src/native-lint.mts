@@ -161,6 +161,7 @@ function mayBeJsxText(text: string, start: number, end: number): boolean {
 export function scanDebuggerStatements(fileName: string, text: string): LintDiagnostic[] {
   if (!text.includes('debugger')) return []
   const diagnostics: LintDiagnostic[] = []
+  const closingTag = /\.[jt]sx$/i.test(fileName) ? /<\/\s*(?:[\p{ID_Continue}$.:-]+\s*)?>/uy : undefined
   const mayHaveJsx = !/\.[cm]?ts$/i.test(fileName)
   const len = text.length
   let i = 0
@@ -181,6 +182,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   let prev = ''
   let prevLine = 1
   let prevIsWord = false
+  let prevIsProperty = false
   let prevWasDot = false
   /** 直前の`:`が、`case`・`default`・ラベルの終わりか。 */
   let statementColon = false
@@ -195,6 +197,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   function token(value: string, isWord = false): void {
     prev = value
     prevLine = line
+    prevIsProperty = isWord && prevWasDot
     prevIsWord = isWord
     prevWasDot = false
     statementColon = false
@@ -290,12 +293,15 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   }
 
   function regexAllowed(): boolean {
-    if (prevWasDot) return false
+    if (prevWasDot || prevIsProperty) return false
     if (prevIsWord) return REGEX_PREV_KEYWORDS.has(prev)
     if (prev === ')') return headerClosed
     if (prev === '}') return closedBlock
-    // `</`は閉じタグで、`<`の後に正規表現は来ない。
-    return prev !== 'literal' && prev !== ']' && prev !== '<'
+    if (prev === '<' && closingTag) {
+      closingTag.lastIndex = i - 2
+      if (closingTag.test(text) && mayBeJsxText(text, i - 2, i - 2)) return false
+    }
+    return prev !== 'literal' && prev !== ']'
   }
 
   while (i < len) {
@@ -545,8 +551,9 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       token(ch)
     } else if ((ch === '+' || ch === '-') && text[i] === ch) {
       i++
-      // `x++`の後では文が始まり得るので、続きを求める記号と区別する。
-      token(ch + ch)
+      // Only a postfix update ends an expression before division.
+      const postfix = prevLine === line && (prevIsWord || prev === ')' || prev === ']') && !regexAllowed()
+      token(postfix ? 'literal' : ch)
     } else if (ch === '=' && text[i] === '>') {
       i++
       token('=>')

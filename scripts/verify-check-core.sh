@@ -21,7 +21,7 @@ expected=$(tr -s '[:space:]' ' ' <<'EOF'
 {
   let res = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                           n_types n_elems n_props src dst fuel;
-  GR.write query (Some (src, dst, fuel, res));
+  GR.write query (Some (n_types, n_elems, n_props, src, dst, fuel, res));
   res
 }
 EOF

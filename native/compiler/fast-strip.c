@@ -1725,6 +1725,11 @@ static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_
       if (!next_tok(p)) return false;
       if (tok_is_punc(p, '{')) return false;
     }
+    /* Recursive blocks share the enclosing runtime namespace. Only value leaves instantiate it. */
+    if (p->sc->ns_depth && (tok_is_kw(p, KW_CONST) || tok_is_kw(p, KW_LET) ||
+                            tok_is_kw(p, KW_VAR) || tok_is_kw(p, KW_FUNCTION))) {
+      p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
+    }
     if (tok_is_kw(p, KW_INTERFACE)) {
       if (!parse_interface_decl(p, p->tok.start, false)) return false;
     } else if (tok_is_kw(p, KW_TYPE)) {
@@ -1775,7 +1780,8 @@ static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
   if (!next_tok(p)) return false;
   if (p->tok.had_nl) return false;
   /* Erasing an ambient value still instantiates its containing namespace. */
-  if (p->sc->ns_depth && !tok_is_kw(p, KW_TYPE) && !tok_is_kw(p, KW_INTERFACE)) {
+  if (p->sc->ns_depth && !tok_is_kw(p, KW_TYPE) && !tok_is_kw(p, KW_INTERFACE) &&
+      !tok_is_kw(p, KW_NAMESPACE) && !tok_is_kw(p, KW_MODULE)) {
     p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
   }
   if (tok_is_kw(p, KW_NAMESPACE)) {
@@ -1791,6 +1797,7 @@ static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
     if (!next_tok(p) || p->tok.kind != TOK_STR) return false;
     if (!next_tok(p)) return false;
     if (tok_is_punc(p, '{')) return parse_ambient_block(p, erase_start, sep, 0);
+    if (p->sc->ns_depth) p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
     uint32_t erase_end = p->prev_end;
     if (tok_is_punc(p, ';')) {
       erase_end = p->tok.end;
@@ -2994,6 +3001,18 @@ static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_de
     tag_len = tag_end - tag_start;
     is_intrinsic = !has_dot && !(tag_len == 4 && !memcmp(src + tag_start, "this", 4)) &&
       (has_dash || (src[tag_start] >= 'a' && src[tag_start] <= 'z'));
+
+    /* Tag emission bypasses normal_tok. A member tag reads only its root binding. */
+    if (!is_intrinsic && p->sc->ns_depth) {
+      const uint32_t root_len = p->tok.end - tag_start;
+      for (uint32_t ni = 0; ni < p->sc->ns_depth; ni++) {
+        const fs_ns_t *ns = &p->sc->ns_stack[ni];
+        for (uint32_t vi = 0; vi < ns->var_count; vi++) {
+          if (ns->var_lens[vi] == root_len &&
+              !memcmp(src + ns->var_starts[vi], src + tag_start, root_len)) goto fail;
+        }
+      }
+    }
 
     /* Optional JSX generic type arguments `<Comp<T> ...>` */
     if (!next_tok(p)) goto fail;

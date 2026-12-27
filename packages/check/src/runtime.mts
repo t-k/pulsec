@@ -319,7 +319,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-4',
+        'check-ts7-5',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -355,12 +355,13 @@ export function createSession(options: ProjectOptions = {}): Session {
       const extraFiles = results.map((d) => d.fileName).filter((f): f is string => Boolean(f))
       const post = collectTs7Probes(files, options, ts7, extraFiles, process.cwd(), listedFiles)
       const preTargets = new Set(pre.probes.map(([k, t]) => k + '\0' + t))
-      // A deleted manifest leaves only its parent directory as evidence of the change.
+      // A deleted manifest or lookup directory leaves only its parent directory as evidence of the change.
       const listedStable = post.probes.every(([kind, target]) => {
         if (preTargets.has(kind + '\0' + target)) return true
         try {
           const st = statSync(target, { throwIfNoEntry: false })
-            ?? (kind === 'readFile' && target === join(dirname(target), 'package.json')
+            ?? ((kind === 'readFile' && target === join(dirname(target), 'package.json')) ||
+                (kind === 'entries' && target === join(dirname(target), 'node_modules'))
               ? statSync(dirname(target), { throwIfNoEntry: false })
               : undefined)
           return st && st.mtimeMs < runStartMs && st.ctimeMs < runStartMs

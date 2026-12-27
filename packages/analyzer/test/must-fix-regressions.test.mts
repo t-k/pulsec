@@ -599,3 +599,76 @@ test('#22 only immediate reads before class initialization trigger the TDZ', () 
     assert.equal(status('export const x = () => C; ' + declaration), 'pure', declaration);
   }
 });
+
+// Round 5: resolution, incremental updates, binding identity and evaluation context.
+test('#21 explicit paths targets prefer exact files and retain extension fallback', (t) => {
+  const root = project(t, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { ui: ['./ui.jsx'], lib: ['./lib.js'], missing: ['./missing.js'], '@/*': ['./*'], 'jsx/*': ['./*.jsx'] } } }),
+    'main.ts': '', 'ui.jsx': '', 'ui.tsx': '', 'lib.js': '', 'lib.ts': '', 'missing.ts': '',
+  });
+  const resolver = createResolver({ tsconfig: path.join(root, 'tsconfig.json') });
+  for (const [spec, file] of [['ui', 'ui.jsx'], ['lib', 'lib.js'], ['missing', 'missing.ts'], ['@/ui.jsx', 'ui.tsx'], ['jsx/ui', 'ui.jsx']]) {
+    assert.equal(resolver.resolve(path.join(root, 'main.ts'), spec).path, posix(path.join(root, file)));
+  }
+});
+
+test('#29 a newly created project reference reloads paths on update', (t) => {
+  const root = project(t, {
+    'tsconfig.json': '{"files":[],"references":[{"path":"./app.json"}]}',
+    'main.ts': 'import "@dep";', 'dep.ts': '',
+  });
+  const options = { entry: path.join(root, 'main.ts'), tsconfig: path.join(root, 'tsconfig.json') };
+  const graph = buildDependencyGraph(options);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['main.ts']);
+  const config = path.join(root, 'app.json');
+  fs.writeFileSync(config, '{"files":["main.ts"],"compilerOptions":{"paths":{"@dep":["./dep.ts"]}}}');
+  graph.update(config);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['dep.ts', 'main.ts']);
+  assert.deepEqual(relative(root, graph.nodes.keys()), relative(root, buildDependencyGraph(options).nodes.keys()));
+});
+
+test('#30 star diamonds compare original local bindings across aliases', () => {
+  for (const local of ['x', 'y']) {
+    const graph = buildDependencyGraph({ entry: 'main.js', files: {
+      'a.js': `const x=1, y=2; export {x as p, ${local} as q};`,
+      'b.js': 'export {p as v} from "./a.js";',
+      'c.js': 'export {q as v} from "./a.js";',
+      'main.js': 'export * from "./b.js"; export * from "./c.js";',
+    } });
+    assert.deepEqual(graph.getSymbolGraph().nodes.filter(n => n.file === 'main.js').map(n => n.name), local === 'x' ? ['v'] : []);
+  }
+});
+
+test('#31 class field import types disappear from runtime graphs', () => {
+  const source = 'export class A { field: import("./b").T; }';
+  const a = analyzeModule(source, { file: 'a.ts' });
+  assert.equal(a.imports[0].kind, 'type');
+  assert.equal(a.dynamicImports.length, 0);
+  assert.notEqual(a.sideEffectStatus, 'effectful');
+  for (const includeTypeOnly of [true, false]) {
+    const graph = buildDependencyGraph({ entry: 'a.ts', files: { 'a.ts': source, 'b.ts': 'export type T = number;' }, includeTypeOnly });
+    assert.equal(graph.nodes.has('b.ts'), includeTypeOnly);
+  }
+  assert.equal(analyzeModule('class A { static obj = { x: import("./b") } }', { file: 'a.ts' }).dynamicImports.length, 1);
+});
+
+test('#32 nested static initializers see enclosing classes but not later declarations', () => {
+  const status = (name: string) => analyzeModule(`class A { static Inner = class B { static outer = ${name} } } class C {}`, { file: 'a.js' }).sideEffectStatus;
+  assert.notEqual(status('A'), 'effectful');
+  assert.equal(status('C'), 'effectful');
+});
+
+test('#33 deferred calls keep their dependency records without load-time effects', () => {
+  for (const callee of ['import', 'require']) {
+    const call = `${callee}("./lazy.js")`;
+    for (const body of [call, `{ return ${call}; }`]) {
+      const a = analyzeModule(`export const load = () => ${body};`, { file: 'a.js' });
+      assert.deepEqual((callee === 'import' ? a.dynamicImports : a.requires).map(r => r.specifier), ['./lazy.js']);
+      assert.equal(a.sideEffectStatus, 'pure', body);
+    }
+    const dynamic = analyzeModule(`export const load = name => ${callee}(name);`, { file: 'a.js' });
+    assert.equal((callee === 'import' ? dynamic.dynamicImports : dynamic.requires)[0].isDynamic, true);
+    assert.equal(dynamic.sideEffectStatus, 'pure');
+    assert.equal(analyzeModule(`export const now = ${call};`, { file: 'a.js' }).sideEffectStatus, 'effectful');
+  }
+});

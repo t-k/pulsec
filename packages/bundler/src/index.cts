@@ -597,7 +597,10 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     tsconfig: analyzerTsconfig(cfg.pathPairs),
   });
   const entries = cfg.entries.map(entry => {
-    const file = virtual ? entry : path.resolve(cfg.cwd, entry);
+    const file = virtual ? path.posix.normalize(entry) : path.resolve(cfg.cwd, entry);
+    if (/(?:^|\/)\.{0,2}$/.test(entry)) {
+      return resolver.resolve(path.join(file, 'index'), './').path ?? file;
+    }
     return resolver.resolve(file, './' + path.basename(file)).path ?? file;
   });
   const graph = analyzer.buildDependencyGraph({ entries, files, resolver, concurrency: cfg.concurrency });
@@ -716,8 +719,9 @@ function bundle(options: Partial<BundlerTypes.BundleOptions> = {}): BundlerTypes
     options = {
       ...options,
       files: Object.fromEntries(Object.entries(options.files).map(([name, source]) => [normalize(name), source])),
-      entry: options.entry && normalize(options.entry),
-      entries: options.entries?.map(normalize),
+      // Keep final dot components until the resolver has classified the entry.
+      entry: options.entry?.replaceAll('\\', '/'),
+      entries: options.entries?.map(name => name.replaceAll('\\', '/')),
     };
   }
   const cfg = buildNativeConfig(options);
@@ -797,11 +801,16 @@ const {
 
 // The tsconfig whose path mapping the module graph of a dev build follows. On disk it is a path, because the graph reads
 // the file again when it changes.
-function hmrTsconfig(options: BundlerTypes.BundleOptions): string | import('../../analyzer/index.js').TsconfigInfo | undefined {
+function hmrTsconfig(options: BundlerTypes.BundleOptions) {
   const entries = Array.isArray(options.entries) ? options.entries : (options.entry ? [options.entry] : []);
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
-  if (options.files) return analyzerTsconfig(resolveTsconfig(options, cwd, entries).pathPairs);
-  return locateTsconfig(options, cwd, entries[0]) ?? undefined;
+  const cfg = resolveTsconfig(options, cwd, entries);
+  const jsx: 'classic' | 'solid' | 'automatic' = cfg.jsxMode === JSX_MODE.CLASSIC ? 'classic' :
+    cfg.jsxMode === JSX_MODE.SOLID ? 'solid' : 'automatic';
+  return {
+    tsconfig: options.files ? analyzerTsconfig(cfg.pathPairs) : locateTsconfig(options, cwd, entries[0]) ?? undefined,
+    jsx, jsxImportSource: cfg.jsxImportSource,
+  };
 }
 
 function createBundler(options: BundlerTypes.BundleOptions = {}): BundlerTypes.BundlerContext {

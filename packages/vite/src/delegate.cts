@@ -12,7 +12,9 @@ import type {
 // `config()` takes TypeScript away from the built-in plugin as a whole, while pulsec decides per module. A module that
 // neither of them handles would reach the browser or Node.js as TypeScript.
 
-const { composeSourceMaps } = require('./source-map.cjs') as {
+const { composeSourceMaps, decodeVlqSegment, encodeVlq } = require('./source-map.cjs') as {
+  decodeVlqSegment(segment: string): number[];
+  encodeVlq(value: number): string;
   composeSourceMaps(outer: SourceMapLike, inner: SourceMapLike): SourceMapLike;
 };
 
@@ -119,6 +121,59 @@ function toLang(virtualId: string): 'ts' | 'tsx' | 'js' | 'jsx' {
   const ext = /\.([^./\\]+)$/.exec(virtualId)?.[1].toLowerCase();
   if (ext === 'tsx' || ext === 'jsx') return ext;
   return ext === 'js' || ext === 'mjs' || ext === 'cjs' ? 'js' : 'ts';
+}
+
+function directiveEnd(code: string): number {
+  const trivia = /(?:\s+|\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/)*/y;
+  const literal = /(?:"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*')/y;
+  let end = code.match(/^#![^\r\n]*(?:\r?\n|$)/)?.[0].length ?? 0;
+  while (end < code.length) {
+    trivia.lastIndex = end;
+    trivia.exec(code);
+    literal.lastIndex = trivia.lastIndex;
+    if (!literal.exec(code)) break;
+    trivia.lastIndex = literal.lastIndex;
+    const gap = trivia.exec(code)![0];
+    const next = trivia.lastIndex;
+    if (code[next] === ';') end = next + 1;
+    else if (next === code.length || (/[\r\n\u2028\u2029]/.test(gap) && !/^(?:[.(\[`+*/%<>=&|^?-]|!=|in\b|instanceof\b)/.test(code.slice(next)))) {
+      end = literal.lastIndex;
+    } else break;
+  }
+  return end;
+}
+
+function insertJsx(result: PulsecTransformResult, inject: string): PulsecTransformResult {
+  const { code, map } = result;
+  const end = directiveEnd(code);
+  const prefix = code.slice(0, end);
+  const separator = !end ? '' : /['"]$/.test(prefix) ? ';\n' : '\n';
+  const insertion = separator + inject + ';\n';
+  const output = prefix + insertion + code.slice(end);
+  if (!map.mappings) return { ...result, code: output };
+
+  // Only the first moved segment needs a new generated-column delta. Source,
+  // original position and name deltas carry across generated line boundaries.
+  const newline = /\r\n|[\r\n\u2028\u2029]/;
+  const before = prefix.split(newline);
+  const line = before.length - 1;
+  const column = before[line].length;
+  const rows = map.mappings.split(';');
+  const segments = rows[line] ? rows[line].split(',') : [];
+  let generated = 0;
+  let split = 0;
+  for (; split < segments.length; split++) {
+    const values = decodeVlqSegment(segments[split]);
+    generated += values[0];
+    if (generated >= column) {
+      segments[split] = encodeVlq(generated - column) + values.slice(1).map(encodeVlq).join('');
+      break;
+    }
+  }
+  if (line < rows.length) {
+    rows[line] = segments.slice(0, split).join(',') + ';'.repeat(insertion.split(newline).length - 1) + segments.slice(split).join(',');
+  }
+  return { ...result, code: output, map: { ...map, mappings: rows.join(';') } };
 }
 
 function toSourceMap(map: BuiltinTransformResult['map']): PulsecTransformResult['map'] {
@@ -245,7 +300,7 @@ function createBuiltinDelegate(
         ? createFilter(setting.jsxRefreshInclude, setting.jsxRefreshExclude)
         : undefined;
       if (filter(id) || filter(cleanUrl(id)) || refresh?.(id)) return result;
-      return { ...result, code: `${setting.jsxInject};${result.code}` };
+      return insertJsx(result, setting.jsxInject!);
     });
   }
 

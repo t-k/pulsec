@@ -5300,13 +5300,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
       /* Dynamic `import('...')` */
       if (b_tok_eq(src, &toks[k], "import", 6U) && k + 3U <= te &&
           b_is_p(src, &toks[k + 1U], '(') && toks[k + 2U].kind == BT_STRING &&
-          b_is_p(src, &toks[k + 3U], ')')) {
+          (b_is_p(src, &toks[k + 3U], ')') ||
+           (k + 4U <= te && b_is_p(src, &toks[k + 3U], ',') && b_is_p(src, &toks[k + 4U], ')')))) {
+        uint32_t close = k + (b_is_p(src, &toks[k + 3U], ',') ? 4U : 3U);
         char *spec = unquote_str(src, &toks[k + 2U]);
         mod_add_req(m, BND_REQ_DYNAMIC_IMPORT, spec, toks[k].start,
-                    toks[k + 3U].start + toks[k + 3U].len,
+                    toks[close].start + toks[close].len,
                     toks[k + 2U].start, toks[k + 2U].start + toks[k + 2U].len);
         free(spec);
-        k += 3U;
+        k = close;
         continue;
       }
 
@@ -5487,14 +5489,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
           find_decl_by_name_h(m, &decl_ht, src, toks[k].start, toks[k].len, ih) < 0 &&
           find_import_by_local_h(m, &imp_ht, src, toks[k].start, toks[k].len, ih) < 0) {
         if (k + 3U <= te && b_is_p(src, &toks[k + 1U], '(') &&
-            toks[k + 2U].kind == BT_STRING && b_is_p(src, &toks[k + 3U], ')')) {
+            toks[k + 2U].kind == BT_STRING && (b_is_p(src, &toks[k + 3U], ')') ||
+             (k + 4U <= te && b_is_p(src, &toks[k + 3U], ',') && b_is_p(src, &toks[k + 4U], ')')))) {
+          uint32_t close = k + (b_is_p(src, &toks[k + 3U], ',') ? 4U : 3U);
           m->is_cjs = true;
           char *spec = unquote_str(src, &toks[k + 2U]);
           mod_add_req(m, BND_REQ_REQUIRE, spec, toks[k].start,
-                      toks[k + 3U].start + toks[k + 3U].len,
+                      toks[close].start + toks[close].len,
                       toks[k + 2U].start, toks[k + 2U].start + toks[k + 2U].len);
           free(spec);
-          k += 3U;
+          k = close;
           continue;
         }
       }

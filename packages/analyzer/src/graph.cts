@@ -768,7 +768,7 @@ class DependencyGraph {
         for (let i = 0; i < tnode.analysis.exports.length; i++) {
           const exp = tnode.analysis.exports[i];
           explicit.add(exp.name);
-          names.set(exp.name, { isType: Boolean(exp.isType), origin: `${targetFile}#${exp.name}` });
+          names.set(exp.name, { isType: Boolean(exp.isType), origin: `${targetFile}#${exp.local ?? exp.name}` });
         }
         for (let i = 0; i < tnode.edges.length; i++) {
           const e = tnode.edges[i];

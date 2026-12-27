@@ -532,7 +532,19 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
     for (const root of req.resolve.paths(spec) ?? []) {
       const manifest = join(root, name, 'package.json')
       probeReadFile(probes, seen, manifest)
-      if (isFile(manifest)) break
+      if (isFile(manifest)) {
+        const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+        if (pkg.exports != null) return req.resolve(spec)
+        if (name === spec) {
+          const candidates = typeof pkg.tsconfig === 'string' ? [pkg.tsconfig, 'tsconfig.json'] : ['tsconfig.json']
+          for (const candidate of candidates) {
+            const file = resolve(dirname(manifest), candidate)
+            probeReadFile(probes, seen, file)
+            if (isFile(file)) return file
+          }
+        }
+        break
+      }
     }
     for (const candidate of [spec, spec.endsWith('.json') ? null : spec + '.json', spec + '/tsconfig.json']) {
       if (!candidate) continue
@@ -661,11 +673,14 @@ function loadEffectiveTsconfig(
     }
     probeReadFile(probes, seen, cfg)
     const parsed = parseJsoncFile(cfg)
-    if (!parsed || typeof parsed !== 'object') return {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      complete = false
+      return {}
+    }
 
     visiting.add(cfg)
     const merged: EffectiveTsconfig = {}
-    if (parsed.extends) {
+    if (parsed.extends !== undefined) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
       for (const ext of list) {
         const target = resolveExtendsPath(cfg, ext, probes, seen)
@@ -735,6 +750,8 @@ export function collectTs7Probes(
   }
   // Compare shared ancestors directly instead of relying on directory timestamps.
   trackManifests(tsconfigPath ? dirname(tsconfigPath) : resolve(cwd))
+  // Compare shared lookup paths before and after tsc, even when missing.
+  for (const dir of trackedDirs) probeEntries(probes, entries, join(dir, 'node_modules'))
   if (tsconfigPath) {
     const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen)
     if (!loaded.complete) complete = false
@@ -877,6 +894,8 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
+      const scopes = new Set<string>()
+      let hasPackages = false
       for (const f of listedFiles) {
         if (!f) continue
         const full = resolve(cwd, f)
@@ -885,6 +904,25 @@ export function collectTs7Probes(
         probeEntries(probes, entries, dirname(full))
         // Listed sources can inherit their module format from outside the project.
         trackManifests(dirname(full))
+        const marker = sep + 'node_modules' + sep
+        const index = full.lastIndexOf(marker)
+        if (index >= 0) {
+          hasPackages = true
+          const name = full.slice(index + marker.length).split(sep, 1)[0]
+          if (name.startsWith('@')) scopes.add(name)
+        }
+      }
+      // A previously missing lookup can shadow a hoisted dependency. Watch each
+      // project lookup directory once, including existing scoped namespaces.
+      if (hasPackages) {
+        for (const dir of trackedDirs) {
+          if (dir.split(sep).includes('node_modules')) continue
+          const modules = join(dir, 'node_modules')
+          const data = probeEntries(probes, entries, modules)
+          for (const scope of data.directories) {
+            if (scopes.has(scope)) probeEntries(probes, entries, join(modules, scope))
+          }
+        }
       }
     }
   }

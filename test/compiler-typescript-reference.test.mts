@@ -4784,3 +4784,42 @@ test('namespace initializers capture their own export and publish only binding n
     else assert.deepEqual(N, { v: 1, a: 4 });
   }
 });
+
+test('JSX component and member tags use the enclosing namespace export', async () => {
+  const runtime = 'data:text/javascript,' + encodeURIComponent('export function jsx(tag) { return tag(); }');
+  for (const [name, tag, value] of [['C', 'C', '() => 1'], ['ui', 'ui.C', '{ C: () => 1 }']]) {
+    const source = '/*' + 'x'.repeat(2048) + '*/\n' +
+      `const ${name} = ${value.replace('1', '7')}; export namespace N { export let ${name} = ${value}; export const view = <${tag}/>; }`;
+    const { code } = compile(source, { file: 'tag.tsx' });
+    assert.ok(code);
+    const { N } = await import('data:text/javascript,' + encodeURIComponent(code.replace('react/jsx-runtime', runtime)));
+    assert.equal(N.view, 1, tag);
+  }
+});
+
+test('namespace recursion avoids arrow capture and mutable patterns stay live', async () => {
+  for (const [body, result, expected] of [
+    ['export const f: (n: any) => number = N => N ? f(null) : 1;', 'N.f({ f: () => 7 })', 1],
+    ['export let { x } = { x: 1 }; x++;', 'N.x', 2],
+    ['export var [y] = [1]; y += 2;', 'N.y', 3],
+  ] as const) {
+    const { code } = compile(`export namespace N { ${body} } export const result = ${result};`, { file: 'binding.tsx' });
+    assert.ok(code);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code));
+    assert.equal(mod.result, expected, body);
+  }
+});
+
+test('nested ambient namespaces instantiate their parent only for value members', async () => {
+  for (const [member, expected] of [
+    ['namespace Inner { type T = number; }', false],
+    ['namespace Inner { namespace Deep { interface T {} } }', false],
+    ['namespace Inner { namespace Deep { const x: number; } }', true],
+    ['module "inner" { type T = number; }', false],
+  ] as const) {
+    const { code } = compile(`export namespace N { export declare ${member} }`, { file: 'nested.mts' });
+    assert.ok(code != null);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code));
+    assert.equal('N' in mod, expected, member);
+  }
+});

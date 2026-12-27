@@ -414,3 +414,19 @@ for (const [name, files] of Object.entries<Record<string, string>>({
     assertOutput(await viaRegister(cwd, 'main.cjs'), name);
   });
 }
+
+test('#24 CommonJS directory requests skip sibling files', async t => {
+  const cwd = project(t, {
+    'q.ts': 'module.exports = 0',
+    'q/index.ts': 'module.exports = 1',
+    'main.cts': 'console.log(require("./q/"), require("./q/."), require("./q"))',
+  });
+  assertOutput(await viaRegister(cwd, 'main.cts'), '1 1 0');
+  for (const cache of [false, new LoaderFsCache()] as const) {
+    const { resolve } = createHooks({ cache });
+    for (const [parent, request] of [['main.cts', './q/'], ['main.cts', './q/.'], ['main.cts', './q/sub/..'], ['q/a.cts', '.'], ['q/sub/a.cts', '..']]) {
+      const context = { conditions: ['require'], importAttributes: {}, parentURL: pathToFileURL(path.join(cwd, parent)).href };
+      assert.equal(resolve(request, context, () => assert.fail(request)).url, pathToFileURL(path.join(cwd, 'q/index.ts')).href);
+    }
+  }
+});

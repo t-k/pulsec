@@ -119,3 +119,35 @@ for (const literal of [`"''"`, `'""'`, '""']) {
 check('embedded NUL cannot be interned as its prefix', String.raw`
   export const bad: "a\u0000b" = "a";
 `, 'unsupported')
+
+check('defer contextual predicate inference', `
+  export const isText: (x: unknown) => x is string = x => typeof x === "string";
+`, 'unsupported')
+check('explicit boolean prevents predicate inference', `
+  export const isText: (x: unknown) => x is string = (x): boolean => typeof x === "string";
+`, 2322)
+for (const type of ['boolean', 'number']) {
+  check(`predicate union checks each candidate for ${type}`, `
+    export const g: ((x: unknown) => x is string) | ((x: unknown) => x is number) =
+      (x: unknown): x is ${type} => true;
+  `, type === 'boolean' ? 'unsupported' : 0)
+}
+for (const literal of ['""', `"''"`, `'""'`]) {
+  check(`logical and with fresh ${literal}`, `
+    const empty = ${literal};
+    export function f(x: typeof empty | "ok" | null): number | null { return x && 1; }
+  `, literal === '""' ? 2322 : 0)
+}
+check('decode hex escapes exactly once', String.raw`
+  export function f(v: "\x61"): "\u005cx61" { return v; }
+`, 2322)
+check('equivalent escapes in string types', String.raw`
+  export function f(v: "\x61\u{1f600}\n\r\t\\\'\""): "a😀\x0a\x0d\x09\x5c\x27\x22" { return v; }
+`)
+check('decline an isolated surrogate', String.raw`
+  export function f(v: "\ud800"): string { return v; }
+`, 'unsupported')
+check('logical and keeps only the empty string and null from the left', `
+  const empty = "";
+  export function f(x: typeof empty | "ok" | null): "" | number | null { return x && 1; }
+`)

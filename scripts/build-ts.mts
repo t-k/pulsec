@@ -117,7 +117,7 @@ function stageTarget({ name, srcDir, binDir, distDir, scriptFiles = [] }) {
   try {
     // The WASM builder supplies these alongside the transpiled ESM entry.
     if (name === 'wasm') {
-      for (const artifact of ['index.cjs', 'acorn.mjs', 'pulsec.wasm']) {
+      for (const artifact of ['acorn.mjs', 'pulsec.wasm']) {
         const source = join(distDir, artifact);
         if (existsSync(source)) copyFileSync(source, join(stagingDir, artifact));
       }
@@ -135,6 +135,12 @@ function stageTarget({ name, srcDir, binDir, distDir, scriptFiles = [] }) {
       mkdirSync(dirname(outPath), { recursive: true });
       const outCode = transpileFile(file, readFileSync(file, 'utf8'));
       writeFileSync(outPath, outCode, 'utf8');
+      if (name === 'wasm' && rel === 'index.mjs') {
+        // Keep the CommonJS wrapper in sync with packages/wasm/native/build.mts.
+        const cjs = outCode.replace('export async function init', 'exports.init = async function init')
+          .replace('import.meta.url', "require('node:url').pathToFileURL(__filename)");
+        writeFileSync(join(stagingDir, 'index.cjs'), cjs, 'utf8');
+      }
       count++;
     }
     for (const file of binFiles) {

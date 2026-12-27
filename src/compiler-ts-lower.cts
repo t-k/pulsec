@@ -1460,7 +1460,14 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
 
         // Lower innermost namespace body, renaming IIFE parameter to `${innerName}_1` if body shadows `innerName`.
         const innerName = names[names.length - 1];
-        const shadowsSelf = new RegExp(`(?<!\\bdeclare\\s+)\\b(?:class|function|var|let|const|enum|namespace|module)\\s+${innerName}\\b|(?:\\(|,)\\s*${innerName}\\b`).test(bodySrc) ||
+        let arrowShadowsSelf = false;
+        for (let k = openIdx + 1; k < closeIdx; k++) {
+          if (toks[k].type === 'id' && toks[k].text === innerName && toks[k + 1].text === '=>') {
+            arrowShadowsSelf = true;
+            break;
+          }
+        }
+        const shadowsSelf = arrowShadowsSelf || new RegExp(`(?<!\\bdeclare\\s+)\\b(?:class|function|var|let|const|enum|namespace|module)\\s+${innerName}\\b|(?:\\(|,)\\s*${innerName}\\b`).test(bodySrc) ||
           names.slice(0, -1).includes(innerName) || parentNs === innerName;
         if (shadowsSelf && bodySrc.includes(`${innerName}_1`)) return null;
         const innerParam = shadowsSelf ? `${innerName}_1` : innerName;
@@ -1687,7 +1694,8 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
             const nameTok = toks[ds];
             if (!nameTok) return null;
             if (nameTok.type === 'punc' && (nameTok.text === '{' || nameTok.text === '[')) {
-              // Destructuring `export var { a, b } = expr;` or `export var [a, b] = expr;` inside namespace
+              // A local destructuring declaration followed by a copy cannot preserve later writes.
+              if (kw.text !== 'const') return null;
               let eqIdx = -1, pD = 0, bD = 0, brD = 0, aD = 0;
               for (let m = ds; m < de; m++) {
                 const mt = toks[m];

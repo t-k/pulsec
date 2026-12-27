@@ -710,6 +710,7 @@ function checkOutputParents(outputs: Map<string, string>): void {
 function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
   const stat = fs.statSync(dest, { bigint: true, throwIfNoEntry: false });
   if (!stat) return;
+  if (stat.isDirectory()) throw new Error(`Output path collision: ${dest} is a directory`);
   const key = `${stat.dev}:${stat.ino}`;
   if (seen.has(key)) {
     throw new Error(`Output path collision via hard link: ${seen.get(key)} and ${dest} refer to the same file`);
@@ -742,7 +743,11 @@ function assertSafeOutputTarget(outDirReal: string, destPath: string): void {
     try {
       lst = fs.lstatSync(cur);
     } catch (err) {
+      if ((err as NodeError)?.code === 'ENOTDIR') throw new Error(`Output path collision: non-directory parent of ${destPath}`);
       if (!err || (err as NodeError).code !== 'ENOENT') throw err;
+    }
+    if (lst && !lst.isSymbolicLink() && cur !== destPath && !lst.isDirectory()) {
+      throw new Error(`Output path collision: ${cur} is not a directory`);
     }
     if (lst && lst.isSymbolicLink()) {
       let real: string;
@@ -871,7 +876,8 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     planned.map(async p => {
       const key = toPosix(p.file);
       if (virtual) {
-        const source = virtual.get(p.file)!;
+        const raw = virtual.get(p.file)!;
+        const source = typeof raw === 'string' ? raw : Buffer.from(raw);
         const hit = cache?.getMem(key, source);
         if (hit) cacheHits++;
         else cacheMisses++;
@@ -990,6 +996,7 @@ async function buildDeclarations(
       const entryNames = Object.keys(res.entries);
       if (options.out && entryNames.length === 1) {
         const outPath = path.resolve(options.out);
+        checkOutputIdentity(new Map(), outPath);
         fs.mkdirSync(path.dirname(outPath), { recursive: true });
         await fsp.writeFile(outPath, res.entries[entryNames[0]].code!, 'utf8');
         written.push(outPath);

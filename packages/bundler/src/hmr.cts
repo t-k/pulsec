@@ -20,7 +20,7 @@ function loadAnalyzer(): typeof AnalyzerTypes {
 }
 
 interface NativePulsecCompiler {
-  compile(source: string, opts: { file?: string; module?: string }): { code?: string; diagnostics?: unknown[] };
+  compile(source: string, opts: { file?: string; module?: string; jsx?: string }): { code?: string; diagnostics?: unknown[] };
 }
 
 function loadPulsec(): NativePulsecCompiler {
@@ -45,7 +45,12 @@ const analyzer = loadAnalyzer();
 const pulsec = loadPulsec();
 
 type BundleFn = (options: Partial<BundlerTypes.BundleOptions>) => BundlerTypes.BundleResult;
-type GraphTsconfig = (options: BundlerTypes.BundleOptions) => string | import('../../analyzer/index.js').TsconfigInfo | undefined;
+type GraphTsconfig = (options: BundlerTypes.BundleOptions) => {
+  tsconfig: string | AnalyzerTypes.TsconfigInfo | undefined;
+  jsx: 'automatic' | 'classic' | 'solid';
+  jsxImportSource?: string;
+};
+type RuntimeUpdate = BundlerTypes.HmrModuleUpdate & { dependencyIds?: Record<string, string> };
 type HmrFactory = (
   exports: Record<string, unknown>,
   require: (id: string) => unknown,
@@ -571,7 +576,8 @@ function rewriteImportMeta(text: string, file: string): { code: string; hotParam
 
 function compileModuleForHmr(
   file: string,
-  source: string | Uint8Array
+  source: string | Uint8Array,
+  config?: ReturnType<GraphTsconfig>
 ): { ok: boolean; code: string | null; hotParam: string; diagnostics: unknown[] } {
   const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
   if (file.endsWith('.json')) {
@@ -589,8 +595,21 @@ function compileModuleForHmr(
   // Rewrite `import.meta.hot` -> collision-free helper and `import.meta.url` -> valid file:// URL.
   const { code: rewritten, hotParam } = rewriteImportMeta(text, file);
   // Compile both TS and ESM JS to CommonJS so `new Function('exports', 'require', hotParam, 'module', code)` executes real ESM modules.
-  const compileFile = /\.[cm]?tsx?$/i.test(file) ? file : `${file}.ts`;
-  const res = pulsec.compile(rewritten, { file: compileFile, module: 'cjs' });
+  const compileFile = /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(file) ? file : file + '.ts';
+  let input = rewritten;
+  // The standalone compiler takes the automatic runtime source via a file pragma.
+  if (config?.jsx === 'automatic' && config.jsxImportSource && /\.[jt]sx$/i.test(file)) {
+    const runtime = config.jsxImportSource;
+    if (/\s|\*\//.test(runtime)) {
+      return { ok: false, code: null, hotParam, diagnostics: [{ message: 'Invalid JSX import source' }] };
+    }
+    const offset = input.startsWith('#!') ? input.indexOf('\n') + 1 || input.length : 0;
+    const trivia = input.slice(offset, skipHmrTrivia(input, offset));
+    if (!/@jsx(?:ImportSource|Runtime|Frag)?\s/i.test(trivia)) {
+      input = input.slice(0, offset) + '/** @jsxImportSource ' + runtime + ' */\n' + input.slice(offset);
+    }
+  }
+  const res = pulsec.compile(input, { file: compileFile, module: 'cjs', jsx: config?.jsx });
   if (!res || typeof res.code !== 'string') {
     return { ok: false, code: null, hotParam, diagnostics: (res && res.diagnostics) || [] };
   }
@@ -692,9 +711,9 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
     return base;
   }
 
-  function makeLocalRequire(fromId: string): (spec: string) => Record<string, unknown> {
+  function makeLocalRequire(fromId: string, ids?: Record<string, string>): (spec: string) => Record<string, unknown> {
     return function localRequire(spec: string): Record<string, unknown> {
-      return execModule(resolveRuntimeId(fromId, spec));
+      return execModule(resolveRuntimeId(fromId, spec, ids));
     };
   }
 
@@ -734,11 +753,13 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
       return { applied: false, action: 'full-reload', reason: patch.reason || 'unaccepted', epoch: clientEpoch };
     }
     /* Strict baseEpoch check: reject missing/out-of-order/stale patches (Astra Must Fix #8) */
-    if (patch.baseEpoch !== clientEpoch) {
+    const nextEpoch = patch.epoch;
+    const baseEpoch = patch.baseEpoch;
+    if (baseEpoch !== clientEpoch) {
       return {
         applied: false,
         action: 'full-reload',
-        reason: `epoch-mismatch (expected baseEpoch=${clientEpoch}, got ${patch.baseEpoch})`,
+        reason: `epoch-mismatch (expected baseEpoch=${clientEpoch}, got ${baseEpoch})`,
         epoch: clientEpoch,
       };
     }
@@ -746,19 +767,23 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
     if (active) {
       return { applied: false, action: 'full-reload', reason: 'patch-in-progress', epoch: clientEpoch };
     }
-    if (!Number.isSafeInteger(patch.epoch) || patch.epoch !== clientEpoch + 1) {
+    if (!Number.isSafeInteger(nextEpoch) || nextEpoch !== clientEpoch + 1) {
       return { applied: false, action: 'full-reload', reason: 'epoch-mismatch', epoch: clientEpoch };
     }
     const patchState: ActivePatchState = { factories: new Map(), instances: new Map(), data: new Map(), evaluated: [] };
     active = patchState;
     try {
       const boundaries: RuntimeBoundary[] = patch.boundaries || [];
-      const updates = patch.updates || [];
+      const updates: RuntimeUpdate[] = patch.updates || [];
       for (const upd of updates) {
         if (typeof upd.factory === 'function') {
           register(upd.id, upd.factory as HmrFactory);
         } else if (typeof upd.code === 'string') {
-          register(upd.id, new Function('exports', 'require', upd.hotParam || 'hot', 'module', upd.code) as HmrFactory);
+          const factory = new Function('exports', 'require', upd.hotParam || 'hot', 'module', upd.code) as HmrFactory;
+          // Keep resolution with the factory so rollback also restores its dependencies.
+          const { id, dependencyIds } = upd;
+          const local = dependencyIds && makeLocalRequire(id, dependencyIds);
+          register(id, local ? (exports, _, hot, module) => factory(exports, local, hot, module) : factory);
         }
       }
 
@@ -814,7 +839,7 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
         }
       }
 
-      clientEpoch = patch.epoch;
+      clientEpoch = nextEpoch;
       return { applied: true, action: 'updated', epoch: clientEpoch, reEvaluated: patchState.evaluated };
     } catch (err: unknown) {
       restore(patchState.factories, factories);
@@ -861,10 +886,10 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const entries = rawEntries.map((e) => (isVirtual ? e : path.resolve(cwd, e)));
 
   let epoch = 0;
-  function createGraph(tsconfig: ReturnType<GraphTsconfig>) {
+  function createGraph(config?: ReturnType<GraphTsconfig>) {
     const resolver = createPackageResolver(analyzer, options, {
       fileMap,
-      tsconfig,
+      tsconfig: config?.tsconfig,
       external: options.external,
       resolveNodeModules: options.resolveNodeModules !== false,
       runtimeOnly: true,
@@ -872,9 +897,9 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
     const graph = analyzer.buildDependencyGraph({
       entries, files: fileMap || undefined, resolver, runtimeOnly: true, cache,
     });
-    return { graph, resolver, tsconfig };
+    return { graph, resolver, config };
   }
-  let { graph, resolver, tsconfig } = createGraph(graphTsconfig?.(options));
+  let { graph, resolver, config } = createGraph(graphTsconfig?.(options));
 
   let lastResult: BundlerTypes.BundleResult | null = null;
 
@@ -921,8 +946,8 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       id => id.endsWith('.json') || id === options.tsconfig
     )) {
       const nextConfig = graphTsconfig({ ...options, files: fileMap });
-      if (JSON.stringify(nextConfig) !== JSON.stringify(tsconfig)) {
-        ({ graph, resolver, tsconfig } = createGraph(nextConfig));
+      if (JSON.stringify(nextConfig) !== JSON.stringify(config)) {
+        ({ graph, resolver, config } = createGraph(nextConfig));
         mappingChanged = true;
       }
     }
@@ -959,7 +984,7 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
     }
 
     /* Compile ONLY changed modules that belong to the reachable dependency graph (Astra P1 security) */
-    const updates: BundlerTypes.HmrModuleUpdate[] = [];
+    const updates: RuntimeUpdate[] = [];
     const compileDiagnostics: unknown[] = [];
     for (const id of normChanged) {
       if (!graph.nodes.has(id)) continue;
@@ -967,13 +992,24 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
         ? fileMap[id]
         : (fs.existsSync(id) ? fs.readFileSync(id, 'utf8') : null);
       if (src !== null && src !== undefined) {
-        const compiled = compileModuleForHmr(id, src);
+        const compiled = compileModuleForHmr(id, src, config);
         if (!compiled.ok) {
           compileDiagnostics.push(...compiled.diagnostics);
           continue;
         }
+        const dependencies = new Map<string, string>();
+        for (const edge of graph.nodes.get(id)?.edges ?? []) {
+          if (!edge.to || edge.isTypeOnly || edge.isResolve) continue;
+          const previous = dependencies.get(edge.specifier);
+          if (previous && previous !== edge.to) {
+            compileDiagnostics.push({ message: 'Conflicting HMR resolutions for ' + edge.specifier + ' in ' + id });
+            break;
+          }
+          dependencies.set(edge.specifier, edge.to);
+        }
         updates.push({
           id,
+          ...(dependencies.size && { dependencyIds: Object.fromEntries(dependencies) }),
           code: compiled.code!,
           hotParam: compiled.hotParam,
         });
@@ -997,7 +1033,6 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       const specs = graph.nodes.get(boundary.file)?.analysis?.importMeta?.hmrAccept?.acceptedSpecifiers ?? [];
       const ids = new Map<string, string>();
       for (const spec of specs) {
-        if (spec.startsWith('./') || spec.startsWith('../')) continue;
         const { path } = resolver.resolve(boundary.file, spec);
         if (path && boundary.acceptedTargets.includes(path)) ids.set(spec, path);
       }

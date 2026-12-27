@@ -72,6 +72,7 @@ function checkOutputParents(outputs: Map<string, string>): void {
 function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
   const stat = statSync(dest, { bigint: true, throwIfNoEntry: false });
   if (!stat) return;
+  if (stat.isDirectory()) throw new Error(`Output path collision: ${dest} is a directory`);
   const key = `${stat.dev}:${stat.ino}`;
   if (seen.has(key)) {
     throw new Error(`Output path collision via hard link: ${seen.get(key)} and ${dest} refer to the same file`);
@@ -96,6 +97,7 @@ function assertSafeOutputTarget(outDirReal: string, destPath: string): void {
   while (cur !== outDirReal && cur !== dirname(cur)) {
     if (existsSync(cur)) {
       const lst = lstatSync(cur);
+      if (cur !== destPath && !statSync(cur).isDirectory()) throw new Error(`Output path collision: ${cur} is not a directory`);
       if (lst.isSymbolicLink()) {
         const real = realpathSync(cur);
         if (real !== outDirReal && !isWithinDir(outDirReal, real)) {
@@ -148,6 +150,7 @@ try {
       process.exitCode = 1;
     } else if (values.out) {
       const outPath = resolve(values.out);
+      checkOutputIdentity(new Map(), outPath);
       mkdirSync(dirname(outPath), { recursive: true });
       writeFileSync(outPath, result.code, 'utf8');
     } else {

@@ -690,6 +690,7 @@ typedef struct an_scope {
   bool is_pattern_brace;
   bool is_strict_fn;
   bool is_class_body;
+  bool deferred_execution;
   uint32_t arrow_end_pos;
   uint32_t for_end_pos;
 } an_scope_t;
@@ -851,7 +852,8 @@ typedef struct {
   uint32_t dyn_paren_stack[AN_MAX_DYN_DEPTH];
   uint32_t dyn_depth;
   bool deferred_read;
-  an_str_t static_class_name;
+  an_str_t static_class_names[AN_AST_MAX_DEPTH];
+  uint32_t static_class_count;
   uint32_t ast_skip_depth; /* active calls of an_ast_skip_balanced */
   uint8_t prev_tok;
   bool has_backslash;
@@ -2207,9 +2209,11 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_po
     return;
   }
 
+  /* Keep dependency records even when the call runs only after module evaluation. */
+  if (!is_type_pos && !an_in_deferred_export_init(c) &&
+      !(c->cur_scope && c->cur_scope->deferred_execution)) c->has_side_effect = true;
   if (flags & TMT_AN_FLAG_DYNAMIC) {
     /* Rewind to right after '(' so the main loop scans nested require()/import() inside the argument! */
-    if (!is_type_pos) c->has_side_effect = true;
     uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, after_lparen, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
     if (ridx != TMT_AN_NONE && c->dyn_depth < AN_MAX_DYN_DEPTH) {
       c->dyn_rec_stack[c->dyn_depth] = ridx;
@@ -2223,7 +2227,6 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_po
   }
 
   /* Static specifier followed by ')' or ', { with: ... }' */
-  if (!is_type_pos) c->has_side_effect = true;
   if (c->pos < c->len && c->src[c->pos] == ')') {
     c->pos++;
     an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
@@ -2250,10 +2253,7 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
   if (c->src[c->pos] == '(') {
     bool is_type_pos = c->in_type_stmt || c->prev_tok == PREV_TYPE_CTX ||
                        (an_in_init(c) && c->init_phase == AN_INIT_TYPE);
-    if (c->brace_depth == 0 && !is_type_pos) {
-      c->has_non_facade = true;
-      c->has_side_effect = true;
-    }
+    if (c->brace_depth == 0 && !is_type_pos) c->has_non_facade = true;
     an_parse_dynamic_import(c, stmt_start, is_type_pos);
     return;
   }
@@ -3448,10 +3448,9 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   else if (flags & TMT_AN_FLAG_DYNAMIC) c->pos = after_lparen;
 
   c->has_cjs = true;
-  if (c->brace_depth == 0) {
-    c->has_non_facade = true;
-    c->has_side_effect = true;
-  } else if (an_in_evaluated_init(c)) {
+  if (c->brace_depth == 0) c->has_non_facade = true;
+  if (!an_in_deferred_export_init(c) && !(c->cur_scope && c->cur_scope->deferred_execution) &&
+      (c->brace_depth == 0 || an_in_evaluated_init(c))) {
     c->has_side_effect = true;
   }
   uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
@@ -4229,6 +4228,7 @@ static an_scope_t *an_scope_push(an_ctx_t *c, bool is_fn_body, bool is_arrow_exp
   sc->is_pattern_brace = false;
   sc->is_strict_fn = parent ? (parent->fn_scope ? parent->fn_scope->is_strict_fn : false) : false;
   sc->is_class_body = false;
+  sc->deferred_execution = parent && (parent->deferred_execution || is_fn_body);
   if (c->class_body_depth > 0U && c->brace_depth >= c->class_body_depth) {
     sc->is_strict_fn = true;
   }
@@ -4296,7 +4296,10 @@ static void an_scope_bind_str(an_ctx_t *c, an_scope_t *sc, an_str_t name, uint8_
   if (bind_kind == AN_READ_NOW) {
     if (c->deferred_read) return;
     /* Static initializers see the initialized inner class binding. */
-    if (name.len == c->static_class_name.len && memcmp(name.ptr, c->static_class_name.ptr, name.len) == 0) return;
+    for (uint32_t i = c->static_class_count; i > 0U; --i) {
+      an_str_t cls = c->static_class_names[i - 1U];
+      if (name.len == cls.len && memcmp(name.ptr, cls.ptr, name.len) == 0) return;
+    }
   }
   uint8_t bit = bind_kind == AN_READ_NOW ? 0U : an_cjs_bit_for_str(name);
   if (bit != 0U) {
@@ -5743,14 +5746,15 @@ static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth) {
           !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
         P->pos++;
         bool deferred = P->ctx->deferred_read;
-        an_str_t outer_class = P->ctx->static_class_name;
-        if (is_static && name_end > name_start) {
-          P->ctx->static_class_name = an_decode_ident_utf8(P->ctx, name_start, name_end);
+        uint32_t outer_count = P->ctx->static_class_count;
+        if (is_static && name_end > name_start && outer_count < AN_AST_MAX_DEPTH) {
+          P->ctx->static_class_names[outer_count] = an_decode_ident_utf8(P->ctx, name_start, name_end);
+          P->ctx->static_class_count++;
         }
         P->ctx->deferred_read = deferred || !is_static;
         an_ast_node_t *finit = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
         P->ctx->deferred_read = deferred;
-        P->ctx->static_class_name = outer_class;
+        P->ctx->static_class_count = outer_count;
         if (is_static && !is_declare && !is_abstract) {
           eff = an_eff_max(eff, an_eff_max(finit ? finit->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
         }
@@ -7876,6 +7880,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (bsc) {
           if (is_pat_brace) bsc->is_pattern_brace = true;
           if (is_cls_body) bsc->is_class_body = true;
+          /* Static blocks have their own var scope but execute with the enclosing class. */
+          if (is_static_block && bsc->parent) bsc->deferred_execution = bsc->parent->deferred_execution;
         }
       }
       ctx.fn_directive_open = ctx.check_cjs && is_fn_brace;
@@ -8144,8 +8150,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
           ctx.init_phase = AN_INIT_TYPE;
         }
-        /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
-        ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
+        /* Field annotations are direct class members. Nested object values are expressions. */
+        bool class_member = !ctx.plain_js && ctx.brace_depth < 256U &&
+          (ctx.class_body_depth == ctx.brace_depth ||
+           (ctx.cur_scope && ctx.cur_scope->is_class_body && ctx.cur_scope->brace_depth == ctx.brace_depth)) &&
+          ctx.paren_depth == ctx.brace_paren_depth[ctx.brace_depth] &&
+          ctx.bracket_depth == ctx.brace_bracket_depth[ctx.brace_depth];
+        ctx.prev_tok = (ctx.brace_depth == 0 || class_member) ? PREV_TYPE_CTX : PREV_OTHER;
       }
       continue;
     }

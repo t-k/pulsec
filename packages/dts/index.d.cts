@@ -75,6 +75,7 @@ export interface BundleEntriesResult {
 }
 
 export interface EmitProjectOptions {
+  files?: Record<string, string | Uint8Array>;
   inputs?: string | string[];
   outDir?: string;
   rootDir?: string;

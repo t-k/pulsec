@@ -9,6 +9,7 @@ import type {
 import { createDiagnosticFormatter } from './diagnostics.mjs';
 
 interface DtsIndexLike {
+  loadTsconfig(file: string): import('./tsconfig.cjs').ResolvedTsconfig;
   buildDeclarations(options: BuildDeclarationsOptions): Promise<(BundleEntriesResult & { written: string[] }) | EmitProjectResult>;
   createDtsCache(): DtsCacheInternal;
 }
@@ -97,16 +98,17 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
         : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined);
       // Single directories infer their own root. File lists need Vite's root instead of process.cwd().
       const virtualFileList = files && inputs && (inputs.length > 1 || Object.hasOwn(files, inputs[0]));
+      const tsconfig = typeof options.tsconfig === 'string' ? dts.loadTsconfig(path.resolve(root, options.tsconfig)) : options.tsconfig;
       const result = await buildDeclarations({
         bundle,
         entry: resolveRel(options.entry),
         entries: resolvedEntries,
         files,
         inputs,
-        rootDir: resolveRel(options.rootDir) ?? (virtualFileList && !options.tsconfig ? root : undefined),
+        rootDir: resolveRel(options.rootDir) ?? (virtualFileList && !tsconfig?.rootDir ? root : undefined),
         out: resolveRel(options.out),
         outDir,
-        tsconfig: typeof options.tsconfig === 'string' ? resolveRel(options.tsconfig) : options.tsconfig,
+        tsconfig,
         external: options.external,
         concurrency: options.concurrency,
         banner: options.banner,

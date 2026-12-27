@@ -10340,34 +10340,63 @@ other_intersection:
       if (len >= 2) {
         char *buf = alloc_zero(c->graph.arena, len + 1);
         size_t out = 0;
-        for (size_t k = 1; k + 1 < len; ) {
-          if (raw[k] == '\\' && k + 6 < len && raw[k + 1] == 'u') {
-            unsigned cp = 0;
-            bool ok = true;
-            for (int h = 0; h < 4 && ok; h++) {
-              char ch = raw[k + 2 + h];
-              if (ch >= '0' && ch <= '9') cp = (cp << 4) | (unsigned)(ch - '0');
-              else if (ch >= 'a' && ch <= 'f') cp = (cp << 4) | (unsigned)(ch - 'a' + 10);
-              else if (ch >= 'A' && ch <= 'F') cp = (cp << 4) | (unsigned)(ch - 'A' + 10);
-              else ok = false;
-            }
-            if (ok && (cp < 0xD800 || cp > 0xDFFF)) {
-              if (!cp) /* Interned literal keys are NUL-terminated. */
-                return TYPE_POISON;
-              if (cp < 0x80) buf[out++] = (char)cp;
-              else if (cp < 0x800) {
-                buf[out++] = (char)(0xC0 | (cp >> 6));
-                buf[out++] = (char)(0x80 | (cp & 0x3F));
-              } else {
-                buf[out++] = (char)(0xE0 | (cp >> 12));
-                buf[out++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                buf[out++] = (char)(0x80 | (cp & 0x3F));
-              }
-              k += 6;
-              continue;
-            }
+        for (size_t k = 1; k < len - 1; ) {
+          char ch = raw[k++];
+          if (ch != '\\') {
+            buf[out++] = ch;
+            continue;
           }
-          buf[out++] = raw[k++];
+          if (k >= len - 1)
+            return TYPE_POISON;
+          char escape = raw[k++];
+          switch (escape) {
+          case '\\': case '\'': case '"': buf[out++] = escape; continue;
+          case 'n': buf[out++] = '\n'; continue;
+          case 'r': buf[out++] = '\r'; continue;
+          case 't': buf[out++] = '\t'; continue;
+          case 'b': buf[out++] = '\b'; continue;
+          case 'f': buf[out++] = '\f'; continue;
+          case 'v': buf[out++] = '\v'; continue;
+          case 'x': case 'u': break;
+          default: return TYPE_POISON;
+          }
+          bool braced = escape == 'u' && raw[k] == '{';
+          if (braced)
+            k++;
+          size_t start = k, width = escape == 'x' ? 2 : 4;
+          unsigned cp = 0;
+          while (k < len - 1 && (braced ? raw[k] != '}' : k - start < width)) {
+            char digit = raw[k++];
+            if (digit >= '0' && digit <= '9') cp = cp * 16 + (unsigned)(digit - '0');
+            else if (digit >= 'a' && digit <= 'f') cp = cp * 16 + (unsigned)(digit - 'a' + 10);
+            else if (digit >= 'A' && digit <= 'F') cp = cp * 16 + (unsigned)(digit - 'A' + 10);
+            else return TYPE_POISON;
+            if (cp > 0x10ffff)
+              return TYPE_POISON;
+          }
+          if (braced ? k == start || k >= len - 1 : k - start != width)
+            return TYPE_POISON;
+          if (braced)
+            k++;
+          /* Interned keys are NUL-terminated UTF-8. */
+          if (!cp || (cp >= 0xd800 && cp <= 0xdfff))
+            return TYPE_POISON;
+          if (cp < 0x80) {
+            buf[out++] = (char)cp;
+          } else {
+            if (cp < 0x800) {
+              buf[out++] = (char)(0xc0 | (cp >> 6));
+            } else {
+              if (cp < 0x10000) {
+                buf[out++] = (char)(0xe0 | (cp >> 12));
+              } else {
+                buf[out++] = (char)(0xf0 | (cp >> 18));
+                buf[out++] = (char)(0x80 | ((cp >> 12) & 63));
+              }
+              buf[out++] = (char)(0x80 | ((cp >> 6) & 63));
+            }
+            buf[out++] = (char)(0x80 | (cp & 63));
+          }
         }
         buf[out] = 0;
         value = buf;
@@ -16320,6 +16349,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       n.child_count >= 2 && node(c, child(c, i, 0)).kind == KParameter) {
     const char *sd = c->modules[c->index].decline;
     Report **st = c->tail;
+    TypeId rejected = TYPE_POISON;
+    bool deferred = false;
     for (uint32_t k = 0; k < target.count; k++) {
       TypeId mid = target.members[k];
       V2Type m = c->graph.types[mid];
@@ -16333,13 +16364,26 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
         c->tail = st;
         *st = NULL;
         TypeId got = contextual_arrow(c, i, m.signature);
-        if (got != TYPE_POISON && got != TYPE_ERROR && c->tail == st)
-          return mid;
+        if (got != TYPE_POISON && got != TYPE_ERROR && c->tail == st) {
+          Relation match = v2_relate(&c->graph, got, mid);
+          if (match == REL_TRUE)
+            return mid;
+          if (match == REL_FALSE && m.signature->predicate)
+            rejected = got;
+          else if (match != REL_FALSE)
+            deferred = true;
+        } else if (got == TYPE_POISON && m.signature->predicate) {
+          deferred = true;
+        }
       }
     }
     c->modules[c->index].decline = sd;
     c->tail = st;
     *st = NULL;
+    if (deferred)
+      return TYPE_POISON;
+    if (rejected != TYPE_POISON)
+      return check_type(c, at, rejected, want, false);
   }
   if (n.kind == KArrowFunction && target.kind == TYPE_FUNCTION) {
     if (target.signature->type_count && node(c, child(c, i, 0)).kind == KTypeParameter) {
@@ -18223,6 +18267,12 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
   if (!sig || !n || (fn ? (node(c, child(c, i, n - 1)).kind != KBlock || sig->generic || sig->overload || sig->rest) :
       (n < 2 || node(c, child(c, i, n - 2)).kind != KEqualsGreaterThanToken)))
     return TYPE_POISON;
+  /* A nonconstant body can infer a predicate even without a return annotation. */
+  if (!fn && sig->predicate && !sig->asserts && n >= 3 && node(c, child(c, i, n - 3)).kind == KParameter) {
+    uint16_t body_kind = node(c, child(c, i, n - 1)).kind;
+    if (body_kind != KTrueKeyword && body_kind != KFalseKeyword)
+      return TYPE_POISON;
+  }
   Binding *saved = c->values;
   Signature *context = sig;
   if (sig->overload && sig->type_count && n >= 4 &&
@@ -45709,18 +45759,28 @@ static TypeId synth_binary_result(Checker *c, uint32_t i, uint32_t left, uint32_
       if (non_null != a && (nr.kind == TYPE_UNION || nr.kind == TYPE_RECORD || nr.kind == TYPE_APPLICATION ||
           nr.kind == TYPE_COLLECTION || nr.kind == TYPE_FUNCTION || nr.kind == TYPE_ARRAY ||
           nr.kind == TYPE_TUPLE || nr.kind == TYPE_OBJECT || mapped_object_alias(c, nr))) {
-        bool all_truthy = true;
+        bool known = true, has_empty = false, has_truthy = false;
         uint32_t count = nr.kind == TYPE_UNION ? nr.count : 1;
-        for (uint32_t k = 0; k < count && all_truthy; k++) {
-          V2Type arm = nr.kind == TYPE_UNION ? c->graph.types[nr.members[k]] : nr;
-          all_truthy = arm.kind == TYPE_RECORD || arm.kind == TYPE_APPLICATION || arm.kind == TYPE_COLLECTION ||
+        for (uint32_t k = 0; k < count && known; k++) {
+          TypeId id = nr.kind == TYPE_UNION ? nr.members[k] : non_null;
+          V2Type arm = c->graph.types[id];
+          const char *key = literal_key(c, id);
+          if (key && !*key) {
+            has_empty = true;
+            continue;
+          }
+          known = arm.kind == TYPE_RECORD || arm.kind == TYPE_APPLICATION || arm.kind == TYPE_COLLECTION ||
               arm.kind == TYPE_FUNCTION || arm.kind == TYPE_ARRAY || arm.kind == TYPE_TUPLE ||
-              arm.kind == TYPE_OBJECT || mapped_object_alias(c, arm) ||
-              (arm.kind == TYPE_LITERAL && arm.base == TYPE_STRING && arm.literal && *arm.literal);
+              arm.kind == TYPE_OBJECT || mapped_object_alias(c, arm) || key;
+          has_truthy |= known;
         }
-        if (all_truthy) {
+        if (known) {
+          if (!has_truthy)
+            return a;
           TypeId falsy = present != a && non_null != present ? pair(c, TYPE_UNDEFINED, TYPE_NULL) :
                          present != a ? TYPE_UNDEFINED : TYPE_NULL;
+          if (has_empty)
+            falsy = pair(c, falsy, string_type(c, TYPE_LITERAL, ""));
           return pair(c, falsy, b);
         }
       }

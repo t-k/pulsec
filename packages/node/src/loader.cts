@@ -168,6 +168,10 @@ function isInternalLoaderOrCompilerPath(filePath: string): boolean {
   return false;
 }
 
+function directoryRequest(request: string): boolean {
+  return /(?:^|\/)(?:\.{1,2})?$/.test(path.sep === '\\' ? request.replaceAll('\\', '/') : request);
+}
+
 function isRelativeOrAbsPath(spec: string): boolean {
   return spec.startsWith('./')
     || spec.startsWith('../')
@@ -935,13 +939,22 @@ function createLoader(options: NodeLoaderOptions): {
    * パスが指す、ローダーが変換するファイル。Node.js自身に任せるならnull。入口とJavaScriptの親は、実在するファイルを
    * そのまま使う。TypeScriptの親は`./b.js`から`b.ts`を先に探すが、それが親自身なら実在するJavaScriptを使う。
    */
-  const resolveFile = (basePath: string, parentPath: string | null, viaRequire: boolean): string | null => {
+  const resolveFile = (basePath: string, parentPath: string | null, viaRequire: boolean, directoryOnly: boolean): string | null => {
     const handles = (filePath: string) =>
       !isInternalLoaderOrCompilerPath(filePath) && (includeNodeModules || !isInNodeModules(filePath));
     if (!handles(basePath)) return null;
     let resolved: string | null;
-    if ((parentPath === null || !isTypeScriptPath(parentPath)) && hasNativeTarget(basePath, viaRequire)) {
-      resolved = hasFileDirect(basePath) ? basePath : null;
+    if ((parentPath === null || !isTypeScriptPath(parentPath)) && hasNativeTarget(directoryOnly ? basePath + path.sep : basePath, viaRequire)) {
+      resolved = !directoryOnly && hasFileDirect(basePath) ? basePath : null;
+    } else if (directoryOnly) {
+      resolved = null;
+      for (const name of INDEX_FILES) {
+        const candidate = path.join(basePath, name);
+        if (cache ? cache.hasFile(candidate) : hasFileDirect(candidate)) {
+          resolved = candidate;
+          break;
+        }
+      }
     } else {
       resolved = cache ? cache.resolveCandidate(basePath) : resolveCandidateUncached(basePath);
       if (resolved !== null && resolved === parentPath && hasFileDirect(basePath)) resolved = basePath;
@@ -962,12 +975,13 @@ function createLoader(options: NodeLoaderOptions): {
     else if (Array.isArray(paths)) directories = paths;
     else directories = parentPath === null ? [] : [path.dirname(parentPath)];
     if (parentPath !== null && !includeNodeModules && isInNodeModules(parentPath)) return null;
+    const directoryOnly = directoryRequest(request);
     for (const directory of directories) {
       const basePath = path.resolve(directory, request);
-      const found = resolveFile(basePath, parentPath, true);
+      const found = resolveFile(basePath, parentPath, true, directoryOnly);
       if (found) return found;
       // Node.jsが前のフォルダーで見つけるものを、後のフォルダーのTypeScriptで追い越さない。
-      if (hasNativeTarget(basePath, true)) return null;
+      if (hasNativeTarget(directoryOnly ? basePath + path.sep : basePath, true)) return null;
     }
     return null;
   };
@@ -1011,7 +1025,7 @@ function createLoader(options: NodeLoaderOptions): {
       }
 
       if (candidateBase) {
-        const found = resolveFile(candidateBase, parentPath, viaRequire);
+        const found = resolveFile(candidateBase, parentPath, viaRequire, viaRequire && directoryRequest(cleanSpec));
         if (found) {
           return {
             url: `${pathToFileURL(found).href}${suffix}`,

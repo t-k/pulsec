@@ -407,3 +407,12 @@ test('postfix updates end a declaration before a comma expression reading an imp
     assert.match(code, /import\s*\{\s*x\s*\}\s*from/);
   }
 });
+
+test('a regex initializer ends before a comma expression reading an import', () => {
+  for (const regex of ['/a/', '/a/gi']) {
+    const source = `import { x } from "./dep"; export function f(n: number) { let r = ${regex}\nn, x; return x; }`;
+    const { code } = elided(source, { file: 'regex-asi.mts' });
+    assert.ok(code);
+    assert.match(code, /import\s*\{\s*x\s*\}\s*from/);
+  }
+});

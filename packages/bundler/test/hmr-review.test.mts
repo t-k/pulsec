@@ -194,7 +194,7 @@ test('extensionless .cts acceptance follows the analyzer through patch generatio
   const app = rt.require('dir/app.ts');
   assert.equal(app.value, 1);
   const patch = ctx.update('dir/leaf.cts', { files: { 'dir/leaf.cts': 'export const value = 2;' } });
-  assert.deepEqual(patch.boundaries, [{ file: 'dir/app.ts', acceptedTargets: ['dir/leaf.cts'] }]);
+  assert.deepEqual(patch.boundaries, [{ file: 'dir/app.ts', acceptedTargets: ['dir/leaf.cts'], acceptedIds: { './leaf': 'dir/leaf.cts' } }]);
   assert.equal(rt.applyPatch(patch).applied, true);
   assert.equal(app.value, 2);
   ctx.dispose();

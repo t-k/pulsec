@@ -116,7 +116,7 @@ function match(actual: unknown, expected: unknown, mode: Mode, seen: Seen): bool
   if (Object.is(actual, expected)) return true;
   if (typeof actual !== 'object' || typeof expected !== 'object' || !actual || !expected) return false;
   // Values without matchers or ignorable properties need no traversal of our own.
-  if (mode !== 'subset' && !seen.pairs.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual)) return true;
+  if (mode !== 'subset' && !seen.pairs.length && isDeepStrictEqual(actual, expected) && !hidesItems(actual) && !hidesItems(expected)) return true;
   // A pair already under comparison is a cycle: it holds unless something else differs.
   if (seen.pairs.some(([a, e]) => a === actual && e === expected)) return true;
   seen.pairs.push([actual, expected]);
@@ -143,7 +143,7 @@ function paired<T>(actual: T[], expected: T[], same: (actual: T, expected: T) =>
 function compare(actual: object, expected: object, mode: Mode, seen: Seen): boolean {
   const same = (a: unknown, e: unknown): boolean => match(a, e, mode, seen);
   const kind = tag(expected);
-  const itemsDiffer = (): boolean => opaque(expected) && !(opaque(actual) && sameItems(actual, expected, same, seen));
+  const itemsDiffer = (): boolean => opaque(expected) ? !opaque(actual) || !sameItems(actual, expected, same, seen) : mode !== 'subset' && opaque(actual);
   if (mode === 'subset' && !Array.isArray(expected) && KEYED.has(kind)) {
     if (itemsDiffer()) return false;
     return keys(expected).every(key => key in actual && same(Reflect.get(actual, key), Reflect.get(expected, key)));
@@ -160,10 +160,12 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
   } else if (actual instanceof Map && expected instanceof Map) {
     if (actual.size !== expected.size) return false;
     const entries: [unknown, unknown][] = [...actual];
-    if (!entries.every(([key, value]) => !expected.has(key) || same(value, expected.get(key)))) return false;
-    const extra = entries.filter(([key]) => !expected.has(key));
-    const missing = ([...expected] as [unknown, unknown][]).filter(([key]) => !actual.has(key));
-    if (!paired(extra, missing, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev))) return false;
+    const targets: [unknown, unknown][] = [...expected];
+    // Only primitive keys have a unique partner when neither side has a key matcher.
+    const primitive = ([key]: [unknown, unknown]): boolean => key === null || typeof key !== 'object';
+    if (entries.every(primitive) && targets.every(primitive)) {
+      if (!entries.every(([key, value]) => expected.has(key) && same(value, expected.get(key)))) return false;
+    } else if (!paired(entries, targets, ([k, v], [ek, ev]) => same(k, ek) && same(v, ev))) return false;
   } else if (types.isNativeError(expected) || types.isNativeError(actual)) {
     if (!types.isNativeError(actual) || !types.isNativeError(expected)) return false;
     if (!['name', 'message', ...errorKeys].every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;

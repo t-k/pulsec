@@ -2307,9 +2307,10 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     {},
     { __internal: undefined },
     { __internal: { assembleBundle: () => ({ code: 'OLD', diagnostics: [] }) } },
+    { __internal: { symbolGraphVersion: 2, assembleBundle: () => ({ code: 'OLD2', diagnostics: [] }) } },
   ]) {
     const loaded = loadSharedAssemble(() => mockPulsecDts);
-    assert.equal(loaded.symbolGraphVersion, 2);
+    assert.equal(loaded.symbolGraphVersion, 3);
     assert.equal(typeof loaded.assembleBundle, 'function');
     const dtsByFile = new Map([
       ['/v/dep.d.ts', 'export * from "external";\n'],

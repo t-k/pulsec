@@ -2,11 +2,28 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifdef BND_VERIFY_EXPORTS
+#include <stdbool.h>
+/* Track the set allocation in the header and both result allocation paths. */
+static bool export_oom, fail_set_growth;
+static unsigned set_allocations;
+static void *export_alloc(void *ptr) {
+  if (!ptr) export_oom = true;
+  return ptr;
+}
+#define calloc(n, size) export_alloc(fail_set_growth && ++set_allocations == 2 ? NULL : calloc(n, size))
+#define malloc(n) export_alloc(malloc(n))
+#define realloc(ptr, n) export_alloc(realloc(ptr, n))
+#endif
+
 #define TMT_SCALAR_SCANS 1
 #ifndef BND_TEST_PROD_CAP
 #define BND_SET_INIT_CAP 2U
 #endif
 #include "bundler-internal.h"
+#ifdef BND_VERIFY_EXPORTS
+#undef calloc
+#endif
 
 /* Proof 1: Initial allocation (0 -> 2), zero-normalization (0 -> 1), duplicate add, and OOM. */
 void proof_bnd_u64_set_init_add(void) {
@@ -356,17 +373,6 @@ void proof_bnd_tree_shaking(void) {
 }
 #endif
 
-#ifdef BND_VERIFY_EXPORTS
-/* Observe the leaf allocation independently of the resolver's return code. */
-static bool export_oom;
-static void *export_malloc(size_t size) {
-  void *ptr = malloc(size);
-  if (!ptr) export_oom = true;
-  return ptr;
-}
-#define malloc(n) export_malloc(n)
-#endif
-
 /* The real bundler.c, for the predicates its emitter uses. */
 #if defined(BND_VERIFY_HOIST) || defined(BND_VERIFY_EXPORTS)
 #include "bundler.c"
@@ -374,23 +380,47 @@ static void *export_malloc(size_t size) {
 
 #ifdef BND_VERIFY_EXPORTS
 #undef malloc
-/* A single direct export exercises leaf allocation through either production entry. */
+#undef realloc
+/* A self-star forces the wrapper through the DFS fallback. */
 void proof_bnd_resolved_exports(void) {
-  bnd_export_t ex = { .exported_name = "x", .decl_idx = 0, .reexport_req = -1 };
-  bnd_mod_t mod = { .exports = &ex, .export_count = 1 };
+  bnd_export_t ex[] = {
+    { .exported_name = "x", .decl_idx = 0, .reexport_req = -1 },
+    { .exported_name = "y", .decl_idx = 1, .reexport_req = -1 }
+  };
+  bnd_mod_t mod = { .exports = ex, .export_count = 1 };
   bnd_graph_t graph = { .mods = &mod, .mod_count = 1 };
   uint8_t stack = 0, visited = 0;
-  bool via_wrapper;
-  int rc = via_wrapper ? ensure_resolved_exports(&graph, 0, &stack, &visited)
-                       : ensure_resolved_exports_dag(&graph, 0, &stack, &visited);
-  assert(stack == 0 && visited == 0);
+  bool cycle, via_wrapper, late_oom;
+  bnd_req_t star = { .is_star_reexport = true, .target_mod = 0 };
+  int rc;
+  if (cycle) {
+    mod.reqs = &star;
+    mod.req_count = 1;
+    assert(ensure_resolved_exports_dag(&graph, 0, &stack, &visited) == -1);
+    /* Keep counts concrete at each call to bound symbolic execution. */
+    if (late_oom) {
+      /* Grow the set after the first result has been allocated. */
+      fail_set_growth = true;
+      mod.export_count = 2;
+      rc = ensure_resolved_exports(&graph, 0, &stack, &visited);
+      assert(export_oom && rc == 0);
+    } else {
+      rc = ensure_resolved_exports(&graph, 0, &stack, &visited);
+    }
+  } else {
+    rc = via_wrapper ? ensure_resolved_exports(&graph, 0, &stack, &visited)
+                     : ensure_resolved_exports_dag(&graph, 0, &stack, &visited);
+  }
+  assert(stack == (cycle ? 1 : 0) && visited == 0);
   assert(rc == (export_oom ? 0 : 1));
   assert(mod.resolved_exports_ready == (rc == 1));
-  assert(mod.resolved_export_count == (uint32_t)rc);
+  assert(mod.resolved_export_count == (rc ? mod.export_count : 0));
   assert((mod.resolved_exports != NULL) == (rc == 1));
   if (rc == 1) {
-    assert(mod.resolved_exports[0].ename == ex.exported_name);
-    assert(mod.resolved_exports[0].mod_id == 0 && mod.resolved_exports[0].decl_idx == 0);
+    for (uint32_t i = 0; i < mod.export_count; ++i) {
+      assert(mod.resolved_exports[i].ename == ex[i].exported_name);
+      assert(mod.resolved_exports[i].mod_id == 0 && mod.resolved_exports[i].decl_idx == (int32_t)i);
+    }
     free(mod.resolved_exports);
   }
 }

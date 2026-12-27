@@ -100,18 +100,38 @@ static void quoted(Buffer *b, const char *s, size_t i, size_t e) {
   }
   put(b, "\"");
 }
-static bool matches(const char *s, size_t n, const char *word) {
-  if (strlen(word) > n)
-    return false;
+// Return the number of source bytes consumed. URL names may contain CSS escapes.
+static size_t matches(const char *s, size_t n, const char *word) {
+  if (strlen(word) > n) return 0;
+  const char *start = s, *end = s + n;
+  bool url = !strcmp(word, "url(");
   while (*word) {
-    unsigned char c = *s++;
-    if (c >= 'A' && c <= 'Z')
-      c += 32;
-    if (c != *word++)
-      return false;
+    if (s == end) return 0;
+    unsigned c = (unsigned char)*s++;
+    if (url && c == '\\' && *word != '(' && s < end) {
+      if (css_is_hex(*s)) {
+        c = 0;
+        for (int k = 0; k < 6 && s < end && css_is_hex(*s); k++) {
+          unsigned digit = *s++;
+          c = 16 * c + (digit <= '9' ? digit - '0' : (digit | 32U) - 'a' + 10U);
+        }
+        if (s < end && css_is_space(*s)) {
+          if (*s++ == '\r' && s < end && *s == '\n') s++;
+        }
+      } else c = (unsigned char)*s++;
+    }
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if (c != (unsigned char)*word++) return 0;
   }
-  return true;
+  return (size_t)(s - start);
 }
+// Quoted URL arguments permit comments before the closing parenthesis.
+#define CSS_SKIP_TRIVIA(bytes, limit, pos) do { \
+  (pos) = css_skip_ws(bytes, limit, pos); \
+  while ((limit) - (pos) >= 2 && (bytes)[pos] == '/' && (bytes)[(pos) + 1] == '*') \
+    (pos) = css_skip_ws(bytes, limit, css_scan_comment(bytes, limit, pos)); \
+} while (0)
+
 static size_t atom(Sheet *d, size_t i, bool urls) {
   const char *s = d->s;
   size_t n = d->n;
@@ -121,11 +141,14 @@ static size_t atom(Sheet *d, size_t i, bool urls) {
   if (first != '\\' && first != '/' && first != '\'' && first != '"' &&
       !(urls && (first == 'u' || first == 'U')))
     return i;
-  if (urls && matches(s + i, n - i, "url(") && (!i || !css_is_ident_cont(s[i - 1]))) {
-    size_t j = css_skip_ws(u, n, i + 4);
+  size_t url = urls && (!i || !css_is_ident_cont(s[i - 1])) ? matches(s + i, n - i, "url(") : 0;
+  if (url) {
+    size_t j = css_skip_ws(u, n, i + url);
     d->tail[0] = 0;
-    if (j < n && (s[j] == '"' || s[j] == '\''))
+    if (j < n && (s[j] == '"' || s[j] == '\'')) {
       j = atom(d, j, false);
+      CSS_SKIP_TRIVIA(u, n, j);
+    }
     while (j < n) {
       if (s[j] == '\\' && j + 1 < n) j += 2;
       else if (s[j++] == ')') return j;
@@ -645,18 +668,16 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
         kind = RULES;
       }
     }
-    if (j > i && !image_string) {
+    size_t token = i, p = imp ? name : i;
+    if (imp) CSS_SKIP_TRIVIA(u, n, p);
+    size_t url = p < n && (s[p] == 'u' || s[p] == 'U' || s[p] == '\\') &&
+                 (imp || !i || !css_is_ident_cont(s[i - 1])) ? matches(s + p, n - p, "url(") : 0;
+    if (j > i && !image_string && !url) {
       i = j;
       continue;
     }
-    size_t token = i, p = imp ? css_skip_ws(u, n, name) : i;
-    while (imp && n - p >= 2 && s[p] == '/' && s[p + 1] == '*')
-      p = css_skip_ws(u, n, css_scan_comment(u, n, p));
-    bool url = p < n && (s[p] == 'u' || s[p] == 'U') &&
-               matches(s + p, n - p, "url(") &&
-               (imp || !i || !css_is_ident_cont(s[i - 1]));
     if (url)
-      p = css_skip_ws(u, n, p + 4);
+      p = css_skip_ws(u, n, p + url);
     bool quote = (imp || url || image_string) && p < n && (s[p] == '"' || s[p] == '\'');
     if (imp && !url && !quote) { ok = false; break; }
     if (!url && !quote) {
@@ -709,9 +730,8 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       after = end;
     }
     if (url) {
-      after = css_skip_ws(u, n, after);
-      while (quote && n - after >= 2 && s[after] == '/' && s[after + 1] == '*')
-        after = css_skip_ws(u, n, css_scan_comment(u, n, after));
+      if (quote) CSS_SKIP_TRIVIA(u, n, after);
+      else after = css_skip_ws(u, n, after);
       if (after == n || s[after] != ')')
         d.bad_string = true;
       else
@@ -750,7 +770,9 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
     }
     size_t suffix = start;
     // Classify decoded characters while retaining byte offsets for the original spelling.
-    bool external = start == end, first = true;
+    bool external = start == end, first = true, scheme = true;
+    bool decode = imp && memchr(s + start, '\\', end - start);
+    Buffer decoded = {0};
     while (suffix < end) {
       size_t next = suffix + 1;
       unsigned cp = u[suffix];
@@ -769,21 +791,42 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
           continue;
         }
       }
-      if (cp == ':' || (first && (cp == '/' || cp == '#' || cp == '?'))) external = true;
+      if ((!first && scheme && cp == ':') || (first && (cp == '/' || cp == '#' || cp == '?'))) external = true;
       if (cp == '?' || cp == '#') break;
+      bool alpha = (cp | 32U) >= 'a' && (cp | 32U) <= 'z';
+      scheme = scheme && (alpha || (!first && ((cp >= '0' && cp <= '9') || cp == '+' || cp == '-' || cp == '.')));
+      if (decode && !external) {
+        if (u[suffix] == '\\' && suffix + 1 < end && css_is_hex(u[suffix + 1])) {
+          if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+          char bytes[4];
+          size_t count = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+          for (size_t k = count - 1; k; k--) {
+            bytes[k] = (char)(0x80 | (cp & 63));
+            cp >>= 6;
+          }
+          bytes[0] = (char)(cp | (count == 1 ? 0 : count == 2 ? 0xc0 : count == 3 ? 0xe0 : 0xf0));
+          append(&decoded, bytes, count);
+        } else {
+          char byte = (char)cp;
+          append(&decoded, &byte, 1);
+        }
+      }
       first = false;
       suffix = next;
     }
     if (!imp && external)
       continue;
-    if (imp && (external ? g->cond.n || d.tail[0] :
+    if (imp && (decoded.failed || first || (external ? g->cond.n || d.tail[0] :
                 (matches(s + media, i - media, "layer") &&
                  (i - media == 5 || !css_is_ident_cont(s[media + 5]))) ||
-                matches(s + media, i - media, "supports("))) {
+                matches(s + media, i - media, "supports(")))) {
+      free(decoded.p);
       ok = false;
       break;
     }
-    char *target = external ? NULL : resolve_path(path, s + start, suffix - start, imp ? NULL : g->base);
+    char *target = external ? NULL : resolve_path(path, decode ? decoded.p : s + start,
+                                                  decode ? decoded.n : suffix - start, imp ? NULL : g->base);
+    free(decoded.p);
     if (!external && !target) {
       ok = false;
       break;

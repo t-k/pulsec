@@ -29,6 +29,77 @@ sha256_stdin() {
   fi
 }
 
+# Compare the production candidates before consulting any cached theorem.
+python3 - <<'PY'
+import ast
+import re
+from pathlib import Path
+
+source = Path("native/compiler/analyzer.c").read_text()
+model = Path("verification/smt/verify_analyzer_simd.smt2").read_text()
+source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+model = re.sub(r";[^\n]*", "", model)
+bodies = re.findall(r"static inline unsigned an_simd_body_run\([^{]+\{(.*?)^\}", source, re.S | re.M)
+neon, = (b for b in bodies if "vld1q_u8" in b)
+scalar, = (b for b in bodies if "uint8_t n =" in b)
+
+def check(name, actual, expected):
+    if actual != expected:
+        raise SystemExit(f"analyzer.c {name} mismatch: C={actual}, SMT={expected}")
+
+def definition(name):
+    return model.split("(define-fun " + name + " ", 1)[1].split("\n(", 1)[0]
+
+# Match whole NEON updates, including the shared first byte in fu/fo.
+eq = r"vceqq_u8\(v%d,vdupq_n_u8\('([a-z])'\)\)"
+second = eq % 1
+update = (r"vorrq_u8\(hits,vandq_u8\(" + eq % 0 + ",(?:" + second +
+          r"|vorrq_u8\(" + second + "," + second + r"\))\)\)")
+base, extra = re.sub(r"\s+", "", neon).split("if(check_cjs){")
+plain, conditional = re.sub(r"\s+", "", scalar).split("if(check_cjs&&")
+for mode, vector, fallback in [("esm", base, plain), ("cjs", extra.split("}")[0], conditional)]:
+    pairs = set()
+    for expr in re.findall(r"hits=([^;]+);", vector):
+        if expr.startswith("vorrq_u8(vtstq_u8"):
+            continue
+        match = re.fullmatch(update, expr)
+        if not match:
+            raise SystemExit("Unrecognized analyzer.c NEON update: " + expr)
+        first, *tails = match.groups()
+        pairs.update(first + t for t in tails if t)
+    terms = re.findall(r"\(and \(= b0 #x(..)\) \(= b1 #x(..)\)\)", definition("neon_bigram_" + mode))
+    check("NEON " + mode, pairs, {bytes.fromhex(a+b).decode() for a,b in terms})
+    terms = re.findall(r"c=='([a-z])'&&\(?(n=='[a-z]'(?:\|\|n=='[a-z]')*)", fallback)
+    pairs = {a+b for a, tails in terms for b in re.findall("'([a-z])'", tails)}
+    literals = re.findall(r"\(= pair #x(....)\)", definition("scalar_bigram_" + mode))
+    check("scalar " + mode, pairs, {bytes.fromhex(x).decode() for x in literals})
+
+chars = re.findall(r"c==('(?:\\.|[^'])')(?!&&)", plain)
+check("scalar punctuation", {ord(ast.literal_eval(x)) for x in chars},
+      {int(x, 16) for x in re.findall(r"\(= b #x(..)\)", definition("scalar_struct"))} | {0x3c})
+if "is_tsx&&c=='<'" not in plain or "c>=0x80U" not in plain or "vcgeq_u8(v0,vdupq_n_u8(0x80U))" not in base:
+    raise SystemExit("analyzer.c TSX or non-ASCII stop condition changed")
+
+def table(name):
+    body = source.split("an_" + name + "[16] = {", 1)[1].split("}", 1)[0]
+    values = []
+    for entry in body.replace("U", "").split(","):
+        if entry.strip():
+            value = 0
+            for term in entry.split("|"):
+                bits = term.strip().strip("()").split("<<")
+                value |= int(bits[0], 0) << (int(bits[1]) if len(bits) == 2 else 0)
+            values.append(value)
+    return values
+
+for name, default in [("hi_bits", 255), ("struct_lo", 0), ("struct_lo_tsx", 0)]:
+    if name != "struct_lo_tsx":
+        expected = [default] * 16
+    for index, value in re.findall(r"\(ite \(= \w+ #x(..)\) #x(..)", definition(name)):
+        expected[int(index, 16)] = int(value, 16)
+    check(name, table(name), expected)
+PY
+
 Z3_VER=$("$z3" --version 2>/dev/null | head -n 1 || echo unknown)
 CACHE_DIR="build/smt-cache"
 mkdir -p "$CACHE_DIR"
@@ -46,6 +117,7 @@ run_smt_bg() {
     {
       printf 'z3=%s\nkey=%s\nexpected=%s\n' "$Z3_VER" "$key" "$expected"
       cat "$file"
+      if [ "$key" = analyzer_simd ]; then cat native/compiler/analyzer.c; fi
     } | sha256_stdin
   )
   short_dig=$(printf '%.12s' "$digest")

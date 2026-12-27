@@ -184,3 +184,26 @@ test('quoted URL trivia and escaped absolute image candidates survive rebasing',
   const { code } = bundleCss({ entries: ['src/a.css'], vfiles: { 'src/a.css': source }, outdir: 'dist' });
   assert.equal(code, source.replace('hi.png', '../src/hi.png'));
 });
+
+test('relative colons rebase while URI schemes stay external', () => {
+  const source = 'a{x:url("./a\\3a b.png");y:url("a+1.-:b")}';
+  assert.equal(run({ 'src/a.css': source }, ['src/a.css']), source.replace('./a', 'src/a'));
+});
+
+test('resolve CSS escapes before looking up imported styles', () => {
+  assert.match(run({ 'a.css': '@import "b\\2e css";', 'b.css': NEXT, 'b/2e css': '.wrong{x:y}' }), /\.next/);
+  assert.match(run({ 'a.css': '@import "sub\\2f \\1f600.css";', 'sub/😀.css': NEXT }), /\.next/);
+});
+
+test('escaped URL names protect fragments and support rebasing', () => {
+  for (const name of ['u\\72l', '\\75 rl', 'ur\\6c ']) {
+    const source = 'a{x:' + name + '(#aabbcc)}';
+    assert.equal(minifyCss(source), source);
+    assert.match(run({ 'src/a.css': source.replace('#aabbcc', 'x.png') }, ['src/a.css']), /src\/x\.png/);
+  }
+});
+
+test('quoted URL comments do not terminate the URL', () => {
+  const source = 'a{x:url("x"/*){}*/);color:#aabbcc}';
+  assert.equal(minifyCss(source), source.replace('#aabbcc', '#abc'));
+});

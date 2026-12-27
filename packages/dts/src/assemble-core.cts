@@ -113,6 +113,7 @@ type StarExportRec =
   | { isExternal: false; target: string; isType: boolean }
   | { isExternal: true; spec: string; isType: boolean; attrs: string | null };
 type ParsedModule = {
+  source: string;
   filePath: string;
   externalImports: ExternalImportRec[];
   internalImports: InternalImportRec[];
@@ -622,7 +623,7 @@ function readDtsDeclarationHead(text: string, pos = 0): DeclHead | null {
 }
 
 // Splits emitted `.d.ts` text into top-level statements while respecting comments, strings, and `{ ... }` blocks.
-function splitDtsStatements(dtsCode: string): Array<{ text: string; start: number }> {
+function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Array<{ text: string; start: number }> {
   const stmts: Array<{ text: string; start: number }> = [];
   const len = dtsCode.length;
   let i = 0;
@@ -689,6 +690,9 @@ function splitDtsStatements(dtsCode: string): Array<{ text: string; start: numbe
           if (dtsCode[i] === ';') i++;
           break;
         }
+      } else if (c === ',' && !brace && !paren && !bracket && !angle && splits && head &&
+                 (head.kind === 'const' || head.kind === 'let' || head.kind === 'var')) {
+        splits.set(i, '; ' + dtsCode.slice(start, head.end) + (/\s/.test(dtsCode[i + 1]) ? '' : ' '));
       } else if (c === ';' && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
         i++;
         break;
@@ -697,7 +701,8 @@ function splitDtsStatements(dtsCode: string): Array<{ text: string; start: numbe
         while (nextPos < len && /\s/.test(dtsCode[nextPos])) {
           nextPos++;
         }
-        if (/^(?:export|import|declare|type|interface|class|enum|const|let|var|function|abstract|namespace)\b/.test(dtsCode.slice(nextPos, nextPos + 20))) {
+        if (!(dtsKeywordAt(dtsCode, nextPos, 'import') && dtsCode[skipWsAndComments(dtsCode, nextPos + 6)] === '(') &&
+            /^(?:export|import|declare|type|interface|class|enum|const|let|var|function|abstract|namespace)\b/.test(dtsCode.slice(nextPos, nextPos + 20))) {
           break;
         }
       }
@@ -899,7 +904,18 @@ function parseDtsModule(
     return { path: resolveModuleSpec(filePath, spec, fileMap), external: false };
   };
   const rebaseExt = (spec: string): string => (entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec);
-  const stmts = splitDtsStatements(dtsCode);
+  const splits = new Map<number, string>();
+  let stmts = splitDtsStatements(dtsCode, splits);
+  // Bind and emit the same expanded source so identifier offsets remain aligned.
+  if (splits.size) {
+    let expanded = '', from = 0;
+    for (const [pos, prefix] of splits) {
+      expanded += dtsCode.slice(from, pos) + prefix;
+      from = pos + 1;
+    }
+    dtsCode = expanded + dtsCode.slice(from);
+    stmts = splitDtsStatements(dtsCode);
+  }
   const isScript = !stmts.some(({ text: st }) => /^(?:import|export)\b/.test(st));
   const hasAmbientModule = stmts.some(({ text: st }) => /^(?:declare\s+)?module\s*["']/.test(st));
 
@@ -915,6 +931,17 @@ function parseDtsModule(
     if (/^(?:import|export)\b/.test(rawStmt)) {
       const lexed = lexDtsHeaderTokens(rawStmt);
       const { tokens } = lexed;
+
+      const importAt = isKwToken(tokens[0], 'export') ? 1 : 0;
+      if (isKwToken(tokens[importAt], 'import')) {
+        const nameAt = importAt + (isKwToken(tokens[importAt + 1], 'type') && tokens[importAt + 2]?.kind === 'id' ? 2 : 1);
+        const eq = tokens[nameAt + 1], open = tokens[nameAt + 3], spec = tokens[nameAt + 4];
+        if (eq?.kind === 'p' && eq.ch === '=' && isKwToken(tokens[nameAt + 2], 'require') &&
+            open?.kind === 'p' && open.ch === '(' && spec?.kind === 'str' && isRelativeSpec(spec.value)) {
+          diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Cannot bundle relative import assignment "${spec.value}"`, start, end: start + rawStmt.length });
+          continue;
+        }
+      }
 
       // 1. `import ...`
       if (isKwToken(tokens[0], 'import')) {
@@ -1115,7 +1142,7 @@ function parseDtsModule(
       isDefault,
       raw: rawStmt,
       start,
-      kind: head?.kind ?? 'other',
+      kind: head?.kind ?? (prefix && rawStmt[skipWsAndComments(rawStmt, prefix.end)] === '=' ? 'exportAssignment' : 'other'),
     };
     decls.push(declRec);
     if (isExported) {
@@ -1129,6 +1156,7 @@ function parseDtsModule(
 
   return {
     filePath,
+    source: dtsCode,
     externalImports,
     internalImports,
     explicitExports,
@@ -1534,18 +1562,32 @@ function declarationLocals(tokens: DeclToken[]): (name: string, index: number) =
 
 function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>): void {
   const tokens = tokenizeDeclaration(text);
-  // Reserve potential type parameters even on nested signatures. A type argument
-  // can look like a parameter here, in which case a fresh alias is also safe.
-  if (inlineReserved && text.includes('import') && text.includes('<')) {
-    let angle = 0;
+  if (inlineReserved && text.includes('import')) {
+    // Only declaration headers and generic signatures bind names inside <...>.
+    const stack: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (token.p === 60) angle++;
-      else if (token.p === 62 && tokens[i - 1]?.p !== 61) angle--;
-      else if (angle > 0 && token.id) {
-        let j = i - 1;
-        while (tokens[j]?.id && TYPE_PARAMETER_MODIFIERS.has(tokens[j].id!)) j--;
-        if (tokens[j]?.p === 60 || tokens[j]?.p === 44) inlineReserved.add(token.id);
+      const t = tokens[i];
+      if (t.p === 60 || t.p === 40 || t.p === 91 || t.p === 123) stack.push(i);
+      else if (t.p === 41 || t.p === 93 || t.p === 125) stack.pop();
+      else if (t.p === 62 && tokens[i - 1]?.p !== 61) {
+        const open = stack.pop();
+        if (open === undefined) continue;
+        const kind = tokens[open - 2]?.id;
+        if (tokens[i + 1]?.p !== 40 && !(tokens[open - 1]?.id && kind && /^(type|class|function|interface)$/.test(kind))) continue;
+        let depth = 0;
+        for (let j = open + 1; j < i; j++) {
+          const param = tokens[j];
+          if (param.p === 60 || param.p === 40 || param.p === 91 || param.p === 123) depth++;
+          else if (param.p === 41 || param.p === 93 || param.p === 125 || (param.p === 62 && tokens[j - 1].p !== 61)) depth--;
+          else if (!depth && param.id) {
+            let k = j - 1;
+            while (tokens[k]?.id && TYPE_PARAMETER_MODIFIERS.has(tokens[k].id!)) k--;
+            if (k === open || tokens[k]?.p === 44) inlineReserved.add(param.id);
+          }
+        }
+      } else if (t.id && tokens[stack[stack.length - 1]]?.p === 40 &&
+                 tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)]?.p === 58) {
+        inlineReserved.add(t.id);
       }
     }
   }
@@ -1573,7 +1615,6 @@ function scanReferenceNames(text: string, visit: (name: string) => void, inlineR
 function reserveGlobalReferences(
   files: string[],
   modules: Map<string, ParsedModule>,
-  dtsByFile: Map<string, string>,
   usedGlobalNames: Set<string>,
   bindCache: Map<string, BoundModule | null>,
 ): void {
@@ -1590,6 +1631,7 @@ function reserveGlobalReferences(
     }
     for (const name of names) allocatable.add(name);
     for (const exp of mod.explicitExports) {
+      allocatable.add(exp.exported);
       if (exp.kind === 'intNs') allocatable.add(namespaceLocalName(exp.alias));
     }
     topLevel.set(file, names);
@@ -1609,7 +1651,7 @@ function reserveGlobalReferences(
       }, usedGlobalNames);
     }
     if (!mentioned) continue;
-    const found = globalReferences(dtsByFile.get(file)!, name => mentioned!.has(name), bindCache) ?? mentioned;
+    const found = globalReferences(modules.get(file)!.source, name => mentioned!.has(name), bindCache) ?? mentioned;
     for (const name of found) usedGlobalNames.add(name);
   }
 }
@@ -2429,7 +2471,7 @@ function assembleBundle(
     }
   }
   const bindCache = new Map<string, BoundModule | null>();
-  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, dtsByFile, usedGlobalNames, bindCache);
+  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, usedGlobalNames, bindCache);
 
   // 1. Allocate globally unique names for external imports across all modules.
   // Key: `${spec}\0${attrs || ''}\0${kind}\0${imported}` -> { spec, attrs, kind, imported, globalLocal, isType }
@@ -3267,6 +3309,18 @@ function assembleBundle(
     return { members: out, starBindings, extStarTypes, hasTypeOnlyExtStar };
   };
 
+  // Discover namespaces reached only through import types before preparing their helpers.
+  for (const [file, mod] of modules) {
+    for (const d of mod.decls) {
+      if (!d.raw.includes('import')) continue;
+      scanModuleSpecifiers(d.raw, ({ spec, member }) => {
+        if (!member) return;
+        const target = resolveSpec ? resolveSpec(file, spec)
+          : { external: !isRelativeSpec(spec), path: resolveModuleSpec(file, spec, fileMap) };
+        if (!target.external && target.path) resolveSymbol(target.path, member, new Set(), true);
+      });
+    }
+  }
   for (let i = 0; i < internalNamespaces.length; i++) {
     const info = namespaceMembers(internalNamespaces[i].targetFile);
     internalNamespaces[i].members = info.members;
@@ -3812,12 +3866,19 @@ function assembleBundle(
       }
       continue;
     }
-    renameDeclarations(file, dtsByFile.get(file)!, mod.decls, moduleRenameMap.get(file)!, diagnostics, bindCache);
+    renameDeclarations(file, mod.source, mod.decls, moduleRenameMap.get(file)!, diagnostics, bindCache);
     if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
       const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec ?? null, entry, externalQueries);
 
+      if (d.kind === 'exportAssignment') {
+        if (file === entry) {
+          chunks.push(rewritten);
+          hasExportStatement = true;
+        }
+        continue;
+      }
       if (file === entry && d.isDefault && namesExplicitly(entryMod, 'default')) {
         chunks.push(rewritten);
         continue;
@@ -4294,7 +4355,7 @@ function normalizeFileMap(rawFiles: FileMap | undefined): FileMap {
 module.exports = {
   readQuotedString,
   unescapeQuotedString,
-  symbolGraphVersion: 2,
+  symbolGraphVersion: 3,
   assembleBundle,
   discoverGraph,
   extractRelativeSpecifiers,

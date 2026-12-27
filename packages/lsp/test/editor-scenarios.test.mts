@@ -523,3 +523,46 @@ test('#45 without the compiler a wildcard exclusion applies to the entire matchi
   assert.equal(locator.tsconfigFor(ws.at('src/generated2/sub/a.ts'), ws.dir), ws.at('second.json'))
   assert.equal(locator.tsconfigFor(ws.at('src/regular/a.ts'), ws.dir), ws.at('first.json'))
 })
+
+const pullClient = { textDocument: { diagnostic: {} }, workspace: { diagnostics: { refreshSupport: true } } }
+
+test('opening an importer refreshes pull diagnostics for an existing buffer', async (t) => {
+  const util = 'export const a = 1\nexport const b = 2\n'
+  const ws = workspace(t, {
+    ...VITE,
+    'src/util.ts': util,
+    'src/main.ts': 'import { a } from "./util"\na\n',
+    'src/page.ts': '',
+  })
+  const c = await start(t, ws, { check: false, lint: false }, pullClient)
+  const uri = ws.uri('src/util.ts')
+  const pull = async () => codes((await c.request('textDocument/diagnostic', { textDocument: { uri } })).result.items)
+  c.open(uri, util)
+  assert.deepEqual(await pull(), ['pulsec/no-unused-export'])
+  const from = c.messages.length
+  c.open(ws.uri('src/page.ts'), 'import { b } from "./util"\nb\n')
+  assert.deepEqual(await pull(), [])
+  assert.ok(c.messages.slice(from).some((m) => m.method === 'workspace/diagnostic/refresh'))
+})
+
+test('cached related locations follow another buffer through edits and close', async (t) => {
+  const shape = 'export interface Shape {\n  size: number\n}\n'
+  const main = 'import type { Shape } from "./shape"\nexport const s: Shape = {}\n'
+  const ws = workspace(t, {
+    'tsconfig.json': { compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['*.ts'] },
+    'shape.ts': shape, 'main.ts': main,
+  })
+  const c = await start(t, ws, { lint: false, analyzer: false }, pullClient)
+  const uri = ws.uri('main.ts')
+  const target = ws.uri('shape.ts')
+  const pull = async () => (await c.request('textDocument/diagnostic', { textDocument: { uri } })).result.items.find((d) => d.code === 'TS2741')
+  c.open(uri, main)
+  c.open(target, shape)
+  assert.equal(starts(await pull())[0].line, 1)
+  c.change(target, 2, [{ text: '\n' + shape }])
+  assert.equal(starts(await pull())[0].line, 2)
+  c.change(target, 3, [{ text: shape.replace('size', 'length') }])
+  assert.equal((await pull()).relatedInformation, undefined)
+  c.notify('textDocument/didClose', { textDocument: { uri: target } })
+  assert.equal(starts(await pull())[0].line, 1)
+})

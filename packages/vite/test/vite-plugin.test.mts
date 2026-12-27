@@ -1,3 +1,4 @@
+import { SourceMap } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1485,4 +1486,31 @@ test('package extends prefers tsconfig field and default config over main', asyn
     const result = await plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
     assert.ok(result.code.includes(runtime + '/jsx'));
   }
+});
+
+test('package extends selects exports before tsconfig defaults', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-exports-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pkg = path.join(root, 'node_modules/base');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"extends":"base"}');
+  fs.writeFileSync(path.join(pkg, 'package.json'), '{"exports":"./strict.json","tsconfig":"./tsconfig.json"}');
+  fs.writeFileSync(path.join(pkg, 'tsconfig.json'), '{}');
+  fs.writeFileSync(path.join(pkg, 'strict.json'), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+  const plugin = pulsec({ tsconfig: 'tsconfig.json' });
+  plugin.config({ root });
+  const result = await plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+  assert.match(result.code, /preact\/jsx/);
+});
+
+test('jsxInject preserves directives and original source positions', async () => {
+  const plugin = pulsec({ sourceMap: true });
+  plugin.configResolved({ root: emptyRoot, oxc: { jsxInject: 'setup();\nmore()', exclude: /\.tsx$/ } });
+  const source = '"use client";"use strict";export const app = 1;';
+  const result = await plugin.transform(source, path.join(emptyRoot, 'app.tsx'));
+  assert.match(result.code, /^\s*"use client";\s*"use strict";\s*setup\(\)/);
+  const lines = result.code.slice(0, result.code.indexOf('export')).split('\n');
+  const entry = new SourceMap(result.map).findEntry(lines.length - 1, lines.at(-1).length);
+  assert.equal(entry.originalLine, 0);
+  assert.equal(entry.originalColumn, source.indexOf('export'));
 });

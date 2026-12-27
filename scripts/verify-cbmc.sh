@@ -8,6 +8,20 @@ if [ -x /usr/bin/clang ]; then
   export PATH
 fi
 
+# Validate before starting tools or entering the worker throttle.
+JOBS=${PULSEC_VERIFY_JOBS-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+case "$JOBS" in
+  ''|*[!0-9]*) valid=0 ;;
+  *) valid=1 ;;
+esac
+if [ "$valid" = 0 ] || ! [ "$JOBS" -gt 0 ] 2>/dev/null; then
+  echo "PULSEC_VERIFY_JOBS must be a positive integer (got '$JOBS')" >&2
+  exit 2
+fi
+if [ -z "${PULSEC_VERIFY_JOBS+x}" ] && [ "$JOBS" -gt 8 ]; then
+  JOBS=8
+fi
+
 no_cache=${PULSEC_VERIFY_NOCACHE:-0}
 only_v2=0
 while [ "$#" -gt 0 ]; do
@@ -94,21 +108,6 @@ sha256_stdin() {
   fi
 }
 
-detect_jobs() {
-  if [ -n "${PULSEC_VERIFY_JOBS:-}" ]; then
-    echo "$PULSEC_VERIFY_JOBS"
-    return
-  fi
-  n=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
-  if [ "$n" -gt 8 ] 2>/dev/null; then
-    n=8
-  elif [ "$n" -lt 1 ] 2>/dev/null; then
-    n=1
-  fi
-  echo "$n"
-}
-
-JOBS=$(detect_jobs)
 if [ "$use_tmc" = "1" ]; then
   CBMC_VER=$("$tmc_bin" --version 2>/dev/null | tr '\n' ' ')
   solver_id="tmc-auto"
@@ -491,7 +490,7 @@ schedule_proof "minifier_token_separation" "minifier.c (needs_space_between: no 
 schedule_proof "bundler_mark_live" "bundler-internal.h (bnd_ts_mark_live_bit monotone & idempotent)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_ts_mark_live_bit --unwind 5 --object-bits 12"
 
-schedule_proof "bundler_exports" "bundler.c (direct export leaf allocation, OOM and release)" \
+schedule_proof "bundler_exports" "bundler.c (direct exports and self-star DFS, OOM and release)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_EXPORTS" "--function proof_bnd_resolved_exports --unwind 3 --object-bits 12 --memory-leak-check"
 
 schedule_proof "bundler_hoist_rules" "bundler.c (hoist predicates: ESM/lazy/CJS-star, TDZ & const rules)" \

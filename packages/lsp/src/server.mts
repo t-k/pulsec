@@ -318,10 +318,10 @@ export function startServer(options: ServerOptions): LanguageServer {
     timer = setTimeout(flush, settings.debounceMs)
   }
 
-  /** `changed` needs everything again; other documents only depend on it through the module graph. */
+  /** Recompute source diagnostics whose related ranges depend on the changed overlay. */
   function invalidate(changed?: State): void {
     for (const state of documents.values()) {
-      if (!changed || state === changed) {
+      if (!changed || state === changed || (changed.path && state.source.relatedPaths?.has(changed.path))) {
         stopRun(state)
         state.dirty = 'all'
       } else state.dirty ??= 'modules'
@@ -399,6 +399,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     documents.set(uri, state)
     if (state.path) engine!.setOverlay(state.path, text)
     invalidate(state)
+    if (documents.size > 1 || replaced) refresh()
   }
 
   function loseSync(state: State, reason: string): void {
@@ -466,8 +467,7 @@ export function startServer(options: ServerOptions): LanguageServer {
     if (state.published !== undefined) {
       send({ method: 'textDocument/publishDiagnostics', params: { uri, diagnostics: [] } })
     }
-    for (const other of documents.values()) other.dirty ??= 'modules'
-    schedule()
+    invalidate(state)
     refresh()
   }
 

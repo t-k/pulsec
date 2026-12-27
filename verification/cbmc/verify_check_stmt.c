@@ -9,7 +9,8 @@ void proof_check_stmt_exec(
   uint8_t op0, uint8_t op1,
   uint32_t a0, uint32_t b0, uint32_t c0,
   uint32_t a1, uint32_t b1, uint32_t c1,
-  uint32_t cap_ops, uint32_t cap_vars
+  uint32_t cap_ops, uint32_t cap_vars,
+  uint32_t n_elems, uint32_t n_props
 )
 {
   __CPROVER_assume(cap_ops <= 2U && cap_vars <= 2U);
@@ -50,4 +51,31 @@ void proof_check_stmt_exec(
   if (cap_ops < 2U || cap_vars < 2U) {
     assert(!ok);
   }
+
+  // number <: number | string, then {x: number, y: string} <: {x: number}.
+  // Keep capacities fixed while truncating either logical range independently.
+  __CPROVER_assume(n_elems <= 2U && n_props <= 3U);
+  const uint8_t graph[5] = {
+    PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_UNION, PULSEC_TK_RECORD, PULSEC_TK_RECORD
+  };
+  const uint8_t graph_flags[5] = { 0 };
+  const uint64_t graph_masks[5] = { 1, 2, 0, 0, 0 };
+  const uint32_t starts[5] = { 0, 0, 0, 0, 2 };
+  const uint32_t lengths[5] = { 0, 0, 2, 2, 1 };
+  const uint32_t members[2] = { 0, 1 };
+  const uint32_t keys[3] = { 10, 20, 10 };
+  const uint32_t types[3] = { 0, 1, 0 };
+  const uint8_t attrs[3] = { 0 };
+  const uint8_t checks[2] = { PULSEC_OP_CHECK_SUBTYPE, PULSEC_OP_CHECK_SUBTYPE };
+  const uint32_t src[2] = { 0, 3 };
+  const uint32_t dst[2] = { 2, 4 };
+  const uint32_t options[2] = { 0, 0 };
+  bool accepted = pulsec_check_stmts(
+    graph, 5, graph_flags, 5, graph_masks, 5, starts, 5, lengths, 5,
+    members, 2, keys, 3, types, 3, attrs, 3,
+    checks, 2, src, 2, dst, 2, options, 2,
+    decl_types, 2, flow_types, 2, var_flags, 2, var_depth, 2,
+    5U, n_elems, n_props, 2U, 0U, 1U
+  );
+  assert(accepted == (n_elems == 2U && n_props == 3U));
 }

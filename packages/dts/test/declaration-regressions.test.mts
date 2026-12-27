@@ -11,6 +11,9 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
+// Round 5 covers src/dts-assemble.cts and packages/dts/src/{assemble-core,assemble,bundler}.cts, vite-plugin.mts, packages/dts/index.d.{ts,cts} and bin/pulsec-dts.mts.
+// Extend generic capture and ordinary imports to value bindings, globals, declarators, multiline queries, namespaces and CommonJS (#34–41).
+// Check loader compatibility, mutable inputs, config fallback, both public types and existing path conflicts (#42–46).
 // dts-assemble.cts / assemble-core.cts (#27–30), resolver.cts (#30), bundler.cts (#31–33), bin/pulsec-dts.mts (#33).
 // ## PICT
 // not_applicable: independent examples with at most two axes per obligation (input and consumer).
@@ -111,4 +114,119 @@ test('unbundled Vite resolves explicit virtual file inputs against the project r
   plugin.configResolved({ root });
   await plugin.closeBundle();
   assert.match(fs.readFileSync(path.join(root, 'dist/main.d.ts'), 'utf8'), /T\s*=\s*1/);
+});
+
+test('inline typeof avoids parameter capture', () => {
+  const code = bundle('export declare function f(v: 2): typeof import("./dep").v;', { 'dep.d.ts': 'export declare const v: 1;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'import { f } from "./bundle"; const n: 1 = f(2);' }).map(d => d.messageText), []);
+});
+
+test('external re-exports preserve global references', () => {
+  const code = bundle('export type API = [Date, import("./relay").Date];', { 'relay.d.ts': 'export type { Date } from "lib";' });
+  assert.deepEqual(typecheckSingleDts(code, {
+    'lib-ambient.d.ts': 'declare module "lib" { export type Date = 1; }',
+    'use.ts': 'const api: import("./bundle").API = [new Date(), 1];',
+  }).map(d => d.messageText), []);
+});
+
+for (const name of ['a', 'b']) test('only re-export declarator ' + name, () => {
+  const code = bundle('export { ' + name + ' } from "./dep";', { 'dep.d.ts': 'export declare const a: Map<1, 2>, b: 2;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': `type Keys = keyof typeof import("./bundle"); const keys: Record<Keys, 1> = { ${name}: 1 };` }).map(d => d.messageText), []);
+  assert.match(code, new RegExp('export declare const ' + name));
+});
+
+test('line break before inline import', () => {
+  assert.match(bundle('export type API =\n  import("./dep").T;', { 'dep.d.ts': 'export type T = 1;' }), /API\s*=\s*T;/);
+});
+
+test('inline import discovers namespace members', () => {
+  const code = bundle('export type API = import("./relay").NS.T;', { 'relay.d.ts': 'export * as NS from "./leaf";', 'leaf.d.ts': 'export type T = 1;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const n: import("./bundle").API = 1;' }).map(d => d.messageText), []);
+});
+
+test('relative import equals fails explicitly', () => {
+  const result = bundleDeclarationsSync({ entry: 'main.d.ts', files: {
+    'main.d.ts': 'import D = require("./dep.cjs"); export type API = D.T;', 'dep.d.cts': 'export type T = 1;',
+  } });
+  assert.equal(result.diagnostics[0]?.code, 'UNSUPPORTED_IMPORT_TYPE');
+});
+
+test('CommonJS assignment survives without an ESM marker', () => {
+  const code = bundle('declare function f():1; export = f;', {});
+  assert.match(code, /export = f;/);
+  assert.doesNotMatch(code, /export \{\}/);
+});
+
+test('type arguments do not force a rename', () => {
+  assert.doesNotMatch(bundle('type Local=1; export type API=[Array<Local>,import("./dep").T];', { 'dep.d.ts': 'export type T=1;' }), /Local\$/);
+});
+
+test('loader skips graph version two and accepts newer versions', async () => {
+  const { loadSharedAssemble } = (await import('../dist/assemble.cjs')).default;
+  const shared = { symbolGraphVersion: 2, assembleBundle() {} };
+  assert.equal(loadSharedAssemble(() => ({ __internal: shared })).symbolGraphVersion, 3);
+  shared.symbolGraphVersion = 4;
+  assert.equal(loadSharedAssemble(() => ({ __internal: shared })), shared);
+});
+
+test('emit snapshots mutable virtual input for the cache', async t => {
+  const root = temporaryRoot(t);
+  const input = path.join(root, 'main.ts');
+  const source = Buffer.from('export type T=1;');
+  const options = { bundle: false, rootDir: root, inputs: input, outDir: path.join(root, 'dist'), files: { [input]: source }, cache: createDtsCache() };
+  const first = buildDeclarations(options);
+  source.write('export type T=2;');
+  await first;
+  const output = path.join(options.outDir, 'main.d.ts');
+  assert.match(fs.readFileSync(output, 'utf8'), /T\s*=\s*1/);
+  await buildDeclarations(options);
+  assert.match(fs.readFileSync(output, 'utf8'), /T\s*=\s*2/);
+});
+
+test('Vite root survives a config without rootDir', async t => {
+  const root = temporaryRoot(t);
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+  const plugin = pulsecDts({ bundle: false, tsconfig: 'tsconfig.json', inputs: 'main.ts', files: { 'main.ts': 'export type T=1;' } });
+  plugin.configResolved({ root });
+  await plugin.closeBundle();
+  assert.ok(fs.existsSync(path.join(root, 'dist/main.d.ts')));
+});
+
+for (const ext of ['ts', 'cts']) test('emitProject accepts virtual files in d.' + ext, () => {
+  const source = fs.readFileSync(new URL('../index.d.' + ext, import.meta.url), 'utf8');
+  assert.match(source, /interface EmitProjectOptions\s*\{[^}]*files\?: Record<string, string \| Uint8Array>/);
+});
+
+for (const mode of ['project', 'bundle', 'cli']) for (const parent of [false, true]) {
+  test(mode + ' preflights existing ' + (parent ? 'file parent' : 'directory destination'), async t => {
+    const root = temporaryRoot(t);
+    const inputs = path.join(root, 'src');
+    const outDir = path.join(root, 'dist');
+    fs.mkdirSync(path.join(inputs, 'z'), { recursive: true });
+    fs.mkdirSync(outDir);
+    if (parent) fs.writeFileSync(path.join(outDir, 'z'), 'keep');
+    else fs.mkdirSync(path.join(outDir, 'z.d.ts'));
+    const entries = { '0': path.join(inputs, '0.ts'), [parent ? 'z/child' : 'z']: path.join(inputs, parent ? 'z/child.ts' : 'z.ts') };
+    for (const file of Object.values(entries)) fs.writeFileSync(file, 'export type T = 1;');
+    if (mode === 'cli') {
+      const cli = fileURLToPath(new URL('../../../dist/bin/pulsec-dts.mjs', import.meta.url));
+      const result = spawnSync(process.execPath, [cli, '--out-dir', outDir, inputs], { encoding: 'utf8' });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Output path collision/);
+    } else {
+      await assert.rejects(buildDeclarations({ bundle: mode === 'bundle', inputs, entries, outDir }), /Output path collision/);
+    }
+    assert.equal(fs.existsSync(path.join(outDir, '0.d.ts')), false);
+  });
+}
+
+test('single bundle outputs preflight directory destinations in both APIs', async t => {
+  const root = temporaryRoot(t);
+  const entry = path.join(root, 'main.ts');
+  fs.writeFileSync(entry, 'export type T = 1;');
+  await assert.rejects(buildDeclarations({ bundle: true, entry, out: root }), /Output path collision/);
+  const cli = fileURLToPath(new URL('../../../dist/bin/pulsec-dts.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [cli, '--bundle', '--out', root, entry], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Output path collision/);
 });

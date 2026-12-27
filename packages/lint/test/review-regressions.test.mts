@@ -392,3 +392,23 @@ test('explicit tsconfig files survive sibling extension priority', (t) => {
   const files = [join(cwd, 'a.tsx')]
   assert.deepEqual(partitionFilesByTsconfig(join(cwd, 'tsconfig.json'), files), { inside: files, outside: [] })
 })
+
+test('update division and comparison regexes preserve literal contents', () => {
+  for (const file of ['a.ts', 'a.js', 'a.tsx', 'a.jsx']) {
+    for (const expr of [
+      'n++ / 2', 'n-- / 2', 'a[i]++ / 2', '(n)-- / 2', 'obj.return++ / 2',
+      '0 < /;debugger;x/.source.length', '0</;debugger;x/.source.length', '0</x>;debugger;x/.source.length', '++/;debugger;x/.lastIndex',
+    ]) {
+      const text = `let n=2; const q=${expr}; const r=/;debugger;x/;`
+      assert.deepEqual(scan(text, file), [], file + text)
+      assert.equal(applyFixes(text, scan(text, file)), text)
+    }
+  }
+})
+
+test('JSX closing tags leave subsequent debugger statements visible', () => {
+  for (const file of ['a.jsx', 'a.tsx']) {
+    const text = 'const view = <p>text</p>; debugger;'
+    assert.equal(applyFixes(text, scan(text, file)), 'const view = <p>text</p>; ;')
+  }
+})

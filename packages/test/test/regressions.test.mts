@@ -236,3 +236,21 @@ test('Error fields support asymmetric matchers without losing intrinsic checks',
   expect(actual).not.toEqual(sample('x', 43, expect.any(String)));
   expect(actual).not.toEqual(sample('x', 42, expect.any(Number)));
 });
+
+test('hidden iterators are compared on either side', () => {
+  const it = Object.defineProperty({}, Symbol.iterator, { value: function* () { yield 1; } });
+  for (const [a, b] of [[{}, it], [it, {}]]) {
+    expect(a).not.toEqual(b);
+    expect({ a }).not.toStrictEqual({ a: b });
+    expect([a, undefined]).not.toEqual([b, undefined]);
+    expect({ a, extra: undefined }).not.toEqual({ a: b });
+  }
+});
+
+test('Map matching can reassign a shared key to a structural match', () => {
+  const a = {};
+  const actual = new Map([[a, 1], [{}, 2]]);
+  expect(actual).toEqual(new Map([[a, expect.any(Number)], [{}, 1]]));
+  expect(actual).toEqual(new Map([[a, 2], [{}, 1]]));
+  expect(actual).not.toEqual(new Map([[a, 1], [{}, 1]]));
+});

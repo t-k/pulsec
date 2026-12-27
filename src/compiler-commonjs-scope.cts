@@ -695,7 +695,7 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
                 (tokens[p - 2].type === 'id' || tokens[p - 2].value === ')' || tokens[p - 2].value === ']') &&
                 !LINE_BREAK.test(text.slice(tokens[p - 2].end, tokens[p - 1].start));
               const prevEnds = postfix || tokens[p - 1].type === 'id' || tokens[p - 1].type === 'num' || tokens[p - 1].type === 'str' ||
-                tokens[p - 1].type === 'tpl' || prevV === ')' || prevV === ']' || prevV === '}';
+                tokens[p - 1].type === 'tpl' || tokens[p - 1].type === 'regex' || prevV === ')' || prevV === ']' || prevV === '}';
               const curCont = curV === '.' || curV === '?.' || curV === '?' || curV === ':' || curV === '&&' || curV === '||' || curV === '??' ||
                 curV === '+' || curV === '-' || curV === '*' || curV === '/' || curV === '(' || curV === '[';
               if (prevEnds && !curCont) break;
