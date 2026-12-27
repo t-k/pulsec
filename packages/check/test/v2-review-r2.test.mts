@@ -8,7 +8,7 @@ import test from 'node:test'
 const bin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
 
-function check(name: string, source: string, code: number | 'unsupported' = 0, exactOptionalPropertyTypes?: boolean) {
+function check(name: string, source: string, expected: number | 'unsupported' | { orUnsupported: number } = 0, exactOptionalPropertyTypes?: boolean) {
   test(name, { skip }, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'pulsec-review-r2-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -20,7 +20,9 @@ function check(name: string, source: string, code: number | 'unsupported' = 0, e
     writeFileSync(join(dir, 'main.ts'), source)
     const result = spawnSync(bin, ['check', '-p', config, '--json'], { encoding: 'utf8' })
     const output = result.stdout + result.stderr
-    if (code === 'unsupported') return assert.equal(result.status, 2, output)
+    if (expected === 'unsupported') return assert.equal(result.status, 2, output)
+    if (typeof expected === 'object' && result.status === 2) return
+    const code = typeof expected === 'object' ? expected.orUnsupported : expected
     if (code === 2352 && result.status === 2) return
     assert.equal(result.status, code ? 1 : 0, output)
     if (code) assert.ok(JSON.parse(result.stdout).some((d: { code: number }) => d.code === code), output)
@@ -978,3 +980,18 @@ check('r27b remapped array keys decline array compatibility', `
   interface D { tag(): readonly unknown[] }
   class C<T extends unknown[]> implements D { tag(): M<T> { throw 0 } }
 `, 'unsupported')
+
+check('r28b conditional tuple heads require the same extends type', `
+  interface D { tag<T extends unknown[]>(): [T extends [unknown] ? number : string, ...T] }
+  class C implements D { tag<T extends unknown[]>(): [T extends [number] ? number : string, ...T] { throw 0 } }
+`, { orUnsupported: 2416 })
+
+check('r28b conditional tuple heads allow a renamed type parameter', `
+  interface D { tag<T extends unknown[]>(): [T extends [unknown] ? number : string, ...T] }
+  class C implements D { tag<U extends unknown[]>(): [U extends [unknown] ? number : string, ...U] { throw 0 } }
+`, { orUnsupported: 0 })
+
+check('r28b generic rest cannot supply a missing required head', `
+  interface D { tag<T extends unknown[]>(): [unknown, ...T] }
+  class C implements D { tag<T extends unknown[]>(): [number?, ...T] { throw 0 } }
+`, { orUnsupported: 2416 })

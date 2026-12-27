@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -412,8 +412,11 @@ for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7
     const record = { probes: [], results: [] }
     mkdirSync(cacheDir)
     writeFileSync(join(cacheDir, '.pulsec-' + key + '.snapshot'), JSON.stringify({ record, checksum: keyOf([key, record]) }))
-    createProject({ tsconfig, cacheDir }).check()
+    const project = createProject({ tsconfig, cacheDir })
+    const result = project.check()
+    assert.equal(project.stats.hits, 0)
     assert.equal(getInvocations().length, 1)
+    assert.deepEqual(result, createProject({ tsconfig }).check())
   })
 }
 
@@ -1194,8 +1197,8 @@ for (const [name, target, content] of [
         'src/a.ts': "import '../lib/sub/dep'",
         'lib/package.json': '{}',
         'lib/sub/dep.d.ts': 'export declare const x: number',
-        'base.json': '{"include":["right/**/*.ts"]}',
-        'left.json': '{"extends":"./base.json","include":["left/**/*.ts"]}',
+        'base.json': '{"include":["right/*.ts"]}',
+        'left.json': '{"extends":"./base.json","include":["left/*.ts"]}',
         'right.json': '{"extends":"./base.json"}',
         'right/existing.ts': '',
         'left/existing.ts': '',
@@ -1427,11 +1430,13 @@ for (const scenario of ['paths', 'nearer packages', 'redirected packages']) {
     const project = createProject(options)
     project.check()
     createProject(options).check()
-    assert.equal(getInvocations().length, 1)
+    // --listFiles cannot confirm that dist/types.d.ts corresponds to q/sub.
+    const initialCalls = redirected ? 2 : 1
+    assert.equal(getInvocations().length, initialCalls)
     writeFileSync(join(dir, candidate), 'export declare const x: number;')
     process.env.FAKE_TSC_EXTRA_FILES = candidate
     project.check()
-    assert.equal(getInvocations().length, 2)
+    assert.equal(getInvocations().length, initialCalls + 1)
   })
 }
 
@@ -2214,6 +2219,13 @@ for (const scenario of ['directory alias', 'included cacheDir', 'readdir EIO', '
   })
 }
 
+for (const pattern of ['src/.work*/*.ts', 'src/.work?ree/*.ts', 'src/node_*/*.ts']) {
+  test('TS7 declines ignored directory glob ' + pattern, t => {
+    const { dir } = makeFakeTs7Project(t, { tsconfig: { include: [pattern] } })
+    assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir).complete, false)
+  })
+}
+
 for (const pattern of ['bad\u0000.ts', 'bad\u0000/**/*.ts']) {
   test('TS7 declines NUL include ' + JSON.stringify(pattern), t => {
     const { dir, getInvocations } = enterFakeTs7Project(t, { tsconfig: { include: [pattern] } })
@@ -2225,6 +2237,12 @@ for (const pattern of ['bad\u0000.ts', 'bad\u0000/**/*.ts']) {
 }
 
 for (const [scenario, source, before, after] of [
+  ['missing subpath', 'import { value } from "dep"; export { value }\n// @ts-expect-error\nexport { added } from "dep/deep/extra"', [], [2578]],
+  ['nearer package symlink competitor', 'import { value } from "dep"; const x: string = value', [], [2322]],
+  ['missing alias', '// @ts-expect-error\nexport { value } from "dep"', [], [2578]],
+  ['JSDoc symlink', '/** @type {import("dep").Value} */\nconst x = "ok"', [], [2322]],
+  ['ignored include glob', 'export {}', [], [2322]],
+  ['listed stat missing', 'export { value } from "../outside/value"', [], [2305]],
   ['suppressed import', '// @ts-expect-error\nexport { value } from "dep"', [], [2578]],
   ['absent package', '// @ts-expect-error\nimport { value } from "dep"; export { value }', [], [2578]],
   ['side effect', 'import "dep"', [2882], []],
@@ -2239,33 +2257,46 @@ for (const [scenario, source, before, after] of [
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
-    const linked = scenario === 'package symlink'
+    const linked = scenario.includes('symlink')
+    const competitor = scenario === 'nearer package symlink competitor'
+    const js = scenario === 'JSDoc symlink'
+    const absent = scenario === 'absent package' || scenario === 'missing alias'
     const { dir } = enterFakeTs7Project(t, {
       tsconfig: {
-        include: scenario === 'ignored include' ? ['src/*.ts', 'src/.worktree/**/*.ts'] : ['src'],
-        compilerOptions: { types: [], noUncheckedSideEffectImports: true },
+        include: scenario === 'ignored include glob' ? ['src/*.ts', 'src/.work*/**/*.ts'] : scenario === 'ignored include' ? ['src/*.ts', 'src/.worktree/**/*.ts'] : ['src'],
+        compilerOptions: {
+          types: [], noUncheckedSideEffectImports: true,
+          ...(js && { allowJs: true, checkJs: true }),
+          ...(scenario === 'missing alias' && { paths: { dep: ['./src/missing'] } }),
+        },
       },
       files: {
-        'src/main.ts': source,
+        [js ? 'src/main.js' : 'src/main.ts']: source,
         'outside/value.ts': 'export const value = 1',
-        'packages/a/index.d.ts': 'export declare const value: string',
-        'packages/b/index.d.ts': 'export declare const value: number',
+        'packages/a/index.d.ts': 'export type Value = string; export declare const value: string',
+        'packages/b/index.d.ts': 'export type Value = number; export declare const value: number',
       },
     })
     const dep = join(dir, 'node_modules/dep')
     if (linked) symlinkSync('../packages/a', dep, 'dir')
-    else if (scenario !== 'absent package') mkdirSync(dep)
+    else if (!absent) mkdirSync(dep)
+    if (competitor) mkdirSync(join(dir, 'src/node_modules/dep'), { recursive: true })
+    if (scenario === 'missing subpath') {
+      mkdirSync(join(dep, 'deep'))
+      writeFileSync(join(dep, 'index.d.ts'), 'export declare const value: string')
+    }
     mkdirSync(join(dir, 'src/.worktree'))
     const tsconfig = join(dir, 'tsconfig.json')
     const cacheDir = join(dir, '.cache')
     mkdirSync(cacheDir)
     const outside = join(dir, 'outside/value.ts')
     let failures = 0
-    if (scenario === 'listed stat EIO') {
+    if (scenario.startsWith('listed stat')) {
       const original = fs.statSync
       const mock = t.mock.method(fs, 'statSync', (path, ...args) => {
         if (path === outside) {
           failures++
+          if (scenario === 'listed stat missing') return undefined
           throw Object.assign(new Error('stat failed'), { code: 'EIO' })
         }
         return original(path, ...args)
@@ -2281,18 +2312,25 @@ for (const [scenario, source, before, after] of [
     const initial = memory.check()
     assert.deepEqual(initial.map(d => d.code), before)
     assert.deepEqual(disk().check(), initial)
-    if (scenario === 'listed stat EIO') assert.ok(failures >= 2)
-    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), linked)
+    if (scenario.startsWith('listed stat')) assert.ok(failures >= 2)
+    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), false)
     for (const project of [memory, disk()]) {
       assert.deepEqual(project.check(), initial)
-      assert.equal(project.stats.hits, Number(linked))
+      assert.equal(project.stats.hits, 0)
     }
-    if (linked) {
+    if (competitor) {
+      writeFileSync(join(dir, 'src/node_modules/dep/index.d.ts'), 'export declare const value: number')
+    } else if (scenario === 'missing subpath') {
+      writeFileSync(join(dep, 'deep/extra.d.ts'), 'export declare const added: number')
+    } else if (scenario === 'missing alias') {
+      mkdirSync(join(dir, 'node_modules/@types/dep'), { recursive: true })
+      writeFileSync(join(dir, 'node_modules/@types/dep/index.d.ts'), 'export declare const value: string')
+    } else if (linked) {
       rmSync(dep)
       symlinkSync('../packages/b', dep, 'dir')
-    } else if (scenario === 'ignored include') {
+    } else if (scenario.startsWith('ignored include')) {
       writeFileSync(join(dir, 'src/.worktree/error.ts'), 'const x: string = 1')
-    } else if (scenario === 'listed stat EIO') {
+    } else if (scenario.startsWith('listed stat')) {
       writeFileSync(outside, 'export {}')
     } else {
       if (scenario === 'absent package') mkdirSync(dep)
@@ -2301,9 +2339,8 @@ for (const [scenario, source, before, after] of [
     const fresh = createProject({ tsconfig }).check()
     assert.deepEqual(fresh.map(d => d.code), after)
     for (const project of [memory, disk()]) {
-      const hits = project.stats.hits
       assert.deepEqual(project.check(), fresh)
-      assert.equal(project.stats.hits, hits)
+      assert.equal(project.stats.hits, 0)
     }
   })
 }

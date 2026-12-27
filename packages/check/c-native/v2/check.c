@@ -51861,7 +51861,18 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_APPLICATION && y.kind == TYPE_APPLICATION && x.base != y.base &&
       satisfies_constraint(c, a, b, depth + 1))
     return true;
-  if (((x.intersection && y.intersection) || (x.conditional && y.conditional) ||
+  if (x.conditional && y.conditional) {
+    /* Only the outcomes are covariant. A different test can select the opposite branch. */
+    if (x.aliasCount != 4 || y.aliasCount != 4)
+      return false;
+    for (uint32_t j = 0; j < 4; j++) {
+      TypeId u = x.aliasTypeArguments[j], v = y.aliasTypeArguments[j];
+      if (u == TYPE_POISON || v == TYPE_POISON || (j < 2 ? u != v : !overload_related(c, u, v, depth + 1)))
+        return false;
+    }
+    return true;
+  }
+  if (((x.intersection && y.intersection) ||
        (x.kind == TYPE_DEFERRED && y.kind == TYPE_DEFERRED && x.literal && y.literal &&
         (eq(x.literal, "Omit") || eq(x.literal, "Pick")) && eq(x.literal, y.literal))) &&
       x.aliasCount && x.aliasCount == y.aliasCount) {
