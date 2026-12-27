@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.10] - 2026-12-27
+
+### Performance
+
+- **`@pulsec/check@0.8.9` Native v2 Type-Checker Throughput (`pulsec@0.13.10`)**:
+  - Expanded the v2 relation cache from 4,096 to 32,768 slots (`types.h`, `relate.c`) with a dedicated `maybe_epoch`-guarded `REL_MAYBE` cache and an open-addressed stack hash index for large-record structural comparisons.
+  - Shared `constraint_memo` and `argument_memo` across the `TypeGraph` for non-JSX modules (`annotation_depth < 8`) with upper-bit hash mixing and union-to-union constraint simplification, and added early returns in `v2_instantiate` before copying the mapper chain.
+  - Added hash-indexed `V2Exports.entry_buckets` for `publish()` and `link_module()`, single-pass `KTypeQuery` pre-scanning in `declarations()`, dirty-module skipping in `forward_exports()`, O(1) first-character keyword dispatch in `lexer.c`, input-proportional AST pre-sizing in `parser.c`, O(1) mounting of the build-time-validated embedded `libs.bin` snapshot, and removal of Linux `MADV_HUGEPAGE` arena hints that caused 2 MiB THP CoW split faults across `fork()`.
+  - Parallelized `v2_prepare_module` pure-syntax validation in `V2_PARSE` worker threads, deferred top-level function overload checks (`PendingOverload`) into CoW `fork()` Pass-2 workers, lowered `v2_should_isolate` to `weight >= 80000` (with synchronized PAL contracts), and added upward-closed disjoint dependency-group deferral (`DeferredGroups.tla` verified by TLC) so independent subgraphs check in parallel.
+  - Improved macOS 15 check latency on `valibot` (`316.4ms -> 185.4ms`), `zod` (`272.2ms -> 191.8ms`), and `hono` (`117.6ms -> 79.9ms`), while maintaining 29/29 wins over `tsc 7` (`tsgo`) and `oxlint --type-aware` (`tsrs-lint`).
+
+### Added
+
+- **CI Benchmark Coverage**: Added `oxc-project/tsrs` (`tsrs@7.1.0`) and `oxlint --type-aware` with `tsrs-lint` (`oxlint-tsrs`) to `packages/check/bench/bench-ci.mts` and `.github/workflows/bench.yml`.
+
 ## [0.13.9] - 2026-12-26
 
 ### Fixed
