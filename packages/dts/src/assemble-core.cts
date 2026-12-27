@@ -294,6 +294,14 @@ function isDtsWhitespace(c: string): boolean {
   return /[\s\u0085\u200b]/.test(c);
 }
 
+function trimDts(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isDtsWhitespace(text[start])) start++;
+  while (end > start && isDtsWhitespace(text[end - 1])) end--;
+  return text.slice(start, end);
+}
+
 function skipWsAndComments(text: string, pos: number): number {
   const len = text.length;
   while (pos < len) {
@@ -601,7 +609,7 @@ function readDtsExportPrefix(text: string, pos = 0): ExportPrefix | null {
 function withoutDtsExportPrefix(text: string, prefix: ExportPrefix | null): string {
   if (!prefix) return text;
   const between = prefix.defaultStart < 0 ? '' : text.slice(prefix.exportEnd, prefix.defaultStart);
-  return (text.slice(0, prefix.start) + between + text.slice(prefix.end)).trimStart();
+  return (text.slice(0, prefix.start) + between + text.slice(prefix.end)).replace(/^[\s\u0085\u200b]+/, '');
 }
 
 function readDtsDeclarationHead(text: string, pos = 0): DeclHead | null {
@@ -706,19 +714,19 @@ function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Arra
         if (brace > 0) brace--;
         if (isBlockDecl && sawBlock && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
           i++;
-          while (i < len && /[^\S\r\n\u2028\u2029]/.test(dtsCode[i])) i++;
+          while (i < len && isDtsWhitespace(dtsCode[i]) && !/[\r\n\u2028\u2029]/.test(dtsCode[i])) i++;
           if (dtsCode[i] === ';') i++;
           break;
         }
       } else if (c === ',' && !brace && !paren && !bracket && !angle && splits && head &&
                  (head.kind === 'const' || head.kind === 'let' || head.kind === 'var')) {
-        splits.set(i, '; ' + dtsCode.slice(start, head.end) + (/\s/.test(dtsCode[i + 1]) ? '' : ' '));
+        splits.set(i, '; ' + dtsCode.slice(start, head.end) + (isDtsWhitespace(dtsCode[i + 1]) ? '' : ' '));
       } else if (c === ';' && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
         i++;
         break;
       } else if ((c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') && brace === 0 && paren === 0 && bracket === 0 && angle === 0 && i >= headEnd && i > start) {
         let nextPos = i + 1;
-        while (nextPos < len && /\s/.test(dtsCode[nextPos])) {
+        while (nextPos < len && isDtsWhitespace(dtsCode[nextPos])) {
           nextPos++;
         }
         if (!(dtsKeywordAt(dtsCode, nextPos, 'import') && dtsCode[skipWsAndComments(dtsCode, nextPos + 6)] === '(') &&
@@ -728,7 +736,7 @@ function splitDtsStatements(dtsCode: string, splits?: Map<number, string>): Arra
       }
       i++;
     }
-    const stmt = dtsCode.slice(start, i).trim();
+    const stmt = trimDts(dtsCode.slice(start, i));
     if (stmt) stmts.push({ text: stmt, start });
   }
   return stmts;
@@ -747,7 +755,7 @@ function lexDtsHeaderTokens(stmt: string): { tokens: HeaderToken[]; unclosedComm
 
   while (i < len) {
     const ch = stmt[i];
-    if (/\s/.test(ch)) {
+    if (isDtsWhitespace(ch)) {
       i++;
       continue;
     }
@@ -937,7 +945,7 @@ function parseDtsModule(
     stmts = splitDtsStatements(dtsCode);
   }
   const isScript = !stmts.some(({ text: st }) => /^(?:import|export)\b/.test(st));
-  const hasAmbientModule = stmts.some(({ text: st }) => /^(?:declare\s+)?module\s*["']/.test(st));
+  const hasAmbientModule = stmts.some(({ text: st }) => /^(?:declare[\s\u0085\u200b]+)?module[\s\u0085\u200b]*["']/.test(st));
 
   const internalSideEffects: Array<{ stmt: string; target: string }> = [];
   const externalImports: ExternalImportRec[] = [];
@@ -1755,7 +1763,7 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
           // Only completed types can precede a new member. Exclude prefix keywords and the > in =>.
           ((prev?.id && !TYPE_CONTINUATION_KEYWORDS.has(prev.id)) || prev?.s || prev?.n || prev?.p === 41 || prev?.p === 93 || prev?.p === 125 ||
             (prev?.p === 62 && tokens[i - 2]?.p !== 61)) &&
-          t.id !== 'import' && /[\r\n]\s*$/.test(text.slice(0, t.start))) return i;
+          t.id !== 'import' && /[\r\n\u2028\u2029][\s\u0085\u200b]*$/.test(text.slice(0, t.start))) return i;
       i = closes.get(i) ?? i;
     }
     return tokens.length;
@@ -2036,7 +2044,7 @@ function extractNamespaceBodyText(rawDecl: string): string {
 
 function extractResolutionMode(attrs: string | null | undefined): 'require' | 'import' | null {
   if (!attrs || typeof attrs !== 'string') return null;
-  const m = /["']?resolution-mode["']?\s*:\s*["'](require|import)["']/.exec(attrs);
+  const m = /["']?resolution-mode["']?[\s\u0085\u200b]*:[\s\u0085\u200b]*["'](require|import)["']/.exec(attrs);
   return m ? (m[1] as 'require' | 'import') : null;
 }
 
@@ -2290,7 +2298,7 @@ function discoverExternalTypeNames(
 
   const parseNamespaceBodyMembers = (bodyText: string, virtualPath: string, parentCtx: ExtCtx | null): ExtExportMap => {
     const nsMap: ExtExportMap = new Map();
-    if (!bodyText || !bodyText.trim()) return nsMap;
+    if (!bodyText || !trimDts(bodyText)) return nsMap;
     const diags: Diagnostic[] = [];
     const parsed = parseDtsModule(virtualPath, bodyText, fileMap, diags, null, null);
     nsMap.hasValueMember = parsed.decls.some(d =>
@@ -3603,8 +3611,8 @@ function assembleBundle(
     const memberStmts = splitDtsStatements(bodyText);
     const kept: string[] = [];
     for (const st of memberStmts) {
-      const t = st.text.trim();
-      if (/^(?:static\s+)?(?:readonly\s+)?(?:private|protected)\b/.test(t) || /^(?:static\s+)?(?:readonly\s+)?#/.test(t)) {
+      const t = trimDts(st.text);
+      if (/^(?:static[\s\u0085\u200b]+)?(?:readonly[\s\u0085\u200b]+)?(?:private|protected)\b/.test(t) || /^(?:static[\s\u0085\u200b]+)?(?:readonly[\s\u0085\u200b]+)?#/.test(t)) {
         continue;
       }
       kept.push(t);
@@ -3678,11 +3686,11 @@ function assembleBundle(
             else if (ch === '{') depthC++;
             else if (ch === '}') depthC = Math.max(0, depthC - 1);
             else if (ch === ',' && depthA === 0 && depthP === 0 && depthB === 0 && depthC === 0) {
-              parts.push(inner.slice(start, ci).trim());
+              parts.push(trimDts(inner.slice(start, ci)));
               start = ci + 1;
             }
           }
-          const tail = inner.slice(start).trim();
+          const tail = trimDts(inner.slice(start));
           if (tail) parts.push(tail);
           return parts;
         };
@@ -3699,13 +3707,13 @@ function assembleBundle(
             else if (ch === '{') depthC++;
             else if (ch === '}') depthC = Math.max(0, depthC - 1);
             else if (ch === '=' && paramStr[ci + 1] !== '>' && depthA === 0 && depthP === 0 && depthB === 0 && depthC === 0) {
-              return paramStr.slice(ci + 1).trim();
+              return trimDts(paramStr.slice(ci + 1));
             }
           }
           return null;
         };
         const getParamName = (paramStr: string): string | null => {
-          const m = /^(?:(?:in|out|const)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(paramStr.trim());
+          const m = /^(?:(?:in|out|const)[\s\u0085\u200b]+)*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimDts(paramStr));
           return m ? m[1] : null;
         };
         const declBodyUsesParam = (rawDecl: string | null | undefined, declKind: string | null | undefined, paramName: string | null): boolean => {
@@ -3722,11 +3730,11 @@ function assembleBundle(
             }
           }
           if (closeAngle < 0) return false;
-          const body = rawDecl.slice(closeAngle + 1).trim();
+          const body = trimDts(rawDecl.slice(closeAngle + 1));
           if (declKind === 'type') {
             const eqIdx = body.indexOf('=');
             if (eqIdx < 0) return false;
-            const rhs = body.slice(eqIdx + 1).trim();
+            const rhs = trimDts(body.slice(eqIdx + 1));
             if (!rhs.startsWith('{')) return false;
           } else if (declKind !== 'interface') {
             return false;
@@ -3831,14 +3839,14 @@ function assembleBundle(
         if (mapped !== depId) bodyRenames.set(depId, mapped);
       }
       if (bodyOk) {
-        inlineDeclTemplate = { rawDecl: stripExportPrefix(info.rawDecl, true, false).replace(/^declare\s+/, ''), declName: info.declName ?? null, declKind: info.declKind, bodyRenames };
+        inlineDeclTemplate = { rawDecl: stripExportPrefix(info.rawDecl, true, false).replace(/^declare[\s\u0085\u200b]+/, ''), declName: info.declName ?? null, declKind: info.declKind, bodyRenames };
       }
     }
     const wrapped = `type _X${tp.header} = 1;`;
     const rewritten = renameMap.size > 0 ? rewriteDeclarationIdentifiers(wrapped, renameMap, false) : wrapped;
     const openAngle = rewritten.indexOf('<');
     const eqIdx = rewritten.lastIndexOf('=');
-    const newHeader = openAngle >= 0 && eqIdx > openAngle ? rewritten.slice(openAngle, eqIdx).trim() : tp.header;
+    const newHeader = openAngle >= 0 && eqIdx > openAngle ? trimDts(rewritten.slice(openAngle, eqIdx)) : tp.header;
     return { ok: true, tp: { ...tp, header: newHeader, inlineDeclTemplate } };
   };
 
@@ -3850,15 +3858,15 @@ function assembleBundle(
     const rewritten = rewriteDeclarationIdentifiers(tpl.rawDecl, rmap, true);
     if (tpl.declKind === 'type' && tp.paramNames && tp.paramNames.length === 1) {
       // Preserve exact nominal default type identity (`ns.Box` === `ext.Box`) when called with default argument
-      const defMatch = /=\s*([^>=]+)>\s*=/.exec(rewritten);
+      const defMatch = /=[\s\u0085\u200b]*([^>=]+)>[\s\u0085\u200b]*=/.exec(rewritten);
       const closeHdr = rewritten.indexOf(tp.header);
       if (defMatch && closeHdr >= 0) {
         const afterHdr = closeHdr + tp.header.length;
         const eqPos = rewritten.indexOf('=', afterHdr);
         if (eqPos >= 0) {
-          const defType = defMatch[1].trim();
+          const defType = trimDts(defMatch[1]);
           const p0 = tp.paramNames[0];
-          const rhsBody = rewritten.slice(eqPos + 1).trim().replace(/;$/, '');
+          const rhsBody = trimDts(rewritten.slice(eqPos + 1)).replace(/;$/, '');
           return `${indent}type ${expName}${tp.header} = [${p0}] extends [${defType}] ? ([${defType}] extends [${p0}] ? ${rhsName} : (${rhsBody})) : (${rhsBody});`;
         }
       }
@@ -4138,7 +4146,7 @@ function assembleBundle(
     if (isGlobalScript(file)) {
       for (const d of mod.decls) {
         const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery(d), diagnostics, resolveSpec ?? null, entry, externalQueries);
-        globalScriptChunks.push(rewritten.replace(/^declare\s+/, ''));
+        globalScriptChunks.push(rewritten.replace(/^declare[\s\u0085\u200b]+/, ''));
       }
       continue;
     }
@@ -4647,6 +4655,7 @@ function normalizeFileMap(rawFiles: FileMap | undefined): FileMap {
 }
 
 module.exports = {
+  isDtsWhitespace,
   readQuotedString,
   unescapeQuotedString,
   symbolGraphVersion: 3,

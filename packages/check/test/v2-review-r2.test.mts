@@ -308,6 +308,10 @@ for (const property of ['length?: string', 'name?: number', 'prototype?: string'
   'caller?: string', 'apply?: string', 'bind?: string', 'call?: string', 'toString?: string',
   'valueOf?: string', 'hasOwnProperty?: string', 'isPrototypeOf?: string', 'propertyIsEnumerable?: string',
   'toLocaleString?: string', 'constructor?: string', '__proto__?: string']) {
+  check(`weak target defers optional ${property}`, `
+    declare const source: () => number;
+    export const f: { ${property} } = source;
+  `, 'unsupported')
   check(`function variable defers optional ${property}`, `
     declare const source: () => number;
     export const f: { (): number; ${property} } = source;
@@ -341,3 +345,18 @@ check('function variable can omit a custom optional property', `
   declare const source: () => number;
   export const f: { (): number; tag?: string } = source;
 `)
+
+for (const target of ['x is string', 'y is boolean', 'asserts y is string']) {
+  check(`overloaded source defers incompatible predicate ${target}`, `
+    declare function g(x: unknown, y: unknown): y is string;
+    declare function g(x: unknown, y: unknown): y is number;
+    export const f: (x: unknown, y: unknown) => ${target} = g;
+  `, 'unsupported')
+}
+
+for (const signature of ['(x: number): number', '<U>(x: U): U']) {
+  check(`generic source defers length on ${signature}`, `
+    declare const source: <T>(x: T) => T;
+    export const f: { ${signature}; length?: string } = source;
+  `, 'unsupported')
+}

@@ -19,7 +19,7 @@ function comparatorMatches(token: string, compilerVersion: number[]): boolean | 
   if (!match) return undefined
   const [, op, major, minor, patch] = match
   const parts = [major, minor, patch].map(Number)
-  if (parts.some(part => part >= 2147483648)) return undefined
+  if (compilerVersion[0] >= 7 && parts.some(part => part > 0xffffffff)) return undefined
   const wildcard = parts.findIndex(Number.isNaN)
   if (wildcard === 0) return op !== '<' && op !== '>'
   const precision = wildcard < 0 ? 3 : wildcard
@@ -47,12 +47,22 @@ function comparatorMatches(token: string, compilerVersion: number[]): boolean | 
 // Validate every alternative, even after a match, to distinguish invalid ranges.
 function matchesTypes(key: string, compilerVersion?: number[]): boolean | undefined {
   if (!key.startsWith('types@')) return false
-  const range = key.slice(6)
-  if (/[^\t\x20-\x7e]/.test(range)) return undefined
-  if (!range || !compilerVersion) return undefined
-  let matched = false
-  for (const alternative of range.split('||')) {
-    const terms = alternative.trim().split(/[ \t]+/)
+  if (!compilerVersion) return undefined
+  // TS7 uses Go's Unicode TrimSpace but ASCII regexp whitespace between terms.
+  const native = compilerVersion[0] >= 7
+  function trim(value: string): string {
+    if (!native) return value.trim()
+    let start = 0
+    let end = value.length
+    while (start < end && /\p{White_Space}/u.test(value[start])) start++
+    while (end > start && /\p{White_Space}/u.test(value[end - 1])) end--
+    return value.slice(start, end)
+  }
+  const alternatives = trim(key.slice(6)).split('||').filter(Boolean)
+  let matched = alternatives.length === 0
+  for (const alternative of alternatives) {
+    if (native && !trim(alternative)) continue
+    const terms = trim(alternative).split(native ? /[ \t\n\r\f]+/ : /\s+/).map(trim)
     const tokens = terms.length === 3 && terms[1] === '-'
       ? ['>=' + terms[0], '<=' + terms[2]] : terms
     let satisfied = true

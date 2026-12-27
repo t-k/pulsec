@@ -656,9 +656,10 @@ function* relativeSpecifiers(source: string): Generator<string> {
   const referencePath = /<reference\b[^>\r\n]*\bpath\s*=/i
   if (!relativeLiteral.test(source) && !referencePath.test(source)) return
   function hasCommentDependency(comment: string): boolean {
-    // Standard library comments also document the empty expression `import()`.
+    // A closing Markdown backtick followed by punctuation (e.g. `import.meta`.) is not a path.
+    const commentLiteral = /["'](?:\.|\\)|`(?:\\|\.{1,2}[\/`\\])/
     return referencePath.test(comment) ||
-      (relativeLiteral.test(comment) && /<reference\b|@import\b|\bimport[\s\u0085\u200b]*\((?![\s\u0085\u200b]*\))/i.test(comment))
+      (commentLiteral.test(comment) && (/\bimport\b/.test(comment) || /<reference\b/i.test(comment)))
   }
   const word = /[\w$]+/y
   let previous = ''
@@ -672,7 +673,9 @@ function* relativeSpecifiers(source: string): Generator<string> {
     if (source.startsWith('//', i)) {
       const start = i
       while (i < source.length && !/[\r\n\u2028\u2029]/.test(source[i])) i++
-      if (hasCommentDependency(source.slice(start, i))) throw new Error('Comment dependency')
+      // JSX text such as https:// can hide code later on the same line.
+      const line = source.slice(start, i)
+      if (hasCommentDependency(line) || /\b(?:import|from|require)\b/.test(line)) throw new Error('Comment dependency')
       continue
     }
     if (source.startsWith('/*', i)) {

@@ -1872,48 +1872,27 @@ static Relation relate(TypeGraph *g, TypeId from, TypeId to, const Pair *stack, 
       }
     return result;
   }
-  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && !b->signature && b->properties &&
+  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->properties &&
       !b->base && !b->construct && !b->number_index) {
-    bool all_opt = true, common = false;
-    for (Property *p = b->properties; all_opt && p; p = p->next) {
-      all_opt = p->optional && !p->owner;
-      if (!all_opt)
-        break;
-      if (eq(p->name, "name")) {
-        Relation r = relate(g, TYPE_STRING, p->type, &current, depth + 1, unknown);
-        if (r == REL_FALSE)
-          return REL_FALSE;
-        if (r == REL_TRUE)
-          common = true;
-        else
-          all_opt = false;
-      } else if (eq(p->name, "length")) {
-        Relation r = relate(g, TYPE_NUMBER, p->type, &current, depth + 1, unknown);
-        if (r == REL_FALSE)
-          return REL_FALSE;
-        if (r == REL_TRUE)
-          common = true;
-        else
-          all_opt = false;
-      } else if (eq(p->name, "apply") || eq(p->name, "call") || eq(p->name, "bind") ||
-                 eq(p->name, "prototype") || eq(p->name, "toString")) {
-        common = true;
-      }
-    }
-    if (all_opt)
-      return common ? REL_TRUE : REL_FALSE;
-  }
-  if (a->kind == TYPE_FUNCTION && b->kind == TYPE_RECORD && b->signature && b->properties &&
-      !b->base && !b->construct && !b->number_index) {
-    for (Property *p = b->properties; p; p = p->next)
-      if (!p->optional || p->owner ||
-          eq(p->name, "length") || eq(p->name, "name") || eq(p->name, "prototype") ||
+    bool all_optional = true;
+    bool has_builtin = false;
+    for (Property *p = b->properties; p; p = p->next) {
+      if (!p->optional || p->owner)
+        all_optional = false;
+      if (eq(p->name, "length") || eq(p->name, "name") || eq(p->name, "prototype") ||
           eq(p->name, "arguments") || eq(p->name, "caller") || eq(p->name, "apply") ||
           eq(p->name, "bind") || eq(p->name, "call") || eq(p->name, "toString") ||
           eq(p->name, "valueOf") || eq(p->name, "hasOwnProperty") || eq(p->name, "isPrototypeOf") ||
           eq(p->name, "propertyIsEnumerable") || eq(p->name, "toLocaleString") ||
           eq(p->name, "constructor") || eq(p->name, "__proto__"))
-        return incomplete(unknown);
+        has_builtin = true;
+    }
+    if (has_builtin && (b->signature || all_optional))
+      return incomplete(unknown);
+    if (b->signature && !all_optional)
+      return incomplete(unknown);
+    if (!b->signature && all_optional)
+      return REL_FALSE;
   }
   if (a->kind == TYPE_FUNCTION && a->signature && !a->signature->overload && !a->signature->generic &&
       !a->signature->rest && depth < 16) {

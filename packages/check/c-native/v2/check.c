@@ -12303,6 +12303,15 @@ static bool overload_result_fits(Checker *c, TypeId from, TypeId to) {
 static bool erased_application(Checker *, TypeId, TypeId, unsigned);
 static bool same_open_type(Checker *, TypeId, TypeId, unsigned);
 
+/* A bare function can omit optional fields only when they are not Function or Object members. */
+#define CAN_OMIT_FUNCTION_PROPERTY(p) ((p)->optional && \
+    !eq((p)->name, "length") && !eq((p)->name, "name") && !eq((p)->name, "prototype") && \
+    !eq((p)->name, "arguments") && !eq((p)->name, "caller") && !eq((p)->name, "apply") && \
+    !eq((p)->name, "bind") && !eq((p)->name, "call") && !eq((p)->name, "toString") && \
+    !eq((p)->name, "valueOf") && !eq((p)->name, "hasOwnProperty") && !eq((p)->name, "isPrototypeOf") && \
+    !eq((p)->name, "propertyIsEnumerable") && !eq((p)->name, "toLocaleString") && \
+    !eq((p)->name, "constructor") && !eq((p)->name, "__proto__"))
+
 static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool argument) {
   if (c->jsx_factory)
     got = resolve_context(c, got);
@@ -14107,7 +14116,24 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
       return got;
   }
   Signature *actual = c->graph.types[got].signature, *expected = requested.signature;
-  if (actual && expected && actual != expected && actual->type_count == 1 && expected->type_count == 1 &&
+  V2Type callable = requested;
+  if (actual && !expected && actual != c->graph.types[want].signature &&
+      requested.kind == TYPE_APPLICATION && actual->type_count == 1 && !actual->overload &&
+      !actual->rest && !actual->this_type && !actual->predicate) {
+    TypeId exp_rec = concrete_record(c, want, 0);
+    if (exp_rec != TYPE_POISON && c->graph.types[exp_rec].kind == TYPE_RECORD) {
+      callable = c->graph.types[exp_rec];
+      expected = callable.signature;
+    }
+  }
+  if (actual && actual->type_count == 1 && expected && callable.kind == TYPE_RECORD) {
+    if (callable.construct || callable.base || callable.number_index)
+      expected = NULL;
+    for (Property *p = callable.properties; expected && p; p = p->next)
+      if (p->owner || !CAN_OMIT_FUNCTION_PROPERTY(p))
+        expected = NULL;
+  }
+  if (requested.signature && actual && expected && actual != expected && actual->type_count == 1 && expected->type_count == 1 &&
       !actual->this_type && !expected->this_type && !expected->predicate &&
       !actual->overload && !expected->overload && actual->count == expected->count &&
       actual->required <= expected->required && actual->rest == expected->rest) {
@@ -14124,13 +14150,6 @@ static TypeId check_type(Checker *c, uint32_t at, TypeId got, TypeId want, bool 
     TypeId result = v2_instantiate(&c->graph, actual->result, map);
     if (result != TYPE_POISON && v2_relate(&c->graph, result, expected->result) == REL_TRUE)
       return got;
-  }
-  if (actual && !expected && actual != c->graph.types[want].signature &&
-      requested.kind == TYPE_APPLICATION && actual->type_count == 1 && !actual->overload &&
-      !actual->rest && !actual->this_type && !actual->predicate) {
-    TypeId exp_rec = concrete_record(c, want, 0);
-    if (exp_rec != TYPE_POISON && c->graph.types[exp_rec].kind == TYPE_RECORD)
-      expected = c->graph.types[exp_rec].signature;
   }
   if (actual && expected && actual != expected && actual->type_count == 1 && !expected->type_count &&
       !actual->overload && !expected->overload && !actual->rest && !expected->rest &&
@@ -14988,15 +15007,6 @@ static bool erased_application(Checker *c, TypeId wide, TypeId instance, unsigne
       erased_application(c, x->parameters[0], y->parameters[0], depth + 1) &&
       erased_application(c, x->result, y->result, depth + 1);
 }
-
-/* A bare function can omit optional fields only when they are not Function or Object members. */
-#define CAN_OMIT_FUNCTION_PROPERTY(p) ((p)->optional && \
-    !eq((p)->name, "length") && !eq((p)->name, "name") && !eq((p)->name, "prototype") && \
-    !eq((p)->name, "arguments") && !eq((p)->name, "caller") && !eq((p)->name, "apply") && \
-    !eq((p)->name, "bind") && !eq((p)->name, "call") && !eq((p)->name, "toString") && \
-    !eq((p)->name, "valueOf") && !eq((p)->name, "hasOwnProperty") && !eq((p)->name, "isPrototypeOf") && \
-    !eq((p)->name, "propertyIsEnumerable") && !eq((p)->name, "toLocaleString") && \
-    !eq((p)->name, "constructor") && !eq((p)->name, "__proto__"))
 
 static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) {
   TypeId defined = without(c, want, TYPE_UNDEFINED);
@@ -22751,6 +22761,10 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
            accepts_argument(c, y.signature->this_type, x.signature->this_type, depth + 1);
     else if (x.signature->this_type && !y.signature->this_type)
       ok = false;
+    Signature *a = x.signature, *b = y.signature;
+    if (ok && (b->predicate || b->asserts))
+      ok = a->predicate == b->predicate && a->asserts == b->asserts && a->predicate_index == b->predicate_index &&
+           (!b->predicate || accepts_argument(c, a->predicate, b->predicate, depth + 1));
     for (uint32_t k = 0; ok && k < y.signature->count; k++)
       ok = accepts_argument(c, y.signature->parameters[k], x.signature->parameters[k], depth + 1);
     if (ok && (y.signature->result == TYPE_VOID || accepts_argument(c, x.signature->result, y.signature->result, depth + 1)))

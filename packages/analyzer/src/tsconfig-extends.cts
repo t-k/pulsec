@@ -22,7 +22,6 @@ function comparatorMatches(token: string): boolean | undefined {
   if (!match) return undefined
   const [, op, major, minor, patch] = match
   const parts = [major, minor, patch].map(Number)
-  if (parts.some(part => part >= 2147483648)) return undefined
   const wildcard = parts.findIndex(Number.isNaN)
   if (wildcard === 0) return op !== '<' && op !== '>'
   const precision = wildcard < 0 ? 3 : wildcard
@@ -50,12 +49,10 @@ function comparatorMatches(token: string): boolean | undefined {
 // Validate every alternative, even after a match, to distinguish invalid ranges.
 function matchesTypes(key: string): boolean | undefined {
   if (!key.startsWith('types@')) return false
-  const range = key.slice(6)
-  if (/[^\t\x20-\x7e]/.test(range)) return undefined
-  if (!range) return undefined
-  let matched = false
-  for (const alternative of range.split('||')) {
-    const terms = alternative.trim().split(/[ \t]+/)
+  const alternatives = key.slice(6).trim().split('||').filter(Boolean)
+  let matched = alternatives.length === 0
+  for (const alternative of alternatives) {
+    const terms = alternative.trim().split(/\s+/)
     const tokens = terms.length === 3 && terms[1] === '-'
       ? ['>=' + terms[0], '<=' + terms[2]] : terms
     let satisfied = true

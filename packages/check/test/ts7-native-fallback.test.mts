@@ -1534,7 +1534,7 @@ test('TS 7 scans relative module literals across trivia and skips unrelated lite
     tsconfig: { files: ['main.ts'], include: [] },
     files: {
       'main.ts': [
-        '// import "./ignored/a"',
+        '// unrelated "./ignored/a"',
         'const prefix = `"./ignored/a`;',
         'const text = "./ignored/a";',
         'require /* comment */ ( "./required/a" );',
@@ -1555,6 +1555,10 @@ test('TS 7 scans relative module literals across trivia and skips unrelated lite
 
 for (const [file, source] of [
   ['main.ts', 'const re=/[//]/; import {x} from "./lib/a";'],
+  ['main.js', '/** @type {import\n * ("./lib/a").X} */'],
+  ['main.tsx', '<>https://example.test</>; import {x} from "./lib/a";'],
+  ['main.tsx', '<>https://example.test</>; export * from "./lib/a";'],
+  ['main.tsx', '<>https://example.test</>; require("./lib/a");'],
   ['main.js', '/** @import {X} from "./lib/a" */'],
   ['main.js', '/** @type {import("./lib/a").X} */\nexport const y = "s";'],
   ['main.ts', '/// <reference path="./lib/a.d.ts" />'],

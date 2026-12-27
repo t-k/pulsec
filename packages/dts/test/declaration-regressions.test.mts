@@ -13,6 +13,7 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
 // Phase 2.2 checks src/dts-assemble.cts and packages/dts/src/assemble-core.cts.
+// Round 14 checks both assemblers and packages/dts/src/resolver.cts for whitespace after from in named re-exports.
 // Round 13 checks both assemblers for capture with U+0085, U+200B, U+3000 and U+00A0 in key and value queries, extending the ASCII cases.
 // Round 10 extends value parameter capture to index signatures across declaration forms and key types.
 // Extend the separate namespace, generic and value tests to compare captured and free sites in one declaration.
@@ -30,6 +31,17 @@ function bundle(main: string, deps: Record<string, string>) {
   const result = bundleDeclarationsSync({ entry: 'main.d.ts', files: { 'main.d.ts': main, ...deps } });
   assert.deepEqual(result.diagnostics, []);
   return result.code!;
+}
+
+for (const [label, ws] of [['U+0085', '\u0085'], ['U+200B', '\u200b']]) {
+  test(`named re-exports resolve with ${label} after from`, () => {
+    const source = `export { T } from${ws}"./dep";`;
+    const { extractModuleSpecifiers } = createRequire(import.meta.url)('../dist/resolver.cjs');
+    assert.deepEqual(extractModuleSpecifiers(source), ['./dep']);
+    const code = bundle(source, { 'dep.d.ts': 'export type T = 1;' });
+    assert.doesNotMatch(code, /\.\/dep/);
+    assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const t: import("./bundle").T = 1;' }).map(d => d.messageText), []);
+  });
 }
 
 test('inline imports retain the dependency type inside a generic declaration', () => {

@@ -4,7 +4,8 @@ const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
 import type { ResolvedTsconfig } from './tsconfig.cjs';
 
-const { readQuotedString, unescapeQuotedString } = require('./assemble-core.cjs') as {
+const { isDtsWhitespace, readQuotedString, unescapeQuotedString } = require('./assemble-core.cjs') as {
+  isDtsWhitespace(c: string): boolean;
   readQuotedString(text: string, pos: number): { raw: string; end: number } | null;
   unescapeQuotedString(raw: string): string;
 };
@@ -289,7 +290,7 @@ function extractModuleSpecifiers(sourceText: string): string[] {
   const skipWs = (pos: number): number => {
     while (pos < len) {
       const c = sourceText[pos];
-      if (/\s/.test(c)) { pos++; continue; }
+      if (isDtsWhitespace(c)) { pos++; continue; }
       if (c === '/' && sourceText[pos + 1] === '/') {
         pos += 2;
         while (pos < len && sourceText[pos] !== '\n' && sourceText[pos] !== '\r' && sourceText[pos] !== '\u2028' && sourceText[pos] !== '\u2029') pos++;
@@ -318,8 +319,11 @@ function extractModuleSpecifiers(sourceText: string): string[] {
 
   while (i < len) {
     const c = sourceText[i];
-    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
-    if (c === '\n') { prevNonWs = '\n'; i++; continue; }
+    if (isDtsWhitespace(c)) {
+      if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') prevNonWs = '\n';
+      i++;
+      continue;
+    }
     if (c === '/' && sourceText[i + 1] === '/') {
       i += 2;
       while (i < len && sourceText[i] !== '\n' && sourceText[i] !== '\r' && sourceText[i] !== '\u2028' && sourceText[i] !== '\u2029') i++;

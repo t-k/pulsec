@@ -101,7 +101,7 @@ const parityCases: [string, string, string?][] = [
 for (const ext of ['d.mts', 'd.cts', 'mjs', 'cjs', 'jsx', 'tsx', 'mts', 'cts']) {
   parityCases.push(['types', './index.' + ext])
 }
-for (const range of ['>=5.0', '>=6.0.1', '>=5.0 <8.0', '*', '=6.0', '<5 || >6.0.2', '<=6.0', '^6.0.1', '~6.0', '6.x', '5 - 6', '=6.0.3']) {
+for (const range of ['>=5.0', '>=6.0.1', '>=5.0 <8.0', '*', '=6.0', '<5 || >6.0.2', '<=6.0', '^6.0.1', '~6.0', '6.x', '5 - 6', '=6.0.3', '>=5.0\n<8', '\u00a0<8', '>=5\u3000<8', '>=5\u00a0<8', '<2147483648', '<4294967296', '<8.2147483648', '<8.0.2147483648', '', '>=5 ||']) {
   parityCases.push(['types@' + range, './preferred.json', 'preferred.json'])
 }
 for (const range of ['>=7.1', '<6.0.3', '>6.0', '<=6.0.2', '>=5 <6', '=6.0.4']) {
@@ -151,14 +151,14 @@ test('check skips inactive branches', () => {
   assert.deepEqual(candidates('types@>=7.1', '7.1.2'), [resolve(root, 'base.json')])
 })
 
-for (const [name, api] of Object.entries({ check, vite, analyzer })) {
-  test(name + ' validates types@ whitespace and integer bounds', () => {
-    const candidates = (range: string) => api.resolveConfigExport({
-      ['types@' + range]: './preferred.json', require: './base.json',
-    }, '.', false, '7.1.2')
-    for (const range of ['>=7.1\u3000<8', '>=7.1\u00a0<8', '\u00a0<8', '<4294967296', '<2147483648', '<8.2147483648', '<8.0.2147483648']) {
-      assert.deepEqual(candidates(range), ['./base.json'], range)
-    }
-    assert.deepEqual(candidates('>=6\t<2147483647'), ['./preferred.json', './base.json'])
-  })
-}
+test('check follows TypeScript 7.1.2 range separators and unsigned integer bounds', () => {
+  const candidates = (range: string) => check.resolveConfigExport({
+    ['types@' + range]: './preferred.json', require: './base.json',
+  }, '.', false, '7.1.2')
+  for (const range of ['>=7.1\u3000<8', '>=7.1\u00a0<8', '<4294967296']) {
+    assert.deepEqual(candidates(range), ['./base.json'], range)
+  }
+  for (const range of ['>=5.0\n<8', '\u00a0<8', '>=6\t<2147483647', '<2147483648', '<4294967295', '<8.2147483648', '<8.0.2147483648']) {
+    assert.deepEqual(candidates(range), ['./preferred.json', './base.json'], range)
+  }
+})
