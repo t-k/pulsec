@@ -731,17 +731,17 @@ function extractIncludeRoot(pattern: unknown, baseDir: string): { kind: 'dir' | 
 // Keep the previous significant tokens across comments and whitespace.
 function* moduleSpecifiers(source: string): Generator<string> {
   const relativeLiteral = /["'`](?:\.|\\)/
-  const referencePath = /<reference\b[^>\r\n]*\bpath\s*=/i
+  const referenceDependency = /<reference\b[^>\r\n]*\b(?:path\s*=|types\s*=\s*["'](?:@[^/"'\r\n]+\/|(?!@))[^/"'\r\n]+\/)/i
   const moduleStart = /\b(?:import|from|require)\b\s*(?:\(|["'`]|\/[/*])/
   const commentDirective = /@(?:ts-expect-error|ts-ignore|import\b)/
-  if (!commentDirective.test(source) && !relativeLiteral.test(source) && !referencePath.test(source) && !moduleStart.test(source)) return
+  if (!commentDirective.test(source) && !relativeLiteral.test(source) && !referenceDependency.test(source) && !moduleStart.test(source)) return
   function hasCommentDependency(comment: string): boolean {
     // A closing Markdown backtick followed by punctuation (e.g. `import.meta`.) is not a path.
     const commentLiteral = /["'](?:\.|\\)|`(?:\\|\.{1,2}[\/`\\])/
     // lib.dom.d.ts also mentions the CSS @import rule in prose.
     if (/@ts-(?:expect-error|ignore)/.test(comment)) return true
     if (/@import\b/.test(comment) && (/\bfrom\b/.test(comment) || /(^|\n|\/)\s*\**\s*@import\b/.test(comment))) return true
-    return referencePath.test(comment) || /\bimport[\s*]*\([\s*]*["'`]/.test(comment) ||
+    return referenceDependency.test(comment) || /\bimport[\s*]*\([\s*]*["'`]/.test(comment) ||
       (commentLiteral.test(comment) && (/\bimport\b/.test(comment) || /<reference\b/i.test(comment)))
   }
   const word = /[\w$]+/y
@@ -986,6 +986,15 @@ export function collectTs7Probes(
       const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
       if (pkg.typesVersions != null || [pkg.types, pkg.typings, pkg.main].some(entry =>
         typeof entry === 'string' && !isWithinDir(resolve(root, entry), root))) complete = false
+      // Only package-root entry points have their targets tracked below.
+      const marker = sep + 'node_modules' + sep
+      const index = root.lastIndexOf(marker)
+      if (index >= 0) {
+        const parts = root.slice(index + marker.length).split(sep)
+        const rootDepth = parts[0].startsWith('@') ? 2 : 1
+        if (parts.length > rootDepth && ['types', 'typings', 'main', 'exports'].some(key => Object.hasOwn(pkg, key)))
+          complete = false
+      }
       manifests.set(root, pkg)
       return pkg
     } catch {
@@ -1313,14 +1322,12 @@ export function collectTs7Probes(
             readPackageManifest(root, listing)
             if (subpath !== '.') {
               const dir = join(root, subpath)
-              // The parent listing covers creation of a missing subpath directory.
-              probeEntries(probes, entries, dirname(dir))
-              if (isDirectory(dir, markIncomplete)) {
-                const manifest = readPackageManifest(dir, probeEntries(probes, entries, dir))
-                // Only package-root entry points have their targets tracked below.
-                if (manifest && ['types', 'typings', 'main', 'exports'].some(key => Object.hasOwn(manifest, key)))
-                  complete = false
-              }
+              // Watch the first missing component through its nearest existing parent.
+              let parent = dirname(dir)
+              while (parent !== root && parent !== dirname(parent) && !isDirectory(parent, markIncomplete))
+                parent = dirname(parent)
+              probeEntries(probes, entries, parent)
+              if (isDirectory(dir, markIncomplete)) readPackageManifest(dir, probeEntries(probes, entries, dir))
             }
             const real = realpathSync.native(root)
             if (real !== root || st.isSymbolicLink()) complete = false
