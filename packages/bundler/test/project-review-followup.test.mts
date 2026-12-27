@@ -1676,6 +1676,16 @@ test('a large TSX value namespace falls back to the compiler', () => {
   assert.equal(context.result, 42);
 });
 
+test('compiler fallback handles uppercase TypeScript extensions', () => {
+  for (const entry of ['x.TS', 'x.MTS', 'x.CTS', 'x.TSX']) {
+    const files = { [entry]: 'export namespace N { export const x = 42; } globalThis.result = N.x; export default interface D { d: number }' };
+    const { code } = bundle({ entry, files, format: 'iife' });
+    const context = {};
+    vm.runInNewContext(code, context);
+    assert.equal(context.result, 42, entry);
+  }
+});
+
 test('compiler fallback handles more than 64 distinct TypeScript modules', () => {
   const files = { 'main.js': '' };
   for (let i = 0; i < 65; i++) {

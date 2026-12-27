@@ -213,12 +213,13 @@ function parseJsonc(text: string): unknown {
   return JSON.parse(out);
 }
 
-function virtualKey(file: string, keys: object): string {
+function virtualKey(file: string, keys: object, entries?: readonly string[]): string {
   const key = normalizeVirtualPath(file);
   const has = (name: string) => keys instanceof Set ? keys.has(name) : Object.hasOwn(keys, name);
   if (has(key)) return key;
   const alternate = normalizeVirtualPath(path.isAbsolute(key) ? path.relative(process.cwd(), key) || '.' : path.resolve(key));
-  return has(alternate) ? alternate : key;
+  // A deleted entry retains its original spelling until it is restored.
+  return has(alternate) || entries?.includes(alternate) ? alternate : key;
 }
 
 // Config chains can mix virtual files with files on disk.
@@ -446,7 +447,7 @@ function loadTsconfigChain(
   } catch (err: unknown) {
     extendsVisiting.delete(abs);
     if (!strict) {
-      if (fs.existsSync(abs)) {
+      if (host.exists(abs)) {
         console.warn(`[@pulsec/analyzer] Ignoring unreadable referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
       }
       return { baseUrl: null, paths: null, configDir, failed: true };
@@ -525,11 +526,11 @@ function loadTsconfigChain(
     for (const ref of raw.references) {
       if (typeof ref?.path !== 'string') continue;
       const target = path.resolve(configDir, ref.path);
-      const stat = fs.statSync(target, { throwIfNoEntry: false });
-      const file = stat?.isDirectory() ? path.join(target, 'tsconfig.json') : target;
-      // A missing reference may have an arbitrary name outside the tsconfig*.json pattern.
+      // Track both probes so creating a missing file or directory reloads the solution.
+      configFiles.add(toPosix(target));
+      const file = host.exists(target) ? target : path.join(target, 'tsconfig.json');
       configFiles.add(toPosix(file));
-      if (!fs.existsSync(file)) continue;
+      if (file !== target && !host.exists(file)) continue;
       if (collectedRefs.has(file) || visitingRefs.has(file)) continue;
       visitingRefs.add(file);
       // Use a fresh `extendsVisiting` set so a referenced child extending the root tsconfig still inherits its `${configDir}` paths.
@@ -1189,7 +1190,7 @@ class FastModuleResolver {
     if (fromFile && /(?:^|\/)node_modules\//.test(toPosix(fromFile))) return null;
     if (this.compiledRefProjects.length > 0 && fromFile) {
       const rootDir = this.tsconfig?.configDir;
-      const absFrom = this.fileMap && !path.isAbsolute(fromFile) && rootDir
+      const absFrom = this.fileMap && !this.tsconfigPath && !path.isAbsolute(fromFile) && rootDir
         ? path.resolve(rootDir, fromFile)
         : path.resolve(fromFile);
       const { project: owner, isFallback } = this._findOwnerRefProject(absFrom, rootDir);

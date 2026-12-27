@@ -94,8 +94,10 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   let ts: ReturnType<typeof compiler>
   try {
     ts = compiler()
-  } catch {
-    return scanNativeDebuggerStatements(fileName, text)
+  } catch (error) {
+    const diagnostics = scanNativeDebuggerStatements(fileName, text)
+    if (diagnostics) return diagnostics
+    throw withNativeLintHint(error, 'it could not parse debugger statements')
   }
   const scriptKind = scriptKindFromFileName(ts, fileName)
   const parse = (source: string) => ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, scriptKind) as SourceFile & {
@@ -137,9 +139,9 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
 
 // Syntax-only lint can use the legacy engine, which also reports words in
 // regexp literals. Confirm each end offset with the v2 parser.
-function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagnostic[] {
+function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagnostic[] | undefined {
   const resolved = resolveNativeCheckCBin()
-  if (!resolved) return []
+  if (!resolved) return undefined
   let bin = resolved
   const run = (args: string[]) => {
     const invoke = (path: string) => spawnSync(path, args, {
@@ -173,9 +175,11 @@ function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagn
     }))
     writeFileSync(join(dir, base), text)
     const result = run(['lint', '-p', config, '--rule', 'no-debugger', '--json'])
-    if (result.status !== 0 && result.status !== 1 && result.status !== 2) return []
+    if (result.status !== 0 && result.status !== 1 && result.status !== 2) return undefined
     const entries: unknown = JSON.parse(result.stdout)
-    if (!Array.isArray(entries) || !entries.length) return []
+    if (!Array.isArray(entries)) return undefined
+    if (result.status === 2 && !entries.some(entry => entry?.ruleId === 'no-debugger')) return undefined
+    if (!entries.length) return []
     const ast = run(['check', '--v2-dump-ast', '-p', config])
     let ends: Set<number> | undefined
     if (ast.status === 0) {
@@ -209,7 +213,7 @@ function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagn
     }
     return diagnostics
   } catch {
-    return []
+    return undefined
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

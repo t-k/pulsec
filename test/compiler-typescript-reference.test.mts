@@ -60,8 +60,8 @@ test('a JSX element after a keyword stays a separate token', () => {
   }
 });
 
-test('module and namespace calls survive ambient declaration erasure', () => {
-  for (const name of ['module', 'namespace']) {
+test('contextual keyword calls survive ambient declaration erasure', () => {
+  for (const name of ['async', 'type', 'abstract', 'declare', 'namespace', 'module']) {
     const source = `declare function ${name}(): void; ${name}();`;
     const file = 'x.mts';
     // pulsec adds a module marker to .mts files without runtime exports.

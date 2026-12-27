@@ -14996,12 +14996,12 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
   V2Type methods = c->graph.types[defined];
   if (methods.kind == TYPE_UNION && methods.count) {
     sig = c->graph.types[methods.members[0]].signature;
-    if (!sig || sig->generic || sig->overload || sig->rest || sig->this_type)
+    if (!sig || sig->predicate || sig->asserts || sig->generic || sig->overload || sig->rest || sig->this_type)
       return false;
     merged = *sig;
     for (uint32_t k = 1; k < methods.count; k++) {
       Signature *other = c->graph.types[methods.members[k]].signature;
-      if (!other || other->count != sig->count || other->required != sig->required ||
+      if (!other || other->predicate || other->asserts || other->count != sig->count || other->required != sig->required ||
           other->generic || other->overload || other->rest || other->this_type)
         return false;
       for (uint32_t j = 0; j < sig->count; j++)
@@ -15425,6 +15425,21 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
         declared = pair(&local, declared, TYPE_UNDEFINED);
       if (overloaded && (declared == TYPE_POISON || v2_relate(&local.graph, type, declared) != REL_TRUE))
         return false;
+      if (c->project->strict && !method && !sig->method && methods.kind == TYPE_FUNCTION) {
+        if (declared == TYPE_POISON)
+          return false;
+        Relation input_relation = v2_relate(&local.graph, type, declared);
+        if (input_relation == REL_MAYBE)
+          return false;
+        if (input_relation == REL_FALSE) {
+          c->graph = local.graph;
+          c->tail = local.tail;
+          uint32_t parent = node(c, i).parent;
+          diagnostic(c, parent != V2_NONE && node(c, parent).kind == KBinaryExpression ? child(c, parent, 0) : i,
+                     2322, "Function parameter types are incompatible.");
+          return true;
+        }
+      }
       V2Type input = local.graph.types[type], annotation_type = local.graph.types[declared];
       bool empty = input.kind == TYPE_RECORD && !input.properties && !input.base && !input.signature &&
           !input.number_index && !input.construct && !input.incomplete;

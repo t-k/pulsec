@@ -11,7 +11,7 @@ const { native, buildNativeOpts, decodeRawAnalysis } = require('./decode.cjs') a
 };
 const { FastModuleResolver, normalizeVirtualPath, virtualKey, toPosix } = require('./resolver.cjs') as {
   FastModuleResolver: typeof AnalyzerTypes.FastModuleResolver;
-  virtualKey: (file: string, keys: object) => string;
+  virtualKey: (file: string, keys: object, entries?: readonly string[]) => string;
   normalizeVirtualPath: (p: string) => string;
   toPosix: (p: string) => string;
 };
@@ -331,7 +331,7 @@ class DependencyGraph {
 
   /** The name under which the graph knows `file`. */
   _key(file: string): string {
-    if (this.fileMap) return virtualKey(file, this.fileMap);
+    if (this.fileMap) return virtualKey(file, this.fileMap, this.entries);
     const abs = toPosix(path.resolve(file));
     if (this.nodes.has(abs)) return abs;
     return typeof this.resolver?.canonicalPath === 'function' ? this.resolver.canonicalPath(abs) : abs;

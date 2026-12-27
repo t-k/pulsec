@@ -806,7 +806,31 @@ export function collectTs7Probes(
           const candidate = resolve(path.baseDir, path.value)
           probeEntries(probes, entries, dirname(candidate))
           probeEntries(probes, entries, candidate)
-          probeReadFile(probes, seen, join(candidate, 'package.json'))
+          const manifest = join(candidate, 'package.json')
+          probeReadFile(probes, seen, manifest)
+          if (isFile(manifest)) {
+            try {
+              const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+              // Conditional exports and version mappings can redirect arbitrary subpaths.
+              if (pkg.exports || pkg.typesVersions) complete = false
+              for (const target of [pkg.types, pkg.typings, pkg.main]) {
+                if (target == null) continue
+                if (typeof target !== 'string') {
+                  complete = false
+                  continue
+                }
+                const file = resolve(candidate, target)
+                probeReadFile(probes, seen, file)
+                probeEntries(probes, entries, file)
+                for (let dir = dirname(file); dir !== candidate; dir = dirname(dir)) {
+                  probeEntries(probes, entries, dir)
+                  if (dir === dirname(dir)) break
+                }
+              }
+            } catch {
+              complete = false
+            }
+          }
         }
       }
     }
@@ -936,7 +960,7 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
-      const packages = new Set<string>()
+      const packages = new Map<string, Set<string>>()
       const scopes = new Set<string>()
       for (const f of listedFiles) {
         if (!f) continue
@@ -950,26 +974,50 @@ export function collectTs7Probes(
         const index = full.lastIndexOf(marker)
         if (index >= 0) {
           const [name, child] = full.slice(index + marker.length).split(sep, 2)
-          if (name.startsWith('@') && child) {
-            scopes.add(name)
-            packages.add(join(name, child))
-          } else packages.add(name)
+          const pkg = name.startsWith('@') && child ? join(name, child) : name
+          if (pkg !== name) scopes.add(name)
+          const roots = packages.get(pkg) ?? new Set<string>()
+          roots.add(join(full.slice(0, index + marker.length), pkg))
+          packages.set(pkg, roots)
         }
       }
       // A previously missing lookup can shadow a hoisted dependency. Watch each
       // project lookup directory once, including existing scoped namespaces.
       if (packages.size) {
+        // Exports can hide the original import subpath from --listFiles. Watch
+        // existing directories in competing packages, bounding symlink cycles.
+        let remaining = 1024
+        function probeSubdirectories(dir: string, depth: number) {
+          if (!complete) return
+          if (depth > 32 || --remaining < 0) {
+            complete = false
+            return
+          }
+          const listing = probeEntries(probes, entries, dir)
+          if (listing.files.includes('package.json')) probeReadFile(probes, seen, join(dir, 'package.json'))
+          for (const child of listing.directories) {
+            if (!complete) break
+            probeSubdirectories(join(dir, child), depth + 1)
+          }
+        }
+        function probePackage(modules: string, pkg: string) {
+          const roots = packages.get(pkg)
+          if (!roots) return
+          const root = join(modules, pkg)
+          if (roots.size === 1 && roots.has(root)) probeEntries(probes, entries, root)
+          else probeSubdirectories(root, 0)
+        }
         for (const dir of trackedDirs) {
           if (dir.endsWith(sep + 'node_modules')) continue
           const modules = join(dir, 'node_modules')
           const data = probeEntries(probes, entries, modules)
           // An existing empty package can gain an entry point without changing its parent.
           for (const name of data.directories) {
-            if (packages.has(name)) probeEntries(probes, entries, join(modules, name))
+            probePackage(modules, name)
             if (!scopes.has(name)) continue
             const scope = probeEntries(probes, entries, join(modules, name))
             for (const child of scope.directories) {
-              if (packages.has(join(name, child))) probeEntries(probes, entries, join(modules, name, child))
+              probePackage(modules, join(name, child))
             }
           }
         }

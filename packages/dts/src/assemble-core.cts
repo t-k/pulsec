@@ -1508,6 +1508,7 @@ function discoverGraph(entry: string, fileMap: FileMap): {
 const DECLARING_WORDS = new Set(['interface', 'type', 'class', 'enum', 'namespace', 'module', 'function', 'const', 'let', 'var', 'infer']);
 const MEMBER_MODIFIERS = new Set(['readonly', 'static', 'public', 'private', 'protected', 'abstract', 'declare', 'get', 'set', 'accessor', 'override']);
 const HEADER_MODIFIERS = new Set(['export', 'declare', 'default', 'abstract']);
+const TYPE_CONTINUATION_KEYWORDS = new Set(['extends', 'infer', 'keyof', 'typeof', 'readonly', 'unique', 'is', 'asserts', 'in', 'out']);
 const TYPE_PARAMETER_MODIFIERS = new Set(['in', 'out', 'const']);
 
 function tokenizeDeclaration(text: string): DeclToken[] {
@@ -1744,7 +1745,8 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
       if (alias && (t.id === 'export' || t.id === 'declare' || (t.id && DTS_DECL_KINDS.has(t.id) && tokens[i + 1]?.id)) &&
           /[\r\n]/.test(text.slice(prev.end, t.start))) return i;
       if (!alias && memberOpens.has(open) && t.id && (next?.p === 40 || next?.p === 60 || next?.p === 58) &&
-          (prev?.id || prev?.s || prev?.n || prev?.p === 41 || prev?.p === 93 || prev?.p === 125 ||
+          // Only completed types can precede a new member. Exclude prefix keywords and the > in =>.
+          ((prev?.id && !TYPE_CONTINUATION_KEYWORDS.has(prev.id)) || prev?.s || prev?.n || prev?.p === 41 || prev?.p === 93 || prev?.p === 125 ||
             (prev?.p === 62 && tokens[i - 2]?.p !== 61)) &&
           t.id !== 'import' && /[\r\n]\s*$/.test(text.slice(0, t.start))) return i;
       i = closes.get(i) ?? i;

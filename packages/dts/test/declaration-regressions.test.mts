@@ -236,6 +236,18 @@ test('single bundle outputs preflight directory destinations in both APIs', asyn
   assert.match(result.stderr, /Output path collision/);
 });
 
+for (const header of ['interface A', 'declare class A', 'type A =']) {
+  test('multiline method conditional avoids capture in ' + header, () => {
+    const code = bundle(`export ${header} {
+      f<T>(): T extends
+        Array<import("./dep").T> ? 1 : 2;
+    }`, { 'dep.d.ts': 'export type T = 1;' });
+    assert.deepEqual(typecheckSingleDts(code, {
+      'use.ts': 'declare const a: import("./bundle").A; const n: 1 = a.f<1[]>();',
+    }).map(d => d.messageText), []);
+  });
+}
+
 for (const [kind, decl, use] of [
   ['multiline conditional', 'type A<T> = T extends\n  Array<import("./dep").T> ? 1 : 2;', 'const n: import("./bundle").A<1[]> = 1;'],
   ['infer', 'type A<X> = X extends infer T ? import("./dep").T : never;', 'const n: import("./bundle").A<2> = 1;'],

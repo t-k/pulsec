@@ -9,6 +9,8 @@ const root = resolve('node_modules/@scope/cfg')
 const exportsCases: [string, unknown, string, string[]][] = [
   ['require over import', { import: './esm.json', require: './cjs.json' }, '.', ['./cjs.json']],
   ['import only', { import: './esm.json' }, '.', []],
+  ['declaration fallback', { types: './index.d.ts', require: './base.json' }, '.', ['./base.json']],
+  ['versioned types', { 'types@>=5.0': './preferred.json', require: './base.json' }, '.', ['./preferred.json', './base.json']],
   ['types first', { types: './types.json', require: './cjs.json', default: './default.json' }, '.', ['./types.json', './cjs.json', './default.json']],
   ['manifest order', { default: './d.json', node: './n.json', require: './r.json' }, '.', ['./d.json', './n.json', './r.json']],
   ['array fallback', [{ import: './e.json' }, '../bad', { node: './n.json' }], '.', ['./n.json']],
@@ -80,28 +82,41 @@ test('analyzer reloads a virtual package config when a higher-priority candidate
   assert.equal(instance.tsconfig.baseUrl, resolve(pkg, 'new'))
 })
 
-test('missing types target falls through to require as in TypeScript', async () => {
-  const { default: ts } = await import('typescript')
-  const field = { types: './missing.json', require: './base.json' }
-  const config = resolve('tsconfig.json')
-  const missing = resolve(root, 'missing.json')
-  const base = resolve(root, 'base.json')
-  const files = new Map([
-    [resolve(root, 'package.json'), JSON.stringify({ exports: field })],
-    [base, '{"compilerOptions":{"strict":true}}'],
-  ])
-  const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg', files: ['main.ts'] }, {
-    useCaseSensitiveFileNames: true, readDirectory: () => [],
-    fileExists: file => files.has(resolve(file)), readFile: file => files.get(resolve(file)),
-  }, resolve('.'), {}, config)
-  assert.deepEqual(parsed.errors, [])
-  assert.equal(parsed.options.strict, true)
-  for (const api of [check, vite, analyzer]) {
-    assert.deepEqual(api.packageTsconfigCandidates(root, { exports: field }, '.'), [missing, base])
-  }
-  const { default: resolver } = await import('../../analyzer/dist/resolver.cjs')
-  const fileMap = Object.fromEntries([...files, [config, '{"extends":"@scope/cfg"}']].map(([k, v]) => [k.replaceAll('\\', '/'), v]))
-  const instance = resolver.createResolver({ tsconfig: config, fileMap })
-  assert.ok(instance.configFiles.has(missing.replaceAll('\\', '/')))
-  assert.ok(instance.configFiles.has(base.replaceAll('\\', '/')))
+test('unsupported version ranges leave native cache probes incomplete even with a fallback', () => {
+  const field = { '.': { 'types@>=7.1': './new.json', require: './base.json' } }
+  assert.deepEqual(check.packageTsconfigCandidates(root, { exports: field }, '.'), [])
 })
+
+for (const [condition, target] of [['types', './missing.json'], ['types', './index.d.ts'], ['types@>=5.0', './preferred.json']]) {
+  test(condition + ' target ' + target + ' agrees with TypeScript config parsing', async () => {
+    const { default: ts } = await import('typescript')
+    const field = { [condition]: target, require: './base.json' }
+    const config = resolve('tsconfig.json')
+    const missing = resolve(root, 'missing.json')
+    const base = resolve(root, 'base.json')
+    const preferred = resolve(root, 'preferred.json')
+    const files = new Map([
+      [resolve(root, 'index.d.ts'), 'export declare const x: number;'],
+      [preferred, '{"compilerOptions":{"strict":false}}'],
+      [resolve(root, 'package.json'), JSON.stringify({ exports: field })],
+      [base, '{"compilerOptions":{"strict":true}}'],
+    ])
+    const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg', files: ['main.ts'] }, {
+      useCaseSensitiveFileNames: true, readDirectory: () => [],
+      fileExists: file => files.has(resolve(file)), readFile: file => files.get(resolve(file)),
+    }, resolve('.'), {}, config)
+    assert.deepEqual(parsed.errors, [])
+    assert.equal(parsed.options.strict, target !== './preferred.json')
+    const expected = target === './preferred.json' ? [preferred, base] : target === './missing.json' ? [missing, base] : [base]
+    for (const api of [check, vite, analyzer]) {
+      assert.deepEqual(api.packageTsconfigCandidates(root, { exports: field }, '.'), expected)
+    }
+    const { default: resolver } = await import('../../analyzer/dist/resolver.cjs')
+    const fileMap = Object.fromEntries([...files, [config, '{"extends":"@scope/cfg"}']].map(([k, v]) => [k.replaceAll('\\', '/'), v]))
+    const instance = resolver.createResolver({ tsconfig: config, fileMap })
+    for (const file of expected) {
+      assert.ok(instance.configFiles.has(file.replaceAll('\\', '/')))
+      if (files.has(file)) break
+    }
+  })
+}

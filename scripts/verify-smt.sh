@@ -86,6 +86,9 @@ if not plain.startswith("for(unsignedi=0;i<16U;i++){uint8_tc=p[i];uint8_tn=p[i+1
 esm_condition = "if ((c == 'i' && n == 'm') || (c == 'f' && (n == 'u' || n == 'o')) || (c == 'a' && n == 's')) return i;"
 if not plain.endswith("".join(esm_condition.split())):
     raise SystemExit("analyzer.c scalar im/fu/fo/as disjunction changed")
+cjs_condition = "((c == 'r' && n == 'e') || (c == 'm' && n == 'o') || (c == 'e' && n == 'x'))) { return i; }"
+if not conditional.startswith("".join(cjs_condition.split())):
+    raise SystemExit("analyzer.c scalar re/mo/ex disjunction changed")
 for mode, vector, fallback in [("esm", base, plain), ("cjs", extra, conditional)]:
     pairs = set()
     expressions = re.findall(r"hits=([^;]+);", vector)
@@ -150,7 +153,7 @@ with tempfile.TemporaryDirectory() as directory:
         scan.restype = ctypes.c_uint
         for lane in range(16):
             for token, cjs, tsx, stop in [(b"<", False, True, lane), (b"<", False, False, 16),
-                                          (b"re", True, False, lane),
+                                          *((pair, True, False, lane) for pair in (b"re", b"mo", b"ex")),
                                           *((pair, False, False, lane) for pair in (b"cl", b"im", b"fu", b"fo", b"as"))]:
                 data = (b"x" * lane + token).ljust(17, b"x")
                 check(f"{name} {token} lane {lane}", scan(data, cjs, tsx), stop)

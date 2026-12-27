@@ -864,3 +864,35 @@ test('virtual paths return relative keys and track relative config dependencies'
   graph.update('v/y.ts', { files: { 'v/y.ts': null } });
   assert.deepEqual(graph.getDependents('v/y.ts'), ['v/main.ts']);
 });
+
+test('absolute updates restore a deleted relative virtual entry and its dependencies', () => {
+  const entry = 'v/main.ts';
+  const abs = path.resolve(entry);
+  const source = 'import "./dep";';
+  const graph = buildDependencyGraph({ entry, files: { [entry]: source, 'v/dep.ts': 'export {};' } });
+  graph.update(abs, { files: { [abs]: null } });
+  assert.equal(graph.nodes.size, 0);
+  graph.update(abs, { files: { [abs]: source } });
+  assert.deepEqual([...graph.nodes.keys()].sort(), ['v/dep.ts', entry]);
+});
+
+for (const ref of ['./app.json', './app']) {
+  test('virtual project reference ' + ref + ' resolves on build and after creation', () => {
+    const config = ref === './app' ? 'v/app/tsconfig.json' : 'v/app.json';
+    const dir = path.posix.dirname(config);
+    const entry = dir + '/main.ts';
+    const dep = dir + '/dep.ts';
+    const tsconfig = 'v/tsconfig.json';
+    const files = {
+      [tsconfig]: JSON.stringify({ files: [], references: [{ path: ref }] }),
+      [entry]: 'import "@dep";',
+      [dep]: 'export {};',
+    };
+    const child = JSON.stringify({ files: ['main.ts'], compilerOptions: { paths: { '@dep': ['./dep.ts'] } } });
+    const graph = buildDependencyGraph({ entry, tsconfig, files });
+    assert.ok(!graph.nodes.has(dep));
+    graph.update(config, { files: { [config]: child } });
+    assert.ok(graph.nodes.has(dep));
+    assert.ok(buildDependencyGraph({ entry, tsconfig, files: { ...files, [config]: child } }).nodes.has(dep));
+  });
+}

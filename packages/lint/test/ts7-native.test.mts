@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { lintFiles, lintText, noDebugger } from '../dist/engine.mjs'
 import { scanDebuggerStatements } from '../dist/native-lint.mjs'
 import { resolveNativeCheckCBin } from '@pulsec/check/runtime'
 import { applyFixes } from '../dist/fix.mjs'
@@ -180,8 +181,9 @@ test('TS 7.x project: declined (exit 2) or absent PULSEC_CHECK_C_BIN falls throu
       encoding: 'utf8',
     },
   )
-  assert.equal(declinedSyntax.status, hasBundledParser ? 1 : 0, declinedSyntax.stderr)
-  assert.deepEqual(JSON.parse(declinedSyntax.stdout).map(d => d.ruleId), hasBundledParser ? ['no-debugger'] : [])
+  assert.equal(declinedSyntax.status, hasBundledParser ? 1 : 2, declinedSyntax.stderr)
+  if (hasBundledParser) assert.deepEqual(JSON.parse(declinedSyntax.stdout).map(d => d.ruleId), ['no-debugger'])
+  else assert.match(declinedSyntax.stderr, /pulsec-check-c.*debugger/)
 
   // Absent binary falls through identically
   const missingBin = spawnSync(process.execPath, [cli, '--tsconfig', 'tsconfig.json', 'src'], {
@@ -252,7 +254,7 @@ test('scanDebuggerStatements leaves members named debugger alone', () => {
 })
 
 test('an invalid compiler override requires a working standalone parser', (t) => {
-  const cwd = makeFakeTs7Project(t)
+  const cwd = makeFakeTs7Project(t, { 'src/a.ts': 'debugger;' })
   const previous = { ...process.env }
   t.after(() => {
     for (const key of ['PULSEC_TS_PATH', 'PULSEC_CHECK_C_BIN', 'TMPDIR']) {
@@ -263,11 +265,21 @@ test('an invalid compiler override requires a working standalone parser', (t) =>
   process.env.TMPDIR = cwd
   process.env.PULSEC_TS_PATH = join(cwd, 'missing-ts')
   process.env.PULSEC_CHECK_C_BIN = join(cwd, 'missing-bin')
-  assert.deepEqual(scanDebuggerStatements('a.ts', 'debugger;'), [])
+  const unavailable = /TypeScript.*pulsec-check-c.*debugger/s
+  assert.throws(() => scanDebuggerStatements('a.ts', 'debugger;'), unavailable)
+  process.env.PULSEC_TS_PATH = join(cwd, 'node_modules/typescript')
+  assert.throws(() => lintText('debugger;', { rules: [noDebugger] }), unavailable)
+  assert.throws(() => lintFiles([join(cwd, 'src/a.ts')], { rules: [noDebugger] }), unavailable)
+  assert.deepEqual(lintText('const x = 1;', { rules: [noDebugger] }), [])
+  const broken = join(cwd, 'broken')
+  writeFileSync(broken, '#!/bin/sh\necho invalid-json\n', { mode: 0o755 })
+  process.env.PULSEC_CHECK_C_BIN = broken
+  assert.throws(() => scanDebuggerStatements('a.ts', 'debugger;'), unavailable)
   const decline = join(cwd, 'decline')
   writeFileSync(decline, '#!/bin/sh\nexit 2\n', { mode: 0o755 })
   process.env.PULSEC_CHECK_C_BIN = decline
-  assert.deepEqual(scanDebuggerStatements('a.ts', 'debugger;').map(d => d.fix), hasBundledParser ? [{ start: 0, end: 9, text: ';' }] : [])
+  if (hasBundledParser) assert.deepEqual(scanDebuggerStatements('a.ts', 'debugger;').map(d => d.fix), [{ start: 0, end: 9, text: ';' }])
+  else assert.throws(() => scanDebuggerStatements('a.ts', 'debugger;'), unavailable)
   assert.deepEqual(readdirSync(cwd).filter(name => name.startsWith('pulsec-debugger-')), [])
   if (!hasNativeBin) return
   process.env.PULSEC_CHECK_C_BIN = nativeCheckBin

@@ -14,18 +14,24 @@ function splitPackageSpecifier(spec: string): { name: string, subpath: string } 
   return { name: parts.slice(0, count).join('/'), subpath: parts.length === count ? '.' : './' + parts.slice(count).join('/') }
 }
 
+// These lower bounds hold for both supported compiler generations (6 and 7).
+function matchesTypes(key: string): boolean {
+  return /^types@>=\s*(?:[0-5](?:\.\d+){0,2}|6(?:\.0){0,2})$/.test(key)
+}
+
 // A null branch stops traversal, including fallbacks in enclosing conditions.
 function target(value: unknown, files: string[], capture?: string): boolean {
   if (value === null) return true
   if (typeof value === 'string') {
     const file = capture === undefined ? value : value.replaceAll('*', () => capture)
-    if (file.startsWith('./') && safePath(file.slice(2))) files.push(file)
+    if (file.startsWith('./') && safePath(file.slice(2)) &&
+        (file.endsWith('.json') || !file.slice(file.lastIndexOf('/') + 1).includes('.'))) files.push(file)
     return false
   }
   if (typeof value !== 'object') return false
   // TypeScript also enables types for config lookup. Manifest order determines priority.
   for (const [key, branch] of Object.entries(value)) {
-    if (!Array.isArray(value) && !['require', 'types', 'node', 'default'].includes(key)) continue
+    if (!Array.isArray(value) && !['require', 'types', 'node', 'default'].includes(key) && !matchesTypes(key)) continue
     if (target(branch, files, capture)) return true
   }
   return false
@@ -75,7 +81,7 @@ function packageTsconfigCandidates(root: string, pkg: Manifest, requested: strin
   const subpath = configKey(requested)
   if (!subpath || !pkg || typeof pkg !== 'object') return []
   if (pkg.exports != null) {
-    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file))
+    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file.endsWith('.json') ? file : file + '.json'))
   }
   const candidates = new Set<string>()
   function add(file: string) {

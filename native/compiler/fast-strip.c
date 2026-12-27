@@ -3709,7 +3709,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         if (p->tok.had_nl || p->tok.kind != TOK_ID) {
           if (!p->tok.had_nl && p->tok.kind == TOK_STR) return false;
           restore_mark(p, m);
-          p->has_runtime_stmt = true;
           goto normal_tok;
         }
         if (p->depth != 0 || is_ts_reserved_type_name(p) || !next_tok(p)) return false;
@@ -4372,11 +4371,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (p->tok.had_nl || !tok_is_kw(p, KW_FUNCTION)) {
             restore_mark(p, m);
             if (pending_ns_export) return false;
-            if (has_pending_export) {
-              p->has_runtime_mod = true;
-              p->has_runtime_stmt = true;
-              has_pending_export = false;
-            }
             goto normal_tok;
           }
         }
@@ -4456,12 +4450,12 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           restore_mark(p, mstr);
           if (!is_obj_key) return false;
         }
+normal_tok:
         if (has_pending_export) { p->has_runtime_mod = true; has_pending_export = false; }
         p->has_runtime_stmt = true;
       }
     }
 
-normal_tok:
     /* Inside a lowered namespace with `export const/let/var`, decline if any bare identifier reads an exported var from any enclosing namespace */
     if (sc->ns_depth > 0 && p->tok.kind == TOK_ID && !(prev_kind == TOK_PUNC && prev_ch == '.')) {
       const uint32_t id_len = p->tok.end - p->tok.start;

@@ -202,3 +202,32 @@ for (const optional of ['', '?']) {
     `, 'unsupported', exact)
   }
 }
+
+check('predicate union cannot accept an ordinary boolean function', `
+  export function set(o: { guard: ((x: unknown) => x is string) | ((x: unknown) => x is number) }) {
+    o.guard = function (x) { return true; };
+  }
+`, 'unsupported')
+
+check('a later predicate arm prevents merging contextual signatures', `
+  export function set(o: { guard: ((x: unknown) => string) | ((x: unknown) => x is number) }) {
+    o.guard = function (x) { return true; };
+  }
+`, 'unsupported')
+
+check('function properties require contravariant parameters', `
+  export function set(o: { f: (x: unknown) => boolean }) {
+    o.f = function (x: string) { return true; };
+  }
+`, 2322)
+
+check('method assignments retain bivariant parameters', `
+  export function set(o: { f(x: unknown): boolean }) {
+    o.f = function (x: string) { return true; };
+  }
+`)
+
+check('predicate union initializer cannot accept an ordinary boolean function', `
+  export const guard: ((x: unknown) => x is string) | ((x: unknown) => x is number) =
+    function (x) { return true; };
+`, 'unsupported')

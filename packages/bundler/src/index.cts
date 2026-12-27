@@ -88,7 +88,7 @@ function callNative(cfg: NativeBundleConfig): NativeBundleResult {
     try {
       return native.bundleNative(cfg);
     } catch (err) {
-      const file = err instanceof Error && /^(.*\.(?:tsx?|mts|cts)):\d+:\d+: Unsupported (?:TypeScript syntax in bundler native compiler|TSX\/JSX syntax)$/.exec(err.message)?.[1];
+      const file = err instanceof Error && /^(.*\.[cm]?tsx?):\d+:\d+: Unsupported (?:TypeScript syntax in bundler native compiler|TSX\/JSX syntax)$/i.exec(err.message)?.[1];
       if (!file || compiled.has(file)) throw err;
 
       // Prefer the current overlay, which may already have CSS imports removed.

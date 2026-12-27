@@ -1394,3 +1394,40 @@ test('TS 7 resolves inherited paths against baseUrl and declines wildcard substi
   assert.ok(fixed.probes.some(([kind, path]) => kind === 'entries' && path === join(dir, 'config/lib/first')))
   assert.equal(collect('./first/*').complete, false)
 })
+
+for (const scenario of ['paths', 'nearer packages', 'redirected packages']) {
+  test(`TS 7 invalidates nested priority candidates in ${scenario}`, t => {
+    const paths = scenario === 'paths'
+    const redirected = scenario === 'redirected packages'
+    const winner = paths ? 'second/x.ts' : redirected ? 'node_modules/q/dist/types.d.ts' : 'node_modules/q/sub/index.d.ts'
+    const candidate = paths ? 'first/x/dist/priority.d.ts' : 'src/node_modules/q/sub/index.d.ts'
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      tsconfig: {
+        files: ['src/a.ts'],
+        compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', paths: paths ? { q: ['./first/x', './second/x'] } : undefined },
+      },
+      files: {
+        'src/a.ts': `import { x } from "${paths ? 'q' : 'q/sub'}"; const y: string = x;`,
+        [winner]: 'export declare const x: string;',
+        ...(redirected ? { 'node_modules/q/package.json': '{"exports":{"./sub":"./dist/types.d.ts"}}' } : {}),
+        ...(paths ? { 'first/x/package.json': '{"types":"./dist/priority.d.ts"}' } : {}),
+      },
+    })
+    mkdirSync(join(dir, candidate, '..'), { recursive: true })
+    const previous = process.env.FAKE_TSC_EXTRA_FILES
+    t.after(() => {
+      if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+      else process.env.FAKE_TSC_EXTRA_FILES = previous
+    })
+    process.env.FAKE_TSC_EXTRA_FILES = winner
+    const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+    const project = createProject(options)
+    project.check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, candidate), 'export declare const x: number;')
+    process.env.FAKE_TSC_EXTRA_FILES = candidate
+    project.check()
+    assert.equal(getInvocations().length, 2)
+  })
+}
