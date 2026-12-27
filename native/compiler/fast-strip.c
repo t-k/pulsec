@@ -1774,6 +1774,10 @@ static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_
 static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
   if (!next_tok(p)) return false;
   if (p->tok.had_nl) return false;
+  /* Erasing an ambient value still instantiates its containing namespace. */
+  if (p->sc->ns_depth && !tok_is_kw(p, KW_TYPE) && !tok_is_kw(p, KW_INTERFACE)) {
+    p->sc->ns_stack[p->sc->ns_depth - 1].has_value = true;
+  }
   if (tok_is_kw(p, KW_NAMESPACE)) {
     if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
     if (!next_tok(p)) return false;
@@ -2854,8 +2858,13 @@ static int emit_jsx_text(fs_t *p, fs_lower_buf_t *dst) {
 }
 
 static bool fast_strip_jsx_expr(fs_t *p, fs_lower_buf_t *dst, uint32_t jsx_depth) {
+  /* Let normal_tok check both the callee and arguments against every enclosing namespace. */
+  bool check_bindings = false;
+  for (uint32_t i = 0; i < p->sc->ns_depth; i++) {
+    if (p->sc->ns_stack[i].var_count) { check_bindings = true; break; }
+  }
   /* Fast path for simple `{ id }`, `{ a.b.c }`, `{ 123 }`, `{ "str" }` without entering fast_strip_body */
-  if (p->tok.kind == TOK_ID || p->tok.kind == TOK_NUM || p->tok.kind == TOK_STR) {
+  if ((!check_bindings && p->tok.kind == TOK_ID) || p->tok.kind == TOK_NUM || p->tok.kind == TOK_STR) {
     fs_mark_t m = save_mark(p);
     const uint32_t expr_start = p->tok.start;
     uint32_t expr_end = p->tok.end;
@@ -3829,6 +3838,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           continue;
         }
         restore_mark(p, m);
+        if (in_ns) ns_stack[sc->ns_depth - 1].has_value = true;
       }
       if (kw == KW_INTERFACE) {
         fs_mark_t m = save_mark(p);

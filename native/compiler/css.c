@@ -704,14 +704,14 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
     } else {
       d.bad_string = false;
       while (end < n && s[end] != ')' && !css_is_space(s[end])) {
-        if (s[end] == '\\' && end + 1 < n)
-          end++;
-        end++;
+        end = s[end] == '\\' ? atom(&d, end, false) : end + 1;
       }
       after = end;
     }
     if (url) {
       after = css_skip_ws(u, n, after);
+      while (quote && n - after >= 2 && s[after] == '/' && s[after + 1] == '*')
+        after = css_skip_ws(u, n, css_scan_comment(u, n, after));
       if (after == n || s[after] != ')')
         d.bad_string = true;
       else
@@ -749,8 +749,31 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
       if (!ok) break;
     }
     size_t suffix = start;
-    while (suffix < end && s[suffix] != '?' && s[suffix] != '#') suffix++;
-    bool external = suffix == start || s[start] == '/' || memchr(s + start, ':', suffix - start);
+    // Classify decoded characters while retaining byte offsets for the original spelling.
+    bool external = start == end, first = true;
+    while (suffix < end) {
+      size_t next = suffix + 1;
+      unsigned cp = u[suffix];
+      if (cp == '\\' && next < end) {
+        size_t digit = next;
+        next = atom(&d, suffix, false);
+        cp = u[digit];
+        if (css_is_hex(cp)) {
+          cp = 0;
+          while (digit < next && css_is_hex(u[digit])) {
+            unsigned ch = u[digit++];
+            cp = cp * 16 + (ch <= '9' ? ch - '0' : (ch | 32U) - 'a' + 10U);
+          }
+        } else if (cp == '\r' || cp == '\n' || cp == '\f') {
+          suffix = next;
+          continue;
+        }
+      }
+      if (cp == ':' || (first && (cp == '/' || cp == '#' || cp == '?'))) external = true;
+      if (cp == '?' || cp == '#') break;
+      first = false;
+      suffix = next;
+    }
     if (!imp && external)
       continue;
     if (imp && (external ? g->cond.n || d.tail[0] :

@@ -356,12 +356,24 @@ void proof_bnd_tree_shaking(void) {
 }
 #endif
 
+#ifdef BND_VERIFY_EXPORTS
+/* Observe the leaf allocation independently of the resolver's return code. */
+static bool export_oom;
+static void *export_malloc(size_t size) {
+  void *ptr = malloc(size);
+  if (!ptr) export_oom = true;
+  return ptr;
+}
+#define malloc(n) export_malloc(n)
+#endif
+
 /* The real bundler.c, for the predicates its emitter uses. */
 #if defined(BND_VERIFY_HOIST) || defined(BND_VERIFY_EXPORTS)
 #include "bundler.c"
 #endif
 
 #ifdef BND_VERIFY_EXPORTS
+#undef malloc
 /* A single direct export exercises leaf allocation through either production entry. */
 void proof_bnd_resolved_exports(void) {
   bnd_export_t ex = { .exported_name = "x", .decl_idx = 0, .reexport_req = -1 };
@@ -371,7 +383,8 @@ void proof_bnd_resolved_exports(void) {
   bool via_wrapper;
   int rc = via_wrapper ? ensure_resolved_exports(&graph, 0, &stack, &visited)
                        : ensure_resolved_exports_dag(&graph, 0, &stack, &visited);
-  assert(stack == 0 && (rc == 0 || rc == 1));
+  assert(stack == 0 && visited == 0);
+  assert(rc == (export_oom ? 0 : 1));
   assert(mod.resolved_exports_ready == (rc == 1));
   assert(mod.resolved_export_count == (uint32_t)rc);
   assert((mod.resolved_exports != NULL) == (rc == 1));

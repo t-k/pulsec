@@ -398,3 +398,12 @@ test('division after a private keyword keeps the imported divisor live', () => {
   const C = new Function('require', 'exports', cjs.code + '\nreturn exports.C;')(() => ({ value: 2 }), {});
   assert.equal(new C().f(), 2);
 });
+
+test('postfix updates end a declaration before a comma expression reading an import', () => {
+  for (const op of ['++', '--']) {
+    const source = `import { x } from "./dep"; export function f(n: number) { let t = n${op}\nn, x; return x; }`;
+    const { code } = elided(source, { file: 'asi.mts' });
+    assert.ok(code);
+    assert.match(code, /import\s*\{\s*x\s*\}\s*from/);
+  }
+});

@@ -3230,7 +3230,8 @@ static bool is_assign_or_update_punct(_array const uint8_t *src, const min_tok_t
   if (t->len == 2U) {
     uint8_t c1 = src[t->start + 1U];
     if (c == '=' && c1 == '>') return true; /* arrow param `FLAG => ...` */
-    if ((c == '+' && c1 == '+') || (c == '-' && c1 == '-')) return (t->flags & MTF_HAD_NL) == 0U;
+    /* Same postfix marker as is_postfix_update, which belongs to a separate PAL kernel. */
+    if ((c == '+' && c1 == '+') || (c == '-' && c1 == '-')) return (t->flags & MTF_EXPR_VALUE) != 0U;
     if (c1 == '=' && c != '=' && c != '!' && c != '<' && c != '>') return true;
   }
   if (t->len == 3U && src[t->start + 2U] == '=' && c != '=' && c != '!') return true;
@@ -3301,7 +3302,7 @@ static int32_t match_define_at(const uint8_t *src, const min_tok_t *toks, uint32
     uint32_t after = next_code_idx(toks, count, t_end);
     bool bad_after = (after < count && is_assign_or_update_punct(src, &toks[after]));
     uint32_t before = prev_code_idx(toks, i);
-    bool bad_before = (before != UINT32_MAX && toks[before].kind == MT_PUNCT && toks[before].len == 2U &&
+    bool bad_before = (before != UINT32_MAX && !is_postfix_update(&toks[before]) && toks[before].kind == MT_PUNCT && toks[before].len == 2U &&
                        ((src[toks[before].start] == '+' && src[toks[before].start + 1U] == '+') ||
                         (src[toks[before].start] == '-' && src[toks[before].start + 1U] == '-')));
     if (!bad_after && !bad_before) {
@@ -4154,24 +4155,33 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
           i = j;
           continue;
         }
+        enum { IMPORT_LOCAL, IMPORT_NAME, IMPORT_AS, IMPORT_FROM } part = IMPORT_LOCAL;
         bool in_braces = false;
         while (j < n && (in_braces || toks[j].kind != MT_STRING) && !is_punct_ch(src, &toks[j], ';')) {
           tok_scope[j] = root;
-          if (is_punct_ch(src, &toks[j], '{')) { in_braces = true; j++; continue; }
-          if (is_punct_ch(src, &toks[j], '}')) { in_braces = false; j++; continue; }
-          if (toks[j].kind == MT_IDENT) {
-            if (!(toks[j].flags & MTF_HAS_ESCAPE) &&
-                (tok_eq(src, &toks[j], "from", 4U) || tok_eq(src, &toks[j], "as", 2U))) {
+          if (is_punct_ch(src, &toks[j], '{')) {
+            in_braces = true;
+            part = IMPORT_NAME;
+          } else if (is_punct_ch(src, &toks[j], '}')) {
+            in_braces = false;
+            part = IMPORT_FROM;
+          } else if (is_punct_ch(src, &toks[j], ',')) {
+            part = in_braces ? IMPORT_NAME : IMPORT_LOCAL;
+          } else if (is_punct_ch(src, &toks[j], '*') || toks[j].kind == MT_STRING) {
+            part = IMPORT_AS;
+          } else if (toks[j].kind == MT_IDENT) {
+            /* An unaliased name in braces is itself a local, even when spelled as or from. */
+            uint32_t nj = next_code_idx(toks, n, j);
+            if (part == IMPORT_NAME && nj < n && toks[nj].kind == MT_IDENT &&
+                !(toks[nj].flags & MTF_HAS_ESCAPE) && tok_eq(src, &toks[nj], "as", 2U)) {
               toks[j].flags |= MTF_OBJ_KEY;
+              part = IMPORT_AS;
+            } else if (part == IMPORT_AS || part == IMPORT_FROM) {
+              toks[j].flags |= MTF_OBJ_KEY;
+              if (part == IMPORT_AS) part = IMPORT_LOCAL;
             } else {
-              uint32_t nj = next_code_idx(toks, n, j);
-              if (in_braces && nj < n && toks[nj].kind == MT_IDENT &&
-                  !(toks[nj].flags & MTF_HAS_ESCAPE) && tok_eq(src, &toks[nj], "as", 2U)) {
-                toks[j].flags |= MTF_OBJ_KEY;
-              } else {
-                int32_t isid = scope_declare_tok(sc, src, root, &toks[j], false, true);
-                toks[j].sym_id = isid;
-              }
+              toks[j].sym_id = scope_declare_tok(sc, src, root, &toks[j], false, true);
+              part = IMPORT_FROM;
             }
           }
           j++;
@@ -4240,6 +4250,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       if (class_body < n && !u32_stack_push(&class_body_braces, class_body)) { sc->oom = true; break; }
       uint32_t pi = prev_code_idx(toks, i);
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
+      if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "default", 7U)) {
+        uint32_t ppi = prev_code_idx(toks, pi);
+        is_export_decl = ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "export", 6U);
+      }
       bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl ||
                           is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], '{') ||
                           is_punct_ch(src, &toks[pi], '}') ||
@@ -4445,7 +4459,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
       if (is_using && next_starts_binding) {
         /* Resource declarations require a same-line identifier and an initializer or for-of head. */
         uint32_t after = next_code_idx(toks, n, lni);
+        /* In for (using of expr), even when expr is named of, using is the assignment target. */
         next_starts_binding = toks[lni].kind == MT_IDENT && !(toks[lni].flags & MTF_HAD_NL) &&
+                              !(is_for_lparen && decl_start == i && tok_eq(src, &toks[lni], "of", 2U)) &&
                               after < n && (is_punct_ch(src, &toks[after], '=') ||
                                             (is_for_lparen && tok_eq(src, &toks[after], "of", 2U)));
       }

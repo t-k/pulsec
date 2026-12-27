@@ -1433,3 +1433,56 @@ test('implicit config stops delegating JSX when the custom runtime is removed', 
   fs.writeFileSync(file, '{"compilerOptions":{"jsx":"react-jsx"}}');
   assert.match((await transform()).code, /react\/jsx/);
 });
+
+test('implicit config picks up a nearer tsconfig', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-nearer-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}');
+  const plugin = pulsec();
+  plugin.config({ root });
+  const transform = () => plugin.transform('import {A} from "./side"; export const v=1', path.join(root, 'src/app.ts'));
+  assert.doesNotMatch((await transform()).code, /side/);
+  fs.writeFileSync(path.join(root, 'src/tsconfig.json'), '{"compilerOptions":{"verbatimModuleSyntax":true}}');
+  assert.match((await transform()).code, /side/);
+});
+
+test('classic TSX injects once when excluded from the builtin', async () => {
+  for (const excluded of [true, false]) {
+    const plugin = pulsec({ jsx: 'classic' });
+    plugin.configResolved({ root: emptyRoot, oxc: { jsxInject: 'setup()', exclude: excluded ? /\.tsx$/ : /\.ts$/ } });
+    const result = await plugin.transform('export const app = <div/>', path.join(emptyRoot, 'app.tsx'));
+    assert.match(result.code, /React\.createElement/);
+    assert.equal(result.code.split('setup()').length - 1, Number(excluded));
+  }
+});
+
+test('standard decorators override inherited metadata', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-meta-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"compilerOptions":{"experimentalDecorators":true,"emitDecoratorMetadata":true}}');
+  const plugin = pulsec({ experimentalDecorators: false });
+  plugin.config({ root });
+  const result = await plugin.transform('@dec export class App {}', path.join(root, 'app.ts'));
+  assert.match(result.code, /@dec\b/);
+  assert.throws(() => pulsec({ experimentalDecorators: false, emitDecoratorMetadata: true }), /emitDecoratorMetadata/);
+});
+
+test('package extends prefers tsconfig field and default config over main', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-field-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pkg = path.join(root, 'node_modules/base-config');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"extends":"base-config"}');
+  fs.writeFileSync(path.join(pkg, 'index.js'), 'module.exports = {}');
+  for (const [name, jsxImportSource] of [['strict.json', 'preact'], ['tsconfig.json', 'fallback']]) {
+    fs.writeFileSync(path.join(pkg, name), JSON.stringify({ compilerOptions: { jsx: 'react-jsx', jsxImportSource } }));
+  }
+  const plugin = pulsec({ tsconfig: 'tsconfig.json' });
+  plugin.config({ root });
+  for (const [tsconfig, runtime] of [['./strict.json', 'preact'], [undefined, 'fallback']]) {
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ main: 'index.js', tsconfig }));
+    const result = await plugin.transform('export const app = <div/>', path.join(root, 'app.tsx'));
+    assert.ok(result.code.includes(runtime + '/jsx'));
+  }
+});

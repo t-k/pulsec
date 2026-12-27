@@ -660,6 +660,7 @@ class FastModuleResolver {
   assumedFile: string | null;
   compiledPaths: CompiledPathEntry[];
   compiledRefProjects: CompiledRefProject[];
+  preferRootProject = false;
   rootProjectScope: CompiledRefProject | null;
   ownerProjectCache: Map<string, { project: CompiledRefProject | null; isFallback: boolean }>;
 
@@ -714,7 +715,7 @@ class FastModuleResolver {
 
   _compileRootProjectScope(): CompiledRefProject | null {
     const root = this.tsconfig;
-    if (!root || (!root.paths && !root.baseUrl)) return null;
+    if (!root || (!root.paths && !root.baseUrl && !root.references?.length)) return null;
     const files = root.files ? new Set(root.files.map((f) => toPosixPath(f))) : null;
     const include = root.include ? root.include.map((p) => compileTsconfigGlob(p, false)) : null;
     // A solution-style root with `files: []` and no `include` owns no files directly.
@@ -1069,6 +1070,12 @@ class FastModuleResolver {
   _findOwnerRefProject(absFrom: string, rootDir?: string): { project: CompiledRefProject | null; isFallback: boolean } {
     const cached = this.ownerProjectCache.get(absFrom);
     if (cached !== undefined) return cached;
+    // Respect the LSP's selection while allowing an explicit solution config to delegate to its references.
+    if (this.preferRootProject && this.rootProjectScope && matchesRefProject(absFrom, this.rootProjectScope, rootDir)) {
+      const entry = { project: null, isFallback: false };
+      this.ownerProjectCache.set(absFrom, entry);
+      return entry;
+    }
     let owner: CompiledRefProject | null = null;
     let isFallback = false;
     if (!isNodeModulesFile(absFrom, rootDir)) {
@@ -1102,7 +1109,7 @@ class FastModuleResolver {
       // 3. Before falling back to a non-matching referenced project, check whether the root tsconfig itself owns `fromFile`
       //    (e.g. Vite root with `paths` + `include: ["src"]` referencing `./tsconfig.node.json`), unless a strictly deeper
       //    referenced project with explicit `files` encloses `fromFile`.
-      if (!owner && this.rootProjectScope && nearestFilesAncestorLen <= this.rootProjectScope.configDir.length &&
+      if (!owner && (this.tsconfig?.paths || this.tsconfig?.baseUrl) && this.rootProjectScope && nearestFilesAncestorLen <= this.rootProjectScope.configDir.length &&
           matchesRefProject(absFrom, this.rootProjectScope, rootDir)) {
         const entry = { project: null, isFallback: false };
         this.ownerProjectCache.set(absFrom, entry);
@@ -1277,7 +1284,7 @@ class FastModuleResolver {
         result = { path: fromTsconfig, external: false, builtin: false };
       } else if (this.resolveNodeModules) {
         const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
-        const found = this.resolveNodeModule(fromDir, cleanSpec, conditionSet);
+        const found = this.resolveNodeModule(fromDir, cleanSpec, conditionSet, extRemap);
         result = found
           ? { path: found, external: false, builtin: false }
           : { path: null, external: true, builtin: false };

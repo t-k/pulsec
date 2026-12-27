@@ -993,10 +993,10 @@ function createLoader(options: NodeLoaderOptions): {
         } catch {
           candidateBase = null;
         }
-      } else if (path.isAbsolute(cleanSpec)) {
+      } else if (path.isAbsolute(cleanSpec) && viaRequire) {
         candidateBase = cleanSpec;
       } else if (parentPath !== null) {
-        if (!includeNodeModules && isInNodeModules(parentPath)) {
+        if (!path.isAbsolute(cleanSpec) && !includeNodeModules && isInNodeModules(parentPath)) {
           return nextResolve(specifier, context);
         }
         if (viaRequire) {

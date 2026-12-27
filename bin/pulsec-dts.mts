@@ -59,6 +59,16 @@ function toDtsPath(filePath: string): string {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function checkOutputParents(outputs: Map<string, string>): void {
+  for (const dest of outputs.keys()) {
+    for (let parent = dirname(dest); parent !== dirname(parent); parent = dirname(parent)) {
+      if (outputs.has(parent)) {
+        throw new Error(`Output path collision: ${parent} is also a directory required by ${dest}`);
+      }
+    }
+  }
+}
+
 function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
   const stat = statSync(dest, { bigint: true, throwIfNoEntry: false });
   if (!stat) return;
@@ -184,6 +194,8 @@ try {
       planned.push({ file: f, dest });
     }
 
+    checkOutputParents(seenDest);
+    checkOutputParents(seenRealDest);
     const entries = planned.map(p => ({ file: p.file.replaceAll('\\', '/'), source: readFileSync(p.file) }));
     const results = await emitDeclarations(entries, { concurrency });
 

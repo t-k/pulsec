@@ -180,7 +180,8 @@ export class ProjectGraph {
    * at a time, so it is given the right one before each resolution. Its cache is per importing file.
    */
   private resolveAliases(resolver: ReturnType<typeof createResolver>): void {
-    const target = resolver as unknown as Aliases & Pick<typeof resolver, 'resolve'>
+    const target = resolver as unknown as Aliases & Pick<typeof resolver, 'resolve'> & { preferRootProject: boolean }
+    target.preferRootProject = true
     const { tsconfig, compiledPaths, compiledRefProjects, rootProjectScope, ownerProjectCache } = target
     const none: Aliases = { tsconfig, compiledPaths, compiledRefProjects, rootProjectScope, ownerProjectCache }
     const projects = new Map<string, Aliases>()

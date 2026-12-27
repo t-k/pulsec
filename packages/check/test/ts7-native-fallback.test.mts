@@ -1230,3 +1230,38 @@ else { console.log('src/a.ts(1,1): error TS2322: changed'); process.exitCode = 1
   assert.equal(project.check().length, 1)
   assert.equal(createProject(options).check().length, 1)
 })
+
+for (const [name, target, content] of [
+  ['missing external manifest', 'shared/src/package.json', '{"type":"commonjs"}'],
+  ['external manifest', 'shared/package.json', '{"type":"commonjs"}'],
+  ['dependency sibling', 'node_modules/pkg/dep.ts', 'export const x = 1'],
+  ['extends exports', 'node_modules/cfg/package.json', '{"exports":"./other.json"}'],
+]) {
+  test('TS 7 invalidates cached checks on ' + name, t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      files: {
+        'app/tsconfig.json': '{"extends":"cfg","files":["../shared/src/lib/a.ts"]}',
+        'shared/src/lib/a.ts': "import 'pkg'",
+        'shared/package.json': '{"type":"module"}',
+        'node_modules/pkg/dep.d.ts': 'export declare const x: string',
+        'node_modules/cfg/package.json': '{"exports":"./base.json"}',
+        'node_modules/cfg/base.json': '{}',
+        'node_modules/cfg/other.json': '{"compilerOptions":{"strict":true}}',
+      },
+    })
+    const previous = process.env.FAKE_TSC_EXTRA_FILES
+    t.after(() => {
+      if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+      else process.env.FAKE_TSC_EXTRA_FILES = previous
+    })
+    process.env.FAKE_TSC_EXTRA_FILES = 'shared/src/lib/a.ts,node_modules/pkg/dep.d.ts'
+    const options = { tsconfig: join(dir, 'app/tsconfig.json'), cacheDir: join(dir, '.cache') }
+    const project = createProject(options)
+    project.check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, target), content)
+    project.check()
+    assert.equal(getInvocations().length, 2)
+  })
+}

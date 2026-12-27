@@ -1297,6 +1297,43 @@ PulsecStmtCheck_is_subtype(
 }
 
 bool
+PulsecStmtCheck_query_subtype(
+  uint8_t *kinds,
+  uint8_t *flags,
+  uint64_t *masks,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t *prop_types,
+  uint8_t *prop_flags,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t src,
+  uint32_t dst,
+  uint32_t fuel
+)
+{
+  return
+    PulsecStmtCheck_is_subtype(kinds,
+      flags,
+      masks,
+      data_a,
+      data_b,
+      elems,
+      prop_keys,
+      prop_types,
+      prop_flags,
+      n_types,
+      n_elems,
+      n_props,
+      src,
+      dst,
+      fuel);
+}
+
+bool
 PulsecStmtCheck_exec_decl(
   uint8_t *kinds,
   uint8_t *flags,
@@ -1343,7 +1380,7 @@ PulsecStmtCheck_exec_decl(
     {
       bool
       sub_ok =
-        PulsecStmtCheck_is_subtype(kinds,
+        PulsecStmtCheck_query_subtype(kinds,
           flags,
           masks,
           data_a,
@@ -1413,7 +1450,7 @@ PulsecStmtCheck_exec_assign(
       uint32_t dt = decl_types[sidx];
       bool
       sub_ok =
-        PulsecStmtCheck_is_subtype(kinds,
+        PulsecStmtCheck_query_subtype(kinds,
           flags,
           masks,
           data_a,
@@ -1485,7 +1522,7 @@ PulsecStmtCheck_exec_check_var(
           return false;
         else
           return
-            PulsecStmtCheck_is_subtype(kinds,
+            PulsecStmtCheck_query_subtype(kinds,
               flags,
               masks,
               data_a,
@@ -1675,7 +1712,7 @@ PulsecStmtCheck_exec_step(
         return false;
       else
         return
-          PulsecStmtCheck_is_subtype(kinds,
+          PulsecStmtCheck_query_subtype(kinds,
             flags,
             masks,
             data_a,

@@ -580,7 +580,7 @@ static const char *definitely_typed_spec(Arena *a, const char *spec) {
   return slash ? format(a, "@types/%.*s__%s", (int)(slash - (spec + 1)), spec + 1, slash + 1) : NULL;
 }
 
-typedef enum { LOOKUP_AUX, LOOKUP_NODE_IMPORT, LOOKUP_NODE_REQUIRE, LOOKUP_BUNDLER, LOOKUP_NODE10 } LookupMode;
+typedef enum { LOOKUP_AUX, LOOKUP_NODE_IMPORT, LOOKUP_NODE_REQUIRE, LOOKUP_BUNDLER, LOOKUP_BUNDLER_REQUIRE, LOOKUP_NODE10 } LookupMode;
 
 /* 1つのディレクトリ(パッケージ名ならその下のnode_modules)だけを調べる。
    stopは、見つからなかったものの、TypeScriptが別の答えを出し得るので探索を打ち切るべきことを示す。 */
@@ -648,8 +648,8 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
                     !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6)))
                   break;
                 if (eq(k->key, "types") || eq(k->key, "default") ||
-                    (mode != LOOKUP_BUNDLER && eq(k->key, "node")) ||
-                    eq(k->key, mode == LOOKUP_NODE_REQUIRE ? "require" : "import")) {
+                    ((mode == LOOKUP_NODE_IMPORT || mode == LOOKUP_NODE_REQUIRE) && eq(k->key, "node")) ||
+                    eq(k->key, mode == LOOKUP_NODE_REQUIRE || mode == LOOKUP_BUNDLER_REQUIRE ? "require" : "import")) {
                   active = k;
                   break;
                 }
@@ -740,8 +740,14 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
         return NULL;
       }
       char *joined = join(a, base, entry);
-      found = contained_file(a, base, joined);
-      if (!found && regular(joined)) {
+      const char *candidate = joined;
+      if (!config && !regular(joined)) {
+        candidate = typed_file(a, joined, true);
+        if (!candidate && directory(joined))
+          candidate = typed_file(a, join(a, joined, "index"), true);
+      }
+      found = contained_file(a, base, candidate);
+      if (!found && candidate && regular(candidate)) {
         *stop = true;
         return NULL;
       }
@@ -1681,6 +1687,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     edge->target = first_candidate(p, dir, edge->spec);
     if (!edge->target) {
       LookupMode mode = config->node_format ? (m->disallow_import_meta ? LOOKUP_NODE_REQUIRE : LOOKUP_NODE_IMPORT)
+                        : config->bundler && config->module && !strcasecmp(config->module, "commonjs") ? LOOKUP_BUNDLER_REQUIRE
                         : config->bundler ? LOOKUP_BUNDLER
                         : LOOKUP_NODE10;
       target = locate(a, dir, edge->spec, false, mode);

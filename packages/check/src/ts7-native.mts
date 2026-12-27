@@ -515,7 +515,7 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
   }
 }
 
-function resolveExtendsPath(fromFile: string, spec: unknown): string | null {
+function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>): string | null {
   if (typeof spec !== 'string' || !spec) return null
   const baseDir = dirname(fromFile)
   if (spec.startsWith('.') || spec.startsWith('/')) {
@@ -527,6 +527,13 @@ function resolveExtendsPath(fromFile: string, spec: unknown): string | null {
   }
   try {
     const req = createRequire(fromFile)
+    // Exports can hide package.json from require.resolve itself.
+    const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/')
+    for (const root of req.resolve.paths(spec) ?? []) {
+      const manifest = join(root, name, 'package.json')
+      probeReadFile(probes, seen, manifest)
+      if (isFile(manifest)) break
+    }
     for (const candidate of [spec, spec.endsWith('.json') ? null : spec + '.json', spec + '/tsconfig.json']) {
       if (!candidate) continue
       try {
@@ -661,7 +668,7 @@ function loadEffectiveTsconfig(
     if (parsed.extends) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
       for (const ext of list) {
-        const target = resolveExtendsPath(cfg, ext)
+        const target = resolveExtendsPath(cfg, ext, probes, seen)
         if (target) {
           Object.assign(merged, visit(target))
         } else {
@@ -718,13 +725,22 @@ export function collectTs7Probes(
   }
 
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
+  const trackedDirs = new Set<string>()
+  function trackManifests(dir: string) {
+    while (!trackedDirs.has(dir)) {
+      trackedDirs.add(dir)
+      probeReadFile(probes, seen, join(dir, 'package.json'))
+      dir = dirname(dir)
+    }
+  }
+  // Compare shared ancestors directly instead of relying on directory timestamps.
+  trackManifests(tsconfigPath ? dirname(tsconfigPath) : resolve(cwd))
   if (tsconfigPath) {
     const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen)
     if (!loaded.complete) complete = false
     const effective = loaded.effective
 
     const projectDir = dirname(tsconfigPath)
-    probeReadFile(probes, seen, join(projectDir, 'package.json'))
 
     // Inherited configDir paths are relative to the final project, even in mixed arrays.
     function configPath(value: string, baseDir: string) {
@@ -861,27 +877,14 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
-      const projectRoot = tsconfigPath ? dirname(tsconfigPath) : resolve(cwd)
-      const trackedDirs = new Set<string>()
       for (const f of listedFiles) {
         if (!f) continue
         const full = resolve(cwd, f)
         probeReadFile(probes, seen, full)
-        // Track package boundaries, including scoped and nested dependencies.
-        const boundary = full.indexOf(sep + 'node_modules' + sep)
-        const inProject = isWithinDir(full, projectRoot)
-        if (boundary < 0) {
-          if (!inProject) continue
-          probeEntries(probes, entries, dirname(full))
-        }
-        const rootLength = inProject ? projectRoot.length : boundary
-        for (let dir = dirname(full); ; dir = dirname(dir)) {
-          const manifest = join(dir, 'package.json')
-          if (trackedDirs.has(dir)) break
-          trackedDirs.add(dir)
-          probeReadFile(probes, seen, manifest)
-          if (dir.length <= rootLength || dirname(dir) === dir) break
-        }
+        // A higher-priority sibling can appear even inside node_modules.
+        probeEntries(probes, entries, dirname(full))
+        // Listed sources can inherit their module format from outside the project.
+        trackManifests(dirname(full))
       }
     }
   }

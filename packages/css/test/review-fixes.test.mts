@@ -178,3 +178,9 @@ test('hex shortening respects escaped hash continuations', () => {
   assert.equal(minifyCss(source), source);
   assert.equal(minifyCss('a{color:#aabbcc}'), 'a{color:#abc}');
 });
+
+test('quoted URL trivia and escaped absolute image candidates survive rebasing', () => {
+  const source = String.raw`a{background:image-set("\2f logo.png" 1x,url("hi.png"/*hi*/ /*x*/) 2x,"\23 icon" 3x,"https\3a //example.org/i" 4x,url("\/root") 5x)}`;
+  const { code } = bundleCss({ entries: ['src/a.css'], vfiles: { 'src/a.css': source }, outdir: 'dist' });
+  assert.equal(code, source.replace('hi.png', '../src/hi.png'));
+});

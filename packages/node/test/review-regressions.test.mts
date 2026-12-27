@@ -62,14 +62,21 @@ describe('review regressions', { concurrency: 8 }, () => {
     assert.doesNotMatch(code, /\brequire\s*\(/);
   });
 
-  test('encoded relative imports prefer TypeScript and preserve URL suffixes', t => {
+  test('encoded relative and absolute imports prefer TypeScript and preserve URL suffixes', t => {
     const cwd = project(t, { 'a b.js': '', 'a b.ts': '' });
     const parentURL = pathToFileURL(path.join(cwd, 'entry.mts')).href;
     for (const cache of [false, new LoaderFsCache()] as const) {
       const { resolve } = createHooks({ cache });
       const context = { conditions: ['import'], importAttributes: {}, parentURL };
-      const result = resolve('./a%20b.js?q=%23#part', context, () => assert.fail('fell through'));
-      assert.equal(result.url, new URL('./a%20b.ts?q=%23#part', parentURL).href);
+      const relative = './a%20b.js?q=%23#part';
+      const url = new URL(relative, parentURL);
+      for (const specifier of [relative, url.href, url.pathname + url.search + url.hash]) {
+        const result = resolve(specifier, context, () => assert.fail('fell through: ' + specifier));
+        assert.equal(result.url, new URL('./a%20b.ts?q=%23#part', parentURL).href);
+      }
+      const literal = path.join(cwd, 'a%20b.js');
+      const required = resolve(literal, { ...context, conditions: ['require'] }, () => ({ url: 'next' }));
+      assert.equal(required.url, 'next');
     }
   });
 

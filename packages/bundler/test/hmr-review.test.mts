@@ -222,3 +222,47 @@ test('define requires a full build for self-accepted updates', () => {
     assert.doesNotMatch(ctx.rebuild().code, /\bBUILD\b/);
   } finally { ctx.dispose(); }
 });
+
+test('default export regex stays literal during hot compilation', async () => {
+  const source = 'export default /import.meta.hot/.source; if (import.meta.hot) import.meta.hot.accept();';
+  const ctx = createBundler({ entry: 'app.ts', files: { 'app.ts': source } });
+  const initial = ctx.build();
+  const expected = (await import('data:text/javascript,' + encodeURIComponent(initial.code))).default;
+  assert.equal(expected, 'import.meta.hot');
+  const rt = createHmrRuntime(initial.epoch);
+  assert.equal(rt.applyPatch(ctx.update('app.ts', { files: { 'app.ts': source + '\n' } })).applied, true);
+  assert.equal(rt.require('app.ts').default, expected);
+  ctx.dispose();
+});
+
+test('alias callbacks follow the current virtual tsconfig across reloads', () => {
+  const config = dir => JSON.stringify({ compilerOptions: { paths: { '@/*': ['./' + dir + '/*'] } } });
+  const ctx = createBundler({ entry: 'app.ts', files: {
+    'tsconfig.json': config('src'),
+    'app.ts': 'import {x} from "@/dep"; export const y = x; if (import.meta.hot) import.meta.hot.accept("@/dep", () => {});',
+    'src/dep.ts': 'export const x = 1',
+    'next/dep.ts': 'export const x = 3',
+  } });
+  const rt = createHmrRuntime(0);
+  const seen = [];
+  rt.register('app.ts', (e, req, hot) => hot.accept('@/dep', m => seen.push(m.x)));
+  rt.require('app.ts');
+  const patch = ctx.update('src/dep.ts', { files: { 'src/dep.ts': 'export const x = 2' } });
+  assert.equal(rt.applyPatch(JSON.parse(JSON.stringify(patch))).applied, true);
+  assert.deepEqual(seen, [2]);
+  assert.equal(ctx.update('tsconfig.json', { files: { 'tsconfig.json': config('next') } }).type, 'full-reload');
+  assert.deepEqual(ctx.graph.getDependencies('app.ts'), ['next/dep.ts']);
+  assert.equal(ctx.graph.nodes.has('src/dep.ts'), false);
+  assert.deepEqual(ctx.update('next/dep.ts').boundaries[0].acceptedTargets, ['next/dep.ts']);
+  ctx.dispose();
+});
+
+test('only the immediate successor of the client epoch can apply', () => {
+  const rt = createHmrRuntime(2);
+  const patch = { type: 'update', baseEpoch: 2, boundaries: [], updates: [], affectedModules: [], unacceptedPaths: [] };
+  for (const epoch of [1, 2, 4]) {
+    assert.equal(rt.applyPatch({ ...patch, epoch }).action, 'full-reload');
+    assert.equal(rt.epoch, 2);
+  }
+  assert.equal(rt.applyPatch({ ...patch, epoch: 3 }).applied, true);
+});

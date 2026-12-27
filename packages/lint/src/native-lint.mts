@@ -130,7 +130,9 @@ const HEADER_PAREN_PREV = new Set(['if', 'while', 'for', 'with'])
 interface OpenBracket {
   kind: 'paren' | 'header-paren' | 'bracket' | 'block' | 'members' | 'template'
   /** この括弧の直下で、まだ本体の`{`が来ていない`class`・`interface`・`enum`があるか。 */
-  pendingBody: boolean
+  pendingBody: boolean | 'class-declaration'
+  pendingFunctionExpression?: boolean
+  closesStatement?: boolean
   /** この括弧の直下で、`case`・`default`・ラベルの終わりまでに残る`:`の数。`case`の中の三項演算子の分を含む。 */
   pendingColons: number
   /** `=>`の後の`{`なら、直下で報告した診断。関数型の戻り値の型だと後で分かったら、修正を取り消す。 */
@@ -185,6 +187,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   /** 直前の`)`が、`if`・`while`・`for`・`with`の条件の終わりか。 */
   let headerClosed = false
   let closedBlock = false
+  let asyncExpression = false
   const root: OpenBracket = { kind: 'block', pendingBody: false, pendingColons: 0 }
   const stack: OpenBracket[] = [root]
   const top = (): OpenBracket => stack[stack.length - 1]
@@ -399,6 +402,15 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       const word = text.slice(start, i)
       const starts = atStatementStart()
       const scope = top()
+      // Keep the body a statement scope even when its closing brace ends an expression.
+      const expressionPosition = !prevWasDot && (
+        (prev === ':' && !statementColon) || prev === '>' || prev === '=>' ||
+        (NON_BLOCK_BRACE_PREV.has(prev) && prev !== 'default' && prev !== 'export' &&
+          !(prev === 'return' && prevLine !== line))
+      )
+      if (word === 'function' && (expressionPosition || (prev === 'async' && asyncExpression && prevLine === line)))
+        scope.pendingFunctionExpression = true
+      asyncExpression = word === 'async' && expressionPosition
       if (word === 'debugger' && starts) {
         const next = peekNext(i)
         const nextCh = text[next.pos] ?? ''
@@ -439,6 +451,8 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
         const nextCh = text[peekNext(i).pos] ?? ''
         if (nextCh === '{' || nextCh === '<' || (nextCh !== '' && isIdentStart(nextCh))) scope.pendingBody = true
       }
+      if (word === 'class' && !prevWasDot && scope.pendingBody && scope.kind === 'block' && !expressionPosition)
+        scope.pendingBody = 'class-declaration'
       token(word, true)
       continue
     }
@@ -479,10 +493,16 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       token(ch)
       open('bracket')
     } else if (ch === '{') {
+      const parent = top()
+      const classDeclaration = parent.pendingBody === 'class-declaration'
       const kind = braceKind()
+      const functionExpression = parent.pendingFunctionExpression && kind === 'block'
+      if (functionExpression) parent.pendingFunctionExpression = false
       const afterArrow = kind === 'block' && prev === '=>'
       token(ch)
       open(kind)
+      if (functionExpression) top().closesStatement = false
+      if (classDeclaration && !parent.pendingBody) top().closesStatement = true
       if (afterArrow) top().afterArrow = []
     } else if (ch === ')' || ch === ']') {
       const kind = top().kind
@@ -502,13 +522,13 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
         token(ch)
         continue
       }
-      const { kind } = stack.pop()!
+      const { kind, closesStatement } = stack.pop()!
       if (kind === 'template') {
         scanTemplateContinuation()
         continue
       }
       token(ch)
-      closedBlock = kind === 'block'
+      closedBlock = closesStatement ?? (kind === 'block')
     } else if (ch === ':') {
       const scope = top()
       const ends = scope.pendingColons === 1
@@ -521,6 +541,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       token(ch)
     } else if (ch === ';') {
       top().pendingBody = false
+      top().pendingFunctionExpression = false
       token(ch)
     } else if ((ch === '+' || ch === '-') && text[i] === ch) {
       i++
@@ -719,14 +740,26 @@ export function partitionFilesByTsconfig(
     'exclude',
   )
 
+  function isRoot(file: string): boolean {
+    const real = normalizeForMatch(file)
+    const path = real.replace(/\\/g, '/')
+    return (allowJs || !JS_EXT_RE.test(file)) &&
+      (explicitFiles.has(real) || (include.some((rx) => rx.test(path)) && !exclude.some((rx) => rx.test(path))))
+  }
+
+  // Mirror project.c's enumerated root filter. Explicit tsconfig files always survive.
+  function shadowed(file: string): boolean {
+    const ext = /(?:\.tsx|\.d\.[cm]?ts)$/.exec(file)?.[0]
+    if (!ext || explicitFiles.has(normalizeForMatch(file))) return false
+    const stem = file.slice(0, -ext.length)
+    const higher = ext === '.d.ts' ? ['.ts', '.tsx'] : [ext === '.tsx' ? '.ts' : ext.slice(2)]
+    return higher.some(suffix => isFile(stem + suffix) && isRoot(stem + suffix))
+  }
+
   const inside: string[] = []
   const outside: string[] = []
   for (const file of files) {
-    const real = normalizeForMatch(file)
-    const path = real.replace(/\\/g, '/')
-    const covered =
-      (allowJs || !JS_EXT_RE.test(file)) &&
-      (explicitFiles.has(real) || (include.some((rx) => rx.test(path)) && !exclude.some((rx) => rx.test(path))))
+    const covered = isRoot(file) && !shadowed(file)
     if (covered) inside.push(file)
     else outside.push(file)
   }

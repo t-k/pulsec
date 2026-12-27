@@ -30,6 +30,78 @@ inline_for_extraction let vf_require_used    : (v:U8.t{U8.v v == 16}) = 16uy
 
 inline_for_extraction let max_scope_depth    : (v:U8.t{U8.v v == 32}) = 32uy
 
+module GR = Pulse.Lib.GhostReference
+
+// TypeIR exposes no pure subtype theorem. Record the actual call at this
+// boundary so the statement proof can check both operands and the answer.
+type observation = option (U32.t & U32.t & U32.t & bool)
+
+fn query_subtype
+  (#query:GR.ref observation)
+  (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
+  (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
+  (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
+  (data_a:array U32.t) (#p_a:perm) (#s_a:FStar.Ghost.erased (Seq.seq U32.t))
+  (data_b:array U32.t) (#p_b:perm) (#s_b:FStar.Ghost.erased (Seq.seq U32.t))
+  (elems:array U32.t) (#p_e:perm) (#s_e:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_keys:array U32.t) (#p_pk:perm) (#s_pk:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_types:array U32.t) (#p_pt:perm) (#s_pt:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_flags:array U8.t) (#p_pf:perm) (#s_pf:FStar.Ghost.erased (Seq.seq U8.t))
+  (n_types:U32.t{U32.v n_types <= Seq.length s_k /\ U32.v n_types <= Seq.length s_f /\
+                 U32.v n_types <= Seq.length s_m /\ U32.v n_types <= Seq.length s_a /\
+                 U32.v n_types <= Seq.length s_b})
+  (n_elems:U32.t{U32.v n_elems <= Seq.length s_e})
+  (n_props:U32.t{U32.v n_props <= Seq.length s_pk /\ U32.v n_props <= Seq.length s_pt /\
+                 U32.v n_props <= Seq.length s_pf})
+  (src dst fuel:U32.t)
+  requires GR.pts_to query None **
+    pts_to kinds #p_k s_k **
+    pts_to flags #p_f s_f **
+    pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pts_to prop_types #p_pt s_pt **
+    pts_to prop_flags #p_pf s_pf
+  returns res:bool
+  ensures GR.pts_to query (Some (src, dst, fuel, res)) **
+    pts_to kinds #p_k s_k **
+    pts_to flags #p_f s_f **
+    pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pts_to prop_types #p_pt s_pt **
+    pts_to prop_flags #p_pf s_pf
+{
+  let res = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                          n_types n_elems n_props src dst fuel;
+  GR.write query (Some (src, dst, fuel, res));
+  res
+}
+
+let at_slot (#t:Type0) (xs:Seq.seq t) (i:nat) (fallback:t) : t =
+  if i < Seq.length xs then Seq.index xs i else fallback
+
+let put (#t:Type0) (xs:Seq.seq t) (i:nat) (x:t) : Seq.seq t =
+  if i < Seq.length xs then Seq.upd xs i x else xs
+
+let active (fl:U8.t) = U8.logand fl vf_active <> 0uy
+
+let rec clear_prefix (xs:Seq.seq U8.t) (n:nat) : Tot (Seq.seq U8.t) (decreases n) =
+  if n = 0 then xs else put (clear_prefix xs (n-1)) (n-1) 0uy
+
+let rec pop_spec (xs ds:Seq.seq U8.t) (dp:U8.t) (n:nat)
+  : Tot (bool & Seq.seq U8.t) (decreases n) =
+  if n = 0 then (true, xs) else
+  let (ok, cur) = pop_spec xs ds dp (n-1) in
+  let fl = at_slot cur (n-1) 0uy in
+  if active fl && at_slot ds (n-1) 0uy = dp then
+    (ok && (U8.logand fl vf_require_used = 0uy || U8.logand fl vf_used <> 0uy), put cur (n-1) 0uy)
+  else (ok, cur)
+
 fn pop_scope
   (var_flags:array U8.t) (#s_vf:FStar.Ghost.erased (Seq.seq U8.t))
   (var_depth:array U8.t) (#p_vd:perm) (#s_vd:FStar.Ghost.erased (Seq.seq U8.t))
@@ -39,7 +111,7 @@ fn pop_scope
   returns ok:bool
   ensures exists* s_vf'.
     pts_to var_flags s_vf' ** pts_to var_depth #p_vd s_vd **
-    pure (Seq.length s_vf' == Seq.length s_vf)
+    pure ((ok, s_vf') == pop_spec s_vf s_vd depth (U32.v n_vars) /\ Seq.length s_vf' == Seq.length s_vf)
 {
   pts_to_len var_flags;
   pts_to_len var_depth #p_vd #s_vd;
@@ -49,7 +121,7 @@ fn pop_scope
   invariant exists* (vi:U32.t) (vok:bool) cur_vf.
     pts_to i vi ** pts_to all_ok vok **
     pts_to var_flags cur_vf ** pts_to var_depth #p_vd s_vd **
-    pure (U32.v vi <= U32.v n_vars /\ Seq.length cur_vf == Seq.length s_vf)
+    pure ((vok, cur_vf) == pop_spec s_vf s_vd depth (U32.v vi) /\ U32.v vi <= U32.v n_vars /\ Seq.length cur_vf == Seq.length s_vf)
   decreases (U32.v n_vars - U32.v !i)
   {
     let cur = !i;
@@ -70,7 +142,60 @@ fn pop_scope
   !all_ok
 }
 
+let subtype_spec (ks:Seq.seq U8.t) (nt a b c fuel:U32.t) (q:observation) (ok:bool) : prop =
+  if not (IR.valid_type_id a nt) || not (IR.valid_type_id b nt) ||
+     (c = 0ul && at_slot ks (U32.v a) 0uy = IR.tk_never)
+  then q == None /\ ok == false
+  else q == Some (a, b, fuel, ok)
+
+let decl_spec (nt nv a b c fuel:U32.t) (dp:U8.t) (q:observation) (ok:bool)
+  (dt ft:Seq.seq U32.t) (vf vd:Seq.seq U8.t)
+  (dt' ft':Seq.seq U32.t) (vf' vd':Seq.seq U8.t) : prop =
+  let i = U32.v a in
+  let init = U32.div c 256ul in
+  let fl = FStar.Int.Cast.uint32_to_uint8 (U32.rem c 256ul) in
+  (if U32.gte a nv || not (IR.valid_type_id b nt) || not (IR.valid_type_id init nt) ||
+      active (at_slot vf i 0uy)
+   then q == None /\ ok == false
+   else q == Some (init, b, fuel, ok)) /\
+  (if ok then
+     dt' == put dt i b /\ ft' == put ft i (if U8.logand fl vf_keep_wide <> 0uy then b else init) /\
+     vf' == put vf i (U8.logor fl vf_active) /\ vd' == put vd i dp
+   else dt' == dt /\ ft' == ft /\ vf' == vf /\ vd' == vd)
+
+let assign_spec (nt nv a b c fuel:U32.t) (q:observation) (ok:bool)
+  (dt ft:Seq.seq U32.t) (vf:Seq.seq U8.t) (ft':Seq.seq U32.t) : prop =
+  let i = U32.v a in
+  let fl = at_slot vf i 0uy in
+  (if U32.gte a nv || not (IR.valid_type_id b nt) || not (active fl) || U8.logand fl vf_mutable = 0uy
+   then q == None /\ ok == false
+   else q == Some (b, at_slot dt i 0ul, fuel, ok)) /\
+  ft' == (if ok then put ft i (if c = 0ul then b else at_slot ft i 0ul) else ft)
+
+let var_spec (ks:Seq.seq U8.t) (nt nv a b c fuel:U32.t) (q:observation) (ok:bool)
+  (ft:Seq.seq U32.t) (vf vf':Seq.seq U8.t) : prop =
+  let i = U32.v a in
+  let fl = at_slot vf i 0uy in
+  if U32.gte a nv || not (IR.valid_type_id b nt) || not (active fl)
+  then q == None /\ ok == false /\ vf' == vf
+  else vf' == put vf i (U8.logor fl vf_used) /\
+       subtype_spec ks nt (at_slot ft i 0ul) b c fuel q ok
+
+let misc_spec (nt nv:U32.t) (op:U8.t) (a b:U32.t) (ok:bool)
+  (dt ft:Seq.seq U32.t) (vf:Seq.seq U8.t) (ft':Seq.seq U32.t) (vf':Seq.seq U8.t) : prop =
+  let i = U32.v a in
+  let fl = at_slot vf i 0uy in
+  if U32.lt a nv && op = op_narrow && active fl && IR.valid_type_id b nt then
+    ok == true /\ ft' == put ft i b /\ vf' == vf
+  else if U32.lt a nv && op = op_widen_var then
+    ok == true /\ vf' == vf /\ ft' == put ft i
+      (if active fl && U8.logand fl vf_mutable <> 0uy then at_slot dt i 0ul else at_slot ft i 0ul)
+  else if U32.lt a nv && op = op_mark_used && active fl then
+    ok == true /\ ft' == ft /\ vf' == put vf i (U8.logor fl vf_used)
+  else ok == false /\ ft' == ft /\ vf' == vf
+
 fn exec_decl
+  (#query:GR.ref observation)
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -93,18 +218,19 @@ fn exec_decl
   (n_vars:U32.t{U32.v n_vars <= Seq.length s_dt /\ U32.v n_vars <= Seq.length s_ft /\
                 U32.v n_vars <= Seq.length s_vf /\ U32.v n_vars <= Seq.length s_vd})
   (slot decl_tid packed_init depth:U32.t) (cur_depth:U8.t) (fuel:U32.t)
-  requires
+  requires GR.pts_to query None **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types s_dt ** pts_to flow_types s_ft ** pts_to var_flags s_vf ** pts_to var_depth s_vd
   returns ok:bool
-  ensures exists* s_dt' s_ft' s_vf' s_vd'.
-    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+  ensures exists* s_dt' s_ft' s_vf' s_vd' (q:observation).
+    GR.pts_to query q ** pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types s_dt' ** pts_to flow_types s_ft' ** pts_to var_flags s_vf' ** pts_to var_depth s_vd' **
-    pure (Seq.length s_dt' == Seq.length s_dt /\ Seq.length s_ft' == Seq.length s_ft /\
+    pure (decl_spec n_types n_vars slot decl_tid packed_init fuel cur_depth q ok s_dt s_ft s_vf s_vd s_dt' s_ft' s_vf' s_vd' /\
+          Seq.length s_dt' == Seq.length s_dt /\ Seq.length s_ft' == Seq.length s_ft /\
           Seq.length s_vf' == Seq.length s_vf /\ Seq.length s_vd' == Seq.length s_vd)
 {
   let _ = depth;
@@ -122,7 +248,7 @@ fn exec_decl
     if (U8.logand cur_fl vf_active <> 0uy) {
       false
     } else {
-      let sub_ok = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+      let sub_ok = query_subtype #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                                  n_types n_elems n_props init_tid decl_tid fuel;
       if (not sub_ok) {
         false
@@ -140,6 +266,7 @@ fn exec_decl
 }
 
 fn exec_assign
+  (#query:GR.ref observation)
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -161,18 +288,19 @@ fn exec_assign
   (n_vars:U32.t{U32.v n_vars <= Seq.length s_dt /\ U32.v n_vars <= Seq.length s_ft /\
                 U32.v n_vars <= Seq.length s_vf})
   (slot rhs_tid is_closure fuel:U32.t)
-  requires
+  requires GR.pts_to query None **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types #p_dt s_dt ** pts_to flow_types s_ft ** pts_to var_flags #p_vf s_vf
   returns ok:bool
-  ensures exists* s_ft'.
-    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+  ensures exists* s_ft' (q:observation).
+    GR.pts_to query q ** pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types #p_dt s_dt ** pts_to flow_types s_ft' ** pts_to var_flags #p_vf s_vf **
-    pure (Seq.length s_ft' == Seq.length s_ft)
+    pure (assign_spec n_types n_vars slot rhs_tid is_closure fuel q ok s_dt s_ft s_vf s_ft' /\
+          Seq.length s_ft' == Seq.length s_ft)
 {
   pts_to_len decl_types #p_dt #s_dt;
   pts_to_len flow_types;
@@ -188,7 +316,7 @@ fn exec_assign
       false
     } else {
       let dt = decl_types.(sidx);
-      let sub_ok = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+      let sub_ok = query_subtype #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                                  n_types n_elems n_props rhs_tid dt fuel;
       if (not sub_ok) {
         false
@@ -203,6 +331,7 @@ fn exec_assign
 }
 
 fn exec_check_var
+  (#query:GR.ref observation)
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -222,18 +351,19 @@ fn exec_check_var
                  U32.v n_props <= Seq.length s_pf})
   (n_vars:U32.t{U32.v n_vars <= Seq.length s_ft /\ U32.v n_vars <= Seq.length s_vf})
   (slot expected_tid allow_never fuel:U32.t)
-  requires
+  requires GR.pts_to query None **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to flow_types #p_ft s_ft ** pts_to var_flags s_vf
   returns ok:bool
-  ensures exists* s_vf'.
-    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+  ensures exists* s_vf' (q:observation).
+    GR.pts_to query q ** pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to flow_types #p_ft s_ft ** pts_to var_flags s_vf' **
-    pure (Seq.length s_vf' == Seq.length s_vf)
+    pure (var_spec s_k n_types n_vars slot expected_tid allow_never fuel q ok s_ft s_vf s_vf' /\
+          Seq.length s_vf' == Seq.length s_vf)
 {
   pts_to_len kinds #p_k #s_k;
   pts_to_len flow_types #p_ft #s_ft;
@@ -255,7 +385,7 @@ fn exec_check_var
         if (allow_never = 0ul && sk = IR.tk_never) {
           false
         } else {
-          IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+          query_subtype #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                         n_types n_elems n_props ft expected_tid fuel
         }
       }
@@ -275,7 +405,8 @@ fn exec_flow_misc
   returns ok:bool
   ensures exists* s_ft' s_vf'.
     pts_to decl_types #p_dt s_dt ** pts_to flow_types s_ft' ** pts_to var_flags s_vf' **
-    pure (Seq.length s_ft' == Seq.length s_ft /\ Seq.length s_vf' == Seq.length s_vf)
+    pure (misc_spec n_types n_vars op a b ok s_dt s_ft s_vf s_ft' s_vf' /\
+          Seq.length s_ft' == Seq.length s_ft /\ Seq.length s_vf' == Seq.length s_vf)
 {
   pts_to_len decl_types #p_dt #s_dt;
   pts_to_len flow_types;
@@ -312,7 +443,30 @@ fn exec_flow_misc
   }
 }
 
+type stmt_state = Seq.seq U32.t & Seq.seq U32.t & Seq.seq U8.t & Seq.seq U8.t & U8.t & bool
+
+let step_spec (ks:Seq.seq U8.t) (nt nv fuel:U32.t) (op:U8.t) (a b c:U32.t)
+  (before:stmt_state) (q:observation) (ok:bool) (after:stmt_state) : prop =
+  let (dt,ft,vf,vd,dp,r) = before in
+  let (dt',ft',vf',vd',dp',r') = after in
+  if op = op_set_reachable || op = op_exit then
+    q == None /\ ok == true /\ after == (dt,ft,vf,vd,dp,op = op_set_reachable && a <> 0ul)
+  else if op = op_scope_push then
+    q == None /\ ok == U8.lt dp max_scope_depth /\
+    after == (dt,ft,vf,vd,(if U8.lt dp max_scope_depth then U8.add dp 1uy else dp),r)
+  else if op = op_scope_pop then
+    q == None /\ (ok,vf') == pop_spec vf vd dp (U32.v nv) /\
+    after == (dt,ft,vf',vd,(if U8.gt dp 0uy then U8.sub dp 1uy else dp),r)
+  else dp' == dp /\ r' == r /\
+    (if op = op_decl then decl_spec nt nv a b c fuel dp q ok dt ft vf vd dt' ft' vf' vd'
+     else dt' == dt /\ vd' == vd /\
+       (if op = op_assign then vf' == vf /\ assign_spec nt nv a b c fuel q ok dt ft vf ft'
+        else if op = op_check_subtype then after == before /\ subtype_spec ks nt a b c fuel q ok
+        else if op = op_check_var then ft' == ft /\ var_spec ks nt nv a b c fuel q ok ft vf vf'
+        else q == None /\ misc_spec nt nv op a b ok dt ft vf ft' vf'))
+
 fn exec_step
+  (#query:GR.ref observation)
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -336,7 +490,7 @@ fn exec_step
                 U32.v n_vars <= Seq.length s_vf /\ U32.v n_vars <= Seq.length s_vd})
   (op:U8.t) (a b c:U32.t) (cur_depth:ref U8.t) (#vdp:FStar.Ghost.erased U8.t)
   (reachable:ref bool) (#vr:FStar.Ghost.erased bool) (fuel:U32.t)
-  requires
+  requires GR.pts_to query None **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
@@ -344,13 +498,15 @@ fn exec_step
     pts_to cur_depth vdp ** pts_to reachable vr **
     pure (U8.v vdp <= U8.v max_scope_depth)
   returns ok:bool
-  ensures exists* s_dt' s_ft' s_vf' s_vd' (vdp':U8.t) (vr':bool).
-    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+  ensures exists* s_dt' s_ft' s_vf' s_vd' (vdp':U8.t) (vr':bool) (q:observation).
+    GR.pts_to query q ** pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to decl_types s_dt' ** pts_to flow_types s_ft' ** pts_to var_flags s_vf' ** pts_to var_depth s_vd' **
     pts_to cur_depth vdp' ** pts_to reachable vr' **
-    pure (U8.v vdp' <= U8.v max_scope_depth /\
+    pure (step_spec s_k n_types n_vars fuel op a b c (s_dt,s_ft,s_vf,s_vd,vdp,vr) q ok
+                    (s_dt',s_ft',s_vf',s_vd',vdp',vr') /\
+          U8.v vdp' <= U8.v max_scope_depth /\
           Seq.length s_dt' == Seq.length s_dt /\ Seq.length s_ft' == Seq.length s_ft /\
           Seq.length s_vf' == Seq.length s_vf /\ Seq.length s_vd' == Seq.length s_vd)
 {
@@ -377,11 +533,11 @@ fn exec_step
     };
     ok
   } else if (op = op_decl) {
-    exec_decl kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+    exec_decl #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
               decl_types flow_types var_flags var_depth
               n_types n_elems n_props n_vars a b c 0ul !cur_depth fuel
   } else if (op = op_assign) {
-    exec_assign kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+    exec_assign #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                 decl_types flow_types var_flags
                 n_types n_elems n_props n_vars a b c fuel
   } else if (op = op_check_subtype) {
@@ -392,12 +548,12 @@ fn exec_step
       if (c = 0ul && sk = IR.tk_never) {
         false
       } else {
-        IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+        query_subtype #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                       n_types n_elems n_props a b fuel
       }
     }
   } else if (op = op_check_var) {
-    exec_check_var kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+    exec_check_var #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                    flow_types var_flags
                    n_types n_elems n_props n_vars a b c fuel
   } else {
@@ -405,20 +561,32 @@ fn exec_step
   }
 }
 
-// The caller can observe the actual results through erased references.
-// Newest first, so each iteration extends the fold by one equation.
-module GR = Pulse.Lib.GhostReference
+// Newest first. Each entry witnesses one transition from the previous prefix.
+type trace_entry = stmt_state & observation & bool
 
-let rec steps_ok (steps:list bool) : Tot bool =
+let rec steps_ok (steps:list trace_entry) : Tot bool =
   match steps with
   | [] -> true
-  | x::xs -> x && steps_ok xs
+  | (_,_,x)::xs -> x && steps_ok xs
 
-let eval_stmts_spec (steps:list bool) (depth:U8.t) (cleanup:bool) : bool =
+let rec prefix_spec (ks:Seq.seq U8.t) (nt nv fuel:U32.t)
+  (ops:Seq.seq U8.t) (aa bb cc:Seq.seq U32.t) (initial:stmt_state)
+  (steps:list trace_entry) (current:stmt_state) : Tot prop (decreases steps) =
+  match steps with
+  | [] -> current == initial
+  | (prev,q,ok)::xs ->
+    let i = FStar.List.Tot.length xs in
+    steps_ok xs /\ prefix_spec ks nt nv fuel ops aa bb cc initial xs prev /\
+    step_spec ks nt nv fuel (at_slot ops i 0uy) (at_slot aa i 0ul)
+      (at_slot bb i 0ul) (at_slot cc i 0ul) prev q ok current
+
+let eval_stmts_spec (steps:list trace_entry) (depth:U8.t) (cleanup:bool) : bool =
   steps_ok steps && depth = 0uy && cleanup
 
 fn check_stmts
-  (#history:GR.ref (list bool)) (#finish:GR.ref (U8.t & bool))
+  (#query:GR.ref observation)
+  (#terminal:GR.ref (option (Seq.seq U8.t & U8.t & bool)))
+  (#history:GR.ref (list trace_entry)) (#finish:GR.ref (U8.t & bool))
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -448,18 +616,23 @@ fn check_stmts
                 U32.v n_vars <= Seq.length s_vf /\ U32.v n_vars <= Seq.length s_vd})
   (fuel:U32.t)
   requires
-    GR.pts_to history [] ** GR.pts_to finish (0uy, false) **
+    GR.pts_to terminal None ** GR.pts_to query None ** GR.pts_to history [] ** GR.pts_to finish (0uy, false) **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
     pts_to op_kinds #p_ok s_ok ** pts_to op_a #p_oa s_oa ** pts_to op_b #p_ob s_ob ** pts_to op_c #p_oc s_oc **
     pts_to decl_types s_dt ** pts_to flow_types s_ft ** pts_to var_flags s_vf ** pts_to var_depth s_vd
   returns ok:bool
-  ensures exists* s_dt' s_ft' s_vf' s_vd' (steps:list bool) (depth:U8.t) (cleanup:bool).
-    GR.pts_to history steps ** GR.pts_to finish (depth, cleanup) **
+  ensures exists* s_dt' s_ft' s_vf' s_vd' pre_flags (pre_depth:U8.t) (pre_reach:bool) (steps:list trace_entry) (depth:U8.t) (cleanup:bool).
+    GR.pts_to terminal (Some (pre_flags,pre_depth,pre_reach)) **
+    GR.pts_to query None ** GR.pts_to history steps ** GR.pts_to finish (depth, cleanup) **
     pure (FStar.List.Tot.length steps <= U32.v n_ops /\
           (steps_ok steps ==> FStar.List.Tot.length steps == U32.v n_ops) /\
-          ok == eval_stmts_spec steps depth cleanup) **
+          ok == eval_stmts_spec steps depth cleanup /\
+          prefix_spec s_k n_types n_vars fuel s_ok s_oa s_ob s_oc
+            (s_dt,s_ft,clear_prefix s_vf (U32.v n_vars),s_vd,0uy,true) steps (s_dt',s_ft',pre_flags,s_vd',pre_depth,pre_reach) /\
+          (if steps_ok steps then depth == pre_depth /\ (cleanup,s_vf') == pop_spec pre_flags s_vd' 0uy (U32.v n_vars)
+           else depth == 0uy /\ cleanup == false /\ s_vf' == pre_flags)) **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
@@ -482,7 +655,7 @@ fn check_stmts
   while (U32.lt !zi n_vars)
   invariant exists* (vz:U32.t) cur_vf.
     pts_to zi vz ** pts_to var_flags cur_vf **
-    pure (U32.v vz <= U32.v n_vars /\ Seq.length cur_vf == Seq.length s_vf)
+    pure (cur_vf == clear_prefix s_vf (U32.v vz) /\ U32.v vz <= U32.v n_vars /\ Seq.length cur_vf == Seq.length s_vf)
   decreases (U32.v n_vars - U32.v !zi)
   {
     let cur = !zi;
@@ -496,9 +669,11 @@ fn check_stmts
   let mut valid = true;
 
   while (U32.lt !pc n_ops && !valid)
-  invariant exists* (vpc:U32.t) (vdp:U8.t) (vr vv:bool) cur_dt cur_ft cur_vf cur_vd (steps:list bool).
-    GR.pts_to history steps **
-    pure (FStar.List.Tot.length steps == U32.v vpc /\ vv == steps_ok steps) **
+  invariant exists* (vpc:U32.t) (vdp:U8.t) (vr vv:bool) cur_dt cur_ft cur_vf cur_vd (steps:list trace_entry).
+    GR.pts_to query None ** GR.pts_to history steps **
+    pure (FStar.List.Tot.length steps == U32.v vpc /\ vv == steps_ok steps /\
+          prefix_spec s_k n_types n_vars fuel s_ok s_oa s_ob s_oc
+            (s_dt,s_ft,clear_prefix s_vf (U32.v n_vars),s_vd,0uy,true) steps (cur_dt,cur_ft,cur_vf,cur_vd,vdp,vr)) **
     pts_to pc vpc ** pts_to cur_depth vdp ** pts_to reachable vr ** pts_to valid vv **
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
@@ -516,18 +691,26 @@ fn check_stmts
     let a = op_a.(idx);
     let b = op_b.(idx);
     let c = op_c.(idx);
+    with cur_dt cur_ft cur_vf cur_vd vdp vr.
+      assert (pts_to decl_types cur_dt ** pts_to flow_types cur_ft ** pts_to var_flags cur_vf **
+              pts_to var_depth cur_vd ** pts_to cur_depth vdp ** pts_to reachable vr);
     let step_ok =
-      exec_step kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+      exec_step #query kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                 decl_types flow_types var_flags var_depth
                 n_types n_elems n_props n_vars op a b c cur_depth reachable fuel;
+    let observed = GR.read query;
+    GR.write query None;
     let prior = GR.read history;
-    GR.write history (step_ok :: prior);
+    GR.write history (((cur_dt,cur_ft,cur_vf,cur_vd,vdp,vr),FStar.Ghost.reveal observed,step_ok) :: prior);
     if (not step_ok) {
       valid := false;
     };
     pc := U32.add cur 1ul;
   };
 
+  with pre_flags pre_depth pre_reach.
+    assert (pts_to var_flags pre_flags ** pts_to cur_depth pre_depth ** pts_to reachable pre_reach);
+  GR.write terminal (Some (pre_flags,pre_depth,pre_reach));
   if (!valid) {
     let final_ok = pop_scope var_flags var_depth n_vars 0uy;
     GR.write finish (!cur_depth, final_ok);

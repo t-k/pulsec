@@ -199,8 +199,10 @@ function extractEdgesFromAnalysis(
       const imp = req.item;
       const isType = imp.kind === 'type';
       if (isType && !includeTypeOnly) continue;
-      const res = resolver.resolve(fromFile, imp.specifier);
+      const importEquals = 'isTsImportEquals' in imp && imp.isTsImportEquals === true;
+      const res = resolver.resolve(fromFile, imp.specifier, importEquals ? 'require' : 'import');
       edges.push({
+        ...(importEquals ? { isTsImportEquals: true } : {}),
         from: fromFile,
         to: res.path,
         specifier: imp.specifier,
@@ -347,7 +349,8 @@ class DependencyGraph {
     if (!exists && typeof resolver?.resolvesToMissing === 'function') {
       for (const [from, node] of this.nodes) {
         for (const e of node.edges) {
-          if (!resolver.resolvesToMissing(from, e.specifier, e.kind === 'require' ? 'require' : 'import', key)) continue;
+          const requireMode = e.kind === 'require' || ('isTsImportEquals' in e && e.isTsImportEquals === true);
+          if (!resolver.resolvesToMissing(from, e.specifier, requireMode ? 'require' : 'import', key)) continue;
           const seen = found.get(from) ?? { value: false, runtime: false };
           seen.value ||= !e.isTypeOnly;
           seen.runtime ||= !e.isTypeOnly && !e.isResolve;

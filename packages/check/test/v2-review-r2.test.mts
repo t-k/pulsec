@@ -8,7 +8,7 @@ import test from 'node:test'
 const bin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
 
-function check(name: string, source: string, code = 0) {
+function check(name: string, source: string, code: number | 'unsupported' = 0) {
   test(name, { skip }, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'pulsec-review-r2-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -20,6 +20,7 @@ function check(name: string, source: string, code = 0) {
     writeFileSync(join(dir, 'main.ts'), source)
     const result = spawnSync(bin, ['check', '-p', config, '--json'], { encoding: 'utf8' })
     const output = result.stdout + result.stderr
+    if (code === 'unsupported') return assert.equal(result.status, 2, output)
     if (code === 2352 && result.status === 2) return
     assert.equal(result.status, code ? 1 : 0, output)
     if (code) assert.ok(JSON.parse(result.stdout).some((d: { code: number }) => d.code === code), output)
@@ -95,3 +96,26 @@ for (const zero of ['0', '0x0', '0.0', '0b0', '0o0', '0n', '0x0n']) {
 check('logical and excludes nonzero literals', `
   export function f(x: 0x1 | undefined): string | undefined { return x && "ok"; }
 `)
+
+for (const annotation of [': boolean', '']) {
+  check(`contextual arrow cannot borrow a predicate (${annotation || 'implicit'})`, `
+    export const isNum: (x: unknown) => x is number = (x: unknown)${annotation} => true;
+  `, 2322)
+}
+check('contextual arrow cannot substitute another predicate', `
+  export const isNum: (x: unknown) => x is number = (v: unknown): v is string => typeof v === "string";
+`, 2322)
+check('contextual arrow preserves its own predicate', `
+  export const isNum: (x: unknown) => x is number = (v: unknown): v is number => typeof v === "number";
+`)
+for (const literal of [`"''"`, `'""'`, '""']) {
+  check(`truthiness of ${literal} in logical or`, `
+    export function f(x: ${literal} | 1): number { return x || 1; }
+  `, literal === '""' ? 0 : 2322)
+  check(`truthiness of ${literal} in a branch`, `
+    export function f(x: ${literal} | 1): number { if (x) return x; return 1; }
+  `, literal === '""' ? 0 : 2322)
+}
+check('embedded NUL cannot be interned as its prefix', String.raw`
+  export const bad: "a\u0000b" = "a";
+`, 'unsupported')

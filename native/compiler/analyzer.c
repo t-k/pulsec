@@ -851,6 +851,7 @@ typedef struct {
   uint32_t dyn_paren_stack[AN_MAX_DYN_DEPTH];
   uint32_t dyn_depth;
   bool deferred_read;
+  an_str_t static_class_name;
   uint32_t ast_skip_depth; /* active calls of an_ast_skip_balanced */
   uint8_t prev_tok;
   bool has_backslash;
@@ -4292,7 +4293,11 @@ static bool an_root_sym_ht_grow(an_ctx_t *c) {
 static void an_scope_bind_str(an_ctx_t *c, an_scope_t *sc, an_str_t name, uint8_t bind_kind, uint16_t shape) {
   if (!sc || name.len == 0U) return;
   while (sc && sc->is_pattern_brace && sc->parent) sc = sc->parent;
-  if (bind_kind == AN_READ_NOW && c->deferred_read) return;
+  if (bind_kind == AN_READ_NOW) {
+    if (c->deferred_read) return;
+    /* Static initializers see the initialized inner class binding. */
+    if (name.len == c->static_class_name.len && memcmp(name.ptr, c->static_class_name.ptr, name.len) == 0) return;
+  }
   uint8_t bit = bind_kind == AN_READ_NOW ? 0U : an_cjs_bit_for_str(name);
   if (bit != 0U) {
     sc->shadow_cjs |= bit;
@@ -5568,9 +5573,10 @@ static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth) {
     an_ast_skip_ws(P);
   }
   /* Optional class name (when not `extends` or `implements`) */
+  uint32_t name_start = 0U, name_end = 0U;
   if (P->pos < P->end && an_at_id_start(P->src, P->pos, P->end) &&
       !an_ast_kw_at(P, P->pos, "extends", 7U) && !an_ast_kw_at(P, P->pos, "implements", 10U)) {
-    an_ast_scan_ident(P, NULL, NULL);
+    an_ast_scan_ident(P, &name_start, &name_end);
     an_ast_skip_ws(P);
   }
   /* Optional `<TypeParams>` */
@@ -5737,9 +5743,14 @@ static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth) {
           !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
         P->pos++;
         bool deferred = P->ctx->deferred_read;
+        an_str_t outer_class = P->ctx->static_class_name;
+        if (is_static && name_end > name_start) {
+          P->ctx->static_class_name = an_decode_ident_utf8(P->ctx, name_start, name_end);
+        }
         P->ctx->deferred_read = deferred || !is_static;
         an_ast_node_t *finit = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
         P->ctx->deferred_read = deferred;
+        P->ctx->static_class_name = outer_class;
         if (is_static && !is_declare && !is_abstract) {
           eff = an_eff_max(eff, an_eff_max(finit ? finit->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
         }
@@ -5755,6 +5766,10 @@ static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth) {
   }
 
   if (!closed) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+  /* Only an_flush_top_class parses a declaration at depth zero. */
+  if (closed && depth == 0U && name_end > name_start) {
+    an_scope_bind_raw(P->ctx, P->ctx->root_scope, name_start, name_end, AN_INIT_LEXICAL, AN_SH_CLASS);
+  }
   return an_ast_new(P->ctx, AN_ND_EXPR_CLASS, start, P->pos, eff, AN_SH_CLASS);
 }
 

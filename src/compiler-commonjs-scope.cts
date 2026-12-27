@@ -401,11 +401,7 @@ function findArrowExprEnd(
   return i > startIdx ? tokens[i - 1].end : -1;
 }
 
-function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<string, [number, number][]> | null {
-  if (watchedNames.size === 0) return new Map();
-  const tokens = tokenizeJs(text);
-  if (tokens === null) return null;
-
+function matchDelimiters(tokens: JsToken[]) {
   // Match all (), [], {}, ${...}
   const matchClose = new Int32Array(tokens.length).fill(-1);
   const matchOpen = new Int32Array(tokens.length).fill(-1);
@@ -424,6 +420,27 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
     }
   }
   if (stack.length !== 0) return null;
+
+  return { matchClose, matchOpen };
+}
+
+function bindingNames(pattern: string): string[] | null {
+  const tokens = tokenizeJs(pattern);
+  if (!tokens) return null;
+  const pairs = matchDelimiters(tokens);
+  if (!pairs) return null;
+  const parsed = parsePattern(tokens, 0, tokens.length, pairs.matchClose, new Set());
+  return parsed?.nextIdx === tokens.length ? parsed.names : null;
+}
+
+function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<string, [number, number][]> | null {
+  if (watchedNames.size === 0) return new Map();
+  const tokens = tokenizeJs(text);
+  if (tokens === null) return null;
+
+  const pairs = matchDelimiters(tokens);
+  if (!pairs) return null;
+  const { matchClose, matchOpen } = pairs;
 
   const isPrecededByDecorator = (toks: JsToken[], idx: number): boolean => {
     let k = idx - 1;
@@ -674,7 +691,10 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
             if (p > exprStart && LINE_BREAK.test(text.slice(tokens[p - 1].end, tokens[p].start))) {
               const prevV = tokens[p - 1].value;
               const curV = v;
-              const prevEnds = tokens[p - 1].type === 'id' || tokens[p - 1].type === 'num' || tokens[p - 1].type === 'str' ||
+              const postfix = (prevV === '++' || prevV === '--') && p - 1 > exprStart &&
+                (tokens[p - 2].type === 'id' || tokens[p - 2].value === ')' || tokens[p - 2].value === ']') &&
+                !LINE_BREAK.test(text.slice(tokens[p - 2].end, tokens[p - 1].start));
+              const prevEnds = postfix || tokens[p - 1].type === 'id' || tokens[p - 1].type === 'num' || tokens[p - 1].type === 'str' ||
                 tokens[p - 1].type === 'tpl' || prevV === ')' || prevV === ']' || prevV === '}';
               const curCont = curV === '.' || curV === '?.' || curV === '?' || curV === ':' || curV === '&&' || curV === '||' || curV === '??' ||
                 curV === '+' || curV === '-' || curV === '*' || curV === '/' || curV === '(' || curV === '[';
@@ -791,4 +811,4 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
   return spans;
 }
 
-module.exports = { collectShadowedSpans, tokenizeJs };
+module.exports = { bindingNames, collectShadowedSpans, tokenizeJs };

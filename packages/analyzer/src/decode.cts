@@ -322,6 +322,7 @@ function decodeRawAnalysis(raw: Uint32Array, source: string | Uint8Array): Analy
         };
       }
       imports.push({
+        ...((flags & REC_FLAG.TS_IMPORT_EQ) !== 0 ? { isTsImportEquals: true } : {}),
         specifier: specS !== NONE ? unescapeJsString(slice(specS, specE)) : '',
         kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type' : 'value',
         isSideEffectOnly: (flags & REC_FLAG.SIDE_EFFECT) !== 0,

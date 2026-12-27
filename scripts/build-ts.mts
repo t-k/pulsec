@@ -104,7 +104,7 @@ function collectAssetFiles(dir) {
   return out.sort();
 }
 
-function stageTarget({ srcDir, binDir, distDir, scriptFiles = [] }) {
+function stageTarget({ name, srcDir, binDir, distDir, scriptFiles = [] }) {
   const srcFiles = collectTsFiles(srcDir);
   const binFiles = collectTsFiles(binDir);
   const assetFiles = collectAssetFiles(srcDir);
@@ -115,6 +115,13 @@ function stageTarget({ srcDir, binDir, distDir, scriptFiles = [] }) {
   mkdirSync(stagingDir, { recursive: true });
 
   try {
+    // The WASM builder supplies these alongside the transpiled ESM entry.
+    if (name === 'wasm') {
+      for (const artifact of ['index.cjs', 'acorn.mjs', 'pulsec.wasm']) {
+        const source = join(distDir, artifact);
+        if (existsSync(source)) copyFileSync(source, join(stagingDir, artifact));
+      }
+    }
     let count = 0;
     for (const file of assetFiles) {
       const rel = relative(srcDir, file);

@@ -9,8 +9,7 @@ const { readQuotedString, unescapeQuotedString } = require('./assemble-core.cjs'
   unescapeQuotedString(raw: string): string;
 };
 
-const TS_EXTS = ['.ts', '.tsx', '.d.ts', '.mts', '.cts', '.d.mts', '.d.cts'];
-const INDEX_CANDIDATES = TS_EXTS.map(ext => 'index' + ext);
+const EXTENSION_GROUPS = [['.ts', '.tsx', '.d.ts'], ['.mts', '.cts', '.d.mts', '.d.cts']];
 const NON_TS_ASSET_RE = /\.(?:json|css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|wasm|txt|md)$/i;
 
 export type ExternalOption =
@@ -170,36 +169,21 @@ class FastModuleResolver {
     if (isTsOrDtsFile(basePath)) {
       candidates.push(basePath);
     }
-    for (let i = 0; i < TS_EXTS.length; i++) candidates.push(basePath + TS_EXTS[i]);
-
-    if (this.fileMap) {
-      for (let i = 0; i < candidates.length; i++) {
-        const norm = normalizeVirtualPath(candidates[i]);
-        if (Object.prototype.hasOwnProperty.call(this.fileMap, norm)) return norm;
+    const exists = (candidate: string): boolean => this.fileMap
+      ? Object.prototype.hasOwnProperty.call(this.fileMap, normalizeVirtualPath(candidate))
+      : this.diskFileExists(candidate);
+    const resolved = (candidate: string): string => this.fileMap ? normalizeVirtualPath(candidate) : toPosix(candidate);
+    for (const candidate of candidates) if (exists(candidate)) return resolved(candidate);
+    const hasDirectory = this.fileMap || this.getDirEntries(path.dirname(basePath))?.dirs.has(path.basename(basePath));
+    for (const extensions of EXTENSION_GROUPS) {
+      for (const ext of extensions) {
+        const candidate = basePath + ext;
+        if (exists(candidate)) return resolved(candidate);
       }
-      for (let i = 0; i < INDEX_CANDIDATES.length; i++) {
-        const norm = normalizeVirtualPath(`${basePath}/${INDEX_CANDIDATES[i]}`);
-        if (Object.prototype.hasOwnProperty.call(this.fileMap, norm)) return norm;
-      }
-      return null;
-    }
-
-    for (let i = 0; i < candidates.length; i++) {
-      if (this.diskFileExists(candidates[i])) return toPosix(candidates[i]);
-    }
-    // Check directory index only if basePath itself is a directory.
-    const parent = path.dirname(basePath);
-    const name = path.basename(basePath);
-    const parentEntries = this.getDirEntries(parent);
-    if (parentEntries && parentEntries.dirs.has(name)) {
-      const subEntries = this.getDirEntries(basePath);
-      if (subEntries) {
-        for (let i = 0; i < INDEX_CANDIDATES.length; i++) {
-          const idx = INDEX_CANDIDATES[i];
-          if (subEntries.files.has(idx)) {
-            const full = path.join(basePath, idx);
-            if (this.diskFileExists(full)) return toPosix(full);
-          }
+      if (hasDirectory) {
+        for (const ext of extensions) {
+          const candidate = path.join(basePath, 'index' + ext);
+          if (exists(candidate)) return resolved(candidate);
         }
       }
     }

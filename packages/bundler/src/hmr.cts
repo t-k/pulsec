@@ -69,6 +69,10 @@ interface HmrInstance {
   hot: HotContextApi | null;
 }
 
+type RuntimeBoundary = BundlerTypes.HmrPatch['boundaries'][number] & {
+  acceptedIds?: Record<string, string>;
+};
+
 interface ActivePatchState {
   factories: Map<string, HmrFactory | undefined>;
   instances: Map<string, HmrInstance | undefined>;
@@ -173,7 +177,7 @@ function skipHmrTrivia(text: string, pos: number): number {
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
-  'new', 'await', 'yield', 'do', 'else',
+  'new', 'await', 'yield', 'do', 'else', 'default',
 ]);
 
 const EXPR_OP_KEYWORDS = new Set([
@@ -667,7 +671,8 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
   ]);
   const hasModule = (id: string): boolean => factories.has(id) || instances.has(id);
 
-  function resolveRuntimeId(fromId: string, spec: string): string {
+  function resolveRuntimeId(fromId: string, spec: string, acceptedIds?: Record<string, string>): string {
+    if (acceptedIds && Object.prototype.hasOwnProperty.call(acceptedIds, spec)) return acceptedIds[spec];
     const base = normalizeAcceptDepKey(fromId, spec);
     const dot = base.lastIndexOf('.');
     const candidates = dot < 0 ? undefined : remaps.get(base.slice(dot).toLowerCase());
@@ -741,10 +746,13 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
     if (active) {
       return { applied: false, action: 'full-reload', reason: 'patch-in-progress', epoch: clientEpoch };
     }
+    if (!Number.isSafeInteger(patch.epoch) || patch.epoch !== clientEpoch + 1) {
+      return { applied: false, action: 'full-reload', reason: 'epoch-mismatch', epoch: clientEpoch };
+    }
     const patchState: ActivePatchState = { factories: new Map(), instances: new Map(), data: new Map(), evaluated: [] };
     active = patchState;
     try {
-      const boundaries = patch.boundaries || [];
+      const boundaries: RuntimeBoundary[] = patch.boundaries || [];
       const updates = patch.updates || [];
       for (const upd of updates) {
         if (typeof upd.factory === 'function') {
@@ -798,7 +806,7 @@ function createHmrRuntime(initialEpoch = 1): BundlerTypes.HmrRuntime {
             if (!callbacks) {
               callbacks = new Map();
               for (const [spec, cb] of owner.acceptDepCbs) {
-                callbacks.set(resolveRuntimeId(b.file, spec), cb);
+                callbacks.set(resolveRuntimeId(b.file, spec, b.acceptedIds), cb);
               }
             }
             callbacks.get(id)?.(value);
@@ -853,19 +861,20 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const entries = rawEntries.map((e) => (isVirtual ? e : path.resolve(cwd, e)));
 
   let epoch = 0;
-  const graph = analyzer.buildDependencyGraph({
-    entries,
-    files: fileMap || undefined,
-    resolver: createPackageResolver(analyzer, options, {
+  function createGraph(tsconfig: ReturnType<GraphTsconfig>) {
+    const resolver = createPackageResolver(analyzer, options, {
       fileMap,
-      tsconfig: graphTsconfig?.(options),
+      tsconfig,
       external: options.external,
       resolveNodeModules: options.resolveNodeModules !== false,
       runtimeOnly: true,
-    }),
-    runtimeOnly: true,
-    cache,
-  });
+    });
+    const graph = analyzer.buildDependencyGraph({
+      entries, files: fileMap || undefined, resolver, runtimeOnly: true, cache,
+    });
+    return { graph, resolver, tsconfig };
+  }
+  let { graph, resolver, tsconfig } = createGraph(graphTsconfig?.(options));
 
   let lastResult: BundlerTypes.BundleResult | null = null;
 
@@ -906,18 +915,28 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       }
     }
 
-    /* Incrementally update dependency graph */
-    graph.update(normChanged, { files: updateOpts.files, pruneOrphans: true });
+    // Virtual configs (including inherited configs) are snapshots, not watched paths.
+    let mappingChanged = false;
+    if (fileMap && graphTsconfig && [...normChanged, ...Object.keys(updateOpts.files || {})].some(
+      id => id.endsWith('.json') || id === options.tsconfig
+    )) {
+      const nextConfig = graphTsconfig({ ...options, files: fileMap });
+      if (JSON.stringify(nextConfig) !== JSON.stringify(tsconfig)) {
+        ({ graph, resolver, tsconfig } = createGraph(nextConfig));
+        mappingChanged = true;
+      }
+    }
+    if (!mappingChanged) graph.update(normChanged, { files: updateOpts.files, pruneOrphans: true });
 
-    if (deletedNodes.length > 0) {
+    if (deletedNodes.length > 0 || mappingChanged) {
       epoch = nextEpoch;
       return {
         type: 'full-reload',
         baseEpoch,
         epoch: nextEpoch,
-        reason: 'module-deleted',
+        reason: deletedNodes.length ? 'module-deleted' : 'tsconfig-changed',
         boundaries: [],
-        affectedModules: deletedNodes,
+        affectedModules: mappingChanged ? [...graph.nodes.keys()] : deletedNodes,
         unacceptedPaths: [],
         updates: [],
       };
@@ -974,11 +993,21 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       };
     }
 
+    const boundaries: RuntimeBoundary[] = plan.boundaries.map(boundary => {
+      const specs = graph.nodes.get(boundary.file)?.analysis?.importMeta?.hmrAccept?.acceptedSpecifiers ?? [];
+      const ids = new Map<string, string>();
+      for (const spec of specs) {
+        if (spec.startsWith('./') || spec.startsWith('../')) continue;
+        const { path } = resolver.resolve(boundary.file, spec);
+        if (path && boundary.acceptedTargets.includes(path)) ids.set(spec, path);
+      }
+      return ids.size ? { ...boundary, acceptedIds: Object.fromEntries(ids) } : boundary;
+    });
     return {
       type: 'update',
       baseEpoch,
       epoch: nextEpoch,
-      boundaries: plan.boundaries,
+      boundaries,
       invalidatedModules: plan.invalidatedModules,
       affectedModules: plan.affectedModules,
       unacceptedPaths: [],

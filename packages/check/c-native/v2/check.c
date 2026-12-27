@@ -10352,6 +10352,8 @@ other_intersection:
               else ok = false;
             }
             if (ok && (cp < 0xD800 || cp > 0xDFFF)) {
+              if (!cp) /* Interned literal keys are NUL-terminated. */
+                return TYPE_POISON;
               if (cp < 0x80) buf[out++] = (char)cp;
               else if (cp < 0x800) {
                 buf[out++] = (char)(0xC0 | (cp >> 6));
@@ -16354,7 +16356,8 @@ static TypeId initializer(Checker *c, uint32_t i, TypeId want, uint32_t at, Type
       }
       return check_type(c, at, actual, want, false);
     }
-    return contextual_arrow(c, i, target.signature);
+    TypeId actual = contextual_arrow(c, i, target.signature);
+    return target.signature->predicate && !target.signature->asserts ? check_type(c, at, actual, want, false) : actual;
   }
   if (n.kind == KArrayLiteralExpression && target.trailing_rest && target.literal && eq(target.literal, "rest tuple") &&
       target.aliasCount == 2 && n.child_count && c->graph.types[target.aliasTypeArguments[1]].kind == TYPE_ARRAY) {
@@ -18313,7 +18316,7 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
       return accepts_argument(c, fn, expected, 0) ? fn : TYPE_POISON;
     }
   }
-  if (n == 3 && sig->count == 1 && sig->first_name && !sig->generic && !sig->rest) {
+  if (!sig->predicate && n == 3 && sig->count == 1 && sig->first_name && !sig->generic && !sig->rest) {
     uint32_t param = child(c, i, 0);
     if (node(c, param).kind == KParameter && node(c, param).child_count == 2 &&
         node(c, child(c, param, 0)).kind == KIdentifier &&
@@ -18382,6 +18385,7 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
         (node(c, node(c, decl).parent).flags & 2))
       push(c, &c->values, text(c, child(c, decl, 0)), c->constructing_type, false);
   }
+  TypeId predicate = 0;
   uint32_t param_count = n - (fn ? 1 : 2);
   uint32_t first = async;
   if (fn && first < param_count && node(c, child(c, i, first)).kind == KIdentifier) {
@@ -18402,9 +18406,9 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
       if (node(c, child(c, i, first)).child_count == 2)
         param_type = annotation(c, child(c, child(c, i, first), 1));
       if (pred == TYPE_POISON || param_type == TYPE_POISON ||
-          v2_relate(&c->graph, pred, param_type) != REL_TRUE ||
-          (sig->predicate && v2_relate(&c->graph, pred, sig->predicate) != REL_TRUE))
+          v2_relate(&c->graph, pred, param_type) != REL_TRUE)
         return TYPE_POISON;
+      predicate = pred;
       result = TYPE_BOOLEAN;
     } else
       result = expand_alias(c, annotation(c, ret));
@@ -18628,6 +18632,13 @@ static TypeId contextual_arrow(Checker *c, uint32_t i, Signature *sig) {
   c->async = outer_async;
   c->self = self;
   c->terminated = false;
+  if (ok && context->predicate && !context->asserts) {
+    Signature *actual = NEW(c->graph.arena, Signature);
+    *actual = *context;
+    actual->predicate = predicate;
+    actual->predicate_index = 0;
+    context = actual;
+  }
   return ok ? v2_type(&c->graph, (V2Type){.kind = TYPE_FUNCTION, .signature = context}) : TYPE_POISON;
 }
 
@@ -45705,8 +45716,7 @@ static TypeId synth_binary_result(Checker *c, uint32_t i, uint32_t left, uint32_
           all_truthy = arm.kind == TYPE_RECORD || arm.kind == TYPE_APPLICATION || arm.kind == TYPE_COLLECTION ||
               arm.kind == TYPE_FUNCTION || arm.kind == TYPE_ARRAY || arm.kind == TYPE_TUPLE ||
               arm.kind == TYPE_OBJECT || mapped_object_alias(c, arm) ||
-              (arm.kind == TYPE_LITERAL && arm.base == TYPE_STRING && arm.literal && *arm.literal &&
-               !eq(arm.literal, "\"\"") && !eq(arm.literal, "''"));
+              (arm.kind == TYPE_LITERAL && arm.base == TYPE_STRING && arm.literal && *arm.literal);
         }
         if (all_truthy) {
           TypeId falsy = present != a && non_null != present ? pair(c, TYPE_UNDEFINED, TYPE_NULL) :
@@ -45821,8 +45831,7 @@ static TypeId synth_binary_comparison(Checker *c, uint32_t i, uint32_t right, ui
               (t.kind == TYPE_LITERAL && (t.base == TYPE_NUMBER || t.base == TYPE_BIGINT) &&
                v2_relate(&c->graph, choices.members[j], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                    .base = t.base, .literal = t.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
-              (t.kind == TYPE_LITERAL && t.base == TYPE_STRING && t.literal &&
-               (!t.literal[0] || eq(t.literal, "\"\"") || eq(t.literal, "''"))))
+              (t.kind == TYPE_LITERAL && t.base == TYPE_STRING && t.literal && !t.literal[0]))
             present = without(c, present, choices.members[j]);
         }
       return v2_relate(&c->graph, b, present) == REL_TRUE ? present : pair(c, present, b);
@@ -47586,7 +47595,7 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
              ((part.base == TYPE_NUMBER || part.base == TYPE_BIGINT) &&
               v2_relate(&c->graph, variants.members[k], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                   .base = part.base, .literal = part.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
-             (part.base == TYPE_STRING && (eq(part.literal, """") || eq(part.literal, "''") || !part.literal[0]))))
+             (part.base == TYPE_STRING && part.literal && !part.literal[0])))
           narrowed = without(c, narrowed, variants.members[k]);
       }
     variants = c->graph.types[narrowed];

@@ -16878,6 +16878,24 @@ test('jsx substitution prefers tsx before ts and never probes jsx.ts first', t =
   }
 })
 
+test('implicit Bundler uses require without node for CommonJS and probes declaration entries', t => {
+  const source = 'import { x } from "pkg"; export const y: number = x;'
+  const compilerOptions = { strict: true, target: 'ES2022', module: 'CommonJS', types: [] }
+  for (const manifest of [
+    { exports: { node: './index.d.ts', import: './index.d.ts', require: './dist/api.d.ts' } },
+    { types: './dist/api' },
+    { typings: './dist/nested' },
+  ]) {
+    const run = cliProject(t, source, {
+      'node_modules/pkg/package.json': JSON.stringify(manifest),
+      'node_modules/pkg/index.d.ts': 'export declare const x: number;',
+      'node_modules/pkg/dist/api.d.ts': 'export declare const x: string;',
+      'node_modules/pkg/dist/nested/index.d.ts': 'export declare const x: string;',
+    }, { compilerOptions })
+    assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+  }
+})
+
 test('implicit Bundler honors exports, package type precedence and relative paths', t => {
   const compilerOptions = { strict: true, target: 'ES2022', module: 'ESNext', types: [] }
   const source = spec => 'import { x } from "' + spec + '"; export const y: number = x;'

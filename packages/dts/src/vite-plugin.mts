@@ -89,17 +89,21 @@ export function pulsecDts(options: PulsecDtsPluginOptions = {}): PulsecDtsVitePl
         ? resolveEntryMapOrList(options.entries)
         : (bundle && !options.entry ? resolveEntryMapOrList(libEntries) : undefined);
 
+      const files = options.files && Object.fromEntries(
+        Object.entries(options.files).map(([file, source]) => [path.resolve(root, file), source]),
+      );
+      const inputs = options.inputs
+        ? (Array.isArray(options.inputs) ? options.inputs : [options.inputs]).map(p => path.resolve(root, p))
+        : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined);
+      // Single directories infer their own root. File lists need Vite's root instead of process.cwd().
+      const virtualFileList = files && inputs && (inputs.length > 1 || Object.hasOwn(files, inputs[0]));
       const result = await buildDeclarations({
         bundle,
         entry: resolveRel(options.entry),
         entries: resolvedEntries,
-        files: options.files && Object.fromEntries(
-          Object.entries(options.files).map(([file, source]) => [path.resolve(root, file), source]),
-        ),
-        inputs: options.inputs
-          ? (Array.isArray(options.inputs) ? options.inputs.map(p => path.resolve(root, p)) : path.resolve(root, options.inputs))
-          : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined),
-        rootDir: resolveRel(options.rootDir),
+        files,
+        inputs,
+        rootDir: resolveRel(options.rootDir) ?? (virtualFileList && !options.tsconfig ? root : undefined),
         out: resolveRel(options.out),
         outDir,
         tsconfig: typeof options.tsconfig === 'string' ? resolveRel(options.tsconfig) : options.tsconfig,

@@ -1705,7 +1705,6 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
               }
               if (eqIdx < 0) return null;
               // Extract bound identifiers from the pattern (toks[ds..eqIdx-1])
-              const bound = [];
               let patEnd = eqIdx;
               // Skip optional `: Type` before `=`
               for (let m = ds, dB = 0, dBr = 0; m < eqIdx; m++) {
@@ -1715,13 +1714,11 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
                 else if (toks[m].text === '}') dBr--;
                 else if (toks[m].text === ':' && dB === 0 && dBr === 0) { patEnd = m; break; }
               }
-              for (let m = ds; m < patEnd; m++) {
-                if (toks[m].type === 'id' && toks[m + 1]?.text !== ':' && toks[m - 1]?.text !== '.') {
-                  // Skip default values after `=` inside pattern
-                  if (toks[m - 1]?.text === '=') continue;
-                  bound.push(toks[m].text);
-                }
-              }
+              const { bindingNames } = require('./compiler-commonjs-scope.cjs') as {
+                bindingNames(pattern: string): string[] | null;
+              };
+              const bound = bindingNames(src.slice(nameTok.start, toks[patEnd - 1].end));
+              if (!bound) return null;
               const declText = src.slice(toks[ds].start, toks[de - 1].end).trim();
               outParts.push(`${kw.text} ${declText};`);
               for (const bn of bound) outParts.push(`${parentNs}.${bn} = ${bn};`);
@@ -1749,14 +1746,12 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
               const tailSrc = src.slice(toks[de - 1].end, toks[endIdx].end);
               if (new RegExp(`(?<![\\w$.])${varName}(?![\\w$])`).test(tailSrc)) return null;
             }
-            // Check if `varName` is referenced as a bare identifier outside this statement (ignoring `.varName`,
+            // Check if `varName` is referenced as a bare identifier including its own initializer (ignoring `.varName`,
             // `varName:` property keys/class fields, `interface`/`type` names, and erased `export { ... }` lists).
             let hasBareRef = false;
             for (let ri = 0; ri < toks.length; ri++) {
-              if (ri >= i && ri <= endIdx) {
-                if (ri < ds && toks[ri].type === 'id' && toks[ri].text === varName && toks[ri - 1]?.text !== '.') return null;
-                continue;
-              }
+              if (ri === ds) continue;
+              if (ri >= i && ri < ds && toks[ri].type === 'id' && toks[ri].text === varName && toks[ri - 1]?.text !== '.') return null;
               if (toks[ri].type === 'id' && toks[ri].text === 'export' && toks[ri + 1]?.text === '{') {
                 const cb = findMatchingBrace(toks, ri + 1);
                 if (cb > ri + 1 && toks[cb + 1]?.text !== 'from') { ri = cb; continue; }
@@ -1961,6 +1956,9 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
               const rt = rhsToks[ri];
               if (rt.type !== 'id' || !exportedVars.has(rt.text)) continue;
               if (rhsToks[ri + 1]?.text === '=>') return null;
+              // A same-named arrow parameter shadows the export inside its body.
+              if (rhs.includes('=>') && (rhsToks[ri - 1]?.text === '(' || rhsToks[ri - 1]?.text === ',') &&
+                  [')', ':', '=', ','].includes(rhsToks[ri + 1]?.text)) return null;
               const rPrev = ri > 0 ? rhsToks[ri - 1] : null;
               const rNext = rhsToks[ri + 1];
               if (rPrev && rPrev.text === '.') continue;

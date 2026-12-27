@@ -177,7 +177,9 @@ function createBuiltinDelegate(
     // The nearest tsconfig is already chosen here, and a missing one means native fields.
     merged.useDefineForClassFields = sem ? sem.definesClassFields : true;
     if (options.experimentalDecorators !== undefined) merged.experimentalDecorators = options.experimentalDecorators;
-    if (options.emitDecoratorMetadata !== undefined) merged.emitDecoratorMetadata = options.emitDecoratorMetadata;
+    if (options.emitDecoratorMetadata !== undefined || options.experimentalDecorators === false) {
+      merged.emitDecoratorMetadata = options.emitDecoratorMetadata ?? false;
+    }
     if (options.jsx !== undefined && TSCONFIG_JSX[options.jsx]) merged.jsx = TSCONFIG_JSX[options.jsx];
     return merged;
   }
@@ -227,10 +229,24 @@ function createBuiltinDelegate(
 
   // esbuild cannot emit decorator metadata, so an error is better than metadata that silently goes missing.
   async function assertKeepsMetadata(delegation: Delegation): Promise<void> {
-    const emitsMetadata = options.emitDecoratorMetadata ?? delegation.sem?.emitDecoratorMetadata;
+    const emitsMetadata = options.emitDecoratorMetadata ?? (options.experimentalDecorators !== false && delegation.sem?.emitDecoratorMetadata);
     if (!delegation.error || !emitsMetadata) return;
     const vite = await (viteModule ??= import('vite') as unknown as Promise<ViteModule>);
     if (typeof vite.transformWithOxc !== 'function') throw delegation.error;
+  }
+
+  function injectJsx(result: PulsecTransformResult, id: string): PulsecTransformResult | Promise<PulsecTransformResult> {
+    const setting = builtin;
+    if (!setting || !setting.jsxInject || !/\.[jt]sx\b/.test(id)) return result;
+    return (viteModule ??= import('vite') as unknown as Promise<ViteModule>).then(({ createFilter }) => {
+      // Match the downstream plugin exactly before taking over its injection.
+      const filter = createFilter(setting.include || DEFAULT_INCLUDE, setting.exclude || DEFAULT_EXCLUDE);
+      const refresh = setting.jsxRefreshInclude || setting.jsxRefreshExclude
+        ? createFilter(setting.jsxRefreshInclude, setting.jsxRefreshExclude)
+        : undefined;
+      if (filter(id) || filter(cleanUrl(id)) || refresh?.(id)) return result;
+      return { ...result, code: `${setting.jsxInject};${result.code}` };
+    });
   }
 
   async function run(
@@ -241,19 +257,7 @@ function createBuiltinDelegate(
   ): Promise<PulsecTransformResult> {
     await assertKeepsMetadata(delegation);
     const result = await runBuiltin(code, delegation, sourceMap, runsInNode);
-    if (!lowersSolidJsx(delegation)) {
-      const setting = builtin;
-      if (!setting || !setting.jsxInject || !/\.[jt]sx\b/.test(delegation.id)) return result;
-      // Match the downstream plugin exactly before taking over its injection.
-      const { createFilter } = await viteModule!;
-      const filter = createFilter(setting.include || DEFAULT_INCLUDE, setting.exclude || DEFAULT_EXCLUDE);
-      const refresh = setting.jsxRefreshInclude || setting.jsxRefreshExclude
-        ? createFilter(setting.jsxRefreshInclude, setting.jsxRefreshExclude)
-        : undefined;
-      const id = delegation.id;
-      if (filter(id) || filter(cleanUrl(id)) || refresh?.(id)) return result;
-      return { ...result, code: `${setting.jsxInject};${result.code}` };
-    }
+    if (!lowersSolidJsx(delegation)) return injectJsx(result, delegation.id);
     // Vite has removed the types and set the class semantics. What is left is JSX for pulsec to lower.
     const file = delegation.virtualId.replace(/\.[jt]sx$/i, '.jsx');
     const lowered = compile(result.code, { file, jsx: 'solid', sourceMap });
@@ -277,7 +281,7 @@ function createBuiltinDelegate(
     },
     transform(engine, code, id, context, ssr) {
       const outcome = engine.resolve(code, id);
-      if (outcome.kind === 'output') return outcome.output;
+      if (outcome.kind === 'output') return injectJsx(outcome.output, id);
       if (outcome.kind === 'skip') return null;
       if (!needsPluginOptions(outcome) && builtinHandles(builtin, id)) return null;
       const consumer = context ? context.environment?.config?.consumer : undefined;

@@ -13,6 +13,24 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/pulsec-type-flow.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/cache" "$work/pal_flow" "$work/pal_ir" "$work/pal_ops" "$work/pal_stmt" "$work/pal_snap" "$work/pal_cache"
 
+# TypeIR has no functional postcondition. Keep the sole observation boundary
+# transparent, including the graph, operand order, fuel and recorded answer.
+stmt=proof/fstar/PulsecStmtCheck.fst
+boundary=$(sed -n '/^fn query_subtype$/,/^}$/p' "$stmt" | sed -n '/^{$/,$p' | tr -s '[:space:]' ' ')
+expected=$(tr -s '[:space:]' ' ' <<'EOF'
+{
+  let res = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                          n_types n_elems n_props src dst fuel;
+  GR.write query (Some (src, dst, fuel, res));
+  res
+}
+EOF
+)
+if [ "$(grep -c 'IR[.]is_subtype' "$stmt")" -ne 1 ] || [ "$boundary" != "$expected" ]; then
+  echo "Unexpected subtype observation boundary in $stmt" >&2
+  exit 1
+fi
+
 for module in PulsecTypeSets PulsecTypeFlow PulsecTypeIR PulsecTypeOps PulsecStmtCheck PulsecV2Snapshot; do
   "$fstar" --report_assumes error --include proof/fstar --cache_checked_modules \
     --cache_dir "$work/cache" "proof/fstar/$module.fst"

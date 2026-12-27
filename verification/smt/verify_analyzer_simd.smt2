@@ -24,10 +24,13 @@
   (ite (= lo #x00) #x40
   (ite (= lo #x02) #x04
   (ite (= lo #x07) #x04
-  (ite (= lo #x0b) #x80
-  (ite (= lo #x0d) #x80
-  (ite (= lo #x0f) #x04
-       #x00)))))))
+  (ite (= lo #x08) #x04
+  (ite (= lo #x09) #x04
+  (ite (= lo #x0a) #x08
+  (ite (= lo #x0b) #xa0
+  (ite (= lo #x0d) #xa0
+  (ite (= lo #x0f) #x0c
+       #x00))))))))))
 
 (define-fun struct_lo_tsx ((lo (_ BitVec 8))) (_ BitVec 8)
   (ite (= lo #x0c) #x08 (struct_lo lo)))
@@ -35,6 +38,7 @@
 (define-fun scalar_struct ((b (_ BitVec 8))) Bool
   (or (bvuge b #x80)
       (= b #x7b) (= b #x7d) (= b #x27) (= b #x22)
+      (= b #x28) (= b #x29) (= b #x5b) (= b #x5d) (= b #x3f) (= b #x3a)
       (= b #x60) (= b #x2f)))
 
 (define-fun neon_struct_hit ((b (_ BitVec 8)) (lo_val (_ BitVec 8))) Bool
@@ -42,7 +46,11 @@
       (not (= (bvand lo_val (hi_bits (bvlshr b #x04))) #x00))))
 
 (define-fun neon_bigram_esm ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
-  (and (= b0 #x69) (= b1 #x6d)))
+  (or (and (= b0 #x66) (= b1 #x75))
+      (and (= b0 #x66) (= b1 #x6f))
+      (and (= b0 #x61) (= b1 #x73))
+      (and (= b0 #x63) (= b1 #x6c))
+      (and (= b0 #x69) (= b1 #x6d))))
 
 (define-fun neon_bigram_cjs ((b0 (_ BitVec 8)) (b1 (_ BitVec 8))) Bool
   (or (neon_bigram_esm b0 b1)
@@ -50,12 +58,13 @@
       (and (= b0 #x6d) (= b1 #x6f))
       (and (= b0 #x65) (= b1 #x78))))
 
-; Scalar stop candidates as ordered byte pairs: im, plus re/mo/ex in CJS mode.
+; Scalar stop candidates as ordered byte pairs: im/fu/fo/as/cl, plus re/mo/ex in CJS mode.
 (define-fun scalar_bigram_esm ((a (_ BitVec 8)) (b (_ BitVec 8))) Bool
-  (= (concat a b) #x696d))
+  (let ((pair (concat a b)))
+    (or (= pair #x696d) (= pair #x6675) (= pair #x666f) (= pair #x6173) (= pair #x636c))))
 (define-fun scalar_bigram_cjs ((a (_ BitVec 8)) (b (_ BitVec 8))) Bool
   (let ((pair (concat a b)))
-    (or (= pair #x696d) (= pair #x7265) (= pair #x6d6f) (= pair #x6578))))
+    (or (scalar_bigram_esm a b) (= pair #x7265) (= pair #x6d6f) (= pair #x6578))))
 
 ; Theorem 1: CJS + non-TSX
 (push)

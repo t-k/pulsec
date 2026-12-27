@@ -319,7 +319,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-3',
+        'check-ts7-4',
         ts7.version,
         ts7.tscPath,
         process.platform,

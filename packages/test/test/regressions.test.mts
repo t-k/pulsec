@@ -204,12 +204,25 @@ test('call matchers show the recorded calls', () => {
   assert.match(failure(() => expect(fn).toHaveBeenCalledTimes(3)).message, /82 more calls/);
 });
 
+class Once {
+  #it: IterableIterator<number>;
+  constructor(...items: number[]) { this.#it = items.values(); }
+  [Symbol.iterator]() { return this.#it; }
+}
+
+test('toHaveBeenCalledWith replays one-shot arguments across calls', () => {
+  const fn = vi.fn();
+  fn(new Once(1));
+  fn(new Once());
+  expect(fn).not.toHaveBeenCalledWith(new Once(2));
+
+  const later = vi.fn();
+  later(new Once(1));
+  later(new Once(2, 3));
+  expect(later).toHaveBeenCalledWith(new Once(2, 3));
+});
+
 test('arrayContaining replays both sides of one-shot comparisons', () => {
-  class Once {
-    #it: IterableIterator<number>;
-    constructor(...items: number[]) { this.#it = items.values(); }
-    [Symbol.iterator]() { return this.#it; }
-  }
   expect([new Once(1), new Once()]).not.toEqual(expect.arrayContaining([new Once(2)]));
   expect([new Once(1), new Once(2, 3)]).toEqual(expect.arrayContaining([new Once(2, 3)]));
   expect([new Once(1, 2), new Once(1)]).toEqual(expect.arrayContaining([new Once(1), new Once(1, 2)]));

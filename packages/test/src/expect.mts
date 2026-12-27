@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
 
 import type { Expectation } from '../index.js';
-import { asymmetric, equals } from './equals.mjs';
+import { asymmetric, equals, equalsAny } from './equals.mjs';
 import { callSite, describeCalls, difference, fail } from './failure.mjs';
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -95,7 +95,7 @@ const checks: Record<string, (actual: any, ...args: any[]) => boolean> = {
   },
   toHaveBeenCalled: x => calls(x).length > 0,
   toHaveBeenCalledTimes: (x, n) => calls(x).length === n,
-  toHaveBeenCalledWith: (x, ...args) => calls(x).some(call => equals(call, args, 'equal')),
+  toHaveBeenCalledWith: (x, ...args) => equalsAny(calls(x), args, 'equal'),
   toHaveBeenLastCalledWith: (x, ...args) => {
     const last = calls(x).at(-1);
     return last !== undefined && equals(last, args, 'equal');

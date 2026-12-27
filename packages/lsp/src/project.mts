@@ -74,7 +74,11 @@ function owns(scope: Scope, directory: string, file: string): boolean {
     return matchesGlob(key, /[.*?]/.test(glob.slice(glob.lastIndexOf('/') + 1)) ? glob : glob + '/**/*')
   }
   const included = scope.include ?? (scope.files ? [] : [join(directory, '**/*')])
-  return included.some(matches) && !scope.exclude?.some(matches)
+  if (!included.some(matches)) return false
+  return !scope.exclude?.some((pattern) => {
+    const glob = pathKey(pattern)
+    return matchesGlob(key, glob) || matchesGlob(key, glob + '/**/*')
+  })
 }
 
 /**

@@ -103,6 +103,7 @@ export interface BundleEntriesResult {
 }
 
 export interface EmitProjectOptions {
+  files?: Record<string, string | Uint8Array>;
   inputs?: string | string[];
   outDir?: string;
   rootDir?: string;
@@ -696,6 +697,16 @@ function toDtsPath(filePath: string): string {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function checkOutputParents(outputs: Map<string, string>): void {
+  for (const dest of outputs.keys()) {
+    for (let parent = path.dirname(dest); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+      if (outputs.has(parent)) {
+        throw new Error(`Output path collision: ${parent} is also a directory required by ${dest}`);
+      }
+    }
+  }
+}
+
 function checkOutputIdentity(seen: Map<string, string>, dest: string): void {
   const stat = fs.statSync(dest, { bigint: true, throwIfNoEntry: false });
   if (!stat) return;
@@ -801,17 +812,23 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     throw new Error('emitProject requires `outDir` (or a tsconfig with outDir)');
   }
 
-  const files = collectTsFiles(inputs);
+  const virtual = options.files && new Map(Object.entries(options.files).map(([name, source]) => [path.resolve(name), source]));
+  const targets = inputs.map(input => path.resolve(input));
+  const files = virtual ? [...virtual.keys()].filter(file =>
+    /\.(?:[cm]?ts|tsx)$/i.test(file) && !/\.d\.(?:[cm]?ts|tsx)$/i.test(file) &&
+    targets.some(target => file === target || (isWithinDir(target, file) &&
+      !path.relative(target, file).split(path.sep).some(part => part === 'node_modules' || part === '.git' || part === 'dist'))),
+  ).sort() : collectTsFiles(inputs);
   if (files.length === 0) {
     return { written: [], skipped: [], diagnostics: [] };
   }
 
   const inferredRoot = options.rootDir
     || (tsconfig && tsconfig.rootDir)
-    || (inputs.length === 1 && fs.statSync(path.resolve(inputs[0])).isDirectory()
+    || (inputs.length === 1 && (virtual ? !virtual.has(targets[0]) : fs.statSync(targets[0]).isDirectory())
       ? path.resolve(inputs[0])
       : process.cwd());
-  const rootDirReal = fs.realpathSync(path.resolve(inferredRoot));
+  const rootDirReal = virtual ? path.resolve(inferredRoot) : fs.realpathSync(path.resolve(inferredRoot));
   const outDirAbs = path.resolve(outDirRaw);
   fs.mkdirSync(outDirAbs, { recursive: true });
   const outDirReal = fs.realpathSync(outDirAbs);
@@ -843,6 +860,8 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
     planned.push({ file: f, dest });
   }
 
+  checkOutputParents(seenDest);
+  checkOutputParents(seenRealDest);
   // Parallel file I/O; skip extra stat syscall when no cache is active.
   const cache = options.cache || null;
   const skipUnchanged = options.skipUnchanged !== false;
@@ -851,6 +870,13 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
   const loaded = await Promise.all(
     planned.map(async p => {
       const key = toPosix(p.file);
+      if (virtual) {
+        const source = virtual.get(p.file)!;
+        const hit = cache?.getMem(key, source);
+        if (hit) cacheHits++;
+        else cacheMisses++;
+        return { ...p, key, mtimeMs: 0, size: source.length, source, cachedResult: hit?.result ?? null };
+      }
       if (cache) {
         const [st, buf] = await Promise.all([fsp.stat(p.file), fsp.readFile(p.file)]);
         const hit = cache.getDisk(key, st.mtimeMs, st.size, buf);
@@ -886,7 +912,8 @@ async function emitProject(options: EmitProjectOptions): Promise<EmitProjectResu
       const item = toEmitMeta[i];
       const res = emitted[i];
       resultsByFile.set(item.key, res);
-      if (cache) cache.setDisk(item.key, item.mtimeMs, item.size, res, toEmit[i].source);
+      if (virtual) cache?.setMem(item.key, toEmit[i].source, res);
+      else if (cache) cache.setDisk(item.key, item.mtimeMs, item.size, res, toEmit[i].source);
     }
   }
 
@@ -945,6 +972,9 @@ async function buildDeclarations(
   if (options.bundle) {
     const entries = options.entries || (options.entry ? [options.entry] : null);
     if (!entries) throw new Error('buildDeclarations({ bundle: true }) requires `entry` or `entries`');
+    if (options.out && Object.keys(entries).length !== 1) {
+      throw new Error('buildDeclarations with `out` requires exactly one entry');
+    }
     const res = await bundleEntries({
       entries,
       files: options.files,
@@ -993,6 +1023,8 @@ async function buildDeclarations(
           seenRealDest.set(canonicalDest, name);
           plannedWrites.push({ name, dest });
         }
+        checkOutputParents(seenDest);
+        checkOutputParents(seenRealDest);
         await Promise.all(
           plannedWrites.map(async ({ name, dest }) => {
             fs.mkdirSync(path.dirname(dest), { recursive: true });

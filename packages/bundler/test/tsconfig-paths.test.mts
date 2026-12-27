@@ -206,3 +206,40 @@ test('.jsx substitutions follow HMR priority on disk and in memory', async () =>
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+for (const [label, spec, sources] of [
+  ['directory import', './q/', { 'q.ts': 'export const x = 0', 'q/index.ts': 'export const x = 1' }],
+  ['explicit paths target', 'ui', {
+    'tsconfig.json': '{"compilerOptions":{"paths":{"ui":["./ui.jsx"]}}}',
+    'ui.jsx': 'export const x = 1', 'ui.tsx': 'export const x = 0',
+  }],
+  ['root exports array', 'pkg', {
+    'node_modules/pkg/package.json': '{"exports":["./a.js"]}',
+    'node_modules/pkg/a.js': 'export const x = 1',
+  }],
+  ['imports manifest origin', '#dep', {
+    'package.json': '{"imports":{"#dep":"pkg"}}',
+    'node_modules/pkg/index.js': 'export const x = 1',
+    'src/node_modules/pkg/index.js': 'export const x = 0',
+  }],
+] as const) {
+  test(label + ' on disk and in memory', async () => {
+    const entry = spec === '#dep' ? 'src/main.ts' : 'main.ts';
+    const files = { ...sources, [entry]: `export { x as default } from "${spec}";` };
+    const cwd = project(files);
+    try {
+      assert.equal(await load(bundle({ entry, files }).code), 1);
+      assert.equal(await load(bundle({ entry, cwd }).code), 1);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+test('missing exports target cannot fall back to the private file', () => {
+  assert.throws(() => bundle({ entry: 'main.ts', files: {
+    'main.ts': 'export { x } from "pkg/x"',
+    'node_modules/pkg/package.json': '{"exports":{"./x":"./dist/x.js"}}',
+    'node_modules/pkg/x.js': 'export const x = 0',
+  } }), /Could not resolve 'pkg\/x'/);
+});

@@ -6948,3 +6948,11 @@ test('review regression: imported __proto__ shorthand creates an own data proper
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('new constructs the result of a tag called with its namespace receiver', async () => {
+  const { code } = bundle({ entry: 'main.mjs', files: {
+    'main.mjs': 'import * as ns from "./dep.mjs"; export default (new ns.tag`x`).value;',
+    'dep.mjs': 'export function tag() { const ok = this !== undefined; return class { value = ok }; }',
+  } });
+  assert.equal((await import('data:text/javascript,' + encodeURIComponent(code))).default, true);
+});

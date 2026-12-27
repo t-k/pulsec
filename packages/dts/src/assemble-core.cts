@@ -207,10 +207,8 @@ function resolveModuleSpec(fromFile: string, spec: string, fileMap: FileMap): st
     candidates.push(base);
     candidates.push(
       `${base}.ts`, `${base}.tsx`, `${base}.d.ts`,
-      `${base}.mts`, `${base}.cts`, `${base}.d.mts`, `${base}.d.cts`,
-    );
-    candidates.push(
       `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`,
+      `${base}.mts`, `${base}.cts`, `${base}.d.mts`, `${base}.d.cts`,
       `${base}/index.mts`, `${base}/index.cts`, `${base}/index.d.mts`, `${base}/index.d.cts`,
     );
   };
@@ -959,7 +957,7 @@ function parseDtsModule(
               k++;
             }
           }
-          if (tokens[k] && tokens[k].kind === 'p' && tokens[k].ch === '*' && defLocal === null) {
+          if (tokens[k] && tokens[k].kind === 'p' && tokens[k].ch === '*' && (defLocal === null || tokens[k - 1]?.ch === ',')) {
             if (isKwToken(tokens[k + 1], 'as') && tokens[k + 2] && tokens[k + 2].kind === 'id') {
               nsLocal = tokens[k + 2].value!;
               k += 3;
@@ -995,6 +993,15 @@ function parseDtsModule(
               }
               continue;
             }
+          }
+        }
+      }
+
+      // Reject unparsed static imports before they can be retained as raw declarations.
+      if (isKwToken(tokens[0], 'import') && tokens[1]?.kind !== 'str') {
+        for (const spec of scanModuleSpecifiers(rawStmt, null)) {
+          if (!resolveOne(spec).external) {
+            diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Bundled declaration still references internal module "${spec}"`, start, end: start + rawStmt.length });
           }
         }
       }
@@ -1525,8 +1532,23 @@ function declarationLocals(tokens: DeclToken[]): (name: string, index: number) =
   return (name: string, index: number): boolean => header.has(name) || bodies.some(([s, e, names]) => s < index && index < e && names.has(name));
 }
 
-function scanReferenceNames(text: string, visit: (name: string) => void): void {
+function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>): void {
   const tokens = tokenizeDeclaration(text);
+  // Reserve potential type parameters even on nested signatures. A type argument
+  // can look like a parameter here, in which case a fresh alias is also safe.
+  if (inlineReserved && text.includes('import') && text.includes('<')) {
+    let angle = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.p === 60) angle++;
+      else if (token.p === 62 && tokens[i - 1]?.p !== 61) angle--;
+      else if (angle > 0 && token.id) {
+        let j = i - 1;
+        while (tokens[j]?.id && TYPE_PARAMETER_MODIFIERS.has(tokens[j].id!)) j--;
+        if (tokens[j]?.p === 60 || tokens[j]?.p === 44) inlineReserved.add(token.id);
+      }
+    }
+  }
   const isLocal = declarationLocals(tokens);
   for (let i = 0; i < tokens.length; i++) {
     const name = tokens[i].id;
@@ -1584,7 +1606,7 @@ function reserveGlobalReferences(
     for (const d of modules.get(file)!.decls) {
       scanReferenceNames(d.raw, name => {
         if (!own.has(name) && isCandidate(name)) (mentioned ||= new Set()).add(name);
-      });
+      }, usedGlobalNames);
     }
     if (!mentioned) continue;
     const found = globalReferences(dtsByFile.get(file)!, name => mentioned!.has(name), bindCache) ?? mentioned;
@@ -3754,37 +3776,6 @@ function assembleBundle(
   // 7. Emit final bundled `.d.ts`.
   const chunks: string[] = [];
 
-  // 7a. External bare imports (sorted deterministically by specifier + attrs).
-  const bySpec = new Map<string, { spec: string; attrs: string; def: ExtBindingRec | null; ns: ExtBindingRec | null; named: ExtBindingRec[] }>();
-  for (const rec of extBindings.values()) {
-    const sk = `${rec.spec}\0${rec.attrs || ''}`;
-    let b = bySpec.get(sk);
-    if (!b) {
-      b = { spec: rec.spec, attrs: rec.attrs || '', def: null, ns: null, named: [] };
-      bySpec.set(sk, b);
-    }
-    if (rec.kind === 'default') b.def = rec;
-    else if (rec.kind === 'ns') b.ns = rec;
-    else b.named.push(rec);
-  }
-  for (const sk of Array.from(bySpec.keys()).sort()) {
-    const b = bySpec.get(sk)!;
-    const attrSuffix = b.attrs || '';
-    if (b.def) {
-      chunks.push(`import ${b.def.isType ? 'type ' : ''}${b.def.globalLocal} from ${JSON.stringify(b.spec)}${attrSuffix};`);
-    }
-    if (b.ns) {
-      chunks.push(`import ${b.ns.isType ? 'type ' : ''}* as ${b.ns.globalLocal} from ${JSON.stringify(b.spec)}${attrSuffix};`);
-    }
-    if (b.named.length > 0) {
-      const allType = b.named.every(it => it.isType);
-      const rendered = b.named.map(it => {
-        const prefix = !allType && it.isType ? 'type ' : '';
-        return it.imported === it.globalLocal ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${it.globalLocal}`;
-      });
-      chunks.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(b.spec)}${attrSuffix};`);
-    }
-  }
   const extHelperChunkEndIdx = chunks.length + extHelperChunks.length;
   let extHelperFlushed = 0;
   for (; extHelperFlushed < extHelperChunks.length; extHelperFlushed++) {
@@ -4247,7 +4238,39 @@ function assembleBundle(
     chunks.push('export {};');
   }
 
-  const code = chunks.join('\n') + '\n';
+  // Inline queries can introduce external bindings until the last declaration is rewritten.
+  const imports: string[] = [];
+  const bySpec = new Map<string, { spec: string; attrs: string; def: ExtBindingRec | null; ns: ExtBindingRec | null; named: ExtBindingRec[] }>();
+  for (const rec of extBindings.values()) {
+    const sk = `${rec.spec}\0${rec.attrs || ''}`;
+    let b = bySpec.get(sk);
+    if (!b) {
+      b = { spec: rec.spec, attrs: rec.attrs || '', def: null, ns: null, named: [] };
+      bySpec.set(sk, b);
+    }
+    if (rec.kind === 'default') b.def = rec;
+    else if (rec.kind === 'ns') b.ns = rec;
+    else b.named.push(rec);
+  }
+  for (const sk of Array.from(bySpec.keys()).sort()) {
+    const b = bySpec.get(sk)!;
+    const attrSuffix = b.attrs || '';
+    if (b.def) {
+      imports.push(`import ${b.def.isType ? 'type ' : ''}${b.def.globalLocal} from ${JSON.stringify(b.spec)}${attrSuffix};`);
+    }
+    if (b.ns) {
+      imports.push(`import ${b.ns.isType ? 'type ' : ''}* as ${b.ns.globalLocal} from ${JSON.stringify(b.spec)}${attrSuffix};`);
+    }
+    if (b.named.length > 0) {
+      const allType = b.named.every(it => it.isType);
+      const rendered = b.named.map(it => {
+        const prefix = !allType && it.isType ? 'type ' : '';
+        return it.imported === it.globalLocal ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${it.globalLocal}`;
+      });
+      imports.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(b.spec)}${attrSuffix};`);
+    }
+  }
+  const code = imports.concat(chunks).join('\n') + '\n';
   // Synthetic namespace members can be emitted outside the declaration pass.
   if (code.includes('import') && code.includes('(')) {
     scanModuleSpecifiers(code, ({ spec }) => {

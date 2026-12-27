@@ -256,11 +256,14 @@ function ensurePool(size: number): WorkerSlot[] {
   return pool.slice(0, size);
 }
 
-function extractSharedOptions(options: unknown): Record<string, unknown> | undefined {
+function snapshotBatchOptions(options: unknown): Record<string, unknown> | undefined {
   if (options === undefined || options === null) return undefined;
   if (typeof options !== 'object') throw new TypeError('Expected options to be an object');
-  const { concurrency: _c, idleTimeout: _t, ...rest } = snapshotCompileOptions(options as Record<string, unknown>);
-  return rest;
+  const snapshot = snapshotCompileOptions(options as Record<string, unknown>);
+  for (const key of ['concurrency', 'idleTimeout', 'scheduling']) {
+    if (!Object.prototype.hasOwnProperty.call(snapshot, key) && key in options) snapshot[key] = (options as Record<string, unknown>)[key];
+  }
+  return snapshot;
 }
 
 async function compileBatch(
@@ -273,15 +276,19 @@ async function compileBatch(
     throw new TypeError('Expected an array of { file, source } entries');
   }
   const n = entries.length;
-  const rawOptions = extractSharedOptions(options);
+  const rawOptions = snapshotBatchOptions(options);
   const scheduling = rawOptions?.scheduling;
   if (scheduling !== undefined && scheduling !== 'bytes' && scheduling !== 'history') {
     throw new TypeError("scheduling must be 'bytes' or 'history'");
   }
-  if (rawOptions) delete rawOptions.scheduling;
+  const rawConcurrency = rawOptions?.concurrency;
+  const rawIdleTimeout = rawOptions?.idleTimeout;
+  if (rawOptions) {
+    delete rawOptions.scheduling;
+    delete rawOptions.concurrency;
+    delete rawOptions.idleTimeout;
+  }
   const sharedOptions = rawOptions && Object.keys(rawOptions).length ? rawOptions : undefined;
-  const rawConcurrency = options && typeof options === 'object' ? options.concurrency : undefined;
-  const rawIdleTimeout = options && typeof options === 'object' ? options.idleTimeout : undefined;
   if (rawIdleTimeout !== undefined) {
     if (typeof rawIdleTimeout !== 'number' || !Number.isFinite(rawIdleTimeout) || rawIdleTimeout < 0) {
       throw new TypeError('idleTimeout must be a non-negative finite number');

@@ -4742,3 +4742,45 @@ test('Solid child insertion is independent of a local Array', () => {
   new Function('_pSolid', body)({ template: () => () => ({}), insert: (_, child) => children.push(child), spread() {} });
   assert.deepEqual(children, ['ok']);
 });
+
+test('namespace materialization distinguishes type aliases, updates and ambient values', async () => {
+  for (const [statement, expected] of [['type++;', 1], ['type = 3;', 3]] as const) {
+    const { code } = compile(`export let type = 0; export namespace N { ${statement} }`, { file: 'update.mts' });
+    assert.ok(code);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code));
+    assert.equal(mod.type, expected);
+    assert.deepEqual(mod.N, {});
+  }
+  for (const member of ['export declare const z: number;', 'declare function f(): void;', 'export declare type T = number;']) {
+    const { code } = compile(`export namespace N { ${member} }`, { file: 'ambient.mts' });
+    assert.ok(code);
+    const mod = await import('data:text/javascript,' + encodeURIComponent(code));
+    assert.deepEqual(mod.N, member.includes('type') ? undefined : {});
+  }
+});
+
+test('namespace JSX reads exported variables in children and call arguments', async () => {
+  const source = '/*' + 'x'.repeat(2048) + '*/\nconst x = 7; const id = (v: number) => v; export namespace N { export let x = 1; export const view = <div title={id(x)}>{x}</div>; }';
+  const { code } = compile(source, { file: 'view.tsx' });
+  assert.ok(code);
+  const runtime = 'data:text/javascript,' + encodeURIComponent('export function jsx(tag, props) { return { props }; }');
+  const { N } = await import('data:text/javascript,' + encodeURIComponent(code.replace('react/jsx-runtime', runtime)));
+  assert.deepEqual(N.view.props, { title: 1, children: 1 });
+});
+
+test('namespace initializers capture their own export and publish only binding names', async () => {
+  const { lowerNamespacesAndEnums } = createRequire(import.meta.url)('../dist/compiler-ts-lower.cjs');
+  const recursive = 'const f = (n: number) => 7; export namespace N { export const f = (n: number): number => n ? f(n - 1) : 1; }';
+  assert.match(lowerNamespacesAndEnums(recursive, true).code, /N\.f\(n - 1\)/);
+  const pattern = 'const k = "x", d = 2; export namespace N { export const { [k]: v, nested: [a = d + d] } = { x: 1, nested: [] }; }';
+  const lowered = lowerNamespacesAndEnums(pattern, true).code;
+  assert.match(lowered, /N\.v = v/);
+  assert.doesNotMatch(lowered, /N\.(?:k|d)\b/);
+  for (const source of [recursive, pattern]) {
+    const { code } = compile(source, { file: 'bindings.tsx' });
+    assert.ok(code);
+    const { N } = await import('data:text/javascript,' + encodeURIComponent(code));
+    if (source === recursive) assert.equal(N.f(2), 1);
+    else assert.deepEqual(N, { v: 1, a: 4 });
+  }
+});

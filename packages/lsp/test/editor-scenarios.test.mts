@@ -491,3 +491,35 @@ test('rules that are passed in a wrong shape are logged and do not end the serve
     }
   }
 })
+
+test('#44 the owning parent keeps its paths when a reference also includes the importer', (t) => {
+  const source = 'import "@b"\n'
+  const ws = workspace(t, {
+    'tsconfig.json': { include: ['src'], references: [{ path: './child.json' }], compilerOptions: { paths: { '@b': ['./src/b.ts'] } } },
+    'child.json': { include: ['src'], compilerOptions: { paths: { '@b': ['./stub.ts'] } } },
+    'src/a.ts': source,
+    'src/b.ts': 'import "./a"\n',
+    'stub.ts': 'export {}',
+  })
+  assert.equal(new ProjectLocator().tsconfigFor(ws.at('src/a.ts'), ws.dir), ws.at('tsconfig.json'))
+  const found = diagnoseDocument(ws.uri('src/a.ts'), source, { roots: [ws.dir], check: false, lint: false })
+  assert.ok(codes(found).includes('pulsec/no-circular-dependency'))
+})
+
+test('#45 without the compiler a wildcard exclusion applies to the entire matching directory', (t) => {
+  const ws = workspace(t, {
+    'tsconfig.json': { files: [], references: [{ path: './first.json' }, { path: './second.json' }] },
+    'first.json': { include: ['src'], exclude: ['src/generated*'] },
+    'second.json': { include: ['src'] },
+  })
+  const before = process.env.PULSEC_TS_PATH
+  process.env.PULSEC_TS_PATH = ws.at('missing.cjs')
+  t.after(() => {
+    if (before === undefined) delete process.env.PULSEC_TS_PATH
+    else process.env.PULSEC_TS_PATH = before
+  })
+  const locator = new ProjectLocator()
+  assert.equal(locator.tsconfigFor(ws.at('src/generated/a.ts'), ws.dir), ws.at('second.json'))
+  assert.equal(locator.tsconfigFor(ws.at('src/generated2/sub/a.ts'), ws.dir), ws.at('second.json'))
+  assert.equal(locator.tsconfigFor(ws.at('src/regular/a.ts'), ws.dir), ws.at('first.json'))
+})

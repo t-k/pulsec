@@ -221,3 +221,14 @@ test('batch and project preserve inherited and non-enumerable strict options', a
     for (const result of await api.compileBatch([{ source, options }, { source, options }], { concurrency })) check(result);
   }
 });
+
+test('batch options are read once, including inherited scheduling', async () => {
+  const reads = { concurrency: 0, idleTimeout: 0, scheduling: 0 };
+  const options = Object.create({ get scheduling() { reads.scheduling++; return 'history'; } }, {
+    concurrency: { enumerable: true, get() { reads.concurrency++; return 1; } },
+    idleTimeout: { enumerable: true, get() { reads.idleTimeout++; return 1000; } },
+  });
+  await api.compileBatch([], options);
+  assert.deepEqual(reads, { concurrency: 1, idleTimeout: 1, scheduling: 1 });
+  await assert.rejects(api.compileBatch([], Object.create({ scheduling: 'invalid' })), /scheduling/);
+});

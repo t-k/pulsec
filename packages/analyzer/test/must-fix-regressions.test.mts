@@ -565,3 +565,37 @@ test('#60 cyclic star exports retain names for both entry points', () => {
     for (const file of entry) assert.deepEqual(nodes.filter(n => n.file === file).map(n => n.name).sort(), ['x', 'y']);
   }
 });
+
+test('#20 type-only import equals selects require independently of the type edge', () => {
+  const files = {
+    'a.ts': 'import type T = require("p"); import type { U } from "p";',
+    'node_modules/p/package.json': JSON.stringify({ exports: { import: './esm.d.ts', require: './cjs.d.ts' } }),
+    'node_modules/p/esm.d.ts': '',
+    'node_modules/p/cjs.d.ts': '',
+  };
+  const graph = buildDependencyGraph({ entry: 'a.ts', files, resolveNodeModules: true, includeRequires: false });
+  assert.deepEqual(graph.getDependencies('a.ts'), ['node_modules/p/cjs.d.ts', 'node_modules/p/esm.d.ts']);
+  assert.deepEqual(graph.getDependencies('a.ts', { includeTypeOnly: false }), []);
+});
+
+test('#21 bare package exports prefer declarations only for declaration importers', () => {
+  const fileMap = {
+    'a.d.ts': '', 'a.ts': '',
+    'node_modules/p/package.json': '{"exports":"./index.js"}',
+    'node_modules/p/index.js': '', 'node_modules/p/index.d.ts': '',
+  };
+  const resolver = createResolver({ fileMap, resolveNodeModules: true });
+  assert.equal(resolver.resolve('a.d.ts', 'p').path, 'node_modules/p/index.d.ts');
+  assert.equal(resolver.resolve('a.ts', 'p').path, 'node_modules/p/index.js');
+});
+
+test('#22 only immediate reads before class initialization trigger the TDZ', () => {
+  const status = (source: string) => analyzeModule(source, { file: 'a.ts' }).sideEffectStatus;
+  assert.notEqual(status('class C { static self = C }'), 'effectful');
+  assert.equal(status('class A { static other = C } class C {}'), 'effectful');
+  for (const declaration of ['class C {}', 'export class C {}', 'export default class C {}']) {
+    assert.equal(status('export const x = C; ' + declaration), 'effectful', declaration);
+    assert.equal(status(declaration + ' export const x = C;'), 'pure', declaration);
+    assert.equal(status('export const x = () => C; ' + declaration), 'pure', declaration);
+  }
+});

@@ -240,6 +240,7 @@ schedule_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla" 0
 schedule_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla" 0
 schedule_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla" 0
 schedule_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla" 0
+schedule_tlc_negative "BundlerHmrProtocolEpoch" "BundlerHmrProtocol.epoch.cfg" "BundlerHmrProtocol.tla" "PatchContinuity"
 schedule_tlc_negative "BundlerHmrProtocolStale" "BundlerHmrProtocol.stale.cfg" "BundlerHmrProtocol.tla" "PatchContinuity"
 schedule_tlc "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla" 1
 schedule_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla" 0
@@ -274,9 +275,9 @@ schedule_tlc "CNativePool" "packages/check/c-native/test/Pool.cfg" "packages/che
 schedule_tlc "CNativeTag" "packages/check/c-native/test/Tag.cfg" "packages/check/c-native/test/Tag.tla" 0
 schedule_tlc "CNativeVariants" "packages/check/c-native/test/Variants.cfg" "packages/check/c-native/test/Variants.tla" 0
 
-find verification/tla -type f \( -name '*.tla' -o -name '*.cfg' \) -print >"$tmp/discovered"
+find verification/tla packages/check/c-native/test -type f \( -name '*.tla' -o -name '*.cfg' \) -print >"$tmp/discovered"
 sort -u "$tmp/discovered" >"$tmp/expected"
-grep '^verification/tla/' "$tmp/files" | sort -u >"$tmp/registered"
+sort -u "$tmp/files" >"$tmp/registered"
 if ! diff -u "$tmp/expected" "$tmp/registered"; then
   echo "TLA+ model/config registration mismatch" >&2
   exit 1

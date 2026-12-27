@@ -656,10 +656,11 @@ static inline bool bnd_rt(tmt_min_buf_t *b, const bnd_helper_names_t *hn, const 
 
 static const char *const JSX_REMAPS[] = { ".tsx", ".ts", ".jsx", ".js" };
 
-static char *resolver_probe(bnd_resolver_t *r, const char *base) {
+static char *resolver_probe(bnd_resolver_t *r, const char *base, bool directory_only) {
   static const char *const EXTS[] = { ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" };
   size_t bl = strlen(base);
 
+  if (directory_only) goto directory_index;
   /* 1. TS ESM extension remap (.js -> .ts/.tsx/.js, .mjs -> .mts/.mjs, .cjs -> .cts/.cjs) */
   if (bl >= 3U && strcmp(base + bl - 3U, ".js") == 0) {
     static const char *const REMAPS[] = { ".ts", ".tsx", ".js" };
@@ -716,6 +717,7 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
     free(cand);
   }
 
+directory_index:
   /* 3. Directory index.* */
   for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
     char *cand = (char *)malloc(bl + 7U + strlen(EXTS[i]));
@@ -1113,7 +1115,7 @@ static uint32_t pkg_json_collect_export_targets(const char *s, size_t len, const
     if (strcmp(key, "exports") == 0) {
       has_exports = true;
       if (json_skip_ws(s, len, &pos)) {
-        if (s[pos] == '"' && is_root) {
+        if ((s[pos] == '"' || s[pos] == '[') && is_root) {
           json_collect_export_targets(s, len, &pos, 0, is_require, "", out_targets, out_conds, &cnt, max_targets, out_overflow);
         } else if (s[pos] == '{') {
           size_t saved = pos;
@@ -1303,8 +1305,9 @@ static char *pkg_json_resolve_imports(const tmt_bnd_options_t *opts, const char 
  * `main` for an import and `main` then `module` for a require, after `browser` when the platform is the browser.
  * If `exports` is present and blocks/omits `subpath` (e.g. `"./internal": null`), sets `*exports_blocked = true`. */
 static char *pkg_json_resolve_entry(const tmt_bnd_options_t *opts, const char *s, size_t len, const char *subpath, bool is_require,
-                                    bool *exports_blocked, bool *out_env_cond, bool *out_oom) {
+                                    bool *exports_blocked, bool *out_has_exports, bool *out_env_cond, bool *out_oom) {
   *exports_blocked = false;
+  *out_has_exports = false;
   if (out_env_cond) *out_env_cond = false;
   size_t pos = 0;
   if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return NULL;
@@ -1326,7 +1329,7 @@ static char *pkg_json_resolve_entry(const tmt_bnd_options_t *opts, const char *s
     if (strcmp(key, "exports") == 0) {
       has_exports = true;
       if (json_skip_ws(s, len, &pos)) {
-        if (s[pos] == '"' && is_root) {
+        if ((s[pos] == '"' || s[pos] == '[') && is_root) {
           free(exp_match); exp_match = json_extract_export_target(opts, s, len, &pos, 0, is_require, false, &target_blocked, out_env_cond, &oom);
         } else if (s[pos] == '{') {
           size_t saved = pos;
@@ -1403,6 +1406,7 @@ static char *pkg_json_resolve_entry(const tmt_bnd_options_t *opts, const char *s
     if (out_env_cond) *out_env_cond = true;
     return NULL;
   }
+  *out_has_exports = has_exports;
   if (has_exports) {
     free(f_module); free(f_browser); free(f_main);
     char *chosen = exp_match || exact_seen ? exp_match : pat_match;
@@ -1532,7 +1536,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
     char *joined = path_join_norm(dir, spec);
     free(dir);
     if (!joined) { r->oom = true; return NULL; }
-    char *found = resolver_probe(r, joined);
+    char *found = resolver_probe(r, joined, spec[strlen(spec) - 1U] == '/');
     free(joined);
     return found;
   }
@@ -1546,7 +1550,6 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
       if (pkg_json) {
         uint32_t plen = 0;
         uint8_t *pdata = resolver_read_file_m(r, pkg_json, &plen);
-        free(pkg_json);
         if (pdata) {
           bool imp_oom = false;
           bool imp_env = false;
@@ -1558,21 +1561,24 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
             char *found = NULL;
             if (is_relative_spec(target)) {
               char *joined = path_join_norm(cur, target);
-              if (joined) { found = resolver_probe(r, joined); free(joined); }
+              if (joined) { found = resolver_probe(r, joined, target[0] && target[strlen(target) - 1U] == '/'); free(joined); }
               else r->oom = true;
             } else if (target[0] != '#') {
               bool rec_env = false;
-              found = resolver_resolve_path(r, from_file, target, is_require, out_blocked, &rec_env);
+              found = resolver_resolve_path(r, pkg_json, target, is_require, out_blocked, &rec_env);
               if (out_env_cond && (imp_env || rec_env)) *out_env_cond = true;
             }
             free(target);
+            free(pkg_json);
             free(cur);
             return found;
           }
           if (out_blocked) *out_blocked = true;
+          free(pkg_json);
           free(cur);
           return NULL;
         }
+        free(pkg_json);
       }
       char *parent = path_dirname(cur);
       if (!parent) r->oom = true;
@@ -1615,8 +1621,8 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
               uint8_t *pdata = resolver_read_file_m(r, pkg_json, &plen);
               free(pkg_json);
               if (pdata) {
-                bool exports_blocked = false, entry_oom = false;
-                char *target = pkg_json_resolve_entry(r->opts, (const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, out_env_cond,
+                bool exports_blocked = false, has_exports = false, entry_oom = false;
+                char *target = pkg_json_resolve_entry(r->opts, (const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, &has_exports, out_env_cond,
                                                       &entry_oom);
                 if (entry_oom) r->oom = true;
                 free(pdata);
@@ -1628,13 +1634,19 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
                 }
                 if (target) {
                   char *joined = path_join_norm(pkg_dir, target);
+                  bool directory_only = target[0] && target[strlen(target) - 1U] == '/';
                   free(target);
                   if (!joined) r->oom = true;
                   if (joined) {
-                    char *found = resolver_probe(r, joined);
+                    char *found = resolver_probe(r, joined, directory_only);
                     free(joined);
                     if (found) { free(pkg_dir); free(nm); free(cur); free(pkg_name); free(subpath); return found; }
                   }
+                }
+                if (has_exports) {
+                  if (out_blocked) *out_blocked = true;
+                  free(pkg_dir); free(nm); free(cur); free(pkg_name); free(subpath);
+                  return NULL;
                 }
               }
             }
@@ -1645,7 +1657,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         free(nm);
         if (!pkg_base) r->oom = true;
         if (pkg_base) {
-          char *found = resolver_probe(r, pkg_base);
+          char *found = resolver_probe(r, pkg_base, spec[strlen(spec) - 1U] == '/');
           free(pkg_base);
           if (found) { free(cur); free(pkg_name); free(subpath); return found; }
         }
@@ -1708,6 +1720,7 @@ static uint32_t resolver_collect_export_paths(bnd_resolver_t *r, const char *fro
             size_t pkg_dir_len = strlen(pkg_dir);
             for (uint32_t i = 0; i < raw_cnt; i++) {
               char *joined = path_join_norm(pkg_dir, raw_targets[i]);
+              bool directory_only = raw_targets[i][0] && raw_targets[i][strlen(raw_targets[i]) - 1U] == '/';
               free(raw_targets[i]);
               if (!joined || strncmp(joined, pkg_dir, pkg_dir_len) != 0 ||
                   (joined[pkg_dir_len] != '/' && joined[pkg_dir_len] != '\\')) {
@@ -1718,7 +1731,7 @@ static uint32_t resolver_collect_export_paths(bnd_resolver_t *r, const char *fro
                 for (uint32_t k = i + 1U; k < raw_cnt; k++) { free(raw_targets[k]); free(raw_conds[k]); }
                 break;
               }
-              char *found = resolver_probe(r, joined);
+              char *found = resolver_probe(r, joined, directory_only);
               free(joined);
               if (!found) {
                 free(raw_conds[i]);
@@ -1790,10 +1803,15 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
     memcpy(joined, target, head);
     memcpy(joined + head, spec + before, fill);
     strcpy(joined + head + fill, hole ? hole + 1 : "");
+    bool directory_only = joined[0] && joined[strlen(joined) - 1U] == '/';
     char *base = normalize_posix_path(joined);
     free(joined);
     if (!base) { r->oom = true; return NULL; }
-    char *file = resolver_probe(r, base);
+    /* Only a literal extension in the mapping overrides normal TS substitution. */
+    const char *ext = strrchr(target, '.');
+    bool exact = !directory_only && ext && !strpbrk(ext, "/*") && resolver_file_exists(r, base);
+    char *file = exact ? bnd_strdup(base) : resolver_probe(r, base, directory_only);
+    if (exact && !file) r->oom = true;
     if (!file && !r->oom) {
       /* Declarations alone describe a module that exists elsewhere */
       if (path_is_decl_file(base)) has_declaration = true;
@@ -2699,13 +2717,14 @@ static bool disk_file_exists_ro(const char *p) {
   return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static char *resolver_probe_disk_ro(const char *base) {
+static char *resolver_probe_disk_ro(const char *base, bool directory_only) {
   static const char *const EXTS[] = { ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" };
   size_t bl = strlen(base);
   char sbuf[1024];
   char *cand = (bl + 20U < sizeof(sbuf)) ? sbuf : (char *)malloc(bl + 20U);
   if (!cand) return NULL;
   char *found = NULL;
+  if (directory_only) { memcpy(cand, base, bl); goto directory_index; }
 
   if (bl >= 3U && strcmp(base + bl - 3U, ".js") == 0) {
     static const char *const REMAPS[] = { ".ts", ".tsx", ".js" };
@@ -2744,6 +2763,7 @@ static char *resolver_probe_disk_ro(const char *base) {
     strcpy(cand + bl, EXTS[i]);
     if (disk_file_exists_ro(cand)) { found = bnd_strdup(cand); goto done; }
   }
+directory_index:
   memcpy(cand + bl, "/index", 6U);
   for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
     strcpy(cand + bl + 6U, EXTS[i]);
@@ -2839,7 +2859,7 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
         if (dup) continue;
         char *joined = path_join_norm(dir, spec);
         if (joined) {
-          m->reqs[r].resolved_path = resolver_probe_disk_ro(joined);
+          m->reqs[r].resolved_path = resolver_probe_disk_ro(joined, spec[strlen(spec) - 1U] == '/');
           free(joined);
         }
       }
@@ -3729,9 +3749,9 @@ static bool bnd_parse_ns_prop_access(bnd_destr_memo_t *memo, const uint8_t *js, 
   if (out_prop_end) *out_prop_end = pe;
   if (out_is_call) {
     bool is_new = (ref_flags & BND_REF_PREV_NEW) != 0;
-    bool direct_call = (op < js_len && (js[op] == '(' || js[op] == '`'));
+    bool direct_call = op < js_len && js[op] == '(';
     bool opt_call = (op + 1U < js_len && js[op] == '?' && js[op + 1U] == '.');
-    *out_is_call = !is_new && (direct_call || opt_call);
+    *out_is_call = (op < js_len && js[op] == '`') || (!is_new && (direct_call || opt_call));
   }
   return true;
 }
@@ -11697,7 +11717,8 @@ static bool tmt_bundle_load_graph(TmtBundleCtx *c) {
       ? normalize_posix_path(opts->entries[i])
       : path_join_norm(opts->cwd ? opts->cwd : ".", opts->entries[i]);
     if (!ep) { out->error_message = bnd_strdup("Out of memory"); return false; }
-    char *probed = resolver_probe(&g->resolver, ep);
+    const char *entry = opts->entries[i];
+    char *probed = resolver_probe(&g->resolver, ep, entry[0] && entry[strlen(entry) - 1U] == '/');
     free(ep);
     if (!probed || g->resolver.oom) {
       free(probed);

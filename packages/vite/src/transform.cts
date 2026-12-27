@@ -582,7 +582,10 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
   const explicitTarget = options.target !== undefined || options.jsx === 'solid';
   const explicitJsx = options.jsx !== undefined;
   const explicitExpDec = options.experimentalDecorators !== undefined;
-  const explicitEmitMeta = options.emitDecoratorMetadata !== undefined;
+  if (options.experimentalDecorators === false && options.emitDecoratorMetadata === true) {
+    throw new Error('[pulsec] emitDecoratorMetadata requires experimentalDecorators');
+  }
+  const explicitEmitMeta = options.emitDecoratorMetadata !== undefined || options.experimentalDecorators === false;
 
   const isDefaultBase =
     compileBase.mode === 'transform' &&
@@ -921,6 +924,29 @@ function resolveTsconfigExtends(fromDir: string, spec: string, inputs: Map<strin
     }
     return null;
   }
+  // Node resolves JavaScript main entries before TypeScript config defaults.
+  const parts = spec.split('/');
+  if (parts.length === (spec.startsWith('@') ? 2 : 1)) {
+    for (let dir = fromDir; ; dir = path.dirname(dir)) {
+      const root = path.join(dir, 'node_modules', spec);
+      const manifest = path.join(root, 'package.json');
+      inputs.set(manifest, configStamp(manifest));
+      const candidates = [path.join(root, 'tsconfig.json')];
+      if (inputs.get(manifest)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+          if (typeof pkg.tsconfig === 'string') candidates.unshift(path.resolve(root, pkg.tsconfig));
+        } catch {
+          // Fall back to the conventional config name.
+        }
+      }
+      for (const file of candidates) {
+        inputs.set(file, configStamp(file));
+        if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+      }
+      if (inputs.get(manifest) || path.dirname(dir) === dir) break;
+    }
+  }
   const pkgs = spec.endsWith('.json') ? [spec] : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
   for (let i = 0; i < pkgs.length; i++) {
     try {
@@ -1213,7 +1239,7 @@ interface LoadedTsconfig {
 }
 
 const tsconfigPathCache = new Map<string, LoadedTsconfig>();
-const dirTsconfigCache = new Map<string, string | null>();
+const dirTsconfigCache = new Map<string, { found: string | null; missing: string[] }>();
 const fileTsconfigCache = new Map<string, string>();
 
 function loadTsconfig(tcPath: string): LoadedTsconfig {
@@ -1277,30 +1303,23 @@ function selectTsconfigForFile(tcPath: string, filePath: string): string {
 
 function findTsconfigPathForDir(startDir: string | null | undefined): string | null {
   if (!startDir || !path.isAbsolute(startDir)) return null;
-  const direct = dirTsconfigCache.get(startDir);
-  if (direct !== undefined) return direct;
-  const visited: string[] = [];
-  let cur = startDir;
+  const cached = dirTsconfigCache.get(startDir);
+  if (cached) {
+    if (!cached.missing.some(file => fs.existsSync(file))) return cached.found;
+    clearTsconfigCache();
+  }
+  const missing: string[] = [];
   let found: string | null = null;
-  while (true) {
-    const cached = dirTsconfigCache.get(cur);
-    if (cached !== undefined) {
-      found = cached;
-      break;
-    }
-    visited.push(cur);
+  for (let cur = startDir; ; cur = path.dirname(cur)) {
     const tcPath = path.join(cur, 'tsconfig.json');
     if (fs.existsSync(tcPath)) {
       found = tcPath;
       break;
     }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    missing.push(tcPath);
+    if (path.dirname(cur) === cur) break;
   }
-  for (let i = 0; i < visited.length; i++) {
-    dirTsconfigCache.set(visited[i], found);
-  }
+  dirTsconfigCache.set(startDir, { found, missing });
   return found;
 }
 

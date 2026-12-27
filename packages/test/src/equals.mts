@@ -97,9 +97,14 @@ class Asymmetric {
 }
 
 export function equals(actual: unknown, expected: unknown, mode: Mode): boolean {
+  return equalsAny([actual], expected, mode);
+}
+
+/** Replay iterators across candidates and close them only after the entire search. */
+export function equalsAny(candidates: readonly unknown[], expected: unknown, mode: Mode): boolean {
   const seen: Seen = { pairs: [], streams: new Map() };
   try {
-    return match(actual, expected, mode, seen);
+    return candidates.some(actual => match(actual, expected, mode, seen));
   } finally {
     for (const stream of seen.streams.values()) if (!stream.done) stream.iterator.return?.();
   }

@@ -349,3 +349,34 @@ test('R3 #10 a named class after a unary operator keeps its name local', () => {
     sameBody(`const Named=7;function f(){${op}\nclass Named {};return Named}return f()`);
   }
 });
+
+test('R4 #5 named default declarations bind their names in the module', async () => {
+  for (const decl of ['class undefined {}', 'function undefined() {}', 'async function undefined() {}']) {
+    const { code } = minify(`export default ${decl}\nexport const alias = undefined;`, { module: true });
+    const ns = await import(`data:text/javascript,${encodeURIComponent(code)}#${++serial}`);
+    assert.equal(typeof ns.default, 'function', code);
+    assert.equal(ns.alias, ns.default, code);
+  }
+});
+
+test('R4 #6 import locals named from and as shadow defines', async () => {
+  const options = { define: { from: '0', as: '0' } };
+  for (const [clause, expr] of [['{"named" as from}', 'from'], ['{named as as}', 'as'], ['from, * as as', 'from + as.named']]) {
+    await sameModule(`import ${clause} from "${dep}";export default ${expr}`, options);
+  }
+  await sameModule('import {as,from} from "data:text/javascript,export%20const%20as=2,from=3";export default as+from', options);
+});
+
+test('R4 #12 using is an assignment target in for (using of of)', () => {
+  sameBody('function f(using, of){for(using of of)return using}return f(0,[7])');
+});
+
+test('R4 #13 a postfix update ends before a define on the next line', () => {
+  for (const op of ['++', '--']) {
+    const options = { define: { FLAG: '7' } };
+    const { code } = minify(`let n=0;n${op}\nFLAG`, options);
+    assert.equal(runInNewContext(code), 7, code);
+    const prefix = minify(`${op}\nFLAG`, options);
+    assert.match(prefix.code, /FLAG/);
+  }
+});

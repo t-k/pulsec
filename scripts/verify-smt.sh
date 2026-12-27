@@ -53,16 +53,30 @@ run_smt_bg() {
   logf="${tmp}/${idx}_${key}.log"
   rcf="${tmp}/${idx}_${key}.rc"
 
-  # Removing only the NEON im candidate must expose a mismatch in every mode.
+  # Drop one NEON candidate at a time, preserving other bits in shared slots.
   if [ "$key" = analyzer_simd ]; then
-    sed 's/(and (= b0 #x69) (= b1 #x6d))/false/' "$file" >"$tmp/no-im.smt2"
-    if ! negative=$("$z3" "$tmp/no-im.smt2" 2>&1) ||
-       [ "$(printf '%s\n' "$negative" | grep -cx sat || true)" -ne "$expected" ] ||
-       printf '%s\n' "$negative" | grep -qvx sat; then
-      printf 'Missing im must yield %s counterexamples, got %s\n' "$expected" "$negative" >"$logf"
-      echo 1 >"$rcf"
-      return 0
-    fi
+    while IFS="|" read -r candidate pattern replacement; do
+      sed "s/$pattern/$replacement/" "$file" >"$tmp/no-$candidate.smt2"
+      if ! negative=$("$z3" "$tmp/no-$candidate.smt2" 2>&1) ||
+         [ "$(printf '%s\n' "$negative" | grep -cx sat || true)" -ne "$expected" ] ||
+         printf '%s\n' "$negative" | grep -qvx sat; then
+        printf 'Missing %s must yield %s counterexamples, got %s\n' "$candidate" "$expected" "$negative" >"$logf"
+        echo 1 >"$rcf"
+        return 0
+      fi
+    done <<'MUTATIONS'
+im|(and (= b0 #x69) (= b1 #x6d))|false
+fu|(and (= b0 #x66) (= b1 #x75))|false
+fo|(and (= b0 #x66) (= b1 #x6f))|false
+as|(and (= b0 #x61) (= b1 #x73))|false
+cl|(and (= b0 #x63) (= b1 #x6c))|false
+lparen|#x08) #x04|#x08) #x00
+rparen|#x09) #x04|#x09) #x00
+colon|#x0a) #x08|#x0a) #x00
+lbracket|#x0b) #xa0|#x0b) #x80
+rbracket|#x0d) #xa0|#x0d) #x80
+question|#x0f) #x0c|#x0f) #x04
+MUTATIONS
   fi
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then

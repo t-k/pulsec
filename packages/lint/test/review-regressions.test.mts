@@ -351,3 +351,44 @@ test('syntax cache separates the fallback scanner from the TypeScript parser', (
   const parsed = run(cwd, args, { PULSEC_TS_PATH: createRequire(import.meta.url).resolve('typescript') })
   assert.ok(parsed.rules?.includes('parse-error'), parsed.stderr)
 })
+
+test('syntax fixes preserve regex literals after function and class expression division', (t) => {
+  const source = ['function() {}', 'class {}', 'async function named() {}', 'function* g() {}']
+    .map((expr, i) => `const n${i} = ${expr} / 2; const ok${i} = /;debugger;x/.test(s);`)
+    .join('\n')
+  const cwd = workspace(t, { ...ts7, 'a.ts': source + '\ndebugger;\n' })
+  const result = run(cwd, ['--syntax', '--fix', 'a.ts'], { PULSEC_LINT_NO_NATIVE: '1' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(readFileSync(join(cwd, 'a.ts'), 'utf8'), source + '\n;\n')
+})
+
+test('explicit TSX syntax lint survives a same-name TS root', { skip }, (t) => {
+  const cwd = workspace(t, {
+    ...ts7,
+    'tsconfig.json': JSON.stringify({ compilerOptions: strictOptions, include: ['src/**/*'] }),
+    'src/a.ts': 'export {}\n',
+    'src/a.tsx': 'debugger;\n',
+  })
+  const result = run(cwd, ['--syntax', '--tsconfig', 'tsconfig.json', 'src/a.tsx'])
+  assert.deepEqual([result.status, result.rules], [1, ['no-debugger']], result.stderr)
+})
+
+test('declarations allow a following regex and expression bodies still contain statements', () => {
+  for (const declaration of ['function f() {}', 'class C {}']) {
+    assert.deepEqual(scanDebuggerStatements('a.ts', `${declaration} /;debugger;x/.test(s)`), [])
+  }
+  for (const [prefix, suffix] of [['(', ')'], ['[', ']'], ['x, ', ''], ['x ? y : ', ''], ['x ? ', ' : y'], ['return ', ''], ['throw ', ''], ['x + ', '']]) {
+    const source = `${prefix}function() { debugger; } / 2${suffix}; /;debugger;x/.test(s)`
+    assert.deepEqual(scanDebuggerStatements('a.ts', source).map(d => d.fix?.start), [source.indexOf('debugger')])
+  }
+})
+
+test('explicit tsconfig files survive sibling extension priority', (t) => {
+  const cwd = workspace(t, {
+    'tsconfig.json': JSON.stringify({ files: ['a.tsx'], include: ['**/*'] }),
+    'a.ts': '',
+    'a.tsx': '',
+  })
+  const files = [join(cwd, 'a.tsx')]
+  assert.deepEqual(partitionFilesByTsconfig(join(cwd, 'tsconfig.json'), files), { inside: files, outside: [] })
+})
