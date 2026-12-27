@@ -680,3 +680,44 @@ check('r20b uncertain receiver cannot be discarded in favor of another overload'
   const obj = { run };
   obj.run();
 `, 'unsupported')
+
+for (const valid of [true, false]) {
+  for (const call of ['', '?.']) {
+    check(`r21b outer receiver run${call} valid=${valid}`, `
+      declare function run<T>(this: T): T;
+      function invoke<U>(): void { run${call}<${valid ? 'void' : 'U'}>(); }
+    `, valid ? 0 : 'unsupported')
+  }
+  for (const arg of ['string', 'number']) {
+    check(`r21b optional union second parameter=${arg} valid=${valid}`, `
+      declare const run: ((x?: number) => string) | ((x?: ${arg}) => string)${valid ? '' : ' | undefined'};
+      const v = run?.();
+      const text: string = v;
+    `, valid ? 0 : 2322)
+  }
+  check(`r21b nested weak result valid=${valid}`, `
+    interface D { tag(): { box: { ${valid ? 'n?: number' : 's?: string'} } }; }
+    class C implements D { tag(): { box: { [k: string]: number; n: number } } { return { box: { n: 0 } }; } }
+  `, valid ? 0 : 'unsupported')
+  for (const key of ['string', 'number']) {
+    check(`r21b ${key} index result valid=${valid}`, `
+      interface D { tag(): { [k: ${key}]: number; n: number }; }
+      class C implements D { tag(): { [k: ${key}]: ${valid ? 'number' : 'number | string'}; n: number } { return { n: 0 }; } }
+    `, valid ? 0 : 'unsupported')
+  }
+  const receiver = valid ? 'number' : 'string'
+  check(`r21b returned function receiver valid=${valid}`, `
+    declare function run(this: ${receiver}): number;
+    interface D { tag(): (this: number) => number; }
+    class C implements D { tag(): (this: ${receiver}) => number { return run; } }
+  `, valid ? 0 : 'unsupported')
+  check(`r21b tuple rest predicate valid=${valid}`, `
+    interface D { tag: (this: number, x: unknown) => ${valid ? 'boolean' : 'x is string'}; }
+    class C implements D { tag(this: number, ...xs: [unknown]): boolean { return true; } }
+  `, valid ? 0 : 'unsupported')
+}
+
+check('r21b matching index value cannot supply a nested weak key', `
+  interface D { tag(): { box: { s?: number } }; }
+  class C implements D { tag(): { box: { [k: string]: number; n: number } } { return { box: { n: 0 } }; } }
+`, 'unsupported')

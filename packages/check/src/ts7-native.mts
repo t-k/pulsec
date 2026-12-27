@@ -534,7 +534,10 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
     return cand
   }
   const parsed = splitPackageSpecifier(spec)
-  if (!parsed) return null
+  if (!parsed) {
+    onUnsupported()
+    return null
+  }
   try {
     for (const dir of createRequire(fromFile).resolve.paths(spec) ?? []) {
       const root = join(dir, parsed.name)
@@ -542,7 +545,11 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       probeReadFile(probes, seen, manifest)
       const present = isFile(manifest)
       const pkg = present ? JSON.parse(readFileSync(manifest, 'utf8')) : {}
-      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath, version, onUnsupported)) {
+      const candidates = packageTsconfigCandidates(root, pkg, parsed.subpath, version, onUnsupported, nested => {
+        probeReadFile(probes, seen, nested)
+        if (isFile(nested)) onUnsupported()
+      })
+      for (const file of candidates) {
         probeReadFile(probes, seen, file)
         if (isFile(file)) return file
       }

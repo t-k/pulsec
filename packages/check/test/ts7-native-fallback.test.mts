@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1819,5 +1819,80 @@ for (const [condition, selected, file = condition ? 'main.ts' : 'main.tsx'] of [
     assert.deepEqual(updated, fresh)
     assert.equal(complete, false)
     assert.equal(project.stats.hits, 0)
+  })
+}
+
+for (const [label, spec, manifest, selected, cacheable, extra] of [
+  ['filtered main', 'cfg', { main: './configs/../entry.js' }, 'tsconfig.json', false],
+  ['parent', 'cfg', { tsconfig: './configs/../strict.js' }, 'strict.json', false],
+  ['separator', 'cfg', { tsconfig: './configs//strict.js' }, 'configs/strict.json', false],
+  ['encoded dot', 'cfg', { exports: { types: './strict%2econfig.json', require: './base.json' } }, 'strict%2econfig.json', false],
+  ['directory', 'cfg', { tsconfig: './presets' }, 'presets/tsconfig.json', true],
+  ['file before directory', 'cfg', { tsconfig: './presets' }, 'presets.json', true, { 'presets/tsconfig.json': '{}' }],
+  ['nested subpath', 'cfg/preset', {}, 'preset/strict.json', false, { 'preset/package.json': '{"tsconfig":"./strict.js"}', 'preset/tsconfig.json': '{}' }],
+  ['nested field', 'cfg', { tsconfig: './preset' }, 'preset/tsconfig.json', false, { 'preset/package.json': '{"tsconfig":"./strict.js"}', 'preset/strict.json': '{}' }],
+  ['JSON retry', 'cfg', { tsconfig: './strict.json' }, 'strict.json.json', true],
+  ['exact JSON', 'cfg', { tsconfig: './strict.json' }, 'strict.json', true, { 'strict.json.json': '{}' }],
+] as const) {
+  test('TS6 selection and TS7 snapshot validity for ' + label, async t => {
+    const { default: ts } = await import('typescript')
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const config = { extends: spec, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } }
+    const prefix = 'node_modules/cfg/'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: config,
+      files: {
+        'src/main.ts': 'export const v: string = null;',
+        [prefix + 'package.json']: JSON.stringify(manifest),
+        [prefix + 'tsconfig.json']: '{}',
+        [prefix + 'base.json']: '{}',
+        ...Object.fromEntries(Object.entries(extra ?? {}).map(([file, text]) => [prefix + file, text])),
+        [prefix + selected]: '{"compilerOptions":{"strictNullChecks":false}}',
+      },
+    })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const parsed = ts.parseJsonConfigFileContent(config, ts.sys, dir, {}, tsconfig)
+    assert.deepEqual(parsed.errors, [])
+    assert.equal(parsed.options.strictNullChecks, false)
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const memory = createProject({ tsconfig })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(createProject(options).check(), [])
+    const disk = createProject(options)
+    assert.deepEqual(disk.check(), [])
+    assert.equal(disk.stats.hits, Number(cacheable))
+    writeFileSync(join(dir, prefix, selected), '{"compilerOptions":{"strictNullChecks":true}}')
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    assert.deepEqual(memory.check(), fresh)
+    assert.deepEqual(createProject(options).check(), fresh)
+  })
+}
+
+for (const spec of ['cfg', 'cfg/preset']) {
+  test('TS7 invalidates snapshots when a nested manifest appears for ' + spec, t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t, {
+      tsconfig: { extends: spec, files: ['src/main.ts'], include: [] },
+      files: {
+        'src/main.ts': '',
+        'node_modules/cfg/package.json': '{"tsconfig":"./preset"}',
+        'node_modules/cfg/preset/tsconfig.json': '{}',
+        'node_modules/cfg/preset/strict.json': '{}',
+      },
+    })
+    const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+    const project = createProject(options)
+    project.check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+    writeFileSync(join(dir, 'node_modules/cfg/preset/package.json'), '{"tsconfig":"./strict.js"}')
+    project.check()
+    createProject(options).check()
+    assert.equal(getInvocations().length, 3)
   })
 }

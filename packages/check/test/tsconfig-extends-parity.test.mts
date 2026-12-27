@@ -49,12 +49,12 @@ const exportsCases: [string, unknown, string, string[]][] = [
   ['nested dependency', './node_modules/foo.json', '.', []],
 ]
 const candidateCases: [string, object, string, string[]][] = [
-  ['extensionless field', { tsconfig: './strict', main: 'index.js' }, '.', ['strict.json', 'strict', 'tsconfig.json']],
-  ['JSON main last', { main: './legacy.json' }, '.', ['tsconfig.json', 'legacy.json']],
-  ['JSON field', { tsconfig: './strict.json' }, '.', ['strict.json', 'tsconfig.json']],
+  ['extensionless field', { tsconfig: './strict', main: 'index.js' }, '.', ['strict.json', 'strict', 'strict/tsconfig.json', 'tsconfig.json']],
+  ['JSON main last', { main: './legacy.json' }, '.', ['tsconfig.json', 'legacy.json', 'legacy.json.json']],
+  ['JSON field', { tsconfig: './strict.json' }, '.', ['strict.json', 'strict.json.json', 'strict.json/tsconfig.json', 'tsconfig.json']],
   ['subpath', {}, './cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],
   ['bare subpath', {}, 'cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],
-  ['JSON subpath', {}, './base.json', ['base.json', 'base.json/tsconfig.json']],
+  ['JSON subpath', {}, './base.json', ['base.json', 'base.json.json', 'base.json/tsconfig.json']],
   ['export with extension', { exports: { './base.json': './actual.json' } }, './base', []],
   ['directory without extension', { exports: { './preset/': './configs/' } }, './preset/tsconfig', []],
   ['blocked extension retry', { exports: { './base': null, './base.json': './actual.json' } }, './base', []],
@@ -190,7 +190,7 @@ for (const [label, key, target, request, candidate, unsupported = false] of [
   ['generated dependency', './preset*', './node_modules*/strict.json', 'preset', 'node_modules/strict.json', true],
   ['dependency capture', './preset*json', './configs/x*/a.json', 'presetNODE_MODULESjson', 'configs/xNODE_MODULES/a.json', true],
   ['uppercase target', './preset', './NODE_MODULES/a.json', 'preset', 'NODE_MODULES/a.json', true],
-  ['dot capture', './preset*json', './configs/*/tsconfig.json', 'preset.json', null],
+  ['dot capture', './preset*json', './configs/*/tsconfig.json', 'preset.json', null, true],
   ['no JSON retry', './base.json', './actual.json', 'base', null],
 ] as const) {
   test(label + ' agrees with TypeScript 6 extends lookup', async () => {
@@ -198,7 +198,7 @@ for (const [label, key, target, request, candidate, unsupported = false] of [
     const manifest = { exports: { [key]: target } }
     const files = new Map([[resolve(root, 'package.json'), JSON.stringify(manifest)]])
     for (const file of ['configs/tsconfig.json', 'strict.json', 'actual.json', '../strict.json', 'node_modules/strict.json', 'configs/xNODE_MODULES/a.json', 'NODE_MODULES/a.json']) {
-      files.set(resolve(root, file), '{"compilerOptions":{"strictNullChecks":true}}')
+      files.set(resolve(root, file), JSON.stringify({ compilerOptions: { strictNullChecks: file === candidate } }))
     }
     const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg/' + request, files: ['main.ts'] }, {
       useCaseSensitiveFileNames: true, readDirectory: () => [],
@@ -254,4 +254,16 @@ for (const ext of ['js', 'ts', 'd.ts']) {
       }
     })
   }
+}
+
+for (const [name, api] of Object.entries({ check, vite, analyzer })) {
+  test(name + ' reports filtered package paths', () => {
+    for (const path of ['./a/../b.js', './a//b.js', './a%2eb.json', './a%2Fb.json', './a%5cb.json', './a:b.json', './a\\b.json']) {
+      for (const manifest of [{ tsconfig: path }, { main: path }, ...path.includes('//') ? [] : [{ exports: { types: path, require: './base.json' } }]]) {
+        let rejected = false
+        api.packageTsconfigCandidates(root, manifest, '.', '7.1.2', () => { rejected = true })
+        assert.ok(rejected, JSON.stringify(manifest))
+      }
+    }
+  })
 }

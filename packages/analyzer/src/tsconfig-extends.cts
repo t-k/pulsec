@@ -2,20 +2,20 @@ const { resolve } = require('node:path') as typeof import('node:path')
 
 // Keep this pure resolver in sync with check, vite and analyzer via tsconfig-extends-parity.
 function validSegments(value: string, onUnsupported?: () => void): boolean {
-  if (/[\\:\x00-\x1f\x7f]|%(?:2e|2f|5c)/i.test(value)) return false
-  for (const part of value.split('/')) {
-    if (part === '.' || part === '..' || part === 'node_modules') return false
-    // TypeScript only rejects the exact lowercase spelling before substitution.
-    if (part.toLowerCase() === 'node_modules') {
-      onUnsupported?.()
-      return false
-    }
+  if (/[\\:\x00-\x1f\x7f]|%(?:2e|2f|5c)/i.test(value) ||
+    value.split('/').some(part => part === '.' || part === '..' || part.toLowerCase() === 'node_modules')) {
+    onUnsupported?.()
+    return false
   }
   return true
 }
 
 function safePath(value: string, onUnsupported?: () => void): boolean {
-  return validSegments(value, onUnsupported) && !value.split('/').includes('')
+  if (value.split('/').includes('')) {
+    onUnsupported?.()
+    return false
+  }
+  return validSegments(value, onUnsupported)
 }
 
 // Substitution can create dot segments even though literal ones are forbidden.
@@ -197,14 +197,14 @@ function resolveConfigExport(exportsField: unknown, subpath = '.', compilerVersi
       else if (version[0] > 7 || (version[0] === 7 && version[1] >= 1)) return
     }
     const candidate = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
-    if (candidate.endsWith('.json') && safePath(candidate.slice(2))) files.push(candidate)
+    if (candidate.endsWith('.json') && safePath(candidate.slice(2), onUnsupported)) files.push(candidate)
   }, matches, onUnsupported)
   return files
 }
 
 type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown, typesVersions?: unknown }
 
-function packageTsconfigCandidates(root: string, pkg: Manifest, requested: string, compilerVersion?: string, onUnsupported?: () => void): string[] {
+function packageTsconfigCandidates(root: string, pkg: Manifest, requested: string, compilerVersion?: string, onUnsupported?: () => void, probeNested?: (manifest: string) => void): string[] {
   const subpath = configKey(requested, onUnsupported)
   if (!subpath || !pkg || typeof pkg !== 'object') return []
   if (pkg.exports != null) {
@@ -215,16 +215,27 @@ function packageTsconfigCandidates(root: string, pkg: Manifest, requested: strin
   function add(file: string) {
     const substituted = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
     if (substituted !== file) candidates.add(resolve(root, substituted))
-    if (!file.endsWith('.json')) candidates.add(resolve(root, file + '.json'))
-    candidates.add(resolve(root, file))
+    const exact = resolve(root, file)
+    const appended = resolve(root, file + '.json')
+    const json = file.endsWith('.json')
+    candidates.add(json ? exact : appended)
+    candidates.add(json ? appended : exact)
+  }
+  function addDirectory(file: string) {
+    probeNested?.(resolve(root, file, 'package.json'))
+    // Implicit directory defaults are exact filenames, unlike explicit package paths.
+    candidates.add(resolve(root, file, 'tsconfig.json'))
   }
   if (subpath === '.') {
-    if (typeof pkg.tsconfig === 'string' && safePath(pkg.tsconfig.replace(/^\.\//, ''), onUnsupported)) add(pkg.tsconfig)
-    add('tsconfig.json')
-    if (typeof pkg.main === 'string' && pkg.main.endsWith('.json') && safePath(pkg.main.replace(/^\.\//, ''))) add(pkg.main)
+    if (typeof pkg.tsconfig === 'string' && safePath(pkg.tsconfig.replace(/^\.\//, ''), onUnsupported)) {
+      add(pkg.tsconfig)
+      addDirectory(pkg.tsconfig)
+    }
+    candidates.add(resolve(root, 'tsconfig.json'))
+    if (typeof pkg.main === 'string' && safePath(pkg.main.replace(/^\.\//, ''), onUnsupported) && pkg.main.endsWith('.json')) add(pkg.main)
   } else {
     add(subpath)
-    add(subpath + '/tsconfig.json')
+    addDirectory(subpath)
   }
   return [...candidates]
 }
