@@ -775,3 +775,63 @@ test('#38 only exported import-equals exposes its binding', () => {
     assert.deepEqual(a.exports.map(e => e.name), prefix ? ['api'] : []);
   }
 });
+
+test('R7 #21 bare files and package roots with a trailing slash', () => {
+  const fileMap = { 'node_modules/p.mjs': '', 'node_modules/@s/p.cts': '',
+    'node_modules/q/package.json': '{"main":"./lib/"}', 'node_modules/q/lib.js': '', 'node_modules/q/lib/index.js': '' };
+  const resolver = createResolver({ fileMap, resolveNodeModules: true });
+  for (const [spec, file] of [['p', 'p.mjs'], ['@s/p', '@s/p.cts'], ['q/', 'q/lib/index.js']]) {
+    assert.equal(resolver.resolve('main.js', spec).path, 'node_modules/' + file);
+  }
+});
+
+test('R7 #25 only complete literal arrays accept dependencies', () => {
+  const accepted = (arg: string) => analyzeModule('import.meta.hot.accept(' + arg + ', cb)', { file: 'a.js' }).importMeta.hmrAccept!.acceptedSpecifiers;
+  assert.deepEqual(accepted('["./a.js",] /* ok */'), ['./a.js']);
+  for (const suffix of ['.slice(1)', '[0]', '+ rest']) assert.deepEqual(accepted('["./a.js"] /* gap */ ' + suffix), []);
+  assert.deepEqual(accepted('["./a.js", expr]'), []);
+});
+
+test('R7 #26 adding a missing package exports target reloads a referenced project', t => {
+  const root = project(t, {
+    'tsconfig.json': '{"files":[],"references":[{"path":"./app.json"}]}',
+    'app.json': '{"extends":"cfg","files":["main.ts"]}',
+    'node_modules/cfg/package.json': '{"exports":"./base.json"}',
+    'main.ts': 'import "@dep";', 'dep.ts': '',
+  });
+  const options = { entry: path.join(root, 'main.ts'), tsconfig: path.join(root, 'tsconfig.json') };
+  const graph = buildDependencyGraph(options);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['main.ts']);
+  const config = path.join(root, 'node_modules/cfg/base.json');
+  fs.writeFileSync(config, '{"compilerOptions":{"paths":{"@dep":["../../dep.ts"]}}}');
+  graph.update(config);
+  assert.deepEqual(relative(root, graph.nodes.keys()), ['dep.ts', 'main.ts']);
+  assert.deepEqual(relative(root, graph.nodes.keys()), relative(root, buildDependencyGraph(options).nodes.keys()));
+});
+
+test('R7 #27 cyclic aliases reach the same local through a different export', () => {
+  const graph = buildDependencyGraph({ entry: 'main.js', files: {
+    'a.js': 'import {v} from "./b.js"; const q=1; export {q as z,v};',
+    'b.js': 'export {z as v} from "./a.js";',
+    'main.js': 'export * from "./a.js"; export * from "./b.js";',
+  } });
+  assert.deepEqual(graph.getSymbolGraph().nodes.filter(n => n.file === 'main.js').map(n => n.name).sort(), ['v', 'z']);
+});
+
+test('R7 #28 generic field initializers and nested type literals', () => {
+  const a = analyzeModule('export class A { dep:Promise<unknown>=import("./lazy"); field!: {x:{y:string | import("./types").T}}; }', { file: 'a.ts' });
+  assert.deepEqual(a.dynamicImports.map(i => i.specifier), ['./lazy']);
+  assert.deepEqual(a.imports.map(i => [i.kind, i.specifier]), [['type', './types']]);
+});
+
+test('R7 #29 a typed static method ends before the instance initializer', () => {
+  const a = analyzeModule('export class A {static m():void {} dep=import("./lazy");}', { file: 'a.ts' });
+  assert.equal(a.sideEffectStatus, 'pure');
+  assert.deepEqual(a.dynamicImports.map(i => i.specifier), ['./lazy']);
+});
+
+test('R7 #30 exported namespace aliases introduce named exports', () => {
+  const a = analyzeModule('import * as Base from "./base"; export import Severity=Base.Severity;', { file: 'a.ts' });
+  assert.deepEqual(a.exports.map(e => e.name), ['Severity']);
+  assert.deepEqual(a.requires, []);
+});

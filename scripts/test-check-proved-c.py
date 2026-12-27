@@ -16,6 +16,34 @@ spec.loader.exec_module(cpc)
 
 
 class TestAntiSlackingGates(unittest.TestCase):
+    def test_arrow_push_requires_direct_entry_without_history(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cpc, "legacy_cbmc_refs", return_value=None):
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            harness = "verification/cbmc/verify_bundler.c"
+            (root / harness).parent.mkdir(parents=True)
+            (root / harness).write_text(
+                '#include "bundler-parse.c"\n'
+                'void proof_bnd_parse(void) { bnd_parse_and_strip_module(); }\n'
+                'void proof_bnd_arrow_push(void) { bnd_arrow_push_params(); bnd_arrow_push_concise(); }\n'
+            )
+            (root / "scripts/verify-cbmc.sh").write_text(
+                f'schedule_proof "p" "parse" "{harness}" "" "--function proof_bnd_parse"\n'
+                f'schedule_proof "a" "arrow" "{harness}" "" "--function proof_bnd_arrow_push"\n'
+            )
+            for name in ("bnd_arrow_push_params", "bnd_arrow_push_concise"):
+                for suffix in ("", "#proof_bnd_parse", "#proof_bnd_arrow_push"):
+                    with self.subTest(name=name, suffix=suffix):
+                        source = "native/compiler/bundler-parse.c"
+                        (root / "verification/unproved-c.tsv").write_text(
+                            f"{source}\t{name}\tALLOC\t{harness}{suffix}\tArrow stack growth and allocation failure\n"
+                        )
+                        if suffix == "#proof_bnd_arrow_push":
+                            self.assertIn((source, name), cpc.read_exceptions(root=root))
+                        else:
+                            with self.assertRaises(SystemExit):
+                                cpc.read_exceptions(root=root)
+
     def test_analyzer_requires_registered_direct_caller(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

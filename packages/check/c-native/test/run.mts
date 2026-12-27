@@ -16995,19 +16995,43 @@ test('type-only declaration specifiers prefer implementations even with loaded d
   }
 })
 
-test('explicit declarations win only for exports and paths targets', t => {
+test('declaration targets distinguish explicit and captured suffixes', t => {
   const compilerOptions = { strict: true, types: [], module: 'ESNext', moduleResolution: 'Bundler',
-    paths: { alias: ['./src/api.d.ts'] } }
+    paths: { alias: ['./src/api.d.ts'], 'lib/*': ['./src/*'] } }
   const files = {
     'src/api.ts': 'export type T = number;',
     'src/api.d.ts': 'export type T = string;',
     'node_modules/pkg/api.ts': 'export type T = number;',
     'node_modules/pkg/api.d.ts': 'export type T = string;',
   }
-  for (const [spec, type] of [['pkg', 'string'], ['alias', 'string'], ['./api.d.ts', 'number'], ['pkg/api.d.ts', 'number']]) {
+  for (const [spec, type] of [['pkg', 'string'], ['alias', 'string'], ['lib/api.d.ts', 'number'], ['./api.d.ts', 'number'], ['pkg/api.d.ts', 'number']]) {
     cliProject(t, `import type { T } from "${spec}"; export const y: T = ${type === 'string' ? '"s"' : '1'};`, {
       ...files, 'node_modules/pkg/package.json': spec === 'pkg' ? '{"exports":"./api.d.ts"}' : '{}',
     }, { compilerOptions })('check', 0, '--v2')
+  }
+  cliProject(t, 'import type { T } from "pkg"; export const y: T = "s";', {
+    ...files, 'node_modules/pkg/package.json': '{"main":"./api.d.ts"}',
+  }, { compilerOptions })('check', 0, '--v2')
+})
+
+test('Bundler project TS imports ignore the root CommonJS package type', t => {
+  cliProject(t, 'import { x } from "pkg"; export const y: string = x;', {
+    'package.json': '{"type":"commonjs"}',
+    'node_modules/pkg/package.json': '{"exports":{"import":"./i.d.ts","require":"./r.d.ts"}}',
+    'node_modules/pkg/i.d.ts': 'export declare const x: string;',
+    'node_modules/pkg/r.d.ts': 'export declare const x: number;',
+  }, { compilerOptions: { strict: true, types: [], module: 'ESNext', moduleResolution: 'Bundler' } })('check', 0, '--v2')
+})
+
+test('exports tries later types before @types when JS lacks a sibling declaration', t => {
+  for (const [entry, sibling] of [['./run.js', false], ['./run.js', true], [{ default: './run.js' }, false]]) {
+    cliProject(t, `import { x } from "pkg"; export const y: ${sibling ? 'boolean' : 'string'} = x;`, {
+      'node_modules/pkg/package.json': JSON.stringify({ exports: { import: entry, types: './api.d.ts' } }),
+      'node_modules/pkg/run.js': 'export const x = true;',
+      ...(sibling && { 'node_modules/pkg/run.d.ts': 'export declare const x: boolean;' }),
+      'node_modules/pkg/api.d.ts': 'export declare const x: string;',
+      'node_modules/@types/pkg/index.d.ts': 'export declare const x: number;',
+    }, { compilerOptions: { strict: true, types: [], module: 'ESNext', moduleResolution: 'Bundler' } })('check', 0, '--v2')
   }
 })
 

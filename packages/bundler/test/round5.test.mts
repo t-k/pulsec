@@ -186,6 +186,9 @@ test('JSX text survives HMR rewriting and generated runtime imports use paths', 
   assert.match(update.code, /import\.meta\.hot import\.meta\.url/);
   assert.ok(update.code.includes(update.hotParam + '.accept'));
   assert.equal(update.dependencyIds['ui/jsx-runtime'], 'src/jsx-runtime.ts');
+  const runtime = ctx.update('src/jsx-runtime.ts', { files: { 'src/jsx-runtime.ts': 'export const jsx=()=>42' } });
+  assert.equal(runtime.type, 'full-reload');
+  assert.ok(runtime.affectedModules.includes('app.tsx'));
 });
 
 test('split specifiers encode URL delimiters and retain import options', () => {
@@ -247,4 +250,84 @@ test('non-split imports diagnose options that cannot be preserved', () => {
   assert.throws(() => bundle({ entry: 'main.mjs', format: 'esm', files: {
     'main.mjs': 'export const load=()=>import("./d.mjs", getOptions())', 'd.mjs': 'export const x=1',
   } }), /dynamic import options/i);
+});
+
+test('single-file dependencies ignore scope metadata', () => {
+  assert.equal(evaluate('import "@s/p"; globalThis.result=globalThis.loaded', {
+    'node_modules/@s/package.json': '{"sideEffects":false}',
+    'node_modules/@s/p.mjs': 'globalThis.loaded=1',
+  }), 1);
+});
+
+test('horizontal whitespace before division preserves the namespace receiver', async () => {
+  for (const space of ['\f', '\v']) {
+    const { code } = bundle({ entry: 'main.mjs', format: 'esm', files: {
+      'main.mjs': 'import * as ns from "./d.mjs"; export default ns.f()',
+      'd.mjs': 'export function f(){return 8' + space + ' / (this?2:4) / 1}',
+    } });
+    assert.equal((await import('data:text/javascript,' + encodeURIComponent(code))).default, 4);
+  }
+});
+
+test('implicit index entries use their own tsconfig', () => {
+  for (const entry of ['q', 'q/']) {
+    const { code } = bundle({ entry, files: {
+      'q/index.ts': 'import "alias"',
+      'q/tsconfig.json': '{"compilerOptions":{"paths":{"alias":["./dep.ts"]}}}',
+      'q/dep.ts': 'console.log("local-config")',
+    } });
+    assert.match(code, /local-config/);
+  }
+});
+
+test('HMR switches to a higher priority entry', () => {
+  const ctx = createBundler({ entry: 'app', files: { 'app.js': 'export const x=1' } });
+  const patch = ctx.update('app.ts', { files: { 'app.ts': 'export const x=2' } });
+  assert.equal(patch.type, 'full-reload');
+  assert.deepEqual(ctx.graph.entries, ['app.ts']);
+});
+
+test('HMR tracks the import condition of a generated JSX runtime', () => {
+  const ctx = createBundler({ entry: 'app.tsx', jsxImportSource: 'ui', files: {
+    'app.tsx': 'export const x=<div/>; import.meta.hot.accept()',
+    'node_modules/ui/package.json': '{"exports":{"./jsx-runtime":{"import":"./i.js","require":"./r.js"}}}',
+    'node_modules/ui/i.js': 'export const jsx=()=>1',
+    'node_modules/ui/r.js': 'exports.jsx=()=>2',
+  } });
+  assert.equal(ctx.update('app.tsx').updates[0].dependencyIds['ui/jsx-runtime'], 'node_modules/ui/i.js');
+  assert.equal(ctx.update('node_modules/ui/i.js').type, 'full-reload');
+});
+
+test('split JSON imports drop static attributes and reject computed options', () => {
+  const split = options => bundle({ entry: 'main.mjs', format: 'esm', splitting: true, files: {
+    'main.mjs': 'export const load=()=>import("./d.json",' + options + ')',
+    'd.json': '{"ok":true}',
+  } });
+  for (const key of ['with', 'assert']) {
+    const code = split('{' + key + ':{type:"json"}}').chunks.find(c => c.isEntry).code;
+    assert.match(code, /import\(\s*['"][^'"]+\.js['"]\s*\)/);
+  }
+  assert.throws(() => split('getOptions()'), /JSON import options/);
+});
+
+test('split CommonJS imports rewrite nested require calls', () => {
+  const { chunks } = bundle({ entry: 'main.cjs', format: 'esm', splitting: true, files: {
+    'main.cjs': 'module.exports=()=>import("./d.cjs",require("./opts.cjs"))',
+    'd.cjs': 'module.exports=42', 'opts.cjs': 'module.exports={}',
+  } });
+  const code = chunks.find(c => c.isEntry).code;
+  assert.doesNotMatch(code, /opts\.cjs['"]/);
+  assert.match(code, /import\([^)]*,\s*__require_m\d+\(\)\)\.then/);
+});
+
+test('dependency styles ignore application paths', () => {
+  const result = bundle({ entry: 'main.mjs', files: {
+    'main.mjs': 'import "p"',
+    'node_modules/p/index.mjs': 'import "q/theme.css"; export {}',
+    'node_modules/q/theme.css': 'a{color:red}',
+    'fake.css': 'a{color:blue}',
+    'tsconfig.json': '{"compilerOptions":{"paths":{"q/theme.css":["./fake.css"]}}}',
+  } });
+  assert.match(result.cssAssets[0].code, /red/);
+  assert.doesNotMatch(result.cssAssets[0].code, /blue/);
 });

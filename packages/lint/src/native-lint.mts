@@ -161,10 +161,10 @@ function mayBeJsxText(text: string, start: number, end: number): boolean {
 export function scanDebuggerStatements(fileName: string, text: string): LintDiagnostic[] {
   if (!text.includes('debugger')) return []
   const diagnostics: LintDiagnostic[] = []
-  const mayHaveJsx = !/\.[cm]?ts$/i.test(fileName)
+  const mayHaveJsx = /\.[jt]sx$/i.test(fileName)
   const openingTag = /<([\p{ID_Continue}$.:-]*)(?=[\s>])/uy
   const closingTag = /<\/\s*([\p{ID_Continue}$.:-]*)\s*>/uy
-  const tags: string[] = []
+  const tags: { name: string; depth: number }[] = []
   const len = text.length
   let i = 0
   let line = 1
@@ -201,6 +201,7 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
   function token(value: string, isWord = false): void {
     forAwait = value === 'await' && prev === 'for' && !prevIsProperty
     ofOperator = value === 'of' && !prevWasDot && !!top().forHeader &&
+      (prevIsProperty || (prev !== 'const' && prev !== 'let' && prev !== 'var')) &&
       (prevIsWord || prev === ']' || prev === '}' || prev === ')')
     if (ofOperator || value === ';') top().forHeader = false
     prev = value
@@ -300,21 +301,25 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
     return NON_BLOCK_BRACE_PREV.has(prev) ? 'members' : 'block'
   }
 
-  function regexAllowed(): boolean {
+  function expressionAllowed(): boolean {
     if (prevWasDot || prevIsProperty) return false
     if (ofOperator) return true
     if (prevIsWord) return REGEX_PREV_KEYWORDS.has(prev)
     if (prev === ')') return headerClosed
     if (prev === '}') return closedBlock
-    if (prev === '<' && mayHaveJsx) {
+    return prev !== 'literal' && prev !== ']'
+  }
+
+  function regexAllowed(): boolean {
+    if (prev === '<' && tags.at(-1)?.depth === stack.length) {
       closingTag.lastIndex = i - 2
       const close = closingTag.exec(text)
       if (close && mayBeJsxText(text, i - 2, i - 2)) {
-        if (tags.pop() !== close[1]) desynced = true
+        if (tags.pop()?.name !== close[1]) desynced = true
         return false
       }
     }
-    return prev !== 'literal' && prev !== ']'
+    return expressionAllowed()
   }
 
   while (i < len) {
@@ -503,10 +508,14 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       continue
     }
 
-    if (ch === '<' && mayHaveJsx) {
+    if (ch === '#' && prevWasDot) {
+      i++
+      continue
+    }
+    if (ch === '<' && mayHaveJsx && (expressionAllowed() || tags.at(-1)?.depth === stack.length)) {
       openingTag.lastIndex = i
       const tag = openingTag.exec(text)
-      if (tag) tags.push(tag[1])
+      if (tag) tags.push({ name: tag[1], depth: stack.length })
     }
     i++
     if (ch === '(') {
@@ -520,8 +529,10 @@ export function scanDebuggerStatements(fileName: string, text: string): LintDiag
       open('bracket')
     } else if (ch === '{') {
       const parent = top()
-      const classDeclaration = parent.pendingBodies.at(-1) === 'declaration' && !HEADER_BRACE_PREV.has(prev)
-      const kind = braceKind()
+      // A heritage function owns its body before the enclosing class consumes its brace.
+      const functionBody = parent.pendingFunctionExpression && prev === ')'
+      const classDeclaration = !functionBody && parent.pendingBodies.at(-1) === 'declaration' && !HEADER_BRACE_PREV.has(prev)
+      const kind = functionBody ? 'block' : braceKind()
       const functionExpression = parent.pendingFunctionExpression && kind === 'block'
       if (functionExpression) parent.pendingFunctionExpression = false
       const afterArrow = kind === 'block' && prev === '=>'

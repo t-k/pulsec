@@ -232,8 +232,21 @@ function resolveExtends(configPath: string, spec: string, configFiles: Set<strin
         const found = fromConfig.resolve(candidate);
         if (found.endsWith('.json')) return found;
       } catch {
+        const parts = candidate.split('/');
+        const name = parts.slice(0, candidate.startsWith('@') ? 2 : 1).join('/');
         for (const dir of fromConfig.resolve.paths(candidate) ?? []) {
           configFiles.add(toPosix(path.resolve(dir, candidate)));
+          const manifest = path.resolve(dir, name, 'package.json');
+          if (!isFile(manifest)) continue;
+          configFiles.add(toPosix(manifest));
+          try {
+            const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+            const subpath = '.' + candidate.slice(name.length);
+            const { target } = matchPackageExports(pkg.exports, subpath, new Set(['node', 'require', 'default']));
+            if (target?.startsWith('./')) configFiles.add(toPosix(path.resolve(path.dirname(manifest), target)));
+          } catch {
+            // Keep the manifest probe even if the package is incomplete.
+          }
         }
       }
     }
@@ -1204,7 +1217,7 @@ class FastModuleResolver {
   resolveNodeModule(fromDir: string, spec: string, conditionSet: Set<string>, extRemap = this.tsExtRemap): string | null {
     const parts = spec.split('/');
     const pkgName = spec.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
-    const subpath = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : '.';
+    const subpath = spec.length > pkgName.length + 1 ? `.${spec.slice(pkgName.length)}` : '.';
 
     let cur = fromDir;
     for (let depth = 0; depth < 32; depth++) {
@@ -1240,6 +1253,9 @@ class FastModuleResolver {
           const found = this.probePath(cand, extRemap, subpath !== '.' && isDirectorySpec(subpath));
           if (found) return found;
         }
+      } else if (spec === pkgName) {
+        const found = this.probePath(pkgDir, extRemap);
+        if (found) return found;
       }
       const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
       if (parent === cur) break;

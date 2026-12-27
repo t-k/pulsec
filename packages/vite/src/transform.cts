@@ -916,7 +916,7 @@ function resolve(code: string, id: string): TransformOutcome {
 }
 
 // Config resolution uses manifest order, including TypeScript's types condition.
-const CONFIG_CONDITIONS = new Set(['types', 'import', 'require', 'node', 'default']);
+const CONFIG_CONDITIONS = new Set(['types', 'require', 'node', 'default']);
 
 function configExport(value: unknown, subpath: string = '.'): string | null {
   if (typeof value === 'string') return subpath === '.' && value.startsWith('./') ? value : null;
@@ -980,7 +980,10 @@ function resolveTsconfigExtends(fromDir: string, spec: string, inputs: Map<strin
           inputs.set(file, configStamp(file));
           return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : null;
         }
-        if (name === spec && typeof pkg.tsconfig === 'string') candidates.unshift(path.resolve(root, pkg.tsconfig));
+        if (name === spec && typeof pkg.tsconfig === 'string') {
+          candidates.unshift(path.resolve(root, pkg.tsconfig));
+          if (!pkg.tsconfig.endsWith('.json')) candidates.unshift(path.resolve(root, pkg.tsconfig + '.json'));
+        }
       } catch {
         // Fall back to the conventional config name.
       }

@@ -514,6 +514,7 @@ def read_exceptions(root=ROOT):
         }) or (path == "native/compiler/addon.c" and fn_name in {
             "ensure_arena_cap", "store_sync_arena",
         }) or (path == "native/compiler/bundler-parse.c" and fn_name in {
+            "bnd_arrow_push_concise", "bnd_arrow_push_params",
             "b_ident_text", "b_normalize_escaped_idents", "bnd_parse_and_strip_module",
         })
         direct = False

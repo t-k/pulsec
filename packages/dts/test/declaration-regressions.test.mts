@@ -317,3 +317,65 @@ test('inline import avoids capture through renamed star exports', () => {
   });
   assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const n: import("./bundle").A<2> = 1;' }).map(d => d.messageText), []);
 });
+
+// Round 7 coverage for both assemblers extends generic capture, UMD and relative import assignment tests.
+test('namespace locals do not capture inline imports', () => {
+  const code = bundle('export declare namespace N { export type T=2; export type A=import("./dep").T; }', { 'dep.d.ts': 'export type T=1;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const a: import("./bundle").N.A = 1;' }).map(d => d.messageText), []);
+});
+
+test('reused external aliases avoid generic capture', () => {
+  const code = bundle('import type {T as U} from "lib"; export type B=U; export type A<U>=import("./relay").T;', { 'relay.d.ts': 'export * from "lib";' });
+  assert.deepEqual(typecheckSingleDts(code, {
+    'remote-ambient.d.ts': 'declare module "lib" { export type T=1; }',
+    'use.ts': 'import type {A,B} from "./bundle"; const a: [A<2>,B] = [1,1];',
+  }).map(d => d.messageText), []);
+});
+
+test('UMD namespace keeps unselected declarators private', () => {
+  const code = bundle('export as namespace Foo; export {x} from "./dep";', { 'dep.d.ts': 'export declare const x:1,y:2;' });
+  assert.match(code, /export as namespace Foo/);
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'import {x} from "./bundle";\n// @ts-expect-error private\nimport {y} from "./bundle";' }).map(d => d.messageText), []);
+});
+
+test('star exports retain exported external import assignments', () => {
+  const result = bundleDeclarationsSync({ entry: 'main.d.ts', external: ['./external'], files: {
+    'main.d.ts': 'export * from "./sub/api";',
+    'sub/api.d.ts': 'export import D=require("./external");',
+  } });
+  assert.deepEqual(result.diagnostics, []);
+  assert.match(result.code!, /export\s*(?:import D|\{\s*D\s*\})/);
+});
+
+test('relocated import assignments preserve directory indicators', () => {
+  for (const suffix of ['/.', '/']) {
+    const spec = './q' + suffix;
+    const result = bundleDeclarationsSync({ entry: 'main.d.ts', external: [spec], files: {
+      'main.d.ts': 'export type {API} from "./sub/api";',
+      'sub/api.d.ts': `import D=require("${spec}"); export type API=D.T;`,
+    } });
+    assert.deepEqual(result.diagnostics, []);
+    assert.ok(result.code!.includes(`"./sub/q${suffix}"`), result.code!);
+  }
+});
+
+test('sibling method parameters do not force value renames', () => {
+  const code = bundle('export interface API { a(T:2):void; b():typeof import("./dep").T; }', {
+    'dep.d.ts': 'export declare const T:1; export type Ref=typeof T;',
+  });
+  assert.match(code, /b\(\):typeof T;/);
+});
+
+test('external type stars follow declarations beside implementation files', () => {
+  const code = bundle('export * as ns from "./relay";', {
+    'relay.d.ts': 'export type * from "lib";',
+    'node_modules/lib/package.json': '{"types":"index.d.ts"}',
+    'node_modules/lib/index.d.ts': 'export type {T} from "./leaf.d.ts";',
+    'node_modules/lib/leaf.ts': 'export type T=1;',
+    'node_modules/lib/leaf.d.ts': 'export type T=1;',
+  });
+  assert.deepEqual(typecheckSingleDts(code, {
+    'remote-ambient.d.ts': 'declare module "lib" { export type T=1; }',
+    'use.ts': 'const a: import("./bundle").ns.T = 1;',
+  }).map(d => d.messageText), []);
+});

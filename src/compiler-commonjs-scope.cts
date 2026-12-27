@@ -441,6 +441,12 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
   const pairs = matchDelimiters(tokens);
   if (!pairs) return null;
   const { matchClose, matchOpen } = pairs;
+  const isFnKeywordHead = (open: number): boolean => {
+    let k = open - 1;
+    if (tokens[k]?.type === 'id' && tokens[k].value !== 'function') k--;
+    if (tokens[k]?.value === '*') k--;
+    return tokens[k]?.type === 'id' && !tokens[k].afterDot && tokens[k].value === 'function';
+  };
 
   const isPrecededByDecorator = (toks: JsToken[], idx: number): boolean => {
     let k = idx - 1;
@@ -542,13 +548,8 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
       const isArrow = after.value === '=>';
       const isCatch = i > 0 && tokens[i - 1].type === 'id' && !tokens[i - 1].afterDot && tokens[i - 1].value === 'catch';
       // For `(...) { ... }`, distinguish a function/method parameter list from a call followed by a block on the next line (`g(a)\n{ ... }`).
-      const isFnKeywordHead =
-        (i >= 1 && tokens[i - 1].type === 'id' && !tokens[i - 1].afterDot && tokens[i - 1].value === 'function') ||
-        (i >= 2 && tokens[i - 1].value === '*' && tokens[i - 2].type === 'id' && !tokens[i - 2].afterDot && tokens[i - 2].value === 'function') ||
-        (i >= 2 && tokens[i - 1].type === 'id' && tokens[i - 2].type === 'id' && !tokens[i - 2].afterDot && tokens[i - 2].value === 'function') ||
-        (i >= 3 && tokens[i - 1].type === 'id' && tokens[i - 2].value === '*' && tokens[i - 3].type === 'id' && !tokens[i - 3].afterDot && tokens[i - 3].value === 'function');
       const isSameLineMethod = after.value === '{' && !isCatch && !LINE_BREAK.test(text.slice(tokens[close].end, after.start)) && !isHeritageParen(i);
-      const isBlockFn = after.value === '{' && !isCatch && (isFnKeywordHead || isSameLineMethod);
+      const isBlockFn = after.value === '{' && !isCatch && (isFnKeywordHead(i) || isSameLineMethod);
       if (!isArrow && !isCatch && !isBlockFn) continue;
 
       // Quick scan inside `(...)` to see if any watched name appears at all.
@@ -692,7 +693,8 @@ function collectShadowedSpans(text: string, watchedNames: Set<string>): Map<stri
                 tokens[p - 1].type === 'tpl' || tokens[p - 1].type === 'regex' || prevV === ')' || prevV === ']' || prevV === '}';
               const curCont = curV === '.' || curV === '?.' || curV === '?' || curV === ':' || curV === '&&' || curV === '||' || curV === '??' ||
                 curV === '+' || curV === '-' || curV === '*' || curV === '/' || curV === '(' || curV === '[' || curV === '${';
-              if (prevEnds && !curCont) break;
+              const functionBody = v === '{' && prevV === ')' && isFnKeywordHead(matchOpen[p - 1]);
+              if (prevEnds && !curCont && !functionBody) break;
             }
             if (v === '(' || v === '[' || v === '{' || v === '${') {
               const c = matchClose[p];

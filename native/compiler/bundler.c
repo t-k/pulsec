@@ -558,7 +558,9 @@ static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path)
     const char *pkg = part + 13;
     const char *end = strchr(pkg, '/');
     if (*pkg == '@' && end) end = strchr(end + 1, '/');
-    floor = end ? (size_t)(end - mod_path) : strlen(dir);
+    /* A single file has no package directory. Neither node_modules nor a scope owns it. */
+    if (!end) { free(dir); return true; }
+    floor = (size_t)(end - mod_path);
   }
   uint64_t dh = bnd_fnv1a_cstr(dir);
   int8_t cached = bool_cache_get(&r->se_cache, dh);
@@ -3996,7 +3998,7 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       continue;
     }
     uint8_t c = m->js[cur];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { cur++; continue; }
+    if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r' || c == '\n') { cur++; continue; }
     if (c == '"' || c == '\'') {
       uint8_t q = c; cur++;
       while (cur < e && m->js[cur] != q) { if (m->js[cur] == '\\' && cur + 1U < e) cur += 2U; else cur++; }
@@ -9578,12 +9580,21 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     /* Rewrite internal `require('...')` calls to `__require_mK()`, and internal dynamic `import('...')`
      * the same way as in an ES module (see `emit_module_worker` step 3 below): the target is part of
      * the bundle, so the original specifier must not reach the output. */
-    uint32_t cursor = 0;
+    /* Defer wrapper suffixes until all nested requests in import options have been emitted. */
+    uint32_t *wrapper_ends = NULL;
+    uint32_t depth = 0, cursor = 0;
     for (uint32_t r = 0; r < m->req_count; r++) {
       bnd_req_t *rq = &m->reqs[r];
       if ((rq->kind != BND_REQ_REQUIRE && rq->kind != BND_REQ_DYNAMIC_IMPORT) || rq->target_mod < 0) continue;
       /* Requests are recorded in source order; never copy backwards if one is not. */
       if (rq->start < cursor || rq->end < rq->start || rq->end > m->js_len) continue;
+      while (depth && wrapper_ends[depth - 1U] <= rq->start) {
+        uint32_t end = wrapper_ends[--depth];
+        if (end < cursor) { m->emitted.oom = true; break; }
+        tmt_min_buf_append(&m->emitted, m->js + cursor, end - cursor);
+        buf_cstr(&m->emitted, ".then((__m) => __m.default())");
+        cursor = end;
+      }
       if (rq->kind == BND_REQ_DYNAMIC_IMPORT) {
         const char *chunk_name = NULL;
         uint32_t rep_start = rq->start, rep_end = rq->end;
@@ -9594,23 +9605,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (rq->spec_start < rq->start || rq->spec_end < rq->spec_start || rq->spec_end > rq->end) continue;
           if ((g->mods[rq->target_mod].is_cjs || g->mods[rq->target_mod].has_int_cjs_star) &&
               g->mods[rq->target_mod].dyn_ns_chunk_name) {
-            const char *wname = g->mods[rq->target_mod].dyn_ns_chunk_name;
-            if (rq->spec_start > cursor) tmt_min_buf_append(&m->emitted, m->js + cursor, rq->spec_start - cursor);
-            buf_cstr(&m->emitted, "'./");
-            BND_CHUNK_TEXT(&m->emitted, wname);
-            buf_cstr(&m->emitted, "'");
-            for (uint32_t bi = rq->spec_start; bi < rq->spec_end; bi++) {
-              if (m->js[bi] == '\n' || m->js[bi] == '\r') tmt_min_buf_append(&m->emitted, m->js + bi, 1U);
-            }
-            if (rq->end > rq->spec_end) tmt_min_buf_append(&m->emitted, m->js + rq->spec_end, rq->end - rq->spec_end);
-            buf_cstr(&m->emitted, ".then((__m) => __m.default())");
-            cursor = rq->end;
-            continue;
+            if (!wrapper_ends) wrapper_ends = calloc(m->req_count, sizeof(*wrapper_ends));
+            if (!wrapper_ends) { m->emitted.oom = true; break; }
+            wrapper_ends[depth++] = rq->end;
+            chunk_name = g->mods[rq->target_mod].dyn_ns_chunk_name;
           } else {
             chunk_name = ectx->chunk_file_names[cid];
-            rep_start = rq->spec_start;
-            rep_end = rq->spec_end;
           }
+          rep_start = rq->spec_start;
+          rep_end = rq->spec_end;
         } else if (ectx->splitting) {
           continue;
         }
@@ -9655,6 +9658,14 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       tmt_min_buf_append(&m->emitted, (const uint8_t *)call, (size_t)clen);
       cursor = rq->end;
     }
+    while (depth) {
+      uint32_t end = wrapper_ends[--depth];
+      if (end < cursor) { m->emitted.oom = true; break; }
+      tmt_min_buf_append(&m->emitted, m->js + cursor, end - cursor);
+      buf_cstr(&m->emitted, ".then((__m) => __m.default())");
+      cursor = end;
+    }
+    free(wrapper_ends);
     if (cursor < m->js_len) {
       tmt_min_buf_append(&m->emitted, m->js + cursor, m->js_len - cursor);
     }
@@ -12065,11 +12076,40 @@ static bool tmt_bundle_bind_cjs_reexports(TmtBundleCtx *c) {
   /* Resolve each module's sideEffects from its nearest package.json, stopping at the package boundary (Sol R4 #5) */
   for (uint32_t mid = 0; mid < g->mod_count; mid++) {
     g->mods[mid].side_effects = resolver_check_side_effects(&g->resolver, g->mods[mid].path);
-    if (c->splitting) continue;
-    const bnd_mod_t *m = &g->mods[mid];
+    bnd_mod_t *m = &g->mods[mid];
     for (uint32_t r = 0; r < m->req_count; r++) {
-      const bnd_req_t *rq = &m->reqs[r];
+      bnd_req_t *rq = &m->reqs[r];
       if (rq->kind != BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
+      if (c->splitting) {
+        /* A split JSON target is JavaScript. Replace static JSON attributes along
+         * with the specifier, preserving the closing parenthesis in both emitters. */
+        if (!g->mods[rq->target_mod].is_json) continue;
+        uint32_t end = rq->end - 1U;
+        uint32_t pos = bnd_skip_ws_and_comments(m->js, end, rq->spec_end);
+        if (pos == end) continue;
+        static const char *const tokens[] = { ",", "{", "with", ":", "{", "type", ":", "json", "}", "}" };
+        bool valid = true;
+        for (unsigned i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+          if (i == 1 && pos == end) break; /* trailing comma only */
+          if (i >= 8 && pos < end && m->js[pos] == ',') pos = bnd_skip_ws_and_comments(m->js, end, pos + 1U);
+          uint8_t quote = 0;
+          if ((i == 2 || i == 5 || i == 7) && pos < end && (m->js[pos] == '"' || m->js[pos] == '\'')) quote = m->js[pos++];
+          const char *word = tokens[i];
+          if (i == 2 && pos < end && m->js[pos] == 'a') word = "assert";
+          size_t len = strlen(word);
+          if ((i == 7 && !quote) || len > end - pos || memcmp(m->js + pos, word, len)) { valid = false; break; }
+          pos += (uint32_t)len;
+          if (quote && (pos == end || m->js[pos++] != quote)) { valid = false; break; }
+          pos = bnd_skip_ws_and_comments(m->js, end, pos);
+        }
+        if (pos < end && m->js[pos] == ',') pos = bnd_skip_ws_and_comments(m->js, end, pos + 1U);
+        if (!valid || pos != end) {
+          out->error_message = bnd_strdup("Split JSON import options must be static with or assert attributes of type 'json'");
+          return false;
+        }
+        rq->spec_end = end;
+        continue;
+      }
       /* Local lazy loaders can elide empty options, but cannot honor arbitrary attributes. */
       uint32_t pos = bnd_skip_ws_and_comments(m->js, rq->end, rq->spec_end);
       if (pos < rq->end && m->js[pos] == ',') {

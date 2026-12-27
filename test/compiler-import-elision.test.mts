@@ -425,3 +425,13 @@ test('a standalone block ends the declaration before a comma expression reading 
     assert.match(code, /import\s*\{\s*x\s*\}\s*from/, init);
   }
 });
+
+test('a newline before a function body preserves subsequent declarator bindings', () => {
+  for (const head of ['function()', 'function named()', 'function* gen()']) {
+    const source = `import { T } from "./dep.js"; export function f() { let r = ${head}\n{}, T = 1; return T; }`;
+    const file = 'function-asi.mts';
+    const { code } = elided(source, { file });
+    assert.ok(code);
+    assert.deepEqual(links(code), links(reference(source, file)), head);
+  }
+});

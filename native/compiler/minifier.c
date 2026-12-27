@@ -1189,7 +1189,7 @@ static bool brace_opens_function_expr_body(const uint8_t *src, const min_tok_vec
   if (pv->kind != MT_PUNCT) return false;
   uint8_t c = src[pv->start];
   if (pv->len == 1U) {
-    if (c == ':') return (pv->flags & MTF_NO_STMT_START) != 0U && !(pv->flags & MTF_CASE_COLON);
+    if (c == ':' || c == ';') return (pv->flags & MTF_NO_STMT_START) != 0U && !(pv->flags & MTF_CASE_COLON);
     return c == '=' || c == '(' || c == '[' || c == ',' || c == '?' || c == '!' || c == '+' || c == '-' || c == '*' ||
            c == '%' || c == '&' || c == '|' || c == '^' || c == '~' || c == '<' || c == '>' || c == '/';
   }
@@ -1208,8 +1208,9 @@ static bool token_starts_class_expr(const uint8_t *src, const min_tok_vec_t *out
   }
   if (pp->kind == MT_PUNCT) {
     if (pp->len == 3U && src[pp->start] == '.' && src[pp->start + 1U] == '.' && src[pp->start + 2U] == '.') return true;
-    if (pp->len == 2U && (src[pp->start] == '+' || src[pp->start] == '-') && src[pp->start + 1U] == src[pp->start]) return false;
+    if (pp->len == 2U && (src[pp->start] == '+' || src[pp->start] == '-') && src[pp->start + 1U] == src[pp->start]) return !is_postfix_update(pp);
     uint8_t pc = src[pp->start];
+    if (pc == ';') return (pp->flags & MTF_NO_STMT_START) != 0U;
     if (pc == ':') return colon_expr;
     return (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' ||
             pc == '+' || pc == '-' || pc == '*' || pc == '/' || pc == '%' ||
@@ -3652,8 +3653,8 @@ static min_fn_kind_t function_is_expression(const uint8_t *src, const min_tok_t 
   const min_tok_t *pt = &toks[pi];
   if (pt->kind == MT_PUNCT) {
     uint8_t pc = src[pt->start];
-    if (pc == ';' || pc == '{' || pc == '}' || pc == ')' || pc == ']') return MIN_FN_DECLARATION;
-    if (pc == ':') return (pt->flags & MTF_NO_STMT_START) != 0U ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
+    if (pc == '{' || pc == '}' || pc == ')' || pc == ']') return MIN_FN_DECLARATION;
+    if (pc == ':' || pc == ';') return (pt->flags & MTF_NO_STMT_START) != 0U ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
     /* `n++` / `n--` followed by a line break end the statement (ASI): a declaration follows. */
     if (head_on_new_line && is_postfix_update(pt)) return MIN_FN_DECLARATION;
     return MIN_FN_EXPRESSION;
@@ -4279,7 +4280,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, uint32_t src_len, min
                        (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
                        (had_nl_between(src, src_len, toks, n, lpi, decl_start) &&
                         (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
-                          !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
+                          !(toks[lpi].kind == MT_IDENT && !(toks[lpi].flags & MTF_PROP_ACCESS) && tok_eq(src, &toks[lpi], "var", 3U))) ||
                          (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
                                                          tok_eq(src, &toks[lpi], "break", 5U) ||
                                                          tok_eq(src, &toks[lpi], "continue", 8U) ||

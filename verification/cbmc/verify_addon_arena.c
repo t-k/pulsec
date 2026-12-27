@@ -146,9 +146,10 @@ void proof_addon_arena_cap_and_realloc(void) {
       assert(buf[0] == 0x5AU && buf[1] == 0xA5U);
     }
 
-    addon_state state = { buf, cur_cap };
     const size_t limit = 16U * 1024U * 1024U;
     const size_t cap = limit + (nondet_uint8() & 1U);
+    addon_state state = { NULL, 0 };
+    if (cap > limit) state = (addon_state){ buf, cur_cap };
     /* Only ownership changes here. The buffer contents are never accessed. */
     store_sync_arena(&state, buf, cap);
     if (cap == limit) {

@@ -448,10 +448,75 @@ void proof_bnd_hoist_rules(void) {
 #endif
 
 #ifdef BND_VERIFY_PARSE
-/* Force the empty module's one-byte owned copy to fail. */
-#define malloc(n) ((n) == 1U ? NULL : malloc(n))
+/* For the escaped module, let the copy and tokenizer succeed, then fail
+ * the first allocation of the eight identifier offsets. */
+static bool fail_offsets, offsets_failed;
+static void *growth_result;
+static void *parse_malloc(size_t size) {
+  if (size == 1U) return NULL; /* Empty module copy. */
+  void *p = malloc(size);
+  if (fail_offsets) __CPROVER_assume(p != NULL);
+  return p;
+}
+/* CBMC does not supply a body for memchr. */
+static void *parse_memchr(const void *data, int byte, size_t len) {
+  const unsigned char *p = data;
+  for (size_t i = 0; i < len; ++i) {
+    if (p[i] == (unsigned char)byte) return (void *)(p + i);
+  }
+  return NULL;
+}
+#define memchr parse_memchr
+/* Reaching frame allocation would mean the parser ignored the OOM.
+ * Stop there even on a regression instead of unwinding the entire parser. */
+#define calloc(count, size) (assert(!fail_offsets), (void *)NULL)
+#define malloc(n) parse_malloc(n)
+#define realloc(ptr, n) (fail_offsets && !(ptr) && (n) == 8U * sizeof(uint32_t) \
+                         ? (offsets_failed = true, (void *)NULL) : (growth_result = realloc(ptr, n)))
 #include "bundler-parse.c"
+#undef memchr
+#undef calloc
+#undef realloc
 #undef malloc
+
+void proof_bnd_arrow_push(void) {
+  bnd_arrow_scopes_t a = { 0 };
+  /* Start with full one-element stacks so growth must preserve a live entry. */
+  a.params = malloc(sizeof(*a.params));
+  a.concise = malloc(sizeof(*a.concise));
+  __CPROVER_assume(a.params && a.concise);
+  a.params_sp = a.params_cap = a.concise_sp = a.concise_cap = 1U;
+  a.params[0] = (bnd_arrow_params_t){ 2, 1, false, false };
+  a.concise[0] = (bnd_concise_arrow_t){ 3, 1, 2 };
+  bnd_arrow_params_t *params = a.params;
+  bnd_concise_arrow_t *concise = a.concise;
+  bool block, catch_list;
+  growth_result = params;
+  bool ok = bnd_arrow_push_params(&a, 7, 4, block, catch_list);
+  assert(ok == (growth_result != NULL));
+  if (ok) {
+    assert(a.params_sp == 2 && a.params_cap == 2);
+    assert(a.params[1].close_tok == 7 && a.params[1].saved_fdepth == 4);
+    assert(a.params[1].has_block_body == block && a.params[1].is_catch_list == catch_list);
+  } else {
+    assert(a.params == params && a.params_sp == 1 && a.params_cap == 1);
+  }
+  assert(a.params[0].close_tok == 2 && a.params[0].saved_fdepth == 1);
+  assert(!a.params[0].has_block_body && !a.params[0].is_catch_list);
+
+  growth_result = concise;
+  ok = bnd_arrow_push_concise(&a, 8, 5);
+  assert(ok == (growth_result != NULL));
+  if (ok) {
+    assert(a.concise_sp == 2 && a.concise_cap == 2);
+    assert(a.concise[1].base_nest == 8 && a.concise[1].saved_fdepth == 5 && !a.concise[1].ternaries);
+  } else {
+    assert(a.concise == concise && a.concise_sp == 1 && a.concise_cap == 1);
+  }
+  assert(a.concise[0].base_nest == 3 && a.concise[0].saved_fdepth == 1 && a.concise[0].ternaries == 2);
+  free(a.params);
+  free(a.concise);
+}
 
 void proof_bnd_parse(void) {
   bnd_mod_t m = { 0 };
@@ -461,6 +526,19 @@ void proof_bnd_parse(void) {
   free(m.parse_error);
 
   uint8_t js[] = "\\u0061";
+  bnd_mod_t escaped = { 0 };
+  escaped.path = "x.js";
+  escaped.raw_src = js;
+  escaped.raw_len = 6;
+  fail_offsets = true;
+  bool parsed = bnd_parse_and_strip_module(&escaped, false, NULL);
+  fail_offsets = false;
+  assert(offsets_failed && !parsed && escaped.parse_failed);
+  assert(!escaped.esc_ident_starts && !escaped.esc_ident_count);
+  assert(escaped.js && escaped.js[0] == '\\');
+  free(escaped.js);
+  free(escaped.parse_error);
+
   bnd_tok_t id = { 0, 6, BT_IDENT, 0 };
   char *text = b_ident_text(js, &id);
   if (text) {

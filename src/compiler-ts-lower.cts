@@ -1230,6 +1230,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
     const declaredVars = new Set<string>();
     const enumEnvs = new Map<string, EnumEnv>();
     const enumDeclCounts = new Map<string, number>();
+    const namespaceNames = new Set<string>();
     {
       let ed = 0;
       for (let ei = 0; ei < toks.length - 2; ei++) {
@@ -1443,7 +1444,10 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
           j += 2;
         }
         if (toks[j]?.type !== 'punc' || toks[j].text !== '{') continue;
-        if (names.some(nm => RESERVED_NS.has(nm))) return null;
+        // Separate namespace bodies cannot resolve each other's exported variables.
+        if (namespaceNames.has(names[0])) return null;
+        namespaceNames.add(names[0]);
+        if (names.some(nm => RESERVED_NS.has(nm) || nm.includes('\\u'))) return null;
         const openIdx = j;
         const closeIdx = findMatchingBrace(toks, openIdx);
         if (closeIdx < 0) return null;
@@ -1463,7 +1467,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         const innerName = names[names.length - 1];
         // Any occurrence could bind the generated receiver, including inside a parameter pattern.
         for (let k = openIdx + 1; k < closeIdx; k++) {
-          if (toks[k].type === 'id' && toks[k].text === innerName) return null;
+          if (toks[k].type === 'id' && (toks[k].text === innerName || toks[k].text.includes('\\u'))) return null;
         }
         const shadowsSelf = names.slice(0, -1).includes(innerName) || parentNs === innerName;
         if (shadowsSelf && bodySrc.includes(`${innerName}_1`)) return null;

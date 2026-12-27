@@ -749,18 +749,20 @@ class DependencyGraph {
     const inProgress = new Set<string>();
     let cycleCuts = 0;
 
-    const collectExportNames = (targetFile: string | null): Map<string, ExportMeta> => {
+    const collectExportNames = (targetFile: string | null, wanted?: string): Map<string, ExportMeta> => {
       // Returns Map<name, { isType, origin: string | null }> where origin === null means ambiguous.
       if (!targetFile) return new Map();
-      const cached = exportNamesCache.get(targetFile);
+      // Enumeration and individual lookups can revisit the same file under different names.
+      const key = JSON.stringify([targetFile, wanted]);
+      const cached = exportNamesCache.get(key);
       if (cached) return cached;
-      if (inProgress.has(targetFile)) {
+      if (inProgress.has(key)) {
         cycleCuts++;
         return new Map();
       }
       const cutsAtEntry = cycleCuts;
 
-      inProgress.add(targetFile);
+      inProgress.add(key);
       const names = new Map<string, ExportMeta>();
       const tnode = this.nodes.get(targetFile);
       if (tnode && tnode.analysis) {
@@ -772,7 +774,7 @@ class DependencyGraph {
             imported.set(binding.local, () => {
               const name = binding.kind === 'default' ? 'default' : binding.imported;
               const namespace = binding.kind === 'namespace';
-              const resolved = !namespace && edge.to ? collectExportNames(edge.to).get(name) : undefined;
+              const resolved = !namespace && edge.to ? collectExportNames(edge.to, name).get(name) : undefined;
               return {
                 isType: Boolean(binding.isType || edge.isTypeOnly || resolved?.isType),
                 origin: resolved ? resolved.origin : namespace
@@ -784,6 +786,7 @@ class DependencyGraph {
         }
         for (let i = 0; i < tnode.analysis.exports.length; i++) {
           const exp = tnode.analysis.exports[i];
+          if (wanted !== undefined && wanted !== exp.name) continue;
           explicit.add(exp.name);
           const source = exp.local != null ? imported.get(exp.local)?.() : undefined;
           names.set(exp.name, {
@@ -795,15 +798,15 @@ class DependencyGraph {
           const e = tnode.edges[i];
           if (e.kind !== 'reexport' && e.kind !== 'type-reexport') continue;
           if (e.isStar && e.namespaceAlias) {
+            if (wanted !== undefined && wanted !== e.namespaceAlias) continue;
             explicit.add(e.namespaceAlias);
             names.set(e.namespaceAlias, { isType: Boolean(e.isTypeOnly), origin: JSON.stringify(['ns', e.to, e.to ? null : e.specifier]) });
           } else if (!e.isStar && Array.isArray(e.bindings)) {
-            const targetExports = e.to ? collectExportNames(e.to) : null;
             for (let b = 0; b < e.bindings.length; b++) {
               const bind = e.bindings[b] as AnalyzerTypes.ReexportBinding;
-              if (bind.exported) {
+              if (bind.exported && (wanted === undefined || wanted === bind.exported)) {
                 explicit.add(bind.exported);
-                const resolved = targetExports ? targetExports.get(bind.imported) : null;
+                const resolved = e.to ? collectExportNames(e.to, bind.imported).get(bind.imported) : null;
                 const origin = resolved
                   ? resolved.origin
                   : JSON.stringify([e.to ? 'local' : 'external', e.to ?? e.specifier, bind.imported]);
@@ -818,9 +821,10 @@ class DependencyGraph {
         for (let i = 0; i < tnode.edges.length; i++) {
           const e = tnode.edges[i];
           if ((e.kind !== 'reexport' && e.kind !== 'type-reexport') || !e.isStar || e.namespaceAlias || !e.to) continue;
-          const nested = collectExportNames(e.to);
+          if (wanted !== undefined && explicit.has(wanted)) continue;
+          const nested = collectExportNames(e.to, wanted);
           for (const [n, meta] of nested.entries()) {
-            if (n === 'default' || explicit.has(n)) continue;
+            if ((wanted !== undefined && wanted !== n) || n === 'default' || explicit.has(n)) continue;
             const prev = names.get(n);
             if (!prev) {
               names.set(n, { isType: Boolean(e.isTypeOnly || meta.isType), origin: meta.origin });
@@ -830,9 +834,9 @@ class DependencyGraph {
           }
         }
       }
-      inProgress.delete(targetFile);
+      inProgress.delete(key);
       // A cut anywhere below this frame can hide names from its ancestors.
-      if (cutsAtEntry === cycleCuts) exportNamesCache.set(targetFile, names);
+      if (cutsAtEntry === cycleCuts) exportNamesCache.set(key, names);
       return names;
     };
 

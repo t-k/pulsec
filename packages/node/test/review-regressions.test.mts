@@ -443,3 +443,13 @@ test('#24 CommonJS directory requests skip sibling files', async t => {
     }
   }
 });
+
+test('R7 #23 import equals keeps the CommonJS module marker with dynamic import', t => {
+  const cwd = project(t, { 'entry.cts': 'import path=require("node:path"); exports.p=path; exports.load=()=>import("only"); exports.flag=!!exports.__esModule;' });
+  const code = transformFile(path.join(cwd, 'entry.cts'), { target: 'es2022' })!.code;
+  assert.match(code, /import\(["']only["']\)/);
+  const exports = {};
+  vm.runInNewContext(code, { exports, require });
+  assert.equal(Reflect.get(exports, 'flag'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(exports, '__esModule')?.enumerable, false);
+});

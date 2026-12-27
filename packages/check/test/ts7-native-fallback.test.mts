@@ -52,6 +52,11 @@ function emitListFiles() {
     if (fs.existsSync(full)) process.stdout.write(full + '\\n');
   }
 }
+if (mode === 'reference' && !fs.existsSync('lib/dist/x.d.ts')) {
+  console.log("src/a.ts(1,1): error TS6305: Output file 'lib/dist/x.d.ts' has not been built.");
+  emitListFiles();
+  process.exit(2);
+}
 if (mode === 'clean') {
   emitListFiles();
   process.exit(0);
@@ -1236,8 +1241,10 @@ for (const [name, target, content] of [
   ['external manifest', 'shared/package.json', '{"type":"commonjs"}'],
   ['dependency sibling', 'node_modules/pkg/dep.ts', 'export const x = 1'],
   ['nearer dependency', 'shared/node_modules/pkg/index.d.ts', 'export declare const x: number'],
+  ['empty nested dependency', 'node_modules/pkg/node_modules/q/index.d.ts', 'export {}'],
   ['nested dependency', 'node_modules/pkg/node_modules/q/index.d.ts', 'export {}'],
   ['extensionless field', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
+  ['require over import', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
   ['conditional exports', 'node_modules/cfg/strict.json', '{"compilerOptions":{"strict":true}}'],
   ['reference', 'lib/tsconfig.json', '{"compilerOptions":{"composite":false}}'],
   ['nested reference base', 'sub/base.json', '{"compilerOptions":{"composite":false}}'],
@@ -1260,8 +1267,10 @@ for (const [name, target, content] of [
         'node_modules/pkg/index.d.ts': 'export declare const x: string',
         'shared/node_modules/other/index.js': '',
         'node_modules/cfg/index.js': 'module.exports = {}',
+        'node_modules/cfg/strict': '{}',
         'node_modules/cfg/strict.json': '{}',
         'node_modules/cfg/package.json': name === 'conditional exports' ? '{"exports":{".":{"types":"./strict.json","require":"./base.json"}}}'
+          : name === 'require over import' ? '{"exports":{"import":"./base.json","require":"./strict.json"}}'
           : name === 'extensionless field' ? '{"tsconfig":"./strict"}'
           : name === 'extends field' ? '{"main":"index.js","tsconfig":"./strict.json"}' : '{"exports":"./base.json"}',
         'node_modules/cfg/base.json': '{}',
@@ -1273,6 +1282,7 @@ for (const [name, target, content] of [
       if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
       else process.env.FAKE_TSC_EXTRA_FILES = previous
     })
+    if (name === 'empty nested dependency') mkdirSync(join(dir, 'node_modules/pkg/node_modules/q'))
     process.env.FAKE_TSC_EXTRA_FILES = 'shared/src/lib/a.ts,node_modules/pkg/index.d.ts,node_modules/pkg/dep.d.ts,node_modules/q/index.d.ts'
     const options = { tsconfig: join(dir, 'app/tsconfig.json'), cacheDir: join(dir, '.cache') }
     const project = createProject(options)
@@ -1315,4 +1325,28 @@ test('TS 7 skips caching an unresolved project reference', t => {
   project.check()
   project.check()
   assert.equal(getInvocations().length, 2)
+})
+
+test('TS 7 retries TS6305 after referenced declarations are built', t => {
+  const { dir } = enterFakeTs7Project(t, {
+    tsconfig: { files: ['src/a.ts'], references: [{ path: './lib' }] },
+    files: {
+      'src/a.ts': "import '../lib/src/x'",
+      'lib/src/x.ts': 'export {}',
+      'lib/tsconfig.json': '{"compilerOptions":{"composite":true,"rootDir":"src","outDir":"dist"}}',
+    },
+  })
+  const previous = process.env.FAKE_TSC_MODE
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_TSC_MODE
+    else process.env.FAKE_TSC_MODE = previous
+  })
+  process.env.FAKE_TSC_MODE = 'reference'
+  mkdirSync(join(dir, 'lib/dist'))
+  const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+  const project = createProject(options)
+  assert.equal(project.check()[0]?.code, 6305)
+  writeFileSync(join(dir, 'lib/dist/x.d.ts'), 'export {}')
+  assert.deepEqual(project.check(), [])
+  assert.deepEqual(createProject(options).check(), [])
 })

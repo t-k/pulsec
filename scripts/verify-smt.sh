@@ -80,6 +80,8 @@ base = base[len(prefix):]
 extra, tail = extra.split("}", 1)
 check("NEON lane reduction", tail, "".join(reduction.split()))
 plain, conditional = re.sub(r"\s+", "", scalar).split("if(check_cjs&&")
+if not plain.startswith("for(unsignedi=0;i<16U;i++){uint8_tc=p[i];uint8_tn=p[i+1U];"):
+    raise SystemExit("analyzer.c scalar lane iteration or load offset changed")
 for mode, vector, fallback in [("esm", base, plain), ("cjs", extra, conditional)]:
     pairs = set()
     expressions = re.findall(r"hits=([^;]+);", vector)
@@ -122,25 +124,31 @@ for name, default in [("hi_bits", 255), ("struct_lo", 0), ("struct_lo_tsx", 0)]:
         expected[int(index, 16)] = int(value, 16)
     check(name, table(name), expected)
 
-# Exercise all lanes of the production body on native NEON hosts.
+# Run the production scalar body everywhere and compare both paths on NEON hosts.
+unit = "#include <stdint.h>\n#include <stdbool.h>\n"
+signature = re.search(r"unsigned an_simd_body_run\([^{]+", source)[0]
+unit += signature.replace("an_simd_body_run", "scalar_run") + "{" + scalar + "}\n"
+scans = ["scalar_run"]
 if platform.machine().lower() in ("arm64", "aarch64"):
-    unit = "#include <arm_neon.h>\n#include <stdbool.h>\n"
+    unit += "#include <arm_neon.h>\n"
     for name in ("hi_bits", "struct_lo", "struct_lo_tsx"):
         unit += re.search(r"static const uint8_t an_" + name + r"\[16\] = \{[^}]+\};", source)[0] + "\n"
-    signature = re.search(r"unsigned an_simd_body_run\([^{]+", source)[0]
     unit += signature + "{" + neon + "}"
-    with tempfile.TemporaryDirectory() as directory:
-        lib = str(Path(directory) / "scan.so")
-        subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-x", "c", "-", "-o", lib],
-                       input=unit, text=True, check=True)
-        scan = ctypes.CDLL(lib).an_simd_body_run
+    scans.append("an_simd_body_run")
+with tempfile.TemporaryDirectory() as directory:
+    lib = str(Path(directory) / "scan.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-x", "c", "-", "-o", lib],
+                   input=unit, text=True, check=True)
+    library = ctypes.CDLL(lib)
+    for name in scans:
+        scan = getattr(library, name)
         scan.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_bool]
         scan.restype = ctypes.c_uint
         for lane in range(16):
             for token, cjs, tsx, stop in [(b"<", False, True, lane), (b"<", False, False, 16),
                                           (b"im", False, False, lane), (b"re", True, False, lane)]:
                 data = (b"x" * lane + token).ljust(17, b"x")
-                check(f"NEON {token} lane {lane}", scan(data, cjs, tsx), stop)
+                check(f"{name} {token} lane {lane}", scan(data, cjs, tsx), stop)
 PY
 
 Z3_VER=$("$z3" --version 2>/dev/null | head -n 1 || echo unknown)

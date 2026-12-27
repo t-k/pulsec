@@ -319,7 +319,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-6',
+        'check-ts7-7',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -369,7 +369,8 @@ export function createSession(options: ProjectOptions = {}): Session {
           return false
         }
       })
-      const canCache = cacheable && post.complete && listedStable && probesMatch(pre.probes, post.probes)
+      // Missing project-reference outputs are absent from --listFiles.
+      const canCache = cacheable && !results.some(d => d.code === 6305) && post.complete && listedStable && probesMatch(pre.probes, post.probes)
       if (canCache) {
         state = { base, probes: post.probes, memory: new Map([[key, structuredClone(results)]]) }
         if (path) save(path, key, { probes: post.probes, results })

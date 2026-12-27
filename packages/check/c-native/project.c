@@ -646,37 +646,45 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
           /* Follow active conditions in manifest order. Auxiliary type directives
              have no importing source file and retain their own lookup policy. */
           if (mode != LOOKUP_AUX) {
-            while (target && target->kind == '{') {
-              Json *active = NULL;
-              for (Json *k = target->child; k; k = k->next) {
-                if (!k->key)
-                  break;
-                if (!strncmp(k->key, "types@", 6) &&
-                    !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6))) {
-                  *stop = true;
-                  return NULL;
-                }
-                if (active)
-                  continue;
-                if (eq(k->key, "types") || eq(k->key, "default") ||
-                    ((mode == LOOKUP_NODE_IMPORT || mode == LOOKUP_NODE_REQUIRE) && eq(k->key, "node")) ||
-                    eq(k->key, mode == LOOKUP_NODE_REQUIRE || mode == LOOKUP_BUNDLER_REQUIRE ? "require" : "import")) {
-                  active = k;
-                }
-              }
-              target = active;
-            }
+            /* The JSON reader limits nesting to 96 levels. Resume outer
+               conditions when a nested JS target has no type information. */
+            Json *pending[97];
+            size_t depth = 0;
+            bool untyped_js = false;
             *stop = true;
-            if (!target || target->kind != '"' || strncmp(target->value, "./", 2) ||
-                !is_package_entry((const uint8_t *)target->value, strlen(target->value)))
-              return NULL;
-            const char *path = join(a, pkg_root, target->value);
-            const char *typed = typed_file(a, path, false, true);
-            /* Only a contained JavaScript export without a sibling type can defer to @types. */
-            if (!typed && !definitely_typed && js_extension_len((const uint8_t *)path, strlen(path)) &&
-                contained_file(a, pkg_root, path))
-              *stop = false;
-            return contained_file(a, pkg_root, typed);
+            while (target) {
+              if (target->kind == '{') {
+                for (Json *k = target->child; k; k = k->next)
+                  if (k->key && !strncmp(k->key, "types@", 6) &&
+                      !is_old_types_version((const uint8_t *)k->key + 6, strlen(k->key + 6)))
+                    return NULL;
+                if (target->child)
+                  pending[depth++] = target->child;
+              } else {
+                if (target->kind != '"' || strncmp(target->value, "./", 2) ||
+                    !is_package_entry((const uint8_t *)target->value, strlen(target->value)))
+                  return NULL;
+                const char *path = join(a, pkg_root, target->value);
+                const char *typed = typed_file(a, path, false, true);
+                if (typed)
+                  return contained_file(a, pkg_root, typed);
+                if (!js_extension_len((const uint8_t *)path, strlen(path)) || !contained_file(a, pkg_root, path))
+                  return NULL;
+                untyped_js = true;
+              }
+              target = NULL;
+              while (depth && !target) {
+                Json *k = pending[--depth];
+                if (k->next)
+                  pending[depth++] = k->next;
+                if (k->key && (eq(k->key, "types") || eq(k->key, "default") ||
+                    ((mode == LOOKUP_NODE_IMPORT || mode == LOOKUP_NODE_REQUIRE) && eq(k->key, "node")) ||
+                    eq(k->key, mode == LOOKUP_NODE_REQUIRE || mode == LOOKUP_BUNDLER_REQUIRE ? "require" : "import")))
+                  target = k;
+              }
+            }
+            *stop = definitely_typed || !untyped_js;
+            return NULL;
           }
           const char *entry = NULL;
           if (target && target->kind == '"') {
@@ -777,7 +785,7 @@ static const char *locate_level(Arena *a, const char *dir, const char *spec, boo
       const char *main = value(pkg, "main");
       if (is_package_entry((const uint8_t *)main, strlen(main))) {
         char *joined = join(a, base, main);
-        const char *typed = typed_file(a, joined, implicit, false);
+        const char *typed = typed_file(a, joined, implicit, true);
         if (implicit && !typed && directory(joined))
           typed = typed_file(a, join(a, joined, "index"), true, false);
         found = contained_file(a, base, typed);
@@ -1697,7 +1705,7 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
     const char *mapped = star ? format(a, "%.*s%s%s", (int)(star - j->value), j->value, capture, star + 1) : j->value;
     const char *paths_base = config->base_url ? config->base_url : config->base;
     const char *spec = join(a, paths_base, mapped);
-    if ((ends(spec, ".d.ts") || ends(spec, ".d.mts") || ends(spec, ".d.cts")) && regular(spec)) {
+    if ((ends(j->value, ".d.ts") || ends(j->value, ".d.mts") || ends(j->value, ".d.cts")) && regular(spec)) {
       target = spec;
       break;
     }
@@ -1717,17 +1725,19 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
       /* Forwarding edges may be resolved after another importer has been processed. */
       if (config->bundler && use_paths && config->bundler_importer != m) {
         config->bundler_importer = m;
-        config->bundler_require = ends(m->path, ".cts");
-        if (!config->bundler_require && !ends(m->path, ".mts")) {
+        config->bundler_require = ends(m->path, ".cts") || ends(m->path, ".cjs");
+        if (!config->bundler_require && !ends(m->path, ".mts") && !ends(m->path, ".mjs")) {
           config->bundler_require = config->module && !strcasecmp(config->module, "commonjs");
-          for (const char *scope = dir; !eq(scope, "/") && !ends(scope, "/node_modules"); scope = parent(a, scope)) {
-            const char *pkg = join(a, scope, "package.json");
-            if (!regular(pkg))
-              continue;
-            const char *kind = value(read_json(a, pkg), "type");
-            if (kind && (eq(kind, "module") || eq(kind, "commonjs")))
-              config->bundler_require = eq(kind, "commonjs");
-            break;
+          if (ends(m->path, ".d.ts") || ends(m->path, ".js") || ends(m->path, ".jsx")) {
+            for (const char *scope = dir; !eq(scope, "/") && !ends(scope, "/node_modules"); scope = parent(a, scope)) {
+              const char *pkg = join(a, scope, "package.json");
+              if (!regular(pkg))
+                continue;
+              const char *kind = value(read_json(a, pkg), "type");
+              if (kind && (eq(kind, "module") || eq(kind, "commonjs")))
+                config->bundler_require = eq(kind, "commonjs");
+              break;
+            }
           }
         }
       }

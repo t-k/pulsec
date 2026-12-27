@@ -415,3 +415,19 @@ test('R6 #17 a class expression in extends preserves the outer method body', () 
     syntax: true,
   });
 });
+
+test('R7 #9 class declarations after a property named var retain their binding', () => {
+  sameBody('({}).var\nclass undefined{}\nreturn typeof undefined');
+});
+
+test('R7 #10 for header expressions bind their names locally', () => {
+  sameBody('for(;class undefined{static x=undefined}.x;)return 1;return 0');
+  sameBody('let outer=7;for(;function outer(){return typeof outer}()==="function";)return outer;return 0');
+});
+
+test('R7 #16 prefix updates preserve class methods and postfix updates end statements', () => {
+  for (const op of ['++', '--']) {
+    sameBody(`const o={x:${op}class {static n=0;if(v){return v}}.n};return o.x`, { identifiers: false, syntax: true });
+    sameBody(`let n=0;n${op}\nclass undefined{}\nreturn [n,typeof undefined]`);
+  }
+});

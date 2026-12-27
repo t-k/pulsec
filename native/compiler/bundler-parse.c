@@ -4174,15 +4174,18 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm, const tmt_bnd_option
   }
   bool esc_oom = false;
   m->esc_ident_count = 0;
-  if (len > 0U && memchr(src, '\\', len) != NULL && b_normalize_escaped_idents(m, m->js, len, toks, n, &esc_oom)) {
+  bool normalized = len > 0U && memchr(src, '\\', len) != NULL &&
+                    b_normalize_escaped_idents(m, m->js, len, toks, n, &esc_oom);
+  if (esc_oom) {
+    free(toks);
+    m->parse_failed = true;
+    m->parse_error = bnd_strdup("Out of memory normalizing escaped identifiers");
+    return false;
+  }
+  if (normalized) {
     free(toks);
     toks = NULL;
     n = 0;
-    if (esc_oom) {
-      m->parse_failed = true;
-      m->parse_error = bnd_strdup("Out of memory tokenizing module");
-      return false;
-    }
     if (!b_tokenize(src, len, &toks, &n)) {
       m->parse_failed = true;
       m->parse_error = bnd_strdup("Out of memory tokenizing module");

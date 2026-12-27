@@ -773,6 +773,7 @@ typedef struct {
   uint32_t class_body_depth;
   struct {
     bool in_class, is_static, in_type, in_value;
+    uint32_t type_end;
   } field[256];
   uint32_t instance_init_depth;
   bool pending_deferred_body;
@@ -2403,8 +2404,25 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start, bool export
           return;
         }
       }
-      /* TS namespace alias `import x = A.B;` — roll back reserved record */
+      /* A namespace alias has no module specifier. Keep its public binding. */
       c->buf->count = rec_idx;
+      if (exported) {
+        uint32_t rhs = c->pos;
+        if (an_scan_ident(c, NULL, NULL)) {
+          for (;;) {
+            uint32_t end = c->pos;
+            an_skip_ws_and_comments(c);
+            if (c->pos >= c->len || c->src[c->pos] != '.') { c->pos = end; break; }
+            c->pos++;
+            an_skip_ws_and_comments(c);
+            if (!an_scan_ident(c, NULL, NULL)) break;
+          }
+          an_consume_semi(c);
+          an_push_rec(c->buf, TMT_AN_REC_EXPORT, imp_flags & TMT_AN_FLAG_TYPE_ONLY,
+                      stmt_start, c->pos, id_s, id_e, id_s, id_e, TMT_AN_DECL_NONE);
+        }
+        c->pos = rhs; /* Scan the RHS normally for references. */
+      }
       c->prev_tok = PREV_OTHER;
       return;
     }
@@ -7926,6 +7944,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth < 256U) {
         memset(&ctx.field[ctx.brace_depth], 0, sizeof(ctx.field[0]));
         ctx.field[ctx.brace_depth].in_class = is_cls_body;
+        if (ctx.field[d].in_type && ctx.pos < ctx.field[d].type_end) {
+          ctx.field[ctx.brace_depth].in_type = true;
+          ctx.field[ctx.brace_depth].type_end = ctx.field[d].type_end;
+        }
         ctx.brace_paren_depth[ctx.brace_depth] = ctx.paren_depth;
         ctx.brace_bracket_depth[ctx.brace_depth] = ctx.bracket_depth;
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
@@ -7993,9 +8015,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.pos = saved;
       }
       if (ctx.instance_init_depth == ctx.brace_depth) ctx.instance_init_depth = 0;
+      bool type_brace = d < 256U && ctx.field[d].in_type && !ctx.field[d].in_class;
       if (ctx.brace_depth > 0) ctx.brace_depth--;
-      if (ctx.brace_depth < 256U && !ctx.field[ctx.brace_depth].in_value &&
-          !ctx.field[ctx.brace_depth].in_type) ctx.field[ctx.brace_depth].is_static = false;
+      if (ctx.brace_depth < 256U && ctx.field[ctx.brace_depth].in_class &&
+          !ctx.field[ctx.brace_depth].in_value && !type_brace) {
+        ctx.field[ctx.brace_depth].in_type = ctx.field[ctx.brace_depth].is_static = false;
+      }
       an_scope_pop_expired(&ctx);
       if (ctx.in_class_decl && ctx.nested_class_in_extends > 0 &&
           ctx.brace_depth == ctx.class_decl_brace_depth) {
@@ -8188,7 +8213,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         }
         /* Field annotations are direct class members. Nested object values are expressions. */
         bool class_member = !ctx.plain_js && direct_field && !ctx.field[d].in_value;
-        if (class_member) ctx.field[d].in_type = true;
+        if (class_member && !ctx.field[d].in_type) {
+          /* The type parser balances nested type arguments and object types, stopping before a method body or initializer. */
+          an_ast_p_t type = { &ctx, src, ctx.pos, len, 0U, { NULL, 0U, false }, false };
+          (void)an_ast_parse_ts_type(&type, false, 0U);
+          ctx.field[d].type_end = type.pos;
+          ctx.field[d].in_type = true;
+        }
         ctx.prev_tok = (ctx.brace_depth == 0 || class_member) ? PREV_TYPE_CTX : PREV_OTHER;
       }
       continue;
@@ -8229,7 +8260,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     if (b == '=' || b == '|' || b == '&') {
       ctx.stmt_start_ident = false;
       if (ctx.in_type_stmt) ctx.type_wait_rhs = true;
-      if (b == '=' && direct_field && !ctx.field[d].in_value && an_is_assignment_eq(src, ctx.pos, len)) {
+      if (b == '=' && direct_field && !ctx.field[d].in_value &&
+          (ctx.field[d].in_type ? ctx.pos >= ctx.field[d].type_end : an_is_assignment_eq(src, ctx.pos, len))) {
         ctx.field[d].in_type = false;
         ctx.field[d].in_value = true;
         if (!ctx.field[d].is_static && !ctx.instance_init_depth) ctx.instance_init_depth = d;

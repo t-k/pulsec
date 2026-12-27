@@ -578,7 +578,7 @@ function compileModuleForHmr(
   file: string,
   source: string | Uint8Array,
   config?: ReturnType<GraphTsconfig>
-): { ok: boolean; code: string | null; hotParam: string; diagnostics: unknown[] } {
+): { ok: boolean; code: string | null; esmImports?: string[]; hotParam: string; diagnostics: unknown[] } {
   const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
   if (file.endsWith('.json')) {
     // The file is data: only the text of a value that parsed reaches the patch, as a string.
@@ -610,19 +610,21 @@ function compileModuleForHmr(
     }
   }
   // Lower JSX text to strings while import.meta is still valid in ESM.
+  let esmImports: string[] | undefined;
   if (isJsx) {
     const esm = pulsec.compile(input, { file: compileFile, module: 'esm', jsx: config?.jsx });
     if (typeof esm?.code !== 'string') {
       return { ok: false, code: null, hotParam, diagnostics: esm?.diagnostics || [] };
     }
     input = esm.code;
+    esmImports = analyzer.analyzeModule(input).imports.map(imp => imp.specifier);
   }
   const rewritten = rewriteImportMeta(input, file);
   const res = pulsec.compile(rewritten.code, { file: compileFile, module: 'cjs', jsx: config?.jsx });
   if (!res || typeof res.code !== 'string') {
     return { ok: false, code: null, hotParam, diagnostics: (res && res.diagnostics) || [] };
   }
-  return { ok: true, code: res.code, hotParam: rewritten.hotParam, diagnostics: res.diagnostics || [] };
+  return { ok: true, code: res.code, esmImports, hotParam: rewritten.hotParam, diagnostics: res.diagnostics || [] };
 }
 
 /**
@@ -896,6 +898,15 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
   const entries = rawEntries.map(e => toPosix(e));
 
   let epoch = 0;
+  function resolveEntries(resolver: AnalyzerTypes.FastModuleResolver) {
+    return entries.map(entry => {
+      const file = normalizeId(entry, isVirtual, cwd);
+      if (/(?:^|\/)\.{0,2}$/.test(entry)) {
+        return resolver.resolve(path.posix.join(file, 'index'), './').path ?? file;
+      }
+      return resolver.resolve(file, './' + path.posix.basename(file)).path ?? file;
+    });
+  }
   function createGraph(config?: ReturnType<GraphTsconfig>) {
     const resolver = createPackageResolver(analyzer, options, {
       fileMap,
@@ -904,19 +915,43 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       resolveNodeModules: options.resolveNodeModules !== false,
       runtimeOnly: true,
     });
-    const resolvedEntries = entries.map(entry => {
-      const file = normalizeId(entry, isVirtual, cwd);
-      if (/(?:^|\/)\.{0,2}$/.test(entry)) {
-        return resolver.resolve(path.posix.join(file, 'index'), './').path ?? file;
-      }
-      return resolver.resolve(file, './' + path.posix.basename(file)).path ?? file;
-    });
+    const resolvedEntries = resolveEntries(resolver);
     const graph = analyzer.buildDependencyGraph({
       entries: resolvedEntries, files: fileMap || undefined, resolver, runtimeOnly: true, cache,
     });
-    return { graph, resolver, config };
+    return { graph, resolver, config, resolvedEntries };
   }
-  let { graph, resolver, config } = createGraph(graphTsconfig?.(options));
+  let { graph, resolver, config, resolvedEntries } = createGraph(graphTsconfig?.(options));
+
+  // Generated imports have no source graph edge. Reload their consumers when the runtime changes.
+  const generatedDeps = new Map<string, Map<string, string>>();
+  function sourceFor(id: string) {
+    return fileMap ? fileMap[id] : (fs.existsSync(id) ? fs.readFileSync(id, 'utf8') : null);
+  }
+  function trackGenerated(id: string, imports: string[] = []) {
+    const explicit = new Set(graph.nodes.get(id)?.edges.filter(edge => edge.kind === 'import').map(edge => edge.specifier));
+    const deps = new Map<string, string>();
+    for (const spec of imports) {
+      if (explicit.has(spec)) continue;
+      const target = resolver.resolve(id, spec, 'import').path;
+      if (target) deps.set(spec, target);
+    }
+    generatedDeps.set(id, deps);
+  }
+  function refreshGenerated(changed: Set<string>) {
+    const compiled = new Map<string, ReturnType<typeof compileModuleForHmr>>();
+    for (const id of generatedDeps.keys()) if (!graph.nodes.has(id)) generatedDeps.delete(id);
+    for (const id of graph.nodes.keys()) {
+      if (!/\.[jt]sx$/i.test(id) || (generatedDeps.has(id) && !changed.has(id))) continue;
+      const src = sourceFor(id);
+      if (src == null) continue;
+      const result = compileModuleForHmr(id, src, config);
+      trackGenerated(id, result.esmImports);
+      if (changed.has(id)) compiled.set(id, result);
+    }
+    return compiled;
+  }
+  refreshGenerated(new Set());
 
   let lastResult: BundlerTypes.BundleResult | null = null;
 
@@ -957,21 +992,26 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       }
     }
 
+    resolver.clearCache();
+    const entryChanged = resolveEntries(resolver).some((file, i) => file !== resolvedEntries[i]);
     // Re-read inherited settings in both disk and virtual projects.
     let mappingChanged = false;
-    if (graphTsconfig && [...normChanged, ...Object.keys(updateOpts.files || {})].some(
+    if (graphTsconfig && (entryChanged || [...normChanged, ...Object.keys(updateOpts.files || {})].some(
       id => id.endsWith('.json') || id === options.tsconfig
-    )) {
+    ))) {
       const nextConfig = graphTsconfig(fileMap ? { ...options, files: fileMap } : options);
       if (JSON.stringify(nextConfig) !== JSON.stringify(config)) {
-        ({ graph, resolver, config } = createGraph(nextConfig));
+        ({ graph, resolver, config, resolvedEntries } = createGraph(nextConfig));
         mappingChanged = true;
       }
     }
-    let resolutionChanged = false;
-    if (!mappingChanged) {
+    let resolutionChanged = entryChanged;
+    const changed = new Set(normChanged);
+    if (entryChanged && !mappingChanged) ({ graph, resolver, config, resolvedEntries } = createGraph(config));
+    if (mappingChanged || entryChanged) {
+      generatedDeps.clear();
+    } else {
       // An unchanged factory retains the dependency IDs from its previous patch.
-      const changed = new Set(normChanged);
       const previous = new Map<string, AnalyzerTypes.DependencyEdge[]>();
       for (const [id, node] of graph.nodes) {
         if (!changed.has(id) && node.edges.length) previous.set(id, node.edges);
@@ -986,6 +1026,16 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
       }
     }
 
+    for (const [id, deps] of generatedDeps) {
+      for (const [spec, target] of deps) {
+        if (changed.has(target) || resolver.resolve(id, spec, 'import').path !== target) {
+          resolutionChanged = true;
+          generatedDeps.delete(id);
+          break;
+        }
+      }
+    }
+    const compiledJsx = refreshGenerated(changed);
     if (deletedNodes.length > 0 || mappingChanged || resolutionChanged) {
       epoch = nextEpoch;
       return {
@@ -1021,16 +1071,14 @@ function createBundler(options: BundlerTypes.BundleOptions = {}, bundleFn: Bundl
     const compileDiagnostics: unknown[] = [];
     for (const id of normChanged) {
       if (!graph.nodes.has(id)) continue;
-      const src = isVirtual && fileMap
-        ? fileMap[id]
-        : (fs.existsSync(id) ? fs.readFileSync(id, 'utf8') : null);
+      const src = sourceFor(id);
       if (src !== null && src !== undefined) {
-        const compiled = compileModuleForHmr(id, src, config);
+        const compiled = compiledJsx.get(id) ?? compileModuleForHmr(id, src, config);
         if (!compiled.ok) {
           compileDiagnostics.push(...compiled.diagnostics);
           continue;
         }
-        const dependencies = new Map<string, string>();
+        const dependencies = new Map<string, string>(generatedDeps.get(id));
         for (const edge of graph.nodes.get(id)?.edges ?? []) {
           if (!edge.to || edge.isTypeOnly || edge.isResolve) continue;
           const previous = dependencies.get(edge.specifier);

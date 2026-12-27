@@ -272,3 +272,20 @@ test('typed array properties expose private iterable contents', () => {
     expect(view(1)).toStrictEqual(view(1));
   }
 });
+
+test('Set matching can reassign a shared reference', () => {
+  const x = { a: undefined };
+  expect(new Set([x, {}])).toEqual(new Set([x, expect.objectContaining({ a: undefined })]));
+});
+
+test('typed array properties accept matchers without weakening byte comparison', () => {
+  const actual = Object.assign(new Uint8Array([1]), { n: 1 });
+  const expected = (byte: number) => Object.assign(new Uint8Array([byte]), { n: expect.any(Number) });
+  expect(actual).toEqual(expected(1));
+  expect(actual).not.toEqual(expected(2));
+});
+
+test('array key 4294967295 does not hide preceding iterable properties', () => {
+  const array = (n: number) => Object.assign([], { bag: new Bag(n), 4294967295: 0 });
+  expect(array(1)).not.toEqual(array(2));
+});

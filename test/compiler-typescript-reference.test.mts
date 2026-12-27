@@ -4825,6 +4825,9 @@ test('nested ambient namespaces instantiate their parent only for value members'
 test('namespace defaults, hoisted declarations and closures use the public object', async () => {
   for (const [source, result, expected] of [
     ['const x = 7; export namespace N { export let x = 1; export function get(v = x) { return v; } }', 'N.get()', 1],
+    ['const x = 7; export namespace N { export let x = 1; export function get({v = x}: any) { return v; } }', 'N.get({})', 1],
+    ['class Base {} export namespace N { export let Base = Error; export class C extends Base {} }', 'new N.C() instanceof Error', true],
+    ['class Base {} export namespace N { export let Base = Error; export const C = class extends Base {} }', 'new N.C() instanceof Error', true],
     ['export namespace N { export function N() { return 1; } export const x = 2; }', 'N.N() + N.x', 3],
     ['export namespace N { export const x = 1; export const read = () => x; } Object.assign(N, { x: 2 });', 'N.read()', 2],
   ] as const) {
@@ -4840,6 +4843,8 @@ test('TSX namespaces preserve intrinsic names, parameter scope and publication o
   for (const [body, result, expected] of [
     ['export let div = 1; export const view = <div>div</div>;', 'N.view', ['div', 'div']],
     ['export const f = ({N}: any): number => N ? f({N: null}) : 1;', 'N.f({N: {f: () => 7}})', 1],
+    [String.raw`export const f = (\u004e: any): number => \u004e ? f(null) : 1;`, 'N.f({f: () => 7})', 1],
+    [String.raw`export const f = (\u{4e}: any): number => \u{4e} ? f(null) : 1;`, 'N.f({f: () => 7})', 1],
     ['export const [a, b = N.a] = [1, undefined];', 'N.b', 1],
   ] as const) {
     const source = `/* _tmt */ export namespace N { ${body} } export const result = ${result}; export const icon = <i/>;`;
@@ -4848,4 +4853,13 @@ test('TSX namespaces preserve intrinsic names, parameter scope and publication o
     const mod = await import('data:text/javascript,' + encodeURIComponent(code.replace('react/jsx-runtime', runtime)));
     assert.deepEqual(mod.result, expected, body);
   }
+});
+
+test('merged TSX namespaces read exports from earlier declarations', async () => {
+  const source = '/* _tmt */ const x = 7; export namespace N { export let x = 1; } export namespace N { export const get = () => x; } export const result = N.get(); export const icon = <i/>;';
+  const { code } = compile(source, { file: 'merged.tsx', module: 'preserve', jsx: 'automatic' });
+  assert.ok(code);
+  const runtime = 'data:text/javascript,' + encodeURIComponent('export function jsx() {}');
+  const mod = await import('data:text/javascript,' + encodeURIComponent(code.replace('react/jsx-runtime', runtime)));
+  assert.equal(mod.result, 1);
 });

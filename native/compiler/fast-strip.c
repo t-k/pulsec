@@ -1946,6 +1946,10 @@ static bool parse_runtime_params(fs_t *p, bool is_constructor, fs_param_prop_t *
     }
     if (tok_is_punc(p, '{') || tok_is_punc(p, '[')) {
       if (has_param_prop) return false;
+      /* This scan skips expression rewriting for namespace exports. */
+      for (uint32_t ni = 0; ni < p->sc->ns_depth; ni++) {
+        if (p->sc->ns_stack[ni].var_count) return false;
+      }
       uint32_t d = 1;
       if (!next_tok(p)) return false;
       while (d > 0 && p->tok.kind != TOK_EOF) {
@@ -2038,6 +2042,10 @@ static bool parse_class_header(fs_t *p, bool *has_extends_out) {
     blank_span(p, tp_start, p->prev_end, false);
   }
   if (tok_is_kw(p, KW_EXTENDS)) {
+    /* This scan skips expression rewriting for namespace exports. */
+    for (uint32_t ni = 0; ni < p->sc->ns_depth; ni++) {
+      if (p->sc->ns_stack[ni].var_count) return false;
+    }
     if (has_extends_out) *has_extends_out = true;
     if (!next_tok(p)) return false;
     /* Parse simple member/call heritage expression up to `{` or `implements`, erasing trailing `<TypeArgs>` */

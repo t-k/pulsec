@@ -1,6 +1,7 @@
 // Module graph of one workspace root. Sources are held as strings (so that analyzer offsets are
 // UTF-16) and unsaved editor buffers replace the disk content of their file.
 import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { pathKey } from './program.mjs'
 import { homedir } from 'node:os'
 import { dirname, join, parse, relative, resolve } from 'node:path'
 import { buildDependencyGraph, createResolver } from '@pulsec/analyzer'
@@ -59,7 +60,7 @@ function scan(root: string): { files: string[]; truncated: boolean } {
         if (!isSkippedDirectory(entry.name)) queue.push(full)
       } else if (entry.isFile() && isSourceFile(entry.name)) {
         if (files.length >= MAX_FILES) return { files, truncated: true }
-        files.push(toPosix(full))
+        files.push(pathKey(full))
       }
     }
   }
@@ -118,14 +119,14 @@ export class ProjectGraph {
   }
 
   setOverlay(file: string, text: string): void {
-    const key = toPosix(file)
+    const key = pathKey(file)
     this.overlays.set(key, text)
     if (this.graph && this.sources.get(key) !== text) this.apply(new Map([[key, text]]))
   }
 
   /** Forget the editor buffer and go back to what is on disk. */
   removeOverlay(file: string): void {
-    const key = toPosix(file)
+    const key = pathKey(file)
     if (!this.overlays.delete(key)) return
     if (!this.graph) return
     this.forgetListings(key)
@@ -136,7 +137,7 @@ export class ProjectGraph {
   refresh(...files: string[]): void {
     if (!this.graph) return
     const changes = new Map<string, string | null>()
-    for (const key of files.map(toPosix)) {
+    for (const key of files.map(file => pathKey(file))) {
       if (this.overlays.has(key) || !isSourceFile(key)) continue
       const text = readSource(key) ?? null
       if ((this.sources.get(key) ?? null) !== text) changes.set(key, text)
@@ -214,7 +215,10 @@ export class ProjectGraph {
         target.rootProjectScope = aliases.rootProjectScope
         target.ownerProjectCache = aliases.ownerProjectCache
       }
-      return resolveModule(from, specifier, mode)
+      const result = resolveModule(from, specifier, mode)
+      if (!result.path) return result
+      const key = pathKey(result.path)
+      return key === result.path ? result : { ...result, path: key }
     }
   }
 
@@ -226,9 +230,9 @@ export class ProjectGraph {
     const probes = resolver as { fileExists(path: string): boolean; dirExists(path: string): boolean }
     const fileExists = probes.fileExists.bind(resolver)
     const dirExists = probes.dirExists.bind(resolver)
-    probes.fileExists = (path) => this.overlays.has(toPosix(path)) || fileExists(path)
+    probes.fileExists = (path) => this.overlays.has(pathKey(path)) || fileExists(path)
     probes.dirExists = (path) => {
-      const prefix = toPosix(path) + '/'
+      const prefix = pathKey(path) + '/'
       return dirExists(path) || [...this.overlays.keys()].some((file) => file.startsWith(prefix))
     }
   }
@@ -286,12 +290,12 @@ export class ProjectGraph {
   }
 
   private node(file: string): ModuleNode | undefined {
-    return this.build().nodes.get(toPosix(file))
+    return this.build().nodes.get(pathKey(file))
   }
 
   /** One cycle for each runtime import of `file` that leads back to it. */
   cycles(file: string): Cycle[] {
-    const key = toPosix(file)
+    const key = pathKey(file)
     const node = this.node(key)
     if (!node?.analysis) return []
     if (!this.components) {
@@ -333,7 +337,7 @@ export class ProjectGraph {
   }
 
   unusedImports(file: string): UnusedName[] {
-    const key = toPosix(file)
+    const key = pathKey(file)
     if (!this.node(key)) return []
     const text = this.sources.get(key) ?? ''
     const { bindings, unusedImports } = this.graph!.getModuleSymbolUsage(key)
@@ -351,7 +355,7 @@ export class ProjectGraph {
    * entry point. Nothing is reported when the workspace is not completely known.
    */
   unusedExports(file: string): UnusedName[] {
-    const key = toPosix(file)
+    const key = pathKey(file)
     const node = this.node(key)
     if (!this.root || this.truncated || !node?.analysis || DECLARATION_FILE.test(key)) return []
     if (!this.graph!.getDependents(key).some((dependent) => dependent !== key)) return []

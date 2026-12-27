@@ -262,7 +262,7 @@ test('the scanner reports an ambiguous debugger without offering a fix', () => {
   for (const [text, fileName] of [
     ['const a = <p>\n  Use the\n  debugger\n</p>', 'a.tsx'],
     ['const a = <pre>\n  a();\n  debugger;\n</pre>', 'a.tsx'],
-    ['const a = <pre>\n  {b}\n  debugger;\n  {c}\n</pre>', 'a.js'],
+    ['const a = <pre>\n  {b}\n  debugger;\n  {c}\n</pre>', 'a.jsx'],
     ['type F = () => {\n  a: string\n  debugger\n}'],
     ['type F = () => {\n  debugger\n  a?: string\n}'],
     ['class C {\n  a = {\n    b\n  }\n}\ndebugger\n(x)'],
@@ -424,8 +424,8 @@ test('property calls and contextual of preserve regex boundaries', () => {
   }
 })
 
-test('JSX in JavaScript preserves subsequent regexes and ambiguous comparisons', () => {
-  assert.deepEqual(scan('const view = <p>text</p>; const re = /;debugger;x/;', 'a.js'), [])
+test('JSX preserves subsequent regexes and JavaScript preserves ambiguous comparisons', () => {
+  assert.deepEqual(scan('const view = <p>text</p>; const re = /;debugger;x/;', 'a.jsx'), [])
   const text = 'const ok = a > b </x>;debugger;x/.source.length'
   assert.equal(applyFixes(text, scan(text, 'a.js')), text)
 })
@@ -433,4 +433,43 @@ test('JSX in JavaScript preserves subsequent regexes and ambiguous comparisons',
 test('nested heritage classes retain all fields and the outer statement boundary', () => {
   const text = 'class C extends class extends class {} { debugger; } { debugger; } /;debugger;x/.test(s); debugger;'
   assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')])
+})
+
+test('of bindings leave the loop operator available for a regex iterable', () => {
+  for (const declaration of ['const', 'let', 'var']) {
+    for (const binding of ['of', '{of}', '[of]']) {
+      const text = `for (${declaration} ${binding} of /[x{debugger;}]/.source) {} debugger;`
+      assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')], text)
+    }
+  }
+})
+
+test('private control keyword calls end expressions before division', () => {
+  for (const [name, receiver] of [['if', 'this.'], ['while', 'obj.'], ['for', 'obj?.'], ['with', 'this.']]) {
+    const text = `class C { #${name}(){return 2} m(obj){const n=${receiver}#${name}()/2;return /;debugger;x/;} } debugger;`
+    assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')], text)
+  }
+})
+
+test('relational operators cannot register JSX tags before regex literals', () => {
+  for (const ext of ['js', 'ts', 'mjs', 'cjs', 'mts', 'cts', 'jsx', 'tsx']) {
+    for (const lhs of ['1', 'x', '(1)', '[1]']) {
+      const text = `const x=2; const ok=${lhs} <x > 0 </x>;debugger;x/.source.length; debugger;`
+      assert.deepEqual(scan(text, 'a.' + ext).map(d => d.fix?.start), [text.lastIndexOf('debugger')], ext + text)
+    }
+  }
+})
+
+test('heritage bodies preserve the enclosing class field scope', () => {
+  for (const base of ['function() {}', '(() => { return Base; })()', '(class extends Base { m(){} })']) {
+    const text = `class C extends ${base} { debugger; } Object.hasOwn(new C(), "debugger"); debugger;`
+    assert.deepEqual(scan(text).map(d => d.fix?.start), [text.lastIndexOf('debugger')], text)
+  }
+})
+
+test('JSX child tags and comparisons inside JSX expressions have separate scopes', () => {
+  for (const view of ['<p>text<b>bold</b></p>', '<x>{1 <x > 0 </x>;debugger;x/.source.length}</x>']) {
+    const text = `const view = ${view}; debugger;`
+    assert.deepEqual(scan(text, 'a.tsx').map(d => d.fix?.start), [text.lastIndexOf('debugger')], text)
+  }
 })

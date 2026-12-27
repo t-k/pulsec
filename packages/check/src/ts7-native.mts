@@ -517,7 +517,7 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
 }
 
 // Config resolution uses manifest order, including TypeScript's types condition.
-const CONFIG_CONDITIONS = new Set(['types', 'import', 'require', 'node', 'default'])
+const CONFIG_CONDITIONS = new Set(['types', 'require', 'node', 'default'])
 
 function configExport(value: unknown, subpath: string = '.'): string | null {
   if (typeof value === 'string') return subpath === '.' && value.startsWith('./') ? value : null
@@ -575,8 +575,8 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
         if (name === spec) {
           const candidates = ['tsconfig.json']
           if (typeof pkg.tsconfig === 'string') {
-            if (!pkg.tsconfig.endsWith('.json')) candidates.unshift(pkg.tsconfig + '.json')
             candidates.unshift(pkg.tsconfig)
+            if (!pkg.tsconfig.endsWith('.json')) candidates.unshift(pkg.tsconfig + '.json')
           }
           for (const candidate of candidates) {
             const file = resolve(dirname(manifest), candidate)
@@ -948,8 +948,8 @@ export function collectTs7Probes(
     if (listedFiles.length === 0) {
       complete = false
     } else {
+      const packages = new Set<string>()
       const scopes = new Set<string>()
-      let hasPackages = false
       for (const f of listedFiles) {
         if (!f) continue
         const full = resolve(cwd, f)
@@ -961,20 +961,28 @@ export function collectTs7Probes(
         const marker = sep + 'node_modules' + sep
         const index = full.lastIndexOf(marker)
         if (index >= 0) {
-          hasPackages = true
-          const name = full.slice(index + marker.length).split(sep, 1)[0]
-          if (name.startsWith('@')) scopes.add(name)
+          const [name, child] = full.slice(index + marker.length).split(sep, 2)
+          if (name.startsWith('@') && child) {
+            scopes.add(name)
+            packages.add(join(name, child))
+          } else packages.add(name)
         }
       }
       // A previously missing lookup can shadow a hoisted dependency. Watch each
       // project lookup directory once, including existing scoped namespaces.
-      if (hasPackages) {
+      if (packages.size) {
         for (const dir of trackedDirs) {
           if (dir.endsWith(sep + 'node_modules')) continue
           const modules = join(dir, 'node_modules')
           const data = probeEntries(probes, entries, modules)
-          for (const scope of data.directories) {
-            if (scopes.has(scope)) probeEntries(probes, entries, join(modules, scope))
+          // An existing empty package can gain an entry point without changing its parent.
+          for (const name of data.directories) {
+            if (packages.has(name)) probeEntries(probes, entries, join(modules, name))
+            if (!scopes.has(name)) continue
+            const scope = probeEntries(probes, entries, join(modules, name))
+            for (const child of scope.directories) {
+              if (packages.has(join(name, child))) probeEntries(probes, entries, join(modules, name, child))
+            }
           }
         }
       }

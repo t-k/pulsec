@@ -557,6 +557,8 @@ static char *resolve_path(const char *file, const char *ref, size_t len,
   for (i = common; i < base_len; i++)
     if (base[i] != '/' && (i == common || base[i - 1] == '/'))
       put(&rel, "../");
+  // An empty path would resolve against the stylesheet itself.
+  if (len && !rel.n && !abs[common]) put(&rel, "./");
   put(&rel, abs + common);
   free(abs);
   return finish(&rel);
@@ -877,8 +879,11 @@ static bool expand(Graph *g, char *path, size_t depth, bool *ordered) {
           put(b, "\\\\");
           continue;
         }
-        if (*q == '\r' || *q == '\n' || *q == '\f') {
-          put(b, *q == '\r' ? "\\d " : *q == '\n' ? "\\a " : "\\c ");
+        unsigned byte = (unsigned char)*q;
+        if (byte < 0x20 || byte == 0x7f) {
+          char escape[5];
+          snprintf(escape, sizeof escape, "\\%x ", byte);
+          put(b, escape);
           continue;
         }
         if (*q == delimiter && (quote || wrap)) put(b, "\\");

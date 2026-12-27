@@ -18,7 +18,7 @@ const keys = (value: object): PropertyKey[] => Reflect.ownKeys(value).filter(key
 const opaque = (value: object): value is Iterable<unknown> =>
   typeof (value as Partial<Iterable<unknown>>)[Symbol.iterator] === 'function' && !Array.isArray(value) &&
   !types.isSet(value) && !types.isMap(value) && !ArrayBuffer.isView(value) && !types.isArgumentsObject(value);
-const isIndex = (key: string): boolean => String(Number(key) >>> 0) === key;
+const isIndex = (key: string): boolean => Number(key) < 0xffffffff && String(Number(key) >>> 0) === key;
 
 function viewKeys(value: ArrayBufferView): PropertyKey[] {
   const names = types.isDataView(value) ? Object.keys(value) : Object.keys(value).filter(key => !isIndex(key));
@@ -192,8 +192,9 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
     if (mode === 'subset') return Array.from(expected, (item, i) => same(actual[i], item)).every(Boolean);
   } else if (actual instanceof Set && expected instanceof Set) {
     if (actual.size !== expected.size) return false;
-    const extra = [...actual].filter(value => !expected.has(value));
-    if (!paired(extra, [...expected].filter(value => !actual.has(value)), same)) return false;
+    const targets = [...expected];
+    const indices = new Map(targets.map((value, i) => [value, i]));
+    if (!paired([...actual], targets, same, value => indices.get(value))) return false;
   } else if (actual instanceof Map && expected instanceof Map) {
     if (actual.size !== expected.size) return false;
     const entries: [unknown, unknown][] = [...actual];
@@ -210,14 +211,15 @@ function compare(actual: object, expected: object, mode: Mode, seen: Seen): bool
     if (!types.isNativeError(actual) || !types.isNativeError(expected)) return false;
     if (!['name', 'message', ...errorKeys].every(key => same(Reflect.get(actual, key), Reflect.get(expected, key)))) return false;
   } else if (!KEYED.has(kind)) {
-    // Dates, typed arrays and other built-ins keep Node's comparison.
-    if (!isDeepStrictEqual(actual, expected)) return false;
     if (ArrayBuffer.isView(expected)) {
-      if (!ArrayBuffer.isView(actual)) return false;
+      if (!ArrayBuffer.isView(actual) || actual.constructor !== expected.constructor || actual.byteLength !== expected.byteLength) return false;
+      const bytes = (view: ArrayBufferView) => new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      if (!isDeepStrictEqual(bytes(actual), bytes(expected))) return false;
       const own = viewKeys(actual);
       return own.length === viewKeys(expected).length &&
         own.every(key => enumerable(expected, key) && same(Reflect.get(actual, key), Reflect.get(expected, key)));
     }
+    if (!isDeepStrictEqual(actual, expected)) return false;
   }
   if (itemsDiffer()) return false;
   if (mode === 'strict') {

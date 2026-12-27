@@ -594,7 +594,10 @@ const DYNAMIC_IMPORT = /(?<![\w$#]|(?<!\.\.)\.)import(?=\s*(?:(?:\/\*[\s\S]*?\*\
 function lostModuleDeclarations(source: string, erased: string, options: CompileOptions): boolean {
   if (!/\b(?:export|import(?!\s*\())\b/.test(source) || detectEsmSyntaxInJs(erased)) return false;
   const esm = compile(source, { ...options, file: neutralFileName(options.file), module: 'esm', sourceMap: false });
-  return esm.code !== null && detectEsmSyntaxInJs(esm.code);
+  if (esm.code !== null) return detectEsmSyntaxInJs(esm.code);
+  // ESM emit can reject import-equals. Ask the CommonJS emitter whether it marked the module.
+  const cjs = compile(source, { ...options, module: 'cjs', sourceMap: false });
+  return cjs.code !== null && /^Object\.defineProperty\(exports, ["']__esModule["'],/m.test(cjs.code);
 }
 
 function hasDynamicImport(code: string): boolean {

@@ -338,6 +338,14 @@ function locateTsconfig(options: BundlerTypes.BundleOptions, cwd: string, firstE
   if (options.tsconfig === false) return null;
   firstEntry = firstEntry.replaceAll('\\', '/');
   if (/(?:^|\/)\.{0,2}$/.test(firstEntry)) firstEntry += '/index';
+  else {
+    const base = vfiles ? path.posix.normalize(firstEntry) : path.resolve(cwd, firstEntry);
+    const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
+    if (!existsVirtualOrDisk(base, vfiles) && !extensions.some(ext => existsVirtualOrDisk(base + ext, vfiles))) {
+      const index = extensions.map(ext => base + '/index' + ext).find(file => existsVirtualOrDisk(file, vfiles));
+      if (index) firstEntry = index;
+    }
+  }
   if (vfiles) {
     firstEntry = path.posix.normalize(firstEntry);
     const virtualFound = findNearestTsconfig(path.posix.dirname(firstEntry.split(path.sep).join('/')), vfiles);
@@ -582,15 +590,20 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
   if (virtual && !cfg.vfilePaths!.some(file => file.endsWith('.css'))) return new Map();
   const local = !__dirname.includes(`${path.sep}node_modules${path.sep}`);
   const analyzer = (local ? require('../../analyzer/dist/index.cjs') : require('@pulsec/analyzer')) as typeof import('../../analyzer/index.js');
-  const mappedStyle = (spec: string) => mappedPaths(cfg.pathPairs, spec)
-    .find((file) => existsVirtualOrDisk(file, virtual ? options.files! : null));
-  const isStyle = (spec: string) => spec.endsWith('.css') &&
-    (spec.startsWith('.') || path.isAbsolute(spec) || mappedStyle(spec) !== undefined);
-  const external = (spec: string) => cfg.external?.some(prefix => spec === prefix || spec.startsWith(prefix + '/')) ?? false;
   const files = virtual ? options.files : undefined;
+  const packageStyles = createPackageResolver(analyzer, options, {
+    fileMap: files, resolveNodeModules: options.resolveNodeModules !== false, runtimeOnly: true,
+  });
+  const mappedStyle = (spec: string, importer: string) => /(?:^|[\\/])node_modules[\\/]/.test(importer)
+    ? packageStyles.resolve(importer, spec).path ?? undefined
+    : mappedPaths(cfg.pathPairs, spec)
+    .find((file) => existsVirtualOrDisk(file, virtual ? options.files! : null));
+  const isStyle = (spec: string, importer: string) => spec.endsWith('.css') &&
+    (spec.startsWith('.') || path.isAbsolute(spec) || mappedStyle(spec, importer) !== undefined);
+  const external = (spec: string) => cfg.external?.some(prefix => spec === prefix || spec.startsWith(prefix + '/')) ?? false;
   const resolver = createPackageResolver(analyzer, options, {
     fileMap: files,
-    external: spec => isStyle(spec) || external(spec),
+    external: spec => spec.endsWith('.css') || external(spec),
     resolveNodeModules: options.resolveNodeModules !== false,
     runtimeOnly: true,
     tsconfig: analyzerTsconfig(cfg.pathPairs),
@@ -611,10 +624,10 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     seen.add(file);
     for (const edge of graph.nodes.get(file)?.edges ?? []) {
       if (edge.isTypeOnly || edge.isResolve) continue;
-      if (edge.kind === 'import' && isStyle(edge.specifier) && !external(edge.specifier)) {
+      if (edge.kind === 'import' && isStyle(edge.specifier, file) && !external(edge.specifier)) {
         if (edge.bindings?.length) throw new Error('CSS imports must be side-effect only: ' + edge.specifier);
         const stylePath = !edge.specifier.startsWith('.') && !path.isAbsolute(edge.specifier)
-          ? mappedStyle(edge.specifier)!
+          ? mappedStyle(edge.specifier, file)!
           : virtual
           ? (path.posix.isAbsolute(edge.specifier) ? path.posix.normalize(edge.specifier) : path.posix.join(path.posix.dirname(file), edge.specifier))
           : (path.isAbsolute(edge.specifier) ? edge.specifier : path.join(path.dirname(file), edge.specifier));
@@ -648,7 +661,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     let text: string | undefined;
     let bytes: Buffer | undefined;
     for (const imp of imports) {
-      if (imp.kind === 'type' || !isStyle(imp.specifier) || external(imp.specifier)) continue;
+      if (imp.kind === 'type' || !isStyle(imp.specifier, file) || external(imp.specifier)) continue;
       if (typeof source !== 'string') {
         bytes ??= Buffer.from(source);
         for (let i = imp.start; i < imp.end; i++) {

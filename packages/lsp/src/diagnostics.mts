@@ -314,12 +314,14 @@ export function createDiagnosticsEngine(options: EngineOptions = {}) {
   return {
     /** Keep the module graph in step with an editor buffer. */
     setOverlay(file: string, text: string): void {
-      overlays.set(pathKey(file), text)
-      for (const graph of graphs.values()) isolated('analyzer', () => graph.setOverlay(file, text))
+      const key = pathKey(file)
+      overlays.set(key, text)
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.setOverlay(key, text))
     },
     removeOverlay(file: string): void {
-      overlays.delete(pathKey(file))
-      for (const graph of graphs.values()) isolated('analyzer', () => graph.removeOverlay(file))
+      const key = pathKey(file)
+      overlays.delete(key)
+      for (const graph of graphs.values()) isolated('analyzer', () => graph.removeOverlay(key))
     },
     isConfigInput,
     fileChanged(file: string): void {

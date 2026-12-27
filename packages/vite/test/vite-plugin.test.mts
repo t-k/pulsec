@@ -1488,13 +1488,18 @@ test('package extends prefers tsconfig field and default config over main', asyn
   }
 });
 
-test('package extends selects exports before tsconfig defaults', async t => {
+for (const [name, manifest] of [
+  ['exports before tsconfig defaults', { exports: './strict.json', tsconfig: './tsconfig.json' }],
+  ['require over import', { exports: { import: './tsconfig.json', require: './strict.json' } }],
+  ['strict.json before strict', { tsconfig: './strict' }],
+] as const) test('package extends selects ' + name, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-exports-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pkg = path.join(root, 'node_modules/base');
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(root, 'tsconfig.json'), '{"extends":"base"}');
-  fs.writeFileSync(path.join(pkg, 'package.json'), '{"exports":"./strict.json","tsconfig":"./tsconfig.json"}');
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(pkg, 'strict'), '{}');
   fs.writeFileSync(path.join(pkg, 'tsconfig.json'), '{}');
   fs.writeFileSync(path.join(pkg, 'strict.json'), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
   const plugin = pulsec({ tsconfig: 'tsconfig.json' });

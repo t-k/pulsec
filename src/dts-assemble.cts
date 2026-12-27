@@ -963,8 +963,12 @@ function parseDtsModule(
             diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Cannot bundle internal import assignment "${spec.value}"`, start, end: start + rawStmt.length });
           } else {
             const rebased = rebaseExt(spec.value);
-            decls.push({ name: null, exported: importAt === 1, isDefault: false, raw: rawStmt, start, kind: 'importAssignment',
-              rebasedAssignment: rebased === spec.value ? undefined : rebased });
+            const binding = tokens[nameAt];
+            const name = binding?.kind === 'id' ? binding.value : null;
+            const decl: DeclRec = { name, exported: importAt === 1, isDefault: false, raw: rawStmt, start, kind: 'importAssignment',
+              rebasedAssignment: rebased === spec.value ? undefined : rebased };
+            decls.push(decl);
+            if (decl.exported && name) explicitExports.push({ kind: 'decl', exported: name, name, isDefault: false, decl });
           }
           continue;
         }
@@ -1340,7 +1344,8 @@ function rebaseExternalSpec(entryFile: string, fromFile: string, spec: string): 
   const joined = path.posix.normalize(path.posix.join(fromDir, spec));
   const rel = path.posix.relative(entryDir, joined);
   if (!rel) return '.';
-  return rel.startsWith('.') ? rel : `./${rel}`;
+  const suffix = spec.endsWith('/.') ? '/.' : spec.endsWith('/') ? '/' : '';
+  return (rel.startsWith('.') ? rel : `./${rel}`) + suffix;
 }
 
 function rewriteInlineImportTypes(
@@ -1538,7 +1543,7 @@ function tokenizeDeclaration(text: string): DeclToken[] {
   return tokens;
 }
 
-function declarationLocals(tokens: DeclToken[]): (name: string, index: number) => boolean {
+function declarationLocals(tokens: DeclToken[], onBody?: (start: number, end: number, names: Set<string>) => void): (name: string, index: number) => boolean {
   const header = new Set<string>();
   let i = 0;
   while (i < tokens.length && tokens[i].id && HEADER_MODIFIERS.has(tokens[i].id!)) i++;
@@ -1572,7 +1577,10 @@ function declarationLocals(tokens: DeclToken[]): (name: string, index: number) =
       namespaceHeader = false;
     } else if (t.p === 125) {
       const frame = frames.pop();
-      if (frame && frame.names) bodies.push([frame.start, j, frame.names]);
+      if (frame && frame.names) {
+        bodies.push([frame.start, j, frame.names]);
+        onBody?.(frame.start, j, frame.names);
+      }
     } else if (t.p === 59) {
       namespaceHeader = false;
     } else if ((t.id === 'namespace' || t.id === 'module') && tokens[j - 1]?.p !== 46 && (tokens[j + 1]?.id || tokens[j + 1]?.s)) {
@@ -1587,7 +1595,7 @@ function declarationLocals(tokens: DeclToken[]): (name: string, index: number) =
   return (name: string, index: number): boolean => header.has(name) || bodies.some(([s, e, names]) => s < index && index < e && names.has(name));
 }
 
-type InlineNames = { types: Set<string>; values: Set<string>; tokens: DeclToken[] };
+type InlineNames = { types: Set<string>; values: Set<string>; sites: Map<number, Set<string>>; shadowed: Set<string>; tokens: DeclToken[] };
 
 // Follow aliases before global allocation. An external star has no local
 // declaration, so its synthesized import uses the original query member.
@@ -1629,10 +1637,17 @@ function inlineBindingNames(modules: Map<string, ParsedModule>, file: string, me
 
 function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>, inline?: InlineNames): void {
   const tokens = inline?.tokens ?? tokenizeDeclaration(text);
+  const reserve = (name: string, names: Set<string>): void => {
+    inline?.shadowed.add(name);
+    if (names.has(name) || names.has(name.replace(/\$\d+$/, ''))) inlineReserved?.add(name);
+  };
+  const isLocal = declarationLocals(tokens, inline && ((start, end, locals) => {
+    for (const [site, names] of inline.sites) {
+      if (start < site && site < end) for (const local of locals) reserve(local, names);
+    }
+  }));
   if (inlineReserved && inline) {
-    const reserve = (name: string, names: Set<string>): void => {
-      if (names.has(name) || names.has(name.replace(/\$\d+$/, ''))) inlineReserved.add(name);
-    };
+    const signatureEnds = new Map<number, number>();
     // Only declaration headers and generic signatures bind names inside <...>.
     const stack: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
@@ -1660,11 +1675,25 @@ function scanReferenceNames(text: string, visit: (name: string) => void, inlineR
         }
       } else if (t.id && tokens[stack[stack.length - 1]]?.p === 40 &&
                  tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)]?.p === 58) {
-        reserve(t.id, inline.values);
+        const open = stack[stack.length - 1];
+        let end = signatureEnds.get(open);
+        if (end === undefined) {
+          // Keep nested parameter lists and object return types inside the signature.
+          let depth = 0;
+          for (end = open; end < tokens.length; end++) {
+            const p = tokens[end].p;
+            if (!depth && (p === 59 || p === 44 || p === 125 || p === 41 || p === 93)) break;
+            if (p === 40 || p === 91 || p === 123 || p === 60) depth++;
+            else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[end - 1].p !== 61)) depth--;
+          }
+          signatureEnds.set(open, end);
+        }
+        for (const [site, names] of inline.sites) {
+          if (open < site && site < end && tokens[site - 1]?.id === 'typeof') reserve(t.id, names);
+        }
       }
     }
   }
-  const isLocal = declarationLocals(tokens);
   for (let i = 0; i < tokens.length; i++) {
     const name = tokens[i].id;
     if (!name || isLocal(name, i)) continue;
@@ -2222,7 +2251,9 @@ function discoverExternalTypeNames(
     const text = readFileText(dtsPath);
     if (text === null) return modOut;
     const diags: Diagnostic[] = [];
-    const parsed = parseDtsModule(dtsPath, text, fileMap, diags, null, null);
+    const parsed = parseDtsModule(dtsPath, text, fileMap, diags, (from, spec) =>
+      isRelativeSpec(spec) ? { path: resolveRelativeDts(from, spec, rootPkgDir), external: false }
+        : { path: null, external: true }, null);
     const localTypeTp = new Map<string, TypeParamInfo | null>();
     const localHasType = new Set<string>();
     const localNsMembers = new Map<string, ExtExportMap>();
@@ -2565,13 +2596,16 @@ function assembleBundle(
         inlineTargets.push([target.path, member]);
         let inline = inlineNames.get(d);
         if (!inline) {
-          inline = { types: new Set(), values: new Set(), tokens: tokenizeDeclaration(d.raw) };
+          inline = { types: new Set(), values: new Set(), sites: new Map(), shadowed: new Set(), tokens: tokenizeDeclaration(d.raw) };
           inlineNames.set(d, inline);
         }
         const { tokens } = inline;
         while (index < tokens.length && tokens[index].start !== start) index++;
-        const names = tokens[index - 1]?.id === 'typeof' ? inline.values : inline.types;
+        const names = new Set<string>();
         inlineBindingNames(modules, target.path, member, names);
+        inline.sites.set(index, names);
+        const group = tokens[index - 1]?.id === 'typeof' ? inline.values : inline.types;
+        for (const name of names) group.add(name);
       });
     }
   }
@@ -3938,12 +3972,25 @@ function assembleBundle(
 
   // The resolver matches the original path, which may differ after rebasing.
   const externalQueries = new Set<string>();
-  const resolveInlineExportForQuery = (targetFile: string, memberName: string): { globalName: string } | null => {
+  const extraBindings = new Map<ExtBindingRec, ExtBindingRec[]>();
+  const resolveInlineExportForQuery = (decl: DeclRec) => (targetFile: string, memberName: string): { globalName: string } | null => {
     const r = resolveSymbol(targetFile, memberName, new Set(), true);
     if (!r) return null;
     if (r.entity.tag === 'internal' || r.entity.tag === 'ns') return { globalName: r.entity.globalName };
     const impName = r.entity.extKind === 'default' ? 'default' : r.entity.imported;
     const rec = ensureExtBinding(r.entity.spec, r.entity.extKind, impName, memberName, true, r.entity.attrs);
+    // A pre-existing import may use a different spelling from the query member.
+    const shadowed = inlineNames.get(decl)?.shadowed;
+    if (shadowed?.has(rec.globalLocal)) {
+      const alternatives = extraBindings.get(rec) ?? [];
+      const existing = alternatives.find(it => !shadowed.has(it.globalLocal));
+      if (existing) return { globalName: existing.globalLocal };
+      let globalLocal = allocateName(memberName);
+      while (shadowed.has(globalLocal)) globalLocal = allocateName(memberName);
+      alternatives.push({ ...rec, globalLocal, isType: true });
+      extraBindings.set(rec, alternatives);
+      return { globalName: globalLocal };
+    }
     return { globalName: rec.globalLocal };
   };
 
@@ -3955,7 +4002,7 @@ function assembleBundle(
     }
     if (isGlobalScript(file)) {
       for (const d of mod.decls) {
-        const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec ?? null, entry, externalQueries);
+        const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery(d), diagnostics, resolveSpec ?? null, entry, externalQueries);
         globalScriptChunks.push(rewritten.replace(/^declare\s+/, ''));
       }
       continue;
@@ -3964,7 +4011,7 @@ function assembleBundle(
     if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
-      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec ?? null, entry, externalQueries);
+      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery(d), diagnostics, resolveSpec ?? null, entry, externalQueries);
 
       if (d.kind === 'importAssignment') {
         // Re-lex after renaming so offsets still match the emitted statement.
@@ -3974,13 +4021,13 @@ function assembleBundle(
           if (literal) line = line.slice(0, literal.start) + JSON.stringify(d.rebasedAssignment) + line.slice(literal.start + literal.raw.length);
         }
         chunks.push(file === entry ? line : stripExportPrefix(line, false));
-        if (file === entry && d.exported) hasExportStatement = true;
+        if (file === entry && d.exported && d.name && gname === d.name) emittedDirectExports.add(d.name);
         continue;
       }
       if (d.kind === 'exportAssignment' || d.kind === 'umdNamespace') {
         if (file === entry) {
           chunks.push(rewritten);
-          hasExportStatement = true;
+          if (d.kind === 'exportAssignment') hasExportStatement = true;
         }
         continue;
       }
@@ -4406,6 +4453,13 @@ function assembleBundle(
 
   // Inline queries can introduce external bindings until the last declaration is rewritten.
   const imports: string[] = [];
+  for (const alternatives of extraBindings.values()) {
+    for (const rec of alternatives) {
+      const binding = rec.kind === 'named' ? `{ ${renderModuleName(rec.imported)} as ${rec.globalLocal} }`
+        : rec.kind === 'ns' ? `* as ${rec.globalLocal}` : rec.globalLocal;
+      imports.push(`import type ${binding} from ${JSON.stringify(rec.spec)}${rec.attrs || ''};`);
+    }
+  }
   const bySpec = new Map<string, { spec: string; attrs: string; def: ExtBindingRec | null; ns: ExtBindingRec | null; named: ExtBindingRec[] }>();
   for (const rec of extBindings.values()) {
     const sk = `${rec.spec}\0${rec.attrs || ''}`;

@@ -225,3 +225,14 @@ test('close a trailing quoted URL comment before the next sheet', () => {
   assert.ok(code.includes('/*' + '*/)}'));
   assert.ok(code.includes(NEXT));
 });
+
+test('R7 #17 same-directory URLs retain a path before queries and fragments', () => {
+  const source = String.raw`a{x:url(".\2f ?icon");y:url(./#frag);z:url(.);w:url(?icon)}`;
+  const { code } = bundleCss({ entries: ['app/a.css'], vfiles: { 'app/a.css': source }, outdir: 'app' });
+  assert.equal(code, 'a{x:url("./?icon");y:url(./#frag);z:url(./);w:url(?icon)}');
+});
+
+test('R7 #18 rewritten URLs escape control bytes and terminate hex escapes', () => {
+  const source = String.raw`a{x:url(icon\7f .png);y:url("icon\1 face.png")}`;
+  assert.equal(run({ 'src/a.css': source }, ['src/a.css']), String.raw`a{x:url(src/icon\7f .png);y:url("src/icon\1 face.png")}`);
+});

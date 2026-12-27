@@ -585,3 +585,14 @@ test('related paths and overlay removal use the same normalized key', (t) => {
   assert.equal(starts(source().diagnostics[0])[0].line, 0)
   assert.equal(pathKey('C:\\work\\a.ts', 'win32'), pathKey('c:/work/a.ts', 'win32'))
 })
+
+test('first mixed-case overlay supplies analyzer diagnostics until closed', t => {
+  const ws = workspace(t, { 'Main.ts': '', 'dep.ts': 'export const x = 1' })
+  const engine = createDiagnosticsEngine({ roots: [ws.dir], lint: false })
+  const text = 'import {x} from "./dep";'
+  engine.setOverlay(ws.at('Main.ts'), text)
+  const unused = () => engine.modules(new TextDocument(ws.uri('Main.ts'), 0, text)).some(d => d.code === 'pulsec/no-unused-import')
+  assert.ok(unused())
+  engine.removeOverlay(ws.at(process.platform === 'win32' ? 'main.ts' : 'Main.ts'))
+  assert.ok(!unused())
+})

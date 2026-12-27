@@ -287,10 +287,13 @@ schedule_proof() {
   cbmc_args=$5
   # A textual include alone cannot prove that the selected mode kept each definition.
   case "$key" in
-    addon_arena|bundler_parse)
+    addon_arena|bundler_parse|bundler_arrow_push)
       if [ "$key" = addon_arena ]; then
         origin=addon-arena.inc
         targets="ensure_arena_cap store_sync_arena"
+      elif [ "$key" = bundler_arrow_push ]; then
+        origin=bundler-parse.c
+        targets="bnd_arrow_push_params bnd_arrow_push_concise"
       else
         origin=bundler-parse.c
         targets="b_ident_text b_normalize_escaped_idents bnd_parse_and_strip_module"
@@ -514,7 +517,10 @@ schedule_proof "bundler_mark_live" "bundler-internal.h (bnd_ts_mark_live_bit mon
   "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_ts_mark_live_bit --unwind 5 --object-bits 12"
 
 schedule_proof "bundler_parse" "bundler-parse.c (identifier decoding and module copy OOM)" \
-  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_PARSE" "--function proof_bnd_parse --unwind 8 --unwindset strlen.0:42 --object-bits 12 --memory-leak-check"
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_PARSE" "--function proof_bnd_parse --unwind 8 --unwindset strlen.0:48 --object-bits 12 --memory-leak-check"
+
+schedule_proof "bundler_arrow_push" "bundler-parse.c (arrow stack growth and OOM)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_PARSE" "--function proof_bnd_arrow_push --unwind 5 --object-bits 12 --memory-leak-check"
 
 schedule_proof "bundler_exports" "bundler.c (direct exports and self-star DFS, OOM and release)" \
   "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_VERIFY_EXPORTS" "--function proof_bnd_resolved_exports --unwind 3 --object-bits 12 --memory-leak-check"

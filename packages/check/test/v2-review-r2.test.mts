@@ -174,3 +174,21 @@ for (const literal of ['""', "''", `"''"`, `'""'`]) {
     `, literal.length === 2 ? 0 : 2322)
   }
 }
+
+for (const target of ['o.guard', 'guard']) {
+  for (const annotation of ['', ': boolean', ': x is number', ': x is string']) {
+    check(`assigned predicate ${target} (${annotation || 'implicit'})`, `
+      export function set(o: { guard: (x: unknown) => x is string }, guard: (x: unknown) => x is string) {
+        ${target} = function (x)${annotation} { return true; };
+      }
+    `, annotation === ': x is string' ? 0 : annotation ? 2322 : 'unsupported')
+  }
+}
+for (const literal of ['""', 'false', '0', '0n']) {
+  for (const body of ['return x || 1;', 'if (x) return x; return 1;']) {
+    check(`singleton falsy ${literal} after null removal in ${body}`, `
+      const empty = ${literal};
+      export function f(x: typeof empty | null): 1 { ${body} }
+    `)
+  }
+}

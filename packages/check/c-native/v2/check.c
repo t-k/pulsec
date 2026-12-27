@@ -8577,7 +8577,9 @@ static TypeId lower_type(Checker *c, uint32_t i) {
           }
           if (node(c, d).kind == KVariableDeclaration && node(c, d).child_count == 2 &&
               node(c, child(c, d, 0)).kind == KIdentifier && eq(text(c, child(c, d, 0)), name) &&
-              node(c, child(c, d, 1)).kind == KNumericLiteral && !find(c->values, name))
+              (node(c, child(c, d, 1)).kind == KNumericLiteral || node(c, child(c, d, 1)).kind == KBigIntLiteral ||
+               node(c, child(c, d, 1)).kind == KFalseKeyword || node(c, child(c, d, 1)).kind == KTrueKeyword) &&
+              !find(c->values, name))
             return synth_expr(c, child(c, d, 1));
           if (node(c, d).kind == KVariableDeclaration && node(c, d).child_count == 2 &&
               node(c, child(c, d, 0)).kind == KIdentifier && eq(text(c, child(c, d, 0)), name) &&
@@ -39578,6 +39580,9 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     return target;
   }
   if (node(c, right).kind == KFunctionExpression && node(c, left).kind == KPropertyAccessExpression) {
+    V2Type expected = c->graph.types[target];
+    if (!plus && expected.signature && expected.signature->predicate && !expected.signature->asserts)
+      return check_expr(c, right, target, left);
     TypeId self = synth_expr(c, child(c, left, 0));
     return contextual_method(c, right, self, target) ? target : TYPE_POISON;
   }
@@ -45894,16 +45899,17 @@ static TypeId synth_binary_comparison(Checker *c, uint32_t i, uint32_t right, ui
       if (present == TYPE_BOOLEAN && b != TYPE_BOOLEAN)
         present = v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL, .literal = "true", .base = TYPE_BOOLEAN});
       V2Type choices = c->graph.types[present];
-      if (choices.kind == TYPE_UNION)
-        for (uint32_t j = 0; j < choices.count; j++) {
-          V2Type t = c->graph.types[choices.members[j]];
-          const char *key = literal_key(c, choices.members[j]);
+      if (choices.kind == TYPE_UNION || choices.kind == TYPE_LITERAL)
+        for (uint32_t j = 0; j < (choices.kind == TYPE_UNION ? choices.count : 1); j++) {
+          TypeId member = choices.kind == TYPE_UNION ? choices.members[j] : present;
+          V2Type t = c->graph.types[member];
+          const char *key = literal_key(c, member);
           if ((t.kind == TYPE_LITERAL && t.base == TYPE_BOOLEAN && eq(t.literal, "false")) ||
               (t.kind == TYPE_LITERAL && (t.base == TYPE_NUMBER || t.base == TYPE_BIGINT) &&
-               v2_relate(&c->graph, choices.members[j], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
+               v2_relate(&c->graph, member, v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                    .base = t.base, .literal = t.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
               (key && !*key))
-            present = without(c, present, choices.members[j]);
+            present = without(c, present, member);
         }
       return v2_relate(&c->graph, b, present) == REL_TRUE ? present : pair(c, present, b);
     }
@@ -47658,17 +47664,18 @@ static bool guard(Checker *c, uint32_t test, const char **name, TypeId *yes, Typ
     if (c->graph.types[original].kind == TYPE_UNION)
       narrowed = without(c, narrowed, TYPE_VOID);
     V2Type variants = c->graph.types[narrowed];
-    if (variants.kind == TYPE_UNION)
-      for (uint32_t k = 0; k < variants.count; k++) {
-        V2Type part = c->graph.types[variants.members[k]];
-        const char *key = literal_key(c, variants.members[k]);
+    if (variants.kind == TYPE_UNION || variants.kind == TYPE_LITERAL)
+      for (uint32_t k = 0; k < (variants.kind == TYPE_UNION ? variants.count : 1); k++) {
+        TypeId member = variants.kind == TYPE_UNION ? variants.members[k] : narrowed;
+        V2Type part = c->graph.types[member];
+        const char *key = literal_key(c, member);
         if (part.kind == TYPE_LITERAL &&
             ((part.base == TYPE_BOOLEAN && eq(part.literal, "false")) ||
              ((part.base == TYPE_NUMBER || part.base == TYPE_BIGINT) &&
-              v2_relate(&c->graph, variants.members[k], v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
+              v2_relate(&c->graph, member, v2_type(&c->graph, (V2Type){.kind = TYPE_LITERAL,
                   .base = part.base, .literal = part.base == TYPE_BIGINT ? "0n" : "0"})) == REL_TRUE) ||
              (key && !*key)))
-          narrowed = without(c, narrowed, variants.members[k]);
+          narrowed = without(c, narrowed, member);
       }
     variants = c->graph.types[narrowed];
     if (variants.kind == TYPE_UNION && variants.count == 2) {

@@ -235,18 +235,22 @@ function extractHmrAcceptSpecifiers(
       continue;
     }
     if (tail[p] === '[') {
+      const deps: string[] = [];
       p = skipWsAndComments(tail, p + 1);
       while (p < tail.length && tail[p] !== ']') {
         const s = scanQuotedString(tail, p);
         if (!s) break;
         p = skipWsAndComments(tail, s.next);
         if (tail[p] !== ',' && tail[p] !== ']') break;
-        info.acceptedSpecifiers.push(s.value);
+        deps.push(s.value);
         if (tail[p] === ',') {
           p = skipWsAndComments(tail, p + 1);
         } else {
           break;
         }
+      }
+      if (tail[p] === ']' && /[),]/.test(tail[skipWsAndComments(tail, p + 1)])) {
+        for (const dep of deps) info.acceptedSpecifiers.push(dep);
       }
       continue;
     }
