@@ -1,4 +1,5 @@
 #include "minifier.h"
+#include "js_lex_common.h"
 #include "pal.h"
 #include "tmt_simd_scan.h"
 
@@ -89,8 +90,7 @@ bool tmt_min_buf_push(tmt_min_buf_t *b, uint8_t ch) {
 
 /* 256-byte lookup tables for single-instruction character classification */
 static const uint8_t MIN_LUT[256] = {
-  /* bit 0 (1): ascii ident start, bit 1 (2): ascii ident cont, bit 2 (4): ws non-nl, bit 3 (8): digit */
-  [' '] = 4, ['\t'] = 4, ['\v'] = 4, ['\f'] = 4,
+  /* bit 0 (1): ascii ident start, bit 1 (2): ascii ident cont, bit 3 (8): digit */
   ['$'] = 3, ['_'] = 3,
   ['0'] = 10, ['1'] = 10, ['2'] = 10, ['3'] = 10, ['4'] = 10,
   ['5'] = 10, ['6'] = 10, ['7'] = 10, ['8'] = 10, ['9'] = 10,
@@ -115,11 +115,11 @@ static inline bool is_digit(uint8_t c)
   _ensures(return == ((MIN_LUT[c] & 8U) != 0U))
 { return (MIN_LUT[c] & 8U) != 0; }
 static inline bool is_ws_non_nl(uint8_t c)
-  _ensures(return == ((MIN_LUT[c] & 4U) != 0U))
-{ return (MIN_LUT[c] & 4U) != 0; }
+  _ensures(return == (c == 32 || c == 9 || c == 11 || c == 12))
+{ return js_is_ascii_hspace(c); }
 static inline bool is_nl(uint8_t c)
   _ensures(return == (c == 10 || c == 13))
-{ return c == '\n' || c == '\r'; }
+{ return js_is_ascii_nl(c); }
 
 /* Fast inline buffer append/push when capacity is already reserved (common hot path). */
 static inline bool min_buf_push_fast(tmt_min_buf_t *b, uint8_t ch) {
@@ -144,15 +144,18 @@ static inline bool is_utf8_ls_ps(_array const uint8_t *src, uint32_t len, uint32
   _ensures(return == (pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
                         (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)))
 {
-  return pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
-         (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U);
+  if (pos == len) return false;
+  JS_LEX_NONNULL(src);
+  return js_is_utf8_ls_ps(src, pos, len);
 }
 
 static inline bool is_utf8_bom(_array const uint8_t *src, uint32_t len, uint32_t pos)
   _requires(src._length >= len && pos <= len && len <= 0x7fffffffU)
   _ensures(return == (pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU))
 {
-  return pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU;
+  if (pos == len) return false;
+  JS_LEX_NONNULL(src);
+  return js_is_utf8_bom(src, pos, len);
 }
 
 /* ECMAScript WhiteSpace & LineTerminator Unicode sequences (UTF-8):
@@ -162,23 +165,9 @@ static inline uint32_t min_uni_ws_len(_array const uint8_t *src, uint32_t len, u
   _ensures((return == 0U || return == 2U || return == 3U) && pos + return <= len)
   _ensures(return == 2U ==> (src[pos] == 0xC2U && src[pos + 1U] == 0xA0U))
 {
-  uint8_t b0 = src[pos];
-  if (b0 == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
-  if (pos + 2U >= len) return 0U;
-  uint8_t b1 = src[pos + 1U], b2 = src[pos + 2U];
-  if (b0 == 0xE1U && b1 == 0x9AU && b2 == 0x80U) return 3U; /* U+1680 */
-  if (b0 == 0xE2U) {
-    if (b1 == 0x80U) {
-      if (b2 >= 0x80U && b2 <= 0x8AU) return 3U; /* U+2000..U+200A */
-      if (b2 == 0xA8U || b2 == 0xA9U) return 3U; /* U+2028/U+2029 */
-      if (b2 == 0xAFU) return 3U; /* U+202F */
-    } else if (b1 == 0x81U && b2 == 0x9FU) {
-      return 3U; /* U+205F */
-    }
-  }
-  if (b0 == 0xE3U && b1 == 0x80U && b2 == 0x80U) return 3U; /* U+3000 */
-  if (b0 == 0xEFU && b1 == 0xBBU && b2 == 0xBFU) return 3U; /* U+FEFF */
-  return 0U;
+  if (src[pos] < 0x80U) return 0U;
+  JS_LEX_NONNULL(src);
+  return js_utf8_ws_len(src, pos, len);
 }
 
 static inline bool is_ident_start_at(_array const uint8_t *src, uint32_t len, uint32_t pos)
@@ -318,7 +307,7 @@ static inline uint32_t scan_string_end(_array const uint8_t *src, uint32_t len, 
       }
       continue;
     }
-    if (c == '\n' || c == '\r') return pos;
+    if (js_is_ascii_nl(c)) return pos;
     pos++;
   }
   return len;
@@ -360,7 +349,7 @@ static inline uint32_t scan_line_comment_end(_array const uint8_t *src, uint32_t
     _decreases(len - pos)
   {
     uint8_t c = src[pos];
-    if (c == '\n' || c == '\r' || is_utf8_ls_ps(src, len, pos)) return pos;
+    if (js_is_ascii_nl(c) || is_utf8_ls_ps(src, len, pos)) return pos;
     pos++;
   }
   return pos;
@@ -400,7 +389,7 @@ static inline uint32_t scan_block_comment_end(const uint8_t *src, uint32_t len, 
     }
 #endif
     uint8_t c = src[pos];
-    if (c == '\n' || c == '\r' || is_utf8_ls_ps(src, len, pos)) {
+    if (js_is_ascii_nl(c) || is_utf8_ls_ps(src, len, pos)) {
       *had_nl = true;
       pos++;
       /* Once a newline is seen inside a block comment, jump directly between `*` bytes via SIMD memchr */
@@ -893,7 +882,7 @@ static uint32_t scan_regex_end(_array const uint8_t *src, uint32_t len, uint32_t
       }
       return pos;
     }
-    if (c == '\n' || c == '\r') return pos;
+    if (js_is_ascii_nl(c)) return pos;
     pos++;
   }
   return len;
@@ -1795,16 +1784,15 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           uint32_t np = pos;
           while (np < len) {
             uint8_t nc = src[np];
-            if (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f' || nc == '\v') { np++; continue; }
+            if (js_is_ascii_ws(nc)) { np++; continue; }
             if (nc >= 0x80U) {
               uint32_t uw = min_uni_ws_len(src, len, np);
               if (uw > 0U) { np += uw; continue; }
             }
             if (nc == '/' && np + 1U < len && src[np + 1U] == '/') {
               np += 2U;
-              while (np < len && src[np] != '\n' && src[np] != '\r') {
-                if (src[np] == 0xE2U && np + 2U < len && src[np + 1U] == 0x80U &&
-                    (src[np + 2U] == 0xA8U || src[np + 2U] == 0xA9U)) break;
+              while (np < len && !js_is_ascii_nl(src[np])) {
+                if (js_is_utf8_ls_ps(src, np, len)) break;
                 np++;
               }
               continue;
@@ -2805,8 +2793,9 @@ static bool min_span_has_nl(_array const uint8_t *src, uint32_t len, uint32_t st
     _decreases(end - p)
   {
     uint8_t c = src[p];
-    if (c == '\n' || c == '\r') return true;
-    if (c == 0xE2U && end - p > 2U && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
+    if (js_is_ascii_nl(c)) return true;
+    JS_LEX_NONNULL(src);
+    if (js_is_utf8_ls_ps(src, p, end)) return true;
   }
   return false;
 }

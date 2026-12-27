@@ -1639,3 +1639,31 @@ test('iife output reads a free `arguments` without string compilation (CSP witho
     assert.deepEqual(JSON.parse(JSON.stringify(lexical.__followup)), ['number', 17]);
   }
 }));
+
+test('value namespace retries retain dependencies on disk and in virtual files', withTmp('pulsec-bnd-namespace-', async (tmp) => {
+  const files = {
+    'main.ts': 'import { A } from "./a"; globalThis.result = A.value;',
+    'a.ts': 'import { B } from "./b"; export namespace A { export const value = B.value + 1; } export default interface D { d: number }',
+    'b.ts': 'import { base } from "./base"; export namespace B { export const value = base + 1; } export default interface D { d: number }',
+    'base.ts': 'export const base = 40;',
+  };
+  writeFiles(tmp, files);
+  for (const options of [{ cwd: tmp }, { files: { ...files, 'a.ts': Buffer.from(files['a.ts']) } }]) {
+    const { code } = bundle({ ...options, entry: 'main.ts', format: 'iife' });
+    assert.equal(vm.runInNewContext(code + '\n;globalThis.result'), 42);
+  }
+}));
+
+test('namespace fallback respects the JSX runtime from tsconfig', () => {
+  const { code } = bundle({
+    entry: 'main.ts',
+    files: {
+      'tsconfig.json': '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"custom"}}',
+      'item.tsx': 'export const item = <div />;',
+      'main.ts': 'import { item } from "./item"; export namespace View { export const element = item; } export default interface D { d: number }',
+    },
+    external: ['custom/jsx-runtime'],
+  });
+  assert.match(code, /custom\/jsx-runtime/);
+  assert.doesNotMatch(code, /react\/jsx-runtime/);
+});

@@ -76,11 +76,46 @@ const PLATFORM_FLAG: Record<BundlerTypes.BundlePlatform, number> = { node: 0, br
 /** TMT_BND_CONDITION_PREFIX of native/compiler/bundler.h. */
 const CONDITION_PREFIX = '\x01condition:';
 
+const DISK_OVERLAY = 1 << 8; // TMT_BND_OPT_DISK_OVERLAY
+
 // The native binding has no property for conditions. They travel in `external`, behind a prefix no specifier has.
 function callNative(cfg: NativeBundleConfig): NativeBundleResult {
-  if (!cfg.conditions?.length) return native.bundleNative(cfg);
-  const external = [...(cfg.external ?? []), ...cfg.conditions.map((name) => CONDITION_PREFIX + name)];
-  return native.bundleNative({ ...cfg, external });
+  if (cfg.conditions?.length) {
+    cfg = { ...cfg, external: [...(cfg.external ?? []), ...cfg.conditions.map((name) => CONDITION_PREFIX + name)] };
+  }
+  const compiled = new Set<string>();
+  for (;;) {
+    try {
+      return native.bundleNative(cfg);
+    } catch (err) {
+      const file = err instanceof Error && /^(.*?):\d+:\d+: Unsupported TypeScript syntax in bundler native compiler$/.exec(err.message)?.[1];
+      if (!file || compiled.has(file) || compiled.size >= 64) throw err;
+
+      // Prefer the current overlay, which may already have CSS imports removed.
+      const index = cfg.vfilePaths?.indexOf(file) ?? -1;
+      const disk = !cfg.vfilePaths || (cfg.flags & DISK_OVERLAY) !== 0;
+      const source = index >= 0 ? cfg.vfileContents![index] : disk ? readVirtualOrDisk(file, null) : null;
+      if (source == null) throw err;
+
+      const pulsec = (__dirname.includes(`${path.sep}node_modules${path.sep}`) ? require('pulsec') : require('../../../dist/compiler.cjs')) as typeof import('../../../index.js');
+      // compile() has no jsxImportSource option. Leave custom runtimes to the native JSX pass.
+      const jsx = cfg.jsxImportSource || cfg.jsxError ? 'preserve' :
+        cfg.jsxMode === JSX_MODE.CLASSIC ? 'classic' : cfg.jsxMode === JSX_MODE.SOLID ? 'solid' : 'automatic';
+      const result = pulsec.compile(Buffer.from(source), { file, module: 'preserve', jsx, sourceMap: false });
+      if (result.diagnostics.length || typeof result.code !== 'string') throw err;
+
+      // With any virtual files the native resolver stops joining entries to cwd.
+      if (!cfg.vfilePaths) {
+        cfg = { ...cfg, flags: cfg.flags | DISK_OVERLAY, entries: cfg.entries.map(entry => path.resolve(cfg.cwd, entry)) };
+      }
+      const paths = cfg.vfilePaths?.slice() ?? [];
+      const contents = cfg.vfileContents?.slice() ?? [];
+      if (index < 0) paths.push(file);
+      contents[index < 0 ? paths.length - 1 : index] = result.code;
+      cfg = { ...cfg, vfilePaths: paths, vfileContents: contents };
+      compiled.add(file);
+    }
+  }
 }
 
 function stripJsonc(raw: string): string {
@@ -652,7 +687,7 @@ function collectStyles(cfg: NativeBundleConfig, options: Partial<BundlerTypes.Bu
     for (const [name, source] of Object.entries(options.files!)) sources.set(path.posix.normalize(name.replaceAll('\\', '/')), source);
   } else {
     cfg.entries = graph.entries;
-    cfg.flags |= 1 << 8; // TMT_BND_OPT_DISK_OVERLAY
+    cfg.flags |= DISK_OVERLAY
   }
   for (const file of modules) {
     const imports = graph.nodes.get(file)?.analysis?.imports ?? [];

@@ -1,4 +1,5 @@
 #include "analyzer.h"
+#include "js_lex_common.h"
 #include "pal.h"
 #include "tmt_simd_scan.h"
 
@@ -117,7 +118,7 @@ static inline uint32_t an_push_rec(
 static inline bool an_is_ws(uint8_t c)
   _ensures(return == (c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11))
 {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+  return js_is_ascii_ws(c);
 }
 
 /* Returns the byte length of the ECMAScript WhiteSpace or LineTerminator at src[pos], or 0: TAB, VT,
@@ -129,25 +130,9 @@ static inline uint32_t an_utf8_ws_len(_array const uint8_t *src, uint32_t pos, u
   _ensures(pos >= len ==> return == 0U)
   _ensures(pos < len ==> pos + return <= len)
 {
-  if (pos >= len) return 0;
-  uint8_t b = src[pos];
-  if (b < 0x80U) return an_is_ws(b) ? 1U : 0U;
-  /* NBSP: C2 A0 */
-  if (b == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
-  /* BOM: EF BB BF */
-  if (b == 0xEFU && pos + 2U < len && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU) return 3U;
-  /* Ogham space mark U+1680: E1 9A 80 */
-  if (b == 0xE1U && pos + 2U < len && src[pos + 1U] == 0x9AU && src[pos + 2U] == 0x80U) return 3U;
-  /* LS/PS (E2 80 A8/A9) and Unicode spaces (E2 80 80..8A, E2 80 AF) */
-  if (b == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U) {
-    uint8_t b2 = src[pos + 2U];
-    if (b2 == 0xA8U || b2 == 0xA9U || b2 == 0xAFU || (b2 >= 0x80U && b2 <= 0x8AU)) return 3U;
-  }
-  /* Medium mathematical space U+205F: E2 81 9F */
-  if (b == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x81U && src[pos + 2U] == 0x9FU) return 3U;
-  /* Ideographic space U+3000: E3 80 80 */
-  if (b == 0xE3U && pos + 2U < len && src[pos + 1U] == 0x80U && src[pos + 2U] == 0x80U) return 3U;
-  return 0U;
+  if (pos >= len) return 0U;
+  JS_LEX_NONNULL(src);
+  return js_utf8_ws_len(src, pos, len);
 }
 
 static inline bool an_is_id_start_at(_array const uint8_t *src, uint32_t pos, uint32_t len)
@@ -1111,14 +1096,13 @@ static void an_skip_line_comment(an_ctx_t *c) {
     if (n < 16U) {
       c->pos += n;
       uint8_t b = c->src[c->pos];
-      if (b == '\n' || b == '\r') {
+      if (js_is_ascii_nl(b)) {
         c->pos++;
         return;
       }
       if (b >= 0x80U) c->non_ascii = true;
       /* Check UTF-8 LS (E2 80 A8) / PS (E2 80 A9) */
-      if (b == 0xE2U && c->pos + 2U < c->len && c->src[c->pos + 1U] == 0x80U &&
-          (c->src[c->pos + 2U] == 0xA8U || c->src[c->pos + 2U] == 0xA9U)) {
+      if (js_is_utf8_ls_ps(c->src, c->pos, c->len)) {
         c->pos += 3U;
         return;
       }
@@ -1131,9 +1115,8 @@ static void an_skip_line_comment(an_ctx_t *c) {
   while (c->pos < c->len) {
     uint8_t b = c->src[c->pos++];
     if (b >= 0x80U) c->non_ascii = true;
-    if (b == '\n' || b == '\r') return;
-    if (b == 0xE2U && c->pos + 1U < c->len && c->src[c->pos] == 0x80U &&
-        (c->src[c->pos + 1U] == 0xA8U || c->src[c->pos + 1U] == 0xA9U)) {
+    if (js_is_ascii_nl(b)) return;
+    if (js_is_utf8_ls_ps(c->src, c->pos - 1U, c->len)) {
       c->pos += 2U;
       return;
     }
@@ -1203,7 +1186,7 @@ static bool an_skip_ws_check_nl(an_ctx_t *c) {
   bool nl = false;
   while (c->pos < c->len) {
     uint8_t b = c->src[c->pos];
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       nl = true;
       c->pos++;
       continue;
@@ -1223,7 +1206,7 @@ static bool an_skip_ws_check_nl(an_ctx_t *c) {
         uint32_t s = c->pos;
         an_skip_block_comment(c);
         for (uint32_t i = s + 2U; i < c->pos; i++) {
-          if (c->src[i] == '\n' || c->src[i] == '\r') {
+          if (js_is_ascii_nl(c->src[i])) {
             nl = true;
             break;
           }
@@ -1260,7 +1243,7 @@ static bool an_scan_string(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
         if (c->pos > c->len) c->pos = c->len;
         continue;
       }
-      if (b == '\n' || b == '\r') {
+      if (js_is_ascii_nl(b)) {
         /* Unterminated string literal */
         if (out_s) *out_s = inner_start;
         if (out_e) *out_e = c->pos;
@@ -1286,7 +1269,7 @@ static bool an_scan_string(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
       if (c->pos > c->len) c->pos = c->len;
       continue;
     }
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       if (out_s) *out_s = inner_start;
       if (out_e) *out_e = c->pos;
       return false;
@@ -1393,8 +1376,7 @@ static void an_skip_regex(an_ctx_t *c) {
       in_class = false;
       continue;
     }
-    if (b == 0xE2U && c->pos + 1U < c->len && c->src[c->pos] == 0x80U &&
-        (c->src[c->pos + 1U] == 0xA8U || c->src[c->pos + 1U] == 0xA9U)) {
+    if (js_is_utf8_ls_ps(c->src, c->pos - 1U, c->len)) {
       c->pos--; /* U+2028 / U+2029 end the line: no regular expression after all */
       return;
     }
@@ -1406,7 +1388,7 @@ static void an_skip_regex(an_ctx_t *c) {
       }
       return;
     }
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       return;
     }
   }
@@ -1520,8 +1502,9 @@ static bool an_span_has_line_break(_array const uint8_t *src, uint32_t start, ui
     _decreases(end - p)
   {
     uint8_t b = src[p];
-    if (b == '\n' || b == '\r') return true;
-    if (b == 0xE2U && p + 2U < end && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) {
+    if (js_is_ascii_nl(b)) return true;
+    JS_LEX_NONNULL(src);
+    if (js_is_utf8_ls_ps(src, p, end)) {
       return true;
     }
   }
@@ -1917,12 +1900,12 @@ static bool an_empty_parens_follow(an_ctx_t *c, uint32_t end) {
 static bool an_follows_type_operator(const an_ctx_t *c, uint32_t end) {
   const uint8_t *s = c->src;
   uint32_t p = end;
-  while (p > 0 && (s[p - 1U] == ' ' || s[p - 1U] == '\t')) p--;
+  while (p > 0 && js_is_ascii_hspace(s[p - 1U])) p--;
   uint32_t chain_end = p;
   while (p > 0 && ((s[p - 1U] < 0x80U && (tmt_id_lut[s[p - 1U]] & 2U) != 0) || s[p - 1U] == '.')) p--;
   if (p == chain_end) return false;
   uint32_t q = p;
-  while (q > 0 && (s[q - 1U] == ' ' || s[q - 1U] == '\t')) q--;
+  while (q > 0 && js_is_ascii_hspace(s[q - 1U])) q--;
   if (q == p) return false;
   return an_word_before(c, q, "as", 2U) || an_word_before(c, q, "satisfies", 9U);
 }
@@ -3828,7 +3811,7 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
     /* `x++` / `x--`: a postfix update after an operand is an operand, and a `/` after it divides.
      * A prefix one is followed by an operand before any `/`, so reading it as an operand is harmless. */
     uint32_t q = p - 2U;
-    while (q > 0 && (ctx->src[q - 1U] == ' ' || ctx->src[q - 1U] == '\t')) q--;
+    while (q > 0 && js_is_ascii_hspace(ctx->src[q - 1U])) q--;
     ctx->prev_tok = (q > 0 && (an_id_byte_before(ctx->src, q) || ctx->src[q - 1U] == ')' || ctx->src[q - 1U] == ']'))
                       ? PREV_EXPR_END : PREV_OTHER;
   } else if (an_is_id_cont(last) || an_braced_escape_before(ctx->src, p)) {
@@ -4167,8 +4150,7 @@ static an_str_t an_decode_str_utf8(an_ctx_t *c, uint32_t s, uint32_t e) {
     else if (nx == '\n') { /* line continuation */ }
     else if (nx == '\r') {
       if (p < e && c->src[p] == '\n') p++;
-    } else if (nx == 0xE2U && p + 1U < e && c->src[p] == 0x80U &&
-               (c->src[p + 1U] == 0xA8U || c->src[p + 1U] == 0xA9U)) {
+    } else if (js_is_utf8_ls_ps(c->src, p - 1U, e)) {
       p += 2U; /* LS / PS line continuation */
     } else if (nx == 'x' && p + 2U <= e && an_hex_digit(c->src[p]) < 16U && an_hex_digit(c->src[p + 1U]) < 16U) {
       uint32_t cp = (an_hex_digit(c->src[p]) << 4) | an_hex_digit(c->src[p + 1U]);
@@ -4695,7 +4677,7 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == ':') {
         while (c->pos < c->len && c->src[c->pos] != '{' && c->src[c->pos] != ';' &&
-               c->src[c->pos] != '\n' && c->src[c->pos] != '\r') {
+               !js_is_ascii_nl(c->src[c->pos])) {
           if (c->src[c->pos] == '(') an_skip_balanced(c, '(', ')');
           else if (c->src[c->pos] == '{') break;
           else c->pos++;
@@ -4711,7 +4693,7 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
                      an_word_before(c, before_fn, "default", 7U);
       if (!is_decl) {
         uint32_t gap_s = before_fn;
-        while (gap_s < kw_end && (c->src[gap_s] != '\n' && c->src[gap_s] != '\r')) gap_s++;
+        while (gap_s < kw_end && !js_is_ascii_nl(c->src[gap_s])) gap_s++;
         /* Check if preceded by newline after statement end */
         if (an_span_has_line_break(c->src, before_fn, kw_end - 8U) &&
             c->src[before_fn - 1U] != '=' && c->src[before_fn - 1U] != '(' && c->src[before_fn - 1U] != ',' &&
@@ -4922,15 +4904,14 @@ static bool an_ast_skip_ws(an_ast_p_t *P) {
   bool nl = false;
   while (P->pos < P->end) {
     uint8_t b = P->src[P->pos];
-    if (b == '\n' || b == '\r') { nl = true; P->pos++; continue; }
+    if (js_is_ascii_nl(b)) { nl = true; P->pos++; continue; }
     if (an_is_ws(b)) { P->pos++; continue; }
     if (b == '/' && P->pos + 1U < P->end) {
       uint8_t n = P->src[P->pos + 1U];
       if (n == '/') {
         P->pos += 2U;
-        while (P->pos < P->end && P->src[P->pos] != '\n' && P->src[P->pos] != '\r') {
-          if (P->src[P->pos] == 0xE2U && P->pos + 2U < P->end && P->src[P->pos + 1U] == 0x80U &&
-              (P->src[P->pos + 2U] == 0xA8U || P->src[P->pos + 2U] == 0xA9U)) {
+        while (P->pos < P->end && !js_is_ascii_nl(P->src[P->pos])) {
+          if (js_is_utf8_ls_ps(P->src, P->pos, P->end)) {
             P->pos += 3U;
             break;
           }
@@ -4951,7 +4932,7 @@ static bool an_ast_skip_ws(an_ast_p_t *P) {
     if (b >= 0x80U) {
       uint32_t wl = an_utf8_ws_len(P->src, P->pos, P->end);
       if (wl > 0U) {
-        if (wl == 3U && b == 0xE2U && (P->src[P->pos + 2U] == 0xA8U || P->src[P->pos + 2U] == 0xA9U)) nl = true;
+        if (js_is_utf8_ls_ps(P->src, P->pos, P->end)) nl = true;
         P->pos += wl;
         continue;
       }
@@ -4996,7 +4977,7 @@ static bool an_ast_scan_string(an_ast_p_t *P, uint32_t *out_s, uint32_t *out_e) 
       if (P->pos > P->end) P->pos = P->end;
       continue;
     }
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       if (out_s) *out_s = s;
       if (out_e) *out_e = P->pos;
       return false;
@@ -5020,9 +5001,8 @@ static void an_ast_skip_regex(an_ast_p_t *P) {
       while (P->pos < P->end && an_is_id_cont_at(P->src, P->pos, P->end)) P->pos++;
       return;
     }
-    if (b == '\n' || b == '\r') return;
-    if (b == 0xE2U && P->pos + 1U < P->end && P->src[P->pos] == 0x80U &&
-        (P->src[P->pos + 1U] == 0xA8U || P->src[P->pos + 1U] == 0xA9U)) {
+    if (js_is_ascii_nl(b)) return;
+    if (js_is_utf8_ls_ps(P->src, P->pos - 1U, P->end)) {
       P->pos--;
       return;
     }
@@ -7201,11 +7181,10 @@ static int an_fast_body_skip(an_ctx_t *c, uint32_t stop_depth) {
     if (b == '/') {
       if (pos + 1U < len && src[pos + 1U] == '/') {
         pos += 2U;
-        while (pos < len && src[pos] != '\n' && src[pos] != '\r') {
+        while (pos < len && !js_is_ascii_nl(src[pos])) {
           if (src[pos] >= 0x80U) {
             c->non_ascii = true;
-            if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-                (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) {
+            if (js_is_utf8_ls_ps(src, pos, len)) {
               pos += 3U;
               break;
             }
@@ -7604,7 +7583,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   /* Skip shebang `#!...` */
   if (ctx.pos + 1U < len && src[ctx.pos] == '#' && src[ctx.pos + 1U] == '!') {
     ctx.pos += 2U;
-    while (ctx.pos < len && src[ctx.pos] != '\n' && src[ctx.pos] != '\r') {
+    while (ctx.pos < len && !js_is_ascii_nl(src[ctx.pos])) {
       if (src[ctx.pos] >= 0x80U) ctx.non_ascii = true;
       ctx.pos++;
     }
@@ -7737,14 +7716,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     if (an_is_ws(b)) {
       consumed_token = false;
       ctx.pos++;
-      if (b == '\n' || b == '\r') an_on_line_break(&ctx);
+      if (js_is_ascii_nl(b)) an_on_line_break(&ctx);
       continue;
     }
     if (b >= 0x80U) {
       uint32_t wlen = an_utf8_ws_len(src, ctx.pos, len);
       if (wlen > 0) {
         /* U+2028 and U+2029 (E2 80 A8/A9) are line terminators. */
-        bool line_break = (wlen == 3U && b == 0xE2U && (src[ctx.pos + 2U] == 0xA8U || src[ctx.pos + 2U] == 0xA9U));
+        bool line_break = js_is_utf8_ls_ps(src, ctx.pos, len);
         ctx.non_ascii = true;
         ctx.pos += wlen;
         consumed_token = false;
@@ -8723,7 +8702,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          * introduce a declaration only when a name follows on the same line, which no JavaScript
          * statement has after a name. */
         uint32_t same_line = ctx.pos;
-        while (same_line < len && (src[same_line] == ' ' || src[same_line] == '\t')) same_line++;
+        while (same_line < len && js_is_ascii_hspace(src[same_line])) same_line++;
         bool name_follows = same_line > ctx.pos && an_at_id_start(src, same_line, len) &&
                             !an_match_kw(&ctx, same_line, "in", 2U) && !an_match_kw(&ctx, same_line, "instanceof", 10U);
         bool is_type_decl = name_follows &&

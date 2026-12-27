@@ -260,10 +260,10 @@ test('single-file dependencies ignore scope metadata', () => {
 });
 
 test('horizontal whitespace before division preserves the namespace receiver', async () => {
-  for (const space of ['\f', '\v']) {
+  for (const space of ['\f', '\v', '\f ', '\v ']) {
     const { code } = bundle({ entry: 'main.mjs', format: 'esm', files: {
       'main.mjs': 'import * as ns from "./d.mjs"; export default ns.f()',
-      'd.mjs': 'export function f(){return 8' + space + ' / (this?2:4) / 1}',
+      'd.mjs': 'export function f(){return 8' + space + '/ (this?2:4) / 1}',
     } });
     assert.equal((await import('data:text/javascript,' + encodeURIComponent(code))).default, 4);
   }

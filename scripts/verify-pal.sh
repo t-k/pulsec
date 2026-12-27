@@ -245,6 +245,7 @@ register_kernel check-core "type-ops.c" "native/check/type-ops.c" pulsec_check_t
 register_kernel check-core "v2-snapshot.c" "native/check/v2-snapshot.c" pulsec_v2_validate_header pulsec_v2_validate_layout pulsec_v2_validate_counts pulsec_v2_mask128_contains pulsec_v2_mask128_subset
 
 # Shard 3: runtime-compiler-1 (runtime + addon + compiler helpers)
+register_kernel runtime-compiler-1 "js_lex_common.h" "native/compiler/js_lex_common.h" js_is_ascii_hspace js_is_ascii_nl js_is_ascii_ws js_is_utf8_ls_ps js_is_utf8_nbsp js_is_utf8_bom js_utf8_ws_len
 register_kernel runtime-compiler-1 "tmt_simd_scan.h#1" "$scratch/tmt_simd_scan_pal.c" tmt_simd_scan tmt_comment_run tmt_ascii_line_count tmt_ascii_line_run tmt_map_blank_count tmt_map_blank_run tmt_map_word_count tmt_map_word_run
 register_kernel runtime-compiler-1 "tmt_simd_scan.h#2" "$scratch/tmt_simd_scan_pal.c" tmt_ident_run tmt_template_run tmt_hspace_run tmt_space_run tmt_jsx_quote_run tmt_jsx_text_run tmt_erase_type_run tmt_projection_width
 register_kernel runtime-compiler-1 "addon.c#1" "native/compiler/addon.c" ordered contains_comment_marker ascii_buffer ascii_prefix ascii_text spells_helper_letter ascii_star_barrel copy_and_check_ascii

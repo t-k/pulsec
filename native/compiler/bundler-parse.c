@@ -1,4 +1,5 @@
 #include "bundler-internal.h"
+#include "js_lex_common.h"
 #include "lowering.h"
 #include "tmt_simd_scan.h"
 
@@ -335,7 +336,8 @@ static bool bnd_json_to_js_string(const uint8_t *s, size_t len, size_t from, tmt
   size_t p = from;
   bool ok = true;
   while (ok && !out->oom && !open.oom) {
-    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    /* JSON permits only SP, TAB, LF and CR. */
+    while (p < len && (s[p] == ' ' || s[p] == '\t' || js_is_ascii_nl(s[p]))) p++;
     if (p >= len) break;
     const uint8_t c = s[p];
     const bool in_value = want == want_value || want == want_value_or_end;
@@ -775,10 +777,11 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
       bool trivia_only = true;
       while (ci < m->raw_len) {
         uint8_t ch = m->raw_src[ci];
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { ci++; continue; }
+        uint32_t width = js_utf8_ws_len(m->raw_src, ci, m->raw_len);
+        if (width) { ci += width; continue; }
         if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '/') {
           ci += 2U;
-          while (ci < m->raw_len && m->raw_src[ci] != '\n' && m->raw_src[ci] != '\r') ci++;
+          while (ci < m->raw_len && !js_is_ascii_nl(m->raw_src[ci]) && !js_is_utf8_ls_ps(m->raw_src, ci, m->raw_len)) ci++;
           continue;
         }
         if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '*') {
@@ -992,10 +995,11 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm, const tmt_bnd_options_
     bool trivia_only = true;
     while (ci < m->raw_len) {
       uint8_t ch = m->raw_src[ci];
-      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { ci++; continue; }
+      uint32_t width = js_utf8_ws_len(m->raw_src, ci, m->raw_len);
+      if (width) { ci += width; continue; }
       if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '/') {
         ci += 2U;
-        while (ci < m->raw_len && m->raw_src[ci] != '\n' && m->raw_src[ci] != '\r') ci++;
+        while (ci < m->raw_len && !js_is_ascii_nl(m->raw_src[ci]) && !js_is_utf8_ls_ps(m->raw_src, ci, m->raw_len)) ci++;
         continue;
       }
       if (ch == '/' && ci + 1U < m->raw_len && m->raw_src[ci + 1U] == '*') {
@@ -1269,21 +1273,13 @@ static inline uint32_t b_uni_ws_len(_array const uint8_t *s, uint32_t len, uint3
   _ensures(return <= len - p)
   _ensures((s[p] < 0xC2U) ==> return == 0U)
 {
-  uint8_t c = s[p];
-  if (c == 0xC2U && len - p > 1U && s[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && len - p > 2U && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && len - p > 2U && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && len - p > 2U && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && len - p > 2U) {
-    if (s[p + 1U] == 0x80U) {
-      uint8_t t = s[p + 2U];
-      if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
-      if ((t >= 0x80U && t <= 0x8AU) || t == 0xAFU) return 3U;
-    } else if (s[p + 1U] == 0x81U && s[p + 2U] == 0x9FU) {
-      return 3U;
-    }
+  if (s[p] < 0xC2U) return 0U;
+  JS_LEX_NONNULL(s);
+  if (js_is_utf8_ls_ps(s, p, len)) {
+    if (is_nl) *is_nl = true;
+    return 3U;
   }
-  return 0U;
+  return js_utf8_ws_len(s, p, len);
 }
 
 /* True when a `{` that would become token `count` opens the body of a function expression: `function [*] [name]
@@ -1346,7 +1342,7 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
   uint32_t pos = 0;
   if (len >= 3U && src[0] == 0xEFU && src[1] == 0xBBU && src[2] == 0xBFU) pos = 3U;
   if (pos + 1U < len && src[pos] == '#' && src[pos + 1U] == '!') {
-    while (pos < len && src[pos] != '\n' && src[pos] != '\r') pos++;
+    while (pos < len && !js_is_ascii_nl(src[pos])) pos++;
   }
 
   bool regex_allowed = true;
@@ -1394,14 +1390,14 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
     while (pos < len) {
       uint8_t c = src[pos];
       if (__builtin_expect(c > ' ' && c < 0x80U && c != '/', 1)) break;
-      if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\n' || c == '\r') {
+      if (js_is_ascii_ws(c)) {
 #if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
         if (len - pos >= 16U) {
           unsigned adv = tmt_space_run(src + pos, &had_nl);
           if (adv > 0U) { pos += adv; continue; }
         }
 #endif
-        if (c == '\n' || c == '\r') had_nl = true;
+        if (js_is_ascii_nl(c)) had_nl = true;
         pos++;
         continue;
       }
@@ -1437,9 +1433,8 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 #endif
           while (pos < len) {
             uint8_t lc = src[pos];
-            if (lc == '\n' || lc == '\r') break;
-            if (lc == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-                (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
+            if (js_is_ascii_nl(lc)) break;
+            if (js_is_utf8_ls_ps(src, pos, len)) break;
             pos++;
           }
           continue;
@@ -1473,9 +1468,8 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 #endif
           while (pos + 1U < len && !(src[pos] == '*' && src[pos + 1U] == '/')) {
             uint8_t bc = src[pos];
-            if (bc == '\n' || bc == '\r') had_nl = true;
-            else if (bc == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-                     (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) {
+            if (js_is_ascii_nl(bc)) had_nl = true;
+            else if (js_is_utf8_ls_ps(src, pos, len)) {
               had_nl = true;
               pos += 3U;
               continue;
@@ -1553,7 +1547,7 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
           pos += (pos + 2U < len && src[pos + 1U] == '\r' && src[pos + 2U] == '\n') ? 3U : (pos + 1U < len) ? 2U : 1U;
           continue;
         }
-        if (src[pos] == '\n' || src[pos] == '\r') break;
+        if (js_is_ascii_nl(src[pos])) break;
         pos++;
       }
       toks[count++] = (bnd_tok_t){ s, pos - s, BT_STRING, flags | BTF_EXPR_VALUE };
@@ -1612,13 +1606,12 @@ b_id_tail:
         uint32_t np = pos;
         while (np < len) {
           uint8_t nc = src[np];
-          if (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f' || nc == '\v') { np++; continue; }
+          if (js_is_ascii_ws(nc)) { np++; continue; }
           if (nc >= 0x80U) { uint32_t uw = b_uni_ws_len(src, len, np, NULL); if (uw > 0U) { np += uw; continue; } }
           if (nc == '/' && np + 1U < len && src[np + 1U] == '/') {
             np += 2U;
-            while (np < len && src[np] != '\n' && src[np] != '\r') {
-              if (src[np] == 0xE2U && np + 2U < len && src[np + 1U] == 0x80U &&
-                  (src[np + 2U] == 0xA8U || src[np + 2U] == 0xA9U)) break;
+            while (np < len && !js_is_ascii_nl(src[np])) {
+              if (js_is_utf8_ls_ps(src, np, len)) break;
               np++;
             }
             continue;
@@ -1725,7 +1718,7 @@ b_id_tail:
           pos++;
           while (pos < len && b_is_id_cont(src[pos])) pos++;
           break;
-        } else if (src[pos] == '\n' || src[pos] == '\r') break;
+        } else if (js_is_ascii_nl(src[pos])) break;
         pos++;
       }
       toks[count++] = (bnd_tok_t){ s, pos - s, BT_REGEX, flags | BTF_EXPR_VALUE };

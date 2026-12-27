@@ -1,4 +1,5 @@
 #include "bundler-internal.h"
+#include "js_lex_common.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -2839,10 +2840,10 @@ static uint32_t bnd_redeclaration_assign_start(const bnd_mod_t *m, uint32_t stmt
   }
   if (!declared) return cur;
   uint32_t k = cur + 3U;
-  while (k < only->name_start && (m->js[k] == ' ' || m->js[k] == '\t' || m->js[k] == '\n' || m->js[k] == '\r')) k++;
+  while (k < only->name_start && js_is_ascii_ws(m->js[k])) k++;
   if (k != only->name_start) return cur; /* a pattern or a comment */
   k += only->name_len;
-  while (k < m->stmts[stmt].end && (m->js[k] == ' ' || m->js[k] == '\t' || m->js[k] == '\n' || m->js[k] == '\r')) k++;
+  while (k < m->stmts[stmt].end && js_is_ascii_ws(m->js[k])) k++;
   return k < m->stmts[stmt].end && m->js[k] == '=' ? only->name_start : cur;
 }
 
@@ -3656,21 +3657,13 @@ static inline uint32_t bnd_uni_ws_len(_array const uint8_t *js, uint32_t limit, 
   _ensures(return <= limit - p)
   _ensures((js[p] < 0xC2U) ==> return == 0U)
 {
-  uint8_t c = js[p];
-  if (c == 0xC2U && limit - p > 1U && js[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && limit - p > 2U && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && limit - p > 2U && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && limit - p > 2U && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && limit - p > 2U) {
-    if (js[p + 1U] == 0x80U) {
-      uint8_t t = js[p + 2U];
-      if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
-      if ((t >= 0x80U && t <= 0x8AU) || t == 0xAFU) return 3U;
-    } else if (js[p + 1U] == 0x81U && js[p + 2U] == 0x9FU) {
-      return 3U;
-    }
+  if (js[p] < 0xC2U) return 0U;
+  JS_LEX_NONNULL(js);
+  if (js_is_utf8_ls_ps(js, p, limit)) {
+    if (is_nl) *is_nl = true;
+    return 3U;
   }
-  return 0U;
+  return js_utf8_ws_len(js, p, limit);
 }
 
 static inline uint32_t bnd_skip_ws_and_comments(_array const uint8_t *js, uint32_t js_len, uint32_t p)
@@ -3682,7 +3675,7 @@ static inline uint32_t bnd_skip_ws_and_comments(_array const uint8_t *js, uint32
     _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
     _decreases(js_len - p)
   {
-    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n' || js[p] == '\v' || js[p] == '\f') {
+    if (js_is_ascii_ws(js[p])) {
       p++;
     } else if (js[p] >= 0x80U) {
       uint32_t wl = bnd_uni_ws_len(js, js_len, p, NULL);
@@ -3690,11 +3683,12 @@ static inline uint32_t bnd_skip_ws_and_comments(_array const uint8_t *js, uint32
       else return p;
     } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < js_len && js[p] != '\n' && js[p] != '\r')
+      while (p < js_len && !js_is_ascii_nl(js[p]))
         _invariant(_live(p) && p >= _old(p) && p <= js_len && js._length == js_len)
         _decreases(js_len - p)
       {
-        if (js[p] == 0xE2U && js_len - p > 2U && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
+        JS_LEX_NONNULL(js);
+        if (js_is_utf8_ls_ps(js, p, js_len)) break;
         p++;
       }
     } else if (js[p] == '/' && js_len - p > 1U && js[p + 1U] == '*') {
@@ -3830,7 +3824,7 @@ static uint32_t bnd_skip_regex_literal(_array const uint8_t *js, uint32_t limit,
     if (js[i] == '[') in_cc = true;
     else if (js[i] == ']') in_cc = false;
     else if (js[i] == '/' && !in_cc) { i++; break; }
-    else if (js[i] == '\n' || js[i] == '\r') break;
+    else if (js_is_ascii_nl(js[i])) break;
     i++;
   }
   while (i < limit && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z')))
@@ -3860,14 +3854,14 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   uint32_t p = st->start, e = st->end;
   if (e > m->js_len) e = m->js_len;
   uint32_t scan = bnd_skip_ws_and_comments(m->js, e, p);
-  if (scan + 6U < e && memcmp(m->js + scan, "export", 6U) == 0 && (m->js[scan + 6U] == ' ' || m->js[scan + 6U] == '\t' || m->js[scan + 6U] == '\n')) {
+  if (scan + 6U < e && memcmp(m->js + scan, "export", 6U) == 0 && js_is_ascii_ws(m->js[scan + 6U])) {
     scan = bnd_skip_ws_and_comments(m->js, e, scan + 6U);
-    if (scan + 7U < e && memcmp(m->js + scan, "default", 7U) == 0 && (m->js[scan + 7U] == ' ' || m->js[scan + 7U] == '\t' || m->js[scan + 7U] == '\n')) {
+    if (scan + 7U < e && memcmp(m->js + scan, "default", 7U) == 0 && js_is_ascii_ws(m->js[scan + 7U])) {
       scan = bnd_skip_ws_and_comments(m->js, e, scan + 7U);
     }
   }
   bool is_direct_fn = false;
-  if (scan + 5U < e && memcmp(m->js + scan, "async", 5U) == 0 && (m->js[scan + 5U] == ' ' || m->js[scan + 5U] == '\t')) {
+  if (scan + 5U < e && memcmp(m->js + scan, "async", 5U) == 0 && js_is_ascii_hspace(m->js[scan + 5U])) {
     scan = bnd_skip_ws_and_comments(m->js, e, scan + 5U);
   }
   if (dc->kind == BND_DECL_FUNCTION && scan + 8U <= e && memcmp(m->js + scan, "function", 8U) == 0) {
@@ -3893,7 +3887,7 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
         return true; /* Parenthesized expression like `(() => 0, fn)` or `(() => fn)()`: conservatively keep `ns.f()` */
       }
     } else if (r + 5U < e && memcmp(m->js + r, "async", 5U) == 0 &&
-               (m->js[r + 5U] == ' ' || m->js[r + 5U] == '\t' || m->js[r + 5U] == '(')) {
+               (js_is_ascii_hspace(m->js[r + 5U]) || m->js[r + 5U] == '(')) {
       uint32_t ar = bnd_skip_ws_and_comments(m->js, e, r + 5U);
       if (ar < e && m->js[ar] == '(') {
         uint32_t cp = bnd_skip_balanced(m->js, e, ar, '(', ')');
@@ -3998,7 +3992,7 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       continue;
     }
     uint8_t c = m->js[cur];
-    if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r' || c == '\n') { cur++; continue; }
+    if (js_is_ascii_ws(c)) { cur++; continue; }
     if (c == '"' || c == '\'') {
       uint8_t q = c; cur++;
       while (cur < e && m->js[cur] != q) { if (m->js[cur] == '\\' && cur + 1U < e) cur += 2U; else cur++; }
@@ -4014,7 +4008,7 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
     }
     if (c == '/' && cur + 1U < e && m->js[cur + 1U] == '/') {
       cur += 2U;
-      while (cur < e && m->js[cur] != '\n' && m->js[cur] != '\r') {
+      while (cur < e && !js_is_ascii_nl(m->js[cur])) {
         bool newline = false;
         uint32_t width = bnd_uni_ws_len(m->js, e, cur, &newline);
         if (newline) { cur += width; break; }
@@ -4576,7 +4570,7 @@ static void mod_record_emitted_lines(bnd_mod_t *m, size_t start_off, uint32_t or
   bool first = true;
   for (size_t p = start_off; p < m->emitted.len; p++) {
     uint8_t b = m->emitted.data[p];
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       if (b == '\r' && p + 1U < m->emitted.len && m->emitted.data[p + 1U] == '\n') p++;
       mod_push_emitted_line(m, cur_orig++, first ? orig_col_first : 0U);
       if (m->emit_failed) return;
@@ -4699,7 +4693,7 @@ static void mod_record_unpatched_span_lines(bnd_mod_t *m, const uint8_t *js, uin
   uint32_t sline = *io_src_line;
   for (uint32_t p = src_start; p < src_end; p++) {
     uint8_t b = js[p];
-    if (b == '\n' || b == '\r') {
+    if (js_is_ascii_nl(b)) {
       if (b == '\r' && p + 1U < src_end && js[p + 1U] == '\n') p++;
       mod_push_emitted_line(m, *io_cur_line_orig, *io_cur_line_col);
       if (m->emit_failed) return;
@@ -4974,11 +4968,11 @@ static size_t bnd_cjs_skip_trivia(_array const uint8_t *js, size_t jl, size_t p)
     _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
     _decreases(jl - p)
   {
-    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n') {
+    if (js_is_ascii_ws(js[p])) {
       p++;
     } else if (js[p] == '/' && jl - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < jl && js[p] != '\n' && js[p] != '\r')
+      while (p < jl && !js_is_ascii_nl(js[p]))
         _invariant(_live(p) && p >= _old(p) && p <= jl && js._length == jl)
         _decreases(jl - p)
       {
@@ -5014,12 +5008,12 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
   size_t i = 0U;
   while (i < jl) {
     uint8_t c = js[i];
-    if (c == ' ' || c == '\t') { i++; continue; }
-    if (c == '\r' || c == '\n') {
+    if (js_is_ascii_hspace(c)) { i++; continue; }
+    if (js_is_ascii_nl(c)) {
       if (brace_depth == 0U && paren_depth == 0U &&
           (prev_sig == 'I' || prev_sig == ')' || prev_sig == ']' || prev_sig == '}' || prev_sig == '0' || prev_sig == '"')) {
         size_t p = i + 1U;
-        while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+        while (p < jl && js_is_ascii_ws(js[p])) p++;
         uint8_t nc = p < jl ? js[p] : 0U;
         if (nc != '.' && nc != '[' && nc != '(' && nc != '?' && nc != ':' && nc != '&' && nc != '|' &&
             nc != '+' && nc != '-' && nc != '*' && nc != '/' && nc != '=' && nc != ',') {
@@ -5031,7 +5025,7 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
     }
     if (c == '/' && i + 1U < jl && js[i + 1U] == '/') {
       i += 2U;
-      while (i < jl && js[i] != '\n' && js[i] != '\r') i++;
+      while (i < jl && !js_is_ascii_nl(js[i])) i++;
       continue;
     }
     if (c == '/' && i + 1U < jl && js[i + 1U] == '*') {
@@ -5052,7 +5046,7 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
         if (js[i] == '[') in_cls = true;
         else if (js[i] == ']') in_cls = false;
         else if (js[i] == '/' && !in_cls) { i++; break; }
-        else if (js[i] == '\n' || js[i] == '\r') break;
+        else if (js_is_ascii_nl(js[i])) break;
         i++;
       }
       while (i < jl && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z'))) i++;
@@ -7125,8 +7119,7 @@ static uint32_t emit_ext_star_ns_for_namespace(tmt_min_buf_t *decls, tmt_min_buf
 static void emit_external_reexport_attrs(tmt_min_buf_t *buf, const bnd_mod_t *em, const bnd_req_t *erq) {
   if (em->js && erq->spec_end < erq->end && erq->end <= em->js_len) {
     uint32_t attr_e = erq->end;
-    while (attr_e > erq->spec_end && (em->js[attr_e - 1U] == ';' || em->js[attr_e - 1U] == ' ' ||
-                                      em->js[attr_e - 1U] == '\t' || em->js[attr_e - 1U] == '\r' || em->js[attr_e - 1U] == '\n')) {
+    while (attr_e > erq->spec_end && (em->js[attr_e - 1U] == ';' || js_is_ascii_ws(em->js[attr_e - 1U]))) {
       attr_e--;
     }
     if (attr_e > erq->spec_end) {
@@ -7754,7 +7747,7 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
   tern_pending[0] = 0U;
   while (p < limit && d > 0U) {
     uint8_t c = js[p];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
+    if (js_is_ascii_ws(c)) { p++; continue; }
     if (c >= 0x80U) {
       uint32_t wl = bnd_uni_ws_len(js, limit, p, NULL);
       if (wl) { p += wl; continue; }
@@ -7776,7 +7769,7 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
     }
     if (c == '/' && p + 1U < limit && js[p + 1U] == '/') {
       p += 2U;
-      while (p < limit && js[p] != '\n' && js[p] != '\r') p++;
+      while (p < limit && !js_is_ascii_nl(js[p])) p++;
       continue;
     }
     if (c == '/' && p + 1U < limit && js[p + 1U] == '*') {
@@ -7947,9 +7940,9 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
   uint32_t pending_bodies = 0;
   while (p < stmt_end) {
     uint8_t c = js[p];
-    if (c == ' ' || c == '\t') { p++; continue; }
-    if (c == '\r' || c == '\n') { saw_newline = true; p++; continue; }
-    if (c == 0xE2U && p + 2U < stmt_end && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) {
+    if (js_is_ascii_hspace(c)) { p++; continue; }
+    if (js_is_ascii_nl(c)) { saw_newline = true; p++; continue; }
+    if (js_is_utf8_ls_ps(js, p, stmt_end)) {
       saw_newline = true; p += 3U; continue;
     }
     if (c >= 0x80U) {
@@ -7958,9 +7951,8 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
     }
     if (c == '/' && p + 1U < stmt_end && js[p + 1U] == '/') {
       p += 2U;
-      while (p < stmt_end && js[p] != '\n' && js[p] != '\r') {
-        if (js[p] == 0xE2U && p + 2U < stmt_end && js[p + 1U] == 0x80U &&
-            (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) break;
+      while (p < stmt_end && !js_is_ascii_nl(js[p])) {
+        if (js_is_utf8_ls_ps(js, p, stmt_end)) break;
         p++;
       }
       continue;
@@ -7968,9 +7960,8 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
     if (c == '/' && p + 1U < stmt_end && js[p + 1U] == '*') {
       p += 2U;
       while (p + 1U < stmt_end && !(js[p] == '*' && js[p + 1U] == '/')) {
-        if (js[p] == '\n' || js[p] == '\r') saw_newline = true;
-        else if (js[p] == 0xE2U && p + 2U < stmt_end && js[p + 1U] == 0x80U &&
-                 (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) { saw_newline = true; p += 2U; }
+        if (js_is_ascii_nl(js[p])) saw_newline = true;
+        else if (js_is_utf8_ls_ps(js, p, stmt_end)) { saw_newline = true; p += 2U; }
         p++;
       }
       p = (p + 1U < stmt_end) ? (p + 2U) : stmt_end;
@@ -8132,7 +8123,7 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
   if (rhs >= stmt_end) return false;
   uint32_t p = rhs;
   if (p + 5U < stmt_end && memcmp(js + p, "async", 5U) == 0 &&
-      (js[p + 5U] == ' ' || js[p + 5U] == '\t' || js[p + 5U] == '(')) {
+      (js_is_ascii_hspace(js[p + 5U]) || js[p + 5U] == '(')) {
     uint32_t ar = bnd_skip_ws_and_comments(js, stmt_end, p + 5U);
     if (ar < stmt_end && js[ar] == '(') {
       uint32_t cp = bnd_skip_balanced(js, stmt_end, ar, '(', ')');
@@ -8176,7 +8167,7 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
       bool prev_can_div = false;
       while (lb < stmt_end) {
         uint8_t c = js[lb];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { lb++; continue; }
+        if (js_is_ascii_ws(c)) { lb++; continue; }
         if (c == '"' || c == '\'' || c == '`') {
           uint8_t qc = c; lb++;
           while (lb < stmt_end && js[lb] != qc) {
@@ -8191,7 +8182,7 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
           continue;
         }
         if (c == '/' && lb + 1U < stmt_end && js[lb + 1U] == '/') {
-          lb += 2U; while (lb < stmt_end && js[lb] != '\n' && js[lb] != '\r') lb++; continue;
+          lb += 2U; while (lb < stmt_end && !js_is_ascii_nl(js[lb])) lb++; continue;
         }
         if (c == '/' && lb + 1U < stmt_end && js[lb + 1U] == '*') {
           lb += 2U; while (lb + 1U < stmt_end && !(js[lb] == '*' && js[lb + 1U] == '/')) lb++;
@@ -8278,20 +8269,9 @@ static uint32_t bnd_uni_ws_len_at(_array const uint8_t *s, uint32_t len, uint32_
   _ensures(return == 0U || return == 2U || return == 3U)
   _ensures(return <= len - p)
 {
-  uint8_t c = s[p];
-  if (c == 0xC2U && len - p > 1U && s[p + 1U] == 0xA0U) return 2U;
-  if (c == 0xEFU && len - p > 2U && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
-  if (c == 0xE1U && len - p > 2U && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE3U && len - p > 2U && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
-  if (c == 0xE2U && len - p > 2U) {
-    if (s[p + 1U] == 0x80U) {
-      uint8_t t = s[p + 2U];
-      if ((t >= 0x80U && t <= 0x8AU) || t == 0xA8U || t == 0xA9U || t == 0xAFU) return 3U;
-    } else if (s[p + 1U] == 0x81U && s[p + 2U] == 0x9FU) {
-      return 3U;
-    }
-  }
-  return 0U;
+  if (s[p] < 0xC2U) return 0U;
+  JS_LEX_NONNULL(s);
+  return js_utf8_ws_len(s, p, len);
 }
 
 /* Bytes at which a backward scan of code stops: brackets, and every byte that may end a comment, a template, a
@@ -8301,7 +8281,7 @@ static inline bool bnd_is_scan_stop(uint8_t c)
                       c == 92 || c == 10 || c == 13 || c == 0xE2U))
 {
   return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '`' || c == '/' ||
-         c == '\\' || c == '\n' || c == '\r' || c == 0xE2U;
+         c == '\\' || js_is_ascii_nl(c) || c == 0xE2U;
 }
 
 /* 1 + the position of the last stop byte before `p`, which must be a position in code. 0 when there is none, or when
@@ -8370,8 +8350,8 @@ static uint32_t bnd_trim_blank_before(_array const uint8_t *js, uint32_t p, bool
                              (lines && (js[return - 1U] == 10 || js[return - 1U] == 13))))
 {
   uint32_t cur = p;
-  while (cur > 0U && (js[cur - 1U] == ' ' || js[cur - 1U] == '\t' || js[cur - 1U] == '\v' || js[cur - 1U] == '\f' ||
-                      (lines && (js[cur - 1U] == '\n' || js[cur - 1U] == '\r'))))
+  while (cur > 0U && (js_is_ascii_hspace(js[cur - 1U]) ||
+                      (lines && js_is_ascii_nl(js[cur - 1U]))))
     _invariant(_live(cur) && cur <= p && p <= js._length)
     _invariant(_forall(uint32_t i, (cur <= i && i < p) ==>
                (js[i] == 32 || js[i] == 9 || js[i] == 11 || js[i] == 12 || (lines && (js[i] == 10 || js[i] == 13)))))
@@ -8390,7 +8370,7 @@ static uint32_t bnd_slash_or_break_before(_array const uint8_t *js, uint32_t p)
   _ensures(return > 0U ==> (js[return - 1U] == 47 || js[return - 1U] == 10 || js[return - 1U] == 13))
 {
   uint32_t cur = p;
-  while (cur > 0U && !(js[cur - 1U] == '/' || js[cur - 1U] == '\n' || js[cur - 1U] == '\r'))
+  while (cur > 0U && !(js[cur - 1U] == '/' || js_is_ascii_nl(js[cur - 1U])))
     _invariant(_live(cur) && cur <= p && p <= js._length)
     _invariant(_forall(uint32_t i, (cur <= i && i < p) ==> !(js[i] == 47 || js[i] == 10 || js[i] == 13)))
     _decreases(cur)
@@ -8555,12 +8535,12 @@ static bool bnd_is_destructuring_target_from(bnd_destr_memo_t *memo, const uint8
   bool stmt_start_id = false;
   while (s < js_len) {
     uint8_t sc = js[s];
-    if (sc == ' ' || sc == '\t') { s++; continue; }
-    if (sc == '\r' || sc == '\n') { seen_nl_since_tok = true; s++; continue; }
+    if (js_is_ascii_hspace(sc)) { s++; continue; }
+    if (js_is_ascii_nl(sc)) { seen_nl_since_tok = true; s++; continue; }
     if (sc >= 0x80U) {
       uint32_t uw = bnd_uni_ws_len_at(js, js_len, s);
       if (uw > 0U) {
-        if (uw == 3U && js[s] == 0xE2U && js[s + 1U] == 0x80U && (js[s + 2U] == 0xA8U || js[s + 2U] == 0xA9U)) {
+        if (js_is_utf8_ls_ps(js, s, js_len)) {
           seen_nl_since_tok = true;
         }
         s += uw;
@@ -8609,8 +8589,7 @@ static bool bnd_is_destructuring_target_from(bnd_destr_memo_t *memo, const uint8
       s = bnd_skip_ws_and_comments(js, js_len, s);
       for (uint32_t k = cs; k < s; k++) {
         uint8_t ch = js[k];
-        if (ch == '\n' || ch == '\r' ||
-            (ch == 0xE2U && k + 2U < s && js[k + 1U] == 0x80U && (js[k + 2U] == 0xA8U || js[k + 2U] == 0xA9U))) {
+        if (js_is_ascii_nl(ch) || js_is_utf8_ls_ps(js, k, s)) {
           seen_nl_since_tok = true;
           break;
         }
@@ -8630,7 +8609,7 @@ static bool bnd_is_destructuring_target_from(bnd_destr_memo_t *memo, const uint8
         if (js[s] == '[') in_cls = true;
         else if (js[s] == ']') in_cls = false;
         else if (js[s] == '/' && !in_cls) { s++; break; }
-        else if (js[s] == '\n' || js[s] == '\r') break;
+        else if (js_is_ascii_nl(js[s])) break;
         s++;
       }
       while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z'))) s++;
@@ -9337,7 +9316,7 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
 static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, uint32_t helper_id, bool keep_breaks) {
   size_t breaks = 0;
   for (uint32_t i = s; keep_breaks && i < e; i++) {
-    if (js[i] == '\n' || js[i] == '\r') breaks++;
+    if (js_is_ascii_nl(js[i])) breaks++;
   }
   size_t cap = 48U + breaks;
   char *out = (char *)malloc(cap);
@@ -9346,7 +9325,7 @@ static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, uint
   if (l < 0 || (size_t)l >= cap) { free(out); return NULL; }
   size_t o = (size_t)l;
   for (uint32_t i = s; keep_breaks && i < e; i++) {
-    if (js[i] == '\n' || js[i] == '\r') out[o++] = (char)js[i];
+    if (js_is_ascii_nl(js[i])) out[o++] = (char)js[i];
   }
   out[o] = '\0';
   return out;
@@ -9373,11 +9352,11 @@ static uint32_t bnd_kn_skip_ws(_array const uint8_t *js, uint32_t p, uint32_t en
     _invariant(_live(p) && p >= _old(p) && p <= end && js._length >= end)
     _decreases(end - p)
   {
-    if (js[p] == ' ' || js[p] == '\t' || js[p] == '\n' || js[p] == '\r' || js[p] == '\f' || js[p] == '\v') {
+    if (js_is_ascii_ws(js[p])) {
       p++;
     } else if (js[p] == '/' && end - p > 1U && js[p + 1U] == '/') {
       p += 2U;
-      while (p < end && js[p] != '\n' && js[p] != '\r')
+      while (p < end && !js_is_ascii_nl(js[p]))
         _invariant(_live(p) && p > _old(p) && p <= end && js._length >= end)
         _decreases(end - p)
       {
@@ -9630,7 +9609,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           /* CommonJS lines map one to one: keep the line breaks of a replaced multi-line `import(...)` after the
            * replacement (`bnd_dyn_import_call` does the same), so that later lines keep their numbers. */
           for (uint32_t bi = rep_start; bi < rep_end; bi++) {
-            if (m->js[bi] == '\n' || m->js[bi] == '\r') tmt_min_buf_append(&m->emitted, m->js + bi, 1U);
+            if (js_is_ascii_nl(m->js[bi])) tmt_min_buf_append(&m->emitted, m->js + bi, 1U);
           }
         } else buf_cstr(&m->emitted, dyn);
         cursor = rep_end;
@@ -9812,19 +9791,17 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       bool saw_nl = false;
       while (after < st_end) {
         uint8_t ch = m->js[after];
-        if (ch == ' ' || ch == '\t' || ch == '\f' || ch == '\v') { after++; continue; }
-        if (ch == '\n' || ch == '\r') { saw_nl = true; after++; continue; }
-        if (ch == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
-            (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) {
+        if (js_is_ascii_hspace(ch)) { after++; continue; }
+        if (js_is_ascii_nl(ch)) { saw_nl = true; after++; continue; }
+        if (js_is_utf8_ls_ps(m->js, after, st_end)) {
           saw_nl = true;
           after += 3U;
           continue;
         }
         if (ch == '/' && after + 1U < st_end && m->js[after + 1U] == '/') {
           after += 2U;
-          while (after < st_end && m->js[after] != '\n' && m->js[after] != '\r') {
-            if (m->js[after] == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
-                (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) break;
+          while (after < st_end && !js_is_ascii_nl(m->js[after])) {
+            if (js_is_utf8_ls_ps(m->js, after, st_end)) break;
             after++;
           }
           continue;
@@ -9832,9 +9809,8 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         if (ch == '/' && after + 1U < st_end && m->js[after + 1U] == '*') {
           after += 2U;
           while (after + 1U < st_end && !(m->js[after] == '*' && m->js[after + 1U] == '/')) {
-            if (m->js[after] == '\n' || m->js[after] == '\r') saw_nl = true;
-            else if (m->js[after] == 0xE2U && after + 2U < st_end && m->js[after + 1U] == 0x80U &&
-                     (m->js[after + 2U] == 0xA8U || m->js[after + 2U] == 0xA9U)) saw_nl = true;
+            if (js_is_ascii_nl(m->js[after])) saw_nl = true;
+            else if (js_is_utf8_ls_ps(m->js, after, st_end)) saw_nl = true;
             after++;
           }
           if (after + 1U < st_end) after += 2U;
@@ -10397,8 +10373,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       }
       if (hoist_class_cn) {
         if (st->kind == BND_STMT_EXPORT_DEFAULT) cur = st->strip_prefix_end;
-        while (st_emit_end > cur && (m->js[st_emit_end - 1U] == ' ' || m->js[st_emit_end - 1U] == '\t' ||
-                                     m->js[st_emit_end - 1U] == '\r' || m->js[st_emit_end - 1U] == '\n')) {
+        while (st_emit_end > cur && js_is_ascii_ws(m->js[st_emit_end - 1U])) {
           st_emit_end--;
         }
         if (st_emit_end > cur && m->js[st_emit_end - 1U] == ';') st_emit_end--;
@@ -10413,7 +10388,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         uint32_t k = cur;
         while (k < min_hoist_ns) {
           if (m->js[k] == '/' && k + 1U < min_hoist_ns && m->js[k + 1U] == '/') {
-            k += 2U; while (k < min_hoist_ns && m->js[k] != '\n' && m->js[k] != '\r') k++; continue;
+            k += 2U; while (k < min_hoist_ns && !js_is_ascii_nl(m->js[k])) k++; continue;
           }
           if (m->js[k] == '/' && k + 1U < min_hoist_ns && m->js[k + 1U] == '*') {
             k += 2U; while (k + 1U < min_hoist_ns && !(m->js[k] == '*' && m->js[k + 1U] == '/')) k++;
@@ -10426,8 +10401,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         if (dpos != UINT32_MAX) {
           cur = dpos;
           wrap_destruct_assign = true;
-          while (st_emit_end > cur && (m->js[st_emit_end - 1U] == ' ' || m->js[st_emit_end - 1U] == '\t' ||
-                                       m->js[st_emit_end - 1U] == '\r' || m->js[st_emit_end - 1U] == '\n')) {
+          while (st_emit_end > cur && js_is_ascii_ws(m->js[st_emit_end - 1U])) {
             st_emit_end--;
           }
           if (st_emit_end > cur && m->js[st_emit_end - 1U] == ';') st_emit_end--;
@@ -10547,8 +10521,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     else if ((st->kind == BND_STMT_EXPORT_DEFAULT && !st->is_default_fn_or_class && !st->is_anon_default_fn) ||
              st->kind == BND_STMT_OTHER || st->kind == BND_STMT_DECL || st->kind == BND_STMT_EXPORT_DECL) {
       size_t k = m->emitted.len;
-      while (k > stmt_emit_start && (m->emitted.data[k - 1U] == ' ' || m->emitted.data[k - 1U] == '\t' ||
-                                     m->emitted.data[k - 1U] == '\r' || m->emitted.data[k - 1U] == '\n')) k--;
+      while (k > stmt_emit_start && js_is_ascii_ws(m->emitted.data[k - 1U])) k--;
       bool is_fn_or_cls_decl = ((st->kind == BND_STMT_DECL || st->kind == BND_STMT_EXPORT_DECL) &&
                                 k > stmt_emit_start && m->emitted.data[k - 1U] == '}' &&
                                 ((m->emitted.len - stmt_emit_start >= 8U && memcmp(m->emitted.data + stmt_emit_start, "function", 8U) == 0) ||
@@ -10557,7 +10530,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       if (k > stmt_emit_start && m->emitted.data[k - 1U] != ';' && !is_fn_or_cls_decl) {
         /* If the statement ends with a `//` line comment, emit `\n;` so `;` isn't commented out */
         size_t ls = k;
-        while (ls > stmt_emit_start && m->emitted.data[ls - 1U] != '\n' && m->emitted.data[ls - 1U] != '\r') ls--;
+        while (ls > stmt_emit_start && !js_is_ascii_nl(m->emitted.data[ls - 1U])) ls--;
         bool in_line_comment = false;
         for (size_t ci2 = ls; ci2 + 1U < k; ci2++) {
           if (m->emitted.data[ci2] == '/' && m->emitted.data[ci2 + 1U] == '/') { in_line_comment = true; break; }
