@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31', 'check-ts7-32']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2531,4 +2531,44 @@ for (const specifier of ['dep', 'dep/sub']) {
       assert.equal(collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed]).complete, false)
     })
   }
+}
+
+for (const nested of [true, false]) {
+  test(nested ? 'TS7 skips cache for newly added nested subpath types' : 'TS7 caches unchanged file-only subpaths', t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const listed = nested ? 'node_modules/dep/sub/index.d.ts' : 'node_modules/dep/sub.d.ts'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: { files: ['src/main.ts'], compilerOptions: { types: [], resolvePackageJsonExports: false } },
+      files: {
+        'src/main.ts': 'import { value } from "dep/sub"; const x: string = value',
+        [listed]: 'export declare const value: string',
+        ...(nested ? {
+          'node_modules/dep/sub/package.json': '{"types":"./nested/new.d.ts"}',
+          'node_modules/dep/sub/nested/other.d.ts': '',
+        } : {}),
+      },
+    })
+    const tsconfig = join(dir, 'tsconfig.json')
+    const cacheDir = join(dir, '.cache')
+    mkdirSync(cacheDir)
+    const memory = createProject({ tsconfig })
+    const disk = () => createProject({ tsconfig, cacheDir })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(disk().check(), [])
+    if (nested) {
+      assert.equal(collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed]).complete, false)
+      writeFileSync(join(dir, 'node_modules/dep/sub/nested/new.d.ts'), 'export declare const value: number')
+    }
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), nested ? [2322] : [])
+    for (const project of [memory, disk()]) {
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, nested ? 0 : 1)
+    }
+  })
 }

@@ -1313,8 +1313,14 @@ export function collectTs7Probes(
             readPackageManifest(root, listing)
             if (subpath !== '.') {
               const dir = join(root, subpath)
-              probeReadFile(probes, seen, join(dir, 'package.json'))
-              readPackageManifest(dir)
+              // The parent listing covers creation of a missing subpath directory.
+              probeEntries(probes, entries, dirname(dir))
+              if (isDirectory(dir, markIncomplete)) {
+                const manifest = readPackageManifest(dir, probeEntries(probes, entries, dir))
+                // Only package-root entry points have their targets tracked below.
+                if (manifest && ['types', 'typings', 'main', 'exports'].some(key => Object.hasOwn(manifest, key)))
+                  complete = false
+              }
             }
             const real = realpathSync.native(root)
             if (real !== root || st.isSymbolicLink()) complete = false
