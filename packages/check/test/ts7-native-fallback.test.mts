@@ -1431,3 +1431,34 @@ for (const scenario of ['paths', 'nearer packages', 'redirected packages']) {
     assert.equal(getInvocations().length, 2)
   })
 }
+
+for (const [specifier, root, manifest, listed, added] of [
+  ['q', 'node_modules/q', { exports: { types: './types/index.d.ts', default: './dist/index.d.ts' } }, ['node_modules/q/dist/index.d.ts'], 'types/index.d.ts'],
+  ['./dir', 'dir', { types: './types/index.d.ts' }, ['dir/index.d.ts'], 'types/index.d.ts'],
+  ['./missing/sub/file', 'missing', null, [], 'sub/file.ts'],
+] as const) {
+  test('TS 7 tracks priority candidates for ' + specifier, t => {
+    const { dir } = makeFakeTs7Project(t, {
+      tsconfig: { files: ['main.ts'] },
+      files: {
+        'main.ts': `import '${specifier}'`,
+        ...(manifest && { [root + '/package.json']: JSON.stringify(manifest) }),
+        ...Object.fromEntries(listed.map(file => [file, 'export {}'])),
+      },
+    })
+    mkdirSync(join(dir, root, added, '..'), { recursive: true })
+    const collect = () => collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['main.ts', ...listed])
+    const before = collect()
+    writeFileSync(join(dir, root, added), 'export {}')
+    if (specifier !== './dir') assert.equal(before.complete, true)
+    if (before.complete) assert.notDeepEqual(collect().probes, before.probes)
+  })
+}
+
+test('TS 7 declines snapshots for inherited rootDirs', t => {
+  const { dir } = makeFakeTs7Project(t, {
+    tsconfig: { extends: './base.json', files: ['main.ts'] },
+    files: { 'main.ts': "import './x'", 'base.json': '{"compilerOptions":{"rootDirs":[".","generated"]}}' },
+  })
+  assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['main.ts']).complete, false)
+})

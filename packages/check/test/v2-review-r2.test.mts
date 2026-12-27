@@ -231,3 +231,38 @@ check('predicate union initializer cannot accept an ordinary boolean function', 
   export const guard: ((x: unknown) => x is string) | ((x: unknown) => x is number) =
     function (x) { return true; };
 `, 'unsupported')
+
+for (const target of ['((x: unknown) => string) | ((x: unknown) => number)', '{ (x: unknown): number }']) {
+  check(`contravariant parameters for ${target}`, `
+    export function set(o: { f: ${target} }) {
+      o.f = function (x: string) { return 1; };
+    }
+  `, 2322)
+}
+check('method shorthand respects function property variance', `
+  export const a: { f: (x: unknown) => number } = { f(x: string) { return 1; } };
+`, 2322)
+check('method shorthand cannot borrow a predicate', `
+  export const a: { guard: (x: unknown) => x is string } = { guard(x) { return true; } };
+`, 'unsupported')
+check('function assignment cannot supply a required callable property', `
+  export function set(o: { f: { (x: string): number; tag: string } }) {
+    o.f = function (x: string) { return 1; };
+  }
+`, 'unsupported')
+check('method shorthand cannot supply a required callable property', `
+  export const a: { f: { (x: string): number; tag: string } } = { f(x: string) { return 1; } };
+`, 'unsupported')
+check('arrow cannot supply a required callable property', `
+  export const a: { (x: string): number; tag: string } = (x: string) => 1;
+`, 'unsupported')
+check('optional callable properties allow a bare function', `
+  export function set(o: { f: { (x: string): number; tag?: string } }) {
+    o.f = function (x: unknown) { return 1; };
+  }
+`)
+check('a later union arm can accept both parameters and result', `
+  export function set(o: { f: ((x: unknown) => string) | ((x: unknown) => number) }) {
+    o.f = function (x: unknown) { return 1; };
+  }
+`)

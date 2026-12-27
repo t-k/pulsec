@@ -9,7 +9,7 @@ const root = resolve('node_modules/@scope/cfg')
 const exportsCases: [string, unknown, string, string[]][] = [
   ['require over import', { import: './esm.json', require: './cjs.json' }, '.', ['./cjs.json']],
   ['import only', { import: './esm.json' }, '.', []],
-  ['declaration fallback', { types: './index.d.ts', require: './base.json' }, '.', ['./base.json']],
+  ['declaration substitution', { types: './index.d.ts', require: './base.json' }, '.', ['./index.json', './base.json']],
   ['versioned types', { 'types@>=5.0': './preferred.json', require: './base.json' }, '.', ['./preferred.json', './base.json']],
   ['types first', { types: './types.json', require: './cjs.json', default: './default.json' }, '.', ['./types.json', './cjs.json', './default.json']],
   ['manifest order', { default: './d.json', node: './n.json', require: './r.json' }, '.', ['./d.json', './n.json', './r.json']],
@@ -20,7 +20,7 @@ const exportsCases: [string, unknown, string, string[]][] = [
   ['exact block', { './base': null, './*': './*.json' }, './base', []],
   ['exact match', { './*': './*.json', './base': './exact.json' }, './base', ['./exact.json']],
   ['prefix wins', { './*base': './short.json', './cfg/*': { require: './*.json' } }, './cfg/base', ['./base.json']],
-  ['suffix wins', { './*': './short.json', './*.json': './configs/*' }, './base.json', ['./configs/base']],
+  ['suffix wins', { './*': './short.json', './*.json': './configs/*.json' }, './base.json', ['./configs/base.json']],
   ['unmatched', { './other': './other.json' }, './base', []],
   ['root only', './root.json', './base', []],
   ['traversal', './../outside.json', '.', []],
@@ -83,20 +83,39 @@ test('analyzer reloads a virtual package config when a higher-priority candidate
 })
 
 test('unsupported version ranges leave native cache probes incomplete even with a fallback', () => {
-  const field = { '.': { 'types@>=7.1': './new.json', require: './base.json' } }
-  assert.deepEqual(check.packageTsconfigCandidates(root, { exports: field }, '.'), [])
+  for (const range of ['>=oops', '>=5 || invalid', '>=5 invalid', '06.0']) {
+    const field = { '.': { ['types@' + range]: './new.json', require: './base.json' } }
+    assert.deepEqual(check.packageTsconfigCandidates(root, { exports: field }, '.'), [], range)
+  }
 })
 
-for (const [condition, target] of [['types', './missing.json'], ['types', './index.d.ts'], ['types@>=5.0', './preferred.json']]) {
+const parityCases: [string, string, string?][] = [
+  ['types', './missing.json', 'missing.json'],
+  ['types', './index.d.ts', 'index.json'],
+  ['types', './index.js', 'index.json'],
+  ['types', './index.ts', 'index.json'],
+  ['types', './index'],
+]
+for (const ext of ['d.mts', 'd.cts', 'mjs', 'cjs', 'jsx', 'tsx', 'mts', 'cts']) {
+  parityCases.push(['types', './index.' + ext])
+}
+for (const range of ['>=5.0', '>=6.0.1', '>=5.0 <8.0', '*', '=6.0', '<5 || >6.0.2', '<=6.0', '^6.0.1', '~6.0', '6.x', '5 - 6', '=6.0.3']) {
+  parityCases.push(['types@' + range, './preferred.json', 'preferred.json'])
+}
+for (const range of ['>=7.1', '<6.0.3', '>6.0', '<=6.0.2', '>=5 <6', '=6.0.4']) {
+  parityCases.push(['types@' + range, './preferred.json'])
+}
+for (const [condition, target, candidate] of parityCases) {
   test(condition + ' target ' + target + ' agrees with TypeScript config parsing', async () => {
     const { default: ts } = await import('typescript')
     const field = { [condition]: target, require: './base.json' }
     const config = resolve('tsconfig.json')
-    const missing = resolve(root, 'missing.json')
     const base = resolve(root, 'base.json')
     const preferred = resolve(root, 'preferred.json')
     const files = new Map([
       [resolve(root, 'index.d.ts'), 'export declare const x: number;'],
+      [resolve(root, 'index'), '{"compilerOptions":{"strict":false}}'],
+      [resolve(root, 'index.json'), '{"compilerOptions":{"strict":false}}'],
       [preferred, '{"compilerOptions":{"strict":false}}'],
       [resolve(root, 'package.json'), JSON.stringify({ exports: field })],
       [base, '{"compilerOptions":{"strict":true}}'],
@@ -106,8 +125,8 @@ for (const [condition, target] of [['types', './missing.json'], ['types', './ind
       fileExists: file => files.has(resolve(file)), readFile: file => files.get(resolve(file)),
     }, resolve('.'), {}, config)
     assert.deepEqual(parsed.errors, [])
-    assert.equal(parsed.options.strict, target !== './preferred.json')
-    const expected = target === './preferred.json' ? [preferred, base] : target === './missing.json' ? [missing, base] : [base]
+    const expected = candidate ? [resolve(root, candidate), base] : [base]
+    assert.equal(parsed.options.strict, expected.find(file => files.has(file)) === base)
     for (const api of [check, vite, analyzer]) {
       assert.deepEqual(api.packageTsconfigCandidates(root, { exports: field }, '.'), expected)
     }

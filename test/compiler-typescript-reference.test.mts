@@ -371,6 +371,17 @@ test('parameter properties take override, need no type, and lower beside enums',
   assert.doesNotMatch(result.code, /this\.private|this\.readonly/);
 });
 
+test('an erased type alias separates an instantiation expression from the next statement', () => {
+  for (const file of ['input.mts', 'input.ts']) {
+    for (const next of ['(x)();', '[0];']) {
+      sameAsTypeScript(`function f<T>() { return 42; }
+export const x = f<string>
+type T = number;
+${next}`, file);
+    }
+  }
+});
+
 test('heritage expressions and type arguments on call results and templates match TypeScript', () => {
   for (const source of [
     'export class A extends mixin(B) {}',

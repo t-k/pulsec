@@ -5009,9 +5009,8 @@ normal_tok:
           if (follow != FS_INST_COMPARE) {
             blank_span(p, m.tok.start, p->prev_end, false);
             if (follow == FS_INST_ASI) {
+              /* Keep the last emitted token so an erased declaration can insert a separator. */
               stmt_start = true;
-              prev_kind = TOK_PUNC;
-              prev_ch = ';';
             }
             continue;
           }

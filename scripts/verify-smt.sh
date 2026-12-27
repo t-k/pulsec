@@ -151,8 +151,11 @@ with tempfile.TemporaryDirectory() as directory:
         scan = getattr(library, name)
         scan.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.c_bool]
         scan.restype = ctypes.c_uint
+        stops = b"()[]{}'\"`/?:\x80\xc2\xe2"
         for lane in range(16):
             for token, cjs, tsx, stop in [(b"<", False, True, lane), (b"<", False, False, 16),
+                                          (b";", False, False, 16),
+                                          *((bytes([byte]), False, False, lane) for byte in stops),
                                           *((pair, True, False, lane) for pair in (b"re", b"mo", b"ex")),
                                           *((pair, False, False, lane) for pair in (b"cl", b"im", b"fu", b"fo", b"as"))]:
                 data = (b"x" * lane + token).ljust(17, b"x")

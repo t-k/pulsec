@@ -76,6 +76,7 @@ interface ExcludeMatcher {
 }
 
 interface EffectiveTsconfig {
+  rootDirs?: unknown[]
   paths?: { value: unknown; baseDir: string }
   baseUrl?: { value: string; baseDir: string }
   files?: { value: unknown[]; baseDir: string }
@@ -102,6 +103,7 @@ interface TsconfigJsonShape {
   include?: unknown
   exclude?: unknown
   compilerOptions?: {
+    rootDirs?: unknown
     paths?: unknown
     baseUrl?: unknown
     outDir?: unknown
@@ -695,11 +697,13 @@ function loadEffectiveTsconfig(
         }
         const target = resolve(cfgDir, ref.path)
         const referenced = visit(target.endsWith('.json') ? target : join(target, 'tsconfig.json'))
-        if (referenced.paths) complete = false
+        if (referenced.paths || referenced.rootDirs?.length) complete = false
       }
     } else if (parsed.references !== undefined) {
       complete = false
     }
+    if (Array.isArray(parsed.compilerOptions?.rootDirs)) merged.rootDirs = parsed.compilerOptions.rootDirs
+    else if (parsed.compilerOptions?.rootDirs !== undefined) complete = false
     if (parsed.compilerOptions?.paths !== undefined) {
       merged.paths = { value: parsed.compilerOptions.paths, baseDir: cfgDir }
     }
@@ -754,6 +758,29 @@ export function collectTs7Probes(
 
   const tsconfigPath = resolveTsconfigPath(options.tsconfig, cwd)
   const trackedDirs = new Set<string>()
+  let filesOnly = false
+  const scanned = new Set<string>()
+  function probeRelativeCandidates(file: string) {
+    if (!filesOnly || scanned.has(file) || !SOURCE_FILE_RE.test(file) || file.endsWith('.json')) return
+    scanned.add(file)
+    try {
+      const source = readFileSync(file, 'utf8')
+      // Include side-effect imports, re-exports, require and dynamic imports.
+      // Extra string literals only add conservative probes.
+      if (source.includes('\\') || source.includes('\0')) complete = false
+      for (const match of source.matchAll(/(["'`])(\.{1,2}(?:\/[^\r\n]*?)?)\1/g)) {
+        const candidate = resolve(dirname(file), match[2])
+        probeEntries(probes, entries, dirname(candidate))
+        if (!isDirectory(candidate)) continue
+        probeEntries(probes, entries, candidate)
+        const manifest = join(candidate, 'package.json')
+        probeReadFile(probes, seen, manifest)
+        if (isFile(manifest)) complete = false
+      }
+    } catch {
+      complete = false
+    }
+  }
   function trackManifests(dir: string) {
     while (!trackedDirs.has(dir)) {
       trackedDirs.add(dir)
@@ -769,6 +796,8 @@ export function collectTs7Probes(
     const loaded = loadEffectiveTsconfig(tsconfigPath, probes, seen)
     if (!loaded.complete) complete = false
     const effective = loaded.effective
+    if (effective.rootDirs?.length) complete = false
+    filesOnly = !!effective.files && !effective.include
 
     const projectDir = dirname(tsconfigPath)
 
@@ -875,6 +904,7 @@ export function collectTs7Probes(
         const path = configPath(f, effective.files.baseDir)
         const full = resolve(path.baseDir, path.value)
         probeReadFile(probes, seen, full)
+        probeRelativeCandidates(full)
         probeEntries(probes, entries, dirname(full))
       }
     }
@@ -966,6 +996,7 @@ export function collectTs7Probes(
         if (!f) continue
         const full = resolve(cwd, f)
         probeReadFile(probes, seen, full)
+        probeRelativeCandidates(full)
         // A higher-priority sibling can appear even inside node_modules.
         probeEntries(probes, entries, dirname(full))
         // Listed sources can inherit their module format from outside the project.
@@ -1004,8 +1035,38 @@ export function collectTs7Probes(
           const roots = packages.get(pkg)
           if (!roots) return
           const root = join(modules, pkg)
-          if (roots.size === 1 && roots.has(root)) probeEntries(probes, entries, root)
-          else probeSubdirectories(root, 0)
+          if (roots.size !== 1 || !roots.has(root)) return probeSubdirectories(root, 0)
+          const listing = probeEntries(probes, entries, root)
+          if (!listing.files.includes('package.json')) return
+          const manifest = join(root, 'package.json')
+          probeReadFile(probes, seen, manifest)
+          try {
+            const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
+            const targets: unknown[] = [pkg.exports, pkg.types, pkg.typings, pkg.main, pkg.typesVersions]
+            while (targets.length) {
+              const target = targets.pop()
+              if (target == null) continue
+              if (typeof target === 'object') {
+                for (const value of Object.values(target)) targets.push(value)
+                continue
+              }
+              if (typeof target !== 'string' || /[*%]/.test(target)) {
+                complete = false
+                return
+              }
+              const file = resolve(root, target)
+              if (!isWithinDir(file, root)) {
+                complete = false
+                return
+              }
+              probeReadFile(probes, seen, file)
+              if (isDirectory(file)) probeSubdirectories(file, 0)
+              for (let dir = dirname(file); dir !== root && isWithinDir(dir, root); dir = dirname(dir))
+                probeEntries(probes, entries, dir)
+            }
+          } catch {
+            complete = false
+          }
         }
         for (const dir of trackedDirs) {
           if (dir.endsWith(sep + 'node_modules')) continue

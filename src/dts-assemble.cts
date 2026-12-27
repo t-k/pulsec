@@ -1728,6 +1728,9 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
       if (open !== undefined) closes.set(open, i);
     }
   }
+  const isIndexSignature = (i: number): boolean =>
+    tokens[i].p === 91 && memberOpens.has(i) && !!tokens[i + 1]?.id &&
+    tokens[i + 2]?.p === 58 && tokens[(closes.get(i) ?? tokens.length) + 1]?.p === 58;
   // Skip balanced return types and constraints. Stop at the next member,
   // including newline-separated methods without an explicit semicolon.
   const scopeEnd = (start: number, open: number, container = false, alias = false): number => {
@@ -1738,7 +1741,7 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
         i = closes.get(i) ?? i;
         continue;
       }
-      if (t.p === 59 || t.p === 44 || t.p === 125 || t.p === 41 || t.p === 93 ||
+      if (isIndexSignature(i) || t.p === 59 || t.p === 44 || t.p === 125 || t.p === 41 || t.p === 93 ||
           (t.p === 62 && tokens[i - 1]?.p !== 61)) return i;
       const prev = tokens[i - 1];
       const next = tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)];
@@ -1754,6 +1757,10 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
     return tokens.length;
   };
   for (const [open, close] of closes) {
+    if (isIndexSignature(open)) {
+      reserve(close, scopeEnd(close + 1, open), tokens[open + 1].id!, true);
+      continue;
+    }
     const generic = tokens[open].p === 60;
     const kind = tokens[open - 2]?.id;
     const container = generic && (kind === 'interface' || kind === 'class' || tokens[open - 1]?.id === 'class');

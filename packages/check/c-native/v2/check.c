@@ -15012,7 +15012,21 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
     }
     sig = &merged;
   }
+  bool is_union = methods.kind == TYPE_UNION;
+  uint32_t arms = is_union ? methods.count : 1;
+  for (uint32_t a = 0; a < arms; a++) {
+    V2Type target = is_union ? c->graph.types[methods.members[a]] : methods;
+    if (target.kind == TYPE_RECORD)
+      for (Property *p = target.properties; p; p = p->next)
+        if (!p->optional)
+          return false;
+  }
   uint32_t count = node(c, i).child_count;
+  if (sig && (sig->asserts || sig->predicate) &&
+      (sig->asserts || node(c, i).kind != KMethodDeclaration || count < 3 ||
+       node(c, child(c, i, count - 2)).kind != KTypePredicate))
+    return false;
+  bool *excluded = is_union ? alloc_zero(c->graph.arena, arms * sizeof *excluded) : NULL;
   bool mapped = c->mapped_literal && (node(c, i).parent == c->mapped_literal - 1 ||
       (node(c, i).parent != V2_NONE && node(c, node(c, i).parent).parent == c->mapped_literal - 1));
   if (sig && sig->overload && count == 3 && node(c, i).kind == KMethodDeclaration &&
@@ -15425,13 +15439,24 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
         declared = pair(&local, declared, TYPE_UNDEFINED);
       if (overloaded && (declared == TYPE_POISON || v2_relate(&local.graph, type, declared) != REL_TRUE))
         return false;
-      if (c->project->strict && !method && !sig->method && methods.kind == TYPE_FUNCTION) {
+      if (c->project->strict && (is_union || !sig->method)) {
         if (declared == TYPE_POISON)
           return false;
-        Relation input_relation = v2_relate(&local.graph, type, declared);
-        if (input_relation == REL_MAYBE)
-          return false;
-        if (input_relation == REL_FALSE) {
+        bool viable = false;
+        for (uint32_t a = 0; a < arms; a++) {
+          if (is_union && excluded[a])
+            continue;
+          Signature *arm = is_union ? local.graph.types[methods.members[a]].signature : sig;
+          Relation input_relation = arm->method ? REL_TRUE :
+              v2_relate(&local.graph, is_union ? arm->parameters[k] : type, declared);
+          if (input_relation == REL_MAYBE)
+            return false;
+          if (input_relation == REL_TRUE)
+            viable = true;
+          else if (is_union)
+            excluded[a] = true;
+        }
+        if (!viable) {
           c->graph = local.graph;
           c->tail = local.tail;
           uint32_t parent = node(c, i).parent;
@@ -15468,7 +15493,7 @@ static bool contextual_method(Checker *c, uint32_t i, TypeId self, TypeId want) 
     bool matches = false;
     for (uint32_t k = 0; k < methods.count; k++) {
       Signature *arm = local.graph.types[methods.members[k]].signature;
-      matches |= accepts_argument(&local, actual, arm->result, 0);
+      matches |= !excluded[k] && accepts_argument(&local, actual, arm->result, 0);
     }
     if (!matches) {
       /* A generic spread keeps the same receiver on both sides of a

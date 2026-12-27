@@ -14,9 +14,57 @@ function splitPackageSpecifier(spec: string): { name: string, subpath: string } 
   return { name: parts.slice(0, count).join('/'), subpath: parts.length === count ? '.' : './' + parts.slice(count).join('/') }
 }
 
-// These lower bounds hold for both supported compiler generations (6 and 7).
-function matchesTypes(key: string): boolean {
-  return /^types@>=\s*(?:[0-5](?:\.\d+){0,2}|6(?:\.0){0,2})$/.test(key)
+// Keep the compiler baseline independent of optional TypeScript installations.
+const compilerVersion = [6, 0, 3]
+
+function comparatorMatches(token: string): boolean | undefined {
+  const match = /^(<=|>=|[<>=~^])?([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?)?)?$/i.exec(token)
+  if (!match) return undefined
+  const [, op, major, minor, patch] = match
+  const parts = [major, minor, patch].map(Number)
+  const wildcard = parts.findIndex(Number.isNaN)
+  if (wildcard === 0) return op !== '<' && op !== '>'
+  const precision = wildcard < 0 ? 3 : wildcard
+  // Partial comparisons operate on the specified prefix, so >6.0 starts at 6.1.
+  function compare(length: number): number {
+    for (let i = 0; i < length; i++) {
+      const delta = compilerVersion[i] - parts[i]
+      if (delta) return delta
+    }
+    // A stable release follows prereleases with the same numeric components.
+    return length === 3 && token.split('+')[0].includes('-') ? 1 : 0
+  }
+  const delta = compare(precision)
+  switch (op) {
+    case '>=': return delta >= 0
+    case '<=': return delta <= 0
+    case '>': return delta > 0
+    case '<': return delta < 0
+    case '~': return delta >= 0 && compare(Math.min(precision, 2)) === 0
+    case '^': return delta >= 0 && compare(Math.min(precision, parts[0] ? 1 : parts[1] ? 2 : 3)) === 0
+    default: return delta === 0
+  }
+}
+
+// Validate every alternative, even after a match, to distinguish invalid ranges.
+function matchesTypes(key: string): boolean | undefined {
+  if (!key.startsWith('types@')) return false
+  const range = key.slice(6).trim()
+  if (!range) return undefined
+  let matched = false
+  for (const alternative of range.split('||')) {
+    const terms = alternative.trim().split(/\s+/)
+    const tokens = terms.length === 3 && terms[1] === '-'
+      ? ['>=' + terms[0], '<=' + terms[2]] : terms
+    let satisfied = true
+    for (const token of tokens) {
+      const result = comparatorMatches(token)
+      if (result === undefined) return undefined
+      if (!result) satisfied = false
+    }
+    if (satisfied) matched = true
+  }
+  return matched
 }
 
 // A null branch stops traversal, including fallbacks in enclosing conditions.
@@ -24,8 +72,9 @@ function target(value: unknown, files: string[], capture?: string): boolean {
   if (value === null) return true
   if (typeof value === 'string') {
     const file = capture === undefined ? value : value.replaceAll('*', () => capture)
-    if (file.startsWith('./') && safePath(file.slice(2)) &&
-        (file.endsWith('.json') || !file.slice(file.lastIndexOf('/') + 1).includes('.'))) files.push(file)
+    // TS loadModuleFromFileNoImplicitExtensions only probes JSON for these suffixes.
+    const candidate = file.replace(/(?:\.d\.ts|\.ts|\.js)$/, '.json')
+    if (file.startsWith('./') && candidate.endsWith('.json') && safePath(candidate.slice(2))) files.push(candidate)
     return false
   }
   if (typeof value !== 'object') return false
@@ -77,7 +126,7 @@ function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = f
 
 function hasUnsupportedCondition(value: unknown): boolean {
   return !!value && typeof value === 'object' && Object.entries(value).some(([key, branch]) =>
-    (key.startsWith('types@') && !matchesTypes(key)) || hasUnsupportedCondition(branch))
+    (matchesTypes(key) === undefined) || hasUnsupportedCondition(branch))
 }
 
 type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown }
@@ -88,7 +137,7 @@ function packageTsconfigCandidates(root: string, pkg: Manifest, requested: strin
   if (pkg.exports != null) {
     // An unresolved extends makes ts7-native mark its cache probes incomplete.
     if (hasUnsupportedCondition(pkg.exports)) return []
-    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file.endsWith('.json') ? file : file + '.json'))
+    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file))
   }
   const candidates = new Set<string>()
   function add(file: string) {

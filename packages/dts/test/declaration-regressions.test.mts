@@ -13,6 +13,7 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
 // Phase 2.2 checks src/dts-assemble.cts and packages/dts/src/assemble-core.cts.
+// Round 10 extends value parameter capture to index signatures across declaration forms and key types.
 // Extend the separate namespace, generic and value tests to compare captured and free sites in one declaration.
 // Check ambiguous and simple head renames with the compiler unavailable.
 // Round 6 extends the same assemblers, resolver and Vite plugin with nested bindings, star imports, UMD, templates, import assignments, relative probes and disk inputs.
@@ -124,6 +125,27 @@ test('unbundled Vite resolves explicit virtual file inputs against the project r
 test('inline typeof avoids parameter capture', () => {
   const code = bundle('export declare function f(v: 2): typeof import("./dep").v;', { 'dep.d.ts': 'export declare const v: 1;' });
   assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'import { f } from "./bundle"; const n: 1 = f(2);' }).map(d => d.messageText), []);
+});
+
+for (const header of ['interface A', 'declare class A', 'type A =']) {
+  for (const [key, lookup] of [['string', '"key"'], ['number', '0'], ['symbol', 'symbol'], ['`data-${string}`', '"data-x"']]) {
+    test(`index signature avoids value capture in ${header} for ${key}`, () => {
+      const code = bundle(`export ${header} { [T: ${key}]: typeof import("./dep").T; }`, {
+        'dep.d.ts': 'export declare const T: 1;',
+      });
+      assert.deepEqual(typecheckSingleDts(code, {
+        'use.ts': `declare const value: import("./bundle").A[${lookup}]; const n: 1 = value;`,
+      }).map(d => d.messageText), []);
+    });
+  }
+}
+
+test('index signature parameters leave sibling queries and type names free', () => {
+  const code = bundle(`export interface A {
+    [T: string]: import("./dep").T
+    [key: number]: typeof import("./dep").T
+  }`, { 'dep.d.ts': 'export type T = number; export declare const T: 1;' });
+  assert.match(code, /\[T: string\]: T\s+\[key: number\]: typeof T/);
 });
 
 test('external re-exports preserve global references', () => {

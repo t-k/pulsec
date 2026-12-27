@@ -144,18 +144,24 @@ run_one_proof() {
     eff_solver="$solver_id"
   fi
 
-  digest=$(
-    {
-      printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nkey=%s\n' \
-        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$cpp_flags" "$cbmc_args" "$key"
-      # shellcheck disable=SC2086
-      "$cc_pre" -E -P $cpp_flags "$src" $units
-    } | sha256_stdin
-  )
-  short_dig=$(printf '%.12s' "$digest")
-  stamp="${CACHE_DIR}/${key}_${digest}.ok"
   logf="${SCRATCH}/${idx}_${key}.log"
   rcf="${SCRATCH}/${idx}_${key}.rc"
+  pp="${SCRATCH}/${idx}_${key}.pp"
+  printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nkey=%s\n' \
+    "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$cpp_flags" "$cbmc_args" "$key" >"$pp"
+  # Hash only complete input, even if the preprocessor emitted partial output.
+  # shellcheck disable=SC2086
+  "$cc_pre" -E -P $cpp_flags "$src" $units >>"$pp" || {
+    rc=$?
+    rm -f "$pp"
+    printf '[cbmc %02d] %-68s FAILED (preprocess exit=%d)\n' "$idx" "$label" "$rc" | tee "$logf" >&2
+    echo "$rc" >"$rcf"
+    return 0
+  }
+  digest=$(sha256_stdin <"$pp")
+  rm -f "$pp"
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="${CACHE_DIR}/${key}_${digest}.ok"
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
     printf '[cbmc %02d] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" | tee "$logf"
