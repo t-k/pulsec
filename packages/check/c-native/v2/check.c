@@ -51678,6 +51678,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       !xf.signature->overload && !yf.signature->overload &&
       xf.signature->count == yf.signature->count && xf.signature->rest == yf.signature->rest &&
       depth < 16) {
+    if (yf.kind == TYPE_RECORD && (yf.base || yf.number_index))
+      return false;
     if (yf.construct && (!xf.construct || v2_relate(&c->graph, xf.construct, yf.construct) != REL_TRUE))
       return false;
     if (xf.signature->this_type && xf.signature->this_type != TYPE_VOID && yf.signature->this_type &&
@@ -51989,20 +51991,33 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (x.kind == TYPE_ARRAY && y.kind == TYPE_ARRAY && y.base == TYPE_UNKNOWN)
     return !x.readonly || y.readonly;
   if (x.kind == TYPE_DEFERRED && x.parameter && x.aliasCount == 1 && y.kind == TYPE_ARRAY && y.base == TYPE_UNKNOWN) {
-    V2Type alias = c->graph.types[x.parameter], body = c->graph.types[alias.base];
-    bool mapped_body = body.kind == TYPE_DEFERRED || body.kind == TYPE_RECORD ||
-        (!alias.base && alias.aliasSymbol < c->ast->nodes_len &&
-         node(c, alias.aliasSymbol).kind == KTypeAliasDeclaration && node(c, alias.aliasSymbol).child_count >= 2 &&
-         node(c, child(c, alias.aliasSymbol, node(c, alias.aliasSymbol).child_count - 1)).kind == KMappedType);
-    if (y.readonly && alias.kind == TYPE_ALIAS && mapped_body &&
-        c->graph.types[bound(c, x.aliasTypeArguments[0])].kind == TYPE_ARRAY)
-      return true;
+    /* Only a direct [K in keyof T] map preserves the array shape. */
+    V2Type alias = c->graph.types[x.parameter];
+    uint32_t decl = alias.aliasSymbol;
+    if (y.readonly && alias.kind == TYPE_ALIAS && alias.aliasCount == 1 && decl < c->ast->nodes_len &&
+        node(c, decl).kind == KTypeAliasDeclaration && node(c, decl).child_count >= 3 &&
+        c->graph.types[bound(c, x.aliasTypeArguments[0])].kind == TYPE_ARRAY) {
+      uint32_t last = node(c, decl).child_count - 1;
+      uint32_t param = child(c, decl, last - 1), body = child(c, decl, last);
+      if (node(c, param).kind == KTypeParameter && node(c, param).child_count &&
+          node(c, body).kind == KMappedType && node(c, body).child_count >= 2) {
+        uint32_t first = node(c, child(c, body, 0)).kind == KTypeParameter ? 0 : 1;
+        uint32_t key = child(c, body, first);
+        if (node(c, body).child_count == first + 2 && node(c, key).kind == KTypeParameter &&
+            node(c, key).child_count == 2) {
+          uint32_t keys = child(c, key, 1);
+          if (node(c, keys).kind == KTypeOperator && node(c, keys).child_count == 1 &&
+              !strncmp(text(c, keys), "keyof", 5) && reference_to(c, child(c, keys, 0), text(c, child(c, param, 0))))
+            return true;
+        }
+      }
+    }
   }
   if (x.kind == TYPE_DEFERRED && (b == TYPE_STRING || y.kind == TYPE_ARRAY) &&
       result_bound(c, a, b))
     return true;
   if (x.kind == TYPE_TUPLE && y.kind == TYPE_DEFERRED && y.literal && eq(y.literal, "rest tuple") &&
-      y.trailing_rest && y.aliasCount == 2 && x.count && (!x.readonly || y.readonly)) {
+      y.trailing_rest && y.aliasCount == 2 && x.count > x.optional_count && (!x.readonly || y.readonly)) {
     V2Type tail = c->graph.types[bound(c, y.aliasTypeArguments[1])];
     if (tail.kind != TYPE_ARRAY || !overload_related(c, x.members[0], y.aliasTypeArguments[0], depth + 1))
       return false;
@@ -52197,6 +52212,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     return overload_related(c, x.members[0], y.base, depth + 1);
   if (x.signature && y.signature && (x.kind == TYPE_FUNCTION || (x.kind == TYPE_RECORD && !x.properties)) &&
       (y.kind == TYPE_FUNCTION || (y.kind == TYPE_RECORD && !y.properties))) {
+    if (y.kind == TYPE_RECORD && (y.base || y.number_index))
+      return false;
     if (y.construct && (!x.construct || v2_relate(&c->graph, x.construct, y.construct) != REL_TRUE))
       return false;
     Signature *left = x.signature, *right = y.signature;
@@ -52595,6 +52612,11 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
         return false;
       continue;
     }
+    V2Type from = c->graph.types[src], to = c->graph.types[dst];
+    if ((to.construct && (!from.construct || v2_relate(&c->graph, from.construct, to.construct) != REL_TRUE)) ||
+        (to.kind == TYPE_RECORD && to.base && (!from.base || v2_relate(&c->graph, from.base, to.base) != REL_TRUE)) ||
+        (to.number_index && (!from.number_index || v2_relate(&c->graph, from.number_index, to.number_index) != REL_TRUE)))
+      return false;
     if (have->overload && have->implementation)
       have = have->overload;
     bool overloaded_contract = need->overload != NULL;
@@ -52697,7 +52719,7 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
             specialized = independent_type(c, need->parameters[k], need->type_params[0], 0);
         }
         if ((!specialized && s->type_count != need->type_count) || s->required > need->required ||
-            (s->count != need->count && (s->rest || need->rest)) ||
+            s->rest != need->rest || (s->rest && s->count != need->count) ||
             (!specialized && !(self && need->result == target) && !overload_related(c, s->result, need->result, 0) &&
              !method_record_result(c, s->result, need->result)))
           continue;

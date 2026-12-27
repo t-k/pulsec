@@ -136,9 +136,9 @@ function query(kind: string, path: string): unknown {
       default:
         throw new Error('Unknown probe')
     }
-  } catch {
-    if (kind === 'entries') return { files: [], directories: [] }
-    if (kind === 'getDirectories') return []
+  } catch (error) {
+    if (kind === 'entries' || kind === 'getDirectories')
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined
     if (kind === 'directoryExists' || kind === 'fileExists') return false
     return undefined
   }
@@ -154,7 +154,7 @@ function fingerprint(value: unknown): string | boolean {
 function valid(probes: readonly ProbeEntry[]): boolean {
   return probes.every(([kind, path, expected]) => {
     const value = query(kind, path)
-    if (kind === 'realpath' && value === undefined) return false
+    if ((kind === 'realpath' || kind === 'entries' || kind === 'getDirectories') && value === undefined) return false
     return fingerprint(value) === expected
   })
 }
@@ -188,7 +188,9 @@ function observe(overlay?: Map<string, string>) {
     if (!memo.has(key)) {
       const value = query(kind, path)
       probes.push([kind, path, fingerprint(value)])
-      memo.set(key, kind === 'realpath' && value === undefined ? path : value)
+      if (kind === 'entries' && value == null) memo.set(key, { files: [], directories: [] })
+      else if (kind === 'getDirectories' && value == null) memo.set(key, [])
+      else memo.set(key, kind === 'realpath' && value === undefined ? path : value)
     }
     return memo.get(key)
   }
@@ -323,7 +325,7 @@ export function createSession(options: ProjectOptions = {}): Session {
     if (ts7) {
       const tsconfigResolved = resolveTsconfigPath(options.tsconfig)
       const base = keyOf([
-        'check-ts7-24',
+        'check-ts7-25',
         ts7.version,
         ts7.tscPath,
         process.platform,
@@ -373,8 +375,8 @@ export function createSession(options: ProjectOptions = {}): Session {
           return false
         }
       })
-      // Missing project-reference outputs are absent from --listFiles.
-      const canCache = cacheable && !results.some(d => d.code === 6305) && post.complete && listedStable && probesMatch(pre.probes, post.probes)
+      // Unresolved modules and missing project-reference outputs are absent from --listFiles.
+      const canCache = cacheable && !results.some(d => [2307, 2792, 2834, 2835, 5097, 6305, 7016, 2688].includes(d.code)) && post.complete && listedStable && probesMatch(pre.probes, post.probes)
       if (canCache) {
         state = { base, probes: post.probes, memory: new Map([[key, structuredClone(results)]]) }
         if (path) save(path, key, { probes: post.probes, results })

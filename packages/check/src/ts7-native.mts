@@ -137,12 +137,22 @@ function parseMajorVersion(version: unknown): number | null {
   return m ? Number(m[1]) : null
 }
 
-function isFile(p: string): boolean {
-  return !!statSync(p, { throwIfNoEntry: false })?.isFile()
+function isFile(p: string, onError?: () => void): boolean {
+  try {
+    return !!statSync(p, { throwIfNoEntry: false })?.isFile()
+  } catch {
+    onError?.()
+    return false
+  }
 }
 
-function isDirectory(p: string): boolean {
-  return !!statSync(p, { throwIfNoEntry: false })?.isDirectory()
+function isDirectory(p: string, onError?: () => void): boolean {
+  try {
+    return !!statSync(p, { throwIfNoEntry: false })?.isDirectory()
+  } catch {
+    onError?.()
+    return false
+  }
 }
 
 export function resolveTsconfigPath(tsconfig?: string, cwd = process.cwd()): string | null {
@@ -631,14 +641,15 @@ function probeReadFile(probes: ProbeEntry[], seen: Set<string>, filePath: string
 function probeEntries(probes: ProbeEntry[], entries: Map<string, DirEntries>, dirPath: string): DirEntries {
   const cached = entries.get(dirPath)
   if (cached) return cached
-  let data: DirEntries
+  let listing: DirEntries | null | false
   try {
-    data = listEntries(dirPath)
-  } catch {
-    data = { files: [], directories: [] }
+    listing = listEntries(dirPath)
+  } catch (error) {
+    listing = (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : false
   }
+  const data = listing || { files: [], directories: [] }
   entries.set(dirPath, data)
-  probes.push(['entries', dirPath, keyOf([data])])
+  probes.push(['entries', dirPath, listing === false ? false : keyOf([listing])])
   return data
 }
 
@@ -869,7 +880,6 @@ export function collectTs7Probes(
   const probes: ProbeEntry[] = []
   const seen = new Set<string>()
   const entries = new Map<string, DirEntries>()
-  const excludedCacheDir = options.cacheDir ? resolve(cwd, options.cacheDir) : null
   let complete = true
 
   if (ts7?.packageJsonPath) {
@@ -970,7 +980,7 @@ export function collectTs7Probes(
           const path = configPath(target, base)
           const candidate = resolve(path.baseDir, path.value)
           probeEntries(probes, entries, dirname(candidate))
-          probeEntries(probes, entries, candidate)
+          if (!isFile(candidate)) probeEntries(probes, entries, candidate)
           const manifest = join(candidate, 'package.json')
           probeReadFile(probes, seen, manifest)
           if (isFile(manifest)) {
@@ -986,7 +996,7 @@ export function collectTs7Probes(
                 }
                 const file = resolve(candidate, target)
                 probeReadFile(probes, seen, file)
-                probeEntries(probes, entries, file)
+                if (!isFile(file)) probeEntries(probes, entries, file)
                 for (let dir = dirname(file); dir !== candidate; dir = dirname(dir)) {
                   probeEntries(probes, entries, dir)
                   if (dir === dirname(dir)) break
@@ -1019,7 +1029,6 @@ export function collectTs7Probes(
     }
 
     function isExcludedDir(absPath: string): boolean {
-      if (excludedCacheDir && isWithinDir(absPath, excludedCacheDir)) return true
       for (const m of excludeMatchers) {
         if (m.matchDir(absPath)) return true
       }
@@ -1027,7 +1036,6 @@ export function collectTs7Probes(
     }
 
     function isExcludedFile(absPath: string): boolean {
-      if (excludedCacheDir && isWithinDir(absPath, excludedCacheDir)) return true
       for (const m of excludeMatchers) {
         if (m.matchFile(absPath)) return true
       }
@@ -1045,26 +1053,31 @@ export function collectTs7Probes(
     }
 
     const walkRoots: string[] = []
+    const markIncomplete = () => { complete = false }
     if (effective.include) {
       for (const pat of effective.include.value) {
         if (typeof pat !== 'string') continue
+        if (CONTROL_CHAR_RE.test(pat)) {
+          complete = false
+          continue
+        }
         const path = configPath(pat, effective.include.baseDir)
         const entry = extractIncludeRoot(path.value, path.baseDir)
         if (!entry) continue
-        if (entry.kind === 'path' && isFile(entry.path)) {
+        if (entry.kind === 'path' && isFile(entry.path, markIncomplete)) {
           probeSource(entry.path)
           probeEntries(probes, entries, dirname(entry.path))
-        } else if (isDirectory(entry.path)) {
+        } else if (isDirectory(entry.path, markIncomplete)) {
           walkRoots.push(entry.path)
         } else {
           // Probe the nearest existing ancestor so creating the included path invalidates cache.
           let cur = dirname(entry.path)
-          while (cur && !isDirectory(cur)) {
+          while (cur && !isDirectory(cur, markIncomplete)) {
             const parent = dirname(cur)
             if (parent === cur) break
             cur = parent
           }
-          if (cur && isDirectory(cur)) probeEntries(probes, entries, cur)
+          if (cur && isDirectory(cur, markIncomplete)) probeEntries(probes, entries, cur)
         }
       }
     } else if (!effective.files) {
@@ -1093,6 +1106,7 @@ export function collectTs7Probes(
         complete = false
         return
       }
+      probes.push(['realpath', dir, keyOf([real])])
       if (visitedDirs.has(real)) return
       visitedDirs.add(real)
       const data = probeEntries(probes, entries, dir)
@@ -1255,6 +1269,7 @@ export function collectTs7Probes(
     if (extra) probeReadFile(probes, seen, resolve(cwd, extra))
   }
 
+  if (probes.some(([kind, , value]) => kind === 'entries' && value === false)) complete = false
   return { probes, complete }
 }
 

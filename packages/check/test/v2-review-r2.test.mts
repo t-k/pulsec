@@ -914,3 +914,40 @@ for (const valid of [false, true]) {
     class C implements D { tag(): Source { throw 0 } }
   `, valid ? 0 : 'unsupported')
 }
+
+for (const valid of [false, true]) {
+  for (const requirement of ['new (): object', '[key: string]: number', '[key: number]: number']) {
+    check(`r26b callable property requires ${requirement} valid=${valid}`, `
+      interface Factory { (): number; ${requirement} }
+      interface D { tag: Factory }
+      class C implements D { ${valid ? 'tag!: Factory' : 'tag(): number { return 0 }'} }
+    `, valid ? 0 : 'unsupported')
+  }
+
+  for (const key of ['string', 'number']) {
+    for (const target of ['Factory<number>', 'PlainFactory']) {
+      check(`r26b ${target} result requires ${key} index valid=${valid}`, `
+        interface Factory<T> { (): T; [key: ${key}]: T }
+        interface PlainFactory { (): number; [key: ${key}]: number }
+        interface D { tag(): ${target} }
+        class C implements D { tag(): ${valid ? target : '() => number'} { throw 0 } }
+      `, valid ? 0 : 'unsupported')
+    }
+  }
+
+  check(`r26b variadic tuple requires a head valid=${valid}`, `
+    interface D { tag(): [unknown, ...number[]] }
+    class C implements D { tag(): [number${valid ? '' : '?'}] { throw 0 } }
+  `, valid ? 0 : 'unsupported')
+
+  check(`r26b array parameter versus rest valid=${valid}`, `
+    interface D { tag(${valid ? '...' : ''}xs: number[]): number }
+    class C implements D { tag(...xs: number[]): number { return 0 } }
+  `, valid ? 0 : 'unsupported')
+
+  check(`r26b mapped array preserves its key domain valid=${valid}`, `
+    type M<T> = { [K in keyof T${valid ? '' : ' | "extra"'}]: boolean }
+    interface D { tag(): readonly unknown[] }
+    class C<T extends unknown[]> implements D { tag(): M<T> { throw 0 } }
+  `, valid ? 0 : 'unsupported')
+}

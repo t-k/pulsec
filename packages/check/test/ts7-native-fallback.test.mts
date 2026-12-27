@@ -1,7 +1,8 @@
 import { hash } from 'node:crypto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import fs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -398,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1514,7 +1515,7 @@ for (const [name, specifier, prefix, include, unresolved] of [
     assert.deepEqual(initial.map(d => d.code), unresolved ? [2307] : [])
     const warm = createProject(options)
     assert.deepEqual(warm.check(), initial)
-    assert.equal(warm.stats.hits, typesFallback ? 0 : 1)
+    assert.equal(warm.stats.hits, typesFallback || unresolved ? 0 : 1)
     if (name === 'types package exports') {
       writeFileSync(join(dir, 'node_modules/q/package.json'), JSON.stringify({ exports: { './dir/lib': './types.d.ts' } }))
     } else if (specifier) {
@@ -1524,7 +1525,7 @@ for (const [name, specifier, prefix, include, unresolved] of [
       writeFileSync(join(dir, target + '.d.ts'), 'export declare const x: number;')
     } else writeFileSync(join(dir, 'node_modules/cfg/preferred.json'), config(true))
     const updated = warm.check()
-    assert.equal(warm.stats.misses, typesFallback ? 2 : 1)
+    assert.equal(warm.stats.misses, typesFallback || unresolved ? 2 : 1)
     const fresh = createProject({ tsconfig }).check()
     assert.deepEqual(fresh.map(d => d.code), [2322])
     assert.deepEqual(updated, fresh)
@@ -2134,3 +2135,85 @@ test('TS7 marks explicit NUL paths incomplete and still runs tsc', t => {
   createProject(options).check()
   assert.equal(getInvocations().length, 1)
 })
+
+for (const scenario of ['directory alias', 'included cacheDir', 'readdir EIO', 'missing declaration']) {
+  test('TS7 refreshes both caches after changes involving ' + scenario, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const missing = scenario === 'missing declaration'
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: { include: ['src'], compilerOptions: { types: [] } },
+      files: {
+        'src/main.ts': missing ? 'import { value } from "dep"; export { value }' : 'export {}',
+        'node_modules/dep/package.json': '{"name":"dep"}',
+      },
+    })
+    const sub = join(dir, 'src/b')
+    const tsconfig = join(dir, 'tsconfig.json')
+    const cacheDir = scenario === 'included cacheDir' ? sub : join(dir, '.cache')
+    if (scenario === 'directory alias') {
+      mkdirSync(join(dir, 'src/a'))
+      symlinkSync(join(dir, 'src/a'), sub, 'dir')
+    } else mkdirSync(sub)
+    const memory = createProject({ tsconfig })
+    const initial = memory.check()
+    assert.deepEqual(initial.map(d => d.code), missing ? [2307] : [])
+    assert.deepEqual(createProject({ tsconfig, cacheDir }).check(), initial)
+    assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), !missing)
+    if (missing) writeFileSync(join(dir, 'node_modules/dep/index.d.ts'), 'export declare const value: number')
+    else {
+      if (scenario === 'directory alias') {
+        rmSync(sub)
+        mkdirSync(sub)
+      }
+      writeFileSync(join(sub, 'added.ts'), 'export const x: string = 1')
+    }
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), missing ? [] : [2322])
+    if (scenario === 'readdir EIO') {
+      const original = fs.readdirSync
+      let fail = true
+      const mock = t.mock.method(fs, 'readdirSync', (path, ...args) => {
+        if (path === sub && fail) {
+          fail = false
+          throw Object.assign(new Error('read failed'), { code: 'EIO' })
+        }
+        return original(path, ...args)
+      })
+      syncBuiltinESMExports()
+      t.after(() => {
+        mock.mock.restore()
+        syncBuiltinESMExports()
+      })
+      assert.deepEqual(memory.check(), fresh)
+      assert.equal(memory.stats.hits, 0)
+      fail = true
+      const disk = createProject({ tsconfig, cacheDir })
+      assert.deepEqual(disk.check(), fresh)
+      assert.equal(disk.stats.hits, 0)
+      fail = true
+      const collected = collectTs7Probes([], { tsconfig }, null)
+      assert.equal(collected.complete, false)
+      assert.ok(collected.probes.some(([k, p, v]) => k === 'entries' && p === sub && v === false))
+      return
+    }
+    for (const project of [memory, createProject({ tsconfig, cacheDir })]) {
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, 0)
+    }
+  })
+}
+
+for (const pattern of ['bad\u0000.ts', 'bad\u0000/**/*.ts']) {
+  test('TS7 declines NUL include ' + JSON.stringify(pattern), t => {
+    const { dir, getInvocations } = enterFakeTs7Project(t, { tsconfig: { include: [pattern] } })
+    const options = { tsconfig: join(dir, 'tsconfig.json') }
+    assert.equal(collectTs7Probes([], options, null).complete, false)
+    createProject(options).check()
+    assert.equal(getInvocations().length, 1)
+  })
+}
