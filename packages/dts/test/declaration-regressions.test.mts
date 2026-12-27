@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,6 +12,9 @@ import pulsecDts from '../dist/vite-plugin.mjs';
 
 // Coverage ledger: existing tests cover ordinary imports, disk projects and equal output paths.
 // ## 対象ファイル
+// Phase 2.2 checks src/dts-assemble.cts and packages/dts/src/assemble-core.cts.
+// Extend the separate namespace, generic and value tests to compare captured and free sites in one declaration.
+// Check ambiguous and simple head renames with the compiler unavailable.
 // Round 6 extends the same assemblers, resolver and Vite plugin with nested bindings, star imports, UMD, templates, import assignments, relative probes and disk inputs.
 // Round 5 covers src/dts-assemble.cts and packages/dts/src/{assemble-core,assemble,bundler}.cts, vite-plugin.mts, packages/dts/index.d.{ts,cts} and bin/pulsec-dts.mts.
 // Extend generic capture and ordinary imports to value bindings, globals, declarators, multiline queries, namespaces and CommonJS (#34–41).
@@ -377,5 +381,75 @@ test('external type stars follow declarations beside implementation files', () =
   assert.deepEqual(typecheckSingleDts(code, {
     'remote-ambient.d.ts': 'declare module "lib" { export type T=1; }',
     'use.ts': 'const a: import("./bundle").ns.T = 1;',
+  }).map(d => d.messageText), []);
+});
+
+test('inline alias selection follows each enclosing namespace and signature', () => {
+  const code = bundle(`import type { T as U } from "lib";
+export type Keep = U;
+export declare namespace Outer {
+  export type T = 2;
+  export namespace Inner {
+    export interface API {
+      captured<U, T$1>(x: U): import("./relay").T;
+      free(U: 2): void;
+      sibling(): import("./relay").T;
+    }
+  }
+}`, { 'relay.d.ts': 'export type { T } from "lib";' });
+  assert.match(code, /sibling\(\): U;/);
+  assert.deepEqual(typecheckSingleDts(code, {
+    'remote-ambient.d.ts': 'declare module "lib" { export type T = 1; }',
+    'use.ts': 'declare const api: import("./bundle").Outer.Inner.API; const pair: [1, 1] = [api.captured<3, 4>(3), api.sibling()];',
+  }).map(d => d.messageText), []);
+});
+
+test('inline typeof isolates reused aliases across sibling signatures', () => {
+  const code = bundle('import { v as U } from "lib"; export interface API { a(U:2):typeof import("./relay").v; b():typeof import("./relay").v; }',
+    { 'relay.d.ts': 'export { v } from "lib";' });
+  assert.match(code, /b\(\):typeof U;/);
+  assert.doesNotMatch(code, /a\(U:2\):typeof U;/);
+});
+
+test('compiler-free renames reject ambiguous scopes and allow simple declaration heads', t => {
+  const require = createRequire(import.meta.url);
+  t.mock.method(require('../dist/ts-loader.cjs'), 'tryLoadTypeScript', () => ({ ts: null }));
+  const { assembleBundle } = require('../dist/assemble-core.cjs');
+  const assemble = (body: string) => {
+    const files = { 'dep.d.ts': 'export type T = 1; ' + body, 'main.d.ts': 'export type T = 2; export { T as Other } from "./dep";' };
+    return assembleBundle('main.d.ts', Object.keys(files), new Map(Object.entries(files)), files);
+  };
+  for (const body of [
+    'declare global { interface Window { value: number } }',
+    'declare module "lib" { interface API { value: T } }',
+    'export namespace N { export namespace M { export type T = 3; } }',
+  ]) {
+    const result = assemble(body);
+    assert.equal(result.code, null, body);
+    assert.equal(result.diagnostics[0]?.code, 'UNSAFE_DECLARATION_RENAME');
+    assert.match(result.diagnostics[0].message, /rename.*T.*scope/i);
+  }
+  assert.match(assemble('/* declare global {} */').code, /type T\$1 = 1/);
+});
+
+test('inline imports see merged namespaces and later variable declarators', () => {
+  const code = bundle(`export declare namespace N { export type T = 2; }
+export declare namespace N {
+  export const first: 0, v: 2;
+  export type Pair = [import("./dep").T, typeof import("./dep").v];
+}`, { 'dep.d.ts': 'export type T = 1; export declare const v: 1;' });
+  assert.deepEqual(typecheckSingleDts(code, { 'use.ts': 'const pair: import("./bundle").N.Pair = [1, 1];' }).map(d => d.messageText), []);
+});
+
+test('inline typeof respects destructured call parameters and newline-separated siblings', () => {
+  const code = bundle(`import { v as U } from "lib";
+export interface API {
+  ({ key: U }: { key: 2 }): typeof import("./relay").v
+  next(): typeof import("./relay").v
+}`, { 'relay.d.ts': 'export { v } from "lib";' });
+  assert.match(code, /next\(\): typeof U/);
+  assert.deepEqual(typecheckSingleDts(code, {
+    'remote-ambient.d.ts': 'declare module "lib" { export const v: 1; }',
+    'use.ts': 'declare const f: import("./bundle").API; const n: 1 = f({ key: 2 });',
   }).map(d => d.messageText), []);
 });

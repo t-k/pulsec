@@ -1,6 +1,7 @@
 'use strict';
 
 import type * as AnalyzerTypes from '../index.js';
+const { packageTsconfigCandidates, splitPackageSpecifier } = require('./tsconfig-extends.cjs') as import('./tsconfig-extends.cjs').ConfigHelpers;
 const fs = require('node:fs') as typeof import('node:fs');
 const path = require('node:path') as typeof import('node:path');
 const { builtinModules, createRequire } = require('node:module') as typeof import('node:module');
@@ -212,48 +213,48 @@ function parseJsonc(text: string): unknown {
   return JSON.parse(out);
 }
 
-function isFile(p: string): boolean {
-  return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+// Config chains can mix virtual files with files on disk.
+function configHost(files?: Record<string, string | Uint8Array> | null) {
+  function lookup(file: string) {
+    if (!files) return undefined;
+    const key = normalizeVirtualPath(file);
+    const relative = normalizeVirtualPath(path.relative(process.cwd(), file));
+    if (Object.hasOwn(files, key)) return files[key];
+    return Object.hasOwn(files, relative) ? files[relative] : undefined;
+  }
+  return {
+    exists: (file: string) => lookup(file) !== undefined || fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true,
+    read(file: string) {
+      const value = lookup(file);
+      return value === undefined ? fs.readFileSync(file, 'utf8') : Buffer.from(value).toString('utf8');
+    },
+  };
 }
 
+type ConfigHost = ReturnType<typeof configHost>;
+
 /** The file that `extends` names: a path, or a configuration inside a package. */
-function resolveExtends(configPath: string, spec: string, configFiles: Set<string>): string {
-  const configDir = path.dirname(configPath);
+function resolveExtends(configPath: string, spec: string, configFiles: Set<string>, host: ConfigHost): string {
+  function exists(file: string) {
+    configFiles.add(toPosix(file));
+    return host.exists(file);
+  }
   if (isRelativeSpec(spec) || path.isAbsolute(spec)) {
-    const base = path.resolve(configDir, spec);
-    for (const candidate of [base, `${base}.json`]) {
-      configFiles.add(toPosix(candidate));
-      if (isFile(candidate)) return candidate;
-    }
+    const base = path.resolve(path.dirname(configPath), spec);
+    if (exists(base)) return base;
+    if (exists(base + '.json')) return base + '.json';
   } else {
-    const fromConfig = createRequire(configPath);
-    for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
-      try {
-        const found = fromConfig.resolve(candidate);
-        if (found.endsWith('.json')) return found;
-      } catch {
-        const parts = candidate.split('/');
-        const name = parts.slice(0, candidate.startsWith('@') ? 2 : 1).join('/');
-        for (const dir of fromConfig.resolve.paths(candidate) ?? []) {
-          configFiles.add(toPosix(path.resolve(dir, candidate)));
-          const manifest = path.resolve(dir, name, 'package.json');
-          if (!isFile(manifest)) continue;
-          configFiles.add(toPosix(manifest));
-          try {
-            const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-            const subpath = '.' + candidate.slice(name.length);
-            const { target } = matchPackageExports(pkg.exports, subpath, new Set(['node', 'require', 'default']));
-            if (target?.startsWith('./')) configFiles.add(toPosix(path.resolve(path.dirname(manifest), target)));
-          } catch {
-            // Keep the manifest probe even if the package is incomplete.
-          }
-        }
+    const parsed = splitPackageSpecifier(spec);
+    if (parsed) {
+      for (const dir of createRequire(configPath).resolve.paths(spec) ?? []) {
+        const root = path.join(dir, parsed.name);
+        const manifest = path.join(root, 'package.json');
+        const present = exists(manifest);
+        const pkg = present ? JSON.parse(host.read(manifest)) : {};
+        const file = packageTsconfigCandidates(root, pkg, parsed.subpath).find(exists);
+        if (file) return file;
+        if (present) break;
       }
-    }
-    const local = path.resolve(configDir, spec);
-    for (const candidate of [local, `${local}.json`]) {
-      configFiles.add(toPosix(candidate));
-      if (isFile(candidate)) return candidate;
     }
   }
   throw new Error(`Cannot find the tsconfig that ${configPath} extends: ${spec}`);
@@ -395,12 +396,12 @@ function loadTsconfig(tsconfigPath: string): TsconfigWithRefs {
   return readProjectConfig(tsconfigPath, new Set());
 }
 
-function readProjectConfig(tsconfigPath: string, configFiles: Set<string>): TsconfigWithRefs {
+function readProjectConfig(tsconfigPath: string, configFiles: Set<string>, host = configHost()): TsconfigWithRefs {
   const abs = path.resolve(tsconfigPath);
   const memo = new Map<string, TsconfigWithRefs>();
   const collectedRefs = new Map<string, TsconfigRefInfo>();
   const visitingRefs = new Set<string>([abs]);
-  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), visitingRefs, memo, collectedRefs, configFiles, true, true);
+  const root = loadTsconfigChain(abs, path.dirname(abs), new Set(), visitingRefs, memo, collectedRefs, configFiles, host, true, true);
   const references = [...collectedRefs.values()];
   return references.length > 0 ? { ...root, references } : root;
 }
@@ -413,6 +414,7 @@ function loadTsconfigChain(
   memo: Map<string, TsconfigWithRefs>,
   collectedRefs: Map<string, TsconfigRefInfo>,
   configFiles: Set<string>,
+  host: ConfigHost,
   strict: boolean,
   collectReferences: boolean,
 ): TsconfigWithRefs {
@@ -432,7 +434,7 @@ function loadTsconfigChain(
     compilerOptions?: { baseUrl?: unknown; paths?: unknown };
   };
   try {
-    const parsed = parseJsonc(fs.readFileSync(abs, 'utf8'));
+    const parsed = parseJsonc(host.read(abs));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
     raw = parsed as typeof raw;
   } catch (err: unknown) {
@@ -458,7 +460,7 @@ function loadTsconfigChain(
     if (typeof parent !== 'string') continue;
     let parentPath: string;
     try {
-      parentPath = resolveExtends(abs, parent, configFiles);
+      parentPath = resolveExtends(abs, parent, configFiles, host);
     } catch (err: unknown) {
       if (!strict) {
         console.warn(`[@pulsec/analyzer] Ignoring unresolved extends "${parent}" in referenced tsconfig ${abs}: ${err instanceof Error ? err.message : String(err)}`);
@@ -468,7 +470,7 @@ function loadTsconfigChain(
       throw err;
     }
     // TypeScript does not inherit `references` through `extends`.
-    const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, configFiles, strict, false);
+    const base = loadTsconfigChain(parentPath, rootDir, extendsVisiting, visitingRefs, memo, collectedRefs, configFiles, host, strict, false);
     if (base.failed) extendsFailed = true;
     baseUrl = base.baseUrl ?? baseUrl;
     paths = base.paths ?? paths;
@@ -525,7 +527,7 @@ function loadTsconfigChain(
       if (collectedRefs.has(file) || visitingRefs.has(file)) continue;
       visitingRefs.add(file);
       // Use a fresh `extendsVisiting` set so a referenced child extending the root tsconfig still inherits its `${configDir}` paths.
-      const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, configFiles, false, true);
+      const child = loadTsconfigChain(file, path.dirname(file), new Set(), visitingRefs, memo, collectedRefs, configFiles, host, false, true);
       visitingRefs.delete(file);
       if (!child.failed) {
         collectedRefs.set(file, {
@@ -696,7 +698,7 @@ class FastModuleResolver {
     this.tsconfigPath = typeof options.tsconfig === 'string' ? options.tsconfig : null;
 
     if (this.tsconfigPath) {
-      this.tsconfig = readProjectConfig(this.tsconfigPath, this.configFiles);
+      this.tsconfig = readProjectConfig(this.tsconfigPath, this.configFiles, configHost(this.fileMap));
     } else if (options.tsconfig && typeof options.tsconfig === 'object') {
       this.tsconfig = options.tsconfig;
     } else {
@@ -794,7 +796,7 @@ class FastModuleResolver {
   reloadTsconfig(): void {
     if (this.tsconfigPath) {
       const configFiles = new Set<string>();
-      this.tsconfig = readProjectConfig(this.tsconfigPath, configFiles);
+      this.tsconfig = readProjectConfig(this.tsconfigPath, configFiles, configHost(this.fileMap));
       this.configFiles = configFiles;
       this.compiledPaths = this._compileTsconfigPaths();
       this.compiledRefProjects = this._compileRefProjects();

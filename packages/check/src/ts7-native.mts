@@ -1,3 +1,4 @@
+import { packageTsconfigCandidates, splitPackageSpecifier } from './tsconfig-extends.mjs'
 import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
@@ -516,83 +517,30 @@ function parseJsoncFile(filePath: string): TsconfigJsonShape | null {
   }
 }
 
-// Config resolution uses manifest order, including TypeScript's types condition.
-const CONFIG_CONDITIONS = new Set(['types', 'require', 'node', 'default'])
-
-function configExport(value: unknown, subpath: string = '.'): string | null {
-  if (typeof value === 'string') return subpath === '.' && value.startsWith('./') ? value : null
-  if (!value || typeof value !== 'object') return null
-  const map = value as Record<string, unknown>
-  const keys = Object.keys(map)
-  if (keys.some(key => key.startsWith('.'))) {
-    if (Object.hasOwn(map, subpath)) return configExport(map[subpath])
-    // Match the most specific wildcard before evaluating its conditions.
-    const patterns = keys.filter(key => key.includes('*'))
-    patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
-    for (const pattern of patterns) {
-      const [prefix, suffix] = pattern.split('*')
-      if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix) || subpath.length < pattern.length) continue
-      const match = subpath.slice(prefix.length, subpath.length - suffix.length)
-      return configExport(map[pattern])?.replaceAll('*', () => match) ?? null
-    }
-    return null
-  }
-  if (subpath !== '.') return null
-  for (const [key, branch] of Object.entries(map)) {
-    if (!Array.isArray(value) && !CONFIG_CONDITIONS.has(key)) continue
-    const target = configExport(branch)
-    if (target) return target
-  }
-  return null
-}
-
 function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[], seen: Set<string>): string | null {
   if (typeof spec !== 'string' || !spec) return null
   const baseDir = dirname(fromFile)
-  if (spec.startsWith('.') || spec.startsWith('/')) {
+  if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../') || isAbsolute(spec)) {
     const cand = resolve(baseDir, spec)
     if (isFile(cand)) return cand
     if (!cand.endsWith('.json') && isFile(cand + '.json')) return cand + '.json'
     if (isDirectory(cand) && isFile(join(cand, 'tsconfig.json'))) return join(cand, 'tsconfig.json')
     return cand
   }
+  const parsed = splitPackageSpecifier(spec)
+  if (!parsed) return null
   try {
-    const req = createRequire(fromFile)
-    // Exports can hide package.json from require.resolve itself.
-    const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/')
-    for (const root of req.resolve.paths(spec) ?? []) {
-      const manifest = join(root, name, 'package.json')
+    for (const dir of createRequire(fromFile).resolve.paths(spec) ?? []) {
+      const root = join(dir, parsed.name)
+      const manifest = join(root, 'package.json')
       probeReadFile(probes, seen, manifest)
-      if (isFile(manifest)) {
-        const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-        if (pkg.exports != null) {
-          const target = configExport(pkg.exports, '.' + spec.slice(name.length))
-          if (!target || target.slice(2).split(/[\\/]/).some(part => part === '..' || part === 'node_modules')) return null
-          const file = resolve(dirname(manifest), target)
-          probeReadFile(probes, seen, file)
-          return isFile(file) ? file : null
-        }
-        if (name === spec) {
-          const candidates = ['tsconfig.json']
-          if (typeof pkg.tsconfig === 'string') {
-            candidates.unshift(pkg.tsconfig)
-            if (!pkg.tsconfig.endsWith('.json')) candidates.unshift(pkg.tsconfig + '.json')
-          }
-          for (const candidate of candidates) {
-            const file = resolve(dirname(manifest), candidate)
-            probeReadFile(probes, seen, file)
-            if (isFile(file)) return file
-          }
-        }
-        break
+      const present = isFile(manifest)
+      const pkg = present ? JSON.parse(readFileSync(manifest, 'utf8')) : {}
+      for (const file of packageTsconfigCandidates(root, pkg, parsed.subpath)) {
+        probeReadFile(probes, seen, file)
+        if (isFile(file)) return file
       }
-    }
-    for (const candidate of [spec, spec.endsWith('.json') ? null : spec + '.json', spec + '/tsconfig.json']) {
-      if (!candidate) continue
-      try {
-        const resolved = req.resolve(candidate)
-        if (isFile(resolved)) return resolved
-      } catch {}
+      if (present) break
     }
   } catch {}
   return null

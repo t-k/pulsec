@@ -38,7 +38,7 @@ type HeaderToken =
   | { kind: 'id'; value: string; raw: string; escaped: boolean; ch?: undefined }
   | { kind: 'p'; ch: string; value?: undefined; raw?: undefined; escaped?: undefined };
 type DeclToken =
-  | { s: true; id?: undefined; p?: undefined; n?: undefined; start?: undefined; end?: undefined }
+  | { s: true; literal?: string; id?: undefined; p?: undefined; n?: undefined; start?: undefined; end?: undefined }
   | { n: true; id?: undefined; p?: undefined; s?: undefined; start?: undefined; end?: undefined }
   | { id: string; start: number; end: number; p?: undefined; s?: undefined; n?: undefined }
   | { p: number; id?: undefined; s?: undefined; n?: undefined; start?: undefined; end?: undefined };
@@ -1272,13 +1272,38 @@ function renameDeclarations(
   };
   const loaded = require('./ts-loader.cjs').tryLoadTypeScript() as { ts: TsCompilerModule | null; error?: Error | null };
   if (!loaded.ts) {
+    const unsafe = (name: string, start: number): void => {
+      fail(`Cannot safely rename "${name}" without TypeScript because its scope is ambiguous. ` +
+        (loaded.error?.message || 'Install TypeScript 5.9.3-6.x to resolve nested bindings.'), start);
+    };
+    // Augmentations can affect bindings beyond the retained declaration bodies.
+    const tokens = tokenizeDeclaration(source);
+    const affected = new Set([...renames.keys(), ...renames.values()]);
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].id === 'declare' && tokens[i + 1]?.id === 'global' && tokens[i + 2]?.p === 123) {
+        unsafe(renames.keys().next().value!, tokens[i].start!);
+        return;
+      }
+      if (tokens[i].id !== 'module' || !tokens[i + 1]?.s || tokens[i + 2]?.p !== 123) continue;
+      let depth = 1;
+      for (let j = i + 3; depth && j < tokens.length; j++) {
+        const t = tokens[j];
+        if (t.p === 123) depth++;
+        if (t.p === 125) depth--;
+        if (t.id && affected.has(t.id)) {
+          unsafe(t.id, t.start);
+          return;
+        }
+      }
+    }
     for (const d of decls) {
       const prefix = readDtsExportPrefix(d.raw);
       const head = readDtsDeclarationHead(d.raw, prefix?.end ?? 0);
       const end = head && head.name === d.name ? head.nameEnd : 0;
       const body = decodeIdentifierEscapes(d.raw.slice(end));
-      if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
-        fail(loaded.error?.message || 'Install TypeScript 5.9.3-6.x to resolve declaration names across nested scopes', d.start);
+      const reference = Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).find(m => renames.has(m[0]));
+      if (reference) {
+        unsafe(reference[0], d.start);
         return;
       }
       if (end && head && d.name && renames.has(d.name)) d.raw = d.raw.slice(0, head.nameStart) + renames.get(d.name)! + d.raw.slice(end);
@@ -1348,11 +1373,13 @@ function rebaseExternalSpec(entryFile: string, fromFile: string, spec: string): 
   return (rel.startsWith('.') ? rel : `./${rel}`) + suffix;
 }
 
+type InlineResolution = { globalName: string } | { unsafe: string } | null;
+
 function rewriteInlineImportTypes(
   stmt: string,
   filePath: string,
   fileMap: FileMap,
-  resolveExportFn: (targetFile: string, memberName: string) => { globalName: string } | null,
+  resolveExportFn: (targetFile: string, memberName: string) => InlineResolution,
   diagnostics: Diagnostic[],
   resolveSpec: ResolveSpecFn | null,
   entryFile: string | null,
@@ -1385,6 +1412,10 @@ function rewriteInlineImportTypes(
     const resolved = resolveExportFn(res.path, member);
     if (!resolved) {
       diagnostics.push({ file: filePath, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Module "${res.path}" does not export "${member}"`, start: 0, end: 0 });
+      return;
+    }
+    if ('unsafe' in resolved) {
+      diagnostics.push({ file: filePath, code: 'UNSAFE_DECLARATION_RENAME', severity: 'error', message: resolved.unsafe, start, end });
       return;
     }
     out += stmt.slice(lastCopy, start) + resolved.globalName;
@@ -1504,10 +1535,10 @@ function tokenizeDeclaration(text: string): DeclToken[] {
       const end = text.indexOf('*/', i + 2);
       i = end < 0 ? len : end + 2;
     } else if (c === 34 || c === 39) {
-      i++;
+      const start = i++;
       while (i < len && text.charCodeAt(i) !== c) i += text.charCodeAt(i) === 92 ? 2 : 1;
       i++;
-      tokens.push({ s: true });
+      tokens.push({ s: true, literal: text.slice(start, i) });
     } else if (c === 96) {
       i++;
       tokens.push({ s: true });
@@ -1543,7 +1574,9 @@ function tokenizeDeclaration(text: string): DeclToken[] {
   return tokens;
 }
 
-function declarationLocals(tokens: DeclToken[], onBody?: (start: number, end: number, names: Set<string>) => void): (name: string, index: number) => boolean {
+type NamespaceBody = { start: number; end: number; names: Set<string> };
+
+function declarationLocals(tokens: DeclToken[], merged?: Map<string, Set<string>>, scopes?: NamespaceBody[]): (name: string, index: number) => boolean {
   const header = new Set<string>();
   let i = 0;
   while (i < tokens.length && tokens[i].id && HEADER_MODIFIERS.has(tokens[i].id!)) i++;
@@ -1567,35 +1600,65 @@ function declarationLocals(tokens: DeclToken[], onBody?: (start: number, end: nu
       }
     }
   }
-  const bodies: Array<[number, number, Set<string>]> = [];
-  const frames: Array<{ start: number; names: Set<string> | null }> = [];
-  let namespaceHeader = false;
+  const bodies: NamespaceBody[] = scopes ?? [];
+  const frames: Array<{ start: number; path: string; names: Set<string> | null }> = [];
+  let headerPath = '';
   for (let j = 0; j < tokens.length; j++) {
     const t = tokens[j];
+    const parent = frames.at(-1);
     if (t.p === 123) {
-      frames.push({ start: j, names: namespaceHeader ? new Set() : null });
-      namespaceHeader = false;
+      const names = headerPath ? merged?.get(headerPath) ?? new Set<string>() : null;
+      if (names) merged?.set(headerPath, names);
+      frames.push({ start: j, path: headerPath, names });
+      headerPath = '';
     } else if (t.p === 125) {
       const frame = frames.pop();
-      if (frame && frame.names) {
-        bodies.push([frame.start, j, frame.names]);
-        onBody?.(frame.start, j, frame.names);
+      if (frame?.names) {
+        bodies.push({ start: frame.start, end: j, names: frame.names });
       }
     } else if (t.p === 59) {
-      namespaceHeader = false;
+      headerPath = '';
     } else if ((t.id === 'namespace' || t.id === 'module') && tokens[j - 1]?.p !== 46 && (tokens[j + 1]?.id || tokens[j + 1]?.s)) {
-      namespaceHeader = true;
+      const name = tokens[j + 1];
+      headerPath = (parent?.path ?? '') + '.' + (name.s ? JSON.stringify(unescapeQuotedString(name.literal ?? '')) : name.id);
+      for (let k = j + 2; tokens[k]?.p === 46 && tokens[k + 1]?.id; k += 2) headerPath += '.' + tokens[k + 1].id;
+    } else if (t.id === 'global' && tokens[j - 1]?.id === 'declare') {
+      headerPath = '#global';
     }
-    const names = frames.length > 0 ? frames[frames.length - 1].names : null;
-    if (names && t.id && tokens[j + 1]?.id && tokens[j - 1]?.p !== 46) {
-      if (t.id !== 'infer' && DECLARING_WORDS.has(t.id)) names.add(tokens[j + 1].id!);
-      else if (t.id === 'import' && tokens[j + 2]?.p === 61) names.add(tokens[j + 1].id!);
+    const names = parent?.names;
+    if (!names || !t.id || tokens[j - 1]?.p === 46) continue;
+    if (t.id !== 'infer' && DECLARING_WORDS.has(t.id) && tokens[j + 1]?.id) {
+      names.add(tokens[j + 1].id!);
+      if (merged && /^(const|let|var)$/.test(t.id) && tokens[j + 1].id !== 'enum') {
+        let depth = 0;
+        for (let k = j + 2; k < tokens.length; k++) {
+          const p = tokens[k].p;
+          if (!depth && (p === 59 || p === 125)) break;
+          if (!depth && p === 44 && tokens[k + 1]?.id) names.add(tokens[k + 1].id!);
+          if (p === 40 || p === 91 || p === 123 || p === 60) depth++;
+          else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[k - 1].p !== 61)) depth--;
+        }
+      }
+    } else if (t.id === 'import' && tokens[j + 1]?.p !== 40) {
+      let k = j + 1;
+      if (tokens[k]?.id === 'type' && tokens[k + 1]?.id !== 'from' && tokens[k + 1]?.p !== 61) k++;
+      if (tokens[k]?.id) {
+        names.add(tokens[k++].id!);
+        if (tokens[k]?.p === 44) k++;
+      }
+      if (tokens[k]?.p === 42 && tokens[k + 2]?.id) names.add(tokens[k + 2].id!);
+      if (tokens[k]?.p === 123) {
+        for (k++; k < tokens.length && tokens[k].p !== 125; k++) {
+          if (tokens[k].id && (tokens[k + 1]?.p === 44 || tokens[k + 1]?.p === 125)) names.add(tokens[k].id!);
+        }
+      }
     }
   }
-  return (name: string, index: number): boolean => header.has(name) || bodies.some(([s, e, names]) => s < index && index < e && names.has(name));
+  return (name: string, index: number): boolean => header.has(name) || bodies.some(({ start, end, names }) => start < index && index < end && names.has(name));
 }
 
-type InlineNames = { types: Set<string>; values: Set<string>; sites: Map<number, Set<string>>; shadowed: Set<string>; tokens: DeclToken[] };
+type InlineSite = { index: number; names: Set<string>; shadowed: Set<string> };
+type InlineNames = { sites: InlineSite[]; tokens: DeclToken[]; scopes: NamespaceBody[] };
 
 // Follow aliases before global allocation. An external star has no local
 // declaration, so its synthesized import uses the original query member.
@@ -1635,65 +1698,96 @@ function inlineBindingNames(modules: Map<string, ParsedModule>, file: string, me
   visit(file, member);
 }
 
-function scanReferenceNames(text: string, visit: (name: string) => void, inlineReserved?: Set<string>, inline?: InlineNames): void {
-  const tokens = inline?.tokens ?? tokenizeDeclaration(text);
-  const reserve = (name: string, names: Set<string>): void => {
-    inline?.shadowed.add(name);
-    if (names.has(name) || names.has(name.replace(/\$\d+$/, ''))) inlineReserved?.add(name);
-  };
-  const isLocal = declarationLocals(tokens, inline && ((start, end, locals) => {
-    for (const [site, names] of inline.sites) {
-      if (start < site && site < end) for (const local of locals) reserve(local, names);
+// Collect lexical bindings once per query, before allocating any global names.
+// Token indices belong to the original declaration. Renaming can shift offsets,
+// but preserves the order of the internal queries within that declaration.
+function collectInlineScopes(text: string, inline: InlineNames, used: Set<string>): void {
+  const { tokens, sites } = inline;
+  const reserve = (open: number, end: number, name: string, valueOnly = false): void => {
+    for (const site of sites) {
+      if (site.index <= open || site.index >= end) continue;
+      if (valueOnly && tokens[site.index - 1]?.id !== 'typeof') continue;
+      site.shadowed.add(name);
+      if (site.names.has(name) || site.names.has(name.replace(/\$\d+$/, ''))) used.add(name);
     }
-  }));
-  if (inlineReserved && inline) {
-    const signatureEnds = new Map<number, number>();
-    // Only declaration headers and generic signatures bind names inside <...>.
-    const stack: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const t = tokens[i];
-      if (t.id && (tokens[i - 1]?.id === 'infer' ||
-          (tokens[i - 1]?.p === 91 && tokens[i + 1]?.id === 'in'))) reserve(t.id, inline.types);
-      if (t.p === 60 || t.p === 40 || t.p === 91 || t.p === 123) stack.push(i);
-      else if (t.p === 41 || t.p === 93 || t.p === 125) stack.pop();
-      else if (t.p === 62 && tokens[i - 1]?.p !== 61) {
-        const open = stack.pop();
-        if (open === undefined) continue;
-        const kind = tokens[open - 2]?.id;
-        if (tokens[i + 1]?.p !== 40 && !/^(class|function)$/.test(tokens[open - 1]?.id ?? '') &&
-            !(tokens[open - 1]?.id && kind && /^(type|class|function|interface)$/.test(kind))) continue;
-        let depth = 0;
-        for (let j = open + 1; j < i; j++) {
-          const param = tokens[j];
-          if (param.p === 60 || param.p === 40 || param.p === 91 || param.p === 123) depth++;
-          else if (param.p === 41 || param.p === 93 || param.p === 125 || (param.p === 62 && tokens[j - 1].p !== 61)) depth--;
-          else if (!depth && param.id) {
-            let k = j - 1;
-            while (tokens[k]?.id && TYPE_PARAMETER_MODIFIERS.has(tokens[k].id!)) k--;
-            if (k === open || tokens[k]?.p === 44) reserve(param.id, inline.types);
-          }
-        }
-      } else if (t.id && tokens[stack[stack.length - 1]]?.p === 40 &&
-                 tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)]?.p === 58) {
-        const open = stack[stack.length - 1];
-        let end = signatureEnds.get(open);
-        if (end === undefined) {
-          // Keep nested parameter lists and object return types inside the signature.
-          let depth = 0;
-          for (end = open; end < tokens.length; end++) {
-            const p = tokens[end].p;
-            if (!depth && (p === 59 || p === 44 || p === 125 || p === 41 || p === 93)) break;
-            if (p === 40 || p === 91 || p === 123 || p === 60) depth++;
-            else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[end - 1].p !== 61)) depth--;
-          }
-          signatureEnds.set(open, end);
-        }
-        for (const [site, names] of inline.sites) {
-          if (open < site && site < end && tokens[site - 1]?.id === 'typeof') reserve(t.id, names);
-        }
-      }
+  };
+  for (const { start, end, names } of inline.scopes) {
+    for (const name of names) reserve(start, end, name);
+  }
+  const stack: number[] = [];
+  const closes = new Map<number, number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const p = tokens[i].p;
+    if (p === 40 || p === 91 || p === 123 || p === 60) stack.push(i);
+    else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[i - 1]?.p !== 61)) {
+      const open = stack.pop();
+      if (open !== undefined) closes.set(open, i);
     }
   }
+  // Skip balanced return types and constraints. Stop at the next member,
+  // including newline-separated methods without an explicit semicolon.
+  const scopeEnd = (start: number, container = false): number => {
+    for (let i = start; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (container) {
+        if (t.p === 123) return closes.get(i) ?? tokens.length;
+        i = closes.get(i) ?? i;
+        continue;
+      }
+      if (t.p === 59 || t.p === 44 || t.p === 125 || t.p === 41 || t.p === 93 ||
+          (t.p === 62 && tokens[i - 1]?.p !== 61)) return i;
+      const prev = tokens[i - 1];
+      const next = tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)];
+      if (t.id && (next?.p === 40 || next?.p === 60 || next?.p === 58) &&
+          (prev?.id || prev?.s || prev?.n || prev?.p === 41 || prev?.p === 93 || prev?.p === 125 ||
+            (prev?.p === 62 && tokens[i - 2]?.p !== 61)) &&
+          t.id !== 'import' && /[\r\n]\s*$/.test(text.slice(0, t.start))) return i;
+      i = closes.get(i) ?? i;
+    }
+    return tokens.length;
+  };
+  for (const [open, close] of closes) {
+    const generic = tokens[open].p === 60;
+    const kind = tokens[open - 2]?.id;
+    const container = generic && (kind === 'interface' || kind === 'class' || tokens[open - 1]?.id === 'class');
+    if (generic) {
+      if (!container && kind !== 'type' && tokens[close + 1]?.p !== 40) continue;
+    } else if (tokens[open].p !== 40 || tokens[open - 1]?.id === 'import') continue;
+    let end: number | undefined;
+    for (let j = open + 1; j < close; j++) {
+      if (j === open + 1 || tokens[j - 1].p === 44) {
+        let k = j;
+        const modifiers = generic ? TYPE_PARAMETER_MODIFIERS : MEMBER_MODIFIERS;
+        while (tokens[k]?.id && modifiers.has(tokens[k].id!) && tokens[k + 1]?.id) k++;
+        if (!generic && tokens[k]?.p === 46) k += 3;
+        const binding = tokens[k];
+        if (!generic && binding?.id && k + 1 !== close && ![44, 58, 63].includes(tokens[k + 1]?.p ?? 0)) continue;
+        end ??= scopeEnd(close + 1, container);
+        if (binding?.id) reserve(open, end, binding.id, !generic);
+        else if (!generic && (binding?.p === 123 || binding?.p === 91)) {
+          // Only binding names in the pattern are visible, not property keys
+          // or the identifiers in the parameter's type annotation.
+          const patternEnd = closes.get(k) ?? close;
+          for (let p = k + 1; p < patternEnd; p++) {
+            const name = tokens[p].id;
+            if (name && tokens[p + 1]?.p !== 58) reserve(open, end, name, true);
+          }
+        }
+      }
+      j = closes.get(j) ?? j;
+    }
+  }
+  for (let i = 1; i < tokens.length; i++) {
+    const name = tokens[i].id;
+    if (name && (tokens[i - 1].id === 'infer' || (tokens[i - 1].p === 91 && tokens[i + 1]?.id === 'in'))) {
+      const bracket = closes.get(i - 1);
+      reserve(i - 1, bracket === undefined ? tokens.length : scopeEnd(bracket + 1), name);
+    }
+  }
+}
+
+function scanReferenceNames(text: string, visit: (name: string) => void, tokens = tokenizeDeclaration(text)): void {
+  const isLocal = declarationLocals(tokens);
   for (let i = 0; i < tokens.length; i++) {
     const name = tokens[i].id;
     if (!name || isLocal(name, i)) continue;
@@ -1740,8 +1834,7 @@ function reserveGlobalReferences(
     topLevel.set(file, names);
   }
   for (const inline of inlineNames.values()) {
-    for (const name of inline.types) allocatable.add(name);
-    for (const name of inline.values) allocatable.add(name);
+    for (const site of inline.sites) for (const name of site.names) allocatable.add(name);
   }
   const isCandidate = (name: string): boolean => {
     if (allocatable.has(name)) return true;
@@ -1755,7 +1848,7 @@ function reserveGlobalReferences(
     for (const d of modules.get(file)!.decls) {
       scanReferenceNames(d.raw, name => {
         if (!own.has(name) && isCandidate(name)) (mentioned ||= new Set()).add(name);
-      }, usedGlobalNames, inlineNames.get(d));
+      }, inlineNames.get(d)?.tokens);
     }
     if (!mentioned) continue;
     const found = globalReferences(modules.get(file)!.source, name => mentioned!.has(name), bindCache) ?? mentioned;
@@ -2596,17 +2689,28 @@ function assembleBundle(
         inlineTargets.push([target.path, member]);
         let inline = inlineNames.get(d);
         if (!inline) {
-          inline = { types: new Set(), values: new Set(), sites: new Map(), shadowed: new Set(), tokens: tokenizeDeclaration(d.raw) };
+          inline = { sites: [], scopes: [], tokens: tokenizeDeclaration(d.raw) };
           inlineNames.set(d, inline);
         }
         const { tokens } = inline;
         while (index < tokens.length && tokens[index].start !== start) index++;
         const names = new Set<string>();
         inlineBindingNames(modules, target.path, member, names);
-        inline.sites.set(index, names);
-        const group = tokens[index - 1]?.id === 'typeof' ? inline.values : inline.types;
-        for (const name of names) group.add(name);
+        inline.sites.push({ index, names, shadowed: new Set() });
       });
+    }
+    if (!mod.decls.some(d => inlineNames.has(d))) continue;
+    // Accumulate merged namespace bodies before reading any site's bindings.
+    const merged = new Map<string, Set<string>>();
+    for (const d of mod.decls) {
+      const inline = inlineNames.get(d);
+      if (inline || d.kind === 'namespace' || (d.kind === 'other' && d.raw.includes('module'))) {
+        declarationLocals(inline?.tokens ?? tokenizeDeclaration(d.raw), merged, inline?.scopes);
+      }
+    }
+    for (const d of mod.decls) {
+      const inline = inlineNames.get(d);
+      if (inline) collectInlineScopes(d.raw, inline, usedGlobalNames);
     }
   }
   reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, usedGlobalNames, bindCache, inlineNames);
@@ -3973,25 +4077,38 @@ function assembleBundle(
   // The resolver matches the original path, which may differ after rebasing.
   const externalQueries = new Set<string>();
   const extraBindings = new Map<ExtBindingRec, ExtBindingRec[]>();
-  const resolveInlineExportForQuery = (decl: DeclRec) => (targetFile: string, memberName: string): { globalName: string } | null => {
-    const r = resolveSymbol(targetFile, memberName, new Set(), true);
-    if (!r) return null;
-    if (r.entity.tag === 'internal' || r.entity.tag === 'ns') return { globalName: r.entity.globalName };
-    const impName = r.entity.extKind === 'default' ? 'default' : r.entity.imported;
-    const rec = ensureExtBinding(r.entity.spec, r.entity.extKind, impName, memberName, true, r.entity.attrs);
-    // A pre-existing import may use a different spelling from the query member.
-    const shadowed = inlineNames.get(decl)?.shadowed;
-    if (shadowed?.has(rec.globalLocal)) {
-      const alternatives = extraBindings.get(rec) ?? [];
-      const existing = alternatives.find(it => !shadowed.has(it.globalLocal));
-      if (existing) return { globalName: existing.globalLocal };
-      let globalLocal = allocateName(memberName);
-      while (shadowed.has(globalLocal)) globalLocal = allocateName(memberName);
-      alternatives.push({ ...rec, globalLocal, isType: true });
-      extraBindings.set(rec, alternatives);
-      return { globalName: globalLocal };
-    }
-    return { globalName: rec.globalLocal };
+  const resolveInlineExportForQuery = (decl: DeclRec) => {
+    const inline = inlineNames.get(decl);
+    let ordinal = 0;
+    return (targetFile: string, memberName: string): InlineResolution => {
+      const site = inline?.sites[ordinal++];
+      if (!inline || !site || site.index >= inline.tokens.length) {
+        return { unsafe: `Cannot determine the scope of inline import "${memberName}"` };
+      }
+      const { shadowed } = site;
+      const r = resolveSymbol(targetFile, memberName, new Set(), true);
+      if (!r) return null;
+      if (r.entity.tag === 'internal' || r.entity.tag === 'ns') {
+        if (shadowed.has(r.entity.globalName)) {
+          return { unsafe: `Inlining "${memberName}" as "${r.entity.globalName}" would capture a nested binding` };
+        }
+        return { globalName: r.entity.globalName };
+      }
+      const impName = r.entity.extKind === 'default' ? 'default' : r.entity.imported;
+      const rec = ensureExtBinding(r.entity.spec, r.entity.extKind, impName, memberName, true, r.entity.attrs);
+      // A pre-existing import may use a different spelling from the query member.
+      if (shadowed.has(rec.globalLocal)) {
+        const alternatives = extraBindings.get(rec) ?? [];
+        const existing = alternatives.find(it => !shadowed.has(it.globalLocal));
+        if (existing) return { globalName: existing.globalLocal };
+        let globalLocal = allocateName(memberName);
+        while (shadowed.has(globalLocal)) globalLocal = allocateName(memberName);
+        alternatives.push({ ...rec, globalLocal, isType: true });
+        extraBindings.set(rec, alternatives);
+        return { globalName: globalLocal };
+      }
+      return { globalName: rec.globalLocal };
+    };
   };
 
   for (const file of order) {
