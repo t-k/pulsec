@@ -9,8 +9,9 @@ const { native, buildNativeOpts, decodeRawAnalysis } = require('./decode.cjs') a
   buildNativeOpts: (options?: AnalyzerTypes.AnalyzeOptions) => number;
   decodeRawAnalysis: (raw: Uint32Array, source: string | Uint8Array) => AnalyzerTypes.ModuleAnalysis;
 };
-const { FastModuleResolver, normalizeVirtualPath, toPosix } = require('./resolver.cjs') as {
+const { FastModuleResolver, normalizeVirtualPath, virtualKey, toPosix } = require('./resolver.cjs') as {
   FastModuleResolver: typeof AnalyzerTypes.FastModuleResolver;
+  virtualKey: (file: string, keys: object) => string;
   normalizeVirtualPath: (p: string) => string;
   toPosix: (p: string) => string;
 };
@@ -28,7 +29,7 @@ interface InternalResolver extends AnalyzerTypes.FastModuleResolver {
   configFiles?: ReadonlySet<string>;
   dirCache?: Map<string, { files?: Set<string>; dirs?: Set<string> } | null>;
   invalidateDirs?: (dirs: Iterable<string>) => void;
-  reloadTsconfig?: () => void;
+  reloadTsconfig?: (updates?: Record<string, string | Uint8Array | null> | null) => void;
   canonicalPath?: (file: string) => string;
   resolvesToMissing?: (fromFile: string, spec: string, mode: 'import' | 'require', missing: string) => boolean;
 }
@@ -330,7 +331,7 @@ class DependencyGraph {
 
   /** The name under which the graph knows `file`. */
   _key(file: string): string {
-    if (this.fileMap) return normalizeVirtualPath(file);
+    if (this.fileMap) return virtualKey(file, this.fileMap);
     const abs = toPosix(path.resolve(file));
     if (this.nodes.has(abs)) return abs;
     return typeof this.resolver?.canonicalPath === 'function' ? this.resolver.canonicalPath(abs) : abs;
@@ -1137,7 +1138,10 @@ class DependencyGraph {
     opts: { files?: Record<string, string | Uint8Array | null>; pruneOrphans?: boolean } = {}
   ): this {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
-    const updatedFiles = opts.files ? normalizeFileMap(opts.files) : null;
+    let updatedFiles = normalizeFileMap(opts.files);
+    if (updatedFiles && this.fileMap) {
+      updatedFiles = Object.fromEntries(Object.entries(updatedFiles).map(([file, value]) => [this._key(file), value]));
+    }
     const hasOwn = (obj: object, k: string): boolean => Object.prototype.hasOwnProperty.call(obj, k);
     const kindOnDisk = (p: string): 'file' | 'dir' | 'none' => {
       try {
@@ -1149,7 +1153,6 @@ class DependencyGraph {
         return 'none';
       }
     };
-    this._missingDependents.clear();
     const changedKeySet = new Set(list.map((f) => this._key(f)));
     if (!this.fileMap) {
       // A symlink that was created, removed or pointed elsewhere is known to the listings by its own name.
@@ -1168,14 +1171,15 @@ class DependencyGraph {
     const isManifest = (key: string): boolean => {
       const base = path.posix.basename(key);
       return base === 'package.json' || /^tsconfig.*\.json$/.test(base) ||
-        this.resolver.configFiles?.has(key) ||
-        Boolean(this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key);
+        this.resolver.configFiles?.has(toPosix(path.resolve(key))) ||
+        Boolean(this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === toPosix(path.resolve(key)));
     };
     const manifestChanged = changedKeys.some(isManifest);
     // First, because it throws when the tsconfig cannot be read: the graph is still as it was then.
     if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
-      this.resolver.reloadTsconfig();
+      this.resolver.reloadTsconfig(updatedFiles);
     }
+    this._missingDependents.clear();
     // Which changed entries existed (and as file vs dir) before this update: a file or directory
     // that appears, disappears, or changes kind can change how any specifier resolves (tsconfig `paths`
     // with several targets, `exports` / `imports` maps, `index.*`, a nearer `node_modules`), so it

@@ -60,6 +60,29 @@ test('a JSX element after a keyword stays a separate token', () => {
   }
 });
 
+test('module and namespace calls survive ambient declaration erasure', () => {
+  for (const name of ['module', 'namespace']) {
+    const source = `declare function ${name}(): void; ${name}();`;
+    const file = 'x.mts';
+    // pulsec adds a module marker to .mts files without runtime exports.
+    const code = compile(source, { file }).code.replace(/export \{\};\s*$/, '');
+    assert.deepEqual(inspect(ts, code, file), inspect(ts, reference(source, file), file), source);
+  }
+});
+
+test('erased declarations separate object initializers from following expressions', () => {
+  for (const declaration of [
+    'namespace N { type T = number; }',
+    'declare namespace N { type T = number; }',
+    'interface T {}',
+    'type T = number;',
+  ]) {
+    for (const expression of ['[0]', '(0)', '`text`', '/x/.test("x")', '+1', '-1']) {
+      sameAsTypeScript(`export const x = {}\n${declaration}\n${expression};`, 'x.mts');
+    }
+  }
+});
+
 test('contextual words bound as variables stay on the native route', () => {
   for (const word of ['as', 'type', 'namespace', 'satisfies']) {
     const source = `export function f(preload: any) {\n  const ${word} = (preload as any)?.${word};\n  let { a: [${word}2] } = preload;\n  return typeof ${word} !== "string" || ${word}.length > 0 ? ${word} : ${word}2;\n}\n`;

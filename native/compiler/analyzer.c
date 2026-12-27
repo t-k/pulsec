@@ -7583,7 +7583,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   /* Skip shebang `#!...` */
   if (ctx.pos + 1U < len && src[ctx.pos] == '#' && src[ctx.pos + 1U] == '!') {
     ctx.pos += 2U;
-    while (ctx.pos < len && !js_is_ascii_nl(src[ctx.pos])) {
+    while (ctx.pos < len && !js_is_ascii_nl(src[ctx.pos]) && !js_is_utf8_ls_ps(src, ctx.pos, len)) {
       if (src[ctx.pos] >= 0x80U) ctx.non_ascii = true;
       ctx.pos++;
     }

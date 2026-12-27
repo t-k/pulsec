@@ -76,6 +76,8 @@ interface ExcludeMatcher {
 }
 
 interface EffectiveTsconfig {
+  paths?: { value: unknown; baseDir: string }
+  baseUrl?: { value: string; baseDir: string }
   files?: { value: unknown[]; baseDir: string }
   include?: { value: unknown[]; baseDir: string }
   exclude?: { value: unknown[]; baseDir: string }
@@ -100,6 +102,8 @@ interface TsconfigJsonShape {
   include?: unknown
   exclude?: unknown
   compilerOptions?: {
+    paths?: unknown
+    baseUrl?: unknown
     outDir?: unknown
   }
 }
@@ -690,10 +694,17 @@ function loadEffectiveTsconfig(
           continue
         }
         const target = resolve(cfgDir, ref.path)
-        visit(target.endsWith('.json') ? target : join(target, 'tsconfig.json'))
+        const referenced = visit(target.endsWith('.json') ? target : join(target, 'tsconfig.json'))
+        if (referenced.paths) complete = false
       }
     } else if (parsed.references !== undefined) {
       complete = false
+    }
+    if (parsed.compilerOptions?.paths !== undefined) {
+      merged.paths = { value: parsed.compilerOptions.paths, baseDir: cfgDir }
+    }
+    if (typeof parsed.compilerOptions?.baseUrl === 'string') {
+      merged.baseUrl = { value: parsed.compilerOptions.baseUrl, baseDir: cfgDir }
     }
     if (Array.isArray(parsed.files)) {
       merged.files = { value: parsed.files, baseDir: cfgDir }
@@ -769,6 +780,35 @@ export function collectTs7Probes(
       }
       if (value.includes('${')) complete = false
       return { value, baseDir }
+    }
+
+    // --listFiles only reports the winner. Watch sibling extensions and directory
+    // entry points for every substitution, including currently missing candidates.
+    if (effective.paths) {
+      const paths = effective.paths.value
+      let base = effective.paths.baseDir
+      if (effective.baseUrl) {
+        const url = configPath(effective.baseUrl.value, effective.baseUrl.baseDir)
+        base = resolve(url.baseDir, url.value)
+      }
+      if (!paths || typeof paths !== 'object' || Array.isArray(paths)) complete = false
+      else for (const targets of Object.values(paths)) {
+        if (!Array.isArray(targets)) {
+          complete = false
+          continue
+        }
+        for (const target of targets) {
+          if (typeof target !== 'string' || target.includes('*')) {
+            complete = false
+            continue
+          }
+          const path = configPath(target, base)
+          const candidate = resolve(path.baseDir, path.value)
+          probeEntries(probes, entries, dirname(candidate))
+          probeEntries(probes, entries, candidate)
+          probeReadFile(probes, seen, join(candidate, 'package.json'))
+        }
+      }
     }
 
     const excludeMatchers: ExcludeMatcher[] = []

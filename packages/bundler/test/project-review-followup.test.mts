@@ -1667,3 +1667,23 @@ test('namespace fallback respects the JSX runtime from tsconfig', () => {
   assert.match(code, /custom\/jsx-runtime/);
   assert.doesNotMatch(code, /react\/jsx-runtime/);
 });
+
+test('a large TSX value namespace falls back to the compiler', () => {
+  const files = { 'main.tsx': 'export namespace N { export const x = 42; } globalThis.result = N.x;'.padEnd(1048577) };
+  const { code } = bundle({ entry: 'main.tsx', files, format: 'iife' });
+  const context = {};
+  vm.runInNewContext(code, context);
+  assert.equal(context.result, 42);
+});
+
+test('compiler fallback handles more than 64 distinct TypeScript modules', () => {
+  const files = { 'main.js': '' };
+  for (let i = 0; i < 65; i++) {
+    files['main.js'] += `import "./m${i}.ts";\n`;
+    files[`m${i}.ts`] = 'export namespace N { export const x = 1; } globalThis.total += N.x; export default interface D { d: number }';
+  }
+  const { code } = bundle({ entry: 'main.js', files, format: 'iife' });
+  const context = { total: 0 };
+  vm.runInNewContext(code, context);
+  assert.equal(context.total, 65);
+});

@@ -477,3 +477,18 @@ test('JSX child tags and comparisons inside JSX expressions have separate scopes
     assert.deepEqual(scan(text, 'a.tsx').map(d => d.fix?.start), [text.lastIndexOf('debugger')], text)
   }
 })
+
+test('lintText retains native no-debugger reports on exit 2 without the TS API', { skip }, t => {
+  const cwd = workspace(t, ts7)
+  const engine = new URL('../dist/engine.mjs', import.meta.url).href
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { lintText, noDebugger } from ${JSON.stringify(engine)}
+    const diagnostics = lintText('outer: { debugger; }', { rules: [noDebugger] })
+    console.log(JSON.stringify(diagnostics.map(d => [d.ruleId, d.start, d.end])))
+  `], {
+    cwd, encoding: 'utf8',
+    env: { ...process.env, PULSEC_TS_PATH: join(cwd, 'node_modules/typescript'), PULSEC_CHECK_C_BIN: bin },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout), [['no-debugger', 9, 18]])
+})

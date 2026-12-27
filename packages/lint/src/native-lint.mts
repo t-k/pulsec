@@ -148,6 +148,14 @@ function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagn
     const result = invoke(bin)
     // A project override may decline even the synthetic single-file config.
     if (result.status !== 2 || bin !== process.env.PULSEC_CHECK_C_BIN) return result
+    if (args[0] === 'lint') {
+      try {
+        const reports: unknown = JSON.parse(result.stdout)
+        if (Array.isArray(reports) && reports.some(entry => entry?.ruleId === 'no-debugger')) return result
+      } catch {
+        // Retry with the bundled binary if the override declined without usable JSON.
+      }
+    }
     const bundled = resolveNativeCheckCBin({ env: {} })
     if (!bundled || bundled === bin) return result
     bin = bundled
@@ -165,17 +173,19 @@ function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagn
     }))
     writeFileSync(join(dir, base), text)
     const result = run(['lint', '-p', config, '--rule', 'no-debugger', '--json'])
-    if (result.status !== 0 && result.status !== 1) return []
+    if (result.status !== 0 && result.status !== 1 && result.status !== 2) return []
     const entries: unknown = JSON.parse(result.stdout)
     if (!Array.isArray(entries) || !entries.length) return []
     const ast = run(['check', '--v2-dump-ast', '-p', config])
-    if (ast.status !== 0) return []
-    const [{ nodes }] = JSON.parse(ast.stdout) as { nodes: { k: string, end: number }[] }[]
-    const ends = new Set<number>()
-    for (const node of nodes) {
-      if (node.k === 'KindDebuggerStatement') ends.add(node.end)
+    let ends: Set<number> | undefined
+    if (ast.status === 0) {
+      try {
+        const [{ nodes }] = JSON.parse(ast.stdout) as { nodes: { k: string, end: number }[] }[]
+        ends = new Set(nodes.filter(node => node.k === 'KindDebuggerStatement').map(node => node.end))
+      } catch {
+        // Keep reported diagnostics without offering unconfirmed edits.
+      }
     }
-    if (!ends.size) return []
     const cache = new Map([[fileName, text]])
     const diagnostics: LintDiagnostic[] = []
     const trivia = /\s+|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*/y
@@ -192,8 +202,10 @@ function scanNativeDebuggerStatements(fileName: string, text: string): LintDiagn
       while (trivia.test(text)) next = trivia.lastIndex
       const end = text[next] === ';' ? next + 1 : start + 8
       // v2 offsets are UTF-8 bytes excluding the BOM.
-      if (!ends.has(Buffer.byteLength(text.slice(text.startsWith('\ufeff') ? 1 : 0, end)))) continue
-      diagnostics.push(debuggerDiagnostic(fileName, start, end, line, col))
+      if (ends && !ends.has(Buffer.byteLength(text.slice(text.startsWith('\ufeff') ? 1 : 0, end)))) continue
+      const diagnostic = debuggerDiagnostic(fileName, start, end, line, col)
+      if (!ends) delete diagnostic.fix
+      diagnostics.push(diagnostic)
     }
     return diagnostics
   } catch {

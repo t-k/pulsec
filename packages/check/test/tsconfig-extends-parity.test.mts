@@ -6,24 +6,25 @@ import vite from '../../vite/dist/tsconfig-extends.cjs'
 import analyzer from '../../analyzer/dist/tsconfig-extends.cjs'
 
 const root = resolve('node_modules/@scope/cfg')
-const exportsCases: [string, unknown, string, string | null][] = [
-  ['require over import', { import: './esm.json', require: './cjs.json' }, '.', './cjs.json'],
-  ['import only', { import: './esm.json' }, '.', null],
-  ['types first', { types: './types.json', require: './cjs.json', default: './default.json' }, '.', './types.json'],
-  ['manifest order', { default: './d.json', node: './n.json', require: './r.json' }, '.', './d.json'],
-  ['array fallback', [{ import: './e.json' }, '../bad', { node: './n.json' }], '.', './n.json'],
-  ['array block', [null, './later.json'], '.', null],
-  ['conditional block', { require: null, default: './later.json' }, '.', null],
-  ['exact block', { './base': null, './*': './*.json' }, './base', null],
-  ['exact match', { './*': './*.json', './base': './exact.json' }, './base', './exact.json'],
-  ['prefix wins', { './*base': './short.json', './cfg/*': { require: './*.json' } }, './cfg/base', './base.json'],
-  ['suffix wins', { './*': './short.json', './*.json': './configs/*' }, './base.json', './configs/base'],
-  ['unmatched', { './other': './other.json' }, './base', null],
-  ['root only', './root.json', './base', null],
-  ['traversal', './../outside.json', '.', null],
-  ['unsafe capture', { './*': './*.json' }, './../outside', null],
-  ['control byte', './bad\0.json', '.', null],
-  ['nested dependency', './node_modules/foo.json', '.', null],
+const exportsCases: [string, unknown, string, string[]][] = [
+  ['require over import', { import: './esm.json', require: './cjs.json' }, '.', ['./cjs.json']],
+  ['import only', { import: './esm.json' }, '.', []],
+  ['types first', { types: './types.json', require: './cjs.json', default: './default.json' }, '.', ['./types.json', './cjs.json', './default.json']],
+  ['manifest order', { default: './d.json', node: './n.json', require: './r.json' }, '.', ['./d.json', './n.json', './r.json']],
+  ['array fallback', [{ import: './e.json' }, '../bad', { node: './n.json' }], '.', ['./n.json']],
+  ['nested stop', { types: ['./first.json', null], require: './later.json' }, '.', ['./first.json']],
+  ['array block', [null, './later.json'], '.', []],
+  ['conditional block', { require: null, default: './later.json' }, '.', []],
+  ['exact block', { './base': null, './*': './*.json' }, './base', []],
+  ['exact match', { './*': './*.json', './base': './exact.json' }, './base', ['./exact.json']],
+  ['prefix wins', { './*base': './short.json', './cfg/*': { require: './*.json' } }, './cfg/base', ['./base.json']],
+  ['suffix wins', { './*': './short.json', './*.json': './configs/*' }, './base.json', ['./configs/base']],
+  ['unmatched', { './other': './other.json' }, './base', []],
+  ['root only', './root.json', './base', []],
+  ['traversal', './../outside.json', '.', []],
+  ['unsafe capture', { './*': './*.json' }, './../outside', []],
+  ['control byte', './bad\0.json', '.', []],
+  ['nested dependency', './node_modules/foo.json', '.', []],
 ]
 const candidateCases: [string, object, string, string[]][] = [
   ['extensionless field', { tsconfig: './strict', main: 'index.js' }, '.', ['strict.json', 'strict', 'tsconfig.json']],
@@ -51,7 +52,7 @@ for (const [name, api] of Object.entries({ check, vite, analyzer })) {
     }
   })
   for (const [label, field, subpath, expected] of exportsCases) {
-    test(name + ' exports ' + label, () => assert.equal(api.resolveConfigExport(field, subpath), expected))
+    test(name + ' exports ' + label, () => assert.deepEqual(api.resolveConfigExport(field, subpath), expected))
   }
   for (const [label, manifest, subpath, expected] of candidateCases) {
     test(name + ' candidates ' + label, () => {
@@ -77,4 +78,30 @@ test('analyzer reloads a virtual package config when a higher-priority candidate
   fileMap[preferred] = '{"compilerOptions":{"baseUrl":"./new"}}'
   instance.reloadTsconfig()
   assert.equal(instance.tsconfig.baseUrl, resolve(pkg, 'new'))
+})
+
+test('missing types target falls through to require as in TypeScript', async () => {
+  const { default: ts } = await import('typescript')
+  const field = { types: './missing.json', require: './base.json' }
+  const config = resolve('tsconfig.json')
+  const missing = resolve(root, 'missing.json')
+  const base = resolve(root, 'base.json')
+  const files = new Map([
+    [resolve(root, 'package.json'), JSON.stringify({ exports: field })],
+    [base, '{"compilerOptions":{"strict":true}}'],
+  ])
+  const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg', files: ['main.ts'] }, {
+    useCaseSensitiveFileNames: true, readDirectory: () => [],
+    fileExists: file => files.has(resolve(file)), readFile: file => files.get(resolve(file)),
+  }, resolve('.'), {}, config)
+  assert.deepEqual(parsed.errors, [])
+  assert.equal(parsed.options.strict, true)
+  for (const api of [check, vite, analyzer]) {
+    assert.deepEqual(api.packageTsconfigCandidates(root, { exports: field }, '.'), [missing, base])
+  }
+  const { default: resolver } = await import('../../analyzer/dist/resolver.cjs')
+  const fileMap = Object.fromEntries([...files, [config, '{"extends":"@scope/cfg"}']].map(([k, v]) => [k.replaceAll('\\', '/'), v]))
+  const instance = resolver.createResolver({ tsconfig: config, fileMap })
+  assert.ok(instance.configFiles.has(missing.replaceAll('\\', '/')))
+  assert.ok(instance.configFiles.has(base.replaceAll('\\', '/')))
 })

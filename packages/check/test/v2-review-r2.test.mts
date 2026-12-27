@@ -8,13 +8,13 @@ import test from 'node:test'
 const bin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 const skip = existsSync(bin) ? false : 'pulsec-check-c binary not built'
 
-function check(name: string, source: string, code: number | 'unsupported' = 0) {
+function check(name: string, source: string, code: number | 'unsupported' = 0, exactOptionalPropertyTypes?: boolean) {
   test(name, { skip }, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'pulsec-review-r2-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const config = join(dir, 'tsconfig.json')
     writeFileSync(config, JSON.stringify({
-      compilerOptions: { strict: true, noEmit: true, target: 'ES2022', module: 'ESNext', types: [] },
+      compilerOptions: { strict: true, exactOptionalPropertyTypes, noEmit: true, target: 'ES2022', module: 'ESNext', types: [] },
       files: ['main.ts'],
     }))
     writeFileSync(join(dir, 'main.ts'), source)
@@ -190,5 +190,15 @@ for (const literal of ['""', 'false', '0', '0n']) {
       const empty = ${literal};
       export function f(x: typeof empty | null): 1 { ${body} }
     `)
+  }
+}
+
+for (const optional of ['', '?']) {
+  for (const exact of [false, true]) {
+    check(`defer predicate assignment to guard${optional} with exactOptionalPropertyTypes=${exact}`, `
+      export function set(o: { guard${optional}: (x: unknown) => x is string }) {
+        o.guard = function (x) { return true; };
+      }
+    `, 'unsupported', exact)
   }
 }

@@ -82,6 +82,10 @@ check("NEON lane reduction", tail, "".join(reduction.split()))
 plain, conditional = re.sub(r"\s+", "", scalar).split("if(check_cjs&&")
 if not plain.startswith("for(unsignedi=0;i<16U;i++){uint8_tc=p[i];uint8_tn=p[i+1U];"):
     raise SystemExit("analyzer.c scalar lane iteration or load offset changed")
+# The pair sets alone cannot distinguish a disjunction from a conjunction.
+esm_condition = "if ((c == 'i' && n == 'm') || (c == 'f' && (n == 'u' || n == 'o')) || (c == 'a' && n == 's')) return i;"
+if not plain.endswith("".join(esm_condition.split())):
+    raise SystemExit("analyzer.c scalar im/fu/fo/as disjunction changed")
 for mode, vector, fallback in [("esm", base, plain), ("cjs", extra, conditional)]:
     pairs = set()
     expressions = re.findall(r"hits=([^;]+);", vector)
@@ -146,7 +150,8 @@ with tempfile.TemporaryDirectory() as directory:
         scan.restype = ctypes.c_uint
         for lane in range(16):
             for token, cjs, tsx, stop in [(b"<", False, True, lane), (b"<", False, False, 16),
-                                          (b"im", False, False, lane), (b"re", True, False, lane)]:
+                                          (b"re", True, False, lane),
+                                          *((pair, False, False, lane) for pair in (b"cl", b"im", b"fu", b"fo", b"as"))]:
                 data = (b"x" * lane + token).ljust(17, b"x")
                 check(f"{name} {token} lane {lane}", scan(data, cjs, tsx), stop)
 PY

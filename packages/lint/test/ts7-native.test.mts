@@ -277,6 +277,6 @@ test('an invalid compiler override requires a working standalone parser', (t) =>
   assert.equal(applyFixes(text, found), '\ufeff"😀";;\r\nif (ok) ; else ;')
   const script = '\ufeff#!/usr/bin/env node\ndebugger;'
   assert.equal(scanDebuggerStatements('a.mjs', script)[0].start, script.indexOf('debugger'))
-  assert.deepEqual(scanDebuggerStatements('a.ts', 'const x = ; debugger;'), [])
+  assert.deepEqual(scanDebuggerStatements('a.ts', 'const x = ; debugger;').map(d => [d.ruleId, d.start, d.fix]), [['no-debugger', 12, undefined]])
   assert.deepEqual(readdirSync(cwd).filter(name => name.startsWith('pulsec-debugger-')), [])
 })

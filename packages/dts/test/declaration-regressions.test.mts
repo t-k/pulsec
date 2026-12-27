@@ -237,6 +237,7 @@ test('single bundle outputs preflight directory destinations in both APIs', asyn
 });
 
 for (const [kind, decl, use] of [
+  ['multiline conditional', 'type A<T> = T extends\n  Array<import("./dep").T> ? 1 : 2;', 'const n: import("./bundle").A<1[]> = 1;'],
   ['infer', 'type A<X> = X extends infer T ? import("./dep").T : never;', 'const n: import("./bundle").A<2> = 1;'],
   ['mapped', 'type A = { [T in "x"]: import("./dep").T };', 'const n: import("./bundle").A = { x: 1 };'],
   ['class', 'default class<T> { value: import("./dep").T }', 'import C from "./bundle"; declare const c: C<2>; const n: 1 = c.value;'],

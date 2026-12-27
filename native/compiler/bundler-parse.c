@@ -1342,7 +1342,7 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
   uint32_t pos = 0;
   if (len >= 3U && src[0] == 0xEFU && src[1] == 0xBBU && src[2] == 0xBFU) pos = 3U;
   if (pos + 1U < len && src[pos] == '#' && src[pos + 1U] == '!') {
-    while (pos < len && !js_is_ascii_nl(src[pos])) pos++;
+    while (pos < len && !js_is_ascii_nl(src[pos]) && !js_is_utf8_ls_ps(src, pos, len)) pos++;
   }
 
   bool regex_allowed = true;

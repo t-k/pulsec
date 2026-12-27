@@ -14,43 +14,42 @@ function splitPackageSpecifier(spec: string): { name: string, subpath: string } 
   return { name: parts.slice(0, count).join('/'), subpath: parts.length === count ? '.' : './' + parts.slice(count).join('/') }
 }
 
-// Undefined permits another branch. An explicit null blocks all fallbacks.
-type Target = string | null | undefined
-function target(value: unknown, capture?: string): Target {
-  if (value === null) return null
+// A null branch stops traversal, including fallbacks in enclosing conditions.
+function target(value: unknown, files: string[], capture?: string): boolean {
+  if (value === null) return true
   if (typeof value === 'string') {
     const file = capture === undefined ? value : value.replaceAll('*', () => capture)
-    return file.startsWith('./') && safePath(file.slice(2)) ? file : undefined
+    if (file.startsWith('./') && safePath(file.slice(2))) files.push(file)
+    return false
   }
-  if (typeof value !== 'object') return undefined
+  if (typeof value !== 'object') return false
   // TypeScript also enables types for config lookup. Manifest order determines priority.
   for (const [key, branch] of Object.entries(value)) {
     if (!Array.isArray(value) && !['require', 'types', 'node', 'default'].includes(key)) continue
-    const result = target(branch, capture)
-    if (result !== undefined) return result
+    if (target(branch, files, capture)) return true
   }
-  return undefined
+  return false
 }
 
-function matchExport(field: unknown, subpath: string): Target {
+function matchExport(field: unknown, subpath: string, files: string[]): boolean {
   if (field && typeof field === 'object' && !Array.isArray(field)) {
     const map = field as Record<string, unknown>
     const keys = Object.keys(map)
     if (keys.some(key => key.startsWith('.'))) {
-      if (Object.hasOwn(map, subpath)) return target(map[subpath])
+      if (Object.hasOwn(map, subpath)) return target(map[subpath], files)
       const patterns = keys.filter(key => key.startsWith('./') && key.includes('*'))
       patterns.sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
       for (const pattern of patterns) {
         const [prefix, suffix, extra] = pattern.split('*')
         if (extra !== undefined || subpath.length < pattern.length) continue
         if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
-          return target(map[pattern], subpath.slice(prefix.length, subpath.length - suffix.length))
+          return target(map[pattern], files, subpath.slice(prefix.length, subpath.length - suffix.length))
         }
       }
-      return undefined
+      return false
     }
   }
-  return subpath === '.' ? target(field) : undefined
+  return subpath === '.' && target(field, files)
 }
 
 function configKey(subpath: string): string | null {
@@ -59,9 +58,15 @@ function configKey(subpath: string): string | null {
   return safePath(path) ? './' + path : null
 }
 
-function resolveConfigExport(exportsField: unknown, subpath = '.'): string | null {
+function resolveConfigExport(exportsField: unknown, subpath = '.', retryJson = false): string[] {
   const key = configKey(subpath)
-  return key ? matchExport(exportsField, key) ?? null : null
+  const files: string[] = []
+  if (!key) return files
+  const blocked = matchExport(exportsField, key, files)
+  if (retryJson && !blocked && !files.length && key !== '.' && !key.endsWith('.json')) {
+    matchExport(exportsField, key + '.json', files)
+  }
+  return files
 }
 
 type Manifest = { exports?: unknown, tsconfig?: unknown, main?: unknown }
@@ -70,11 +75,7 @@ function packageTsconfigCandidates(root: string, pkg: Manifest, requested: strin
   const subpath = configKey(requested)
   if (!subpath || !pkg || typeof pkg !== 'object') return []
   if (pkg.exports != null) {
-    let file = matchExport(pkg.exports, subpath)
-    if (file === undefined && subpath !== '.' && !subpath.endsWith('.json')) {
-      file = resolveConfigExport(pkg.exports, subpath + '.json')
-    }
-    return file ? [resolve(root, file)] : []
+    return resolveConfigExport(pkg.exports, subpath, true).map(file => resolve(root, file))
   }
   const candidates = new Set<string>()
   function add(file: string) {

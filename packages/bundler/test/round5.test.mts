@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { analyzeModule } from '../../analyzer/dist/index.mjs';
 import { bundle, createBundler, createHmrRuntime } from '../dist/index.mjs';
 
 function evaluate(source, files, entry = 'main.mjs') {
@@ -331,3 +332,11 @@ test('dependency styles ignore application paths', () => {
   assert.match(result.cssAssets[0].code, /red/);
   assert.doesNotMatch(result.cssAssets[0].code, /blue/);
 });
+
+for (const separator of ['\u2028', '\u2029']) {
+  test(`shebang ends at U+${separator.codePointAt(0).toString(16)} in analysis and bundling`, () => {
+    const source = `#!x${separator}import "./dep.js";`;
+    assert.deepEqual(analyzeModule(source).imports.map(i => i.specifier), ['./dep.js']);
+    assert.equal(evaluate(source, { 'dep.js': 'globalThis.result = 42;' }), 42);
+  });
+}

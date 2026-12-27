@@ -39580,7 +39580,8 @@ static TypeId assignment(Checker *c, uint32_t i, uint32_t left, uint32_t right, 
     return target;
   }
   if (node(c, right).kind == KFunctionExpression && node(c, left).kind == KPropertyAccessExpression) {
-    V2Type expected = c->graph.types[target];
+    TypeId defined = without(c, target, TYPE_UNDEFINED);
+    V2Type expected = c->graph.types[defined];
     if (!plus && expected.signature && expected.signature->predicate && !expected.signature->asserts)
       return check_expr(c, right, target, left);
     TypeId self = synth_expr(c, child(c, left, 0));

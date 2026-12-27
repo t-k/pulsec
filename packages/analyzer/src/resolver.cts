@@ -213,14 +213,20 @@ function parseJsonc(text: string): unknown {
   return JSON.parse(out);
 }
 
+function virtualKey(file: string, keys: object): string {
+  const key = normalizeVirtualPath(file);
+  const has = (name: string) => keys instanceof Set ? keys.has(name) : Object.hasOwn(keys, name);
+  if (has(key)) return key;
+  const alternate = normalizeVirtualPath(path.isAbsolute(key) ? path.relative(process.cwd(), key) || '.' : path.resolve(key));
+  return has(alternate) ? alternate : key;
+}
+
 // Config chains can mix virtual files with files on disk.
 function configHost(files?: Record<string, string | Uint8Array> | null) {
   function lookup(file: string) {
     if (!files) return undefined;
-    const key = normalizeVirtualPath(file);
-    const relative = normalizeVirtualPath(path.relative(process.cwd(), file));
-    if (Object.hasOwn(files, key)) return files[key];
-    return Object.hasOwn(files, relative) ? files[relative] : undefined;
+    const key = virtualKey(file, files);
+    return Object.hasOwn(files, key) ? files[key] : undefined;
   }
   return {
     exists: (file: string) => lookup(file) !== undefined || fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true,
@@ -734,8 +740,7 @@ class FastModuleResolver {
     return compilePathsForTsconfig(this.tsconfig);
   }
 
-  _compileRootProjectScope(): CompiledRefProject | null {
-    const root = this.tsconfig;
+  _compileRootProjectScope(root = this.tsconfig, compiledPaths = this.compiledPaths): CompiledRefProject | null {
     if (!root || (!root.paths && !root.baseUrl && !root.references?.length)) return null;
     const files = root.files ? new Set(root.files.map((f) => toPosixPath(f))) : null;
     const include = root.include ? root.include.map((p) => compileTsconfigGlob(p, false)) : null;
@@ -744,7 +749,7 @@ class FastModuleResolver {
     return {
       configDir: root.configDir || process.cwd(),
       baseUrl: root.baseUrl,
-      compiledPaths: this.compiledPaths,
+      compiledPaths,
       files,
       include,
       exclude: root.exclude ? root.exclude.map((p) => compileTsconfigGlob(p, true)) : null,
@@ -752,8 +757,8 @@ class FastModuleResolver {
     };
   }
 
-  _compileRefProjects(): CompiledRefProject[] {
-    const refs = this.tsconfig?.references;
+  _compileRefProjects(config = this.tsconfig): CompiledRefProject[] {
+    const refs = config?.references;
     if (!refs || refs.length === 0) return [];
     const list: CompiledRefProject[] = refs.map((ref) => ({
       configDir: ref.configDir || process.cwd(),
@@ -793,14 +798,22 @@ class FastModuleResolver {
     if (this.fileMap && any) this._rebuildVirtualDirs();
   }
 
-  reloadTsconfig(): void {
+  reloadTsconfig(updates?: Record<string, string | Uint8Array | null> | null): void {
     if (this.tsconfigPath) {
+      let files = this.fileMap;
+      if (files && updates) {
+        files = Object.assign(Object.create(null) as NonNullable<typeof files>, files);
+        for (const [key, value] of Object.entries(updates)) {
+          if (value === null) delete files[key];
+          else files[key] = value;
+        }
+      }
       const configFiles = new Set<string>();
-      this.tsconfig = readProjectConfig(this.tsconfigPath, configFiles, configHost(this.fileMap));
-      this.configFiles = configFiles;
-      this.compiledPaths = this._compileTsconfigPaths();
-      this.compiledRefProjects = this._compileRefProjects();
-      this.rootProjectScope = this._compileRootProjectScope();
+      const tsconfig = readProjectConfig(this.tsconfigPath, configFiles, configHost(files));
+      const compiledPaths = compilePathsForTsconfig(tsconfig);
+      const compiledRefProjects = this._compileRefProjects(tsconfig);
+      const rootProjectScope = this._compileRootProjectScope(tsconfig, compiledPaths);
+      Object.assign(this, { tsconfig, configFiles, compiledPaths, compiledRefProjects, rootProjectScope });
     }
     this.ownerProjectCache.clear();
     this.resolveCache.clear();
@@ -919,7 +932,7 @@ class FastModuleResolver {
    * the project stays as the caller wrote it: the first path that is asked for fixes that spelling.
    */
   canonicalPath(filePath: string): string {
-    if (this.fileMap) return normalizeVirtualPath(filePath);
+    if (this.fileMap) return virtualKey(filePath, this.fileMap);
     const abs = path.resolve(filePath);
     const dir = path.dirname(abs);
     const base = path.basename(abs);
@@ -952,9 +965,9 @@ class FastModuleResolver {
   }
 
   fileExists(candidate: string): boolean {
-    if (this.assumedFile !== null && this._assumedName(candidate) === this.assumedFile) return true;
+    if (this.assumedFile !== null && this._assumedName(candidate) === this._assumedName(this.assumedFile)) return true;
     if (this.fileMap) {
-      return Object.prototype.hasOwnProperty.call(this.fileMap, normalizeVirtualPath(candidate));
+      return Object.prototype.hasOwnProperty.call(this.fileMap, virtualKey(candidate, this.fileMap));
     }
     const dir = path.dirname(candidate);
     const base = path.basename(candidate);
@@ -972,14 +985,15 @@ class FastModuleResolver {
   }
 
   _assumedName(candidate: string): string {
-    return this.fileMap ? normalizeVirtualPath(candidate) : toPosix(candidate);
+    return this.fileMap ? toPosix(path.resolve(candidate)) : toPosix(candidate);
   }
 
   dirExists(candidate: string): boolean {
-    if (this.assumedFile !== null && this.assumedFile.startsWith(`${this._assumedName(candidate)}/`)) return true;
+    if (this.assumedFile !== null && this._assumedName(this.assumedFile).startsWith(`${this._assumedName(candidate)}/`)) return true;
     if (this.fileMap) {
       const dir = path.posix.normalize(toPosix(candidate) || '.');
-      return this.virtualDirs ? this.virtualDirs.has(dir.length > 1 && dir.endsWith('/') ? dir.slice(0, -1) : dir) : false;
+      const key = dir.length > 1 && dir.endsWith('/') ? dir.slice(0, -1) : dir;
+      return this.virtualDirs ? this.virtualDirs.has(virtualKey(key, this.virtualDirs)) : false;
     }
     const dir = path.dirname(candidate);
     if (dir === candidate) return true;
@@ -993,7 +1007,7 @@ class FastModuleResolver {
     let data: PackageJsonData | null = null;
     try {
       if (this.fileMap) {
-        const raw = this.fileMap[normalizeVirtualPath(pkgJsonPath)];
+        const raw = this.fileMap[virtualKey(pkgJsonPath, this.fileMap)];
         if (raw !== undefined) {
           data = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8')) as PackageJsonData;
         }
@@ -1015,8 +1029,8 @@ class FastModuleResolver {
       if (this.runtimeOnly && isDeclarationFile(cand)) return null;
       if (!this.fileExists(cand)) return null;
       // An assumed file has the name that the caller asked about.
-      if (this.assumedFile !== null && this._assumedName(cand) === this.assumedFile) return this.assumedFile;
-      return this.fileMap ? normalizeVirtualPath(cand) : this.canonicalPath(cand);
+      if (this.assumedFile !== null && this._assumedName(cand) === this._assumedName(this.assumedFile)) return this.assumedFile;
+      return this.canonicalPath(cand);
     };
     if (directoryOnly) return this._probeIndex(basePath, accept);
 
@@ -1349,6 +1363,7 @@ module.exports = {
   parseJsonc,
   toPosix,
   normalizeVirtualPath,
+  virtualKey,
   isRelativeSpec,
   isBuiltinSpec,
 };

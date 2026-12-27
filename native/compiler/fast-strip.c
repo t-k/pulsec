@@ -3673,8 +3673,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
     if (stmt_start && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0) {
       const uint8_t kw = p->tok.kw;
       const bool in_ns = (p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_NAMESPACE);
+      /* A closing brace can end an object initializer followed by e.g. [0]. */
       const bool need_sep = p->has_runtime_stmt && prev_kind != TOK_EOF &&
-        !(prev_kind == TOK_PUNC && (prev_ch == ';' || prev_ch == '}' || prev_ch == '{'));
+        !(prev_kind == TOK_PUNC && (prev_ch == ';' || prev_ch == '{'));
       if (in_ns && kw != KW_EXPORT && kw != KW_TYPE && kw != KW_INTERFACE && kw != KW_DECLARE &&
           !tok_is_punc(p, '}')) ns_stack[sc->ns_depth - 1].has_value = true;
       if (kw == KW_USING) return false;
@@ -3708,6 +3709,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         if (p->tok.had_nl || p->tok.kind != TOK_ID) {
           if (!p->tok.had_nl && p->tok.kind == TOK_STR) return false;
           restore_mark(p, m);
+          p->has_runtime_stmt = true;
           goto normal_tok;
         }
         if (p->depth != 0 || is_ts_reserved_type_name(p) || !next_tok(p)) return false;

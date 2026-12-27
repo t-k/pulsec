@@ -1350,3 +1350,47 @@ test('TS 7 retries TS6305 after referenced declarations are built', t => {
   assert.deepEqual(project.check(), [])
   assert.deepEqual(createProject(options).check(), [])
 })
+
+test('TS 7 cache invalidates when a higher-priority paths candidate appears', t => {
+  const { dir, getInvocations } = enterFakeTs7Project(t, {
+    tsconfig: {
+      files: ['src/a.ts'],
+      compilerOptions: { module: 'ESNext', moduleResolution: 'bundler', paths: { q: ['./first/x', './second/x'] } },
+    },
+    files: {
+      'src/a.ts': 'import { x } from "q"; const y: string = x;',
+      'second/x.ts': 'export const x = "ok";',
+    },
+  })
+  mkdirSync(join(dir, 'first'))
+  const previous = process.env.FAKE_TSC_EXTRA_FILES
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_TSC_EXTRA_FILES
+    else process.env.FAKE_TSC_EXTRA_FILES = previous
+  })
+  process.env.FAKE_TSC_EXTRA_FILES = 'second/x.ts'
+  const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+  const project = createProject(options)
+  project.check()
+  createProject(options).check()
+  assert.equal(getInvocations().length, 1)
+  writeFileSync(join(dir, 'first/x.ts'), 'export const x = 1;')
+  process.env.FAKE_TSC_EXTRA_FILES = 'first/x.ts'
+  project.check()
+  assert.equal(getInvocations().length, 2)
+})
+
+test('TS 7 resolves inherited paths against baseUrl and declines wildcard substitutions', t => {
+  const { dir } = makeFakeTs7Project(t, { tsconfig: { extends: './config/base.json', files: ['src/a.ts'] } })
+  mkdirSync(join(dir, 'config'))
+  const collect = (target: string) => {
+    writeFileSync(join(dir, 'config/base.json'), JSON.stringify({
+      compilerOptions: { baseUrl: './lib', paths: { 'q/*': [target] } },
+    }))
+    return collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir)
+  }
+  const fixed = collect('./first/x')
+  assert.equal(fixed.complete, true)
+  assert.ok(fixed.probes.some(([kind, path]) => kind === 'entries' && path === join(dir, 'config/lib/first')))
+  assert.equal(collect('./first/*').complete, false)
+})

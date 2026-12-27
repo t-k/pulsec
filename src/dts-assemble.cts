@@ -1715,18 +1715,21 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
     for (const name of names) reserve(start, end, name);
   }
   const stack: number[] = [];
+  const memberOpens = new Set<number>();
   const closes = new Map<number, number>();
   for (let i = 0; i < tokens.length; i++) {
     const p = tokens[i].p;
-    if (p === 40 || p === 91 || p === 123 || p === 60) stack.push(i);
-    else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[i - 1]?.p !== 61)) {
+    if (p === 40 || p === 91 || p === 123 || p === 60) {
+      if (tokens[stack[stack.length - 1]]?.p === 123) memberOpens.add(i);
+      stack.push(i);
+    } else if (p === 41 || p === 93 || p === 125 || (p === 62 && tokens[i - 1]?.p !== 61)) {
       const open = stack.pop();
       if (open !== undefined) closes.set(open, i);
     }
   }
   // Skip balanced return types and constraints. Stop at the next member,
   // including newline-separated methods without an explicit semicolon.
-  const scopeEnd = (start: number, container = false): number => {
+  const scopeEnd = (start: number, open: number, container = false, alias = false): number => {
     for (let i = start; i < tokens.length; i++) {
       const t = tokens[i];
       if (container) {
@@ -1738,7 +1741,9 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
           (t.p === 62 && tokens[i - 1]?.p !== 61)) return i;
       const prev = tokens[i - 1];
       const next = tokens[i + (tokens[i + 1]?.p === 63 ? 2 : 1)];
-      if (t.id && (next?.p === 40 || next?.p === 60 || next?.p === 58) &&
+      if (alias && (t.id === 'export' || t.id === 'declare' || (t.id && DTS_DECL_KINDS.has(t.id) && tokens[i + 1]?.id)) &&
+          /[\r\n]/.test(text.slice(prev.end, t.start))) return i;
+      if (!alias && memberOpens.has(open) && t.id && (next?.p === 40 || next?.p === 60 || next?.p === 58) &&
           (prev?.id || prev?.s || prev?.n || prev?.p === 41 || prev?.p === 93 || prev?.p === 125 ||
             (prev?.p === 62 && tokens[i - 2]?.p !== 61)) &&
           t.id !== 'import' && /[\r\n]\s*$/.test(text.slice(0, t.start))) return i;
@@ -1762,7 +1767,7 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
         if (!generic && tokens[k]?.p === 46) k += 3;
         const binding = tokens[k];
         if (!generic && binding?.id && k + 1 !== close && ![44, 58, 63].includes(tokens[k + 1]?.p ?? 0)) continue;
-        end ??= scopeEnd(close + 1, container);
+        end ??= scopeEnd(close + 1, open, container, generic && kind === 'type' && tokens[close + 1]?.p === 61);
         if (binding?.id) reserve(open, end, binding.id, !generic);
         else if (!generic && (binding?.p === 123 || binding?.p === 91)) {
           // Only binding names in the pattern are visible, not property keys
@@ -1781,7 +1786,7 @@ function collectInlineScopes(text: string, inline: InlineNames, used: Set<string
     const name = tokens[i].id;
     if (name && (tokens[i - 1].id === 'infer' || (tokens[i - 1].p === 91 && tokens[i + 1]?.id === 'in'))) {
       const bracket = closes.get(i - 1);
-      reserve(i - 1, bracket === undefined ? tokens.length : scopeEnd(bracket + 1), name);
+      reserve(i - 1, bracket === undefined ? tokens.length : scopeEnd(bracket + 1, i - 1), name);
     }
   }
 }

@@ -835,3 +835,32 @@ test('R7 #30 exported namespace aliases introduce named exports', () => {
   assert.deepEqual(a.exports.map(e => e.name), ['Severity']);
   assert.deepEqual(a.requires, []);
 });
+
+test('virtual config updates validate the whole overlay before changing the graph', () => {
+  const c = '/v/tsconfig.json';
+  const config = (name: string) => JSON.stringify({ compilerOptions: { paths: { '@x': ['./' + name + '.ts'] } } });
+  const graph = buildDependencyGraph({ entry: '/v/main.ts', tsconfig: c, files: {
+    [c]: config('x'), '/v/main.ts': 'import "@x";', '/v/x.ts': '', '/v/y.ts': '',
+  } });
+  assert.throws(() => graph.update(c, { files: { [c]: '{', '/v/x.ts': null } }), /tsconfig/);
+  assert.equal(graph.fileMap[c], config('x'));
+  assert.equal(graph.fileMap['/v/x.ts'], '');
+  assert.deepEqual(graph.getDependents('/v/x.ts'), ['/v/main.ts']);
+  graph.update(c, { files: { [c]: config('y') } });
+  assert.deepEqual(graph.getDependents('/v/y.ts'), ['/v/main.ts']);
+});
+
+test('virtual paths return relative keys and track relative config dependencies', () => {
+  const tsconfig = 'v/tsconfig.json';
+  const files = { [tsconfig]: '{"compilerOptions":{"paths":{"@x":["./x.ts"]}}}', 'v/x.ts': '', 'v/main.ts': 'import "@x";' };
+  assert.equal(createResolver({ tsconfig, fileMap: files }).resolve('v/main.ts', '@x').path, 'v/x.ts');
+  const graph = buildDependencyGraph({ entry: 'v/main.ts', tsconfig, files: {
+    ...files, [tsconfig]: '{"extends":"./base.json"}', 'v/base.json': files[tsconfig], 'v/y.ts': '',
+  } });
+  const base = path.resolve('v/base.json');
+  graph.update(base, { files: { [base]: files[tsconfig].replace('x.ts', 'y.ts') } });
+  assert.deepEqual(graph.getDependents('v/y.ts'), ['v/main.ts']);
+  assert.equal(graph.fileMap['v/base.json'], files[tsconfig].replace('x.ts', 'y.ts'));
+  graph.update('v/y.ts', { files: { 'v/y.ts': null } });
+  assert.deepEqual(graph.getDependents('v/y.ts'), ['v/main.ts']);
+});
