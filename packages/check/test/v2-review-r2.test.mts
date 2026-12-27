@@ -721,3 +721,57 @@ check('r21b matching index value cannot supply a nested weak key', `
   interface D { tag(): { box: { s?: number } }; }
   class C implements D { tag(): { box: { [k: string]: number; n: number } } { return { box: { n: 0 } }; } }
 `, 'unsupported')
+
+for (const valid of [true, false]) {
+  for (const key of ['string', 'number']) {
+    check(`r22b implicit ${key} index valid=${valid}`, `
+      ${valid ? 'type Row =' : 'interface Row'} { n: number }
+      interface D { tag(): { [k: ${key}]: number; n: number } }
+      class C implements D { tag(): Row { return { n: 0 } } }
+    `, valid ? 0 : 'unsupported')
+  }
+  check(`r22b nested exact optional valid=${valid}`, `
+    interface D { tag(): { box: { n?: number } } }
+    class C implements D { tag(): { box: { n: undefined } } { return { box: { n: undefined } } } }
+  `, valid ? 0 : 'unsupported', !valid)
+  const input = valid ? 'unknown' : 'string'
+  check(`r22b returned function variance valid=${valid}`, `
+    declare function run(this: number, x: ${input}): number;
+    interface D { tag(): (this: number, x: ${valid ? 'string' : 'unknown'}) => number }
+    class C implements D { tag(): (this: number, x: ${input}) => number { return run } }
+  `, valid ? 0 : 'unsupported')
+  check(`r22b projected optional call valid=${valid}`, `
+    interface Methods { run?: () => string }
+    declare const run: Methods['run'];
+    const text: ${valid ? 'string | undefined' : 'string'} = run?.();
+  `, valid ? 0 : 2322)
+  check(`r22b optional weak result valid=${valid}`, `
+    interface D { tag(): { box?: { ${valid ? 'n' : 's'}?: number } } }
+    class C implements D { tag(): { box: { [k: string]: number; n: number } } { return { box: { n: 0 } } } }
+  `, valid ? 0 : 'unsupported')
+}
+
+for (const [actual, expected] of [['boolean', 'x is string'], ['x is string', 'x is string'], ['boolean', 'boolean']]) {
+  check(`r22b returned predicate ${actual} to ${expected}`, `
+    declare function run(this: number, x: unknown): ${actual};
+    interface D { tag(): (this: number, x: unknown) => ${expected} }
+    class C implements D { tag(): (this: number, x: unknown) => ${actual} { return run } }
+  `, actual === expected ? 0 : 'unsupported')
+}
+
+check('r22b explicit interface index', `
+  interface Row { [k: string]: number; n: number }
+  interface D { tag(): { [k: string]: number; n: number } }
+  class C implements D { tag(): Row { return { n: 0 } } }
+`)
+
+check('r22b exact optional permits explicit undefined', `
+  interface D { tag(): { box: { n?: number | undefined } } }
+  class C implements D { tag(): { box: { n: undefined } } { return { box: { n: undefined } } } }
+`, 0, true)
+
+check('r22b returned predicate must guard the same parameter', `
+  declare function run(this: number, x: unknown, y: unknown): y is string;
+  interface D { tag(): (this: number, x: unknown, y: unknown) => x is string }
+  class C implements D { tag(): (this: number, x: unknown, y: unknown) => y is string { return run } }
+`, 'unsupported')

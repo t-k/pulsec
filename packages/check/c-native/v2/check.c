@@ -41814,8 +41814,11 @@ static TypeId synth_call_optional(Checker *c, uint32_t i, uint32_t target) {
             return TYPE_POISON;
         return TYPE_ANY;
       }
-      if (c->graph.types[fn].kind == TYPE_INDEXED)
-        fn = without(c, concrete_projection(c, fn, 0), TYPE_UNDEFINED);
+      if (c->graph.types[fn].kind == TYPE_INDEXED) {
+        TypeId projected = concrete_projection(c, fn, 0);
+        fn = without(c, without(c, without(c, projected, TYPE_UNDEFINED), TYPE_NULL), TYPE_VOID);
+        nullable |= projected != fn;
+      }
       if (c->graph.types[fn].kind == TYPE_DEFERRED)
         fn = expand_alias(c, fn);
       V2Type choices = c->graph.types[fn];
@@ -51520,6 +51523,9 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
   if (a == b)
     return true;
   if (x.kind == TYPE_RECORD && y.kind == TYPE_RECORD) {
+    /* Named interfaces cannot infer an index signature from their fields. */
+    if (x.literal && !x.base && (y.base || (y.number_index && !x.number_index)))
+      return false;
     if ((y.base && x.base && v2_relate(&c->graph, x.base, y.base) != REL_TRUE) ||
         (y.base && x.number_index && v2_relate(&c->graph, x.number_index, y.base) != REL_TRUE) ||
         (y.number_index && (x.number_index || x.base) &&
@@ -51537,6 +51543,13 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       }
     }
   }
+  if (y.signature && (y.signature->predicate || y.signature->asserts)) {
+    Signature *have = x.signature, *need = y.signature;
+    if (!have || have->overload || need->overload || have->asserts != need->asserts ||
+        have->predicate_index != need->predicate_index ||
+        (need->predicate && (!have->predicate || v2_relate(&c->graph, have->predicate, need->predicate) != REL_TRUE)))
+      return false;
+  }
   if (v2_relate(&c->graph, a, b) == REL_TRUE) {
     /* A successful structural relation can hide an indexed source inside
        a weak property. Revisit record pairs once per recursive path. */
@@ -51549,11 +51562,23 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     c->active_methods = &frame;
     bool ok = true;
     for (Property *yp = y.properties; ok && yp; yp = yp->next) {
-      if (c->graph.types[yp->type].kind != TYPE_RECORD)
-        continue;
       Property *xp = member(x, yp->name);
-      if (xp && xp->type != yp->type && c->graph.types[xp->type].kind == TYPE_RECORD)
-        ok = overload_related(c, xp->type, yp->type, depth + 1);
+      if (!xp || (xp->type == yp->type && !yp->forbids_undefined))
+        continue;
+      TypeId src = xp->type, dst = yp->type;
+      if (yp->forbids_undefined) {
+        src = xp->forbids_undefined ? xp->exact_type : src;
+        dst = yp->exact_type;
+        if (v2_relate(&c->graph, src, dst) != REL_TRUE) {
+          ok = false;
+          break;
+        }
+      } else if (yp->optional) {
+        src = without(c, src, TYPE_UNDEFINED);
+        dst = without(c, dst, TYPE_UNDEFINED);
+      }
+      if (c->graph.types[src].kind == TYPE_RECORD && c->graph.types[dst].kind == TYPE_RECORD)
+        ok = overload_related(c, src, dst, depth + 1);
     }
     c->active_methods = frame.parent;
     return ok;
@@ -51607,10 +51632,15 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
           continue;
         }
         if (xp->optional && !yp->optional) { ok = false; break; }
-        if (xp->type != yp->type &&
-            (c->graph.types[xp->type].kind == TYPE_RECORD && c->graph.types[yp->type].kind == TYPE_RECORD
-                 ? !overload_related(c, xp->type, yp->type, depth + 1)
-                 : v2_relate(&c->graph, xp->type, yp->type) != REL_TRUE))
+        TypeId src = yp->forbids_undefined && xp->forbids_undefined ? xp->exact_type : xp->type;
+        TypeId dst = yp->forbids_undefined ? yp->exact_type : yp->type;
+        if (yp->optional && !yp->forbids_undefined) {
+          src = without(c, src, TYPE_UNDEFINED);
+          dst = without(c, dst, TYPE_UNDEFINED);
+        }
+        if (src != dst && (c->graph.types[src].kind == TYPE_RECORD && c->graph.types[dst].kind == TYPE_RECORD
+                              ? !overload_related(c, src, dst, depth + 1)
+                              : v2_relate(&c->graph, src, dst) != REL_TRUE))
           ok = false;
       }
       if (ok && x.properties)
@@ -51631,7 +51661,8 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
     bool ok = true;
     for (uint32_t j = 0; ok && j < xf.signature->count; j++) {
       TypeId xp = xf.signature->parameters[j], yp = yf.signature->parameters[j];
-      if (xp == yp || v2_relate(&c->graph, xp, yp) == REL_TRUE || v2_relate(&c->graph, yp, xp) == REL_TRUE)
+      if (xp == yp || v2_relate(&c->graph, yp, xp) == REL_TRUE ||
+          ((yf.signature->method || !c->project->strict) && v2_relate(&c->graph, xp, yp) == REL_TRUE))
         continue;
       if (xf.signature->rest && c->graph.types[xp].literal && eq(c->graph.types[xp].literal, "rest tuple") &&
           c->graph.types[yp].literal && eq(c->graph.types[yp].literal, "rest tuple") &&
@@ -52035,8 +52066,15 @@ static bool overload_related(Checker *c, TypeId a, TypeId b, unsigned depth) {
       if (!q && p->optional)
         continue;
       common = true;
-      if (!q || q->owner || p->owner || (q->optional && !p->optional) ||
-          !overload_related(c, q->type, p->type, depth + 1))
+      if (!q || q->owner || p->owner || (q->optional && !p->optional))
+        return false;
+      TypeId src = p->forbids_undefined && q->forbids_undefined ? q->exact_type : q->type;
+      TypeId dst = p->forbids_undefined ? p->exact_type : p->type;
+      if (p->optional && !p->forbids_undefined) {
+        src = without(c, src, TYPE_UNDEFINED);
+        dst = without(c, dst, TYPE_UNDEFINED);
+      }
+      if (!overload_related(c, src, dst, depth + 1))
         return false;
     }
     return common;
@@ -52528,18 +52566,25 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
     }
     if (!q || q->owner || (q->optional && !p->optional))
       return false;
+    TypeId src = q->type, dst = p->type;
     if (p->forbids_undefined) {
-      if (v2_relate(&c->graph, q->forbids_undefined ? q->exact_type : q->type, p->exact_type) != REL_TRUE)
+      src = q->forbids_undefined ? q->exact_type : src;
+      dst = p->exact_type;
+      if (v2_relate(&c->graph, src, dst) != REL_TRUE)
         return false;
-      continue;
-    }
-    Signature *need = c->graph.types[p->optional ? without(c, p->type, TYPE_UNDEFINED) : p->type].signature;
-    Signature *have = c->graph.types[q->optional ? without(c, q->type, TYPE_UNDEFINED) : q->type].signature;
-    if (!need || !have) {
-      if (p->optional && q->optional && without(c, q->type, TYPE_UNDEFINED) == without(c, p->type, TYPE_UNDEFINED) && q->type > TYPE_POISON)
+      if (c->graph.types[src].kind != TYPE_RECORD || c->graph.types[dst].kind != TYPE_RECORD)
         continue;
-      if (c->graph.types[q->type].kind == TYPE_RECORD && c->graph.types[p->type].kind == TYPE_RECORD
-              ? !overload_related(c, q->type, p->type, 0)
+    } else if (p->optional) {
+      src = without(c, src, TYPE_UNDEFINED);
+      dst = without(c, dst, TYPE_UNDEFINED);
+    }
+    Signature *need = c->graph.types[dst].signature;
+    Signature *have = c->graph.types[q->optional ? src : q->type].signature;
+    if (!need || !have) {
+      if (p->optional && q->optional && src == dst && q->type > TYPE_POISON)
+        continue;
+      if (c->graph.types[src].kind == TYPE_RECORD && c->graph.types[dst].kind == TYPE_RECORD
+              ? !overload_related(c, src, dst, 0)
               : v2_relate(&c->graph, q->type, p->type) != REL_TRUE)
         return false;
       continue;

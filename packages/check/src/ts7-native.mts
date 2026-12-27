@@ -539,7 +539,21 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
     return null
   }
   try {
+    for (let ancestor = baseDir; !ancestor.endsWith(sep + 'node_modules'); ancestor = dirname(ancestor)) {
+      const ancestorPkg = join(ancestor, 'package.json')
+      probeReadFile(probes, seen, ancestorPkg)
+      if (isFile(ancestorPkg) && JSON.parse(readFileSync(ancestorPkg, 'utf8')).name === parsed.name) {
+        onUnsupported()
+        return null
+      }
+      if (ancestor === dirname(ancestor)) break
+    }
     for (const dir of createRequire(fromFile).resolve.paths(spec) ?? []) {
+      if (parsed.subpath === '.') {
+        const directJson = join(dir, parsed.name + '.json')
+        probeReadFile(probes, seen, directJson)
+        if (isFile(directJson)) return directJson
+      }
       const root = join(dir, parsed.name)
       const manifest = join(root, 'package.json')
       probeReadFile(probes, seen, manifest)
@@ -551,11 +565,22 @@ function resolveExtendsPath(fromFile: string, spec: unknown, probes: ProbeEntry[
       })
       for (const file of candidates) {
         probeReadFile(probes, seen, file)
-        if (isFile(file)) return file
+        if (isFile(file)) {
+          if (!file.endsWith('.json')) onUnsupported()
+          return file
+        }
+        // Discovery also considers main after the default, but TS7 ignores it.
+        if (pkg.exports == null && parsed.subpath === '.' && file === join(root, 'tsconfig.json') &&
+          typeof pkg.main === 'string' && pkg.main.trim() !== '') {
+          onUnsupported()
+          return null
+        }
       }
       if (present) break
     }
-  } catch {}
+  } catch {
+    onUnsupported()
+  }
   return null
 }
 
@@ -754,8 +779,14 @@ function loadEffectiveTsconfig(
     if (parsed.extends !== undefined) {
       const list = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends]
       for (const ext of list) {
-        const target = resolveExtendsPath(cfg, ext, probes, seen, version, () => { complete = false })
+        const onUnsupported = () => { complete = false }
+        const target = resolveExtendsPath(cfg, ext, probes, seen, version, onUnsupported)
         if (target) {
+          try {
+            if (realpathSync(target) !== target) onUnsupported()
+          } catch {
+            onUnsupported()
+          }
           Object.assign(merged, visit(target))
         } else {
           complete = false

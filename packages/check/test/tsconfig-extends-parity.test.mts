@@ -50,7 +50,7 @@ const exportsCases: [string, unknown, string, string[]][] = [
 ]
 const candidateCases: [string, object, string, string[]][] = [
   ['extensionless field', { tsconfig: './strict', main: 'index.js' }, '.', ['strict.json', 'strict', 'strict/tsconfig.json', 'tsconfig.json']],
-  ['JSON main last', { main: './legacy.json' }, '.', ['tsconfig.json', 'legacy.json', 'legacy.json.json']],
+  ['JSON main last', { main: './legacy.json' }, '.', ['tsconfig.json', 'legacy.json']],
   ['JSON field', { tsconfig: './strict.json' }, '.', ['strict.json', 'strict.json.json', 'strict.json/tsconfig.json', 'tsconfig.json']],
   ['subpath', {}, './cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],
   ['bare subpath', {}, 'cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],

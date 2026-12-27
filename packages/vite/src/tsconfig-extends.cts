@@ -232,7 +232,7 @@ function packageTsconfigCandidates(root: string, pkg: Manifest, requested: strin
       addDirectory(pkg.tsconfig)
     }
     candidates.add(resolve(root, 'tsconfig.json'))
-    if (typeof pkg.main === 'string' && safePath(pkg.main.replace(/^\.\//, ''), onUnsupported) && pkg.main.endsWith('.json')) add(pkg.main)
+    if (typeof pkg.main === 'string' && safePath(pkg.main.replace(/^\.\//, ''), onUnsupported) && pkg.main.endsWith('.json')) candidates.add(resolve(root, pkg.main))
   } else {
     add(subpath)
     addDirectory(subpath)

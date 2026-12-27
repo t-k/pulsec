@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1894,5 +1894,66 @@ for (const spec of ['cfg', 'cfg/preset']) {
     project.check()
     createProject(options).check()
     assert.equal(getInvocations().length, 3)
+  })
+}
+
+for (const [label, spec, selected, cacheable, files] of [
+  ['direct JSON', 'cfg', 'app/node_modules/cfg.json', true, { 'app/node_modules/cfg/package.json': '{}' }],
+  ['extensionless file', 'cfg', 'app/node_modules/cfg/tsconfig.json', false, {
+    'app/node_modules/cfg/package.json': '{"tsconfig":"./strict"}',
+    'app/node_modules/cfg/strict': '{}',
+  }],
+  ['ignored main', 'cfg', 'node_modules/cfg/tsconfig.json', false, {
+    'app/node_modules/cfg/package.json': '{"main":"./legacy.json"}',
+    'app/node_modules/cfg/legacy.json': '{}',
+    'app/node_modules/cfg/legacy.json.json': '{}',
+  }],
+  ['self reference', 'cfg/base', 'shared.json', false, {
+    'package.json': '{"name":"cfg","exports":{"./base":"./shared.json"}}',
+    'app/node_modules/cfg/package.json': '{}',
+    'app/node_modules/cfg/base.json': '{}',
+  }],
+  ['symlink', 'cfg', 'shared.json', false, {
+    'packages/cfg/package.json': '{}',
+    'packages/cfg/tsconfig.json': '{"extends":"../../shared.json"}',
+    'app/shared.json': '{}',
+  }],
+] as const) {
+  test('TS7 extends priority for ' + label, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const { dir } = enterFakeTs7Project(t, {
+      files: {
+        'app/tsconfig.json': JSON.stringify({ extends: spec, files: ['main.ts'], compilerOptions: { types: [], strict: false } }),
+        'app/main.ts': 'export const v: string = null;',
+        ...(label === 'direct JSON' && { 'app/node_modules/cfg/tsconfig.json': '{}' }),
+        ...files,
+        [selected]: '{"compilerOptions":{"strictNullChecks":false}}',
+      },
+    })
+    if (label === 'symlink') {
+      mkdirSync(join(dir, 'app/node_modules'), { recursive: true })
+      symlinkSync(join(dir, 'packages/cfg'), join(dir, 'app/node_modules/cfg'), 'dir')
+    }
+    const tsconfig = join(dir, 'app/tsconfig.json')
+    const options = { tsconfig, cacheDir: join(dir, '.cache') }
+    const memory = createProject({ tsconfig })
+    assert.deepEqual(memory.check(), [])
+    assert.deepEqual(createProject(options).check(), [])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), [])
+    assert.equal(warm.stats.hits, Number(cacheable))
+    writeFileSync(join(dir, selected), '{"compilerOptions":{"strictNullChecks":true}}')
+    const fresh = createProject({ tsconfig }).check()
+    assert.deepEqual(fresh.map(d => d.code), [2322])
+    const disk = createProject(options)
+    for (const project of [memory, disk]) {
+      assert.deepEqual(project.check(), fresh)
+      assert.equal(project.stats.hits, 0)
+    }
   })
 }
