@@ -52303,8 +52303,15 @@ static bool generic_method_match(Checker *c, Signature *s, Signature *need) {
       eq(x.literal, "rest tuple") && eq(y.literal, "rest tuple") && x.trailing_rest && y.trailing_rest &&
       !x.all_spreads && !y.all_spreads && x.aliasCount == 2 && y.aliasCount == 2 &&
       x.aliasTypeArguments[1] == rename.parameter && y.aliasTypeArguments[1] == rename.argument &&
-      (!x.readonly || y.readonly))
-    return overload_related(c, v2_instantiate(&c->graph, x.aliasTypeArguments[0], rename), y.aliasTypeArguments[0], 0);
+      (!x.readonly || y.readonly)) {
+    TypeId have_head = v2_instantiate(&c->graph, x.aliasTypeArguments[0], rename);
+    TypeId need_head = y.aliasTypeArguments[0];
+    /* Distinct dependent heads must agree for every instantiation of the shared tail. */
+    if (have_head != need_head &&
+        (!independent_type(c, have_head, 0, 0) || !independent_type(c, need_head, 0, 0)))
+      return false;
+    return overload_related(c, have_head, need_head, 0);
+  }
   TypeId sr = v2_instantiate(&c->graph, s->result, rename);
   return sr > TYPE_POISON && v2_relate(&c->graph, sr, need->result) == REL_TRUE;
 }

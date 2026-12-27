@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2400,7 +2400,7 @@ test('TS7 declines an exact uppercase .WORKTREE include', t => {
   assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], dir, ['src/.WORKTREE/main.ts']).complete, false)
 })
 
-for (const scenario of ['external types', 'internal symlink', 'nearer @types']) {
+for (const scenario of ['external types', 'internal symlink', 'nearer @types', 'external types with typesVersions', 'nested symlink', 'nearer @types with different case']) {
   test('TS7 package cache parity for ' + scenario, t => {
     const previous = process.env.PULSEC_TS_PATH
     process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
@@ -2409,10 +2409,22 @@ for (const scenario of ['external types', 'internal symlink', 'nearer @types']) 
       else process.env.PULSEC_TS_PATH = previous
     })
     const linked = scenario === 'internal symlink'
-    const source = 'import { value } from "dep"; const x: string = value'
+    const nested = scenario === 'nested symlink'
+    const versioned = scenario === 'external types with typesVersions'
+    const mixedCase = scenario === 'nearer @types with different case'
+    const source = nested
+      ? 'import { value } from "dep/lib/value"; const x: string = value'
+      : 'import { value } from "dep"; const x: string = value'
     const { dir } = enterFakeTs7Project(t, {
       tsconfig: { files: linked ? ['a/main.ts', 'b/main.ts'] : ['src/main.ts'], compilerOptions: { types: [] } },
       files: {
+        ...(versioned ? {
+          'src/node_modules/dep/package.json': '{"types":"../../../shared/new.d.ts","typesVersions":{"<6":{"*":["legacy/*"]}}}',
+        } : {}),
+        ...(nested ? {
+          'node_modules/dep/lib/value/index.d.ts': 'export declare const value: string',
+          'node_modules/dep/lib/other.d.ts': 'export declare const value: number',
+        } : {}),
         'shared/a.d.ts': 'export declare const value: string',
         'shared/b.d.ts': 'export declare const value: number',
         ...(linked ? { 'a/main.ts': source, 'b/main.ts': source } : { 'src/main.ts': source }),
@@ -2421,12 +2433,14 @@ for (const scenario of ['external types', 'internal symlink', 'nearer @types']) 
           : { 'node_modules/dep/index.d.ts': 'export declare const value: string' }),
       },
     })
-    const link = join(dir, 'a/node_modules/dep/index.d.ts')
-    const types = join(dir, 'src/node_modules/@types/dep')
-    if (linked) {
+    const link = join(dir, nested ? 'node_modules/dep/lib/value.d.ts' : 'a/node_modules/dep/index.d.ts')
+    const types = join(dir, 'src/node_modules/@types', mixedCase ? 'Dep' : 'dep')
+    if (nested) {
+      symlinkSync('value/index.d.ts', link)
+    } else if (linked) {
       mkdirSync(join(dir, 'a/node_modules/dep'), { recursive: true })
       symlinkSync(join(dir, 'shared/a.d.ts'), link)
-    } else if (scenario === 'nearer @types') mkdirSync(types, { recursive: true })
+    } else if (scenario === 'nearer @types' || mixedCase) mkdirSync(types, { recursive: true })
     const tsconfig = join(dir, 'tsconfig.json')
     const cacheDir = join(dir, '.cache')
     mkdirSync(cacheDir)
@@ -2435,7 +2449,12 @@ for (const scenario of ['external types', 'internal symlink', 'nearer @types']) 
     assert.deepEqual(memory.check(), [])
     assert.deepEqual(disk().check(), [])
     assert.equal(readdirSync(cacheDir).some(name => name.endsWith('.snapshot')), false)
-    if (linked) {
+    if (versioned) {
+      writeFileSync(join(dir, 'shared/new.d.ts'), 'export declare const value: number')
+    } else if (nested) {
+      rmSync(link)
+      symlinkSync('other.d.ts', link)
+    } else if (linked) {
       rmSync(link)
       symlinkSync(join(dir, 'shared/b.d.ts'), link)
     } else if (scenario === 'external types') {
@@ -2444,7 +2463,8 @@ for (const scenario of ['external types', 'internal symlink', 'nearer @types']) 
       writeFileSync(join(types, 'index.d.ts'), 'export declare const value: number')
     }
     const fresh = createProject({ tsconfig }).check()
-    assert.deepEqual(fresh.map(d => d.code), [2322])
+    const resolves = !mixedCase || existsSync(join(dir, 'src/node_modules/@types/dep/index.d.ts'))
+    assert.deepEqual(fresh.map(d => d.code), resolves ? [2322] : [])
     for (const project of [memory, disk()]) {
       assert.deepEqual(project.check(), fresh)
       assert.equal(project.stats.hits, 0)

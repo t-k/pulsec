@@ -1038,3 +1038,17 @@ check('r30b Omit tuple head with a narrower excluded key set', `
   interface D { tag<T extends unknown[]>(): [Omit<T, 0 | 1>, ...T] }
   class C implements D { tag<T extends unknown[]>(): [Omit<T, 0>, ...T] { throw 0 } }
 `, { orUnsupported: 2416 })
+
+for (const [need, have, expected] of [
+  ['T', 'T | number[]', { orUnsupported: 2416 }],
+  ['T', 'unknown', { orUnsupported: 2416 }],
+  ['Omit<T, never>', 'Omit<T | number[], never>', { orUnsupported: 2416 }],
+  ['Pick<T, 0>', 'Pick<T | number[], 0>', { orUnsupported: 2416 }],
+  ['T', 'T', { orUnsupported: 0 }],
+  ['unknown', 'number', 0],
+] as const) {
+  check(`r31b generic tuple head ${have} implementing ${need}`, `
+    interface D { tag<T extends unknown[]>(): [${need}, ...T] }
+    class C implements D { tag<T extends unknown[]>(): [${have}, ...T] { throw 0 } }
+  `, expected)
+}

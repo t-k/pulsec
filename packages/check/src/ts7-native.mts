@@ -1229,7 +1229,8 @@ export function collectTs7Probes(
         // Each directory index can be shadowed by a file in its parent.
         if (isWithinDir(dirname(full), root)) {
           for (let dir = dirname(full); ; dir = dirname(dir)) {
-            probeEntries(probes, entries, dir)
+            const listing = probeEntries(probes, entries, dir)
+            if (index >= 0 && listing.symlinks) complete = false
             if (dir === root || dirname(dir) === dir) break
           }
         }
@@ -1255,7 +1256,10 @@ export function collectTs7Probes(
         if (isFile(manifest, () => { complete = false })) {
           try {
             const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-            if (pkg.typesVersions != null) return false
+            if (pkg.typesVersions != null) {
+              complete = false
+              return false
+            }
             if (pkg.exports != null) {
               const target = pkg.exports['.'] ?? pkg.exports
               const entry = typeof target === 'string' ? target : target?.default
@@ -1284,7 +1288,7 @@ export function collectTs7Probes(
           const modules = scoped ? dirname(dirname(root)) : dirname(root)
           const typesDir = join(modules, '@types')
           const types = probeEntries(probes, entries, typesDir)
-          if (types.directories.includes(typesName) &&
+          if (types.directories.some(name => name.toLowerCase() === typesName.toLowerCase()) &&
               !packages.get(join('@types', typesName))?.has(join(typesDir, typesName))) complete = false
           try {
             const st = lstatSync(root, { throwIfNoEntry: false })
