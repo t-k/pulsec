@@ -603,3 +603,32 @@ for (const target of ['<U>(this: U, x: U) => U', '{ <U>(this: U, x: U): U }']) {
     export const f: ${target} = g;
   `)
 }
+
+for (const valid of [false, true]) {
+  check(`r19b indexed nested weak type valid=${valid}`, `
+    declare const g: { new (): object; tag: { [k: string]: number; n: number } };
+    declare function use(x: { tag: { ${valid ? 'n?: number' : 's?: string'} } }): void;
+    use(g);
+  `, valid ? 0 : 'unsupported')
+  check(`r19b same overload for receiver and arguments valid=${valid}`, `
+    declare function run(this: { fn: number; run: unknown }, x: string): void;
+    declare function run(this: { fn: string; run: unknown }): void;
+    const obj = { fn: 1, run: run };
+    (obj).run(${valid ? '"ok"' : ''});
+  `, valid ? 0 : 'unsupported')
+  check(`r19b renamed receiver constraints valid=${valid}`, `
+    declare function g<T extends string, V>(this: T): number;
+    export const f: <U extends ${valid ? 'string' : 'number'}, W>(this: U) => number = g;
+  `, valid ? 0 : 'unsupported')
+  check(`r19b callable property receiver valid=${valid}`, `
+    interface G { <T>(x: T): T; tag: (this: string) => number; }
+    declare const g: G;
+    declare function use(x: { tag: (this: ${valid ? 'string' : 'number'}) => number }): void;
+    use(g);
+  `, valid ? 0 : 'unsupported')
+  check(`r19b optional call receiver inference valid=${valid}`, `
+    declare function run<T = string>(this: ${valid ? 'void' : 'T'}): T;
+    const v = run?.();
+    const text: string | undefined = v;
+  `, valid ? 0 : 'unsupported')
+}

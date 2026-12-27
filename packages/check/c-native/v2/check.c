@@ -5065,6 +5065,9 @@ static bool check_constraint(Checker *c, TypeId arg, TypeId constraint, unsigned
         for (Signature *ov = qt.signature; !matched && ov; ov = ov->overload) {
           if (ov->generic || ov->rest || ov->count != pt.signature->count || ov->required > pt.signature->required)
             continue;
+          if (ov->this_type && ov->this_type != TYPE_VOID && pt.signature->this_type &&
+              v2_relate(&c->graph, pt.signature->this_type, ov->this_type) != REL_TRUE)
+            continue;
           if (!satisfies_constraint(c, ov->result, pt.signature->result, depth + 1))
             continue;
           bool params_ok = true;
@@ -22966,7 +22969,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
         all_ok = accepts_argument(c, p->forbids_undefined && q->forbids_undefined ? q->exact_type : q->type,
                               p->forbids_undefined ? p->exact_type : p->type, depth + 1);
     }
-    if (!common && x.properties && !x.base)
+    if (!common && x.properties)
       all_ok = false;
     c->active_records = frame.parent;
     if (rec_parent) {
@@ -23408,7 +23411,7 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
              accepts_argument(c, p->forbids_undefined && q->forbids_undefined ? q->exact_type : q->type,
                               p->forbids_undefined ? p->exact_type : p->type, depth + 1);
     }
-    if (!common && x.properties && !x.base)
+    if (!common && x.properties)
       fits = false;
     c->active_records = frame.parent;
     if (rec_parent) {
@@ -23436,8 +23439,14 @@ static bool accepts_argument(Checker *c, TypeId source, TypeId target, unsigned 
     TypeId receiver = b->this_type;
     if (a->type_count && a->type_count == b->type_count) {
       TypeMapper *map = alloc_zero(c->graph.arena, a->type_count * sizeof *map);
-      for (uint32_t k = 0; k < a->type_count; k++)
+      for (uint32_t k = 0; k < a->type_count; k++) {
+        TypeId constraint = c->graph.types[b->type_params[k]].base;
+        if (k)
+          constraint = v2_instantiate(&c->graph, constraint, map[k - 1]);
+        if (constraint <= TYPE_POISON || v2_relate(&c->graph, constraint, c->graph.types[a->type_params[k]].base) != REL_TRUE)
+          AA_RETURN(false);
         map[k] = (TypeMapper){b->type_params[k], a->type_params[k], k ? &map[k - 1] : NULL};
+      }
       receiver = v2_instantiate(&c->graph, receiver, map[a->type_count - 1]);
     }
     if (receiver <= TYPE_POISON || v2_relate(&c->graph, receiver, a->this_type) != REL_TRUE)
@@ -27496,7 +27505,10 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
     callee = concrete_record(c, callee, 0);
   Signature *sig = c->graph.types[bound(c, callee)].signature;
   /* TS2684: 名前だけで呼ぶとthisはvoidになり、変数を通した呼び出しではその変数の型になる。 */
-  if (sig && sig->this_type && node(c, i).kind == KCallExpression && !c->project->lint) {
+  Signature *first_this = sig;
+  while (first_this && !first_this->this_type)
+    first_this = first_this->overload;
+  if (first_this && node(c, i).kind == KCallExpression && !c->project->lint) {
     uint32_t fn = child(c, i, 0);
     while ((node(c, fn).kind == KParenthesizedExpression || node(c, fn).kind == KNonNullExpression) &&
            node(c, fn).child_count == 1)
@@ -27510,12 +27522,31 @@ static TypeId contextual_call(Checker *c, uint32_t i, TypeId context, TypeId cal
       if (owner && c->graph.types[owner->type].kind == TYPE_RECORD && !c->graph.types[owner->type].incomplete)
         receiver = owner->type;
     }
-    bool fits = false;
-    for (Signature *s = sig; receiver && !fits && s; s = s->overload)
-      fits = !s->this_type || (receiver == TYPE_VOID ? v2_relate(&c->graph, TYPE_VOID, bound(c, s->this_type)) == REL_TRUE :
-          v2_relate(&c->graph, receiver, s->this_type) == REL_TRUE);
-    if (!fits)
+    /* Keep only receiver-compatible candidates for every argument selection path.
+       The original signatures are shared with other calls. */
+    Signature *eligible = NULL, **tail = &eligible;
+    for (Signature *s = sig->implementation && sig->overload ? sig->overload : sig; receiver && s; s = s->overload) {
+      if (s->this_type && v2_relate(&c->graph, receiver, receiver == TYPE_VOID ? bound(c, s->this_type) : s->this_type) != REL_TRUE)
+        continue;
+      if (!s->overload) {
+        *tail = s;
+        break;
+      }
+      *tail = alloc_zero(c->graph.arena, sizeof *s);
+      **tail = *s;
+      tail = &(*tail)->overload;
+      *tail = NULL;
+    }
+    if (!eligible)
       return decline(c, i, "call with an incompatible this"), TYPE_POISON;
+    /* A discarded overload may match the arity, so a single-signature
+       argument count diagnostic would be misleading. */
+    if (sig->overload && !eligible->overload && !eligible->generic) {
+      uint32_t count = node(c, i).child_count - 1;
+      if (count < eligible->required || (!eligible->rest && count > eligible->count))
+        return decline(c, i, "no overload matching both this and argument count"), TYPE_POISON;
+    }
+    sig = eligible;
   }
   if (sig && sig->type_count == 2 && sig->count == 1 && sig->required == 1 && !sig->rest &&
       !sig->overload && !sig->this_type && node(c, i).child_count == 2 && node(c, child(c, i, 1)).kind == KIdentifier &&
@@ -41799,6 +41830,8 @@ static TypeId synth_call_optional(Checker *c, uint32_t i, uint32_t target) {
       }
       if (sig && !sig->required && !sig->overload && !sig->rest && n.child_count == 2 && sig->type_count == 1 &&
           sig->result == sig->type_params[0]) {
+        if (sig->this_type && !independent_type(c, sig->this_type, sig->type_params[0], 0))
+          return decline(c, i, "optional call with receiver inference"), TYPE_POISON;
         V2Type param = c->graph.types[sig->result];
         return pair(c, param.default_type ? param.default_type : param.base, TYPE_UNDEFINED);
       }
@@ -52480,6 +52513,8 @@ static bool implements_methods(Checker *c, TypeId source, TypeId target) {
           for (uint32_t k = 0; specialized && k < need->count; k++)
             specialized = independent_type(c, need->parameters[k], need->type_params[0], 0);
         }
+        if (s->this_type && s->this_type != TYPE_VOID && need->this_type && v2_relate(&c->graph, need->this_type, s->this_type) != REL_TRUE)
+          continue;
         if ((!specialized && s->type_count != need->type_count) || s->required > need->required ||
             (s->count != need->count && (s->rest || need->rest)) ||
             (!specialized && !(self && need->result == target) && !overload_related(c, s->result, need->result, 0) &&

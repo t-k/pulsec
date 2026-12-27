@@ -398,7 +398,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -1597,6 +1597,46 @@ for (const [types, pkg] of [['q', 'q'], ['scope__q', '@scope/q']]) {
 }
 
 for (const [label, specifier, exports] of [
+  ['dot capture', 'cfg/preset.json', { './preset*json': './configs/*/tsconfig.json' }],
+  ['no JSON retry', 'cfg/base', { './base.json': './actual.json' }],
+  ['package escape', 'cfg/preset', { './preset*': { types: './..*/strict.json', require: './base.json' } }],
+] as const) {
+  test('TS 7 avoids caching untracked config targets for ' + label, t => {
+    const previous = process.env.PULSEC_TS_PATH
+    process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
+    t.after(() => {
+      if (previous === undefined) delete process.env.PULSEC_TS_PATH
+      else process.env.PULSEC_TS_PATH = previous
+    })
+    const { dir } = enterFakeTs7Project(t, {
+      tsconfig: { extends: specifier, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } },
+      files: {
+        'src/main.ts': 'export const v: string = null;',
+        'node_modules/cfg/package.json': JSON.stringify({ exports }),
+        'node_modules/cfg/configs/tsconfig.json': '{}',
+        'node_modules/cfg/actual.json': '{}',
+        'node_modules/cfg/base.json': '{}',
+        'node_modules/strict.json': '{"compilerOptions":{"strictNullChecks":false}}',
+      },
+    })
+    const options = { tsconfig: join(dir, 'tsconfig.json'), cacheDir: join(dir, '.cache') }
+    const initial = createProject(options).check()
+    assert.deepEqual(initial.map(d => d.code), label === 'package escape' ? [] : [6053])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), initial)
+    assert.equal(warm.stats.hits, 0)
+    if (label === 'package escape') {
+      // The compiler may read outside the package. Never trust a snapshot of the fallback alone.
+      writeFileSync(join(dir, 'node_modules/strict.json'), '{"compilerOptions":{"strictNullChecks":true}}')
+      assert.deepEqual(createProject(options).check().map(d => d.code), [2322])
+    }
+  })
+}
+
+for (const [label, specifier, exports, selected = 'configs/tsconfig.json'] of [
+  ['trailing dot', 'cfg/preset', { './preset*': { types: './configs/tsconfig.json/.*', require: './base.json' } }],
+  ['generated parent', 'cfg/preset', { './preset*': { types: './configs/..*/strict.json', require: './base.json' } }, 'strict.json'],
+  ['trailing slash', 'cfg/preset', { './preset': { types: './configs//tsconfig.json/', require: './base.json' } }, 'base.json'],
   ['directory first', 'cfg/preset/tsconfig.json', { './preset/': './legacy/', './preset*': './configs*' }],
   ['wildcard first', 'cfg/preset/tsconfig.json', { './preset*': './configs*', './preset/': './legacy/' }],
   ['suffix', 'cfg/preset/tsconfig.json', { './preset/': './legacy/', './preset*.json': './configs*.json' }],
@@ -1607,7 +1647,7 @@ for (const [label, specifier, exports] of [
   ['directory', 'cfg/preset/tsconfig.json', { './preset/': './configs/', './*': './base.json' }],
 ] as const) {
   test('TS 7 persistent cache tracks the selected config for ' + label, t => {
-    const config = 'node_modules/cfg/configs/tsconfig.json'
+    const config = 'node_modules/cfg/' + selected
     const { dir, getInvocations } = enterFakeTs7Project(t, {
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [] },
       files: {
@@ -1615,6 +1655,7 @@ for (const [label, specifier, exports] of [
         'node_modules/cfg/package.json': JSON.stringify({ exports }),
         'node_modules/cfg/base.json': '{}',
         'node_modules/cfg/legacy/tsconfig.json': '{}',
+        'node_modules/cfg/configs/tsconfig.json': '{}',
         [config]: '{}',
       },
     })
@@ -1634,7 +1675,7 @@ for (const [label, specifier, exports] of [
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
-    const config = 'node_modules/cfg/configs/tsconfig.json'
+    const config = 'node_modules/cfg/' + selected
     const { dir } = enterFakeTs7Project(t, {
       tsconfig: { extends: specifier, files: ['src/main.ts'], include: [], compilerOptions: { types: [], strict: false } },
       files: {
@@ -1642,6 +1683,7 @@ for (const [label, specifier, exports] of [
         'node_modules/cfg/package.json': JSON.stringify({ exports }),
         'node_modules/cfg/base.json': '{}',
         'node_modules/cfg/legacy/tsconfig.json': '{}',
+        'node_modules/cfg/configs/tsconfig.json': '{}',
         [config]: '{"compilerOptions":{"strictNullChecks":false}}',
       },
     })
@@ -1650,6 +1692,9 @@ for (const [label, specifier, exports] of [
     const project = createProject({ tsconfig })
     assert.deepEqual(project.check(), [])
     assert.deepEqual(createProject(options).check(), [])
+    const warm = createProject(options)
+    assert.deepEqual(warm.check(), [])
+    assert.equal(warm.stats.hits, 1)
     writeFileSync(join(dir, config), '{"compilerOptions":{"strictNullChecks":true}}')
     const fresh = createProject({ tsconfig }).check()
     assert.deepEqual(fresh.map(d => d.code), [2322])

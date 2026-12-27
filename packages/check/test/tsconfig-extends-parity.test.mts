@@ -30,8 +30,13 @@ const exportsCases: [string, unknown, string, string[]][] = [
   ['exact repeated slash', { './preset': { types: './configs//tsconfig.json', require: './base.json' } }, './preset', ['./configs/tsconfig.json', './base.json']],
   ['generated dot', { './preset*': './configs/.*/tsconfig.json' }, './preset', ['./configs/tsconfig.json']],
   ['static dot', { './preset*': { types: './configs/./*.json', require: './base.json' } }, './presetX', ['./base.json']],
-  ['trailing slash', './configs//tsconfig.json/', '.', []],
-  ['generated traversal', { './preset*': './configs/..*/tsconfig.json' }, './preset', []],
+  ['trailing slash', './configs//tsconfig.json/', '.', ['./configs/tsconfig.json']],
+  ['generated traversal', { './preset*': './configs/..*/tsconfig.json' }, './preset', ['./tsconfig.json']],
+  ['generated dependency', { './preset*': './node_modules*/a.json' }, './preset', []],
+  ['static parent', './configs/../a.json', '.', []],
+  ['mapped trailing slash', './configs/base.d.ts/', '.', ['./configs/base.json']],
+  ['parent capture', { './preset*json': './configs/x*/a.json' }, './preset..json', []],
+  ['dependency capture', { './preset*json': './configs/x*/a.json' }, './presetNODE_MODULESjson', []],
   ['directory prefix', { './*': './base.json', './preset/': './configs/' }, './preset/tsconfig.json', ['./configs/tsconfig.json']],
   ['conditional directory prefix', { './preset/': { types: ['./configs/', null], require: './other/' } }, './preset/sub/a.json', ['./configs/sub/a.json']],
   ['longer wildcard', { './preset/': './configs/', './preset/sub/*': './other/*' }, './preset/sub/a.json', ['./other/a.json']],
@@ -51,7 +56,7 @@ const candidateCases: [string, object, string, string[]][] = [
   ['subpath', {}, './cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],
   ['bare subpath', {}, 'cfg/base', ['cfg/base.json', 'cfg/base', 'cfg/base/tsconfig.json']],
   ['JSON subpath', {}, './base.json', ['base.json', 'base.json/tsconfig.json']],
-  ['export with extension', { exports: { './base.json': './actual.json' } }, './base', ['actual.json']],
+  ['export with extension', { exports: { './base.json': './actual.json' } }, './base', []],
   ['directory without extension', { exports: { './preset/': './configs/' } }, './preset/tsconfig', []],
   ['blocked extension retry', { exports: { './base': null, './base.json': './actual.json' } }, './base', []],
   ['missing target', { exports: './missing.json', tsconfig: './strict', main: './main.json' }, '.', ['missing.json']],
@@ -71,7 +76,7 @@ for (const [name, api] of Object.entries({ check, vite, analyzer })) {
     }
   })
   for (const [label, field, subpath, expected] of exportsCases) {
-    test(name + ' exports ' + label, () => assert.deepEqual(api === check ? check.resolveConfigExport(field, subpath, false, '6.0.3') : api.resolveConfigExport(field, subpath), expected))
+    test(name + ' exports ' + label, () => assert.deepEqual(api === check ? check.resolveConfigExport(field, subpath, '6.0.3') : api.resolveConfigExport(field, subpath), expected))
   }
   for (const [label, manifest, subpath, expected] of candidateCases) {
     test(name + ' candidates ' + label, () => {
@@ -169,7 +174,7 @@ test('check skips inactive branches', () => {
 test('check follows TypeScript 7.1.2 range separators and unsigned integer bounds', () => {
   const candidates = (range: string) => check.resolveConfigExport({
     ['types@' + range]: './preferred.json', require: './base.json',
-  }, '.', false, '7.1.2')
+  }, '.', '7.1.2')
   for (const range of ['>=7.1\u3000<8', '>=7.1\u00a0<8', '<4294967296']) {
     assert.deepEqual(candidates(range), ['./base.json'], range)
   }
@@ -177,3 +182,30 @@ test('check follows TypeScript 7.1.2 range separators and unsigned integer bound
     assert.deepEqual(candidates(range), ['./preferred.json', './base.json'], range)
   }
 })
+
+for (const [label, key, target, request, candidate] of [
+  ['trailing slash', './preset', './configs//tsconfig.json/', 'preset', 'configs/tsconfig.json'],
+  ['trailing dot', './preset*', './configs/tsconfig.json/.*', 'preset', 'configs/tsconfig.json'],
+  ['generated parent', './preset*', './configs/..*/strict.json', 'preset', 'strict.json'],
+  ['package escape', './preset*', './..*/strict.json', 'preset', null],
+  ['dot capture', './preset*json', './configs/*/tsconfig.json', 'preset.json', null],
+  ['no JSON retry', './base.json', './actual.json', 'base', null],
+] as const) {
+  test(label + ' agrees with TypeScript 6 extends lookup', async () => {
+    const { default: ts } = await import('typescript')
+    const manifest = { exports: { [key]: target } }
+    const files = new Map([[resolve(root, 'package.json'), JSON.stringify(manifest)]])
+    for (const file of ['configs/tsconfig.json', 'strict.json', 'actual.json']) {
+      files.set(resolve(root, file), '{"compilerOptions":{"strictNullChecks":true}}')
+    }
+    const parsed = ts.parseJsonConfigFileContent({ extends: '@scope/cfg/' + request, files: ['main.ts'] }, {
+      useCaseSensitiveFileNames: true, readDirectory: () => [],
+      fileExists: file => files.has(resolve(file)), readFile: file => files.get(resolve(file)),
+    }, resolve('.'), {}, resolve('tsconfig.json'))
+    assert.deepEqual(parsed.errors.map(error => error.code), candidate ? [] : [6053])
+    assert.equal(parsed.options.strictNullChecks, candidate ? true : undefined)
+    for (const api of [check, vite, analyzer]) {
+      assert.deepEqual(api.packageTsconfigCandidates(root, manifest, request), candidate ? [resolve(root, candidate)] : [])
+    }
+  })
+}
