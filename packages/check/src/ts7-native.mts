@@ -116,6 +116,7 @@ interface TsconfigJsonShape {
     rootDirs?: unknown
     moduleSuffixes?: unknown
     typeRoots?: unknown
+    types?: unknown
     paths?: unknown
     baseUrl?: unknown
     outDir?: unknown
@@ -860,6 +861,8 @@ function loadEffectiveTsconfig(
     } else if (parsed.references !== undefined) {
       complete = false
     }
+    const types = parsed.compilerOptions?.types
+    if (types !== undefined && (!Array.isArray(types) || types.length > 0)) complete = false
     if (parsed.compilerOptions?.moduleSuffixes !== undefined || parsed.compilerOptions?.typeRoots !== undefined) complete = false
     if (Array.isArray(parsed.compilerOptions?.rootDirs)) merged.rootDirs = parsed.compilerOptions.rootDirs
     else if (parsed.compilerOptions?.rootDirs !== undefined) complete = false
