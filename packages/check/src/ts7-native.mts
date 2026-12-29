@@ -1271,11 +1271,19 @@ export function collectTs7Probes(
         }
       }
       // A listed package alone cannot establish that a particular subpath or alias resolved.
-      const listed = new Set(listedFiles.map(file => resolve(cwd, file)))
+      const canonicalListed = (filePath: string): string => {
+        if (process.platform !== 'win32') return filePath
+        try {
+          return realpathSync.native(filePath).toLowerCase()
+        } catch {
+          return filePath.toLowerCase()
+        }
+      }
+      const listed = new Set(listedFiles.map(file => canonicalListed(resolve(cwd, file))))
       function listedTarget(candidate: string): boolean {
-        if (listed.has(candidate)) return true
+        if (listed.has(canonicalListed(candidate))) return true
         return ['.ts', '.tsx', '.d.ts', '.js', '.jsx'].some(ext =>
-          listed.has(candidate + ext) || listed.has(join(candidate, 'index' + ext)))
+          listed.has(canonicalListed(candidate + ext)) || listed.has(canonicalListed(join(candidate, 'index' + ext))))
       }
       function listedPackageRoot(root: string): boolean {
         const manifest = join(root, 'package.json')
@@ -1286,7 +1294,7 @@ export function collectTs7Probes(
             complete = false
             return false
           }
-          return exact ? listed.has(target) : listedTarget(target)
+          return exact ? listed.has(canonicalListed(target)) : listedTarget(target)
         }
         if (isFile(manifest, markIncomplete)) {
           const pkg = readPackageManifest(root)

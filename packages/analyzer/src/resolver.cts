@@ -217,6 +217,8 @@ function virtualKey(file: string, keys: object, entries?: readonly string[]): st
   const key = normalizeVirtualPath(file);
   const has = (name: string) => keys instanceof Set ? keys.has(name) : Object.hasOwn(keys, name);
   if (has(key)) return key;
+  const driveLess = key.replace(/^[A-Za-z]:(?=\/)/, '');
+  if (driveLess !== key && (has(driveLess) || entries?.includes(driveLess))) return driveLess;
   const alternate = normalizeVirtualPath(path.isAbsolute(key) ? path.relative(process.cwd(), key) || '.' : path.resolve(key));
   // A deleted entry retains its original spelling until it is restored.
   return has(alternate) || entries?.includes(alternate) ? alternate : key;

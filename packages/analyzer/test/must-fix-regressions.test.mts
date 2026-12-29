@@ -848,6 +848,8 @@ test('virtual config updates validate the whole overlay before changing the grap
   assert.deepEqual(graph.getDependents('/v/x.ts'), ['/v/main.ts']);
   graph.update(c, { files: { [c]: config('y') } });
   assert.deepEqual(graph.getDependents('/v/y.ts'), ['/v/main.ts']);
+  // Resolved absolute tsconfig path (e.g. D:\v\tsconfig.json on Windows) maps to root-relative virtual config keys.
+  assert.equal(createResolver({ tsconfig: path.resolve(c), fileMap: { [c]: config('y'), '/v/main.ts': 'import "@x";', '/v/y.ts': '' } }).resolve('/v/main.ts', '@x').path, '/v/y.ts');
 });
 
 test('virtual paths return relative keys and track relative config dependencies', () => {
