@@ -1,7 +1,7 @@
 // Module graph of one workspace root. Sources are held as strings (so that analyzer offsets are
 // UTF-16) and unsaved editor buffers replace the disk content of their file.
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { pathKey } from './program.mjs'
+import { pathKey, toPosix } from './program.mjs'
 import { homedir } from 'node:os'
 import { dirname, join, parse, relative, resolve } from 'node:path'
 import { buildDependencyGraph, createResolver } from '@pulsec/analyzer'
@@ -14,7 +14,7 @@ const MAX_FILES = 5000
 const MAX_DIRECTORIES = 20000
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 
-export const toPosix = (path: string): string => path.replaceAll('\\', '/')
+export { toPosix }
 export const isSourceFile = (path: string): boolean => SOURCE_FILE.test(path)
 
 const isSkippedDirectory = (name: string): boolean => name.startsWith('.') || SKIPPED_DIRECTORIES.has(name)

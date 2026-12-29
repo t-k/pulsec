@@ -2,7 +2,7 @@
 
 const path = require('node:path') as typeof import('node:path');
 
-function loadCss(): typeof import('../index.cjs') {
+function loadCss(): typeof import('../index.js') {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
       return require('../../../dist/css.cjs');

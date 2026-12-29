@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.11] - 2026-12-29
+
+### Performance
+
+- **`@pulsec/vite@0.3.31` & `@pulsec/vitest@0.3.31` Transform Hot Path**:
+  - Eliminated duplicate `findTsconfigPathForDir()` calls in `resolveEffectiveTsconfig()` and added a per-microtask tsconfig validation memo, cutting redundant `stat()` syscalls on 200-file transform rounds and speeding up cold/warm transforms by 2.4x–7.8x (`TS Enum+ParamProp 200f`: `1.87ms -> 0.76ms`, `TS Type-Strip 200f`: `1.44ms -> 0.50ms`, faster than `swc-next` and `oxc`).
+
+### Fixed
+
+- **`@pulsec/check@0.8.10` Soundness & TypeScript 7 Cache Parity (`pulsec@0.13.11`)**:
+  - Completed a comprehensive fail-closed soundness audit across the native v2 type-checker (`packages/check/c-native/v2/`) covering overload compatibility, generic tuple heads, conditional/mapped/deferred type aliases, private/protected member ownership, `readonly` mutability, callable/constructable records, and `ProxyHandler<T>` trap method bivariance under `strictFunctionTypes`.
+  - Hardened the TypeScript 7 native cache (`ts7-native.mts`, `tsconfig-extends.mts`, `runtime.mts`) to fail closed on symlinked packages, `typesVersions`, `moduleSuffixes`, subpath `exports`/manifests, `typeRoots`/`types`/`/// <reference types>` probes, and case-insensitive manifests, bumping the snapshot format to `check-ts7-37`.
+- **Compiler, `@pulsec/dts@0.2.31`, `@pulsec/bundler@0.6.10`, `@pulsec/lint@0.7.10` & Shared Infrastructure**:
+  - Shared PAL-proved C lexer helpers across native modules, unified `tsconfig.json`/`exports` resolution across TypeScript packages, hardened the `dts-assemble` scope collector, replaced the hand-written native lint scanner with an AST-based scanner, and delegated instantiated value `namespace` declarations to TypeScript for full runtime semantics.
+
 ## [0.13.10] - 2026-12-27
 
 ### Performance

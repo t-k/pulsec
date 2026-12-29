@@ -93,3 +93,9 @@ test('repository workspace dependencies are currently synced', () => {
     assert.ok(text.includes(`'${pkgVersion}'`), `${rel} release version must match package.json (${pkgVersion})`);
   }
 });
+
+test('packages/lsp program.mts does not depend back on graph.mts', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const programSrc = fs.readFileSync(path.join(rootDir, 'packages/lsp/src/program.mts'), 'utf8');
+  assert.equal(programSrc.includes('./graph.mjs'), false);
+});

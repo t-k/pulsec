@@ -5,7 +5,8 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Stat
 import { basename, dirname, join, resolve } from 'node:path'
 import type TsTypes from 'typescript'
 import { compiler, compilerHost, parseProject, stripBom } from '@pulsec/check/runtime'
-import { toPosix } from './graph.mjs'
+
+export const toPosix = (path: string): string => path.replaceAll('\\', '/')
 
 type TsModule = typeof TsTypes
 
