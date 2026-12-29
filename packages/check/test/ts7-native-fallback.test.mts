@@ -2390,6 +2390,22 @@ test('TS7 requires a listed root entry reachable from each importer', t => {
   assert.equal(collect().complete, true)
 })
 
+test('TS7 keeps package root cacheable under an aliased workspace parent directory', t => {
+  const { dir } = makeFakeTs7Project(t, {
+    tsconfig: { files: ['src/main.ts'] },
+    files: {
+      'src/main.ts': 'import "dep"',
+      'node_modules/dep/index.d.ts': 'export {}',
+    },
+  })
+  const aliasRoot = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-alias-')))
+  t.after(() => cleanupTempDir(aliasRoot))
+  const aliasDir = join(aliasRoot, 'proj')
+  symlinkSync(dir, aliasDir, 'dir')
+  const listed = ['src/main.ts', 'node_modules/dep/index.d.ts']
+  assert.equal(collectTs7Probes([], { tsconfig: 'tsconfig.json' }, null, [], aliasDir, listed).complete, true)
+})
+
 for (const directive of ['@ts-ignore', '@ts-expect-error']) {
   test('TS7 declines snapshots for standalone ' + directive, t => {
     const { dir } = makeFakeTs7Project(t, {

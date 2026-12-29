@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { hash } from 'node:crypto'
 import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const digest = (data: string | Uint8Array): string => hash('sha256', data, 'hex')
 const keyOf = (value: unknown): string => digest(JSON.stringify(value))
@@ -1334,7 +1334,16 @@ export function collectTs7Probes(
               if (isDirectory(dir, markIncomplete)) readPackageManifest(dir, probeEntries(probes, entries, dir))
             }
             const real = realpathSync.native(root)
-            if (real !== root || st.isSymbolicLink()) complete = false
+            const samePath = (a: string, b: string) =>
+              process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+            const isOwnRealEntry = (entryPath: string, entryReal = realpathSync.native(entryPath)) =>
+              samePath(entryReal, join(realpathSync.native(dirname(entryPath)), basename(entryPath)))
+            if (
+              st.isSymbolicLink() ||
+              !isOwnRealEntry(root, real) ||
+              (scoped && !isOwnRealEntry(dirname(root))) ||
+              !isOwnRealEntry(modules)
+            ) complete = false
             probes.push(['realpath', root, keyOf([real])])
           } catch {
             complete = false
