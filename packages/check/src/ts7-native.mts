@@ -733,7 +733,7 @@ function extractIncludeRoot(pattern: unknown, baseDir: string): { kind: 'dir' | 
 // Keep the previous significant tokens across comments and whitespace.
 function* moduleSpecifiers(source: string): Generator<string> {
   const relativeLiteral = /["'`](?:\.|\\)/
-  const referenceDependency = /<reference\b[^>\r\n]*\b(?:path\s*=|types\s*=\s*["'](?:@[^/"'\r\n]+\/|(?!@))[^/"'\r\n]+\/)/i
+  const referenceDependency = /<reference\b[^>\r\n]*\b(?:path|types)\s*=/i
   const moduleStart = /\b(?:import|from|require)\b\s*(?:\(|["'`]|\/[/*])/
   const commentDirective = /@(?:ts-expect-error|ts-ignore|import\b)/
   if (!commentDirective.test(source) && !relativeLiteral.test(source) && !referenceDependency.test(source) && !moduleStart.test(source)) return

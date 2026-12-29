@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31', 'check-ts7-32', 'check-ts7-33', 'check-ts7-34', 'check-ts7-35']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31', 'check-ts7-32', 'check-ts7-33', 'check-ts7-34', 'check-ts7-35', 'check-ts7-36']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2623,26 +2623,32 @@ test('TS7 skips cache for scoped reference types subpaths without a manifest', t
   assert.equal(collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed]).complete, false)
 })
 
-for (const source of ['direct', 'inherited'] as const) {
-  test(`TS7 skips cache for ${source} compilerOptions.types when an @types subpath gains an index`, t => {
+for (const [source, reference, typesPath] of [
+  ['direct compilerOptions.types', '', 'dep/sub'],
+  ['inherited compilerOptions.types', '', 'dep/sub'],
+  ['reference types="dep"', 'dep', 'dep'],
+  ['reference types="@scope/dep"', '@scope/dep', 'scope__dep'],
+] as const) {
+  test(`TS7 skips cache for ${source} when an @types directory gains an index`, t => {
     const previous = process.env.PULSEC_TS_PATH
     process.env.PULSEC_TS_PATH = resolve(import.meta.dirname, '../../../node_modules/typescript-7')
     t.after(() => {
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
-    const compilerOptions = { types: ['dep/sub'] }
-    const listed = 'node_modules/dep/sub.d.ts'
+    const compilerOptions = { types: reference ? [] : ['dep/sub'] }
+    const listed = `node_modules/${reference || 'dep/sub'}.d.ts`
+    const typesDir = `node_modules/@types/${typesPath}`
     const { dir } = enterFakeTs7Project(t, {
       tsconfig: {
         files: ['src/main.ts'],
-        ...(source === 'direct' ? { compilerOptions } : { extends: './base.json' }),
+        ...(source !== 'inherited compilerOptions.types' ? { compilerOptions } : { extends: './base.json' }),
       },
       files: {
         'base.json': JSON.stringify({ compilerOptions }),
-        'src/main.ts': 'const x: string = value',
+        'src/main.ts': (reference ? `/// <reference types="${reference}" />\n` : '') + 'const x: string = value',
         [listed]: 'declare const value: string',
-        'node_modules/@types/dep/sub/other.d.ts': '',
+        [typesDir + '/other.d.ts']: '',
       },
     })
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2653,7 +2659,7 @@ for (const source of ['direct', 'inherited'] as const) {
     assert.deepEqual(memory.check(), [])
     assert.deepEqual(disk().check(), [])
     const probes = collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed])
-    writeFileSync(join(dir, 'node_modules/@types/dep/sub/index.d.ts'), 'declare const value: number')
+    writeFileSync(join(dir, typesDir, 'index.d.ts'), 'declare const value: number')
     const fresh = createProject({ tsconfig }).check()
     assert.deepEqual(fresh.map(d => d.code), [2322])
     for (const project of [memory, disk()]) {
