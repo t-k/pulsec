@@ -166,7 +166,7 @@ jobs:
             --rounds 5 \
             --summary "$BENCH_TMP/bench-summary.md"
       - name: Cache real-world benchmark corpus
-        uses: actions/cache@v5.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/pulsec-bench-realworld
           key: bench-realworld-v1-${{ hashFiles('verification/benchmarks/realworld.json', 'scripts/fetch-realworld-benchmarks.mts') }}
@@ -246,7 +246,7 @@ jobs:
         run: |
           (cd packages/check/c-native && PULSEC_TS_LIB="$CHECK_BENCH_TMP/node_modules/typescript/lib" node build.mts)
       - name: Cache check & lint benchmark fixtures
-        uses: actions/cache@v5.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/pulsec-check-bench-fixtures
           key: check-bench-fixtures-v2-${{ hashFiles('packages/check/bench/bench-ci.mts', 'packages/check/bench/wave1.mts', 'scripts/corpus-smoke.mts') }}
