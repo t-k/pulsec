@@ -171,9 +171,14 @@ void proof_v2_soundness_relate(void) {
 
   /* Check every cache field at an arbitrary slot, independently of the OOB pair. */
   if (nondet_bool()) {
-    TypeId from = nondet_uint32(), to = nondet_uint32();
-    __CPROVER_assume(from >= g.count || to >= g.count);
-    assert(v2_relate(&g, from, to) == REL_MAYBE);
+    TypeId sym_from = nondet_uint32(), sym_to = nondet_uint32();
+    __CPROVER_assume(sym_from >= g.count || sym_to >= g.count);
+    assert(!v2_relate_is_cacheable(sym_from, sym_to, g.count));
+    assert(!v2_relate_pair_in_bounds(sym_from, sym_to, g.count, 0));
+    assert(v2_relate(&g, g.count, TYPE_NUMBER) == REL_MAYBE);
+    assert(v2_relate(&g, TYPE_NUMBER, g.count) == REL_MAYBE);
+    assert(v2_relate(&g, UINT32_MAX, TYPE_ANY) == REL_MAYBE);
+    assert(v2_relate(&g, TYPE_ANY, UINT32_MAX) == REL_MAYBE);
     uint32_t index = nondet_uint32();
     __CPROVER_assume(index < V2_RELATION_SLOTS);
     const RelationEntry *entry = &rel_cache[index];

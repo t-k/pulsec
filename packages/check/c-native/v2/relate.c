@@ -2184,16 +2184,21 @@ Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
     return slot->result;
   /* relate()の先頭の判定だけで決まる組は、証明の作業領域を用意せずに答える。
      表を引いた後に置き、結果も同じように載せるので、キャッシュの中身は変わらない。 */
-  if (v2_relate_pair_in_bounds(from, to, g->count, 0)) {
-    TypeId x = v2_relate_normalize_primitive(from, g->types[from].kind);
-    TypeId y = v2_relate_normalize_primitive(to, g->types[to].kind);
-    bool any = x == TYPE_ANY || y == TYPE_ANY;
-    if (x != TYPE_POISON && y != TYPE_POISON && (any || v2_relate_is_trivial_true(x, y))) {
-      Relation direct = any ? (Relation)v2_relate_any_result(y) : REL_TRUE;
-      if (slot)
-        *slot = (RelationEntry){from, to, direct, epoch, g->types[from].uid, g->types[to].uid, 0u};
-      return direct;
-    }
+  if (from >= g->count || to >= g->count)
+    return REL_MAYBE;
+  TypeId x = v2_relate_normalize_primitive(from, g->types[from].kind);
+  TypeId y = v2_relate_normalize_primitive(to, g->types[to].kind);
+  if (x == TYPE_POISON || y == TYPE_POISON) {
+    if (slot && maybe_epoch && !g->types[from].incomplete && !g->types[to].incomplete)
+      *slot = (RelationEntry){from, to, REL_MAYBE, epoch, g->types[from].uid, g->types[to].uid, maybe_epoch};
+    return REL_MAYBE;
+  }
+  bool any = x == TYPE_ANY || y == TYPE_ANY;
+  if (any || v2_relate_is_trivial_true(x, y)) {
+    Relation direct = any ? (Relation)v2_relate_any_result(y) : REL_TRUE;
+    if (slot)
+      *slot = (RelationEntry){from, to, direct, epoch, g->types[from].uid, g->types[to].uid, 0u};
+    return direct;
   }
   UnionProof proof;
   memset(&proof, 0, offsetof(UnionProof, active));

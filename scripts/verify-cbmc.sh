@@ -24,6 +24,7 @@ fi
 
 no_cache=${PULSEC_VERIFY_NOCACHE:-0}
 only_v2=0
+only_proof=""
 while [ "$#" -gt 0 ]; do
   arg=$1
   shift
@@ -34,8 +35,14 @@ while [ "$#" -gt 0 ]; do
       only_v2=1
       shift
       ;;
+    --only-proof)
+      [ -n "${1:-}" ] || { echo "Expected proof key after --only-proof" >&2; exit 1; }
+      only_proof=$1
+      only_v2=1
+      shift
+      ;;
     *)
-      echo "Unknown option: $arg (supported: --no-cache, --only v2-soundness)" >&2
+      echo "Unknown option: $arg (supported: --no-cache, --only v2-soundness, --only-proof <key>)" >&2
       exit 1
       ;;
   esac
@@ -304,6 +311,9 @@ schedule_proof() {
   src=$3
   cpp_flags=$4
   cbmc_args=$5
+  if [ -n "$only_proof" ] && [ "$key" != "$only_proof" ]; then
+    return 0
+  fi
   # A textual include alone cannot prove that the selected mode kept each definition.
   case "$key" in
     addon_arena|bundler_parse|bundler_arrow_push)
@@ -605,7 +615,12 @@ while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid
 done
 
-if [ "$only_v2" = 1 ] && [ "$PROOF_COUNT" -ne 8 ]; then
+if [ -n "$only_proof" ]; then
+  if [ "$PROOF_COUNT" -ne 1 ]; then
+    echo "Expected one proof matching --only-proof $only_proof (got $PROOF_COUNT)" >&2
+    exit 1
+  fi
+elif [ "$only_v2" = 1 ] && [ "$PROOF_COUNT" -ne 8 ]; then
   echo "Expected eight v2 soundness proofs" >&2
   exit 1
 fi
