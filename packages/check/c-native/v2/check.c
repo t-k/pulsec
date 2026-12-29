@@ -7908,6 +7908,8 @@ static TypeId proxy_handler(Checker *c, TypeId target) {
       return TYPE_POISON;
     TypeId args[] = {target, eq(t.name, "apply") ? TYPE_ANY : eq(t.name, "setPrototypeOf") ? proto : key, t.third, TYPE_ANY};
     TypeId type = library_function(c, t.result, t.count, args);
+    if (type > TYPE_POISON && c->graph.types[type].signature)
+      c->graph.types[type].signature->method = true;
     Property *p = NEW(c->graph.arena, Property);
     *p = (Property){t.name, pair(c, type, TYPE_UNDEFINED), props, true};
     props = p;

@@ -1079,3 +1079,9 @@ check('bench: overloaded interface return with tuple-wrapped conditional', `
   export function decode<P = Payload>(jwt: string): Res<P>;
   export function decode(jwt: string) { return { payload: {} as Payload, header: jwt } }
 `, 0)
+
+check('bench: ProxyHandler traps use method bivariance under strictFunctionTypes', `
+  const handler: ProxyHandler<Record<string, unknown>> = {
+    set(target, prop: string, value) { target[prop] = value; return true },
+  }
+`, 0)
