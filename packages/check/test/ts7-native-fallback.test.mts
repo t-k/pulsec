@@ -399,7 +399,7 @@ function enterFakeTs7Project(t, options = {}) {
   return fixture
 }
 
-for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31', 'check-ts7-32', 'check-ts7-33']) {
+for (const version of ['check-ts7-1', 'check-ts7-13', 'check-ts7-14', 'check-ts7-15', 'check-ts7-16', 'check-ts7-17', 'check-ts7-18', 'check-ts7-19', 'check-ts7-20', 'check-ts7-21', 'check-ts7-22', 'check-ts7-23', 'check-ts7-24', 'check-ts7-25', 'check-ts7-26', 'check-ts7-27', 'check-ts7-28', 'check-ts7-29', 'check-ts7-30', 'check-ts7-31', 'check-ts7-32', 'check-ts7-33', 'check-ts7-34']) {
   test('TS 7 cache rejects a valid ' + version + ' snapshot', t => {
     const { dir, getInvocations } = enterFakeTs7Project(t)
     const tsconfig = join(dir, 'tsconfig.json')
@@ -2537,12 +2537,16 @@ for (const [scenario, title] of [
   ['import', 'skips cache for newly added nested subpath types'],
   ['types', 'skips cache for nested subpath targets in compilerOptions.types'],
   ['reference', 'skips cache for nested subpath targets in reference types'],
+  ['direct', 'skips cache for custom typeRoots'],
+  ['inherited', 'skips cache for inherited custom typeRoots'],
   ['file', 'caches unchanged file-only subpaths'],
   ['deep', 'caches deep file-only subpaths with an empty nearer package'],
 ] as const) {
   test(`TS7 ${title}`, t => {
     const nested = scenario !== 'file' && scenario !== 'deep'
-    const global = scenario === 'types' || scenario === 'reference'
+    const custom = scenario === 'direct' || scenario === 'inherited'
+    const root = custom ? 'types' : 'node_modules'
+    const global = custom || scenario === 'types' || scenario === 'reference'
     const specifier = scenario === 'deep' ? 'dep/a/b' : 'dep/sub'
     const declaration = global ? 'declare const value' : 'export declare const value'
     const previous = process.env.PULSEC_TS_PATH
@@ -2551,10 +2555,19 @@ for (const [scenario, title] of [
       if (previous === undefined) delete process.env.PULSEC_TS_PATH
       else process.env.PULSEC_TS_PATH = previous
     })
-    const listed = nested ? 'node_modules/dep/sub/index.d.ts' : `node_modules/${specifier}.d.ts`
+    const listed = nested ? `${root}/dep/sub/index.d.ts` : `node_modules/${specifier}.d.ts`
     const { dir } = enterFakeTs7Project(t, {
-      tsconfig: { files: ['src/main.ts'], compilerOptions: { types: scenario === 'types' ? [specifier] : [], resolvePackageJsonExports: false } },
+      tsconfig: {
+        ...(scenario === 'inherited' ? { extends: './base.json' } : {}),
+        files: ['src/main.ts'],
+        compilerOptions: {
+          ...(scenario === 'direct' ? { typeRoots: ['./types'] } : {}),
+          types: custom || scenario === 'types' ? [specifier] : [],
+          resolvePackageJsonExports: false,
+        },
+      },
       files: {
+        ...(scenario === 'inherited' ? { 'base.json': '{"compilerOptions":{"typeRoots":["./types"]}}' } : {}),
         'src/main.ts': [
           scenario === 'reference' ? `/// <reference types="${specifier}" />` :
             global ? '' : `import { value } from "${specifier}"`,
@@ -2562,8 +2575,8 @@ for (const [scenario, title] of [
         ].join('\n'),
         [listed]: `${declaration}: string`,
         ...(nested ? {
-          'node_modules/dep/sub/package.json': '{"types":"./nested/new.d.ts"}',
-          'node_modules/dep/sub/nested/other.d.ts': '',
+          [`${root}/dep/sub/package.json`]: '{"types":"./nested/new.d.ts"}',
+          [`${root}/dep/sub/nested/other.d.ts`]: '',
         } : {}),
       },
     })
@@ -2577,13 +2590,35 @@ for (const [scenario, title] of [
     assert.deepEqual(disk().check(), [])
     if (nested) {
       assert.equal(collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed]).complete, false)
-      writeFileSync(join(dir, 'node_modules/dep/sub/nested/new.d.ts'), `${declaration}: number`)
+      writeFileSync(join(dir, `${root}/dep/sub/nested/new.d.ts`), `${declaration}: number`)
+    }
+    if (scenario === 'deep') {
+      for (const project of [memory, disk()]) {
+        assert.deepEqual(project.check(), [])
+        assert.equal(project.stats.hits, 1)
+      }
+      mkdirSync(join(dir, 'src/node_modules/dep/a'))
+      writeFileSync(join(dir, 'src/node_modules/dep/a/b.d.ts'), `${declaration}: number`)
     }
     const fresh = createProject({ tsconfig }).check()
-    assert.deepEqual(fresh.map(d => d.code), nested ? [2322] : [])
+    assert.deepEqual(fresh.map(d => d.code), scenario === 'file' ? [] : [2322])
     for (const project of [memory, disk()]) {
+      const hits = project.stats.hits
       assert.deepEqual(project.check(), fresh)
-      assert.equal(project.stats.hits, nested ? 0 : 1)
+      assert.equal(project.stats.hits - hits, scenario === 'file' ? 1 : 0)
     }
   })
 }
+
+test('TS7 skips cache for scoped reference types subpaths without a manifest', t => {
+  const listed = 'node_modules/@scope/dep/sub/index.d.ts'
+  const { dir } = enterFakeTs7Project(t, {
+    tsconfig: { files: ['src/main.ts'], compilerOptions: { types: [] } },
+    files: {
+      'src/main.ts': '/// <reference types="@scope/dep/sub" />',
+      [listed]: '',
+    },
+  })
+  const tsconfig = join(dir, 'tsconfig.json')
+  assert.equal(collectTs7Probes([], { tsconfig }, null, [], dir, ['src/main.ts', listed]).complete, false)
+})
