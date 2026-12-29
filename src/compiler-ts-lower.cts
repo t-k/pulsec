@@ -1211,6 +1211,16 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
     try {
       stripTypeScriptTypes(valSrc, { mode: 'transform' });
     } catch (err) {
+      if ((err as { code?: string })?.code === 'ERR_INVALID_ARG_VALUE') {
+        // Node 26+ removed `mode: 'transform'` from `stripTypeScriptTypes`.
+        // Fall back to default `'strip'` mode, which validates type-only namespaces
+        // and only rejects runtime enums/namespaces with ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX.
+        try {
+          stripTypeScriptTypes(valSrc);
+        } catch (stripErr) {
+          if ((stripErr as { code?: string })?.code !== 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') return null;
+        }
+      } else {
       const em = String((err as ErrWithMessage)?.message || '');
       const relaxable = em.includes('The left-hand side of an assignment expression') ||
         em.includes('Invalid assignment target') ||
@@ -1244,6 +1254,7 @@ function lowerNamespacesAndEnums(source: string, isJsx = false): LowerResult | n
         em.includes('Expected ident');
       if (!relaxable) return null;
       allowTypeOnlyBlank = false;
+      }
     }
     }
   }

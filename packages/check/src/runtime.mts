@@ -360,7 +360,7 @@ export function createSession(options: ProjectOptions = {}): Session {
       }
       stats.misses++
       const pre = collectTs7Probes(files, options, ts7, [])
-      const runStartMs = performance.timeOrigin + performance.now()
+      const runStartMs = Date.now()
       const { diagnostics: results, listedFiles, listFailed } = runTs7TscDetailed(files, options, ts7)
       const extraFiles = results.map((d) => d.fileName).filter((f): f is string => Boolean(f))
       const post = collectTs7Probes(files, options, ts7, extraFiles, process.cwd(), listedFiles)
@@ -374,7 +374,7 @@ export function createSession(options: ProjectOptions = {}): Session {
                 (kind === 'entries' && target === join(dirname(target), 'node_modules'))
               ? statSync(dirname(target), { throwIfNoEntry: false })
               : undefined)
-          return st && st.mtimeMs < runStartMs && st.ctimeMs < runStartMs
+          return st && Math.floor(st.mtimeMs) <= runStartMs && Math.floor(st.ctimeMs) <= runStartMs
         } catch {
           return false
         }

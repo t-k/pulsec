@@ -261,6 +261,7 @@ fn rec lookup_prop
 // Verified function/overload call checker over flat SoA type arena.
 // Supports tk_any, tk_function (including optional & rest params),
 // tk_intersection (overloaded call signatures), and tk_nominal (callable base).
+#push-options "--z3rlimit 40"
 fn rec check_call
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
@@ -402,6 +403,7 @@ fn rec check_call
     }
   }
 }
+#pop-options
 
 // Verified type overlap check (for ===/!== TS2367 checks).
 // Distributes over unions: (A | B) overlaps C iff A overlaps C or B overlaps C.

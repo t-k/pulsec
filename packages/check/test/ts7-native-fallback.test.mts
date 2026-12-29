@@ -13,9 +13,17 @@ import { resolveNativeCheckCBin as runtimeResolveNativeCheckCBin } from '../dist
 const checkCli = resolve(import.meta.dirname, '../dist/bin/pulsec-check.mjs')
 const nativeCheckBin = resolve(import.meta.dirname, '../build/pulsec-check-c')
 
+function cleanupTempDir(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 })
+  } catch (err) {
+    if (process.platform !== 'win32' || (err?.code !== 'EPERM' && err?.code !== 'EBUSY')) throw err
+  }
+}
+
 function makeFakeTs7Project(t, { version = '7.1.2', tsconfig, files = {}, tscScript } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-native-')))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(dir))
 
   const tsDir = join(dir, 'node_modules', 'typescript')
   const binDir = join(tsDir, 'bin')
@@ -26,7 +34,7 @@ function makeFakeTs7Project(t, { version = '7.1.2', tsconfig, files = {}, tscScr
   )
 
   const countDir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-count-')))
-  t.after(() => rmSync(countDir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(countDir))
   const countFile = join(countDir, '.tsc-invocations.json')
   const defaultScript = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -126,7 +134,7 @@ function dirnameSafe(p) {
 
 test('parseTscDiagnostics parses file errors, multi-line chains, global errors, and UTF-16 start offsets', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pulsec-parse-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(dir))
   mkdirSync(join(dir, 'src', '(app)'), { recursive: true })
   // Include UTF-8 BOM and CRLF to verify BOM-free UTF-16 offset calculation
   writeFileSync(join(dir, 'src', '(app)', 'page.ts'), '\uFEFFconst a = 1;\r\nconst b: number = "x";\r\n')
@@ -738,7 +746,7 @@ test('PULSEC_TS_PATH=/path/to/ts7-dir and file path inside TS 7 dir use TS 7 nat
 
 test('PULSEC_TS_PATH=typescript-6 returns null from detectTs7Native', (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts6-alias-')))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(dir))
 
   installFakeTsPackage(join(dir, 'node_modules', 'typescript-6'), { name: 'typescript', version: '6.0.3' })
   // Even if typescript-7 is also installed, explicit PULSEC_TS_PATH=typescript-6 must return null
@@ -799,7 +807,7 @@ test('resolveNativeCheckCBin resolves from PULSEC_CHECK_C_BIN, local build, and 
   assert.equal(runtimeResolveNativeCheckCBin, resolveNativeCheckCBin)
 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-resolve-bin-')))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(dir))
 
   const envBin = join(dir, 'env-pulsec-check-c')
   const localBin = join(dir, 'local-pulsec-check-c')
@@ -1128,7 +1136,7 @@ test('SEC-3: resolveNativeCheckCBin rejects version traversal, non-semver, versi
 
 test('collectTs7Probes respects tsconfig include, exclude, files, outDir, extends, and ignores .worktree', (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pulsec-ts7-probes-')))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => cleanupTempDir(dir))
 
   mkdirSync(join(dir, 'ts', 'sub'), { recursive: true })
   mkdirSync(join(dir, 'ts', 'ignored'), { recursive: true })

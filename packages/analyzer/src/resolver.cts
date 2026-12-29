@@ -297,6 +297,11 @@ function toPosixPath(p: string): string {
   return p.replace(/\\/g, '/');
 }
 
+function toMatchPath(p: string): string {
+  const norm = toPosixPath(p);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
 function isNodeModulesFile(filePath: string, rootDir?: string): boolean {
   const rel = rootDir ? path.relative(rootDir, filePath) : filePath;
   const norm = toPosixPath(rel);
@@ -342,13 +347,13 @@ function compileTsconfigGlob(rawResolvedPattern: string, isExclude = false): Reg
   }
   // In tsconfig `exclude`, matching a directory prefix excludes everything beneath it.
   re += isExclude ? '(?:/.*)?$' : '$';
-  return new RegExp(re);
+  return new RegExp(re, process.platform === 'win32' ? 'i' : '');
 }
 
 function matchesRefProject(absFile: string, proj: CompiledRefProject, rootDir?: string): boolean {
   if (isNodeModulesFile(absFile, rootDir)) return false;
   const norm = toPosixPath(absFile);
-  if (proj.files && proj.files.has(norm)) return true;
+  if (proj.files && proj.files.has(toMatchPath(absFile))) return true;
   if (proj.include) {
     if (!proj.include.some((re) => re.test(norm))) return false;
     if (proj.exclude && proj.exclude.some((re) => re.test(norm))) return false;
@@ -743,7 +748,7 @@ class FastModuleResolver {
 
   _compileRootProjectScope(root = this.tsconfig, compiledPaths = this.compiledPaths): CompiledRefProject | null {
     if (!root || (!root.paths && !root.baseUrl && !root.references?.length)) return null;
-    const files = root.files ? new Set(root.files.map((f) => toPosixPath(f))) : null;
+    const files = root.files ? new Set(root.files.map((f) => toMatchPath(f))) : null;
     const include = root.include ? root.include.map((p) => compileTsconfigGlob(p, false)) : null;
     // A solution-style root with `files: []` and no `include` owns no files directly.
     if (files && files.size === 0 && !include) return null;
@@ -765,7 +770,7 @@ class FastModuleResolver {
       configDir: ref.configDir || process.cwd(),
       baseUrl: ref.baseUrl,
       compiledPaths: compilePathsForTsconfig(ref),
-      files: ref.files ? new Set(ref.files.map((f) => toPosixPath(f))) : null,
+      files: ref.files ? new Set(ref.files.map((f) => toMatchPath(f))) : null,
       include: ref.include ? ref.include.map((p) => compileTsconfigGlob(p, false)) : null,
       exclude: ref.exclude ? ref.exclude.map((p) => compileTsconfigGlob(p, true)) : null,
       explicitScope: Boolean(ref.files || ref.include),
