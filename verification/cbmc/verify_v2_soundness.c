@@ -258,6 +258,8 @@ void proof_v2_soundness_relate_struct(void) {
   ASSERT_MAYBE(ID_ARR_POISON, ID_ARR_NUMBER);
   ASSERT_MAYBE(ID_ARR_NUMBER, ID_ARR_POISON);
 
+  /* Reset cache so hash collisions at smaller CBMC slot counts cannot mask incomplete-record non-caching. */
+  memset(rel_cache, 0, sizeof(rel_cache));
   assert(v2_relate(&g, ID_REC_INCOMPLETE, ID_REC_A) == REL_MAYBE);
   assert(g.relations[v2_relate_slot_index(ID_REC_INCOMPLETE, ID_REC_A)].epoch == 0u);
   assert(v2_relate(&g, ID_REC_A, ID_REC_INCOMPLETE) == REL_MAYBE);
