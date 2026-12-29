@@ -635,6 +635,8 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       if (l0 && r0) {
         TypeId s0 = substitute(g, l0, mapper, mapper_hash, pending, depth + 1);
         TypeId c0 = substitute(g, r0, mapper, mapper_hash, pending, depth + 1);
+        if (s0 != TYPE_POISON && c0 == TYPE_UNKNOWN)
+          return substitute(g, args[2], mapper, mapper_hash, pending, depth + 1);
         if (s0 == TYPE_ANY && c0 > TYPE_NEVER && c0 != TYPE_POISON &&
             g->types[c0].kind != TYPE_PARAMETER && g->types[c0].kind != TYPE_DEFERRED)
           return substitute(g, args[2], mapper, mapper_hash, pending, depth + 1);

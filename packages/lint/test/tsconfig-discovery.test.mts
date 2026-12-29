@@ -55,7 +55,7 @@ function declining(cwd: string, message = reason): Record<string, string> {
 // PICTで作った組み合わせ(tsconfig-discovery.pict、必須の組み合わせはtsconfig-discovery.seed.tsv)
 for (const row of readFileSync(join(import.meta.dirname, 'tsconfig-discovery.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
   const [discovered, flag, rules, compiler, native] = row.split('\t')
-  const skip = (native === 'yes' && compiler === 'ts7' && !hasNative) ? 'pulsec-check-c binary not built'
+  const skip = ((native === 'yes' || flag === 'syntax' || rules === 'untyped') && compiler === 'ts7' && !hasNative) ? 'pulsec-check-c binary not built'
     : (native === 'declines' && process.platform === 'win32') ? 'shell shim not executable on Windows' : false
   test('tsconfig discovery: ' + row.replaceAll('\t', ' '), { skip }, (t) => {
     const project = JSON.stringify({ compilerOptions: strictOptions, include: ['src'] })

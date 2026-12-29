@@ -1092,6 +1092,11 @@ function isTypeOnlyNamespaceBody(bodySource: string, nesting = 0): boolean {
     const kw = toks[k]?.text;
     // Even a declared value or an overload can instantiate its enclosing namespace.
     if (kw === 'function' || kw === 'class' || kw === 'var' || kw === 'let' || kw === 'const' || kw === 'enum') return false;
+    if (toks[i].text === 'export' && (kw === 'type' || kw === 'interface')) {
+      remaining += bodySource.slice(start, t.start) + ' ';
+      start = t.end;
+      continue;
+    }
     if ((kw === 'namespace' || kw === 'module') && toks[k + 1]?.type === 'id') {
       let j = k + 2;
       while (toks[j]?.text === '.' && toks[j + 1]?.type === 'id') j += 2;

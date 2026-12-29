@@ -439,7 +439,7 @@ typedef struct {
   const char *unsupported_opts;
   size_t unsupported_opt_count;
   const char *jsx_runtime;
-  bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references;
+  bool has_jsx, classic_jsx, factory, fragment, explicit_lib, has_references, out_has_config_dir;
   bool declaration, composite, declaration_map, declaration_only, inline_sources, source_map, inline_map;
   Json *preserve_const_enums;
   bool source_root, map_root, declaration_disabled, ts_extensions, no_emit;
@@ -1043,8 +1043,11 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     return false;
   /* Inherited templates need the final config directory, not the declaring directory. */
   for (Json *opt = opts ? opts->child : NULL; opt; opt = opt->next) {
-    if (opt->kind == '"' && strstr(opt->value, "${configDir}"))
+    if (opt->kind == '"' && eq(opt->key, "outDir")) {
+      c->out_has_config_dir = strstr(opt->value, "${configDir}") != NULL;
+    } else if (opt->kind == '"' && strstr(opt->value, "${configDir}")) {
       p->unsupported_config = true;
+    }
     if (eq(opt->key, "paths"))
       for (Json *map = opt->child; map; map = map->next) {
         if (map->key && strstr(map->key, "${configDir}"))
@@ -2015,6 +2018,8 @@ bool load_project(Project *p, const char *path) {
     p->unsupported_reason = format(a, "unsupported compilerOptions.%s", c.unsupported_opts);
   else if (c.unsupported_opt_count > 1)
     p->unsupported_reason = format(a, "unsupported compilerOptions: %s", c.unsupported_opts);
+  if (c.out_has_config_dir)
+    p->unsupported_config = true;
   if (c.has_references)
     p->unsupported_reason = p->unsupported_reason
                                 ? format(a, "%s; unsupported tsconfig references", p->unsupported_reason)
