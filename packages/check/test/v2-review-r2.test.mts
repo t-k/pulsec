@@ -1056,3 +1056,26 @@ for (const [need, have, expected] of [
     class C implements D { tag<T extends unknown[]>(): [${have}, ...T] { throw 0 } }
   `, expected)
 }
+
+check('bench: IIFE with explicit this: unknown is accepted', `
+  const g = (function (this: unknown) { return this })()
+`, 0)
+
+check('bench: IIFE with incompatible explicit this is rejected', `
+  const g = (function (this: { a: number }) { return this.a })()
+`, { orUnsupported: 2684 })
+
+check('bench: generic rest overload matches generic rest implementation', `
+  export function prod<T>(...arrs: Array<readonly T[]>): T[][];
+  export function prod<T>(...arrs: Array<readonly T[]>): T[][] { return [] }
+`, 0)
+
+check('bench: overloaded interface return with tuple-wrapped conditional', `
+  interface Payload { sub?: string }
+  interface Res<P = Payload> {
+    payload: P & Payload & ([P] extends [object] ? unknown : unknown extends P ? unknown : never)
+    header: string
+  }
+  export function decode<P = Payload>(jwt: string): Res<P>;
+  export function decode(jwt: string) { return { payload: {} as Payload, header: jwt } }
+`, 0)

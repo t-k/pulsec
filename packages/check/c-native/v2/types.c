@@ -512,6 +512,20 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
   }
   if (t.kind == TYPE_APPLICATION) {
     V2Type target = g->types[t.base];
+    if (target.incomplete && t.count && !target.parameter_count) {
+      TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
+      bool unchanged = true;
+      for (uint32_t j = 0; j < t.count; j++) {
+        items[j] = substitute(g, t.members[j], mapper, mapper_hash, pending, depth + 1);
+        if (items[j] == TYPE_POISON)
+          return TYPE_POISON;
+        unchanged &= items[j] == t.members[j];
+      }
+      if (unchanged)
+        return source;
+      t.members = items;
+      return v2_type(g, t);
+    }
     if (!t.count || t.count != target.parameter_count || !target.parameters)
       return TYPE_POISON;
     TypeMapper single;
@@ -610,6 +624,22 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, unsigne
       return substitute(g, args[2], mapper, mapper_hash, pending, depth + 1);
     if (g->types[args[0]].kind == TYPE_APPLICATION && v2_same_application(g, args[0], args[1], 0))
       return substitute(g, args[2], mapper, mapper_hash, pending, depth + 1);
+    if (t.aliasCount == 4) {
+      V2Type lhs = g->types[args[0]], rhs = g->types[args[1]];
+      TypeId l0 = (lhs.kind == TYPE_TUPLE && lhs.count == 1 && !lhs.optional_count && !lhs.trailing_rest) ? lhs.members[0] :
+          (lhs.kind == TYPE_DEFERRED && lhs.aliasCount == 1 && !lhs.conditional && !lhs.intersection &&
+           !lhs.parameter && !lhs.literal && g->types[lhs.base].kind == TYPE_ARRAY) ? lhs.aliasTypeArguments[0] : 0;
+      TypeId r0 = (rhs.kind == TYPE_TUPLE && rhs.count == 1 && !rhs.optional_count && !rhs.trailing_rest) ? rhs.members[0] :
+          (rhs.kind == TYPE_DEFERRED && rhs.aliasCount == 1 && !rhs.conditional && !rhs.intersection &&
+           !rhs.parameter && !rhs.literal && g->types[rhs.base].kind == TYPE_ARRAY) ? rhs.aliasTypeArguments[0] : 0;
+      if (l0 && r0) {
+        TypeId s0 = substitute(g, l0, mapper, mapper_hash, pending, depth + 1);
+        TypeId c0 = substitute(g, r0, mapper, mapper_hash, pending, depth + 1);
+        if (s0 == TYPE_ANY && c0 > TYPE_NEVER && c0 != TYPE_POISON &&
+            g->types[c0].kind != TYPE_PARAMETER && g->types[c0].kind != TYPE_DEFERRED)
+          return substitute(g, args[2], mapper, mapper_hash, pending, depth + 1);
+      }
+    }
     if (t.aliasCount == 4 && g->types[args[0]].kind == TYPE_PARAMETER) {
       TypeId subject = substitute(g, args[0], mapper, mapper_hash, pending, depth + 1);
       TypeId check = substitute(g, args[1], mapper, mapper_hash, pending, depth + 1);

@@ -623,19 +623,25 @@ function createPulsecTransform(options: PulsecTransformOptions = {}): PulsecTran
     const explicit = typeof tsconfigOption === 'string'
       ? path.resolve(projectRoot || process.cwd(), tsconfigOption)
       : null;
-    const resolved = explicit ?? findTsconfigPathForDir(path.dirname(cleanId));
-    const fallback = explicit ? null : findTsconfigPathForDir(projectRoot);
+    let resolved = explicit ?? findTsconfigPathForDir(path.dirname(cleanId));
+    let fallback = explicit ? null : (resolved ? null : findTsconfigPathForDir(projectRoot));
     const visited = new Set<string>();
     if ((resolved && configChanged(resolved, visited)) || (fallback && configChanged(fallback, visited))) {
       clearTsconfigCache();
+      resolved = explicit ?? findTsconfigPathForDir(path.dirname(cleanId));
+      fallback = explicit ? null : (resolved ? null : findTsconfigPathForDir(projectRoot));
     }
     if (cacheGeneration !== tsconfigGeneration) {
       cache?.clear();
       cacheGeneration = tsconfigGeneration;
     }
-    return explicit
-      ? getTsconfigSemanticsForPath(selectTsconfigForFile(explicit, cleanId))
-      : getTsconfigSemanticsForFile(cleanId, projectRoot);
+    if (explicit) return getTsconfigSemanticsForPath(selectTsconfigForFile(explicit, cleanId));
+    if (resolved) {
+      const sem = getTsconfigSemanticsForPath(selectTsconfigForFile(resolved, cleanId));
+      if (sem !== null) return sem;
+    }
+    if (fallback) return getTsconfigSemanticsForPath(fallback);
+    return null;
   }
 
   type ResolvedTarget = {
@@ -1206,15 +1212,33 @@ function configStamp(file: string): string {
   }
 }
 
+const validatedDirs = new Set<string>();
+const validatedConfigs = new Set<string>();
+let validationResetScheduled = false;
+
+function scheduleValidationReset(): void {
+  if (validationResetScheduled) return;
+  validationResetScheduled = true;
+  queueMicrotask(() => {
+    validatedDirs.clear();
+    validatedConfigs.clear();
+    validationResetScheduled = false;
+  });
+}
+
 // Check previously visited references before reusing a cached project selection.
 function configChanged(file: string, visited: Set<string>): boolean {
+  if (validatedConfigs.has(file)) return false;
   const loaded = tsconfigPathCache.get(file);
   if (!loaded || visited.has(file)) return false;
   visited.add(file);
   for (const [input, stamp] of loaded.inputs) {
     if (configStamp(input) !== stamp) return true;
   }
-  return loaded.references.some(reference => configChanged(reference, visited));
+  if (loaded.references.some(reference => configChanged(reference, visited))) return true;
+  validatedConfigs.add(file);
+  scheduleValidationReset();
+  return false;
 }
 
 interface LoadedTsconfig {
@@ -1291,7 +1315,12 @@ function findTsconfigPathForDir(startDir: string | null | undefined): string | n
   if (!startDir || !path.isAbsolute(startDir)) return null;
   const cached = dirTsconfigCache.get(startDir);
   if (cached) {
-    if (!cached.missing.some(file => fs.existsSync(file))) return cached.found;
+    if (validatedDirs.has(startDir)) return cached.found;
+    if (!cached.missing.some(file => fs.existsSync(file))) {
+      validatedDirs.add(startDir);
+      scheduleValidationReset();
+      return cached.found;
+    }
     clearTsconfigCache();
   }
   const missing: string[] = [];
@@ -1306,6 +1335,8 @@ function findTsconfigPathForDir(startDir: string | null | undefined): string | n
     if (path.dirname(cur) === cur) break;
   }
   dirTsconfigCache.set(startDir, { found, missing });
+  validatedDirs.add(startDir);
+  scheduleValidationReset();
   return found;
 }
 
@@ -1677,6 +1708,8 @@ function clearTsconfigCache(): void {
   tsconfigPathCache.clear();
   dirTsconfigCache.clear();
   fileTsconfigCache.clear();
+  validatedDirs.clear();
+  validatedConfigs.clear();
   clearSolidPkgCache();
 }
 
